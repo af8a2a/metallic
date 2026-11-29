@@ -306,8 +306,10 @@ public:
     static Result<std::vector<VirtualShadowMapLODProjection>> makeShadowLODProjections(
         const scene::Bounds& bounds, const ViewConstants& view, const VirtualShadowMapLight& light,
         const VirtualShadowMapSettings& settings, std::string& log);
+    // The owning pass replaces this pipeline on shader reload or device change.
+    static Result<> prepareLODStatisticsPipeline(Device& device, std::unique_ptr<ComputePipeline>& pipeline, std::string& log);
     static Result<std::shared_ptr<Buffer>> aggregateLODStatistics(Device& device, CommandBuffer& commands,
-        std::span<const VirtualShadowMapResult> faces, std::string& log);
+        std::span<const VirtualShadowMapResult> faces, std::unique_ptr<ComputePipeline>& pipeline, std::string& log);
     Result<VirtualShadowMapResult> record(Device& device, CommandBuffer& commands,
         TextureView& depth, const ViewConstants& view, const GPUCelestialLight& sun,
         const VirtualShadowMapCasterResources& casters,

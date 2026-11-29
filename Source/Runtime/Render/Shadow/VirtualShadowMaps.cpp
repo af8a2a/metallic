@@ -1282,12 +1282,14 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     commands.hostWriteBarrier();
     if (auto r = publish(); !r) { return std::unexpected(r.error()); }
     if (settings.unifiedMark) {
+        CPUProfileScope markCPU(profiler, "Record VSM marking commands");
         auto markGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM view mark") : RenderGraphExecutionContext::ProfileScope{};
         if (std::ranges::any_of(states, [](const auto& state) { return state->push.clipmapCount != 0; })) {
             if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
                 markGrid, view, log, profiler); !r) { return std::unexpected(r.error()); }
             if (auto r = publish(); !r) { return std::unexpected(r.error()); }
         }
+        markCPU.end();
         markGpu.next("VSM allocator count");
         if (auto r = perFace(6); !r) { return std::unexpected(r.error()); }
         markGpu.next("VSM allocator allocate");
@@ -1552,7 +1554,7 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
     }
     if (auto r = first.registry->bind(commands, frame.leases); !r) { return r; }
     commands.hostWriteBarrier();
-    phase.next("Record VSM batch commands");
+    phase.next("Record VSM batch build commands");
     auto& barriers = pool.barriers;
     const auto buffersReady = [&](std::initializer_list<size_t> indices, bool diagnostics, bool hzbJobs,
         PipelineStageBits stages = PipelineStageBits::ComputeShader,
@@ -1686,6 +1688,7 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             AccessBits::ShaderRead | AccessBits::IndirectRead}};
     if (auto r = commands.synchronize({.buffers = {&ownershipReady, 1}}); !r) { return r; }
     buildGpu.end(); gpu.end();
+    phase.next("Record VSM batch raster commands");
     const uint32_t clearBatches = vsmSharedPoolClearBatches(storage.capacity);
     const uint32_t faceCount = frame.faceCount;
     // The clear list spans all faces; the software depth buffer belongs to the pool.
@@ -3308,6 +3311,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         std::initializer_list<size_t>{1, 4, 7, 9}); !r) { return std::unexpected(r.error()); }
     resetGpu.end();
     if (!sharedPhysicalPool || !settings.unifiedMark) {
+        CPUProfileScope markCPU(profiler, "Record VSM marking commands");
         gpu.next("VSM mark");
         auto markGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM mark dispatch") : RenderGraphExecutionContext::ProfileScope{};
         if (!singlePage) {
@@ -3320,6 +3324,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         if (auto r = barrier(settings.collectGPUWork ? std::initializer_list<size_t>{1, 4} : std::initializer_list<size_t>{1});
             !r) { return std::unexpected(r.error()); }
         markGpu.end();
+        markCPU.end();
         gpu.next("VSM allocator");
         // Each allocator child includes its publication dependency. Keep the
         // aggregate names stable for existing stage reports; never sum parent + child.

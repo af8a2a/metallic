@@ -121,17 +121,24 @@ private:
     std::ofstream file_;
 };
 
-Json readFinalImage(render::Device& device, render::Queue& queue, render::RenderGraphExecutor& graph,
-    const std::string& outputName, const std::filesystem::path& directory)
+Json readBenchmarkImage(render::Device& device, render::Queue& queue, render::RenderGraphExecutor& graph,
+    const std::string& outputName, const std::filesystem::path& directory, const char* filename)
 {
     auto* output = graph.outputResource(outputName);
-    if (!output || (output->desc.format != render::Format::RGBA8Unorm &&
-        output->desc.format != render::Format::RGBA16Sfloat)) {
-        throw std::runtime_error("Benchmark final output requires RGBA8 or RGBA16F");
+    if (!output) { throw std::runtime_error("Benchmark image output missing: " + outputName); }
+    const auto& desc = output->desc;
+    uint32_t pixelBytes;
+    const char* format;
+    switch (desc.format) {
+    case render::Format::R8Unorm: pixelBytes = 1; format = "R8Unorm"; break;
+    case render::Format::RGBA8Unorm: pixelBytes = 4; format = "RGBA8Unorm"; break;
+    case render::Format::RGBA16Sfloat: pixelBytes = 8; format = "RGBA16Sfloat"; break;
+    default: throw std::runtime_error("Unsupported benchmark image format: " + outputName);
     }
-    const bool half = output->desc.format == render::Format::RGBA16Sfloat;
-    const uint64_t bytes = uint64_t(output->desc.width) * output->desc.height * (half ? 8 : 4);
-    auto readback = device.createBuffer({.size = bytes, .usage = render::BufferUsageBits::TransferDestination,
+    const uint64_t layerBytes = uint64_t(desc.width) * desc.height * pixelBytes;
+    const uint64_t alignment = std::max(uint64_t(4), device.capabilities().textureUploadBufferOffsetAlignment);
+    const uint64_t stride = (layerBytes + alignment - 1) / alignment * alignment;
+    auto readback = device.createBuffer({.size = stride * desc.layerCount, .usage = render::BufferUsageBits::TransferDestination,
         .memoryLocation = render::MemoryLocation::HostReadback});
     auto pool = device.createCommandPool(queue);
     if (!readback || !pool) { throw std::runtime_error("Benchmark readback allocation failed"); }
@@ -140,11 +147,16 @@ Json readFinalImage(render::Device& device, render::Queue& queue, render::Render
     render::RenderFrameContext frame;
     if (!commands || !tracker.initialize(device, queue) || !frame.begin(0) ||
         !(*commands)->begin(frame.submissionContext()) ||
-        !graph.transitionOutput(**commands, outputName, render::ResourceState::TransferSource) ||
-        !(*readback)->slice().and_then([&](const auto& slice) {
+        !graph.transitionOutput(**commands, outputName, render::ResourceState::TransferSource)) {
+        throw std::runtime_error("Benchmark image copy preparation failed");
+    }
+    for (uint32_t layer = 0; layer < desc.layerCount; ++layer) {
+        if (!(*readback)->slice({stride * layer, layerBytes}).and_then([&](const auto& slice) {
             return (*commands)->copyTextureToBuffer({.texture = output->texture, .buffer = slice,
-                .width = output->desc.width, .height = output->desc.height});
-        }) || !graph.transitionOutput(**commands, outputName, render::ResourceState::ShaderRead) ||
+                .width = desc.width, .height = desc.height, .baseLayer = layer});
+        })) { throw std::runtime_error("Benchmark image layer copy failed"); }
+    }
+    if (!graph.transitionOutput(**commands, outputName, render::ResourceState::ShaderRead) ||
         !(*commands)->end()) { throw std::runtime_error("Benchmark image copy recording failed"); }
     render::CommandBuffer* buffers[]{commands->get()};
     if (!tracker.submit({.commandBuffers = {buffers, 1}}, frame) || !frame.wait()) {
@@ -153,12 +165,14 @@ Json readFinalImage(render::Device& device, render::Queue& queue, render::Render
     (*readback)->invalidate();
     const auto* mapped = static_cast<const uint8_t*>((*readback)->map());
     if (!mapped) { throw std::runtime_error("Benchmark image map failed"); }
-    std::ofstream file(directory / "FinalColor.bin", std::ios::binary);
-    file.write(reinterpret_cast<const char*>(mapped), static_cast<std::streamsize>(bytes));
+    std::ofstream file(directory / filename, std::ios::binary);
+    for (uint32_t layer = 0; layer < desc.layerCount; ++layer) {
+        file.write(reinterpret_cast<const char*>(mapped + layer * stride), static_cast<std::streamsize>(layerBytes));
+    }
     (*readback)->unmap();
     if (!file) { throw std::runtime_error("Benchmark image export failed"); }
-    return {{"file", "FinalColor.bin"}, {"width", output->desc.width}, {"height", output->desc.height},
-        {"format", half ? "RGBA16Sfloat" : "RGBA8Unorm"}, {"bytes", bytes},
+    return {{"file", filename}, {"width", desc.width}, {"height", desc.height}, {"layers", desc.layerCount},
+        {"format", format}, {"bytes", layerBytes * desc.layerCount},
         {"colorEncoding", static_cast<int>(output->colorEncoding)}};
 }
 
@@ -234,6 +248,16 @@ bool EditorApplication::runCPUJobBenchmark()
         const bool movingCamera = cameraTranslation != std::array<double, 3>{};
         const bool diagnostics = config.value("diagnostics", false);
         const bool captureScopeTimeline = config.value("captureScopeTimeline", false);
+        const bool profileShadows = config.value("profileShadows", false);
+        const bool captureShadowMask = config.value("captureShadowMask", false);
+        if (profileShadows) {
+            const auto* shadow = renderGraph_.findNode("Shadows");
+            if (!shadow || shadow->type != "VirtualShadowMapLightsPass") { throw std::runtime_error("Benchmark requires a VSM Lights pass named Shadows"); }
+            auto properties = shadow->properties;
+            properties["benchmarkCPUProfile"] = true;
+            if (!renderGraph_.setNodeProperties(shadow->id, std::move(properties))) { throw std::runtime_error("Cannot enable VSM CPU profile"); }
+        }
+        if (captureShadowMask && !renderGraph_.markOutput("Shadows.shadows")) { throw std::runtime_error("Cannot mark benchmark shadow mask"); }
         if (diagnostics) {
             taskSink = std::make_shared<BenchmarkTaskSink>(output / "TaskGraphs.jsonl");
             sinkToken = task::taskSystem().subscribe(taskSink);
@@ -258,7 +282,7 @@ bool EditorApplication::runCPUJobBenchmark()
         const auto shaderDebug = render::slangShaderDebugMode();
         report["shaderDebugMode"] = shaderDebug == render::SlangShaderDebugMode::ShaderDebug ? "unoptimized-debug"
             : shaderDebug == render::SlangShaderDebugMode::CaptureSymbols ? "capture-symbols" : "disabled";
-        report["measurementKind"] = validation ? "validation" : (diagnostics || captureScopeTimeline) ? "diagnostic" : "performance";
+        report["measurementKind"] = validation ? "validation" : (diagnostics || captureScopeTimeline || profileShadows) ? "diagnostic" : "performance";
         if (!validation && !diagnostics &&
             (report["graphicsCaptureInjected"].get<bool>() || shaderDebug != render::SlangShaderDebugMode::Disabled)) {
             throw std::runtime_error("Performance capture requires uninjected graphics and optimized shaders without capture symbols");
@@ -514,7 +538,12 @@ bool EditorApplication::runCPUJobBenchmark()
         }
         stream.close(); report["scopes"] = definitions; report["frames"] = frames.size(); report["missingGpuFrames"] = missingGPU;
         if (missingGPU) { throw std::runtime_error("Missing completed GPU frame timings"); }
-        if (config.value("captureImage", false)) { report["image"] = readFinalImage(*device_, *graphicsQueue_, *graphExecutor_, activePreviewOutput_, output); }
+        if (config.value("captureImage", false)) {
+            report["image"] = readBenchmarkImage(*device_, *graphicsQueue_, *graphExecutor_, activePreviewOutput_, output, "FinalColor.bin");
+        }
+        if (captureShadowMask) {
+            report["shadowMask"] = readBenchmarkImage(*device_, *graphicsQueue_, *graphExecutor_, "Shadows.shadows", output, "ShadowMask.bin");
+        }
         report["status"] = "passed";
         passed = true;
     } catch (const std::exception& error) {

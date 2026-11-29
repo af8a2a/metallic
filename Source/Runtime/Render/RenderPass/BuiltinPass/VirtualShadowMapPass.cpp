@@ -232,8 +232,14 @@ public:
             log = "VirtualShadowMapPass requires mesh shaders and bindless descriptors";
             return makeError(Error::Unsupported);
         }
-        if (device_ != context.device) { casterCache_ = {}; resolution_ = {}; publishedShadow_ = {}; }
+        if (device_ != context.device) {
+            casterCache_ = {}; resolution_ = {}; publishedShadow_ = {};
+            lodStatisticsPipeline_.reset();
+        }
         device_ = context.device;
+        if (boolProperty(&properties(), "shadowLOD", false)) {
+            return VirtualShadowMaps::prepareLODStatisticsPipeline(*device_, lodStatisticsPipeline_, log);
+        }
         return {};
     }
 
@@ -416,7 +422,7 @@ public:
         }
         result = resolution_.record(*device_, commands, {&*shadow, 1}, settings.physicalPageCount);
         if (!result) { return result; }
-        auto aggregatedLOD = VirtualShadowMaps::aggregateLODStatistics(*device_, commands, {&*shadow, 1}, log);
+        auto aggregatedLOD = VirtualShadowMaps::aggregateLODStatistics(*device_, commands, {&*shadow, 1}, lodStatisticsPipeline_, log);
         if (!aggregatedLOD) {
             spdlog::error("VirtualShadowMapPass LOD statistics: {}", log);
             return makeError(aggregatedLOD.error());
@@ -603,6 +609,7 @@ private:
     Device* device_ = nullptr;
     uint64_t sceneIdentity_ = 0;
     VirtualShadowMapResolutionController resolution_;
+    std::unique_ptr<ComputePipeline> lodStatisticsPipeline_;
     VirtualShadowMapCasterCache casterCache_;
     VirtualShadowMaps shadows_;
     PublishedShadowCache publishedShadow_;

@@ -267,8 +267,12 @@ public:
             directionalMotion_.clear();
             physicalPool_ = {};
             resolution_ = {};
+            lodStatisticsPipeline_.reset();
         }
         device_ = context.device;
+        if (boolProperty(&properties(), "shadowLOD", false)) {
+            return VirtualShadowMaps::prepareLODStatisticsPipeline(*device_, lodStatisticsPipeline_, log);
+        }
         return {};
     }
     Result<> execute(RenderGraphExecutionContext& context) override
@@ -791,12 +795,15 @@ public:
                     budget, demandDriven, log, cpu, gpuProfiler, receiver.stream ? &receiver : nullptr, projectionGrid.grid,
                     *rasterFeedback);
                 if (!sharedResults) { spdlog::error("VirtualShadowMapLightsPass: {}", log); return makeError(sharedResults.error()); }
+                cpuPhase.next("Record VSM resolution feedback");
                 if (auto recorded = resolution_.record(*device_, commands, *sharedResults, budget, &physicalPool_, motionBiased); !recorded) {
                     return recorded;
                 }
-                auto aggregatedLOD = VirtualShadowMaps::aggregateLODStatistics(*device_, commands, *sharedResults, log);
+                cpuPhase.next("Record VSM LOD statistics");
+                auto aggregatedLOD = VirtualShadowMaps::aggregateLODStatistics(*device_, commands, *sharedResults, lodStatisticsPipeline_, log);
                 if (!aggregatedLOD) { spdlog::error("VirtualShadowMapLightsPass LOD statistics: {}", log); return makeError(aggregatedLOD.error()); }
                 gpuLODStatistics = *aggregatedLOD;
+                cpuPhase.next("Prepare VSM publication records");
                 size_t resultIndex = 0;
                 for (uint32_t index : order) {
                     const auto& item = lights[index];
@@ -1135,6 +1142,7 @@ private:
     bool receiverCoverageRecords_ = false;
     uint64_t sceneIdentity_ = 0;
     VirtualShadowMapPhysicalPool physicalPool_;
+    std::unique_ptr<ComputePipeline> lodStatisticsPipeline_;
     VirtualShadowMapResolutionController resolution_;
     std::unordered_map<uint64_t, DirectionalLightMotion> directionalMotion_;
     std::unordered_map<uint64_t, std::array<std::unique_ptr<VirtualShadowMaps>, 6>> caches_;

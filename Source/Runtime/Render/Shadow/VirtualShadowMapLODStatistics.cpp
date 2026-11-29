@@ -26,22 +26,41 @@ struct LODStatisticsResources
 {
     std::unique_ptr<Buffer> sources;
     std::shared_ptr<Buffer> output;
-    std::unique_ptr<ShaderModule> shader;
-    std::unique_ptr<ComputePipeline> pipeline;
     std::vector<std::shared_ptr<void>> sourceOwners;
     std::vector<ResourceLease> leases;
 };
 
 } // namespace
 
+Result<> VirtualShadowMaps::prepareLODStatisticsPipeline(Device& device, std::unique_ptr<ComputePipeline>& pipeline,
+    std::string& log)
+{
+    if (pipeline) { return {}; }
+    constexpr const char* entry = "vsmAggregateLODStatisticsMain";
+    auto shader = ShaderRegistry::instance().getShader({
+        .moduleName = "Features/VirtualShadowMaps/VirtualShadowMapLODStatistics", .entryPointName = entry,
+        .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, {.logCacheHitsAtInfo = false}, log);
+    if (!shader) { return std::unexpected(shader.error()); }
+    auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entry});
+    if (!module) { return std::unexpected(module.error()); }
+    auto created = ShaderRegistry::instance().getComputePipeline(device, {
+        .computeShader = {module->get()}, .usesBindlessHeap = true,
+        .bindlessUserPushDataSize = sizeof(LODStatisticsPush)});
+    if (!created) { return std::unexpected(created.error()); }
+    pipeline = std::move(*created);
+    return {};
+}
+
 Result<std::shared_ptr<Buffer>> VirtualShadowMaps::aggregateLODStatistics(Device& device,
-    CommandBuffer& commands, std::span<const VirtualShadowMapResult> faces, std::string& log)
+    CommandBuffer& commands, std::span<const VirtualShadowMapResult> faces, std::unique_ptr<ComputePipeline>& pipeline,
+    std::string& log)
 {
     std::vector<const VirtualShadowMapResult*> sources;
     for (const auto& face : faces) {
         if (face.lodStatistics) { sources.push_back(&face); }
     }
     if (sources.empty()) { return std::shared_ptr<Buffer>{}; }
+    if (auto r = prepareLODStatisticsPipeline(device, pipeline, log); !r) { return std::unexpected(r.error()); }
 
     auto registry = ResourceRegistry::forDevice(device);
     if (!registry) { return std::unexpected(registry.error()); }
@@ -79,25 +98,12 @@ Result<std::shared_ptr<Buffer>> VirtualShadowMaps::aggregateLODStatistics(Device
     resources->leases.push_back(*sourceLease);
     resources->leases.push_back(*outputLease);
 
-    constexpr const char* entry = "vsmAggregateLODStatisticsMain";
-    auto shader = ShaderRegistry::instance().getShader({
-        .moduleName = "Features/VirtualShadowMaps/VirtualShadowMapLODStatistics", .entryPointName = entry,
-        .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, {.logCacheHitsAtInfo = false}, log);
-    if (!shader) { return std::unexpected(shader.error()); }
-    auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entry});
-    if (!module) { return std::unexpected(module.error()); }
-    resources->shader = std::move(*module);
-    auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {
-        .computeShader = {resources->shader.get()}, .usesBindlessHeap = true,
-        .bindlessUserPushDataSize = sizeof(LODStatisticsPush)});
-    if (!pipeline) { return std::unexpected(pipeline.error()); }
-    resources->pipeline = std::move(*pipeline);
     if (auto r = commands.retainResource(resources); !r) { return std::unexpected(r.error()); }
     if (auto r = (*registry)->bind(commands, resources->leases); !r) { return std::unexpected(r.error()); }
     commands.hostWriteBarrier();
     if (auto r = commands.synchronize({.buffers = barriers}); !r) { return std::unexpected(r.error()); }
     const LODStatisticsPush push{sourceLease->shaderIndex(), outputLease->shaderIndex(), uint32_t(records.size())};
-    if (auto r = commands.bindExecution(resources->pipeline->execution(), &push, sizeof(push)); !r) { return std::unexpected(r.error()); }
+    if (auto r = commands.bindExecution(pipeline->execution(), &push, sizeof(push)); !r) { return std::unexpected(r.error()); }
     if (auto r = commands.dispatch(1); !r) { return std::unexpected(r.error()); }
     const BufferBarrierDesc published{.buffer = resources->output.get(),
         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
