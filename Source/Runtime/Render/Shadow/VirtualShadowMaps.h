@@ -86,6 +86,7 @@ struct VirtualShadowMapSettings
     bool localSMRTStateReuse = true; // Reuse local ray and page lookup state between SMRT samples.
     bool batchBuildRaster = true; // Shared pools batch compatible faces; false retains the serial reference path.
     bool compactShadowViews = false; // Compact shared Build dispatches to faces and levels with dirty resident fine pages.
+    bool skipCleanDirectBuild = false; // Gate a shared Direct Build batch on its admitted dirty fine pages.
     bool distantLightSinglePage = false; // Use one complete page per face of small projected local lights.
     bool collectReceiverCoverage = false; // Diagnostic per-pixel records; requires GPU work diagnostics.
     bool collectGPUWork = false; // Diagnostic shader permutation; never use its timings as ordinary performance.

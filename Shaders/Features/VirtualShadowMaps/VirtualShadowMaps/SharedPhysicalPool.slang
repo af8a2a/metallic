@@ -93,6 +93,7 @@ void vsmSharedPoolPhysicalMain(uint lane : SV_GroupIndex, uniform VirtualShadowM
     RWStructuredBuffer<uint2> history = resolveUniform(ResourceHandle<RWStructuredBuffer<uint2>>(push.history));
     if (lane == 0u) {
         uint missingBase = 0u;
+        uint batchDirtyFine = 0u;
         for (uint face = 0u; face < push.faceCount; ++face) {
             ShadowPush job = jobs[face];
             RWStructuredBuffer<uint> scratch = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(job.owners));
@@ -112,7 +113,9 @@ void vsmSharedPoolPhysicalMain(uint lane : SV_GroupIndex, uniform VirtualShadowM
             metadata[1u + face] = uint4(grant, missingFine, missingBase, missingCoarse);
             missingBase += missingFine + missingCoarse;
             statistics[20] = missingFine;
-            statistics[16] += missingFine;
+            uint dirtyFine = statistics[16] + missingFine;
+            statistics[16] = dirtyFine;
+            batchDirtyFine |= dirtyFine;
             const bool redrawCoarse = job.enabled != 0u && (coarse.w & 2u) != 0u;
             statistics[21] = uint(redrawCoarse);
             const uint coarseQueue = vsmCacheMetadata(job, kVSMCoarseRasterQueue);
@@ -129,6 +132,16 @@ void vsmSharedPoolPhysicalMain(uint lane : SV_GroupIndex, uniform VirtualShadowM
                 // retains the existing static-merge snapshot ABI for Finalize.
                 scratch[blockOffset + blockCount + job.physicalPageCount - 1u] = coarse.w;
             }
+        }
+        if (push.directBuildGroups != 0u) {
+            // All faces belong to the same original rectangle. Keep every row
+            // when any fine page needs work, including rows for clean faces.
+            uint full = min(push.directBuildGroups, kVSMDrawBatchSize);
+            uint tail = 1u + (push.directBuildGroups - 1u) % kVSMDrawBatchSize;
+            metadata[vsmSharedPoolDirectBuildArgumentQuad(push.faceCount, push.capacity, false)] =
+                uint4(batchDirtyFine != 0u ? full : 0u, push.faceCount, 1u, 0u);
+            metadata[vsmSharedPoolDirectBuildArgumentQuad(push.faceCount, push.capacity, true)] =
+                uint4(batchDirtyFine != 0u ? tail : 0u, push.faceCount, 1u, 0u);
         }
         gVsmSharedMissingCount = missingBase;
     }

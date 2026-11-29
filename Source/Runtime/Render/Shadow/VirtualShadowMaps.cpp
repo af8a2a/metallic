@@ -35,7 +35,7 @@
 namespace metallic::render {
 namespace {
 
-constexpr uint32_t kDrawBatchSize = 65535;
+constexpr uint32_t kDrawBatchSize = kVSMDrawBatchSize;
 
 uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize)
 {
@@ -1149,8 +1149,16 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
         }
         return {};
     };
-    if (auto r = acquire(recording->metadata,
-        uint64_t(vsmSharedPoolTotalMetadataQuads(uint32_t(faces.size()), capacity)) * 16u,
+    auto settings = inputSettings;
+    settings.unifiedMark = settings.unifiedMark && faces.size() > 1 && !settings.collectReceiverCoverage;
+    settings.compactShadowViews = settings.compactShadowViews && settings.batchBuildRaster &&
+        device.capabilities().computeSubgroupBallotArithmetic;
+    settings.skipCleanDirectBuild = settings.skipCleanDirectBuild && settings.batchBuildRaster &&
+        !settings.compactShadowViews && !layered;
+    settings.physicalPageCount = capacity;
+    const uint32_t metadataQuads = vsmSharedPoolTotalMetadataQuads(uint32_t(faces.size()), capacity) +
+        (settings.skipCleanDirectBuild ? 2u : 0u);
+    if (auto r = acquire(recording->metadata, uint64_t(metadataQuads) * 16u,
         16, MemoryLocation::Device, BufferUsageBits::Indirect); !r) { return std::unexpected(r.error()); }
     if (auto r = acquire(recording->history, uint64_t(capacity) * 16u, 8, MemoryLocation::Device); !r) { return std::unexpected(r.error()); }
     if (auto r = acquire(recording->jobs, faces.size() * sizeof(ShadowPush), sizeof(ShadowPush), MemoryLocation::HostUpload); !r) { return std::unexpected(r.error()); }
@@ -1183,11 +1191,6 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     std::vector<std::shared_ptr<State>> states;
     results.reserve(faces.size());
     states.reserve(faces.size());
-    auto settings = inputSettings;
-    settings.unifiedMark = settings.unifiedMark && faces.size() > 1 && !settings.collectReceiverCoverage;
-    settings.compactShadowViews = settings.compactShadowViews && settings.batchBuildRaster &&
-        device.capabilities().computeSubgroupBallotArithmetic;
-    settings.physicalPageCount = capacity;
     auto& previousReady = pool.barriers;
     previousReady.clear();
     for (const auto& bank : storage->hzbBanks) {
@@ -1212,6 +1215,21 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
             &casterChanges, rasterFeedback);
         if (!result) { return std::unexpected(result.error()); }
         results.push_back(*result); states.push_back(face.shadow->state_);
+    }
+    uint32_t directBuildGroups = 0u;
+    if (settings.skipCleanDirectBuild) {
+        // The pool emits one shared X/Y grid. Leave mixed PSO bins, compact
+        // traversal and static merge work on their normal dispatch paths.
+        const auto& first = *states.front();
+        for (const auto& state : states) {
+            if (!state->push.enabled || !state->batch.buildGroups || state->programs->compactBuild ||
+                state->batch.mergeStatic || state->programs->compute[3]->psoHash() != first.programs->compute[3]->psoHash()) {
+                directBuildGroups = 0u;
+                break;
+            }
+            directBuildGroups = std::max(directBuildGroups, state->batch.buildGroups);
+        }
+        settings.skipCleanDirectBuild = directBuildGroups != 0u;
     }
     auto* jobs = static_cast<ShadowPush*>(recording->jobs->map());
     if (!jobs) { return makeError(Error::Failure); }
@@ -1239,6 +1257,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     push.allocationSerialLow = uint32_t(recording->allocationSerial);
     push.allocationSerialHigh = uint32_t(recording->allocationSerial >> 32u);
     push.preserveDormant = settings.cacheEnabled && settings.maxLightCacheAge != 0;
+    push.directBuildGroups = directBuildGroups;
     auto bindBuffer = [&](Buffer& buffer, uint32_t& handle) -> Result<> {
         auto lease = registry->storageBuffer(buffer);
         if (!lease) { return std::unexpected(lease.error()); }
@@ -1302,6 +1321,12 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     if (auto r = global(0); !r) { return std::unexpected(r.error()); }
     if (auto r = perFace(7, false, settings.compactShadowViews); !r) { return std::unexpected(r.error()); }
     if (auto r = global(1); !r) { return std::unexpected(r.error()); }
+    if (settings.skipCleanDirectBuild) {
+        pool.barriers.push_back({.buffer = recording->metadata.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+            .range = {uint64_t(vsmSharedPoolDirectBuildArgumentQuad(push.faceCount, capacity, false)) * 16u, 32u}});
+    }
     if (auto r = perFace(9, false, settings.compactShadowViews); !r) { return std::unexpected(r.error()); }
     allocationGpu.end();
     pool.barriers.clear();
@@ -1613,7 +1638,14 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                 for (uint32_t base = 0; base < bin.upperBound; base += kDrawBatchSize) {
                     auto push = first.push;
                     push.physicalPool = jobLease->shaderIndex(); push.poolFace = bin.firstJob + row; push.workBase = base;
-                    if (bin.indirect || bin.compactRows) {
+                    if (settings.skipCleanDirectBuild && &stage == &initialBuild) {
+                        const bool last = bin.upperBound - base <= kDrawBatchSize;
+                        const uint32_t quad = vsmSharedPoolDirectBuildArgumentQuad(frame.faceCount, storage.capacity, last);
+                        auto args = frame.metadata->slice({uint64_t(quad) * 16u, 12u});
+                        if (!args) { return std::unexpected(args.error()); }
+                        if (auto r = commands.bindExecution(bin.execution, &push, sizeof(push)); !r) { return r; }
+                        if (auto r = commands.dispatchIndirect(*args); !r) { return r; }
+                    } else if (bin.indirect || bin.compactRows) {
                         if (auto r = prepare(bin, base, argument, false, row, rows, collectBuildRows); !r) { return r; }
                         if (bin.compactRows) {
                             push.rasterCoarse |= kVSMBatchCompactRows;

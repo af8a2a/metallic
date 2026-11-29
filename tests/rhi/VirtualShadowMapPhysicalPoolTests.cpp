@@ -2,10 +2,13 @@
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Render/ClusterLightGrid.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 #include "Runtime/Render/Profiling/SchedulingDiagnostics.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapPhysicalPoolInterop.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
 #include "Runtime/Render/Shadow/VirtualShadowMaps.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -387,8 +390,110 @@ float compareRasterDepth(const PoolSnapshot& actual, const PoolSnapshot& hardwar
     return maxError;
 }
 
+// Exercise the real Physical dispatch without constructing millions of caster triangles
+// just to cross the 65,535-group boundary. The two uint4s contain the commands
+// consumed by dispatchIndirect in the renderer.
+void checkDirectBuildArguments(Device& device, PoolCommands& gpu, Json& report)
+{
+    std::string log;
+    auto& shaders = ShaderRegistry::instance();
+    const std::array macros{SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", "1"}};
+    auto shader = shaders.getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
+        .entryPointName = "vsmSharedPoolPhysicalMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+        .macroDefines = macros}, log);
+    requirePool(shader, "Compile physical-pool producer: " + log);
+    auto module = shaders.getShaderModule(device, {.spirv = shader->spirv, .debugName = "vsmSharedPoolPhysicalMain"});
+    requirePool(module, "Physical-pool producer module");
+    auto pipeline = shaders.getComputePipeline(device, {.computeShader = {module->get()},
+        .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(VirtualShadowMapPhysicalPoolPush)});
+    requirePool(pipeline, "Physical-pool producer pipeline");
+    auto registry = ResourceRegistry::forDevice(device);
+    requirePool(registry, "Physical-pool probe registry");
+
+    struct Case {
+        uint32_t groups, firstDirty, lastDirty, lastMissing, coarseDirty, expectedFull, expectedTail;
+    };
+    constexpr std::array cases{
+        Case{0, 1, 0, 0, 0, UINT32_MAX, UINT32_MAX}, // Disabled: the ordinary allocation ends before these records.
+        Case{65542, 0, 0, 0, 0, 0, 0},          // Warm cache across both faces.
+        Case{65542, 0, 0, 0, 1, 0, 0},          // Coarse redraw alone cannot enable fine Build.
+        Case{65542, 1, 0, 0, 0, 65535, 7},      // Preserve the whole rectangle when its first face is dirty.
+        Case{131070, 0, 1, 0, 0, 65535, 65535}, // An exact multiple still has a full final dispatch.
+        Case{23, 0, 0, 1, 0, 23, 23},           // Newly allocated fine page joins the dirty count in Physical.
+    };
+    constexpr uint32_t faces = 2, capacity = 4;
+    const auto fullQuad = vsmSharedPoolDirectBuildArgumentQuad(faces, capacity, false);
+    const auto tailQuad = vsmSharedPoolDirectBuildArgumentQuad(faces, capacity, true);
+    for (const auto& test : cases) {
+        std::vector<std::unique_ptr<Buffer>> buffers;
+        std::vector<ResourceLease> leases;
+        const auto bind = [&](const auto& values) {
+            const size_t stride = sizeof(values[0]), bytes = values.size() * stride;
+            auto buffer = device.createBuffer({.size = bytes, .structureStride = uint32_t(stride),
+                .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback});
+            requirePool(buffer, "Create physical-pool probe buffer");
+            auto* mapped = (*buffer)->map();
+            requirePool(mapped != nullptr, "Map physical-pool probe inputs");
+            std::memcpy(mapped, values.data(), bytes);
+            (*buffer)->flush(); (*buffer)->unmap();
+            auto lease = (*registry)->storageBuffer(**buffer);
+            requirePool(lease, "Bind physical-pool probe buffer");
+            buffers.push_back(std::move(*buffer)); leases.push_back(*lease);
+            return lease->shaderIndex();
+        };
+        VirtualShadowMapPhysicalPoolPush push{};
+        push.faceCount = faces; push.capacity = capacity; push.frameIndex = 1;
+        push.previousHistory = UINT32_MAX; push.directBuildGroups = test.groups;
+        std::vector<Page> metadata(tailQuad + 1);
+        metadata[fullQuad].fill(UINT32_MAX); metadata[tailQuad].fill(UINT32_MAX);
+        std::array<ShadowPush, faces> jobs{};
+        for (uint32_t i = 0; i < faces; ++i) {
+            auto& job = jobs[i];
+            job.enabled = 1; job.totalPages = 2; job.physicalPageCount = capacity;
+            const uint32_t dirty = i == 0 ? test.firstDirty : test.lastDirty;
+            const uint32_t missing = i == 0 ? 0 : test.lastMissing;
+            std::array<uint32_t, capacity + 2 + 1> scratch{};
+            scratch.back() = missing; // Sum of missing fine allocations from Admit.
+            job.owners = bind(scratch);
+            std::array<uint32_t, 32> stats{};
+            stats[16] = dirty;
+            job.statistics = bind(stats);
+            job.pages = bind(std::array{Page{dirty ? 2u : UINT32_MAX, dirty || missing ? 3u : 0u, 0u, 2u},
+                Page{i, 3u, 0u, test.coarseDirty ? 2u : 1u}});
+            metadata[1 + i][0] = dirty + missing;
+            metadata[1 + faces + i] = Page{i + 1u, 2u, 1u, 0u};
+            if (dirty) { metadata[1 + faces + 2] = Page{i + 1u, 1u, 1u, 0u}; }
+        }
+        std::array<uint32_t, kVSMCoarseRasterQueue + 1> cache{};
+        cache[kVSMCoarseRasterQueue] = UINT32_MAX;
+        const auto cacheHandle = bind(cache);
+        for (auto& job : jobs) { job.sampleReserved = cacheHandle; }
+        push.jobs = bind(jobs);
+        push.history = bind(std::array<std::array<uint32_t, 2>, capacity * 2>{});
+        push.metadata = bind(metadata);
+        auto& output = *buffers.back();
+        gpu.begin();
+        requirePool((*registry)->bind(*gpu.commands, leases), "Bind Direct Build probe");
+        gpu.commands->hostWriteBarrier();
+        requirePool(gpu.commands->bindExecution((*pipeline)->execution(), &push, sizeof(push)), "Bind physical-pool producer");
+        requirePool(gpu.commands->dispatch(1), "Dispatch physical-pool producer");
+        gpu.finish();
+        output.invalidate();
+        const auto* mapped = static_cast<const Page*>(output.map());
+        requirePool(mapped != nullptr, "Read Direct Build arguments");
+        const Page full = mapped[fullQuad], tail = mapped[tailQuad];
+        output.unmap();
+        report["indirectArguments"].push_back({{"groups", test.groups}, {"firstDirty", test.firstDirty},
+            {"lastDirty", test.lastDirty}, {"lastMissing", test.lastMissing}, {"coarseDirty", test.coarseDirty},
+            {"full", full}, {"tail", tail}});
+        const uint32_t y = test.groups ? faces : UINT32_MAX, z = test.groups ? 1u : UINT32_MAX;
+        requirePool(full[0] == test.expectedFull && tail[0] == test.expectedTail && full[1] == y &&
+            tail[1] == y && full[2] == z && tail[2] == z, "Physical emitted incorrect Direct Build arguments");
+    }
+}
+
 enum class PoolScenario { Allocation, HybridRaster, TwoPassHZB, HierarchyHZB, UnifiedMark, CasterChanges,
-    ActiveViews, DistantLights, LightCacheRecovery, PackedCoarseRaster };
+    ActiveViews, DistantLights, LightCacheRecovery, PackedCoarseRaster, CleanDirectBuild };
 
 class VirtualShadowMapPhysicalPoolTest : public RHITest
 {
@@ -400,6 +505,7 @@ public:
             scenario == PoolScenario::TwoPassHZB ? "virtual_shadow_map_two_pass_hzb" :
             scenario == PoolScenario::HierarchyHZB ? "virtual_shadow_map_hierarchy_hzb" :
             scenario == PoolScenario::ActiveViews ? "virtual_shadow_map_active_views" :
+            scenario == PoolScenario::CleanDirectBuild ? "virtual_shadow_map_clean_direct_build" :
             scenario == PoolScenario::DistantLights ? "virtual_shadow_map_distant_lights" :
             scenario == PoolScenario::LightCacheRecovery ? "virtual_shadow_map_light_cache_recovery" :
             scenario == PoolScenario::PackedCoarseRaster ? "virtual_shadow_map_packed_coarse_raster" :
@@ -415,6 +521,7 @@ public:
         const bool unifiedMark = scenario_ == PoolScenario::UnifiedMark;
         const bool casterChanges = scenario_ == PoolScenario::CasterChanges;
         const bool activeViews = scenario_ == PoolScenario::ActiveViews;
+        const bool cleanDirectBuild = scenario_ == PoolScenario::CleanDirectBuild;
         const bool distantLights = scenario_ == PoolScenario::DistantLights;
         const bool lightCacheRecovery = scenario_ == PoolScenario::LightCacheRecovery;
         const bool packedCoarse = scenario_ == PoolScenario::PackedCoarseRaster;
@@ -422,6 +529,7 @@ public:
             hierarchyHZB ? "VirtualShadowMapHierarchyHZB" : twoPass ? "VirtualShadowMapTwoPassHZB" :
             hybrid ? "VirtualShadowMapClusterHybridRaster" : casterChanges ? "VirtualShadowMapSharedCasterChanges" :
             activeViews ? "VirtualShadowMapActiveViews" :
+            cleanDirectBuild ? "VirtualShadowMapCleanDirectBuild" :
             distantLights ? "VirtualShadowMapDistantLights" :
             lightCacheRecovery ? "VirtualShadowMapLightCacheRecovery" :
             packedCoarse ? "VirtualShadowMapPackedCoarseRaster" :
@@ -458,6 +566,7 @@ public:
                 return RHITestResult::skip("Coarse raster packing requires subgroup ballot/arithmetic");
             }
             PoolCommands gpu(device);
+            if (cleanDirectBuild) { checkDirectBuildArguments(device, gpu, report); }
             RenderView camera;
             requirePool(camera.setCamera({.eye = {0,0,4}, .center = {0,0,0}, .nearPlane = .01f,
                 .farPlane = 10, .orthoHeight = 4, .orthographic = true}), "Pool camera");
@@ -486,7 +595,7 @@ public:
             requirePool(gpu.commands->synchronize({.textures = {&depthEnd, 1}}), "Pool depth ready");
             gpu.finish();
 
-            const uint32_t variants = unifiedMark || hierarchyHZB || packedCoarse ? 1u : twoPass ? 4u : 2u;
+            const uint32_t variants = unifiedMark || hierarchyHZB || packedCoarse || cleanDirectBuild ? 1u : twoPass ? 4u : 2u;
             for (uint32_t variant = 0; variant < variants; ++variant) {
                 const bool hybridHZB = twoPass && variant == 1u;
                 const bool standaloneHZB = twoPass && variant == 2u;
@@ -537,11 +646,12 @@ public:
                             .sourceSlot = specs[index].sourceSlot});
                     }
                     auto frameSettings = settings;
-                    frameSettings.forceRedraw = settings.forceRedraw || (force && !unifiedMark && !hierarchyHZB && !activeViews);
+                    frameSettings.forceRedraw = settings.forceRedraw || (force && !unifiedMark && !hierarchyHZB && !activeViews && !cleanDirectBuild);
                     if (packedCoarse) { frameSettings.packedCoarseRaster = !force; }
                     if (hierarchyHZB) { frameSettings.hierarchyHZB = !force; }
                     if (unifiedMark) { frameSettings.unifiedMark = !force; }
                     if (activeViews) { frameSettings.compactShadowViews = !force; }
+                    if (cleanDirectBuild) { frameSettings.skipCleanDirectBuild = !force; }
                     if (distantLights) { frameSettings.distantLightSinglePage = !force; }
                     if (hybrid && force) { frameSettings.clusterHybridRaster = false; }
                     if (twoPass && force) { frameSettings.twoPassHZB = false; }
@@ -781,6 +891,35 @@ public:
                     requirePool((snapshot.memory.staticAtlasBytes != 0) == layered, "Layered shared atlas memory missing or double counted");
                     return snapshot;
                 };
+                if (cleanDirectBuild) {
+                    VirtualShadowMapLight sun;
+                    sun.direction = {0, 0, -1};
+                    const std::array faces{PoolFace{0, sun}};
+                    const auto compare = [&](const char* phase, uint32_t budget, bool dirtyFine, bool dirtyCoarse) {
+                        validation.phase(phase);
+                        const auto gated = record(faces, budget, false);
+                        const auto reference = record(faces, budget, true);
+                        const auto& face = gated.faces.at(0);
+                        const auto& baseline = reference.faces.at(0);
+                        requirePool(face.stats[12] == budget, std::string(phase) + ": atlas must be fully resident");
+                        requirePool((face.stats[16] != 0) == dirtyFine && (face.stats[21] != 0) == dirtyCoarse,
+                            std::string(phase) + ": unexpected fine or coarse dirty population");
+                        requirePool(face.stats == baseline.stats && face.pages == baseline.pages,
+                            std::string(phase) + ": gating changed page allocation or raster statistics");
+                        requirePool(gated.atlas == reference.atlas && face.visibility == baseline.visibility,
+                            std::string(phase) + ": D32 atlas or R8 mask differs from direct dispatch");
+                        compareRasterDepth(gated, reference, 0, 0.0f, false, budget > 1, true);
+                        report["frames"].push_back({{"phase", phase}, {"dirtyFine", face.stats[16]},
+                            {"dirtyCoarse", face.stats[21]}, {"matchingDepthBytes", gated.atlas.size() * sizeof(uint32_t)},
+                            {"matchingMaskBytes", face.visibility.size()}});
+                    };
+                    compare("CoarseOnly", 1, false, true);
+                    compare("Cold", 16, true, true);
+                    compare("Warm", 16, false, false);
+                    settings.forceRedraw = true;
+                    compare("ForcedRedraw", 16, true, true);
+                    continue;
+                }
                 if (packedCoarse) {
                     settings.pageSize = 64;
                     settings.collectGPUWork = true;
@@ -1975,6 +2114,7 @@ public:
             requirePool(!validation.failed(), "Shared pool Vulkan validation error");
             report["passed"] = true; save();
             return RHITestResult::pass(unifiedMark ? "View Mark matched per-face requests, receiver masks, cached pages and shadow images" :
+                cleanDirectBuild ? "Direct Build arguments gated only zero dirty fine pages and preserved D32/R8" :
                 activeViews ? "Fine view compaction preserved cached pages, resident D32 and point visibility" :
                 packedCoarse ? "Packed coarse raster preserved D32 and projected visibility on cache reuse and fine overflow" :
                 distantLights ? "Distant local lights used one cached page per face and matched coarse-only depth and point filtering" :
@@ -1994,6 +2134,12 @@ private:
 };
 
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPhysicalPoolTest);
+class VirtualShadowMapCleanDirectBuildTest final : public VirtualShadowMapPhysicalPoolTest
+{
+public:
+    VirtualShadowMapCleanDirectBuildTest() : VirtualShadowMapPhysicalPoolTest(PoolScenario::CleanDirectBuild) {}
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapCleanDirectBuildTest);
 class VirtualShadowMapPackedCoarseRasterTest final : public VirtualShadowMapPhysicalPoolTest
 {
 public:

@@ -208,6 +208,7 @@ public:
             runtimeBoolSetting("localSMRTStateReuse", "Reuse Local SMRT Ray State", true),
             runtimeBoolSetting("batchBuildRaster", "Batch Shadow Build and Raster", true),
             runtimeBoolSetting("compactShadowViews", "Compact Active Shadow Views", false),
+            runtimeBoolSetting("skipCleanDirectBuild", "Skip Direct Build for Clean Fine Pages", false),
             runtimeBoolSetting("distantLightSinglePage", "Single Page for Distant Local Lights", false),
             runtimeIntSetting("maxLightCacheAge", "Absent Light Cache Frames", VirtualShadowMapSettings{}.maxLightCacheAge, 0, 65535),
             runtimeBoolSetting("clusterHybridRaster", "Hybrid Shadow Cluster Raster", false),
@@ -389,6 +390,7 @@ public:
         settings.localSMRTStateReuse = boolProperty(&properties, "localSMRTStateReuse", settings.localSMRTStateReuse);
         settings.batchBuildRaster = boolProperty(&properties, "batchBuildRaster", settings.batchBuildRaster);
         settings.compactShadowViews = boolProperty(&properties, "compactShadowViews", settings.compactShadowViews);
+        settings.skipCleanDirectBuild = boolProperty(&properties, "skipCleanDirectBuild", settings.skipCleanDirectBuild);
         settings.distantLightSinglePage = boolProperty(&properties, "distantLightSinglePage", settings.distantLightSinglePage);
         settings.maxLightCacheAge = properties.value("maxLightCacheAge", settings.maxLightCacheAge);
         settings.clusterHybridRaster = boolProperty(&properties, "clusterHybridRaster", settings.clusterHybridRaster);

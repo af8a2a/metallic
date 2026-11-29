@@ -752,8 +752,11 @@ public:
                 const auto captures = spec.value("captureFrames", std::vector<uint32_t>{});
                 const bool captureDepthAtlas = spec.value("captureDepthAtlas", false);
                 const bool compareCoarseInteriorClip = spec.value("compareCoarseInteriorClip", false);
+                const bool compareLODError = spec.contains("compareShadowLODErrorTexels");
+                requireAcceptance(!compareLODError || (!compareCoarseInteriorClip && !spec.contains("compareShadowProperty") &&
+                    spec.at("compareShadowLODErrorTexels").is_number()), "Select a single numeric shadow LOD error comparison");
                 const std::string comparisonProperty = spec.value("compareShadowProperty",
-                    std::string(compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
+                    std::string(compareLODError ? "shadowLODErrorTexels" : compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
                 const char* pairField = compareCoarseInteriorClip ? "coarseInteriorClipPair" : "shadowPropertyPair";
                 requireAcceptance(!spec.contains("compareShadowProperty") || (!compareCoarseInteriorClip && !comparisonProperty.empty()),
                     "Select one nonempty Shadows comparison property");
@@ -926,14 +929,27 @@ public:
                     requireAcceptance(!compareCoarseInteriorClip || runtimeProperties.value("packedCoarseRaster", shadows->properties.value("packedCoarseRaster", false)),
                         "Coarse clip comparison requires packed directional coarse raster");
                     auto armProperties = shadows->properties;
-                    requireAcceptance(compareCoarseInteriorClip ||
-                        (armProperties.contains(comparisonProperty) && armProperties.at(comparisonProperty).is_boolean()),
-                        "Declare the boolean Shadows comparison property in the input graph: " + comparisonProperty);
+                    Json baseline = false, candidate = true;
+                    if (compareLODError) {
+                        const float a = runtimeProperties.value(comparisonProperty, armProperties.value(comparisonProperty, 1.f));
+                        const float b = spec.at("compareShadowLODErrorTexels").get<float>();
+                        requireAcceptance(runtimeProperties.value("shadowLOD", armProperties.value("shadowLOD", false)) &&
+                            std::isfinite(a) && std::isfinite(b) && a >= 0.f && b >= 0.f && a != b,
+                            "Shadow LOD quality comparison requires enabled shadow LOD and distinct finite nonnegative errors");
+                        baseline = a;
+                        candidate = b;
+                        output["shadowLODComparison"] = {{"baseline", a}, {"candidate", b}};
+                        output["shadowLODSettings"]["errorTexels"] = b;
+                    } else {
+                        requireAcceptance(compareCoarseInteriorClip ||
+                            (armProperties.contains(comparisonProperty) && armProperties.at(comparisonProperty).is_boolean()),
+                            "Declare the boolean Shadows comparison property in the input graph: " + comparisonProperty);
+                    }
                     runtimeProperties.erase(comparisonProperty);
                     graph.setNodeRuntimeProperties(shadowId, runtimeProperties);
-                    armProperties[comparisonProperty] = true;
+                    armProperties[comparisonProperty] = candidate;
                     graph.setNodeProperties(shadowId, armProperties);
-                    armProperties[comparisonProperty] = false;
+                    armProperties[comparisonProperty] = baseline;
                     auto* reference = graph.addNode(shadows->type, "ShadowsReference", std::move(armProperties));
                     requireAcceptance(reference != nullptr, "Create reference VSM pass");
                     referenceId = reference->id;
@@ -1327,7 +1343,7 @@ public:
                         [](const Json& value) { return value.at("status") == "passed"; });
                     requireAcceptance(verified, "All cache comparisons were incomparable; no cache equivalence evidence");
                 }
-                if (referenceId) {
+                if (referenceId && !compareLODError) {
                     for (const auto& captureReceipt : output.at("captures")) {
                         for (const auto& comparison : captureReceipt.at(pairField)) {
                             requireAcceptance(comparison.at("differingBytes") == 0u, "Same-frame Shadows A/B mismatch for " + comparisonProperty);
