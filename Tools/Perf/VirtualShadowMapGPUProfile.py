@@ -54,10 +54,11 @@ V2_WORK_COUNTERS = WORK_COUNTERS + ADAPTIVE_WORK_COUNTERS
 V3_WORK_COUNTERS = V2_WORK_COUNTERS + MAPPING_WORK_COUNTERS
 V4_WORK_COUNTERS = V3_WORK_COUNTERS + ("markReceiverMaskAtomicOrs",)
 V5_WORK_COUNTERS = V4_WORK_COUNTERS + ("rasterHZBClusterLevelTests", "rasterHZBRejectedLevels", "rasterHZBSkippedTriangles")
-ALL_WORK_COUNTERS = V5_WORK_COUNTERS + ("rasterStaticMergedPages", "rasterStaticMergedTriangles",
-                                        "allocatorLRUEvictions", "allocatorLRUEvictionAgeFrames")
+V6_WORK_COUNTERS = V5_WORK_COUNTERS + ("rasterStaticMergedPages", "rasterStaticMergedTriangles",
+                                       "allocatorLRUEvictions", "allocatorLRUEvictionAgeFrames")
+ALL_WORK_COUNTERS = V6_WORK_COUNTERS + ("rasterCoarseInteriorTriangles", "rasterCoarseClipFallbackTriangles")
 WORK_COUNTERS_BY_VERSION = {1: WORK_COUNTERS, 2: V2_WORK_COUNTERS, 3: V3_WORK_COUNTERS,
-                            4: V4_WORK_COUNTERS, 5: V5_WORK_COUNTERS, 6: ALL_WORK_COUNTERS}
+                            4: V4_WORK_COUNTERS, 5: V5_WORK_COUNTERS, 6: V6_WORK_COUNTERS, 7: ALL_WORK_COUNTERS}
 COUNTER_DEFINITIONS = {
     "markReceiverDispatches": "Threads with a depth receiver in the light/face domain; point-light face dispatches may repeat receivers.",
     "markSamplePositions": "Calls to markPosition, including samples subsequently rejected by the point-face check.",
@@ -69,6 +70,8 @@ COUNTER_DEFINITIONS = {
     "buildLevelTests": "Actual triangle level iterations after optional cluster level-mask rejection; cluster prechecks are excluded.",
     "buildPageTests": "Candidate pages in exact triangle projected bounds before dirty/admission checks; cluster precheck page probes are excluded.",
     "rasterCoarseGroups": "Mesh shader groups entering the coarse raster path.",
+    "rasterCoarseInteriorTriangles": "Decoded packed directional coarse triangles that bypassed polygon clipping.",
+    "rasterCoarseClipFallbackTriangles": "Decoded packed directional coarse triangles sent to the polygon clipper.",
     "rasterFineGroups": "Mesh shader groups entering the fine raster path.",
     "rasterDecodedTriangles": "Raster mesh groups with a successful triangle decode.",
     "rasterStaticMergedPages": "Admitted fine or coarse pages completing an incremental update to existing static depth after caster demotion.",

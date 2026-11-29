@@ -96,6 +96,7 @@ struct VirtualShadowMapSettings
     bool clusterPageRaster = false; // Pack fine work into masked cluster/page mesh groups.
     bool packedRasterWork = false; // Limit stored hardware cluster/page records instead of triangle/page pairs.
     bool packedCoarseRaster = false;
+    bool coarseInteriorClip = true;
     bool clusterHybridRaster = false; // Route eligible fine cluster/page work to software depth rasterization.
     bool twoPassHZB = false; // Defer history-occluded fine tickets and retest after the main raster.
     bool hierarchyHZB = false; // Defer directional instance subtrees before fine-page Build.
@@ -302,7 +303,8 @@ public:
         const VirtualShadowMapSettings& settings, uint32_t physicalPageBudget, bool demandDriven,
         std::string& log, CPUProfileRecorder* profiler = nullptr, RenderGraphExecutionContext* gpuProfiler = nullptr,
         const VirtualShadowMapReceiverResources* receiver = nullptr, const ClusterLightGridSnapshot* markGrid = nullptr,
-        VirtualShadowMapRasterFeedback* rasterFeedback = nullptr);
+        VirtualShadowMapRasterFeedback* rasterFeedback = nullptr,
+        RenderGraphExecutionContext* coarseRasterProfiler = nullptr);
     static Result<std::vector<VirtualShadowMapLODProjection>> makeShadowLODProjections(
         const scene::Bounds& bounds, const ViewConstants& view, const VirtualShadowMapLight& light,
         const VirtualShadowMapSettings& settings, std::string& log);
@@ -377,7 +379,7 @@ private:
     static Result<> recordBatched(VirtualShadowMapPhysicalPool& physicalPool, CommandBuffer& commands,
         std::span<const std::shared_ptr<State>> states, const VirtualShadowMapSettings& settings,
         std::string& log, CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler,
-        VirtualShadowMapRasterFeedback* rasterFeedback);
+        VirtualShadowMapRasterFeedback* rasterFeedback, RenderGraphExecutionContext* coarseRasterProfiler);
     struct Cache;
     struct ResourcePool;
     std::shared_ptr<ResourcePool> pool_;

@@ -23,6 +23,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_PACKED_COARSE_RASTER
 #define VSM_PACKED_COARSE_RASTER 0
 #endif
+#ifndef VSM_COARSE_INTERIOR_CLIP
+#define VSM_COARSE_INTERIOR_CLIP 1
+#endif
 
 #if VSM_SHARED_PHYSICAL_POOL
 struct ShadowAtlasPrimitive
@@ -270,6 +273,9 @@ uint vsmRasterPolygon(uint triangleIndex, uint virtualPage, ShadowPush push, boo
             float longestEdgeSquared = max(dot(ab, ab), max(dot(bc, bc), dot(ca, ca)));
             if (!(longestEdgeSquared <= 32.0 * 32.0)) { return kVSMHardwareOnlyPolygon; }
         }
+#if VSM_PACKED_COARSE_RASTER && VSM_WORKLOAD_DIAGNOSTICS
+        vsmWorkAdd(push, inside ? kVSMWorkRasterCoarseInteriorTriangles : kVSMWorkRasterCoarseClipFallbackTriangles, 1u);
+#endif
         uint count = inside ? 3u : vsmClipProjection(polygon, bounds, projection.metric.w > 0.5);
         return count >= 3u ? count : 0u;
     }
@@ -391,7 +397,9 @@ void vsmRasterPackedMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
     const uint firstTriangle = coarseWork[1u + packedIndex];
     const uint virtualPage = push.totalPages - 1u;
     const bool active = firstTriangle + lane < push.triangleCount;
-    const bool skipInteriorClip = false;
+    // Packed coarse work is directional. Fully interior triangles preserve
+    // their original vertex order and UVs through all four XY clip planes.
+    const bool skipInteriorClip = VSM_COARSE_INTERIOR_CLIP != 0;
     const uint groupCounter = kVSMWorkRasterCoarseGroups;
 #else
     StructuredBuffer<uint4> work = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.workItems));

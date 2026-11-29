@@ -340,12 +340,12 @@ class GPUProfileTests(unittest.TestCase):
         self.assertEqual(current["projectionAdaptiveSavedRays"], 38)
 
     def test_work_schema_rejects_wrong_counter_layout_and_version(self):
-        for source, wrong in ((1, 2), (2, 1), (2, 3), (3, 2), (1, 3), (3, 1), (3, 4), (4, 3), (4, 5), (5, 4), (5, 6), (6, 5)):
+        for source, wrong in ((1, 2), (2, 1), (2, 3), (3, 2), (1, 3), (3, 1), (3, 4), (4, 3), (4, 5), (5, 4), (5, 6), (6, 5), (6, 7), (7, 6)):
             row = add_work(frame(1), version=source)
             row["shadow"]["gpuWork"]["version"] = wrong
             with self.assertRaisesRegex(ValueError, "Missing GPU work"):
                 profile.work_frame(row, "diagnostic")
-        for invalid in (None, {"version": True, "enabled": True}, {"version": 7, "enabled": True}):
+        for invalid in (None, {"version": True, "enabled": True}, {"version": 8, "enabled": True}):
             row = frame(1)
             row["shadow"] = {"gpuWork": invalid} if invalid is not None else {"gpuWork": []}
             with self.assertRaisesRegex(ValueError, "schema"):
@@ -380,6 +380,14 @@ class GPUProfileTests(unittest.TestCase):
         self.assertEqual(current["rasterStaticMergedTriangles"], 58)
         self.assertEqual(current["allocatorLRUEvictions"], 60)
         self.assertEqual(current["allocatorLRUEvictionAgeFrames"], 62)
+
+    def test_packed_coarse_clip_counters(self):
+        old = profile.work_frame(add_work(frame(1), version=6), "diagnostic")
+        current = profile.work_frame(add_work(frame(1), version=7), "diagnostic")
+        self.assertNotIn("rasterCoarseInteriorTriangles", old)
+        self.assertNotIn("rasterCoarseClipFallbackTriangles", old)
+        self.assertEqual(current["rasterCoarseInteriorTriangles"], 64)
+        self.assertEqual(current["rasterCoarseClipFallbackTriangles"], 66)
 
     def test_mapping_counters_validate_totals_and_timing_mode(self):
         row = add_work(frame(1), version=3)

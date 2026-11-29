@@ -1,6 +1,7 @@
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/ClusterLightGrid.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
@@ -189,6 +190,7 @@ public:
         return {capacity, compact, debugOutput, worldShadows,
             runtimeBoolSetting("enabled", "Virtual Shadows", true),
             runtimeBoolSetting("benchmarkGPUProfile", "Detailed GPU Profile", false),
+            runtimeBoolSetting("benchmarkCoarseRasterTiming", "Time Packed Coarse Raster", false),
             runtimeBoolSetting("benchmarkBuildSubstages", "Profile Build Substages", false),
             runtimeBoolSetting("cacheEnabled", "Cache Shadow Pages", true),
             runtimeBoolSetting("cacheLayering", "Separate Static and Dynamic Depth", false),
@@ -319,6 +321,7 @@ public:
         const auto coverageMask = context.outputBuffer("receiverCoverageMask");
         const auto coverageRecords = context.outputBuffer("receiverCoverage");
         auto* gpuProfiler = context.properties().value("benchmarkGPUProfile", false) ? &context : nullptr;
+        auto* coarseRasterProfiler = context.properties().value("benchmarkCoarseRasterTiming", false) ? &context : nullptr;
         // Multi-light projection experiments need only these scopes; profiling
         // every face can exhaust the graph's per-pass timestamp section budget.
         auto* projectionGpuProfiler = gpuProfiler || context.properties().value("benchmarkProjectionProfile", false) ? &context : nullptr;
@@ -422,6 +425,7 @@ public:
         settings.clusterPageRaster = boolProperty(&properties, "benchmarkClusterPageRaster", settings.clusterPageRaster);
         settings.packedRasterWork = boolProperty(&properties, "packedRasterWork", settings.packedRasterWork);
         settings.packedCoarseRaster = boolProperty(&properties, "packedCoarseRaster", settings.packedCoarseRaster);
+        settings.coarseInteriorClip = boolProperty(&properties, "benchmarkCoarseInteriorClip", settings.coarseInteriorClip);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
         settings.instanceBuild = boolProperty(&properties, "benchmarkInstanceBuild", settings.instanceBuild);
         settings.enabled = boolProperty(&properties, "enabled", true) && !boolProperty(&properties, "debugDisableShadows", false);
@@ -796,7 +800,7 @@ public:
                 auto sharedResults = VirtualShadowMaps::recordShared(physicalPool_, *device_, commands,
                     *depth.view(), view, faceRequests, *casters, scene->materials(), alphaTextures, settings,
                     budget, demandDriven, log, cpu, gpuProfiler, receiver.stream ? &receiver : nullptr, projectionGrid.grid,
-                    *rasterFeedback);
+                    *rasterFeedback, coarseRasterProfiler);
                 if (!sharedResults) { spdlog::error("VirtualShadowMapLightsPass: {}", log); return makeError(sharedResults.error()); }
                 cpuPhase.next("Record VSM resolution feedback");
                 if (auto recorded = resolution_.record(*device_, commands, *sharedResults, budget, &physicalPool_, motionBiased); !recorded) {
@@ -1131,6 +1135,24 @@ public:
             (void)context.streamer()->cancelCopyBatch(*batch);
             (void)context.streamer()->cancelCopyBatch(*memoryBatch);
             return result;
+        }
+        if (context.debugEnabled() && context.properties().value("benchmarkDepthAtlas", false) && !projections.empty()) {
+            // Admitted faces sample the same physical pool. The projection result
+            // retains its backing texture and leaves it in ShaderRead layout.
+            const auto& face = projections.front().results[0];
+            const DebugResourceBinding atlas{.id = context.passName() + ".depthAtlas",
+                .texture = face.atlas, .state = ResourceState::ShaderRead};
+            context.debugCheckpoint("AfterPass", {&atlas, 1});
+            if (context.properties().value("benchmarkCoarseClipInputs", false) && face.lodSelection) {
+                const auto pageCount = uint64_t(face.clipmapCount) * settings.virtualPagesPerAxis * settings.virtualPagesPerAxis + 1u;
+                const auto selectionWords = uint64_t(face.lodClusterCount) * (face.clipmapCount + 1u);
+                const std::array inputs{
+                    DebugResourceBinding{.id = context.passName() + ".comparisonPages", .buffer = face.pageTable,
+                        .state = ResourceState::ShaderRead, .size = pageCount * sizeof(uint32_t) * 4u},
+                    DebugResourceBinding{.id = context.passName() + ".comparisonLOD", .buffer = face.lodSelection,
+                        .state = ResourceState::ShaderRead, .size = selectionWords * sizeof(uint32_t)}};
+                context.debugCheckpoint("AfterPass", inputs);
+            }
         }
         return {};
     }

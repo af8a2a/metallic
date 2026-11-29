@@ -41,7 +41,9 @@ static const uint32_t kVSMWorkRasterStaticMergedPages = 27;
 static const uint32_t kVSMWorkRasterStaticMergedTriangles = 28;
 static const uint32_t kVSMWorkAllocatorLRUEvictions = 29;
 static const uint32_t kVSMWorkAllocatorLRUEvictionAgeFrames = 30;
-static const uint32_t kVirtualShadowMapWorkCounterCount = 31;
+static const uint32_t kVSMWorkRasterCoarseInteriorTriangles = 31;
+static const uint32_t kVSMWorkRasterCoarseClipFallbackTriangles = 32;
+static const uint32_t kVirtualShadowMapWorkCounterCount = 33;
 static const uint32_t kVirtualShadowMapWorkloadSize = kVirtualShadowMapWorkCounterCount * 8;
 
 // Optional build diagnostics follow the unchanged 32 public statistics words
@@ -124,7 +126,8 @@ inline constexpr std::array<std::string_view, kVirtualShadowMapWorkCounterCount>
     "projectionPageTableLoads", "projectionMappingLoads", "projectionMappedAncestors", "projectionMappingSlowPaths",
     "markReceiverMaskAtomicOrs", "rasterHZBClusterLevelTests", "rasterHZBRejectedLevels",
     "rasterHZBSkippedTriangles", "rasterStaticMergedPages", "rasterStaticMergedTriangles",
-    "allocatorLRUEvictions", "allocatorLRUEvictionAgeFrames"};
+    "allocatorLRUEvictions", "allocatorLRUEvictionAgeFrames",
+    "rasterCoarseInteriorTriangles", "rasterCoarseClipFallbackTriangles"};
 inline constexpr std::array<std::string_view, kVirtualShadowMapBuildDiagnosticCounterCount> kVirtualShadowMapBuildDiagnosticCounterNames{
     "clusterGroups", "clusterBoundsValidGroups", "clusterSurvivingGroups", "clusterLevelTests", "clusterPageTests",
     "clusterPageHits", "clusterNearPlaneKeeps", "clusterOutsideLevels", "clusterEmptyLevels",
