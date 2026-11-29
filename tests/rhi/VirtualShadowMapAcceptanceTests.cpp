@@ -87,7 +87,7 @@ class VSMAcceptanceReceipt final : public IRenderDebugObserver {
 public:
     bool captureImages = false;
     bool captureDepthAtlas = false;
-    bool compareCoarseInteriorClip = false;
+    bool compareShadowPasses = false;
     bool captureHDR = false;
     bool captureStreamingEvidence = false;
     bool captureReceiverCoverage = false;
@@ -115,7 +115,7 @@ public:
     void boundary(CommandBuffer& commands, std::string_view checkpoint, uint32_t,
         std::string_view pass, std::span<const DebugResourceBinding> resources, const debug::DebugValue&) override
     {
-        const bool capturePair = captureDepthAtlas && compareCoarseInteriorClip;
+        const bool capturePair = captureDepthAtlas && compareShadowPasses;
         if (checkpoint != "AfterPass" || (pass != "VBuffer" && pass != "Shadows" &&
             !(capturePair && pass == "ShadowsReference") && (!captureHDR || pass != hdrPass)) || !error.empty()) { return; }
         for (const auto& binding : resources) {
@@ -752,6 +752,11 @@ public:
                 const auto captures = spec.value("captureFrames", std::vector<uint32_t>{});
                 const bool captureDepthAtlas = spec.value("captureDepthAtlas", false);
                 const bool compareCoarseInteriorClip = spec.value("compareCoarseInteriorClip", false);
+                const std::string comparisonProperty = spec.value("compareShadowProperty",
+                    std::string(compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
+                const char* pairField = compareCoarseInteriorClip ? "coarseInteriorClipPair" : "shadowPropertyPair";
+                requireAcceptance(!spec.contains("compareShadowProperty") || (!compareCoarseInteriorClip && !comparisonProperty.empty()),
+                    "Select one nonempty Shadows comparison property");
                 const auto receiverCoverageFrames = spec.value("receiverCoverageFrames", std::vector<uint32_t>{});
                 const auto streamingEvidenceFrames = spec.value("streamingEvidenceFrames", std::vector<uint32_t>{});
                 const bool enableStreamline = spec.value("enableStreamline", false);
@@ -763,8 +768,8 @@ public:
                 requireAcceptance(diagnostic || (comparisons.empty() && captures.empty()), "Timing mode forbids diagnostic captures");
                 requireAcceptance(!captureDepthAtlas || (diagnostic && !captures.empty()),
                     "Depth atlas readback requires diagnostic mode and explicit captureFrames");
-                requireAcceptance(!compareCoarseInteriorClip || (captureDepthAtlas && comparisons.empty()),
-                    "Coarse clip comparison requires diagnostic atlas captures without extra replay frames");
+                requireAcceptance(comparisonProperty.empty() || (captureDepthAtlas && comparisons.empty()),
+                    "Same-frame Shadows comparison requires diagnostic atlas captures without extra replay frames");
                 requireAcceptance(streamingEvidenceFrames.empty() || (diagnostic && std::is_sorted(streamingEvidenceFrames.begin(), streamingEvidenceFrames.end()) &&
                     std::adjacent_find(streamingEvidenceFrames.begin(), streamingEvidenceFrames.end()) == streamingEvidenceFrames.end() &&
                     streamingEvidenceFrames.back() < frames), "Streaming evidence requires diagnostic mode and unique, ordered, in-range frames");
@@ -914,16 +919,21 @@ public:
                 graph.markOutput(displayOutput);
                 if (!comparisons.empty() || (diagnostic && !captures.empty())) { graph.markOutput(comparisonOutput); }
                 std::optional<uint32_t> referenceId;
-                if (compareCoarseInteriorClip) {
+                if (!comparisonProperty.empty()) {
                     // Both passes consume the very same VBuffer and streaming publication on every frame.
                     // Separate VSM caches retain the complete history, including stale physical atlas slots.
                     auto runtimeProperties = shadows->runtimeProperties;
-                    requireAcceptance(runtimeProperties.value("packedCoarseRaster", shadows->properties.value("packedCoarseRaster", false)),
+                    requireAcceptance(!compareCoarseInteriorClip || runtimeProperties.value("packedCoarseRaster", shadows->properties.value("packedCoarseRaster", false)),
                         "Coarse clip comparison requires packed directional coarse raster");
                     auto armProperties = shadows->properties;
-                    armProperties["benchmarkCoarseInteriorClip"] = true;
+                    requireAcceptance(compareCoarseInteriorClip ||
+                        (armProperties.contains(comparisonProperty) && armProperties.at(comparisonProperty).is_boolean()),
+                        "Declare the boolean Shadows comparison property in the input graph: " + comparisonProperty);
+                    runtimeProperties.erase(comparisonProperty);
+                    graph.setNodeRuntimeProperties(shadowId, runtimeProperties);
+                    armProperties[comparisonProperty] = true;
                     graph.setNodeProperties(shadowId, armProperties);
-                    armProperties["benchmarkCoarseInteriorClip"] = false;
+                    armProperties[comparisonProperty] = false;
                     auto* reference = graph.addNode(shadows->type, "ShadowsReference", std::move(armProperties));
                     requireAcceptance(reference != nullptr, "Create reference VSM pass");
                     referenceId = reference->id;
@@ -942,7 +952,7 @@ public:
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
                 VSMAcceptanceReceipt receipt;
-                receipt.compareCoarseInteriorClip = compareCoarseInteriorClip;
+                receipt.compareShadowPasses = referenceId.has_value();
                 receipt.collectGPUWork = gpuWorkDiagnostics;
                 receipt.captureCacheDiagnostics = spec.value("captureCacheDiagnostics", false);
                 requireAcceptance(!receipt.captureCacheDiagnostics || diagnostic, "Cache readback requires diagnostic mode");
@@ -1027,11 +1037,15 @@ public:
                         if (event.contains("camera")) { camera = event.at("camera"); }
                         if (event.value("cameraCut", false)) { view.cameraCut(); }
                         if (event.contains("packedCoarseRaster")) {
-                            graph.setNodeRuntimeProperty(shadowId, "packedCoarseRaster", event.at("packedCoarseRaster").get<bool>());
-                            requireAcceptance(!referenceId || event.at("packedCoarseRaster").get<bool>(),
+                            const bool packedCoarse = event.at("packedCoarseRaster").get<bool>();
+                            requireAcceptance(comparisonProperty != "packedCoarseRaster", "Route overrides the paired packedCoarseRaster property");
+                            requireAcceptance(!compareCoarseInteriorClip || packedCoarse,
                                 "Coarse clip comparison requires packed coarse raster throughout the route");
+                            graph.setNodeRuntimeProperty(shadowId, "packedCoarseRaster", packedCoarse);
+                            if (referenceId) { graph.setNodeRuntimeProperty(*referenceId, "packedCoarseRaster", packedCoarse); }
                         }
                         if (event.contains("forceShadowRedraw")) {
+                            requireAcceptance(comparisonProperty != "forceRedraw", "Route overrides the paired forceRedraw property");
                             graph.setNodeRuntimeProperty(shadowId, "forceRedraw", event.at("forceShadowRedraw").get<bool>());
                             if (referenceId) { graph.setNodeRuntimeProperty(*referenceId, "forceRedraw", event.at("forceShadowRedraw").get<bool>()); }
                         }
@@ -1242,7 +1256,7 @@ public:
                             if (receipt.captureDepthAtlas) {
                                 images["Shadows.depthAtlas"] = receipt.saveImage(directory, "Shadows.depthAtlas", stem + "-atlas");
                                 if (referenceId) {
-                                    auto& pair = captureReceipt["coarseInteriorClipPair"];
+                                    auto& pair = captureReceipt[pairField];
                                     for (const auto* field : {"depthAtlas", "shadows", "comparisonPages", "comparisonLOD"}) {
                                         pair[field] = receipt.compareBindings(field);
                                     }
@@ -1315,8 +1329,8 @@ public:
                 }
                 if (referenceId) {
                     for (const auto& captureReceipt : output.at("captures")) {
-                        for (const auto& comparison : captureReceipt.at("coarseInteriorClipPair")) {
-                            requireAcceptance(comparison.at("differingBytes") == 0u, "Same-frame coarse clip A/B mismatch");
+                        for (const auto& comparison : captureReceipt.at(pairField)) {
+                            requireAcceptance(comparison.at("differingBytes") == 0u, "Same-frame Shadows A/B mismatch for " + comparisonProperty);
                         }
                     }
                 }

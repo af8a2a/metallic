@@ -191,6 +191,7 @@ public:
             runtimeBoolSetting("enabled", "Virtual Shadows", true),
             runtimeBoolSetting("benchmarkGPUProfile", "Detailed GPU Profile", false),
             runtimeBoolSetting("benchmarkCoarseRasterTiming", "Time Packed Coarse Raster", false),
+            runtimeBoolSetting("benchmarkFineRasterTiming", "Time Packed Fine Raster", false),
             runtimeBoolSetting("benchmarkBuildSubstages", "Profile Build Substages", false),
             runtimeBoolSetting("cacheEnabled", "Cache Shadow Pages", true),
             runtimeBoolSetting("cacheLayering", "Separate Static and Dynamic Depth", false),
@@ -322,6 +323,7 @@ public:
         const auto coverageRecords = context.outputBuffer("receiverCoverage");
         auto* gpuProfiler = context.properties().value("benchmarkGPUProfile", false) ? &context : nullptr;
         auto* coarseRasterProfiler = context.properties().value("benchmarkCoarseRasterTiming", false) ? &context : nullptr;
+        auto* fineRasterProfiler = context.properties().value("benchmarkFineRasterTiming", false) ? &context : nullptr;
         // Multi-light projection experiments need only these scopes; profiling
         // every face can exhaust the graph's per-pass timestamp section budget.
         auto* projectionGpuProfiler = gpuProfiler || context.properties().value("benchmarkProjectionProfile", false) ? &context : nullptr;
@@ -426,6 +428,7 @@ public:
         settings.packedRasterWork = boolProperty(&properties, "packedRasterWork", settings.packedRasterWork);
         settings.packedCoarseRaster = boolProperty(&properties, "packedCoarseRaster", settings.packedCoarseRaster);
         settings.coarseInteriorClip = boolProperty(&properties, "benchmarkCoarseInteriorClip", settings.coarseInteriorClip);
+        settings.fineTicketLOD = boolProperty(&properties, "benchmarkFineTicketLOD", settings.fineTicketLOD);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
         settings.instanceBuild = boolProperty(&properties, "benchmarkInstanceBuild", settings.instanceBuild);
         settings.enabled = boolProperty(&properties, "enabled", true) && !boolProperty(&properties, "debugDisableShadows", false);
@@ -800,7 +803,7 @@ public:
                 auto sharedResults = VirtualShadowMaps::recordShared(physicalPool_, *device_, commands,
                     *depth.view(), view, faceRequests, *casters, scene->materials(), alphaTextures, settings,
                     budget, demandDriven, log, cpu, gpuProfiler, receiver.stream ? &receiver : nullptr, projectionGrid.grid,
-                    *rasterFeedback, coarseRasterProfiler);
+                    *rasterFeedback, coarseRasterProfiler, fineRasterProfiler);
                 if (!sharedResults) { spdlog::error("VirtualShadowMapLightsPass: {}", log); return makeError(sharedResults.error()); }
                 cpuPhase.next("Record VSM resolution feedback");
                 if (auto recorded = resolution_.record(*device_, commands, *sharedResults, budget, &physicalPool_, motionBiased); !recorded) {

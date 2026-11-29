@@ -550,6 +550,7 @@ struct VirtualShadowMaps::Programs
     bool clusterPageRaster = false;
     bool packedRasterWork = false;
     bool coarseInteriorClip = false;
+    bool fineTicketLOD = false;
     bool clusterHybridRaster = false;
     bool twoPassHZB = false;
     bool hierarchyHZB = false;
@@ -1018,7 +1019,8 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     const VirtualShadowMapSettings& inputSettings, uint32_t capacity, bool demandDriven,
     std::string& log, CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler,
     const VirtualShadowMapReceiverResources* receiver, const ClusterLightGridSnapshot* markGrid,
-    VirtualShadowMapRasterFeedback* rasterFeedback, RenderGraphExecutionContext* coarseRasterProfiler)
+    VirtualShadowMapRasterFeedback* rasterFeedback, RenderGraphExecutionContext* coarseRasterProfiler,
+    RenderGraphExecutionContext* fineRasterProfiler)
 {
     auto* context = RenderFrameContext::from(commands);
     if (!context || !context->recording() || faces.empty() || faces.size() > 384 ||
@@ -1324,7 +1326,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     }
     if (settings.batchBuildRaster) {
         if (auto r = recordBatched(physicalPool, commands, states, settings, log, profiler, gpuProfiler,
-            rasterFeedback, coarseRasterProfiler); !r) {
+            rasterFeedback, coarseRasterProfiler, fineRasterProfiler); !r) {
             return std::unexpected(r.error());
         }
     } else {
@@ -1344,7 +1346,8 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
 Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physicalPool, CommandBuffer& commands,
     std::span<const std::shared_ptr<State>> states, const VirtualShadowMapSettings& settings,
     std::string& log, CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler,
-    VirtualShadowMapRasterFeedback* rasterFeedback, RenderGraphExecutionContext* coarseRasterProfiler)
+    VirtualShadowMapRasterFeedback* rasterFeedback, RenderGraphExecutionContext* coarseRasterProfiler,
+    RenderGraphExecutionContext* fineRasterProfiler)
 {
     auto& pool = *physicalPool.impl_;
     auto& frame = *pool.recording;
@@ -1779,11 +1782,15 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             common.physicalPool = jobLease->shaderIndex();
             for (const auto& bin : stage.bins()) {
                 ++rasterBins;
-                // Bins are grouped and ordered by PSO hash. Scalar coarse and fine
-                // jobs can share one bin, but the packed coarse PSO is exclusive.
+                // Scalar coarse and fine jobs can share a PSO bin. The packed
+                // coarse and cluster/page fine pipelines each have their own.
                 const auto& face = bin.jobs.front().push;
-                const bool timeCoarse = coarseRasterProfiler && (face.rasterCoarse & 1u) &&
-                    states[face.poolFace]->programs->packedCoarseRaster;
+                const bool coarse = (face.rasterCoarse & 1u) != 0u;
+                auto* drawProfiler = coarse ? coarseRasterProfiler : fineRasterProfiler;
+                if (drawProfiler) {
+                    const auto& programs = *states[face.poolFace]->programs;
+                    if (!(coarse ? bool(programs.packedCoarseRaster) : programs.clusterPageRaster)) { drawProfiler = nullptr; }
+                }
                 const uint32_t limit = pool.device->capabilities().maxDrawIndirectCount;
                 for (uint32_t start = 0; start < bin.jobs.size();) {
                     const uint32_t count = std::min(limit, uint32_t(bin.jobs.size()) - start);
@@ -1791,7 +1798,8 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                     if (auto r = commands.bindExecution(bin.execution, &common, sizeof(common)); !r) { return r; }
                     auto args = frame.batchArguments->slice({uint64_t(bin.argumentWord + start * 3u) * 4u, uint64_t(count) * 12u});
                     if (!args) { return std::unexpected(args.error()); }
-                    auto drawGpu = timeCoarse ? coarseRasterProfiler->profileScope(commands, "VSM packed coarse raster draw") :
+                    auto drawGpu = drawProfiler ? drawProfiler->profileScope(commands,
+                        coarse ? "VSM packed coarse raster draw" : "VSM packed fine raster draw") :
                         RenderGraphExecutionContext::ProfileScope{};
                     if (auto r = commands.drawMeshTasksIndirect(*args, count); !r) { return r; }
                     ++meshDraws; start += count;
@@ -2155,6 +2163,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         caps.computeSubgroupBallotArithmetic && !casters.displacedGeometry && coarseTickets != 0u && coarseQueueBytes <= (128ull << 20);
     const bool clusterPageRaster = classifyFine || (hardwareClusterRaster && (settings.clusterPageRaster || packedRasterWork));
     const bool groupedFineRaster = pageWindowRaster || clusterPageRaster;
+    const bool fineTicketLOD = settings.fineTicketLOD && gpuLOD && directional && packedRasterWork && !settings.cacheLayering;
     const bool dirtyPageHierarchy = !singlePage && (settings.dirtyPageHierarchy || instanceBuild);
     if (light.type == VirtualShadowMapLightType::PointFace && settings.filter != VirtualShadowMapFilter::Hard && !deferProjection) {
         log += "Filtered point VSM requires six deferred faces before project().\n";
@@ -2999,7 +3008,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs_->markCacheLevels != markCacheLevels || programs_->markPageShift != markPageShift ||
         programs_->compactBuild != compactBuild || programs_->instanceBuild != instanceBuild || programs_->clusterPageRaster != clusterPageRaster ||
         programs_->packedRasterWork != packedRasterWork || bool(programs_->packedCoarseRaster) != packedCoarseRaster ||
-        programs_->coarseInteriorClip != coarseInteriorClip ||
+        programs_->coarseInteriorClip != coarseInteriorClip || programs_->fineTicketLOD != fineTicketLOD ||
         programs_->pageWindowRaster != pageWindowRaster || programs_->clusterHybridRaster != clusterHybridRaster ||
         programs_->twoPassHZB != twoPassHZB ||
         programs_->hierarchyHZB != hierarchyHZB ||
@@ -3031,6 +3040,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->clusterPageRaster = clusterPageRaster;
         programs->packedRasterWork = packedRasterWork;
         programs->coarseInteriorClip = coarseInteriorClip;
+        programs->fineTicketLOD = fineTicketLOD;
         programs->clusterHybridRaster = clusterHybridRaster;
         programs->twoPassHZB = twoPassHZB;
         programs->hierarchyHZB = hierarchyHZB;
@@ -3101,6 +3111,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (packedCoarseRaster && index == 4) {
                 entryMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
             }
+            if (fineTicketLOD && index == 20) { entryMacros.push_back({"VSM_FINE_TICKET_LOD", "1"}); }
             if (clusterHybridRaster && (index == 4 || index == 9 || index == 20 || (index >= 22 && index <= 26))) {
                 entryMacros.push_back({"VSM_CLUSTER_HYBRID_RASTER", "1"});
             }
