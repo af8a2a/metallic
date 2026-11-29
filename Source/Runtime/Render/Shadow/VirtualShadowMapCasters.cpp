@@ -1,4 +1,5 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
+#include "Runtime/Render/Profiling/CPUProfile.h"
 
 #include "Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapPrototype.h"
@@ -1019,11 +1020,12 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapShadowLOD(
         maxWorldError, nullptr);
 }
 
-Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
+static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
     Device& device, CommandBuffer& commands, const scene::Scene& scene,
     const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
-    const VirtualShadowMapCasterSettings& settings, std::string& log)
+    const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler)
 {
+    CPUProfileScope phase(profiler, "VSM LOD prepare all candidates");
     auto registry = ResourceRegistry::forDevice(device);
     if (!registry) { return std::unexpected(registry.error()); }
     auto& metadata = base.lodMetadata->primitives;
@@ -1112,6 +1114,7 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
             }
         }
     }
+    phase.next("VSM LOD prepare caster geometry");
     auto result = prepareCasterGeometry(device, commands, scene, stream, log, settings, selections, base.lodMetadata);
     if (!result) { return std::unexpected(result.error()); }
     result->bounds = base.bounds;
@@ -1119,6 +1122,7 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
     result->geometryRevision = base.geometryRevision;
     result->texturePublicationRevision = base.texturePublicationRevision;
     result->tessellationKey = base.tessellationKey;
+    phase.next("VSM LOD flatten hierarchy");
     auto owner = std::make_shared<CasterUploads>();
     owner->sourceOwner = result->owner;
     auto gpu = std::make_shared<VirtualShadowMapGPUHierarchy>();
@@ -1209,6 +1213,7 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
         instances.push_back(instance);
     }
     context.instanceCount = uint32_t(instances.size()); context.clusterCount = uint32_t(clusters.size());
+    phase.next("VSM LOD hash and upload hierarchy");
     auto uploadRecords = [&](const auto& records, uint32_t& handle, size_t bufferIndex) -> Result<> {
         using Record = typename std::decay_t<decltype(records)>::value_type;
         layout.append(records.data(), records.size() * sizeof(Record));
@@ -1234,10 +1239,33 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
     if (stream) {
         gpu->stream = stream->owner;
         gpu->pageCount = uint32_t(stream->asset->pages().size());
+    }
+    result->leases.insert(result->leases.end(), gpu->leases.begin(), gpu->leases.end());
+    result->gpuLOD = std::move(gpu);
+    result->shadowLOD = std::move(diagnostics);
+    return result;
+}
+
+static Result<VirtualShadowMapCasterResources> recordGPUShadowLOD(Device& device, CommandBuffer& commands,
+    const MeshletStreamShadowGeometryView* stream, VirtualShadowMapCasterResources result, std::string& log,
+    CPUProfileRecorder* profiler)
+{
+    CPUProfileScope phase(profiler, "VSM LOD prepare frame feedback");
+    auto registry = ResourceRegistry::forDevice(device);
+    if (!registry) { return std::unexpected(registry.error()); }
+    if (stream) {
+        // Each recording owns a fresh feedback buffer; the hierarchy uploads
+        // remain immutable across in-flight or cancelled recordings.
+        auto gpu = std::make_shared<VirtualShadowMapGPUHierarchy>(*result.gpuLOD);
+        auto owner = std::make_shared<CasterUploads>();
+        owner->sourceOwner = gpu->owner;
+        gpu->owner = owner;
+        auto& context = gpu->context;
         context.requestsEnabled = stream->owner->shadowPageRequestsEnabled();
         auto pageTable = (*registry)->storageBuffer(*stream->pageTableBuffer);
         if (!pageTable) { return std::unexpected(pageTable.error()); }
         context.pageTable = pageTable->shaderIndex(); gpu->leases.push_back(*pageTable);
+        result.leases.push_back(*pageTable);
         auto requests = device.createBuffer({.size = std::max<uint64_t>(gpu->pageCount, 1u) * sizeof(uint32_t),
             .structureStride = sizeof(uint32_t), .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
             .memoryLocation = MemoryLocation::HostUpload});
@@ -1250,21 +1278,30 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
         auto lease = (*registry)->storageBuffer(**requests);
         if (!lease) { return std::unexpected(lease.error()); }
         context.pageRequests = lease->shaderIndex(); gpu->leases.push_back(*lease);
+        result.leases.push_back(*lease);
         owner->buffers.push_back(std::move(*requests));
         const BufferBarrierDesc ready{.buffer = gpu->pageRequests,
             .before = {PipelineStageBits::Host, AccessBits::HostWrite},
             .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
         if (auto r = commands.synchronize({.buffers = {&ready, 1}}); !r) { return std::unexpected(r.error()); }
+        result.gpuLOD = std::move(gpu);
     }
-    if (auto r = commands.retainResource(owner); !r) { return std::unexpected(r.error()); }
-    for (const auto& lease : gpu->leases) {
+    if (auto r = commands.retainResource(result.gpuLOD->owner); !r) { return std::unexpected(r.error()); }
+    for (const auto& lease : result.leases) {
         if (auto r = (*registry)->retain(commands, lease); !r) { return std::unexpected(r.error()); }
     }
-    result->leases.insert(result->leases.end(), gpu->leases.begin(), gpu->leases.end());
-    result->gpuLOD = std::move(gpu);
-    result->shadowLOD = std::move(diagnostics);
     commands.hostWriteBarrier();
     return result;
+}
+
+Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
+    Device& device, CommandBuffer& commands, const scene::Scene& scene,
+    const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
+    const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler)
+{
+    auto geometry = buildGPUShadowLOD(device, commands, scene, stream, base, settings, log, profiler);
+    if (!geometry) { return std::unexpected(geometry.error()); }
+    return recordGPUShadowLOD(device, commands, stream, std::move(*geometry), log, profiler);
 }
 
 Result<std::shared_ptr<const VirtualShadowMapCasterLayerBindings>> VirtualShadowMapCasterLayerCache::prepare(
@@ -1359,6 +1396,24 @@ struct VirtualShadowMapCasterCache::Resident
         bool operator==(const Key&) const = default;
     };
 
+    static Key makeKey(const Device& device, const scene::Scene& scene, const VirtualShadowMapCasterSettings& settings)
+    {
+        return {
+            .device = &device,
+            .sceneIdentity = scene.resourceIdentity(),
+            .structuralRevision = scene.sceneGraph().structuralRevision(),
+            .geometryTransformRevision = scene.geometryTransformRevision(),
+            .visibilityRevision = scene.visibilityRevision(),
+            .materialRevision = scene.materialRevision(),
+            .texturePublicationRevision = settings.materialTextureRevisions.empty() ? settings.texturePublicationRevision :
+                uint64_t(settings.texturePublicationRevision != 0),
+            .tessellationEnabled = settings.tessellationEnabled,
+            .instanceBuild = settings.instanceBuild,
+            .hierarchyHZB = settings.hierarchyHZB,
+            .tessellationFactor = settings.tessellationFactor,
+            .subdivisionDepth = settings.subdivisionDepth};
+    }
+
     Key key;
     std::vector<TextureView*> displacementTextures;
     std::vector<VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
@@ -1378,12 +1433,62 @@ struct VirtualShadowMapCasterCache::Resident
     std::optional<GPUHierarchy> gpuHierarchy;
 };
 
+struct VirtualShadowMapCasterCache::StreamedHierarchy
+{
+    Resident::Key key;
+    const scene::MeshletStreamAsset* asset;
+    std::array<Buffer*, 3> bindings;
+    uint32_t pageBufferBytes;
+    std::vector<uint32_t> renderNodes;
+    std::vector<TextureView*> displacementTextures;
+    std::vector<VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
+    VirtualShadowMapCasterResources geometry;
+};
+
 Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUShadowLOD(
     Device& device, CommandBuffer& commands, const scene::Scene& scene,
     const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
-    const VirtualShadowMapCasterSettings& settings, std::string& log)
+    const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler)
 {
-    if (stream) { return prepareVirtualShadowMapGPUShadowLOD(device, commands, scene, stream, base, settings, log); }
+    if (stream) {
+        CPUProfileScope lookup(profiler, "VSM LOD look up streamed snapshot");
+        const auto key = Resident::makeKey(device, scene, settings);
+        const std::array bindings{stream->instanceBuffer, stream->pageBuffer, stream->pageTableBuffer};
+        // The base metadata generation covers region publication and cooked topology.
+        // The runtime scene can rebase its node mapping independently.
+        const auto& cached = streamedHierarchy_;
+        const bool hit = cached && cached->key == key && cached->asset == stream->asset &&
+            cached->bindings == bindings && cached->pageBufferBytes == stream->pageBufferBytes &&
+            cached->geometry.gpuLOD->stream == stream->owner && cached->geometry.lodMetadata == base.lodMetadata &&
+            std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices) &&
+            std::ranges::equal(cached->materialTextureRevisions, settings.materialTextureRevisions) &&
+            std::ranges::equal(cached->displacementTextures, settings.displacementTextures);
+        lookup.work("cacheHit", hit);
+        lookup.end();
+        if (hit) {
+            if (!stream->owner->sceneReady()) {
+                log = "VSM requires completed initial terminal-page load (initialLoad=true)";
+                return makeError(Error::InvalidArgument);
+            }
+            if (auto r = stream->owner->cmdPrepareShadowGeometry(commands); !r) { return std::unexpected(r.error()); }
+            auto geometry = cached->geometry;
+            geometry.shadowLOD.metadataCacheHits += geometry.shadowLOD.metadataBuilds;
+            geometry.shadowLOD.metadataBuilds = 0;
+            return recordGPUShadowLOD(device, commands, stream, std::move(geometry), log, profiler);
+        }
+
+        auto geometry = buildGPUShadowLOD(device, commands, scene, stream, base, settings, log, profiler);
+        if (!geometry) { return std::unexpected(geometry.error()); }
+        auto recorded = recordGPUShadowLOD(device, commands, stream, *geometry, log, profiler);
+        if (!recorded) { return recorded; }
+        streamedHierarchy_ = std::make_shared<StreamedHierarchy>(StreamedHierarchy{
+            .key = key, .asset = stream->asset, .bindings = bindings, .pageBufferBytes = stream->pageBufferBytes,
+            .renderNodes = {stream->runtimeRenderNodeIndices.begin(), stream->runtimeRenderNodeIndices.end()},
+            .displacementTextures = {settings.displacementTextures.begin(), settings.displacementTextures.end()},
+            .materialTextureRevisions = {settings.materialTextureRevisions.begin(), settings.materialTextureRevisions.end()},
+            .geometry = std::move(*geometry)});
+        return recorded;
+    }
     // prepare() owns the complete resident settings/texture-publication key.
     // GPU metadata can be reused only with that exact immutable base upload.
     auto& cached = resident_->gpuHierarchy;
@@ -1401,7 +1506,7 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
         result.shadowLOD.metadataBuilds = 0;
         return result;
     }
-    auto geometry = prepareVirtualShadowMapGPUShadowLOD(device, commands, scene, nullptr, base, settings, log);
+    auto geometry = prepareVirtualShadowMapGPUShadowLOD(device, commands, scene, nullptr, base, settings, log, profiler);
     if (!geometry) { return std::unexpected(geometry.error()); }
     cached.emplace(Resident::GPUHierarchy{base.owner, *geometry});
     return geometry;
@@ -1467,20 +1572,8 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
 
     // Scene exposes resident geometry/materials read-only. Its mutation APIs
     // publish these revisions; camera/light-only edits leave geometry unchanged.
-    const Resident::Key key{
-        .device = &device,
-        .sceneIdentity = scene.resourceIdentity(),
-        .structuralRevision = scene.sceneGraph().structuralRevision(),
-        .geometryTransformRevision = scene.geometryTransformRevision(),
-        .visibilityRevision = scene.visibilityRevision(),
-        .materialRevision = scene.materialRevision(),
-        .texturePublicationRevision = settings.materialTextureRevisions.empty() ? settings.texturePublicationRevision :
-            uint64_t(settings.texturePublicationRevision != 0),
-        .tessellationEnabled = settings.tessellationEnabled,
-        .instanceBuild = settings.instanceBuild,
-        .hierarchyHZB = settings.hierarchyHZB,
-        .tessellationFactor = settings.tessellationFactor,
-        .subdivisionDepth = settings.subdivisionDepth};
+    streamedHierarchy_.reset();
+    const auto key = Resident::makeKey(device, scene, settings);
     if (resident_ && resident_->key == key &&
         std::ranges::equal(resident_->materialTextureRevisions, settings.materialTextureRevisions) &&
         std::ranges::equal(resident_->displacementTextures, settings.displacementTextures)) {

@@ -757,16 +757,19 @@ public:
                     .texturePublicationRevision = textureDependent ? materialResources.materialTexturePublicationRevision() : 0,
                     .instanceBuild = settings.instanceBuild || casterHierarchy, .hierarchyHZB = casterHierarchy,
                     .materialTextureRevisions = textureRevisions};
+                CPUProfileScope casterCPU(cpu, "VSM prepare base casters");
                 auto casters = casterCache_.prepare(*device_, commands, *scene,
                     scene->hasStreamGeometry() ? stream : nullptr, log, casterSettings);
                 if (!casters) { spdlog::error("VirtualShadowMapLightsPass casters: {}", log); return makeError(casters.error()); }
                 lodStatistics[5] = casters->triangleCapacity;
                 lodStatistics[10] = casters->triangleCapacity;
                 if (settings.shadowLOD) {
+                    casterCPU.next("VSM prepare caster LOD hierarchy");
                     casters = casterCache_.prepareGPUShadowLOD(*device_, commands, *scene,
-                        scene->hasStreamGeometry() ? stream : nullptr, *casters, casterSettings, log);
+                        scene->hasStreamGeometry() ? stream : nullptr, *casters, casterSettings, log, cpu);
                     if (!casters) { spdlog::error("VirtualShadowMapLightsPass shadow LOD: {}", log); return makeError(casters.error()); }
                 }
+                casterCPU.end();
                 if (!temporalIdentities.empty()) { contentKey = temporalContentKey(*casters, info); }
                 profile.next("VSM page demand, cache and raster");
                 cpuPhase.next("Record shared physical pool");

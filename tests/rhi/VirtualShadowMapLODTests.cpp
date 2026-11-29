@@ -1186,6 +1186,9 @@ public:
                 VirtualShadowMapCasterCache casterCache;
                 std::array<std::array<VirtualShadowMaps, 9>, 4> maps;
                 std::array<VirtualShadowMapPhysicalPool, 4> pools;
+                std::shared_ptr<VirtualShadowMapGPUHierarchy> previousStreamHierarchy;
+                uint64_t previousGeometryRevision = 0;
+                bool previousInstanceBuild = false;
                 const auto residencyQueueCounts = [&] {
                     const auto snapshot = runtime->debugSnapshot(false);
                     Json counts;
@@ -1239,6 +1242,20 @@ public:
                     check(!settings.instanceBuild || selected->instanceTable != UINT32_MAX, "GPU LOD instance Build omitted its instance table");
                     auto& hierarchy = *selected->gpuLOD;
                     if (runtime) {
+                        if (previousStreamHierarchy) {
+                            const bool sameSnapshot = previousGeometryRevision == stream.geometryRevision &&
+                                previousInstanceBuild == settings.instanceBuild;
+                            check((hierarchy.metadataBuffers == previousStreamHierarchy->metadataBuffers) == sameSnapshot,
+                                "Streamed LOD did not match the immutable snapshot lifetime");
+                            check(hierarchy.pageRequests != previousStreamHierarchy->pageRequests,
+                                "Streamed LOD reused a previous recording's writable page requests");
+                            report["activeRecord"]["reusedStreamMetadata"] = sameSnapshot;
+                        }
+                        previousStreamHierarchy = selected->gpuLOD;
+                        previousGeometryRevision = stream.geometryRevision;
+                        previousInstanceBuild = settings.instanceBuild;
+                        check(hierarchy.context.requestsEnabled == uint32_t(runtime->shadowPageRequestsEnabled()),
+                            "Streamed LOD used stale request enablement");
                         report["activeRecord"]["requestsEnabled"] = hierarchy.context.requestsEnabled;
                         check(!cancel || hierarchy.context.requestsEnabled != 0,
                             "Cancelled shadow feedback test had requests disabled and exercised no feedback transaction");

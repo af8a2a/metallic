@@ -9,6 +9,8 @@
 
 namespace metallic::render {
 
+struct CPUProfileRecorder;
+
 struct MeshletStreamShadowGeometryView;
 class MeshletStreamRuntime;
 struct VirtualShadowMapLODMetadataCache;
@@ -159,7 +161,7 @@ Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapShadowLOD(
 Result<VirtualShadowMapCasterResources> prepareVirtualShadowMapGPUShadowLOD(
     Device& device, CommandBuffer& commands, const scene::Scene& scene,
     const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
-    const VirtualShadowMapCasterSettings& settings, std::string& log);
+    const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler = nullptr);
 
 struct VirtualShadowMapCasterLayerBindings
 {
@@ -188,7 +190,8 @@ private:
 
 // Pass-owned resident uploads, independent of the view and frame. The cache
 // must be destroyed before its device, like the pass's other GPU resources.
-// Streamed preparation remains per recording to preserve residency and sync.
+// Streamed GPU LOD snapshots reuse immutable uploads. Residency synchronization
+// and writable page feedback belong to each recording.
 class VirtualShadowMapCasterCache
 {
 public:
@@ -205,11 +208,13 @@ public:
     Result<VirtualShadowMapCasterResources> prepareGPUShadowLOD(
         Device& device, CommandBuffer& commands, const scene::Scene& scene,
         const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
-        const VirtualShadowMapCasterSettings& settings, std::string& log);
+        const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler = nullptr);
 
 private:
     struct Resident;
+    struct StreamedHierarchy;
     std::shared_ptr<Resident> resident_;
+    std::shared_ptr<StreamedHierarchy> streamedHierarchy_;
     std::shared_ptr<VirtualShadowMapLODMetadataCache> lodMetadata_;
 };
 
