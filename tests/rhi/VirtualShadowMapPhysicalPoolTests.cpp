@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -282,7 +283,8 @@ std::map<std::string, uint64_t> poolRecordingCommands(const CPUProfileRecorder& 
     std::map<std::string, uint64_t> counts;
     for (const auto& section : recorder.sections) {
         if (section.name != "Record VSM build and raster batches" && section.name != "Record VSM build and raster" &&
-            section.name != "Acquire shared VSM frame buffers" && section.name != "Prepare VSM caster layers") { continue; }
+            section.name != "Acquire shared VSM frame buffers" && section.name != "Prepare VSM caster layers" &&
+            section.name != "Publish VSM page assignments") { continue; }
         for (const auto& work : section.cpuWork) { counts[work.name] += work.value; }
     }
     for (const char* name : {"faces", "computeDispatches", "prepareDispatches", "meshDraws", "renderingPasses", "computeBins", "rasterBins"}) {
@@ -689,6 +691,7 @@ public:
                     requirePool(VirtualShadowMaps::projectShared(*gpu.commands, groups, log), "Project shared pool: " + log);
                     PoolSnapshot snapshot;
                     snapshot.nativeCommands = nativeCommands;
+                    if (cleanDirectBuild) { snapshot.commands = poolRecordingCommands(cpu); }
                     if (casterChanges) {
                         for (const auto& section : cpu.sections) {
                             if (section.name == "Prepare VSM projections and dirty bounds") {
@@ -895,15 +898,24 @@ public:
                     VirtualShadowMapLight sun;
                     sun.direction = {0, 0, -1};
                     const std::array faces{PoolFace{0, sun}};
-                    const auto compare = [&](const char* phase, uint32_t budget, bool dirtyFine, bool dirtyCoarse) {
+                    const auto compare = [&](const char* phase, uint32_t budget, std::optional<bool> dirtyFine,
+                        std::optional<bool> dirtyCoarse, bool expectGate) {
                         validation.phase(phase);
                         const auto gated = record(faces, budget, false);
                         const auto reference = record(faces, budget, true);
                         const auto& face = gated.faces.at(0);
                         const auto& baseline = reference.faces.at(0);
                         requirePool(face.stats[12] == budget, std::string(phase) + ": atlas must be fully resident");
-                        requirePool((face.stats[16] != 0) == dirtyFine && (face.stats[21] != 0) == dirtyCoarse,
+                        requirePool((!dirtyFine || (face.stats[16] != 0) == *dirtyFine) &&
+                            (!dirtyCoarse || (face.stats[21] != 0) == *dirtyCoarse),
                             std::string(phase) + ": unexpected fine or coarse dirty population");
+                        const auto dispatches = reference.commands.at("directBuildDispatches");
+                        requirePool(dispatches && reference.commands.at("gatedDirectBuildDispatches") == 0 &&
+                            reference.commands.at("gatedDirectBuildBarriers") == 0 &&
+                            gated.commands.at("gatedDirectBuildDispatches") == (expectGate ? dispatches : 0u) &&
+                            gated.commands.at("directBuildDispatches") == (expectGate ? 0u : dispatches) &&
+                            gated.commands.at("gatedDirectBuildBarriers") == uint64_t(expectGate),
+                            std::string(phase) + ": unexpected Direct Build command or dependency");
                         requirePool(face.stats == baseline.stats && face.pages == baseline.pages,
                             std::string(phase) + ": gating changed page allocation or raster statistics");
                         requirePool(gated.atlas == reference.atlas && face.visibility == baseline.visibility,
@@ -911,13 +923,21 @@ public:
                         compareRasterDepth(gated, reference, 0, 0.0f, false, budget > 1, true);
                         report["frames"].push_back({{"phase", phase}, {"dirtyFine", face.stats[16]},
                             {"dirtyCoarse", face.stats[21]}, {"matchingDepthBytes", gated.atlas.size() * sizeof(uint32_t)},
-                            {"matchingMaskBytes", face.visibility.size()}});
+                            {"matchingMaskBytes", face.visibility.size()}, {"commands", gated.commands}});
                     };
-                    compare("CoarseOnly", 1, false, true);
-                    compare("Cold", 16, true, true);
-                    compare("Warm", 16, false, false);
+                    compare("CoarseOnly", 1, false, true, false);
+                    compare("Cold", 16, true, true, false);
+                    compare("Warm", 16, false, false, true);
                     settings.forceRedraw = true;
-                    compare("ForcedRedraw", 16, true, true);
+                    compare("ForcedRedraw", 16, true, true, false);
+                    settings.forceRedraw = false;
+                    auto moved = camera.camera();
+                    moved.eye[0] += 0.05f;
+                    moved.center[0] += 0.05f;
+                    requirePool(camera.setCamera(moved), "Move the receiver");
+                    compare("MovedReceiver", 16, std::nullopt, std::nullopt, false);
+                    camera.cameraCut();
+                    compare("CameraCutAtSamePose", 16, std::nullopt, std::nullopt, false);
                     continue;
                 }
                 if (packedCoarse) {

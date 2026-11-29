@@ -88,6 +88,7 @@ public:
     bool captureImages = false;
     bool captureDepthAtlas = false;
     bool compareShadowPasses = false;
+    bool compareSingleScanLOD = false;
     bool captureHDR = false;
     bool captureStreamingEvidence = false;
     bool captureReceiverCoverage = false;
@@ -126,7 +127,9 @@ public:
             const bool stats = binding.id == "Shadows.statistics" || binding.id == "Shadows.lights" || binding.id == "Shadows.memory" ||
                 binding.id == "Shadows.budgetDiagnostics" || binding.id == "Shadows.resolutionDiagnostics" ||
                 binding.id == "Shadows.lodStatistics" || (capturePair &&
-                    (binding.id.ends_with(".comparisonPages") || binding.id.ends_with(".comparisonLOD"))) ||
+                    (binding.id.ends_with(".comparisonPages") || binding.id.ends_with(".comparisonLOD") ||
+                     (compareSingleScanLOD && (binding.id.ends_with(".comparisonLODChanges") ||
+                        binding.id.ends_with(".comparisonLODStatistics"))))) ||
                 (captureCacheDiagnostics && binding.id == "Shadows.cacheDiagnostics") ||
                 (collectGPUWork && (binding.id == "Shadows.workload" || binding.id == "Shadows.buildDiagnostics" ||
                     binding.id == "Shadows.projectionGridDiagnostics"));
@@ -969,6 +972,7 @@ public:
                 RenderGraphPreviewRenderer preview;
                 VSMAcceptanceReceipt receipt;
                 receipt.compareShadowPasses = referenceId.has_value();
+                receipt.compareSingleScanLOD = comparisonProperty == "benchmarkSingleScanStreamLOD";
                 receipt.collectGPUWork = gpuWorkDiagnostics;
                 receipt.captureCacheDiagnostics = spec.value("captureCacheDiagnostics", false);
                 requireAcceptance(!receipt.captureCacheDiagnostics || diagnostic, "Cache readback requires diagnostic mode");
@@ -1275,6 +1279,11 @@ public:
                                     auto& pair = captureReceipt[pairField];
                                     for (const auto* field : {"depthAtlas", "shadows", "comparisonPages", "comparisonLOD"}) {
                                         pair[field] = receipt.compareBindings(field);
+                                    }
+                                    if (receipt.compareSingleScanLOD) {
+                                        for (const auto* field : {"comparisonLODChanges", "comparisonLODStatistics"}) {
+                                            pair[field] = receipt.compareBindings(field);
+                                        }
                                     }
                                     images["ShadowsReference.depthAtlas"] = receipt.saveImage(directory, "ShadowsReference.depthAtlas", stem + "-reference-atlas");
                                     images["ShadowsReference.shadows"] = receipt.saveImage(directory, "ShadowsReference.shadows", stem + "-reference-shadow");

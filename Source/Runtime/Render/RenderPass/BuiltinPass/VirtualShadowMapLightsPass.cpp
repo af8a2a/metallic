@@ -431,6 +431,7 @@ public:
         settings.packedCoarseRaster = boolProperty(&properties, "packedCoarseRaster", settings.packedCoarseRaster);
         settings.coarseInteriorClip = boolProperty(&properties, "benchmarkCoarseInteriorClip", settings.coarseInteriorClip);
         settings.fineTicketLOD = boolProperty(&properties, "benchmarkFineTicketLOD", settings.fineTicketLOD);
+        settings.singleScanStreamLOD = boolProperty(&properties, "benchmarkSingleScanStreamLOD", settings.singleScanStreamLOD);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
         settings.instanceBuild = boolProperty(&properties, "benchmarkInstanceBuild", settings.instanceBuild);
         settings.enabled = boolProperty(&properties, "enabled", true) && !boolProperty(&properties, "debugDisableShadows", false);
@@ -1150,12 +1151,16 @@ public:
             context.debugCheckpoint("AfterPass", {&atlas, 1});
             if (context.properties().value("benchmarkCoarseClipInputs", false) && face.lodSelection) {
                 const auto pageCount = uint64_t(face.clipmapCount) * settings.virtualPagesPerAxis * settings.virtualPagesPerAxis + 1u;
-                const auto selectionWords = uint64_t(face.lodClusterCount) * (face.clipmapCount + 1u);
+                const auto views = uint64_t(face.clipmapCount) + 1u;
                 const std::array inputs{
                     DebugResourceBinding{.id = context.passName() + ".comparisonPages", .buffer = face.pageTable,
                         .state = ResourceState::ShaderRead, .size = pageCount * sizeof(uint32_t) * 4u},
                     DebugResourceBinding{.id = context.passName() + ".comparisonLOD", .buffer = face.lodSelection,
-                        .state = ResourceState::ShaderRead, .size = selectionWords * sizeof(uint32_t)}};
+                        .state = ResourceState::ShaderRead, .size = views * face.lodClusterCount * sizeof(uint32_t)},
+                    DebugResourceBinding{.id = context.passName() + ".comparisonLODChanges", .buffer = face.lodChanges,
+                        .state = ResourceState::ShaderRead, .size = views * face.lodInstanceCount * sizeof(uint32_t)},
+                    DebugResourceBinding{.id = context.passName() + ".comparisonLODStatistics", .buffer = face.lodStatistics,
+                        .state = ResourceState::ShaderRead, .size = views * kVirtualShadowMapLODStatisticsWords * sizeof(uint32_t)}};
                 context.debugCheckpoint("AfterPass", inputs);
             }
         }

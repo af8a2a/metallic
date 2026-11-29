@@ -353,6 +353,8 @@ struct SharedShadowPoolFrame
     std::vector<ResourceLease> leases;
     std::shared_ptr<SubmissionTransaction> submission;
     GPUCompletionPoint completion;
+    ViewCameraConstants receiverCamera{};
+    uint32_t receiverCutSerial = 0;
     uint32_t faceCount = 0, frameIndex = 0;
     uint64_t allocationSerial = 0;
 };
@@ -551,6 +553,7 @@ struct VirtualShadowMaps::Programs
     bool packedRasterWork = false;
     bool coarseInteriorClip = false;
     bool fineTicketLOD = false;
+    bool singleScanStreamLOD = false;
     bool clusterHybridRaster = false;
     bool twoPassHZB = false;
     bool hierarchyHZB = false;
@@ -1133,6 +1136,8 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     }
     recording->completion = context->completion();
     recording->submission = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+    recording->receiverCamera = view.current;
+    recording->receiverCutSerial = view.frame[3];
     recording->faceCount = uint32_t(faces.size()); recording->frameIndex = uint32_t(context->frameIndex());
     recording->allocationSerial = reuseStorage ? pool.committed->allocationSerial + 1u : 1u;
     CPUProfileScope frameBuffers(profiler, "Acquire shared VSM frame buffers");
@@ -1153,8 +1158,15 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     settings.unifiedMark = settings.unifiedMark && faces.size() > 1 && !settings.collectReceiverCoverage;
     settings.compactShadowViews = settings.compactShadowViews && settings.batchBuildRaster &&
         device.capabilities().computeSubgroupBallotArithmetic;
-    settings.skipCleanDirectBuild = settings.skipCleanDirectBuild && settings.batchBuildRaster &&
-        !settings.compactShadowViews && !layered;
+    if (settings.skipCleanDirectBuild) {
+        // LightsPass takes its receiver from VBuffer; only this pool's committed
+        // frame describes the receiver that populated its cache. Jitter is separate.
+        const bool stationary = reuseStorage && pool.committed->receiverCutSerial == view.frame[3] &&
+            std::memcmp(&view.current, &pool.committed->receiverCamera, sizeof(view.current)) == 0;
+        frameBuffers.work("stationaryReceiver", stationary);
+        settings.skipCleanDirectBuild = stationary && settings.batchBuildRaster && !settings.compactShadowViews &&
+            !layered && settings.cacheEnabled && !settings.forceRedraw;
+    }
     settings.physicalPageCount = capacity;
     const uint32_t metadataQuads = vsmSharedPoolTotalMetadataQuads(uint32_t(faces.size()), capacity) +
         (settings.skipCleanDirectBuild ? 2u : 0u);
@@ -1222,7 +1234,8 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
         // traversal and static merge work on their normal dispatch paths.
         const auto& first = *states.front();
         for (const auto& state : states) {
-            if (!state->push.enabled || !state->batch.buildGroups || state->programs->compactBuild ||
+            if (!state->previous || state->push.dirtyBoundsCount || (state->push.cacheMode & kVSMCacheRestoreInactive) ||
+                !state->push.enabled || !state->batch.buildGroups || state->programs->compactBuild ||
                 state->batch.mergeStatic || state->programs->compute[3]->psoHash() != first.programs->compute[3]->psoHash()) {
                 directBuildGroups = 0u;
                 break;
@@ -1321,13 +1334,17 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     if (auto r = global(0); !r) { return std::unexpected(r.error()); }
     if (auto r = perFace(7, false, settings.compactShadowViews); !r) { return std::unexpected(r.error()); }
     if (auto r = global(1); !r) { return std::unexpected(r.error()); }
+    CPUProfileScope assignmentCPU(profiler, "Publish VSM page assignments");
+    const size_t assignmentBarriers = pool.barriers.size();
     if (settings.skipCleanDirectBuild) {
         pool.barriers.push_back({.buffer = recording->metadata.get(),
             .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
             .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
             .range = {uint64_t(vsmSharedPoolDirectBuildArgumentQuad(push.faceCount, capacity, false)) * 16u, 32u}});
     }
+    assignmentCPU.work("gatedDirectBuildBarriers", pool.barriers.size() - assignmentBarriers);
     if (auto r = perFace(9, false, settings.compactShadowViews); !r) { return std::unexpected(r.error()); }
+    assignmentCPU.end();
     allocationGpu.end();
     pool.barriers.clear();
     pool.activeViewBarriers.clear();
@@ -1692,7 +1709,13 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
     }
     auto buildGpu = gpuProfiler && settings.profileBuildSubstages ? gpuProfiler->profileScope(commands,
         hasInstance ? "VSM build instance cull" : hasCompact ? "VSM build compact" : "VSM build direct") : RenderGraphExecutionContext::ProfileScope{};
+    const auto beforeInitialBuild = computeDispatches;
     if (auto r = compute(initialBuild); !r) { return r; }
+    if (!hasCompact && !settings.compactShadowViews) {
+        const auto dispatches = computeDispatches - beforeInitialBuild;
+        total.work("directBuildDispatches", settings.skipCleanDirectBuild ? 0u : dispatches);
+        total.work("gatedDirectBuildDispatches", settings.skipCleanDirectBuild ? dispatches : 0u);
+    }
     if (hasCompact) {
         buildGpu.next("VSM build compact sync");
         if (auto r = buffersReady({9, 4, 7}, false, false); !r) { return r; }
@@ -2196,6 +2219,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const bool clusterPageRaster = classifyFine || (hardwareClusterRaster && (settings.clusterPageRaster || packedRasterWork));
     const bool groupedFineRaster = pageWindowRaster || clusterPageRaster;
     const bool fineTicketLOD = settings.fineTicketLOD && gpuLOD && directional && packedRasterWork && !settings.cacheLayering;
+    const bool singleScanStreamLOD = settings.singleScanStreamLOD && gpuLOD && casters.streamed;
     const bool dirtyPageHierarchy = !singlePage && (settings.dirtyPageHierarchy || instanceBuild);
     if (light.type == VirtualShadowMapLightType::PointFace && settings.filter != VirtualShadowMapFilter::Hard && !deferProjection) {
         log += "Filtered point VSM requires six deferred faces before project().\n";
@@ -3041,6 +3065,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs_->compactBuild != compactBuild || programs_->instanceBuild != instanceBuild || programs_->clusterPageRaster != clusterPageRaster ||
         programs_->packedRasterWork != packedRasterWork || bool(programs_->packedCoarseRaster) != packedCoarseRaster ||
         programs_->coarseInteriorClip != coarseInteriorClip || programs_->fineTicketLOD != fineTicketLOD ||
+        programs_->singleScanStreamLOD != singleScanStreamLOD ||
         programs_->pageWindowRaster != pageWindowRaster || programs_->clusterHybridRaster != clusterHybridRaster ||
         programs_->twoPassHZB != twoPassHZB ||
         programs_->hierarchyHZB != hierarchyHZB ||
@@ -3073,6 +3098,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->packedRasterWork = packedRasterWork;
         programs->coarseInteriorClip = coarseInteriorClip;
         programs->fineTicketLOD = fineTicketLOD;
+        programs->singleScanStreamLOD = singleScanStreamLOD;
         programs->clusterHybridRaster = clusterHybridRaster;
         programs->twoPassHZB = twoPassHZB;
         programs->hierarchyHZB = hierarchyHZB;
@@ -3144,6 +3170,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 entryMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
             }
             if (fineTicketLOD && index == 20) { entryMacros.push_back({"VSM_FINE_TICKET_LOD", "1"}); }
+            if (singleScanStreamLOD && index == 21) { entryMacros.push_back({"VSM_SINGLE_SCAN_STREAM_LOD", "1"}); }
             if (clusterHybridRaster && (index == 4 || index == 9 || index == 20 || (index >= 22 && index <= 26))) {
                 entryMacros.push_back({"VSM_CLUSTER_HYBRID_RASTER", "1"});
             }
@@ -3209,6 +3236,11 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 const auto bytes = std::as_bytes(std::span(shader->spirv));
                 spdlog::info("[VSMPackedRasterShader] entry={} spirvSHA256={}", entries[index],
                     debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}));
+            }
+            if (index == 21) {
+                const auto bytes = std::as_bytes(std::span(shader->spirv));
+                spdlog::info("[VSMLODShader] entry={} spirvSHA256={} singleScanStreamLOD={}", entries[index],
+                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), singleScanStreamLOD);
             }
             if (index < 6 || (index >= 10 && index < 20)) {
                 auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->shaders[index].get()},

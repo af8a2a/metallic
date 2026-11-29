@@ -1100,14 +1100,19 @@ void verifyGPUViewLOD(const GPUViewLODCapture& capture, float threshold, float w
     }
 }
 
-class VirtualShadowMapGPUShadowLODTest final : public RHITest
+class VirtualShadowMapGPUShadowLODTest : public RHITest
 {
 public:
-    VirtualShadowMapGPUShadowLODTest() { name = "virtual_shadow_map_gpu_shadow_lod"; type = RHITestType::Rendering; }
+    explicit VirtualShadowMapGPUShadowLODTest(bool singleScanPair = false) : singleScanPair_(singleScanPair)
+    {
+        name = singleScanPair ? "virtual_shadow_map_single_scan_stream_lod" : "virtual_shadow_map_gpu_shadow_lod";
+        type = RHITestType::Rendering;
+    }
 
     RHITestResult run(RHITestContext& context) override
     {
-        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapGPUShadowLOD");
+        const auto directory = std::filesystem::absolute(context.outputDirectory /
+            (singleScanPair_ ? "VirtualShadowMapSingleScanStreamLOD" : "VirtualShadowMapGPUShadowLOD"));
         std::filesystem::create_directories(directory);
         Json report{{"passed",false},{"frames",Json::array()},{"streamWarmup",Json::array()}};
         bench::ValidationRecorder validation;
@@ -1206,7 +1211,10 @@ public:
                         {"cancel",cancel},{"freeze",freeze},{"disabled",disabled},{"forceAll",forceAll},
                         {"stage","Begin"},{"sourceReadyBefore",runtime ? runtime->sceneReady() : true}};
                     gpu.begin();
-                    if (runtime) {
+                    // In the comparison the second arm owns separate VSM history and
+                    // feedback, but reads exactly the same published stream page table.
+                    const bool repeatPublication = singleScanPair_ && arm == 1;
+                    if (runtime && !repeatPublication) {
                         report["activeRecord"]["stage"] = "PublishStream";
                         check(runtime->syncRuntimeScene(scene, log), "GPU LOD sync stream");
                         check(streamer->beginFrame(gpu.frame), "GPU LOD stream frame");
@@ -1229,8 +1237,8 @@ public:
                             report["activeRecord"]["residencyBeforeShadow"] = residencyQueueCounts();
                             gpu.begin();
                         }
-                        check(runtime->cmdPrepareShadowGeometry(*gpu.commands), "GPU LOD shadow geometry access");
                     }
+                    if (runtime) { check(runtime->cmdPrepareShadowGeometry(*gpu.commands), "GPU LOD shadow geometry access"); }
                     report["activeRecord"]["stage"] = "PrepareShadowCandidates";
                     auto stream = runtime ? runtime->shadowGeometryResources() : MeshletStreamShadowGeometryView{};
                     stream.owner = runtime;
@@ -1286,7 +1294,8 @@ public:
                     }
                     auto frameSettings = settings;
                     frameSettings.shadowLODErrorTexels = threshold; frameSettings.shadowLOD = !disabled;
-                    frameSettings.batchBuildRaster = arm != 1; frameSettings.forceRedraw = arm == 2 || forceAll;
+                    frameSettings.batchBuildRaster = singleScanPair_ || arm != 1; frameSettings.forceRedraw = arm == 2 || forceAll;
+                    if (singleScanPair_) { frameSettings.singleScanStreamLOD = arm == 1; }
                     const auto view = camera.constants(gpu.index, kWidth, kHeight, kWidth, kHeight);
                     report["activeRecord"]["stage"] = "RecordShadowViews";
                     auto results = VirtualShadowMaps::recordShared(pools[arm], device, *gpu.commands, **depthView, view, requests,
@@ -1377,8 +1386,8 @@ public:
                         if (!disabled) { verifyGPUViewLOD(capture, threshold, settings.shadowBias * .5f, settings.pageSize, streamed, !freeze); }
                     }
                     if (runtime) {
-                        if (!cancel) { streamer->endFrame(); }
-                        runtime->prepareMaintenance();
+                        if (!cancel && !repeatPublication) { streamer->endFrame(); }
+                        if (!singleScanPair_ || repeatPublication) { runtime->prepareMaintenance(); }
                         report["activeRecord"]["sourceReadyAfter"] = runtime->sceneReady();
                         if (cancel) {
                             check(runtime->sceneReady(), "Cancelling shadow-only GPU feedback invalidated its committed stream source");
@@ -1391,6 +1400,44 @@ public:
                     report["activeRecord"]["stage"] = "Complete";
                     return capture;
                 };
+                if (singleScanPair_) {
+                    const auto compareSelection = [&](const char* phase, bool freeze, float threshold, bool cold) {
+                        validation.phase(std::string(streamed ? "Stream-" : "Resident-") + phase);
+                        const auto baseline = record(0, threshold, false, freeze);
+                        const auto candidate = record(1, threshold, false, freeze);
+                        uint64_t selectedBytes = 0, changedBytes = 0, statisticsBytes = 0, changed = 0, selected = 0;
+                        for (uint32_t face = 0; face < lights.size(); ++face) {
+                            const auto& a = baseline.faces.at(face);
+                            const auto& b = candidate.faces.at(face);
+                            check(!a.selected.empty() && a.selected == b.selected, "Single scan changed per-view cluster selection");
+                            check(!a.changed.empty() && a.changed == b.changed, "Single scan changed per-view caster invalidation");
+                            check(!a.lod.empty() && a.lod == b.lod, "Single scan changed per-view 32-word LOD statistics");
+                            selectedBytes += a.selected.size() * sizeof(uint32_t);
+                            changedBytes += a.changed.size() * sizeof(uint32_t);
+                            statisticsBytes += a.lod.size() * sizeof(a.lod.front());
+                            changed += std::ranges::count(a.changed, 1u);
+                            selected += std::ranges::count(a.selected, 1u);
+                        }
+                        check(selected && (!cold || changed > 0), "Single scan cold/selected witness is missing");
+                        if (std::string_view(phase) == "Warm") { check(changed == 0, "Stable selection changed in warm frame"); }
+                        const auto requested = std::ranges::count(baseline.pageRequests, 1u);
+                        if (streamed) {
+                            check(!baseline.pageRequests.empty() && baseline.pageRequests == candidate.pageRequests &&
+                                baseline.pageTable == candidate.pageTable, "Single scan feedback or streamed A/B publication differs");
+                            check(freeze ? requested == 0 : requested > 0, "Missing disabled/enabled request witness");
+                        }
+                        report["frames"].push_back({{"phase",phase},{"streamed",streamed},{"requestsEnabled",streamed && !freeze},
+                            {"selectedBytes",selectedBytes},{"changedBytes",changedBytes},{"statisticsBytes",statisticsBytes},
+                            {"pageRequestBytes",baseline.pageRequests.size() * sizeof(uint32_t)},{"requestedPages",requested},
+                            {"changedCastersAcrossViews",changed},{"selectedClustersAcrossViews",selected}});
+                        save();
+                    };
+                    compareSelection("Cold", true, 0.f, true);
+                    compareSelection("Warm", true, 0.f, false);
+                    compareSelection("Requests", false, 0.f, false);
+                    compareSelection("Adaptive", false, 1.f, false);
+                    continue;
+                }
                 if (runtime) {
                     auto frozen = record(0, 0, false, true);
                     uint64_t blocked = 0;
@@ -1580,14 +1627,24 @@ public:
             }
             report["validation"] = validation.snapshot(); check(!validation.failed(), "GPU LOD Vulkan validation error");
             report["passed"] = true; save();
+            if (singleScanPair_) { return RHITestResult::pass("Streamed and resident LOD selection, changes, all statistics and feedback match both scans"); }
             return RHITestResult::pass("Per-view GPU Bunny cuts match flat DAG oracle across clipmaps/lights/faces, batch/serial/forced depth, cache cancellation and offscreen stream convergence");
         } catch (const std::exception& error) {
             report["error"] = error.what(); report["validation"] = validation.snapshot(); save(); return RHITestResult::fail(error.what());
         }
     }
+private:
+    bool singleScanPair_ = false;
+};
+
+class VirtualShadowMapSingleScanStreamLODTest final : public VirtualShadowMapGPUShadowLODTest
+{
+public:
+    VirtualShadowMapSingleScanStreamLODTest() : VirtualShadowMapGPUShadowLODTest(true) {}
 };
 
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapGPUShadowLODTest);
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapSingleScanStreamLODTest);
 
 } // namespace
 } // namespace metallic::tests

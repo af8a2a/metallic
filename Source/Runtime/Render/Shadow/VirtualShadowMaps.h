@@ -99,6 +99,7 @@ struct VirtualShadowMapSettings
     bool packedCoarseRaster = false;
     bool coarseInteriorClip = true;
     bool fineTicketLOD = false;
+    bool singleScanStreamLOD = false;
     bool clusterHybridRaster = false; // Route eligible fine cluster/page work to software depth rasterization.
     bool twoPassHZB = false; // Defer history-occluded fine tickets and retest after the main raster.
     bool hierarchyHZB = false; // Defer directional instance subtrees before fine-page Build.

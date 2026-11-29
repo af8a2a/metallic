@@ -4,6 +4,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_GPU_LOD
 #define VSM_GPU_LOD 0
 #endif
+#ifndef VSM_SINGLE_SCAN_STREAM_LOD
+#define VSM_SINGLE_SCAN_STREAM_LOD 0
+#endif
 
 static const float kVSMLargestError = 3.402823466e38;
 
@@ -160,7 +163,14 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
             states[stateBase + index] = active ? 3u : 1u;
         }
     }
+#if VSM_SINGLE_SCAN_STREAM_LOD
+    // The streamed cut is final for each cluster. Publish it and accumulate
+    // changes, statistics and page requests in the same traversal.
+    bool differs = context.previousValid == 0u;
+    uint selectedCount = 0u, selectedSlots = 0u;
+#else
     bool finest = resident;
+#endif
     for (uint local = 0u; local < instance.clusterCount; ++local) {
         uint index = instance.clusterOffset + local;
         VirtualShadowMapLODClusterGPU cluster = clusters[index];
@@ -173,6 +183,7 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
             }
         }
         selected[selectedBase + index] = active ? 1u : 0u;
+#if !VSM_SINGLE_SCAN_STREAM_LOD
         if (active && cluster.level != 0u) { finest = false; }
     }
     // The authored prefix preserves original winding/order and tessellation
@@ -185,6 +196,7 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
         VirtualShadowMapLODClusterGPU cluster = clusters[index];
         if (useBase) { selected[selectedBase + index] = local < instance.baseClusterCount ? 1u : 0u; }
         uint active = selected[selectedBase + index];
+#endif
         if (context.previousValid != 0u) {
             StructuredBuffer<uint> previous = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.previous));
             differs = differs || active != previous[selectedBase + index];
