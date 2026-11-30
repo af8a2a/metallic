@@ -547,6 +547,7 @@ struct DeviceCapabilities {
     uint32_t subPixelPrecisionBits = 0;
     bool shaderIntegerDotProduct = false;
     bool shaderImageGatherExtended = false;
+    bool shaderClipDistance = false;
     bool cooperativeVector = false;
     bool timestampQueries = false;
     double timestampPeriodNanoseconds = 0.0;

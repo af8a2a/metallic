@@ -901,6 +901,18 @@ public:
                 }
                 output["coarseRasterTiming"] = shadows->runtimeProperties.value("benchmarkCoarseRasterTiming",
                     shadows->properties.value("benchmarkCoarseRasterTiming", false));
+                // Explicit scalar Shadows overrides keep built-in sample graphs for timing arms.
+                if (const auto overrides = spec.find("shadowProperties"); overrides != spec.end()) {
+                    requireAcceptance(overrides->is_object(), "shadowProperties must be an object");
+                    auto properties = shadows->properties;
+                    for (const auto& [key, value] : overrides->items()) {
+                        requireAcceptance(value.is_boolean() || value.is_number(), "shadowProperties values must be scalar: " + key);
+                        properties[key] = value;
+                    }
+                    graph.setNodeProperties(shadows->id, std::move(properties));
+                    shadows = graph.findNode("Shadows");
+                    output["shadowPropertyOverrides"] = *overrides;
+                }
                 if (spec.value("shadowWorkDiagnostics", false)) {
                     requireAcceptance(diagnostic, "Shadow work counters require diagnostic mode");
                     auto properties = shadows->properties;

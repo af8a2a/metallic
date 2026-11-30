@@ -48,6 +48,7 @@ VirtualShadowMapSettings shadowSettings(const RenderGraphProperties& properties)
     settings.compactBuild = boolProperty(&properties, "benchmarkCompactBuild", settings.compactBuild);
     settings.clusterPageRaster = boolProperty(&properties, "benchmarkClusterPageRaster", settings.clusterPageRaster);
     settings.packedRasterWork = boolProperty(&properties, "packedRasterWork", settings.packedRasterWork);
+    settings.packedHardwareClip = boolProperty(&properties, "benchmarkPackedHardwareClip", settings.packedHardwareClip);
     settings.coarseTicketLOD = boolProperty(&properties, "benchmarkCoarseTicketLOD", settings.coarseTicketLOD);
     settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
     settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);

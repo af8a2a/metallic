@@ -4122,6 +4122,16 @@ public:
             require(graph.setNodeRuntimeProperty(packedId, "packedCoarseRaster", true), "Enable Lights pass coarse packing");
             renderPhase("PackedCoarseAndFine", ticketCount);
             capture("PackedCoarseAndFine", ticketCount, true, true);
+            // Packed directional raster defaults to hardware clip distances when
+            // supported; also exercise the software page-clipping fallback.
+            if (preview.subsystemHost()->device()->capabilities().shaderClipDistance) {
+                report["hardwareClipDefault"] = true;
+                require(graph.setNodeRuntimeProperty(packedId, "benchmarkPackedHardwareClip", false), "Disable packed hardware clip");
+                renderPhase("PackedSoftwareClipFallback", ticketCount);
+                capture("PackedSoftwareClipFallback", ticketCount, true, true);
+            } else {
+                report["hardwareClipDefault"] = "skipped: shaderClipDistance unavailable";
+            }
             report["validation"] = validation.snapshot();
             require(!validation.failed(), "Packed raster work Vulkan validation error");
             report["passed"] = true;

@@ -32,6 +32,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_FINE_TICKET_LOD
 #define VSM_FINE_TICKET_LOD 0
 #endif
+#ifndef VSM_PACKED_HARDWARE_CLIP
+#define VSM_PACKED_HARDWARE_CLIP 0
+#endif
 
 #if VSM_SHARED_PHYSICAL_POOL
 struct ShadowAtlasPrimitive
@@ -197,7 +200,7 @@ static const uint kVSMHardwareOnlyPolygon = 0xffffffffu;
 // canonical page coordinates, including for alpha-masked materials.
 uint vsmRasterPolygon(uint triangleIndex, uint virtualPage, ShadowPush push, bool skipInteriorClip,
     out ShadowClipVertex polygon[9], out uint material, out uint physicalPage, out float4 bounds,
-    bool softwareOnly = false)
+    bool softwareOnly = false, bool hardwareClip = false)
 {
     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
@@ -288,7 +291,8 @@ uint vsmRasterPolygon(uint triangleIndex, uint virtualPage, ShadowPush push, boo
 #if VSM_PACKED_COARSE_RASTER && VSM_WORKLOAD_DIAGNOSTICS
         vsmWorkAdd(push, inside ? kVSMWorkRasterCoarseInteriorTriangles : kVSMWorkRasterCoarseClipFallbackTriangles, 1u);
 #endif
-        uint count = inside ? 3u : vsmClipProjection(polygon, bounds, projection.metric.w > 0.5);
+        // Hardware clip distances bound the original triangle to the page instead.
+        uint count = inside || hardwareClip ? 3u : vsmClipProjection(polygon, bounds, projection.metric.w > 0.5);
         return count >= 3u ? count : 0u;
     }
     return 0u;
@@ -304,6 +308,34 @@ ShadowRasterVertex vsmRasterVertex(ShadowClipVertex vertex, float4 bounds, uint 
     result.materialIndex = material;
     return result;
 }
+
+#if VSM_PACKED_HARDWARE_CLIP
+// Directional packed raster: the unclipped triangle is placed with the same
+// atlas mapping and four clip distances use the software clipper's half-plane
+// distances, so the rasterized region stays inside the physical page.
+struct ShadowRasterClipVertex
+{
+    float4 position : SV_Position;
+    [vk::location(0)] float2 uv : TEXCOORD0;
+    [vk::location(1)] nointerpolation uint materialIndex : TEXCOORD1;
+    float clipDistance[4] : SV_ClipDistance;
+};
+
+ShadowRasterClipVertex vsmRasterClipVertex(ShadowClipVertex vertex, float4 bounds, uint physicalPage, uint material, ShadowPush push)
+{
+    float4 clip = vertex.position;
+    float2 pagePosition = (clip.xy / clip.w - bounds.xy) / (bounds.zw - bounds.xy);
+    ShadowRasterClipVertex result;
+    result.position = float4(vsmAtlasPosition(pagePosition, physicalPage, push) * clip.w, clip.z, clip.w);
+    result.uv = vertex.uv;
+    result.materialIndex = material;
+    result.clipDistance[0] = clip.x - bounds.x * clip.w;
+    result.clipDistance[1] = bounds.z * clip.w - clip.x;
+    result.clipDistance[2] = clip.y - bounds.y * clip.w;
+    result.clipDistance[3] = bounds.w * clip.w - clip.y;
+    return result;
+}
+#endif
 
 void vsmRecordRasterOutput(ShadowPush push, uint triangleCount)
 {
@@ -379,7 +411,18 @@ void vsmRasterMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
 
 #if VSM_CLUSTER_PAGE_RASTER || VSM_PACKED_COARSE_RASTER
 // A packed ticket covers one nonempty 16-slot range. Six clip planes can
-// expand each source triangle to nine vertices.
+// expand each source triangle to nine vertices. With hardware clip distances
+// every triangle keeps its three vertices, shrinking the declared outputs
+// (and the per-group mesh output allocation) from 144/112 to 48/16.
+#if VSM_PACKED_HARDWARE_CLIP
+static const uint kVSMPackedMaxVertices = 48u;
+static const uint kVSMPackedMaxTriangles = 16u;
+typedef ShadowRasterClipVertex VSMPackedRasterVertex;
+#else
+static const uint kVSMPackedMaxVertices = 144u;
+static const uint kVSMPackedMaxTriangles = 112u;
+typedef ShadowRasterVertex VSMPackedRasterVertex;
+#endif
 groupshared uint g_vsmPackedOffsets[17];
 
 [shader("mesh")]
@@ -389,9 +432,9 @@ void vsmRasterPackedMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
 #if VSM_BATCHED_BUILD_RASTER
     uint drawIndex : SV_DrawIndex,
 #endif
-    out vertices ShadowRasterVertex vertices[144], out indices uint3 triangles[112],
+    out vertices VSMPackedRasterVertex vertices[kVSMPackedMaxVertices], out indices uint3 triangles[kVSMPackedMaxTriangles],
 #if VSM_SHARED_PHYSICAL_POOL
-    out primitives ShadowAtlasPrimitive primitives[112],
+    out primitives ShadowAtlasPrimitive primitives[kVSMPackedMaxTriangles],
 #endif
 #if VSM_BATCHED_BUILD_RASTER
     uniform ShadowPush batchPush)
@@ -457,7 +500,7 @@ void vsmRasterPackedMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
     if (lane < 16u) {
         if (active) {
             vertexCount = vsmRasterPolygon(firstTriangle + lane, virtualPage, push, skipInteriorClip,
-                polygon, material, physicalPage, bounds);
+                polygon, material, physicalPage, bounds, false, VSM_PACKED_HARDWARE_CLIP != 0);
         }
         // A packed sum gives both output offsets; max total 144 cannot carry.
         g_vsmPackedOffsets[lane] = vertexCount | (uint(max(int(vertexCount) - 2, 0)) << 16u);
@@ -481,7 +524,11 @@ void vsmRasterPackedMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
         uint offsets = g_vsmPackedOffsets[lane];
         uint firstVertex = offsets & 0xffffu;
         for (uint i = 0u; i < vertexCount; ++i) {
+#if VSM_PACKED_HARDWARE_CLIP
+            vertices[firstVertex + i] = vsmRasterClipVertex(polygon[i], bounds, physicalPage, material, push);
+#else
             vertices[firstVertex + i] = vsmRasterVertex(polygon[i], bounds, physicalPage, material, push);
+#endif
         }
         for (uint i = 2u; i < vertexCount; ++i) {
             triangles[(offsets >> 16u) + i - 2u] = uint3(firstVertex, firstVertex + i - 1u, firstVertex + i);

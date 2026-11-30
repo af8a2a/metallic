@@ -242,6 +242,10 @@ MT_VK_FEATURE(shaderImageGatherExtended, true, false,
     probe.features.features.shaderImageGatherExtended == VK_TRUE, 0,
     features.features.shaderImageGatherExtended = selection.shaderImageGatherExtended;, caps.shaderImageGatherExtended = shaderImageGatherExtended;)
 
+MT_VK_FEATURE(shaderClipDistance, true, false,
+    probe.features.features.shaderClipDistance == VK_TRUE, 0,
+    features.features.shaderClipDistance = selection.shaderClipDistance;, caps.shaderClipDistance = shaderClipDistance;)
+
 MT_VK_FEATURE(uniformBufferStandardLayout, true, false,
     probe.vulkan12Features.uniformBufferStandardLayout == VK_TRUE, 0,
     vulkan12Features.uniformBufferStandardLayout = selection.uniformBufferStandardLayout;, )

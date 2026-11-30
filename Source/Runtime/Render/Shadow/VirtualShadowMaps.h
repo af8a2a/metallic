@@ -100,6 +100,7 @@ struct VirtualShadowMapSettings
     bool coarseInteriorClip = true;
     bool coarseTicketLOD = false;
     bool fineTicketLOD = false;
+    bool packedHardwareClip = true; // Directional packed raster: hardware clip distances, 48/16 mesh outputs.
     bool singleScanStreamLOD = true;
     bool directBuildGroupLOD = true;
     bool clusterHybridRaster = false; // Route eligible fine cluster/page work to software depth rasterization.

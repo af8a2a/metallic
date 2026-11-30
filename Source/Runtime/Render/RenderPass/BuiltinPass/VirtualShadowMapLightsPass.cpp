@@ -216,6 +216,7 @@ public:
             runtimeBoolSetting("clusterHybridRaster", "Hybrid Shadow Cluster Raster", false),
             runtimeBoolSetting("packedRasterWork", "Pack Hardware Shadow Raster Work", false),
             runtimeBoolSetting("packedCoarseRaster", "Pack Coarse Shadow Raster Work", false),
+            runtimeBoolSetting("benchmarkPackedHardwareClip", "Packed Raster Hardware Clip (48/16 Outputs)", VirtualShadowMapSettings{}.packedHardwareClip),
             runtimeBoolSetting("twoPassHZB", "Two-Pass Shadow HZB", false),
             runtimeBoolSetting("hierarchyHZB", "Two-Pass Shadow Caster Hierarchy HZB", false),
             runtimeIntSetting("pageSize", "Page Size", 128, 16, 128),
@@ -436,6 +437,7 @@ public:
         settings.coarseInteriorClip = boolProperty(&properties, "benchmarkCoarseInteriorClip", settings.coarseInteriorClip);
         settings.coarseTicketLOD = boolProperty(&properties, "benchmarkCoarseTicketLOD", settings.coarseTicketLOD);
         settings.fineTicketLOD = boolProperty(&properties, "benchmarkFineTicketLOD", settings.fineTicketLOD);
+        settings.packedHardwareClip = boolProperty(&properties, "benchmarkPackedHardwareClip", settings.packedHardwareClip);
         settings.singleScanStreamLOD = boolProperty(&properties, "benchmarkSingleScanStreamLOD", settings.singleScanStreamLOD);
         settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
