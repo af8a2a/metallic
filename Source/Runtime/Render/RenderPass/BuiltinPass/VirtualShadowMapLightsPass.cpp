@@ -200,6 +200,7 @@ public:
             runtimeBoolSetting("shadowLODSmartBias", "Shadow LOD Screen Depth Bias", false),
             runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length", .015f, 0, 1),
             runtimeFloatSetting("shadowLODErrorTexels", "Shadow LOD Error (texels)", 1, 0, 16),
+            runtimeFloatSetting("shadowLODWorldErrorTexels", "Directional Coarse LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels, 0, 16),
             runtimeBoolSetting("forceRedraw", "Force Shadow Redraw", false),
             runtimeIntSetting("physicalPageBudget", "Total Physical Page Budget", 256, 0, 262144),
             runtimeBoolSetting("demandDrivenBudget", "Distribute Pages by Receiver Demand", true),
@@ -399,6 +400,7 @@ public:
         settings.framesStaticThreshold = properties.value("framesStaticThreshold", settings.framesStaticThreshold);
         settings.shadowLOD = boolProperty(&properties, "shadowLOD", settings.shadowLOD);
         settings.shadowLODErrorTexels = properties.value("shadowLODErrorTexels", settings.shadowLODErrorTexels);
+        settings.shadowLODWorldErrorTexels = properties.value("shadowLODWorldErrorTexels", settings.shadowLODWorldErrorTexels);
         settings.shadowLODSmartBias = boolProperty(&properties, "shadowLODSmartBias", settings.shadowLODSmartBias);
         settings.shadowLODScreenRayLength = properties.value("shadowLODScreenRayLength", settings.shadowLODScreenRayLength);
         VirtualShadowMapReceiverResources receiver{};
@@ -430,8 +432,10 @@ public:
         settings.packedRasterWork = boolProperty(&properties, "packedRasterWork", settings.packedRasterWork);
         settings.packedCoarseRaster = boolProperty(&properties, "packedCoarseRaster", settings.packedCoarseRaster);
         settings.coarseInteriorClip = boolProperty(&properties, "benchmarkCoarseInteriorClip", settings.coarseInteriorClip);
+        settings.coarseTicketLOD = boolProperty(&properties, "benchmarkCoarseTicketLOD", settings.coarseTicketLOD);
         settings.fineTicketLOD = boolProperty(&properties, "benchmarkFineTicketLOD", settings.fineTicketLOD);
         settings.singleScanStreamLOD = boolProperty(&properties, "benchmarkSingleScanStreamLOD", settings.singleScanStreamLOD);
+        settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
         settings.instanceBuild = boolProperty(&properties, "benchmarkInstanceBuild", settings.instanceBuild);
         settings.enabled = boolProperty(&properties, "enabled", true) && !boolProperty(&properties, "debugDisableShadows", false);
@@ -1162,6 +1166,14 @@ public:
                     DebugResourceBinding{.id = context.passName() + ".comparisonLODStatistics", .buffer = face.lodStatistics,
                         .state = ResourceState::ShaderRead, .size = views * kVirtualShadowMapLODStatisticsWords * sizeof(uint32_t)}};
                 context.debugCheckpoint("AfterPass", inputs);
+                if (face.packedFineWork && context.properties().value("benchmarkFineWorkInputs", false)) {
+                    const std::array fineInputs{
+                        DebugResourceBinding{.id = context.passName() + ".comparisonFineWork", .buffer = face.packedFineWork,
+                            .state = ResourceState::ShaderRead, .size = (uint64_t(face.packedFineWorkCapacity) + 1u) * 16u},
+                        DebugResourceBinding{.id = context.passName() + ".comparisonFineStats", .buffer = face.statistics,
+                            .state = ResourceState::ShaderRead, .size = kVirtualShadowMapFaceStatisticsSize}};
+                    context.debugCheckpoint("AfterPass", fineInputs);
+                }
             }
         }
         return {};

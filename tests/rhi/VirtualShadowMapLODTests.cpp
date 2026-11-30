@@ -998,8 +998,8 @@ Json saveGPUViewLODDepthComparison(const std::filesystem::path& directory, uint3
     return result;
 }
 
-void verifyGPUViewLOD(const GPUViewLODCapture& capture, float threshold, float worldError,
-    uint32_t pageSize, bool streamed, bool requestsEnabled)
+void verifyGPUViewLOD(const GPUViewLODCapture& capture, const VirtualShadowMapSettings& settings,
+    bool streamed, bool requestsEnabled)
 {
     const auto& metadata = capture.metadata;
     uint64_t slots = 0;
@@ -1024,8 +1024,13 @@ void verifyGPUViewLOD(const GPUViewLODCapture& capture, float threshold, float w
         check(face.selected.size() == metadata.clusters.size() * face.projections.size(), "GPU selected mask dimensions");
         for (uint32_t view = 0; view < face.projections.size(); ++view) {
             const auto& projection = face.projections[view];
+            const uint32_t resolution = projection.page[1] * settings.pageSize;
             const VirtualShadowMapLODProjection metric{projection.rowX, projection.rowY, projection.rowW,
-                projection.page[1] * pageSize, projection.originNear[3]};
+                resolution, projection.originNear[3]};
+            const bool directionalCoarse = projection.metric[3] == 0.f && view + 1 == face.projections.size();
+            const float texelWorldSize = directionalCoarse ? 2.f * projection.metric[0] / float(resolution) : 0.f;
+            const float worldError = std::max(.5f * settings.shadowBias, settings.shadowLODWorldErrorTexels * texelWorldSize);
+            const float threshold = settings.shadowLODErrorTexels;
             std::vector<uint32_t> expected(metadata.clusters.size());
             for (const auto& instance : metadata.instances) {
                 const bool resident = (instance.flags & kVirtualShadowMapLODInstanceResident) != 0;
@@ -1295,7 +1300,7 @@ public:
                     auto frameSettings = settings;
                     frameSettings.shadowLODErrorTexels = threshold; frameSettings.shadowLOD = !disabled;
                     frameSettings.batchBuildRaster = singleScanPair_ || arm != 1; frameSettings.forceRedraw = arm == 2 || forceAll;
-                    if (singleScanPair_) { frameSettings.singleScanStreamLOD = arm == 1; }
+                    if (singleScanPair_ && arm == 0) { frameSettings.singleScanStreamLOD = false; }
                     const auto view = camera.constants(gpu.index, kWidth, kHeight, kWidth, kHeight);
                     report["activeRecord"]["stage"] = "RecordShadowViews";
                     auto results = VirtualShadowMaps::recordShared(pools[arm], device, *gpu.commands, **depthView, view, requests,
@@ -1383,7 +1388,7 @@ public:
                             image.visibility.assign(visibility.begin() + uint64_t(face) * kPixels, visibility.begin() + uint64_t(face + 1) * kPixels);
                         }
                         report["activeRecord"]["stage"] = "VerifyGPUSelection";
-                        if (!disabled) { verifyGPUViewLOD(capture, threshold, settings.shadowBias * .5f, settings.pageSize, streamed, !freeze); }
+                        if (!disabled) { verifyGPUViewLOD(capture, frameSettings, streamed, !freeze); }
                     }
                     if (runtime) {
                         if (!cancel && !repeatPublication) { streamer->endFrame(); }
@@ -1401,6 +1406,7 @@ public:
                     return capture;
                 };
                 if (singleScanPair_) {
+                    check(settings.singleScanStreamLOD, "Expected single-scan streamed LOD by default");
                     const auto compareSelection = [&](const char* phase, bool freeze, float threshold, bool cold) {
                         validation.phase(std::string(streamed ? "Stream-" : "Resident-") + phase);
                         const auto baseline = record(0, threshold, false, freeze);
@@ -1436,6 +1442,27 @@ public:
                     compareSelection("Warm", true, 0.f, false);
                     compareSelection("Requests", false, 0.f, false);
                     compareSelection("Adaptive", false, 1.f, false);
+                    // A fixed XY threshold and immutable publication isolate the
+                    // per-view depth-error budget from projected error and residency.
+                    const auto originalBias = settings.shadowBias;
+                    settings.shadowBias = .008f;
+                    settings.shadowLODWorldErrorTexels = 0.f;
+                    const auto strict = record(0, 1.f, false, true);
+                    settings.shadowLODWorldErrorTexels = .25f;
+                    const auto coarse = record(1, 1.f, false, true);
+                    const auto strictSun = std::span(strict.faces[0].selected);
+                    const auto coarseSun = std::span(coarse.faces[0].selected);
+                    const auto fineWords = (strict.faces[0].projections.size() - 1) * strict.metadata.clusters.size();
+                    check(std::ranges::equal(strictSun.first(fineWords), coarseSun.first(fineWords)),
+                        "Coarse texel budget changed a directional fine-view cut");
+                    check(streamed || !std::ranges::equal(strictSun.subspan(fineWords), coarseSun.subspan(fineWords)),
+                        "Coarse texel budget failed to change the resident directional fallback cut");
+                    for (size_t i = 1; i < lights.size(); ++i) {
+                        check(strict.faces[i].selected == coarse.faces[i].selected,
+                            "Coarse directional texel budget changed a local light cut");
+                    }
+                    settings.shadowBias = originalBias;
+                    settings.shadowLODWorldErrorTexels = VirtualShadowMapSettings{}.shadowLODWorldErrorTexels;
                     continue;
                 }
                 if (runtime) {

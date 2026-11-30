@@ -51,7 +51,8 @@ struct VirtualShadowMapLODContextGPU
     uint32_t groupStateCount, viewCount;
     float maxErrorTexels, maxWorldError;
     // The triangle map has one entry per 1 << triangleClusterShift padded slots.
-    uint32_t previousValid, requestsEnabled, triangleClusterShift, reserved1;
+    uint32_t previousValid, requestsEnabled, triangleClusterShift;
+    float worldErrorTexels;
 };
 
 // Instance flags: resident geometry and protected base geometry, respectively.

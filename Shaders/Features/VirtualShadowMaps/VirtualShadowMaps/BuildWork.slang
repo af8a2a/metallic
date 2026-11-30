@@ -23,6 +23,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_PACKED_RASTER_WORK
 #define VSM_PACKED_RASTER_WORK 0
 #endif
+#ifndef VSM_DIRECT_BUILD_GROUP_LOD
+#define VSM_DIRECT_BUILD_GROUP_LOD 0
+#endif
 #ifndef VSM_INSTANCE_BUILD
 #define VSM_INSTANCE_BUILD 0
 #endif
@@ -448,7 +451,12 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     for (uint level = 0u; level < push.clipmapCount; ++level) {
         if ((levelMask & (1u << level)) == 0u) { continue; }
         ShadowProjection projection = projections[level];
+#if VSM_DIRECT_BUILD_GROUP_LOD
+        // The 64 aligned slots share one streamed LOD selection, already tested in levelMask.
+        if (laneActive) {
+#else
         if (laneActive && vsmLODSelected(push, triangleIndex, level)) {
+#endif
             bool levelValid = true;
             float3 lo, hi;
 #if !VSM_DIRECTIONAL_BUILD

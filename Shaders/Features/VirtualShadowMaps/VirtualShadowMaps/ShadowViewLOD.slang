@@ -107,6 +107,9 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
             StructuredBuffer<uint> metrics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.metrics));
             StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
             ShadowProjection projection = projections[view];
+            float maxWorldError = projection.page.w != 0u
+                ? max(context.maxWorldError, context.worldErrorTexels * projection.metric.y)
+                : context.maxWorldError;
             float resolution = float(projection.page.y * push.pageSize);
             float scale = vsmLODWorldScale(instance);
             float pruneThreshold = context.maxErrorTexels - max(context.maxErrorTexels * 1e-4, 1e-5);
@@ -115,7 +118,7 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
                 VirtualShadowMapLODNodeGPU node = nodes[instance.nodeOffset + index];
                 ++nodeVisits;
                 float bound = vsmLODProjectedError(node.sphere, node.maxError, instance, scale, projection, resolution, true);
-                if (bound < pruneThreshold && (bound == 0.0 || node.maxError * scale <= context.maxWorldError)) {
+                if (bound < pruneThreshold && (bound == 0.0 || node.maxError * scale <= maxWorldError)) {
                     index = node.escapeIndex;
                     continue;
                 }
@@ -124,7 +127,7 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
                     VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + groupIndex];
                     ++metricTests;
                     float error = vsmLODProjectedError(current.sphere, current.error, instance, scale, projection, resolution, false);
-                    if (error > context.maxErrorTexels || (error > 0.0 && current.error * scale > context.maxWorldError)) {
+                    if (error > context.maxErrorTexels || (error > 0.0 && current.error * scale > maxWorldError)) {
                         states[stateBase + groupIndex] = 1u;
                     }
                 }

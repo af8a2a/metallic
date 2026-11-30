@@ -98,8 +98,10 @@ struct VirtualShadowMapSettings
     bool packedRasterWork = false; // Limit stored hardware cluster/page records instead of triangle/page pairs.
     bool packedCoarseRaster = false;
     bool coarseInteriorClip = true;
+    bool coarseTicketLOD = false;
     bool fineTicketLOD = false;
-    bool singleScanStreamLOD = false;
+    bool singleScanStreamLOD = true;
+    bool directBuildGroupLOD = true;
     bool clusterHybridRaster = false; // Route eligible fine cluster/page work to software depth rasterization.
     bool twoPassHZB = false; // Defer history-occluded fine tickets and retest after the main raster.
     bool hierarchyHZB = false; // Defer directional instance subtrees before fine-page Build.
@@ -107,6 +109,7 @@ struct VirtualShadowMapSettings
     bool dirtyPageHierarchy = false; // Experimental bounds/HMip cluster rejection; triangle tests remain exact.
     bool shadowLOD = false; // GPU hierarchy cuts for each face's clipmap/mip and coarse view.
     float shadowLODErrorTexels = 1.0f; // Zero requests the finest available complete cut.
+    float shadowLODWorldErrorTexels = 0.0f; // Directional coarse fallback depth-error allowance in texels, with a half-bias floor.
     bool shadowLODSmartBias = false; // Hard directional shadows: screen-depth constrained receiver bias.
     float shadowLODScreenRayLength = 0.015f; // Fraction of vertical view extent at the receiver.
     uint32_t pageSize = 128;
@@ -161,6 +164,8 @@ struct VirtualShadowMapResult
     Buffer* lodChanges = nullptr; // View-major uint[instanceCount], compared with the committed cut.
     uint32_t lodClusterCount = 0;
     uint32_t lodInstanceCount = 0;
+    Buffer* packedFineWork = nullptr; // Header followed by (first triangle, virtual page, low mask, high mask).
+    uint32_t packedFineWorkCapacity = 0;
 };
 
 // Demand before physical-page admission, including each face's coarse page.

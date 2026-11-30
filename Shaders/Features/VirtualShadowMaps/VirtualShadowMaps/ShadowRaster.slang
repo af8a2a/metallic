@@ -26,6 +26,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_COARSE_INTERIOR_CLIP
 #define VSM_COARSE_INTERIOR_CLIP 1
 #endif
+#ifndef VSM_COARSE_TICKET_LOD
+#define VSM_COARSE_TICKET_LOD 0
+#endif
 #ifndef VSM_FINE_TICKET_LOD
 #define VSM_FINE_TICKET_LOD 0
 #endif
@@ -228,10 +231,11 @@ uint vsmRasterPolygon(uint triangleIndex, uint virtualPage, ShadowPush push, boo
             layerPageActive = (mask & (1u << (triangleIndex & 31u))) != 0u;
         }
     }
-    // Fine Build sets each ticket bit only after testing that slot against
-    // this page's LOD view. Its selection buffer is immutable through raster.
+    // Fine tickets carry selected slot masks. A streamed coarse ticket was
+    // selected for the coarse view and its aligned 16 slots share one LOD.
+    // Both consume the same selection buffer from enqueue through raster.
     if (layerPageActive &&
-#if !VSM_FINE_TICKET_LOD
+#if !VSM_FINE_TICKET_LOD && !VSM_COARSE_TICKET_LOD
         vsmLODSelected(push, triangleIndex, pages[virtualPage].z) &&
 #endif
         loadVirtualShadowMapTriangle(push.geometry, triangleIndex, triangle)) {

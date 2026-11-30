@@ -37,6 +37,7 @@ VirtualShadowMapSettings shadowSettings(const RenderGraphProperties& properties)
     settings.framesStaticThreshold = properties.value("framesStaticThreshold", settings.framesStaticThreshold);
     settings.shadowLOD = boolProperty(&properties, "shadowLOD", settings.shadowLOD);
     settings.shadowLODErrorTexels = properties.value("shadowLODErrorTexels", settings.shadowLODErrorTexels);
+    settings.shadowLODWorldErrorTexels = properties.value("shadowLODWorldErrorTexels", settings.shadowLODWorldErrorTexels);
     settings.shadowLODSmartBias = boolProperty(&properties, "shadowLODSmartBias", settings.shadowLODSmartBias);
     settings.shadowLODScreenRayLength = properties.value("shadowLODScreenRayLength", settings.shadowLODScreenRayLength);
     settings.forceRedraw = boolProperty(&properties, "forceRedraw", false);
@@ -46,6 +47,8 @@ VirtualShadowMapSettings shadowSettings(const RenderGraphProperties& properties)
     settings.compactBuild = boolProperty(&properties, "benchmarkCompactBuild", settings.compactBuild);
     settings.clusterPageRaster = boolProperty(&properties, "benchmarkClusterPageRaster", settings.clusterPageRaster);
     settings.packedRasterWork = boolProperty(&properties, "packedRasterWork", settings.packedRasterWork);
+    settings.coarseTicketLOD = boolProperty(&properties, "benchmarkCoarseTicketLOD", settings.coarseTicketLOD);
+    settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
     settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
     settings.instanceBuild = boolProperty(&properties, "benchmarkInstanceBuild", settings.instanceBuild);
     settings.enabled = boolProperty(&properties, "enabled", true) &&
@@ -189,6 +192,7 @@ public:
             runtimeBoolSetting("shadowLODSmartBias", "Shadow LOD Screen Depth Bias", false),
             runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length", .015f, 0, 1),
             runtimeFloatSetting("shadowLODErrorTexels", "Shadow LOD Error (texels)", 1, 0, 16),
+            runtimeFloatSetting("shadowLODWorldErrorTexels", "Directional Coarse LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels, 0, 16),
             runtimeBoolSetting("forceRedraw", "Force Shadow Redraw", false),
             runtimeIntSetting("pageSize", "Page Size (px, power of two)", 128, 16, 128),
             runtimeIntSetting("virtualPagesPerAxis", "Virtual Pages per Axis", 16, 1, 128),

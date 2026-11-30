@@ -9,6 +9,8 @@
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLights.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapLODInterop.h"
+#include "Runtime/Render/Shadow/VirtualShadowMaps.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapProjectionGrid.h"
@@ -89,6 +91,8 @@ public:
     bool captureDepthAtlas = false;
     bool compareShadowPasses = false;
     bool compareSingleScanLOD = false;
+    bool compareDirectBuildLOD = false;
+    bool compareWorldError = false;
     bool captureHDR = false;
     bool captureStreamingEvidence = false;
     bool captureReceiverCoverage = false;
@@ -128,8 +132,9 @@ public:
                 binding.id == "Shadows.budgetDiagnostics" || binding.id == "Shadows.resolutionDiagnostics" ||
                 binding.id == "Shadows.lodStatistics" || (capturePair &&
                     (binding.id.ends_with(".comparisonPages") || binding.id.ends_with(".comparisonLOD") ||
-                     (compareSingleScanLOD && (binding.id.ends_with(".comparisonLODChanges") ||
-                        binding.id.ends_with(".comparisonLODStatistics"))))) ||
+                     (compareDirectBuildLOD && (binding.id.ends_with(".comparisonFineWork") || binding.id.ends_with(".comparisonFineStats"))) ||
+                     (compareSingleScanLOD && binding.id.ends_with(".comparisonLODChanges")) ||
+                     ((compareSingleScanLOD || compareWorldError) && binding.id.ends_with(".comparisonLODStatistics")))) ||
                 (captureCacheDiagnostics && binding.id == "Shadows.cacheDiagnostics") ||
                 (collectGPUWork && (binding.id == "Shadows.workload" || binding.id == "Shadows.buildDiagnostics" ||
                     binding.id == "Shadows.projectionGridDiagnostics"));
@@ -370,6 +375,62 @@ public:
         for (size_t i = 0; i < baseline.size(); ++i) { differences += baseline[i] != candidate[i]; }
         return {{"bytes", baseline.size()}, {"differingBytes", differences}, {"baselineSHA256", hashBytes(baseline)},
             {"candidateSHA256", hashBytes(candidate)}};
+    }
+    Json saveWorldErrorViews(const std::filesystem::path& directory, const std::string& stem)
+    {
+        Json result;
+        for (const std::string pass : {"Shadows", "ShadowsReference"}) {
+            const auto pages = read(pass + ".comparisonPages");
+            const auto filename = stem + "-" + pass + "-pages.bin";
+            std::ofstream file(directory / filename, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(pages.data()), std::streamsize(pages.size()));
+            file.close();
+            requireAcceptance(file.good(), "Write per-view LOD page table: " + filename);
+            result[pass] = {{"pages", {{"file", filename}, {"rawSha256", hashBytes(pages)}, {"byteLength", pages.size()}}},
+                {"lodStatistics", readElements<std::array<uint32_t, kVirtualShadowMapLODStatisticsWords>>(pass + ".comparisonLODStatistics")}};
+        }
+        return result;
+    }
+    Json compareFineWork()
+    {
+        using Ticket = std::array<uint32_t, 4>;
+        Json result;
+        const auto readTickets = [&](const std::string& pass, const char* arm) {
+            auto tickets = readElements<Ticket>(pass + ".comparisonFineWork");
+            const auto stats = readElements<uint32_t>(pass + ".comparisonFineStats");
+            requireAcceptance(!tickets.empty() && stats.size() == 32, "Invalid fine work layout");
+            const uint32_t count = tickets.front()[0];
+            requireAcceptance(count < tickets.size() && stats[5] == 0, "Packed work exceeded the fine ticket budget");
+            tickets.resize(size_t(count) + 1u);
+            // GPU reservations can reorder tickets or split masks. Recombine by
+            // aligned triangle base and virtual page, preserving every lane.
+            std::sort(tickets.begin() + 1, tickets.end());
+            size_t groups = 0;
+            uint64_t pairs = 0;
+            for (size_t i = 1; i < tickets.size(); ++i) {
+                const auto ticket = tickets[i];
+                requireAcceptance((ticket[0] & 63u) == 0 && (ticket[2] | ticket[3]) != 0, "Invalid fine ticket mask");
+                pairs += std::popcount(ticket[2]) + std::popcount(ticket[3]);
+                if (groups && tickets[groups - 1][0] == ticket[0] && tickets[groups - 1][1] == ticket[1]) {
+                    auto& tail = tickets[groups - 1];
+                    requireAcceptance(((tail[2] & ticket[2]) | (tail[3] & ticket[3])) == 0, "Duplicate fine triangle/page");
+                    tail[2] |= ticket[2]; tail[3] |= ticket[3];
+                } else {
+                    tickets[groups++] = ticket;
+                }
+            }
+            tickets.resize(groups);
+            requireAcceptance(pairs == stats[3] && pairs == stats[4], "Fine ticket masks disagree with triangle/page counters");
+            result[arm] = {{"tickets", count}, {"trianglePagePairs", pairs}, {"groups", groups}, {"dropped", stats[5]},
+                {"dirtyFinePages", stats[16]}};
+            return tickets;
+        };
+        const auto baseline = readTickets("ShadowsReference", "baseline");
+        const auto candidate = readTickets("Shadows", "candidate");
+        requireAcceptance(baseline == candidate && result["baseline"]["dirtyFinePages"] == result["candidate"]["dirtyFinePages"],
+            "Direct Build changed fine triangle/page coverage or dirty pages");
+        result["equal"] = true;
+        return result;
     }
 
     Json hdr()
@@ -755,11 +816,15 @@ public:
                 const auto captures = spec.value("captureFrames", std::vector<uint32_t>{});
                 const bool captureDepthAtlas = spec.value("captureDepthAtlas", false);
                 const bool compareCoarseInteriorClip = spec.value("compareCoarseInteriorClip", false);
-                const bool compareLODError = spec.contains("compareShadowLODErrorTexels");
+                const bool worldLODError = spec.contains("compareShadowLODWorldErrorTexels");
+                const char* lodErrorField = worldLODError ? "compareShadowLODWorldErrorTexels" : "compareShadowLODErrorTexels";
+                const bool compareLODError = spec.contains(lodErrorField);
                 requireAcceptance(!compareLODError || (!compareCoarseInteriorClip && !spec.contains("compareShadowProperty") &&
-                    spec.at("compareShadowLODErrorTexels").is_number()), "Select a single numeric shadow LOD error comparison");
+                    !(worldLODError && spec.contains("compareShadowLODErrorTexels")) && spec.at(lodErrorField).is_number()),
+                    "Select a single numeric shadow LOD error comparison");
                 const std::string comparisonProperty = spec.value("compareShadowProperty",
-                    std::string(compareLODError ? "shadowLODErrorTexels" : compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
+                    std::string(worldLODError ? "shadowLODWorldErrorTexels" : compareLODError ? "shadowLODErrorTexels" :
+                        compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
                 const char* pairField = compareCoarseInteriorClip ? "coarseInteriorClipPair" : "shadowPropertyPair";
                 requireAcceptance(!spec.contains("compareShadowProperty") || (!compareCoarseInteriorClip && !comparisonProperty.empty()),
                     "Select one nonempty Shadows comparison property");
@@ -895,7 +960,8 @@ public:
                     {"smartBias", shadows->properties.value("shadowLODSmartBias", false)},
                     {"smartBiasRefine", true},
                     {"screenRayLength", shadows->properties.value("shadowLODScreenRayLength", 0.015f)},
-                    {"errorTexels", shadows->properties.value("shadowLODErrorTexels", 1.0f)}};
+                    {"errorTexels", shadows->properties.value("shadowLODErrorTexels", 1.0f)},
+                    {"worldErrorTexels", shadows->properties.value("shadowLODWorldErrorTexels", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels)}};
                 auto* raster = graph.findNode("VBuffer");
                 requireAcceptance(raster && raster->type == "VisibilityBufferPass", "Acceptance requires production VBuffer");
                 const uint32_t rasterId = raster->id;
@@ -932,25 +998,29 @@ public:
                     requireAcceptance(!compareCoarseInteriorClip || runtimeProperties.value("packedCoarseRaster", shadows->properties.value("packedCoarseRaster", false)),
                         "Coarse clip comparison requires packed directional coarse raster");
                     auto armProperties = shadows->properties;
+                    const bool useDefaultGroupLOD = comparisonProperty == "benchmarkDirectBuildGroupLOD" &&
+                        !armProperties.contains(comparisonProperty) && VirtualShadowMapSettings{}.directBuildGroupLOD;
                     Json baseline = false, candidate = true;
                     if (compareLODError) {
-                        const float a = runtimeProperties.value(comparisonProperty, armProperties.value(comparisonProperty, 1.f));
-                        const float b = spec.at("compareShadowLODErrorTexels").get<float>();
+                        const auto defaults = VirtualShadowMapSettings{};
+                        const float defaultError = worldLODError ? defaults.shadowLODWorldErrorTexels : defaults.shadowLODErrorTexels;
+                        const float a = runtimeProperties.value(comparisonProperty, armProperties.value(comparisonProperty, defaultError));
+                        const float b = spec.at(lodErrorField).get<float>();
                         requireAcceptance(runtimeProperties.value("shadowLOD", armProperties.value("shadowLOD", false)) &&
                             std::isfinite(a) && std::isfinite(b) && a >= 0.f && b >= 0.f && a != b,
                             "Shadow LOD quality comparison requires enabled shadow LOD and distinct finite nonnegative errors");
                         baseline = a;
                         candidate = b;
                         output["shadowLODComparison"] = {{"baseline", a}, {"candidate", b}};
-                        output["shadowLODSettings"]["errorTexels"] = b;
+                        output["shadowLODSettings"][worldLODError ? "worldErrorTexels" : "errorTexels"] = b;
                     } else {
-                        requireAcceptance(compareCoarseInteriorClip ||
+                        requireAcceptance(compareCoarseInteriorClip || useDefaultGroupLOD ||
                             (armProperties.contains(comparisonProperty) && armProperties.at(comparisonProperty).is_boolean()),
                             "Declare the boolean Shadows comparison property in the input graph: " + comparisonProperty);
                     }
                     runtimeProperties.erase(comparisonProperty);
                     graph.setNodeRuntimeProperties(shadowId, runtimeProperties);
-                    armProperties[comparisonProperty] = candidate;
+                    if (!useDefaultGroupLOD) { armProperties[comparisonProperty] = candidate; }
                     graph.setNodeProperties(shadowId, armProperties);
                     armProperties[comparisonProperty] = baseline;
                     auto* reference = graph.addNode(shadows->type, "ShadowsReference", std::move(armProperties));
@@ -973,6 +1043,8 @@ public:
                 VSMAcceptanceReceipt receipt;
                 receipt.compareShadowPasses = referenceId.has_value();
                 receipt.compareSingleScanLOD = comparisonProperty == "benchmarkSingleScanStreamLOD";
+                receipt.compareDirectBuildLOD = comparisonProperty == "benchmarkDirectBuildGroupLOD";
+                receipt.compareWorldError = comparisonProperty == "shadowLODWorldErrorTexels";
                 receipt.collectGPUWork = gpuWorkDiagnostics;
                 receipt.captureCacheDiagnostics = spec.value("captureCacheDiagnostics", false);
                 requireAcceptance(!receipt.captureCacheDiagnostics || diagnostic, "Cache readback requires diagnostic mode");
@@ -1123,6 +1195,10 @@ public:
                             graph.setNodeRuntimeProperty(*referenceId, "benchmarkDepthAtlas", true);
                             graph.setNodeRuntimeProperty(*referenceId, "benchmarkCoarseClipInputs", true);
                             graph.setNodeRuntimeProperty(shadowId, "benchmarkCoarseClipInputs", true);
+                            if (receipt.compareDirectBuildLOD) {
+                                graph.setNodeRuntimeProperty(*referenceId, "benchmarkFineWorkInputs", true);
+                                graph.setNodeRuntimeProperty(shadowId, "benchmarkFineWorkInputs", true);
+                            }
                         }
                     }
                     receipt.captureStreamingEvidence = std::binary_search(streamingEvidenceFrames.begin(), streamingEvidenceFrames.end(), frame);
@@ -1285,6 +1361,8 @@ public:
                                             pair[field] = receipt.compareBindings(field);
                                         }
                                     }
+                                    if (receipt.compareDirectBuildLOD) { captureReceipt["fineWork"] = receipt.compareFineWork(); }
+                                    if (receipt.compareWorldError) { captureReceipt["worldErrorViews"] = receipt.saveWorldErrorViews(directory, stem); }
                                     images["ShadowsReference.depthAtlas"] = receipt.saveImage(directory, "ShadowsReference.depthAtlas", stem + "-reference-atlas");
                                     images["ShadowsReference.shadows"] = receipt.saveImage(directory, "ShadowsReference.shadows", stem + "-reference-shadow");
                                     graph.setNodeRuntimeProperty(*referenceId, "benchmarkDepthAtlas", false);

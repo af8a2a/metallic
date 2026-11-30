@@ -113,6 +113,7 @@ bool validProjectionSettings(const VirtualShadowMapSettings& settings)
         std::isfinite(settings.shadowBias) && settings.shadowBias >= 0 &&
         std::isfinite(settings.resolutionLodBias) && settings.resolutionLodBias >= 0 &&
         std::isfinite(settings.shadowLODErrorTexels) && settings.shadowLODErrorTexels >= 0 &&
+        std::isfinite(settings.shadowLODWorldErrorTexels) && settings.shadowLODWorldErrorTexels >= 0 &&
         std::isfinite(settings.shadowLODScreenRayLength) && settings.shadowLODScreenRayLength >= 0 &&
         settings.shadowLODScreenRayLength <= 1;
 }
@@ -552,8 +553,10 @@ struct VirtualShadowMaps::Programs
     bool clusterPageRaster = false;
     bool packedRasterWork = false;
     bool coarseInteriorClip = false;
+    bool coarseTicketLOD = false;
     bool fineTicketLOD = false;
     bool singleScanStreamLOD = false;
+    bool directBuildGroupLOD = false;
     bool clusterHybridRaster = false;
     bool twoPassHZB = false;
     bool hierarchyHZB = false;
@@ -2220,6 +2223,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const bool groupedFineRaster = pageWindowRaster || clusterPageRaster;
     const bool fineTicketLOD = settings.fineTicketLOD && gpuLOD && directional && packedRasterWork && !settings.cacheLayering;
     const bool singleScanStreamLOD = settings.singleScanStreamLOD && gpuLOD && casters.streamed;
+    static_assert((1u << kVSMLODStreamClusterShift) % 64u == 0u);
+    const bool directBuildGroupLOD = settings.directBuildGroupLOD && gpuLOD && casters.streamed &&
+        packedRasterWork && !compactBuild && !settings.cacheLayering;
     const bool dirtyPageHierarchy = !singlePage && (settings.dirtyPageHierarchy || instanceBuild);
     if (light.type == VirtualShadowMapLightType::PointFace && settings.filter != VirtualShadowMapFilter::Hard && !deferProjection) {
         log += "Filtered point VSM requires six deferred faces before project().\n";
@@ -2283,6 +2289,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     }
     const bool packedCoarseRaster = coarseQueueHandle != UINT32_MAX;
     const bool coarseInteriorClip = packedCoarseRaster && settings.coarseInteriorClip;
+    static_assert((1u << kVSMLODStreamClusterShift) % kVSMCoarseRasterSlotsPerTicket == 0u);
+    const bool coarseTicketLOD = settings.coarseTicketLOD && packedCoarseRaster && gpuLOD && casters.streamed && !settings.cacheLayering;
     auto& push = state->push;
     push.receiverGeometry = UINT32_MAX;
     push.physicalPool = UINT32_MAX;
@@ -2886,6 +2894,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         context.viewCount = push.clipmapCount + 1;
         context.maxErrorTexels = settings.shadowLODErrorTexels;
         context.maxWorldError = 0.5f * settings.shadowBias;
+        context.worldErrorTexels = directional ? settings.shadowLODWorldErrorTexels : 0.f;
         context.previousValid = reuse && cache_->lodSelection && cache_->lodLayoutKey == casters.gpuLOD->layoutKey;
         context.previous = UINT32_MAX;
         auto acquireLOD = [&](size_t slot, uint64_t words, std::shared_ptr<Buffer>& target,
@@ -3064,8 +3073,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs_->markCacheLevels != markCacheLevels || programs_->markPageShift != markPageShift ||
         programs_->compactBuild != compactBuild || programs_->instanceBuild != instanceBuild || programs_->clusterPageRaster != clusterPageRaster ||
         programs_->packedRasterWork != packedRasterWork || bool(programs_->packedCoarseRaster) != packedCoarseRaster ||
-        programs_->coarseInteriorClip != coarseInteriorClip || programs_->fineTicketLOD != fineTicketLOD ||
-        programs_->singleScanStreamLOD != singleScanStreamLOD ||
+        programs_->coarseInteriorClip != coarseInteriorClip || programs_->coarseTicketLOD != coarseTicketLOD ||
+        programs_->fineTicketLOD != fineTicketLOD ||
+        programs_->singleScanStreamLOD != singleScanStreamLOD || programs_->directBuildGroupLOD != directBuildGroupLOD ||
         programs_->pageWindowRaster != pageWindowRaster || programs_->clusterHybridRaster != clusterHybridRaster ||
         programs_->twoPassHZB != twoPassHZB ||
         programs_->hierarchyHZB != hierarchyHZB ||
@@ -3097,8 +3107,10 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->clusterPageRaster = clusterPageRaster;
         programs->packedRasterWork = packedRasterWork;
         programs->coarseInteriorClip = coarseInteriorClip;
+        programs->coarseTicketLOD = coarseTicketLOD;
         programs->fineTicketLOD = fineTicketLOD;
         programs->singleScanStreamLOD = singleScanStreamLOD;
+        programs->directBuildGroupLOD = directBuildGroupLOD;
         programs->clusterHybridRaster = clusterHybridRaster;
         programs->twoPassHZB = twoPassHZB;
         programs->hierarchyHZB = hierarchyHZB;
@@ -3166,6 +3178,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (packedRasterWork && (index == 3 || index == 4)) {
                 entryMacros.push_back({"VSM_PACKED_RASTER_WORK", "1"});
             }
+            if (directBuildGroupLOD && index == 3) { entryMacros.push_back({"VSM_DIRECT_BUILD_GROUP_LOD", "1"}); }
             if (packedCoarseRaster && index == 4) {
                 entryMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
             }
@@ -3228,9 +3241,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             }
             if (index == 1 || index == 3 || index == 5 || index == 6 || index == 7 || index == 14) {
                 const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMShader] entry={} spirvSHA256={} optimizeMark={} clusterCull={} clusterPageBitset={} work={} markSamples={} lightType={} trianglePageBitset={} projectionStatistics={} directionalBuild={} compactBuild={} directionalMark={} refinedReceiver={} markCacheLevels={} markRayPages={} directionalProjection={} markPageShift={} projectionPageShift={} adaptiveRayCount={} dirtyPageHierarchy={} receiverMask={} aggregateReceiverMask={}", entries[index],
+                spdlog::info("[VSMShader] entry={} spirvSHA256={} optimizeMark={} clusterCull={} clusterPageBitset={} work={} markSamples={} lightType={} trianglePageBitset={} projectionStatistics={} directionalBuild={} compactBuild={} directionalMark={} refinedReceiver={} markCacheLevels={} markRayPages={} directionalProjection={} markPageShift={} projectionPageShift={} adaptiveRayCount={} dirtyPageHierarchy={} receiverMask={} aggregateReceiverMask={} directBuildGroupLOD={}", entries[index],
                     debug::debugSha256(bytes), true,
-                    true, true, settings.collectGPUWork, !directional, uint32_t(light.type), true, groupProjectionStatistics, buildEntry && directional, compactEntry && compactBuild, index == 1 && directional, index == 5 && refinedReceiver, index == 1 ? markCacheLevels : 12u, index == 1 && directional, index == 5 && directional, index == 1 ? markPageShift : -1, index == 5 ? markPageShift : -1, index == 5 && adaptiveRayCount, dirtyPageHierarchy && compactEntry, receiverMask, index == 1 && receiverMask);
+                    true, true, settings.collectGPUWork, !directional, uint32_t(light.type), true, groupProjectionStatistics, buildEntry && directional, compactEntry && compactBuild, index == 1 && directional, index == 5 && refinedReceiver, index == 1 ? markCacheLevels : 12u, index == 1 && directional, index == 5 && directional, index == 1 ? markPageShift : -1, index == 5 ? markPageShift : -1, index == 5 && adaptiveRayCount, dirtyPageHierarchy && compactEntry, receiverMask, index == 1 && receiverMask, index == 3 && directBuildGroupLOD);
             }
             if (index == 20) {
                 const auto bytes = std::as_bytes(std::span(shader->spirv));
@@ -3281,7 +3294,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                     .capabilities = capabilities, .macroDefines = coarseMacros}, log);
                 if (!shader) { return std::unexpected(shader.error()); }
                 const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={}", entry, debug::debugSha256(bytes));
+                spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={} coarseRasterTicketLOD={}", entry, debug::debugSha256(bytes), coarseTicketLOD);
                 return ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = name});
             };
             auto workShader = compileCoarse("vsmBuildCoarseWorkMain", "VSMBuildCoarseWork");
@@ -3292,6 +3305,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (!work) { return std::unexpected(work.error()); }
             programs->buildCoarseWork = std::move(*work);
             coarseMacros.push_back({"VSM_COARSE_INTERIOR_CLIP", coarseInteriorClip ? "1" : "0"});
+            if (coarseTicketLOD) { coarseMacros.push_back({"VSM_COARSE_TICKET_LOD", "1"}); }
             auto rasterShader = compileCoarse("vsmRasterPackedMeshMain", "VSMPackedCoarseRaster");
             if (!rasterShader) { return std::unexpected(rasterShader.error()); }
             programs->coarseRasterShader = std::move(*rasterShader);
@@ -3904,7 +3918,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         receiverMask ? state->resources->buffers[9].get() : nullptr,
         (allocationWords + clusterPageBitsetWords) * sizeof(uint32_t),
         state->resources->lodSelection.get(), state->resources->lodStatistics.get(), state->resources->lodChanges.get(),
-        gpuLOD ? casters.gpuLOD->context.clusterCount : 0, gpuLOD ? casters.gpuLOD->context.instanceCount : 0};
+        gpuLOD ? casters.gpuLOD->context.clusterCount : 0, gpuLOD ? casters.gpuLOD->context.instanceCount : 0,
+        packedRasterWork ? state->resources->buffers[3].get() : nullptr, packedRasterWork ? push.workCapacity : 0u};
 }
 
 VirtualShadowMapWorldFace VirtualShadowMaps::publishWorldFace(RenderFrameContext& frame) const

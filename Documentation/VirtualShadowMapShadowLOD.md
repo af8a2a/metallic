@@ -4,7 +4,9 @@
 
 2026-11-04：开启 `shadowLOD` 后固定使用自适应层级遍历，删除 `shadowLODHierarchy` 的平铺 A/B 参考路径。可选 `shadowLODSmartBias` 固定采用匹配资源允许的 refined receiver，不再提供 `shadowLODSmartBiasRefine` 的旧实验旁路。
 
-深度保护是 LOD 选择的固定正确性约束，不再提供 `shadowLODDepthGuard`：在 texel 预算之外增加世界空间替换误差指标预算 `0.5 × shadowBias`。超限 group 继续细化，GPU 深度写入、接收面位置和比较 bias 均不改变。它可能要求恢复完整几何，不能假定仍保留旧 LOD 的 GPU 收益。
+投影误差和世界空间替换误差分别约束 LOD。方向光的粗页保底视图使用 `max(0.5 × shadowBias, shadowLODWorldErrorTexels × metric.y)` 作为世界误差预算。`metric.y` 是该投影每个 texel 的世界长度，包含缓存复用时实际采用的投影范围。系数设为 `0` 时使用原来的半 bias 预算。方向光细视图、点光和聚光灯继续使用半 bias 预算。超出任一预算的可见 group 继续细化。
+
+`shadowLODWorldErrorTexels` 默认 `0`。正式 16 区 Ancient Rift Valley 的 CanyonVista 粗视图约为 14.83 m/texel，原预算为 4 mm。`1/1024` 对应 14.49 mm，低于该地形最小非零组误差 18.03 mm，F87 选簇与基线相同。`1/256` 对应 57.95 mm，此帧实际驻留 2,874 个几何页，粗视图只从 27,868 簇降到 27,645 簇。CanyonVista 强制重绘和跨区 F42–44 各测八次启动，完整 Shadows 均未测出稳定提速。CanyonVista F79、F87 和跨区 F42–44 的全部 R8 层与基线一致。将 CanyonVista 的物理页预算限制为一页后，736,111 个接收像素中有 48 个阴影值改变，包含一个从全亮变为全暗的亮区内部像素。调整这个系数时需用实际采到粗页的视图验证保底质量。
 
 本文后续 Flat/Legacy/Smart/Refined 的开关与测量是历史记录。对应旧 LOD A/B 的 prepare/run 已退役，verify/report 和离线质量分析保留；本次实现收敛不追加性能结论。
 
@@ -16,7 +18,7 @@
 
 每个 group 仅使用当前 shadow view 的误差。方向光按正交投影 texel 密度计算；局部光使用误差扩展球上的透视 Jacobian 上界，近裁剪面相交时保守要求细化。变换尺度使用包括非均匀缩放与 shear 的保守上界。选择直接读取本次 VSM 的实际投影表，包括复用的 local/coarse 缓存投影；分辨率为该投影页数乘页尺寸。
 
-深度保护复用同一变换尺度上界，将 `group.error` 转为世界单位；只对至少一个阴影视图有投影需求的 group 增加细化条件。层级节点仅在投影和世界误差预算均允许时剪枝，平铺与层级叶使用相同条件。零预算仍允许零误差替换，terminal sentinel 不参加误差计算。这里的 `group.error` 来自 meshoptimizer absolute-error QEM 并合并前级误差，描述下一次替换，不能视作任意接收面或掠射角上的严格深度误差上界。固定一半 bias 的策略为原光栅误差保留余量，仍需图像验证。
+深度保护使用同一变换尺度上界，将 `group.error` 转为世界单位。层级节点仅在本视图的投影和世界误差预算均允许时剪枝，叶 group 使用相同预算。零预算仍允许零误差替换，terminal sentinel 不参加误差计算。这里的 `group.error` 来自 meshoptimizer absolute-error QEM 并合并前级误差，描述下一次替换。放宽预算时需在实际接收面上检查新增自遮挡和漏光，尤其是完全使用粗页保底的区域。
 
 该需求独立于主相机的 visible/active cut，不以主相机屏幕外为由删除投影 caster。某个球位于一个阴影视图以外时，仅该视图的细化需求为零。最终遍历仍覆盖全部 terminal 分支；需要细化的 group 会把需求向所有 DAG 祖先传播，替换仅在所有 parent owner 生效时发生，以保留多父关系的完整覆盖。
 
