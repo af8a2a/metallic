@@ -201,6 +201,7 @@ public:
             runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length", .015f, 0, 1),
             runtimeFloatSetting("shadowLODErrorTexels", "Shadow LOD Error (texels)", 1, 0, 16),
             runtimeFloatSetting("shadowLODWorldErrorTexels", "Directional Coarse LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels, 0, 16),
+            runtimeFloatSetting("shadowLODFineWorldErrorTexels", "Directional Fine LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODFineWorldErrorTexels, 0, 16),
             runtimeBoolSetting("forceRedraw", "Force Shadow Redraw", false),
             runtimeIntSetting("physicalPageBudget", "Total Physical Page Budget", 256, 0, 262144),
             runtimeBoolSetting("demandDrivenBudget", "Distribute Pages by Receiver Demand", true),
@@ -401,6 +402,7 @@ public:
         settings.shadowLOD = boolProperty(&properties, "shadowLOD", settings.shadowLOD);
         settings.shadowLODErrorTexels = properties.value("shadowLODErrorTexels", settings.shadowLODErrorTexels);
         settings.shadowLODWorldErrorTexels = properties.value("shadowLODWorldErrorTexels", settings.shadowLODWorldErrorTexels);
+        settings.shadowLODFineWorldErrorTexels = properties.value("shadowLODFineWorldErrorTexels", settings.shadowLODFineWorldErrorTexels);
         settings.shadowLODSmartBias = boolProperty(&properties, "shadowLODSmartBias", settings.shadowLODSmartBias);
         settings.shadowLODScreenRayLength = properties.value("shadowLODScreenRayLength", settings.shadowLODScreenRayLength);
         VirtualShadowMapReceiverResources receiver{};

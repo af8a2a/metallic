@@ -110,6 +110,7 @@ struct VirtualShadowMapSettings
     bool shadowLOD = false; // GPU hierarchy cuts for each face's clipmap/mip and coarse view.
     float shadowLODErrorTexels = 1.0f; // Zero requests the finest available complete cut.
     float shadowLODWorldErrorTexels = 0.0f; // Directional coarse fallback depth-error allowance in texels, with a half-bias floor.
+    float shadowLODFineWorldErrorTexels = 0.0f; // Directional fine clipmap depth-error allowance in texels, with a half-bias floor.
     bool shadowLODSmartBias = false; // Hard directional shadows: screen-depth constrained receiver bias.
     float shadowLODScreenRayLength = 0.015f; // Fraction of vertical view extent at the receiver.
     uint32_t pageSize = 128;

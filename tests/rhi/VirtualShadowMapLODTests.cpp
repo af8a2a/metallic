@@ -1027,9 +1027,13 @@ void verifyGPUViewLOD(const GPUViewLODCapture& capture, const VirtualShadowMapSe
             const uint32_t resolution = projection.page[1] * settings.pageSize;
             const VirtualShadowMapLODProjection metric{projection.rowX, projection.rowY, projection.rowW,
                 resolution, projection.originNear[3]};
-            const bool directionalCoarse = projection.metric[3] == 0.f && view + 1 == face.projections.size();
-            const float texelWorldSize = directionalCoarse ? 2.f * projection.metric[0] / float(resolution) : 0.f;
-            const float worldError = std::max(.5f * settings.shadowBias, settings.shadowLODWorldErrorTexels * texelWorldSize);
+            const bool directional = projection.metric[3] == 0.f;
+            const bool directionalCoarse = directional && view + 1 == face.projections.size();
+            // Same texel length as the shader's metric.y, including cached projection extents.
+            const float texelWorldSize = directional ? projection.metric[1] : 0.f;
+            const float worldErrorTexels = directionalCoarse ? settings.shadowLODWorldErrorTexels :
+                directional ? settings.shadowLODFineWorldErrorTexels : 0.f;
+            const float worldError = std::max(.5f * settings.shadowBias, worldErrorTexels * texelWorldSize);
             const float threshold = settings.shadowLODErrorTexels;
             std::vector<uint32_t> expected(metadata.clusters.size());
             for (const auto& instance : metadata.instances) {
@@ -1461,8 +1465,23 @@ public:
                         check(strict.faces[i].selected == coarse.faces[i].selected,
                             "Coarse directional texel budget changed a local light cut");
                     }
+                    // The fine coefficient is independent: it may relax only directional
+                    // fine clipmaps, leaving the coarse fallback and local lights unchanged.
+                    settings.shadowLODWorldErrorTexels = 0.f;
+                    settings.shadowLODFineWorldErrorTexels = .25f;
+                    const auto fine = record(2, 1.f, false, true);
+                    const auto fineSun = std::span(fine.faces[0].selected);
+                    check(std::ranges::equal(strictSun.subspan(fineWords), fineSun.subspan(fineWords)),
+                        "Fine texel budget changed the directional fallback cut");
+                    check(streamed || !std::ranges::equal(strictSun.first(fineWords), fineSun.first(fineWords)),
+                        "Fine texel budget failed to change a resident directional fine-view cut");
+                    for (size_t i = 1; i < lights.size(); ++i) {
+                        check(strict.faces[i].selected == fine.faces[i].selected,
+                            "Fine directional texel budget changed a local light cut");
+                    }
                     settings.shadowBias = originalBias;
                     settings.shadowLODWorldErrorTexels = VirtualShadowMapSettings{}.shadowLODWorldErrorTexels;
+                    settings.shadowLODFineWorldErrorTexels = VirtualShadowMapSettings{}.shadowLODFineWorldErrorTexels;
                     continue;
                 }
                 if (runtime) {

@@ -114,6 +114,7 @@ bool validProjectionSettings(const VirtualShadowMapSettings& settings)
         std::isfinite(settings.resolutionLodBias) && settings.resolutionLodBias >= 0 &&
         std::isfinite(settings.shadowLODErrorTexels) && settings.shadowLODErrorTexels >= 0 &&
         std::isfinite(settings.shadowLODWorldErrorTexels) && settings.shadowLODWorldErrorTexels >= 0 &&
+        std::isfinite(settings.shadowLODFineWorldErrorTexels) && settings.shadowLODFineWorldErrorTexels >= 0 &&
         std::isfinite(settings.shadowLODScreenRayLength) && settings.shadowLODScreenRayLength >= 0 &&
         settings.shadowLODScreenRayLength <= 1;
 }
@@ -2895,6 +2896,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         context.maxErrorTexels = settings.shadowLODErrorTexels;
         context.maxWorldError = 0.5f * settings.shadowBias;
         context.worldErrorTexels = directional ? settings.shadowLODWorldErrorTexels : 0.f;
+        context.fineWorldErrorTexels = directional ? settings.shadowLODFineWorldErrorTexels : 0.f;
         context.previousValid = reuse && cache_->lodSelection && cache_->lodLayoutKey == casters.gpuLOD->layoutKey;
         context.previous = UINT32_MAX;
         auto acquireLOD = [&](size_t slot, uint64_t words, std::shared_ptr<Buffer>& target,

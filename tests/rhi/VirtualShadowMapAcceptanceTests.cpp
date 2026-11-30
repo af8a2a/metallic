@@ -816,15 +816,18 @@ public:
                 const auto captures = spec.value("captureFrames", std::vector<uint32_t>{});
                 const bool captureDepthAtlas = spec.value("captureDepthAtlas", false);
                 const bool compareCoarseInteriorClip = spec.value("compareCoarseInteriorClip", false);
-                const bool worldLODError = spec.contains("compareShadowLODWorldErrorTexels");
-                const char* lodErrorField = worldLODError ? "compareShadowLODWorldErrorTexels" : "compareShadowLODErrorTexels";
+                const bool fineWorldLODError = spec.contains("compareShadowLODFineWorldErrorTexels");
+                const bool worldLODError = fineWorldLODError || spec.contains("compareShadowLODWorldErrorTexels");
+                const char* lodErrorField = fineWorldLODError ? "compareShadowLODFineWorldErrorTexels" :
+                    worldLODError ? "compareShadowLODWorldErrorTexels" : "compareShadowLODErrorTexels";
                 const bool compareLODError = spec.contains(lodErrorField);
                 requireAcceptance(!compareLODError || (!compareCoarseInteriorClip && !spec.contains("compareShadowProperty") &&
-                    !(worldLODError && spec.contains("compareShadowLODErrorTexels")) && spec.at(lodErrorField).is_number()),
+                    !(worldLODError && spec.contains("compareShadowLODErrorTexels")) &&
+                    !(fineWorldLODError && spec.contains("compareShadowLODWorldErrorTexels")) && spec.at(lodErrorField).is_number()),
                     "Select a single numeric shadow LOD error comparison");
                 const std::string comparisonProperty = spec.value("compareShadowProperty",
-                    std::string(worldLODError ? "shadowLODWorldErrorTexels" : compareLODError ? "shadowLODErrorTexels" :
-                        compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
+                    std::string(fineWorldLODError ? "shadowLODFineWorldErrorTexels" : worldLODError ? "shadowLODWorldErrorTexels" :
+                        compareLODError ? "shadowLODErrorTexels" : compareCoarseInteriorClip ? "benchmarkCoarseInteriorClip" : ""));
                 const char* pairField = compareCoarseInteriorClip ? "coarseInteriorClipPair" : "shadowPropertyPair";
                 requireAcceptance(!spec.contains("compareShadowProperty") || (!compareCoarseInteriorClip && !comparisonProperty.empty()),
                     "Select one nonempty Shadows comparison property");
@@ -961,7 +964,8 @@ public:
                     {"smartBiasRefine", true},
                     {"screenRayLength", shadows->properties.value("shadowLODScreenRayLength", 0.015f)},
                     {"errorTexels", shadows->properties.value("shadowLODErrorTexels", 1.0f)},
-                    {"worldErrorTexels", shadows->properties.value("shadowLODWorldErrorTexels", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels)}};
+                    {"worldErrorTexels", shadows->properties.value("shadowLODWorldErrorTexels", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels)},
+                    {"fineWorldErrorTexels", shadows->properties.value("shadowLODFineWorldErrorTexels", VirtualShadowMapSettings{}.shadowLODFineWorldErrorTexels)}};
                 auto* raster = graph.findNode("VBuffer");
                 requireAcceptance(raster && raster->type == "VisibilityBufferPass", "Acceptance requires production VBuffer");
                 const uint32_t rasterId = raster->id;
@@ -1003,7 +1007,8 @@ public:
                     Json baseline = false, candidate = true;
                     if (compareLODError) {
                         const auto defaults = VirtualShadowMapSettings{};
-                        const float defaultError = worldLODError ? defaults.shadowLODWorldErrorTexels : defaults.shadowLODErrorTexels;
+                        const float defaultError = fineWorldLODError ? defaults.shadowLODFineWorldErrorTexels :
+                            worldLODError ? defaults.shadowLODWorldErrorTexels : defaults.shadowLODErrorTexels;
                         const float a = runtimeProperties.value(comparisonProperty, armProperties.value(comparisonProperty, defaultError));
                         const float b = spec.at(lodErrorField).get<float>();
                         requireAcceptance(runtimeProperties.value("shadowLOD", armProperties.value("shadowLOD", false)) &&
@@ -1012,7 +1017,8 @@ public:
                         baseline = a;
                         candidate = b;
                         output["shadowLODComparison"] = {{"baseline", a}, {"candidate", b}};
-                        output["shadowLODSettings"][worldLODError ? "worldErrorTexels" : "errorTexels"] = b;
+                        output["shadowLODSettings"][fineWorldLODError ? "fineWorldErrorTexels" :
+                            worldLODError ? "worldErrorTexels" : "errorTexels"] = b;
                     } else {
                         requireAcceptance(compareCoarseInteriorClip || useDefaultGroupLOD ||
                             (armProperties.contains(comparisonProperty) && armProperties.at(comparisonProperty).is_boolean()),
@@ -1044,7 +1050,8 @@ public:
                 receipt.compareShadowPasses = referenceId.has_value();
                 receipt.compareSingleScanLOD = comparisonProperty == "benchmarkSingleScanStreamLOD";
                 receipt.compareDirectBuildLOD = comparisonProperty == "benchmarkDirectBuildGroupLOD";
-                receipt.compareWorldError = comparisonProperty == "shadowLODWorldErrorTexels";
+                receipt.compareWorldError = comparisonProperty == "shadowLODWorldErrorTexels" ||
+                    comparisonProperty == "shadowLODFineWorldErrorTexels";
                 receipt.collectGPUWork = gpuWorkDiagnostics;
                 receipt.captureCacheDiagnostics = spec.value("captureCacheDiagnostics", false);
                 requireAcceptance(!receipt.captureCacheDiagnostics || diagnostic, "Cache readback requires diagnostic mode");

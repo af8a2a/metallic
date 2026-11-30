@@ -1274,6 +1274,11 @@ public:
             shadowProperties["physicalPageBudget"] = 1024;
             shadowProperties["packedRasterWork"] = true;
             shadowProperties["packedCoarseRaster"] = isDaylight();
+            // The 4 mm half-bias depth budget forces the finest terrain cut in every
+            // view; 1/16 texel keeps added caster error below the existing
+            // receiver-plane error at the selected clipmap texel.
+            shadowProperties["shadowLODWorldErrorTexels"] = 0.0625;
+            shadowProperties["shadowLODFineWorldErrorTexels"] = 0.0625;
         }
         const auto shadowId = shadows->id;
         graph.setNodeProperties(visibility->id, std::move(properties));

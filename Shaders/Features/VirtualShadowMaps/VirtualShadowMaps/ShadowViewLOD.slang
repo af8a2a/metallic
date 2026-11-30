@@ -107,9 +107,10 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
             StructuredBuffer<uint> metrics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.metrics));
             StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
             ShadowProjection projection = projections[view];
-            float maxWorldError = projection.page.w != 0u
-                ? max(context.maxWorldError, context.worldErrorTexels * projection.metric.y)
-                : context.maxWorldError;
+            // Directional coarse fallback and fine clipmaps scale their depth-error
+            // budgets with the view texel; both coefficients are zero for local lights.
+            float worldErrorTexels = projection.page.w != 0u ? context.worldErrorTexels : context.fineWorldErrorTexels;
+            float maxWorldError = max(context.maxWorldError, worldErrorTexels * projection.metric.y);
             float resolution = float(projection.page.y * push.pageSize);
             float scale = vsmLODWorldScale(instance);
             float pruneThreshold = context.maxErrorTexels - max(context.maxErrorTexels * 1e-4, 1e-5);

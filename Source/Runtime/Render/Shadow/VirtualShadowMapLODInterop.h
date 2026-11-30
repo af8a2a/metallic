@@ -52,7 +52,8 @@ struct VirtualShadowMapLODContextGPU
     float maxErrorTexels, maxWorldError;
     // The triangle map has one entry per 1 << triangleClusterShift padded slots.
     uint32_t previousValid, requestsEnabled, triangleClusterShift;
-    float worldErrorTexels;
+    // Directional per-view depth-error allowances in texels (coarse fallback, fine clipmaps).
+    float worldErrorTexels, fineWorldErrorTexels;
 };
 
 // Instance flags: resident geometry and protected base geometry, respectively.
@@ -67,7 +68,7 @@ static_assert(sizeof(VirtualShadowMapLODGroupGPU) == 48);
 static_assert(sizeof(VirtualShadowMapLODNodeGPU) == 32);
 static_assert(sizeof(VirtualShadowMapLODClusterGPU) == 32);
 static_assert(sizeof(VirtualShadowMapLODInstanceGPU) == 144);
-static_assert(sizeof(VirtualShadowMapLODContextGPU) == 96);
+static_assert(sizeof(VirtualShadowMapLODContextGPU) == 100);
 } // namespace metallic::render
 #else
 #undef uint32_t

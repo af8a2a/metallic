@@ -4,9 +4,11 @@
 
 2026-11-04：开启 `shadowLOD` 后固定使用自适应层级遍历，删除 `shadowLODHierarchy` 的平铺 A/B 参考路径。可选 `shadowLODSmartBias` 固定采用匹配资源允许的 refined receiver，不再提供 `shadowLODSmartBiasRefine` 的旧实验旁路。
 
-投影误差和世界空间替换误差分别约束 LOD。方向光的粗页保底视图使用 `max(0.5 × shadowBias, shadowLODWorldErrorTexels × metric.y)` 作为世界误差预算。`metric.y` 是该投影每个 texel 的世界长度，包含缓存复用时实际采用的投影范围。系数设为 `0` 时使用原来的半 bias 预算。方向光细视图、点光和聚光灯继续使用半 bias 预算。超出任一预算的可见 group 继续细化。
+投影误差和世界空间替换误差分别约束 LOD。方向光的粗页保底视图使用 `max(0.5 × shadowBias, shadowLODWorldErrorTexels × metric.y)` 作为世界误差预算，方向光细 clipmap 视图使用 `max(0.5 × shadowBias, shadowLODFineWorldErrorTexels × metric.y)`。`metric.y` 是该投影每个 texel 的世界长度，包含缓存复用时实际采用的投影范围。两个系数均设为 `0` 时使用原来的半 bias 预算。点光和聚光灯继续使用半 bias 预算。超出任一预算的可见 group 继续细化。系数只作用于 GPU 层级 LOD（流式几何）；常驻几何的 CPU 选择仍使用半 bias 预算。
 
-`shadowLODWorldErrorTexels` 默认 `0`。正式 16 区 Ancient Rift Valley 的 CanyonVista 粗视图约为 14.83 m/texel，原预算为 4 mm。`1/1024` 对应 14.49 mm，低于该地形最小非零组误差 18.03 mm，F87 选簇与基线相同。`1/256` 对应 57.95 mm，此帧实际驻留 2,874 个几何页，粗视图只从 27,868 簇降到 27,645 簇。CanyonVista 强制重绘和跨区 F42–44 各测八次启动，完整 Shadows 均未测出稳定提速。CanyonVista F79、F87 和跨区 F42–44 的全部 R8 层与基线一致。将 CanyonVista 的物理页预算限制为一页后，736,111 个接收像素中有 48 个阴影值改变，包含一个从全亮变为全暗的亮区内部像素。调整这个系数时需用实际采到粗页的视图验证保底质量。
+两个系数默认 `0`。正式 16 区 Ancient Rift Valley 样例将两者设为 `1/16`：半 bias 预算 4 mm 小于该地形最小非零组误差 18.03 mm，使所有视图都停在完整 L0。离线复算 cook DAG 时，CanyonVista L8（1 m/texel）细视图三角形减少约 37%，粗视图（全驻留上限）减少约 94%。同一高度场上，接收面平面外推到 texel 中心的固有深度误差在 1 m texel 下中位数为 3.2 cm（PCF 邻 tap 25 cm），已远大于 4 mm。按生产 PCF 规则的离线模拟中，`1/16` 未在稳定亮/暗区内部产生 |ΔR8| ≥ 128 的翻转，变化集中于半影；`1/4` 起出现成片斑块。离线模型不替代 GPU 画质与计时验收；调整系数时需用实际 R8 对照（含低太阳角与只采粗页的保底用例）确认无大面积退化。
+
+`shadowLODWorldErrorTexels` 的早期记录：CanyonVista 粗视图约为 14.83 m/texel，原预算为 4 mm。`1/1024` 对应 14.49 mm，低于该地形最小非零组误差 18.03 mm，F87 选簇与基线相同。`1/256` 对应 57.95 mm，此帧实际驻留 2,874 个几何页，粗视图只从 27,868 簇降到 27,645 簇。CanyonVista 强制重绘和跨区 F42–44 各测八次启动，完整 Shadows 均未测出稳定提速。CanyonVista F79、F87 和跨区 F42–44 的全部 R8 层与基线一致。将 CanyonVista 的物理页预算限制为一页后，736,111 个接收像素中有 48 个阴影值改变，包含一个从全亮变为全暗的亮区内部像素。调整这个系数时需用实际采到粗页的视图验证保底质量。
 
 本文后续 Flat/Legacy/Smart/Refined 的开关与测量是历史记录。对应旧 LOD A/B 的 prepare/run 已退役，verify/report 和离线质量分析保留；本次实现收敛不追加性能结论。
 
