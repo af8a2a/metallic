@@ -1,6 +1,9 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 
+#include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapPrototype.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
@@ -41,17 +44,31 @@ struct GeometryParameters
     uint32_t streamed = 0, triangles = 0, candidates = 0, instances = 0;
     uint32_t pages = 0, pageTable = 0, pageWordCount = 0, triangleCapacity = 0;
     uint32_t normals = UINT32_MAX, tessellation = UINT32_MAX, tessellationFactor = 1, subdivisionDepth = 0;
-    uint32_t residentClusterBounds = UINT32_MAX, casterLayerMask = UINT32_MAX, casterLayer = 0, reserved2 = 0;
+    uint32_t residentClusterBounds = UINT32_MAX, casterLayerMask = UINT32_MAX, casterLayer = 0, streamTriangleLocators = UINT32_MAX;
 };
 static_assert(sizeof(GeometryParameters) == 64);
 static_assert(offsetof(GeometryParameters, subdivisionDepth) == 44);
 static_assert(offsetof(GeometryParameters, residentClusterBounds) == 48);
+static_assert(offsetof(GeometryParameters, streamTriangleLocators) == 60);
 
 struct CasterClusterBounds
 {
     std::array<float, 4> minimum, maximum;
 };
 static_assert(sizeof(CasterClusterBounds) == 32);
+
+struct StreamTriangleLocator
+{
+    uint32_t triangleByteBase, positionWordBase, uvWordBase, packedInfo;
+    uint32_t instanceIndex, materialIndex, reserved0, reserved1;
+};
+static_assert(sizeof(StreamTriangleLocator) == 32);
+
+struct StreamCandidatePreparePush
+{
+    uint32_t geometry, outBounds, outLocators, candidateCount, candidateBase;
+};
+static_assert(sizeof(StreamCandidatePreparePush) == 20);
 
 struct CasterHierarchyNode
 {
@@ -581,6 +598,7 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
             const scene::RenderMaterial defaultMaterial;
             const auto& material = scene.materials().empty() ? defaultMaterial : scene.materials()[std::max(node.materialIndex, 0)];
             const float displacement = resources.displacedGeometry ? displacementBound(material) : 0.0f;
+            const bool maskAlpha = material.alphaMode == "MASK";
             const uint32_t firstTriangle = static_cast<uint32_t>(candidates.size()) * kStreamTrianglesPerCluster;
             if (node.visible) {
                 ContentHash transform;
@@ -632,7 +650,8 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
                     return makeError(Error::Unsupported);
                 }
                 for (uint32_t patchTriangle = 0; patchTriangle < expandedCount; ++patchTriangle) {
-                    candidates.push_back({instanceIndex, group.pageIndex, cluster[1], patchTriangle});
+                    const uint32_t candidateAux = resources.displacedGeometry ? patchTriangle : (maskAlpha ? 1u : 0u);
+                    candidates.push_back({instanceIndex, group.pageIndex, cluster[1], candidateAux});
                 }
             }
             if (node.visible) {
@@ -1573,6 +1592,7 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
     // Scene exposes resident geometry/materials read-only. Its mutation APIs
     // publish these revisions; camera/light-only edits leave geometry unchanged.
     streamedHierarchy_.reset();
+    streamCandidateCache_.reset();
     const auto key = Resident::makeKey(device, scene, settings);
     if (resident_ && resident_->key == key &&
         std::ranges::equal(resident_->materialTextureRevisions, settings.materialTextureRevisions) &&
@@ -1597,6 +1617,267 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
         .materialTextureRevisions = {settings.materialTextureRevisions.begin(), settings.materialTextureRevisions.end()},
         .resources = *resources});
     return resources;
+}
+
+struct VirtualShadowMapCasterCache::StreamCandidateCache
+{
+    struct Key
+    {
+        const Device* device = nullptr;
+        std::shared_ptr<void> sourceOwner;
+        uint32_t candidateCount = 0;
+        std::array<Buffer*, 3> bindings{};
+        uint32_t pageBufferBytes = 0;
+        uint32_t pageTableMutationSerial = 0;
+        uint64_t instanceStateRevision = 0;
+
+        bool operator==(const Key&) const = default;
+    };
+
+    struct SlotRetainer
+    {
+        std::shared_ptr<void> sourceOwner;
+        std::shared_ptr<Buffer> bounds, locators, params;
+    };
+
+    struct Slot
+    {
+        std::shared_ptr<Buffer> bounds, locators, params;
+        uint32_t capacity = 0;
+        std::shared_ptr<CasterUploads> owner;
+        std::vector<ResourceLease> leases;
+        std::vector<GPUCompletionPoint> completions;
+    };
+
+    const Device* pipelineDevice = nullptr;
+    std::unique_ptr<ComputePipeline> pipeline;
+    std::vector<Slot> slots;
+    size_t activeSlot = SIZE_MAX;
+    Key key;
+    std::shared_ptr<bool> valid;
+};
+
+Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
+    Device& device, CommandBuffer& commands, const MeshletStreamShadowGeometryView& stream,
+    VirtualShadowMapCasterResources& casters, std::string& log, RenderGraphExecutionContext* gpuProfiler)
+{
+    casters.hasStreamCandidateCache = false;
+    if (!casters.streamed || casters.displacedGeometry || casters.triangleCapacity == 0 || !stream.valid()) {
+        return {};
+    }
+    assert((casters.triangleCapacity & (kStreamTrianglesPerCluster - 1u)) == 0u);
+    const uint32_t candidateCount = casters.triangleCapacity >> kVSMLODStreamClusterShift;
+    if (candidateCount == 0u) { return {}; }
+
+    auto registry = ResourceRegistry::forDevice(device);
+    if (!registry) { return std::unexpected(registry.error()); }
+
+    if (!streamCandidateCache_) { streamCandidateCache_ = std::make_shared<StreamCandidateCache>(); }
+    auto& cache = *streamCandidateCache_;
+    if (cache.pipelineDevice != &device || !cache.pipeline) {
+        if (cache.pipelineDevice != &device) {
+            cache.slots.clear();
+            cache.activeSlot = SIZE_MAX;
+            cache.key = {};
+            cache.valid.reset();
+        }
+        constexpr const char* entry = "vsmPrepareStreamCandidatesMain";
+        auto shader = ShaderRegistry::instance().getShader({
+            .moduleName = "Features/VirtualShadowMaps/VirtualShadowMapStreamCandidates",
+            .entryPointName = entry,
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, {.logCacheHitsAtInfo = false}, log);
+        if (!shader) { return std::unexpected(shader.error()); }
+        auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entry});
+        if (!module) { return std::unexpected(module.error()); }
+        auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {
+            .computeShader = {module->get()}, .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(StreamCandidatePreparePush)});
+        if (!pipeline) { return std::unexpected(pipeline.error()); }
+        cache.pipeline = std::move(*pipeline);
+        cache.pipelineDevice = &device;
+    }
+
+    auto* frame = RenderFrameContext::from(commands);
+    const GPUCompletionPoint completion = frame && frame->recording() ? frame->completion() : GPUCompletionPoint{};
+    const StreamCandidateCache::Key key{
+        .device = &device,
+        .sourceOwner = casters.owner,
+        .candidateCount = candidateCount,
+        .bindings = {stream.instanceBuffer, stream.pageBuffer, stream.pageTableBuffer},
+        .pageBufferBytes = stream.pageBufferBytes,
+        .pageTableMutationSerial = stream.pageTableMutationSerial,
+        .instanceStateRevision = stream.instanceStateRevision};
+
+    for (auto& slot : cache.slots) {
+        std::erase_if(slot.completions, [](const GPUCompletionPoint& point) {
+            return !point.valid() || point.isComplete() || point.isCancelled();
+        });
+    }
+
+    if (completion.valid() && cache.activeSlot < cache.slots.size() && cache.valid && *cache.valid && cache.key == key) {
+        auto& slot = cache.slots[cache.activeSlot];
+        if (auto r = commands.retainResource(slot.owner); !r) { return r; }
+        for (const auto& lease : slot.leases) {
+            if (auto r = (*registry)->retain(commands, lease); !r) { return r; }
+        }
+        if (slot.completions.empty() || !slot.completions.back().sameSubmission(completion)) {
+            slot.completions.push_back(completion);
+        }
+        casters.parameters = slot.params.get();
+        casters.owner = slot.owner;
+        casters.leases = slot.leases;
+        casters.hasStreamCandidateCache = true;
+        return {};
+    }
+
+    StreamCandidateCache::Slot ephemeralSlot;
+    StreamCandidateCache::Slot* targetSlot = &ephemeralSlot;
+    size_t targetIndex = SIZE_MAX;
+    if (completion.valid()) {
+        size_t reusableIndex = SIZE_MAX;
+        size_t freeIndex = SIZE_MAX;
+        for (size_t i = 0; i < cache.slots.size(); ++i) {
+            if (!cache.slots[i].completions.empty()) { continue; }
+            if (cache.slots[i].bounds && cache.slots[i].locators && cache.slots[i].params &&
+                cache.slots[i].capacity >= candidateCount) {
+                reusableIndex = i;
+                break;
+            }
+            if (freeIndex == SIZE_MAX) { freeIndex = i; }
+        }
+        if (reusableIndex != SIZE_MAX) {
+            targetIndex = reusableIndex;
+        } else if (freeIndex != SIZE_MAX) {
+            targetIndex = freeIndex;
+        } else {
+            targetIndex = cache.slots.size();
+            cache.slots.emplace_back();
+        }
+        targetSlot = &cache.slots[targetIndex];
+    }
+
+    const bool reused = targetSlot->bounds && targetSlot->locators && targetSlot->params &&
+        targetSlot->capacity >= candidateCount;
+    if (!reused) {
+        targetSlot->owner.reset();
+        auto bounds = device.createBuffer({
+            .size = uint64_t(candidateCount) * sizeof(CasterClusterBounds),
+            .structureStride = sizeof(CasterClusterBounds),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::Device});
+        if (!bounds) { return std::unexpected(bounds.error()); }
+        auto locators = device.createBuffer({
+            .size = uint64_t(candidateCount) * sizeof(StreamTriangleLocator),
+            .structureStride = sizeof(StreamTriangleLocator),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::Device});
+        if (!locators) { return std::unexpected(locators.error()); }
+        auto params = device.createBuffer({
+            .size = sizeof(GeometryParameters),
+            .structureStride = sizeof(GeometryParameters),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::HostUpload});
+        if (!params) { return std::unexpected(params.error()); }
+        targetSlot->bounds = std::move(*bounds);
+        targetSlot->locators = std::move(*locators);
+        targetSlot->params = std::move(*params);
+        targetSlot->capacity = candidateCount;
+    }
+
+    auto sourceParamsLease = (*registry)->storageBuffer(*casters.parameters);
+    if (!sourceParamsLease) { return std::unexpected(sourceParamsLease.error()); }
+    auto boundsLease = (*registry)->storageBuffer(*targetSlot->bounds);
+    if (!boundsLease) { return std::unexpected(boundsLease.error()); }
+    auto locatorsLease = (*registry)->storageBuffer(*targetSlot->locators);
+    if (!locatorsLease) { return std::unexpected(locatorsLease.error()); }
+    auto paramsLease = (*registry)->storageBuffer(*targetSlot->params);
+    if (!paramsLease) { return std::unexpected(paramsLease.error()); }
+
+    auto updatedParams = std::static_pointer_cast<CasterUploads>(casters.owner)->parameters;
+    updatedParams.residentClusterBounds = boundsLease->shaderIndex();
+    updatedParams.streamTriangleLocators = locatorsLease->shaderIndex();
+    void* mapped = targetSlot->params->map();
+    if (!mapped) {
+        log += "Unable to map VSM stream candidate cache parameters.\n";
+        return makeError(Error::Failure);
+    }
+    std::memcpy(mapped, &updatedParams, sizeof(updatedParams));
+    targetSlot->params->flush({0, sizeof(updatedParams)});
+    targetSlot->params->unmap();
+
+    auto owner = std::make_shared<CasterUploads>();
+    owner->parameters = updatedParams;
+    owner->sourceOwner = std::make_shared<StreamCandidateCache::SlotRetainer>(StreamCandidateCache::SlotRetainer{
+        .sourceOwner = casters.owner,
+        .bounds = targetSlot->bounds,
+        .locators = targetSlot->locators,
+        .params = targetSlot->params});
+    targetSlot->owner = owner;
+    targetSlot->leases = casters.leases;
+    targetSlot->leases.push_back(*boundsLease);
+    targetSlot->leases.push_back(*locatorsLease);
+    targetSlot->leases.push_back(*paramsLease);
+
+    std::vector<ResourceLease> bindLeases = targetSlot->leases;
+    bindLeases.push_back(*sourceParamsLease);
+    if (auto r = commands.retainResource(targetSlot->owner); !r) { return r; }
+    if (auto r = (*registry)->bind(commands, bindLeases); !r) { return r; }
+    commands.hostWriteBarrier();
+
+    if (reused) {
+        const std::array<BufferBarrierDesc, 2> beforeWrite{
+            BufferBarrierDesc{.buffer = targetSlot->bounds.get(),
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+            BufferBarrierDesc{.buffer = targetSlot->locators.get(),
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}}};
+        if (auto r = commands.synchronize({.buffers = beforeWrite}); !r) { return r; }
+    }
+
+    {
+        auto gpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM prepare stream candidates") :
+            RenderGraphExecutionContext::ProfileScope{};
+        constexpr uint32_t kPrepareThreads = 64u;
+        constexpr uint32_t kMaxPrepareGroups = 65535u;
+        constexpr uint32_t kMaxPrepareChunk = kMaxPrepareGroups * kPrepareThreads;
+        for (uint32_t candidateBase = 0u; candidateBase < candidateCount; candidateBase += kMaxPrepareChunk) {
+            const uint32_t count = std::min(candidateCount - candidateBase, kMaxPrepareChunk);
+            const uint32_t groups = (count + kPrepareThreads - 1u) / kPrepareThreads;
+            const StreamCandidatePreparePush push{
+                sourceParamsLease->shaderIndex(), boundsLease->shaderIndex(), locatorsLease->shaderIndex(),
+                candidateCount, candidateBase};
+            if (auto r = commands.bindExecution(cache.pipeline->execution(), &push, sizeof(push)); !r) { return r; }
+            if (auto r = commands.dispatch(groups); !r) { return r; }
+        }
+    }
+
+    const std::array<BufferBarrierDesc, 2> afterWrite{
+        BufferBarrierDesc{.buffer = targetSlot->bounds.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead}},
+        BufferBarrierDesc{.buffer = targetSlot->locators.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead}}};
+    if (auto r = commands.synchronize({.buffers = afterWrite}); !r) { return r; }
+
+    if (completion.valid()) {
+        auto validityToken = std::make_shared<bool>(true);
+        if (auto r = commands.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                [] {}, [validityToken]() { *validityToken = false; })); !r) {
+            return r;
+        }
+        targetSlot->completions.push_back(completion);
+        cache.activeSlot = targetIndex;
+        cache.key = key;
+        cache.valid = std::move(validityToken);
+    }
+
+    casters.parameters = targetSlot->params.get();
+    casters.owner = targetSlot->owner;
+    casters.leases = targetSlot->leases;
+    casters.hasStreamCandidateCache = true;
+    return {};
 }
 
 } // namespace metallic::render

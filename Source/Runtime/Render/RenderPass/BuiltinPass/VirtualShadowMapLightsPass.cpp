@@ -217,6 +217,7 @@ public:
             runtimeBoolSetting("packedRasterWork", "Pack Hardware Shadow Raster Work", false),
             runtimeBoolSetting("packedCoarseRaster", "Pack Coarse Shadow Raster Work", false),
             runtimeBoolSetting("benchmarkPackedHardwareClip", "Packed Raster Hardware Clip (48/16 Outputs)", VirtualShadowMapSettings{}.packedHardwareClip),
+            runtimeBoolSetting("benchmarkStreamCandidateCache", "Cache Streamed Shadow Candidate Locators", VirtualShadowMapSettings{}.streamCandidateCache),
             runtimeBoolSetting("twoPassHZB", "Two-Pass Shadow HZB", false),
             runtimeBoolSetting("hierarchyHZB", "Two-Pass Shadow Caster Hierarchy HZB", false),
             runtimeIntSetting("pageSize", "Page Size", 128, 16, 128),
@@ -438,6 +439,7 @@ public:
         settings.coarseTicketLOD = boolProperty(&properties, "benchmarkCoarseTicketLOD", settings.coarseTicketLOD);
         settings.fineTicketLOD = boolProperty(&properties, "benchmarkFineTicketLOD", settings.fineTicketLOD);
         settings.packedHardwareClip = boolProperty(&properties, "benchmarkPackedHardwareClip", settings.packedHardwareClip);
+        settings.streamCandidateCache = boolProperty(&properties, "benchmarkStreamCandidateCache", settings.streamCandidateCache);
         settings.singleScanStreamLOD = boolProperty(&properties, "benchmarkSingleScanStreamLOD", settings.singleScanStreamLOD);
         settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
@@ -786,6 +788,15 @@ public:
                     casters = casterCache_.prepareGPUShadowLOD(*device_, commands, *scene,
                         scene->hasStreamGeometry() ? stream : nullptr, *casters, casterSettings, log, cpu);
                     if (!casters) { spdlog::error("VirtualShadowMapLightsPass shadow LOD: {}", log); return makeError(casters.error()); }
+                }
+                if (settings.streamCandidateCache && scene->hasStreamGeometry() && stream &&
+                    casters->streamed && !casters->displacedGeometry) {
+                    casterCPU.next("VSM prepare stream candidate cache");
+                    if (auto prepared = casterCache_.prepareStreamCandidateCache(
+                            *device_, commands, *stream, *casters, log, gpuProfiler); !prepared) {
+                        spdlog::error("VirtualShadowMapLightsPass stream candidate cache: {}", log);
+                        return makeError(prepared.error());
+                    }
                 }
                 casterCPU.end();
                 if (!temporalIdentities.empty()) { contentKey = temporalContentKey(*casters, info); }

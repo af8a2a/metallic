@@ -190,7 +190,7 @@ void vsmCullDynamicClustersHZBMain(uint3 group : SV_GroupID, uint lane : SV_Grou
         g_vsmClusterValid = 0u;
         if (dynamicBits != 0u) {
             float3 minimum, maximum;
-            g_vsmClusterValid = uint(loadVirtualShadowMapClusterBounds(push.geometry, firstTriangle, minimum, maximum));
+            g_vsmClusterValid = uint(vsmLoadClusterBounds(push.geometry, firstTriangle, minimum, maximum));
             g_vsmClusterMinimum = minimum;
             g_vsmClusterMaximum = maximum;
         }
@@ -320,7 +320,7 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
 #endif
         g_vsmClusterLevelMask = 0u;
         float3 minimum, maximum;
-        g_vsmClusterValid = loadVirtualShadowMapClusterBounds(push.geometry, firstTriangle,
+        g_vsmClusterValid = vsmLoadClusterBounds(push.geometry, firstTriangle,
             minimum, maximum) ? 1u : 0u;
         g_vsmClusterMinimum = minimum;
         g_vsmClusterMaximum = maximum;

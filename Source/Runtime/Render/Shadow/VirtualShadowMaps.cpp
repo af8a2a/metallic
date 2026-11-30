@@ -322,7 +322,8 @@ bool compatibleSettings(const VirtualShadowMapSettings& a, const VirtualShadowMa
         a.firstClipmapExtent == b.firstClipmapExtent && a.continuousDirectionalBasis == b.continuousDirectionalBasis &&
         a.shadowBias == b.shadowBias && a.enabled == b.enabled &&
         a.clusterHybridRaster == b.clusterHybridRaster && a.twoPassHZB == b.twoPassHZB &&
-        a.hierarchyHZB == b.hierarchyHZB && a.packedHardwareClip == b.packedHardwareClip;
+        a.hierarchyHZB == b.hierarchyHZB && a.packedHardwareClip == b.packedHardwareClip &&
+        a.streamCandidateCache == b.streamCandidateCache;
 }
 
 struct ShadowAtlas
@@ -557,6 +558,7 @@ struct VirtualShadowMaps::Programs
     bool coarseTicketLOD = false;
     bool fineTicketLOD = false;
     bool packedHardwareClip = false;
+    bool streamCandidateCache = false;
     bool singleScanStreamLOD = false;
     bool directBuildGroupLOD = false;
     bool clusterHybridRaster = false;
@@ -2227,6 +2229,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     // Orthographic packed mesh groups replace software page clipping with four
     // hardware clip distances; the declared outputs then hold 16 unclipped triangles.
     const bool packedHardwareClip = settings.packedHardwareClip && directional && caps.shaderClipDistance;
+    const bool streamCandidateCache = settings.streamCandidateCache && casters.hasStreamCandidateCache &&
+        casters.streamed && !casters.displacedGeometry;
     const bool singleScanStreamLOD = settings.singleScanStreamLOD && gpuLOD && casters.streamed;
     static_assert((1u << kVSMLODStreamClusterShift) % 64u == 0u);
     const bool directBuildGroupLOD = settings.directBuildGroupLOD && gpuLOD && casters.streamed &&
@@ -3081,6 +3085,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs_->packedRasterWork != packedRasterWork || bool(programs_->packedCoarseRaster) != packedCoarseRaster ||
         programs_->coarseInteriorClip != coarseInteriorClip || programs_->coarseTicketLOD != coarseTicketLOD ||
         programs_->fineTicketLOD != fineTicketLOD || programs_->packedHardwareClip != packedHardwareClip ||
+        programs_->streamCandidateCache != streamCandidateCache ||
         programs_->singleScanStreamLOD != singleScanStreamLOD || programs_->directBuildGroupLOD != directBuildGroupLOD ||
         programs_->pageWindowRaster != pageWindowRaster || programs_->clusterHybridRaster != clusterHybridRaster ||
         programs_->twoPassHZB != twoPassHZB ||
@@ -3116,6 +3121,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->coarseTicketLOD = coarseTicketLOD;
         programs->fineTicketLOD = fineTicketLOD;
         programs->packedHardwareClip = packedHardwareClip;
+        programs->streamCandidateCache = streamCandidateCache;
         programs->singleScanStreamLOD = singleScanStreamLOD;
         programs->directBuildGroupLOD = directBuildGroupLOD;
         programs->clusterHybridRaster = clusterHybridRaster;
@@ -3191,6 +3197,10 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             }
             if (fineTicketLOD && index == 20) { entryMacros.push_back({"VSM_FINE_TICKET_LOD", "1"}); }
             if (packedHardwareClip && packedRasterWork && index == 20) { entryMacros.push_back({"VSM_PACKED_HARDWARE_CLIP", "1"}); }
+            if (streamCandidateCache && (index == 3 || index == 6 || index == 14 || index == 18 ||
+                index == 20 || index == 23 || index == 25)) {
+                entryMacros.push_back({"VSM_STREAM_CANDIDATE_CACHE", "1"});
+            }
             if (singleScanStreamLOD && index == 21) { entryMacros.push_back({"VSM_SINGLE_SCAN_STREAM_LOD", "1"}); }
             if (clusterHybridRaster && (index == 4 || index == 9 || index == 20 || (index >= 22 && index <= 26))) {
                 entryMacros.push_back({"VSM_CLUSTER_HYBRID_RASTER", "1"});
@@ -3249,14 +3259,14 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             }
             if (index == 1 || index == 3 || index == 5 || index == 6 || index == 7 || index == 14) {
                 const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMShader] entry={} spirvSHA256={} optimizeMark={} clusterCull={} clusterPageBitset={} work={} markSamples={} lightType={} trianglePageBitset={} projectionStatistics={} directionalBuild={} compactBuild={} directionalMark={} refinedReceiver={} markCacheLevels={} markRayPages={} directionalProjection={} markPageShift={} projectionPageShift={} adaptiveRayCount={} dirtyPageHierarchy={} receiverMask={} aggregateReceiverMask={} directBuildGroupLOD={}", entries[index],
+                spdlog::info("[VSMShader] entry={} spirvSHA256={} optimizeMark={} clusterCull={} clusterPageBitset={} work={} markSamples={} lightType={} trianglePageBitset={} projectionStatistics={} directionalBuild={} compactBuild={} directionalMark={} refinedReceiver={} markCacheLevels={} markRayPages={} directionalProjection={} markPageShift={} projectionPageShift={} adaptiveRayCount={} dirtyPageHierarchy={} receiverMask={} aggregateReceiverMask={} directBuildGroupLOD={} streamCandidateCache={}", entries[index],
                     debug::debugSha256(bytes), true,
-                    true, true, settings.collectGPUWork, !directional, uint32_t(light.type), true, groupProjectionStatistics, buildEntry && directional, compactEntry && compactBuild, index == 1 && directional, index == 5 && refinedReceiver, index == 1 ? markCacheLevels : 12u, index == 1 && directional, index == 5 && directional, index == 1 ? markPageShift : -1, index == 5 ? markPageShift : -1, index == 5 && adaptiveRayCount, dirtyPageHierarchy && compactEntry, receiverMask, index == 1 && receiverMask, index == 3 && directBuildGroupLOD);
+                    true, true, settings.collectGPUWork, !directional, uint32_t(light.type), true, groupProjectionStatistics, buildEntry && directional, compactEntry && compactBuild, index == 1 && directional, index == 5 && refinedReceiver, index == 1 ? markCacheLevels : 12u, index == 1 && directional, index == 5 && directional, index == 1 ? markPageShift : -1, index == 5 ? markPageShift : -1, index == 5 && adaptiveRayCount, dirtyPageHierarchy && compactEntry, receiverMask, index == 1 && receiverMask, index == 3 && directBuildGroupLOD, streamCandidateCache && (index == 3 || index == 6 || index == 14));
             }
             if (index == 20) {
                 const auto bytes = std::as_bytes(std::span(shader->spirv));
-                spdlog::info("[VSMPackedRasterShader] entry={} spirvSHA256={} packedHardwareClip={}", entries[index],
-                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), packedHardwareClip && packedRasterWork);
+                spdlog::info("[VSMPackedRasterShader] entry={} spirvSHA256={} packedHardwareClip={} streamCandidateCache={}", entries[index],
+                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), packedHardwareClip && packedRasterWork, streamCandidateCache);
             }
             if (index == 21) {
                 const auto bytes = std::as_bytes(std::span(shader->spirv));
@@ -3296,13 +3306,14 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             std::vector<SlangMacroDefine> coarseMacros(macros.begin(), macros.end());
             coarseMacros.push_back({"VSM_BATCHED_BUILD_RASTER", "1"});
             coarseMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
+            if (streamCandidateCache) { coarseMacros.push_back({"VSM_STREAM_CANDIDATE_CACHE", "1"}); }
             const auto compileCoarse = [&](const char* entry, const char* name) -> Result<std::unique_ptr<ShaderModule>> {
                 auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
                     .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders", .additionalSearchPaths = paths,
                     .capabilities = capabilities, .macroDefines = coarseMacros}, log);
                 if (!shader) { return std::unexpected(shader.error()); }
                 const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={} coarseRasterTicketLOD={} packedHardwareClip={}", entry, debug::debugSha256(bytes), coarseTicketLOD, packedHardwareClip);
+                spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={} coarseRasterTicketLOD={} packedHardwareClip={} streamCandidateCache={}", entry, debug::debugSha256(bytes), coarseTicketLOD, packedHardwareClip, streamCandidateCache);
                 return ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = name});
             };
             auto workShader = compileCoarse("vsmBuildCoarseWorkMain", "VSMBuildCoarseWork");

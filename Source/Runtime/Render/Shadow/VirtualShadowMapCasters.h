@@ -10,6 +10,7 @@
 namespace metallic::render {
 
 struct CPUProfileRecorder;
+class RenderGraphExecutionContext;
 
 struct MeshletStreamShadowGeometryView;
 class MeshletStreamRuntime;
@@ -117,6 +118,7 @@ struct VirtualShadowMapCasterResources
     std::shared_ptr<void> owner;
     bool streamed = false;
     bool displacedGeometry = false;
+    bool hasStreamCandidateCache = false;
     uint64_t sceneIdentity = 0;
     uint64_t structuralRevision = 0;
     // Immutable terminal geometry and shadow material texture publication.
@@ -209,12 +211,17 @@ public:
         Device& device, CommandBuffer& commands, const scene::Scene& scene,
         const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
         const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler = nullptr);
+    Result<> prepareStreamCandidateCache(
+        Device& device, CommandBuffer& commands, const MeshletStreamShadowGeometryView& stream,
+        VirtualShadowMapCasterResources& casters, std::string& log, RenderGraphExecutionContext* gpuProfiler = nullptr);
 
 private:
     struct Resident;
     struct StreamedHierarchy;
+    struct StreamCandidateCache;
     std::shared_ptr<Resident> resident_;
     std::shared_ptr<StreamedHierarchy> streamedHierarchy_;
+    std::shared_ptr<StreamCandidateCache> streamCandidateCache_;
     std::shared_ptr<VirtualShadowMapLODMetadataCache> lodMetadata_;
 };
 

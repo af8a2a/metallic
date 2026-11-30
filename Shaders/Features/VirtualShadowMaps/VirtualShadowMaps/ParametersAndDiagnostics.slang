@@ -26,6 +26,27 @@ implementing VirtualShadowMaps;
 #ifndef VSM_SHARED_PHYSICAL_POOL
 #define VSM_SHARED_PHYSICAL_POOL 0
 #endif
+#ifndef VSM_STREAM_CANDIDATE_CACHE
+#define VSM_STREAM_CANDIDATE_CACHE 0
+#endif
+
+bool vsmLoadClusterBounds(uint geometry, uint firstTriangle, out float3 minimum, out float3 maximum)
+{
+#if VSM_STREAM_CANDIDATE_CACHE
+    return loadCachedVirtualShadowMapClusterBounds(geometry, firstTriangle, minimum, maximum);
+#else
+    return loadVirtualShadowMapClusterBounds(geometry, firstTriangle, minimum, maximum);
+#endif
+}
+
+bool vsmLoadTriangle(uint geometry, uint triangleIndex, out VirtualShadowMapTriangle triangle, bool loadUVs = true)
+{
+#if VSM_STREAM_CANDIDATE_CACHE
+    return loadCachedVirtualShadowMapTriangle(geometry, triangleIndex, triangle, loadUVs);
+#else
+    return loadVirtualShadowMapTriangle(geometry, triangleIndex, triangle);
+#endif
+}
 
 public struct ShadowPush
 {

@@ -182,7 +182,7 @@ bool streamHasTexcoords(StructuredBuffer<uint> pages, uint page, uint cluster, o
         uvOffset <= bytes && required <= (bytes - uvOffset) / 8u;
 }
 
-bool streamHasTexcoords(StructuredBuffer<uint> pages, uint page, uint bytes, uint flags,
+public bool streamHasTexcoords(StructuredBuffer<uint> pages, uint page, uint bytes, uint flags,
     uint required, out uint uvOffset)
 {
     uvOffset = pages[page + 17u];
