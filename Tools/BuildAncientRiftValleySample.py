@@ -112,7 +112,11 @@ def build_sample(heightmap: Path, lighting: Path, output: Path, regions_per_axis
     scene["source"] = output.name
     scene["terrain"] = {"heightField": height_field.name, "cameraClearance": 2.0}
     environment = scene["world"]["environment"]
-    environment["path"] = relative_path(lighting.parent / environment["path"], output.parent)
+    environment_path = lighting.parent / environment["path"]
+    try:
+        environment["path"] = relative_path(environment_path, output.parent)
+    except ValueError:
+        environment["path"] = environment_path.resolve().as_posix()
     binding = terrain_material_binding(output, "multilayer")
     scene["materials"] = [
         {**binding, "materialIndex": index, "sourceName": material["name"]}

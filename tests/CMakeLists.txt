@@ -986,6 +986,7 @@ if(Python3_Interpreter_FOUND)
         set(ancient_rift_world_acceptance
             "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/Tools/Perf/AncientRiftValleyWorldAcceptance.py" run
             --executable "$<TARGET_FILE:MetallicRHITests>"
+            --scene "${METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY}/ancient_rift_valley_4x4.gltf"
             --output "${CMAKE_CURRENT_BINARY_DIR}/ancient-rift-valley-4x4")
         add_custom_target(MetallicAncientRiftValley4x4Regression
             COMMAND ${ancient_rift_world_acceptance}

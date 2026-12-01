@@ -267,6 +267,8 @@ endif()
 target_compile_definitions(MetallicRuntimeRender PRIVATE
     PROJECT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
+set_property(SOURCE Runtime/Render/RenderSample.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY=\"${METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY}\"")
 
 if(METALLIC_RTXCR_MATERIAL_ROOT)
     target_compile_definitions(MetallicRuntimeRender PUBLIC

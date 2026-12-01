@@ -13,7 +13,7 @@ using Metallic.Clouds;
 // and unit shadow strength. Material extinction is already in inverse metres.
 float4 traceColumn(GPUAtmosphereParameters p, CloudShadowProjection projection, float2 uv, uint steps)
 {
-    float farKm = 2.0f * projection.halfWidthKm;
+    float farKm = projection.farDepthKm();
     float3 origin = projection.nearPlanePosition(uv);
     float2 top = sphereRoots(origin, projection.forward, p.observerPlanetBottom.w + p.cloudLayer.y);
     if (all(top == -1.0f)) { return float4(farKm, 0, 0, 0); }

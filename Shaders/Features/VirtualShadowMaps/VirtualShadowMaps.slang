@@ -15,6 +15,7 @@ import MaterialProgram;
 import VirtualShadowMapGeometry;
 import VirtualShadowMapReceiver;
 import VirtualShadowMapCommon;
+import VirtualShadowMapWorld;
 import Lighting;
 
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapProfiling.h"

@@ -16,6 +16,7 @@ public struct CloudShadowProjection
     public float3 right;
     public float3 up;
     public float halfWidthKm;
+    public float nearExtensionKm;
 
     public static CloudShadowProjection forLight(GPUAtmosphereParameters p, uint slot)
     {
@@ -26,20 +27,26 @@ public struct CloudShadowProjection
         v.right = normalize(cross(v.forward, up));
         v.up = cross(v.right, v.forward);
         v.halfWidthKm = p.cloudShadowCentre.w;
+        v.nearExtensionKm = p.cloudShadowNearExtensionKm[slot];
         return v;
     }
 
     public float3 nearPlanePosition(float2 uv)
     {
         float2 clip = (uv - 0.5f) * float2(2.0f, -2.0f);
-        return anchor + (right * clip.x + up * clip.y - forward) * halfWidthKm;
+        return anchor + (right * clip.x + up * clip.y - forward) * halfWidthKm - forward * nearExtensionKm;
+    }
+
+    public float farDepthKm()
+    {
+        return 2.0f * halfWidthKm + nearExtensionKm;
     }
 
     public float3 project(float3 positionKm)
     {
         float3 delta = positionKm - anchor;
         float2 uv = 0.5f + float2(dot(delta, right), -dot(delta, up)) * (0.5f / halfWidthKm);
-        return float3(uv, dot(delta, forward) + halfWidthKm);
+        return float3(uv, dot(delta, forward) + halfWidthKm + nearExtensionKm);
     }
 }
 

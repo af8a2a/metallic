@@ -234,7 +234,7 @@ if(Python3_Interpreter_FOUND)
     )
     add_metallic_ancient_rift_valley_sample(
         "${CMAKE_SOURCE_DIR}/Asset/Terrain/AncientRiftValley/TerrainAsset.json"
-        "${CMAKE_SOURCE_DIR}/Asset/MeshletCache/AncientRiftValley4x4"
+        "${METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY}"
         MetallicMeshletCook FULL_WORLD)
     add_custom_target(MetallicAncientRiftValley4x4Smoke
         COMMAND ${CMAKE_COMMAND} -E env METALLIC_SMOKE_TEST_HIDDEN=1

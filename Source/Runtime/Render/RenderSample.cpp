@@ -1,6 +1,7 @@
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/AncientRiftValleyDaylightGraph.h"
 #include "Runtime/Render/RenderPass/RuntimeSceneBinding.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
 
 #include <algorithm>
 #include <fstream>
@@ -1207,7 +1208,18 @@ public:
     std::string_view description() const override { return configuration_.description; }
     std::string scenePath() const override
     {
-        return std::string(isDaylight() ? configuration_.daylightScenePath : configuration_.scenePath);
+        const auto configuredPath = isDaylight() ? configuration_.daylightScenePath : configuration_.scenePath;
+        if (!configuration_.fullWorld) { return std::string(configuredPath); }
+
+        const std::filesystem::path directory(METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY);
+        const auto generated = directory / std::filesystem::path(configuredPath).filename();
+        auto stream = directory / std::filesystem::path(configuration_.scenePath).filename();
+        stream += scene::kMeshletStreamAssetSuffix;
+        const bool generatedReady = std::filesystem::is_regular_file(stream) && std::filesystem::is_regular_file(generated);
+        if (!generatedReady && std::filesystem::is_regular_file(projectPath(configuredPath))) {
+            return std::string(configuredPath);
+        }
+        return generated.generic_string();
     }
     std::string graphPath() const override
     {
@@ -1229,9 +1241,12 @@ public:
             return false;
         }
 
-        std::ifstream source(projectPath(configuration_.scenePath));
+        const auto selectedPath = scenePath();
+        const auto sourcePath = projectPath(selectedPath).parent_path() /
+            std::filesystem::path(configuration_.scenePath).filename();
+        std::ifstream source(sourcePath);
         if (!source) {
-            outMessage = "Bake " + std::string(configuration_.bakeTarget) + " to generate " + scenePath();
+            outMessage = "Bake " + std::string(configuration_.bakeTarget) + " to generate " + selectedPath;
             return false;
         }
         const uint32_t regionCount = configuration_.fullWorld ? 16u : 4u;

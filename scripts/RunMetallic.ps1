@@ -48,9 +48,43 @@ try {
         if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
             throw "Missing Visual Studio environment script: $vcvars"
         }
+        $configureCommand = if (-not $hasCache) { "cmake --preset $Preset" }
+        if ($Target -eq 'MetallicPCGWorld') {
+            $pythonEntry = if ($hasCache) {
+                Select-String -LiteralPath $cachePath -Pattern '^_?Python3_EXECUTABLE:[^=]+=(.+)$' | Select-Object -First 1
+            }
+            $pythonExecutable = if ($pythonEntry) { $pythonEntry.Matches[0].Groups[1].Value }
+            if (-not $pythonExecutable -or -not (Test-Path -LiteralPath $pythonExecutable -PathType Leaf)) {
+                $workspacePython = Join-Path (Get-Location).Path '.venv/Scripts/python.exe'
+                $pythonExecutable = if (Test-Path -LiteralPath $workspacePython -PathType Leaf) {
+                    $workspacePython
+                } else {
+                    (Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\*' } |
+                        Select-Object -First 1).Source
+                }
+                if (-not $pythonExecutable -and (Get-Command uv.exe -ErrorAction SilentlyContinue)) {
+                    $pythonExecutable = & uv.exe --no-config python find --no-python-downloads
+                    if ($LASTEXITCODE -ne 0) { $pythonExecutable = $null }
+                }
+                if (-not $pythonExecutable) {
+                    throw 'MetallicPCGWorld requires Python 3 to bake the terrain. Use a workspace .venv or put Python on PATH.'
+                }
+
+                # CMake omits the terrain targets if the build was configured without Python.
+                if ($hasCache) { $configureCommand = "cmake -S . -B $buildDirectory" }
+                $configureCommand += " `"-DPython3_EXECUTABLE=$pythonExecutable`""
+            }
+
+            & $pythonExecutable -B -c 'import numpy, OpenEXR, PIL'
+            if ($LASTEXITCODE -ne 0) {
+                throw "Install Tools/requirements-terrain.txt using $pythonExecutable to build MetallicPCGWorld."
+            }
+        }
+
         $buildCommand = "cmake --build $buildDirectory --target $Target --parallel 4"
-        if (-not $hasCache) {
-            $buildCommand = "cmake --preset $Preset && $buildCommand"
+        if ($configureCommand) {
+            $buildCommand = "$configureCommand && $buildCommand"
         }
         & $env:ComSpec /d /s /c "call `"$vcvars`" $toolsetArgument && $buildCommand"
         if ($LASTEXITCODE -ne 0) {

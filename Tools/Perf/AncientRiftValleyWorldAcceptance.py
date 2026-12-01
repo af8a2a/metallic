@@ -52,30 +52,30 @@ def route():
     return poses, dict(crossing=crossing, cut=cut, checkpoints=checkpoints)
 
 
-def fixture():
-    stream = Path(f"{SCENE}.meshstream.bin")
-    require(SCENE.is_file() and stream.is_file(), f"Build {TARGET} first")
-    regions = read_json(SCENE)["extras"]["metallicTerrainRegions"]["regions"]
-    receipt = read_json(SCENE.with_suffix(".meshstream.regions.json"))["regions"]
+def fixture(scene=SCENE):
+    stream = Path(f"{scene}.meshstream.bin")
+    require(scene.is_file() and stream.is_file(), f"Build {TARGET} first to generate {scene}")
+    regions = read_json(scene)["extras"]["metallicTerrainRegions"]["regions"]
+    receipt = read_json(scene.with_suffix(".meshstream.regions.json"))["regions"]
     ids = [f"x{x}_z{z}" for z in range(4) for x in range(4)]
     require([r["id"] for r in regions] == [r["id"] for r in receipt] == ids, "Expected the full 4×4 regional world")
     require(all(r["terminalPages"] for r in receipt), "Each region must supply a terminal cut")
     return stream, regions, receipt
 
 
-def prepare(directory):
-    stream, regions, _ = fixture()
+def prepare(directory, scene):
+    stream, regions, _ = fixture(scene)
     graph = read_json(GRAPH)
     nodes = {node["name"]: node["properties"] for node in graph["nodes"]}
-    nodes["VBuffer"].update(path=SCENE.as_posix(), streamAssetPath=stream.as_posix(), streamRegions=regions,
+    nodes["VBuffer"].update(path=scene.as_posix(), streamAssetPath=stream.as_posix(), streamRegions=regions,
                             initialStreamRegions=list(range(len(regions))), initialLoad=True,
                             maxResidentPages=8192, maxResidentBytes=512 * 1024 * 1024,
                             maxLockedFallbackPages=4096, maxActiveGroups=65536,
                             autoLod=False, lodLevel=31, compactShadingAttributes=False)
     nodes["Shadows"].update(clipmapCount=9, physicalPageBudget=1024, shadowLOD=False, shadowBias=0.008)
-    nodes["Deferred"]["path"] = SCENE.as_posix()
+    nodes["Deferred"]["path"] = scene.as_posix()
     camera_path, timeline = route()
-    write_json(directory / "Route.json", timeline)
+    write_json(directory / "Route.json", {**timeline, "scene": scene.as_posix()})
     for mode in MODES:
         all_regions = mode == "all-regions"
         negative = mode == "eye-distance"
@@ -89,7 +89,7 @@ def prepare(directory):
         cameras = camera_path[:20] if negative else camera_path
         capture_frames = [19] if negative else sorted(timeline["checkpoints"])
         comparisons = [] if negative else [19, timeline["cut"] - 1, len(cameras) - 1]
-        spec = dict(id=mode, graph="ValleyWorld.metallic_graph.json", scene=SCENE.as_posix(),
+        spec = dict(id=mode, graph="ValleyWorld.metallic_graph.json", scene=scene.as_posix(),
                     width=RESOLUTION[0], height=RESOLUTION[1], frames=len(cameras), warmupFrames=0,
                     camera=cameras[0], temporalJitter=False, requireShadow=True, metadataOnly=True,
                     events=[dict(frame=i, camera=view, cameraCut=(i == timeline["cut"]))
@@ -190,10 +190,10 @@ def compare_view(all_path, all_shot, selected_path, selected_shot, camera):
                 commonWorldPositionMaxError=float(np.linalg.norm(all_world[both] - selected_world[both], axis=-1).max(initial=0)))
 
 
-def verify(directory):
-    stream, _, packed = fixture()
-    cameras, timeline = route()
+def verify(directory, scene):
     recorded = read_json(directory / "Route.json")
+    stream, _, packed = fixture(scene if scene is not None else Path(recorded.get("scene", SCENE)))
+    cameras, timeline = route()
     require(recorded["crossing"] == timeline["crossing"] and recorded["cut"] == timeline["cut"], "Route changed")
     cut = timeline["cut"]
     reference, reference_rows, reference_shots, reference_redraws = read_case(directory, "all-regions", stream, packed, cameras, cut)
@@ -247,21 +247,23 @@ def main():
     parser.add_argument("action", choices=("prepare", "run", "verify"))
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--scene", type=Path, help="Path to the baked 4x4 aggregate glTF")
     args = parser.parse_args()
     try:
         directory = args.output.resolve()
+        scene = args.scene.resolve() if args.scene is not None else None
         if args.action == "run":
             require(args.executable and args.executable.is_file(), "Build and provide MetallicRHITests")
             directory.mkdir(parents=True, exist_ok=True)
             directory = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
         print(f"Ancient Rift Valley world evidence: {directory}", flush=True)
         if args.action != "verify":
-            prepare(directory)
+            prepare(directory, scene if scene is not None else SCENE)
         if args.action == "run":
             for mode in MODES:
                 capture(args.executable.resolve(), directory / mode, timeout=480)
         if args.action != "prepare":
-            verify(directory)
+            verify(directory, scene)
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"Ancient Rift Valley world validation failed: {error}", file=sys.stderr)
         return 1

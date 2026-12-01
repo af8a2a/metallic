@@ -12,6 +12,7 @@
 #include "Runtime/Render/Core/RayTracingKernel.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/PathTraceStageParameters.h"
+#include "Runtime/Render/GAPI/CommandSubmission.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
@@ -489,6 +490,12 @@ public:
         return cacheMode_ == kScenePathTraceCacheModeOff;
     }
 
+    bool supportsExternalFrameOverlap() const override
+    {
+        // The graph's self-submit path waits on its preceding GPU execution.
+        return supportsFrameOverlap() && !aerialCacheInitializedAllocation_;
+    }
+
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
         static constexpr std::array required{
@@ -514,6 +521,11 @@ public:
                 constexpr uint32_t size = AtmosphereResourcesGPU::kAerialSize;
                 reflection.addBufferOutput("cameraAerial", "Camera gas radiance and transmittance for view cloud compositing")
                     .buffer(uint64_t(size) * size * size * 2 * 16, 16).storageReadWrite();
+                if (reusesCameraAerial()) {
+                    reflection.addBufferOutput("cameraAerialCache", "Aerial LUT indirect dispatch and last sampled shadow versions")
+                        .buffer(kAerialPerspectiveCacheStateBytes, sizeof(uint32_t)).storageReadWrite()
+                        .stageAccess(RenderGraphResourceAccess::BufferIndirectRead);
+                }
             }
             reflection.addTextureInput("depth", "Depth from the same visibility raster").sampledRead().format = Format::D32Sfloat;
             auto& domain = reflection.addTextureInput("domain", "Optional displaced barycentrics and geometric normal").sampledRead().setOptional();
@@ -877,6 +889,7 @@ public:
             return makeError(Error::Unsupported);
         }
         device_ = context.device;
+        aerialCacheInitializedAllocation_.reset();
         if (usesCameraAtmosphere()) {
             const auto compileShadowKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
                 return ShaderRegistry::instance().getComputeKernel(*device_,
@@ -888,6 +901,14 @@ public:
                     shadowedAerialKernel_); !r) { return r; }
             if (auto r = compileShadowKernel("Features/Environment/SkyView", "shadowedSkyViewMain",
                     shadowedSkyKernel_); !r) { return r; }
+            if (reusesCameraAerial()) {
+                if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
+                        {.moduleName = "Features/Environment/AerialPerspectiveCache",
+                            .entryPointName = "aerialPerspectiveCacheMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                        {.parameters = parameterAbi<AerialPerspectiveCacheParams>(kAerialPerspectiveCacheABI, ParameterTransport::InlinePush),
+                            .debugName = "aerialPerspectiveCacheMain"}, aerialCacheKernel_, log); !r) { return r; }
+                aerialCacheInitializedAllocation_ = std::make_shared<uint64_t>(0);
+            }
         }
         if (rayPipeline && !context.device->capabilities().rayTracingPipeline) {
             log += "Ray-pipeline path tracing requires the rayTracingPipeline capability\n";
@@ -2430,8 +2451,15 @@ public:
             using Access = RenderGraphResourceAccess;
             const std::string_view aerialName = separateViewClouds ? "output.cameraAerial" : "localCameraAerial";
             const RenderGraphStageUse skyUses[]{{"worldShadowFaces", Access::BufferStorageRead}, {"cameraSky", Access::TextureStorageWrite}};
-            const RenderGraphStageUse aerialUses[]{{"worldShadowFaces", Access::BufferStorageRead}, {aerialName, Access::BufferStorageWrite}};
-            std::array<RenderGraphStage, 3> stages{};
+            const RenderGraphStageUse aerialCacheUses[]{{"worldShadowFaces", Access::BufferStorageRead},
+                {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
+            std::array<RenderGraphStageUse, 3> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
+            size_t aerialUseCount = 1;
+            std::array<RenderGraphStage, 4> stages{};
+            size_t stageCount = 0;
+            BufferSlice aerialDispatch;
+            uint64_t aerialCacheAllocation = 0;
+            bool initializeAerialCache = false;
             if (cameraView) {
                 if (!separateViewClouds) {
                     result = importBuffer(resources, aerialName, cameraAerial);
@@ -2441,18 +2469,36 @@ public:
                 resources.uses.push_back({"cameraSky", Access::TextureSampleRead});
                 resources.uses.push_back({aerialName, Access::BufferShaderRead});
                 if (worldShadowFaces) { resources.uses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
-                stages[0] = {"Camera sky view", std::span(skyUses).subspan(worldShadowFaces ? 0u : 1u), [&](CommandBuffer& commands) {
+                stages[stageCount++] = {"Camera sky view", std::span(skyUses).subspan(worldShadowFaces ? 0u : 1u), [&](CommandBuffer& commands) {
                     return dispatchCameraAtmosphere(commands, environment, cameraView->skyView.get(), nullptr,
                         worldShadowFaces, atmosphereShadowMask, separateViewClouds);
                 }};
             }
             if (cameraAerial) {
-                stages[1] = {"Camera aerial perspective", std::span(aerialUses).subspan(worldShadowFaces ? 0u : 1u), [&](CommandBuffer& commands) {
+                if (worldShadowFaces) { aerialUses[aerialUseCount++] = {"worldShadowFaces", Access::BufferStorageRead}; }
+                if (aerialCacheInitializedAllocation_) {
+                    auto* cache = context.outputBuffer("cameraAerialCache").buffer();
+                    const auto slice = cache->slice({0, 3 * sizeof(uint32_t)});
+                    if (!slice) { return makeError(slice.error()); }
+                    aerialDispatch = *slice;
+                    aerialCacheAllocation = cache->memoryInfo().allocationId;
+                    initializeAerialCache = *aerialCacheInitializedAllocation_ != aerialCacheAllocation;
+                    const uint64_t environmentAllocation = environment.atmosphereParametersBuffer
+                        ? environmentResources->version.allocationGeneration : 0;
+                    stages[stageCount++] = {"Camera aerial cache",
+                        std::span(aerialCacheUses).subspan(worldShadowFaces ? 0u : 1u),
+                        [&, cache, environmentAllocation](CommandBuffer& commands) {
+                            return dispatchAerialCache(commands, cache, worldShadowFaces, atmosphereShadowMask,
+                                environmentAllocation, cameraAerial->memoryInfo().allocationId, !initializeAerialCache);
+                        }};
+                    aerialUses[aerialUseCount++] = {"output.cameraAerialCache", Access::BufferIndirectRead};
+                }
+                stages[stageCount++] = {"Camera aerial perspective", std::span(aerialUses).first(aerialUseCount), [&](CommandBuffer& commands) {
                     return dispatchCameraAtmosphere(commands, environment, nullptr, cameraAerial,
-                        worldShadowFaces, atmosphereShadowMask, separateViewClouds);
+                        worldShadowFaces, atmosphereShadowMask, separateViewClouds, aerialDispatch);
                 }};
             }
-            stages[2] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
+            stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
                 [&](CommandBuffer& commands) -> Result<> {
                     if (compiledRayPipeline_) {
                         return dispatchResources(rayProgram_, rayEncoder_, RayTracingDispatchDesc{
@@ -2497,9 +2543,17 @@ public:
                         .profiler = profiler,
                     });
                 }, compiledRayPipeline_ ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
-            result = context.executeStages(std::span(stages).subspan(cameraView ? 0u : cameraAerial ? 1u : 2u),
+            result = context.executeStages(std::span(stages).first(stageCount),
                 resources.buffers, resources.textures);
             if (!result) { return result; }
+            if (initializeAerialCache) {
+                // Only an accepted submission can initialize this backing.
+                result = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                    [initialized = aerialCacheInitializedAllocation_, aerialCacheAllocation]() {
+                        *initialized = aerialCacheAllocation;
+                    }, [] {}));
+                if (!result) { return result; }
+            }
         }
 
         previousCamera_ = currentCamera;
@@ -2661,8 +2715,15 @@ private:
     }
 
     std::vector<std::shared_ptr<Buffer>> deferredFrameInfoPool_;
-    ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_;
+    ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, aerialCacheKernel_;
     std::vector<std::shared_ptr<CameraAtmosphereView>> cameraAtmosphereViews_;
+    std::shared_ptr<uint64_t> aerialCacheInitializedAllocation_;
+
+    bool reusesCameraAerial() const
+    {
+        return visibilityDeferred_ && boolProperty(properties(), "independentViewClouds", false) &&
+            boolProperty(properties(), "reuseCameraAerial", true);
+    }
 
     bool usesCameraAtmosphere() const
     {
@@ -2684,8 +2745,29 @@ private:
         return free->get();
     }
 
+    Result<> dispatchAerialCache(CommandBuffer& commands, Buffer* cache, Buffer* faces, uint32_t mask,
+        uint64_t environmentAllocation, uint64_t outputAllocation, bool hasHistory)
+    {
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) { return makeError(registry.error()); }
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+        constexpr uint32_t size = AtmosphereResourcesGPU::kAerialSize;
+        const AerialPerspectiveCacheParams params{
+            .state = writer.buffer(cache).index,
+            .worldShadowFaces = faces ? writer.buffer(faces).index : UINT32_MAX,
+            .hasHistory = uint32_t(hasHistory),
+            .padding = 0,
+            .groupsAndLightMask = {(size + 7u) / 8u, (size + 7u) / 8u, size, mask},
+            .environmentAndOutput = {uint32_t(environmentAllocation), uint32_t(environmentAllocation >> 32),
+                uint32_t(outputAllocation), uint32_t(outputAllocation >> 32)},
+        };
+        auto packet = writer.encode(params, kAerialPerspectiveCacheABI, ParameterTransport::InlinePush);
+        if (!packet) { return makeError(packet.error()); }
+        return aerialCacheKernel_.dispatch(commands, *packet, 1u);
+    }
+
     Result<> dispatchCameraAtmosphere(CommandBuffer& commands, const EnvironmentLightingSnapshot& environment,
-        TextureView* sky, Buffer* aerial, Buffer* faces, uint32_t mask, bool separateViewClouds)
+        TextureView* sky, Buffer* aerial, Buffer* faces, uint32_t mask, bool separateViewClouds, const BufferSlice& indirect = {})
     {
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) { return makeError(registry.error()); }
@@ -2708,6 +2790,7 @@ private:
         }
         auto packet = writer.encode(p, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
         if (!packet) { return makeError(packet.error()); }
+        if (indirect.valid()) { return shadowedAerialKernel_.dispatchIndirect(commands, *packet, indirect); }
         return (sky ? shadowedSkyKernel_ : shadowedAerialKernel_).dispatch(commands, *packet,
             (p.dimensions[0] + 7u) / 8u, (p.dimensions[1] + 7u) / 8u, p.dimensions[2]);
     }

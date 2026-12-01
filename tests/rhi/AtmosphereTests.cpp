@@ -5,6 +5,7 @@
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"
 
 #include <algorithm>
 #include <array>
@@ -451,6 +452,114 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(AtmosphereDirectionalShadowTest);
+
+class AtmosphereAerialCacheShadowTest final : public RHITest {
+public:
+    AtmosphereAerialCacheShadowTest() { name = "atmosphere_aerial_cache_shadow_invalidation"; type = RHITestType::Rendering; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        auto created = createDevice({.applicationName = "Aerial LUT shadow cache",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true});
+        if (!created) { return RHITestResult::fail("Create aerial cache test device"); }
+        auto& device = **created;
+        ComputeKernel kernel;
+        std::string log;
+        if (!ShaderRegistry::instance().getComputeKernel(device,
+                {.moduleName = "Features/Environment/AerialPerspectiveCache", .entryPointName = "aerialPerspectiveCacheMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<AerialPerspectiveCacheParams>(kAerialPerspectiveCacheABI, ParameterTransport::InlinePush),
+                    .debugName = "Aerial LUT shadow cache"}, kernel, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        std::array<uint32_t, 32> statistics{};
+        std::array<uint32_t, kVSMWorldMappingChanged + 1> diagnostics{};
+        const auto storage = [&](size_t bytes, uint32_t stride, MemoryLocation location) {
+            return device.createBuffer({.size = bytes, .structureStride = stride,
+                .usage = BufferUsageBits::Storage, .memoryLocation = location});
+        };
+        auto state = storage(kAerialPerspectiveCacheStateBytes, sizeof(uint32_t), MemoryLocation::HostReadback);
+        auto faces = storage(sizeof(VirtualShadowMapWorldFace), sizeof(VirtualShadowMapWorldFace), MemoryLocation::HostUpload);
+        auto shadowStats = storage(sizeof(statistics), sizeof(uint32_t), MemoryLocation::HostUpload);
+        auto shadowDiagnostics = storage(sizeof(diagnostics), sizeof(uint32_t), MemoryLocation::HostUpload);
+        auto registry = ResourceRegistry::forDevice(device);
+        if (!state || !faces || !shadowStats || !shadowDiagnostics || !registry) {
+            return RHITestResult::fail("Allocate aerial cache test bindings");
+        }
+        const auto upload = [](Buffer& buffer, const auto& data) {
+            void* mapped = buffer.map();
+            if (!mapped) { return false; }
+            std::memcpy(mapped, &data, sizeof(data));
+            buffer.flush();
+            buffer.unmap();
+            return true;
+        };
+        ParameterWriter writer(device, **registry);
+        constexpr uint32_t kSunMask = 1u;
+        AerialPerspectiveCacheParams params{.state = writer.buffer(state->get()).index,
+            .worldShadowFaces = writer.buffer(faces->get()).index, .groupsAndLightMask = {4u, 4u, 32u, kSunMask},
+            .environmentAndOutput = {13u, 17u, 19u, 23u}};
+        VirtualShadowMapWorldFace sun{.statistics = writer.buffer(shadowStats->get()).index, .pageSize = 128u,
+            .cacheDiagnostics = writer.buffer(shadowDiagnostics->get()).index};
+
+        struct Snapshot {
+            const char* name;
+            uint64_t current, previous;
+            bool mappingChanged, overflow, reuse;
+        };
+        const std::array snapshots{
+            Snapshot{"initial", 0x1'00000001ull, 0, false, false, false},
+            Snapshot{"same snapshot", 0x1'00000001ull, 0, false, false, true},
+            Snapshot{"unchanged successor", 0x2'00000001ull, 0x1'00000001ull, false, false, true},
+            Snapshot{"changed mapping", 0x2'00000002ull, 0x2'00000001ull, true, false, false},
+            Snapshot{"same changed snapshot", 0x2'00000002ull, 0x2'00000001ull, true, false, true},
+            Snapshot{"skipped predecessor", 0x2'00000004ull, 0x2'00000003ull, false, false, false},
+            Snapshot{"overflow", 0x2'00000005ull, 0x2'00000004ull, false, true, false},
+            Snapshot{"overflow cleared", 0x2'00000006ull, 0x2'00000005ull, false, false, false},
+            Snapshot{"stable after overflow", 0x2'00000006ull, 0x2'00000005ull, false, false, true}};
+        for (const auto& snapshot : snapshots) {
+            sun.snapshotTokenLow = uint32_t(snapshot.current);
+            sun.snapshotTokenHigh = uint32_t(snapshot.current >> 32);
+            sun.previousSnapshotTokenLow = uint32_t(snapshot.previous);
+            sun.previousSnapshotTokenHigh = uint32_t(snapshot.previous >> 32);
+            statistics[5] = snapshot.overflow;
+            diagnostics[kVSMWorldMappingChanged] = snapshot.mappingChanged;
+            if (!upload(**faces, sun) || !upload(**shadowStats, statistics) || !upload(**shadowDiagnostics, diagnostics)) {
+                return RHITestResult::fail("Upload aerial cache shadow snapshot");
+            }
+
+            bench::GPUCommands gpu(*device.getQueue(QueueType::Graphics));
+            if (!gpu.initialize(device)) { return RHITestResult::fail("Initialize aerial cache test commands"); }
+            gpu.commands->hostWriteBarrier();
+            const BufferBarrierDesc history{.buffer = state->get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+            const BufferBarrierDesc readback{.buffer = state->get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            auto packet = writer.encode(params, kAerialPerspectiveCacheABI, ParameterTransport::InlinePush);
+            if (!packet || (params.hasHistory && !gpu.commands->synchronize({.buffers = {&history, 1}})) ||
+                !kernel.dispatch(*gpu.commands, *packet, 1u) || !gpu.commands->synchronize({.buffers = {&readback, 1}}) ||
+                !gpu.submitAndWait()) {
+                return RHITestResult::fail(std::string("Run aerial cache shadow snapshot: ") + snapshot.name);
+            }
+
+            (*state)->invalidate();
+            const auto* mapped = static_cast<const uint32_t*>((*state)->map());
+            if (!mapped) { return RHITestResult::fail("Map aerial cache state"); }
+            const std::array expected{snapshot.reuse ? 0u : 4u, snapshot.reuse ? 0u : 4u, snapshot.reuse ? 0u : 32u,
+                snapshot.overflow ? UINT32_MAX : kSunMask, 13u, 17u, 19u, 23u,
+                sun.snapshotTokenLow, sun.snapshotTokenHigh, 0u, 0u};
+            const bool matches = std::equal(expected.begin(), expected.end(), mapped);
+            (*state)->unmap();
+            if (!matches) { return RHITestResult::fail(std::string("Unexpected aerial cache state: ") + snapshot.name); }
+            params.hasHistory = 1u;
+        }
+        return RHITestResult::pass("Aerial LUT reuse tracks VSM snapshots, mapping changes, skipped predecessors and overflow");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(AtmosphereAerialCacheShadowTest);
 
 class AtmospherePrimaryRayOriginTest final : public RHITest {
 public:

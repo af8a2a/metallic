@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cfloat>
@@ -36,6 +37,7 @@ namespace metallic::render {
 namespace {
 
 constexpr uint32_t kDrawBatchSize = kVSMDrawBatchSize;
+std::atomic<uint64_t> nextWorldShadowSnapshotToken{1};
 
 uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize)
 {
@@ -598,6 +600,7 @@ struct VirtualShadowMaps::Cache
     struct DynamicCaster { size_t index; uint64_t lastChanged; };
     std::vector<DynamicCaster> dynamic; // Sorted indices into this submitted snapshot.
     uint64_t cacheFrame = 0, recordedFrame = 0;
+    uint64_t worldSnapshotToken = 0;
     std::shared_ptr<Buffer> pages;
     std::shared_ptr<Buffer> lodSelection;
     uint64_t lodLayoutKey = 0;
@@ -757,6 +760,7 @@ struct VirtualShadowMaps::State
     bool externalOutput = false;
     std::shared_ptr<Cache> previous;
     std::shared_ptr<Cache> next;
+    uint64_t previousWorldSnapshotToken = 0;
     bool projectionPending = true;
     struct BatchWork
     {
@@ -1231,7 +1235,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
         faceSettings.resolutionLodBias = settings.resolutionLodBias + face.additionalResolutionLodBias;
         auto result = face.shadow->recordInternal(device, commands, depth, view, face.light, casters,
             materials, alphaTextures, faceSettings, log, true, &face.output, profiler, gpuProfiler, receiver, &physicalPool, index,
-            &casterChanges, rasterFeedback);
+            &casterChanges, rasterFeedback, face.trackWorldSnapshot);
         if (!result) { return std::unexpected(result.error()); }
         results.push_back(*result); states.push_back(face.shadow->state_);
     }
@@ -2134,7 +2138,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::record(Device& device, Command
     const VirtualShadowMapReceiverResources* receiver, VirtualShadowMapRasterFeedback* rasterFeedback)
 {
     return recordInternal(device, commands, depth, view, inputLight, casters, materials, alphaTextures,
-        settings, log, deferProjection, output, profiler, gpuProfiler, receiver, nullptr, 0, nullptr, rasterFeedback);
+        settings, log, deferProjection, output, profiler, gpuProfiler, receiver, nullptr, 0, nullptr, rasterFeedback, false);
 }
 
 Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device, CommandBuffer& commands,
@@ -2143,7 +2147,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     std::span<TextureView* const> alphaTextures, const VirtualShadowMapSettings& requestedSettings, std::string& log, bool deferProjection,
     const VirtualShadowMapProjectionTarget* output, CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler,
     const VirtualShadowMapReceiverResources* receiver, VirtualShadowMapPhysicalPool* physicalPool, uint32_t poolFace,
-    CasterChangeContext* casterChangeContext, VirtualShadowMapRasterFeedback* rasterFeedback)
+    CasterChangeContext* casterChangeContext, VirtualShadowMapRasterFeedback* rasterFeedback, bool trackWorldSnapshot)
 {
     const bool sharedPhysicalPool = physicalPool != nullptr;
     const bool compactShadowViews = sharedPhysicalPool && requestedSettings.compactShadowViews;
@@ -2537,8 +2541,17 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         push.previousPages = lease->shaderIndex(); state->leases.push_back(*lease);
     }
     const bool mergeStatic = !demotedCasters.empty() && !settings.forceRedraw;
+    const bool trackWorldMapping = trackWorldSnapshot && enabled && directional && sharedPhysicalPool &&
+        settings.cacheEnabled && !layered && !receiverMask && !hierarchyHZB;
+    // Reuse keeps the same pool storage. Its latest submitted snapshot owns the
+    // preceding physical pages, and Finalize can compare ordinal-for-ordinal.
+    if (trackWorldMapping && reuse && !inactiveSnapshot && !settings.forceRedraw && cache_->worldSnapshotToken != 0 &&
+        std::memcmp(projections.data(), cache_->projections.data(), projections.size() * sizeof(ShadowProjection)) == 0) {
+        state->previousWorldSnapshotToken = cache_->worldSnapshotToken;
+    }
     push.cacheMode = (reuse ? 1u : 8u) | (settings.cacheEnabled ? 2u : 0u) | (settings.forceRedraw ? 4u : 0u) |
-        (layered ? 16u : 0u) | (mergeStatic ? 32u : 0u) | (restoreInactive ? kVSMCacheRestoreInactive : 0u);
+        (layered ? 16u : 0u) | (mergeStatic ? 32u : 0u) | (restoreInactive ? kVSMCacheRestoreInactive : 0u) |
+        (state->previousWorldSnapshotToken != 0 ? kVSMCompareWorldMapping : 0u);
     push.cacheEpoch = reuse ? cache_->epoch : (cache_ ? cache_->epoch + 1 : 1);
     push.dirtyBoundsCount = static_cast<uint32_t>(dirtyBounds.size());
     total.work("reuse", reuse);
@@ -3867,7 +3880,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         auto diagnosticGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM raster diagnostics publish") : RenderGraphExecutionContext::ProfileScope{};
         const BufferBarrierDesc diagnosticPublished{.buffer = state->resources->cacheDiagnostics.get(),
             .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
-            .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::Transfer,
+                AccessBits::ShaderRead | AccessBits::TransferRead}};
         if (auto r = commands.synchronize({.buffers = {&diagnosticPublished, 1}}); !r) { return std::unexpected(r.error()); }
         if (settings.collectGPUWork) {
             const BufferBarrierDesc workReady{.buffer = state->resources->buffers[4].get(),
@@ -3916,6 +3930,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         next->sceneIdentity = casters.sceneIdentity;
         next->dynamic = std::move(dynamic); next->cacheFrame = cacheFrame;
         next->recordedFrame = frame->frameIndex();
+        if (trackWorldMapping) { next->worldSnapshotToken = nextWorldShadowSnapshotToken.fetch_add(1, std::memory_order_relaxed); }
         next->geometryRevision = casters.geometryRevision; next->texturePublicationRevision = casters.texturePublicationRevision;
         next->tessellationKey = casters.tessellationKey;
         next->dependencyKey = casters.dependencyKey; next->epoch = push.cacheEpoch; next->enabled = enabled;
@@ -3947,9 +3962,13 @@ VirtualShadowMapWorldFace VirtualShadowMaps::publishWorldFace(RenderFrameContext
     const auto& push = state_->push;
     if (!push.enabled) { return {}; }
     frame.retain(state_);
+    const uint64_t snapshotToken = state_->next ? state_->next->worldSnapshotToken : 0;
+    const uint64_t previousSnapshotToken = state_->previousWorldSnapshotToken;
     return {push.atlas, push.pages, push.projections, push.statistics, push.physicalPagesX,
         push.clipmapCount, push.pageSize, state_->resources->physicalPoolStorage ? push.physicalPagesY : 0u,
-        state_->programs->receiverMask ? push.totalPages * 32u : 0u};
+        state_->programs->receiverMask ? push.totalPages * 32u : 0u, push.sampleReserved,
+        uint32_t(snapshotToken), uint32_t(snapshotToken >> 32u),
+        uint32_t(previousSnapshotToken), uint32_t(previousSnapshotToken >> 32u)};
 }
 
 Result<> VirtualShadowMaps::preparePointFaces(CommandBuffer& commands,

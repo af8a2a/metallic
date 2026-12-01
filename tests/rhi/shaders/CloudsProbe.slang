@@ -28,7 +28,7 @@ void store(uint index, float3 value)
 void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
 {
     if (any(id != 0u)) { return; }
-    for (uint index = 0u; index < 65u; ++index) { store(index, float3(0.0)); }
+    for (uint index = 0u; index < 66u; ++index) { store(index, float3(0.0)); }
     GPUAtmosphereParameters p = loadParameters(gProbe.resources.parameters);
     let trans = resolveUniform(gProbe.resources.transmittance);
     let multi = resolveUniform(gProbe.resources.multiScattering);
@@ -211,6 +211,13 @@ void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
         }
         store(60, receiverT);
         store(61, mapped);
+        float3 oldFarPoint = projection.anchor + projection.forward * projection.halfWidthKm;
+        float3 margin = projection.forward * 0.05f;
+        float unusedT;
+        bool beforeNear = tryCloudShadowMap(p, shadow, nearPoint - margin, 0u, unusedT);
+        bool insideFar = tryCloudShadowMap(p, shadow, oldFarPoint - margin, 0u, unusedT);
+        bool beyondFar = tryCloudShadowMap(p, shadow, oldFarPoint + margin, 0u, unusedT);
+        store(65, float3(beforeNear ? 1.0f : 0.0f, insideFar ? 1.0f : 0.0f, beyondFar ? 1.0f : 0.0f));
     }
     if (Metallic.Clouds::enabled(p)) {
         // The UE instance reference coordinates use absolute world km and its original placement.

@@ -54,8 +54,8 @@ def camera():
                 fovDegrees=fov_y, znear=0.5, zfar=3500.0)
 
 
-def material_variants(directory):
-    original_path = SCENE.with_suffix(".metallic_scene.json")
+def material_variants(directory, scene):
+    original_path = scene.with_suffix(".metallic_scene.json")
     document = read_json(original_path)
     binding = document["materials"][0]["materialAsset"]
     require(all(entry["materialAsset"] == binding for entry in document["materials"]),
@@ -84,7 +84,7 @@ def material_variants(directory):
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, output)
 
-    document["source"] = SCENE.as_posix()
+    document["source"] = scene.as_posix()
     document["terrain"]["heightField"] = (original_path.parent / document["terrain"]["heightField"]).resolve().as_posix()
     environment = document["world"]["environment"]
     environment["path"] = (original_path.parent / environment["path"]).resolve().as_posix()
@@ -94,19 +94,20 @@ def material_variants(directory):
         entry["materialAsset"] = {"root": material_root.as_posix(), "uri": f"asset://{material_path.name}"}
     path = directory / "planar.metallic_scene.json"
     write_json(path, document)
-    common_paths = [GRAPH, SCENE, original_path, original_material, Path(f"{SCENE}.meshstream.bin"),
+    common_paths = [GRAPH, scene, original_path, original_material, Path(f"{scene}.meshstream.bin"),
                     Path(document["terrain"]["heightField"]), Path(environment["path"]), path, *source_resources,
                     *(resource for resource in material_root.rglob("*") if resource.is_file())]
     write_json(directory / "Inputs.json", dict(files={path.as_posix(): digest(path) for path in common_paths},
+               scene=scene.as_posix(),
                sourceMaterial=original_material.as_posix(), sourceMaterialSha256=digest(original_material),
                textureBytesScope="VBuffer tracked resident scene texture allocations in the terrain-only fixture"))
     return {"planar": path.as_posix(), "triplanar": None}
 
 
-def prepare(directory):
-    _, regions, _ = fixture()
+def prepare(directory, source_scene):
+    _, regions, _ = fixture(source_scene)
     require(len(regions) == len(SAMPLE_REGIONS), "Expected the registered sixteen-region terrain fixture")
-    documents = material_variants(directory)
+    documents = material_variants(directory, source_scene)
     for variant, scene in documents.items():
         spec = dict(id=variant, graph=GRAPH.as_posix(), builtInSample=SAMPLE_ID, scene=scene,
                     width=RESOLUTION[0], height=RESOLUTION[1], frames=FRAMES, warmupFrames=WARMUP,
@@ -129,7 +130,7 @@ def prepare(directory):
                 write_json(case_dir / "Cases.json", {"version": 1, "mode": mode, "cases": [case]})
 
 
-def measurements(report, expected):
+def measurements(report, expected, scene):
     case, = report["cases"]
     require(report["protocol"] == "virtual-shadow-map-acceptance-v2" and report["status"] == case["status"] == "passed"
             and case["spec"] == expected and not case["temporalJitter"], "Incomplete or mismatched acceptance receipt")
@@ -145,7 +146,7 @@ def measurements(report, expected):
         deferrals = stream["allocationBudgetDeferrals"] if production else 0
         require((frame["actualRenderWidth"], frame["actualRenderHeight"]) == RESOLUTION and not frame["warmup"]
                 and ready["ready"] and ready["completedPages"] == ready["requiredPages"] > 0
-                and Path(stream["assetPath"]).resolve() == Path(f"{SCENE}.meshstream.bin").resolve()
+                and Path(stream["assetPath"]).resolve() == Path(f"{scene}.meshstream.bin").resolve()
                 and stream["loadFailures"] == stream["requestOverflows"] == 0
                 and stream["allocationFailures"] == deferrals
                 and stream["activePages"] <= stream["maxResidentPages"]
@@ -239,7 +240,7 @@ def production_shadow_summary(case, directory, shot):
                 shadowImage=(directory / shot["rawImages"]["Shadows.shadows"]["previews"][0]["file"]).as_posix())
 
 
-def read_diagnostic(directory, variant, view):
+def read_diagnostic(directory, variant, view, scene):
     case_dir = directory / "diagnostic" / variant / view
     output = case_dir / "capture"
     report = read_json(output / REPORT_NAME)
@@ -247,21 +248,21 @@ def read_diagnostic(directory, variant, view):
     validation = report["validationMessages"]
     require(report["mode"] == "diagnostic" and not report["performanceEligible"] and report["validation"]
             and not validation["captureFailed"] and validation["count"] == 0, f"{variant}/{view}: invalid diagnostic")
-    case, rows = measurements(report, expected)
+    case, rows = measurements(report, expected, scene)
     shot, = case["captures"]
     require([shot["frame"]] == expected["captureFrames"], f"{variant}/{view}: missing matched capture")
     return output, shot, rows[-1]
 
 
-def verify_production_shadow(directory):
-    output, shot, row = read_diagnostic(directory, "triplanar", "final")
+def verify_production_shadow(directory, scene):
+    output, shot, row = read_diagnostic(directory, "triplanar", "final", scene)
     case, = read_json(output / REPORT_NAME)["cases"]
     source = str(case["resolvedScene"])
-    require(case["spec"]["scene"] is None and Path(source).resolve() in (SCENE, SCENE.with_suffix(".metallic_scene.json")),
+    require(case["spec"]["scene"] is None and Path(source).resolve() in (scene, scene.with_suffix(".metallic_scene.json")),
             "The triplanar shadow acceptance must use the canonical scene")
     summary = production_shadow_summary(case, output, shot)
     require(summary["cacheComparisons"] > 0, "The canonical sample omitted the forced shadow redraw")
-    summary.update(scene=SCENE.as_posix(), sample=SAMPLE_ID, camera=camera(), resolution=RESOLUTION,
+    summary.update(scene=scene.as_posix(), sample=SAMPLE_ID, camera=camera(), resolution=RESOLUTION,
                    captureFrame=shot["frame"], capture=(output / shot["file"]).as_posix(),
                    textureResidentBytes=row["textureResidentBytes"], geometryResidentBytes=row["geometryBytes"])
     write_json(directory / "ProductionShadow.json", summary)
@@ -318,16 +319,16 @@ def matched_material_pixels(a, b):
                                 matchedGeometryShadowDifferences=changed_shadows)
 
 
-def verify_visual(directory):
+def verify_visual(directory, scene):
     candidate, = read_json(directory / "diagnostic/triplanar/final/Cases.json")["cases"]
     production = candidate.get("builtInSample") == SAMPLE_ID
-    shadow_verification = verify_production_shadow(directory) if production else None
+    shadow_verification = verify_production_shadow(directory, scene) if production else None
     all_views = {}
     geometry = None
     cliff = control = None
     geometry_residency = None
     for view in PRODUCTION_VIEWS if production else VIEWS:
-        a, b = [read_diagnostic(directory, variant, view) for variant in VARIANTS]
+        a, b = [read_diagnostic(directory, variant, view, scene) for variant in VARIANTS]
         identities = [{name: shot["rawImages"][name]["rawSha256"]
                        for name in ("VBuffer.depth", "VBuffer.visibility", "Shadows.shadows")} for _, shot, _ in (a, b)]
         if production:
@@ -437,6 +438,7 @@ def run_measurements(directory, executable):
     visual = read_json(directory / "Visual.json")
     require(visual["passed"], "Verify the comparison images before ordinary timing")
     inputs = verified_inputs(directory)
+    scene = Path(inputs.get("scene", SCENE))
     production_shadows = visual.get("productionShadows")
     cut = visual["geometryResidency"]
     cut_keys = ("regions", "terminalPages", "geometryActivePages", "geometryBytes") if production_shadows else tuple(cut)
@@ -451,7 +453,7 @@ def run_measurements(directory, executable):
         manifest, captures = timing_package(output, case_dir / "Cases.json", executable)
         (receipt, report), = captures
         expected, = manifest["cases"]
-        case, rows = measurements(report, expected)
+        case, rows = measurements(report, expected, scene)
         current = ({key: value for key, value in expected.items() if key not in ("id", "scene")}, case["resolvedGraph"])
         require(workload is None or workload == current, f"{variant}: comparison did not use the same production graph")
         workload = current
@@ -595,24 +597,30 @@ def main():
     parser.add_argument("action", choices=("prepare", "diagnostic", "verify-shadow", "verify", "timing", "report"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--executable", type=Path)
+    parser.add_argument("--scene", type=Path, help="Path to the baked 4x4 aggregate glTF for prepare")
     parser.add_argument("--view", choices=VIEWS, help="Capture just one diagnostic pair before the full verification")
     parser.add_argument("--variant", choices=VARIANTS, help="Capture just one diagnostic arm")
     args = parser.parse_args()
+    if args.scene is not None and args.action != "prepare":
+        parser.error("--scene is only used by prepare")
     directory = args.output.resolve()
     try:
         if args.action == "prepare":
             directory.mkdir(parents=True, exist_ok=False)
-            prepare(directory)
+            prepare(directory, args.scene.resolve() if args.scene is not None else SCENE)
         if args.action in ("diagnostic", "timing"):
             require(args.executable and args.executable.is_file(), "Build and provide MetallicRHITests")
         if args.action == "diagnostic":
             for view in (args.view,) if args.view else PRODUCTION_VIEWS:
                 for variant in (args.variant,) if args.variant else VARIANTS:
                     capture(args.executable.resolve(), directory / "diagnostic" / variant / view, timeout=TIMEOUT)
-        if args.action == "verify-shadow":
-            verify_production_shadow(directory)
-        if args.action == "verify" or (args.action == "diagnostic" and not (args.view or args.variant)):
-            verify_visual(directory)
+        verify_all = args.action == "verify" or (args.action == "diagnostic" and not (args.view or args.variant))
+        if args.action == "verify-shadow" or verify_all:
+            scene = Path(read_json(directory / "Inputs.json").get("scene", SCENE))
+            if verify_all:
+                verify_visual(directory, scene)
+            else:
+                verify_production_shadow(directory, scene)
         if args.action == "timing":
             run_measurements(directory, args.executable.resolve())
         if args.action == "report":

@@ -59,6 +59,7 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
     add("Features/Environment/SkyView", {"skyViewMain", "shadowedSkyViewMain"});
     add("Features/Environment/EnvironmentCapture", {"environmentCaptureMain"});
     add("Features/Environment/AerialPerspective", {"aerialPerspectiveMain", "shadowedAerialPerspectiveMain"});
+    add("Features/Environment/AerialPerspectiveCache", {"aerialPerspectiveCacheMain"});
     add("Features/Environment/CloudShadow", {"cloudShadowMain"});
     add("Features/Environment/CloudLightingLut", {"cloudLightingLutMain"});
     add("Features/Environment/VolumetricCloudView", {"volumetricCloudViewMain", "clearCloudViewMain",
