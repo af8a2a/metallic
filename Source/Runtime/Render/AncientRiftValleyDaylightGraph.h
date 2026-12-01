@@ -38,6 +38,7 @@ inline bool configureAncientRiftValleyDaylightGraph(RenderGraph& graph,
     auto shadowProperties = terrainShadows->properties;
     shadowProperties["publishWorldShadows"] = true;
     shadowProperties["benchmarkFineTicketLOD"] = true;
+    shadowProperties["skipCleanDirectBuild"] = true;
 
     // The streamed heightfield has no mesh distance field or surface card bakes.
     // Keep the production screen traces when the scene-specific bake route would remove GI.
