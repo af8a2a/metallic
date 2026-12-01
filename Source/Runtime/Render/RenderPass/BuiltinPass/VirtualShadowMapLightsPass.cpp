@@ -439,6 +439,7 @@ public:
         settings.fineTicketLOD = boolProperty(&properties, "benchmarkFineTicketLOD", settings.fineTicketLOD);
         settings.packedHardwareClip = boolProperty(&properties, "benchmarkPackedHardwareClip", settings.packedHardwareClip);
         settings.singleScanStreamLOD = boolProperty(&properties, "benchmarkSingleScanStreamLOD", settings.singleScanStreamLOD);
+        settings.parallelStreamLOD = boolProperty(&properties, "parallelStreamLOD", settings.parallelStreamLOD);
         settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
         settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
         settings.instanceBuild = boolProperty(&properties, "benchmarkInstanceBuild", settings.instanceBuild);

@@ -560,6 +560,7 @@ struct VirtualShadowMaps::Programs
     bool fineTicketLOD = false;
     bool packedHardwareClip = false;
     bool singleScanStreamLOD = false;
+    bool parallelStreamLOD = false;
     bool directBuildGroupLOD = false;
     bool clusterHybridRaster = false;
     bool twoPassHZB = false;
@@ -2232,6 +2233,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     // hardware clip distances; the declared outputs then hold 16 unclipped triangles.
     const bool packedHardwareClip = settings.packedHardwareClip && directional && caps.shaderClipDistance;
     const bool singleScanStreamLOD = settings.singleScanStreamLOD && gpuLOD && casters.streamed;
+    const bool parallelStreamLOD = singleScanStreamLOD && settings.parallelStreamLOD && caps.computeSubgroupBallotArithmetic;
     static_assert((1u << kVSMLODStreamClusterShift) % 64u == 0u);
     const bool directBuildGroupLOD = settings.directBuildGroupLOD && gpuLOD && casters.streamed &&
         packedRasterWork && !compactBuild && !settings.cacheLayering;
@@ -3094,7 +3096,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs_->packedRasterWork != packedRasterWork || bool(programs_->packedCoarseRaster) != packedCoarseRaster ||
         programs_->coarseInteriorClip != coarseInteriorClip || programs_->coarseTicketLOD != coarseTicketLOD ||
         programs_->fineTicketLOD != fineTicketLOD || programs_->packedHardwareClip != packedHardwareClip ||
-        programs_->singleScanStreamLOD != singleScanStreamLOD || programs_->directBuildGroupLOD != directBuildGroupLOD ||
+        programs_->singleScanStreamLOD != singleScanStreamLOD || programs_->parallelStreamLOD != parallelStreamLOD ||
+        programs_->directBuildGroupLOD != directBuildGroupLOD ||
         programs_->pageWindowRaster != pageWindowRaster || programs_->clusterHybridRaster != clusterHybridRaster ||
         programs_->twoPassHZB != twoPassHZB ||
         programs_->hierarchyHZB != hierarchyHZB ||
@@ -3130,6 +3133,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->fineTicketLOD = fineTicketLOD;
         programs->packedHardwareClip = packedHardwareClip;
         programs->singleScanStreamLOD = singleScanStreamLOD;
+        programs->parallelStreamLOD = parallelStreamLOD;
         programs->directBuildGroupLOD = directBuildGroupLOD;
         programs->clusterHybridRaster = clusterHybridRaster;
         programs->twoPassHZB = twoPassHZB;
@@ -3205,6 +3209,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (fineTicketLOD && index == 20) { entryMacros.push_back({"VSM_FINE_TICKET_LOD", "1"}); }
             if (packedHardwareClip && packedRasterWork && index == 20) { entryMacros.push_back({"VSM_PACKED_HARDWARE_CLIP", "1"}); }
             if (singleScanStreamLOD && index == 21) { entryMacros.push_back({"VSM_SINGLE_SCAN_STREAM_LOD", "1"}); }
+            if (parallelStreamLOD && index == 21) { entryMacros.push_back({"VSM_PARALLEL_STREAM_LOD", "1"}); }
             if (clusterHybridRaster && (index == 4 || index == 9 || index == 20 || (index >= 22 && index <= 26))) {
                 entryMacros.push_back({"VSM_CLUSTER_HYBRID_RASTER", "1"});
             }
@@ -3273,8 +3278,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             }
             if (index == 21) {
                 const auto bytes = std::as_bytes(std::span(shader->spirv));
-                spdlog::info("[VSMLODShader] entry={} spirvSHA256={} singleScanStreamLOD={}", entries[index],
-                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), singleScanStreamLOD);
+                spdlog::info("[VSMLODShader] entry={} spirvSHA256={} singleScanStreamLOD={} parallelStreamLOD={}", entries[index],
+                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), singleScanStreamLOD, parallelStreamLOD);
             }
             if (index < 6 || (index >= 10 && index < 20)) {
                 auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->shaders[index].get()},

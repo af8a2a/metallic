@@ -7,6 +7,16 @@ implementing VirtualShadowMaps;
 #ifndef VSM_SINGLE_SCAN_STREAM_LOD
 #define VSM_SINGLE_SCAN_STREAM_LOD 0
 #endif
+#ifndef VSM_PARALLEL_STREAM_LOD
+#define VSM_PARALLEL_STREAM_LOD 0
+#endif
+
+#if VSM_PARALLEL_STREAM_LOD
+groupshared uint gVSMLODLevelCounts[16];
+groupshared uint gVSMLODChanged;
+#endif
+
+static const uint kVSMLODGroupSize = 64u;
 
 static const float kVSMLargestError = 3.402823466e38;
 
@@ -67,10 +77,12 @@ float vsmLODProjectedError(float4 sphere, float error, VirtualShadowMapLODInstan
 // Each GPU task owns one complete (projection, caster) DAG. The immutable
 // topology guarantees refined group IDs precede every parent owner.
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(kVSMLODGroupSize, 1, 1)]
 void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush push)
 {
+#if !VSM_PARALLEL_STREAM_LOD
     if (lane != 0u) { return; }
+#endif
     VirtualShadowMapLODContextGPU context = vsmLODContext(vsmCacheMetadata(push, 50u));
     uint instanceIndex = push.workBase + group.x, view = group.y;
     if (instanceIndex >= context.instanceCount || view >= context.viewCount) { return; }
@@ -88,85 +100,106 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
     uint stateBase = view * context.groupStateCount + instance.stateOffset;
     uint selectedBase = view * context.clusterCount;
     uint stats = view * 32u;
-    if (instanceIndex == 0u) { statistics[stats] = 3u; statistics[stats + 1u] = 1u; statistics[stats + 2u] = 1u; }
-    for (uint index = 0u; index < instance.groupCount; ++index) { states[stateBase + index] = 0u; }
     bool resident = (instance.flags & 1u) != 0u;
     bool protectedGeometry = (instance.flags & 2u) != 0u;
     bool baseGeometry = protectedGeometry || instance.groupCount == 0u || (resident && context.maxErrorTexels == 0.0);
-    uint metricTests = 0u, nodeVisits = 0u, topologyTests = 0u;
-    uint missingPages = 0u;
-    if (!baseGeometry) {
-        StructuredBuffer<uint> parents = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.parents));
-        for (uint index = 0u; index < instance.groupCount; ++index) {
-            VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + index];
-            if ((current.flags & 1u) != 0u || context.maxErrorTexels == 0.0) { states[stateBase + index] = 1u; }
-        }
-        if (context.maxErrorTexels != 0.0) {
-            StructuredBuffer<VirtualShadowMapLODNodeGPU> nodes =
-                resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapLODNodeGPU>>(context.nodes));
-            StructuredBuffer<uint> metrics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.metrics));
-            StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
-            ShadowProjection projection = projections[view];
-            // Directional coarse fallback and fine clipmaps scale their depth-error
-            // budgets with the view texel; both coefficients are zero for local lights.
-            float worldErrorTexels = projection.page.w != 0u ? context.worldErrorTexels : context.fineWorldErrorTexels;
-            float maxWorldError = max(context.maxWorldError, worldErrorTexels * projection.metric.y);
-            float resolution = float(projection.page.y * push.pageSize);
-            float scale = vsmLODWorldScale(instance);
-            float pruneThreshold = context.maxErrorTexels - max(context.maxErrorTexels * 1e-4, 1e-5);
-            uint index = 0u;
-            while (index < instance.nodeCount) {
-                VirtualShadowMapLODNodeGPU node = nodes[instance.nodeOffset + index];
-                ++nodeVisits;
-                float bound = vsmLODProjectedError(node.sphere, node.maxError, instance, scale, projection, resolution, true);
-                if (bound < pruneThreshold && (bound == 0.0 || node.maxError * scale <= maxWorldError)) {
-                    index = node.escapeIndex;
-                    continue;
+#if VSM_PARALLEL_STREAM_LOD
+    if (lane < 16u) { gVSMLODLevelCounts[lane] = 0u; }
+    if (lane == 0u) {
+        gVSMLODChanged = 0u;
+#else
+    {
+#endif
+        if (instanceIndex == 0u) { statistics[stats] = 3u; statistics[stats + 1u] = 1u; statistics[stats + 2u] = 1u; }
+        for (uint index = 0u; index < instance.groupCount; ++index) { states[stateBase + index] = 0u; }
+        uint metricTests = 0u, nodeVisits = 0u, topologyTests = 0u;
+        uint missingPages = 0u;
+        if (!baseGeometry) {
+            StructuredBuffer<uint> parents = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.parents));
+            for (uint index = 0u; index < instance.groupCount; ++index) {
+                VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + index];
+                if ((current.flags & 1u) != 0u || context.maxErrorTexels == 0.0) { states[stateBase + index] = 1u; }
+            }
+            if (context.maxErrorTexels != 0.0) {
+                StructuredBuffer<VirtualShadowMapLODNodeGPU> nodes =
+                    resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapLODNodeGPU>>(context.nodes));
+                StructuredBuffer<uint> metrics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.metrics));
+                StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
+                ShadowProjection projection = projections[view];
+                // Directional coarse fallback and fine clipmaps scale their depth-error
+                // budgets with the view texel; both coefficients are zero for local lights.
+                float worldErrorTexels = projection.page.w != 0u ? context.worldErrorTexels : context.fineWorldErrorTexels;
+                float maxWorldError = max(context.maxWorldError, worldErrorTexels * projection.metric.y);
+                float resolution = float(projection.page.y * push.pageSize);
+                float scale = vsmLODWorldScale(instance);
+                float pruneThreshold = context.maxErrorTexels - max(context.maxErrorTexels * 1e-4, 1e-5);
+                uint index = 0u;
+                while (index < instance.nodeCount) {
+                    VirtualShadowMapLODNodeGPU node = nodes[instance.nodeOffset + index];
+                    ++nodeVisits;
+                    float bound = vsmLODProjectedError(node.sphere, node.maxError, instance, scale, projection, resolution, true);
+                    if (bound < pruneThreshold && (bound == 0.0 || node.maxError * scale <= maxWorldError)) {
+                        index = node.escapeIndex;
+                        continue;
+                    }
+                    for (uint local = 0u; local < node.groupCount; ++local) {
+                        uint groupIndex = metrics[instance.metricOffset + node.groupOffset + local];
+                        VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + groupIndex];
+                        ++metricTests;
+                        float error = vsmLODProjectedError(current.sphere, current.error, instance, scale, projection, resolution, false);
+                        if (error > context.maxErrorTexels || (error > 0.0 && current.error * scale > maxWorldError)) {
+                            states[stateBase + groupIndex] = 1u;
+                        }
+                    }
+                    ++index;
                 }
-                for (uint local = 0u; local < node.groupCount; ++local) {
-                    uint groupIndex = metrics[instance.metricOffset + node.groupOffset + local];
-                    VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + groupIndex];
-                    ++metricTests;
-                    float error = vsmLODProjectedError(current.sphere, current.error, instance, scale, projection, resolution, false);
-                    if (error > context.maxErrorTexels || (error > 0.0 && current.error * scale > maxWorldError)) {
-                        states[stateBase + groupIndex] = 1u;
+            }
+            // A child demanded by this view forces all owners, including owners
+            // whose own metric spheres are outside the view.
+            for (uint index = 0u; index < instance.groupCount; ++index) {
+                if (states[stateBase + index] == 0u) { continue; }
+                VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + index];
+                for (uint parent = 0u; parent < current.parentCount; ++parent) {
+                    states[stateBase + parents[current.parentOffset + parent]] = 1u;
+                }
+            }
+            for (uint remaining = instance.groupCount; remaining != 0u; --remaining) {
+                uint index = remaining - 1u;
+                if (states[stateBase + index] == 0u) { continue; }
+                ++topologyTests;
+                VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + index];
+                bool drawable = true;
+                if (!resident) {
+                    StructuredBuffer<uint2> pageTable = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(context.pageTable));
+                    uint state = pageTable[current.pageIndex].x & 7u;
+                    drawable = state == 2u || state == 3u;
+                    missingPages += drawable ? 0u : 1u;
+                    if (context.requestsEnabled != 0u) {
+                        RWStructuredBuffer<uint> requests = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(context.pageRequests));
+                        InterlockedOr(requests[current.pageIndex], 1u);
                     }
                 }
-                ++index;
-            }
-        }
-        // A child demanded by this view forces all owners, including owners
-        // whose own metric spheres are outside the view.
-        for (uint index = 0u; index < instance.groupCount; ++index) {
-            if (states[stateBase + index] == 0u) { continue; }
-            VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + index];
-            for (uint parent = 0u; parent < current.parentCount; ++parent) {
-                states[stateBase + parents[current.parentOffset + parent]] = 1u;
-            }
-        }
-        for (uint remaining = instance.groupCount; remaining != 0u; --remaining) {
-            uint index = remaining - 1u;
-            if (states[stateBase + index] == 0u) { continue; }
-            ++topologyTests;
-            VirtualShadowMapLODGroupGPU current = groups[instance.groupOffset + index];
-            bool drawable = true;
-            if (!resident) {
-                StructuredBuffer<uint2> pageTable = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(context.pageTable));
-                uint state = pageTable[current.pageIndex].x & 7u;
-                drawable = state == 2u || state == 3u;
-                missingPages += drawable ? 0u : 1u;
-                if (context.requestsEnabled != 0u) {
-                    RWStructuredBuffer<uint> requests = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(context.pageRequests));
-                    InterlockedOr(requests[current.pageIndex], 1u);
+                bool active = drawable;
+                for (uint parent = 0u; parent < current.parentCount; ++parent) {
+                    active = active && (states[stateBase + parents[current.parentOffset + parent]] & 2u) != 0u;
                 }
+                states[stateBase + index] = active ? 3u : 1u;
             }
-            bool active = drawable;
-            for (uint parent = 0u; parent < current.parentCount; ++parent) {
-                active = active && (states[stateBase + parents[current.parentOffset + parent]] & 2u) != 0u;
-            }
-            states[stateBase + index] = active ? 3u : 1u;
         }
+        InterlockedAdd(statistics[stats + 3u], topologyTests);
+        InterlockedAdd(statistics[stats + (context.requestsEnabled != 0u ? 6u : 7u)], missingPages);
+        InterlockedAdd(statistics[stats + 8u], missingPages != 0u || instance.groupCount == 0u ? 1u : 0u);
+        InterlockedAdd(statistics[stats + 9u], protectedGeometry ? 1u : 0u);
+        InterlockedAdd(statistics[stats + 10u], instance.baseTriangleCount);
+        InterlockedAdd(statistics[stats + 11u], metricTests);
+        InterlockedAdd(statistics[stats + 12u], nodeVisits);
+        InterlockedAdd(statistics[stats + 13u], context.maxErrorTexels != 0.0 && !baseGeometry ? instance.metricGroupCount - metricTests : 0u);
     }
+#if VSM_PARALLEL_STREAM_LOD
+    // Publish lane zero's UAV group states to the cluster readers and
+    // complete the shared histogram initialization before any increments.
+    AllMemoryBarrierWithGroupSync();
+#endif
 #if VSM_SINGLE_SCAN_STREAM_LOD
     // The streamed cut is final for each cluster. Publish it and accumulate
     // changes, statistics and page requests in the same traversal.
@@ -175,7 +208,11 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
 #else
     bool finest = resident;
 #endif
+#if VSM_PARALLEL_STREAM_LOD
+    for (uint local = lane; local < instance.clusterCount; local += kVSMLODGroupSize) {
+#else
     for (uint local = 0u; local < instance.clusterCount; ++local) {
+#endif
         uint index = instance.clusterOffset + local;
         VirtualShadowMapLODClusterGPU cluster = clusters[index];
         bool active = local < instance.baseClusterCount;
@@ -207,7 +244,11 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
         }
         if (active != 0u) {
             ++selectedCount; selectedSlots += cluster.triangleCount;
+#if VSM_PARALLEL_STREAM_LOD
+            InterlockedAdd(gVSMLODLevelCounts[min(cluster.level, 15u)], 1u);
+#else
             InterlockedAdd(statistics[stats + 16u + min(cluster.level, 15u)], 1u);
+#endif
             if (!resident && instance.groupCount != 0u && context.requestsEnabled != 0u) {
                 VirtualShadowMapLODGroupGPU owner = groups[instance.groupOffset + cluster.group];
                 RWStructuredBuffer<uint> requests = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(context.pageRequests));
@@ -215,17 +256,23 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
             }
         }
     }
+#if VSM_PARALLEL_STREAM_LOD
+    uint3 totals = WaveActiveSum(uint3(selectedCount, selectedSlots, uint(differs)));
+    if (WaveIsFirstLane()) {
+        InterlockedAdd(statistics[stats + 4u], totals.x);
+        InterlockedAdd(statistics[stats + 5u], totals.y);
+        if (totals.z != 0u) { InterlockedOr(gVSMLODChanged, 1u); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u) { changed[view * context.instanceCount + instanceIndex] = gVSMLODChanged; }
+    if (lane < 16u && gVSMLODLevelCounts[lane] != 0u) {
+        InterlockedAdd(statistics[stats + 16u + lane], gVSMLODLevelCounts[lane]);
+    }
+#else
     changed[view * context.instanceCount + instanceIndex] = differs ? 1u : 0u;
-    InterlockedAdd(statistics[stats + 3u], topologyTests);
     InterlockedAdd(statistics[stats + 4u], selectedCount);
     InterlockedAdd(statistics[stats + 5u], selectedSlots);
-    InterlockedAdd(statistics[stats + (context.requestsEnabled != 0u ? 6u : 7u)], missingPages);
-    InterlockedAdd(statistics[stats + 8u], missingPages != 0u || instance.groupCount == 0u ? 1u : 0u);
-    InterlockedAdd(statistics[stats + 9u], protectedGeometry ? 1u : 0u);
-    InterlockedAdd(statistics[stats + 10u], instance.baseTriangleCount);
-    InterlockedAdd(statistics[stats + 11u], metricTests);
-    InterlockedAdd(statistics[stats + 12u], nodeVisits);
-    InterlockedAdd(statistics[stats + 13u], context.maxErrorTexels != 0.0 && !baseGeometry ? instance.metricGroupCount - metricTests : 0u);
+#endif
 }
 
 bool vsmLODSelected(ShadowPush push, uint triangleIndex, uint view)
