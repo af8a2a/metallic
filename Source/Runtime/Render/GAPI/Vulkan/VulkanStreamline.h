@@ -4,6 +4,7 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -68,6 +69,8 @@ struct StreamlineFrameBeginProfile {
     double tokenMs = 0.0;
     double optionsMs = 0.0;
     double sleepMs = 0.0;
+    // Start of the sleep phase measured by sleepMs, valid when sleepCalled is true.
+    std::chrono::steady_clock::time_point sleepBegin;
     double statusMs = 0.0;
     double markerMs = 0.0;
     uint64_t frameId = 0;

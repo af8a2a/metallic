@@ -72,7 +72,9 @@ void cloudTraceTemporalMain(uint3 id : SV_DispatchThreadID)
     GPUAtmosphereParameters a = resolveUniform(p.atmosphereParameters)[0];
     float3 originKm = worldToAtmosphereKm(a, originMeters);
     let shadow = DirectionalAtmosphereShadow::forRay(p.worldShadowFaces.index, p.shadowMask, originMeters);
-    float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * 4u + 2u, p.noiseFrameIndex);
+    // A checkerboard refresh replaces the previous sample. Repeat the ray
+    // jitter every four frames so a subpixel keeps the same offset on refresh.
+    float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * 4u + 2u, p.noiseFrameIndex % 4u);
     CloudViewIntegral nearCloud;
     float noCloudDepthKm;
     CloudViewIntegral farCloud = traceViewCloud(p, a, originKm, direction, farKm, noise, shadow,

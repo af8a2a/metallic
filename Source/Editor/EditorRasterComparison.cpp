@@ -290,7 +290,9 @@ bool EditorApplication::runZorahFullRasterComparison(const Json& config, const s
             vulkan::StreamlineFrameBeginProfile frameBegin;
             const vulkan::StreamlineFrameScope streamlineFrame(
                 (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)==0 && ImGui::GetPlatformIO().Viewports.Size<=1, &frameBegin);
-            if (frameBegin.sleepCalled) { profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs); }
+            if (frameBegin.sleepCalled) {
+                profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs, frameBegin.sleepBegin);
+            }
             { auto scope = profiler_.scope("Poll Events"); pollEvents(); }
             checkRaster(running_ && !SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_ESCAPE],"Raster comparison cancelled");
             auto scope = profiler_.scope("Render Frame");

@@ -598,7 +598,9 @@ bool EditorApplication::runZorahFullRoamBenchmark()
             if (!waitForFrameSlotBeforeInput()) { return false; }
             const render::vulkan::StreamlineFrameScope streamlineFrame(
                 (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)==0 && ImGui::GetPlatformIO().Viewports.Size<=1, &frameBegin);
-            if (frameBegin.sleepCalled) { profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs); }
+            if (frameBegin.sleepCalled) {
+                profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs, frameBegin.sleepBegin);
+            }
             { auto scope = profiler_.scope("Poll Events"); pollEvents(); }
             if (!running_ || SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_ESCAPE]) { return false; }
             auto scope = profiler_.scope("Render Frame");

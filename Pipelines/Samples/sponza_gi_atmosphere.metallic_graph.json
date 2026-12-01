@@ -60,7 +60,8 @@
                 "classifiedTracing": true, "roughSpecular": true, "allowPhysicalAtmosphere": true,
                 "maxRayIntensity": 40000
             }},
-        {"id": 15, "name": "CloudView", "type": "VolumetricCloudViewPass", "position": {"x": 1950, "y": 140}},
+        {"id": 15, "name": "CloudView", "type": "VolumetricCloudViewPass", "position": {"x": 1950, "y": 140},
+            "properties": {"distanceToSampleMaxCountKm": 3.75}},
         {"id": 12, "name": "DLSSSR", "type": "StreamlineDLSSSRPass", "position": {"x": 2270, "y": 140},
             "properties": {"mode": "Quality", "fallbackToInput": true}},
         {"id": 13, "name": "AutoExposure", "type": "AutoExposurePass", "position": {"x": 2590, "y": 140},
