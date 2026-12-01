@@ -26,7 +26,7 @@ In a realtime graph, enable `publishWorldShadows` on `VirtualShadowMapLightsPass
 
 ### Solar lens flare
 
-In **Sponza with GI / Physical Atmosphere** and **Sponza / Technology Showcase**, aim the perspective camera toward the Sun and open **Runtime Settings → SunLensFlare**. Adjust the switch, intensity, aperture diameter as a percentage of view width, or the exposed RGB threshold. The pass uses the visible solar disk with atmospheric extinction, opaque depth and cloud transmittance. It composites into exposed HDR after DLSS and metering, before the display transform.
+In **Ancient Rift Valley 4×4 Daylight** (MetallicPCGWorld), **Sponza with GI / Physical Atmosphere**, and **Sponza / Technology Showcase**, aim the perspective camera toward the Sun and open **Runtime Settings → SunLensFlare**. Adjust the switch, intensity, aperture diameter as a percentage of view width, or the exposed RGB threshold. The pass uses the visible solar disk with atmospheric extinction, opaque depth and cloud transmittance. It composites into exposed HDR after DLSS and metering, before the display transform.
 
 In the graph node's `properties`, set `elements` to two through eight `[red, green, blue, scale]` entries in `[0, 1]`. Tint uses linear Rec.709. The scale is centered on `0.5`, with lower values placing the ghost on the opposite side of the optical axis. `0.5` collapses that element to zero area. Connect an RGB aperture texture to `bokeh` to replace the built-in soft circular aperture. The `sun` and `blur` debug outputs show the reduced-resolution source and its bokeh scatter.
 
