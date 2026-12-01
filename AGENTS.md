@@ -119,6 +119,23 @@ When porting, migrating, or adapting code from a mature reference implementation
 - Iterate on candidates with a single quick A/B or diagnostic. Reserve the full applicable A/B schedule and correctness check for the final candidate.
 - Report the run count used and the reason the experiment stopped.
 
+## Performance Research
+
+When exploring optimization opportunities:
+
+- Treat the reference as a measurement baseline,
+  not a mandatory implementation constraint.
+- Optimize for end-to-end ROI, not exact parity.
+- Actively explore approximations, algorithmic changes,
+  and quality-performance trade-offs.
+- Quantify errors rather than automatically rejecting
+  non-equivalent results.
+- Abandon low-ROI directions early and periodically
+  reassess the global optimization priorities.
+- Make reversible engineering decisions autonomously.
+- Report measured results, failed hypotheses,
+  remaining uncertainties, and Pareto candidates.
+
 ## Commit & Pull Request Guidelines
 
 Use short imperative commit subjects and keep commits scoped to one subsystem. PRs should explain the resulting behavior, list validation commands and outcomes (including skips or unavailable checks), link relevant issues, and provide screenshots or output images for visual changes when available.
