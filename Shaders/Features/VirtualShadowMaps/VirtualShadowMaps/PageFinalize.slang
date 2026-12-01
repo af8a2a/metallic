@@ -176,6 +176,18 @@ void vsmFinalizeMain(uint3 id : SV_DispatchThreadID,
             validCoverage.Store2(vsmValidReceiverMaskByteOffset(push, id.x), valid);
 #endif
         }
+        if ((push.cacheMode & kVSMCompareWorldMapping) != 0u) {
+            StructuredBuffer<uint4> previous = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.previousPages));
+            uint4 old = previous[id.x];
+            uint oldMapping = (old.y & 2u) != 0u && (old.w & 1u) != 0u ? old.x : 0xffffffffu;
+            uint mapping = (entry.y & 2u) != 0u && (entry.w & 1u) != 0u ? entry.x : 0xffffffffu;
+            // Compare the input to world-space sampling, including clean pages
+            // whose admission can change without generating any raster work.
+            if (oldMapping != mapping || (mapping != 0xffffffffu && (entry.w & 2u) != 0u)) {
+                RWStructuredBuffer<uint> diagnostics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.sampleReserved));
+                InterlockedOr(diagnostics[kVSMWorldMappingChanged], 1u);
+            }
+        }
         if ((push.cacheMode & 16u) != 0u && id.x != coarsePage && entry.x != 0xffffffffu &&
             (entry.y & 2u) != 0u && (entry.w & 12u) == 4u) { vsmCacheAdd(push, kVSMCacheStaticReusedFinePages, 1u); }
         if (id.x != coarsePage && entry.x != 0xffffffffu && (entry.w & 1u) != 0u) {

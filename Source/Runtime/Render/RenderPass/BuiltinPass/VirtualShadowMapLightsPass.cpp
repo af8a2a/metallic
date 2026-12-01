@@ -805,7 +805,8 @@ public:
                         faceRequests.push_back({faces[face].get(), light,
                             {output.texture(), debugOutput_ ? debug.texture() : nullptr,
                                 item.entry.baseLayer + (compact_ ? 0u : face), compact_ && item.entry.faceCount == 6},
-                            index, item.movingLodBias});
+                            index, item.movingLodBias, worldShadowFaces.valid() && index < 2 &&
+                                environment.celestial[index].castShadowsOnAtmosphere});
                         publicationFaces.push_back(index * 6 + face);
                     }
                 }

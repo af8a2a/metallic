@@ -212,6 +212,7 @@ struct VirtualShadowMapFaceRequest
     VirtualShadowMapProjectionTarget output;
     uint32_t sourceSlot = UINT32_MAX; // 0/1 for Sun/Moon, 2 + local GPUScene index for grid Mark.
     float additionalResolutionLodBias = 0.0f;
+    bool trackWorldSnapshot = false; // Published directional world shadow used by the atmosphere.
 };
 
 // Ordered per-light projections. Point lights contain all six canonical faces;
@@ -378,7 +379,7 @@ private:
         std::string& log, bool deferProjection, const VirtualShadowMapProjectionTarget* output,
         CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler,
         const VirtualShadowMapReceiverResources* receiver, VirtualShadowMapPhysicalPool* physicalPool, uint32_t poolFace,
-        CasterChangeContext* casterChangeContext, VirtualShadowMapRasterFeedback* rasterFeedback);
+        CasterChangeContext* casterChangeContext, VirtualShadowMapRasterFeedback* rasterFeedback, bool trackWorldSnapshot);
     Result<> preparePointFaces(CommandBuffer& commands, std::span<const VirtualShadowMapResult> pointFaces, std::string& log);
     Result<> projectPrepared(CommandBuffer& commands, CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler);
     static Result<> projectOnePassPrepared(CommandBuffer& commands, std::span<const VirtualShadowMapProjectionGroup> groups,

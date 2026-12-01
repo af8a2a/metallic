@@ -82,7 +82,9 @@ std::unordered_map<std::string, DebugTypeDesc> renderDebugLayouts()
         DEBUG_FIELD(WorldFace, atlas), DEBUG_FIELD(WorldFace, pages), DEBUG_FIELD(WorldFace, projections),
         DEBUG_FIELD(WorldFace, statistics), DEBUG_FIELD(WorldFace, physicalPagesX), DEBUG_FIELD(WorldFace, clipmapCount),
         DEBUG_FIELD(WorldFace, pageSize), DEBUG_FIELD(WorldFace, physicalPagesY),
-        DEBUG_FIELD(WorldFace, validReceiverMaskByteOffset)}});
+        DEBUG_FIELD(WorldFace, validReceiverMaskByteOffset), DEBUG_FIELD(WorldFace, cacheDiagnostics),
+        DEBUG_FIELD(WorldFace, snapshotTokenLow), DEBUG_FIELD(WorldFace, snapshotTokenHigh),
+        DEBUG_FIELD(WorldFace, previousSnapshotTokenLow), DEBUG_FIELD(WorldFace, previousSnapshotTokenHigh)}});
     add({"MeshletLODSelectionHeader", 16, {{"count", "u32", 0}, {"capacity", "u32", 4},
         {"candidateCount", "u32", 8}, {"overflow", "u32", 12}}});
     add({"MeshletLODSelection", sizeof(MeshletLODSelection), {

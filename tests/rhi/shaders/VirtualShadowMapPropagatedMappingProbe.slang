@@ -79,7 +79,7 @@ void directionalWorldReceiverProbeMain()
 {
     ShadowPush push = propagatedMappingProbePush();
     VirtualShadowMapWorldFace face = {push.atlas, push.pages, push.projections, push.statistics,
-        push.physicalPagesX, push.clipmapCount, push.pageSize, 0u, push.totalPages * 32u};
+        push.physicalPagesX, push.clipmapCount, push.pageSize, 0u, push.totalPages * 32u, 0u, 0u, 0u, 0u, 0u};
     // Level 2's resident page has a blocker, the complete coarse page is lit.
     // Query both uints of the 8x8 mask and an uncovered tile in that same page.
     RWStructuredBuffer<uint4> output = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(mappingProbe.output));
