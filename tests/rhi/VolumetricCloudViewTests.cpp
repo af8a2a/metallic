@@ -100,7 +100,6 @@ public:
             env.weather.cloudBaseAltitudeKm = 1.0f;
             env.weather.cloudTopAltitudeKm = 3.0f;
             env.weather.noiseSeed = 27;
-            env.weather.windSpeed = 10.0f;
             if (!world.setWorldEnvironment(env)) { return RHITestResult::fail("Invalid physical cloud fixture"); }
             RenderView view;
             view.setRenderResolution(kWidth, kHeight);
@@ -111,7 +110,7 @@ public:
             graph.addNode("VisibilityBufferPass", "VBuffer", {{"initialLoad", true}, {"autoLod", false},
                 {"enableClusterRtx", false}, {"meshletNormalConeCull", false}, {"visualization", "none"}});
             graph.addNode("VisibilityBufferDeferredPass", "Deferred", {{"outputLinear", true}, {"independentViewClouds", true}});
-            graph.addNode("VolumetricCloudViewPass", "Cloud");
+            graph.addNode("VolumetricCloudViewPass", "Cloud", {{"staticAccumulation", true}, {"skySpatialFilter", true}});
             for (const std::string pin : {"visibility", "depth", "domain", "rasterInfo"}) {
                 graph.addEdge("VBuffer." + pin, "Deferred." + pin);
             }
@@ -176,7 +175,7 @@ public:
                     throw std::runtime_error(std::string("Could not update live cloud setting ") + key);
                 }
             };
-            // Orthographic tracing uses a fixed noise phase, so all three samples use the same ray.
+            // Zero wind and the fixed orthographic noise phase keep the integral repeatable.
             setSampleCount("shadowViewRaySampleMaxCount", 2);
             const auto lowShadow = measure("orthographic-two-shadow-samples");
             setSampleCount("viewRaySampleMaxCount", 2);
@@ -189,6 +188,8 @@ public:
             if (!graph.setNodeRuntimeProperties(cloudId, RenderGraphProperties::object()) || !executor.syncRuntimeProperties(graph)) {
                 return RHITestResult::fail("Could not restore default cloud sampling");
             }
+            env.weather.windSpeed = 10.0f;
+            world.setWorldEnvironment(env);
             camera.orthographic = false;
             camera.eye[1] = 1800.0f;
             camera.center[1] = 1801.0f;
@@ -208,6 +209,40 @@ public:
             measure("translated", temporal);
             world.setEnvironmentElapsedSeconds(1.0 / 60.0);
             measure("wind-advanced", temporal);
+
+            env.weather.windSpeed = 0.0f;
+            world.setWorldEnvironment(env);
+            constexpr std::string_view accumulation = "Cloud static accumulation";
+            const auto sameCloud = [](const CloudPixel& a, const CloudPixel& b) {
+                return a.scattering == b.scattering && a.transmittance == b.transmittance &&
+                    a.cloudDepthMeters == b.cloudDepthMeters;
+            };
+            auto accumulated = measure("static-accumulation-reset", spatial);
+            CloudPixel firstCycle{};
+            for (unsigned frame = 1; frame <= 16; ++frame) {
+                accumulated = measure("static-accumulation-" + std::to_string(frame), accumulation);
+                if (frame == 4) { firstCycle = accumulated; }
+            }
+            if (accumulated.sceneDepth != 0.0f || accumulated.transmittance >= 1.0f ||
+                sameCloud(firstCycle, accumulated)) {
+                throw std::runtime_error("Static cloud samples did not accumulate over open sky: " + cases.dump());
+            }
+            // A full checker cycle checks every subpixel refresh after convergence.
+            for (unsigned frame = 0; frame < 4; ++frame) {
+                const auto held = measure("static-accumulation-hold-" + std::to_string(frame), accumulation);
+                if (!sameCloud(held, accumulated)) {
+                    throw std::runtime_error("Converged cloud history did not hold: " + cases.dump());
+                }
+            }
+            camera.eye[0] -= 0.25f;
+            camera.center[0] -= 0.25f;
+            view.setCamera(camera);
+            measure("static-accumulation-camera-moved", temporal);
+            camera.eye[0] += 0.25f;
+            camera.center[0] += 0.25f;
+            view.setCamera(camera);
+            env.weather.windSpeed = 10.0f;
+            world.setWorldEnvironment(env);
 
             // Move a small foreground ceiling into the view. Then move only the
             // camera across its edge, revealing and covering the same cloud pixel.
@@ -269,7 +304,7 @@ public:
                     inside.transmittance >= 0 && inside.scattering[1] > 0)) {
                 return RHITestResult::fail("Cloud transmission, in-scattering or representative depth outside layer: " + cases.dump());
             }
-            return RHITestResult::pass("Verified cloud L/T/depth through open, obstructed and in-layer perspective/orthographic views");
+            return RHITestResult::pass("Verified cloud L/T/depth, static accumulation and foreground clipping");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
 };

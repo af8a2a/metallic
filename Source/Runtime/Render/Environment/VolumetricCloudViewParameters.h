@@ -16,6 +16,8 @@ using CloudViewColorOut = ShaderStorageImage;
 using CloudViewDepthPairIn = ShaderSampledImage;
 using CloudViewDepthPairOut = ShaderStorageImage;
 using CloudViewScalarOut = ShaderStorageImage;
+using CloudViewCountIn = ShaderSampledImage;
+using CloudViewCountOut = ShaderStorageImage;
 using CloudViewAtmosphere = ShaderBuffer;
 using CloudViewBuffer = ShaderBuffer;
 #else
@@ -32,6 +34,8 @@ typealias CloudViewColorOut = ResourceHandle<RWTexture2D<float4>>;
 typealias CloudViewDepthPairIn = ResourceHandle<Texture2D<float2>>;
 typealias CloudViewDepthPairOut = ResourceHandle<RWTexture2D<float2>>;
 typealias CloudViewScalarOut = ResourceHandle<RWTexture2D<float>>;
+typealias CloudViewCountIn = ResourceHandle<Texture2D<uint>>;
+typealias CloudViewCountOut = ResourceHandle<RWTexture2D<uint>>;
 typealias CloudViewAtmosphere = ResourceHandle<StructuredBuffer<GPUAtmosphereParameters>>;
 typealias CloudViewBuffer = ResourceHandle<ByteAddressBuffer>;
 #endif
@@ -59,10 +63,15 @@ struct VolumetricCloudViewParams {
     CloudViewDepthPairIn currentRepresentativeDepth, previousRepresentativeDepth;
     CloudViewDepthPairOut writeRepresentativeDepth;
     CloudViewUInt viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
+    CloudViewCountIn previousStaticSampleCount;
+    CloudViewCountOut writeStaticSampleCount;
+    CloudViewUInt staticSamplePhase;
+    CloudViewUInt skySpatialFilter;
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c4400000004ull;
+inline constexpr uint32_t kCloudStaticSampleCount = 4;
+inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c4400000006ull;
 static_assert(offsetof(VolumetricCloudViewParams, sceneColor) == 88);
 static_assert(offsetof(VolumetricCloudViewParams, cloudDepth) == 136);
 static_assert(offsetof(VolumetricCloudViewParams, previousCamera) == 144);
@@ -71,6 +80,11 @@ static_assert(offsetof(VolumetricCloudViewParams, writeFar) == 264);
 static_assert(offsetof(VolumetricCloudViewParams, writeRepresentativeDepth) == 284);
 static_assert(offsetof(VolumetricCloudViewParams, viewRaySampleMaxCount) == 288);
 static_assert(offsetof(VolumetricCloudViewParams, shadowViewRaySampleMaxCount) == 292);
-static_assert(sizeof(VolumetricCloudViewParams) == 304);
+static_assert(offsetof(VolumetricCloudViewParams, previousStaticSampleCount) == 296);
+static_assert(offsetof(VolumetricCloudViewParams, staticSamplePhase) == 304);
+static_assert(offsetof(VolumetricCloudViewParams, skySpatialFilter) == 308);
+static_assert(sizeof(VolumetricCloudViewParams) == 320);
+#else
+static const uint kCloudStaticSampleCount = 4u;
 #endif
 } // namespace metallic::render (C++) / Metallic (Slang)

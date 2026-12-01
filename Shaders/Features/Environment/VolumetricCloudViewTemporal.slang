@@ -75,6 +75,12 @@ void cloudTraceTemporalMain(uint3 id : SV_DispatchThreadID)
     // A checkerboard refresh replaces the previous sample. Repeat the ray
     // jitter every four frames so a subpixel keeps the same offset on refresh.
     float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * 4u + 2u, p.noiseFrameIndex % 4u);
+    if (p.staticSamplePhase != 0xffffffffu && nearZ == 0.0f) {
+        // Interleave the low and high strata over successive checkerboard cycles.
+        uint stratum = ((p.staticSamplePhase & 1u) << 1u) | (p.staticSamplePhase >> 1u);
+        float pixelNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * 2u + p.tracingPixelOffset, 0u);
+        noise = (float(stratum) + pixelNoise) / float(kCloudStaticSampleCount);
+    }
     CloudViewIntegral nearCloud;
     float noCloudDepthKm;
     CloudViewIntegral farCloud = traceViewCloud(p, a, originKm, direction, farKm, noise, shadow,
@@ -127,13 +133,13 @@ CloudTargetSample sampleCloudTargets(VolumetricCloudViewParams p, bool previous,
     return s;
 }
 
-CloudTargetSample loadCloudTargets(VolumetricCloudViewParams p, uint2 coord)
+CloudTargetSample loadCloudTargets(VolumetricCloudViewParams p, bool previous, uint2 coord)
 {
     CloudTargetSample s;
-    s.farRGBT = resolveUniform(p.currentFar).Load(int3(coord, 0));
-    s.nearRGBT = resolveUniform(p.currentNear).Load(int3(coord, 0));
-    s.depthKm = resolveUniform(p.currentDepth).Load(int3(coord, 0));
-    s.weightedDepthMeters = resolveUniform(p.currentRepresentativeDepth).Load(int3(coord, 0));
+    s.farRGBT = resolveUniform(previous ? p.previousFar : p.currentFar).Load(int3(coord, 0));
+    s.nearRGBT = resolveUniform(previous ? p.previousNear : p.currentNear).Load(int3(coord, 0));
+    s.depthKm = resolveUniform(previous ? p.previousDepth : p.currentDepth).Load(int3(coord, 0));
+    s.weightedDepthMeters = resolveUniform(previous ? p.previousRepresentativeDepth : p.currentRepresentativeDepth).Load(int3(coord, 0));
     return s;
 }
 
@@ -146,13 +152,39 @@ void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= halfSize)) { return; }
     uint2 traceSize = (halfSize + 1u) / 2u;
     float2 uv = (float2(id.xy) + 0.5f) / float2(halfSize);
+    bool writesStaticCount = p.writeStaticSampleCount.index != 0xffffffffu;
     // All previous textures are bound together when the history is valid.
     if (p.previousFar.index == 0xffffffffu) {
+        if (writesStaticCount) { resolveUniform(p.writeStaticSampleCount)[id.xy] = 0u; }
         writeCloudTargets(p, id.xy, sampleCloudTargets(p, false, cloudBilinear(uv, traceSize)));
         return;
     }
 
-    CloudTargetSample fresh = loadCloudTargets(p, id.xy / 2u);
+    CloudTargetSample fresh = loadCloudTargets(p, false, id.xy / 2u);
+    bool useNew = all((id.xy % 2u) == p.tracingPixelOffset);
+    if (p.staticSamplePhase != 0xffffffffu && fresh.depthKm.z == kCloudMaxDepthKm) {
+        // The unjittered camera is unchanged, so load the exact history texel.
+        CloudTargetSample past = loadCloudTargets(p, true, id.xy);
+        if (past.depthKm.z == kCloudMaxDepthKm) {
+            uint count = resolveUniform(p.previousStaticSampleCount).Load(int3(id.xy, 0));
+            CloudTargetSample s = past;
+            if (useNew && count < kCloudStaticSampleCount) {
+                s = fresh;
+                if (count != 0u) {
+                    float weight = rcp(float(count + 1u));
+                    s.farRGBT = lerp(past.farRGBT, fresh.farRGBT, weight);
+                    s.nearRGBT = lerp(past.nearRGBT, fresh.nearRGBT, weight);
+                    s.weightedDepthMeters = lerp(past.weightedDepthMeters, fresh.weightedDepthMeters, weight);
+                }
+                ++count;
+            }
+            resolveUniform(p.writeStaticSampleCount)[id.xy] = count;
+            writeCloudTargets(p, id.xy, s);
+            return;
+        }
+    }
+    if (writesStaticCount) { resolveUniform(p.writeStaticSampleCount)[id.xy] = 0u; }
+
     // UE ConvertToDeviceZ(front depth) treats ray distance as view-axis depth.
     // Current and previous unjittered projections implement ClipToPrevClip.
     float3 world = screenTraceScreenToWorld(makeScreenTraceProjection(p.camera, 0.0f),
@@ -166,7 +198,6 @@ void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
     CloudBilinear historyFilter = cloudBilinear(clip.w == 0.0f ? uv : previousUV, halfSize);
     float4 historyDepth = sampleCloudImage(resolveUniform(p.previousDepth), historyFilter);
     historyDepth = select(historyDepth > 60000.0f, kCloudMaxDepthKm, historyDepth);
-    bool useNew = all((id.xy % 2u) == p.tracingPixelOffset);
     if (any(fresh.depthKm.yzw < 5.0f) || any(historyDepth.yzw < 5.0f)) {
         if ((abs(fresh.depthKm.z - fresh.depthKm.w) > 2.0f &&
              abs(fresh.depthKm.z - fresh.depthKm.y) < abs(fresh.depthKm.w - fresh.depthKm.y)) ||
@@ -193,6 +224,38 @@ void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
         s = sampleCloudTargets(p, false, cloudBilinear(uv, traceSize));
     }
     writeCloudTargets(p, id.xy, s);
+}
+
+void filterSkyCloudSample(VolumetricCloudViewParams p, int2 center, int2 offset, uint2 halfSize,
+    inout float4 rgbt, inout float weightedDepth)
+{
+    let radiance = resolveUniform(p.currentFar);
+    let depth = resolveUniform(p.currentDepth);
+    let distance = resolveUniform(p.currentRepresentativeDepth);
+    float2 subpixel = float2(offset) * 0.25f;
+    float invOpacityScale = rcp(0.035f + 0.15f * (1.0f - rgbt.a));
+    float4 scatteringOpacitySum = 0.0f;
+    float distanceSum = 0.0f, weightSum = 0.0f;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            int2 tap = int2(x, y);
+            int2 coord = clamp(center + tap, int2(0), int2(halfSize) - 1);
+            // Exclude tiles containing opaque depth even when the output pixel sees sky.
+            if (depth.Load(int3(coord, 0)).z == kCloudMaxDepthKm) {
+                float4 sample = radiance.Load(int3(coord, 0));
+                float2 delta = float2(tap) - subpixel;
+                float opacityDelta = (sample.a - rgbt.a) * invOpacityScale;
+                float weight = exp2(-1.4f * dot(delta, delta)) / (1.0f + opacityDelta * opacityDelta);
+                scatteringOpacitySum += weight * float4(sample.rgb, 1.0f - sample.a);
+                distanceSum += weight * distance.Load(int3(coord, 0)).x;
+                weightSum += weight;
+            }
+        }
+    }
+    // The pure-sky center guarantees a non-zero weight.
+    float4 scatteringOpacity = scatteringOpacitySum / weightSum;
+    rgbt = float4(scatteringOpacity.rgb, 1.0f - scatteringOpacity.a);
+    weightedDepth = distanceSum / weightSum;
 }
 
 // Default UE bilateral resolve for opaque geometry and sky. Metallic carries
@@ -235,6 +298,9 @@ float4 composeCloudSample(VolumetricCloudViewParams p, uint2 pixel, uint2 halfSi
         CloudBilinear b = cloudBilinear(sampleUV, halfSize);
         rgbt = sampleCloudImage(resolveUniform(p.currentFar), b);
         weightedDepth = sampleCloudImage(resolveUniform(p.currentRepresentativeDepth), b).x;
+        if (p.skySpatialFilter != 0u && sceneKm == kCloudMaxDepthKm && minDepth == kCloudMaxDepthKm) {
+            filterSkyCloudSample(p, center, offset, halfSize, rgbt, weightedDepth);
+        }
     } else {
         rgbt = resolveUniform(sampleNear ? p.currentNear : p.currentFar).Load(int3(bestCoord, 0));
         float2 weights = resolveUniform(p.currentRepresentativeDepth).Load(int3(bestCoord, 0));
