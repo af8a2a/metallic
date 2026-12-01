@@ -320,6 +320,8 @@ cmake --build build-ci --target MetallicAncientRiftValley4x4Smoke
 cmake --build build-ci --target MetallicAncientRiftValley4x4Regression
 ```
 
+4×4 场景及其烘焙资源位于当前构建目录内的 `Asset/MeshletCache/AncientRiftValley4x4/`。
+
 编辑器样例 **GPUDrivenSample / Ancient Rift Valley 4x4 + VSM** 使用完整的 2049² 源高度场，覆盖 1 km × 1 km。16 个区域独立烘焙，256 个渲染块共享全局边界采样和八层材质。全区保底用于启动与全景验证。普通漫游启用 `geometryRegionSelectionMode="viewAndDirectionalCasters"`，选区包括近眼滞回范围、与视锥相交的接收区，以及能沿太阳或月亮方向向这些接收区投影的候选区域。细节继续由现有页请求驱动。全景机位的远裁剪面为 3500 m，方向光 VSM 从 8 m 半宽开始，使用 9 级 clipmap。
 
 样例启用 `packedRasterWork`。硬件光栅的细页工作队列按实际打包记录限额，每条记录可携带同一簇、同一虚拟页的最多 16 个三角形。请求、接纳和溢出计数以展开后的三角形与页面配对为单位。只有实际打包记录未能入队时才按遗漏的配对计溢出。自动阴影 LOD 使用 0.5 texel 和既有深度误差保护。
@@ -338,7 +340,8 @@ GPU 回归固定在保底 LOD，在同一路线对照全区保底和按需选区
 $out = 'build/ancient-rift-valley-cliff-comparison'
 $runner = 'Tools/Perf/AncientRiftValleyCliffAcceptance.py'
 $exe = 'build-ci/tests/MetallicRHITests.exe'
-python -B $runner prepare --output $out
+$scene = 'build-ci/Asset/MeshletCache/AncientRiftValley4x4/ancient_rift_valley_4x4.gltf'
+python -B $runner prepare --output $out --scene $scene
 python -B $runner diagnostic --output $out --executable $exe
 python -B $runner timing --output $out --executable $exe
 python -B $runner report --output $out

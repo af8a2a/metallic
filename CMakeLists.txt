@@ -196,6 +196,9 @@ function(metallic_copy_spdlog_runtime target_name)
     add_dependencies(${target_name} ${runtime_target})
 endfunction()
 
+set(METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY
+    "${CMAKE_BINARY_DIR}/Asset/MeshletCache/AncientRiftValley4x4")
+
 add_subdirectory(Source)
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/Tools/CMakeLists.txt")
