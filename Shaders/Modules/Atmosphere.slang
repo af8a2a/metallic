@@ -57,6 +57,7 @@ public GPUAtmosphereParameters loadParameters(RWBufferSpan<float4> data)
     p.cloudShapeResources = asuint(data[20]);
     p.cloudShadowMoonAnchor = data[21];
     p.cloudShapeTransform = data[22];
+    p.cloudShadowNearExtensionKm = data[23];
     return p;
 }
 public float3 worldToAtmosphereKm(GPUAtmosphereParameters p, float3 worldPosition)
@@ -387,7 +388,7 @@ public bool tryCloudShadowMap(GPUAtmosphereParameters p, Texture2D<float4> shado
     if ((uint(p.cloudShadowBudget.z) & (1u << slot)) == 0u) { return false; }
     let projection = Metallic.Clouds::CloudShadowProjection::forLight(p, slot);
     float3 receiver = projection.project(positionKm);
-    float farKm = 2.0f * projection.halfWidthKm;
+    float farKm = projection.farDepthKm();
     if (any(receiver.xy < 0.0f) || any(receiver.xy > 1.0f) || receiver.z < 0.0f || receiver.z > farKm) { return false; }
     float4 column = Metallic.Clouds::sampleShadowColumn(p, shadow, receiver.xy, slot);
     if (column.w > 0.0f) { return false; }

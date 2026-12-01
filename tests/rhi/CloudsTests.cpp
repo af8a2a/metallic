@@ -15,7 +15,7 @@
 namespace metallic::tests {
 namespace {
 
-using CloudReadback = std::array<std::array<float, 4>, 65>;
+using CloudReadback = std::array<std::array<float, 4>, 66>;
 struct alignas(16) CloudsProbeParams {
     render::AtmospherePrecomputeParams resources;
     render::GPUBufferSpan inputAerial;
@@ -324,13 +324,17 @@ public:
             world.sun.direction = highLayer ? float3(0.0f, -1.0f, 0.0f) : float3(-1.0f, -0.02f, 0.0f);
             world.weather.cloudBaseAltitudeKm = highLayer ? 34.0f : 1.5f;
             world.weather.cloudTopAltitudeKm = highLayer ? 40.0f : 4.0f;
-            std::unique_ptr<AtmosphereResourcesGPU> clipped;
-            CloudReadback clippedValues;
-            if (!probe(highLayer ? "cloud-shadow-high-layer" : "cloud-shadow-grazing", 0.0, clippedValues, clipped, dense.get())) {
+            std::unique_ptr<AtmosphereResourcesGPU> extended;
+            CloudReadback extendedValues;
+            if (!probe(highLayer ? "cloud-shadow-high-layer" : "cloud-shadow-grazing", 0.0, extendedValues, extended, dense.get())) {
                 return RHITestResult::fail(log);
             }
-            if (clippedValues[62][0] != 0.0f || clippedValues[62][1] != clippedValues[62][2]) {
-                return RHITestResult::fail("A near-plane-clipped cloud shadow column failed to use the full analytic light path");
+            if (extended->parameters().cloudShadowNearExtensionKm[0] <= 0.0f || extendedValues[62][0] != 1.0f ||
+                !cloudBoundedT(extendedValues[62])) {
+                return RHITestResult::fail("The extended cloud shadow projection did not cover a tall or grazing cloud column");
+            }
+            if (extendedValues[65] != std::array{0.0f, 1.0f, 0.0f, 1.0f}) {
+                return RHITestResult::fail("Cloud shadow projection accepted a receiver beyond the near or original far plane");
             }
         }
         const auto stable = buildGPUAtmosphereParameters(world.snapshot(), {0.0, 2.0, 0.0});
@@ -352,7 +356,7 @@ public:
         if (incompatible.record(*gpu.commands, world.snapshot(), {0.0, 2.0, 0.0}, log)) {
             return RHITestResult::fail("Active cloud shell outside atmosphere was accepted with inconsistent transport domains");
         }
-        return RHITestResult::pass("Verified cloud transport, solar/lunar shadow columns, terrain parallax, orbital rays, snapped anchors and analytic coverage for tall and grazing cloud paths");
+        return RHITestResult::pass("Verified cloud transport, solar/lunar shadow columns, terrain parallax, orbital rays, snapped anchors and atlas coverage for tall and grazing cloud paths");
     }
 };
 METALLIC_REGISTER_RHI_TEST(CloudTransportTest);

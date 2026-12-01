@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #ifndef PROJECT_SOURCE_DIR
@@ -174,13 +175,15 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         return std::floor((groundKm + 0.5 * snapKm) / snapKm) * snapKm;
     };
     const double3 snappedKm(snapGround(0), snapGround(1), snapGround(2));
-    p.cloudShadowCentre[3] = weather.cloudShadowExtentKm;
-    const auto shadowAnchor = [&](const AtmosphereFloat4& direction, AtmosphereFloat4& anchor) {
+    const float halfWidthKm = weather.cloudShadowExtentKm;
+    p.cloudShadowCentre[3] = halfWidthKm;
+    const auto shadowPlan = buildCelestialShadowPlan(environment, observerWorldMetres);
+    const auto buildShadowProjection = [&](const AtmosphereFloat4& direction, AtmosphereFloat4& anchor, uint32_t slot) {
         const double3 forward(-direction[0], -direction[1], -direction[2]);
-        const double3 up = std::abs(forward.y) > 0.99 ? double3(1, 0, 0) : double3(0, 1, 0);
+        const double3 up = std::abs(forward.y) > 0.99f ? double3(1, 0, 0) : double3(0, 1, 0);
         const double3 right = normalize(cross(forward, up));
         const double3 vertical = cross(right, forward);
-        const double grid = 4.0 * p.cloudShadowCentre[3] / (2 * AtmosphereResourcesGPU::kCloudShadowSize);
+        const double grid = 4.0 * halfWidthKm / (2 * AtmosphereResourcesGPU::kCloudShadowSize);
         const auto offset = [&](const double3& axis) {
             const double origin = -dot(snappedKm, axis);
             return origin - std::floor(origin / grid + 0.5) * grid;
@@ -189,10 +192,24 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         anchor[0] = static_cast<float>(planetKm.x);
         anchor[1] = static_cast<float>(planetKm.y);
         anchor[2] = static_cast<float>(planetKm.z);
+        if ((shadowPlan.activeMask & (1u << slot)) == 0) { return; }
+
+        // The closest point in the light-plane square to the projected planet center
+        // gives the cloud sphere's nearest surface along the light axis.
+        const double3 atlasAnchor(anchor[0], anchor[1], anchor[2]);
+        const double3 axis = normalize(forward);
+        const double x = std::max(0.0, std::abs(dot(atlasAnchor, right)) - halfWidthKm);
+        const double y = std::max(0.0, std::abs(dot(atlasAnchor, vertical)) - halfWidthKm);
+        const double cloudTopRadiusKm = float(a.bottomRadiusKm + weather.cloudTopAltitudeKm);
+        // Allow for the shader's float basis, origin and sphere-intersection arithmetic.
+        const double paddedRadiusKm = cloudTopRadiusKm * (1.0 + 8.0 * std::numeric_limits<float>::epsilon());
+        const double axisDistanceSquared = paddedRadiusKm * paddedRadiusKm - x * x - y * y;
+        if (axisDistanceSquared <= 0.0) { return; }
+        const double nearOffsetKm = dot(atlasAnchor, axis) + std::sqrt(axisDistanceSquared);
+        p.cloudShadowNearExtensionKm[slot] = static_cast<float>(std::max(0.0, nearOffsetKm - halfWidthKm));
     };
-    shadowAnchor(p.sunDirectionRadius, p.cloudShadowCentre);
-    shadowAnchor(p.moonDirectionRadius, p.cloudShadowMoonAnchor);
-    const auto shadowPlan = buildCelestialShadowPlan(environment, observerWorldMetres);
+    buildShadowProjection(p.sunDirectionRadius, p.cloudShadowCentre, 0);
+    buildShadowProjection(p.moonDirectionRadius, p.cloudShadowMoonAnchor, 1);
     p.cloudShadowBudget = {float(shadowPlan.sampleCounts[0]), float(shadowPlan.sampleCounts[1]),
         float(shadowPlan.activeMask), shadowPlan.dominantIndex == 0xffffffffu ? -1.0f : float(shadowPlan.dominantIndex)};
     p.weatherComposition = {weather.aerosolDensity, weather.humidity, weather.precipitation,

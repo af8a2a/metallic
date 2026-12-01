@@ -56,6 +56,10 @@ struct CloudHistoryContent {
 class VolumetricCloudViewPass final : public ComputePass {
 public:
     QueueType queueType() const override { return QueueType::Graphics; }
+    // The self-submitting graph orders private cloud history through the previous
+    // graph's GPU completion. Caller-owned recording does not guarantee that ordering.
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsExternalFrameOverlap() const override { return false; }
 
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
     {

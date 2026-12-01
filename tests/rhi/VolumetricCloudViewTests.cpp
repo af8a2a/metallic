@@ -37,6 +37,10 @@ CloudPixel capture(RHITestContext& context, RenderGraphExecutor& executor, Histo
     std::string_view name)
 {
     checked(executor.execute({.graphicsQueue = &context.graphicsQueue, .historyResources = &history}), "render cloud view");
+    const auto& blockers = executor.executionStats().overlapBlockingPasses;
+    if (std::ranges::find(blockers, "Cloud") != blockers.end()) {
+        throw std::runtime_error("CloudView blocked frame overlap on the self-submitting graph");
+    }
     checked(executor.waitForSubmittedWork(), std::string("wait for cloud view ") + std::string(name));
     bench::GPUCommands copy(context.graphicsQueue);
     checked(copy.initialize(context.device), "begin cloud readback");
