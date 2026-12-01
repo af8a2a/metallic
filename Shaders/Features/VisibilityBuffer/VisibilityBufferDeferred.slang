@@ -156,8 +156,9 @@ bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex,
     VisibleClusterRecord record;
     float3 a, b, c;
     StreamTriangleDecodeContext decodeContext;
+    let streamPages = gStreamPages;
     if (!decodeStreamTriangle(recordIndex, triangleIndex, gStreamRecords, gStreamGroups,
-        gStreamPages, gStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, a, b, c, decodeContext)) { return false; }
+        streamPages, gStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, a, b, c, decodeContext)) { return false; }
     GPUDrivenPreviewInstance instance = gRasterInstances[record.instanceIndex];
     float3 ab = b - a;
     float3 ac = c - a;
@@ -201,7 +202,7 @@ bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex,
         (instance.previousWorld3.xyz - instance.world3.xyz));
 #endif
     float3 normals[3]; float2 uv[3]; float4 tangents[3];
-    uint attributes = decodeStreamAttributes(gStreamPages, decodeContext, normals, uv, tangents, !hasDomain);
+    uint attributes = decodeStreamAttributes(streamPages, decodeContext, normals, uv, tangents, !hasDomain);
     if (!hasDomain) {
         hit.normal = rasterWorldNormal(instance,
             Metallic.ScenePath::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal));
