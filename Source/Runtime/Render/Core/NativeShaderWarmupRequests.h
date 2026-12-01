@@ -66,6 +66,9 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
     if (matches("Features/PostProcess/AutoExposure", {"autoExposureHistogramMain", "autoExposureReducePartialMain", "autoExposureReduceMain", "autoExposureApplyMain"})) {
         return static_cast<uint32_t>(sizeof(AutoExposureParams));
     }
+    if (matches("Features/PostProcess/SunLensFlare", {"sunLensFlareSourceMain", "sunLensFlareBlurMain", "sunLensFlareCompositeMain"})) {
+        return static_cast<uint32_t>(sizeof(GPUBufferSpan));
+    }
     if (matches("Features/PostProcess/FinalBlit", {"finalBlitMain", "finalBlitUvMain"})) { return static_cast<uint32_t>(sizeof(FinalBlitParams)); }
     if (matches("Features/PostProcess/ColorResize", {"colorResizeMain"})) { return static_cast<uint32_t>(sizeof(ColorResizeParams)); }
     if (matches("Features/ReSTIR/RTXDIComposite", {"rtxdiCompositeMain"})) { return static_cast<uint32_t>(sizeof(RTXDICompositeParams)); }

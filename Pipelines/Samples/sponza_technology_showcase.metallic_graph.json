@@ -62,7 +62,7 @@
                 "publishScreenTraceHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true,
                 "maxFramesAccumulated": 32, "stochasticHistoryQuantization": true, "roughSpecular": true
             }},
-        {"id": 10, "name": "FinalBlit", "type": "FinalBlitPass", "position": {"x": 3290, "y": 140}},
+        {"id": 10, "name": "FinalBlit", "type": "FinalBlitPass", "position": {"x": 3610, "y": 140}},
         {"id": 11, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1630, "y": 140},
             "properties": {
                 "maxTraceDistance": 40, "dynamicReprojection": true, "screenTraces": true,
@@ -77,6 +77,10 @@
             "properties": {
                 "publishProbeExposure": true
             }},
+        {"id": 20, "name": "SunLensFlare", "type": "SunLensFlarePass", "position": {"x": 3290, "y": 140},
+            "properties": {"intensity": 0.006, "bokehSizePercent": 6, "threshold": 8,
+                "elements": [[1, 0.8, 0.4, 0.60], [1, 1, 0.6, 0.53], [0.8, 0.8, 1, 0.46], [0.5, 1, 0.4, 0.39],
+                    [0.5, 0.8, 1, 0.31], [0.9, 1, 0.8, 0.27], [1, 0.8, 0.4, 0.22], [0.9, 0.7, 0.7, 0.15]]}},
         {"id": 14, "name": "ColorGrading", "type": "ColorGradingLUTPass", "position": {"x": 2970, "y": 470},
             "properties": {
                 "toneCurve": "aces2"
@@ -175,7 +179,12 @@
         {"id": 79, "src": "Deferred.motionVectors", "dst": "DLSSSR.motionVectors"},
         {"id": 80, "src": "Deferred.deviceDepth", "dst": "DLSSSR.depth"},
         {"id": 81, "src": "DLSSSR.color", "dst": "AutoExposure.source"},
-        {"id": 82, "src": "AutoExposure.color", "dst": "FinalBlit.source"},
+        {"id": 82, "src": "SunLensFlare.color", "dst": "FinalBlit.source"},
+        {"id": 120, "src": "AutoExposure.color", "dst": "SunLensFlare.source"},
+        {"id": 121, "src": "AutoExposure.exposure", "dst": "SunLensFlare.exposure"},
+        {"id": 122, "src": "VBuffer.depth", "dst": "SunLensFlare.depth"},
+        {"id": 123, "src": "VBuffer.rasterInfo", "dst": "SunLensFlare.rasterInfo"},
+        {"id": 124, "src": "CloudView.transmittance", "dst": "SunLensFlare.cloudTransmittance"},
         {"id": 83, "src": "ColorGrading.lut", "dst": "FinalBlit.lut"},
         {"id": 84, "src": "VBuffer.depth", "dst": "Fog.depth"},
         {"id": 85, "src": "VBuffer.rasterInfo", "dst": "Fog.rasterInfo"},

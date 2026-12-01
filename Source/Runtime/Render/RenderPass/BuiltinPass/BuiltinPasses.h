@@ -39,6 +39,7 @@ std::unique_ptr<RenderGraphPass> createStrandVisibilityPass();
 std::unique_ptr<RenderGraphPass> createStrandLightingPass();
 std::unique_ptr<RenderGraphPass> createVisibilityBufferMaterialPass();
 std::unique_ptr<RenderGraphPass> createAutoExposurePass();
+std::unique_ptr<RenderGraphPass> createSunLensFlarePass();
 std::unique_ptr<RenderGraphPass> createSliderDebugPass();
 std::unique_ptr<RenderGraphPass> createTriangleRasterPass();
 std::unique_ptr<RenderGraphPass> createImageSamplePass();
