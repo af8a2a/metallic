@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from RunTerrainMaterialReimportRegression import (
-    OpenEXR, TEXTURE_ROLES, changed_binding, isolated_path, read_json, require, require_unchanged, run, snapshot,
+    OpenEXR, changed_binding, isolated_path, layer_bindings, read_json, require, require_unchanged, run, snapshot,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,10 +21,7 @@ def bindings(sample):
     terrain = read_json(sample.with_suffix(".material"))["terrainLayers"]
     maps = terrain["weightMaps"]
     require(len(maps) == 2 and len(terrain["layers"]) == 8, "Expected both maps and eight material layers")
-    result = {f"weightMaps[{index}]": item for index, item in enumerate(maps)}
-    for layer in terrain["layers"]:
-        result.update({f"{layer['name']}.{role}": layer[role] for role in TEXTURE_ROLES})
-    return result
+    return {**{f"weightMaps[{index}]": item for index, item in enumerate(maps)}, **layer_bindings(terrain["layers"])}
 
 
 def edit_second_map(path, first, second):

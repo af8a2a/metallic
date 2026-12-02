@@ -216,7 +216,9 @@ cmake --build build-relwithdebinfo --target MetallicTerrainMultilayer16x16VSMSmo
 
 在编辑器选择 **GPUDrivenSample / Terrain Four Layers + VSM**。样例生成岩石、草地、砾石和雪四层，并在原材质带旁加入四层交叠区。为自己的地形生成材质时，将同一份 Houdini `Metallic.TerrainLayers` JSON 传给 `BuildTerrainVSMSample.py --layer-asset`，导入权重并在场景中绑定 `OpenPBR.TerrainLayers` 材质。旧的 `--weight-map` 入口继续使用 `R / (1 - R)` 权重。
 
-`OpenPBR.TerrainLayers` 在材质实例的 `terrainLayers` 中显式绑定 `weights` 和 `defaultLayer`，并在每层声明 `name`、`channel`、`baseColor`、`normal` 和 `roughness`。贴图使用常规材质资源 URI 和 UV 变换。运行时在采样后对已声明的权重再次归一化，全零时选择默认层。底色按工作空间线性混合，切线空间法线解码后加权并归一化，粗糙度读取各层贴图的 R 并沿用双层样例的线性加权语义。
+`OpenPBR.TerrainLayers` 在材质实例的 `terrainLayers` 中显式绑定 `weights` 和 `defaultLayer`，并在每层声明 `name`、`channel` 和 `baseColor`。法线与粗糙度可以分别绑定为 `normal` 和 `roughness`，也可以用单个线性 `normalRoughness` 绑定，分别使用 RGB 和 Alpha。贴图使用常规材质资源 URI 和 UV 变换。导入器将同尺寸的 8 位 RGB 法线 PNG 和 8 位灰度粗糙度 PNG 打包为 RGBA。确定性 Deferred 复用法线样本中的 Alpha，随机过滤按原来的坐标分别取样。
+
+运行时在采样后对已声明的权重再次归一化，全零时选择默认层。底色按工作空间线性混合，切线空间法线解码后加权并归一化，粗糙度沿用双层样例的线性加权语义。
 
 #### 独立重导入地形材质
 

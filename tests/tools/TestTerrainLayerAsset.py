@@ -30,6 +30,7 @@ from BuildTerrainVSMMaterial import build_sample_material
 from BuildTerrainVSMSample import build_sample
 from ExportTerrainMultilayerExample import export_example
 from ImportTerrainLayers import import_terrain_layers
+from Perf.TerrainLayerReference import load_terrain_layer_reference
 from TerrainLayerAsset import load_terrain_layer_asset, read_layer_weights
 
 
@@ -359,6 +360,13 @@ class TerrainLayerAssetTests(unittest.TestCase):
             read_layer_weights(asset, {**self.terrain, "horizontalSize": 30})
 
     def test_sample_binds_four_layers_with_private_linear_and_color_resources(self):
+        textures = self.root / "textures"
+        normals = np.array([[[0, 128, 255], [12, 200, 20]], [[250, 3, 1], [111, 222, 33]]], dtype=np.uint8)
+        roughness = np.array([[255, 6], [42, 0]], dtype=np.uint8)
+        Image.fromarray(normals).save(textures / "normal.png")
+        Image.fromarray(roughness).save(textures / "roughness.png")
+        Image.new("L", (1, 1), 123).save(textures / "different_size.png")
+        self.document["layers"][1]["roughness"] = "textures/different_size.png"
         _, output, _ = self.build_four_layer_sample()
         sidecar = json.loads(output.with_suffix(".metallic_scene.json").read_text(encoding="utf-8"))
         binding, = sidecar["materials"]
@@ -380,13 +388,39 @@ class TerrainLayerAssetTests(unittest.TestCase):
             np.testing.assert_array_equal(rgba.sum(axis=-1), np.full((4, 4), 255))
             np.testing.assert_array_equal(rgba[0, 0], [0, 0, 0, 255])
         first = terrain_layers["layers"][0]
-        for role, texture in (("baseColor", "color.png"), ("normal", "normal.png"), ("roughness", "roughness.png")):
+        self.assertNotIn("normal", first)
+        self.assertNotIn("roughness", first)
+        for role in ("baseColor", "normalRoughness"):
             resource = first[role]
             self.assertEqual([10, 0, -5, 0, 6, -3], resource["transform"])
             self.assertEqual("srgb" if role == "baseColor" else None, resource.get("colorSpace"))
             texture_uri = resource["uri"].removeprefix("asset://")
             self.assertEqual(Path(texture_uri).name, texture_uri)
-            self.assertEqual((self.root / "textures" / texture).read_bytes(), (output.parent / texture_uri).read_bytes())
+        self.assertEqual((textures / "color.png").read_bytes(),
+                         (output.parent / first["baseColor"]["uri"].removeprefix("asset://")).read_bytes())
+        with Image.open(output.parent / first["normalRoughness"]["uri"].removeprefix("asset://")) as image:
+            self.assertEqual("RGBA", image.mode)
+            self.assertFalse({"srgb", "gamma", "icc_profile", "chromaticity"} & image.info.keys())
+            np.testing.assert_array_equal(np.asarray(image)[..., :3], normals)
+            np.testing.assert_array_equal(np.asarray(image)[..., 3], roughness)
+        second = terrain_layers["layers"][1]
+        self.assertNotIn("normalRoughness", second)
+        for role, texture in (("normal", "normal.png"), ("roughness", "different_size.png")):
+            uri = second[role]["uri"].removeprefix("asset://")
+            self.assertEqual((textures / texture).read_bytes(), (output.parent / uri).read_bytes())
+        reference_scene = output.with_name("reference.gltf")
+        reference_scene.write_text(json.dumps({"extras": {"metallicTerrainTiles": {"horizontalSize": 30}}}),
+                                   encoding="utf-8")
+        reference = load_terrain_layer_reference(reference_scene, scene_document=output.with_suffix(".metallic_scene.json"))
+        packed_grass, legacy_bedrock, *_ = reference.layers
+        for layer, expected_roughness in ((packed_grass, roughness), (legacy_bedrock, np.array([[123]]))):
+            normal_mips = layer.textures["normal"].mips
+            roughness_mips = layer.textures["roughness"].mips
+            np.testing.assert_array_equal(normal_mips[0], normals / 255)
+            np.testing.assert_array_equal(normal_mips[1][0, 0], ((normals.sum(axis=(0, 1)) + 2) // 4) / 255)
+            np.testing.assert_array_equal(roughness_mips[0][..., 0], expected_roughness / 255)
+            count = expected_roughness.size
+            self.assertEqual(((expected_roughness.sum() + count // 2) // count) / 255, roughness_mips[-1][0, 0, 0])
 
     def test_sample_material_reimport_updates_only_changed_weight_and_layer_resources(self):
         terrain, sample, clay_texture = self.build_four_layer_sample()
@@ -402,7 +436,7 @@ class TerrainLayerAssetTests(unittest.TestCase):
             material = json.loads(sample.with_suffix(".material").read_text(encoding="utf-8"))["terrainLayers"]
             bindings = {"weights": material["weights"]["uri"]}
             for layer in material["layers"]:
-                for role in ("baseColor", "normal", "roughness"):
+                for role in ("baseColor", "normalRoughness"):
                     bindings[f"{layer['name']}.{role}"] = layer[role]["uri"]
             return {role: sample.parent / uri.removeprefix("asset://") for role, uri in bindings.items()}
 
@@ -430,6 +464,18 @@ class TerrainLayerAssetTests(unittest.TestCase):
         self.assertEqual(clay_texture.read_bytes(), updated_resources["clay.baseColor"].read_bytes())
         self.assertEqual(original_geometry, {path: fingerprint(path) for path in untouched})
         self.assertEqual(stable_textures, {path: fingerprint(path) for path in weighted_resources.values()})
+
+        Image.new("L", (1, 1), 37).save(self.root / "textures" / "roughness.png")
+        old_packed = updated_resources["clay.normalRoughness"]
+        old_packed_fingerprint = fingerprint(old_packed)
+        build_sample_material(sample, layer_asset=self.path)
+        packed_resources = resources()
+        self.assertEqual({f"{layer['name']}.normalRoughness" for layer in self.document["layers"]},
+                         {role for role, path in updated_resources.items() if path != packed_resources[role]})
+        self.assertEqual(old_packed_fingerprint, fingerprint(old_packed))
+        with Image.open(packed_resources["clay.normalRoughness"]) as pixels:
+            self.assertEqual((128, 128, 255, 37), pixels.getpixel((0, 0)))
+        self.assertEqual(original_geometry, {path: fingerprint(path) for path in untouched})
 
     def test_region_material_comparison_shares_geometry_and_layer_resources(self):
         size = 129

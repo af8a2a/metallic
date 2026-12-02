@@ -123,7 +123,7 @@ Json terrainLayers(Json value)
     std::set<std::string> names;
     std::set<size_t> slots;
     for (auto& layer : layers) {
-        keys(layer, {"name", "weightMap", "channel", "baseColor", "normal", "roughness", "triplanar"});
+        keys(layer, {"name", "weightMap", "channel", "baseColor", "normal", "roughness", "normalRoughness", "triplanar"});
         const auto name = layer.at("name").get<std::string>();
         require(!name.empty() && names.insert(name).second, "Terrain layer names must be nonempty and unique");
         require(paired == layer.contains("weightMap"), "A terrain layer requires weightMap only with paired weight maps");
@@ -137,8 +137,14 @@ Json terrainLayers(Json value)
         const size_t map = layer.value("weightMap", 0u);
         require(slots.insert(map * kTerrainChannels.size() + component).second, "Terrain weight channels must be unique within each map");
         layer["baseColor"] = terrainTexture(layer.at("baseColor"), true);
-        layer["normal"] = terrainTexture(layer.at("normal"), false);
-        layer["roughness"] = terrainTexture(layer.at("roughness"), false);
+        if (layer.contains("normalRoughness")) {
+            require(!layer.contains("normal") && !layer.contains("roughness"),
+                "Terrain normalRoughness requires no separate normal or roughness binding");
+            layer["normalRoughness"] = terrainTexture(layer.at("normalRoughness"), false);
+        } else {
+            layer["normal"] = terrainTexture(layer.at("normal"), false);
+            layer["roughness"] = terrainTexture(layer.at("roughness"), false);
+        }
         if (const auto projection = layer.find("triplanar"); projection != layer.end()) {
             keys(*projection, {"worldTileSize", "normalStrength", "baseColorTextureMix", "baseColorMeanLinear"});
             const auto& tileSize = projection->at("worldTileSize");
@@ -631,13 +637,15 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
             for (const auto& source : resolved.at("layers")) {
                 const auto name = source.at("name").get<std::string>();
                 if (name == defaultLayer) { bindings->defaultLayerIndex = static_cast<uint32_t>(bindings->layers.size()); }
+                const bool packed = source.contains("normalRoughness");
                 auto& layer = bindings->layers.emplace_back(scene::RenderTerrainMaterialLayer{
                     .name = name,
                     .weightMap = source.value("weightMap", 0u),
                     .channel = static_cast<uint32_t>(kTerrainChannels.find(source.at("channel").get<std::string>())),
                     .baseColor = lowerTexture(source.at("baseColor"), resolver, render::ksRGBColorTexture),
-                    .normal = lowerTexture(source.at("normal"), resolver, {}),
-                    .roughness = lowerTexture(source.at("roughness"), resolver, {}),
+                    .normal = lowerTexture(source.at(packed ? "normalRoughness" : "normal"), resolver, {}),
+                    .roughness = packed ? scene::RenderTextureInfo{} : lowerTexture(source.at("roughness"), resolver, {}),
+                    .roughnessInNormalAlpha = packed,
                 });
                 if (const auto projection = source.find("triplanar"); projection != source.end()) {
                     layer.triplanar = scene::RenderTerrainTriplanar{
@@ -732,9 +740,13 @@ bool createMaterialInstance(const scene::RenderMaterial& source, std::string def
                 layers.push_back({
                     {"name", layer.name}, {"channel", kTerrainChannels.substr(layer.channel, 1)},
                     {"baseColor", encodeTexture(prefix + "baseColor", layer.baseColor)},
-                    {"normal", encodeTexture(prefix + "normal", layer.normal)},
-                    {"roughness", encodeTexture(prefix + "roughness", layer.roughness)},
                 });
+                if (layer.roughnessInNormalAlpha) {
+                    layers.back()["normalRoughness"] = encodeTexture(prefix + "normalRoughness", layer.normal);
+                } else {
+                    layers.back()["normal"] = encodeTexture(prefix + "normal", layer.normal);
+                    layers.back()["roughness"] = encodeTexture(prefix + "roughness", layer.roughness);
+                }
                 if (paired) { layers.back()["weightMap"] = layer.weightMap; }
                 if (const auto& projection = layer.triplanar) {
                     layers.back()["triplanar"] = {

@@ -1,6 +1,6 @@
 """Sample terrain layer fixtures in world space for GPU readback checks."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
@@ -174,10 +174,11 @@ def _texture(root, binding, transform, role, *, clamp=False):
     spaces = ("srgb", "linear", "lin_rec709") if role == "baseColor" else ("linear", "lin_rec709")
     if color_space not in spaces:
         raise ValueError(f"Unsupported {role} color space {color_space} on {path.name}")
+    channels = "RGBA" if role in ("weights", "normalRoughness") else "RGB"
     with Image.open(path) as image:
-        if role == "weights" and image.mode != "RGBA":
-            raise ValueError(f"Expected all four RGBA weight channels in {path.name}")
-        texels = np.asarray(image.convert("RGBA" if role == "weights" else "RGB"), dtype=np.uint8)
+        if channels == "RGBA" and image.mode != "RGBA":
+            raise ValueError(f"Expected all four RGBA channels for {role} in {path.name}")
+        texels = np.asarray(image.convert(channels), dtype=np.uint8)
     if role == "roughness":
         texels = texels[..., :1]
     return _Texture(path, _mip_chain(texels), np.asarray(transform).reshape(2, 3), color_space == "srgb", clamp)
@@ -241,7 +242,13 @@ def load_terrain_layer_reference(scene: Path, *, scene_document: Path | None = N
             raise ValueError(f"{layer['name']} channel differs from the authored terrain channel")
         repeat_x, repeat_z = world_size / np.asarray(layer["worldTileSize"])
         transform = [repeat_x, 0, -0.5 * repeat_x, 0, repeat_z, -0.5 * repeat_z]
-        layer_textures = {role: _texture(root, entry[role], transform, role) for role in TEXTURE_ROLES.values()}
+        layer_textures = {"baseColor": _texture(root, entry["baseColor"], transform, "baseColor")}
+        if "normalRoughness" in entry:
+            packed = _texture(root, entry["normalRoughness"], transform, "normalRoughness")
+            layer_textures["normal"] = replace(packed, mips=tuple(mip[..., :3] for mip in packed.mips))
+            layer_textures["roughness"] = replace(packed, mips=tuple(mip[..., 3:4] for mip in packed.mips))
+        else:
+            layer_textures.update({role: _texture(root, entry[role], transform, role) for role in ("normal", "roughness")})
         layers.append(_Layer(_weight_slot(entry), layer_textures))
     default_channel = _weight_slot(reference_layers[authored["defaultLayer"]])
     return TerrainLayerReference(world_size, textures[0], default_channel, tuple(layers), textures[1] if dual else None)

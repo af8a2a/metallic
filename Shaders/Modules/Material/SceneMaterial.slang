@@ -25,10 +25,13 @@ public struct TerrainLayerTextureBindings
     public float4 triplanarBaseColor; // xyz: mean base color in the working color space
 };
 
+public static const uint kTerrainPackedRoughnessShift = 8u;
+
 public struct TerrainLayerMaterialHeader
 {
     public MaterialTextureInfo weightMaps[2];
-    public uint4 settings; // x: layer count, y: default layer index, z: weight map count, w: triplanar layer mask
+    // x: layer count, y: default layer index, z: weight map count, w: triplanar and packed roughness masks
+    public uint4 settings;
     public uint4 weightSlots[2]; // weightMap * 4 + channel
 };
 

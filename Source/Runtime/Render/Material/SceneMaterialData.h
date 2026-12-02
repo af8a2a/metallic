@@ -53,6 +53,8 @@ struct SceneMaterialData
 
 inline constexpr size_t kMaxTerrainWeightMaps = 2;
 inline constexpr size_t kMaxTerrainMaterialLayers = 4 * kMaxTerrainWeightMaps;
+inline constexpr uint32_t kTerrainPackedRoughnessShift = 8;
+static_assert(kMaxTerrainMaterialLayers <= kTerrainPackedRoughnessShift);
 
 struct TerrainLayerTextureBindings
 {
@@ -66,7 +68,8 @@ struct TerrainLayerTextureBindings
 struct alignas(16) TerrainLayerMaterialData
 {
     SceneMaterialData::TextureInfo weightMaps[kMaxTerrainWeightMaps];
-    uint32_t settings[4] = {}; // layer count, default layer index, weight map count, triplanar layer mask
+    // x: layer count, y: default layer index, z: weight map count, w: triplanar and packed roughness masks
+    uint32_t settings[4] = {};
     uint32_t weightSlots[kMaxTerrainMaterialLayers] = {}; // weightMap * 4 + channel
     TerrainLayerTextureBindings layers[kMaxTerrainMaterialLayers];
 };

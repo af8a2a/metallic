@@ -74,11 +74,11 @@ void runOpenPBRTerrainLayers(RHITestContext& context, Device& device, ResourceRe
     const std::array<Float4, 32> texels{{
         {0.15f, 0.25f, 0.05f, 0.05f}, {0, 0, 0, 0}, {0.6f, 0.2f, 0.2f, 1}, {0, 0, 0, 1},
         {0.3f, 0.8f, 0.7f, 0.7f}, {0.7f, 0.3f, 0.45f, 0.6f}, {0.5f, 0.6f, 0.9f, 0.5f}, {0.8f, 0.4f, 0.15f, 0.4f},
-        {0.65f, 0.5f, 0.7f, 0.2f}, {0.5f, 0.9f, 0.8f, 0.3f}, {0.2f, 0.5f, 0.9f, 0.4f}, {0.5f, 0.2f, 0.0f, 0.5f},
+        {0.65f, 0.5f, 0.7f, 0.12f}, {0.5f, 0.9f, 0.8f, 0.67f}, {0.2f, 0.5f, 0.9f, 0.39f}, {0.5f, 0.2f, 0.0f, 0.9f},
         {0.12f, 0.8f, 0.02f, 0.3f}, {0.67f, 0.8f, 0.02f, 0.3f}, {0.39f, 0.8f, 0.02f, 0.3f}, {0.9f, 0.8f, 0.02f, 0.3f},
         {0.2f, 0.4f, 0.1f, 0.3f}, {0, 0, 0.5f, 0}, {}, {},
         {0.1f, 0.7f, 0.3f, 1}, {0.6f, 0.25f, 0.8f, 1}, {0.18f, 0.62f, 0.3f, 1}, {0.4f, 0.2f, 0.8f, 1},
-        {0.5f, 0.8f, 0.9f, 1}, {0.5f, 0.2f, 0.9f, 1}, {0.9f, 0.5f, 0.8f, 1}, {0.1f, 0.5f, 0.8f, 1},
+        {0.5f, 0.8f, 0.9f, 0.44f}, {0.5f, 0.2f, 0.9f, 0.58f}, {0.9f, 0.5f, 0.8f, 0.79f}, {0.1f, 0.5f, 0.8f, 0.23f},
         {0.44f, 0, 0, 1}, {0.58f, 0, 0, 1}, {0.79f, 0, 0, 1}, {0.23f, 0, 0, 1},
     }};
     auto upload = device.createBuffer({.size = sizeof(texels), .usage = BufferUsageBits::TransferSource,
@@ -112,6 +112,10 @@ void runOpenPBRTerrainLayers(RHITestContext& context, Device& device, ResourceRe
             layer.normal.textureIndex = textureBase + 4;
             layer.normal.transform0[3] = i == 3 ? 2.0f : 0.0f;
             layer.roughness.textureIndex = textureBase + 8;
+            if (lane == 5 && i == 6) {
+                record.settings[3] |= 1u << (kTerrainPackedRoughnessShift + i);
+                layer.roughness = layer.normal;
+            }
         }
     }
     auto layers = device.createBuffer({.size = sizeof(bindings), .usage = BufferUsageBits::Storage,

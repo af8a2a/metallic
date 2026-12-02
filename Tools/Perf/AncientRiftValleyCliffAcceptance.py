@@ -75,7 +75,9 @@ def material_variants(directory, scene):
     # arm uses the registered sample's scene and canonical material assets.
     material_root = directory / "material"
     resources = {triplanar["definition"], *(value["uri"] for value in rules["weightMaps"])}
-    resources.update(layer[role]["uri"] for layer in rules["layers"] for role in ("baseColor", "normal", "roughness"))
+    for layer in rules["layers"]:
+        surface_roles = ("normalRoughness",) if "normalRoughness" in layer else ("normal", "roughness")
+        resources.update(layer[role]["uri"] for role in ("baseColor", *surface_roles))
     source_resources = []
     for uri in sorted(resources):
         source = asset_path(original_root, uri)

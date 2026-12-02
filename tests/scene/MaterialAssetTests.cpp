@@ -616,6 +616,75 @@ TEST_F(MaterialAssets, PairedTerrainLayerBindingsValidateAndRoundTrip)
     EXPECT_FALSE(library.resolve(invalid, resolved, error));
 }
 
+TEST_F(MaterialAssets, PackedTerrainNormalRoughnessValidatesAndRoundTripsWithLegacyLayers)
+{
+    definition.implementation = "OpenPBR.TerrainLayers";
+    write("Terrain.materialdef", serializeMaterialDefinition(definition));
+    MaterialAssetLibrary library(root);
+    auto asset = instance();
+    asset.definition = "asset://Terrain.materialdef";
+    asset.terrainLayers = {
+        {"weights", "asset://0.png"}, {"defaultLayer", "rock"},
+        {"layers", Json::array({
+            {{"name", "rock"}, {"channel", "R"}, {"baseColor", "asset://1.png"},
+                {"normalRoughness", {{"uri", "asset://2.png"}, {"texCoord", 0},
+                    {"transform", {2, 0, 0.5, 0, 4, 0.25}}}}},
+            {{"name", "grass"}, {"channel", "G"}, {"baseColor", "asset://3.png"},
+                {"normal", "asset://4.png"}, {"roughness", "asset://5.png"}},
+        })},
+    };
+
+    ResolvedMaterialInstance resolved;
+    ASSERT_TRUE(library.resolve(asset, resolved, error)) << error;
+    const auto resolver = [](std::string_view uri) { return static_cast<int32_t>(uri[8] - '0'); };
+    scene::RenderMaterial material;
+    ASSERT_TRUE(lowerMaterialInstance(resolved, resolver, material, error)) << error;
+    ASSERT_TRUE(material.terrainLayers);
+    const auto& bindings = *material.terrainLayers;
+    ASSERT_EQ(bindings.layers.size(), 2u);
+    const auto& packed = bindings.layers[0];
+    EXPECT_TRUE(packed.roughnessInNormalAlpha);
+    EXPECT_EQ(packed.normal.textureIndex, 2);
+    EXPECT_EQ(packed.normal.texCoord, 0);
+    EXPECT_EQ(packed.normal.colorMetadata.semantic, render::TextureSemantic::Data);
+    EXPECT_EQ(packed.normal.uvTransform, (std::array<float, 6>{2, 0, 0.5f, 0, 4, 0.25f}));
+    EXPECT_EQ(packed.roughness.textureIndex, scene::kInvalidSceneIndex);
+    EXPECT_FALSE(bindings.layers[1].roughnessInNormalAlpha);
+    EXPECT_EQ(bindings.layers[1].normal.textureIndex, 4);
+    EXPECT_EQ(bindings.layers[1].roughness.textureIndex, 5);
+
+    MaterialInstance exported;
+    ASSERT_TRUE(createMaterialInstance(material, asset.definition, resolved.definition,
+        [](std::string_view, int32_t index) { return "asset://" + std::to_string(index) + ".png"; }, exported, error)) << error;
+    MaterialInstance decoded;
+    ASSERT_TRUE(deserializeMaterialInstance(serializeMaterialInstance(exported), decoded, error)) << error;
+    const auto& exportedLayers = decoded.terrainLayers.at("layers");
+    EXPECT_TRUE(exportedLayers[0].contains("normalRoughness"));
+    EXPECT_FALSE(exportedLayers[0].contains("normal"));
+    EXPECT_FALSE(exportedLayers[0].contains("roughness"));
+    EXPECT_FALSE(exportedLayers[1].contains("normalRoughness"));
+    ASSERT_TRUE(library.resolve(decoded, resolved, error)) << error;
+    scene::RenderMaterial reloaded;
+    ASSERT_TRUE(lowerMaterialInstance(resolved, resolver, reloaded, error)) << error;
+    ASSERT_TRUE(reloaded.terrainLayers);
+    EXPECT_EQ(*reloaded.terrainLayers, bindings);
+
+    for (const char* key : {"normal", "roughness"}) {
+        auto invalid = asset;
+        invalid.terrainLayers["layers"][0][key] = nullptr;
+        EXPECT_FALSE(library.resolve(invalid, resolved, error)) << key;
+        invalid = asset;
+        invalid.terrainLayers["layers"][1].erase(key);
+        EXPECT_FALSE(library.resolve(invalid, resolved, error)) << key;
+    }
+    auto invalid = asset;
+    invalid.terrainLayers["layers"][0]["normalRoughness"]["texCoord"] = 1;
+    EXPECT_FALSE(library.resolve(invalid, resolved, error));
+    invalid = asset;
+    invalid.terrainLayers["layers"][0]["normalRoughness"]["colorSpace"] = "srgb";
+    EXPECT_FALSE(library.resolve(invalid, resolved, error));
+}
+
 TEST_F(MaterialAssets, RejectsCyclesMissingParentsAndDefinitionMismatch)
 {
     MaterialAssetLibrary library(root);

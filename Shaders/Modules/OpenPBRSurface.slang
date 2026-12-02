@@ -302,8 +302,24 @@ internal float3 terrainProjectedNormal(float3 normal, float3 axisU, float3 axisV
     return Metallic.SceneSurface.safeNormalize(tangent * decoded.x + bitangent * decoded.y + normal * decoded.z, normal);
 }
 
+internal float sampleTerrainRoughness<TSource : ISceneMaterialTextureSource>(
+    MaterialTextureInfo texture, bool packed, float4 normalSample, bool normalSampled, float2 uv,
+    HitInfo hit, ScenePathTracePush push, RayCone rayCone, float3 rayDirection, TextureFootprint footprint,
+    TSource source, inout uint seed)
+{
+    if (packed && usesDeterministicMaterialFiltering(push)) {
+        // Preserve the random dimensions consumed by an independent deterministic sample.
+        if (normalSampled) { Metallic.ScenePath.rand4(seed); }
+        return normalSample.a;
+    }
+    bool sampled;
+    float4 roughness = source.loadTexture(texture, uv, float4(1.0),
+        push, rayCone, hit, rayDirection, false, seed, footprint, sampled);
+    return packed ? roughness.a : roughness.r;
+}
+
 internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>(
-    TerrainLayerTextureBindings layer, TerrainCliffProjection projection, float weight, HitInfo hit,
+    TerrainLayerTextureBindings layer, bool packed, TerrainCliffProjection projection, float weight, HitInfo hit,
     ScenePathTracePush push, RayCone rayCone, float3 rayDirection, TextureFootprint footprint,
     TSource source, inout uint seed, inout TerrainLayerSurfaceValues values)
 {
@@ -336,9 +352,9 @@ internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>
         float4 normal = source.loadTexture(normalTexture, uv, float4(0.5, 0.5, 1.0, 1.0),
             push, rayCone, hit, rayDirection, false, seed, footprint, sampled);
         mappedNormal += contribution * terrainProjectedNormal(hit.normal, basis[u], basis[v], normal.xyz, layer.triplanar.z);
-        float4 roughness = source.loadTexture(roughnessTexture, uv, float4(1.0),
-            push, rayCone, hit, rayDirection, false, seed, footprint, sampled);
-        values.roughness += contribution * roughness.r;
+        float roughness = sampleTerrainRoughness(roughnessTexture, packed, normal, sampled, uv,
+            hit, push, rayCone, rayDirection, footprint, source, seed);
+        values.roughness += contribution * roughness;
     }
     // Preserve the existing OpenPBR mapped-normal and debug path. Converting
     // the sum to the hit's basis preserves the world-space blend.
@@ -384,12 +400,13 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
         if (weight == 0.0) { continue; }
         let layer = layerMaterials.Load<TerrainLayerTextureBindings>(
             byteOffset + sizeof(TerrainLayerMaterialHeader) + i * sizeof(TerrainLayerTextureBindings));
+        bool packed = (bindings.settings.w & (1u << (kTerrainPackedRoughnessShift + i))) != 0u;
         if ((bindings.settings.w & (1u << i)) != 0u) {
             if (!projectionResolved) {
                 projection = terrainCliffProjection(hit, rayCone, rayDirection);
                 projectionResolved = true;
             }
-            accumulateTerrainCliffLayer(layer, projection, weight, hit, push, rayCone, rayDirection,
+            accumulateTerrainCliffLayer(layer, packed, projection, weight, hit, push, rayCone, rayDirection,
                 footprint, source, seed, values);
             continue;
         }
@@ -400,9 +417,9 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
         float4 normalSample = source.loadTexture(layer.normal, hit.texcoord, float4(0.5, 0.5, 1.0, 1.0),
             push, rayCone, hit, rayDirection, false, seed, footprint, sampled);
         values.normalTS += weight * Metallic.SceneSurface.safeNormalize(normalSample.xyz * 2.0 - 1.0, neutralNormal);
-        float4 roughnessSample = source.loadTexture(layer.roughness, hit.texcoord, float4(1.0),
-            push, rayCone, hit, rayDirection, false, seed, footprint, sampled);
-        values.roughness += weight * roughnessSample.r;
+        float roughness = sampleTerrainRoughness(layer.roughness, packed, normalSample, sampled, hit.texcoord,
+            hit, push, rayCone, rayDirection, footprint, source, seed);
+        values.roughness += weight * roughness;
     }
     values.normalTS = Metallic.SceneSurface.safeNormalize(values.normalTS, neutralNormal);
     return values;

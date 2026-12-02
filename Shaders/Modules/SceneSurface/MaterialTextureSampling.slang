@@ -259,6 +259,19 @@ public float loadMaterialAlphaCoverage(MaterialTextureInfo textureInfo, float2 u
     return sampleAlphaCoverage(sceneMaterialTexture(textureInfo.textureIndex), transformMaterialUv(textureInfo, uv), uint(ceil(materialTextureSamplingFloor(textureInfo.textureIndex))));
 }
 
+public bool usesDeterministicMaterialFiltering(ScenePathTracePush push)
+{
+#if METALLIC_REALTIME_DEFERRED
+#if METALLIC_DEFERRED_STOCHASTIC_FILTERING
+    return (push.debugFlags & 256u) == 0u;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
 internal float4 loadResidentMaterialTexture(
     MaterialTextureInfo textureInfo,
     float2 uv,
@@ -276,7 +289,7 @@ internal float4 loadResidentMaterialTexture(
         sceneMaterialSampler(), transformMaterialUv(textureInfo, uv), mipLevel, mipFloor),
         textureInfo.transform0.w);
 #else
-    if ((push.debugFlags & 256u) == 0u) {
+    if (usesDeterministicMaterialFiltering(push)) {
         // Preserve the subsequent lighting/feedback random dimensions when
         // comparing filtering modes; only the texture estimator changes.
         rand4(seed);

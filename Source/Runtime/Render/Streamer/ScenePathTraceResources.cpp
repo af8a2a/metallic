@@ -1014,8 +1014,14 @@ Result<> buildGpuTerrainBindings(const scene::Scene& loadedScene, const std::vec
             destination = {
                 .baseColor = makeTexture(layer.baseColor, "terrain base color"),
                 .normal = makeTexture(layer.normal, "terrain normal", true),
-                .roughness = makeTexture(layer.roughness, "terrain roughness"),
             };
+            if (layer.roughnessInNormalAlpha) {
+                binding.settings[3] |= 1u << (kTerrainPackedRoughnessShift + i);
+                // Stochastic samplers still address the two channels with separate random offsets.
+                destination.roughness = destination.normal;
+            } else {
+                destination.roughness = makeTexture(layer.roughness, "terrain roughness");
+            }
             if (const auto& projection = layer.triplanar) {
                 binding.settings[3] |= 1u << i;
                 destination.triplanar[0] = 1.0f / projection->worldTileSize[0];

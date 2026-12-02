@@ -55,6 +55,24 @@ def encode_weight_pngs(weights: np.ndarray) -> tuple[bytes, ...]:
     return tuple(pngs)
 
 
+def pack_normal_roughness_png(normal: bytes, roughness: bytes) -> bytes | None:
+    # IHDR defines the original bit depth and color type. Pillow can also
+    # report mode RGB for a 16-bit source, which this packer leaves separate.
+    if normal[24:26] != b"\x08\x02" or roughness[24:26] != b"\x08\x00":
+        return None
+    try:
+        with (Image.open(io.BytesIO(normal), formats=("PNG",)) as rgb,
+              Image.open(io.BytesIO(roughness), formats=("PNG",)) as alpha):
+            if rgb.size != alpha.size or rgb.n_frames != 1 or alpha.n_frames != 1:
+                return None
+            packed = Image.merge("RGBA", (*rgb.split(), alpha))
+    except (OSError, Image.DecompressionBombError):
+        return None
+    with io.BytesIO() as stream:
+        packed.save(stream, format="PNG")
+        return stream.getvalue()
+
+
 def prepare_terrain_layer_import(terrain_path: Path, asset_path: Path, output: Path, *,
                                  planar_layer_projection: bool = False) -> tuple[dict, dict[str, bytes]]:
     terrain_path = terrain_path.resolve()
@@ -155,23 +173,31 @@ def build_terrain_layer_material(terrain_path: Path, asset_path: Path, output: P
     weight_bindings = [{"uri": "asset://" + weights["path"], "transform": weights["uvTransform"]}
                        for weights in weight_maps]
 
-    def resource(source: dict, transform: list, role: str) -> dict:
-        path = (output.parent / source["path"]).resolve()
+    def resource(content: bytes, extension: str, transform: list) -> dict:
         # Keep the last publication readable and give MaterialAsset reload a
         # new texture identity only when the source bytes change.
-        content = path.read_bytes()
-        local_name = f"{output.stem}_layer_{hashlib.sha256(content).hexdigest()[:16]}{path.suffix.lower()}"
+        local_name = f"{output.stem}_layer_{hashlib.sha256(content).hexdigest()[:16]}{extension}"
         payloads[local_name] = content
-        binding = {"uri": "asset://" + local_name, "transform": transform}
-        if role == "baseColor":
-            binding["colorSpace"] = source["colorSpace"]
-        return binding
+        return {"uri": "asset://" + local_name, "transform": transform}
 
     layer_keys = ("name", "channel", "weightMap") if multi_map else ("name", "channel")
-    roles = ("baseColor", "normal", "roughness")
     layers = []
     for layer in imported["layers"]:
-        bindings = {role: resource(layer[role], layer["uvTransform"], role) for role in roles}
+        transform = layer["uvTransform"]
+        base_path, normal_path, roughness_path = (
+            (output.parent / layer[role]["path"]).resolve() for role in ("baseColor", "normal", "roughness"))
+        base_color = resource(base_path.read_bytes(), base_path.suffix.lower(), transform)
+        base_color["colorSpace"] = layer["baseColor"]["colorSpace"]
+        bindings = {"baseColor": base_color}
+        normal, roughness = normal_path.read_bytes(), roughness_path.read_bytes()
+        normal_extension, roughness_extension = normal_path.suffix.lower(), roughness_path.suffix.lower()
+        packed = (pack_normal_roughness_png(normal, roughness)
+                  if normal_extension == roughness_extension == ".png" else None)
+        if packed is not None:
+            bindings["normalRoughness"] = resource(packed, ".png", transform)
+        else:
+            bindings["normal"] = resource(normal, normal_extension, transform)
+            bindings["roughness"] = resource(roughness, roughness_extension, transform)
         layers.append({**{key: layer[key] for key in layer_keys}, **bindings})
         if "triplanar" in layer:
             layers[-1]["triplanar"] = layer["triplanar"]

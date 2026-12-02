@@ -222,6 +222,7 @@ struct RenderTerrainMaterialLayer {
     RenderTextureInfo baseColor{.colorMetadata = render::ksRGBColorTexture};
     RenderTextureInfo normal;
     RenderTextureInfo roughness;
+    bool roughnessInNormalAlpha = false;
     std::optional<RenderTerrainTriplanar> triplanar;
     bool operator==(const RenderTerrainMaterialLayer&) const = default;
 };

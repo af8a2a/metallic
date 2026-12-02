@@ -25,7 +25,6 @@ except ModuleNotFoundError as error:
 FULL_TARGET = "MetallicTerrainMultilayer16x16VSMSample"
 MATERIAL_TARGET = "MetallicTerrainMultilayer16x16VSMMaterials"
 FIXTURE = Path(__file__).resolve().with_name("terrain-material-reimport")
-TEXTURE_ROLES = ("baseColor", "normal", "roughness")
 
 
 def require(condition, message):
@@ -65,13 +64,18 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def layer_bindings(layers):
+    result = {}
+    for layer in layers:
+        surface_roles = ("normalRoughness",) if "normalRoughness" in layer else ("normal", "roughness")
+        result.update({f"{layer['name']}.{role}": layer[role] for role in ("baseColor", *surface_roles)})
+    return result
+
+
 def bindings(sample):
     terrain = read_json(sample.with_suffix(".material"))["terrainLayers"]
-    result = {"weights": terrain["weights"]}
-    for layer in terrain["layers"]:
-        result.update({f"{layer['name']}.{role}": layer[role] for role in TEXTURE_ROLES})
-    require(len(result) == 13, "Expected the weight map and twelve layer texture bindings")
-    return result
+    require(len(terrain["layers"]) == 4, "Expected the weight map and four material layers")
+    return {"weights": terrain["weights"], **layer_bindings(terrain["layers"])}
 
 
 def texture_path(sample, uri):
