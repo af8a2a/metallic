@@ -9,6 +9,7 @@ import Lighting;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
+import TerrainVirtualTexture;
 import Atmosphere;
 using Metallic;
 using Metallic.Material;
@@ -363,7 +364,16 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
     else {
         push = withTextureFeedbackSampling(push, pixel);
         uint seed = hash(pixel.x + pixel.y * push.width);
-        radiance = shadeVisibilitySurface(ray, hit, pixel, rayPixel, push, seed, receiver,
+        Metallic.TerrainVT::TerrainVTProjection terrainVTProjection = {};
+#if METALLIC_TERRAIN_VT
+        // Perspective steps are measured at the hit's view depth. In
+        // orthographic projection the same steps offset the ray origin.
+        float projectionDepth = basis.isOrthographic ? 1.0f : hit.t * dot(ray.direction, basis.forward);
+        float2 pixelScale = float2(2.0f, -2.0f) * basis.invResolution * projectionDepth;
+        terrainVTProjection.stepX = basis.rightHalfFov * pixelScale.x;
+        terrainVTProjection.stepY = basis.upHalfFov * pixelScale.y;
+#endif
+        radiance = shadeVisibilitySurface(ray, hit, pixel, rayPixel, push, seed, receiver, terrainVTProjection,
 #if METALLIC_DEFERRED_CLASS_SPECIALIZATION
             kDeferredFixedMetalness, kDeferredOpaquePrimary);
 #else

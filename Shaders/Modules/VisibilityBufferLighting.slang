@@ -8,6 +8,7 @@ import Lighting;
 using Metallic.Lighting;
 import OpenPBRSurface;
 import SceneSurface;
+import TerrainVirtualTexture;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurfaceMaterial;
@@ -442,7 +443,8 @@ public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
 
 [ForceInline]
 public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 samplePixel,
-    ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver, int fixedMetalness = -1, bool opaquePrimary = false)
+    ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver,
+    Metallic.TerrainVT::TerrainVTProjection terrainVTProjection, int fixedMetalness = -1, bool opaquePrimary = false)
 {
     RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t);
 #if METALLIC_CUSTOM_MATERIALS
@@ -472,6 +474,9 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     program.program.fixedMetalness = fixedMetalness;
     program.program.opaquePrimary = opaquePrimary;
     program.program.rasterPixel = pixel;
+#if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+    program.program.terrainVTProjection = terrainVTProjection;
+#endif
     // The GPUScene fallback has no authored receiver material. Retain its
     // sentinel before material evaluation translates the byte offset back to an ID.
     program.program.rasterSourceMaterial = hit.materialIndex;

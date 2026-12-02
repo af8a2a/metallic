@@ -362,7 +362,9 @@ python -B $runner report --output $out
     -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight-vt')
 ```
 
-Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成材质页。4K 虚拟域从 32×32 页到 1×1 页共有六级 mip，1,365 个虚拟页共用固定 11×15 物理槽位。每个槽位同时存放底色和法线粗糙度两组数据，Deferred 在每个参与过滤的 mip 上只解析一次页地址。两级 mip 指向同一父页时只采样一次两组数据。 [Unreal VT Stack](https://dev.epicgames.com/documentation/unreal-engine/streaming-virtual-texturing-in-unreal-engine#material-lookups-and-stacks) · [Call of Duty 地形技术](https://advances.realtimerendering.com/s2023/Etienne%28ATVI%29-Large%20Scale%20Terrain%20Rendering%20with%20notes%20%28Advances%202023%29.pdf)
+Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成材质页。4K 虚拟域从 32×32 页到 1×1 页共有六级 mip，1,365 个虚拟页共用固定 11×15 物理槽位。每个槽位同时存放底色和法线粗糙度两组数据，Deferred 在每个参与过滤的 mip 上只解析一次页地址。两级 mip 指向同一父页时复用过滤结果。 [Unreal VT Stack](https://dev.epicgames.com/documentation/unreal-engine/streaming-virtual-texturing-in-unreal-engine#material-lookups-and-stacks) · [Call of Duty 地形技术](https://advances.realtimerendering.com/s2023/Etienne%28ATVI%29-Large%20Scale%20Terrain%20Rendering%20with%20notes%20%28Advances%202023%29.pdf)
+
+烘焙用全域纹素坐标写入每级 mip 的 4 texel 边框，因此内部页边缘包含实际邻域。只有全域外沿夹紧。Deferred 将相机的每像素步长投到当前表面平面，换算成 XZ 纹理足迹。mip 由短轴和 4× 各向异性上限决定，拉长的足迹沿长轴做四次对称双线性采样。采样偏移按实际驻留 mip 缩放，并限制在物理页边框内。 [Epic 虚拟纹理边框与各向异性设置](https://dev.epicgames.com/documentation/unreal-engine/rendering-settings-in-the-unreal-engine-project-settings)
 
 Deferred 直接用材质求值的 UV 和 footprint 记录所需的虚拟页。每帧轮换每个 4×4 像素块中的一个像素，即使着色使用了父页也反馈原本请求的页。每个高度场缓存有自己的反馈缓冲区，页 ID 编码 mip 和该级页的 XY 坐标。GPU 按页 ID 聚合覆盖量，在 RenderGraph 帧尾将非空桶压紧成唯一的 `(页 ID, 访问次数)`。普通纹理的 mip 需求继续走现有的每纹理反馈。 [Call of Duty 地形反馈与优先级](https://advances.realtimerendering.com/s2023/Etienne%28ATVI%29-Large%20Scale%20Terrain%20Rendering%20with%20notes%20%28Advances%202023%29.pdf#page=30) · [Unreal feedback 压紧](F:/UnrealEngine/Engine/Shaders/Private/GPUFeedbackCompaction.usf:152)
 

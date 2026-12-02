@@ -60,15 +60,53 @@ void recordTerrainVTFeedback(uint lowerPage, uint upperPage, uint lowerMip, bool
     }
 }
 
-float terrainVTSampleLod(TextureFootprint footprint)
+public struct TerrainVTProjection
+{
+    public float3 stepX;
+    public float3 stepY;
+};
+
+struct TerrainVTFilter
+{
+    float lod;
+    float2 spanInFinestTexels;
+};
+
+TerrainVTFilter terrainVTSampleFilter(ByteAddressBuffer table, TextureFootprint footprint,
+    TerrainVTProjection projection, float3 normal, float3 rayDirection)
 {
     const float finestTexels = float(kTerrainVTFinestPages * kTerrainVTPageTexels);
-    float lod = footprint.isotropicLod0 + log2(finestTexels);
-    if ((footprint.flags & kTextureFootprintGradients0) != 0u) {
-        float footprintSquared = max(dot(footprint.uv0Dx, footprint.uv0Dx), dot(footprint.uv0Dy, footprint.uv0Dy));
-        lod = 0.5f * log2(max(footprintSquared * finestTexels * finestTexels, 1.0f));
+    float2 dx = footprint.uv0Dx;
+    float2 dy = footprint.uv0Dy;
+    if ((footprint.flags & kTextureFootprintGradients0) == 0u) {
+        float facing = dot(normal, rayDirection);
+        if (abs(facing) < 1e-5f) {
+            return {clamp(footprint.isotropicLod0 + log2(finestTexels), 0.0f, float(kTerrainVTMaxMip)), float2(0.0f)};
+        }
+        // Intersect the screen-space ray differential with the hit plane. UV0
+        // in this heightfield is the affine XZ chart over the full terrain bounds.
+        float2 invWorldSize = 1.0f / asfloat(table.Load2(8u * sizeof(uint)));
+        float2 rayXZOverFacing = rayDirection.xz / facing;
+        dx = (projection.stepX.xz - rayXZOverFacing * dot(normal, projection.stepX)) * invWorldSize;
+        dy = (projection.stepY.xz - rayXZOverFacing * dot(normal, projection.stepY)) * invWorldSize;
     }
-    return clamp(lod, 0.0f, float(kTerrainVTMaxMip));
+    dx *= finestTexels;
+    dy *= finestTexels;
+    float2 x = float2(dx.x, dy.x);
+    float2 y = float2(dx.y, dy.y);
+    float xx = dot(x, x), yy = dot(y, y), xy = dot(x, y);
+    float majorVariance = 0.5f * (xx + yy) + length(float2(0.5f * (xx - yy), xy));
+    float major = sqrt(max(majorVariance, 1e-8f));
+    float minor = abs(dx.x * dy.y - dx.y * dy.x) / major;
+    float width = max(1.0f, max(minor, major * 0.25f));
+    // Increase the tap separation continuously as the ellipse stretches.
+    float span = max(major - 1.25f * width, 0.0f);
+    TerrainVTFilter filter = {min(log2(width), float(kTerrainVTMaxMip)), float2(0.0f)};
+    if (span > 0.0f) {
+        float2 majorAxis = xx >= yy ? float2(majorVariance - yy, xy) : float2(xy, majorVariance - xx);
+        filter.spanInFinestTexels = normalize(majorAxis) * span;
+    }
+    return filter;
 }
 
 uint terrainVTVirtualPageIndex(float2 uv, uint mip)
@@ -101,7 +139,39 @@ void sampleTerrainVTAtlases(Texture2D<float4> colorAtlas, Texture2D<float4> norm
     }
 }
 
-public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, uint2 pixel, uint sampleFrame,
+void sampleTerrainVTPage(Texture2D<float4> colorAtlas, Texture2D<float4> normalRoughnessAtlas,
+    SamplerState sampler, float2 uv, uint entry, uint columns, float2 invAtlasSize, bool compressed,
+    float2 spanInFinestTexels, out float3 baseColor, out float4 normalRoughness)
+{
+    float2 atlasUv = terrainVTAtlasUv(uv, entry, columns, invAtlasSize);
+    if (!any(spanInFinestTexels != 0.0f)) {
+        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, atlasUv, compressed, baseColor, normalRoughness);
+        return;
+    }
+
+    // Scale the offsets by the actual resident level, including parent hits.
+    // Reserve one texel of the gutter for the bilinear filter support.
+    float2 span = spanInFinestTexels * exp2(-float(entry >> kTerrainVTSlotBits));
+    float limit = 2.0f * float(kTerrainVTGutter - 1u);
+    span *= min(1.0f, limit / max(abs(span.x), abs(span.y)));
+    float2 atlasSpan = span * invAtlasSize;
+    baseColor = float3(0.0f);
+    normalRoughness = float4(0.0f);
+    [unroll]
+    for (uint tap = 0u; tap < 4u; ++tap) {
+        float3 color;
+        float4 normal;
+        float2 tapUv = atlasUv + (float(tap) / 3.0f - 0.5f) * atlasSpan;
+        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, tapUv, compressed, color, normal);
+        baseColor += color;
+        normalRoughness += normal;
+    }
+    baseColor *= 0.25f;
+    normalRoughness *= 0.25f;
+}
+
+public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, TerrainVTProjection projection,
+    float3 geometryNormal, float3 rayDirection, uint2 pixel, uint sampleFrame,
     out float3 baseColor, out float4 normalRoughness)
 {
     baseColor = float3(0.0f);
@@ -111,7 +181,8 @@ public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, u
     if (tableHandle.index == 0xffffffffu || any(uv < 0.0f) || any(uv > 1.0f)) { return false; }
 
     let table = resolveUniform(tableHandle);
-    float lod = terrainVTSampleLod(footprint);
+    TerrainVTFilter filter = terrainVTSampleFilter(table, footprint, projection, geometryNormal, rayDirection);
+    float lod = filter.lod;
     uint lowerMip = uint(lod);
     float blend = lod - float(lowerMip);
     bool sampleUpper = blend > 0.0f;
@@ -137,14 +208,14 @@ public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, u
         kSceneTerrainVTNormalRoughnessOffset));
     let sampler = Metallic.SceneSurface::sceneMaterialSampler();
     bool compressed = layout.y == 1u;
-    float2 atlasUv = terrainVTAtlasUv(uv, lowerEntry, layout.x, invAtlasSize);
-    sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, atlasUv, compressed, baseColor, normalRoughness);
+    sampleTerrainVTPage(colorAtlas, normalRoughnessAtlas, sampler, uv, lowerEntry, layout.x, invAtlasSize,
+        compressed, filter.spanInFinestTexels, baseColor, normalRoughness);
     // Both levels can resolve to the same resident ancestor.
     if (upperEntry != 0u && upperEntry != lowerEntry) {
         float3 upperColor;
         float4 upperNormalRoughness;
-        float2 upperUv = terrainVTAtlasUv(uv, upperEntry, layout.x, invAtlasSize);
-        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, upperUv, compressed, upperColor, upperNormalRoughness);
+        sampleTerrainVTPage(colorAtlas, normalRoughnessAtlas, sampler, uv, upperEntry, layout.x, invAtlasSize,
+            compressed, filter.spanInFinestTexels, upperColor, upperNormalRoughness);
         baseColor = lerp(baseColor, upperColor, blend);
         normalRoughness = lerp(normalRoughness, upperNormalRoughness, blend);
     }

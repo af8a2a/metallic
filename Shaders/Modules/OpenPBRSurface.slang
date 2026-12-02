@@ -684,6 +684,9 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
     public bool opaquePrimary;
     public uint2 rasterPixel;
     public uint rasterSourceMaterial;
+#if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+    public Metallic.TerrainVT::TerrainVTProjection terrainVTProjection;
+#endif
     public OpenPBRMaterialParameters material;
     public float4 normalSample;
     public SceneSurfaceSummary summary;
@@ -717,7 +720,8 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
             float4 normalRoughness;
             if (terrainVTEnabled &&
-                Metallic.TerrainVT::sampleTerrainVirtualTexture(context.texCoord0, footprint,
+                Metallic.TerrainVT::sampleTerrainVirtualTexture(context.texCoord0, footprint, terrainVTProjection,
+                    hit.geometryNormal, rayDirection,
                     rasterPixel, push.sampleFrame, terrain.baseColor, normalRoughness)) {
                 terrain.normalTS = Metallic.SceneSurface::safeNormalize(normalRoughness.xyz, float3(0.0f, 0.0f, 1.0f));
                 terrain.roughness = normalRoughness.w;
