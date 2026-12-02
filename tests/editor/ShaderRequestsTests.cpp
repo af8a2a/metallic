@@ -1980,7 +1980,7 @@ TEST(ShaderRequests, DeferredStochasticFilteringCompileTimeMacroFollowsMaterialS
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
 {
-    static_assert(sizeof(SceneRealtimeResourceParameters) == 488);
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 496);
     static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
@@ -1988,6 +1988,8 @@ TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderReq
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughness) == 476);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorWrite) == 480);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite) == 484);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorBlocks) == 488);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
 
     const SceneShaderOptions base;
     auto vt = base;

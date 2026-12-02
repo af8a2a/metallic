@@ -133,6 +133,8 @@ enum class Format : uint16_t {
     BC5Unorm,
     BC7Unorm,
     BC7sRGB,
+    BC1Unorm,
+    BC3Unorm,
 };
 
 enum class QueueType : uint8_t {
@@ -559,6 +561,7 @@ struct DeviceCapabilities {
     uint32_t maxBindlessSamplers = 0;
     uint32_t maxBindlessSampledImages = 0;
     uint32_t maxBindlessBuffers = 0;
+    bool textureCompressionBC = false;
 };
 
 struct BufferDesc {

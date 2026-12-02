@@ -1,6 +1,9 @@
 #language slang 2026
 module TerrainVirtualTextureBake;
 
+#if METALLIC_TERRAIN_VT_BC
+import BlockCompression;
+#endif
 import Core;
 import MaterialProgram;
 import OpenPBRSurface;
@@ -15,6 +18,44 @@ using Metallic.SceneSurface;
 using Metallic.TerrainVT;
 
 static const float3 kTerrainVTBakeDirection = float3(0.0f, -1.0f, 0.0f);
+static const uint kTerrainVTBakeGroupSize = 8u;
+
+#if METALLIC_TERRAIN_VT_BC
+groupshared float3 terrainVTGroupColors[kTerrainVTBakeGroupSize * kTerrainVTBakeGroupSize];
+groupshared float3 terrainVTGroupNormalRoughness[kTerrainVTBakeGroupSize * kTerrainVTBakeGroupSize];
+
+void writeTerrainVTBlocks(uint2 localTexel, uint2 atlasTexel, uint atlasColumns, TerrainLayerSurfaceValues surface)
+{
+    uint threadIndex = localTexel.y * kTerrainVTBakeGroupSize + localTexel.x;
+    terrainVTGroupColors[threadIndex] = encodeTerrainVTBaseColor(surface.baseColor);
+    terrainVTGroupNormalRoughness[threadIndex] = encodeTerrainVTNormalRoughness(surface.normalTS, surface.roughness);
+    GroupMemoryBarrierWithGroupSync();
+    // Each aligned 4x4 block has one writer and shares its baked texels.
+    if (any(localTexel % kTerrainVTBlockTexels != 0u)) { return; }
+
+    float3 colors[16];
+    float3 normalsRoughness[16];
+    float alpha[16];
+    [unroll]
+    for (uint index = 0; index < 16u; ++index) {
+        uint2 texel = localTexel + terrainVTPageCoordinates(index, kTerrainVTBlockTexels);
+        uint sharedIndex = texel.y * kTerrainVTBakeGroupSize + texel.x;
+        colors[index] = terrainVTGroupColors[sharedIndex];
+        normalsRoughness[index] = terrainVTGroupNormalRoughness[sharedIndex];
+        alpha[index] = 1.0f;
+    }
+
+    uint2 block = atlasTexel / kTerrainVTBlockTexels;
+    uint atlasBlocksPerRow = atlasColumns * (kTerrainVTPhysicalTexels / kTerrainVTBlockTexels);
+    uint blockIndex = block.y * atlasBlocksPerRow + block.x;
+    let colorBlocks = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWByteAddressBuffer>>(
+        kSceneTerrainVTColorBlocksOffset));
+    let normalRoughnessBlocks = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWByteAddressBuffer>>(
+        kSceneTerrainVTNormalRoughnessBlocksOffset));
+    colorBlocks.Store2(blockIndex * sizeof(uint2), Metallic.BlockCompression::CompressBC1Block(colors));
+    normalRoughnessBlocks.Store4(blockIndex * sizeof(uint4), Metallic.BlockCompression::CompressBC3Block(normalsRoughness, alpha));
+}
+#endif
 
 HitInfo terrainVTBakeSurface(BufferSpan<float4> heightfield, uint2 gridSize, float4 bounds,
     float2 uv, ScenePathTracePush push)
@@ -60,8 +101,8 @@ HitInfo terrainVTBakeSurface(BufferSpan<float4> heightfield, uint2 gridSize, flo
 }
 
 [shader("compute")]
-[numthreads(8, 8, 1)]
-void terrainVirtualTextureBakeMain(uint3 dispatchId : SV_DispatchThreadID)
+[numthreads(kTerrainVTBakeGroupSize, kTerrainVTBakeGroupSize, 1)]
+void terrainVirtualTextureBakeMain(uint3 dispatchId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID)
 {
     let table = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(
         kSceneTerrainVTTableOffset));
@@ -92,10 +133,14 @@ void terrainVirtualTextureBakeMain(uint3 dispatchId : SV_DispatchThreadID)
     let surface = evaluateTerrainLayerSurface(sceneMaterialBuffer(), material.terrainLayerOffset,
         hit, push, cone, kTerrainVTBakeDirection, footprint, source, seed);
     uint2 atlasTexel = terrainVTPageCoordinates(dispatchId.z, layout.y) * kTerrainVTPhysicalTexels + dispatchId.xy;
+#if METALLIC_TERRAIN_VT_BC
+    writeTerrainVTBlocks(groupThreadId.xy, atlasTexel, layout.y, surface);
+#else
     let colorAtlas = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float4>>>(
         kSceneTerrainVTColorWriteOffset));
     let normalRoughnessAtlas = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float4>>>(
         kSceneTerrainVTNormalRoughnessWriteOffset));
     colorAtlas[atlasTexel] = float4(surface.baseColor, 1.0f);
     normalRoughnessAtlas[atlasTexel] = float4(surface.normalTS, surface.roughness);
+#endif
 }

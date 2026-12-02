@@ -19,6 +19,9 @@ struct TerrainVirtualTextureCache {
     static constexpr uint32_t kAtlasColumns = 11;
     static constexpr uint32_t kAtlasRows = 15;
     static constexpr uint32_t kPageCount = kAtlasColumns * kAtlasRows;
+    static constexpr uint32_t kAtlasWidth = kAtlasColumns * kSlotSize;
+    static constexpr uint32_t kAtlasHeight = kAtlasRows * kSlotSize;
+    static_assert(kSlotSize % 4 == 0);
 
     std::unique_ptr<Buffer> table;
     std::unique_ptr<Buffer> heightfield;
@@ -33,7 +36,7 @@ struct TerrainVirtualTextureCache {
 };
 
 inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::TerrainHeightField& heightfield,
-    uint32_t sourceMaterial, TerrainVirtualTextureCache& cache)
+    uint32_t sourceMaterial, bool compressed, TerrainVirtualTextureCache& cache)
 {
     using Cache = TerrainVirtualTextureCache;
     const auto xs = heightfield.xCoordinates();
@@ -41,7 +44,7 @@ inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::Ter
     const auto heights = heightfield.heights();
     const auto normals = heightfield.normals();
     std::array<uint32_t, 12 + Cache::kVirtualPages * Cache::kVirtualPages + Cache::kPageCount> table{
-        Cache::kVirtualPages, Cache::kAtlasColumns, Cache::kPageCount, sourceMaterial,
+        Cache::kVirtualPages, Cache::kAtlasColumns, uint32_t(compressed), sourceMaterial,
         uint32_t(xs.size()), uint32_t(zs.size()), std::bit_cast<uint32_t>(xs.front()),
         std::bit_cast<uint32_t>(zs.front()), std::bit_cast<uint32_t>(xs.back() - xs.front()),
         std::bit_cast<uint32_t>(zs.back() - zs.front()), 0, 0,
@@ -78,19 +81,22 @@ inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::Ter
     (*heightBuffer)->unmap();
     cache.heightfield = std::move(*heightBuffer);
 
-    const auto createAtlas = [&](std::unique_ptr<Texture>& texture, std::unique_ptr<TextureView>& view) -> Result<> {
-        auto atlas = device.createTexture({.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
-            .format = Format::RGBA16Sfloat, .width = Cache::kAtlasColumns * Cache::kSlotSize,
-            .height = Cache::kAtlasRows * Cache::kSlotSize});
+    const auto usage = TextureUsageBits::Sampled |
+        (compressed ? TextureUsageBits::TransferDestination : TextureUsageBits::Storage);
+    const auto createAtlas = [&](Format format, std::unique_ptr<Texture>& texture,
+                                 std::unique_ptr<TextureView>& view) -> Result<> {
+        auto atlas = device.createTexture({.usage = usage, .format = format,
+            .width = Cache::kAtlasWidth, .height = Cache::kAtlasHeight});
         if (!atlas) { return makeError(atlas.error()); }
-        auto atlasView = device.createTextureView(**atlas, {.format = Format::RGBA16Sfloat});
+        auto atlasView = device.createTextureView(**atlas, {.format = format});
         if (!atlasView) { return makeError(atlasView.error()); }
         texture = std::move(*atlas);
         view = std::move(*atlasView);
         return {};
     };
-    if (auto result = createAtlas(cache.color, cache.colorView); !result) { return result; }
-    return createAtlas(cache.normalRoughness, cache.normalRoughnessView);
+    auto color = createAtlas(compressed ? Format::BC1Unorm : Format::RGBA16Sfloat, cache.color, cache.colorView);
+    if (!color) { return color; }
+    return createAtlas(compressed ? Format::BC3Unorm : Format::RGBA16Sfloat, cache.normalRoughness, cache.normalRoughnessView);
 }
 
 } // namespace metallic::render::builtin_pass

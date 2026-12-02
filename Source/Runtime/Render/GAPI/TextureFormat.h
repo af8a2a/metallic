@@ -66,7 +66,9 @@ inline constexpr FormatInfo formatInfo(Format format)
     case Format::RGBA32Sint:
     case Format::RGBA32Sfloat:
         return {1, 16};
+    case Format::BC1Unorm:
     case Format::BC4Unorm: return {4, 8};
+    case Format::BC3Unorm:
     case Format::BC5Unorm:
     case Format::BC7Unorm:
     case Format::BC7sRGB: return {4, 16};

@@ -1188,6 +1188,12 @@ public:
     }
 };
 
+enum class TerrainVTMode {
+    Disabled,
+    Uncompressed,
+    BlockCompressed,
+};
+
 class GPUDrivenAncientRiftValleyVSMSample final : public GPUDrivenTerrainVSMSample {
 public:
     struct Configuration {
@@ -1198,7 +1204,7 @@ public:
         std::string_view bakeTarget;
         bool fullWorld;
         std::string_view daylightScenePath{};
-        bool terrainVirtualTexture = false;
+        TerrainVTMode terrainVT = TerrainVTMode::Disabled;
     };
 
     explicit GPUDrivenAncientRiftValleyVSMSample(Configuration configuration)
@@ -1227,7 +1233,7 @@ public:
         return isDaylight() ? "Pipelines/Samples/sponza_gi_atmosphere.metallic_graph.json" :
             GPUDrivenTerrainVSMSample::graphPath();
     }
-    bool requiresStreamline() const override { return isDaylight() && !configuration_.terrainVirtualTexture; }
+    bool requiresStreamline() const override { return isDaylight() && configuration_.terrainVT == TerrainVTMode::Disabled; }
     bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
     {
         if (isDaylight() && !detail::configureAncientRiftValleyDaylightGraph(
@@ -1250,7 +1256,7 @@ public:
             outMessage = "Bake " + std::string(configuration_.bakeTarget) + " to generate " + selectedPath;
             return false;
         }
-        if (configuration_.terrainVirtualTexture) {
+        if (configuration_.terrainVT != TerrainVTMode::Disabled) {
             const auto* deferred = graph.findNode("Deferred");
             const auto* dlss = graph.findNode("DLSSSR");
             if (deferred == nullptr || dlss == nullptr) {
@@ -1261,6 +1267,9 @@ public:
             heightfieldPath.replace_extension(".heightfield.bin");
             auto deferredProperties = deferred->properties;
             deferredProperties["terrainVirtualTexture"] = true;
+            if (configuration_.terrainVT == TerrainVTMode::BlockCompressed) {
+                deferredProperties["terrainVirtualTextureCompression"] = true;
+            }
             deferredProperties["terrainVTHeightfield"] = heightfieldPath.generic_string();
             auto dlssProperties = dlss->properties;
             dlssProperties["mode"] = "Off";
@@ -1489,7 +1498,7 @@ const RenderSample& gpuDrivenAncientRiftValley4x4VSMSample()
     return sample;
 }
 
-const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample(bool terrainVirtualTexture = false)
+const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample(TerrainVTMode terrainVT = TerrainVTMode::Disabled)
 {
     static constexpr GPUDrivenAncientRiftValleyVSMSample::Configuration daylight{
         .id = "gpu-driven-ancient-rift-valley-4x4-daylight",
@@ -1506,10 +1515,19 @@ const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample(bool terrainVirt
         configuration.id = "gpu-driven-ancient-rift-valley-4x4-daylight-vt";
         configuration.name = "GPUDrivenSample / Ancient Rift Valley 4x4 Daylight Terrain VT";
         configuration.description = "The Daylight scene with an experimental terrain material cache at native 720p.";
-        configuration.terrainVirtualTexture = true;
+        configuration.terrainVT = TerrainVTMode::Uncompressed;
         return configuration;
     }());
-    return terrainVirtualTexture ? terrainVTSample : sample;
+    static const GPUDrivenAncientRiftValleyVSMSample compressedTerrainVTSample([] {
+        auto configuration = daylight;
+        configuration.id = "gpu-driven-ancient-rift-valley-4x4-daylight-vt-bc";
+        configuration.name = "GPUDrivenSample / Ancient Rift Valley 4x4 Daylight Terrain VT BC";
+        configuration.description = "The Daylight scene with BC1 and BC3 compressed terrain material pages at native 720p.";
+        configuration.terrainVT = TerrainVTMode::BlockCompressed;
+        return configuration;
+    }());
+    if (terrainVT == TerrainVTMode::BlockCompressed) { return compressedTerrainVTSample; }
+    return terrainVT == TerrainVTMode::Uncompressed ? terrainVTSample : sample;
 }
 
 class LocalLookDevSample final : public RenderSample
@@ -1704,7 +1722,8 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &gpuDrivenTerrainRegionsVSMSample(),
         &gpuDrivenAncientRiftValley2x2VSMSample(),
         &gpuDrivenAncientRiftValley4x4DaylightSample(),
-        &gpuDrivenAncientRiftValley4x4DaylightSample(true),
+        &gpuDrivenAncientRiftValley4x4DaylightSample(TerrainVTMode::Uncompressed),
+        &gpuDrivenAncientRiftValley4x4DaylightSample(TerrainVTMode::BlockCompressed),
         &gpuDrivenAncientRiftValley4x4VSMSample(),
         &gpuDrivenRtasVisualizationSample(),
     };

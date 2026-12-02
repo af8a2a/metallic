@@ -261,7 +261,8 @@ MT_VK_FEATURE(shaderInt64, true, false,
 
 MT_VK_FEATURE(textureCompressionBC, true, false,
     probe.features.features.textureCompressionBC == VK_TRUE, 0,
-    features.features.textureCompressionBC = selection.textureCompressionBC;, )
+    features.features.textureCompressionBC = selection.textureCompressionBC;,
+    caps.textureCompressionBC = textureCompressionBC;)
 
 MT_VK_FEATURE(shaderFloat16, true, false,
     probe.vulkan12Features.shaderFloat16 == VK_TRUE, 0,

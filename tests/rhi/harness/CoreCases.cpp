@@ -1,5 +1,7 @@
+#include "../TestResourceParameters.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ResourceMember.h"
 #include "Fixtures.h"
 #include "TraceRecorder.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -109,6 +111,101 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(TextureSliceLifetimeTest);
+
+class BCTextureBlockSamplingTest final : public RHITest {
+public:
+    BCTextureBlockSamplingTest() { type = RHITestType::Command; name = "bc_texture_block_sampling"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::gpuMetadata({"texture.bc1.upload.sampled", "texture.bc3.upload.sampled"}, bench::Layer::RHI,
+            "binding", "binding", {"BC1-actual.bin", "BC1-expected.bin", "BC1-diff.json",
+                "BC3-actual.bin", "BC3-expected.bin", "BC3-diff.json"});
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        if (!context.device.capabilities().textureCompressionBC) {
+            return RHITestResult::skip("Device has no BC texture compression");
+        }
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Requires --rhi-bindless");
+        }
+
+        std::string log;
+        auto shader = compileSlangShaderToSpirv({.moduleName = "FrameEnvironmentProbe", .entryPointName = "readEnvironment",
+            .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders"}, log);
+        if (!shader) { return RHITestResult::fail(log); }
+        const auto imageMember = METALLIC_RESOURCE_MEMBER(FrameEnvironmentProbeResources, environment);
+        const auto outputMember = METALLIC_RESOURCE_MEMBER(FrameEnvironmentProbeResources, output);
+        const std::array layout{
+            ComputeResourceBindingDesc{.binding = imageMember, .kind = ComputeResourceBindingKind::SampledImage},
+            ComputeResourceBindingDesc{.binding = outputMember, .kind = ComputeResourceBindingKind::StorageBuffer},
+        };
+        ComputeKernel kernel;
+        ComputeResourceEncoder encoder;
+        auto initialized = initializeResourceKernel(context.device, {.spirv = shader->spirv, .bindings = layout,
+            .requiresRayQuery = false, .resourceParameterSize = sizeof(FrameEnvironmentProbeResources)}, kernel, encoder, log);
+        if (!initialized) { return RHITestResult::fail(log); }
+
+        // Solid 4x4 blocks, with all selectors reading endpoint zero. A BC1
+        // RGB block defaults to alpha one, and BC3 decodes its stored alpha.
+        constexpr std::array<uint32_t, 8> bc1{0xf800, 0, 0xf800, 0, 0xf800, 0, 0xf800, 0};
+        constexpr std::array<uint32_t, 16> bc3{0, 0, 0x07e0, 0, 0, 0, 0x07e0, 0, 0, 0, 0x07e0, 0, 0, 0, 0x07e0, 0};
+        struct Layer {
+            Format format;
+            const char* name;
+            std::span<const std::byte> blocks;
+            std::array<float, 4> expected;
+        };
+        const std::array layers{
+            Layer{Format::BC1Unorm, "BC1", std::as_bytes(std::span(bc1)), {1, 0, 0, 1}},
+            Layer{Format::BC3Unorm, "BC3", std::as_bytes(std::span(bc3)), {0, 1, 0, 0}},
+        };
+        for (const auto& layer : layers) {
+            auto texture = context.device.createTexture({
+                .usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination,
+                .format = layer.format, .width = 8, .height = 8});
+            CASE_REQUIRE(texture);
+            auto view = context.device.createTextureView(**texture, {});
+            auto upload = context.device.createBuffer({.size = layer.blocks.size(), .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload});
+            auto readback = context.device.createBuffer({.size = sizeof(layer.expected), .structureStride = sizeof(layer.expected),
+                .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback});
+            CASE_REQUIRE(view); CASE_REQUIRE(upload); CASE_REQUIRE(readback);
+            if (!writeBuffer(**upload, layer.blocks)) { return RHITestResult::fail("BC upload initialization failed"); }
+            auto uploadSlice = (*upload)->slice();
+            CASE_REQUIRE(uploadSlice);
+
+            bench::GPUCommands recording(context.graphicsQueue);
+            CASE_REQUIRE(recording.initialize(context.device));
+            auto& commands = *recording.commands;
+            TextureBarrierDesc barrier{.texture = texture->get(), .oldLayout = TextureLayout::Undefined,
+                .newLayout = TextureLayout::TransferDestination, .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite}};
+            CASE_REQUIRE(commands.synchronize({.textures = {&barrier, 1}}));
+            CASE_REQUIRE(commands.copyBufferToTexture({.texture = texture->get(), .buffer = *uploadSlice, .width = 8, .height = 8}));
+            barrier.oldLayout = TextureLayout::TransferDestination;
+            barrier.newLayout = TextureLayout::ShaderRead;
+            barrier.before = barrier.after;
+            barrier.after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead};
+            CASE_REQUIRE(commands.synchronize({.textures = {&barrier, 1}}));
+            const std::array bindings{
+                ComputeDispatchBinding{.binding = imageMember, .textureView = view->get()},
+                ComputeDispatchBinding{.binding = outputMember, .buffer = readback->get()},
+            };
+            CASE_REQUIRE(dispatchResources(kernel, encoder, {.commandBuffer = &commands, .bindings = bindings}));
+            const BufferBarrierDesc complete{.buffer = readback->get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            CASE_REQUIRE(commands.synchronize({.buffers = {&complete, 1}}));
+            CASE_REQUIRE(recording.submitAndWait());
+            auto verified = compare(context, **readback, std::as_bytes(std::span(layer.expected)), layer.name);
+            if (!verified.passed) { return verified; }
+        }
+        return RHITestResult::pass("BC1 RGB and BC3 RGBA decode after tight block uploads");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(BCTextureBlockSamplingTest);
 
 class TextureSubresourceCopyTest final : public RHITest {
 public:
