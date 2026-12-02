@@ -352,3 +352,14 @@ python -B $runner report --output $out
 两种投影使用同一个可执行文件、正式样例图、网格、纹理和机位。验收保留主视图与 VSM 自动 LOD，以及正式样例的 256 MiB 几何预算。前 68 帧正常流送，随后冻结驻留快照供同机位抓帧、缓存对照与计时。正式三平面样例的诊断记录 `ProductionShadow.json`，验收零溢出、已生效的细页、细节投影体与缓存和强制重画的一致性。两组抓帧核对深度、可见性、阴影、底色和成片。
 
 普通计时按独立进程交替运行，每轮预热 72 帧并记录后续 32 帧的 Deferred GPU 时间和地形纹理驻留。跑测核对活跃几何页、分配字节与区域保底切面，并保留每轮的驻留状态和排除记录。
+
+#### Daylight 地形材质缓存原型
+
+在仓库根目录启动 4×4 Daylight 场景的 Terrain VT 变体。它使用固定的 1280×720 原生渲染分辨率。
+
+```powershell
+.\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -ExecutablePath 'Source/LookDev.exe' `
+    -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight-vt')
+```
+
+Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成固定覆盖范围的 4K 地形材质缓存，在预热时填充纹理块。命中时采样缓存的底色、法线和粗糙度，覆盖范围外沿用实时地形材质求值。原型暂未接入运行时页请求和流式反馈。

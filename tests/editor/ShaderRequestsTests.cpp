@@ -1978,6 +1978,46 @@ TEST(ShaderRequests, DeferredStochasticFilteringCompileTimeMacroFollowsMaterialS
     }
 }
 
+TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
+{
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 488);
+    static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColor) == 472);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughness) == 476);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorWrite) == 480);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite) == 484);
+
+    const SceneShaderOptions base;
+    auto vt = base;
+    vt.terrainVirtualTexture = true;
+    auto stochastic = base;
+    stochastic.deferredStochasticFiltering = true;
+    auto stochasticVT = stochastic;
+    stochasticVT.terrainVirtualTexture = true;
+    const SlangMacroDefine background{"MATERIAL_CLASS", "0"};
+    const SlangMacroDefine dielectric{"MATERIAL_CLASS", "1"};
+    for (const auto& [program, extra] : {
+            std::pair{SceneShaderProgram::Deferred, std::vector<SlangMacroDefine>{}},
+            std::pair{SceneShaderProgram::DeferredBinned, std::vector<SlangMacroDefine>{dielectric}}}) {
+        const auto baseline = makeSceneShaderRequest(program, base, extra);
+        const auto enabled = makeSceneShaderRequest(program, vt, extra);
+        const std::pair<std::string, std::string> define{"METALLIC_TERRAIN_VT", "1"};
+        EXPECT_EQ(std::count(baseline.defines.begin(), baseline.defines.end(), define), 0);
+        EXPECT_EQ(std::count(enabled.defines.begin(), enabled.defines.end(), define), 1);
+        EXPECT_EQ(makeSceneShaderRequest(program, stochasticVT, extra), makeSceneShaderRequest(program, stochastic, extra));
+    }
+    EXPECT_EQ(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, vt, {&background, 1}),
+        makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, base, {&background, 1}));
+    for (auto program : {SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides,
+            SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides,
+            SceneShaderProgram::RealtimeLighting, SceneShaderProgram::SharcClear, SceneShaderProgram::SharcResolve,
+            SceneShaderProgram::OpenPBRSharcResolve}) {
+        EXPECT_EQ(makeSceneShaderRequest(program, vt), makeSceneShaderRequest(program, base));
+    }
+}
+
 TEST(ShaderRequests, DeferredRuntimePrecisionKeepsPushPacketRootAndAllHighFlags)
 {
     using metallic::render::builtin_pass::ScenePathTracePush;

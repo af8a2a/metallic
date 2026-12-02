@@ -89,6 +89,7 @@ struct SceneShaderOptions {
     bool hasRTXCR = false;
     bool deferredFloat16 = true;
     bool deferredStochasticFiltering = false;
+    bool terrainVirtualTexture = false;
     bool upscalerGuides = false; // Output policy; Deferred shader identity is shared.
     std::string materialInclude;
     std::string rtxcrInclude;
@@ -333,6 +334,9 @@ inline ShaderRequest makeSceneShaderRequest(SceneShaderProgram program, const Sc
                 if (backgroundOnly && !explicitPrecision) { deferredFloat16 = false; }
             }
             request.defines.emplace_back("METALLIC_DEFERRED_FP16", flag(deferredFloat16));
+        }
+        if (options.terrainVirtualTexture && !options.deferredStochasticFiltering && !backgroundOnly) {
+            request.defines.emplace_back("METALLIC_TERRAIN_VT", "1");
         }
         if (options.deferredStochasticFiltering) {
             const bool explicitStochastic = std::any_of(extraDefines.begin(), extraDefines.end(), [](const auto& define) {

@@ -1198,6 +1198,7 @@ public:
         std::string_view bakeTarget;
         bool fullWorld;
         std::string_view daylightScenePath{};
+        bool terrainVirtualTexture = false;
     };
 
     explicit GPUDrivenAncientRiftValleyVSMSample(Configuration configuration)
@@ -1226,7 +1227,7 @@ public:
         return isDaylight() ? "Pipelines/Samples/sponza_gi_atmosphere.metallic_graph.json" :
             GPUDrivenTerrainVSMSample::graphPath();
     }
-    bool requiresStreamline() const override { return isDaylight(); }
+    bool requiresStreamline() const override { return isDaylight() && !configuration_.terrainVirtualTexture; }
     bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
     {
         if (isDaylight() && !detail::configureAncientRiftValleyDaylightGraph(
@@ -1248,6 +1249,23 @@ public:
         if (!source) {
             outMessage = "Bake " + std::string(configuration_.bakeTarget) + " to generate " + selectedPath;
             return false;
+        }
+        if (configuration_.terrainVirtualTexture) {
+            const auto* deferred = graph.findNode("Deferred");
+            const auto* dlss = graph.findNode("DLSSSR");
+            if (deferred == nullptr || dlss == nullptr) {
+                outMessage = "Ancient Rift Valley Terrain VT requires the Daylight Deferred and DLSSSR passes";
+                return false;
+            }
+            auto heightfieldPath = sourcePath;
+            heightfieldPath.replace_extension(".heightfield.bin");
+            auto deferredProperties = deferred->properties;
+            deferredProperties["terrainVirtualTexture"] = true;
+            deferredProperties["terrainVTHeightfield"] = heightfieldPath.generic_string();
+            auto dlssProperties = dlss->properties;
+            dlssProperties["mode"] = "Off";
+            graph.setNodeProperties(deferred->id, std::move(deferredProperties));
+            graph.setNodeProperties(dlss->id, std::move(dlssProperties));
         }
         const uint32_t regionCount = configuration_.fullWorld ? 16u : 4u;
         RenderGraphProperties properties = visibility->properties;
@@ -1471,9 +1489,9 @@ const RenderSample& gpuDrivenAncientRiftValley4x4VSMSample()
     return sample;
 }
 
-const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample()
+const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample(bool terrainVirtualTexture = false)
 {
-    static const GPUDrivenAncientRiftValleyVSMSample sample({
+    static constexpr GPUDrivenAncientRiftValleyVSMSample::Configuration daylight{
         .id = "gpu-driven-ancient-rift-valley-4x4-daylight",
         .name = "GPUDrivenSample / Ancient Rift Valley 4x4 Daylight",
         .description = "The full Ancient Rift Valley with physical morning daylight, Lumen, volumetric clouds, auto exposure and solar lens flare.",
@@ -1481,8 +1499,17 @@ const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample()
         .bakeTarget = "MetallicAncientRiftValley4x4DaylightSample",
         .fullWorld = true,
         .daylightScenePath = "Asset/MeshletCache/AncientRiftValley4x4/ancient_rift_valley_4x4_daylight.metallic_scene.json",
-    });
-    return sample;
+    };
+    static const GPUDrivenAncientRiftValleyVSMSample sample(daylight);
+    static const GPUDrivenAncientRiftValleyVSMSample terrainVTSample([] {
+        auto configuration = daylight;
+        configuration.id = "gpu-driven-ancient-rift-valley-4x4-daylight-vt";
+        configuration.name = "GPUDrivenSample / Ancient Rift Valley 4x4 Daylight Terrain VT";
+        configuration.description = "The Daylight scene with an experimental terrain material cache at native 720p.";
+        configuration.terrainVirtualTexture = true;
+        return configuration;
+    }());
+    return terrainVirtualTexture ? terrainVTSample : sample;
 }
 
 class LocalLookDevSample final : public RenderSample
@@ -1677,6 +1704,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &gpuDrivenTerrainRegionsVSMSample(),
         &gpuDrivenAncientRiftValley2x2VSMSample(),
         &gpuDrivenAncientRiftValley4x4DaylightSample(),
+        &gpuDrivenAncientRiftValley4x4DaylightSample(true),
         &gpuDrivenAncientRiftValley4x4VSMSample(),
         &gpuDrivenRtasVisualizationSample(),
     };

@@ -330,6 +330,12 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC RectLightResourceParameters rectLights;
     DR_PUBLIC DecalResourceParameters decals;
     DR_PUBLIC DR_BUFFER atmosphereWorldShadowFaces;
+    DR_PUBLIC DR_BUFFER terrainVTTable;
+    DR_PUBLIC DR_SPAN terrainVTHeightfield;
+    DR_PUBLIC DR_SAMPLED(2D<float4>) terrainVTColor;
+    DR_PUBLIC DR_SAMPLED(2D<float4>) terrainVTNormalRoughness;
+    DR_PUBLIC DR_STORAGE(2D<float4>) terrainVTColorWrite;
+    DR_PUBLIC DR_STORAGE(2D<float4>) terrainVTNormalRoughnessWrite;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -341,11 +347,23 @@ static_assert(offsetof(SceneRealtimeResourceParameters, rectLights) == kSceneRec
 static_assert(offsetof(SceneRealtimeResourceParameters, decals) == kSceneDecalsOffset);
 static_assert(sizeof(RectLightResourceParameters) == 12);
 static_assert(sizeof(DecalResourceParameters) == 24);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 456);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColor) == 472);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughness) == 476);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorWrite) == 480);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite) == 484);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 488);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
 public static const uint kSceneAtmosphereWorldShadowFacesOffset = 452;
+public static const uint kSceneTerrainVTTableOffset = 456;
+public static const uint kSceneTerrainVTHeightfieldOffset = 460;
+public static const uint kSceneTerrainVTColorOffset = 472;
+public static const uint kSceneTerrainVTNormalRoughnessOffset = 476;
+public static const uint kSceneTerrainVTColorWriteOffset = 480;
+public static const uint kSceneTerrainVTNormalRoughnessWriteOffset = 484;
 #endif
 
 // Experimental primary-guide split extends the packet without changing the

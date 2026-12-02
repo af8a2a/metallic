@@ -1,5 +1,6 @@
 #include "Runtime/Render/Core/MaterialCoverageShader.h"
 #include "StreamRayTracingBindings.h"
+#include "TerrainVirtualTextureCache.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
@@ -825,6 +826,7 @@ public:
                 compiledProgramBinning_ != boolProperty(properties(), "programBinning", true) ||
                 compiledHalfPrecision_ != boolProperty(properties(), "halfPrecision", true) ||
                 compiledStochasticFiltering_ != boolProperty(properties(), "stochasticTextureFiltering", false) ||
+                compiledTerrainVirtualTexture_ != usesTerrainVirtualTexture() ||
                 compiledExportUpscalerGuides_ != boolProperty(properties(), "exportUpscalerGuides", false) ||
                 compiledExportLumenReceivers_ != boolProperty(properties(), "exportLumenReceivers", false) ||
                 compiledRetainEnvironmentDiffuse_ != boolProperty(properties(), "retainEnvironmentDiffuse", false) ||
@@ -1002,6 +1004,7 @@ public:
             "|textureFeedbackWave=" + (textureFeedbackWave ? "1" : "0") +
             "|halfPrecision=" + (boolProperty(properties(), "halfPrecision", true) ? "1" : "0") +
             "|stochasticTextureFiltering=" + (visibilityDeferred_ && boolProperty(properties(), "stochasticTextureFiltering", false) ? "1" : "0") +
+            "|terrainVirtualTexture=" + (usesTerrainVirtualTexture() ? "1" : "0") +
             "|upscalerGuides=" + (boolProperty(properties(), "exportUpscalerGuides", false) ? "1" : "0") +
             (exportLumenReceivers ? "|lumenReceivers=1" : "") +
             (retainEnvironmentDiffuse ? "|retainEnvironmentDiffuse=1" : "") +
@@ -1056,6 +1059,7 @@ public:
             .hasRTXCR = METALLIC_HAS_RTXCR != 0,
             .deferredFloat16 = boolProperty(properties(), "halfPrecision", true),
             .deferredStochasticFiltering = visibilityDeferred_ && boolProperty(properties(), "stochasticTextureFiltering", false),
+            .terrainVirtualTexture = usesTerrainVirtualTexture(),
             .upscalerGuides = visibilityDeferred_ && boolProperty(properties(), "exportUpscalerGuides", false),
             .materialInclude = valueSearchPath,
             .rtxcrInclude = METALLIC_RTXCR_SHADER_INCLUDE_DIR,
@@ -1223,6 +1227,15 @@ public:
             std::erase_if(baseBindings, [](const auto& binding) {
                 return binding.binding == METALLIC_RESOURCE_MEMBER(SceneResourceParameters, scene);
             });
+        }
+        if (usesTerrainVirtualTexture()) {
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTTable),
+                .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTColor),
+                .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughness),
+                .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
+            if (auto result = compileTerrainVirtualTextureBake(log); !result) { return result; }
         }
         baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .kind = ComputeResourceBindingKind::StorageBuffer});
         if (pathDiagnosticsEnabled()) {
@@ -1537,6 +1550,7 @@ public:
         compiledInvocationReorder_ = false;
         compiledHalfPrecision_ = boolProperty(properties(), "halfPrecision", true);
         compiledStochasticFiltering_ = boolProperty(properties(), "stochasticTextureFiltering", false);
+        compiledTerrainVirtualTexture_ = usesTerrainVirtualTexture();
         compiledMaterialBinning_ = boolProperty(properties(), "materialBinning", true);
         compiledProgramBinning_ = boolProperty(properties(), "programBinning", true);
         compiledExportUpscalerGuides_ = visibilityDeferred_ && boolProperty(properties(), "exportUpscalerGuides", false);
@@ -2455,8 +2469,75 @@ public:
                 {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
             std::array<RenderGraphStageUse, 3> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
             size_t aerialUseCount = 1;
-            std::array<RenderGraphStage, 4> stages{};
+            std::array<RenderGraphStage, 5> stages{};
             size_t stageCount = 0;
+            std::vector<ComputeDispatchBinding> bakeBindings;
+            const std::array terrainBakeUses{
+                RenderGraphStageUse{"terrainVTHeightfield", Access::BufferShaderRead},
+                RenderGraphStageUse{"terrainVTTable", Access::BufferShaderRead},
+                RenderGraphStageUse{"terrainVTColor", Access::TextureStorageWrite},
+                RenderGraphStageUse{"terrainVTNormalRoughness", Access::TextureStorageWrite},
+            };
+            std::shared_ptr<TerrainVirtualTextureCache> terrainVT;
+            if (compiledTerrainVirtualTexture_ && sceneResources_.textureUploadsReady()) {
+                auto acquired = acquireTerrainVirtualTexture(*lightScene, push);
+                if (!acquired) { return makeError(acquired.error()); }
+                terrainVT = *acquired;
+            }
+            if (terrainVT) {
+                const bool bake = !terrainVT->initialized;
+                for (auto* buffer : {terrainVT->table.get(), terrainVT->heightfield.get()}) {
+                    if (buffer == terrainVT->heightfield.get() && !bake) { continue; }
+                    const auto name = buffer == terrainVT->table.get() ? "terrainVTTable" : "terrainVTHeightfield";
+                    auto slice = buffer->slice();
+                    if (!slice) { return makeError(slice.error()); }
+                    resources.buffers.push_back({name, *slice, Access::BufferShaderRead});
+                }
+                const auto initial = bake ? ResourceState::Undefined : ResourceState::ShaderRead;
+                resources.textures.push_back({"terrainVTColor", terrainVT->color.get(), terrainVT->colorView.get(),
+                    initial, ResourceState::ShaderRead});
+                resources.textures.push_back({"terrainVTNormalRoughness", terrainVT->normalRoughness.get(),
+                    terrainVT->normalRoughnessView.get(), initial, ResourceState::ShaderRead});
+                resources.uses.push_back({"terrainVTTable", Access::BufferShaderRead});
+                resources.uses.push_back({"terrainVTColor", Access::TextureSampleRead});
+                resources.uses.push_back({"terrainVTNormalRoughness", Access::TextureSampleRead});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTTable),
+                    .buffer = terrainVT->table.get()});
+                if (bake) {
+                    bakeBindings = {
+                        {.binding = METALLIC_DATA_MEMBER(SceneRealtimeResourceParameters, terrainVTHeightfield),
+                            .buffer = terrainVT->heightfield.get()},
+                        {.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTColorWrite),
+                            .textureView = terrainVT->colorView.get()},
+                        {.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite),
+                            .textureView = terrainVT->normalRoughnessView.get()},
+                    };
+                    for (const auto member : {METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler),
+                            METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialTextures),
+                            METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materials),
+                            METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata),
+                            METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTTable)}) {
+                        const auto entry = std::ranges::find(bindings, member, &ComputeDispatchBinding::binding);
+                        assert(entry != bindings.end());
+                        bakeBindings.push_back(*entry);
+                    }
+                    stages[stageCount++] = {"Terrain VT prefill", terrainBakeUses, [&](CommandBuffer& commands) {
+                        auto bakePush = push;
+                        bakePush.textureFeedbackEnabled = 0;
+                        return dispatchResources(terrainVTBakeKernel_, terrainVTBakeEncoder_, {
+                            .commandBuffer = &commands, .bindings = bakeBindings,
+                            .pushData = &bakePush, .pushDataSize = sizeof(bakePush),
+                            .groupCountX = TerrainVirtualTextureCache::kSlotSize / 8,
+                            .groupCountY = TerrainVirtualTextureCache::kSlotSize / 8,
+                            .groupCountZ = TerrainVirtualTextureCache::kPageCount, .profiler = profiler,
+                        });
+                    }};
+                }
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTColor),
+                    .textureView = terrainVT->colorView.get()});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughness),
+                    .textureView = terrainVT->normalRoughnessView.get()});
+            }
             BufferSlice aerialDispatch;
             uint64_t aerialCacheAllocation = 0;
             bool initializeAerialCache = false;
@@ -2546,6 +2627,11 @@ public:
             result = context.executeStages(std::span(stages).first(stageCount),
                 resources.buffers, resources.textures);
             if (!result) { return result; }
+            if (terrainVT && !terrainVT->initialized) {
+                result = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                    [terrainVT]() { terrainVT->initialized = true; }, [] {}));
+                if (!result) { return result; }
+            }
             if (initializeAerialCache) {
                 // Only an accepted submission can initialize this backing.
                 result = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
@@ -2564,6 +2650,78 @@ public:
     }
 
 private:
+    bool usesTerrainVirtualTexture() const
+    {
+        return visibilityDeferred_ && boolProperty(properties(), "terrainVirtualTexture", false) &&
+            !boolProperty(properties(), "stochasticTextureFiltering", false);
+    }
+
+    Result<> compileTerrainVirtualTextureBake(std::string& log)
+    {
+        auto request = makeSceneShaderRequest(SceneShaderProgram::Deferred, {});
+        request.module = "Features/VisibilityBuffer/TerrainVirtualTextureBake";
+        request.entry = "terrainVirtualTextureBakeMain";
+        auto shader = compileSlangShaderToSpirv(ShaderRequestView(request).desc(), log);
+        if (!shader) { return makeError(shader.error()); }
+        using Kind = ComputeResourceBindingKind;
+        const std::array bindings{
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materials), .kind = Kind::StorageBuffer},
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .kind = Kind::Sampler},
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialTextures), .kind = Kind::SampledImage,
+                .descriptorCount = sceneResources_.materialTextureCount()},
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata), .kind = Kind::StorageBuffer},
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTTable), .kind = Kind::StorageBuffer},
+            ComputeResourceBindingDesc{.binding = METALLIC_DATA_MEMBER(SceneRealtimeResourceParameters, terrainVTHeightfield),
+                .kind = Kind::DataBuffer, .dataStride = 16, .dataAlignment = 16},
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTColorWrite), .kind = Kind::StorageImage},
+            ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite), .kind = Kind::StorageImage},
+        };
+        terrainVT_.reset();
+        return initializeResourceKernel(*device_, ResourceComputeKernelDesc{.spirv = shader->spirv,
+            .pushConstantSize = sizeof(ScenePathTracePush), .bindings = bindings, .debugName = "Terrain VT prefill",
+            .requiresRayQuery = false, .resourceParameterSize = sizeof(SceneRealtimeResourceParameters)},
+            terrainVTBakeKernel_, terrainVTBakeEncoder_, log);
+    }
+
+    Result<std::shared_ptr<TerrainVirtualTextureCache>> acquireTerrainVirtualTexture(const scene::Scene& scene,
+        const ScenePathTracePush& push)
+    {
+        if (terrainVT_ && terrainVT_->sceneIdentity == scene.resourceIdentity() &&
+            terrainVT_->materialRevision == scene.materialRevision() &&
+            terrainVT_->textureRevision == sceneResources_.materialTexturePublicationRevision() &&
+            terrainVTBitangentFlip_ == push.bitangentFlip) { return terrainVT_; }
+
+        const auto& materials = scene.materials();
+        const auto source = std::ranges::find_if(materials, [](const auto& material) { return bool(material.terrainLayers); });
+        if (source == materials.end() || std::ranges::any_of(materials, [&](const auto& material) {
+                return material.terrainLayers && *material.terrainLayers != *source->terrainLayers;
+            })) { return std::shared_ptr<TerrainVirtualTextureCache>{}; }
+        const auto materialIndex = static_cast<uint32_t>(source - materials.begin());
+        const auto generation = sceneResources_.materialGeneration();
+        if (materialIndex >= generation->parameters().size() ||
+            generation->parameters()[materialIndex].terrainLayerBinding[0] == 0) {
+            return std::shared_ptr<TerrainVirtualTextureCache>{};
+        }
+
+        const auto path = properties().value("terrainVTHeightfield", std::string{});
+        std::string error;
+        auto heightfield = scene::TerrainHeightField::load(path, error);
+        if (!heightfield) {
+            spdlog::error("[Terrain VT] {}", error);
+            return makeError(Error::InvalidArgument);
+        }
+        auto cache = std::make_shared<TerrainVirtualTextureCache>();
+        auto result = initializeTerrainVirtualTexture(*device_, *heightfield, materialIndex, *cache);
+        if (!result) { return makeError(result.error()); }
+        cache->sceneIdentity = scene.resourceIdentity();
+        cache->materialRevision = scene.materialRevision();
+        cache->textureRevision = sceneResources_.materialTexturePublicationRevision();
+        terrainVTBitangentFlip_ = push.bitangentFlip;
+        terrainVT_ = cache;
+        spdlog::info("[Terrain VT] Prepared {} pages for source material {}", TerrainVirtualTextureCache::kPageCount, materialIndex);
+        return cache;
+    }
+
     Result<> prepareDecals(const scene::Scene& scene, const ScenePathTracePush& push, bool fullScan,
         CPUProfileRecorder* profiler)
     {
@@ -3685,6 +3843,10 @@ private:
 
     ComputeKernel errorProgram_;
     ComputeResourceEncoder errorEncoder_;
+    ComputeKernel terrainVTBakeKernel_;
+    ComputeResourceEncoder terrainVTBakeEncoder_;
+    std::shared_ptr<TerrainVirtualTextureCache> terrainVT_;
+    float terrainVTBitangentFlip_ = 0.0f;
     std::vector<std::shared_ptr<const MaterialExecutableArtifact>> materialArtifacts_;
     bool realtime_ = false;
     bool visibilityDeferred_ = false;
@@ -3716,6 +3878,7 @@ private:
     bool compiledInvocationReorder_ = false;
     bool compiledHalfPrecision_ = true;
     bool compiledStochasticFiltering_ = false;
+    bool compiledTerrainVirtualTexture_ = false;
     bool compiledExportUpscalerGuides_ = false;
     bool compiledExportLumenReceivers_ = false;
     bool compiledRetainEnvironmentDiffuse_ = false;

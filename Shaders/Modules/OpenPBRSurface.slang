@@ -16,6 +16,9 @@ import ScenePathTypes;
 import ScenePathMath;
 import MaterialTextureDecode;
 import TerrainCliffNoise;
+#if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+import TerrainVirtualTexture;
+#endif
 import Lighting;
 import WorkingColor;
 #if METALLIC_REALTIME_DEFERRED
@@ -700,8 +703,19 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         }
         TerrainLayerSurfaceValues terrain = {};
         if (material.terrainLayerOffset != 0u && !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
-            terrain = evaluateTerrainLayerSurface(source.terrainBindingBuffer(), material.terrainLayerOffset, hit,
-                push, rayCone, rayDirection, context.footprint, source, seed);
+#if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+            float4 normalRoughness;
+            if (hit.frontFace && hit.geometryNormal.y > 0.0f && usesDeterministicMaterialFiltering(push) &&
+                Metallic.TerrainVT::sampleTerrainVirtualTexture(hit.texcoord, terrain.baseColor, normalRoughness)) {
+                terrain.normalTS = Metallic.SceneSurface::safeNormalize(normalRoughness.xyz, float3(0.0f, 0.0f, 1.0f));
+                terrain.roughness = normalRoughness.w;
+                terrain.enabled = true;
+            }
+#endif
+            if (!terrain.enabled) {
+                terrain = evaluateTerrainLayerSurface(source.terrainBindingBuffer(), material.terrainLayerOffset, hit,
+                    push, rayCone, rayDirection, context.footprint, source, seed);
+            }
             normalSample = openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap)
                 ? float4(0.5, 0.5, 1.0, 1.0) : float4(terrain.normalTS * 0.5 + 0.5, 1.0);
             applySceneSurfaceNormalSample(hit, normalSample, 1.0, push, rayDirection,

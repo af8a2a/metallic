@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,10 @@ public:
 
     std::optional<TerrainSurfaceSample> sample(float worldX, float worldZ) const;
     std::optional<TerrainRayHit> raycast(const ScenePickRay& ray) const;
+    std::span<const float> xCoordinates() const { return xCoordinates_; }
+    std::span<const float> zCoordinates() const { return zCoordinates_; }
+    std::span<const float> heights() const { return heights_; }
+    std::span<const float3> normals() const { return normals_; }
 
 private:
     TerrainHeightField() = default;
