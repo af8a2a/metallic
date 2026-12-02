@@ -2,6 +2,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/GPUDrivenRaster.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,87 @@ public:
         }); !commandResult) { return commandResult; }
         context.commandBuffer().endRendering();
         return {};
+    }
+};
+
+class SunLensFlareExtentTestSource final : public render::RasterPass {
+public:
+    render::RenderGraphSceneDependency sceneDependency() const override
+    {
+        return {.source = render::RenderGraphSceneSource::World};
+    }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        using namespace render;
+        RenderPassReflection reflection;
+        reflection.addTextureOutput("color").texture2D(1280, 720).colorWrite().format = Format::RGBA32Sfloat;
+        auto& depth = reflection.addTextureOutput("depth").texture2D(853, 480).depthStencilWrite();
+        depth.format = Format::D32Sfloat;
+        depth.matchOutputExtent = false;
+        auto& clouds = reflection.addTextureOutput("cloudTransmittance").texture2D(853, 480).storageWrite();
+        clouds.format = Format::R32Sfloat;
+        clouds.matchOutputExtent = false;
+        reflection.addBufferOutput("rasterInfo").buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
+            .shaderRead().memoryLocation = MemoryLocation::HostUpload;
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext&) override { return {}; }
+};
+
+class SunLensFlareExtentTest final : public RHITest {
+public:
+    SunLensFlareExtentTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_sun_lens_flare_mixed_extents";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        // Model DLSS Quality's raster and HDR extents independently of SDK availability.
+        registerRenderGraphPassType("SunLensFlareExtentTestSource", "Test source",
+            [] { return std::make_unique<SunLensFlareExtentTestSource>(); });
+        RenderGraph graph;
+        graph.addNode("SunLensFlareExtentTestSource", "Source", {{"path", PROJECT_SOURCE_DIR "/Asset/Lumen/CornellBox.metallic_scene.json"}});
+        graph.addNode("AutoExposurePass", "AutoExposure");
+        graph.addNode("SunLensFlarePass", "SunLensFlare");
+        graph.addNode("FinalBlitPass", "FinalBlit");
+        const std::pair<const char*, const char*> edges[] = {
+            {"Source.color", "AutoExposure.source"}, {"Source.depth", "SunLensFlare.depth"},
+            {"Source.rasterInfo", "SunLensFlare.rasterInfo"}, {"Source.cloudTransmittance", "SunLensFlare.cloudTransmittance"},
+            {"AutoExposure.color", "SunLensFlare.source"}, {"AutoExposure.exposure", "SunLensFlare.exposure"},
+            {"SunLensFlare.color", "FinalBlit.source"},
+        };
+        for (const auto& [source, destination] : edges) {
+            if (!graph.addEdge(source, destination)) { return RHITestResult::fail(std::string("Failed to connect ") + destination); }
+        }
+        std::unique_ptr<Device> device;
+        const auto created = createDevice({.applicationName = "Solar Flare Extents Test",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+            .transform([&](auto value) { device = std::move(value); });
+        if (!created) {
+            return hasError(created, Error::Unsupported) ? RHITestResult::skip(toString(created)) : RHITestResult::fail(toString(created));
+        }
+
+        RenderView view;
+        view.setRenderResolution(1280, 720);
+        RenderGraphExecutor executor;
+        executor.bindRenderView(&view);
+        std::string log;
+        if (!executor.compile(*device, graph, 1577, 887, log)) { return RHITestResult::fail(log); }
+        const auto matches = [&](const char* field, uint32_t width, uint32_t height) {
+            const auto* output = executor.outputResource(field);
+            return output && output->desc.width == width && output->desc.height == height;
+        };
+        if (!matches("Source.depth", 853, 480) || !matches("Source.cloudTransmittance", 853, 480) ||
+            !matches("SunLensFlare.sun", 214, 120) || !matches("SunLensFlare.blur", 214, 120) ||
+            !matches("SunLensFlare.color", 1280, 720) || !matches("FinalBlit.color", 1577, 887)) {
+            return RHITestResult::fail("Raster occlusion, flare intermediates, HDR composite and presentation must retain their extents");
+        }
+        return RHITestResult::pass();
     }
 };
 
@@ -606,6 +688,7 @@ private:
 METALLIC_REGISTER_RHI_TEST(FinalBlitPipelinesTest);
 METALLIC_REGISTER_RHI_TEST(FinalBlitGraphTest);
 METALLIC_REGISTER_RHI_TEST(FinalBlitPixelsTest);
+METALLIC_REGISTER_RHI_TEST(SunLensFlareExtentTest);
 
 } // namespace
 } // namespace metallic::tests
