@@ -2535,7 +2535,9 @@ int EditorApplication::run(
             render::vulkan::StreamlineFrameBeginProfile frameBegin;
             const render::vulkan::StreamlineFrameScope streamlineFrame(
                 ImGui::GetPlatformIO().Viewports.Size <= 1, &frameBegin);
-            if (frameBegin.sleepCalled) { profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs); }
+            if (frameBegin.sleepCalled) {
+                profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs, frameBegin.sleepBegin);
+            }
             const render::profiling::NsightProfileRange frameMarker(
                 render::profiling::NsightDomain::Editor,
                 "Frame",
@@ -2613,7 +2615,9 @@ int EditorApplication::run(
         const render::vulkan::StreamlineFrameScope streamlineFrame(
             (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) == 0 &&
             ImGui::GetPlatformIO().Viewports.Size <= 1, &frameBegin);
-        if (frameBegin.sleepCalled) { profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs); }
+        if (frameBegin.sleepCalled) {
+            profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs, frameBegin.sleepBegin);
+        }
         {
             auto profileScope = profiler_.scope("Poll Events");
             pollEvents();

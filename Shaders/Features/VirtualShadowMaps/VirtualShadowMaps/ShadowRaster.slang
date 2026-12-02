@@ -241,7 +241,7 @@ uint vsmRasterPolygon(uint triangleIndex, uint virtualPage, ShadowPush push, boo
 #if !VSM_FINE_TICKET_LOD && !VSM_COARSE_TICKET_LOD
         vsmLODSelected(push, triangleIndex, pages[virtualPage].z) &&
 #endif
-        loadVirtualShadowMapTriangle(push.geometry, triangleIndex, triangle)) {
+        vsmLoadTriangle(push.geometry, triangleIndex, triangle)) {
         if (!softwareOnly) {
             vsmWorkAdd(push, kVSMWorkRasterDecodedTriangles, 1u);
 #if VSM_WORKLOAD_DIAGNOSTICS

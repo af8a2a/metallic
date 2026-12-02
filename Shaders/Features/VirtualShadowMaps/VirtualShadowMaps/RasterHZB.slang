@@ -162,7 +162,7 @@ bool vsmRasterTicketOccluded(uint4 ticket, uint4 page, ShadowPush push)
     uint valid = (push.rasterCoarse & 2u) != 0u ? 4u : 1u;
     if ((push.cacheMode & 1u) == 0u || (page.w & valid) == 0u || !vsmRasterClearsEntry(page, push.rasterCoarse)) { return false; }
     float3 minimum, maximum;
-    if (!loadVirtualShadowMapClusterBounds(push.geometry, ticket.x, minimum, maximum)) { return false; }
+    if (!vsmLoadClusterBounds(push.geometry, ticket.x, minimum, maximum)) { return false; }
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
     return vsmRasterBoundsOccluded(minimum, maximum, ticket.y, page.x, projections[page.z], push);
 }

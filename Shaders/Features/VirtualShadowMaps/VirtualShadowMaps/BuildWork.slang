@@ -48,7 +48,7 @@ void vsmBuildCoarseWorkMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     float3 minimum, maximum;
     const bool drawable = firstTriangle < push.triangleCount &&
         vsmLODSelectedRange(push, firstTriangle, coarseView, kVSMCoarseRasterSlotsPerTicket) &&
-        loadVirtualShadowMapClusterBounds(push.geometry, firstTriangle, minimum, maximum);
+        vsmLoadClusterBounds(push.geometry, firstTriangle, minimum, maximum);
     const uint prefix = WavePrefixCountBits(drawable);
     const uint count = WaveActiveCountBits(drawable);
     if (count == 0u) { return; }
@@ -277,7 +277,7 @@ bool vsmFlushClusterPages(uint firstTriangle, uint lane, uint parity, bool moreL
 bool vsmLoadClusterTrianglePositions(uint geometry, uint triangleIndex, out float3 v0, out float3 v1, out float3 v2)
 {
     VirtualShadowMapTriangle tri;
-    if (!loadVirtualShadowMapTriangle(geometry, triangleIndex, tri)) {
+    if (!vsmLoadTriangle(geometry, triangleIndex, tri, false)) {
         v0 = v1 = v2 = float3(0.0);
         return false;
     }
@@ -358,7 +358,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #endif
         g_vsmClusterLevelMask = 0u;
         float3 minimum, maximum;
-        g_vsmClusterValid = loadVirtualShadowMapClusterBounds(push.geometry, firstTriangle,
+        g_vsmClusterValid = vsmLoadClusterBounds(push.geometry, firstTriangle,
             minimum, maximum) ? 1u : 0u;
         g_vsmClusterMinimum = minimum;
         g_vsmClusterMaximum = maximum;
@@ -581,7 +581,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     }
     vsmWorkAdd(push, kVSMWorkBuildActiveTriangleSlots, 1u);
     VirtualShadowMapTriangle triangle;
-    if (!loadVirtualShadowMapTriangle(push.geometry, triangleIndex, triangle)) { return; }
+    if (!vsmLoadTriangle(push.geometry, triangleIndex, triangle, false)) { return; }
     float3 triPos0 = triangle.vertices[0].position.xyz;
     float3 triPos1 = triangle.vertices[1].position.xyz;
     float3 triPos2 = triangle.vertices[2].position.xyz;

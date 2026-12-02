@@ -13,6 +13,8 @@ namespace {
 
 using Access = RenderGraphResourceAccess;
 using StageUse = RenderGraphStageUse;
+constexpr char kStaticCount[] = "cloudStaticSampleCount";
+constexpr char kPreviousStaticCount[] = "previousCloudStaticSampleCount";
 
 // Each traced quantity has a quarter-resolution producer and a half-resolution history.
 struct CloudChannel {
@@ -66,6 +68,8 @@ public:
         auto setting = runtimeBoolSetting("temporalReconstruction", "Temporal cloud reconstruction", true, true);
         setting.rebuildGraph = true;
         return {std::move(setting),
+            runtimeBoolSetting("staticAccumulation", "Static sky cloud accumulation", false, true),
+            runtimeBoolSetting("skySpatialFilter", "Sky cloud reconstruction filter", false, true),
             runtimeIntSetting("viewRaySampleMaxCount", "Maximum view ray samples", kDefaultViewRaySamples, 2, kMaxViewRaySamples, true),
             runtimeFloatSetting("distanceToSampleMaxCountKm", "Distance to maximum sample count (km)",
                 kDefaultDistanceToSampleMaxCountKm, 0.0f, 350.0f, true),
@@ -151,6 +155,16 @@ public:
         const auto property = properties().find("temporalReconstruction");
         if (property != properties().end() && !property->is_boolean()) {
             log = "VolumetricCloudViewPass temporalReconstruction must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto accumulation = properties().find("staticAccumulation");
+        if (accumulation != properties().end() && !accumulation->is_boolean()) {
+            log = "VolumetricCloudViewPass staticAccumulation must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto skyFilter = properties().find("skySpatialFilter");
+        if (skyFilter != properties().end() && !skyFilter->is_boolean()) {
+            log = "VolumetricCloudViewPass skySpatialFilter must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         const auto distance = properties().find("distanceToSampleMaxCountKm");
@@ -313,7 +327,9 @@ private:
     HistoryResourceManager history_;
     std::optional<CloudHistoryContent> lastContent_;
     ViewCameraConstants previousCamera_{};
+    uint64_t previousCelestialRevision_ = 0;
     uint32_t frameId_ = 0;
+    uint32_t staticFrameId_ = 0;
 };
 
 Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& context, const VisibilityBufferFrameInfo& raster,
@@ -344,14 +360,31 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         valid = valid && previous.valid && previous.writtenFrameIndex + 1 == context.frameIndex();
     }
 
+    const bool accumulation = properties().value("staticAccumulation", false);
+    HistoryTextureRef currentStaticCount, previousStaticCount;
+    bool stationary = false;
+    if (accumulation) {
+        const TextureDesc desc{.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+            .format = Format::R32Uint, .width = halfWidth, .height = halfHeight};
+        if (auto r = history_.ensureTexture(kStaticCount, desc, {.format = desc.format}); !r) { return r; }
+        currentStaticCount = history_.texture(kStaticCount, HistorySlot::Current);
+        previousStaticCount = history_.texture(kStaticCount, HistorySlot::Previous);
+        // Raster camera constants have no padding and exclude projection jitter.
+        stationary = valid && previousStaticCount.valid && previousStaticCount.writtenFrameIndex + 1 == context.frameIndex() &&
+            environment.weather.windSpeed == 0.0f && previousCelestialRevision_ == environment.celestialRevision &&
+            std::memcmp(&p.camera, &previousCamera_, sizeof(p.camera)) == 0;
+    }
+
     // FVolumetricRenderTargetViewStateData::Initialise increments FrameId before selecting the phase.
     constexpr std::array<uint32_t, 4> orderDithering{0, 2, 3, 1};
     const uint32_t frameId = ((valid ? frameId_ : 0u) + 1u) % 4u;
     const uint32_t offset = orderDithering[frameId];
     p.tracingPixelOffset = {offset % 2u, offset / 2u};
     p.noiseFrameIndex = uint32_t(context.frameIndex() % 8u);
+    p.staticSamplePhase = stationary ? staticFrameId_ / uint32_t(orderDithering.size()) : uint32_t(-1);
     p.previousCamera = valid ? previousCamera_ : p.camera;
     auto reconstruction = p, composite = p;
+    composite.skySpatialFilter = properties().value("skySpatialFilter", false);
     std::vector<RenderGraphTextureImport> imports;
     const auto import = [&](const char* name, const HistoryTextureRef& h) {
         imports.push_back({name, h.texture, h.view, h.state, ResourceState::ShaderRead});
@@ -381,6 +414,14 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
             reconstructUses.push_back({channel.previous, Access::TextureSampleRead});
         }
     }
+    if (accumulation) {
+        reconstruction.writeStaticSampleCount = writer.storageImageHandle(import(kStaticCount, currentStaticCount));
+        reconstructUses.push_back({kStaticCount, Access::TextureStorageWrite});
+        if (stationary) {
+            reconstruction.previousStaticSampleCount = writer.sampledImageHandle(import(kPreviousStaticCount, previousStaticCount));
+            reconstructUses.push_back({kPreviousStaticCount, Access::TextureSampleRead});
+        }
+    }
     auto tracePacket = writer.encode(p, kVolumetricCloudViewABI);
     if (!tracePacket) { return makeError(tracePacket.error()); }
     auto reconstructionPacket = writer.encode(reconstruction, kVolumetricCloudViewABI);
@@ -392,7 +433,8 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         {"Cloud quarter-resolution trace", traceUses, [&](CommandBuffer& cmd) {
             return trace_.dispatch(cmd, *tracePacket, (traceExtent.width + 7u) / 8u, (traceExtent.height + 7u) / 8u, 1u);
         }},
-        {valid ? "Cloud temporal reconstruction" : "Cloud spatial reconstruction", reconstructUses, [&](CommandBuffer& cmd) {
+        {stationary ? "Cloud static accumulation" : valid ? "Cloud temporal reconstruction" : "Cloud spatial reconstruction",
+            reconstructUses, [&](CommandBuffer& cmd) {
             return reconstruct_.dispatch(cmd, *reconstructionPacket, (halfWidth + 7u) / 8u, (halfHeight + 7u) / 8u, 1u);
         }},
         {"Cloud full-resolution composite", composeUses, [&](CommandBuffer& cmd) {
@@ -404,9 +446,15 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         if (auto r = history_.publishTextureState(context.commandBuffer(), channel.current,
             HistorySlot::Current, ResourceState::ShaderRead, true); !r) { return r; }
     }
+    if (accumulation) {
+        if (auto r = history_.publishTextureState(context.commandBuffer(), kStaticCount,
+            HistorySlot::Current, ResourceState::ShaderRead, true); !r) { return r; }
+    }
     lastContent_ = content;
     previousCamera_ = p.camera;
+    previousCelestialRevision_ = environment.celestialRevision;
     frameId_ = frameId;
+    staticFrameId_ = stationary ? (staticFrameId_ + 1u) % (uint32_t(orderDithering.size()) * kCloudStaticSampleCount) : 0u;
     return {};
 }
 

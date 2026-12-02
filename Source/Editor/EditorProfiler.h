@@ -148,7 +148,7 @@ public:
     Scope idleScope(std::string_view name);
     // Editor UI overhead is visible separately but excluded from Frame CPU cost.
     Scope editorScope(std::string_view name);
-    void addIdleSample(std::string_view name, double milliseconds);
+    void addIdleSample(std::string_view name, double milliseconds, std::optional<Clock::time_point> beginTime = std::nullopt);
     void addCpuProfile(const std::vector<render::RenderGraphProfileSection>& sections);
     void addRenderGraphStats(const render::RenderGraphExecutionStats& stats);
     void updateRenderGraphGpuStats(const render::RenderGraphExecutionStats& stats);

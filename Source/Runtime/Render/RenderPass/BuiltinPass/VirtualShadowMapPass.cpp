@@ -49,6 +49,7 @@ VirtualShadowMapSettings shadowSettings(const RenderGraphProperties& properties)
     settings.clusterPageRaster = boolProperty(&properties, "benchmarkClusterPageRaster", settings.clusterPageRaster);
     settings.packedRasterWork = boolProperty(&properties, "packedRasterWork", settings.packedRasterWork);
     settings.packedHardwareClip = boolProperty(&properties, "benchmarkPackedHardwareClip", settings.packedHardwareClip);
+    settings.streamCandidateCache = boolProperty(&properties, "benchmarkStreamCandidateCache", settings.streamCandidateCache);
     settings.coarseTicketLOD = boolProperty(&properties, "benchmarkCoarseTicketLOD", settings.coarseTicketLOD);
     settings.directBuildGroupLOD = boolProperty(&properties, "benchmarkDirectBuildGroupLOD", settings.directBuildGroupLOD);
     settings.pageWindowRaster = boolProperty(&properties, "benchmarkPageWindowRaster", settings.pageWindowRaster);
@@ -414,6 +415,14 @@ public:
             if (!casters) {
                 spdlog::error("VirtualShadowMapPass shadow LOD: {}", log);
                 return makeError(casters.error());
+            }
+        }
+        if (settings.streamCandidateCache && active && scene->hasStreamGeometry() && stream &&
+            casters->streamed && !casters->displacedGeometry) {
+            if (auto prepared = casterCache_.prepareStreamCandidateCache(
+                    *device_, commands, *stream, *casters, log, gpuProfiler); !prepared) {
+                spdlog::error("VirtualShadowMapPass stream candidate cache: {}", log);
+                return makeError(prepared.error());
             }
         }
         profile.next("VSM demand, raster and resolve");

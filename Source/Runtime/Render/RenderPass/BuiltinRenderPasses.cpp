@@ -32,6 +32,10 @@ void registerBuiltInRenderGraphPasses()
         "Histogram EV100 exposure, temporal eye adaptation and HDR tone mapping",
         []() { return builtin_pass::createAutoExposurePass(); });
     registerRenderGraphPassType(
+        "SunLensFlarePass",
+        "Composite data-driven bokeh ghosts from the visible solar disk",
+        []() { return builtin_pass::createSunLensFlarePass(); });
+    registerRenderGraphPassType(
         "SliderDebugPass",
         "Reveal two pixel-aligned color paths with an interactive divider, preserving HDR",
         []() { return builtin_pass::createSliderDebugPass(); });

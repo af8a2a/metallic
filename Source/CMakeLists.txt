@@ -145,6 +145,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderPass/BuiltinPass/LumenProbeVisualizePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/VisibilityBufferMaterialPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/AutoExposurePass.cpp
+    Runtime/Render/RenderPass/BuiltinPass/SunLensFlarePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SliderDebugPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/ScreenSpaceShadowPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/VirtualShadowMapPass.cpp

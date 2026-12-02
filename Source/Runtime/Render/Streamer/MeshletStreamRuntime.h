@@ -491,6 +491,10 @@ struct MeshletStreamShadowGeometryView {
     std::span<const uint8_t> publishedRegionInstances;
     // Ordinary refined-page streaming does not change this token.
     uint64_t geometryRevision = 0;
+    // Advances whenever the GPU page table is initialized or patched.
+    uint32_t pageTableMutationSerial = 0;
+    // Advances whenever instanceBuffer is rewritten (transforms, visibility, materials).
+    uint64_t instanceStateRevision = 0;
     std::shared_ptr<MeshletStreamRuntime> owner;
 
     bool valid() const

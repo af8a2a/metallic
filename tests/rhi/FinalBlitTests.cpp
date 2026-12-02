@@ -399,11 +399,12 @@ private:
 
 class FinalBlitPipelinesTest : public RHITest {
     struct ExpectedPresentation {
-        ExpectedPresentation(const char* source, bool fixedDisplay = false)
-            : source(source), fixedDisplay(fixedDisplay) {}
+        ExpectedPresentation(const char* source, bool fixedDisplay = false, bool solarFlare = false)
+            : source(source), fixedDisplay(fixedDisplay), solarFlare(solarFlare) {}
 
         std::string_view source;
         bool fixedDisplay;
+        bool solarFlare;
     };
 
 public:
@@ -460,11 +461,11 @@ public:
             {"lumen_cornell_box.metallic_graph.json", {"Temporal.color", true}},
             {"cornell_box_compare.metallic_graph.json", {"Slider.color", true}},
             {"sponza_gi_realtime.metallic_graph.json", {"Reflections.color", true}},
-            {"sponza_gi_atmosphere.metallic_graph.json", "DLSSSR.color"},
+            {"sponza_gi_atmosphere.metallic_graph.json", {"DLSSSR.color", false, true}},
             {"sponza_gi_path_tracing.metallic_graph.json", {"PathTrace.color", true}},
             {"sponza_gi_compare.metallic_graph.json", {"Slider.color", true}},
             {"sponza_volumetric_fog.metallic_graph.json", "FogComposite.color"},
-            {"sponza_technology_showcase.metallic_graph.json", "DLSSSR.color"},
+            {"sponza_technology_showcase.metallic_graph.json", {"DLSSSR.color", false, true}},
             {"mesh_distance_field_debug.metallic_graph.json", {"MeshDistanceField.color", true}},
             {"global_distance_field.metallic_graph.json", {"GlobalDistanceFieldDebug.color", true}},
             {"global_distance_field_pages.metallic_graph.json", {"GlobalDistanceFieldPagesDebug.color", true}},
@@ -546,6 +547,22 @@ private:
             }
             if (hdrConnections != 1) { return false; }
             sourceOutput = "AutoExposure.color";
+        }
+        const auto* flare = graph.findNode("SunLensFlare");
+        if (expected.solarFlare != (flare != nullptr)) { return false; }
+        if (flare) {
+            if (flare->type != "SunLensFlarePass") { return false; }
+            const std::pair<std::string_view, std::string_view> inputs[] = {
+                {sourceOutput, "source"}, {"AutoExposure.exposure", "exposure"}, {"VBuffer.depth", "depth"},
+                {"VBuffer.rasterInfo", "rasterInfo"}, {"CloudView.transmittance", "cloudTransmittance"},
+            };
+            for (const auto& [upstream, input] : inputs) {
+                if (std::none_of(graph.edges().begin(), graph.edges().end(), [&](const auto& edge) {
+                    return edge.dstPass == flare->name && edge.dstField == input &&
+                        render::makeRenderGraphFieldName(edge.srcPass, edge.srcField) == upstream;
+                })) { return false; }
+            }
+            sourceOutput = "SunLensFlare.color";
         }
         if (const auto* nr = graph.findNode("DLSSNR"); nr != nullptr) {
             if (nr->type != "DLSSNRPass") { return false; }

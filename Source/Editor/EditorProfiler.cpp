@@ -1275,13 +1275,14 @@ EditorProfiler::Scope EditorProfiler::editorScope(std::string_view name)
     return Scope(this, index);
 }
 
-void EditorProfiler::addIdleSample(std::string_view name, double milliseconds)
+void EditorProfiler::addIdleSample(std::string_view name, double milliseconds, std::optional<Clock::time_point> beginTime)
 {
     if (!frameActive_ || !std::isfinite(milliseconds) || milliseconds < 0.0) { return; }
     const size_t parent = stack_.empty() ? 0 : stack_.back();
     const size_t index = addFinishedSection(parent, "Idle / " + std::string(name), kIdleColor, milliseconds);
     currentNodes_[index].cpuOnly = true;
     currentNodes_[index].cpuIdle = true;
+    currentNodes_[index].beginTime = beginTime;
 }
 
 void EditorProfiler::addCpuProfile(const std::vector<render::RenderGraphProfileSection>& sections)

@@ -101,6 +101,7 @@ struct VirtualShadowMapSettings
     bool coarseTicketLOD = false;
     bool fineTicketLOD = false;
     bool packedHardwareClip = true; // Directional packed raster: hardware clip distances, 48/16 mesh outputs.
+    bool streamCandidateCache = false; // Precompute per-candidate streamed bounds/locators on residency updates.
     bool singleScanStreamLOD = true;
     bool parallelStreamLOD = false;
     bool directBuildGroupLOD = true;

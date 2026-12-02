@@ -134,6 +134,7 @@ public:
             checkProfile(raw.nodes.size() == 4, "Idle samples escaped their frame or accepted invalid durations");
             checkProfile(!raw.nodes[0].cpuIdle && !raw.nodes[2].cpuIdle && raw.nodes[3].parent == 2,
                 "Idle classification contaminated parent work or lost nesting");
+            checkProfile(!raw.nodes[1].beginTime, "A duration-only wait acquired a synthetic start time");
             for (const size_t index : {size_t(1), size_t(3)}) {
                 const auto& node = raw.nodes[index];
                 checkProfile(node.cpuOnly && node.cpuIdle && !node.gpuTimingAvailable && node.name.starts_with("Idle / "),
@@ -1169,6 +1170,11 @@ public:
                 using namespace std::chrono_literals;
                 auto frame = profiler.beginFrame();
                 checkProfile(profiler.recordingTimelineFrame(), "Timeline did not begin capturing the next full frame");
+                const auto pacingBegin = EditorProfiler::Clock::now();
+                std::this_thread::sleep_for(2ms);
+                const auto pacingEnd = EditorProfiler::Clock::now();
+                profiler.addIdleSample("Reflex Frame Pacing",
+                    std::chrono::duration<double, std::milli>(pacingEnd - pacingBegin).count(), pacingBegin);
                 auto render = profiler.scope("Render Frame");
                 {
                     auto idle = profiler.idleScope("Wait Slot Completion");
@@ -1245,6 +1251,12 @@ public:
                 checkProfile(found != latest.nodes.end(), "Missing imported timeline scope " + std::string(name));
                 return *found;
             };
+            const auto& pacing = findNode("Idle / Reflex Frame Pacing");
+            const auto& renderFrame = findNode("Render Frame");
+            checkProfile(pacing.cpuOnly && pacing.cpuIdle && pacing.parent == 0 && pacing.beginTime &&
+                pacing.beginTime >= latest.nodes.front().beginTime && pacing.beginTime < renderFrame.beginTime &&
+                pacing.cpuMilliseconds > 0.0,
+                "Timeline lost the measured idle interval before rendering");
             const auto& hook = findNode("render.gpu-scene");
             checkProfile(hook.beginTime && latest.nodes[hook.parent].name == "Subsystems / Begin frame",
                 "Subsystem hook lost its actual start time or phase");

@@ -1426,7 +1426,10 @@ StreamlineFrameScope::StreamlineFrameScope(bool allowLatency, StreamlineFrameBeg
     // The plugin invokes NvLL_VK_Sleep and waits on its timeline semaphore.
     // Keep calling even in Off mode so driver frame limiting and PCL still work.
     if (allowLatency && state.reflexSleep != nullptr) {
-        if (profile) { profile->sleepCalled = true; }
+        if (profile) {
+            profile->sleepCalled = true;
+            profile->sleepBegin = previous;
+        }
         observeRHITrace("SleepBegin", state.frameIndex - 1, static_cast<uint32_t>(effectiveOptions.mode));
         const auto result = state.reflexSleep(*token);
         observeRHITrace("SleepEnd", state.frameIndex - 1, static_cast<uint32_t>(effectiveOptions.mode));

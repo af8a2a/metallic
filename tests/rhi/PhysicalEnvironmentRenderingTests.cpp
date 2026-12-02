@@ -558,16 +558,32 @@ public:
         const auto& canyon = previewSettings.at("cameras").at("CanyonVista");
         const double canyonFov = 2.0 * std::atan(18.0 / canyon.at("lensMillimeters").get<double>() * kHeight / kWidth)
             * 180.0 / std::numbers::pi;
-        const std::array<std::pair<const char*, RenderGraphProperties>, 2> cameras{{
+        const auto& overview = source.at("extras").at("metallicTerrainRegions").at("sampleCamera");
+        const std::array<double, 3> solarEye{0.0, 650.0, 0.0};
+        // Keep the Sun above and to one side of the optical axis so the ghosts separate.
+        const double horizontal = std::hypot(sun.direction.x, sun.direction.z);
+        const std::array solarCenter{solarEye[0] - sun.direction.x - 0.28 * sun.direction.z / horizontal,
+            solarEye[1] - sun.direction.y - 0.22, solarEye[2] - sun.direction.z + 0.28 * sun.direction.x / horizontal};
+        const std::array<std::pair<const char*, RenderGraphProperties>, 3> cameras{{
             {"CanyonVista", {{"projection", "perspective"}, {"eye", canyon.at("eye")}, {"center", canyon.at("target")},
                 {"up", {0.0, 1.0, 0.0}}, {"fovDegrees", canyonFov}, {"znear", 0.5}, {"zfar", 3500.0}}},
-            {"WorldOverview", source.at("extras").at("metallicTerrainRegions").at("sampleCamera")},
+            {"WorldOverview", overview},
+            {"SolarFlare", {{"projection", "perspective"}, {"eye", solarEye}, {"center", solarCenter},
+                {"up", {0.0, 1.0, 0.0}}, {"fovDegrees", 60.0}, {"znear", 0.5}, {"zfar", 3500.0}}},
         }};
         auto& graph = sample.graph;
         constexpr auto kFinal = "FinalBlit.color";
         constexpr auto kExposed = "AutoExposure.color";
         constexpr auto kIndirect = "Temporal.indirectDiffuse";
-        if (sample.desc.previewOutput != kFinal || !graph.markOutput(kFinal) || !graph.markOutput(kExposed) || !graph.markOutput(kIndirect)) {
+        constexpr auto kFlare = "SunLensFlare.blur";
+        if (std::ranges::none_of(graph.edges(), [](const RenderGraphEdge& edge) {
+            return edge.srcPass == "SunLensFlare" && edge.srcField == "color" &&
+                edge.dstPass == "FinalBlit" && edge.dstField == "source";
+        })) {
+            return RHITestResult::fail("The daylight graph must present the composited solar flare");
+        }
+        if (sample.desc.previewOutput != kFinal || !graph.markOutput(kFinal) || !graph.markOutput(kExposed) ||
+            !graph.markOutput(kIndirect) || !graph.markOutput(kFlare)) {
             return RHITestResult::fail("Missing daylight graph capture outputs");
         }
         RenderView view;
@@ -637,7 +653,7 @@ public:
                 passes[pass.name] = std::move(stages);
             }
             for (const auto* pass : {"VBuffer", "Shadows", "Deferred", "ScreenTrace", "Gather", "Temporal",
-                    "Reflections", "CloudView", "DLSSSR", "AutoExposure", "ColorGrading", "FinalBlit"}) {
+                    "Reflections", "CloudView", "DLSSSR", "AutoExposure", "SunLensFlare", "ColorGrading", "FinalBlit"}) {
                 if (!passes.contains(pass)) { return RHITestResult::fail(std::string("Daylight did not execute ") + pass); }
             }
             if (!std::ranges::any_of(passes.at("CloudView"), [](const auto& stage) { return stage == "Cloud quarter-resolution trace"; })) {
@@ -646,7 +662,9 @@ public:
             auto& shot = report["cameras"][name];
             shot = {{"camera", camera}, {"exposureMultiplier", (*state)[0]}, {"adaptedEV100", (*state)[1]},
                 {"targetEV100", (*state)[2]}, {"meteredLuminance", (*state)[3]}, {"passes", std::move(passes)}};
-            for (const auto* output : {kExposed, kIndirect}) {
+            const bool solarView = std::string_view(name) == "SolarFlare";
+            const auto inspectedOutputs = solarView ? std::array{kExposed, kFlare} : std::array{kExposed, kIndirect};
+            for (const auto* output : inspectedOutputs) {
                 if (!preview.render(graph, kWidth, kHeight, output)) {
                     return RHITestResult::fail(std::string(name) + ": " + preview.lastLog());
                 }
