@@ -1951,6 +1951,7 @@ class CommandBuffer {
     // even when the optional mesh feature is unavailable. Non-empty unsupported work returns Unsupported.
     // This no-op rule does not apply to zero-sized copy regions or AS build descriptions.
     [[nodiscard]] Result<> draw(uint32_t vertexCount, uint32_t instanceCount = 1, uint32_t firstVertex = 0, uint32_t firstInstance = 0);
+    [[nodiscard]] Result<> drawIndirect(const BufferSlice& arguments);
     // Direct mesh dispatch for CPU-known counts; distinct from GPU-generated indirect draws.
     [[nodiscard]] Result<> drawMeshTasks(uint32_t groupCountX, uint32_t groupCountY = 1, uint32_t groupCountZ = 1);
     // Tightly packed 12-byte mesh dispatch commands; zero draws is a no-op.

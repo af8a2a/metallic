@@ -551,6 +551,7 @@ public:
             !hasError(empty.clearColorTexture(emptyTexture, TextureLayout::TransferDestination), Error::InvalidArgument) ||
             !hasError(empty.setViewport(viewport), Error::InvalidArgument) ||
             !hasError(empty.draw(3), Error::InvalidArgument) ||
+            !hasError(empty.drawIndirect({}), Error::InvalidArgument) ||
             !hasError(empty.drawMeshTasks(1), Error::InvalidArgument) ||
             !hasError(empty.drawMeshTasksIndirect({}), Error::InvalidArgument)) {
             return RHITestResult::fail("empty command objects did not report InvalidArgument");
@@ -642,6 +643,10 @@ public:
             if (!hasError(command.setViewport(invalid), Error::InvalidArgument)) {
                 return RHITestResult::fail("invalid viewport did not report InvalidArgument");
             }
+        }
+        if (!hasError(command.drawIndirect(*unaligned), Error::InvalidArgument) ||
+            !hasError(command.drawIndirect(*shortIndirect), Error::InvalidArgument)) {
+            return RHITestResult::fail("invalid indirect draw arguments were accepted");
         }
         if (!hasError(command.drawMeshTasks(1), Error::Unsupported) ||
             !hasError(command.drawMeshTasksIndirect(*unaligned), Error::InvalidArgument) ||

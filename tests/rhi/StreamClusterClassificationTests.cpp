@@ -134,8 +134,10 @@ public:
         }
         const uint64_t binBytes = rasterizers[0].clusterBuffer().desc().size;
         const uint64_t recordBytes = inputs[Records]->desc().size;
+        const uint64_t lateArgsOffset = binBytes + recordBytes + 52 + 128;
+        constexpr uint32_t lateArgumentWords = 7;
         std::unique_ptr<Buffer> readback;
-        CLASSIFY_REQUIRE(device->createBuffer({.size = binBytes + recordBytes + 52 + 128,
+        CLASSIFY_REQUIRE(device->createBuffer({.size = lateArgsOffset + lateArgumentWords * sizeof(uint32_t),
             .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}).transform([&](auto rhiValue) { readback = std::move(rhiValue); }));
         std::unique_ptr<Buffer> exactQueueReadback;
         CLASSIFY_REQUIRE(device->createBuffer({.size = uint64_t(capacity) * 16,
@@ -165,6 +167,7 @@ public:
             CLASSIFY_REQUIRE(device->createTimestampQueryPool(*queue, {.queryCount = timedDispatches * 2}).transform([&](auto rhiValue) { timing = std::move(rhiValue); }));
         }
         bool sawFastSoftware = false, sawFastHardware = false;
+        bool sawLateSoftware = false, sawEmptyLateAfterSoftware = false;
         bool submitted = false, sawRetry = false, sawLate = false, sawSoftware = false, sawHardware = false, saw2D = false;
         struct Case { uint32_t groups; float maxPixels; bool ortho; uint32_t culling; bool dense = false; bool jitter = false; bool tessellation = false; uint32_t payloadFault = 0; bool disableMetadata = false; };
         const Case cases[] = {{2305, 8, true, 0, true}, {0, 8, true, 28},
@@ -296,7 +299,8 @@ public:
                     CLASSIFY_REQUIRE(upload(PageTable, pages.data(), sizeof(pages)));
                     if (submitted) { CLASSIFY_REQUIRE(fence->reset()); CLASSIFY_REQUIRE(pool->reset()); }
                     CLASSIFY_REQUIRE(commands->begin());
-                    CLASSIFY_REQUIRE(rasterizer.beginClusters(*commands, test.maxPixels, 0, capacity, true, true));
+                    const bool skipEmptyLate = phase == 1 && schedule != 0 && !test.tessellation && test.maxPixels != 0;
+                    CLASSIFY_REQUIRE(rasterizer.beginClusters(*commands, test.maxPixels, 0, capacity, true, true, false, skipEmptyLate));
                     if (auto commandResult = commands->bindBindlessHeap(*heap); !commandResult) { return RHITestResult::fail(std::string("bindBindlessHeap failed: ") + render::resultToString(commandResult)); }
                     MeshletStreamUserPush push{.pageBuffer = handles[Pages].shaderIndex, .activeGroupBuffer = handles[Groups].shaderIndex,
                         .pageTableBuffer = handles[PageTable].shaderIndex, .paramsBuffer = handles[Params].shaderIndex,
@@ -417,8 +421,14 @@ public:
                             .buffer = &rasterizer.candidateArguments(),
                             .before = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
                             .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                        },
+                        {
+                            .buffer = &rasterizer.clusterArguments(),
+                            .before = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+                            .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
                         }};
-                    if (auto commandResult = commands->synchronize({.buffers = {copies, 3}}); !commandResult) { return RHITestResult::fail(std::string("synchronize failed: ") + render::resultToString(commandResult)); }
+                    const uint32_t copyCount = skipEmptyLate ? 4u : 3u;
+                    CLASSIFY_REQUIRE(commands->synchronize({.buffers = {copies, copyCount}}));
                     {
                         auto sourceSlice = (&rasterizer.clusterBuffer())->slice({0, binBytes});
                         if (!sourceSlice) { return RHITestResult::fail(std::string("source slice failed: ") + render::resultToString(sourceSlice)); }
@@ -440,9 +450,17 @@ public:
                         if (!destinationSlice) { return RHITestResult::fail(std::string("destination slice failed: ") + render::resultToString(destinationSlice)); }
                         if (auto commandResult = commands->copyBuffer(*sourceSlice, *destinationSlice); !commandResult) { return RHITestResult::fail(std::string("copyBuffer failed: ") + render::resultToString(commandResult)); }
                     }
-                    std::array<BufferBarrierDesc, 3> restore{copies[0], copies[1], copies[2]};
+                    if (skipEmptyLate) {
+                        constexpr uint64_t binArgumentBytes = 5u * 3u * sizeof(uint32_t);
+                        constexpr uint64_t lateArgumentBytes = lateArgumentWords * sizeof(uint32_t);
+                        const auto source = rasterizer.clusterArguments().slice({binArgumentBytes, lateArgumentBytes});
+                        const auto target = readback->slice({lateArgsOffset, lateArgumentBytes});
+                        if (!source || !target) { return RHITestResult::fail("Invalid Late raster arguments readback range"); }
+                        CLASSIFY_REQUIRE(commands->copyBuffer(*source, *target));
+                    }
+                    auto restore = std::to_array(copies);
                     for (auto& barrier : restore) { std::swap(barrier.before, barrier.after); }
-                    if (auto commandResult = commands->synchronize({.buffers = {restore.data(), 3}}); !commandResult) { return RHITestResult::fail(std::string("synchronize failed: ") + render::resultToString(commandResult)); }
+                    CLASSIFY_REQUIRE(commands->synchronize({.buffers = {restore.data(), copyCount}}));
                     CLASSIFY_REQUIRE(commands->end());
                     CommandBuffer* list[] = {commands.get()};
                     CLASSIFY_REQUIRE(queue->submit({.commandBuffers = {list, 1}, .signalFence = fence.get()}));
@@ -450,7 +468,7 @@ public:
                     readback->invalidate();
                     const auto* mapped = static_cast<const uint32_t*>(readback->map());
                     if (!mapped) { return RHITestResult::fail("Cannot map classification output"); }
-                    std::vector<uint32_t> actual(mapped, mapped + (binBytes + recordBytes + 52 + 128) / 4);
+                    std::vector<uint32_t> actual(mapped, mapped + lateArgsOffset / sizeof(uint32_t) + lateArgumentWords);
                     readback->unmap();
                     // Validate the production GPU writer independently of the schedule
                     // comparison: the physical stride is 4 B, logical IDs are unchanged.
@@ -468,7 +486,23 @@ public:
                         }
                     }
                     if (schedule == 0) { reference = std::move(actual); continue; }
-                    bool equal = std::equal(reference.begin(), reference.begin() + 16, actual.begin());
+                    const uint32_t* counters = actual.data() + (binBytes + recordBytes + 36) / 4;
+                    const bool emptyCull = skipEmptyLate && !actual[14] && !(counters[0] || counters[1] || counters[2]);
+                    bool equal = std::equal(reference.begin(), reference.begin() + 9, actual.begin()) &&
+                        actual[9] == uint32_t(emptyCull) &&
+                        std::equal(reference.begin() + 10, reference.begin() + 16, actual.begin() + 10);
+                    if (skipEmptyLate) {
+                        const bool hasSoftware = reference[VisibilityHybridRasterizer::kSoftwareBin] != 0;
+                        const std::array<uint32_t, lateArgumentWords> expected = {
+                            hasSoftware ? (rasterizer.width() + 63u) / 64u : 0u, rasterizer.height(), 1u,
+                            3u, uint32_t(hasSoftware), 0u, 0u};
+                        if (!std::equal(expected.begin(), expected.end(), actual.begin() + lateArgsOffset / sizeof(uint32_t))) {
+                            return RHITestResult::fail("Late clear/merge arguments differ from software bin in case " +
+                                std::to_string(caseIndex) + " schedule " + std::to_string(schedule));
+                        }
+                        sawEmptyLateAfterSoftware |= sawLateSoftware && !hasSoftware;
+                        sawLateSoftware |= hasSoftware;
+                    }
                     equal &= std::equal(reference.begin() + candidateBase, reference.begin() + candidateBase + 2 * reference[12], actual.begin() + candidateBase);
                     equal &= std::equal(reference.begin() + retryBase, reference.begin() + retryBase + test.groups, actual.begin() + retryBase);
                     equal &= std::equal(reference.begin() + binBytes / 4, reference.begin() + (binBytes + recordBytes) / 4, actual.begin() + binBytes / 4);
@@ -479,7 +513,6 @@ public:
                             reference.begin() + 16 + bin * capacity + reference[bin], actual.begin() + 16 + bin * capacity);
                     }
                     const uint32_t* args = actual.data() + (binBytes + recordBytes) / 4;
-                    const uint32_t* counters = actual.data() + (binBytes + recordBytes + 36) / 4;
                     const uint32_t classifyCount = counters[0];
                     if (schedule == 1 && test.maxPixels != 0) {
                         p1Exact = classifyCount; p1Software = counters[1]; p1Hardware = counters[2];
@@ -550,6 +583,7 @@ public:
             }
             ++caseIndex;
         }
+        if (!sawEmptyLateAfterSoftware) { return RHITestResult::fail("Late clear/merge arguments did not cover nonempty to empty reuse"); }
         if (!sawFastSoftware || !sawFastHardware || !sawRetry || !sawLate || !sawSoftware || !sawHardware || !saw2D) { return RHITestResult::fail("Missing paths fastSW/HW,retry,late,SW,HW,2D=" + std::to_string(sawFastSoftware)+std::to_string(sawFastHardware)+std::to_string(sawRetry)+std::to_string(sawLate)+std::to_string(sawSoftware)+std::to_string(sawHardware)+std::to_string(saw2D)); }
         return RHITestResult::pass(std::to_string(std::size(cases)) + " early/late GPU cases comparing P1 and P0 cull/classify pairs against the independent reference; forced-HW queue exclusion and exact-to-HW accounting with cooperative raster decode, malformed headers/float3, metadata fast SW/HW and cull-only full HW: stable bins/IDs, HZB retry, clip boundaries, malformed payload, 1/8/32px, jitter, 2D survivors and empty reuse");
     }
