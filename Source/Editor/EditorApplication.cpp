@@ -87,6 +87,7 @@ bool environmentFlagEnabled(const char* name, bool defaultValue = false)
         std::string_view(value) != "FALSE";
 }
 
+constexpr const char* kImGuiLayoutFilename = "imgui.ini";
 constexpr const char* kDefaultImGuiIni = R"ini([Window][Viewport]
 Pos=0,28
 Size=1588,794
@@ -1572,19 +1573,14 @@ bool isMarkedRenderGraphOutput(const render::RenderGraph& graph, std::string_vie
     return false;
 }
 
-void loadDefaultImGuiLayoutIfMissing()
+void loadImGuiLayout()
 {
-    ImGuiIO& io = ImGui::GetIO();
-    if (io.IniFilename == nullptr || io.IniFilename[0] == '\0') {
-        return;
-    }
-
     std::error_code error;
-    if (std::filesystem::exists(io.IniFilename, error)) {
-        return;
+    if (std::filesystem::exists(kImGuiLayoutFilename, error)) {
+        ImGui::LoadIniSettingsFromDisk(kImGuiLayoutFilename);
+    } else {
+        ImGui::LoadIniSettingsFromMemory(kDefaultImGuiIni, std::strlen(kDefaultImGuiIni));
     }
-
-    ImGui::LoadIniSettingsFromMemory(kDefaultImGuiIni, std::strlen(kDefaultImGuiIni));
 }
 
 render::RenderGraphNode* findRenderGraphNodeForOutput(
@@ -2886,9 +2882,9 @@ bool EditorApplication::initialize()
         imguiContextCreated_ = true;
 
         ImGuiIO& io = ImGui::GetIO();
-        if (smokeTest_) {
-            io.IniFilename = nullptr;
-        }
+        io.IniFilename = nullptr;
+        imguiProfileEditable_ = !smokeTest_ &&
+            !std::getenv("METALLIC_FULL_ROAM_OUTPUT") && !std::getenv("METALLIC_CPU_JOB_BENCH_OUTPUT");
 
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
@@ -2900,11 +2896,8 @@ bool EditorApplication::initialize()
         }
         io.ConfigDpiScaleFonts = true;
         io.ConfigDpiScaleViewports = true;
-        loadDefaultImGuiLayoutIfMissing();
-        if ((std::getenv("METALLIC_FULL_ROAM_OUTPUT") || std::getenv("METALLIC_CPU_JOB_BENCH_OUTPUT")) && io.IniFilename) {
-            // CLI captures reuse the saved layout but never overwrite the user's layout.
-            ImGui::LoadIniSettingsFromDisk(io.IniFilename);
-            io.IniFilename = nullptr;
+        if (!smokeTest_) {
+            loadImGuiLayout();
         }
 
         applyNvproImGuiStyle();
@@ -3791,6 +3784,12 @@ void EditorApplication::drawDockspace()
         }
 
         if (ImGui::BeginMenu("Window")) {
+            ImGuiIO& io = ImGui::GetIO();
+            if (ImGui::MenuItem("Edit Profile", nullptr, io.IniFilename != nullptr, imguiProfileEditable_)) {
+                io.IniFilename = io.IniFilename ? nullptr : kImGuiLayoutFilename;
+            }
+            ImGui::SetItemTooltip("Save the window and docking layout to imgui.ini while enabled.");
+            ImGui::Separator();
             ImGui::MenuItem("Material Graph", nullptr, &materialGraphEditor_.open);
             if (ImGui::MenuItem("Open Render Graph Editor")) {
                 renderGraphEditorOpen_ = true;
