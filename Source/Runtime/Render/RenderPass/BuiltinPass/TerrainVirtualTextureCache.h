@@ -1,5 +1,7 @@
 #pragma once
 
+#include "TerrainVirtualTextureResidency.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Scene/TerrainHeightField.h"
 
@@ -9,21 +11,38 @@
 
 namespace metallic::render::builtin_pass {
 
-// The first prototype pre-fills the virtual pages covering the Daylight canyon camera.
-// Other pages keep the live material path. Use the same layout in TerrainVirtualTexture.slang.
 struct TerrainVirtualTextureCache {
     static constexpr uint32_t kVirtualPages = 32;
     static constexpr uint32_t kSlotSize = 136;
-    static constexpr uint32_t kFirstPageX = 11;
-    static constexpr uint32_t kFirstPageZ = 10;
     static constexpr uint32_t kAtlasColumns = 11;
     static constexpr uint32_t kAtlasRows = 15;
     static constexpr uint32_t kPageCount = kAtlasColumns * kAtlasRows;
     static constexpr uint32_t kAtlasWidth = kAtlasColumns * kSlotSize;
     static constexpr uint32_t kAtlasHeight = kAtlasRows * kSlotSize;
+    static constexpr uint32_t kHeaderWords = 12;
+    static constexpr uint32_t kVirtualPageCount = TerrainVirtualTextureResidency::kVirtualPageCount;
+    static constexpr uint32_t kPageBudget = TerrainVirtualTextureResidency::kDefaultPageBudget;
+    static constexpr uint32_t kFeedbackBytes = kVirtualPageCount * sizeof(uint32_t);
     static_assert(kSlotSize % 4 == 0);
+    static_assert(kVirtualPages * kVirtualPages == kVirtualPageCount);
+    static_assert(kPageCount == TerrainVirtualTextureResidency::kPhysicalSlotCount);
 
-    std::unique_ptr<Buffer> table;
+    struct FeedbackSlot {
+        std::unique_ptr<Buffer> readback;
+        GPUCompletionPoint completion;
+        std::shared_ptr<SubmissionTransaction> submission;
+        uint64_t frame = 0;
+    };
+
+    // Each submitted table is immutable until all its consuming commands retire.
+    std::shared_ptr<Buffer> table;
+    std::array<uint32_t, kHeaderWords> tableHeader{};
+    TerrainVirtualTextureResidency residency;
+    std::unique_ptr<Buffer> zeroFeedback;
+    std::unique_ptr<Buffer> feedback;
+    std::array<FeedbackSlot, 4> feedbackSlots;
+    std::array<uint32_t, kVirtualPageCount> demand{};
+    uint64_t lastFeedbackFrame = 0;
     std::unique_ptr<Buffer> heightfield;
     std::unique_ptr<Texture> color;
     std::unique_ptr<Texture> normalRoughness;
@@ -33,7 +52,57 @@ struct TerrainVirtualTextureCache {
     uint64_t materialRevision = 0;
     uint64_t textureRevision = 0;
     bool initialized = false;
+
+    Result<> collectFeedback()
+    {
+        for (auto& slot : feedbackSlots) {
+            if (!slot.submission) { continue; }
+            if (slot.completion.isCancelled() || slot.submission->cancelled()) {
+                slot.submission.reset();
+                slot.completion = {};
+                continue;
+            }
+            if (!slot.submission->resolved() || !slot.completion.isComplete()) { continue; }
+            if (slot.frame >= lastFeedbackFrame) {
+                slot.readback->invalidate();
+                const auto* words = slot.readback->map();
+                if (!words) { return makeError(Error::Failure); }
+                std::memcpy(demand.data(), words, kFeedbackBytes);
+                slot.readback->unmap();
+                lastFeedbackFrame = slot.frame;
+            }
+            slot.submission.reset();
+            slot.completion = {};
+        }
+        return {};
+    }
 };
+
+inline Result<std::shared_ptr<Buffer>> makeTerrainVirtualTextureTable(Device& device,
+    const TerrainVirtualTextureCache& cache, const TerrainVirtualTextureUpdate& update)
+{
+    using Cache = TerrainVirtualTextureCache;
+    // Keep the header, virtual-to-slot map and the current producer batch at
+    // fixed offsets shared with TerrainVirtualTexture.slang.
+    std::array<uint32_t, Cache::kHeaderWords + Cache::kVirtualPageCount + 2 * Cache::kPageBudget> words{};
+    std::ranges::copy(cache.tableHeader, words.begin());
+    std::ranges::copy(update.residency.virtualToSlot, words.begin() + Cache::kHeaderWords);
+    for (uint32_t i = 0; i < update.writeCount; ++i) {
+        const auto& write = update.writes[i];
+        const auto index = Cache::kHeaderWords + Cache::kVirtualPageCount + i * 2;
+        words[index] = write.virtualPage;
+        words[index + 1] = write.physicalSlot;
+    }
+    auto buffer = device.createBuffer({.size = sizeof(words), .usage = BufferUsageBits::Storage,
+        .memoryLocation = MemoryLocation::HostUpload});
+    if (!buffer) { return makeError(buffer.error()); }
+    auto* mapped = (*buffer)->map();
+    if (!mapped) { return makeError(Error::Failure); }
+    std::memcpy(mapped, words.data(), sizeof(words));
+    (*buffer)->flush();
+    (*buffer)->unmap();
+    return std::shared_ptr<Buffer>(std::move(*buffer));
+}
 
 inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::TerrainHeightField& heightfield,
     uint32_t sourceMaterial, bool compressed, TerrainVirtualTextureCache& cache)
@@ -43,30 +112,36 @@ inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::Ter
     const auto zs = heightfield.zCoordinates();
     const auto heights = heightfield.heights();
     const auto normals = heightfield.normals();
-    std::array<uint32_t, 12 + Cache::kVirtualPages * Cache::kVirtualPages + Cache::kPageCount> table{
+    cache.tableHeader = {
         Cache::kVirtualPages, Cache::kAtlasColumns, uint32_t(compressed), sourceMaterial,
         uint32_t(xs.size()), uint32_t(zs.size()), std::bit_cast<uint32_t>(xs.front()),
         std::bit_cast<uint32_t>(zs.front()), std::bit_cast<uint32_t>(xs.back() - xs.front()),
         std::bit_cast<uint32_t>(zs.back() - zs.front()), 0, 0,
     };
-    for (uint32_t z = 0; z < Cache::kAtlasRows; ++z) {
-        for (uint32_t x = 0; x < Cache::kAtlasColumns; ++x) {
-            const uint32_t slot = z * Cache::kAtlasColumns + x;
-            const uint32_t virtualPage = (z + Cache::kFirstPageZ) * Cache::kVirtualPages + x + Cache::kFirstPageX;
-            table[12 + virtualPage] = slot + 1;
-            table[12 + Cache::kVirtualPages * Cache::kVirtualPages + slot] = virtualPage;
-        }
-    }
+    auto table = makeTerrainVirtualTextureTable(device, cache, {});
+    if (!table) { return makeError(table.error()); }
+    cache.table = std::move(*table);
 
-    auto tableBuffer = device.createBuffer({.size = sizeof(table), .usage = BufferUsageBits::Storage,
+    auto zero = device.createBuffer({.size = Cache::kFeedbackBytes, .usage = BufferUsageBits::TransferSource,
         .memoryLocation = MemoryLocation::HostUpload});
-    if (!tableBuffer) { return makeError(tableBuffer.error()); }
-    auto* tableData = (*tableBuffer)->map();
-    if (!tableData) { return makeError(Error::Failure); }
-    std::memcpy(tableData, table.data(), sizeof(table));
-    (*tableBuffer)->flush({0, sizeof(table)});
-    (*tableBuffer)->unmap();
-    cache.table = std::move(*tableBuffer);
+    if (!zero) { return makeError(zero.error()); }
+    auto* zeroData = (*zero)->map();
+    if (!zeroData) { return makeError(Error::Failure); }
+    std::memset(zeroData, 0, Cache::kFeedbackBytes);
+    (*zero)->flush();
+    (*zero)->unmap();
+    cache.zeroFeedback = std::move(*zero);
+
+    auto feedback = device.createBuffer({.size = Cache::kFeedbackBytes,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination | BufferUsageBits::TransferSource});
+    if (!feedback) { return makeError(feedback.error()); }
+    cache.feedback = std::move(*feedback);
+    for (auto& slot : cache.feedbackSlots) {
+        auto readback = device.createBuffer({.size = Cache::kFeedbackBytes, .usage = BufferUsageBits::TransferDestination,
+            .memoryLocation = MemoryLocation::HostReadback});
+        if (!readback) { return makeError(readback.error()); }
+        slot.readback = std::move(*readback);
+    }
 
     const uint64_t heightBytes = heights.size() * sizeof(std::array<float, 4>);
     auto heightBuffer = device.createBuffer({.size = heightBytes, .structureStride = 16,

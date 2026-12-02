@@ -706,7 +706,8 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
             float4 normalRoughness;
             if (hit.frontFace && hit.geometryNormal.y > 0.0f && usesDeterministicMaterialFiltering(push) &&
-                Metallic.TerrainVT::sampleTerrainVirtualTexture(hit.texcoord, terrain.baseColor, normalRoughness)) {
+                Metallic.TerrainVT::sampleTerrainVirtualTexture(hit.texcoord, rasterPixel, push.sampleFrame,
+                    terrain.baseColor, normalRoughness)) {
                 terrain.normalTS = Metallic.SceneSurface::safeNormalize(normalRoughness.xyz, float3(0.0f, 0.0f, 1.0f));
                 terrain.roughness = normalRoughness.w;
                 terrain.enabled = true;

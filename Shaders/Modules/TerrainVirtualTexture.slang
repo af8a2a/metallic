@@ -51,7 +51,21 @@ float4 decodeTerrainVTNormalRoughness(float4 packed)
     return float4(normalXY, normalZ, packed.y);
 }
 
-public bool sampleTerrainVirtualTexture(float2 uv, out float3 baseColor, out float4 normalRoughness)
+void recordTerrainVTFeedback(uint virtualIndex, uint2 pixel, uint sampleFrame)
+{
+    // Rotate the sampled pixel in each 4x4 group so thin visible pages can request a slot.
+    uint phase = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
+    if (phase != (sampleFrame & 15u)) { return; }
+
+    let feedbackHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWByteAddressBuffer>>(
+        kSceneTerrainVTFeedbackOffset);
+    if (feedbackHandle.index != 0xffffffffu) {
+        resolveUniform(feedbackHandle).InterlockedAdd(virtualIndex * sizeof(uint), 1u);
+    }
+}
+
+public bool sampleTerrainVirtualTexture(float2 uv, uint2 pixel, uint sampleFrame,
+    out float3 baseColor, out float4 normalRoughness)
 {
     baseColor = float3(0.0f);
     normalRoughness = float4(0.0f);
@@ -65,6 +79,7 @@ public bool sampleTerrainVirtualTexture(float2 uv, out float3 baseColor, out flo
     float2 virtualPosition = uv * float(layout.x);
     uint2 page = min(uint2(virtualPosition), uint2(layout.x - 1u));
     uint virtualIndex = page.y * layout.x + page.x;
+    recordTerrainVTFeedback(virtualIndex, pixel, sampleFrame);
     uint slot = table.Load((kTerrainVTHeaderWords + virtualIndex) * sizeof(uint));
     if (slot == 0u) { return false; }
 

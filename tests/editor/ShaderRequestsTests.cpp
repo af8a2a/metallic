@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/NamedResourceParameters.h"
 #include "Runtime/Render/Core/ShaderResourceABI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/TerrainVirtualTextureResidency.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Tools/MaterialShaderWarmupRequests.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
@@ -1978,9 +1979,74 @@ TEST(ShaderRequests, DeferredStochasticFilteringCompileTimeMacroFollowsMaterialS
     }
 }
 
+TEST(TerrainVirtualTextureResidency, FillsRequestedPagesWithinBudget)
+{
+    using namespace metallic::render::builtin_pass;
+    const TerrainVirtualTextureResidency empty;
+    std::array<uint32_t, TerrainVirtualTextureResidency::kVirtualPageCount> demand{};
+    const std::array requested{300u, 250u, 1023u, 41u, 44u, 103u};
+    for (uint32_t i = 0; i < requested.size(); ++i) { demand[requested[i]] = 6u - i; }
+
+    const auto first = planTerrainVirtualTextureUpdate(empty, demand, TerrainVirtualTextureResidency::kDefaultPageBudget);
+    ASSERT_EQ(first.writeCount, 4u);
+    for (uint32_t slot = 0; slot < first.writeCount; ++slot) {
+        EXPECT_EQ(first.writes[slot].virtualPage, requested[slot]);
+        EXPECT_EQ(first.writes[slot].physicalSlot, slot);
+        EXPECT_EQ(first.residency.virtualToSlot[requested[slot]], slot + 1);
+        EXPECT_EQ(empty.virtualToSlot[requested[slot]], 0u);
+    }
+    EXPECT_EQ(first.residency.virtualToSlot[44], 0u);
+    EXPECT_EQ(first.residency.virtualToSlot[103], 0u);
+    const auto paused = planTerrainVirtualTextureUpdate(first.residency, demand, 0);
+    EXPECT_EQ(paused.writeCount, 0u);
+    EXPECT_EQ(paused.residency.virtualToSlot, first.residency.virtualToSlot);
+
+    const auto second = planTerrainVirtualTextureUpdate(first.residency, demand, 4);
+    EXPECT_EQ(second.writeCount, 2u);
+    EXPECT_EQ(second.residency.virtualToSlot[44], 5u);
+    EXPECT_EQ(second.residency.virtualToSlot[103], 6u);
+    EXPECT_EQ(planTerrainVirtualTextureUpdate(second.residency, demand, 4).writeCount, 0u);
+    demand.fill(0);
+    const auto quiet = planTerrainVirtualTextureUpdate(second.residency, demand, 4);
+    EXPECT_EQ(quiet.writeCount, 0u);
+    EXPECT_EQ(quiet.residency.virtualToSlot, second.residency.virtualToSlot);
+}
+
+TEST(TerrainVirtualTextureResidency, KeepsEqualDemandResidentsAndReusesUnrequestedSlots)
+{
+    using namespace metallic::render::builtin_pass;
+    constexpr uint32_t capacity = TerrainVirtualTextureResidency::kPhysicalSlotCount;
+    std::array<uint32_t, TerrainVirtualTextureResidency::kVirtualPageCount> demand{};
+    std::fill_n(demand.begin() + 64, capacity, 7u);
+    const auto full = planTerrainVirtualTextureUpdate({}, demand, capacity);
+    ASSERT_EQ(full.writeCount, capacity);
+
+    demand[0] = 7;
+    const auto tied = planTerrainVirtualTextureUpdate(full.residency, demand, 4);
+    EXPECT_EQ(tied.writeCount, 0u);
+    EXPECT_EQ(tied.residency.virtualToSlot, full.residency.virtualToSlot);
+
+    demand[403] = 9;
+    demand[68] = 0;
+    demand[64] = 1;
+    const auto first = planTerrainVirtualTextureUpdate(full.residency, demand, 1);
+    ASSERT_EQ(first.writeCount, 1u);
+    EXPECT_EQ(first.writes[0].virtualPage, 403u);
+    EXPECT_EQ(first.writes[0].physicalSlot, 4u);
+    EXPECT_EQ(first.residency.virtualToSlot[68], 0u);
+    EXPECT_EQ(first.residency.virtualToSlot[403], 5u);
+    EXPECT_EQ(full.residency.virtualToSlot[68], 5u);
+    const auto second = planTerrainVirtualTextureUpdate(first.residency, demand, 1);
+    ASSERT_EQ(second.writeCount, 1u);
+    EXPECT_EQ(second.writes[0].virtualPage, 0u);
+    EXPECT_EQ(second.writes[0].physicalSlot, 0u);
+    EXPECT_EQ(second.residency.virtualToSlot[64], 0u);
+    EXPECT_EQ(planTerrainVirtualTextureUpdate(second.residency, demand, 4).writeCount, 0u);
+}
+
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
 {
-    static_assert(sizeof(SceneRealtimeResourceParameters) == 496);
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 504);
     static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
@@ -1990,6 +2056,7 @@ TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderReq
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite) == 484);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorBlocks) == 488);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 496);
 
     const SceneShaderOptions base;
     auto vt = base;

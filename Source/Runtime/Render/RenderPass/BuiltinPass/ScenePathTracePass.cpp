@@ -482,8 +482,9 @@ public:
 
     QueueType queueType() const override
     {
-        // The face table refers to the producer's graphics-queue VSM cache allocations.
-        return visibilityDeferred_ && boolProperty(properties(), "directionalAtmosphereShadows", false)
+        // The VSM face table and terrain atlas share graphics-queue backing across frames.
+        return visibilityDeferred_ && (usesTerrainVirtualTexture() ||
+            boolProperty(properties(), "directionalAtmosphereShadows", false))
             ? QueueType::Graphics : ComputePass::queueType();
     }
 
@@ -494,8 +495,9 @@ public:
 
     bool supportsExternalFrameOverlap() const override
     {
-        // The graph's self-submit path waits on its preceding GPU execution.
-        return supportsFrameOverlap() && !aerialCacheInitializedAllocation_;
+        // The atlas residency and initial layout are published at queue acceptance.
+        // The self-submit path accepts each execution before recording the next one.
+        return supportsFrameOverlap() && !aerialCacheInitializedAllocation_ && !usesTerrainVirtualTexture();
     }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
@@ -661,6 +663,11 @@ public:
                 auto stochasticTextureFiltering = runtimeBoolSetting("stochasticTextureFiltering", "Stochastic Texture Filtering", false, true);
                 stochasticTextureFiltering.rebuildGraph = true;
                 settings.push_back(stochasticTextureFiltering);
+                if (usesTerrainVirtualTexture()) {
+                    constexpr auto budget = TerrainVirtualTextureCache::kPageBudget;
+                    settings.push_back(runtimeIntSetting("terrainVTPageBudget", "Terrain VT Pages per Frame",
+                        budget, 0, budget));
+                }
                 settings.push_back(runtimeEnumSetting("debugView", "Surface Debug", "final",
                     {{"Final", "final"}, {"Base Color", "baseColor"}, {"Roughness", "roughness"},
                         {"Geometry Normal", "geometryNormal"}, {"Shading Normal", "shadingNormal"},
@@ -1238,6 +1245,8 @@ public:
                 .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughness),
                 .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTFeedback),
+                .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
             if (auto result = compileTerrainVirtualTextureBake(log); !result) { return result; }
         }
         baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .kind = ComputeResourceBindingKind::StorageBuffer});
@@ -2473,7 +2482,7 @@ public:
                 {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
             std::array<RenderGraphStageUse, 3> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
             size_t aerialUseCount = 1;
-            std::array<RenderGraphStage, 6> stages{};
+            std::array<RenderGraphStage, 8> stages{};
             size_t stageCount = 0;
             std::vector<ComputeDispatchBinding> bakeBindings;
             const bool compressTerrain = compiledTerrainVirtualTextureCompression_;
@@ -2494,22 +2503,44 @@ public:
                 RenderGraphStageUse{"terrainVTColor", Access::TextureTransferWrite},
                 RenderGraphStageUse{"terrainVTNormalRoughness", Access::TextureTransferWrite},
             };
-            std::shared_ptr<TerrainVirtualTextureCache> terrainVT;
+            constexpr std::array terrainFeedbackResetUses{
+                RenderGraphStageUse{"terrainVTFeedbackZero", Access::BufferTransferRead},
+                RenderGraphStageUse{"terrainVTFeedback", Access::BufferTransferWrite},
+            };
+            constexpr std::array terrainFeedbackCopyUses{
+                RenderGraphStageUse{"terrainVTFeedback", Access::BufferTransferRead},
+                RenderGraphStageUse{"terrainVTFeedbackReadback", Access::BufferTransferWrite},
+            };
+            using TerrainCache = TerrainVirtualTextureCache;
+            std::shared_ptr<TerrainCache> terrainVT;
+            std::shared_ptr<Buffer> terrainTable;
+            std::optional<TerrainVirtualTextureUpdate> terrainUpdate;
+            TerrainCache::FeedbackSlot* terrainFeedbackSlot = nullptr;
+            RenderFrameContext* terrainFeedbackFrame = nullptr;
+            BufferSlice terrainFeedbackZero, terrainFeedbackGPU, terrainFeedbackReadback;
             if (compiledTerrainVirtualTexture_ && sceneResources_.textureUploadsReady()) {
                 auto acquired = acquireTerrainVirtualTexture(*lightScene, push);
                 if (!acquired) { return makeError(acquired.error()); }
                 terrainVT = *acquired;
             }
             if (terrainVT) {
-                const bool bake = !terrainVT->initialized;
-                for (auto* buffer : {terrainVT->table.get(), terrainVT->heightfield.get()}) {
-                    if (buffer == terrainVT->heightfield.get() && !bake) { continue; }
-                    const auto name = buffer == terrainVT->table.get() ? "terrainVTTable" : "terrainVTHeightfield";
-                    auto slice = buffer->slice();
-                    if (!slice) { return makeError(slice.error()); }
-                    resources.buffers.push_back({name, *slice, Access::BufferShaderRead});
+                result = terrainVT->collectFeedback();
+                if (!result) { return result; }
+                const uint32_t pageBudget = uintProperty(context.properties(), "terrainVTPageBudget",
+                    TerrainCache::kPageBudget, 0, TerrainCache::kPageBudget);
+                terrainUpdate = planTerrainVirtualTextureUpdate(terrainVT->residency, terrainVT->demand, pageBudget);
+                const bool bake = terrainUpdate->writeCount != 0;
+                terrainTable = terrainVT->table;
+                if (bake) {
+                    auto table = makeTerrainVirtualTextureTable(*device_, *terrainVT, *terrainUpdate);
+                    if (!table) { return makeError(table.error()); }
+                    terrainTable = std::move(*table);
+                    result = importBuffer(resources, "terrainVTHeightfield", terrainVT->heightfield.get());
+                    if (!result) { return result; }
                 }
-                const auto initial = bake ? ResourceState::Undefined : ResourceState::ShaderRead;
+                result = importBuffer(resources, "terrainVTTable", terrainTable.get());
+                if (!result) { return result; }
+                const auto initial = terrainVT->initialized ? ResourceState::ShaderRead : ResourceState::Undefined;
                 resources.textures.push_back({"terrainVTColor", terrainVT->color.get(), terrainVT->colorView.get(),
                     initial, ResourceState::ShaderRead});
                 resources.textures.push_back({"terrainVTNormalRoughness", terrainVT->normalRoughness.get(),
@@ -2518,14 +2549,39 @@ public:
                 resources.uses.push_back({"terrainVTColor", Access::TextureSampleRead});
                 resources.uses.push_back({"terrainVTNormalRoughness", Access::TextureSampleRead});
                 bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTTable),
-                    .buffer = terrainVT->table.get()});
+                    .buffer = terrainTable.get()});
+                if (pageBudget != 0) {
+                    terrainFeedbackFrame = RenderFrameContext::from(context.commandBuffer());
+                    const auto slot = std::ranges::find_if(terrainVT->feedbackSlots,
+                        [](const auto& candidate) { return !candidate.submission; });
+                    if (terrainFeedbackFrame && slot != terrainVT->feedbackSlots.end()) {
+                        terrainFeedbackSlot = &*slot;
+                        auto zero = terrainVT->zeroFeedback->slice();
+                        auto feedback = terrainVT->feedback->slice();
+                        auto readback = slot->readback->slice();
+                        if (!zero) { return makeError(zero.error()); }
+                        if (!feedback) { return makeError(feedback.error()); }
+                        if (!readback) { return makeError(readback.error()); }
+                        terrainFeedbackZero = *zero;
+                        terrainFeedbackGPU = *feedback;
+                        terrainFeedbackReadback = *readback;
+                        resources.buffers.push_back({"terrainVTFeedbackZero", *zero, Access::BufferTransferRead});
+                        resources.buffers.push_back({"terrainVTFeedback", *feedback, Access::BufferStorageWrite});
+                        resources.buffers.push_back({"terrainVTFeedbackReadback", *readback, Access::BufferTransferWrite});
+                        resources.uses.push_back({"terrainVTFeedback", Access::BufferStorageReadWrite});
+                        bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTFeedback),
+                            .buffer = terrainVT->feedback.get()});
+                        stages[stageCount++] = {"Terrain VT feedback reset", terrainFeedbackResetUses, [&](CommandBuffer& commands) {
+                            return commands.copyBuffer(terrainFeedbackZero, terrainFeedbackGPU);
+                        }, RenderGraphPassKind::Unsafe};
+                    }
+                }
                 if (bake) {
                     bakeBindings = {
                         {.binding = METALLIC_DATA_MEMBER(SceneRealtimeResourceParameters, terrainVTHeightfield),
                             .buffer = terrainVT->heightfield.get()},
                     };
                     if (compressTerrain) {
-                        using Cache = TerrainVirtualTextureCache;
                         constexpr std::array formats{Format::BC1Unorm, Format::BC3Unorm};
                         constexpr std::array blockMembers{
                             METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTColorBlocks),
@@ -2533,7 +2589,7 @@ public:
                         };
                         for (size_t layer = 0; layer < formats.size(); ++layer) {
                             auto buffer = device_->createBuffer({
-                                .size = bcMipBytes(formats[layer], Cache::kAtlasWidth, Cache::kAtlasHeight),
+                                .size = bcMipBytes(formats[layer], TerrainCache::kSlotSize, TerrainCache::kSlotSize) * terrainUpdate->writeCount,
                                 .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
                             });
                             if (!buffer) { return makeError(buffer.error()); }
@@ -2559,7 +2615,7 @@ public:
                         assert(entry != bindings.end());
                         bakeBindings.push_back(*entry);
                     }
-                    stages[stageCount++] = {"Terrain VT prefill", terrainBakeUses, [&](CommandBuffer& commands) {
+                    stages[stageCount++] = {"Terrain VT page update", terrainBakeUses, [&](CommandBuffer& commands) {
                         auto bakePush = push;
                         bakePush.textureFeedbackEnabled = 0;
                         return dispatchResources(terrainVTBakeKernel_, terrainVTBakeEncoder_, {
@@ -2567,17 +2623,25 @@ public:
                             .pushData = &bakePush, .pushDataSize = sizeof(bakePush),
                             .groupCountX = TerrainVirtualTextureCache::kSlotSize / 8,
                             .groupCountY = TerrainVirtualTextureCache::kSlotSize / 8,
-                            .groupCountZ = TerrainVirtualTextureCache::kPageCount, .profiler = profiler,
+                            .groupCountZ = terrainUpdate->writeCount, .profiler = profiler,
                         });
                     }};
                     if (compressTerrain) {
                         stages[stageCount++] = {"Upload terrain VT blocks", terrainUploadUses, [&](CommandBuffer& commands) -> Result<> {
-                            using Cache = TerrainVirtualTextureCache;
                             const std::array textures{terrainVT->color.get(), terrainVT->normalRoughness.get()};
                             for (size_t layer = 0; layer < textures.size(); ++layer) {
-                                auto copied = commands.copyBufferToTexture({.texture = textures[layer],
-                                    .buffer = terrainBlockSlices[layer], .width = Cache::kAtlasWidth, .height = Cache::kAtlasHeight});
-                                if (!copied) { return copied; }
+                                const uint64_t pageBytes = bcMipBytes(textures[layer]->desc().format,
+                                    TerrainCache::kSlotSize, TerrainCache::kSlotSize);
+                                for (uint32_t i = 0; i < terrainUpdate->writeCount; ++i) {
+                                    const uint32_t slot = terrainUpdate->writes[i].physicalSlot;
+                                    auto blocks = terrainBlockSlices[layer].subslice({i * pageBytes, pageBytes});
+                                    if (!blocks) { return makeError(blocks.error()); }
+                                    auto copied = commands.copyBufferToTexture({.texture = textures[layer], .buffer = *blocks,
+                                        .textureOffsetX = int32_t((slot % TerrainCache::kAtlasColumns) * TerrainCache::kSlotSize),
+                                        .textureOffsetY = int32_t((slot / TerrainCache::kAtlasColumns) * TerrainCache::kSlotSize),
+                                        .width = TerrainCache::kSlotSize, .height = TerrainCache::kSlotSize});
+                                    if (!copied) { return copied; }
+                                }
                             }
                             return {};
                         }, RenderGraphPassKind::Unsafe};
@@ -2674,13 +2738,43 @@ public:
                         .profiler = profiler,
                     });
                 }, compiledRayPipeline_ ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
+            if (terrainFeedbackSlot) {
+                stages[stageCount++] = {"Terrain VT feedback readback", terrainFeedbackCopyUses, [&](CommandBuffer& commands) -> Result<> {
+                    auto copied = commands.copyBuffer(terrainFeedbackGPU, terrainFeedbackReadback);
+                    if (!copied) { return copied; }
+                    const BufferBarrierDesc hostReady{.buffer = terrainFeedbackSlot->readback.get(),
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                    return commands.synchronize({.buffers = {&hostReady, 1}});
+                }, RenderGraphPassKind::Unsafe};
+            }
             result = context.executeStages(std::span(stages).first(stageCount),
                 resources.buffers, resources.textures);
             if (!result) { return result; }
-            if (terrainVT && !terrainVT->initialized) {
-                result = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
-                    [terrainVT]() { terrainVT->initialized = true; }, [] {}));
+            std::function<void()> publishTerrain;
+            if (terrainVT && (!terrainVT->initialized || terrainUpdate->writeCount != 0)) {
+                if (spdlog::should_log(spdlog::level::debug)) {
+                    const auto resident = std::ranges::count_if(terrainUpdate->residency.virtualToSlot,
+                        [](uint32_t slot) { return slot != 0; });
+                    const auto requested = std::ranges::count_if(terrainVT->demand, [](uint32_t count) { return count != 0; });
+                    spdlog::debug("[Terrain VT] frame={} feedbackFrame={} updated={} resident={} requested={}",
+                        context.frameIndex(), terrainVT->lastFeedbackFrame, terrainUpdate->writeCount, resident, requested);
+                }
+                publishTerrain = [terrainVT, table = std::move(terrainTable), residency = terrainUpdate->residency]() {
+                    terrainVT->table = table;
+                    terrainVT->residency = residency;
+                    terrainVT->initialized = true;
+                };
+            }
+            if (publishTerrain || terrainFeedbackSlot) {
+                auto submission = std::make_shared<SubmissionTransaction>(std::move(publishTerrain), nullptr);
+                result = context.commandBuffer().addSubmissionTransaction(submission);
                 if (!result) { return result; }
+                if (terrainFeedbackSlot) {
+                    terrainFeedbackSlot->completion = terrainFeedbackFrame->completion();
+                    terrainFeedbackSlot->frame = context.frameIndex();
+                    terrainFeedbackSlot->submission = std::move(submission);
+                }
             }
             if (initializeAerialCache) {
                 // Only an accepted submission can initialize this backing.
@@ -2744,7 +2838,7 @@ private:
         }
         terrainVT_.reset();
         return initializeResourceKernel(*device_, ResourceComputeKernelDesc{.spirv = shader->spirv,
-            .pushConstantSize = sizeof(ScenePathTracePush), .bindings = bindings, .debugName = "Terrain VT prefill",
+            .pushConstantSize = sizeof(ScenePathTracePush), .bindings = bindings, .debugName = "Terrain VT page update",
             .requiresRayQuery = false, .resourceParameterSize = sizeof(SceneRealtimeResourceParameters)},
             terrainVTBakeKernel_, terrainVTBakeEncoder_, log);
     }
@@ -2785,8 +2879,9 @@ private:
         cache->textureRevision = sceneResources_.materialTexturePublicationRevision();
         terrainVTBitangentFlip_ = push.bitangentFlip;
         terrainVT_ = cache;
-        spdlog::info("[Terrain VT] Prepared {} pages for source material {} ({})", TerrainVirtualTextureCache::kPageCount,
-            materialIndex, compiledTerrainVirtualTextureCompression_ ? "BC1 + BC3" : "RGBA16F");
+        spdlog::info("[Terrain VT] Allocated {} physical slots for {} virtual pages, source material {} ({})",
+            TerrainVirtualTextureCache::kPageCount, TerrainVirtualTextureCache::kVirtualPageCount, materialIndex,
+            compiledTerrainVirtualTextureCompression_ ? "BC1 + BC3" : "RGBA16F");
         return cache;
     }
 

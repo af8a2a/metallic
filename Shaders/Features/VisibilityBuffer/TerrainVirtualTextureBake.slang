@@ -24,7 +24,7 @@ static const uint kTerrainVTBakeGroupSize = 8u;
 groupshared float3 terrainVTGroupColors[kTerrainVTBakeGroupSize * kTerrainVTBakeGroupSize];
 groupshared float3 terrainVTGroupNormalRoughness[kTerrainVTBakeGroupSize * kTerrainVTBakeGroupSize];
 
-void writeTerrainVTBlocks(uint2 localTexel, uint2 atlasTexel, uint atlasColumns, TerrainLayerSurfaceValues surface)
+void writeTerrainVTBlocks(uint2 localTexel, uint3 dispatchId, TerrainLayerSurfaceValues surface)
 {
     uint threadIndex = localTexel.y * kTerrainVTBakeGroupSize + localTexel.x;
     terrainVTGroupColors[threadIndex] = encodeTerrainVTBaseColor(surface.baseColor);
@@ -45,9 +45,10 @@ void writeTerrainVTBlocks(uint2 localTexel, uint2 atlasTexel, uint atlasColumns,
         alpha[index] = 1.0f;
     }
 
-    uint2 block = atlasTexel / kTerrainVTBlockTexels;
-    uint atlasBlocksPerRow = atlasColumns * (kTerrainVTPhysicalTexels / kTerrainVTBlockTexels);
-    uint blockIndex = block.y * atlasBlocksPerRow + block.x;
+    uint2 block = dispatchId.xy / kTerrainVTBlockTexels;
+    uint blocksPerRow = kTerrainVTPhysicalTexels / kTerrainVTBlockTexels;
+    // Each dispatch plane produces one tightly packed page for the atlas upload.
+    uint blockIndex = (dispatchId.z * blocksPerRow + block.y) * blocksPerRow + block.x;
     let colorBlocks = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWByteAddressBuffer>>(
         kSceneTerrainVTColorBlocksOffset));
     let normalRoughnessBlocks = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWByteAddressBuffer>>(
@@ -109,8 +110,9 @@ void terrainVirtualTextureBakeMain(uint3 dispatchId : SV_DispatchThreadID, uint3
     uint4 layout = table.Load4(0u);
     uint2 gridSize = table.Load2(4u * sizeof(uint));
     float4 bounds = asfloat(table.Load4(6u * sizeof(uint)));
-    uint virtualIndex = table.Load((kTerrainVTHeaderWords + layout.x * layout.x + dispatchId.z) * sizeof(uint));
-    uint2 page = terrainVTPageCoordinates(virtualIndex, layout.x);
+    uint updateOffset = kTerrainVTHeaderWords + layout.x * layout.x + 2u * dispatchId.z;
+    uint2 update = table.Load2(updateOffset * sizeof(uint));
+    uint2 page = terrainVTPageCoordinates(update.x, layout.x);
     float virtualTexels = float(layout.x * kTerrainVTPageTexels);
     float2 texel = float2(page * kTerrainVTPageTexels + dispatchId.xy) - float(kTerrainVTGutter) + 0.5f;
     float2 uv = saturate(texel / virtualTexels);
@@ -132,10 +134,10 @@ void terrainVirtualTextureBakeMain(uint3 dispatchId : SV_DispatchThreadID, uint3
     uint seed = 0u;
     let surface = evaluateTerrainLayerSurface(sceneMaterialBuffer(), material.terrainLayerOffset,
         hit, push, cone, kTerrainVTBakeDirection, footprint, source, seed);
-    uint2 atlasTexel = terrainVTPageCoordinates(dispatchId.z, layout.y) * kTerrainVTPhysicalTexels + dispatchId.xy;
 #if METALLIC_TERRAIN_VT_BC
-    writeTerrainVTBlocks(groupThreadId.xy, atlasTexel, layout.y, surface);
+    writeTerrainVTBlocks(groupThreadId.xy, dispatchId, surface);
 #else
+    uint2 atlasTexel = terrainVTPageCoordinates(update.y, layout.y) * kTerrainVTPhysicalTexels + dispatchId.xy;
     let colorAtlas = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float4>>>(
         kSceneTerrainVTColorWriteOffset));
     let normalRoughnessAtlas = resolveUniform(getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float4>>>(

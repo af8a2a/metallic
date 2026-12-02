@@ -338,6 +338,7 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_STORAGE(2D<float4>) terrainVTNormalRoughnessWrite;
     DR_PUBLIC DR_BUFFER terrainVTColorBlocks;
     DR_PUBLIC DR_BUFFER terrainVTNormalRoughnessBlocks;
+    DR_PUBLIC DR_BUFFER terrainVTFeedback;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -357,7 +358,8 @@ static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorWrite) == 
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessWrite) == 484);
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorBlocks) == 488);
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 496);
+static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 496);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 504);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -370,6 +372,7 @@ public static const uint kSceneTerrainVTColorWriteOffset = 480;
 public static const uint kSceneTerrainVTNormalRoughnessWriteOffset = 484;
 public static const uint kSceneTerrainVTColorBlocksOffset = 488;
 public static const uint kSceneTerrainVTNormalRoughnessBlocksOffset = 492;
+public static const uint kSceneTerrainVTFeedbackOffset = 496;
 #endif
 
 // Experimental primary-guide split extends the packet without changing the

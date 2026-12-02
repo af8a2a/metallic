@@ -362,11 +362,13 @@ python -B $runner report --output $out
     -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight-vt')
 ```
 
-Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成固定覆盖范围的 4K 地形材质缓存，在预热时填充纹理块。命中时采样缓存的底色、法线和粗糙度，覆盖范围外沿用实时地形材质求值。原型暂未接入运行时页请求和流式反馈。
+Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成材质页。4K 虚拟域使用固定的 32×32 页表和 11×15 物理槽位。页表初始为空，Deferred 每帧轮换采样每个 4×4 像素块中的一个像素，并记录访问的虚拟页。CPU 只消费已完成帧的反馈，按需求量优先生成页。图集满载时优先替换当前目标工作集之外的页。
+
+默认每帧最多生成 4 页。在 Deferred 运行时设置中用 `Terrain VT Pages per Frame` 将预算设为 0–4，设为 0 时暂停生成并保留已驻留页。生成和采样在同一图形队列排序，每批页表在提交成功后发布。命中采样缓存的底色、法线和粗糙度，缺页和越界像素沿用实时材质混合。
 
 #### Daylight 地形 VT 块压缩
 
-压缩样例复用 `-vt` 的 165 个材质页、4 texel 页边框和原生 1280×720 渲染设置。两张物理图集的纹理数据合计约 4.37 MiB，RGBA16F 版本为 46.57 MiB。这些数字按格式块大小计算。
+压缩样例复用 `-vt` 的页表、165 个物理槽位、4 texel 页边框和原生 1280×720 渲染设置。两张物理图集的纹理数据合计约 4.37 MiB，RGBA16F 版本为 46.57 MiB。这些数字按格式块大小计算。
 
 ```powershell
 .\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -ExecutablePath 'Source/LookDev.exe' `
@@ -375,4 +377,4 @@ Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成固定覆盖范围的 4K
 
 样例沿用 Unreal Engine 5.7.4 `BaseColor_Normal_Roughness` 的布局。底色转换到 sRGB 后写入 BC1 UNORM，采样滤波后再解码为线性底色。BC3 UNORM 的 RGB 分别存储打包后的法线 X、粗糙度和打包后的法线 Y，Alpha 为 1。采样从 XY 重建正 Z。[Unreal 通道打包](F:/UnrealEngine/Engine/Shaders/Private/VirtualTextureMaterial.usf:134) · [Unreal 块压缩](F:/UnrealEngine/Engine/Shaders/Private/VirtualTextureCompress.usf:201)
 
-Metallic 保留 Microsoft FastBlockCompress 的端点与索引运算和 MIT 许可。压缩输入来自 Metallic 的浮点材质求值和切线空间法线，省去 Unreal 的中间渲染目标量化。预填 compute shader 直接把 4×4 块写入 GPU 存储缓冲区，再由 Vulkan 复制到压缩图集。Unreal 对应的暂存路径使用整数图像和图像复制。[Microsoft FastBlockCompress](https://github.com/microsoft/Xbox-ATG-Samples/tree/main/XDKSamples/Graphics/FastBlockCompress)
+Metallic 保留 Microsoft FastBlockCompress 的端点与索引运算和 MIT 许可。压缩输入来自 Metallic 的浮点材质求值和切线空间法线，省去 Unreal 的中间渲染目标量化。更新 compute shader 把当前批次的 4×4 块写入 GPU 存储缓冲区，每页复制到对应物理槽位。Unreal 对应的暂存路径使用整数图像和图像复制。 [Microsoft FastBlockCompress](https://github.com/microsoft/Xbox-ATG-Samples/tree/main/XDKSamples/Graphics/FastBlockCompress)
