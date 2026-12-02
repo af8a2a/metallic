@@ -89,6 +89,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Subsystem/GPUSceneSubsystem.cpp
     Runtime/Render/Subsystem/RenderSubsystem.cpp
     Runtime/Render/Subsystem/RenderWorld.cpp
+    Runtime/Render/Subsystem/TerrainVirtualTextureSubsystem.cpp
     Runtime/Render/Core/RenderView.cpp
     Runtime/Render/Streamer/MeshletStreamCLAS.cpp
     Runtime/Render/Streamer/StreamCLASTessellation.cpp

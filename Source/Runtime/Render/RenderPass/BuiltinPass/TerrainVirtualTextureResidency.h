@@ -36,28 +36,38 @@ struct TerrainVirtualTextureUpdate {
     uint32_t writeCount = 0;
 };
 
-// The feedback packet contains one nonzero count per requested virtual page.
-inline std::optional<TerrainVirtualTextureUpdate> planTerrainVirtualTextureUpdate(
+namespace terrain_virtual_texture {
+
+inline bool terrainVirtualTextureHasMissingPages(
+    const TerrainVirtualTextureResidency& current,
+    std::span<const TerrainVirtualTextureDemand> demand)
+{
+    return std::ranges::any_of(demand, [&](const auto& request) {
+        return current.virtualToSlot[request.virtualPage] == 0;
+    });
+}
+
+struct TerrainVirtualTextureDemandOrder {
+    const TerrainVirtualTextureResidency& residency;
+
+    bool operator()(const TerrainVirtualTextureDemand& a, const TerrainVirtualTextureDemand& b) const
+    {
+        if (a.count != b.count) { return a.count > b.count; }
+        const bool aResident = residency.virtualToSlot[a.virtualPage] != 0;
+        const bool bResident = residency.virtualToSlot[b.virtualPage] != 0;
+        if (aResident != bResident) { return aResident; }
+        return a.virtualPage < b.virtualPage;
+    }
+};
+
+inline std::optional<TerrainVirtualTextureUpdate> planTerrainVirtualTextureSlots(
     const TerrainVirtualTextureResidency& current,
     std::span<const TerrainVirtualTextureDemand> demand,
+    std::span<const TerrainVirtualTextureDemand> desired,
     uint32_t budget)
 {
     using Residency = TerrainVirtualTextureResidency;
-    const auto resident = [&](uint32_t page) { return current.virtualToSlot[page] != 0; };
-    if (budget == 0 || std::ranges::all_of(demand, resident, &TerrainVirtualTextureDemand::virtualPage)) {
-        return std::nullopt;
-    }
-
-    std::array<TerrainVirtualTextureDemand, Residency::kVirtualPageCount> requested;
-    const auto ranked = std::span(requested).first(demand.size());
-    std::ranges::copy(demand, ranked.begin());
-    std::ranges::sort(ranked, [&](const TerrainVirtualTextureDemand& a, const TerrainVirtualTextureDemand& b) {
-        if (a.count != b.count) { return a.count > b.count; }
-        if (resident(a.virtualPage) != resident(b.virtualPage)) { return resident(a.virtualPage); }
-        return a.virtualPage < b.virtualPage;
-    });
-    const auto desired = ranked.first(std::min(ranked.size(), size_t(Residency::kPhysicalSlotCount)));
-    if (std::ranges::all_of(desired, resident, &TerrainVirtualTextureDemand::virtualPage)) { return std::nullopt; }
+    if (!terrainVirtualTextureHasMissingPages(current, desired)) { return std::nullopt; }
 
     std::bitset<Residency::kVirtualPageCount> keep;
     for (const auto& request : desired) { keep.set(request.virtualPage); }
@@ -87,7 +97,7 @@ inline std::optional<TerrainVirtualTextureUpdate> planTerrainVirtualTextureUpdat
     for (const auto& request : desired) {
         if (update.writeCount == budget) { break; }
         const uint32_t page = request.virtualPage;
-        if (resident(page)) { continue; }
+        if (current.virtualToSlot[page] != 0) { continue; }
         assert(update.writeCount < availableCount);
         const uint32_t slot = available[update.writeCount];
         if (const uint32_t owner = slotOwner[slot]) { update.residency.virtualToSlot[owner - 1] = 0; }
@@ -95,6 +105,27 @@ inline std::optional<TerrainVirtualTextureUpdate> planTerrainVirtualTextureUpdat
         update.writes[update.writeCount++] = {page, slot};
     }
     return update;
+}
+
+} // namespace terrain_virtual_texture
+
+// The feedback packet contains one nonzero count per requested virtual page.
+inline std::optional<TerrainVirtualTextureUpdate> planTerrainVirtualTextureUpdate(
+    const TerrainVirtualTextureResidency& current,
+    std::span<const TerrainVirtualTextureDemand> demand,
+    uint32_t budget)
+{
+    if (budget == 0 || !terrain_virtual_texture::terrainVirtualTextureHasMissingPages(current, demand)) {
+        return std::nullopt;
+    }
+
+    using Residency = TerrainVirtualTextureResidency;
+    std::array<TerrainVirtualTextureDemand, Residency::kVirtualPageCount> requested;
+    const auto ranked = std::span(requested).first(demand.size());
+    std::ranges::copy(demand, ranked.begin());
+    std::ranges::sort(ranked, terrain_virtual_texture::TerrainVirtualTextureDemandOrder{current});
+    return terrain_virtual_texture::planTerrainVirtualTextureSlots(current, demand,
+        ranked.first(std::min(ranked.size(), size_t(Residency::kPhysicalSlotCount))), budget);
 }
 
 } // namespace metallic::render::builtin_pass

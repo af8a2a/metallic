@@ -3,7 +3,7 @@
 #include "Runtime/Render/Core/NamedResourceParameters.h"
 #include "Runtime/Render/Core/ShaderResourceABI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
-#include "Runtime/Render/RenderPass/BuiltinPass/TerrainVirtualTextureResidency.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/TerrainVirtualTextureJobs.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Tools/MaterialShaderWarmupRequests.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
@@ -18,6 +18,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 
 using namespace metallic::render;
@@ -2063,6 +2064,76 @@ TEST(TerrainVirtualTextureResidency, AcceptsFullUnorderedFeedback)
     EXPECT_EQ(update->writes[1].virtualPage, pageCount - 1);
     EXPECT_EQ(update->writes[2].virtualPage, 1u);
     EXPECT_EQ(update->writes[3].virtualPage, 2u);
+}
+
+TEST(TerrainVirtualTextureJobs, UsesInlinePlanningWithoutWorkers)
+{
+    using namespace metallic::render::builtin_pass;
+    ASSERT_EQ(metallic::task::tryGetTaskSystem(), nullptr);
+    const std::array demand{
+        TerrainVirtualTextureDemand{17, 3},
+        TerrainVirtualTextureDemand{9, 8},
+    };
+    const auto noBudget = scheduleTerrainVirtualTexturePlan({}, demand, 0);
+    ASSERT_TRUE(noBudget);
+    EXPECT_FALSE(*noBudget);
+
+    auto job = scheduleTerrainVirtualTexturePlan({}, demand, 1);
+    ASSERT_TRUE(job && *job);
+    EXPECT_TRUE((*job)->isComplete());
+    EXPECT_EQ((*job)->partitionCount(), 0u);
+    const auto result = (*job)->takeResult();
+    ASSERT_TRUE(result && *result);
+    ASSERT_EQ((*result)->writeCount, 1u);
+    EXPECT_EQ((*result)->writes[0].virtualPage, 9u);
+    EXPECT_EQ((*result)->writes[0].physicalSlot, 0u);
+}
+
+TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
+{
+    using namespace metallic::render::builtin_pass;
+    using namespace metallic::task;
+    ASSERT_TRUE(initializeTaskSystem({.workerCount = 4}));
+    struct TaskSystemScope {
+        ~TaskSystemScope() { shutdownTaskSystem(); }
+    } taskSystemScope;
+
+    TerrainVirtualTextureResidency current;
+    for (uint32_t slot = 0; slot < TerrainVirtualTextureResidency::kPhysicalSlotCount; ++slot) {
+        current.virtualToSlot[2 * slot] = slot + 1;
+    }
+    const std::array residentDemand{TerrainVirtualTextureDemand{0, 5}};
+    const auto idle = scheduleTerrainVirtualTexturePlan(current, residentDemand, 4);
+    ASSERT_TRUE(idle);
+    EXPECT_FALSE(*idle);
+
+    // Include more requests than atlas slots and repeat priorities across
+    // partitions so both the tie-break and victim choice affect the result.
+    std::array<TerrainVirtualTextureDemand, 389> demand;
+    for (uint32_t i = 0; i < demand.size(); ++i) {
+        demand[(i * 149u) % demand.size()] = {(i * 97u) % 1024u, (i % 19u) + 1u};
+    }
+    const auto expected = planTerrainVirtualTextureUpdate(current, demand, 4);
+    ASSERT_TRUE(expected);
+    auto job = scheduleTerrainVirtualTexturePlan(current, demand, 4);
+    ASSERT_TRUE(job && *job);
+    EXPECT_EQ((*job)->partitionCount(), 4u);
+    current.virtualToSlot.fill(0);
+    demand.fill({});
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!(*job)->isComplete() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE((*job)->isComplete());
+    const auto result = (*job)->takeResult();
+    ASSERT_TRUE(result && *result);
+    ASSERT_EQ((*result)->writeCount, expected->writeCount);
+    EXPECT_EQ((*result)->residency.virtualToSlot, expected->residency.virtualToSlot);
+    for (uint32_t i = 0; i < (*result)->writeCount; ++i) {
+        EXPECT_EQ((*result)->writes[i].virtualPage, expected->writes[i].virtualPage);
+        EXPECT_EQ((*result)->writes[i].physicalSlot, expected->writes[i].physicalSlot);
+    }
 }
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)

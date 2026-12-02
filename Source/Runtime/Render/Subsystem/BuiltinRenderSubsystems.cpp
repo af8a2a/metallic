@@ -1,6 +1,7 @@
 #include "Runtime/Render/Subsystem/BuiltinRenderSubsystems.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/TerrainVirtualTextureSubsystem.h"
 
 #include <array>
 
@@ -17,8 +18,12 @@ bool registerBuiltInRenderSubsystems(RenderSubsystemHost& host, std::string& log
         !host.registerSubsystem<GPUSceneSubsystem>(dependencies, log)) {
         return false;
     }
-    return host.isRegistered(EnvironmentLightingSubsystem::kSubsystemId) ||
-        host.registerSubsystem<EnvironmentLightingSubsystem>(dependencies, log);
+    if (!host.isRegistered(EnvironmentLightingSubsystem::kSubsystemId) &&
+        !host.registerSubsystem<EnvironmentLightingSubsystem>(dependencies, log)) {
+        return false;
+    }
+    return host.isRegistered(TerrainVirtualTextureSubsystem::kSubsystemId) ||
+        host.registerSubsystem<TerrainVirtualTextureSubsystem>(log);
 }
 
 } // namespace metallic::render

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "TerrainVirtualTextureResidency.h"
+#include "TerrainVirtualTextureJobs.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Scene/TerrainHeightField.h"
@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <spdlog/spdlog.h>
 
 namespace metallic::render::builtin_pass {
 
@@ -58,6 +59,34 @@ struct TerrainVirtualTextureCache {
     uint64_t textureRevision = 0;
     bool initialized = false;
 
+    Result<> beginFeedbackFrame()
+    {
+        auto collected = collectFeedback();
+        if (!collected || pendingPlan_) { return collected; }
+        auto plan = scheduleTerrainVirtualTexturePlan(residency, std::span(demand).first(demandCount), pageBudget_);
+        if (!plan) { return makeError(plan.error()); }
+        pendingPlan_ = std::move(*plan);
+        if (pendingPlan_) {
+            spdlog::debug("[Terrain VT] feedback frame={} requests={} planningPartitions={}",
+                lastFeedbackFrame, demandCount, pendingPlan_->partitionCount());
+        }
+        return {};
+    }
+
+    Result<std::optional<TerrainVirtualTextureUpdate>> takePageUpdate(uint32_t pageBudget)
+    {
+        if (pageBudget_ != pageBudget) {
+            // The old budget was captured by the worker's immutable job.
+            pageBudget_ = pageBudget;
+            pendingPlan_.reset();
+        }
+        if (!pendingPlan_ || !pendingPlan_->isComplete()) { return std::optional<TerrainVirtualTextureUpdate>{}; }
+        auto plan = pendingPlan_->takeResult();
+        pendingPlan_.reset();
+        return plan;
+    }
+
+private:
     Result<> collectFeedback()
     {
         FeedbackSlot* newest = nullptr;
@@ -90,6 +119,9 @@ struct TerrainVirtualTextureCache {
         lastFeedbackFrame = newest->frame;
         return {};
     }
+
+    uint32_t pageBudget_ = kPageBudget;
+    std::optional<TerrainVirtualTexturePlanningJob> pendingPlan_;
 };
 
 inline Result<std::shared_ptr<Buffer>> makeTerrainVirtualTextureTable(Device& device,
