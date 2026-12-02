@@ -5,6 +5,7 @@
 #include <bitset>
 #include <cassert>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <tuple>
 
@@ -24,48 +25,53 @@ struct TerrainVirtualTexturePageWrite {
     uint32_t physicalSlot = 0;
 };
 
+struct TerrainVirtualTextureDemand {
+    uint32_t virtualPage;
+    uint32_t count;
+};
+
 struct TerrainVirtualTextureUpdate {
     TerrainVirtualTextureResidency residency;
     std::array<TerrainVirtualTexturePageWrite, TerrainVirtualTextureResidency::kPhysicalSlotCount> writes{};
     uint32_t writeCount = 0;
 };
 
-inline TerrainVirtualTextureUpdate planTerrainVirtualTextureUpdate(
+// The feedback packet contains one nonzero count per requested virtual page.
+inline std::optional<TerrainVirtualTextureUpdate> planTerrainVirtualTextureUpdate(
     const TerrainVirtualTextureResidency& current,
-    std::span<const uint32_t, TerrainVirtualTextureResidency::kVirtualPageCount> demand,
+    std::span<const TerrainVirtualTextureDemand> demand,
     uint32_t budget)
 {
     using Residency = TerrainVirtualTextureResidency;
-    TerrainVirtualTextureUpdate update{.residency = current};
-    if (budget == 0) { return update; }
-
-    std::array<uint32_t, Residency::kVirtualPageCount> requested;
-    uint32_t requestedCount = 0;
-    bool hasMiss = false;
-    for (uint32_t page = 0; page < Residency::kVirtualPageCount; ++page) {
-        if (demand[page] == 0) { continue; }
-        requested[requestedCount++] = page;
-        hasMiss |= current.virtualToSlot[page] == 0;
-    }
-    if (!hasMiss) { return update; }
-
-    const auto ranked = std::span(requested).first(requestedCount);
     const auto resident = [&](uint32_t page) { return current.virtualToSlot[page] != 0; };
-    std::ranges::sort(ranked, [&](uint32_t a, uint32_t b) {
-        if (demand[a] != demand[b]) { return demand[a] > demand[b]; }
-        if (resident(a) != resident(b)) { return resident(a); }
-        return a < b;
+    if (budget == 0 || std::ranges::all_of(demand, resident, &TerrainVirtualTextureDemand::virtualPage)) {
+        return std::nullopt;
+    }
+
+    std::array<TerrainVirtualTextureDemand, Residency::kVirtualPageCount> requested;
+    const auto ranked = std::span(requested).first(demand.size());
+    std::ranges::copy(demand, ranked.begin());
+    std::ranges::sort(ranked, [&](const TerrainVirtualTextureDemand& a, const TerrainVirtualTextureDemand& b) {
+        if (a.count != b.count) { return a.count > b.count; }
+        if (resident(a.virtualPage) != resident(b.virtualPage)) { return resident(a.virtualPage); }
+        return a.virtualPage < b.virtualPage;
     });
-    const auto desired = ranked.first(std::min(requestedCount, Residency::kPhysicalSlotCount));
-    if (std::ranges::all_of(desired, resident)) { return update; }
+    const auto desired = ranked.first(std::min(ranked.size(), size_t(Residency::kPhysicalSlotCount)));
+    if (std::ranges::all_of(desired, resident, &TerrainVirtualTextureDemand::virtualPage)) { return std::nullopt; }
 
     std::bitset<Residency::kVirtualPageCount> keep;
-    for (const uint32_t page : desired) { keep.set(page); }
+    for (const auto& request : desired) { keep.set(request.virtualPage); }
 
     // The inverse map uses page plus one so an empty slot needs no special page ID.
     std::array<uint32_t, Residency::kPhysicalSlotCount> slotOwner{};
     for (uint32_t page = 0; page < Residency::kVirtualPageCount; ++page) {
         if (const uint32_t entry = current.virtualToSlot[page]) { slotOwner[entry - 1] = page + 1; }
+    }
+    std::array<uint32_t, Residency::kPhysicalSlotCount> slotDemand{};
+    for (const auto& request : demand) {
+        if (const uint32_t entry = current.virtualToSlot[request.virtualPage]) {
+            slotDemand[entry - 1] = request.count;
+        }
     }
     std::array<uint32_t, Residency::kPhysicalSlotCount> available;
     uint32_t availableCount = 0;
@@ -74,12 +80,13 @@ inline TerrainVirtualTextureUpdate planTerrainVirtualTextureUpdate(
         if (owner == 0 || !keep.test(owner - 1)) { available[availableCount++] = slot; }
     }
     std::ranges::sort(std::span(available).first(availableCount), {}, [&](uint32_t slot) {
-        const uint32_t owner = slotOwner[slot];
-        return std::tuple{owner != 0, owner == 0 ? 0u : demand[owner - 1], slot};
+        return std::tuple{slotOwner[slot] != 0, slotDemand[slot], slot};
     });
 
-    for (const uint32_t page : desired) {
+    TerrainVirtualTextureUpdate update{.residency = current};
+    for (const auto& request : desired) {
         if (update.writeCount == budget) { break; }
+        const uint32_t page = request.virtualPage;
         if (resident(page)) { continue; }
         assert(update.writeCount < availableCount);
         const uint32_t slot = available[update.writeCount];

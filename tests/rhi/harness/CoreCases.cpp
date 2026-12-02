@@ -207,6 +207,104 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(BCTextureBlockSamplingTest);
 
+class TerrainVirtualTextureFeedbackCompactionTest final : public RHITest {
+public:
+    TerrainVirtualTextureFeedbackCompactionTest()
+    {
+        type = RHITestType::Command;
+        name = "terrain_vt_feedback_compaction";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Requires --rhi-bindless");
+        }
+
+        std::string log;
+        auto shader = compileSlangShaderToSpirv({.moduleName = "Features/VisibilityBuffer/TerrainVirtualTextureFeedback",
+            .entryPointName = "terrainVirtualTextureFeedbackCompactMain",
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, log);
+        if (!shader) { return RHITestResult::fail(std::string(resultToString(shader)) + ": " + log); }
+        constexpr auto inputMember = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTFeedback);
+        constexpr auto outputMember = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTFeedbackReadback);
+        const std::array layout{
+            ComputeResourceBindingDesc{.binding = inputMember, .kind = ComputeResourceBindingKind::StorageBuffer},
+            ComputeResourceBindingDesc{.binding = outputMember, .kind = ComputeResourceBindingKind::StorageBuffer},
+        };
+        ComputeKernel kernel;
+        ComputeResourceEncoder encoder;
+        auto initialized = initializeResourceKernel(context.device, {.spirv = shader->spirv, .bindings = layout,
+            .requiresRayQuery = false, .resourceParameterSize = sizeof(SceneRealtimeResourceParameters)}, kernel, encoder, log);
+        if (!initialized) { return RHITestResult::fail(log); }
+
+        constexpr uint32_t pageCount = 1024;
+        constexpr uint32_t readbackBytes = (pageCount + 1) * 2 * sizeof(uint32_t);
+        auto input = context.device.createBuffer({.size = pageCount * sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload});
+        auto readback = context.device.createBuffer({.size = readbackBytes,
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback});
+        CASE_REQUIRE(input); CASE_REQUIRE(readback);
+        const std::array bindings{
+            ComputeDispatchBinding{.binding = inputMember, .buffer = input->get()},
+            ComputeDispatchBinding{.binding = outputMember, .buffer = readback->get()},
+        };
+
+        // Run full first so smaller results reuse a buffer with stale tail records.
+        for (const uint32_t selected : {pageCount, 0u, pageCount - 1, pageCount + 1}) {
+            std::array<uint32_t, pageCount> expected{};
+            if (selected == pageCount) {
+                for (uint32_t page = 0; page < pageCount; ++page) { expected[page] = (page + 1) * 65537u; }
+            } else if (selected < pageCount) {
+                expected[selected] = 0xfedcba98u;
+            }
+            const auto expectedCount = static_cast<uint32_t>(
+                std::ranges::count_if(expected, [](uint32_t count) { return count != 0; }));
+            if (!writeBuffer(**input, std::as_bytes(std::span(expected)))) {
+                return RHITestResult::fail("Feedback input upload failed");
+            }
+
+            bench::GPUCommands recording(context.graphicsQueue);
+            CASE_REQUIRE(recording.initialize(context.device));
+            auto& commands = *recording.commands;
+            const std::array ready{
+                BufferBarrierDesc{.buffer = input->get(),
+                    .before = {PipelineStageBits::Host, AccessBits::HostWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}},
+                BufferBarrierDesc{.buffer = readback->get(),
+                    .before = {PipelineStageBits::Host, AccessBits::HostRead},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+            };
+            CASE_REQUIRE(commands.synchronize({.buffers = ready}));
+            CASE_REQUIRE(dispatchResources(kernel, encoder, {.commandBuffer = &commands, .bindings = bindings}));
+            const BufferBarrierDesc hostReady{.buffer = readback->get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            CASE_REQUIRE(commands.synchronize({.buffers = {&hostReady, 1}}));
+            CASE_REQUIRE(recording.submitAndWait());
+
+            const auto* words = static_cast<const uint32_t*>((*readback)->map());
+            if (!words) { return RHITestResult::fail("Feedback readback map failed"); }
+            (*readback)->invalidate();
+            const uint32_t count = words[0];
+            bool valid = count == expectedCount && words[1] == 0;
+            for (uint32_t entry = 0; valid && entry < count; ++entry) {
+                const uint32_t page = words[2 + 2 * entry];
+                const uint32_t hits = words[3 + 2 * entry];
+                valid = page < pageCount && hits != 0 && hits == expected[page];
+                if (valid) { expected[page] = 0; }
+            }
+            (*readback)->unmap();
+            if (!valid) {
+                return RHITestResult::fail("Unexpected compact feedback header, page or count for input case " +
+                    std::to_string(selected));
+            }
+        }
+        return RHITestResult::pass("Compacted empty, boundary and full histograms without duplicate or truncated counts");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(TerrainVirtualTextureFeedbackCompactionTest);
+
 class TextureSubresourceCopyTest final : public RHITest {
 public:
     TextureSubresourceCopyTest() { type = RHITestType::Command; name = "texture_odd_mips_layers_volume_readback"; }

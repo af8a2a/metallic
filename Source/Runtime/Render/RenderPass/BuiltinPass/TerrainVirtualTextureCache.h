@@ -23,9 +23,13 @@ struct TerrainVirtualTextureCache {
     static constexpr uint32_t kVirtualPageCount = TerrainVirtualTextureResidency::kVirtualPageCount;
     static constexpr uint32_t kPageBudget = TerrainVirtualTextureResidency::kDefaultPageBudget;
     static constexpr uint32_t kFeedbackBytes = kVirtualPageCount * sizeof(uint32_t);
+    static constexpr uint32_t kFeedbackHeaderBytes = 2 * sizeof(uint32_t);
+    static constexpr uint32_t kFeedbackReadbackBytes =
+        kFeedbackHeaderBytes + kVirtualPageCount * sizeof(TerrainVirtualTextureDemand);
     static_assert(kSlotSize % 4 == 0);
     static_assert(kVirtualPages * kVirtualPages == kVirtualPageCount);
     static_assert(kPageCount == TerrainVirtualTextureResidency::kPhysicalSlotCount);
+    static_assert(sizeof(TerrainVirtualTextureDemand) == 2 * sizeof(uint32_t));
 
     struct FeedbackSlot {
         std::unique_ptr<Buffer> readback;
@@ -41,7 +45,8 @@ struct TerrainVirtualTextureCache {
     std::unique_ptr<Buffer> zeroFeedback;
     std::unique_ptr<Buffer> feedback;
     std::array<FeedbackSlot, 4> feedbackSlots;
-    std::array<uint32_t, kVirtualPageCount> demand{};
+    std::array<TerrainVirtualTextureDemand, kVirtualPageCount> demand;
+    uint32_t demandCount = 0;
     uint64_t lastFeedbackFrame = 0;
     std::unique_ptr<Buffer> heightfield;
     std::unique_ptr<Texture> color;
@@ -55,25 +60,34 @@ struct TerrainVirtualTextureCache {
 
     Result<> collectFeedback()
     {
+        FeedbackSlot* newest = nullptr;
         for (auto& slot : feedbackSlots) {
             if (!slot.submission) { continue; }
-            if (slot.completion.isCancelled() || slot.submission->cancelled()) {
-                slot.submission.reset();
-                slot.completion = {};
-                continue;
-            }
-            if (!slot.submission->resolved() || !slot.completion.isComplete()) { continue; }
-            if (slot.frame >= lastFeedbackFrame) {
-                slot.readback->invalidate();
-                const auto* words = slot.readback->map();
-                if (!words) { return makeError(Error::Failure); }
-                std::memcpy(demand.data(), words, kFeedbackBytes);
-                slot.readback->unmap();
-                lastFeedbackFrame = slot.frame;
+            const bool cancelled = slot.completion.isCancelled() || slot.submission->cancelled();
+            if (!cancelled) {
+                if (!slot.submission->resolved() || !slot.completion.isComplete()) { continue; }
+                if (slot.frame >= lastFeedbackFrame && (!newest || slot.frame > newest->frame)) {
+                    newest = &slot;
+                }
             }
             slot.submission.reset();
             slot.completion = {};
         }
+        if (!newest) { return {}; }
+
+        const auto* words = static_cast<const uint32_t*>(newest->readback->map());
+        if (!words) { return makeError(Error::Failure); }
+        newest->readback->invalidate();
+        const uint32_t count = words[0];
+        if (count > kVirtualPageCount) {
+            newest->readback->unmap();
+            return makeError(Error::Failure);
+        }
+        std::memcpy(demand.data(), words + kFeedbackHeaderBytes / sizeof(uint32_t),
+            count * sizeof(TerrainVirtualTextureDemand));
+        newest->readback->unmap();
+        demandCount = count;
+        lastFeedbackFrame = newest->frame;
         return {};
     }
 };
@@ -133,11 +147,11 @@ inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::Ter
     cache.zeroFeedback = std::move(*zero);
 
     auto feedback = device.createBuffer({.size = Cache::kFeedbackBytes,
-        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination | BufferUsageBits::TransferSource});
+        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination});
     if (!feedback) { return makeError(feedback.error()); }
     cache.feedback = std::move(*feedback);
     for (auto& slot : cache.feedbackSlots) {
-        auto readback = device.createBuffer({.size = Cache::kFeedbackBytes, .usage = BufferUsageBits::TransferDestination,
+        auto readback = device.createBuffer({.size = Cache::kFeedbackReadbackBytes, .usage = BufferUsageBits::Storage,
             .memoryLocation = MemoryLocation::HostReadback});
         if (!readback) { return makeError(readback.error()); }
         slot.readback = std::move(*readback);

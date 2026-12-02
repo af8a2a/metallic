@@ -1983,65 +1983,86 @@ TEST(TerrainVirtualTextureResidency, FillsRequestedPagesWithinBudget)
 {
     using namespace metallic::render::builtin_pass;
     const TerrainVirtualTextureResidency empty;
-    std::array<uint32_t, TerrainVirtualTextureResidency::kVirtualPageCount> demand{};
     const std::array requested{300u, 250u, 1023u, 41u, 44u, 103u};
-    for (uint32_t i = 0; i < requested.size(); ++i) { demand[requested[i]] = 6u - i; }
+    const std::array demand{
+        TerrainVirtualTextureDemand{103, 1},
+        TerrainVirtualTextureDemand{300, 6},
+        TerrainVirtualTextureDemand{44, 2},
+        TerrainVirtualTextureDemand{1023, 4},
+        TerrainVirtualTextureDemand{41, 3},
+        TerrainVirtualTextureDemand{250, 5},
+    };
 
     const auto first = planTerrainVirtualTextureUpdate(empty, demand, TerrainVirtualTextureResidency::kDefaultPageBudget);
-    ASSERT_EQ(first.writeCount, 4u);
-    for (uint32_t slot = 0; slot < first.writeCount; ++slot) {
-        EXPECT_EQ(first.writes[slot].virtualPage, requested[slot]);
-        EXPECT_EQ(first.writes[slot].physicalSlot, slot);
-        EXPECT_EQ(first.residency.virtualToSlot[requested[slot]], slot + 1);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->writeCount, 4u);
+    for (uint32_t slot = 0; slot < first->writeCount; ++slot) {
+        EXPECT_EQ(first->writes[slot].virtualPage, requested[slot]);
+        EXPECT_EQ(first->writes[slot].physicalSlot, slot);
+        EXPECT_EQ(first->residency.virtualToSlot[requested[slot]], slot + 1);
         EXPECT_EQ(empty.virtualToSlot[requested[slot]], 0u);
     }
-    EXPECT_EQ(first.residency.virtualToSlot[44], 0u);
-    EXPECT_EQ(first.residency.virtualToSlot[103], 0u);
-    const auto paused = planTerrainVirtualTextureUpdate(first.residency, demand, 0);
-    EXPECT_EQ(paused.writeCount, 0u);
-    EXPECT_EQ(paused.residency.virtualToSlot, first.residency.virtualToSlot);
+    EXPECT_EQ(first->residency.virtualToSlot[44], 0u);
+    EXPECT_EQ(first->residency.virtualToSlot[103], 0u);
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(first->residency, demand, 0));
 
-    const auto second = planTerrainVirtualTextureUpdate(first.residency, demand, 4);
-    EXPECT_EQ(second.writeCount, 2u);
-    EXPECT_EQ(second.residency.virtualToSlot[44], 5u);
-    EXPECT_EQ(second.residency.virtualToSlot[103], 6u);
-    EXPECT_EQ(planTerrainVirtualTextureUpdate(second.residency, demand, 4).writeCount, 0u);
-    demand.fill(0);
-    const auto quiet = planTerrainVirtualTextureUpdate(second.residency, demand, 4);
-    EXPECT_EQ(quiet.writeCount, 0u);
-    EXPECT_EQ(quiet.residency.virtualToSlot, second.residency.virtualToSlot);
+    const auto second = planTerrainVirtualTextureUpdate(first->residency, demand, 4);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->writeCount, 2u);
+    EXPECT_EQ(second->residency.virtualToSlot[44], 5u);
+    EXPECT_EQ(second->residency.virtualToSlot[103], 6u);
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, demand, 4));
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, {}, 4));
 }
 
 TEST(TerrainVirtualTextureResidency, KeepsEqualDemandResidentsAndReusesUnrequestedSlots)
 {
     using namespace metallic::render::builtin_pass;
     constexpr uint32_t capacity = TerrainVirtualTextureResidency::kPhysicalSlotCount;
-    std::array<uint32_t, TerrainVirtualTextureResidency::kVirtualPageCount> demand{};
-    std::fill_n(demand.begin() + 64, capacity, 7u);
-    const auto full = planTerrainVirtualTextureUpdate({}, demand, capacity);
-    ASSERT_EQ(full.writeCount, capacity);
+    std::array<TerrainVirtualTextureDemand, capacity + 1> demand;
+    for (uint32_t i = 0; i < capacity; ++i) { demand[i] = {64 + i, 7}; }
+    const auto full = planTerrainVirtualTextureUpdate({}, std::span(demand).first(capacity), capacity);
+    ASSERT_TRUE(full);
+    ASSERT_EQ(full->writeCount, capacity);
 
-    demand[0] = 7;
-    const auto tied = planTerrainVirtualTextureUpdate(full.residency, demand, 4);
-    EXPECT_EQ(tied.writeCount, 0u);
-    EXPECT_EQ(tied.residency.virtualToSlot, full.residency.virtualToSlot);
+    demand.back() = {0, 7};
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(full->residency, demand, 4));
 
-    demand[403] = 9;
-    demand[68] = 0;
-    demand[64] = 1;
-    const auto first = planTerrainVirtualTextureUpdate(full.residency, demand, 1);
-    ASSERT_EQ(first.writeCount, 1u);
-    EXPECT_EQ(first.writes[0].virtualPage, 403u);
-    EXPECT_EQ(first.writes[0].physicalSlot, 4u);
-    EXPECT_EQ(first.residency.virtualToSlot[68], 0u);
-    EXPECT_EQ(first.residency.virtualToSlot[403], 5u);
-    EXPECT_EQ(full.residency.virtualToSlot[68], 5u);
-    const auto second = planTerrainVirtualTextureUpdate(first.residency, demand, 1);
-    ASSERT_EQ(second.writeCount, 1u);
-    EXPECT_EQ(second.writes[0].virtualPage, 0u);
-    EXPECT_EQ(second.writes[0].physicalSlot, 0u);
-    EXPECT_EQ(second.residency.virtualToSlot[64], 0u);
-    EXPECT_EQ(planTerrainVirtualTextureUpdate(second.residency, demand, 4).writeCount, 0u);
+    demand[4] = {403, 9};
+    demand[0].count = 1;
+    const auto first = planTerrainVirtualTextureUpdate(full->residency, demand, 1);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->writeCount, 1u);
+    EXPECT_EQ(first->writes[0].virtualPage, 403u);
+    EXPECT_EQ(first->writes[0].physicalSlot, 4u);
+    EXPECT_EQ(first->residency.virtualToSlot[68], 0u);
+    EXPECT_EQ(first->residency.virtualToSlot[403], 5u);
+    EXPECT_EQ(full->residency.virtualToSlot[68], 5u);
+    const auto second = planTerrainVirtualTextureUpdate(first->residency, demand, 1);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->writeCount, 1u);
+    EXPECT_EQ(second->writes[0].virtualPage, 0u);
+    EXPECT_EQ(second->writes[0].physicalSlot, 0u);
+    EXPECT_EQ(second->residency.virtualToSlot[64], 0u);
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, demand, 4));
+}
+
+TEST(TerrainVirtualTextureResidency, AcceptsFullUnorderedFeedback)
+{
+    using namespace metallic::render::builtin_pass;
+    constexpr uint32_t pageCount = TerrainVirtualTextureResidency::kVirtualPageCount;
+    std::array<TerrainVirtualTextureDemand, pageCount> demand;
+    for (uint32_t i = 0; i < pageCount; ++i) { demand[i] = {pageCount - 1 - i, 1}; }
+    demand.back().count = UINT32_MAX;
+    demand.front().count = UINT32_MAX - 1;
+
+    const auto update = planTerrainVirtualTextureUpdate({}, demand, 4);
+    ASSERT_TRUE(update);
+    ASSERT_EQ(update->writeCount, 4u);
+    EXPECT_EQ(update->writes[0].virtualPage, 0u);
+    EXPECT_EQ(update->writes[1].virtualPage, pageCount - 1);
+    EXPECT_EQ(update->writes[2].virtualPage, 1u);
+    EXPECT_EQ(update->writes[3].virtualPage, 2u);
 }
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)

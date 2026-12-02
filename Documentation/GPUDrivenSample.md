@@ -364,6 +364,8 @@ python -B $runner report --output $out
 
 Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成材质页。4K 虚拟域使用固定的 32×32 页表和 11×15 物理槽位。页表初始为空，Deferred 每帧轮换采样每个 4×4 像素块中的一个像素，并记录访问的虚拟页。CPU 只消费已完成帧的反馈，按需求量优先生成页。图集满载时优先替换当前目标工作集之外的页。
 
+反馈沿用本机 Unreal 5.7.4 的紧凑布局，GPU 写入条数和唯一的 `(页 ID, 访问次数)`。固定的 1,024 页使 Metallic 可以按页 ID 直接聚合计数，再由单个 compute 工作组压紧非空桶并写入 CPU 可读缓冲区。缓冲区可容纳所有虚拟页，每帧只写有效前缀。CPU 映射最新的已完成反馈，按条数遍历，仅在安排更新时构造替换所需的状态。 [Unreal feedback 压紧](F:/UnrealEngine/Engine/Shaders/Private/GPUFeedbackCompaction.usf:152)
+
 默认每帧最多生成 4 页。在 Deferred 运行时设置中用 `Terrain VT Pages per Frame` 将预算设为 0–4，设为 0 时暂停生成并保留已驻留页。生成和采样在同一图形队列排序，每批页表在提交成功后发布。命中采样缓存的底色、法线和粗糙度，缺页和越界像素沿用实时材质混合。
 
 #### Daylight 地形 VT 块压缩
