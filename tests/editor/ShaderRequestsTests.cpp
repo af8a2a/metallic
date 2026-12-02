@@ -1986,14 +1986,15 @@ TEST(TerrainVirtualTextureResidency, FillsRequestedPagesWithinBudget)
     using Residency = TerrainVirtualTextureResidency;
     const auto pinned = planTerrainVirtualTextureUpdate({}, {}, Residency::kPinnedPageCount);
     ASSERT_TRUE(pinned);
-    const std::array requested{300u, 250u, 1023u, 41u, 44u, 103u};
+    constexpr uint32_t firstPage = Residency::mipOffset(3);
+    const std::array requested{firstPage, firstPage + 1, firstPage + 2, firstPage + 3, firstPage + 4, firstPage + 5};
     const std::array demand{
-        TerrainVirtualTextureDemand{103, 1},
-        TerrainVirtualTextureDemand{300, 6},
-        TerrainVirtualTextureDemand{44, 2},
-        TerrainVirtualTextureDemand{1023, 4},
-        TerrainVirtualTextureDemand{41, 3},
-        TerrainVirtualTextureDemand{250, 5},
+        TerrainVirtualTextureDemand{requested[5], 1},
+        TerrainVirtualTextureDemand{requested[0], 6},
+        TerrainVirtualTextureDemand{requested[4], 2},
+        TerrainVirtualTextureDemand{requested[2], 4},
+        TerrainVirtualTextureDemand{requested[3], 3},
+        TerrainVirtualTextureDemand{requested[1], 5},
     };
 
     const auto first = planTerrainVirtualTextureUpdate(pinned->residency, demand, Residency::kDefaultPageBudget);
@@ -2005,20 +2006,20 @@ TEST(TerrainVirtualTextureResidency, FillsRequestedPagesWithinBudget)
         EXPECT_EQ(first->residency.virtualToSlot[requested[slot]], Residency::kPinnedPageCount + slot + 1);
         EXPECT_EQ(pinned->residency.virtualToSlot[requested[slot]], 0u);
     }
-    EXPECT_EQ(first->residency.virtualToSlot[44], 0u);
-    EXPECT_EQ(first->residency.virtualToSlot[103], 0u);
+    EXPECT_EQ(first->residency.virtualToSlot[requested[4]], 0u);
+    EXPECT_EQ(first->residency.virtualToSlot[requested[5]], 0u);
     EXPECT_FALSE(planTerrainVirtualTextureUpdate(first->residency, demand, 0));
 
     const auto second = planTerrainVirtualTextureUpdate(first->residency, demand, 4);
     ASSERT_TRUE(second);
     EXPECT_EQ(second->writeCount, 2u);
-    EXPECT_EQ(second->residency.virtualToSlot[44], Residency::kPinnedPageCount + 5);
-    EXPECT_EQ(second->residency.virtualToSlot[103], Residency::kPinnedPageCount + 6);
+    EXPECT_EQ(second->residency.virtualToSlot[requested[4]], Residency::kPinnedPageCount + 5);
+    EXPECT_EQ(second->residency.virtualToSlot[requested[5]], Residency::kPinnedPageCount + 6);
     EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, demand, 4));
     EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, {}, 4));
 }
 
-TEST(TerrainVirtualTextureResidency, KeepsEqualDemandResidentsAndReusesUnrequestedSlots)
+TEST(TerrainVirtualTextureResidency, KeepsEqualDemandResidentsAndDefersReuseUntilRetired)
 {
     using namespace metallic::render::builtin_pass;
     using Residency = TerrainVirtualTextureResidency;
@@ -2034,19 +2035,37 @@ TEST(TerrainVirtualTextureResidency, KeepsEqualDemandResidentsAndReusesUnrequest
 
     demand[4] = {403, 9};
     demand[0].count = 1;
-    const auto first = planTerrainVirtualTextureUpdate(full->residency, demand, 1);
+    constexpr uint32_t firstVictim = Residency::kPinnedPageCount + 4;
+    constexpr uint32_t secondVictim = Residency::kPinnedPageCount;
+    TerrainVirtualTextureProtectedSlots inFlight;
+    inFlight.set();
+    const auto unmapFirst = planTerrainVirtualTextureUpdate(full->residency, demand, 1, inFlight);
+    ASSERT_TRUE(unmapFirst);
+    EXPECT_EQ(unmapFirst->writeCount, 0u);
+    EXPECT_EQ(unmapFirst->evictedSlots, TerrainVirtualTextureProtectedSlots{}.set(firstVictim));
+    EXPECT_EQ(unmapFirst->residency.virtualToSlot[68], 0u);
+    EXPECT_EQ(full->residency.virtualToSlot[68], firstVictim + 1);
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(unmapFirst->residency, demand, 1, inFlight));
+
+    inFlight.reset(firstVictim);
+    const auto first = planTerrainVirtualTextureUpdate(unmapFirst->residency, demand, 1, inFlight);
     ASSERT_TRUE(first);
     ASSERT_EQ(first->writeCount, 1u);
+    EXPECT_TRUE(first->evictedSlots.none());
     EXPECT_EQ(first->writes[0].virtualPage, 403u);
-    EXPECT_EQ(first->writes[0].physicalSlot, Residency::kPinnedPageCount + 4);
-    EXPECT_EQ(first->residency.virtualToSlot[68], 0u);
-    EXPECT_EQ(first->residency.virtualToSlot[403], Residency::kPinnedPageCount + 5);
-    EXPECT_EQ(full->residency.virtualToSlot[68], Residency::kPinnedPageCount + 5);
-    const auto second = planTerrainVirtualTextureUpdate(first->residency, demand, 1);
+    EXPECT_EQ(first->writes[0].physicalSlot, firstVictim);
+    EXPECT_EQ(first->residency.virtualToSlot[403], firstVictim + 1);
+
+    const auto unmapSecond = planTerrainVirtualTextureUpdate(first->residency, demand, 1, inFlight);
+    ASSERT_TRUE(unmapSecond);
+    EXPECT_EQ(unmapSecond->writeCount, 0u);
+    EXPECT_EQ(unmapSecond->evictedSlots, TerrainVirtualTextureProtectedSlots{}.set(secondVictim));
+    inFlight.reset(secondVictim);
+    const auto second = planTerrainVirtualTextureUpdate(unmapSecond->residency, demand, 1, inFlight);
     ASSERT_TRUE(second);
     ASSERT_EQ(second->writeCount, 1u);
     EXPECT_EQ(second->writes[0].virtualPage, 0u);
-    EXPECT_EQ(second->writes[0].physicalSlot, Residency::kPinnedPageCount);
+    EXPECT_EQ(second->writes[0].physicalSlot, secondVictim);
     EXPECT_EQ(second->residency.virtualToSlot[64], 0u);
     EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, demand, 4));
 }
@@ -2065,10 +2084,45 @@ TEST(TerrainVirtualTextureResidency, AcceptsFullUnorderedFeedback)
     const auto update = planTerrainVirtualTextureUpdate(pinned->residency, demand, 4);
     ASSERT_TRUE(update);
     ASSERT_EQ(update->writeCount, 4u);
-    EXPECT_EQ(update->writes[0].virtualPage, 0u);
-    EXPECT_EQ(update->writes[1].virtualPage, 1u);
-    EXPECT_EQ(update->writes[2].virtualPage, 2u);
-    EXPECT_EQ(update->writes[3].virtualPage, 3u);
+    using Residency = TerrainVirtualTextureResidency;
+    EXPECT_EQ(update->writes[0].virtualPage, Residency::mipOffset(1));
+    EXPECT_EQ(update->writes[1].virtualPage, 0u);
+    EXPECT_EQ(update->writes[2].virtualPage, Residency::mipOffset(3));
+    EXPECT_EQ(update->writes[3].virtualPage, Residency::mipOffset(3) + 1);
+}
+
+TEST(TerrainVirtualTextureResidency, RanksMissingParentsByChildCoverageWithoutCountingDirectFeedbackTwice)
+{
+    using namespace metallic::render::builtin_pass;
+    using Residency = TerrainVirtualTextureResidency;
+    constexpr uint32_t sharedParent = Residency::parentPage(0);
+    constexpr uint32_t otherParent = Residency::parentPage(2);
+    constexpr uint32_t broadCoarsePage = Residency::mipOffset(3) + 6;
+    const auto pinned = planTerrainVirtualTextureUpdate({}, {}, Residency::kPinnedPageCount);
+    ASSERT_TRUE(pinned);
+
+    const std::array demand{
+        TerrainVirtualTextureDemand{2, 4},
+        TerrainVirtualTextureDemand{sharedParent, 3},
+        TerrainVirtualTextureDemand{0, 5},
+        TerrainVirtualTextureDemand{1, 6},
+        TerrainVirtualTextureDemand{broadCoarsePage, 12},
+    };
+    const auto first = planTerrainVirtualTextureUpdate(pinned->residency, demand, 4);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->writeCount, 4u);
+    // The shared parent covers 11 visible samples. Its own count can overlap
+    // those samples, so the distinct coarse page with 12 still wins.
+    EXPECT_EQ(first->writes[0].virtualPage, broadCoarsePage);
+    EXPECT_EQ(first->writes[1].virtualPage, sharedParent);
+    EXPECT_EQ(first->writes[2].virtualPage, 1u);
+    EXPECT_EQ(first->writes[3].virtualPage, 0u);
+    const auto second = planTerrainVirtualTextureUpdate(first->residency, demand, 4);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->writeCount, 2u);
+    EXPECT_EQ(second->writes[0].virtualPage, otherParent);
+    EXPECT_EQ(second->writes[1].virtualPage, 2u);
+    EXPECT_FALSE(planTerrainVirtualTextureUpdate(second->residency, demand, 4));
 }
 
 TEST(TerrainVirtualTextureResidency, PinsCoarsePagesAndResolvesEveryPageWithNoFeedback)
@@ -2113,15 +2167,17 @@ TEST(TerrainVirtualTextureResidency, ReplacesEvictedAncestorInDescendantEntries)
     using Residency = TerrainVirtualTextureResidency;
     constexpr uint32_t ancestor = Residency::mipOffset(1) + 16 * 3 + 2;
     constexpr uint32_t descendant = 32 * 7 + 5;
-    const std::array ancestorDemand{TerrainVirtualTextureDemand{ancestor, 10}};
-    const auto initial = planTerrainVirtualTextureUpdate({}, ancestorDemand, Residency::kPinnedPageCount + 1);
-    ASSERT_TRUE(initial);
-    EXPECT_EQ(initial->resolvedPageTable[ancestor], 0x106u);
-    EXPECT_EQ(initial->resolvedPageTable[descendant], 0x106u);
-    EXPECT_EQ(initial->resolvedPageTable[descendant + 1], 0x402u);
-    EXPECT_EQ(initial->residency.virtualToSlot[descendant], 0u);
+    const auto pinned = planTerrainVirtualTextureUpdate({}, {}, Residency::kPinnedPageCount);
+    ASSERT_TRUE(pinned);
+    TerrainVirtualTextureUpdate initial{.residency = pinned->residency};
+    initial.residency.virtualToSlot[ancestor] = Residency::kPinnedPageCount + 1;
+    terrain_virtual_texture::resolveTerrainVirtualTexturePageTable(initial);
+    EXPECT_EQ(initial.resolvedPageTable[ancestor], 0x106u);
+    EXPECT_EQ(initial.resolvedPageTable[descendant], 0x106u);
+    EXPECT_EQ(initial.resolvedPageTable[descendant + 1], 0x402u);
+    EXPECT_EQ(initial.residency.virtualToSlot[descendant], 0u);
 
-    auto full = initial->residency;
+    auto full = initial.residency;
     std::array<TerrainVirtualTextureDemand, Residency::kStreamedSlotCount> nextDemand;
     nextDemand[0] = {500, 2};
     for (uint32_t i = 1; i < nextDemand.size(); ++i) {
@@ -2130,15 +2186,14 @@ TEST(TerrainVirtualTextureResidency, ReplacesEvictedAncestorInDescendantEntries)
     }
     const auto evicted = planTerrainVirtualTextureUpdate(full, nextDemand, 1);
     ASSERT_TRUE(evicted);
-    ASSERT_EQ(evicted->writeCount, 1u);
-    EXPECT_EQ(evicted->writes[0].virtualPage, 500u);
-    EXPECT_EQ(evicted->writes[0].physicalSlot, Residency::kPinnedPageCount);
+    EXPECT_EQ(evicted->writeCount, 0u);
+    EXPECT_EQ(evicted->evictedSlots, TerrainVirtualTextureProtectedSlots{}.set(Residency::kPinnedPageCount));
     EXPECT_EQ(evicted->residency.virtualToSlot[ancestor], 0u);
     EXPECT_EQ(evicted->resolvedPageTable[ancestor], 0x402u);
     EXPECT_EQ(evicted->resolvedPageTable[descendant], 0x402u);
-    EXPECT_EQ(evicted->resolvedPageTable[500], 6u);
+    EXPECT_EQ(evicted->residency.virtualToSlot[500], 0u);
     for (uint32_t page = Residency::kFirstPinnedPage; page < Residency::kVirtualPageCount; ++page) {
-        EXPECT_EQ(evicted->residency.virtualToSlot[page], initial->residency.virtualToSlot[page]);
+        EXPECT_EQ(evicted->residency.virtualToSlot[page], initial.residency.virtualToSlot[page]);
     }
 }
 
@@ -2193,13 +2248,21 @@ TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
     for (uint32_t i = 0; i < demand.size(); ++i) {
         demand[(i * 149u) % demand.size()] = {(i * 97u) % Residency::kVirtualPageCount, (i % 19u) + 1u};
     }
-    const auto expected = planTerrainVirtualTextureUpdate(current, demand, 4);
+    TerrainVirtualTextureProtectedSlots inFlight;
+    inFlight.set(Residency::kPhysicalSlotCount - 1);
+    for (uint32_t slot = Residency::kPhysicalSlotCount - 3; slot < Residency::kPhysicalSlotCount; ++slot) {
+        current.virtualToSlot[2 * slot] = 0;
+    }
+    const auto expected = planTerrainVirtualTextureUpdate(current, demand, 4, inFlight);
     ASSERT_TRUE(expected);
-    auto job = scheduleTerrainVirtualTexturePlan(current, demand, 4);
+    ASSERT_EQ(expected->writeCount, 2u);
+    ASSERT_EQ(expected->evictedSlots.count(), 1u);
+    auto job = scheduleTerrainVirtualTexturePlan(current, demand, 4, inFlight);
     ASSERT_TRUE(job && *job);
     EXPECT_EQ((*job)->partitionCount(), 4u);
     current.virtualToSlot.fill(0);
     demand.fill({});
+    inFlight.reset();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!(*job)->isComplete() && std::chrono::steady_clock::now() < deadline) {
@@ -2209,6 +2272,7 @@ TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
     const auto result = (*job)->takeResult();
     ASSERT_TRUE(result && *result);
     ASSERT_EQ((*result)->writeCount, expected->writeCount);
+    EXPECT_EQ((*result)->evictedSlots, expected->evictedSlots);
     EXPECT_EQ((*result)->residency.virtualToSlot, expected->residency.virtualToSlot);
     EXPECT_EQ((*result)->resolvedPageTable, expected->resolvedPageTable);
     for (uint32_t i = 0; i < (*result)->writeCount; ++i) {

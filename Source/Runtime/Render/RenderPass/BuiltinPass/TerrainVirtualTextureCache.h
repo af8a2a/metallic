@@ -7,8 +7,10 @@
 
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstring>
 #include <spdlog/spdlog.h>
+#include <vector>
 
 namespace metallic::render::builtin_pass {
 
@@ -62,12 +64,13 @@ struct TerrainVirtualTextureCache {
     {
         auto collected = collectFeedback();
         if (!collected || pendingPlan_) { return collected; }
-        auto plan = scheduleTerrainVirtualTexturePlan(residency, std::span(demand).first(demandCount), pageBudget_);
+        const auto protectedSlots = collectRetiredSlots();
+        auto plan = scheduleTerrainVirtualTexturePlan(residency, std::span(demand).first(demandCount), pageBudget_, protectedSlots);
         if (!plan) { return makeError(plan.error()); }
         pendingPlan_ = std::move(*plan);
         if (pendingPlan_) {
-            spdlog::debug("[Terrain VT] feedback frame={} requests={} planningPartitions={}",
-                lastFeedbackFrame, demandCount, pendingPlan_->partitionCount());
+            spdlog::debug("[Terrain VT] feedback frame={} requests={} planningPartitions={} protected={}",
+                lastFeedbackFrame, demandCount, pendingPlan_->partitionCount(), protectedSlots.count());
         }
         return {};
     }
@@ -89,7 +92,48 @@ struct TerrainVirtualTextureCache {
         return plan;
     }
 
+    void reserveSlotRetirement(const TerrainVirtualTextureProtectedSlots& evictedSlots)
+    {
+        if (evictedSlots.any() && lastTableReader_.valid()) { retiredSlots_.reserve(retiredSlots_.size() + 1); }
+    }
+
+    void acceptPageTable(std::shared_ptr<Buffer> nextTable, const TerrainVirtualTextureResidency& nextResidency,
+        const TerrainVirtualTextureProtectedSlots& evictedSlots, const GPUCompletionPoint& reader) noexcept
+    {
+        if (evictedSlots.any() && lastTableReader_.valid()) {
+            assert(retiredSlots_.size() < retiredSlots_.capacity());
+            retiredSlots_.push_back({evictedSlots, lastTableReader_});
+        }
+        table = std::move(nextTable);
+        residency = nextResidency;
+        initialized = true;
+        acceptTableReader(reader);
+    }
+
+    void acceptTableReader(const GPUCompletionPoint& reader) noexcept
+    {
+        // The latest accepted graphics reader also orders earlier readers of this table.
+        lastTableReader_ = reader;
+    }
+
+    TerrainVirtualTextureProtectedSlots collectRetiredSlots()
+    {
+        std::erase_if(retiredSlots_, [](const RetiredSlots& retired) {
+            if (!retired.completion.isComplete()) { return false; }
+            spdlog::debug("[Terrain VT] released {} physical slots", retired.slots.count());
+            return true;
+        });
+        TerrainVirtualTextureProtectedSlots protectedSlots;
+        for (const auto& retired : retiredSlots_) { protectedSlots |= retired.slots; }
+        return protectedSlots;
+    }
+
 private:
+    struct RetiredSlots {
+        TerrainVirtualTextureProtectedSlots slots;
+        GPUCompletionPoint completion;
+    };
+
     Result<> collectFeedback()
     {
         FeedbackSlot* newest = nullptr;
@@ -125,6 +169,8 @@ private:
 
     uint32_t pageBudget_ = kPageBudget;
     std::optional<TerrainVirtualTexturePlanningJob> pendingPlan_;
+    GPUCompletionPoint lastTableReader_;
+    std::vector<RetiredSlots> retiredSlots_;
 };
 
 inline Result<std::shared_ptr<Buffer>> makeTerrainVirtualTextureTable(Device& device,

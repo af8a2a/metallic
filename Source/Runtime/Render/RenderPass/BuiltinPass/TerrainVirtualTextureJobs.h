@@ -14,8 +14,10 @@ struct TerrainVirtualTexturePlanningWork {
         (TerrainVirtualTextureResidency::kFirstPinnedPage + kMinPagesPerPartition - 1) / kMinPagesPerPartition;
 
     TerrainVirtualTexturePlanningWork(const TerrainVirtualTextureResidency& current,
-        std::span<const TerrainVirtualTextureDemand> demand, uint32_t pageBudget, uint32_t workerCount)
-        : residency(current), demandCount(static_cast<uint32_t>(copyTerrainVirtualTextureStreamedDemand(demand, requests).size())),
+        std::span<const TerrainVirtualTextureDemand> demand, uint32_t pageBudget, uint32_t workerCount,
+        TerrainVirtualTextureProtectedSlots slotsInFlight)
+        : residency(current), protectedSlots(slotsInFlight),
+          demandCount(static_cast<uint32_t>(prepareTerrainVirtualTextureDemand(current, demand, requests).size())),
           budget(pageBudget), partitionSize(std::max(kMinPagesPerPartition, (demandCount + workerCount - 1) / workerCount)),
           partitionCount(std::max(1u, (demandCount + partitionSize - 1) / partitionSize))
     {
@@ -37,7 +39,7 @@ struct TerrainVirtualTexturePlanningWork {
         const auto demand = std::span(requests).first(demandCount);
         const uint32_t desiredCount = std::min(demandCount, TerrainVirtualTextureResidency::kStreamedSlotCount);
         if (partitionCount == 1) {
-            update = planTerrainVirtualTextureSlots(residency, demand, demand.first(desiredCount), budget);
+            update = planTerrainVirtualTextureSlots(residency, demand, demand.first(desiredCount), budget, protectedSlots);
             finished = true;
             return;
         }
@@ -58,11 +60,12 @@ struct TerrainVirtualTexturePlanningWork {
             desired[i] = remaining[best].front();
             remaining[best] = remaining[best].subspan(1);
         }
-        update = planTerrainVirtualTextureSlots(residency, demand, std::span(desired).first(desiredCount), budget);
+        update = planTerrainVirtualTextureSlots(residency, demand, std::span(desired).first(desiredCount), budget, protectedSlots);
         finished = true;
     }
 
     const TerrainVirtualTextureResidency residency;
+    const TerrainVirtualTextureProtectedSlots protectedSlots;
     std::array<TerrainVirtualTextureDemand, TerrainVirtualTextureResidency::kFirstPinnedPage> requests;
     const uint32_t demandCount;
     const uint32_t budget;
@@ -110,7 +113,8 @@ private:
 inline Result<std::optional<TerrainVirtualTexturePlanningJob>> scheduleTerrainVirtualTexturePlan(
     const TerrainVirtualTextureResidency& current,
     std::span<const TerrainVirtualTextureDemand> demand,
-    uint32_t budget)
+    uint32_t budget,
+    TerrainVirtualTextureProtectedSlots protectedSlots = {})
 {
     if (budget == 0 || !terrain_virtual_texture::terrainVirtualTextureHasMissingPages(current, demand)) {
         return std::nullopt;
@@ -119,7 +123,7 @@ inline Result<std::optional<TerrainVirtualTexturePlanningJob>> scheduleTerrainVi
     const auto system = task::detail::tryAcquireTaskSystem();
     const bool useWorkers = system && system->acceptingTasks();
     using Work = terrain_virtual_texture::TerrainVirtualTexturePlanningWork;
-    auto work = std::make_shared<Work>(current, demand, budget, useWorkers ? system->workerCount() : 1u);
+    auto work = std::make_shared<Work>(current, demand, budget, useWorkers ? system->workerCount() : 1u, protectedSlots);
     if (!useWorkers) {
         work->rankPartition(0);
         work->finish();

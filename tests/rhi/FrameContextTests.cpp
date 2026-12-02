@@ -24,6 +24,7 @@
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/TerrainVirtualTextureCache.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Task/TaskSystem.h"
 
@@ -1742,6 +1743,66 @@ METALLIC_REGISTER_RHI_TEST(FrameCrossQueueGraphTest);
 
 METALLIC_REGISTER_RHI_TEST(FrameTwoSlotGraphTest);
 METALLIC_REGISTER_RHI_TEST(FrameCompletionLifecycleTest);
+
+class TerrainVirtualTextureSlotLifetimeTest : public RHITest {
+public:
+    TerrainVirtualTextureSlotLifetimeTest() { type = RHITestType::Resource; name = "terrain_vt_slot_gpu_lifetime"; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render::builtin_pass;
+        using Residency = TerrainVirtualTextureResidency;
+        constexpr uint32_t kPageBudget = TerrainVirtualTextureCache::kPageBudget;
+        TerrainVirtualTextureCache cache;
+        for (uint32_t slot = 0; slot < Residency::kStreamedSlotCount; ++slot) {
+            cache.residency.virtualToSlot[slot] = slot + 1;
+        }
+        for (uint32_t offset = 0; offset < Residency::kPinnedPageCount; ++offset) {
+            cache.residency.virtualToSlot[Residency::kFirstPinnedPage + offset] = Residency::kStreamedSlotCount + offset + 1;
+        }
+        const uint32_t requestedPage = Residency::mipOffset(3);
+        const std::array demand{TerrainVirtualTextureDemand{requestedPage, 10}};
+
+        render::QueueSubmissionTracker tracker;
+        Commands reader;
+        std::unique_ptr<render::Semaphore> gate;
+        FRAME_REQUIRE(tracker.initialize(context.device, context.graphicsQueue));
+        FRAME_REQUIRE(reader.initialize(context.device, context.graphicsQueue));
+        FRAME_REQUIRE(context.device.createSemaphore().transform([&](auto value) { gate = std::move(value); }));
+        QueueDrain drain{context.graphicsQueue, gate.get()};
+        GateWatchdog watchdog(*gate);
+        FRAME_REQUIRE(reader.begin(0));
+        FRAME_REQUIRE(reader.buffer->addSubmissionTransaction(std::make_shared<render::SubmissionTransaction>(
+            [&]() { cache.acceptTableReader(reader.frame.completion()); }, nullptr)));
+        FRAME_REQUIRE(reader.submit(tracker, gate.get()));
+        if (!reader.frame.completion().isSubmitted() || reader.frame.completion().isComplete()) {
+            return RHITestResult::fail("The old page table reader must be submitted and still pending");
+        }
+
+        const auto unmap = planTerrainVirtualTextureUpdate(cache.residency, demand, kPageBudget);
+        if (!unmap || unmap->writeCount != 0 || unmap->evictedSlots.count() != 1) {
+            return RHITestResult::fail("A full atlas must first publish a table-only update");
+        }
+        cache.reserveSlotRetirement(unmap->evictedSlots);
+        cache.acceptPageTable({}, unmap->residency, unmap->evictedSlots, {});
+
+        const auto protectedSlots = cache.collectRetiredSlots();
+        if (protectedSlots != unmap->evictedSlots ||
+            planTerrainVirtualTextureUpdate(cache.residency, demand, kPageBudget, protectedSlots)) {
+            return RHITestResult::fail("A pending reader still protects its retired slot");
+        }
+
+        FRAME_REQUIRE(gate->signal(1));
+        FRAME_REQUIRE(reader.frame.wait(kWaitTimeout));
+        const auto ready = planTerrainVirtualTextureUpdate(cache.residency, demand, kPageBudget, cache.collectRetiredSlots());
+        if (!ready || ready->writeCount != 1 || ready->writes[0].virtualPage != requestedPage ||
+            !unmap->evictedSlots.test(ready->writes[0].physicalSlot)) {
+            return RHITestResult::fail("The requested page must reuse the retired slot once its reader completes");
+        }
+        return RHITestResult::pass("The unmapped terrain slot is protected until its accepted GPU reader completes");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(TerrainVirtualTextureSlotLifetimeTest);
 METALLIC_REGISTER_RHI_TEST(FrameUploadLifetimeTest);
 METALLIC_REGISTER_RHI_TEST(FrameDescriptorSnapshotTest);
 METALLIC_REGISTER_RHI_TEST(FrameHistoryDependencyTest);

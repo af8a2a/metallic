@@ -64,8 +64,7 @@ public TextureFootprint resolveRayConeTextureFootprint(
     TextureFootprint footprint)
 {
     if ((footprint.flags & kTextureFootprintIsotropic0) == 0u) {
-        SurfaceMaterialContext context = sceneSurfaceMaterialContext(hit, (TextureFootprint)0);
-        float normalTerm = sqrt(max(abs(dot(rayDirection, context.geometryNormalWS)), 0.000001));
+        float normalTerm = sqrt(max(abs(dot(rayDirection, hit.geometryNormal)), 0.000001));
         footprint.isotropicLod0 = hit.rayConeLodConstant + safeLog2(max(abs(rayCone.width), 0.000001) / normalTerm);
         footprint.flags |= kTextureFootprintIsotropic0;
     }

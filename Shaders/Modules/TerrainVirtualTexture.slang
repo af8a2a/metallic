@@ -123,6 +123,8 @@ public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, u
         upperPage = terrainVTVirtualPageIndex(uv, lowerMip + 1u);
         upperEntry = table.Load((kTerrainVTHeaderWords + upperPage) * sizeof(uint));
     }
+    // Feedback uses the requested mip addresses from this Deferred lookup,
+    // including when either atlas sample will resolve to a resident ancestor.
     recordTerrainVTFeedback(lowerPage, upperPage, lowerMip, sampleUpper, pixel, sampleFrame);
     if (lowerEntry == 0u) { lowerEntry = upperEntry; }
     if (lowerEntry == 0u) { return false; }

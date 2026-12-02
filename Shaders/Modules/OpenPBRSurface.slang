@@ -697,17 +697,27 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
     {
         material = source.loadParameters(instance);
         updateSceneSurfaceHit(hit, context, instance.parameterOffset / kSceneMaterialRecordBytes);
-        bool deterministicMip0 = !opaquePrimary && materialNeedsDeterministicTextureMip0(material);
-        if (materialNeedsRayFootprint(source.hasTextures(push), deterministicMip0)) {
-            context.footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, context.footprint);
+        const bool deterministicMip0 = !opaquePrimary && materialNeedsDeterministicTextureMip0(material);
+        const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(push), deterministicMip0);
+        const bool terrainLayersEnabled = material.terrainLayerOffset != 0u &&
+            !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures);
+#if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+        const bool terrainVTEnabled = terrainLayersEnabled && hit.frontFace && hit.geometryNormal.y > 0.0f &&
+            usesDeterministicMaterialFiltering(push);
+#else
+        const bool terrainVTEnabled = false;
+#endif
+        TextureFootprint footprint = context.footprint;
+        if (needsMaterialFootprint || terrainVTEnabled) {
+            footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, footprint);
+            if (needsMaterialFootprint) { context.footprint = footprint; }
         }
         TerrainLayerSurfaceValues terrain = {};
-        if (material.terrainLayerOffset != 0u && !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
+        if (terrainLayersEnabled) {
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
             float4 normalRoughness;
-            if (hit.frontFace && hit.geometryNormal.y > 0.0f && usesDeterministicMaterialFiltering(push) &&
-                Metallic.TerrainVT::sampleTerrainVirtualTexture(hit.texcoord,
-                    resolveRayConeTextureFootprint(hit, rayCone, rayDirection, context.footprint),
+            if (terrainVTEnabled &&
+                Metallic.TerrainVT::sampleTerrainVirtualTexture(context.texCoord0, footprint,
                     rasterPixel, push.sampleFrame, terrain.baseColor, normalRoughness)) {
                 terrain.normalTS = Metallic.SceneSurface::safeNormalize(normalRoughness.xyz, float3(0.0f, 0.0f, 1.0f));
                 terrain.roughness = normalRoughness.w;
