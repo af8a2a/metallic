@@ -13,7 +13,7 @@
 namespace metallic::render::builtin_pass {
 
 struct TerrainVirtualTextureCache {
-    static constexpr uint32_t kVirtualPages = 32;
+    static constexpr uint32_t kVirtualPages = TerrainVirtualTextureResidency::kMip0Pages;
     static constexpr uint32_t kSlotSize = 136;
     static constexpr uint32_t kAtlasColumns = 11;
     static constexpr uint32_t kAtlasRows = 15;
@@ -28,7 +28,6 @@ struct TerrainVirtualTextureCache {
     static constexpr uint32_t kFeedbackReadbackBytes =
         kFeedbackHeaderBytes + kVirtualPageCount * sizeof(TerrainVirtualTextureDemand);
     static_assert(kSlotSize % 4 == 0);
-    static_assert(kVirtualPages * kVirtualPages == kVirtualPageCount);
     static_assert(kPageCount == TerrainVirtualTextureResidency::kPhysicalSlotCount);
     static_assert(sizeof(TerrainVirtualTextureDemand) == 2 * sizeof(uint32_t));
 
@@ -80,6 +79,10 @@ struct TerrainVirtualTextureCache {
             pageBudget_ = pageBudget;
             pendingPlan_.reset();
         }
+        if (!pendingPlan_ && residency.virtualToSlot[TerrainVirtualTextureResidency::kRootPage] == 0) {
+            // The first use precedes its frame-head hook. Bake coarse pages before the first lookup.
+            return planTerrainVirtualTextureUpdate(residency, {}, pageBudget);
+        }
         if (!pendingPlan_ || !pendingPlan_->isComplete()) { return std::optional<TerrainVirtualTextureUpdate>{}; }
         auto plan = pendingPlan_->takeResult();
         pendingPlan_.reset();
@@ -128,11 +131,11 @@ inline Result<std::shared_ptr<Buffer>> makeTerrainVirtualTextureTable(Device& de
     const TerrainVirtualTextureCache& cache, const TerrainVirtualTextureUpdate& update)
 {
     using Cache = TerrainVirtualTextureCache;
-    // Keep the header, virtual-to-slot map and the current producer batch at
+    // Keep the header, resolved page map and the current producer batch at
     // fixed offsets shared with TerrainVirtualTexture.slang.
     std::array<uint32_t, Cache::kHeaderWords + Cache::kVirtualPageCount + 2 * Cache::kPageBudget> words{};
     std::ranges::copy(cache.tableHeader, words.begin());
-    std::ranges::copy(update.residency.virtualToSlot, words.begin() + Cache::kHeaderWords);
+    std::ranges::copy(update.resolvedPageTable, words.begin() + Cache::kHeaderWords);
     for (uint32_t i = 0; i < update.writeCount; ++i) {
         const auto& write = update.writes[i];
         const auto index = Cache::kHeaderWords + Cache::kVirtualPageCount + i * 2;
@@ -162,7 +165,7 @@ inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::Ter
         Cache::kVirtualPages, Cache::kAtlasColumns, uint32_t(compressed), sourceMaterial,
         uint32_t(xs.size()), uint32_t(zs.size()), std::bit_cast<uint32_t>(xs.front()),
         std::bit_cast<uint32_t>(zs.front()), std::bit_cast<uint32_t>(xs.back() - xs.front()),
-        std::bit_cast<uint32_t>(zs.back() - zs.front()), 0, 0,
+        std::bit_cast<uint32_t>(zs.back() - zs.front()), Cache::kAtlasWidth, Cache::kAtlasHeight,
     };
     auto table = makeTerrainVirtualTextureTable(device, cache, {});
     if (!table) { return makeError(table.error()); }

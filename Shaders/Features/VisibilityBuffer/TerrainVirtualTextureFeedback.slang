@@ -2,11 +2,12 @@
 module TerrainVirtualTextureFeedback;
 
 import Core;
+import TerrainVirtualTextureLayout;
 
 using Metallic;
+using Metallic.TerrainVT;
 
 static const uint kTerrainVTFeedbackGroupSize = 128u;
-static const uint kTerrainVTFeedbackPageCount = 32u * 32u;
 
 groupshared uint terrainVTFeedbackEntryCount;
 
@@ -23,7 +24,7 @@ void terrainVirtualTextureFeedbackCompactMain(uint lane : SV_GroupIndex)
     if (lane == 0u) { terrainVTFeedbackEntryCount = 0u; }
     GroupMemoryBarrierWithGroupSync();
 
-    for (uint page = lane; page < kTerrainVTFeedbackPageCount; page += kTerrainVTFeedbackGroupSize) {
+    for (uint page = lane; page < kTerrainVTVirtualPageCount; page += kTerrainVTFeedbackGroupSize) {
         uint count = counts.Load(page * sizeof(uint));
         if (count != 0u) {
             uint entryIndex;

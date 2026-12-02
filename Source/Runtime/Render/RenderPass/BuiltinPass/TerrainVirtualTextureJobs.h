@@ -10,15 +10,15 @@ namespace terrain_virtual_texture {
 
 struct TerrainVirtualTexturePlanningWork {
     static constexpr uint32_t kMinPagesPerPartition = 64;
-    static constexpr uint32_t kMaxPartitions = TerrainVirtualTextureResidency::kVirtualPageCount / kMinPagesPerPartition;
+    static constexpr uint32_t kMaxPartitions =
+        (TerrainVirtualTextureResidency::kFirstPinnedPage + kMinPagesPerPartition - 1) / kMinPagesPerPartition;
 
     TerrainVirtualTexturePlanningWork(const TerrainVirtualTextureResidency& current,
         std::span<const TerrainVirtualTextureDemand> demand, uint32_t pageBudget, uint32_t workerCount)
-        : residency(current), demandCount(static_cast<uint32_t>(demand.size())), budget(pageBudget),
-          partitionSize(std::max(kMinPagesPerPartition, (demandCount - 1) / workerCount + 1)),
-          partitionCount((demandCount - 1) / partitionSize + 1)
+        : residency(current), demandCount(static_cast<uint32_t>(copyTerrainVirtualTextureStreamedDemand(demand, requests).size())),
+          budget(pageBudget), partitionSize(std::max(kMinPagesPerPartition, (demandCount + workerCount - 1) / workerCount)),
+          partitionCount(std::max(1u, (demandCount + partitionSize - 1) / partitionSize))
     {
-        std::ranges::copy(demand, requests.begin());
     }
 
     std::span<TerrainVirtualTextureDemand> partition(uint32_t index)
@@ -35,7 +35,7 @@ struct TerrainVirtualTexturePlanningWork {
     void finish()
     {
         const auto demand = std::span(requests).first(demandCount);
-        const uint32_t desiredCount = std::min(demandCount, TerrainVirtualTextureResidency::kPhysicalSlotCount);
+        const uint32_t desiredCount = std::min(demandCount, TerrainVirtualTextureResidency::kStreamedSlotCount);
         if (partitionCount == 1) {
             update = planTerrainVirtualTextureSlots(residency, demand, demand.first(desiredCount), budget);
             finished = true;
@@ -46,7 +46,7 @@ struct TerrainVirtualTexturePlanningWork {
         // demand counts for the eviction candidates outside that prefix.
         std::array<std::span<const TerrainVirtualTextureDemand>, kMaxPartitions> remaining;
         for (uint32_t i = 0; i < partitionCount; ++i) { remaining[i] = partition(i); }
-        std::array<TerrainVirtualTextureDemand, TerrainVirtualTextureResidency::kPhysicalSlotCount> desired;
+        std::array<TerrainVirtualTextureDemand, TerrainVirtualTextureResidency::kStreamedSlotCount> desired;
         const TerrainVirtualTextureDemandOrder before{residency};
         for (uint32_t i = 0; i < desiredCount; ++i) {
             uint32_t best = partitionCount;
@@ -63,7 +63,7 @@ struct TerrainVirtualTexturePlanningWork {
     }
 
     const TerrainVirtualTextureResidency residency;
-    std::array<TerrainVirtualTextureDemand, TerrainVirtualTextureResidency::kVirtualPageCount> requests;
+    std::array<TerrainVirtualTextureDemand, TerrainVirtualTextureResidency::kFirstPinnedPage> requests;
     const uint32_t demandCount;
     const uint32_t budget;
     const uint32_t partitionSize;

@@ -362,13 +362,13 @@ python -B $runner report --output $out
     -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight-vt')
 ```
 
-Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成材质页。4K 虚拟域使用固定的 32×32 页表和 11×15 物理槽位。页表初始为空，Deferred 每帧轮换采样每个 4×4 像素块中的一个像素，并记录访问的虚拟页。CPU 只消费已完成帧的反馈，按需求量优先生成页。图集满载时优先替换当前目标工作集之外的页。
+Deferred 从样例 glTF 旁的 `.heightfield.bin` 生成材质页。4K 虚拟域从 32×32 页到 1×1 页共有六级 mip，1,365 个虚拟页共用固定 11×15 物理槽位。每个槽位同时存放底色和法线粗糙度两组数据，Deferred 在每个参与过滤的 mip 上只解析一次页地址。两级 mip 指向同一父页时只采样一次两组数据。 [Unreal VT Stack](https://dev.epicgames.com/documentation/unreal-engine/streaming-virtual-texturing-in-unreal-engine#material-lookups-and-stacks) · [Call of Duty 地形技术](https://advances.realtimerendering.com/s2023/Etienne%28ATVI%29-Large%20Scale%20Terrain%20Rendering%20with%20notes%20%28Advances%202023%29.pdf)
 
-反馈沿用本机 Unreal 5.7.4 的紧凑布局，GPU 写入条数和唯一的 `(页 ID, 访问次数)`。固定的 1,024 页使 Metallic 可以按页 ID 直接聚合计数，再由单个 compute 工作组压紧非空桶并写入 CPU 可读缓冲区。缓冲区可容纳所有虚拟页，每帧只写有效前缀。压紧在 RenderGraph 帧尾录制，供后续帧消费。 [Unreal feedback 压紧](F:/UnrealEngine/Engine/Shaders/Private/GPUFeedbackCompaction.usf:152)
+Deferred 每帧轮换每个 4×4 像素块中的一个像素，并记录所需的虚拟页。即使着色使用了父页，反馈仍记录原本请求的细页。GPU 按页 ID 聚合计数，再于 RenderGraph 帧尾将非空桶压紧成唯一的 `(页 ID, 访问次数)`，仅写入有效前缀。 [Unreal feedback 压紧](F:/UnrealEngine/Engine/Shaders/Private/GPUFeedbackCompaction.usf:152)
 
-帧首只映射最新完成的反馈。需要更新时，任务系统在不可变快照上分片排序，再合并请求并规划物理槽位。Deferred 采样前消费已完成的规划。尚未完成的规划可以延至后续帧，缺页沿用实时材质。零预算和全命中跳过任务派发。 [Unreal 帧首更新](F:/UnrealEngine/Engine/Source/Runtime/Renderer/Private/VT/VirtualTextureSystem.cpp:2946) · [帧尾反馈](F:/UnrealEngine/Engine/Source/Runtime/Renderer/Private/DeferredShadingRenderer.cpp:4307)
+帧首只映射最新完成的反馈。任务系统按需求量在不可变快照上分片排序，再合并请求并规划物理槽位。图集满载时优先替换目标工作集以外的页。两个最粗 mip 的五张页优先生成并锁定，冷启动先生成覆盖全域的根页。每批更新从粗到细填充页表，每个条目保存所请求页或最近驻留父页的槽位和 mip。零预算和全命中跳过任务派发。 [Unreal 帧首更新](F:/UnrealEngine/Engine/Source/Runtime/Renderer/Private/VT/VirtualTextureSystem.cpp:2946) · [帧尾反馈](F:/UnrealEngine/Engine/Source/Runtime/Renderer/Private/DeferredShadingRenderer.cpp:4307)
 
-默认每帧最多生成 4 页。在 Deferred 运行时设置中用 `Terrain VT Pages per Frame` 将预算设为 0–4，设为 0 时暂停生成并保留已驻留页。生成和采样在同一图形队列排序，每批页表在提交成功后发布。命中采样缓存的底色、法线和粗糙度，缺页和越界像素沿用实时材质混合。
+默认每帧最多生成 4 页。在 Deferred 运行时设置中用 `Terrain VT Pages per Frame` 将预算设为 0–4，设为 0 时暂停生成并保留已驻留页。页生成、图集写入和 Deferred 采样在同一图形队列排序，每批页表在提交成功后发布。根页可用后，域内缺页直接采样预解析的父页。根页尚不可用或 UV 越界时使用实时材质混合。
 
 #### Daylight 地形 VT 块压缩
 

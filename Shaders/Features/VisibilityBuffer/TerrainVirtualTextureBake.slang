@@ -10,6 +10,7 @@ import OpenPBRSurface;
 import ScenePathTypes;
 import SceneSurface;
 import TerrainVirtualTexture;
+import TerrainVirtualTextureLayout;
 
 using Metallic;
 using Metallic.Material;
@@ -110,10 +111,11 @@ void terrainVirtualTextureBakeMain(uint3 dispatchId : SV_DispatchThreadID, uint3
     uint4 layout = table.Load4(0u);
     uint2 gridSize = table.Load2(4u * sizeof(uint));
     float4 bounds = asfloat(table.Load4(6u * sizeof(uint)));
-    uint updateOffset = kTerrainVTHeaderWords + layout.x * layout.x + 2u * dispatchId.z;
+    uint updateOffset = kTerrainVTHeaderWords + kTerrainVTVirtualPageCount + 2u * dispatchId.z;
     uint2 update = table.Load2(updateOffset * sizeof(uint));
-    uint2 page = terrainVTPageCoordinates(update.x, layout.x);
-    float virtualTexels = float(layout.x * kTerrainVTPageTexels);
+    uint virtualPages = terrainVTMipPages(terrainVTMipForPage(update.x));
+    uint2 page = terrainVTPageCoordinates(update.x - terrainVTMipOffset(virtualPages), virtualPages);
+    float virtualTexels = float(virtualPages * kTerrainVTPageTexels);
     float2 texel = float2(page * kTerrainVTPageTexels + dispatchId.xy) - float(kTerrainVTGutter) + 0.5f;
     float2 uv = saturate(texel / virtualTexels);
 
