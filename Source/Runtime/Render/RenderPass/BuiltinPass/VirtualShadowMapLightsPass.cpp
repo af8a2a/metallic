@@ -104,7 +104,7 @@ public:
             .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
         info.memoryLocation = MemoryLocation::HostUpload;
         auto& shadows = reflection.addTextureOutput("shadows", "Linear visibility; one compact layer or six face layers per light")
-            .transferWrite().transient(RenderGraphInitialization::FullOverwrite);
+            .transferWrite();
         shadows.format = Format::R8Unorm;
         shadows.layerCount = compact ? capacity : capacity * 6;
         // Temporal stabilization is a runtime toggle and reads/writes the
@@ -112,7 +112,7 @@ public:
         shadows.stageAccess(RenderGraphResourceAccess::TextureStorageReadWrite, RenderGraphPassKind::Compute);
         if (debugOutput) {
             auto& debug = reflection.addTextureOutput("debug", "Per-face page selection; magenta marks unavailable layers")
-                .transferWrite().transient(RenderGraphInitialization::FullOverwrite);
+                .transferWrite();
             debug.format = Format::RGBA8Unorm;
             debug.layerCount = compact ? capacity : capacity * 6;
             debug.stageAccess(RenderGraphResourceAccess::TextureStorageWrite, RenderGraphPassKind::Compute);
@@ -276,6 +276,8 @@ public:
             physicalPool_ = {};
             resolution_ = {};
             lodStatisticsPipeline_.reset();
+            committedClear_ = {};
+            pendingClear_ = {};
         }
         device_ = context.device;
         if (boolProperty(&properties(), "shadowLOD", false)) {
@@ -1017,29 +1019,65 @@ public:
         for (const auto& group : projections) { projectedFaceCount += group.faceCount; }
         const bool onePassProjection = projectedFaceCount > 1 && !settings.optimizeProjectionStatistics &&
             device_->capabilities().computeSubgroupBallotArithmetic;
+        if (pendingClear_.submission) {
+            if (pendingClear_.submission->cancelled()) {
+                pendingClear_ = {};
+            } else if (pendingClear_.submission->resolved()) {
+                committedClear_ = std::move(pendingClear_);
+                pendingClear_ = {};
+            }
+        }
+        OutputClearState nextClear = committedClear_;
+        nextClear.submission.reset();
+        if (nextClear.shadowTexture != output.texture() || nextClear.shadowClean.size() != outputLayerCount) {
+            nextClear.shadowTexture = output.texture();
+            nextClear.shadowClean.assign(outputLayerCount, 0);
+        }
+        const Texture* debugTexture = debugOutput_ ? debug.texture() : nullptr;
+        if (!debugOutput_ || nextClear.debugTexture != debugTexture || nextClear.debugClean.size() != outputLayerCount) {
+            nextClear.debugTexture = debugTexture;
+            nextClear.debugClean.assign(debugOutput_ ? outputLayerCount : 0, 0);
+        }
         std::vector<uint8_t> coveredLayers(outputLayerCount, 0);
-        if (!onePassProjection) {
-            for (const auto& group : projections) {
-                if (group.lightIndex >= lights.size()) { continue; }
-                const auto& entry = lights[group.lightIndex].entry;
-                const bool sharedPointLayer = compact_ && entry.faceCount == 6;
-                if (sharedPointLayer) { continue; }
-                for (uint32_t face = 0; face < group.faceCount; ++face) {
-                    const uint32_t layer = entry.baseLayer + face;
-                    if (layer < outputLayerCount) { coveredLayers[layer] = 1; }
+        std::vector<uint8_t> writtenLayers(outputLayerCount, 0);
+        for (const auto& group : projections) {
+            if (group.lightIndex >= lights.size()) { continue; }
+            const auto& entry = lights[group.lightIndex].entry;
+            const bool sharedPointLayer = compact_ && entry.faceCount == 6;
+            const uint32_t layerSpan = sharedPointLayer ? 1u : group.faceCount;
+            for (uint32_t face = 0; face < layerSpan; ++face) {
+                const uint32_t layer = entry.baseLayer + face;
+                if (layer < outputLayerCount) {
+                    writtenLayers[layer] = 1;
+                    if (!onePassProjection && !sharedPointLayer) { coveredLayers[layer] = 1; }
                 }
             }
         }
-        std::vector<TextureSubresourceRange> clearLayerRanges;
-        for (uint32_t layer = 0; layer < outputLayerCount;) {
-            if (coveredLayers[layer]) { ++layer; continue; }
-            const uint32_t start = layer;
-            while (layer < outputLayerCount && !coveredLayers[layer]) { ++layer; }
-            clearLayerRanges.push_back({0, output.desc().mipCount, start, layer - start});
+        auto buildClearRanges = [&](const std::vector<uint8_t>& clean, uint32_t mipCount) {
+            std::vector<TextureSubresourceRange> ranges;
+            for (uint32_t layer = 0; layer < outputLayerCount;) {
+                const bool needsClear = !coveredLayers[layer] && (writtenLayers[layer] || !clean[layer]);
+                if (!needsClear) { ++layer; continue; }
+                const uint32_t start = layer;
+                while (layer < outputLayerCount && !coveredLayers[layer] && (writtenLayers[layer] || !clean[layer])) {
+                    ++layer;
+                }
+                ranges.push_back({0, mipCount, start, layer - start});
+            }
+            return ranges;
+        };
+        const std::vector<TextureSubresourceRange> shadowClearRanges = buildClearRanges(nextClear.shadowClean, output.desc().mipCount);
+        const std::vector<TextureSubresourceRange> debugClearRanges = debugOutput_ ?
+            buildClearRanges(nextClear.debugClean, debug.desc().mipCount) : std::vector<TextureSubresourceRange>{};
+        for (uint32_t layer = 0; layer < outputLayerCount; ++layer) {
+            nextClear.shadowClean[layer] = writtenLayers[layer] ? 0 : 1;
+            if (debugOutput_) { nextClear.debugClean[layer] = writtenLayers[layer] ? 0 : 1; }
         }
-        if (!clearLayerRanges.empty()) {
+        if (!shadowClearRanges.empty()) {
             initializeUses.push_back({"shadows", RenderGraphResourceAccess::TextureTransferWrite});
-            if (debugOutput_) { initializeUses.push_back({"debug", RenderGraphResourceAccess::TextureTransferWrite}); }
+        }
+        if (!debugClearRanges.empty()) {
+            initializeUses.push_back({"debug", RenderGraphResourceAccess::TextureTransferWrite});
         }
         const std::array allocationUses{
             RenderGraphStageUse{"lights", RenderGraphResourceAccess::BufferStorageReadWrite},
@@ -1047,14 +1085,18 @@ public:
         const std::array stages{RenderGraphStage{"Initialize VSM light publication", initializeUses,
             [&](CommandBuffer& cmd) -> Result<> {
                 CPUProfileScope stageCPU(cpu, "Initialize publication commands");
-                for (const auto& range : clearLayerRanges) {
+                for (const auto& range : shadowClearRanges) {
                     auto cleared = cmd.clearColorTexture(*output.texture(), TextureLayout::TransferDestination, {1, 1, 1, 1}, range);
                     if (!cleared) { return cleared; }
-                    if (debugOutput_) {
-                        cleared = cmd.clearColorTexture(*debug.texture(), TextureLayout::TransferDestination, {1, 0, 1, 1}, range);
-                        if (!cleared) { return cleared; }
-                    }
                 }
+                for (const auto& range : debugClearRanges) {
+                    auto cleared = cmd.clearColorTexture(*debug.texture(), TextureLayout::TransferDestination, {1, 0, 1, 1}, range);
+                    if (!cleared) { return cleared; }
+                }
+                auto transaction = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+                if (auto r = cmd.addSubmissionTransaction(transaction); !r) { return r; }
+                nextClear.submission = std::move(transaction);
+                pendingClear_ = nextClear;
                 return context.streamer()->copyStreamedData(cmd, *batch);
             }}, RenderGraphStage{"Publish shared VSM allocations", allocationUses,
             [&](CommandBuffer& cmd) -> Result<> {
@@ -1208,6 +1250,16 @@ private:
     VirtualShadowMapPhysicalPool physicalPool_;
     std::unique_ptr<ComputePipeline> lodStatisticsPipeline_;
     VirtualShadowMapResolutionController resolution_;
+    struct OutputClearState
+    {
+        const Texture* shadowTexture = nullptr;
+        const Texture* debugTexture = nullptr;
+        std::vector<uint8_t> shadowClean;
+        std::vector<uint8_t> debugClean;
+        std::shared_ptr<SubmissionTransaction> submission;
+    };
+    OutputClearState committedClear_;
+    OutputClearState pendingClear_;
     std::unordered_map<uint64_t, DirectionalLightMotion> directionalMotion_;
     std::unordered_map<uint64_t, std::array<std::unique_ptr<VirtualShadowMaps>, 6>> caches_;
     std::unordered_map<uint64_t, std::unique_ptr<VirtualShadowMapTemporal>> histories_;
