@@ -37,7 +37,7 @@ float4 traceColumn(GPUAtmosphereParameters p, CloudShadowProjection projection, 
     float invSteps = 1.0f / float(steps);
     for (float s = 0.5f; s < float(steps); s += 1.0f) {
         float distanceKm = lengthKm * (s * invSteps);
-        float extinction = cloudExtinctionPerMeter(p, layerOrigin + projection.forward * distanceKm);
+        float extinction = cloudExtinctionPerMeter(p, layerOrigin + projection.forward * distanceKm, lengthKm * invSteps);
         bool present = extinction > 0.0f;
         nearDepth = present ? min(nearDepth, distanceKm) : nearDepth;
         extinctionSum += extinction;

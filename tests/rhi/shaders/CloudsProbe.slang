@@ -28,7 +28,7 @@ void store(uint index, float3 value)
 void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
 {
     if (any(id != 0u)) { return; }
-    for (uint index = 0u; index < 66u; ++index) { store(index, float3(0.0)); }
+    for (uint index = 0u; index < 69u; ++index) { store(index, float3(0.0)); }
     GPUAtmosphereParameters p = loadParameters(gProbe.resources.parameters);
     let trans = resolveUniform(gProbe.resources.transmittance);
     let multi = resolveUniform(gProbe.resources.multiScattering);
@@ -230,6 +230,36 @@ void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
         float3 b = worldToAtmosphereKm(shape, float3(4000, 3750, 18000));
         float3 c = worldToAtmosphereKm(shape, float3(6000, 2500, 3000));
         store(49, float3(Metallic.Clouds::density(shape, a), Metallic.Clouds::density(shape, b), Metallic.Clouds::density(shape, c)));
+        GPUAtmosphereParameters body = shape;
+        body.cloudDetailSampling = float4(3.0f, 0.0f, 0, 0);
+        GPUAtmosphereParameters resizedBody = body;
+        resizedBody.cloudDetailSampling.x = 5.0f;
+        GPUAtmosphereParameters billows = body;
+        billows.cloudDetailSampling.y = 0.5f;
+        GPUAtmosphereParameters resizedBillows = resizedBody;
+        resizedBillows.cloudDetailSampling.y = 0.5f;
+        float bodyDifference = 0.0f, densityGain = 0.0f, largestErosion = 0.0f;
+        float detailDifference = 0.0f, emptySamples = 0.0f, filteredDifference = 0.0f;
+        for (uint i = 0; i < 64; ++i) {
+            float3 worldKm = float3(-14.5f + 3.5f * (i % 8), 3.0f, -5.5f + 3.5f * (i / 8));
+            float3 at = worldToAtmosphereKm(body, worldKm * 1000.0f);
+            float baseExtinction = Metallic.Clouds::cloudExtinctionPerMeter(body, at);
+            float eroded = Metallic.Clouds::cloudExtinctionPerMeter(billows, at);
+            float resized = Metallic.Clouds::cloudExtinctionPerMeter(resizedBillows, at);
+            bodyDifference = max(bodyDifference, abs(baseExtinction - Metallic.Clouds::cloudExtinctionPerMeter(resizedBody, at)));
+            densityGain = max(densityGain, max(eroded, resized) - baseExtinction);
+            largestErosion = max(largestErosion, baseExtinction - eroded);
+            detailDifference = max(detailDifference, abs(eroded - resized));
+            emptySamples += baseExtinction == 0.0f ? 1.0f : 0.0f;
+            float filtered = Metallic.Clouds::cloudExtinctionPerMeter(billows, at, 0.5f);
+            filteredDifference = max(filteredDifference, abs(eroded - filtered));
+        }
+        store(66, float3(bodyDifference, densityGain, largestErosion));
+        store(67, float3(detailDifference, emptySamples, filteredDifference));
+        let noise = resolveUniform(ResourceHandle<Texture3D<float4>>(shape.cloudShapeResources.z));
+        uint width, height, depth, levels;
+        noise.GetDimensions(0, width, height, depth, levels);
+        store(68, float3(width, depth, levels));
         store(56, cloudDistantSkyLuminance(p));
         store(57, cloudAtmosphereLightIlluminanceOnGround(p, 0u));
         store(58, cloudAtmosphereLightIlluminanceOnGround(p, 1u));

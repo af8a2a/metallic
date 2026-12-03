@@ -1189,6 +1189,21 @@ bool drawCloudControls(environment::WeatherState& weather, const environment::At
         weather.cloudVerticalNoiseWorldSizeKm = weather.cloudPatternWorldSizeKm;
         changed = true;
     }
+    bool separateCloudDetail = weather.cloudDetailWorldSizeKm > 0.0f;
+    if (ImGui::Checkbox("Separate cloud detail", &separateCloudDetail)) {
+        // Start at the horizontal fine-noise period of the original material.
+        weather.cloudDetailWorldSizeKm = separateCloudDetail
+            ? std::max(environment::kMinCloudLayoutKm, weather.cloudPatternWorldSizeKm / 60.0f)
+            : 0.0f;
+        changed = true;
+    }
+    if (separateCloudDetail) {
+        changed |= ImGui::DragFloat("Cloud detail period (km)", &weather.cloudDetailWorldSizeKm,
+            std::max(0.001f, weather.cloudDetailWorldSizeKm * 0.005f),
+            environment::kMinCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Cloud detail erosion", &weather.cloudDetailErosion,
+            0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    }
     changed |= ImGui::DragFloat2("Cloud position offset X/Z (km)", &weather.cloudPatternOffsetKm.x,
         0.001f, -environment::kMaxCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
     changed |= ImGui::DragFloat("Cloud shadow half-width (km)", &weather.cloudShadowExtentKm,

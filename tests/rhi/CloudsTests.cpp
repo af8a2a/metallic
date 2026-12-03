@@ -15,14 +15,14 @@
 namespace metallic::tests {
 namespace {
 
-using CloudReadback = std::array<std::array<float, 4>, 66>;
+using CloudReadback = std::array<std::array<float, 4>, 69>;
 struct alignas(16) CloudsProbeParams {
     render::AtmospherePrecomputeParams resources;
     render::GPUBufferSpan inputAerial;
     render::ShaderSampledImage radiance;
 };
-constexpr uint64_t kCloudsProbeABI = 0x434c4f5544500001ull;
-static_assert(sizeof(CloudsProbeParams) == 80 && offsetof(CloudsProbeParams, radiance) == 76);
+constexpr uint64_t kCloudsProbeABI = 0x434c4f5544500002ull;
+static_assert(sizeof(CloudsProbeParams) == 96 && offsetof(CloudsProbeParams, radiance) == 92);
 
 render::Result<> cloudProbe(render::Device& device, render::ComputeKernel& kernel,
     const environment::WorldEnvironment& world, double elapsed, CloudReadback& values, std::string& log,
@@ -202,6 +202,15 @@ public:
         }
         if (denseValues[64][0] <= 0.0f || denseValues[64][1] > 1e-5f || denseValues[64][2] > 1e-5f) {
             return RHITestResult::fail("Cloud placement and vertical noise period failed to transform the complete material sample");
+        }
+        const auto& body = denseValues[66];
+        const auto& detail = denseValues[67];
+        if (denseValues[68] != std::array{128.0f, 128.0f, 8.0f, 1.0f}) {
+            return RHITestResult::fail("Cloud detail volume did not expose its full 128-texel mip chain");
+        }
+        if (body[0] != 0.0f || body[1] != 0.0f || body[2] <= 0.0f ||
+            detail[0] <= 0.0f || detail[1] == 0.0f || detail[2] <= 0.0f) {
+            return RHITestResult::fail("Cloud billow scale or footprint failed to vary erosion within a fixed body");
         }
         if (denseValues[26][0] != 1.0f || denseValues[26][1] != sizeof(GPUAtmosphereParameters) || denseValues[26][2] != 0.75f ||
             denseValues[30][0] != 48.0f || denseValues[30][1] != 0.0f || denseValues[30][2] != 1.0f ||

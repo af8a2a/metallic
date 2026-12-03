@@ -33,6 +33,8 @@ Metallic 的 **Ancient Rift Valley 4x4 + VSM** 样例使用完整 16 区、两�
 
 太阳取犹他州 Moab 附近（北纬 38.58°、西经 109.58°）2026 年 6 月 21 日上午 10:00 MDT 的天文位置。时间固定在 16:00 UTC，太阳高度约 45°，方位约 95°（从正北顺时针）。物理大气使用正式太阳光谱，基础曝光为 EV100 14 并开启自动曝光。积云分布在 1.7–7.8 km 高度范围内，较大的水平和垂直纹理尺度让云瓣聚成厚实的云团，峡谷上方仍能看到成片蓝天。样例沿用正式 Lumen 屏幕追踪和后处理，并保留物理天空的漫反射来照亮背光岩壁。流式地形尚无离线距离场和表面卡，屏幕外地形的几何反弹未覆盖。
 
+积云主体和细节可在 **Runtime Settings → CloudView → Scene cloud settings** 中独立调整。将 **Cloud detail erosion** 设为 0 可查看主体，再升高数值观察云缘侵蚀。**Cloud detail period (km)** 控制细节的世界尺度，**Horizontal cloud pattern size (km)** 控制整片云场的布局。
+
 **MetallicPCGWorld** 启动此日光样例，并默认启用太阳镜头光晕。将视口朝向太阳，在 **Runtime Settings → SunLensFlare** 调节强度、散焦尺寸和亮度阈值。地形遮挡太阳盘时会抑制鬼影，体积云会按自身透射率减弱鬼影。[光晕配置](../../../Documentation/PhysicalLighting.md#solar-lens-flare)
 
 在已配置的 `build-dev` 构建目录生成样例，再从 **Open Render Graph Editor → Graph Editor Settings → Built-in Sample** 选择 **GPUDrivenSample / Ancient Rift Valley 4x4 Daylight**。

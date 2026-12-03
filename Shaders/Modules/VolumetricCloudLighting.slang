@@ -72,7 +72,7 @@ public float3 cloudShadowTransmittanceOrders(GPUAtmosphereParameters p, float3 p
 
         float h = saturate(cloudNormalizedHeight(p, sampleKm));
         float3 cameraRelativeKm = sampleKm - p.observerPlanetBottom.xyz;
-        float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h);
+        float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h, shadowLengthKm * deltaNormT);
         if (conservative.x <= 0.0f) { continue; }
         if (h <= 0.0f || h >= 1.0f) { break; }
         if (cloudMaterialContainsHeight(h)) {

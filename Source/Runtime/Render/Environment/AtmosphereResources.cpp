@@ -28,42 +28,59 @@ struct CloudShapeTexture {
     const char* file;
     Format format;
     uint32_t width, height, depth;
+    uint32_t mipCount = 1;
+    const char* mipTailFile = nullptr;
 };
 
 Result<ResourceLease> loadCloudShapeTexture(Device& device, ResourceRegistry& registry,
     const CloudShapeTexture& desc, Queue& graphics, Queue* compute, std::string& log)
 {
-    const auto path = std::filesystem::path(PROJECT_SOURCE_DIR "/Asset/Atmosphere/CloudShape") / desc.file;
-    const auto footprint = textureCopyFootprint(desc.format, desc.width, desc.height, desc.depth);
-    if (!footprint) { return makeError(footprint.error()); }
-    const auto size = footprint->requiredBytes;
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file || file.tellg() != static_cast<std::streamoff>(size)) {
-        log = "Expected a " + std::to_string(size) + "-byte cloud shape texture at " + path.string();
-        return makeError(Error::InvalidArgument);
+    const auto base = textureCopyFootprint(desc.format, desc.width, desc.height, desc.depth);
+    if (!base) { return makeError(base.error()); }
+    uint64_t tailBytes = 0;
+    for (uint32_t mip = 1; mip < desc.mipCount; ++mip) {
+        const auto level = textureCopyFootprint(desc.format, std::max(1u, desc.width >> mip),
+            std::max(1u, desc.height >> mip), std::max(1u, desc.depth >> mip));
+        if (!level) { return makeError(level.error()); }
+        tailBytes += level->requiredBytes;
     }
-    auto staging = device.createBuffer({.size = size, .usage = BufferUsageBits::TransferSource,
+    auto staging = device.createBuffer({.size = base->requiredBytes + tailBytes, .usage = BufferUsageBits::TransferSource,
         .memoryLocation = MemoryLocation::HostUpload});
     if (!staging) { return makeError(staging.error()); }
     auto* bytes = static_cast<char*>((*staging)->map());
     if (!bytes) { return makeError(Error::Failure); }
-    file.seekg(0).read(bytes, static_cast<std::streamsize>(size));
-    if (!file) {
+    const auto read = [&](const char* filename, char* destination, uint64_t size) -> Result<> {
+        const auto path = std::filesystem::path(PROJECT_SOURCE_DIR "/Asset/Atmosphere/CloudShape") / filename;
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file || file.tellg() != static_cast<std::streamoff>(size)) {
+            log = "Expected a " + std::to_string(size) + "-byte cloud shape texture at " + path.string();
+            return makeError(Error::InvalidArgument);
+        }
+        if (!file.seekg(0).read(destination, static_cast<std::streamsize>(size))) {
+            log = "Failed to read cloud shape texture " + path.string();
+            return makeError(Error::Failure);
+        }
+        return {};
+    };
+    auto result = read(desc.file, bytes, base->requiredBytes);
+    if (result && tailBytes > 0) {
+        result = read(desc.mipTailFile, bytes + base->requiredBytes, tailBytes);
+    }
+    if (!result) {
         (*staging)->unmap();
-        log = "Failed to read cloud shape texture " + path.string();
-        return makeError(Error::Failure);
+        return makeError(result.error());
     }
     (*staging)->flush();
     (*staging)->unmap();
     auto texture = device.createTexture({.type = desc.depth > 1 ? TextureType::Texture3D : TextureType::Texture2D,
         .usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination, .format = desc.format,
-        .width = desc.width, .height = desc.height, .depth = desc.depth,
+        .width = desc.width, .height = desc.height, .depth = desc.depth, .mipCount = desc.mipCount,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
     if (!texture) { return makeError(texture.error()); }
     // The shared weather field is also sampled by graphics-queue ray tracing pipelines.
     auto upload = uploadStaticComputeTexture(device, graphics, **texture, **staging, compute, PipelineStageBits::AllCommands);
     if (!upload) { return makeError(upload.error()); }
-    auto view = device.createTextureView(**texture, {});
+    auto view = device.createTextureView(**texture, {.range = {.mipCount = desc.mipCount}});
     if (!view) { return makeError(view.error()); }
     return registry.sampledImage(**view);
 }
@@ -78,7 +95,7 @@ Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& re
         constexpr CloudShapeTexture textures[]{
             {"Pattern.rgba16f", Format::RGBA16Sfloat, 256, 256, 1},
             {"Profile.rgba16f", Format::RGBA16Sfloat, 256, 256, 1},
-            {"Noise.rgba8srgb", Format::RGBA8sRGB, 128, 128, 128},
+            {"Noise.rgba8srgb", Format::RGBA8sRGB, 128, 128, 128, 8, "NoiseMips.rgba8srgb"},
         };
         auto* graphics = device.getQueue(QueueType::Graphics);
         if (!graphics) { log = "Cloud shape textures require a graphics upload queue"; return makeError(Error::Unsupported); }
@@ -163,6 +180,12 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
     const double windPeriodKm = 8.0 * weather.cloudPatternWorldSizeKm;
     p.cloudAdvection = {static_cast<float>(std::remainder(windKm * wind.x, windPeriodKm)), weather.cloudPatternWorldSizeKm,
         static_cast<float>(std::remainder(windKm * wind.y, windPeriodKm)), std::bit_cast<float>(weather.noiseSeed)};
+    const double detailPeriodKm = weather.cloudDetailWorldSizeKm;
+    if (detailPeriodKm > 0.0) {
+        p.cloudDetailSampling = {weather.cloudDetailWorldSizeKm, weather.cloudDetailErosion,
+            static_cast<float>(std::remainder(windKm * wind.x, detailPeriodKm) / detailPeriodKm),
+            static_cast<float>(std::remainder(windKm * wind.y, detailPeriodKm) / detailPeriodKm)};
+    }
     const double observerRadius = std::sqrt(double(p.observerPlanetBottom[0]) * p.observerPlanetBottom[0] +
         double(p.observerPlanetBottom[1]) * p.observerPlanetBottom[1] + double(p.observerPlanetBottom[2]) * p.observerPlanetBottom[2]);
     // UE VolumetricCloudRendering.cpp: snap the sub-camera ground point in world

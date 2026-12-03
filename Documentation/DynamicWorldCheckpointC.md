@@ -170,8 +170,26 @@ The CPU wraps displacement at eight horizontal tile periods (2048 km by
 default) before conversion to GPU floats.
 Camera, light and environment capture rays all sample this material. The
 [texture pack](../Asset/Atmosphere/CloudShape/README.md) contains the three
-Windows platform mip-zero images and their import instructions. Each device
-uploads the 9 MiB pack on first use by active clouds.
+Windows platform mip-zero images, the filtered volume mips and their import
+instructions. Each device uploads the textures on first use by active clouds.
+
+PCGWorld opts into separate body and detail sampling. A positive
+`cloudDetailWorldSizeKm` sets the isotropic period of the detail volume.
+The layout, height profiles and unwarped green noise define the body. Where
+the body is positive, the shader blends the blue and alpha billow bands
+using the body profile, then erodes that profile before applying the layout
+weight and the scene's extinction. The view, self-shadow, ground-shadow
+and atmosphere marches select the detail mip from their integration step
+in kilometres. Setting `cloudDetailErosion` to zero exposes the body alone.
+A zero period selects the original UE material for existing scenes.
+
+The band blend and the density remap follow the cumulus example in
+[Nubis³, Sampling Density](https://d3d3g8mu99pzk9.cloudfront.net/AndrewSchneider/Nubis%20Cubed.pdf#page=109).
+Metallic supplies a procedural dimensional profile and uses the cumulus branch
+at all viewing distances. Its existing Perlin–Worley volume supplies the two
+billow bands. The authored period and the integration footprint determine their
+frequency and mip. The scene's erosion strength scales the threshold, and
+the existing layout weight and extinction convert the result to optical density.
 
 The [cloud lighting](../Shaders/Modules/VolumetricCloudLighting.slang) follows
 the same UE instance and the default `VolumetricCloud.usf` lighting permutation.

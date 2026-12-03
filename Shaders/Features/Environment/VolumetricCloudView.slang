@@ -62,7 +62,7 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
     for (uint step = 0; step < stepCount; ++step) {
         float tKm = t * 0.001f;
         float3 positionKm = originKm + direction * tKm;
-        float extinction = density(a, positionKm) * a.cloudOptics.x * 0.001f;
+        float extinction = density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
         if (extinction > 0.0f) {
             float3 sunT = cloudDirectTransmittance(a, positionKm, a.sunDirectionRadius.xyz, sunIlluminance, sunShadow, tKm, p.shadowViewRaySampleMaxCount);
             float3 moonT = cloudDirectTransmittance(a, positionKm, a.moonDirectionRadius.xyz, moonIlluminance, moonShadow, tKm, p.shadowViewRaySampleMaxCount);

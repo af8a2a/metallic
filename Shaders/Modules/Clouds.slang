@@ -23,18 +23,20 @@ public float cloudNormalizedHeight(GPUAtmosphereParameters p, float3 planetPosit
     return (altitude - p.cloudLayer.x) / (p.cloudLayer.y - p.cloudLayer.x);
 }
 
-public float4 cloudConservativeDensity(GPUAtmosphereParameters p, float3 cameraRelativeKm, float h)
+public float4 cloudConservativeDensity(GPUAtmosphereParameters p, float3 cameraRelativeKm, float h,
+    float sampleSpanKm = 0.0f)
 {
     float3 worldKm = cameraRelativeKm + p.observerWorldTop.xyz * 0.001f;
     float periodKm = p.cloudAdvection.y;
-    float3 skyTexScale = float3((worldKm.xz - p.cloudShapeTransform.xy) / periodKm + 0.5f,
-        worldKm.y / p.cloudShapeTransform.z);
+    float3 fieldKm = float3(worldKm.xz - p.cloudShapeTransform.xy, worldKm.y);
+    float3 skyTexScale = float3(fieldKm.xy / periodKm + 0.5f, fieldKm.z / p.cloudShapeTransform.z);
     // Seed zero preserves the reference placement. Other seeds translate the same field.
     uint seed = hash(asuint(p.cloudAdvection.w));
-    skyTexScale.xy += float2(seed & 0xffffu, seed >> 16u) * (1.0f / 65536.0f);
+    float2 seedOffset = float2(seed & 0xffffu, seed >> 16u) * (1.0f / 65536.0f);
+    skyTexScale.xy += seedOffset;
     float3 wind = float3(-p.cloudAdvection.xz / periodKm, 0.0f);
     return simpleCloudConservativeDensity(p.cloudShapeResources, skyTexScale, h, wind,
-        p.cloudLayer.z - 0.7f);
+        p.cloudLayer.z - 0.7f, fieldKm, seedOffset, p.cloudDetailSampling, sampleSpanKm);
 }
 
 // UE material If_1 uses AEqualsB for abs(h - 0.5) <= EqualsThreshold.
@@ -50,20 +52,20 @@ public float cloudMaterialExtinction(GPUAtmosphereParameters p, float4 conservat
 }
 
 // Called within an active cloud layer, where extinction and the shape textures are valid.
-public float cloudExtinctionPerMeter(GPUAtmosphereParameters p, float3 planetPositionKm)
+public float cloudExtinctionPerMeter(GPUAtmosphereParameters p, float3 planetPositionKm, float sampleSpanKm = 0.0f)
 {
     float h = cloudNormalizedHeight(p, planetPositionKm);
     if (!cloudMaterialContainsHeight(h)) { return 0.0f; }
     float3 cameraRelativeKm = planetPositionKm - p.observerPlanetBottom.xyz;
-    float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h);
+    float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h, sampleSpanKm);
     return cloudMaterialExtinction(p, conservative, cameraRelativeKm);
 }
 
-public float density(GPUAtmosphereParameters p, float3 planetPositionKm)
+public float density(GPUAtmosphereParameters p, float3 planetPositionKm, float sampleSpanKm = 0.0f)
 {
     if (!enabled(p)) { return 0.0; }
     // The transport callers multiply dimensionless density by the authored extinction per km.
-    return (cloudExtinctionPerMeter(p, planetPositionKm) * 1000.0f) / p.cloudOptics.x;
+    return (cloudExtinctionPerMeter(p, planetPositionKm, sampleSpanKm) * 1000.0f) / p.cloudOptics.x;
 }
 float2 roots(float3 position, float3 direction, float radius)
 {
@@ -107,7 +109,7 @@ public float opticalDepth(GPUAtmosphereParameters p, float3 position, float3 dir
         if (begin < 0.0 || end <= begin) { continue; }
         float stepLength = (end - begin) / float(samples);
         for (uint step = 0u; step < samples; ++step) {
-            depth += density(p, position + direction * (begin + (float(step) + 0.5) * stepLength)) * stepLength;
+            depth += density(p, position + direction * (begin + (float(step) + 0.5) * stepLength), stepLength) * stepLength;
         }
     }
     return min(depth * p.cloudOptics.x, 80.0);

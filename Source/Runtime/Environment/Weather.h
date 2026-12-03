@@ -24,6 +24,8 @@ struct WeatherState {
     float cloudExtinctionPerKm = 8.0f;
     float cloudPatternWorldSizeKm = 256.0f; // Horizontal period of the cloud material's layout texture.
     float cloudVerticalNoiseWorldSizeKm = 256.0f; // Vertical coordinate scale of the 3D material noise.
+    float cloudDetailWorldSizeKm = 0.0f; // Isotropic period of the separate erosion noise. Zero selects the original material.
+    float cloudDetailErosion = 0.15f; // Zero shows the body alone when separate detail sampling is enabled.
     float2 cloudPatternOffsetKm{0.0f, 0.0f}; // Translation of the entire cloud field along world X/Z.
     float cloudShadowExtentKm = 32.0f; // Half-width of each directional cloud shadow projection.
     float aerosolDensity = 1.0f; // Multiplier of authored Mie density.
@@ -39,6 +41,7 @@ struct WeatherState {
             cloudDensity == other.cloudDensity && cloudBaseAltitudeKm == other.cloudBaseAltitudeKm &&
             cloudTopAltitudeKm == other.cloudTopAltitudeKm && cloudExtinctionPerKm == other.cloudExtinctionPerKm &&
             cloudPatternWorldSizeKm == other.cloudPatternWorldSizeKm && cloudVerticalNoiseWorldSizeKm == other.cloudVerticalNoiseWorldSizeKm &&
+            cloudDetailWorldSizeKm == other.cloudDetailWorldSizeKm && cloudDetailErosion == other.cloudDetailErosion &&
             cloudPatternOffsetKm.x == other.cloudPatternOffsetKm.x && cloudPatternOffsetKm.y == other.cloudPatternOffsetKm.y &&
             cloudShadowExtentKm == other.cloudShadowExtentKm &&
             aerosolDensity == other.aerosolDensity && humidity == other.humidity &&
@@ -58,6 +61,8 @@ inline bool validWeatherState(const WeatherState& weather)
         weather.cloudTopAltitudeKm > weather.cloudBaseAltitudeKm &&
         range(weather.cloudPatternWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudVerticalNoiseWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&
+        (weather.cloudDetailWorldSizeKm == 0.0f || range(weather.cloudDetailWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm)) &&
+        range(weather.cloudDetailErosion, 0.0f, 1.0f) &&
         range(weather.cloudPatternOffsetKm.x, -kMaxCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudPatternOffsetKm.y, -kMaxCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudShadowExtentKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&

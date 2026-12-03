@@ -58,6 +58,7 @@ public GPUAtmosphereParameters loadParameters(RWBufferSpan<float4> data)
     p.cloudShadowMoonAnchor = data[21];
     p.cloudShapeTransform = data[22];
     p.cloudShadowNearExtensionKm = data[23];
+    p.cloudDetailSampling = data[24];
     return p;
 }
 public float3 worldToAtmosphereKm(GPUAtmosphereParameters p, float3 worldPosition)
@@ -272,7 +273,7 @@ public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow>(GPUAt
             float3 point = position + direction * rayDistanceKm;
             Medium medium = sampleMedium(p, point);
             float cloudExtinctionPerMeter = 0.0;
-            if (cloudRegion) { cloudExtinctionPerMeter = Metallic.Clouds::cloudExtinctionPerMeter(p, point); }
+            if (cloudRegion) { cloudExtinctionPerMeter = Metallic.Clouds::cloudExtinctionPerMeter(p, point, t1 - t0); }
             float cloudExtinctionPerKm = cloudExtinctionPerMeter * 1000.0;
             float cloudScattering = cloudExtinctionPerKm * p.cloudOptics.y;
             float3 totalExtinction = medium.extinction + cloudExtinctionPerKm;

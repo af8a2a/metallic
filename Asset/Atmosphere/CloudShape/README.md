@@ -11,11 +11,19 @@ the following assets in the same directory.
 | Profile.rgba16f | T_Profile_08 | 256 × 256 | RGBA16F, linear |
 | Noise.rgba8srgb | VT_PerlinWorley_Balanced | 128 × 128 × 128 | RGBA8, sRGB view |
 
-Each file contains tightly packed mip-zero texels in X, Y, Z order. The
+Each file above contains tightly packed mip-zero texels in X, Y, Z order. The
 2D inputs retain all four half channels. The volume import swaps the
 platform's BGRA bytes to RGBA. The sampler repeats the texture, including
 along the volume's Z axis. The default material's weather mask is eliminated
 by its instance's zero RGB mask dot product.
+
+`NoiseMips.rgba8srgb` holds the seven additional levels of the same texture,
+from 64³ down to 1³, consecutively in X, Y, Z order with no padding. Metallic
+generates them from `Noise.rgba8srgb`. Each texel averages a 2 × 2 × 2 block
+from the preceding level. RGB is decoded to linear light before averaging and
+encoded to sRGB afterward. Alpha is averaged in linear space. Each level is
+rounded to the nearest 8-bit value with ties to even. The resulting 1,198,372
+bytes have SHA-256 `876b6b73b74013f95a7d18d9e385a3c621700a34ace22005dccf1266f7372ef6`.
 
 ## Reproduction
 
@@ -31,14 +39,14 @@ For a source-engine extraction, request the Windows target with
 contains `PF_FloatRGBA` for the two 2D textures and `PF_B8G8R8A8` for
 the volume. Export the unmodified top mip as `<UE asset>.mip0` or use a
 GPU DDS export named `<UE asset>.dds`. Keep the input in platform byte
-order. Run the importer from the repository root.
+order. Run the importer from the repository root with Python and NumPy.
 
 ```powershell
 python -B Tools/ImportCloudShapeTextures.py <export-directory>
 ```
 
-The importer verifies the SHA-256 of every decoded texture before writing
-the three runtime files. The reference package SHA-256 values are recorded
+The importer verifies the SHA-256 of every decoded platform texture and
+writes all three base textures and the generated noise mip chain. The reference package SHA-256 values are recorded
 below.
 
 | UE asset | Source package SHA-256 |
