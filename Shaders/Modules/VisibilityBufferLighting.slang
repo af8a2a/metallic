@@ -376,8 +376,12 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         fixedMetalness, opaquePrimary, applyAerial, receiver, useRectLights);
     if (applyAerial) {
         let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
+        let aerialVolume = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<Texture3D<float4>>>(
+            kSceneCameraAerialVolumeOffset);
+        let aerialSampler = getResourceParameterField<SceneRealtimeResourceParameters, SamplerHandle>(
+            kSceneCameraAerialSamplerOffset);
         let shadow = deferredAtmosphereShadow(ray.origin);
-        let segment = physicalAerialSegment(resources, hit.position, ray.origin, shadow,
+        let segment = physicalAerialSegment(resources, aerialVolume, aerialSampler, hit.position, ray.origin, shadow,
             (push.deferredSettings & kSceneDeferredIndependentViewClouds) == 0u);
         if (kExportLumenReceivers) {
             receiver.diffuse *= segment.transmittance;

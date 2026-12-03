@@ -340,6 +340,8 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_BUFFER terrainVTNormalRoughnessBlocks;
     DR_PUBLIC DR_BUFFER terrainVTFeedback;
     DR_PUBLIC DR_BUFFER terrainVTFeedbackReadback;
+    DR_PUBLIC DR_SAMPLED(3D<float4>) cameraAerialVolume;
+    DR_PUBLIC DR_SAMPLER cameraAerialSampler;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -361,7 +363,9 @@ static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorBlocks) ==
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 496);
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedbackReadback) == 500);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 504);
+static_assert(offsetof(SceneRealtimeResourceParameters, cameraAerialVolume) == 504);
+static_assert(offsetof(SceneRealtimeResourceParameters, cameraAerialSampler) == 508);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 512);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -376,6 +380,8 @@ public static const uint kSceneTerrainVTColorBlocksOffset = 488;
 public static const uint kSceneTerrainVTNormalRoughnessBlocksOffset = 492;
 public static const uint kSceneTerrainVTFeedbackOffset = 496;
 public static const uint kSceneTerrainVTFeedbackReadbackOffset = 500;
+public static const uint kSceneCameraAerialVolumeOffset = 504;
+public static const uint kSceneCameraAerialSamplerOffset = 508;
 #endif
 
 // Experimental primary-guide split extends the packet without changing the

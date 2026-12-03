@@ -97,13 +97,17 @@ public float2 sphereRoots(float3 position, float3 direction, float radius)
     if (b > 0.0 && abs(nearRoot) > 1e-8) { farRoot = c / nearRoot; }
     return float2(nearRoot, farRoot);
 }
-public float groundDistance(GPUAtmosphereParameters p, float3 position, float3 direction)
+public float groundDistance(float bottomRadiusKm, float3 position, float3 direction)
 {
     float r = length(position);
-    if (r < p.observerPlanetBottom.w - 0.001) { return 0.0; }
-    if (r <= p.observerPlanetBottom.w + 0.001 && dot(position, direction) < 0.0) { return 0.0; }
-    float2 roots = sphereRoots(position, direction, p.observerPlanetBottom.w);
+    if (r < bottomRadiusKm - 0.001) { return 0.0; }
+    if (r <= bottomRadiusKm + 0.001 && dot(position, direction) < 0.0) { return 0.0; }
+    float2 roots = sphereRoots(position, direction, bottomRadiusKm);
     return roots.x > 0.0001 ? roots.x : -1.0;
+}
+public float groundDistance(GPUAtmosphereParameters p, float3 position, float3 direction)
+{
+    return groundDistance(p.observerPlanetBottom.w, position, direction);
 }
 public bool atmosphereInterval(GPUAtmosphereParameters p, float3 position, float3 direction,
     float maximumDistance, out float beginDistance, out float endDistance, out bool hitsGround)
@@ -161,6 +165,19 @@ public float4 sampleLinear(Texture2D<float4> image, float2 uv, bool wrapLongitud
         }
     }
     return value;
+}
+public float3 transmittanceToSourceSampled(float bottomRadiusKm, float topRadiusKm, Texture2D<float4> lut,
+    SamplerState linearClamp, float3 position, float3 direction, out bool aboveAtmosphere)
+{
+    aboveAtmosphere = false;
+    float height = length(position);
+    if (groundDistance(bottomRadiusKm, position, direction) >= 0.0) { return float3(0.0); }
+    if (height >= topRadiusKm) { aboveAtmosphere = true; return float3(1.0); }
+    float2 uv = float2(dot(position / max(height, 1e-6), direction) * 0.5 + 0.5,
+        saturate((height - bottomRadiusKm) / (topRadiusKm - bottomRadiusKm)));
+    uint width, heightCount; lut.GetDimensions(width, heightCount);
+    uv = (uv * float2(width - 1u, heightCount - 1u) + 0.5) / float2(width, heightCount);
+    return saturate(lut.SampleLevel(linearClamp, uv, 0.0).xyz);
 }
 public float3 transmittanceToSource(GPUAtmosphereParameters p, Texture2D<float4> lut,
     float3 position, float3 direction)
@@ -412,16 +429,24 @@ public float2 directionLatLong(float3 direction)
 {
     return float2(atan2(direction.z, direction.x) / (2.0 * kPi) + 0.5, acos(clamp(direction.y, -1.0, 1.0)) / kPi);
 }
+public float planetLimbZenith(float4 observerPlanetBottom)
+{
+    float ratio = saturate(observerPlanetBottom.w / max(length(observerPlanetBottom.xyz), 1e-6));
+    return acos(-sqrt(max(1.0 - ratio * ratio, 0.0)));
+}
 public float planetLimbZenith(GPUAtmosphereParameters p)
 {
-    float ratio = saturate(p.observerPlanetBottom.w / max(length(p.observerPlanetBottom.xyz), 1e-6));
-    return acos(-sqrt(max(1.0 - ratio * ratio, 0.0)));
+    return planetLimbZenith(p.observerPlanetBottom);
+}
+public void radialBasis(float3 observerPlanetKm, out float3 up, out float3 east, out float3 north)
+{
+    up = normalize(observerPlanetKm);
+    east = abs(up.y) < 0.999 ? normalize(cross(float3(0.0, 1.0, 0.0), up)) : float3(1.0, 0.0, 0.0);
+    north = cross(up, east);
 }
 public void radialBasis(GPUAtmosphereParameters p, out float3 up, out float3 east, out float3 north)
 {
-    up = normalize(p.observerPlanetBottom.xyz);
-    east = abs(up.y) < 0.999 ? normalize(cross(float3(0.0, 1.0, 0.0), up)) : float3(1.0, 0.0, 0.0);
-    north = cross(up, east);
+    radialBasis(p.observerPlanetBottom.xyz, up, east, north);
 }
 public float3 directionForZenithAzimuth(GPUAtmosphereParameters p, float zenith, float azimuth)
 {
@@ -447,14 +472,18 @@ public float3 skyDirectionFromUV(GPUAtmosphereParameters p, float2 uv)
         horizon + (kPi - horizon) * quadraticEndpointDistribution((uv.y - 0.5) * 2.0);
     return directionForZenithAzimuth(p, zenith, (uv.x - 0.5) * 2.0 * kPi);
 }
-public float2 skyDirectionUV(GPUAtmosphereParameters p, float3 direction)
+public float2 skyDirectionUV(float4 observerPlanetBottom, float3 direction)
 {
-    float3 up, east, north; radialBasis(p, up, east, north);
+    float3 up, east, north; radialBasis(observerPlanetBottom.xyz, up, east, north);
     float zenith = acos(clamp(dot(direction, up), -1.0, 1.0));
-    float horizon = planetLimbZenith(p);
+    float horizon = planetLimbZenith(observerPlanetBottom);
     float v = zenith < horizon ? 0.5 * inverseQuadraticEndpointDistribution(zenith / max(horizon, 1e-6)) :
         0.5 + 0.5 * inverseQuadraticEndpointDistribution((zenith - horizon) / max(kPi - horizon, 1e-6));
     return float2(atan2(dot(direction, north), dot(direction, east)) / (2.0 * kPi) + 0.5, v);
+}
+public float2 skyDirectionUV(GPUAtmosphereParameters p, float3 direction)
+{
+    return skyDirectionUV(p.observerPlanetBottom, direction);
 }
 public float3 sampleSkyView(GPUAtmosphereParameters p, Texture2D<float4> skyView, float3 direction)
 {
@@ -528,16 +557,49 @@ public float3 visibleSky(GPUAtmosphereParameters p, Texture2D<float4> skyView,
     }
     return radiance;
 }
-public AtmosphereSegment aerialPerspective(GPUAtmosphereParameters p, BufferSpan<float4> aerial, float3 worldEndpoint)
+public AtmosphereSegment aerialPerspectiveVolume(float4 observerPlanetBottom, float4 observerWorldTop,
+    float4 settings, Texture3D<float4> aerialVolume, SamplerState aerialSampler, float3 worldEndpoint)
 {
-    float3 delta = (worldEndpoint - p.observerWorldTop.xyz) * 0.001;
+    float3 delta = (worldEndpoint - observerWorldTop.xyz) * 0.001;
     float distance = length(delta);
     AtmosphereSegment result;
     result.radiance = float3(0.0); result.transmittance = float3(1.0);
-    float depth = distance - p.settings.z;
-    float depthRangeKm = p.settings.x - p.settings.z;
+    float depth = distance - settings.z;
+    float depthRangeKm = settings.x - settings.z;
     if (distance < 1e-7 || depth <= 0.0 || depthRangeKm <= 0.0) { return result; }
-    float2 uv = skyDirectionUV(p, delta / distance);
+    float2 uv = skyDirectionUV(observerPlanetBottom, delta / distance);
+    float sliceCoord = saturate(log(1.0 + depth / 0.01) / log(1.0 + depthRangeKm / 0.01)) * 31.0;
+    int baseZ = int(floor(sliceCoord));
+    float lowerFraction = float(clamp(baseZ, 0, 31)) / 31.0;
+    float upperFraction = float(clamp(baseZ + 1, 0, 31)) / 31.0;
+    float lowerDepth = aerialDepthFromSlice(depthRangeKm, lowerFraction);
+    float upperDepth = aerialDepthFromSlice(depthRangeKm, upperFraction);
+    float fz = upperDepth > lowerDepth ? saturate((depth - lowerDepth) / (upperDepth - lowerDepth)) : 0.0;
+    float zVoxel = clamp(float(baseZ) + fz, 0.0, 31.0);
+    // AddressU=Repeat wraps longitude; AddressV/W=ClampToEdge clamps latitude and depth.
+    // Slices [0..31] hold radiance, [32..63] hold transmittance; clamping zVoxel in [0..31]
+    // keeps the sample centers strictly inside each half-volume with zero cross-bleed.
+    float2 xy = float2(uv.x, saturate(uv.y));
+    result.radiance = aerialVolume.SampleLevel(aerialSampler, float3(xy, (zVoxel + 0.5) / 64.0), 0.0).xyz;
+    result.transmittance = aerialVolume.SampleLevel(aerialSampler, float3(xy, (zVoxel + 32.5) / 64.0), 0.0).xyz;
+    if (settings.z > 0.0 && depth < 0.00001) {
+        float weight = saturate(depth * (1.0 / 0.00001));
+        result.radiance *= weight;
+        result.transmittance = 1.0 - weight * (1.0 - result.transmittance);
+    }
+    return result;
+}
+public AtmosphereSegment aerialPerspective(float4 observerPlanetBottom, float4 observerWorldTop,
+    float4 settings, BufferSpan<float4> aerial, float3 worldEndpoint)
+{
+    float3 delta = (worldEndpoint - observerWorldTop.xyz) * 0.001;
+    float distance = length(delta);
+    AtmosphereSegment result;
+    result.radiance = float3(0.0); result.transmittance = float3(1.0);
+    float depth = distance - settings.z;
+    float depthRangeKm = settings.x - settings.z;
+    if (distance < 1e-7 || depth <= 0.0 || depthRangeKm <= 0.0) { return result; }
+    float2 uv = skyDirectionUV(observerPlanetBottom, delta / distance);
     float3 coordinates = float3((frac(uv.x) + 1.0) * 32.0 - 0.5, uv.y * 32.0 - 0.5,
         saturate(log(1.0 + depth / 0.01) / log(1.0 + depthRangeKm / 0.01)) * 31.0);
     int3 base = int3(floor(coordinates)); float3 f = frac(coordinates);
@@ -563,11 +625,15 @@ public AtmosphereSegment aerialPerspective(GPUAtmosphereParameters p, BufferSpan
         }
     }
     // UE SkyAtmosphereCommon.ush fades both luminance and opacity over one centimetre.
-    if (p.settings.z > 0.0 && depth < 0.00001) {
+    if (settings.z > 0.0 && depth < 0.00001) {
         float weight = saturate(depth * (1.0 / 0.00001));
         result.radiance *= weight;
         result.transmittance = 1.0 - weight * (1.0 - result.transmittance);
     }
     return result;
+}
+public AtmosphereSegment aerialPerspective(GPUAtmosphereParameters p, BufferSpan<float4> aerial, float3 worldEndpoint)
+{
+    return aerialPerspective(p.observerPlanetBottom, p.observerWorldTop, p.settings, aerial, worldEndpoint);
 }
 } // namespace Metallic.Atmosphere

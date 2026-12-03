@@ -51,7 +51,9 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
             result.source = celestialSourceIdentity(index);
             let celestial = resolveBuffer<StructuredBuffer<GPUCelestialLight>>(
                 getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneEnvironmentOffset));
-            light = sampleCelestialLightAtPosition(celestial, index, position);
+            let linearClamp = resolveUniform(
+                getSceneResourceParameterField<SamplerHandle>(kSceneOpenPBRLUTSamplerOffset));
+            light = sampleCelestialLightAtPosition(celestial, index, position, linearClamp);
         } else {
             index -= kCelestialLightCount;
             let candidates = resolveBuffer<StructuredBuffer<uint>>(

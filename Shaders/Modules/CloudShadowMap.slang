@@ -18,17 +18,24 @@ public struct CloudShadowProjection
     public float halfWidthKm;
     public float nearExtensionKm;
 
-    public static CloudShadowProjection forLight(GPUAtmosphereParameters p, uint slot)
+    public static CloudShadowProjection forLight(float3 anchor, float3 lightDirection, float halfWidthKm, float nearExtensionKm)
     {
         CloudShadowProjection v;
-        v.anchor = slot == 0u ? p.cloudShadowCentre.xyz : p.cloudShadowMoonAnchor.xyz;
-        v.forward = -(slot == 0u ? p.sunDirectionRadius.xyz : p.moonDirectionRadius.xyz);
+        v.anchor = anchor;
+        v.forward = -lightDirection;
         float3 up = abs(v.forward.y) > 0.99f ? float3(1, 0, 0) : float3(0, 1, 0);
         v.right = normalize(cross(v.forward, up));
         v.up = cross(v.right, v.forward);
-        v.halfWidthKm = p.cloudShadowCentre.w;
-        v.nearExtensionKm = p.cloudShadowNearExtensionKm[slot];
+        v.halfWidthKm = halfWidthKm;
+        v.nearExtensionKm = nearExtensionKm;
         return v;
+    }
+
+    public static CloudShadowProjection forLight(GPUAtmosphereParameters p, uint slot)
+    {
+        return forLight(slot == 0u ? p.cloudShadowCentre.xyz : p.cloudShadowMoonAnchor.xyz,
+            slot == 0u ? p.sunDirectionRadius.xyz : p.moonDirectionRadius.xyz,
+            p.cloudShadowCentre.w, p.cloudShadowNearExtensionKm[slot]);
     }
 
     public float3 nearPlanePosition(float2 uv)
@@ -58,14 +65,19 @@ public float receiverTransmittance(float3 data, float sampleDepthKm)
     return saturate(exp(-min(data.z, opticalDepth)));
 }
 
-public float4 sampleShadowColumn(GPUAtmosphereParameters p, Texture2D<float4> atlas, float2 uv, uint slot)
+public float4 sampleShadowColumn(SamplerHandle samplerHandle, Texture2D<float4> atlas, float2 uv, uint slot)
 {
     uint width, height;
     atlas.GetDimensions(width, height);
     // Clamp to this light's texel centres before applying atlas coordinates.
     float inset = 0.5f / float(height);
     float2 tileUV = clamp(uv, inset, 1.0f - inset);
-    return atlas.SampleLevel(resolveUniform(SamplerHandle(p.cloudShapeResources.w)),
+    return atlas.SampleLevel(resolveUniform(samplerHandle),
         float2((float(slot) + tileUV.x) * 0.5f, tileUV.y), 0.0f);
+}
+
+public float4 sampleShadowColumn(GPUAtmosphereParameters p, Texture2D<float4> atlas, float2 uv, uint slot)
+{
+    return sampleShadowColumn(SamplerHandle(p.cloudShapeResources.w), atlas, uv, slot);
 }
 } // namespace Metallic.Clouds

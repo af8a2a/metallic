@@ -400,6 +400,8 @@ constexpr uint32_t kSceneDeferredIndependentViewClouds = 1u << 31u;
 
 struct CameraAtmosphereView {
     std::unique_ptr<Buffer> aerial;
+    std::unique_ptr<Texture> aerialVolume;
+    std::unique_ptr<TextureView> aerialVolumeView;
     std::unique_ptr<Buffer> skyDispatch;
     std::unique_ptr<Texture> sky;
     std::unique_ptr<TextureView> skyView;
@@ -413,6 +415,16 @@ struct CameraAtmosphereView {
                 .structureStride = 16, .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device});
             if (!buffer) { return makeError(buffer.error()); }
             aerial = std::move(*buffer);
+            auto volume = device.createTexture({.type = TextureType::Texture3D,
+                .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled, .format = Format::RGBA16Sfloat,
+                .width = size, .height = size, .depth = size * 2u, .mipCount = 1, .layerCount = 1,
+                .memoryLocation = MemoryLocation::Device});
+            if (!volume) { return makeError(volume.error()); }
+            aerialVolume = std::move(*volume);
+            auto volumeView = device.createTextureView(*aerialVolume, {.format = Format::RGBA16Sfloat,
+                .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}});
+            if (!volumeView) { return makeError(volumeView.error()); }
+            aerialVolumeView = std::move(*volumeView);
         }
         auto dispatchBuffer = device.createBuffer({.size = 3 * sizeof(uint32_t), .structureStride = sizeof(uint32_t),
             .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect, .memoryLocation = MemoryLocation::Device});
@@ -912,6 +924,9 @@ public:
         }
         device_ = context.device;
         aerialCacheInitializedAllocation_.reset();
+        cameraAerialVolume_.reset();
+        cameraAerialVolumeView_.reset();
+        cameraAerialVolumeInitialized_.reset();
         if (usesCameraAtmosphere()) {
             const auto compileShadowKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
                 return ShaderRegistry::instance().getComputeKernel(*device_,
@@ -928,6 +943,20 @@ public:
                         .entryPointName = "skyViewDispatchMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
                     {.parameters = parameterAbi<SkyViewDispatchParams>(kSkyViewDispatchABI, ParameterTransport::InlinePush),
                         .debugName = "skyViewDispatchMain"}, skyDispatchKernel_, log); !r) { return r; }
+            if (boolProperty(properties(), "independentViewClouds", false)) {
+                constexpr uint32_t size = AtmosphereResourcesGPU::kAerialSize;
+                auto volume = device_->createTexture({.type = TextureType::Texture3D,
+                    .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled, .format = Format::RGBA16Sfloat,
+                    .width = size, .height = size, .depth = size * 2u, .mipCount = 1, .layerCount = 1,
+                    .memoryLocation = MemoryLocation::Device});
+                if (!volume) { return makeError(volume.error()); }
+                cameraAerialVolume_ = std::move(*volume);
+                auto volumeView = device_->createTextureView(*cameraAerialVolume_, {.format = Format::RGBA16Sfloat,
+                    .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}});
+                if (!volumeView) { return makeError(volumeView.error()); }
+                cameraAerialVolumeView_ = std::move(*volumeView);
+                cameraAerialVolumeInitialized_ = std::make_shared<bool>(false);
+            }
             if (reusesCameraAerial()) {
                 if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
                         {.moduleName = "Features/Environment/AerialPerspectiveCache",
@@ -1174,6 +1203,8 @@ public:
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, virtualShadows), .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, virtualShadowLights), .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces), .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, cameraAerialVolume), .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, cameraAerialSampler), .kind = ComputeResourceBindingKind::Sampler, .optional = true});
             // One shader/encoder layout serves both output policies.
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, upscalerMotion), .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, upscalerDepth), .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
@@ -2130,12 +2161,18 @@ public:
             }
         }
         if (separateViewClouds) { push.deferredSettings |= kSceneDeferredIndependentViewClouds; }
+        Texture* cameraAerialVolumeTex = separateViewClouds ? cameraAerialVolume_.get() : nullptr;
+        TextureView* cameraAerialVolumeView = separateViewClouds ? cameraAerialVolumeView_.get() : nullptr;
         if (environment.atmosphereParametersBuffer && (atmosphereShadowMask || separateViewClouds)) {
             auto view = acquireCameraAtmosphereView(context.commandBuffer(), !separateViewClouds);
             if (!view) { return makeError(view.error()); }
             cameraView = *view;
             atmosphereSkyViews[0] = cameraView->skyView.get();
-            if (!separateViewClouds) { cameraAerial = cameraView->aerial.get(); }
+            if (!separateViewClouds) {
+                cameraAerial = cameraView->aerial.get();
+                cameraAerialVolumeTex = cameraView->aerialVolume.get();
+                cameraAerialVolumeView = cameraView->aerialVolumeView.get();
+            }
         }
         if (environment.atmosphereParametersBuffer != nullptr) {
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.atmosphereParameters), .buffer = environment.atmosphereParametersBuffer});
@@ -2144,6 +2181,12 @@ public:
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.skyView), .textureViews = {atmosphereSkyViews, 1}});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.aerialPerspective),
                 .buffer = cameraView ? cameraAerial : environment.aerialPerspectiveBuffer});
+            if (cameraAerial && cameraAerialVolumeView) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, cameraAerialVolume),
+                    .textureView = cameraAerialVolumeView});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, cameraAerialSampler),
+                    .sampler = &aerialSampler_});
+            }
             if (environment.cloudShadowView != nullptr) {
                 bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.cloudShadow), .textureViews = {atmosphereCloudShadowViews, 1}});
             }
@@ -2502,7 +2545,7 @@ public:
             size_t skyUseCount = 1;
             const RenderGraphStageUse aerialCacheUses[]{{"worldShadowFaces", Access::BufferStorageRead},
                 {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
-            std::array<RenderGraphStageUse, 3> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
+            std::array<RenderGraphStageUse, 4> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
             size_t aerialUseCount = 1;
             std::array<RenderGraphStage, 8> stages{};
             size_t stageCount = 0;
@@ -2708,7 +2751,18 @@ public:
                         worldShadowFaces, atmosphereShadowMask, separateViewClouds, skyDispatch);
                 }};
             }
+            bool markAerialVolumeInitialized = false;
             if (cameraAerial) {
+                if (cameraAerialVolumeTex && cameraAerialVolumeView) {
+                    const bool persistentVolume = separateViewClouds && cameraAerialVolumeInitialized_ != nullptr;
+                    const bool volumeReady = persistentVolume && *cameraAerialVolumeInitialized_;
+                    const auto initialVolState = volumeReady ? ResourceState::ShaderRead : ResourceState::Undefined;
+                    resources.textures.push_back({"cameraAerialVolume", cameraAerialVolumeTex, cameraAerialVolumeView,
+                        initialVolState, ResourceState::ShaderRead});
+                    resources.uses.push_back({"cameraAerialVolume", Access::TextureSampleRead});
+                    aerialUses[aerialUseCount++] = {"cameraAerialVolume", Access::TextureStorageWrite};
+                    if (persistentVolume && !volumeReady) { markAerialVolumeInitialized = true; }
+                }
                 if (worldShadowFaces) { aerialUses[aerialUseCount++] = {"worldShadowFaces", Access::BufferStorageRead}; }
                 if (aerialCacheInitializedAllocation_) {
                     auto* cache = context.outputBuffer("cameraAerialCache").buffer();
@@ -2716,7 +2770,7 @@ public:
                     if (!slice) { return makeError(slice.error()); }
                     aerialDispatch = *slice;
                     aerialCacheAllocation = cache->memoryInfo().allocationId;
-                    initializeAerialCache = *aerialCacheInitializedAllocation_ != aerialCacheAllocation;
+                    initializeAerialCache = (*aerialCacheInitializedAllocation_ != aerialCacheAllocation) || markAerialVolumeInitialized;
                     const uint64_t environmentAllocation = environment.atmosphereParametersBuffer
                         ? environmentResources->version.allocationGeneration : 0;
                     stages[stageCount++] = {"Camera aerial cache",
@@ -2729,7 +2783,7 @@ public:
                 }
                 stages[stageCount++] = {"Camera aerial perspective", std::span(aerialUses).first(aerialUseCount), [&](CommandBuffer& commands) {
                     return dispatchCameraAtmosphere(commands, environment, nullptr, cameraAerial,
-                        worldShadowFaces, atmosphereShadowMask, separateViewClouds, aerialDispatch);
+                        worldShadowFaces, atmosphereShadowMask, separateViewClouds, aerialDispatch, cameraAerialVolumeView);
                 }};
             }
             stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
@@ -2802,11 +2856,13 @@ public:
                     [terrainVT, terrainCompletion]() { terrainVT->acceptTableReader(terrainCompletion); }, nullptr));
                 if (!result) { return result; }
             }
-            if (initializeAerialCache) {
-                // Only an accepted submission can initialize this backing.
+            if (initializeAerialCache || markAerialVolumeInitialized) {
+                // Only an accepted submission can initialize these backings.
                 result = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
-                    [initialized = aerialCacheInitializedAllocation_, aerialCacheAllocation]() {
-                        *initialized = aerialCacheAllocation;
+                    [initialized = aerialCacheInitializedAllocation_, aerialCacheAllocation, initializeAerialCache,
+                     volInit = cameraAerialVolumeInitialized_, markAerialVolumeInitialized]() {
+                        if (initializeAerialCache && initialized) { *initialized = aerialCacheAllocation; }
+                        if (markAerialVolumeInitialized && volInit) { *volInit = true; }
                     }, [] {}));
                 if (!result) { return result; }
             }
@@ -3128,6 +3184,9 @@ private:
     ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, skyDispatchKernel_, aerialCacheKernel_;
     std::vector<std::shared_ptr<CameraAtmosphereView>> cameraAtmosphereViews_;
     std::shared_ptr<uint64_t> aerialCacheInitializedAllocation_;
+    std::unique_ptr<Texture> cameraAerialVolume_;
+    std::unique_ptr<TextureView> cameraAerialVolumeView_;
+    std::shared_ptr<bool> cameraAerialVolumeInitialized_;
 
     bool reusesCameraAerial() const
     {
@@ -3193,7 +3252,8 @@ private:
     }
 
     Result<> dispatchCameraAtmosphere(CommandBuffer& commands, const EnvironmentLightingSnapshot& environment,
-        TextureView* sky, Buffer* aerial, Buffer* faces, uint32_t mask, bool separateViewClouds, const BufferSlice& indirect = {})
+        TextureView* sky, Buffer* aerial, Buffer* faces, uint32_t mask, bool separateViewClouds,
+        const BufferSlice& indirect = {}, TextureView* aerialVolume = nullptr)
     {
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) { return makeError(registry.error()); }
@@ -3213,6 +3273,7 @@ private:
         } else {
             p.dimensions = {Atmosphere::kAerialSize, Atmosphere::kAerialSize, Atmosphere::kAerialSize, flags};
             p.aerial = writer.bufferSpan(aerial, 16, 16);
+            if (aerialVolume) { p.aerialVolume = writer.storageImage(aerialVolume); }
         }
         auto packet = writer.encode(p, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
         if (!packet) { return makeError(packet.error()); }
@@ -4182,6 +4243,14 @@ private:
         .magFilter = SamplerFilter::Linear,
         .mipFilter = SamplerFilter::Nearest,
         .addressU = SamplerAddressMode::ClampToEdge,
+        .addressV = SamplerAddressMode::ClampToEdge,
+        .addressW = SamplerAddressMode::ClampToEdge,
+    };
+    SamplerDesc aerialSampler_{
+        .minFilter = SamplerFilter::Linear,
+        .magFilter = SamplerFilter::Linear,
+        .mipFilter = SamplerFilter::Nearest,
+        .addressU = SamplerAddressMode::Repeat,
         .addressV = SamplerAddressMode::ClampToEdge,
         .addressW = SamplerAddressMode::ClampToEdge,
     };

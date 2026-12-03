@@ -18,6 +18,11 @@ void buildAerialPerspectiveCell<TShadow : IAtmosphereLightShadow>(uint3 id, GPUA
     uint index = ((id.z * gParams.dimensions.y + id.y) * gParams.dimensions.x + id.x) * 2u;
     gParams.aerial.store(index, float4(segment.radiance, p.settings.z + depth));
     gParams.aerial.store(index + 1u, float4(segment.transmittance, 1.0));
+    if (gParams.aerialVolume.index != 0xffffffffu) {
+        let volume = resolveUniform(gParams.aerialVolume);
+        volume[id] = float4(min(segment.radiance, float3(65504.0)), p.settings.z + depth);
+        volume[uint3(id.xy, id.z + kAerialSize)] = float4(segment.transmittance, 1.0);
+    }
 }
 
 [numthreads(8, 8, 1)]
@@ -36,6 +41,11 @@ void shadowedAerialPerspectiveMain(uint3 id : SV_DispatchThreadID)
         uint index = ((id.z * gParams.dimensions.y + id.y) * gParams.dimensions.x + id.x) * 2u;
         gParams.aerial.store(index, float4(0.0));
         gParams.aerial.store(index + 1u, float4(1.0));
+        if (gParams.aerialVolume.index != 0xffffffffu) {
+            let volume = resolveUniform(gParams.aerialVolume);
+            volume[id] = float4(0.0);
+            volume[uint3(id.xy, id.z + kAerialSize)] = float4(1.0);
+        }
         return;
     }
     GPUAtmosphereParameters p = loadParameters(gParams.parameters);

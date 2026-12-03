@@ -13,6 +13,7 @@ using AtmosphereUInt = uint32_t;
 using AtmosphereBuffer = GPUBufferSpan;
 using AtmosphereSampledImage = ShaderSampledImage;
 using AtmosphereStorageImage = ShaderStorageImage;
+using AtmosphereStorageImage3D = ShaderStorageImage;
 #define ATMOSPHERE_PUBLIC
 #else
 import ShaderCore;
@@ -24,6 +25,7 @@ typealias AtmosphereUInt = uint;
 typealias AtmosphereBuffer = RWBufferSpan<float4>;
 typealias AtmosphereSampledImage = ResourceHandle<Texture2D<float4>>;
 typealias AtmosphereStorageImage = ResourceHandle<RWTexture2D<float4>>;
+typealias AtmosphereStorageImage3D = ResourceHandle<RWTexture3D<float4>>;
 #define ATMOSPHERE_PUBLIC public
 #endif
 
@@ -72,6 +74,10 @@ public struct AtmospherePrecomputeParams {
     ATMOSPHERE_PUBLIC AtmosphereBuffer aerial;
     ATMOSPHERE_PUBLIC AtmosphereUInt worldShadowFaces; // Directional VSM face table for shadowed view kernels.
     ATMOSPHERE_PUBLIC AtmosphereUInt4 dimensions; // x,y,z; mode (capture=0,mip=1).
+    ATMOSPHERE_PUBLIC AtmosphereStorageImage3D aerialVolume; // Optional 32x32x64 RGBA16F volume (radiance + transmittance).
+    ATMOSPHERE_PUBLIC AtmosphereUInt aerialVolumePadding0;
+    ATMOSPHERE_PUBLIC AtmosphereUInt aerialVolumePadding1;
+    ATMOSPHERE_PUBLIC AtmosphereUInt aerialVolumePadding2;
 };
 
 #ifdef __cplusplus
@@ -107,7 +113,7 @@ public static const uint kAtmosphereSeparateViewClouds = 4u;
 #endif
 
 #ifdef __cplusplus
-inline constexpr uint64_t kAtmospherePrecomputeABI = 0x41544d4f53500001ull;
+inline constexpr uint64_t kAtmospherePrecomputeABI = 0x41544d4f53500004ull;
 inline constexpr uint64_t kAerialPerspectiveCacheABI = 0x41544d4f53500002ull;
 inline constexpr uint64_t kSkyViewDispatchABI = 0x41544d4f53500003ull;
 inline constexpr uint32_t kAerialPerspectiveCacheStateBytes = 48;
@@ -116,7 +122,8 @@ static_assert(offsetof(GPUAtmosphereParameters, cloudLayer) == 192 && offsetof(G
 static_assert(offsetof(GPUAtmosphereParameters, cloudShapeResources) == 320);
 static_assert(offsetof(GPUAtmosphereParameters, cloudShapeTransform) == 352);
 static_assert(offsetof(GPUAtmosphereParameters, cloudShadowNearExtensionKm) == 368);
-static_assert(sizeof(AtmospherePrecomputeParams) == 64 && offsetof(AtmospherePrecomputeParams, dimensions) == 48);
+static_assert(sizeof(AtmospherePrecomputeParams) == 80 && offsetof(AtmospherePrecomputeParams, dimensions) == 48 &&
+    offsetof(AtmospherePrecomputeParams, aerialVolume) == 64);
 static_assert(sizeof(AerialPerspectiveCacheParams) == 48 && offsetof(AerialPerspectiveCacheParams, environmentAndOutput) == 32);
 static_assert(sizeof(SkyViewDispatchParams) == 32 && offsetof(SkyViewDispatchParams, groups) == 16);
 #endif
