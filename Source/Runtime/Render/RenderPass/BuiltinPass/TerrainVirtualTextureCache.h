@@ -264,7 +264,8 @@ inline Result<> initializeTerrainVirtualTexture(Device& device, const scene::Ter
         view = std::move(*atlasView);
         return {};
     };
-    auto color = createAtlas(compressed ? Format::BC1Unorm : Format::RGBA16Sfloat, cache.color, cache.colorView);
+    // Hardware BC1 sRGB view performs sRGB->linear decode inside the TMU before bilinear filtering.
+    auto color = createAtlas(compressed ? Format::BC1sRGB : Format::RGBA16Sfloat, cache.color, cache.colorView);
     if (!color) { return color; }
     return createAtlas(compressed ? Format::BC3Unorm : Format::RGBA16Sfloat, cache.normalRoughness, cache.normalRoughnessView);
 }

@@ -2761,7 +2761,7 @@ public:
                             .buffer = terrainVT->heightfield.get()},
                     };
                     if (compressTerrain) {
-                        constexpr std::array formats{Format::BC1Unorm, Format::BC3Unorm};
+                        constexpr std::array formats{Format::BC1sRGB, Format::BC3Unorm};
                         constexpr std::array blockMembers{
                             METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTColorBlocks),
                             METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks),
