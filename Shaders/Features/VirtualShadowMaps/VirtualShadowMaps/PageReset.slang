@@ -69,7 +69,7 @@ bool vsmStaticPageHidesBounds(ShadowPush push, ShadowProjection projection, uint
 [numthreads(64, 1, 1)]
 void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
 {
-    if (id.x == 0u) { vsmLODPublishChangedCasters(push); }
+    vsmLODPublishChangedCasters(id.x, push);
 #if VSM_CLUSTER_PAGE_RASTER || VSM_PAGE_WINDOW_RASTER
     if (id.x == 0u) {
         RWStructuredBuffer<uint4> work = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.workItems));
