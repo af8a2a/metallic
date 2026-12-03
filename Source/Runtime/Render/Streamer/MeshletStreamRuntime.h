@@ -924,7 +924,11 @@ private:
     Result<> initializePageTableIfNeeded(CommandBuffer& commandBuffer);
     Result<> applyPageTablePatches(CommandBuffer& commandBuffer);
     Result<> clearRequestBuffer(CommandBuffer& commandBuffer);
-    Result<> dispatchTraversal(CommandBuffer& commandBuffer, uint32_t threadCount, uint32_t traversalPhase);
+    PipelineStageBits streamShaderStages() const;
+    Result<> dispatchTraversal(CommandBuffer& commandBuffer, uint32_t threadCount, uint32_t traversalPhase,
+        SyncScope trailingConsumer = {
+            PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+            AccessBits::ShaderRead | AccessBits::ShaderWrite});
     Result<> buildActiveTable(CommandBuffer& commandBuffer, const TraversalCheckpoint& checkpoint);
     Result<> buildBlasInputs(CommandBuffer& commandBuffer, const TraversalCheckpoint& checkpoint);
     Result<> cmdBuildBlas(CommandBuffer& commandBuffer, const TraversalCheckpoint& checkpoint);
@@ -1143,6 +1147,35 @@ private:
     bool screenSpacePagePriority_ = false;
     bool viewDrivenPageDemand_ = false;
     bool distributedPageDemand_ = false;
+    struct QuiescentCutState {
+        struct Signature {
+            std::array<float, 4> eye{};
+            std::array<float, 4> center{};
+            std::array<float, 4> upProjection{};
+            std::array<float, 4> viewport{};
+            std::array<float, 4> clipOrtho{};
+            float lodPixelError = 0.0f;
+            float displacementBound = 0.0f;
+            uint32_t enableGpuLodSelection = 0;
+            uint32_t selectedLodLevel = 0;
+            uint32_t cullingFlags = 0;
+            uint64_t sceneTransformRevision = 0;
+            uint64_t sceneVisibilityRevision = 0;
+            uint64_t pageTableMutationSerial = 0;
+            bool operator==(const Signature&) const = default;
+        };
+        bool valid = false;
+        uint64_t builtFrame = 0;
+        Signature signature{};
+    };
+    std::shared_ptr<QuiescentCutState> quiescentCutState_ = std::make_shared<QuiescentCutState>();
+    uint32_t lastRasterCullingFlags_ = 0;
+    float lastRasterDisplacementBound_ = 0.0f;
+    uint64_t lastConsumedFeedbackFrame_ = 0;
+    uint32_t lastConsumedLoadCounter_ = UINT32_MAX;
+    uint32_t lastConsumedLoadOverflowCounter_ = UINT32_MAX;
+    bool lastConsumedUnloadComplete_ = false;
+    bool currentFrameQuiescentCutReused_ = false;
     bool currentFrameDistributedDemand_ = true;
     bool currentFrameFrontierWave32_ = false;
     uint32_t distributedDemandMinGroups_ = 65536;

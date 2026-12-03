@@ -75,6 +75,23 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
             if (threadIndex < wordCount) { state[threadIndex] = 0u; }
         } else if (push.activeBuildPhase == kActiveBuildPhasePrefix) {
             prefixStreamLodFrontier(state, activeHeader, params, threadIndex);
+            if (threadIndex == 63u) {
+                // Cooperative LOD never writes traversalHeader.overflowCount and Emit never
+                // mutates activeHeader, so publish drawIndirect directly without a Finalize dispatch.
+                GPUDrivenStreamAssetActiveHeader header = activeHeader[0];
+                uint activeCount = min(header.activeGroupCount, header.activeGroupCapacity);
+                GPUDrivenStreamAssetDrawIndirect draw;
+                draw.groupCountX = min(
+                    activeCount * header.maxActiveGroupClusters * kMeshletTriangleChunkCount,
+                    params.drawTaskCount);
+                draw.groupCountY = 1u;
+                draw.groupCountZ = 1u;
+                drawIndirect[0] = draw;
+                uint tessGroups = (draw.groupCountX / kMeshletTriangleChunkCount) * 8u;
+                draw.groupCountX = min(tessGroups, 65535u);
+                draw.groupCountY = max(1u, (tessGroups + 65534u) / 65535u);
+                drawIndirect[1] = draw;
+            }
         } else if (threadIndex < params.sceneInstanceCount) {
             if (push.activeBuildPhase == kActiveBuildPhaseFrontier) {
                 buildStreamLodFrontier(threadIndex, instances, primitives, groups,
@@ -87,6 +104,10 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
         return;
     }
     if (push.activeBuildPhase == kActiveBuildPhaseReset) {
+        uint priorityTable = requests[kStreamRequestPriorityTableOffsetWord];
+        if (priorityTable != 0u && threadIndex < params.scenePageCount) {
+            requests[priorityTable + threadIndex] = 0u;
+        }
         if (params.demandStatsBuffer != 0xffffffffu && threadIndex < kStreamDemandStatsWords) {
             RWStructuredBuffer<uint> stats = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.demandStatsBuffer));
             stats[threadIndex] = 0u;
