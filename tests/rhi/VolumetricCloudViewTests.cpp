@@ -35,7 +35,7 @@ struct CloudPixel {
 };
 
 CloudPixel capture(RHITestContext& context, RenderGraphExecutor& executor, HistoryResourceManager& history, Buffer& readback,
-    std::string_view name)
+    std::string_view name, bool bottomRight)
 {
     checked(executor.execute({.graphicsQueue = &context.graphicsQueue, .historyResources = &history}), "render cloud view");
     const auto& blockers = executor.executionStats().overlapBlockingPasses;
@@ -56,8 +56,9 @@ CloudPixel capture(RHITestContext& context, RenderGraphExecutor& executor, Histo
         checked(executor.transitionOutput(*copy.commands, kOutputs[i], ResourceState::TransferSource), "transition cloud readback");
         checked(copy.commands->copyTextureToBuffer({.texture = output->texture,
             .buffer = checked(readback.slice({i * sizeof(pixel[0]), sizeof(pixel[0])}), "cloud pixel slice"),
-            .textureOffsetX = int32_t(output->desc.width / 2), .textureOffsetY = int32_t(output->desc.height / 2),
-            .width = 1, .height = 1}), "copy center pixel");
+            .textureOffsetX = int32_t(bottomRight ? output->desc.width - 1 : output->desc.width / 2),
+            .textureOffsetY = int32_t(bottomRight ? output->desc.height - 1 : output->desc.height / 2),
+            .width = 1, .height = 1}), "copy cloud pixel");
     }
     const BufferBarrierDesc host{.buffer = &readback, .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
         .after = {PipelineStageBits::Host, AccessBits::HostRead}};
@@ -132,8 +133,9 @@ public:
             nlohmann::json cases;
             std::vector<std::string> cloudStages;
             constexpr std::string_view buildFarShadow = "Build cloud far-shadow voxels";
-            const auto measure = [&](const std::string& name, std::string_view expectedStage = {}) {
-                const auto sample = capture(context, executor, history, *readback, name);
+            const auto measure = [&](const std::string& name, std::string_view expectedStage = {},
+                                     std::string_view traceStage = {}, bool bottomRight = false) {
+                const auto sample = capture(context, executor, history, *readback, name, bottomRight);
                 auto frames = checked(executor.collectCompletedGpuExecutionStats(), "read cloud reconstruction stages");
                 cloudStages.clear();
                 for (const auto& frame : frames) {
@@ -142,8 +144,10 @@ public:
                         for (const auto& section : node.sections) { cloudStages.emplace_back(section.name); }
                     }
                 }
-                if (!expectedStage.empty() && std::ranges::find(cloudStages, expectedStage) == cloudStages.end()) {
-                    throw std::runtime_error(name + " missing " + std::string(expectedStage));
+                for (const auto stage : {expectedStage, traceStage}) {
+                    if (!stage.empty() && std::ranges::find(cloudStages, stage) == cloudStages.end()) {
+                        throw std::runtime_error(name + " missing " + std::string(stage));
+                    }
                 }
                 cases[name] = {{"scattering", sample.scattering}, {"transmittance", sample.transmittance},
                     {"cloudDepthMeters", sample.cloudDepthMeters}, {"sceneDepth", sample.sceneDepth},
@@ -337,6 +341,57 @@ public:
             setSampleCount("shadowViewRaySampleMaxCount", 4);
             measure("shadow-samples-edited", spatial);
             measure("shadow-samples-steady", temporal);
+
+            // Look up at the same patch of sky while crossing the two shell-distance thresholds.
+            if (!scene.setObjectVisible(scene.objectForNode(1).entity(), false)) { return RHITestResult::fail("Could not open roof"); }
+            world.notifySceneChanged(RenderChangeBits::Geometry);
+            env.weather.windSpeed = 0.0f;
+            world.setWorldEnvironment(env);
+            camera.fovDegrees = 2.0f;
+            const auto setAltitude = [&](float meters) {
+                camera.eye[1] = meters;
+                camera.center[1] = meters + 1.0f;
+                if (!view.setCamera(camera)) { throw std::runtime_error("Invalid cloud altitude test camera"); }
+            };
+            const auto checkTraceExtent = [&](uint32_t divisor) {
+                const auto* trace = executor.outputResource("Cloud.traceFar");
+                if (!trace || trace->desc.width != (executor.width() + divisor - 1) / divisor ||
+                    trace->desc.height != (executor.height() + divisor - 1) / divisor) {
+                    throw std::runtime_error("Unexpected cloud trace extent");
+                }
+            };
+            constexpr std::string_view quarterTrace = "Cloud quarter-resolution trace";
+            constexpr std::string_view halfTrace = "Cloud half-resolution trace";
+            setAltitude(740.0f);
+            measure("far-cloud-default", spatial, quarterTrace);
+            checkTraceExtent(4);
+            if (!graph.setNodeRuntimeProperty(cloudId, "highResolutionFarClouds", true) ||
+                !executor.compile(context.device, graph, kWidth + 2, kHeight + 2, log)) {
+                throw std::runtime_error("Could not enable high-resolution far clouds: " + log);
+            }
+            measure("far-cloud-high-resolution", spatial, halfTrace);
+            checkTraceExtent(2);
+            setAltitude(780.0f); // 220 m below the shell, retain the high-resolution history.
+            measure("far-cloud-retains-high-resolution", temporal, halfTrace);
+            setAltitude(820.0f);
+            measure("near-cloud-resets-history", spatial, quarterTrace);
+            measure("near-cloud-rebuilds-history", accumulation, quarterTrace);
+            setAltitude(780.0f); // The same 220 m gap reached from near the shell retains the lower resolution.
+            measure("near-cloud-retains-resolution", temporal, quarterTrace);
+            setAltitude(740.0f);
+            measure("far-cloud-resets-history", spatial, halfTrace);
+            CloudPixel corner{};
+            for (unsigned frame = 1; frame <= 20; ++frame) {
+                const auto sample = measure("far-cloud-bottom-right-" + std::to_string(frame), accumulation, halfTrace, true);
+                if (frame == 16) { corner = sample; }
+                if (frame > 16 && !sameCloud(sample, corner)) {
+                    throw std::runtime_error("Converged far cloud history changed at the bottom-right pixel");
+                }
+            }
+            if (!(corner.sceneDepth == 0.0f && corner.transmittance < 1.0f && corner.transmittance >= 0.0f &&
+                    corner.cloudDepthMeters > 0.0f && corner.scattering[1] > 0.0f)) {
+                throw std::runtime_error("Far cloud missing at the bottom-right pixel: " + cases["far-cloud-bottom-right-16"].dump());
+            }
             std::ofstream(context.outputDirectory / "VolumetricCloudView.json") << cases.dump(2);
             const auto identity = [](const CloudPixel& p) {
                 return p.transmittance == 1 && p.cloudDepthMeters == 0 && p.scattering == std::array<float, 4>{} && p.color == p.background;

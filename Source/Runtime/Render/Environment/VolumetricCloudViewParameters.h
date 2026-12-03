@@ -75,7 +75,7 @@ struct VolumetricCloudViewParams {
     CloudViewCountOut writeStaticSampleCount;
     CloudViewUInt staticSamplePhase;
     CloudViewUInt skySpatialFilter;
-    CloudViewUInt2 farShadowGridPadding; // Align the grid vectors to a 16-byte boundary.
+    CloudViewUInt historyDivisor, traceStorageStride;
     CloudViewFloat4 farShadowGridMinKm, farShadowGridInvExtentKm;
     CloudViewVoxelIn farShadowCache;
     CloudViewVoxelOut writeFarShadowCache;
@@ -86,7 +86,7 @@ struct VolumetricCloudViewParams {
 #ifdef __cplusplus
 inline constexpr uint32_t kCloudStaticSampleCount = 4;
 inline constexpr uint32_t kCloudFarShadowWidth = 256, kCloudFarShadowHeight = 32;
-inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c4400000007ull;
+inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c4400000008ull;
 static_assert(offsetof(VolumetricCloudViewParams, sceneColor) == 88);
 static_assert(offsetof(VolumetricCloudViewParams, cloudDepth) == 136);
 static_assert(offsetof(VolumetricCloudViewParams, previousCamera) == 144);
@@ -98,6 +98,8 @@ static_assert(offsetof(VolumetricCloudViewParams, shadowViewRaySampleMaxCount) =
 static_assert(offsetof(VolumetricCloudViewParams, previousStaticSampleCount) == 296);
 static_assert(offsetof(VolumetricCloudViewParams, staticSamplePhase) == 304);
 static_assert(offsetof(VolumetricCloudViewParams, skySpatialFilter) == 308);
+static_assert(offsetof(VolumetricCloudViewParams, historyDivisor) == 312);
+static_assert(offsetof(VolumetricCloudViewParams, traceStorageStride) == 316);
 static_assert(offsetof(VolumetricCloudViewParams, farShadowGridMinKm) == 320);
 static_assert(offsetof(VolumetricCloudViewParams, farShadowCache) == 352);
 static_assert(offsetof(VolumetricCloudViewParams, farShadowSampler) == 360);

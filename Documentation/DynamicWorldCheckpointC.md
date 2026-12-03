@@ -323,7 +323,19 @@ The first frame, a camera cut, a resize or a change to authored weather
 starts with a spatial reconstruction. Ordinary camera motion and advancing
 wind or time of day can reuse history.
 
-Metallic fuses the 4×4 depth reduction into the trace. It uses scene-linear
+The opt-in `highResolutionFarClouds` setting lets a perspective view trace
+one ray per 2×2 render pixels and reconstruct into a full-resolution history.
+In PCGWorld the setting appears under CloudView as **High-resolution distant clouds**. The switch uses
+the shortest distance from the eye to the spherical cloud shell. The view
+enters the higher resolution at 250 m and returns to the normal resolution
+below 200 m. Crossing either threshold starts a fresh history. A view inside
+the shell uses the normal resolution for all directions. Each resolution covers
+its reconstruction grid in four frames. With `staticAccumulation` enabled,
+stationary sky pixels integrate four ray-step phases over 16 refresh frames.
+The optional sky filter keeps the same two-render-pixel radius, sampling 5×5
+full-resolution history texels or 3×3 half-resolution texels.
+
+Metallic reduces the opaque depth across each ray's screen footprint in the trace. It uses scene-linear
 FP32 cloud color and transmittance throughout. An additional RG32F image
 carries opacity-weighted near/far representative distances through the same
 sample choices as the cloud colors. The resolve recovers `cloudDepth` in metres.

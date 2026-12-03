@@ -20,7 +20,7 @@ constexpr char kStaticCount[] = "cloudStaticSampleCount";
 constexpr char kPreviousStaticCount[] = "previousCloudStaticSampleCount";
 constexpr char kFarShadowVoxels[] = "farShadowVoxels";
 
-// Each traced quantity has a quarter-resolution producer and a half-resolution history.
+// Each frame traces one of four interleaved locations in the reconstruction grid.
 struct CloudChannel {
     const char* trace;
     const char* current;
@@ -52,6 +52,7 @@ struct CloudHistoryContent {
     uint32_t viewIndex, viewGeneration, cutSerial, width, height, skyVisible;
     float invDistanceToSampleCountMax;
     uint32_t viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
+    uint32_t historyDivisor;
     bool cachedFarShadow;
     environment::WeatherState weather;
     std::array<environment::CelestialLight, environment::kCelestialLightCount> authoredLights;
@@ -96,9 +97,12 @@ public:
     {
         auto setting = runtimeBoolSetting("temporalReconstruction", "Temporal cloud reconstruction", true, true);
         setting.rebuildGraph = true;
+        auto farResolution = runtimeBoolSetting("highResolutionFarClouds", "High-resolution distant clouds", false, true);
+        farResolution.rebuildGraph = true;
         auto shadowCache = runtimeBoolSetting("farShadowVoxelCache", "Cache distant cloud self-shadow", false, true);
         shadowCache.rebuildGraph = true;
         return {std::move(setting),
+            std::move(farResolution),
             std::move(shadowCache),
             runtimeBoolSetting("staticAccumulation", "Static sky cloud accumulation", false, true),
             runtimeBoolSetting("skySpatialFilter", "Sky cloud reconstruction filter", false, true),
@@ -149,10 +153,10 @@ public:
         output("color", "Scene-linear HDR after cloud compositing", Format::RGBA32Sfloat).colorEncoding = DisplayColorEncoding::SceneLinear;
         if (temporalEnabled()) {
             for (const auto& channel : kCloudChannels) {
-                auto& field = output(channel.trace, "Quarter-resolution cloud trace", channel.format);
+                auto& field = output(channel.trace, "Interleaved cloud ray samples", channel.format);
                 field.matchOutputExtent = false;
                 field.extentSourceInput = "depth";
-                field.extentDivisor = 4;
+                field.extentDivisor = highResolutionFarClouds() ? 2 : 4;
                 field.stageAccess(Access::TextureSampleRead).stageAccess(Access::TextureTransferWrite);
             }
         }
@@ -192,6 +196,11 @@ public:
         const auto accumulation = properties().find("staticAccumulation");
         if (accumulation != properties().end() && !accumulation->is_boolean()) {
             log = "VolumetricCloudViewPass staticAccumulation must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto farResolution = properties().find("highResolutionFarClouds");
+        if (farResolution != properties().end() && !farResolution->is_boolean()) {
+            log = "VolumetricCloudViewPass highResolutionFarClouds must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         const auto skyFilter = properties().find("skySpatialFilter");
@@ -375,6 +384,12 @@ private:
         return value == properties().end() || *value == true;
     }
 
+    bool highResolutionFarClouds() const
+    {
+        const auto it = properties().find("highResolutionFarClouds");
+        return it != properties().end() && *it == true;
+    }
+
     bool farShadowCacheEnabled() const
     {
         const auto it = properties().find("farShadowVoxelCache");
@@ -485,23 +500,40 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     const auto environment = resolveWorldEnvironment(context.runtimeScene(), context.world());
     const auto* view = context.viewConstants();
     const auto* shared = context.historyResources();
+    const bool adaptiveResolution = highResolutionFarClouds();
+    p.historyDivisor = 2u;
+    if (adaptiveResolution) {
+        const auto& center = environment.atmosphere.planetCenter;
+        const double altitudeKm = std::hypot(raster.eye[0] - center[0], raster.eye[1] - center[1],
+            raster.eye[2] - center[2]) * 0.001 - environment.atmosphere.bottomRadiusKm;
+        const double clearanceKm = std::max(environment.weather.cloudBaseAltitudeKm - altitudeKm,
+            altitudeKm - environment.weather.cloudTopAltitudeKm);
+        // This lower bound applies to every perspective ray. Hysteresis avoids reallocating
+        // history repeatedly while flying along the edge of the distance band.
+        const bool wasFar = lastContent_ && lastContent_->historyDivisor == 1u &&
+            lastContent_->scene == raster.sceneIdentity && lastContent_->cutSerial == (view ? view->frame[3] : 0u);
+        if (clearanceKm >= (wasFar ? 0.20 : 0.25)) { p.historyDivisor = 1u; }
+    }
+    // With the option enabled the public trace outputs always have half-resolution capacity.
+    p.traceStorageStride = adaptiveResolution ? p.historyDivisor : 1u;
     // Weather revision advances with wind and celestial revision advances with time of day.
     // Compare the authored controls so ordinary playback can reuse the last cloud image.
     const CloudHistoryContent content{raster.sceneIdentity,
         (shared ? *shared : context.graphHistoryResources()).geometryReprojectionInvalidationRevision(),
         environment.atmosphereRevision, raster.rasterSettingsRevision, raster.lightGridViewIndex, raster.lightGridViewGeneration,
         view ? view->frame[3] : 0u, raster.width, raster.height, p.skyVisible, p.invDistanceToSampleCountMax,
-        p.viewRaySampleMaxCount, p.shadowViewRaySampleMaxCount,
+        p.viewRaySampleMaxCount, p.shadowViewRaySampleMaxCount, p.historyDivisor,
         p.farShadowCache.index != UINT32_MAX,
         environment.weather, environment.authoredCelestial,
         environment.time, environment.astronomy};
     history_.beginFrame(context.frameIndex());
-    const uint32_t halfWidth = (raster.width + 1u) / 2u, halfHeight = (raster.height + 1u) / 2u;
+    const uint32_t historyWidth = (raster.width + p.historyDivisor - 1u) / p.historyDivisor;
+    const uint32_t historyHeight = (raster.height + p.historyDivisor - 1u) / p.historyDivisor;
     bool valid = lastContent_ == content && (!view || view->frame[1] != 0u);
     for (const auto& channel : kCloudChannels) {
         auto desc = context.outputTexture(channel.trace).desc();
-        desc.width = halfWidth;
-        desc.height = halfHeight;
+        desc.width = historyWidth;
+        desc.height = historyHeight;
         desc.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled;
         if (auto r = history_.ensureTexture(channel.current, desc, {.format = desc.format}); !r) { return r; }
         const auto previous = history_.texture(channel.current, HistorySlot::Previous);
@@ -513,7 +545,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     bool stationary = false;
     if (accumulation) {
         const TextureDesc desc{.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
-            .format = Format::R32Uint, .width = halfWidth, .height = halfHeight};
+            .format = Format::R32Uint, .width = historyWidth, .height = historyHeight};
         if (auto r = history_.ensureTexture(kStaticCount, desc, {.format = desc.format}); !r) { return r; }
         currentStaticCount = history_.texture(kStaticCount, HistorySlot::Current);
         previousStaticCount = history_.texture(kStaticCount, HistorySlot::Previous);
@@ -576,14 +608,14 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     if (!reconstructionPacket) { return makeError(reconstructionPacket.error()); }
     auto composePacket = writer.encode(composite, kVolumetricCloudViewABI);
     if (!composePacket) { return makeError(composePacket.error()); }
-    const auto& traceExtent = context.outputTexture("traceFar").desc();
+    const uint32_t traceWidth = (historyWidth + 1u) / 2u, traceHeight = (historyHeight + 1u) / 2u;
     work.stages.insert(work.stages.end(), {
-        {"Cloud quarter-resolution trace", traceUses, [&](CommandBuffer& cmd) {
-            return trace_.dispatch(cmd, *tracePacket, (traceExtent.width + 7u) / 8u, (traceExtent.height + 7u) / 8u, 1u);
+        {p.historyDivisor == 1u ? "Cloud half-resolution trace" : "Cloud quarter-resolution trace", traceUses, [&](CommandBuffer& cmd) {
+            return trace_.dispatch(cmd, *tracePacket, (traceWidth + 7u) / 8u, (traceHeight + 7u) / 8u, 1u);
         }},
         {stationary ? "Cloud static accumulation" : valid ? "Cloud temporal reconstruction" : "Cloud spatial reconstruction",
             reconstructUses, [&](CommandBuffer& cmd) {
-            return reconstruct_.dispatch(cmd, *reconstructionPacket, (halfWidth + 7u) / 8u, (halfHeight + 7u) / 8u, 1u);
+            return reconstruct_.dispatch(cmd, *reconstructionPacket, (historyWidth + 7u) / 8u, (historyHeight + 7u) / 8u, 1u);
         }},
         {"Cloud full-resolution composite", composeUses, [&](CommandBuffer& cmd) {
             return compose_.dispatch(cmd, *composePacket, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
