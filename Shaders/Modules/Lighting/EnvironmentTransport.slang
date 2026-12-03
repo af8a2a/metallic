@@ -8,6 +8,10 @@ import Clouds;
 import CloudShadowMap;
 using Metallic;
 
+#ifndef METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_DEFERRED_FAST_PATH 0
+#endif
+
 namespace Metallic.Lighting
 {
 public bool loadPhysicalAtmosphere(EnvironmentResourceParameters resources, out GPUAtmosphereParameters parameters)
@@ -70,19 +74,23 @@ public float3 physicalCelestialIrradianceSampled(StructuredBuffer<GPUAtmosphereP
                 }
             }
         }
+#if !METALLIC_DEFERRED_FAST_PATH
         if (!hitCloudMap) {
             GPUAtmosphereParameters full = atmosBuffer[0];
             cloudT = Metallic.Clouds::transmittance(full, positionKm, direction);
         }
+#endif
     }
 
     bool aboveAtmosphere = false;
     float3 trans = Metallic.Atmosphere::transmittanceToSourceSampled(
         observerPlanetBottom.w, observerWorldTop.w, transmittance, linearClamp, positionKm, direction, aboveAtmosphere);
+#if !METALLIC_DEFERRED_FAST_PATH
     if (aboveAtmosphere) {
         GPUAtmosphereParameters full = atmosBuffer[0];
         trans = Metallic.Atmosphere::integrateTransmittance(full, positionKm, direction);
     }
+#endif
     return Metallic.Atmosphere::spectralToWorking(source.xyz * source.w * trans) * cloudT;
 }
 
@@ -202,6 +210,13 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
     float3 deltaKm = (worldEndpoint - primaryWorldOrigin) * 0.001;
     float distanceKm = length(deltaKm);
     if (distanceKm < 1e-7 || distanceKm <= settings.z) { return result; }
+    float4 observerPlanetBottom = atmosBuffer[0].observerPlanetBottom;
+#if METALLIC_DEFERRED_FAST_PATH
+    // Fast-path contract: perspective camera matching observerWorldTop, scene bounds strictly inside
+    // maxAerialDistanceKm, and 3D aerialPerspective volume + sampler bound.
+    return Metallic.Atmosphere::aerialPerspectiveVolume(observerPlanetBottom, observerWorldTop, settings,
+        resolveUniform(aerialVolume), resolveUniform(aerialSampler), worldEndpoint);
+#else
     bool differentOrigin = any(primaryWorldOrigin != observerWorldTop.xyz);
     if ((differentOrigin || distanceKm > settings.x) && resources.transmittance.index != 0xffffffffu &&
         resources.multiScattering.index != 0xffffffffu) {
@@ -210,7 +225,6 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
             resolveUniform(resources.multiScattering), Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, primaryWorldOrigin),
             deltaKm / distanceKm, distanceKm - settings.z, shadow, includeViewCloudMedium);
     }
-    float4 observerPlanetBottom = atmosBuffer[0].observerPlanetBottom;
     if (aerialVolume.index != 0xffffffffu && aerialSampler.index != 0xffffffffu) {
         return Metallic.Atmosphere::aerialPerspectiveVolume(observerPlanetBottom, observerWorldTop, settings,
             resolveUniform(aerialVolume), resolveUniform(aerialSampler), worldEndpoint);
@@ -222,6 +236,15 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
     if (count < 32u * 32u * 32u * 2u) { return result; }
     BufferSpan<float4> span = {resources.aerialPerspective, 0u, count};
     return Metallic.Atmosphere::aerialPerspective(observerPlanetBottom, observerWorldTop, settings, span, worldEndpoint);
+#endif
+}
+
+public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment(
+    EnvironmentResourceParameters resources, ResourceHandle<Texture3D<float4>> aerialVolume, SamplerHandle aerialSampler,
+    float3 worldEndpoint, float3 primaryWorldOrigin)
+{
+    return physicalAerialSegment(resources, aerialVolume, aerialSampler, worldEndpoint, primaryWorldOrigin,
+        Metallic.Atmosphere::UnshadowedAtmosphere(), true);
 }
 
 public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Metallic.Atmosphere::IAtmosphereLightShadow>(

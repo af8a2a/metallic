@@ -28,6 +28,14 @@ import ProjectedDecals;
 import SlabClosure;
 #endif
 
+#ifndef METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_DEFERRED_FAST_PATH 0
+#endif
+
+#ifndef METALLIC_DEFERRED_TERRAIN_VT_ONLY
+#define METALLIC_DEFERRED_TERRAIN_VT_ONLY 0
+#endif
+
 namespace Metallic.SceneOpenPBR
 {
 using Metallic;
@@ -475,7 +483,32 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     float4 transmissionSample = float4(1.0);
     float4 specularSample = float4(1.0);
     float4 specularColorSample = float4(1.0);
+#if !METALLIC_DEFERRED_TERRAIN_VT_ONLY
     if (source.hasTextures(push)) {
+#if METALLIC_DEFERRED_FAST_PATH && METALLIC_TERRAIN_VT
+        if (!terrain.enabled) {
+            baseColorSample = source.loadTexture(
+                material.baseColorTexture,
+                hit.texcoord,
+                float4(1.0, 1.0, 1.0, 1.0),
+                push,
+                rayCone,
+                hit,
+                rayDirection,
+                deterministicGlassTextures,
+                seed, footprint, baseColorSampled);
+            metallicRoughnessSample = source.loadTexture(
+                material.metallicRoughnessTexture,
+                hit.texcoord,
+                float4(1.0, 1.0, 1.0, 1.0),
+                push,
+                rayCone,
+                hit,
+                rayDirection,
+                deterministicGlassTextures,
+                seed, footprint, sampled);
+        }
+#else
         baseColorSample = source.loadTexture(
             material.baseColorTexture,
             hit.texcoord,
@@ -496,6 +529,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
             rayDirection,
             deterministicGlassTextures,
             seed, footprint, sampled);
+#endif
         emissiveSample = source.loadTexture(
             material.emissiveTexture,
             hit.texcoord,
@@ -535,6 +569,10 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
                 float4(1.0), push, rayCone, hit, rayDirection, deterministicGlassTextures, seed, footprint, specularColorSampled);
         }
     }
+#endif
+#if METALLIC_DEFERRED_FAST_PATH
+    const bool disableTextures = false;
+#else
     bool disableTextures = openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures);
     // Keep bound-slot sampling and RNG advancement unchanged in debug mode.
     if (disableTextures) {
@@ -545,15 +583,18 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         transmissionSample = float4(1.0, 1.0, 1.0, 1.0);
         specularSample = specularColorSample = float4(1.0);
     }
+#endif
     float3 baseColor = saturate(modulateSceneMaterialColor(material.baseColor.rgb,
         baseColorSample.rgb, material.baseColorTexture, baseColorSampled, disableTextures));
     float metallic = fixedMetalness >= 0 ? float(fixedMetalness)
         : saturate(material.params.x * metallicRoughnessSample.b);
     float roughness = clamp(material.params.y * metallicRoughnessSample.g, 0.001, 1.0);
     float transmission = opaquePrimary ? 0.0 : saturate(material.glassParams.x * transmissionSample.r);
+#if !METALLIC_DEFERRED_FAST_PATH
     if (opaquePrimary || openPbrDebugFlag(push, kOpenPBRDebugDisableTransmission)) {
         transmission = 0.0;
     }
+#endif
     float ior = clamp(material.glassParams.y, 1.0, 3.0);
     float3 emissive = max(modulateSceneMaterialColor(material.emissive.rgb,
         emissiveSample.rgb, material.emissiveTexture, emissiveSampled, disableTextures), float3(0.0));
@@ -570,7 +611,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     }
     if (fixedMetalness >= 0) { metallic = float(fixedMetalness); }
     if (opaquePrimary) { transmission = 0.0; }
-#if METALLIC_REALTIME_DEFERRED
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
     if ((push.deferredSettings & kScenePathTraceHasDecals) != 0u &&
         material.textureParams.w < 0.5 && material.glassParams.x <= 0.0) {
         applyProjectedDecals(rasterPixel, rasterSourceMaterial, hit, rayCone, rayDirection, push, baseColor, roughness);
@@ -701,14 +742,26 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         material = source.loadParameters(instance);
         updateSceneSurfaceHit(hit, context, instance.parameterOffset / kSceneMaterialRecordBytes);
         const bool deterministicMip0 = !opaquePrimary && materialNeedsDeterministicTextureMip0(material);
+#if METALLIC_DEFERRED_TERRAIN_VT_ONLY && METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+        const bool needsMaterialFootprint = false;
+        const bool terrainLayersEnabled = true;
+        const bool terrainVTEnabled = hit.frontFace && hit.geometryNormal.y > 0.0f;
+#else
         const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(push), deterministicMip0);
-        const bool terrainLayersEnabled = material.terrainLayerOffset != 0u &&
-            !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures);
+        const bool terrainLayersEnabled = material.terrainLayerOffset != 0u
+#if !METALLIC_DEFERRED_FAST_PATH
+            && !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)
+#endif
+            ;
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
-        const bool terrainVTEnabled = terrainLayersEnabled && hit.frontFace && hit.geometryNormal.y > 0.0f &&
-            usesDeterministicMaterialFiltering(push);
+        const bool terrainVTEnabled = terrainLayersEnabled && hit.frontFace && hit.geometryNormal.y > 0.0f
+#if !METALLIC_DEFERRED_FAST_PATH
+            && usesDeterministicMaterialFiltering(push)
+#endif
+            ;
 #else
         const bool terrainVTEnabled = false;
+#endif
 #endif
         TextureFootprint footprint = context.footprint;
         if (needsMaterialFootprint || terrainVTEnabled) {
@@ -717,6 +770,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         }
         TerrainLayerSurfaceValues terrain = {};
         if (terrainLayersEnabled) {
+            terrain.normalTS = float3(0.0f, 0.0f, 1.0f);
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
             float4 normalRoughness;
             if (terrainVTEnabled &&
@@ -728,19 +782,28 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
                 terrain.enabled = true;
             }
 #endif
+#if !(METALLIC_DEFERRED_FAST_PATH && METALLIC_TERRAIN_VT)
             if (!terrain.enabled) {
                 terrain = evaluateTerrainLayerSurface(source.terrainBindingBuffer(), material.terrainLayerOffset, hit,
                     push, rayCone, rayDirection, context.footprint, source, seed);
             }
+#endif
+#if METALLIC_DEFERRED_FAST_PATH
+            normalSample = float4(terrain.normalTS * 0.5 + 0.5, 1.0);
+#else
             normalSample = openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap)
                 ? float4(0.5, 0.5, 1.0, 1.0) : float4(terrain.normalTS * 0.5 + 0.5, 1.0);
+#endif
             applySceneSurfaceNormalSample(hit, normalSample, 1.0, push, rayDirection,
                 faceForwardNormal, applyDebugNormalOverrides);
-        } else {
+        }
+#if !(METALLIC_DEFERRED_TERRAIN_VT_ONLY && METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED)
+        else {
             resolveSceneSurfaceNormal(hit, material.normalTexture, material.textureParams.x, push,
                 rayCone, rayDirection, deterministicMip0, faceForwardNormal,
                 applyDebugNormalOverrides, context.footprint, source, seed, normalSample);
         }
+#endif
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
         result.closure = resolveOpenPBRInputsResolved(hit, material, push, rayCone, rayDirection, seed, source,
             context.footprint, context.shadingNormalWS, faceForwardNormal, fixedMetalness, opaquePrimary,

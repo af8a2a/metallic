@@ -44,6 +44,10 @@ namespace Metallic.VisibilityLighting
 #define MATERIAL_CLASS -1
 #endif
 
+#ifndef METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_DEFERRED_FAST_PATH 0
+#endif
+
 public static const bool kExportLumenReceivers = METALLIC_DEFERRED_LUMEN_RECEIVERS != 0;
 
 public struct DeferredLumenReceiver
@@ -155,6 +159,18 @@ public struct RasterLightVisibility : IClusteredLightVisibility
 
     public float3 evaluate(SurfaceLightSample light)
     {
+#if METALLIC_DEFERRED_FAST_PATH
+        // Fast-path contract: debugFlags == 0, VSM multi-light table bound, celestial directional lights only.
+        let table = resolveUniform(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneVirtualShadowLightsOffset));
+        uint headerCount = table.Load(4u);
+        uint index = light.source & ~kCelestialSourceBit;
+        if (index >= headerCount) { return float3(1); }
+        uint entryOffset = 64u + index * 64u;
+        if (table.Load(entryOffset + 28u) != 1u) { return float3(1); }
+        uint baseLayer = table.Load(entryOffset + 8u);
+        let shadows = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2DArray<float>>>(kSceneVirtualShadowsOffset));
+        return float3(shadows.Load(int4(uint2(pixel), baseLayer, 0)));
+#else
         if ((debugFlags & kOpenPBRDebugDisableShadows) != 0u) { return float3(1); }
         let tableHandle = getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneVirtualShadowLightsOffset);
         if (tableHandle.index != 0xffffffffu) {
@@ -193,6 +209,7 @@ public struct RasterLightVisibility : IClusteredLightVisibility
             }
         }
         return float3(1);
+#endif
     }
 };
 
@@ -210,10 +227,12 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
     seed = program.program.evaluatedSeed();
     float4 normalSample = program.program.sampledNormal();
     SceneSurfaceSummary summary = program.program.surfaceSummary();
+#if !METALLIC_DEFERRED_FAST_PATH
     if (push.debugView != kOpenPBRDebugViewFinal) {
         applyAerial = false;
         return openPbrPrimaryDebugColor(push, hit, authoredNormal, normalSample, summary, ray.direction);
     }
+#endif
     if (summary.unlit) { return summary.baseColor; }
     float3 viewDirection = -ray.direction;
     RasterLightVisibility visibility;
@@ -330,6 +349,9 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
         if (!hasEnvironment) { return radiance; }
 
         float3 specular = 0.0;
+#if METALLIC_DEFERRED_FAST_PATH && METALLIC_DEFERRED_LUMEN_RECEIVERS && METALLIC_DEFERRED_LUMEN_SPECULAR && !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
+        // Fast-path contract: physical atmosphere is enabled and Lumen owns opaque specular composition.
+#else
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
         // Lumen composes the specular response for opaque physical-atmosphere receivers.
         if (!(replaceDiffuse && !summary.numericalEnvironment && physicalEnvironmentEnabled(getSceneEnvironmentResources())))
@@ -337,6 +359,7 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
         {
             specular = realtimeEnvironmentSpecular(reflect(-viewDirectionWS, normal), roughness, push) * float3(specularWeight);
         }
+#endif
 
 #if MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
         // All opaque classes (Dielectric, Conductor, General Opaque) are compile-time guaranteed zero transmission.
@@ -380,9 +403,13 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             kSceneCameraAerialVolumeOffset);
         let aerialSampler = getResourceParameterField<SceneRealtimeResourceParameters, SamplerHandle>(
             kSceneCameraAerialSamplerOffset);
+#if METALLIC_DEFERRED_FAST_PATH
+        let segment = physicalAerialSegment(resources, aerialVolume, aerialSampler, hit.position, ray.origin);
+#else
         let shadow = deferredAtmosphereShadow(ray.origin);
         let segment = physicalAerialSegment(resources, aerialVolume, aerialSampler, hit.position, ray.origin, shadow,
             (push.deferredSettings & kSceneDeferredIndependentViewClouds) == 0u);
+#endif
         if (kExportLumenReceivers) {
             receiver.diffuse *= segment.transmittance;
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
@@ -414,8 +441,8 @@ public struct DeferredOpenPBRContext : IOpenPBRContext
 #endif
     }
     public static bool enableDispersion() { return false; }
-    public static bool enableTranslucency() { return true; }
-    public static bool enableMetallic() { return true; }
+    public static bool enableTranslucency() { return !(MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3); }
+    public static bool enableMetallic() { return MATERIAL_CLASS != 1; }
     public float4 sample2D(int id, float2 uv) { return sampleOpenPBRLut2D(id, uv); }
     public float4 sample3D(int id, float3 uvw) { return sampleOpenPBRLut3D(id, uvw); }
 };

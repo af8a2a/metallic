@@ -10,6 +10,10 @@ import ScenePathTypes;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
 
+#ifndef METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_DEFERRED_FAST_PATH 0
+#endif
+
 namespace Metallic.Lighting
 {
 using Metallic.SceneOpenPBR;
@@ -23,8 +27,9 @@ public interface IClusteredLightVisibility
 public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : ISurfaceLightProvider
 {
     public TVisibility shadow;
-    public uint debugFlags;
     public float3 position;
+#if !METALLIC_DEFERRED_FAST_PATH
+    public uint debugFlags;
     public float3 normal;
     public float3 view;
     public float3 diffuseColor;
@@ -35,11 +40,16 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
     public ClusterLightGridLookup lookup;
     public bool rectLTCPrepared;
     public RectLightLTCReceiver rectReceiver;
+#endif
 
     public uint count()
     {
+#if METALLIC_DEFERRED_FAST_PATH
+        return kCelestialLightCount;
+#else
         return (debugFlags & kOpenPBRDebugDisableDirectLighting) != 0u
             ? 0u : kCelestialLightCount + lookup.count + gridCounts.z;
+#endif
     }
 
     [mutating]
@@ -47,6 +57,14 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
     {
         SurfaceLightSample result = {};
         PunctualLightSample light;
+#if METALLIC_DEFERRED_FAST_PATH
+        result.source = celestialSourceIdentity(index);
+        let celestial = resolveBuffer<StructuredBuffer<GPUCelestialLight>>(
+            getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneEnvironmentOffset));
+        let linearClamp = resolveUniform(
+            getSceneResourceParameterField<SamplerHandle>(kSceneOpenPBRLUTSamplerOffset));
+        light = sampleCelestialLightAtPosition(celestial, index, position, linearClamp);
+#else
         if (index < kCelestialLightCount) {
             result.source = celestialSourceIdentity(index);
             let celestial = resolveBuffer<StructuredBuffer<GPUCelestialLight>>(
@@ -87,6 +105,7 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
                 getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneLightGridLightsOffset));
             light = samplePunctualLightData(punctual[result.source], position);
         }
+#endif
         result.direction = light.direction;
         result.illuminance = light.illuminance;
         result.distance = light.distance;
@@ -106,8 +125,9 @@ public ClusteredSurfaceLights<TVisibility> makeClusteredSurfaceLights<TVisibilit
 {
     ClusteredSurfaceLights<TVisibility> lights = {};
     lights.shadow = shadow;
-    lights.debugFlags = push.debugFlags;
     lights.position = hit.position;
+#if !METALLIC_DEFERRED_FAST_PATH
+    lights.debugFlags = push.debugFlags;
     lights.normal = hit.normal;
     lights.view = viewDirection;
     lights.diffuseColor = summary.diffuseColor;
@@ -123,6 +143,7 @@ public ClusteredSurfaceLights<TVisibility> makeClusteredSurfaceLights<TVisibilit
             getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneLightGridCellsOffset));
         lights.lookup = clusterLightGridLookup(grid, cells, uint2(pixel), cameraLinearDepth(hit.position, push));
     }
+#endif
     return lights;
 }
 

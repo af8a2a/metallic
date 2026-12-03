@@ -60,6 +60,14 @@ const bool kDeferredOpaquePrimary = false;
 #define MATERIAL_CLASS -1
 #endif
 
+#ifndef METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_DEFERRED_FAST_PATH 0
+#endif
+
+#ifndef METALLIC_DEFERRED_TERRAIN_VT_ONLY
+#define METALLIC_DEFERRED_TERRAIN_VT_ONLY 0
+#endif
+
 import VisibilityBufferLighting;
 using Metallic.VisibilityLighting;
 
@@ -112,8 +120,12 @@ float3 domainNormal(float packed)
 float rasterRayDistance(uint2 pixel, Ray ray, ScenePathTracePush push)
 {
     float depth = gVisibilityDepth.Load(int3(pixel, 0));
+#if METALLIC_DEFERRED_FAST_PATH
+    float viewDepth = push.clipOrtho.x * push.clipOrtho.y / max(push.clipOrtho.x + depth * (push.clipOrtho.y - push.clipOrtho.x), 1e-6);
+#else
     float viewDepth = push.upProjection.w > 0.5 ? lerp(push.clipOrtho.y, push.clipOrtho.x, depth)
         : push.clipOrtho.x * push.clipOrtho.y / max(push.clipOrtho.x + depth * (push.clipOrtho.y - push.clipOrtho.x), 1e-6);
+#endif
     float3 forward = cameraForwardFrom(push.eye, push.center);
     return (viewDepth - dot(ray.origin - push.eye.xyz, forward)) / max(dot(ray.direction, forward), 1e-6);
 }
@@ -283,7 +295,11 @@ struct CameraRayBasis
 CameraRayBasis makeCameraRayBasis(ScenePathTracePush push)
 {
     CameraRayBasis basis;
+#if METALLIC_DEFERRED_FAST_PATH
+    basis.isOrthographic = false;
+#else
     basis.isOrthographic = push.upProjection.w > 0.5;
+#endif
     basis.origin = push.eye.xyz;
     basis.forward = Metallic.ScenePath::safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
     float3 cameraUp = Metallic.ScenePath::safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
@@ -292,11 +308,14 @@ CameraRayBasis makeCameraRayBasis(ScenePathTracePush push)
     float aspect = max(push.viewport.x, 0.001);
     basis.invResolution = 1.0 / float2(max(push.width, 1u), max(push.height, 1u));
 
+#if !METALLIC_DEFERRED_FAST_PATH
     if (basis.isOrthographic) {
         float halfHeight = max(push.clipOrtho.z * 0.5, 0.0001);
         basis.rightHalfFov = right * (halfHeight * aspect);
         basis.upHalfFov = up * halfHeight;
-    } else {
+    } else
+#endif
+    {
         float fovRadians = clamp(push.viewport.w, 0.017453292, 3.12413936);
         float halfHeight = tan(fovRadians * 0.5);
         basis.rightHalfFov = right * (aspect * halfHeight);
@@ -309,10 +328,13 @@ Ray cameraRayFromPixel(CameraRayBasis basis, float2 pixel)
 {
     float2 ndc = float2(pixel.x * basis.invResolution.x * 2.0 - 1.0, 1.0 - pixel.y * basis.invResolution.y * 2.0);
     Ray ray;
+#if !METALLIC_DEFERRED_FAST_PATH
     if (basis.isOrthographic) {
         ray.origin = basis.origin + basis.rightHalfFov * ndc.x + basis.upHalfFov * ndc.y;
         ray.direction = basis.forward;
-    } else {
+    } else
+#endif
+    {
         ray.origin = basis.origin;
         ray.direction = Metallic.ScenePath::safeNormalize(basis.forward + basis.rightHalfFov * ndc.x + basis.upHalfFov * ndc.y, basis.forward);
     }
@@ -352,6 +374,9 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
             : skyMotionVectorToPrevious(ray.direction, samplePixel, push);
     }
     if (!hasSurface) {
+#if METALLIC_DEFERRED_FAST_PATH
+        radiance = environmentIndirectRadiance(ray.direction, push);
+#else
         radiance = push.debugView != kOpenPBRDebugViewFinal
             ? float3(0.0)
 #if MATERIAL_CLASS > 0 || METALLIC_DEFERRED_CLASS_SPECIALIZATION
@@ -360,15 +385,22 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
 #else
             : environmentRadiance(ray.direction, push, true, ray.origin, deferredAtmosphereShadow(ray.origin));
 #endif
+#endif
     }
     else {
+#if !METALLIC_DEFERRED_TERRAIN_VT_ONLY
         push = withTextureFeedbackSampling(push, pixel);
+#endif
         uint seed = hash(pixel.x + pixel.y * push.width);
         Metallic.TerrainVT::TerrainVTProjection terrainVTProjection = {};
 #if METALLIC_TERRAIN_VT
         // Perspective steps are measured at the hit's view depth. In
         // orthographic projection the same steps offset the ray origin.
+#if METALLIC_DEFERRED_FAST_PATH
+        float projectionDepth = hit.t * dot(ray.direction, basis.forward);
+#else
         float projectionDepth = basis.isOrthographic ? 1.0f : hit.t * dot(ray.direction, basis.forward);
+#endif
         float2 pixelScale = float2(2.0f, -2.0f) * basis.invResolution * projectionDepth;
         terrainVTProjection.stepX = basis.rightHalfFov * pixelScale.x;
         terrainVTProjection.stepY = basis.upHalfFov * pixelScale.y;
@@ -382,11 +414,13 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
 #endif
     }
 #endif
+#if !METALLIC_DEFERRED_FAST_PATH
     if (resolveBuffer<StructuredBuffer<ShadowParameters>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneShadowParametersOffset))[0].control.w != 0u) {
         float encoded = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneShadowVisibilityOffset)).Load(int3(pixel, 0));
         radiance = float3(encoded * encoded);
         if (kExportLumenReceivers) { receiver = {}; }
     }
+#endif
     if (kExportLumenReceivers) {
         let resources = getSceneResourceParameters();
         resolveUniform(resources.positionCurrent)[pixel] = receiver.positionAndDepth;

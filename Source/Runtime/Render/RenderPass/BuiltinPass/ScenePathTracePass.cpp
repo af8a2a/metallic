@@ -452,6 +452,89 @@ struct DecalViewKey {
     bool operator==(const DecalViewKey&) const = default;
 };
 
+bool deferredAtmosphereFastPathCoversScene(
+    const GPUAtmosphereParameters& p,
+    const scene::Bounds& bounds,
+    bool hasCloudShadowView)
+{
+    if (!bounds.valid || p.settings[1] <= 0.5f) { return false; }
+    const float maxAerialKm = p.settings[0];
+    const float topRadiusKm = p.observerWorldTop[3];
+    if (maxAerialKm <= 0.1f || topRadiusKm <= 0.1f) { return false; }
+
+    // Verify all 8 scene AABB corners are strictly within aerial volume range and below atmosphere top.
+    for (uint32_t corner = 0; corner < 8u; ++corner) {
+        const float wx = (corner & 1u) ? bounds.max.x : bounds.min.x;
+        const float wy = (corner & 2u) ? bounds.max.y : bounds.min.y;
+        const float wz = (corner & 4u) ? bounds.max.z : bounds.min.z;
+        const float dxKm = (wx - p.observerWorldTop[0]) * 0.001f;
+        const float dyKm = (wy - p.observerWorldTop[1]) * 0.001f;
+        const float dzKm = (wz - p.observerWorldTop[2]) * 0.001f;
+        const float distKm = std::sqrt(dxKm * dxKm + dyKm * dyKm + dzKm * dzKm);
+        if (distKm >= maxAerialKm - 0.1f) { return false; }
+        const float pxKm = p.observerPlanetBottom[0] + dxKm;
+        const float pyKm = p.observerPlanetBottom[1] + dyKm;
+        const float pzKm = p.observerPlanetBottom[2] + dzKm;
+        const float radiusKm = std::sqrt(pxKm * pxKm + pyKm * pyKm + pzKm * pzKm);
+        if (radiusKm >= topRadiusKm - 0.1f) { return false; }
+    }
+
+    // When clouds are active, verify the cloud shadow map covers every scene AABB corner for each active light.
+    const bool cloudsActive = p.cloudOptics[3] > 0.5f && p.cloudLayer[2] > 0.0f &&
+        p.cloudLayer[3] > 0.0f && p.cloudOptics[0] > 0.0f;
+    if (!cloudsActive) { return true; }
+    if (!hasCloudShadowView) { return false; }
+    const uint32_t shadowMask = static_cast<uint32_t>(p.cloudShadowBudget[2]);
+    const float halfWidthKm = p.cloudShadowCentre[3];
+    if (halfWidthKm <= 0.0f) { return false; }
+    for (uint32_t slot = 0; slot < 2u; ++slot) {
+        const auto& source = slot == 0u ? p.sunIrradianceEnabled : p.moonIrradianceEnabled;
+        if (source[3] <= 0.0f || (source[0] <= 0.0f && source[1] <= 0.0f && source[2] <= 0.0f)) { continue; }
+        if ((shadowMask & (1u << slot)) == 0u) { return false; }
+        const auto& dir = slot == 0u ? p.sunDirectionRadius : p.moonDirectionRadius;
+        const auto& anchor = slot == 0u ? p.cloudShadowCentre : p.cloudShadowMoonAnchor;
+        const float3 forward{-dir[0], -dir[1], -dir[2]};
+        const float3 upRef = std::abs(forward.y) > 0.99f ? float3{1.0f, 0.0f, 0.0f} : float3{0.0f, 1.0f, 0.0f};
+        const float3 right = normalize(cross(forward, upRef));
+        const float3 up = cross(right, forward);
+        const float nearExt = p.cloudShadowNearExtensionKm[slot];
+        const float farKm = 2.0f * halfWidthKm + nearExt;
+        for (uint32_t corner = 0; corner < 8u; ++corner) {
+            const float wx = (corner & 1u) ? bounds.max.x : bounds.min.x;
+            const float wy = (corner & 2u) ? bounds.max.y : bounds.min.y;
+            const float wz = (corner & 4u) ? bounds.max.z : bounds.min.z;
+            const float3 posKm{
+                p.observerPlanetBottom[0] + (wx - p.observerWorldTop[0]) * 0.001f,
+                p.observerPlanetBottom[1] + (wy - p.observerWorldTop[1]) * 0.001f,
+                p.observerPlanetBottom[2] + (wz - p.observerWorldTop[2]) * 0.001f,
+            };
+            const float3 delta{posKm.x - anchor[0], posKm.y - anchor[1], posKm.z - anchor[2]};
+            const float u = 0.5f + dot(delta, right) * (0.5f / halfWidthKm);
+            const float v = 0.5f - dot(delta, up) * (0.5f / halfWidthKm);
+            const float z = dot(delta, forward) + halfWidthKm + nearExt;
+            if (u <= 0.005f || u >= 0.995f || v <= 0.005f || v >= 0.995f || z <= 0.0f || z >= farKm) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool allMaterialsTerrainVTOnly(std::span<const SceneMaterialData> materials)
+{
+    if (materials.empty()) { return false; }
+    return std::ranges::all_of(materials, [](const SceneMaterialData& material) {
+        return material.terrainLayerBinding[0] != 0u &&
+            material.baseColorTexture.textureIndex == UINT32_MAX &&
+            material.metallicRoughnessTexture.textureIndex == UINT32_MAX &&
+            material.normalTexture.textureIndex == UINT32_MAX &&
+            material.occlusionTexture.textureIndex == UINT32_MAX &&
+            material.emissiveTexture.textureIndex == UINT32_MAX &&
+            material.specularTexture.textureIndex == UINT32_MAX &&
+            material.specularColorTexture.textureIndex == UINT32_MAX;
+    });
+}
+
 class ScenePathTracePass final : public ComputePass {
 public:
     bool diagnosticUsesVisibilityStream() const
@@ -1083,6 +1166,8 @@ public:
         }
 
         const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
+        const bool compileFastPath = classified && !hasValuePrograms() && !pathDiagnosticsEnabled();
+        const bool compileTerrainVTFastPath = compileFastPath && usesTerrainVirtualTexture();
         if (classified && (!context.device->capabilities().computeSubgroupBallotArithmetic ||
             context.device->capabilities().subgroupSize != 32)) {
             log += "Deferred material classification requires native wave32; disable materialBinning on this device\n";
@@ -1096,7 +1181,10 @@ public:
         const bool baseReady = closureProgramsReady && (rayPipeline ? rayProgram_.valid() : programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) &&
             (!splitPrimaryGuides || primaryGuidesProgram_.valid()) &&
             (!classified || std::all_of(classifiedPrograms_.begin(), classifiedPrograms_.end(),
-                [](const ComputeKernel& program) { return program.valid(); }));
+                [](const ComputeKernel& program) { return program.valid(); })) &&
+            (!compileFastPath || std::all_of(fastPathClassifiedPrograms_.begin(), fastPathClassifiedPrograms_.end(),
+                [](const ComputeKernel& program) { return program.valid(); })) &&
+            (!compileTerrainVTFastPath || terrainVTFastPathProgram_.valid());
         const bool sharcReady = cacheMode_ != kScenePathTraceCacheModeSharc ||
             (programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() &&
                 programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid() &&
@@ -1473,6 +1561,28 @@ public:
                 result = compilePermutation(PathTracePermutation::Base, classDefine, baseBindings, classifiedPrograms_[type]);
                 if (!result) { return result; }
             }
+        }
+        if (compileFastPath) {
+            for (uint32_t type = 1; type < classifiedPrograms_.size(); ++type) {
+                auto& fastProgram = fastPathClassifiedPrograms_[type - 1];
+                if (fastProgram.valid()) { continue; }
+                const std::string typeValue = std::to_string(type);
+                const SlangMacroDefine fastDefines[] = {
+                    {"MATERIAL_CLASS", typeValue.c_str()},
+                    {"METALLIC_DEFERRED_FAST_PATH", "1"},
+                };
+                result = compilePermutation(PathTracePermutation::Base, fastDefines, baseBindings, fastProgram);
+                if (!result) { return result; }
+            }
+        }
+        if (compileTerrainVTFastPath && !terrainVTFastPathProgram_.valid()) {
+            const SlangMacroDefine terrainVTDefines[] = {
+                {"MATERIAL_CLASS", "1"},
+                {"METALLIC_DEFERRED_FAST_PATH", "1"},
+                {"METALLIC_DEFERRED_TERRAIN_VT_ONLY", "1"},
+            };
+            result = compilePermutation(PathTracePermutation::Base, terrainVTDefines, baseBindings, terrainVTFastPathProgram_);
+            if (!result) { return result; }
         }
 
         if (errorProgram_.valid()) { return {}; }
@@ -2225,9 +2335,12 @@ public:
         }
         MaterialBinningResult materialBins;
         std::array<ScreenSpaceShadowResult, 2> shadows;
+        bool virtualShadowsBound = false;
+        bool legacyShadowParametersZero = false;
         if (visibilityDeferred_) {
             const auto virtualShadows = context.inputTexture("virtualShadows");
             const auto virtualLights = context.inputBuffer("virtualShadowLights");
+            virtualShadowsBound = virtualShadows.valid();
             if (virtualShadows.valid() != virtualLights.valid()) {
                 spdlog::error("Deferred VSM requires both virtualShadows and virtualShadowLights");
                 return makeError(Error::InvalidArgument);
@@ -2306,6 +2419,7 @@ public:
                     bindings.push_back({.binding = shadowMembers[index], .textureView = shadow.shadow});
                     bindings.push_back({.binding = parameterMembers[index], .buffer = shadow.parameters});
                 }
+                legacyShadowParametersZero = shadows[0].parameters == unshadowedParameters_.get();
             }
             if (boolProperty(context.properties(), "exportUpscalerGuides", false)) {
                 const auto motion = context.outputTexture("motionVectors");
@@ -2786,6 +2900,36 @@ public:
                         worldShadowFaces, atmosphereShadowMask, separateViewClouds, aerialDispatch, cameraAerialVolumeView);
                 }};
             }
+            bool useFastPath = false;
+            bool useTerrainVTOnlyFastPath = false;
+            if (visibilityDeferred_ && materialBins.arguments != nullptr && !hasValuePrograms() &&
+                !pathDiagnosticsEnabled() &&
+                push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
+                decalBuffers_[0] == nullptr &&
+                lightGrid != nullptr && lightGrid->params.counts[3] == 0u &&
+                virtualShadowsBound && legacyShadowParametersZero &&
+                push.upProjection[3] <= 0.5f &&
+                environment.atmosphereParametersBuffer != nullptr &&
+                environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
+                cameraAerial != nullptr && cameraAerialVolumeView != nullptr &&
+                (!compiledTerrainVirtualTexture_ || (terrainVT != nullptr && (terrainVT->initialized || terrainUpdate.has_value())))) {
+                const auto worldEnv = resolveWorldEnvironment(lightScene, context.world());
+                const std::array<double, 3> observer{push.eye[0], push.eye[1], push.eye[2]};
+                const GPUAtmosphereParameters atmos = buildGPUAtmosphereParameters(worldEnv, observer);
+                useFastPath = deferredAtmosphereFastPathCoversScene(atmos, sceneResources_.bounds(),
+                    environment.cloudShadowView != nullptr);
+                if (useFastPath && compiledTerrainVirtualTexture_ && terrainVTFastPathProgram_.valid()) {
+                    const auto generation = sceneResources_.materialGeneration();
+                    useTerrainVTOnlyFastPath = generation != nullptr &&
+                        allMaterialsTerrainVTOnly(generation->parameters());
+                }
+            }
+            const uint32_t fastPathMode = useTerrainVTOnlyFastPath ? 2u : (useFastPath ? 1u : 0u);
+            if (fastPathMode != lastDeferredFastPathMode_) {
+                lastDeferredFastPathMode_ = fastPathMode;
+                spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainVTOnly={}",
+                    useFastPath, useTerrainVTOnlyFastPath);
+            }
             stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
                 [&](CommandBuffer& commands) -> Result<> {
                     if (compiledRayPipeline_) {
@@ -2809,6 +2953,19 @@ public:
                             ComputeKernel* executable = sparsePrograms
                                 ? materialProgramBins_[bin].program
                                 : bin < classifiedPrograms_.size() ? &classifiedPrograms_[bin] : renderProgram;
+                            if (useFastPath) {
+                                if (useTerrainVTOnlyFastPath && executable == &classifiedPrograms_[1] &&
+                                    terrainVTFastPathProgram_.valid()) {
+                                    executable = &terrainVTFastPathProgram_;
+                                } else {
+                                    for (uint32_t cls = 1; cls < classifiedPrograms_.size(); ++cls) {
+                                        if (executable == &classifiedPrograms_[cls] && fastPathClassifiedPrograms_[cls - 1].valid()) {
+                                            executable = &fastPathClassifiedPrograms_[cls - 1];
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             dispatches[slot] = {.pushData = &binPushes[bin], .argumentOffset = uint64_t(bin) * 12,
                                 .kernel = executable, .encoder = &encoderFor(*executable)};
                         }
@@ -3433,6 +3590,9 @@ private:
         errorEncoder_.clear();
         materialArtifacts_.clear();
         for (ComputeKernel& program : classifiedPrograms_) { program.clear(); }
+        for (ComputeKernel& program : fastPathClassifiedPrograms_) { program.clear(); }
+        terrainVTFastPathProgram_.clear();
+        lastDeferredFastPathMode_ = 0u;
         closurePrograms_.clear();
         for (ComputeKernel& program : programs_) {
             program.clear();
@@ -4195,6 +4355,9 @@ private:
     uint64_t materialProgramBinGeneration_ = 0;
     std::unique_ptr<Buffer> unshadowedParameters_;
     std::array<ComputeKernel, kMaterialClassCount - 1> classifiedPrograms_;
+    std::array<ComputeKernel, kMaterialClassCount - 2> fastPathClassifiedPrograms_;
+    ComputeKernel terrainVTFastPathProgram_;
+    uint32_t lastDeferredFastPathMode_ = 0u;
     std::vector<ComputeKernel> closurePrograms_;
     bool compiledMaterialBinning_ = true;
     bool compiledProgramBinning_ = true;
