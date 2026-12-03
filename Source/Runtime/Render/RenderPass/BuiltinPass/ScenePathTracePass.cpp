@@ -400,6 +400,7 @@ constexpr uint32_t kSceneDeferredIndependentViewClouds = 1u << 31u;
 
 struct CameraAtmosphereView {
     std::unique_ptr<Buffer> aerial;
+    std::unique_ptr<Buffer> skyDispatch;
     std::unique_ptr<Texture> sky;
     std::unique_ptr<TextureView> skyView;
 
@@ -413,6 +414,10 @@ struct CameraAtmosphereView {
             if (!buffer) { return makeError(buffer.error()); }
             aerial = std::move(*buffer);
         }
+        auto dispatchBuffer = device.createBuffer({.size = 3 * sizeof(uint32_t), .structureStride = sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect, .memoryLocation = MemoryLocation::Device});
+        if (!dispatchBuffer) { return makeError(dispatchBuffer.error()); }
+        skyDispatch = std::move(*dispatchBuffer);
         auto texture = device.createTexture({.type = TextureType::Texture2D,
             .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled, .format = Format::RGBA32Sfloat,
             .width = Atmosphere::kSkyViewWidth, .height = Atmosphere::kSkyViewHeight,
@@ -807,7 +812,7 @@ public:
     }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
-        if (usesCameraAtmosphere() && !shadowedSkyKernel_.valid()) { return compile(context, log); }
+        if (usesCameraAtmosphere() && (!shadowedSkyKernel_.valid() || !skyDispatchKernel_.valid())) { return compile(context, log); }
         if (!validateTraversalBackend(properties(), log)) { return makeError(Error::Unsupported); }
         if (!validateInlineComputeRoot(properties(), log)) { return makeError(Error::Unsupported); }
         if (!validateTrustedSceneParameters(properties(), log)) { return makeError(Error::Unsupported); }
@@ -918,6 +923,11 @@ public:
                     shadowedAerialKernel_); !r) { return r; }
             if (auto r = compileShadowKernel("Features/Environment/SkyView", "shadowedSkyViewMain",
                     shadowedSkyKernel_); !r) { return r; }
+            if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
+                    {.moduleName = "Features/Environment/SkyViewDispatch",
+                        .entryPointName = "skyViewDispatchMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<SkyViewDispatchParams>(kSkyViewDispatchABI, ParameterTransport::InlinePush),
+                        .debugName = "skyViewDispatchMain"}, skyDispatchKernel_, log); !r) { return r; }
             if (reusesCameraAerial()) {
                 if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
                         {.moduleName = "Features/Environment/AerialPerspectiveCache",
@@ -2484,12 +2494,17 @@ public:
             }
             using Access = RenderGraphResourceAccess;
             const std::string_view aerialName = separateViewClouds ? "output.cameraAerial" : "localCameraAerial";
-            const RenderGraphStageUse skyUses[]{{"worldShadowFaces", Access::BufferStorageRead}, {"cameraSky", Access::TextureStorageWrite}};
+            constexpr std::array skyDispatchUses{
+                RenderGraphStageUse{"materialBins", Access::BufferShaderRead},
+                RenderGraphStageUse{"cameraSkyDispatch", Access::BufferStorageWrite},
+            };
+            std::array<RenderGraphStageUse, 3> skyUses{{{"cameraSky", Access::TextureStorageWrite}}};
+            size_t skyUseCount = 1;
             const RenderGraphStageUse aerialCacheUses[]{{"worldShadowFaces", Access::BufferStorageRead},
                 {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
             std::array<RenderGraphStageUse, 3> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
             size_t aerialUseCount = 1;
-            std::array<RenderGraphStage, 7> stages{};
+            std::array<RenderGraphStage, 8> stages{};
             size_t stageCount = 0;
             std::vector<ComputeDispatchBinding> bakeBindings;
             const bool compressTerrain = compiledTerrainVirtualTextureCompression_;
@@ -2659,6 +2674,7 @@ public:
                 bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTNormalRoughness),
                     .textureView = terrainVT->normalRoughnessView.get()});
             }
+            BufferSlice skyDispatch;
             BufferSlice aerialDispatch;
             uint64_t aerialCacheAllocation = 0;
             bool initializeAerialCache = false;
@@ -2670,10 +2686,26 @@ public:
                 resources.textures.push_back({"cameraSky", cameraView->sky.get(), cameraView->skyView.get()});
                 resources.uses.push_back({"cameraSky", Access::TextureSampleRead});
                 resources.uses.push_back({aerialName, Access::BufferShaderRead});
-                if (worldShadowFaces) { resources.uses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
-                stages[stageCount++] = {"Camera sky view", std::span(skyUses).subspan(worldShadowFaces ? 0u : 1u), [&](CommandBuffer& commands) {
+                if (worldShadowFaces) {
+                    resources.uses.push_back({"worldShadowFaces", Access::BufferStorageRead});
+                    skyUses[skyUseCount++] = {"worldShadowFaces", Access::BufferStorageRead};
+                }
+                // In binned deferred shading, bin 0 is the sole consumer of cameraSky.
+                // Gate the shadowed sky-view dispatch on bin 0 having visible tiles.
+                if (materialBins.arguments != nullptr && materialBins.bins != nullptr) {
+                    result = importBuffer(resources, "cameraSkyDispatch", cameraView->skyDispatch.get());
+                    if (!result) { return result; }
+                    const auto slice = cameraView->skyDispatch->slice({0, 3 * sizeof(uint32_t)});
+                    if (!slice) { return makeError(slice.error()); }
+                    skyDispatch = *slice;
+                    stages[stageCount++] = {"Camera sky dispatch", skyDispatchUses, [&](CommandBuffer& commands) {
+                        return dispatchSkyViewGate(commands, materialBins.bins, cameraView->skyDispatch.get());
+                    }};
+                    skyUses[skyUseCount++] = {"cameraSkyDispatch", Access::BufferIndirectRead};
+                }
+                stages[stageCount++] = {"Camera sky view", std::span(skyUses).first(skyUseCount), [&](CommandBuffer& commands) {
                     return dispatchCameraAtmosphere(commands, environment, cameraView->skyView.get(), nullptr,
-                        worldShadowFaces, atmosphereShadowMask, separateViewClouds);
+                        worldShadowFaces, atmosphereShadowMask, separateViewClouds, skyDispatch);
                 }};
             }
             if (cameraAerial) {
@@ -3093,7 +3125,7 @@ private:
     }
 
     std::vector<std::shared_ptr<Buffer>> deferredFrameInfoPool_;
-    ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, aerialCacheKernel_;
+    ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, skyDispatchKernel_, aerialCacheKernel_;
     std::vector<std::shared_ptr<CameraAtmosphereView>> cameraAtmosphereViews_;
     std::shared_ptr<uint64_t> aerialCacheInitializedAllocation_;
 
@@ -3121,6 +3153,22 @@ private:
         }
         if (auto r = commands.retainResource(*free); !r) { return makeError(r.error()); }
         return free->get();
+    }
+
+    Result<> dispatchSkyViewGate(CommandBuffer& commands, Buffer* materialBins, Buffer* indirect)
+    {
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) { return makeError(registry.error()); }
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+        using Atmosphere = AtmosphereResourcesGPU;
+        const SkyViewDispatchParams params{
+            .materialBins = writer.buffer(materialBins).index,
+            .indirect = writer.buffer(indirect).index,
+            .groups = {(Atmosphere::kSkyViewWidth + 7u) / 8u, (Atmosphere::kSkyViewHeight + 7u) / 8u, 1u, 0u},
+        };
+        auto packet = writer.encode(params, kSkyViewDispatchABI, ParameterTransport::InlinePush);
+        if (!packet) { return makeError(packet.error()); }
+        return skyDispatchKernel_.dispatch(commands, *packet, 1u);
     }
 
     Result<> dispatchAerialCache(CommandBuffer& commands, Buffer* cache, Buffer* faces, uint32_t mask,
@@ -3168,7 +3216,7 @@ private:
         }
         auto packet = writer.encode(p, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
         if (!packet) { return makeError(packet.error()); }
-        if (indirect.valid()) { return shadowedAerialKernel_.dispatchIndirect(commands, *packet, indirect); }
+        if (indirect.valid()) { return (sky ? shadowedSkyKernel_ : shadowedAerialKernel_).dispatchIndirect(commands, *packet, indirect); }
         return (sky ? shadowedSkyKernel_ : shadowedAerialKernel_).dispatch(commands, *packet,
             (p.dimensions[0] + 7u) / 8u, (p.dimensions[1] + 7u) / 8u, p.dimensions[2]);
     }

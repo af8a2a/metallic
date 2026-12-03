@@ -60,6 +60,9 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
     if (matches("Features/Environment/AerialPerspectiveCache", {"aerialPerspectiveCacheMain"})) {
         return static_cast<uint32_t>(sizeof(AerialPerspectiveCacheParams));
     }
+    if (matches("Features/Environment/SkyViewDispatch", {"skyViewDispatchMain"})) {
+        return static_cast<uint32_t>(sizeof(SkyViewDispatchParams));
+    }
     if (matches("Features/Lighting/BuildReGIR", {"buildReGIRMain"})) { return static_cast<uint32_t>(sizeof(BuildReGIRParams)); }
     if (matches("Features/Lighting/ClusterLightGrid", {"clusterLightGridMain"})) { return static_cast<uint32_t>(sizeof(ClusterLightGridBuildParams)); }
     if (matches("Features/Lighting/PrepareLightsPdf", {"prepareLightsPdfMain"})) { return static_cast<uint32_t>(sizeof(PrepareLightsPdfParams)); }

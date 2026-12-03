@@ -561,6 +561,84 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(AtmosphereAerialCacheShadowTest);
 
+class AtmosphereSkyViewDispatchGateTest final : public RHITest {
+public:
+    AtmosphereSkyViewDispatchGateTest() { name = "atmosphere_sky_view_dispatch_gate"; type = RHITestType::Rendering; }
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::gpuMetadata({"environment.atmosphere.skyview.background.gate"},
+            bench::Layer::Core, "binding", "binding", {});
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        auto gpuResult = createComputeTestContext(context);
+        if (!gpuResult) { return RHITestResult::fail(gpuResult.error().message); }
+        auto gpu = std::move(*gpuResult);
+        Device& device = *gpu.device;
+
+        ComputeKernel kernel;
+        std::string log;
+        if (!ShaderRegistry::instance().getComputeKernel(device,
+                {.moduleName = "Features/Environment/SkyViewDispatch", .entryPointName = "skyViewDispatchMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<SkyViewDispatchParams>(kSkyViewDispatchABI, ParameterTransport::InlinePush),
+                    .debugName = "Sky view background gate"}, kernel, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        auto storage = [&](uint64_t bytes, MemoryLocation location) {
+            return device.createBuffer({.size = bytes, .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect, .memoryLocation = location});
+        };
+        // Two MaterialBin entries: {offset, count} x 2 = 16 bytes.
+        auto bins = storage(16u, MemoryLocation::HostUpload);
+        auto indirect = storage(12u, MemoryLocation::HostReadback);
+        auto registry = ResourceRegistry::forDevice(device);
+        if (!bins || !indirect || !registry) { return RHITestResult::fail("Allocate sky view dispatch gate buffers"); }
+
+        struct Case { const char* name; uint32_t bgCount; uint32_t fgCount; std::array<uint32_t, 3> expected; };
+        constexpr Case cases[]{
+            {"empty_background_with_foreground", 0u, 14400u, {0u, 0u, 0u}},
+            {"visible_background", 17u, 14383u, {24u, 14u, 1u}},
+        };
+        ParameterWriter writer(device, **registry);
+        const SkyViewDispatchParams params{
+            .materialBins = writer.buffer(bins->get()).index,
+            .indirect = writer.buffer(indirect->get()).index,
+            .groups = {24u, 14u, 1u, 0u},
+        };
+        for (const auto& tc : cases) {
+            auto* binWords = static_cast<uint32_t*>((*bins)->map());
+            if (!binWords) { return RHITestResult::fail("Map material bins"); }
+            binWords[0] = 0u;
+            binWords[1] = tc.bgCount;
+            binWords[2] = tc.bgCount;
+            binWords[3] = tc.fgCount;
+            (*bins)->flush();
+            (*bins)->unmap();
+
+            const BufferBarrier readback{.buffer = indirect->get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            auto packet = writer.encode(params, kSkyViewDispatchABI, ParameterTransport::InlinePush);
+            if (!packet || !kernel.dispatch(*gpu.commands, *packet, 1u) ||
+                !gpu.commands->synchronize({.buffers = {&readback, 1}}) || !gpu.submitAndWait()) {
+                return RHITestResult::fail(std::string("Dispatch sky view gate: ") + tc.name);
+            }
+
+            (*indirect)->invalidate();
+            const auto* out = static_cast<const uint32_t*>((*indirect)->map());
+            if (!out) { return RHITestResult::fail("Map indirect arguments"); }
+            const bool ok = std::equal(tc.expected.begin(), tc.expected.end(), out);
+            (*indirect)->unmap();
+            if (!ok) { return RHITestResult::fail(std::string("Unexpected sky view dispatch args: ") + tc.name); }
+        }
+        return RHITestResult::pass("Sky view indirect dispatch gates on background bin 0 count");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(AtmosphereSkyViewDispatchGateTest);
+
 class AtmospherePrimaryRayOriginTest final : public RHITest {
 public:
     AtmospherePrimaryRayOriginTest() { name = "atmosphere_actual_primary_ray_origin"; type = RHITestType::Rendering; }

@@ -87,6 +87,18 @@ public struct AerialPerspectiveCacheParams {
     ATMOSPHERE_PUBLIC AtmosphereUInt4 environmentAndOutput; // Two 64-bit allocation identities.
 };
 
+#ifdef __cplusplus
+struct alignas(16) SkyViewDispatchParams {
+#else
+public struct SkyViewDispatchParams {
+#endif
+    ATMOSPHERE_PUBLIC AtmosphereUInt materialBins;
+    ATMOSPHERE_PUBLIC AtmosphereUInt indirect;
+    ATMOSPHERE_PUBLIC AtmosphereUInt padding0;
+    ATMOSPHERE_PUBLIC AtmosphereUInt padding1;
+    ATMOSPHERE_PUBLIC AtmosphereUInt4 groups; // x, y, z; w unused.
+};
+
 // View kernels use dimensions.w bits 0 and 1 for Sun/Moon VSM visibility.
 #ifdef __cplusplus
 inline constexpr uint32_t kAtmosphereSeparateViewClouds = 4u;
@@ -97,6 +109,7 @@ public static const uint kAtmosphereSeparateViewClouds = 4u;
 #ifdef __cplusplus
 inline constexpr uint64_t kAtmospherePrecomputeABI = 0x41544d4f53500001ull;
 inline constexpr uint64_t kAerialPerspectiveCacheABI = 0x41544d4f53500002ull;
+inline constexpr uint64_t kSkyViewDispatchABI = 0x41544d4f53500003ull;
 inline constexpr uint32_t kAerialPerspectiveCacheStateBytes = 48;
 static_assert(sizeof(GPUAtmosphereParameters) == 384 && alignof(GPUAtmosphereParameters) == 16);
 static_assert(offsetof(GPUAtmosphereParameters, cloudLayer) == 192 && offsetof(GPUAtmosphereParameters, moonPhase) == 304);
@@ -105,6 +118,7 @@ static_assert(offsetof(GPUAtmosphereParameters, cloudShapeTransform) == 352);
 static_assert(offsetof(GPUAtmosphereParameters, cloudShadowNearExtensionKm) == 368);
 static_assert(sizeof(AtmospherePrecomputeParams) == 64 && offsetof(AtmospherePrecomputeParams, dimensions) == 48);
 static_assert(sizeof(AerialPerspectiveCacheParams) == 48 && offsetof(AerialPerspectiveCacheParams, environmentAndOutput) == 32);
+static_assert(sizeof(SkyViewDispatchParams) == 32 && offsetof(SkyViewDispatchParams, groups) == 16);
 #endif
 #undef ATMOSPHERE_PUBLIC
 } // namespace metallic::render (C++) / Metallic (Slang)
