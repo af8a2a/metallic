@@ -20,6 +20,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_DIRECTIONAL_PROJECTION
 #define VSM_DIRECTIONAL_PROJECTION 0
 #endif
+#ifndef VSM_PROJECTION_FILTER_MODE
+#define VSM_PROJECTION_FILTER_MODE -1
+#endif
 
 #if VSM_ONE_PASS_PROJECTION
 // Common filter settings stay in push constants. Only face-specific values
@@ -59,7 +62,11 @@ bool vsmLoadProjectionReceiver(uint2 pixel, ShadowPush push, out VSMProjectionRe
     if (any(pixel >= uint2(receiver.basis.viewportSize))) { return false; }
     Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
     receiver.valid = vsmReceiver(int2(pixel), receiver.basis, depth, receiver.position, receiver.linearDepth);
+#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1
+    receiver.searchLength = 0.0;
+#else
     receiver.searchLength = vsmSearchLength(receiver.position, receiver.linearDepth, receiver.basis, push);
+#endif
     return true;
 }
 
@@ -131,10 +138,13 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     ++receiver.normalUses;
 #endif
     float3 normal = receiver.normal;
+    float3 toLight = float3(0.0);
+    float ndotl = 0.0;
     if (push.lightType == 0u) {
-        float3 toLight = normalize(proj0.rowZ.xyz);
+        toLight = normalize(proj0.rowZ.xyz);
         float sinAlpha = max(sin(push.angularRadius), 0.1);
-        if (dot(normal, toLight) < -sinAlpha) {
+        ndotl = dot(normal, toLight);
+        if (ndotl < -sinAlpha) {
             visibility = 0.0;
             return true;
         }
@@ -219,18 +229,22 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
         }
         debugValue = float4(float(selectedLevel + 1u) / float(push.clipmapCount), 0.5, 0.0, 1.0);
     }
-    if (push.filterMode != 0u) {
+#if VSM_PROJECTION_FILTER_MODE != 0
+    if (VSM_PROJECTION_FILTER_MODE > 0 || push.filterMode != 0u) {
         ShadowPush trace = push;
         trace.rayLength = receiver.searchLength;
 #if VSM_DIRECTIONAL_PROJECTION
-        visibility = vsmFilterVisibilityDirectional(position, normal, receiverLevel, id.xy,
-            allowClipmaps, ownReceiverMapping, virtualTexel, physicalPage,
+        visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
+            receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
+            projected, virtualTexel, physicalPage,
             projections, trace, filterCounts, useGroupCache);
 #else
         visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
 #endif
         return true;
     }
+#endif
+#if VSM_PROJECTION_FILTER_MODE <= 0
     ShadowProjection projection = vsmGetCachedProjection(projections, selectedLevel, useGroupCache);
     float compareDepth;
 #if !VSM_DIRECTIONAL_PROJECTION
@@ -274,6 +288,7 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     // plane extrapolated past the scene must not turn empty depth into a blocker.
     visibility = storedDepth == 0.0 || compareDepth >= storedDepth ? 1.0 : 0.0;
     return true;
+#endif
 }
 
 // Ownership and filtering finish before either output is stored.
@@ -315,7 +330,10 @@ void vsmRecordProjectionStatistics(uint3 counts
     , ShadowPush push
 )
 {
-    if (push.filterMode == 0u) { return; }
+#if VSM_PROJECTION_FILTER_MODE == 0
+    return;
+#else
+    if (VSM_PROJECTION_FILTER_MODE < 0 && push.filterMode == 0u) { return; }
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS
     counts.z += (projectionCounts >> 3u) & 1u;
 #endif
@@ -338,6 +356,7 @@ void vsmRecordProjectionStatistics(uint3 counts
             InterlockedAdd(statistics[index], total);
         }
     }
+#endif
 #endif
 }
 

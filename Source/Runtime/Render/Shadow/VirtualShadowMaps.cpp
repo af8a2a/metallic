@@ -548,6 +548,7 @@ struct VirtualShadowMaps::Programs
     bool optimizeProjectionStatistics = false;
     bool groupProjectionStatistics = false;
     bool directional = false;
+    uint32_t projectionFilterMode = UINT32_MAX;
     bool adaptiveRayCount = false;
     bool localSMRTStateReuse = false;
     uint32_t markCacheLevels = 12;
@@ -3099,6 +3100,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         cachedPrograms->optimizeProjectionStatistics != settings.optimizeProjectionStatistics ||
         cachedPrograms->groupProjectionStatistics != groupProjectionStatistics ||
         cachedPrograms->directional != directional ||
+        cachedPrograms->projectionFilterMode != push.filterMode ||
         cachedPrograms->adaptiveRayCount != adaptiveRayCount ||
         cachedPrograms->localSMRTStateReuse != settings.localSMRTStateReuse ||
         cachedPrograms->markCacheLevels != markCacheLevels || cachedPrograms->markPageShift != markPageShift ||
@@ -3132,6 +3134,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->optimizeProjectionStatistics = settings.optimizeProjectionStatistics;
         programs->groupProjectionStatistics = groupProjectionStatistics;
         programs->directional = directional;
+        programs->projectionFilterMode = push.filterMode;
         programs->adaptiveRayCount = adaptiveRayCount;
         programs->localSMRTStateReuse = settings.localSMRTStateReuse;
         programs->markCacheLevels = markCacheLevels;
@@ -3181,6 +3184,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             SlangMacroDefine{"VSM_CLUSTER_PAGE_BITSET", "1"}};
         const std::string markCacheLevelsDefine = std::to_string(markCacheLevels);
         const std::string markPageShiftDefine = std::to_string(markPageShift);
+        const std::string projectionFilterModeDefine = std::to_string(push.filterMode);
         for (size_t index = 0; index < programs->shaders.size(); ++index) {
             if (index == 14 && !compactBuild) { continue; }
             if (index == 16 && !dirtyPageHierarchy) { continue; }
@@ -3250,6 +3254,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (index == 5) {
                 entryMacros.push_back({"VSM_REFINED_RECEIVER", refinedReceiver ? "1" : "0"});
                 entryMacros.push_back({"VSM_DIRECTIONAL_PROJECTION", directional ? "1" : "0"});
+                entryMacros.push_back({"VSM_PROJECTION_FILTER_MODE", projectionFilterModeDefine.c_str()});
                 // Programs already keys directional page sizes through markPageShift.
                 entryMacros.push_back({"VSM_PROJECTION_PAGE_SHIFT", markPageShiftDefine.c_str()});
                 entryMacros.push_back({"VSM_ADAPTIVE_RAY_COUNT", adaptiveRayCount ? "1" : "0"});
