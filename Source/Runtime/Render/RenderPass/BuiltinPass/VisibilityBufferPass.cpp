@@ -2606,7 +2606,8 @@ private:
             auto binProfile = context.profileScope("Candidates");
             const uint32_t count = streamRuntime_->visibleClusterCapacity();
             result = hybridRasterizer_->beginClusters(commandBuffer,
-                forceHardware ? 0.0f : softwareRasterMaxPixels(), streamHybridPixelHandle_.shaderIndex(), count, true, true, tessellationEnabled());
+                forceHardware ? 0.0f : softwareRasterMaxPixels(), streamHybridPixelHandle_.shaderIndex(), count, true, true, tessellationEnabled(),
+                phase == GPUSceneCullPhase::Late && !tessellationEnabled() && !forceHardware);
             if (!result) { return result; }
             if (auto commandResult = commandBuffer.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !commandResult) { return commandResult; }
             commandBuffer.beginDebugLabel({.name = "Hybrid raster: compact stream candidates"});

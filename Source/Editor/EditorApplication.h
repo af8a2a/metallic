@@ -424,6 +424,7 @@ private:
     render::profiling::NsightCaptureMode nsightMode_ = render::profiling::NsightCaptureMode::GPUTrace;
     bool nsightShaderDebugRequested_ = false;
     bool imguiContextCreated_ = false;
+    bool imguiProfileEditable_ = false;
     bool imnodesContextCreated_ = false;
     bool imguiPlatformInitialized_ = false;
     bool imguiRendererInitialized_ = false;

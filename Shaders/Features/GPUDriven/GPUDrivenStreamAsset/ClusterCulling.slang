@@ -153,6 +153,13 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
             args[0] = min(count, kHybridDispatchWidth);
             args[1] = max(1u, (count + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
             args[2] = 1u;
+            if (push.traversalPhase != 0u && bins[9] != 0u) {
+                // Exact, fast SW and fast HW exhaust the normal cull outputs.
+                // Overflow still draws from the masks even with no survivors in the lists.
+                bool empty = (count | bins[1] | bins[2] | bins[14]) == 0u;
+                bins[9] = empty ? 1u : 0u;
+                if (empty) { args[3] = 0u; } // histogram and scatter
+            }
         }
         return;
     }

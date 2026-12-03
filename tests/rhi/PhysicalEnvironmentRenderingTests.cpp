@@ -572,6 +572,10 @@ public:
                 {"up", {0.0, 1.0, 0.0}}, {"fovDegrees", 60.0}, {"znear", 0.5}, {"zfar", 3500.0}}},
         }};
         auto& graph = sample.graph;
+        const auto* shadows = graph.findNode("Shadows");
+        if (!shadows || !graph.setNodeRuntimeProperty(shadows->id, "benchmarkCPUProfile", true)) {
+            return RHITestResult::fail("The daylight graph must expose VSM CPU diagnostics");
+        }
         constexpr auto kFinal = "FinalBlit.color";
         constexpr auto kExposed = "AutoExposure.color";
         constexpr auto kIndirect = "Temporal.indirectDiffuse";
@@ -682,6 +686,44 @@ public:
                 if (litPixels == 0) { return RHITestResult::fail(std::string(name) + ": empty HDR from " + output); }
                 shot[output] = {{"width", preview.width()}, {"height", preview.height()},
                     {"litPixels", litPixels}, {"meanMaxRGB", positiveRGB / (rgba.size() / 4u)}};
+            }
+        }
+        // The overview camera is outside the region preload radius. Looking up
+        // from the same eye excludes the terrain and its directional casters.
+        auto sky = overview;
+        const auto eye = overview.at("eye").get<std::array<float, 3>>();
+        sky["center"] = {eye[0] - 0.565f, eye[1] + 0.304f, eye[2] + 0.766f};
+        sky["up"] = {0.0f, 1.0f, 0.0f};
+        auto& turns = report["cameraTurns"] = RenderGraphProperties::array();
+        for (uint32_t turn = 0; turn < 4; ++turn) {
+            const bool lookingAtSky = turn % 2 != 0;
+            if (!view.setCameraProperties(lookingAtSky ? sky : overview)) {
+                return RHITestResult::fail("Invalid daylight camera turn");
+            }
+            uint64_t misses = 0;
+            bool observedCache = false;
+            for (uint32_t frame = 0; frame < 16; ++frame) {
+                if (!preview.render(graph, kWidth, kHeight, kFinal, false)) {
+                    return RHITestResult::fail("Daylight camera turn: " + preview.lastLog());
+                }
+                const auto& stats = preview.executionStats();
+                for (const auto& node : stats.nodes) {
+                    for (const auto& section : node.sections) {
+                        if (section.name != "Prepare VSM pipeline cache") { continue; }
+                        for (const auto& work : section.cpuWork) {
+                            if (work.name == "cacheMiss") { misses += work.value; observedCache = true; }
+                        }
+                    }
+                }
+            }
+            const auto& streams = preview.executionStats().streaming;
+            const auto stream = std::ranges::find(streams, "VBuffer", &SceneStreamingProfile::passName);
+            if (!observedCache || stream == streams.end() || stream->publishedRegions.empty() != lookingAtSky) {
+                return RHITestResult::fail("Daylight camera turn did not observe VSM preparation and the expected region selection");
+            }
+            turns.push_back({{"sky", lookingAtSky}, {"regions", stream->publishedRegions}, {"vsmProgramMisses", misses}});
+            if (turn >= 2 && misses != 0) {
+                return RHITestResult::fail("Returning to a previously rendered daylight camera reloaded VSM programs: " + turns.dump());
             }
         }
         const bool dlss = vulkan::deviceCapabilities(*preview.subsystemHost()->device()).streamlineDlssSr;

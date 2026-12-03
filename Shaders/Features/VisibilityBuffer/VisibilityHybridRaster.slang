@@ -17,7 +17,7 @@ struct HybridPush
     uint height;
     uint capacity;
     float maxPixels;
-    uint reserved;
+    uint skipEmptyLateRaster;
     uint subpixelBits;
     uint clusterBuffer;
     uint clusterArgumentsBuffer;
@@ -108,6 +108,7 @@ void hybridClusterResetMain(uniform HybridPush push)
     bins[6] = push.width;
     bins[7] = push.height;
     bins[8] = asuint(push.maxPixels);
+    bins[9] = push.skipEmptyLateRaster;
     bins[10] = push.subpixelBits;
     bins[11] = push.producerPixelBuffer;
     bins[12] = push.inputClusterCount;
@@ -144,20 +145,13 @@ void hybridClusterHistogramMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     }
 }
 
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform HybridPush push)
+uint prefixClusterBinBlocks(RWStructuredBuffer<uint> bins, uint bin, uint lane, uint capacity)
 {
-    RWStructuredBuffer<uint> bins =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterBuffer));
-    RWStructuredBuffer<uint> args =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterArgumentsBuffer));
-    uint bin = group.x;
     uint blocks = (bins[12] + 127u) / 128u;
     uint blocksPerLane = (blocks + 127u) / 128u;
     uint first = min(lane * blocksPerLane, blocks);
     uint end = min(first + blocksPerLane, blocks);
-    uint base = hybridBlockBase(push.clusterCapacity) + bin * ((push.clusterCapacity + 127u) / 128u);
+    uint base = hybridBlockBase(capacity) + bin * ((capacity + 127u) / 128u);
     uint total = 0u;
     for (uint block = first; block < end; ++block) { total += bins[base + block]; }
     g_BinPrefix[lane] = total;
@@ -174,8 +168,23 @@ void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         bins[base + block] = offset;
         offset += count;
     }
+    return g_BinPrefix[lane];
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform HybridPush push)
+{
+    RWStructuredBuffer<uint> bins =
+        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterBuffer));
+    RWStructuredBuffer<uint> args =
+        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterArgumentsBuffer));
+    uint bin = group.x;
+    uint count = 0u;
+    if (push.skipEmptyLateRaster == 0u || bins[9] == 0u) {
+        count = prefixClusterBinBlocks(bins, bin, lane, push.clusterCapacity);
+    }
     if (lane == 127u) {
-        uint count = g_BinPrefix[127];
         if ((push.streamMode & 1u) != 0u && bins[14] != 0u) {
             // Group masks remain intact: scatter/cull/classify have zero work.
             count = bin == 0u ? bins[15] * bins[13] : 0u;
@@ -187,6 +196,17 @@ void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         args[bin * 3u] = min(groups, kHybridDispatchWidth);
         args[bin * 3u + 1u] = max(1u, (groups + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
         args[bin * 3u + 2u] = 1u;
+        if (push.skipEmptyLateRaster != 0u && bin == kHybridSoftwareBin) {
+            uint clearArgs = kHybridBinCount * 3u;
+            args[clearArgs] = count != 0u ? (push.width + 63u) / 64u : 0u;
+            args[clearArgs + 1u] = push.height;
+            args[clearArgs + 2u] = 1u;
+            uint resolveArgs = clearArgs + 3u;
+            args[resolveArgs] = 3u;
+            args[resolveArgs + 1u] = count != 0u ? 1u : 0u;
+            args[resolveArgs + 2u] = 0u;
+            args[resolveArgs + 3u] = 0u;
+        }
     }
 }
 

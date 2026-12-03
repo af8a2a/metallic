@@ -3087,31 +3087,37 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     // The requested flag still selects per-face projection for the statistics control.
     const bool groupProjectionStatistics = settings.optimizeProjectionStatistics &&
         push.filterMode == uint32_t(VirtualShadowMapFilter::Hard);
-    const bool programMiss = !programs_ || programs_->device != &device || programs_->coverageKey != coverage->coverageKey() ||
-        programs_->collectGPUWork != settings.collectGPUWork ||
-        programs_->collectReceiverCoverage != settings.collectReceiverCoverage ||
-        programs_->optimizeProjectionStatistics != settings.optimizeProjectionStatistics ||
-        programs_->groupProjectionStatistics != groupProjectionStatistics ||
-        programs_->directional != directional ||
-        programs_->adaptiveRayCount != adaptiveRayCount ||
-        programs_->localSMRTStateReuse != settings.localSMRTStateReuse ||
-        programs_->markCacheLevels != markCacheLevels || programs_->markPageShift != markPageShift ||
-        programs_->compactBuild != compactBuild || programs_->instanceBuild != instanceBuild || programs_->clusterPageRaster != clusterPageRaster ||
-        programs_->packedRasterWork != packedRasterWork || bool(programs_->packedCoarseRaster) != packedCoarseRaster ||
-        programs_->coarseInteriorClip != coarseInteriorClip || programs_->coarseTicketLOD != coarseTicketLOD ||
-        programs_->fineTicketLOD != fineTicketLOD || programs_->packedHardwareClip != packedHardwareClip ||
-        programs_->streamCandidateCache != streamCandidateCache ||
-        programs_->singleScanStreamLOD != singleScanStreamLOD || programs_->parallelStreamLOD != parallelStreamLOD ||
-        programs_->directBuildGroupLOD != directBuildGroupLOD ||
-        programs_->pageWindowRaster != pageWindowRaster || programs_->clusterHybridRaster != clusterHybridRaster ||
-        programs_->twoPassHZB != twoPassHZB ||
-        programs_->hierarchyHZB != hierarchyHZB ||
-        programs_->dirtyPageHierarchy != dirtyPageHierarchy ||
-        programs_->receiverMask != receiverMask ||
-        programs_->staticPageHZB != staticPageHZB ||
-        programs_->refinedReceiver != refinedReceiver || programs_->sharedPhysicalPool != sharedPhysicalPool ||
-        programs_->batchBuildRaster != (sharedPhysicalPool && settings.batchBuildRaster) ||
-        programs_->compactShadowViews != compactShadowViews || programs_->gpuLOD != gpuLOD;
+    // A camera turn can temporarily remove every streamed caster and switch
+    // off the packed coarse queue. Keep each mode's most recent programs.
+    auto& cachedPrograms = programsByPackedCoarseRaster_[packedCoarseRaster];
+    auto& otherPrograms = programsByPackedCoarseRaster_[!packedCoarseRaster];
+    if (otherPrograms && otherPrograms->device != &device) { otherPrograms.reset(); }
+    const bool programMiss = !cachedPrograms || cachedPrograms->device != &device ||
+        cachedPrograms->coverageKey != coverage->coverageKey() ||
+        cachedPrograms->collectGPUWork != settings.collectGPUWork ||
+        cachedPrograms->collectReceiverCoverage != settings.collectReceiverCoverage ||
+        cachedPrograms->optimizeProjectionStatistics != settings.optimizeProjectionStatistics ||
+        cachedPrograms->groupProjectionStatistics != groupProjectionStatistics ||
+        cachedPrograms->directional != directional ||
+        cachedPrograms->adaptiveRayCount != adaptiveRayCount ||
+        cachedPrograms->localSMRTStateReuse != settings.localSMRTStateReuse ||
+        cachedPrograms->markCacheLevels != markCacheLevels || cachedPrograms->markPageShift != markPageShift ||
+        cachedPrograms->compactBuild != compactBuild || cachedPrograms->instanceBuild != instanceBuild ||
+        cachedPrograms->clusterPageRaster != clusterPageRaster || cachedPrograms->packedRasterWork != packedRasterWork ||
+        cachedPrograms->coarseInteriorClip != coarseInteriorClip || cachedPrograms->coarseTicketLOD != coarseTicketLOD ||
+        cachedPrograms->fineTicketLOD != fineTicketLOD || cachedPrograms->packedHardwareClip != packedHardwareClip ||
+        cachedPrograms->streamCandidateCache != streamCandidateCache ||
+        cachedPrograms->singleScanStreamLOD != singleScanStreamLOD || cachedPrograms->parallelStreamLOD != parallelStreamLOD ||
+        cachedPrograms->directBuildGroupLOD != directBuildGroupLOD ||
+        cachedPrograms->pageWindowRaster != pageWindowRaster || cachedPrograms->clusterHybridRaster != clusterHybridRaster ||
+        cachedPrograms->twoPassHZB != twoPassHZB ||
+        cachedPrograms->hierarchyHZB != hierarchyHZB ||
+        cachedPrograms->dirtyPageHierarchy != dirtyPageHierarchy ||
+        cachedPrograms->receiverMask != receiverMask ||
+        cachedPrograms->staticPageHZB != staticPageHZB ||
+        cachedPrograms->refinedReceiver != refinedReceiver || cachedPrograms->sharedPhysicalPool != sharedPhysicalPool ||
+        cachedPrograms->batchBuildRaster != (sharedPhysicalPool && settings.batchBuildRaster) ||
+        cachedPrograms->compactShadowViews != compactShadowViews || cachedPrograms->gpuLOD != gpuLOD;
     phase.work("cacheMiss", programMiss);
     if (programMiss) {
         std::filesystem::path generatedDirectory;
@@ -3358,14 +3364,14 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always}, .usesBindlessHeap = true});
         if (!clear) { return std::unexpected(clear.error()); }
         programs->clear = std::move(*clear);
-        programs_ = std::move(programs);
+        cachedPrograms = std::move(programs);
     }
     // Every submitted frame keeps its exact pipelines alive across a Coverage
     // edit. Cache snapshots own only the atlas and page table, never prior frame
     // State objects, so retaining a previous snapshot cannot form a frame chain.
     phase.next("Retain and bind VSM resources");
     total.work("leases", state->leases.size());
-    state->programs = programs_;
+    state->programs = cachedPrograms;
     if (auto result = commands.retainResource(state); !result) { return std::unexpected(result.error()); }
     if (auto result = state->registry->bind(commands, state->leases); !result) { return std::unexpected(result.error()); }
     auto dispatch = [&](size_t pipeline, uint32_t x, uint32_t y = 1) -> Result<> {

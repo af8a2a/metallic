@@ -8,9 +8,11 @@ public static const uint kHybridSoftwareBin = 4u;
 public static const uint kHybridBinHeaderWords = 16u;
 public static const uint kHybridDispatchWidth = 65535u;
 
-// Header: five counters, capacity, width, height, maxPixels, reserved,
+// Header: five counters, capacity, width, height, maxPixels, empty late bin flag,
 // subpixelBits, producer pixel descriptor, candidate count, max group clusters,
 // overflow, active group count (the last group fields are stream-only).
+// For eligible late phases reset enables word 9; cull finalization replaces it
+// with the empty result before histogram, prefix and scatter consume the bins.
 // Lists contain original record indices, never a reordered visibility namespace.
 public uint hybridFlatGroup(uint3 group)
 {

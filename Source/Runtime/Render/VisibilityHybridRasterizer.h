@@ -22,7 +22,8 @@ public:
     Result<> resolve(CommandBuffer& commands, Texture& visibilityTexture, TextureView& visibility,
         Texture& depthTexture, TextureView& depth, bool softwareRasterized = false);
     Result<> beginClusters(CommandBuffer& commands, float maxPixels,
-        uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact = false, bool tessellation = false);
+        uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact = false, bool tessellation = false,
+        bool skipEmptyLateRaster = false);
     // beginClusters and the producer heap/bindings must be ready first.
     Result<> prepareStreamClusterCandidates(CommandBuffer& commands, ComputePipeline& pipeline,
         MeshletStreamUserPush push);
@@ -46,6 +47,7 @@ public:
     static constexpr uint32_t pipelineUserPushDataSize() { return sizeof(Push); }
 
 private:
+    Result<> clearSoftwareBuffers(CommandBuffer& commands);
     [[nodiscard]] Result<> prepareClusterCandidates(CommandBuffer& commands);
     struct Push {
         uint32_t queueBuffer = 0;
@@ -55,7 +57,7 @@ private:
         uint32_t height = 0;
         uint32_t capacity = 0;
         float maxPixels = 8.0f;
-        uint32_t reserved = 0;
+        uint32_t skipEmptyLateRaster = 0;
         uint32_t subpixelBits = 8;
         uint32_t clusterBuffer = 0;
         uint32_t clusterArgumentsBuffer = 0;

@@ -45,13 +45,16 @@ public:
             .sampledRead().format = Format::RGBA16Sfloat;
         reflection.addBufferInput("exposure", "Metered or manual exposure multiplier")
             .buffer(16, 16).bufferLayout("AutoExposureState").storageRead();
-        reflection.addTextureInput("depth", "Opaque reversed-Z raster depth")
-            .sampledRead().format = Format::D32Sfloat;
+        // Occlusion is sampled in the raster view, which can be smaller than the exposed HDR image after DLSS.
+        auto& depth = reflection.addTextureInput("depth", "Opaque reversed-Z raster depth");
+        depth.sampledRead().format = Format::D32Sfloat;
+        depth.matchOutputExtent = false;
         reflection.addBufferInput("rasterInfo", "Camera and jitter that produced depth")
             .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
             .shaderRead().memoryLocation = MemoryLocation::HostUpload;
         auto& clouds = reflection.addTextureInput("cloudTransmittance", "View-cloud transmittance for this raster camera");
         clouds.sampledRead().setOptional().format = Format::R32Sfloat;
+        clouds.matchOutputExtent = false;
         auto& bokeh = reflection.addTextureInput("bokeh", "Linear RGB scatter aperture");
         bokeh.sampledRead().setOptional().matchOutputExtent = false;
         bokeh.format = Format::Unknown;

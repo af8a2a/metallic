@@ -8,6 +8,19 @@
 #include <cmath>
 
 namespace metallic::render {
+namespace {
+
+// Five mesh/compute dispatches, followed by the Late software clear and its fullscreen merge.
+constexpr uint32_t kSoftwareClearOffset = 5 * 3 * sizeof(uint32_t);
+constexpr uint32_t kSoftwareMergeOffset = kSoftwareClearOffset + 3 * sizeof(uint32_t);
+constexpr uint32_t kClusterArgumentsBytes = kSoftwareMergeOffset + 4 * sizeof(uint32_t);
+
+float normalizedSoftwareMaxPixels(float maxPixels)
+{
+    return std::clamp(std::isfinite(maxPixels) ? maxPixels : 8.0f, 1.0f, 32.0f);
+}
+
+} // namespace
 
 Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, uint32_t height,
     std::string& log, uint32_t capacity, uint32_t clusterCapacity)
@@ -44,7 +57,7 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
         if (i == 1) { push_.pixelBuffer = handle.shaderIndex(); }
         if (i == 2) { push_.argumentsBuffer = handle.shaderIndex(); }
     }
-    const uint64_t clusterSizes[] = {64ull + uint64_t(clusterCapacity) * 9u * 4u + ((clusterCapacity + 127u) / 128u) * 5ull * 4u, 5u * 12u};
+    const uint64_t clusterSizes[] = {64ull + uint64_t(clusterCapacity) * 9u * 4u + ((clusterCapacity + 127u) / 128u) * 5ull * 4u, kClusterArgumentsBytes};
     for (size_t i = 0; i < 2; ++i) {
         auto& buffer = i == 0 ? clusterBuffer_ : clusterArguments_;
         result = device.createBuffer({.size = clusterSizes[i], .structureStride = 4,
@@ -133,8 +146,14 @@ Result<> VisibilityHybridRasterizer::setRenderExtent(uint32_t width, uint32_t he
 
 Result<> VisibilityHybridRasterizer::begin(CommandBuffer& commands, float maxPixels)
 {
+    push_.skipEmptyLateRaster = 0;
+    push_.maxPixels = normalizedSoftwareMaxPixels(maxPixels);
+    return clearSoftwareBuffers(commands);
+}
+
+Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& commands)
+{
     commands.beginDebugLabel({.name = "Hybrid raster: clear queue and depth"});
-    push_.maxPixels = std::clamp(std::isfinite(maxPixels) ? maxPixels : 8.0f, 1.0f, 32.0f);
     const ResourceState finals[] = {ResourceState::ShaderRead, ResourceState::ShaderRead, ResourceState::IndirectArgument};
     BufferBarrierDesc barriers[3];
     for (size_t i = 0; i < buffers_.size(); ++i) {
@@ -147,7 +166,11 @@ Result<> VisibilityHybridRasterizer::begin(CommandBuffer& commands, float maxPix
     if (auto commandResult = commands.synchronize({.buffers = {barriers, 3}}); !commandResult) { return commandResult; }
     if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
     if (auto commandResult = commands.bindExecution((compute_[0])->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
-    if (auto commandResult = commands.dispatch((push_.width + 63u) / 64u, push_.height); !commandResult) { return commandResult; }
+    const auto clear = push_.skipEmptyLateRaster
+        ? clusterArguments_->slice({kSoftwareClearOffset, 12}).and_then(
+            [&](const auto& args) { return commands.dispatchIndirect(args); })
+        : commands.dispatch((push_.width + 63u) / 64u, push_.height);
+    if (!clear) { return clear; }
     for (auto& barrier : barriers) { barrier.before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}; }
     if (auto commandResult = commands.synchronize({.buffers = {barriers, 3}}); !commandResult) { return commandResult; }
     commands.endDebugLabel();
@@ -222,7 +245,11 @@ Result<> VisibilityHybridRasterizer::resolve(CommandBuffer& commands, Texture& v
     if (auto commandResult = commands.setViewport({.width = float(push_.width), .height = float(push_.height), .maxDepth = 1.0f}); !commandResult) { return commandResult; }
     commands.setScissor(area);
     if (auto commandResult = commands.bindExecution(resolve_->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
-    if (auto commandResult = commands.draw(3); !commandResult) { return commandResult; }
+    const auto draw = push_.skipEmptyLateRaster
+        ? clusterArguments_->slice({kSoftwareMergeOffset, 16}).and_then(
+            [&](const auto& args) { return commands.drawIndirect(args); })
+        : commands.draw(3);
+    if (!draw) { return draw; }
     commands.endRendering();
     commands.endDebugLabel();
     initialized_ = true;
@@ -230,17 +257,19 @@ Result<> VisibilityHybridRasterizer::resolve(CommandBuffer& commands, Texture& v
 }
 
 Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, float maxPixels,
-    uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact, bool tessellation)
+    uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact, bool tessellation,
+    bool skipEmptyLateRaster)
 {
     // Compact stream preparation checks its actual candidate count on GPU and
     // falls back to HW when scratch is exhausted. Record IDs remain unbounded by scratch.
     if (inputCount > push_.clusterCapacity && !(stream && compact)) { return makeError(Error::InvalidArgument); }
     // Full HW never touches the software queue/pixel buffers; retain their
     // last resolved state so switching back to hybrid remains valid.
-    if (stream && maxPixels == 0.0f) {
-        push_.maxPixels = 0.0f;
-    } else {
-        if (auto result = begin(commands, maxPixels); !result) { return result; }
+    const bool fullHardware = stream && maxPixels == 0.0f;
+    push_.skipEmptyLateRaster = skipEmptyLateRaster && !fullHardware;
+    push_.maxPixels = fullHardware ? 0.0f : normalizedSoftwareMaxPixels(maxPixels);
+    if (!fullHardware && !skipEmptyLateRaster) {
+        if (auto result = clearSoftwareBuffers(commands); !result) { return result; }
     }
     if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
     push_.producerPixelBuffer = producerPixelBuffer;
@@ -393,7 +422,8 @@ Result<> VisibilityHybridRasterizer::finishClusterBins(CommandBuffer& commands)
     }
     clusterInitialized_ = true;
     commands.endDebugLabel();
-    return {};
+    // The current phase's final SW bin controls both clear and merge, including overflow fallback.
+    return push_.skipEmptyLateRaster ? clearSoftwareBuffers(commands) : Result<>{};
 }
 
 } // namespace metallic::render

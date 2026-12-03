@@ -5742,6 +5742,24 @@ Result<> CommandBuffer::draw(uint32_t vertexCount, uint32_t instanceCount, uint3
     return {};
 }
 
+Result<> CommandBuffer::drawIndirect(const BufferSlice& arguments)
+{
+    if (!validCommandRecording(impl_.get(), recording_, VK_QUEUE_GRAPHICS_BIT) ||
+        !arguments.validate(deviceIdentity(), BufferUsageBits::Indirect, 4, sizeof(VkDrawIndirectCommand))) {
+        return makeError(Error::InvalidArgument);
+    }
+    if (auto result = retainResource(arguments.retainAllocation()); !result) { return result; }
+    const VkDrawIndirect2InfoKHR info{
+        .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+        .addressRange = {arguments.deviceAddress(), sizeof(VkDrawIndirectCommand), sizeof(VkDrawIndirectCommand)},
+        .addressFlags = detail::BufferAddressCommandAccess::flags(arguments),
+        .drawCount = 1,
+    };
+    impl_->device->functions.vkCmdDrawIndirect2KHR(impl_->commandBuffer, &info);
+    observeRHICommand(RHICommandEvent::Draw, this);
+    return {};
+}
+
 Result<> CommandBuffer::drawMeshTasks(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     if (!validCommandRecording(impl_.get(), recording_, VK_QUEUE_GRAPHICS_BIT)) {

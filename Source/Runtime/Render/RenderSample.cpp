@@ -1256,6 +1256,7 @@ public:
             outMessage = "Bake " + std::string(configuration_.bakeTarget) + " to generate " + selectedPath;
             return false;
         }
+        RenderGraphProperties properties = visibility->properties;
         if (configuration_.terrainVT != TerrainVTMode::Disabled) {
             const auto* deferred = graph.findNode("Deferred");
             const auto* dlss = graph.findNode("DLSSSR");
@@ -1263,6 +1264,7 @@ public:
                 outMessage = "Ancient Rift Valley Terrain VT requires the Daylight Deferred and DLSSSR passes";
                 return false;
             }
+            properties["asyncSoftwareRaster"] = false;
             auto heightfieldPath = sourcePath;
             heightfieldPath.replace_extension(".heightfield.bin");
             auto deferredProperties = deferred->properties;
@@ -1277,7 +1279,6 @@ public:
             graph.setNodeProperties(dlss->id, std::move(dlssProperties));
         }
         const uint32_t regionCount = configuration_.fullWorld ? 16u : 4u;
-        RenderGraphProperties properties = visibility->properties;
         try {
             const auto document = nlohmann::json::parse(source);
             const auto& regions = document.at("extras").at("metallicTerrainRegions").at("regions");
