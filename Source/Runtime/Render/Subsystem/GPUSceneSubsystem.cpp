@@ -1749,61 +1749,74 @@ Result<> GPUSceneSubsystem::recordInstanceCull(
     const size_t phaseIndex = static_cast<size_t>(desc.phase);
     if (phaseIndex >= kGPUSceneCullPhaseCount ||
         desc.bindlessHeap == nullptr ||
-        desc.resetPipeline == nullptr ||
-        desc.instanceCullPipeline == nullptr ||
+        (desc.resetGroupCountX != 0 && desc.resetPipeline == nullptr) ||
+        (desc.instanceGroupCountX != 0 && desc.instanceCullPipeline == nullptr) ||
         desc.pushData == nullptr ||
         desc.pushDataSize == 0 ||
-        desc.resetGroupCountX == 0 ||
         visible->gpu.instanceVisibilityStates.buffer == nullptr ||
         visible->gpu.visibleInstanceCounter.buffer == nullptr) {
         log = "GPUScene recordInstanceCull received an incomplete culling description";
         return makeError(Error::InvalidArgument);
     }
+    if (desc.resetGroupCountX == 0 && desc.instanceGroupCountX == 0) {
+        return {};
+    }
+
+    constexpr SyncScope kComputeWrite{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite};
+    constexpr SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
+    constexpr SyncScope kCullConsumers{
+        PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+        AccessBits::ShaderRead | AccessBits::ShaderWrite};
 
     if (auto commandResult = commandBuffer.bindBindlessHeap(*desc.bindlessHeap); !commandResult) { return commandResult; }
-    if (auto commandResult = commandBuffer.pushBindlessData(desc.pushData, desc.pushDataSize); !commandResult) { return commandResult; }
-    if (auto commandResult = commandBuffer.bindExecution((desc.resetPipeline)->execution()); !commandResult) { return commandResult; }
-    if (auto commandResult = commandBuffer.dispatch(desc.resetGroupCountX, 1u, 1u); !commandResult) { return commandResult; }
+    if (desc.resetGroupCountX != 0) {
+        if (auto commandResult = commandBuffer.pushBindlessData(desc.pushData, desc.pushDataSize); !commandResult) { return commandResult; }
+        if (auto commandResult = commandBuffer.bindExecution((desc.resetPipeline)->execution()); !commandResult) { return commandResult; }
+        if (auto commandResult = commandBuffer.dispatch(desc.resetGroupCountX, 1u, 1u); !commandResult) { return commandResult; }
 
-    const BufferBarrierDesc resetBarriers[]{
-        {
-            .buffer = visible->gpu.visibleInstanceCounter.buffer,
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        }, {
-            .buffer = visible->gpu.instanceVisibilityStates.buffer,
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        },
-    };
-    if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
-        .buffers = resetBarriers,
-    }); !commandResult) { return commandResult; }
+        const SyncScope resetAfter = desc.instanceGroupCountX != 0 ? kComputeRW : kCullConsumers;
+        const BufferBarrierDesc resetBarriers[]{
+            {
+                .buffer = visible->gpu.visibleInstanceCounter.buffer,
+                .before = kComputeWrite,
+                .after = resetAfter,
+            }, {
+                .buffer = visible->gpu.instanceVisibilityStates.buffer,
+                .before = kComputeWrite,
+                .after = resetAfter,
+            },
+        };
+        if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
+            .buffers = resetBarriers,
+        }); !commandResult) { return commandResult; }
+    }
+
+    if (desc.instanceGroupCountX == 0) {
+        return {};
+    }
 
     if (auto commandResult = commandBuffer.pushBindlessData(desc.pushData, desc.pushDataSize); !commandResult) { return commandResult; }
     if (auto commandResult = commandBuffer.bindExecution((desc.instanceCullPipeline)->execution()); !commandResult) { return commandResult; }
-    if (desc.instanceGroupCountX != 0) {
-        if (auto commandResult = commandBuffer.dispatch(desc.instanceGroupCountX, 1u, 1u); !commandResult) { return commandResult; }
-    }
+    if (auto commandResult = commandBuffer.dispatch(desc.instanceGroupCountX, 1u, 1u); !commandResult) { return commandResult; }
 
     std::array<BufferBarrierDesc, 3> barriers{};
     uint32_t barrierCount = 0;
     barriers[barrierCount++] = BufferBarrierDesc{
         .buffer = visible->gpu.instanceVisibilityStates.buffer,
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+        .before = kComputeWrite,
+        .after = kCullConsumers,
     };
     if (visible->gpu.visibleInstanceIds.buffer != nullptr) {
         barriers[barrierCount++] = BufferBarrierDesc{
             .buffer = visible->gpu.visibleInstanceIds.buffer,
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .before = kComputeWrite,
+            .after = kCullConsumers,
         };
     }
     barriers[barrierCount++] = BufferBarrierDesc{
         .buffer = visible->gpu.visibleInstanceCounter.buffer,
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+        .before = kComputeWrite,
+        .after = kCullConsumers,
     };
     if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
         .buffers = {barriers.data(), barrierCount},
@@ -1830,7 +1843,8 @@ Result<> GPUSceneSubsystem::recordBuildHzb(
     }
     if (desc.bindlessHeap == nullptr ||
         desc.pipeline == nullptr ||
-        desc.dispatches.empty()) {
+        desc.dispatches.empty() ||
+        (desc.indirectDispatchArguments.has_value() && !desc.singleDispatch)) {
         log = "GPUScene recordBuildHzb received an incomplete HZB description";
         return makeError(Error::InvalidArgument);
     }
@@ -1838,16 +1852,16 @@ Result<> GPUSceneSubsystem::recordBuildHzb(
     const GPUSceneHZBGPUView& hzb = visible->gpu.hzb;
     Buffer* writeBuffer = hzb.history[hzb.writeIndex].buffer;
     if (writeBuffer == nullptr || desc.dispatches.size() != (desc.singleDispatch ? 1u : hzb.mipCount) ||
-        (desc.singleDispatch && (desc.counterBuffer == nullptr || desc.counterResetSource == nullptr))) {
+        (desc.singleDispatch && (desc.counterBuffer == nullptr ||
+            (!desc.indirectDispatchArguments.has_value() && desc.counterResetSource == nullptr)))) {
         log = "GPUScene recordBuildHzb dispatch count does not match the View HZB mip chain";
         return makeError(Error::InvalidArgument);
     }
     for (const GPUSceneComputeDispatchDesc& dispatch : desc.dispatches) {
         if (dispatch.pushData == nullptr ||
             dispatch.pushDataSize == 0 ||
-            dispatch.groupCountX == 0 ||
-            dispatch.groupCountY == 0 ||
-            dispatch.groupCountZ == 0) {
+            (!desc.indirectDispatchArguments.has_value() &&
+                (dispatch.groupCountX == 0 || dispatch.groupCountY == 0 || dispatch.groupCountZ == 0))) {
             log = "GPUScene recordBuildHzb received an invalid mip dispatch";
             return makeError(Error::InvalidArgument);
         }
@@ -1864,46 +1878,75 @@ Result<> GPUSceneSubsystem::recordBuildHzb(
         }).transform([](auto) {});
     if (!result) { return result; }
     host_->retire(std::static_pointer_cast<void>(owned->second));
+    if (desc.singleDispatch) {
+        constexpr SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
+        constexpr SyncScope kComputeWrite{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite};
+        constexpr SyncScope kHzbRead{
+            PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+            AccessBits::ShaderRead};
+        if (!desc.indirectDispatchArguments.has_value()) {
+            // Reset on the GPU for every direct build, including cancelled/repeated builds.
+            const BufferBarrierDesc resetPre{
+                .buffer = desc.counterBuffer,
+                .before = kComputeWrite,
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            };
+            if (auto commandResult = commandBuffer.synchronize({.buffers = {&resetPre, 1}}); !commandResult) { return commandResult; }
+            auto sourceSlice = desc.counterResetSource->slice({0, sizeof(uint32_t)});
+            if (!sourceSlice) { return makeError(sourceSlice.error()); }
+            auto destinationSlice = desc.counterBuffer->slice({0, sizeof(uint32_t)});
+            if (!destinationSlice) { return makeError(destinationSlice.error()); }
+            if (auto commandResult = commandBuffer.copyBuffer(*sourceSlice, *destinationSlice); !commandResult) { return commandResult; }
+            const BufferBarrierDesc dispatchPre[] = {
+                {.buffer = writeBuffer, .before = kHzbRead, .after = kComputeRW},
+                {.buffer = desc.counterBuffer, .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite}, .after = kComputeRW},
+            };
+            if (auto commandResult = commandBuffer.synchronize({.buffers = {dispatchPre, 2}}); !commandResult) { return commandResult; }
+        } else {
+            // Indirect Late HZB follows a completed Early HZB SPD pass in the
+            // same frame, which leaves counterBuffer[0] == 0 on completion.
+            const BufferBarrierDesc dispatchPre[] = {
+                {.buffer = writeBuffer, .before = kHzbRead, .after = kComputeRW},
+                {.buffer = desc.counterBuffer, .before = kComputeWrite, .after = kComputeRW},
+            };
+            if (auto commandResult = commandBuffer.synchronize({.buffers = {dispatchPre, 2}}); !commandResult) { return commandResult; }
+        }
+        const GPUSceneComputeDispatchDesc& dispatch = desc.dispatches[0];
+        if (auto commandResult = commandBuffer.bindBindlessHeap(*desc.bindlessHeap); !commandResult) { return commandResult; }
+        if (auto commandResult = commandBuffer.pushBindlessData(dispatch.pushData, dispatch.pushDataSize); !commandResult) { return commandResult; }
+        if (auto commandResult = commandBuffer.bindExecution(desc.pipeline->execution()); !commandResult) { return commandResult; }
+        if (desc.indirectDispatchArguments.has_value()) {
+            if (auto commandResult = commandBuffer.dispatchIndirect(*desc.indirectDispatchArguments); !commandResult) { return commandResult; }
+        } else {
+            if (auto commandResult = commandBuffer.dispatch(dispatch.groupCountX, dispatch.groupCountY, dispatch.groupCountZ); !commandResult) { return commandResult; }
+        }
+        const BufferBarrierDesc dispatchPost{
+            .buffer = writeBuffer,
+            .before = kComputeWrite,
+            .after = kHzbRead,
+        };
+        if (auto commandResult = commandBuffer.synchronize({.buffers = {&dispatchPost, 1}}); !commandResult) { return commandResult; }
+        return {};
+    }
     using namespace detail;
     using Access = RenderGraphResourceAccess;
     constexpr auto compute = RenderGraphPassKind::Compute;
     std::vector<GraphAccessResource> resources;
     std::vector<GraphAccessBinding> bindings;
-    for (Buffer* buffer : {writeBuffer, desc.counterResetSource, desc.counterBuffer}) {
-        if (resources.size() != 0 && !desc.singleDispatch) { break; }
-        auto slice = buffer->slice();
-        if (!slice) { return makeError(slice.error()); }
-        resources.push_back({.type = RenderGraphResourceType::Buffer, .state = ResourceState::General,
-            .scope = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}});
-        bindings.push_back({.buffer = std::move(*slice)});
-    }
+    auto slice = writeBuffer->slice();
+    if (!slice) { return makeError(slice.error()); }
+    resources.push_back({.type = RenderGraphResourceType::Buffer, .state = ResourceState::General,
+        .scope = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}});
+    bindings.push_back({.buffer = std::move(*slice)});
     std::vector<GraphAccessPass> phases;
-    if (desc.singleDispatch) {
-        phases.push_back({.uses = {declaredGraphAccess(1, Access::BufferTransferRead, compute),
-            declaredGraphAccess(2, Access::BufferTransferWrite, compute)}});
-    }
     for (size_t i = 0; i < desc.dispatches.size(); ++i) {
         auto& phase = phases.emplace_back();
         phase.uses.push_back(declaredGraphAccess(0, Access::BufferStorageReadWrite, compute));
-        if (desc.singleDispatch) {
-            phase.uses.push_back(declaredGraphAccess(2, Access::BufferStorageReadWrite, compute));
-        }
     }
     phases.push_back({.uses = {declaredGraphAccess(0, Access::BufferShaderRead, RenderGraphPassKind::Unsafe)}});
     auto plan = buildGraphAccessPlan(resources, phases);
     if (!plan) { return makeError(plan.error()); }
     size_t phase = 0;
-    if (desc.singleDispatch) {
-        // Reset on the GPU for every build, including cancelled/repeated builds.
-        result = recordGraphAccessBarriers(commandBuffer, plan->passes[phase++], bindings);
-        if (!result) { return result; }
-        auto sourceSlice = desc.counterResetSource->slice({0, sizeof(uint32_t)});
-        if (!sourceSlice) { return makeError(sourceSlice.error()); }
-        auto destinationSlice = desc.counterBuffer->slice({0, sizeof(uint32_t)});
-        if (!destinationSlice) { return makeError(destinationSlice.error()); }
-        result = commandBuffer.copyBuffer(*sourceSlice, *destinationSlice);
-        if (!result) { return result; }
-    }
     if (auto commandResult = commandBuffer.bindBindlessHeap(*desc.bindlessHeap); !commandResult) { return commandResult; }
     for (const GPUSceneComputeDispatchDesc& dispatch : desc.dispatches) {
         result = recordGraphAccessBarriers(commandBuffer, plan->passes[phase++], bindings);

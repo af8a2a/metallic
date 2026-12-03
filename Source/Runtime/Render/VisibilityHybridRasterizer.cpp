@@ -10,10 +10,22 @@
 namespace metallic::render {
 namespace {
 
-// Five mesh/compute dispatches, followed by the Late software clear and its fullscreen merge.
+// Five mesh/compute dispatches, followed by the Late software clear, its fullscreen merge, and Late HZB.
 constexpr uint32_t kSoftwareClearOffset = 5 * 3 * sizeof(uint32_t);
 constexpr uint32_t kSoftwareMergeOffset = kSoftwareClearOffset + 3 * sizeof(uint32_t);
-constexpr uint32_t kClusterArgumentsBytes = kSoftwareMergeOffset + 4 * sizeof(uint32_t);
+constexpr uint32_t kLateHzbOffset = kSoftwareMergeOffset + 4 * sizeof(uint32_t);
+constexpr uint32_t kClusterArgumentsBytes = kLateHzbOffset + 3 * sizeof(uint32_t);
+static_assert(kLateHzbOffset == VisibilityHybridRasterizer::kLateHzbArgumentsOffset);
+
+constexpr SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
+constexpr SyncScope kComputeWrite{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite};
+constexpr SyncScope kIndirectRead{PipelineStageBits::DrawIndirect, AccessBits::IndirectRead};
+constexpr SyncScope kRasterClusterRW{
+    PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+    AccessBits::ShaderRead | AccessBits::ShaderWrite};
+constexpr SyncScope kSoftwarePixelConsumer{
+    PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader,
+    AccessBits::ShaderRead | AccessBits::ShaderWrite};
 
 float normalizedSoftwareMaxPixels(float maxPixels)
 {
@@ -76,7 +88,7 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     result = device.createBuffer({.size = 16 * sizeof(uint64_t), .structureStride = 8,
         .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { workloadBuffer_ = std::move(rhiValue); });
     if (!result) { return result; }
-    result = device.createBuffer({.size = 36, .structureStride = 4,
+    result = device.createBuffer({.size = 60, .structureStride = 4,
         .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { candidateArguments_ = std::move(rhiValue); });
     if (!result) { return result; }
     for (size_t i = 0; i < clusterShaders_.size(); ++i) {
@@ -151,19 +163,25 @@ Result<> VisibilityHybridRasterizer::begin(CommandBuffer& commands, float maxPix
     return clearSoftwareBuffers(commands);
 }
 
-Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& commands)
+Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& commands, bool emitPreBarrier)
 {
     commands.beginDebugLabel({.name = "Hybrid raster: clear queue and depth"});
-    const ResourceState finals[] = {ResourceState::ShaderRead, ResourceState::ShaderRead, ResourceState::IndirectArgument};
-    BufferBarrierDesc barriers[3];
-    for (size_t i = 0; i < buffers_.size(); ++i) {
-        barriers[i] = {
-            .buffer = buffers_[i].get(),
-            .before = resourceSyncScope(initialized_ ? finals[i] : ResourceState::Undefined, PipelineStageBits::AllCommands),
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+    if (emitPreBarrier) {
+        const BufferBarrierDesc preBarriers[] = {
+            {
+                .buffer = buffers_[0].get(),
+                .before = initialized_ ? kRasterClusterRW : SyncScope{},
+                .after = kComputeWrite,
+            },
+            {
+                .buffer = buffers_[1].get(),
+                .before = initialized_ ? SyncScope{PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
+                    AccessBits::ShaderRead | AccessBits::ShaderWrite} : SyncScope{},
+                .after = kComputeWrite,
+            },
         };
+        if (auto commandResult = commands.synchronize({.buffers = {preBarriers, 2}}); !commandResult) { return commandResult; }
     }
-    if (auto commandResult = commands.synchronize({.buffers = {barriers, 3}}); !commandResult) { return commandResult; }
     if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
     if (auto commandResult = commands.bindExecution((compute_[0])->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
     const auto clear = push_.skipEmptyLateRaster
@@ -171,8 +189,11 @@ Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& command
             [&](const auto& args) { return commands.dispatchIndirect(args); })
         : commands.dispatch((push_.width + 63u) / 64u, push_.height);
     if (!clear) { return clear; }
-    for (auto& barrier : barriers) { barrier.before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}; }
-    if (auto commandResult = commands.synchronize({.buffers = {barriers, 3}}); !commandResult) { return commandResult; }
+    const BufferBarrierDesc postBarriers[] = {
+        {.buffer = buffers_[0].get(), .before = kComputeWrite, .after = kRasterClusterRW},
+        {.buffer = buffers_[1].get(), .before = kComputeWrite, .after = kSoftwarePixelConsumer},
+    };
+    if (auto commandResult = commands.synchronize({.buffers = {postBarriers, 2}}); !commandResult) { return commandResult; }
     commands.endDebugLabel();
     return {};
 }
@@ -180,42 +201,34 @@ Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& command
 Result<> VisibilityHybridRasterizer::resolve(CommandBuffer& commands, Texture& visibilityTexture,
     TextureView& visibility, Texture& depthTexture, TextureView& depth, bool softwareRasterized)
 {
-    commands.beginDebugLabel({.name = "Hybrid raster: software triangles"});
-    BufferBarrierDesc barrier{
-        .buffer = buffers_[0].get(),
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
-    };
-    if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
     if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
     if (!softwareRasterized) {
+        commands.beginDebugLabel({.name = "Hybrid raster: software triangles"});
+        BufferBarrierDesc barrier{
+            .buffer = buffers_[0].get(),
+            .before = kRasterClusterRW,
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
         if (auto commandResult = commands.bindExecution((compute_[1])->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
         if (auto commandResult = commands.dispatch(1); !commandResult) { return commandResult; }
         barrier = {
             .buffer = buffers_[2].get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+            .before = kComputeWrite,
+            .after = kIndirectRead,
         };
         if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
         if (auto commandResult = commands.bindExecution((compute_[2])->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
         auto result = (*buffers_[2]).slice({0, 12}).and_then([&](const auto& bufferSlice) { return commands.dispatchIndirect(bufferSlice); });
         if (!result) { commands.endDebugLabel(); return result; }
-    } else {
-        barrier = {
-            .buffer = buffers_[2].get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-        };
-        if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
+        commands.endDebugLabel();
     }
-    barrier = {
-        .buffer = buffers_[1].get(),
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
-    };
-    if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
-    commands.endDebugLabel();
     commands.beginDebugLabel({.name = "Hybrid raster: merge visibility and depth"});
+    const BufferBarrierDesc pixelBarrier{
+        .buffer = buffers_[1].get(),
+        .before = kComputeWrite,
+        .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+    };
     const TextureBarrierDesc attachments[] = {
         {
             .texture = &visibilityTexture,
@@ -231,7 +244,7 @@ Result<> VisibilityHybridRasterizer::resolve(CommandBuffer& commands, Texture& v
             .before = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead | AccessBits::DepthStencilWrite},
             .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead | AccessBits::DepthStencilWrite},
         }};
-    if (auto commandResult = commands.synchronize({.textures = {attachments, 2}}); !commandResult) { return commandResult; }
+    if (auto commandResult = commands.synchronize({.textures = {attachments, 2}, .buffers = {&pixelBarrier, 1}}); !commandResult) { return commandResult; }
     const RenderingAttachmentDesc color{.view = &visibility, .layout = TextureLayout::ColorAttachment,
         .loadOp = LoadOp::Load, .storeOp = StoreOp::Store};
     const RenderingAttachmentDesc z{.view = &depth, .layout = TextureLayout::DepthStencilAttachment,
@@ -279,26 +292,26 @@ Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, floa
     const BufferBarrierDesc barriers[] = {
         {
             .buffer = clusterBuffer_.get(),
-            .before = {PipelineStageBits::AllCommands, clusterInitialized_ ? AccessBits::MemoryRead | AccessBits::MemoryWrite : AccessBits::None},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .before = clusterInitialized_ ? kRasterClusterRW : SyncScope{},
+            .after = kComputeRW,
         },
         {
             .buffer = clusterArguments_.get(),
-            .before = resourceSyncScope(clusterInitialized_ ? ResourceState::IndirectArgument : ResourceState::Undefined, PipelineStageBits::AllCommands),
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .before = clusterInitialized_ ? kIndirectRead : SyncScope{},
+            .after = kComputeWrite,
         },
         {
             .buffer = candidateArguments_.get(),
-            .before = resourceSyncScope(clusterInitialized_ ? ResourceState::IndirectArgument : ResourceState::Undefined, PipelineStageBits::AllCommands),
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .before = clusterInitialized_ ? kIndirectRead : SyncScope{},
+            .after = kComputeWrite,
         }};
     if (auto commandResult = commands.synchronize({.buffers = {barriers, 3}}); !commandResult) { return commandResult; }
     if (auto commandResult = commands.bindExecution((clusterPipelines_[0])->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
     if (auto commandResult = commands.dispatch(1); !commandResult) { return commandResult; }
     const BufferBarrierDesc ready{
         .buffer = clusterBuffer_.get(),
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+        .before = kComputeWrite,
+        .after = kComputeRW,
     };
     if (auto commandResult = commands.synchronize({.buffers = {&ready, 1}}); !commandResult) { return commandResult; }
     return {};
@@ -307,16 +320,9 @@ Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, floa
 Result<> VisibilityHybridRasterizer::prepareClusterCandidates(CommandBuffer& commands)
 {
     const BufferBarrierDesc barriers[] = {
-        {
-            .buffer = clusterBuffer_.get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        },
-        {
-            .buffer = candidateArguments_.get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-        }};
+        {.buffer = clusterBuffer_.get(), .before = kComputeWrite, .after = kComputeRW},
+        {.buffer = candidateArguments_.get(), .before = kComputeWrite, .after = kIndirectRead},
+    };
     if (auto commandResult = commands.synchronize({.buffers = {barriers, 2}}); !commandResult) { return commandResult; }
     return {};
 }
@@ -334,21 +340,16 @@ Result<> VisibilityHybridRasterizer::prepareStreamClusterCandidates(CommandBuffe
             if (auto commandResult = commands.dispatch(1); !commandResult) { return commandResult; }
             if (auto commandResult = prepareClusterCandidates(commands); !commandResult) { return commandResult; }
         } else {
-            const Result<> result = (*candidateArguments_).slice({kCandidateBuildArgumentsOffset, 12}).and_then([&](const auto& bufferSlice) { return commands.dispatchIndirect(bufferSlice); });
+            const uint32_t argsOffset = phase == 1 ? kCandidateBuildArgumentsOffset : kCandidateScatterArgumentsOffset;
+            const Result<> result = (*candidateArguments_).slice({argsOffset, 12}).and_then(
+                [&](const auto& bufferSlice) { return commands.dispatchIndirect(bufferSlice); });
             if (!result) { return result; }
             const BufferBarrierDesc barriers[] = {
-                {
-                    .buffer = clusterBuffer_.get(),
-                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-                    .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-                },
-                {
-                    .buffer = candidateArguments_.get(),
-                    .before = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-                    .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-                }};
+                {.buffer = clusterBuffer_.get(), .before = kComputeWrite, .after = kComputeRW},
+                {.buffer = candidateArguments_.get(), .before = kIndirectRead, .after = kComputeWrite},
+            };
             // Prefix rewrites arguments after count. Scatter only publishes
-            // candidate slots, leaving arguments ready for classification.
+            // candidate slots, leaving arguments ready for culling/classification.
             if (auto commandResult = commands.synchronize({.buffers = {barriers, phase == 1 ? 2u : 1u}}); !commandResult) { return commandResult; }
         }
     }
@@ -364,20 +365,15 @@ Result<> VisibilityHybridRasterizer::cullStreamClusters(CommandBuffer& commands,
     const Result<> result = (*candidateArguments_).slice({12, 12}).and_then([&](const auto& bufferSlice) { return commands.dispatchIndirect(bufferSlice); });
     if (!result) { return result; }
     const BufferBarrierDesc barriers[] = {
-        {
-            .buffer = clusterBuffer_.get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        },
-        {
-            .buffer = candidateArguments_.get(),
-            .before = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        }};
+        {.buffer = clusterBuffer_.get(), .before = kComputeWrite, .after = kComputeRW},
+        {.buffer = candidateArguments_.get(), .before = kIndirectRead, .after = kComputeWrite},
+    };
     if (auto commandResult = commands.synchronize({.buffers = {barriers, 2}}); !commandResult) { return commandResult; }
     push.activeBuildPhase = 1;
     if (auto commandResult = commands.pushBindlessData(&push, sizeof(push)); !commandResult) { return commandResult; }
-    if (auto commandResult = commands.dispatch(1); !commandResult) { return commandResult; }
+    const Result<> finalizeResult = (*candidateArguments_).slice({kCullFinalizeArgumentsOffset, 12}).and_then(
+        [&](const auto& bufferSlice) { return commands.dispatchIndirect(bufferSlice); });
+    if (!finalizeResult) { return finalizeResult; }
     if (auto commandResult = prepareClusterCandidates(commands); !commandResult) { return commandResult; }
     return {};
 }
@@ -385,12 +381,12 @@ Result<> VisibilityHybridRasterizer::cullStreamClusters(CommandBuffer& commands,
 Result<> VisibilityHybridRasterizer::finishClusterBins(CommandBuffer& commands)
 {
     commands.beginDebugLabel({.name = "Hybrid raster: stable cluster bins"});
-    BufferBarrierDesc barrier{
+    const BufferBarrierDesc computeBarrier{
         .buffer = clusterBuffer_.get(),
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+        .before = kComputeWrite,
+        .after = kComputeRW,
     };
-    if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
+    if (auto commandResult = commands.synchronize({.buffers = {&computeBarrier, 1}}); !commandResult) { return commandResult; }
     if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
     const uint32_t blocks = (push_.inputClusterCount + 127u) / 128u;
     for (size_t i = 1; i < clusterPipelines_.size(); ++i) {
@@ -401,29 +397,38 @@ Result<> VisibilityHybridRasterizer::finishClusterBins(CommandBuffer& commands)
             if (!result) { commands.endDebugLabel(); return result; }
         }
         else if (blocks != 0) { if (auto commandResult = commands.dispatch(std::min(blocks, kDispatchWidth), (blocks + kDispatchWidth - 1u) / kDispatchWidth); !commandResult) { return commandResult; } }
-        if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
+        if (i + 1 < clusterPipelines_.size()) {
+            if (auto commandResult = commands.synchronize({.buffers = {&computeBarrier, 1}}); !commandResult) { return commandResult; }
+        }
     }
+    // Coalesce final cluster/argument transitions (and Late pre-clear barriers)
+    // into one narrow barrier instead of three sequential AllCommands drains.
+    std::array<BufferBarrierDesc, 5> finalBarriers{};
+    uint32_t finalCount = 0;
     // Overflow HW raster publishes early-phase retry masks in this buffer.
-    barrier.after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead | AccessBits::ShaderWrite};
-    if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
-    barrier = {
-        .buffer = clusterArguments_.get(),
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-    };
-    if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
+    finalBarriers[finalCount++] = {.buffer = clusterBuffer_.get(), .before = kComputeWrite, .after = kRasterClusterRW};
+    finalBarriers[finalCount++] = {.buffer = clusterArguments_.get(), .before = kComputeWrite, .after = kIndirectRead};
     if (!compactCandidates_) {
-        barrier = {
-            .buffer = candidateArguments_.get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-        };
-        if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
+        finalBarriers[finalCount++] = {.buffer = candidateArguments_.get(), .before = kComputeWrite, .after = kIndirectRead};
     }
+    if (push_.skipEmptyLateRaster != 0u) {
+        finalBarriers[finalCount++] = {
+            .buffer = buffers_[0].get(),
+            .before = initialized_ ? kRasterClusterRW : SyncScope{},
+            .after = kComputeWrite,
+        };
+        finalBarriers[finalCount++] = {
+            .buffer = buffers_[1].get(),
+            .before = initialized_ ? SyncScope{PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite} : SyncScope{},
+            .after = kComputeWrite,
+        };
+    }
+    if (auto commandResult = commands.synchronize({.buffers = {finalBarriers.data(), finalCount}}); !commandResult) { return commandResult; }
     clusterInitialized_ = true;
     commands.endDebugLabel();
     // The current phase's final SW bin controls both clear and merge, including overflow fallback.
-    return push_.skipEmptyLateRaster ? clearSoftwareBuffers(commands) : Result<>{};
+    return push_.skipEmptyLateRaster ? clearSoftwareBuffers(commands, false) : Result<>{};
 }
 
 } // namespace metallic::render

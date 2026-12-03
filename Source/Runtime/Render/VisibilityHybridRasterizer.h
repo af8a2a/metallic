@@ -40,6 +40,9 @@ public:
     static constexpr uint32_t kDispatchWidth = 65535;
     static constexpr uint32_t kSoftwareBin = 4;
     static constexpr uint32_t kCandidateBuildArgumentsOffset = 24;
+    static constexpr uint32_t kCandidateScatterArgumentsOffset = 36;
+    static constexpr uint32_t kCullFinalizeArgumentsOffset = 48;
+    static constexpr uint32_t kLateHzbArgumentsOffset = (5 * 3 + 3 + 4) * sizeof(uint32_t);
     Buffer& queueBuffer() const { return *buffers_[0]; }
     Buffer& pixelBuffer() const { return *buffers_[1]; }
     uint32_t width() const { return push_.width; }
@@ -47,7 +50,7 @@ public:
     static constexpr uint32_t pipelineUserPushDataSize() { return sizeof(Push); }
 
 private:
-    Result<> clearSoftwareBuffers(CommandBuffer& commands);
+    Result<> clearSoftwareBuffers(CommandBuffer& commands, bool emitPreBarrier = true);
     [[nodiscard]] Result<> prepareClusterCandidates(CommandBuffer& commands);
     struct Push {
         uint32_t queueBuffer = 0;
