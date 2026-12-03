@@ -8,6 +8,7 @@
 
 namespace metallic::render {
 using CloudViewFloat2 = std::array<float, 2>;
+using CloudViewFloat4 = std::array<float, 4>;
 using CloudViewUInt2 = std::array<uint32_t, 2>;
 using CloudViewUInt = uint32_t;
 using CloudViewColorIn = ShaderSampledImage;
@@ -20,12 +21,16 @@ using CloudViewCountIn = ShaderSampledImage;
 using CloudViewCountOut = ShaderStorageImage;
 using CloudViewAtmosphere = ShaderBuffer;
 using CloudViewBuffer = ShaderBuffer;
+using CloudViewVoxelIn = ShaderSampledImage;
+using CloudViewVoxelOut = ShaderStorageImage;
+using CloudViewSampler = GPUSamplerHandle;
 #else
 import ShaderCore;
 import AtmosphereTypes;
 using Metallic;
 namespace Metallic {
 typealias CloudViewFloat2 = float2;
+typealias CloudViewFloat4 = float4;
 typealias CloudViewUInt2 = uint2;
 typealias CloudViewUInt = uint;
 typealias CloudViewColorIn = ResourceHandle<Texture2D<float4>>;
@@ -38,6 +43,9 @@ typealias CloudViewCountIn = ResourceHandle<Texture2D<uint>>;
 typealias CloudViewCountOut = ResourceHandle<RWTexture2D<uint>>;
 typealias CloudViewAtmosphere = ResourceHandle<StructuredBuffer<GPUAtmosphereParameters>>;
 typealias CloudViewBuffer = ResourceHandle<ByteAddressBuffer>;
+typealias CloudViewVoxelIn = ResourceHandle<Texture3D<float2>>;
+typealias CloudViewVoxelOut = ResourceHandle<RWTexture3D<float2>>;
+typealias CloudViewSampler = SamplerHandle;
 #endif
 
 struct VolumetricCloudViewParams {
@@ -67,11 +75,18 @@ struct VolumetricCloudViewParams {
     CloudViewCountOut writeStaticSampleCount;
     CloudViewUInt staticSamplePhase;
     CloudViewUInt skySpatialFilter;
+    CloudViewUInt2 farShadowGridPadding; // Align the grid vectors to a 16-byte boundary.
+    CloudViewFloat4 farShadowGridMinKm, farShadowGridInvExtentKm;
+    CloudViewVoxelIn farShadowCache;
+    CloudViewVoxelOut writeFarShadowCache;
+    CloudViewSampler farShadowSampler;
+    CloudViewUInt farShadowPadding;
 };
 
 #ifdef __cplusplus
 inline constexpr uint32_t kCloudStaticSampleCount = 4;
-inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c4400000006ull;
+inline constexpr uint32_t kCloudFarShadowWidth = 256, kCloudFarShadowHeight = 32;
+inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c4400000007ull;
 static_assert(offsetof(VolumetricCloudViewParams, sceneColor) == 88);
 static_assert(offsetof(VolumetricCloudViewParams, cloudDepth) == 136);
 static_assert(offsetof(VolumetricCloudViewParams, previousCamera) == 144);
@@ -83,8 +98,12 @@ static_assert(offsetof(VolumetricCloudViewParams, shadowViewRaySampleMaxCount) =
 static_assert(offsetof(VolumetricCloudViewParams, previousStaticSampleCount) == 296);
 static_assert(offsetof(VolumetricCloudViewParams, staticSamplePhase) == 304);
 static_assert(offsetof(VolumetricCloudViewParams, skySpatialFilter) == 308);
-static_assert(sizeof(VolumetricCloudViewParams) == 320);
+static_assert(offsetof(VolumetricCloudViewParams, farShadowGridMinKm) == 320);
+static_assert(offsetof(VolumetricCloudViewParams, farShadowCache) == 352);
+static_assert(offsetof(VolumetricCloudViewParams, farShadowSampler) == 360);
+static_assert(sizeof(VolumetricCloudViewParams) == 368);
 #else
 static const uint kCloudStaticSampleCount = 4u;
+static const uint kCloudFarShadowWidth = 256u, kCloudFarShadowHeight = 32u;
 #endif
 } // namespace metallic::render (C++) / Metallic (Slang)

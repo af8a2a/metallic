@@ -1,12 +1,15 @@
 #include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/Environment/VolumetricCloudViewParameters.h"
+#include "Runtime/Render/GAPI/CommandSubmission.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+
+#include <bit>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -15,6 +18,7 @@ using Access = RenderGraphResourceAccess;
 using StageUse = RenderGraphStageUse;
 constexpr char kStaticCount[] = "cloudStaticSampleCount";
 constexpr char kPreviousStaticCount[] = "previousCloudStaticSampleCount";
+constexpr char kFarShadowVoxels[] = "farShadowVoxels";
 
 // Each traced quantity has a quarter-resolution producer and a half-resolution history.
 struct CloudChannel {
@@ -48,11 +52,36 @@ struct CloudHistoryContent {
     uint32_t viewIndex, viewGeneration, cutSerial, width, height, skyVisible;
     float invDistanceToSampleCountMax;
     uint32_t viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
+    bool cachedFarShadow;
     environment::WeatherState weather;
     std::array<environment::CelestialLight, environment::kCelestialLightCount> authoredLights;
     environment::EnvironmentTimeState authoredTime;
     environment::AstronomyState astronomy;
     bool operator==(const CloudHistoryContent&) const = default;
+};
+
+struct CloudFarShadowContent {
+    uint64_t scene;
+    std::array<double, 3> planetCenter;
+    float bottomRadiusKm, extinctionPerKm;
+    CloudViewFloat4 gridMinKm, gridInvExtentKm, layer, shape, detail;
+    std::array<uint32_t, 4> advection; // The seed is packed into the last float's bits.
+    std::array<float, 3> sunDirection, moonDirection;
+    uint32_t sampleCount;
+    bool operator==(const CloudFarShadowContent&) const = default;
+};
+
+struct CloudFarShadowGrid {
+    std::unique_ptr<Texture> texture;
+    std::unique_ptr<TextureView> view;
+    std::shared_ptr<SubmissionTransaction> build;
+    CloudFarShadowContent content{};
+};
+
+struct CloudViewStages {
+    std::vector<RenderGraphStage> stages;
+    std::vector<RenderGraphTextureImport> imports;
+    std::optional<CloudFarShadowContent> newFarShadow;
 };
 
 class VolumetricCloudViewPass final : public ComputePass {
@@ -67,7 +96,10 @@ public:
     {
         auto setting = runtimeBoolSetting("temporalReconstruction", "Temporal cloud reconstruction", true, true);
         setting.rebuildGraph = true;
+        auto shadowCache = runtimeBoolSetting("farShadowVoxelCache", "Cache distant cloud self-shadow", false, true);
+        shadowCache.rebuildGraph = true;
         return {std::move(setting),
+            std::move(shadowCache),
             runtimeBoolSetting("staticAccumulation", "Static sky cloud accumulation", false, true),
             runtimeBoolSetting("skySpatialFilter", "Sky cloud reconstruction filter", false, true),
             runtimeIntSetting("viewRaySampleMaxCount", "Maximum view ray samples", kDefaultViewRaySamples, 2, kMaxViewRaySamples, true),
@@ -167,6 +199,11 @@ public:
             log = "VolumetricCloudViewPass skySpatialFilter must be a boolean";
             return makeError(Error::InvalidArgument);
         }
+        const auto shadowCache = properties().find("farShadowVoxelCache");
+        if (shadowCache != properties().end() && !shadowCache->is_boolean()) {
+            log = "VolumetricCloudViewPass farShadowVoxelCache must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
         const auto distance = properties().find("distanceToSampleMaxCountKm");
         if (distance != properties().end() && (!distance->is_number() || !std::isfinite(distance->get<float>()) ||
             distance->get<float>() < 0.0f)) {
@@ -191,6 +228,10 @@ public:
             if (!(result = compileKernel("cloudReconstructMain", reconstruct_))) { return result; }
             if (!(result = compileKernel("cloudComposeMain", compose_))) { return result; }
         }
+        if (farShadowCacheEnabled()) {
+            if (!(result = compileKernel("cloudFarShadowCacheMain", farShadowKernel_))) { return result; }
+        }
+        farShadowGrid_ = {};
         auto noise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Scalar, log);
         if (!noise) { return makeError(noise.error()); }
         blueNoise_ = std::move(*noise);
@@ -200,7 +241,9 @@ public:
 
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
-        return temporalEnabled() && kernel_.valid() && !trace_.valid() ? compile(context, log) : Result<>{};
+        const bool missingTrace = temporalEnabled() && !trace_.valid();
+        const bool missingCache = farShadowCacheEnabled() && !farShadowKernel_.valid();
+        return kernel_.valid() && (missingTrace || missingCache) ? compile(context, log) : Result<>{};
     }
 
     Result<> execute(RenderGraphExecutionContext& context) override
@@ -235,6 +278,7 @@ public:
         p.scattering = writer.storageImageHandle(context.outputTexture("scattering").view());
         p.transmittance = writer.storageImageHandle(context.outputTexture("transmittance").view());
         p.cloudDepth = writer.storageImageHandle(context.outputTexture("cloudDepth").view());
+        CloudViewStages work;
         const auto* set = context.resources<EnvironmentResourceSet>();
         if (set) {
             std::string log;
@@ -248,6 +292,9 @@ public:
             p.depth = writer.sampledImageHandle(context.inputTexture("depth").view());
             const auto& lighting = set->lighting;
             p.atmosphereParameters = writer.buffer(lighting.atmosphereParametersBuffer);
+            if (farShadowCacheEnabled() && p.shadowViewRaySampleMaxCount > 2u) {
+                if (auto r = prepareFarShadow(context, *set->atmosphereParameters, raster, p, writer, work); !r) { return r; }
+            }
             p.transmittanceLut = writer.sampledImageHandle(lighting.transmittanceView);
             p.multiScatteringLut = writer.sampledImageHandle(lighting.multiScatteringView);
             p.skyVisible = lighting.settings.visible;
@@ -266,29 +313,40 @@ public:
             }
         }
         if (set && temporalEnabled() && p.camera.upProjection[3] == 0.0f) {
-            return executeTemporal(context, raster, p, writer);
+            return executeTemporal(context, raster, p, writer, work);
         }
         lastContent_.reset();
         auto packet = writer.encode(p, kVolumetricCloudViewABI);
         if (!packet) { return makeError(packet.error()); }
         auto& kernel = set ? kernel_ : clearKernel_;
-        if (auto result = kernel.dispatch(commands, *packet, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u); !result) {
-            return result;
+        const auto trace = [&](CommandBuffer& cmd) {
+            return kernel.dispatch(cmd, *packet, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
+        };
+        std::vector<StageUse> fullUses;
+        if (p.farShadowCache.index != UINT32_MAX) {
+            fullUses = {{"sceneColor", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead},
+                {"color", Access::TextureStorageWrite}, {"scattering", Access::TextureStorageWrite},
+                {"transmittance", Access::TextureStorageWrite}, {"cloudDepth", Access::TextureStorageWrite},
+                {kFarShadowVoxels, Access::TextureSampleRead}};
+            if (context.inputBuffer("cameraAerial").valid()) { fullUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
+            if (context.inputBuffer("worldShadowFaces").valid()) { fullUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
+            work.stages.push_back({"Cloud full-resolution trace", fullUses, trace});
+        } else if (auto r = trace(commands); !r) {
+            return r;
         }
+        std::array<StageUse, kCloudChannels.size()> clearUses;
         if (temporalEnabled()) {
             // The diagnostic trace outputs are public even for an empty or orthographic view.
-            std::array<StageUse, kCloudChannels.size()> uses;
-            for (size_t i = 0; i < kCloudChannels.size(); ++i) { uses[i] = {kCloudChannels[i].trace, Access::TextureTransferWrite}; }
-            RenderGraphStage clear{"Clear cloud trace", uses, [&](CommandBuffer& cmd) -> Result<> {
+            for (size_t i = 0; i < kCloudChannels.size(); ++i) { clearUses[i] = {kCloudChannels[i].trace, Access::TextureTransferWrite}; }
+            work.stages.push_back({"Clear cloud trace", clearUses, [&](CommandBuffer& cmd) -> Result<> {
                 for (const auto& channel : kCloudChannels) {
                     if (auto r = cmd.clearColorTexture(*context.outputTexture(channel.trace).texture(),
                         TextureLayout::TransferDestination, channel.clear); !r) { return r; }
                 }
                 return {};
-            }};
-            return context.executeStages({&clear, 1});
+            }});
         }
-        return {};
+        return work.stages.empty() ? Result<>{} : recordStages(context, work);
     }
 
 private:
@@ -317,12 +375,23 @@ private:
         return value == properties().end() || *value == true;
     }
 
+    bool farShadowCacheEnabled() const
+    {
+        const auto it = properties().find("farShadowVoxelCache");
+        return it != properties().end() && *it == true;
+    }
+
     Result<> executeTemporal(RenderGraphExecutionContext& context, const VisibilityBufferFrameInfo& raster,
-        CloudParams& p, ParameterWriter& writer);
+        CloudParams& p, ParameterWriter& writer, CloudViewStages& work);
+    Result<> prepareFarShadow(RenderGraphExecutionContext& context, const GPUAtmosphereParameters& atmosphere,
+        const VisibilityBufferFrameInfo& raster, CloudParams& p, ParameterWriter& writer, CloudViewStages& work);
+    Result<> recordStages(RenderGraphExecutionContext& context, const CloudViewStages& work);
 
     Device* device_ = nullptr;
     ComputeKernel kernel_, clearKernel_;
     ComputeKernel trace_, reconstruct_, compose_;
+    ComputeKernel farShadowKernel_;
+    CloudFarShadowGrid farShadowGrid_;
     std::unique_ptr<TextureView> blueNoise_;
     HistoryResourceManager history_;
     std::optional<CloudHistoryContent> lastContent_;
@@ -332,8 +401,86 @@ private:
     uint32_t staticFrameId_ = 0;
 };
 
+Result<> VolumetricCloudViewPass::prepareFarShadow(RenderGraphExecutionContext& context,
+    const GPUAtmosphereParameters& a, const VisibilityBufferFrameInfo& raster, CloudParams& p, ParameterWriter& writer,
+    CloudViewStages& work)
+{
+    const auto activeDirection = [](const AtmosphereFloat4& direction, const AtmosphereFloat4& irradiance) {
+        return irradiance[3] > 0.0f && (irradiance[0] > 0.0f || irradiance[1] > 0.0f || irradiance[2] > 0.0f)
+            ? std::array{direction[0], direction[1], direction[2]} : std::array<float, 3>{};
+    };
+    const auto sun = activeDirection(a.sunDirectionRadius, a.sunIrradianceEnabled);
+    const auto moon = activeDirection(a.moonDirectionRadius, a.moonIrradianceEnabled);
+    if (sun == std::array<float, 3>{} && moon == std::array<float, 3>{}) { return {}; }
+
+    const auto environment = resolveWorldEnvironment(context.runtimeScene(), context.world());
+    const auto& center = environment.atmosphere.planetCenter;
+    const double radius = std::hypot(raster.eye[0] - center[0], raster.eye[1] - center[1], raster.eye[2] - center[2]);
+    if (radius == 0.0) { return {}; } // No local cloud shell direction at the planet centre.
+    constexpr double widthKm = 64.0;
+    const double middleRadiusKm = a.observerPlanetBottom[3] + 0.5 * (double(a.cloudLayer[0]) + a.cloudLayer[1]);
+    const double shellMidYKm = center[1] * 0.001 + (raster.eye[1] - center[1]) / radius * middleRadiusKm;
+    // Pad for the drop in shell height across the box and the half-texel sampling border.
+    const double curvatureKm = 0.25 * widthKm * widthKm / middleRadiusKm;
+    const double heightKm = (a.cloudLayer[1] - a.cloudLayer[0] + 2.0 * curvatureKm) *
+        kCloudFarShadowHeight / (kCloudFarShadowHeight - 2u);
+    const auto lowerEdge = [](double middle, double span, uint32_t cells) {
+        const double cell = span / cells;
+        return static_cast<float>(std::round(middle / cell) * cell - 0.5 * span);
+    };
+    p.farShadowGridMinKm = {lowerEdge(0.001 * raster.eye[0], widthKm, kCloudFarShadowWidth),
+        lowerEdge(shellMidYKm, heightKm, kCloudFarShadowHeight),
+        lowerEdge(0.001 * raster.eye[2], widthKm, kCloudFarShadowWidth), 0.0f};
+    p.farShadowGridInvExtentKm = {1.0f / float(widthKm), float(1.0 / heightKm), 1.0f / float(widthKm), 0.0f};
+    const CloudFarShadowContent content{raster.sceneIdentity, center, a.observerPlanetBottom[3], a.cloudOptics[0],
+        p.farShadowGridMinKm, p.farShadowGridInvExtentKm, a.cloudLayer, a.cloudShapeTransform, a.cloudDetailSampling,
+        std::bit_cast<std::array<uint32_t, 4>>(a.cloudAdvection), sun, moon, p.shadowViewRaySampleMaxCount};
+
+    // Only an accepted build has a known ShaderRead layout. A pending command retains
+    // its own allocation if a second recording starts or the first one is cancelled.
+    const bool accepted = farShadowGrid_.build && farShadowGrid_.build->resolved() && !farShadowGrid_.build->cancelled();
+    if (!accepted) {
+        auto texture = device_->createTexture({.type = TextureType::Texture3D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage, .format = Format::RG16Sfloat,
+            .width = kCloudFarShadowWidth, .height = kCloudFarShadowHeight, .depth = kCloudFarShadowWidth});
+        if (!texture) { return makeError(texture.error()); }
+        auto view = device_->createTextureView(**texture, {});
+        if (!view) { return makeError(view.error()); }
+        farShadowGrid_ = {.texture = std::move(*texture), .view = std::move(*view)};
+    }
+    work.imports.push_back({kFarShadowVoxels, farShadowGrid_.texture.get(), farShadowGrid_.view.get(),
+        accepted ? ResourceState::ShaderRead : ResourceState::Undefined, ResourceState::ShaderRead});
+    if (!accepted || farShadowGrid_.content != content) {
+        CloudParams buildParams = p;
+        buildParams.writeFarShadowCache = writer.storageImageHandle(farShadowGrid_.view.get());
+        auto packet = writer.encode(buildParams, kVolumetricCloudViewABI);
+        if (!packet) { return makeError(packet.error()); }
+        static constexpr StageUse writes[]{{kFarShadowVoxels, Access::TextureStorageWrite}};
+        work.stages.push_back({"Build cloud far-shadow voxels", writes, [this, packet = std::move(*packet)](CommandBuffer& commands) {
+            return farShadowKernel_.dispatch(commands, packet, kCloudFarShadowWidth / 8u,
+                kCloudFarShadowHeight / 4u, kCloudFarShadowWidth / 8u);
+        }});
+        work.newFarShadow = content;
+    }
+    p.farShadowCache = writer.sampledImageHandle(farShadowGrid_.view.get());
+    p.farShadowSampler = writer.samplerHandle({});
+    return {};
+}
+
+Result<> VolumetricCloudViewPass::recordStages(RenderGraphExecutionContext& context, const CloudViewStages& work)
+{
+    if (auto r = context.executeStages(work.stages, {}, work.imports); !r) { return r; }
+    if (work.newFarShadow) {
+        auto submission = std::make_shared<SubmissionTransaction>([] {}, [] {});
+        if (auto r = context.commandBuffer().addSubmissionTransaction(submission); !r) { return r; }
+        farShadowGrid_.content = *work.newFarShadow;
+        farShadowGrid_.build = std::move(submission);
+    }
+    return {};
+}
+
 Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& context, const VisibilityBufferFrameInfo& raster,
-    CloudParams& p, ParameterWriter& writer)
+    CloudParams& p, ParameterWriter& writer, CloudViewStages& work)
 {
     const auto environment = resolveWorldEnvironment(context.runtimeScene(), context.world());
     const auto* view = context.viewConstants();
@@ -345,6 +492,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         environment.atmosphereRevision, raster.rasterSettingsRevision, raster.lightGridViewIndex, raster.lightGridViewGeneration,
         view ? view->frame[3] : 0u, raster.width, raster.height, p.skyVisible, p.invDistanceToSampleCountMax,
         p.viewRaySampleMaxCount, p.shadowViewRaySampleMaxCount,
+        p.farShadowCache.index != UINT32_MAX,
         environment.weather, environment.authoredCelestial,
         environment.time, environment.astronomy};
     history_.beginFrame(context.frameIndex());
@@ -385,12 +533,12 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     p.previousCamera = valid ? previousCamera_ : p.camera;
     auto reconstruction = p, composite = p;
     composite.skySpatialFilter = properties().value("skySpatialFilter", false);
-    std::vector<RenderGraphTextureImport> imports;
     const auto import = [&](const char* name, const HistoryTextureRef& h) {
-        imports.push_back({name, h.texture, h.view, h.state, ResourceState::ShaderRead});
+        work.imports.push_back({name, h.texture, h.view, h.state, ResourceState::ShaderRead});
         return h.view;
     };
     std::vector<StageUse> traceUses{{"depth", Access::TextureSampleRead}};
+    if (p.farShadowCache.index != UINT32_MAX) { traceUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
     if (context.inputBuffer("cameraAerial").valid()) { traceUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
     if (context.inputBuffer("worldShadowFaces").valid()) { traceUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
     std::vector<StageUse> reconstructUses;
@@ -429,7 +577,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     auto composePacket = writer.encode(composite, kVolumetricCloudViewABI);
     if (!composePacket) { return makeError(composePacket.error()); }
     const auto& traceExtent = context.outputTexture("traceFar").desc();
-    const RenderGraphStage stages[]{
+    work.stages.insert(work.stages.end(), {
         {"Cloud quarter-resolution trace", traceUses, [&](CommandBuffer& cmd) {
             return trace_.dispatch(cmd, *tracePacket, (traceExtent.width + 7u) / 8u, (traceExtent.height + 7u) / 8u, 1u);
         }},
@@ -440,8 +588,8 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         {"Cloud full-resolution composite", composeUses, [&](CommandBuffer& cmd) {
             return compose_.dispatch(cmd, *composePacket, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
         }},
-    };
-    if (auto r = context.executeStages(stages, {}, imports); !r) { return r; }
+    });
+    if (auto r = recordStages(context, work); !r) { return r; }
     for (const auto& channel : kCloudChannels) {
         if (auto r = history_.publishTextureState(context.commandBuffer(), channel.current,
             HistorySlot::Current, ResourceState::ShaderRead, true); !r) { return r; }

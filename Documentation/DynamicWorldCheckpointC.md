@@ -200,6 +200,30 @@ orders use the material's scattering, extinction and phase controls of 0.666667,
 quadratically spaced segment midpoints. Each order integrates with its own
 extinction. Only order zero advances the view transmittance.
 
+CloudView's **Cache distant cloud self-shadow** setting (`farShadowVoxelCache`)
+keeps the first two light samples at each shading point and looks up the
+remaining optical depth in a 3D texture. This follows the near/far split in
+[Nubis³, Voxel Clouds / Lighting](https://d3d3g8mu99pzk9.cloudfront.net/AndrewSchneider/Nubis%20Cubed.pdf#page=129).
+The split follows the current sample budget. With ten samples the near segment
+ends at 600 m, and the cached integral extends from there to 15 km using the
+same midpoints, step lengths and material mips as the direct march.
+
+The grid covers 64 km horizontally at 256 × 256 cells, with 32 vertical
+cells spanning the cloud layer around the observer. Its two RG16F channels
+hold the Sun and Moon optical depths (8 MiB total). A lookup at the original
+shading point supplies the tail for that point. CloudView adds the near and
+far optical depths before computing the three scattering orders. The outer
+voxel transitions to direct integration. Rays outside the interpolation
+domain, tails crossing the 500 m camera fade and two-sample budgets use
+direct integration throughout.
+
+CloudView builds the volume in its own compute dispatch. A snapped grid
+can serve subsequent views while the density field, active light directions
+and shadow budget stay fixed. Nubis³ spreads lighting-grid updates over eight
+frames. Here a change to the grid origin, cloud advection, light direction or
+other density inputs rebuilds the entire grid before the same frame samples it.
+The profiler shows this cost under **Build cloud far-shadow voxels** inside CloudView.
+
 The [cloud lighting LUT](../Shaders/Features/Environment/CloudLightingLut.slang)
 stores the distant sky luminance and the ground-level illuminance of the Sun
 and Moon in three RGBA32F texels. The sky calculation integrates the gas at
@@ -351,7 +375,8 @@ that flag over its whole footprint. A tall layer or grazing Sun can therefore
 use the full analytic ray for the affected receivers. Surfaces, fog and
 single-scattered atmospheric light sample the atlas at their own world
 positions. Out-of-projection and unscheduled receivers also use analytic
-cloud transmittance. The cloud material retains its ray-marched self-shadow.
+cloud transmittance. CloudView evaluates the cloud's internal self-shadow
+using its own direct or voxel-assisted light march.
 The shadow atlas is rebuilt with the immutable atmosphere publication. Its
 integration uses the existing Metallic 48/12 light budgets and the UE
 single-frame spatial filter.

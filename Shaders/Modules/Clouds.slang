@@ -45,10 +45,10 @@ public bool cloudMaterialContainsHeight(float h)
     return abs(h - 0.5f) <= 0.48f;
 }
 
-public float cloudMaterialExtinction(GPUAtmosphereParameters p, float4 conservative, float3 cameraRelativeKm)
+public float cloudMaterialExtinction(GPUAtmosphereParameters p, float4 conservative, float cameraDistanceKm)
 {
     float extinctionPerMetre = p.cloudOptics.x * 0.001f;
-    return simpleCloudExtinction(conservative, extinctionPerMetre * p.cloudLayer.w, length(cameraRelativeKm));
+    return simpleCloudExtinction(conservative, extinctionPerMetre * p.cloudLayer.w, cameraDistanceKm);
 }
 
 // Called within an active cloud layer, where extinction and the shape textures are valid.
@@ -58,7 +58,7 @@ public float cloudExtinctionPerMeter(GPUAtmosphereParameters p, float3 planetPos
     if (!cloudMaterialContainsHeight(h)) { return 0.0f; }
     float3 cameraRelativeKm = planetPositionKm - p.observerPlanetBottom.xyz;
     float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h, sampleSpanKm);
-    return cloudMaterialExtinction(p, conservative, cameraRelativeKm);
+    return cloudMaterialExtinction(p, conservative, length(cameraRelativeKm));
 }
 
 public float density(GPUAtmosphereParameters p, float3 planetPositionKm, float sampleSpanKm = 0.0f)

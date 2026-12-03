@@ -5,6 +5,7 @@ import ParameterRoot;
 import Atmosphere;
 import AtmosphereVirtualShadowMap;
 import Clouds;
+import SimpleVolumetricCloud;
 import CloudLightEnvironment;
 import VolumetricCloudLighting;
 import VolumetricCloudViewTrace;
@@ -16,18 +17,19 @@ using Metallic.Clouds;
 using Metallic.Lumen;
 
 #include "../../../Source/Runtime/Render/Environment/VolumetricCloudViewParameters.h"
+__include "VolumetricCloudViewFarShadow.slang";
 __include "VolumetricCloudViewTemporal.slang";
 
 // Reference: UE 5.7.4 NvRTX VolumetricCloud.usf, DistanceFromCloudLayerEntryPoint.
 static const float kStopTracingTransmittance = 0.005f;
 
-float3 cloudDirectTransmittance(GPUAtmosphereParameters a, float3 positionKm, float3 lightDir,
-    float3 illuminance, DirectionalAtmosphereShadow shadow, float tKm, uint sampleCount)
+float3 cloudDirectTransmittance(VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 positionKm,
+    float3 lightDir, uint lightIndex, float3 illuminance, DirectionalAtmosphereShadow shadow, float tKm)
 {
     if (all(illuminance <= 0.0f)) { return 0.0f; }
     float opaqueShadow = shadow.visibility(tKm);
     if (opaqueShadow == 0.0f) { return 0.0f; }
-    return opaqueShadow * cloudShadowTransmittanceOrders(a, positionKm, lightDir, sampleCount);
+    return opaqueShadow * cloudViewShadowTransmittance(p, a, positionKm, lightDir, lightIndex);
 }
 
 CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 originKm,
@@ -64,8 +66,8 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
         float3 positionKm = originKm + direction * tKm;
         float extinction = density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
         if (extinction > 0.0f) {
-            float3 sunT = cloudDirectTransmittance(a, positionKm, a.sunDirectionRadius.xyz, sunIlluminance, sunShadow, tKm, p.shadowViewRaySampleMaxCount);
-            float3 moonT = cloudDirectTransmittance(a, positionKm, a.moonDirectionRadius.xyz, moonIlluminance, moonShadow, tKm, p.shadowViewRaySampleMaxCount);
+            float3 sunT = cloudDirectTransmittance(p, a, positionKm, a.sunDirectionRadius.xyz, 0u, sunIlluminance, sunShadow, tKm);
+            float3 moonT = cloudDirectTransmittance(p, a, positionKm, a.moonDirectionRadius.xyz, 1u, moonIlluminance, moonShadow, tKm);
             float3 scatteringOrders = cloudScatteringOrders(a.cloudOptics.y, extinction);
             float3 extinctionOrders = cloudExtinctionOrders(extinction);
             [unroll]

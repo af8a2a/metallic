@@ -35,6 +35,8 @@ Metallic 的 **Ancient Rift Valley 4x4 + VSM** 样例使用完整 16 区、两�
 
 积云主体和细节可在 **Runtime Settings → CloudView → Scene cloud settings** 中独立调整。将 **Cloud detail erosion** 设为 0 可查看主体，再升高数值观察云缘侵蚀。**Cloud detail period (km)** 控制细节的世界尺度，**Horizontal cloud pattern size (km)** 控制整片云场的布局。
 
+样例默认使用逐点自阴影追踪。在 **Runtime Settings → CloudView** 开启 **Cache distant cloud self-shadow** 可对比体素缓存的效果。按默认 10 个自阴影采样计算，开启后前 2 个直接计算，后 8 个从光照体素读取。天气和光向固定时可跨帧复用，首次构建及更新耗时可在 Profiler 的 **Build cloud far-shadow voxels** 中查看。
+
 **MetallicPCGWorld** 启动此日光样例，并默认启用太阳镜头光晕。将视口朝向太阳，在 **Runtime Settings → SunLensFlare** 调节强度、散焦尺寸和亮度阈值。地形遮挡太阳盘时会抑制鬼影，体积云会按自身透射率减弱鬼影。[光晕配置](../../../Documentation/PhysicalLighting.md#solar-lens-flare)
 
 在已配置的 `build-dev` 构建目录生成样例，再从 **Open Render Graph Editor → Graph Editor Settings → Built-in Sample** 选择 **GPUDrivenSample / Ancient Rift Valley 4x4 Daylight**。

@@ -28,7 +28,7 @@ void store(uint index, float3 value)
 void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
 {
     if (any(id != 0u)) { return; }
-    for (uint index = 0u; index < 69u; ++index) { store(index, float3(0.0)); }
+    for (uint index = 0u; index < 72u; ++index) { store(index, float3(0.0)); }
     GPUAtmosphereParameters p = loadParameters(gProbe.resources.parameters);
     let trans = resolveUniform(gProbe.resources.transmittance);
     let multi = resolveUniform(gProbe.resources.multiScattering);
@@ -266,6 +266,13 @@ void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
         GPUAtmosphereParameters thin = shape;
         thin.cloudOptics.x = 0.8f;
         store(59, Metallic.Clouds::cloudShadowTransmittanceOrders(thin, a, -up, 10u));
+        // Both ends of this horizontal light ray contain extinction, beyond the camera fade.
+        float3 lightDir = float3(1, 0, 0);
+        float farTau = Metallic.Clouds::cloudShadowFarOpticalDepth(thin, a, lightDir, 10u);
+        store(69, Metallic.Clouds::cloudShadowTransmittanceOrders(thin, a, lightDir, 10u));
+        store(70, Metallic.Clouds::cloudShadowNearTransmittanceOrders(thin, a, lightDir, 10u, farTau));
+        store(71, float3(farTau, Metallic.Clouds::cloudShadowNearTransmittanceOrders(thin, a, lightDir, 10u, 0.0f).x,
+            Metallic.Clouds::cloudShadowFarOpticalDepth(thin, a, lightDir, 2u)));
         // Hold the world-space material sample still while moving the camera to 250 m and 0 m.
         shape.observerPlanetBottom.xyz = a - float3(0.25, 0, 0);
         shape.observerWorldTop.xyz = float3(-13250, 3000, 16000);

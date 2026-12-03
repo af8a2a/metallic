@@ -1366,6 +1366,7 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
     set->mediumShared = mediumShared;
     set->producedThisFrame = !cacheHit || sameFramePendingHit;
     set->lighting = std::move(resolved);
+    set->atmosphereParameters = &publication->parameters;
     set->sunDirectionRadius = publication->parameters.sunDirectionRadius;
     set->producerCompletion = publication->committed ? publication->completion : GPUCompletionPoint{};
     set->producerDedupKey = (!cacheHit || sameFramePendingHit) ? publication->producerDedupKey : 0;

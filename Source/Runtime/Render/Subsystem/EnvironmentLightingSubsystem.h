@@ -20,6 +20,7 @@
 namespace metallic::render {
 
 class AtmospherePrecomputeKernels;
+struct GPUAtmosphereParameters;
 
 enum class EnvironmentLightingStatus : uint8_t {
     Uninitialized,
@@ -92,6 +93,8 @@ struct EnvironmentResourceSet {
     bool producedThisFrame = false;
     bool celestialNeedsHostBarrier = false;
     EnvironmentLightingSnapshot lighting;
+    // The physical publication retained by lighting owns this immutable CPU copy.
+    const GPUAtmosphereParameters* atmosphereParameters = nullptr;
     std::array<float, 4> sunDirectionRadius{};
     CelestialLightingResources celestial;
     GPUCelestialLightRecords celestialRecords{};

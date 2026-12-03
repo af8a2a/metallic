@@ -15,7 +15,7 @@
 namespace metallic::tests {
 namespace {
 
-using CloudReadback = std::array<std::array<float, 4>, 69>;
+using CloudReadback = std::array<std::array<float, 4>, 72>;
 struct alignas(16) CloudsProbeParams {
     render::AtmospherePrecomputeParams resources;
     render::GPUBufferSpan inputAerial;
@@ -186,6 +186,11 @@ public:
         if (!(shadowT > 0.0f && shadowT < 0.9999f) ||
             !cloudClose(denseValues[59], {shadowT, std::pow(shadowT, 0.25f), std::pow(shadowT, 0.015625f), 1})) {
             return RHITestResult::fail("Cloud self-shadow extinction disagrees across the three scattering orders");
+        }
+        const auto& split = denseValues[71];
+        if (!cloudClose(denseValues[69], denseValues[70], 1e-5f, 1e-5f) ||
+            !(split[0] > 0.0f && split[1] < 1.0f && split[1] > denseValues[70][0] && split[2] == 0.0f)) {
+            return RHITestResult::fail("The first two self-shadow segments and the far optical depth did not reconstruct the full integral");
         }
         if (dense->transmittanceView() != clear->transmittanceView() || dense->multiScatteringView() != clear->multiScatteringView() ||
             !cloudClose(denseValues[27], clearValues[27], 0.0f, 0.0f) || !cloudClose(denseValues[28], clearValues[28], 0.0f, 0.0f)) {

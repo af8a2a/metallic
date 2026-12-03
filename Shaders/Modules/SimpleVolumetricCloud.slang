@@ -5,6 +5,8 @@ import ShaderCore;
 
 namespace Metallic.Clouds
 {
+public static const float kCloudCameraFadeKm = 0.5f;
+
 // Nubis Cubed, Sampling Density: mix the two billow bands over the dimensional
 // profile, then remap the remaining density above the erosion threshold.
 float erodeCloudBillows(Texture3D<float4> volume, SamplerState samplerState,
@@ -65,7 +67,7 @@ public float simpleCloudExtinction(float4 conservative, float globalDensityPerMe
 {
     // SubsurfaceColor / Extinction. The caller applies If_1's layer-height test.
     float weightedProfile = conservative.y * (conservative.z + conservative.w);
-    float cameraFade = saturate(cameraDistanceKm * 2.0f);
+    float cameraFade = saturate(cameraDistanceKm * (1.0f / kCloudCameraFadeKm));
     return saturate((weightedProfile * globalDensityPerMetre) * cameraFade);
 }
 } // namespace Metallic.Clouds

@@ -3,6 +3,7 @@ module VolumetricCloudLighting;
 
 import AtmosphereTypes;
 import Clouds;
+import SimpleVolumetricCloud;
 
 namespace Metallic.Clouds
 {
@@ -54,33 +55,65 @@ public float3 cloudExtinctionOrders(float extinctionPerMeter)
     return cloudCoefficientOrders(extinctionPerMeter, 0.25f);
 }
 
-public float3 cloudShadowTransmittanceOrders(GPUAtmosphereParameters p, float3 positionKm, float3 lightDir,
-    uint sampleCount)
+public static const float kCloudShadowLengthKm = 15.0f;
+public static const uint kCloudNearShadowTaps = 2u;
+
+// Integrate a [firstTap, endTap) subset of the original quadratically spaced
+// ray. Both halves retain the midpoints and weights of the full sample budget.
+float cloudShadowOpticalDepthRange(GPUAtmosphereParameters p, float3 positionKm, float3 lightDir,
+    uint sampleCount, uint firstTap, uint endTap, bool unfaded, out bool leftLayer)
 {
     // VolumetricCloud.usf, MATERIAL_VOLUMETRIC_ADVANCED_RAYMARCH_VOLUME_SHADOW.
-    const float shadowLengthKm = 15.0f;
     float invShadowStepCount = 1.0f / float(sampleCount);
-    float previousNormT = 0.0f;
-    float3 extinctionAcc = 0.0f;
+    float shadowT = float(firstTap) * invShadowStepCount;
+    float previousNormT = shadowT * shadowT;
+    float extinctionAcc = 0.0f;
+    leftLayer = false;
     [loop]
-    for (float shadowT = invShadowStepCount; shadowT <= 1.00001f; shadowT += invShadowStepCount) {
+    for (uint tap = firstTap; tap < endTap; ++tap) {
+        shadowT += invShadowStepCount;
         float currentNormT = shadowT * shadowT;
         float deltaNormT = currentNormT - previousNormT;
-        float shadowSampleDistance = shadowLengthKm * (previousNormT + deltaNormT * 0.5f);
+        float shadowSampleDistance = kCloudShadowLengthKm * (previousNormT + deltaNormT * 0.5f);
         float3 sampleKm = positionKm + lightDir * shadowSampleDistance;
         previousNormT = currentNormT;
 
         float h = saturate(cloudNormalizedHeight(p, sampleKm));
+        // Outside the outer sphere an outward ray cannot enter the cloud again.
+        if (h >= 1.0f && dot(lightDir, sampleKm) >= 0.0f) { leftLayer = true; break; }
         float3 cameraRelativeKm = sampleKm - p.observerPlanetBottom.xyz;
-        float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h, shadowLengthKm * deltaNormT);
+        float4 conservative = cloudConservativeDensity(p, cameraRelativeKm, h, kCloudShadowLengthKm * deltaNormT);
         if (conservative.x <= 0.0f) { continue; }
-        if (h <= 0.0f || h >= 1.0f) { break; }
+        if (h <= 0.0f || h >= 1.0f) { leftLayer = true; break; }
         if (cloudMaterialContainsHeight(h)) {
-            float extinction = cloudMaterialExtinction(p, conservative, cameraRelativeKm);
-            extinctionAcc += cloudExtinctionOrders(extinction) * deltaNormT;
+            float extinction = cloudMaterialExtinction(p, conservative, unfaded ? kCloudCameraFadeKm : length(cameraRelativeKm));
+            extinctionAcc += extinction * deltaNormT;
         }
     }
-    return exp(-extinctionAcc * (shadowLengthKm * 1000.0f));
+    return extinctionAcc * (kCloudShadowLengthKm * 1000.0f);
+}
+
+public float3 cloudShadowTransmittanceOrders(GPUAtmosphereParameters p, float3 positionKm, float3 lightDir,
+    uint sampleCount)
+{
+    bool leftLayer;
+    float tau = cloudShadowOpticalDepthRange(p, positionKm, lightDir, sampleCount, 0u, sampleCount, false, leftLayer);
+    return exp(-cloudExtinctionOrders(tau));
+}
+
+public float cloudShadowFarOpticalDepth(GPUAtmosphereParameters p, float3 positionKm, float3 lightDir, uint sampleCount)
+{
+    bool leftLayer;
+    return cloudShadowOpticalDepthRange(p, positionKm, lightDir, sampleCount, kCloudNearShadowTaps, sampleCount, true, leftLayer);
+}
+
+public float3 cloudShadowNearTransmittanceOrders(GPUAtmosphereParameters p, float3 positionKm, float3 lightDir,
+    uint sampleCount, float farOpticalDepth)
+{
+    bool leftLayer;
+    float nearOpticalDepth = cloudShadowOpticalDepthRange(p, positionKm, lightDir, sampleCount, 0u, kCloudNearShadowTaps, false, leftLayer);
+    float tau = nearOpticalDepth + (leftLayer ? 0.0f : farOpticalDepth);
+    return exp(-cloudExtinctionOrders(tau));
 }
 
 // Analytic integral of one scattering order across a single path segment.

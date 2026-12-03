@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <vector>
 
 namespace metallic::tests {
 namespace {
@@ -129,22 +130,24 @@ public:
             auto readback = checked(context.device.createBuffer({.size = kOutputs.size() * sizeof(float) * 4,
                 .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}), "cloud readback");
             nlohmann::json cases;
+            std::vector<std::string> cloudStages;
+            constexpr std::string_view buildFarShadow = "Build cloud far-shadow voxels";
             const auto measure = [&](const std::string& name, std::string_view expectedStage = {}) {
                 const auto sample = capture(context, executor, history, *readback, name);
                 auto frames = checked(executor.collectCompletedGpuExecutionStats(), "read cloud reconstruction stages");
-                if (!expectedStage.empty()) {
-                    bool found = false;
-                    for (const auto& frame : frames) {
-                        for (const auto& node : frame.nodes) {
-                            if (node.name != "Cloud") { continue; }
-                            for (const auto& section : node.sections) { found |= section.name == expectedStage; }
-                        }
+                cloudStages.clear();
+                for (const auto& frame : frames) {
+                    for (const auto& node : frame.nodes) {
+                        if (node.name != "Cloud") { continue; }
+                        for (const auto& section : node.sections) { cloudStages.emplace_back(section.name); }
                     }
-                    if (!found) { throw std::runtime_error(name + " missing " + std::string(expectedStage)); }
+                }
+                if (!expectedStage.empty() && std::ranges::find(cloudStages, expectedStage) == cloudStages.end()) {
+                    throw std::runtime_error(name + " missing " + std::string(expectedStage));
                 }
                 cases[name] = {{"scattering", sample.scattering}, {"transmittance", sample.transmittance},
                     {"cloudDepthMeters", sample.cloudDepthMeters}, {"sceneDepth", sample.sceneDepth},
-                    {"background", sample.background}, {"color", sample.color}};
+                    {"background", sample.background}, {"color", sample.color}, {"stages", cloudStages}};
                 for (unsigned i = 0; i < 3; ++i) {
                     const float expected = sample.scattering[i] + sample.transmittance * sample.background[i];
                     if (!std::isfinite(expected) || !std::isfinite(sample.color[i]) ||
@@ -175,9 +178,57 @@ public:
                     throw std::runtime_error(std::string("Could not update live cloud setting ") + key);
                 }
             };
-            // Zero wind and the fixed orthographic noise phase keep the integral repeatable.
+            const auto setVoxelCache = [&](bool enabled) {
+                if (!graph.setNodeRuntimeProperty(cloudId, "farShadowVoxelCache", enabled)) {
+                    throw std::runtime_error("Could not change far-shadow voxel setting");
+                }
+                checked(executor.compile(context.device, graph, kWidth, kHeight, log), "recompile cloud shadow setting");
+            };
+            // A horizontal ray from 350 m enters this spherical cloud layer beyond 90 km.
+            // Every contributing sample is outside the local lighting volume.
+            ViewCamera horizon = camera;
+            horizon.eye = {0, 350, 0};
+            horizon.center = {0, 350, -1};
+            horizon.up = {0, 1, 0};
+            view.setCamera(horizon);
+            const auto outsideDirect = measure("far-shadow-outside-direct");
+            view.setCamera(camera);
+            setVoxelCache(true);
+            const auto cached = measure("far-shadow-built", buildFarShadow);
+            const auto reused = measure("far-shadow-reused");
+            if (std::ranges::find(cloudStages, buildFarShadow) != cloudStages.end() ||
+                cached.scattering != reused.scattering || cached.scattering == open.scattering ||
+                cached.transmittance != open.transmittance || cached.cloudDepthMeters != open.cloudDepthMeters) {
+                throw std::runtime_error("Far-shadow cache did not reuse lighting at fixed view extinction: " + cases.dump());
+            }
+            const auto sunDirection = env.sun.direction;
+            env.sun.direction = float3(0.8f, -0.6f, 0.0f);
+            world.setWorldEnvironment(env);
+            measure("far-shadow-light-changed", buildFarShadow);
+            env.sun.direction = sunDirection;
+            world.setWorldEnvironment(env);
+            view.setCamera(horizon);
+            const auto outsideCached = measure("far-shadow-outside-cached", buildFarShadow);
+            if (outsideDirect.cloudDepthMeters < 90000.0f || outsideDirect.transmittance >= 1.0f ||
+                outsideDirect.scattering != outsideCached.scattering) {
+                throw std::runtime_error("Out-of-grid clouds did not retain direct self-shadow tracing: " + cases.dump());
+            }
+            horizon.eye[0] += 2048.0f;
+            horizon.center[0] += 2048.0f;
+            view.setCamera(horizon);
+            measure("far-shadow-grid-moved", buildFarShadow);
+            view.setCamera(camera);
             setSampleCount("shadowViewRaySampleMaxCount", 2);
+            const auto twoCached = measure("far-shadow-two-sample-bypass");
+            if (std::ranges::find(cloudStages, buildFarShadow) != cloudStages.end()) {
+                throw std::runtime_error("Two shadow samples caused a redundant far-shadow build");
+            }
+            setVoxelCache(false);
+            // Zero wind and the fixed orthographic noise phase keep the integral repeatable.
             const auto lowShadow = measure("orthographic-two-shadow-samples");
+            if (twoCached.scattering != lowShadow.scattering) {
+                throw std::runtime_error("Two shadow samples changed with an empty cached tail: " + cases.dump());
+            }
             setSampleCount("viewRaySampleMaxCount", 2);
             const auto lowView = measure("orthographic-two-view-samples");
             if (open.transmittance != lowShadow.transmittance ||
