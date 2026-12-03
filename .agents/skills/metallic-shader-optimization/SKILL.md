@@ -11,6 +11,9 @@ description: "Optimize Metallic shaders on Windows using NVIDIA P3 bottleneck tr
 Shader Profiler 或单元计数器验证假设。对单一候选比较同条件捕获，检查正确性并用
 普通 A/B 计时确认收益，然后更新瓶颈假设。
 详细步骤见 [Nsight 驱动的优化闭环](references/nsight-guided-optimization.md)。
+筛选候选时，按[候选微实验](references/nsight-guided-optimization.md#候选微实验)用
+匹配的 Nsight GPU Trace 计数器检查预期工作量或压力变化，并检查瓶颈是否转移。
+粗略计时仅提供初步信号，候选取舍同时依据硬件证据和正确性。
 
 ## 选择入口
 

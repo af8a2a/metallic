@@ -41,8 +41,9 @@ python -B Tools/Perf/WorkloadCase.py verify "$outputDir"
 ## 候选优化闭环
 
 优化前先按 [Nsight 驱动的优化闭环](nsight-guided-optimization.md) 建立瓶颈假设，
-候选后关联同范围 GPU Trace、计数器和 Profiler 对比。以下是 WorkControl 的普通
-计时入口；其他 pass 选其对应 runner，不将本入口视为通用 shader 捕获器。
+用[候选微实验](nsight-guided-optimization.md#候选微实验)的匹配计数器筛选候选，
+将完整普通 A/B 和正确性验收留给最终候选。微实验捕获单独归档，正式验收可引用仍
+匹配的诊断证据。以下是 WorkControl 的普通计时入口；其他 pass 选其对应 runner。
 
 先读 `ExperimentRunner.md` 和候选 JSON schema。此 runner 当前仅允许
 `Shaders/Features/GPUDriven/GPUDrivenStreamWorkRaster.slang` 的明确文本替换。
