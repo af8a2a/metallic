@@ -481,12 +481,14 @@ private:
 
 class FinalBlitPipelinesTest : public RHITest {
     struct ExpectedPresentation {
-        ExpectedPresentation(const char* source, bool fixedDisplay = false, bool solarFlare = false)
-            : source(source), fixedDisplay(fixedDisplay), solarFlare(solarFlare) {}
+        ExpectedPresentation(const char* source, bool fixedDisplay = false, bool solarFlare = false,
+            bool fixedExposure = false)
+            : source(source), fixedDisplay(fixedDisplay), solarFlare(solarFlare), fixedExposure(fixedExposure) {}
 
         std::string_view source;
         bool fixedDisplay;
         bool solarFlare;
+        bool fixedExposure;
     };
 
 public:
@@ -515,6 +517,7 @@ public:
             {"gpu_driven_sponza_streamasset.metallic_graph.json", "GPUDriven.color"},
             {"gpu_driven_terrain_p0_streamasset.metallic_graph.json", "GPUDriven.color"},
             {"gpu_driven_terrain_p1_unified.metallic_graph.json", "GPUDriven.color"},
+            {"gpu_driven_terrain_vsm.metallic_graph.json", {"Deferred.color", false, false, true}},
             {"light_grid_debug.metallic_graph.json", "LightGridDebug.color"},
             {"openpbr_lookdev.metallic_graph.json", "PathTrace.color"},
             {"lookdev_shading_compare.metallic_graph.json", "Slider.color"},
@@ -616,7 +619,8 @@ private:
                 if (!node.properties.value("outputLinear", false)) { return false; }
             }
         }
-        const bool needsExposure = physical && !expected.fixedDisplay;
+        const bool needsGrading = physical && !expected.fixedDisplay;
+        const bool needsExposure = needsGrading && !expected.fixedExposure;
         if (needsExposure != (exposure != nullptr) || (expected.fixedDisplay && grading != nullptr)) { return false; }
         if (exposure != nullptr) {
             if (exposure->type != "AutoExposurePass") { return false; }
@@ -663,7 +667,7 @@ private:
             graph.firstOutputName() != "FinalBlit.color") {
             return false;
         }
-        if (needsExposure) {
+        if (needsGrading) {
             if (!grading || grading->type != "ColorGradingLUTPass" ||
                 grading->properties.value("toneCurve", "aces2") != "aces2") { return false; }
             if (std::none_of(graph.edges().begin(), graph.edges().end(), [](const auto& edge) {

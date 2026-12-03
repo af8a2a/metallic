@@ -31,17 +31,23 @@ def parse_expected_sources(text):
     block = blocks[0]
     entry = re.compile(
         r'\s*\{"([^"\\]+\.metallic_graph\.json)",\s*'
-        r'(?:"([^"\\]*)"|\{\s*"([^"\\]*)",\s*(true|false)\s*\})\s*\},')
+        r'(?:"([^"\\]*)"|\{\s*"([^"\\]*)",\s*(true|false)'
+        r'(?:,\s*(true|false)(?:,\s*(true|false))?)?\s*\})\s*\},')
     expected = {}
     position = 0
     while block[position:].strip():
         match = entry.match(block, position)
         require(match is not None, "Unparsed expectedSources initializer entry")
-        filename, source, braced_source, fixed_display = match.groups()
+        filename, source, braced_source, fixed_display, solar_flare, fixed_exposure = match.groups()
         require(filename not in expected, f"Duplicate expectedSources key: {filename}")
         require(Path(filename).name == filename and "/" not in filename and "\\" not in filename,
                 f"Expected a pipeline basename: {filename}")
-        expected[filename] = (source if source is not None else braced_source, fixed_display == "true")
+        expected[filename] = (
+            source if source is not None else braced_source,
+            fixed_display == "true",
+            solar_flare == "true",
+            fixed_exposure == "true",
+        )
         position = match.end()
     require(expected, "Empty expectedSources initializer")
     return expected
@@ -58,7 +64,7 @@ def validate_inventory(expected, paths):
     return actual
 
 
-def validate_presentation(graph, expected_source, fixed_display=False):
+def validate_presentation(graph, expected_source, fixed_display=False, solar_flare=False, fixed_exposure=False):
     """Mirror the static part of FinalBlitPipelinesTest::hasFinalOutput exactly."""
     nodes = {}
     node_ids = set()
@@ -76,7 +82,8 @@ def validate_presentation(graph, expected_source, fixed_display=False):
     physical_nodes = [node for node in nodes.values() if node["type"] in PHYSICAL_TYPES]
     require(all(node.get("properties", {}).get("outputLinear", False) for node in physical_nodes),
             "Physical producers must set outputLinear")
-    needs_exposure = bool(physical_nodes) and not fixed_display
+    needs_grading = bool(physical_nodes) and not fixed_display
+    needs_exposure = needs_grading and not fixed_exposure
     exposure = nodes.get("AutoExposure")
     require(needs_exposure == (exposure is not None), "AutoExposure presence mismatch")
     if exposure is not None:
@@ -84,6 +91,21 @@ def validate_presentation(graph, expected_source, fixed_display=False):
         require(incoming("AutoExposure.source") == [expected_source],
                 "AutoExposure.source must have exactly the expected source")
         expected_source = "AutoExposure.color"
+    flare = nodes.get("SunLensFlare")
+    require(solar_flare == (flare is not None), "SunLensFlare presence mismatch")
+    if flare is not None:
+        require(flare["type"] == "SunLensFlarePass", "SunLensFlare has wrong pass type")
+        inputs = {
+            "source": expected_source,
+            "exposure": "AutoExposure.exposure",
+            "depth": "VBuffer.depth",
+            "rasterInfo": "VBuffer.rasterInfo",
+            "cloudTransmittance": "CloudView.transmittance",
+        }
+        for field, upstream in inputs.items():
+            destination = f"SunLensFlare.{field}"
+            require(upstream in incoming(destination), f"{destination} must receive {upstream}")
+        expected_source = "SunLensFlare.color"
     nr = nodes.get("DLSSNR")
     if nr is not None:
         require(nr["type"] == "DLSSNRPass", "DLSSNR has wrong pass type")
@@ -95,7 +117,7 @@ def validate_presentation(graph, expected_source, fixed_display=False):
     require(fixed_display or not graph.get("outputs", []), "Explicit graph outputs bypass automatic presentation")
     grading = nodes.get("ColorGrading")
     require(not fixed_display or grading is None, "Fixed display must omit ColorGrading")
-    if needs_exposure:
+    if needs_grading:
         require(grading is not None and grading["type"] == "ColorGradingLUTPass" and
                 grading.get("properties", {}).get("toneCurve", "aces2") == "aces2",
                 "Physical pipeline needs ACES2 ColorGradingLUTPass")
@@ -115,13 +137,12 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
         actual = validate_inventory(expected, sorted((ROOT / "Pipelines").rglob("*.metallic_graph.json")))
         for filename, path in actual.items():
             with self.subTest(pipeline=filename):
-                source, fixed_display = expected[filename]
-                validate_presentation(json.loads(path.read_text(encoding="utf-8")), source, fixed_display)
+                validate_presentation(json.loads(path.read_text(encoding="utf-8")), *expected[filename])
 
     def initializer(self, entries):
         return "const std::unordered_map<std::string, ExpectedPresentation> expectedSources{\n" + entries + "\n};"
 
-    def fixture(self, physical=False, nr=False):
+    def fixture(self, physical=False, nr=False, solar_flare=False):
         graph = {
             "nodes": [
                 {"id": 1, "name": "Source", "type": "ScenePathTracePass" if physical else "ClearColorPass",
@@ -142,6 +163,20 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
                 {"id": 2, "src": "ColorGrading.lut", "dst": "FinalBlit.lut"},
             ]
             source = "AutoExposure.color"
+        if solar_flare:
+            graph["nodes"] += [
+                {"id": 6, "name": "SunLensFlare", "type": "SunLensFlarePass"},
+                {"id": 7, "name": "VBuffer", "type": "VisibilityBufferPass"},
+                {"id": 8, "name": "CloudView", "type": "VolumetricCloudViewPass"},
+            ]
+            graph["edges"] += [
+                {"id": 5, "src": source, "dst": "SunLensFlare.source"},
+                {"id": 6, "src": "AutoExposure.exposure", "dst": "SunLensFlare.exposure"},
+                {"id": 7, "src": "VBuffer.depth", "dst": "SunLensFlare.depth"},
+                {"id": 8, "src": "VBuffer.rasterInfo", "dst": "SunLensFlare.rasterInfo"},
+                {"id": 9, "src": "CloudView.transmittance", "dst": "SunLensFlare.cloudTransmittance"},
+            ]
+            source = "SunLensFlare.color"
         if nr:
             graph["nodes"].append({"id": 5, "name": "DLSSNR", "type": "DLSSNRPass"})
             graph["edges"].append({"id": 3, "src": source, "dst": "DLSSNR.inputColor"})
@@ -154,12 +189,18 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
             '{"a.metallic_graph.json", "Source.color"},\n'
             '{"b.metallic_graph.json", ""},\n'
             '{"c.metallic_graph.json", {"Trace.color", true}},\n'
-            '{"d.metallic_graph.json", {"Source.color", false}},')
+            '{"d.metallic_graph.json", {"Source.color", false}},\n'
+            '{"e.metallic_graph.json", {"Source.color", false, true}},\n'
+            '{"f.metallic_graph.json", {"Trace.color", true, false}},\n'
+            '{"g.metallic_graph.json", {"Deferred.color", false, false, true}},')
         self.assertEqual(parse_expected_sources(text), {
-            "a.metallic_graph.json": ("Source.color", False),
-            "b.metallic_graph.json": ("", False),
-            "c.metallic_graph.json": ("Trace.color", True),
-            "d.metallic_graph.json": ("Source.color", False),
+            "a.metallic_graph.json": ("Source.color", False, False, False),
+            "b.metallic_graph.json": ("", False, False, False),
+            "c.metallic_graph.json": ("Trace.color", True, False, False),
+            "d.metallic_graph.json": ("Source.color", False, False, False),
+            "e.metallic_graph.json": ("Source.color", False, True, False),
+            "f.metallic_graph.json": ("Trace.color", True, False, False),
+            "g.metallic_graph.json": ("Deferred.color", False, False, True),
         })
 
     def test_initializer_rejects_duplicate_key(self):
@@ -170,6 +211,7 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
     def test_initializer_rejects_unparsed_entries(self):
         for entries in ('BROKEN,', '{"a.metallic_graph.json", expression},',
                         '{"a.metallic_graph.json", {"Source.color", expression}},',
+                        '{"a.metallic_graph.json", {"Source.color", false, expression}},',
                         '{"a.metallic_graph.json", "Source.color"}, ignored'):
             with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, "Unparsed"):
                 parse_expected_sources(self.initializer(entries))
@@ -201,6 +243,36 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
             for nr in (False, True):
                 with self.subTest(physical=physical, nr=nr):
                     validate_presentation(self.fixture(physical, nr), "Source.color")
+
+    def test_solar_flare_presence_and_type(self):
+        with self.assertRaisesRegex(ValueError, "SunLensFlare presence mismatch"):
+            validate_presentation(self.fixture(physical=True), "Source.color", solar_flare=True)
+        graph = self.fixture(physical=True, solar_flare=True)
+        with self.assertRaisesRegex(ValueError, "SunLensFlare presence mismatch"):
+            validate_presentation(graph, "Source.color")
+        flare = next(node for node in graph["nodes"] if node["name"] == "SunLensFlare")
+        flare["type"] = "CopyColorPass"
+        with self.assertRaisesRegex(ValueError, "SunLensFlare has wrong pass type"):
+            validate_presentation(graph, "Source.color", solar_flare=True)
+
+    def test_solar_flare_requires_all_five_inputs(self):
+        for field in ("source", "exposure", "depth", "rasterInfo", "cloudTransmittance"):
+            graph = self.fixture(physical=True, solar_flare=True)
+            destination = f"SunLensFlare.{field}"
+            edge = next(edge for edge in graph["edges"] if edge["dst"] == destination)
+            edge["src"] = "Wrong.color"
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, re.escape(destination)):
+                validate_presentation(graph, "Source.color", solar_flare=True)
+
+    def test_solar_flare_feeds_final_blit_or_nr(self):
+        for nr, destination in ((False, "FinalBlit.source"), (True, "DLSSNR.inputColor")):
+            with self.subTest(destination=destination):
+                graph = self.fixture(physical=True, nr=nr, solar_flare=True)
+                validate_presentation(graph, "Source.color", solar_flare=True)
+                edge = next(edge for edge in graph["edges"] if edge["dst"] == destination)
+                edge["src"] = "AutoExposure.color"
+                with self.assertRaisesRegex(ValueError, re.escape(destination)):
+                    validate_presentation(graph, "Source.color", solar_flare=True)
 
     def test_wrong_expected_source_fails(self):
         for physical in (False, True):
@@ -244,6 +316,18 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
         graph["nodes"].append({"id": 3, "name": "ColorGrading", "type": "ColorGradingLUTPass"})
         with self.assertRaisesRegex(ValueError, "must omit ColorGrading"):
             validate_presentation(graph, "Source.color", fixed_display=True)
+
+    def test_fixed_exposure_omits_auto_exposure_and_requires_grading(self):
+        graph = self.fixture(physical=True)
+        with self.assertRaisesRegex(ValueError, "AutoExposure presence mismatch"):
+            validate_presentation(graph, "Source.color", fixed_exposure=True)
+        graph["nodes"].remove(next(node for node in graph["nodes"] if node["name"] == "AutoExposure"))
+        graph["edges"].remove(next(edge for edge in graph["edges"] if edge["dst"] == "AutoExposure.source"))
+        graph["edges"][-1]["src"] = "Source.color"
+        validate_presentation(graph, "Source.color", fixed_exposure=True)
+        graph["edges"].remove(next(edge for edge in graph["edges"] if edge["dst"] == "FinalBlit.lut"))
+        with self.assertRaisesRegex(ValueError, "Missing ColorGrading.lut connection"):
+            validate_presentation(graph, "Source.color", fixed_exposure=True)
 
     def test_physical_linear_exposure_and_grading_requirements(self):
         base = self.fixture(physical=True)

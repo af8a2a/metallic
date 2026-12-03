@@ -21,6 +21,16 @@ constexpr std::array<FlareFloat4, 8> kDefaultElements{{
     {1.0f, 0.8f, 0.4f, 0.22f}, {0.9f, 0.7f, 0.7f, 0.15f},
 }};
 
+bool sunDiskBehindCamera(const ViewCameraConstants& camera, const std::array<float, 4>& sun)
+{
+    const float3 forward(camera.center[0] - camera.eye[0], camera.center[1] - camera.eye[1], camera.center[2] - camera.eye[2]);
+    const float forwardLengthSquared = dot(forward, forward);
+    // Leave short view vectors to the shader's safeNormalize fallback and keep a margin at the disk boundary.
+    if (!(forwardLengthSquared > 2e-8f)) { return false; }
+    const float3 direction = normalize(float3(sun[0], sun[1], sun[2]));
+    return dot(direction, forward) / std::sqrt(forwardLengthSquared) + std::sin(sun[3]) < -1e-5f;
+}
+
 class SunLensFlarePass final : public ComputePass {
 public:
     bool supportsFrameOverlap() const override { return true; }
@@ -120,7 +130,8 @@ public:
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
         device_ = context.device;
-        constexpr std::array entries{"sunLensFlareSourceMain", "sunLensFlareBlurMain", "sunLensFlareCompositeMain"};
+        constexpr std::array entries{"sunLensFlareSourceMain", "sunLensFlareBlurMain", "sunLensFlareCompositeMain",
+            "sunLensFlareEmptyCompositeMain"};
         for (size_t i = 0; i < entries.size(); ++i) {
             if (kernels_[i].valid()) { continue; }
             auto result = ShaderRegistry::instance().getComputeKernel(*device_,
@@ -223,6 +234,7 @@ public:
         const RenderGraphStageUse compositeUses[] = {{"color", Access::TextureStorageWrite}, {"source", Access::TextureSampleRead},
             {"blur", Access::TextureSampleRead}};
         const bool active = p.elementCount != 0;
+        const bool emptySolarDisk = active && sunDiskBehindCamera(p.camera, resources->sunDirectionRadius);
         const RenderGraphStage stages[] = {
             {"SolarSource", std::span(sourceUses).first(active ? (clouds.valid() ? 4 : 3) : 1), [&](CommandBuffer& stage) {
                 return dispatch(0, stage, p.flareExtent[0], p.flareExtent[1]);
@@ -231,7 +243,7 @@ public:
                 return dispatch(1, stage, p.flareExtent[0], p.flareExtent[1]);
             }},
             {"Composite", std::span(compositeUses).first(active ? 3 : 2), [&](CommandBuffer& stage) {
-                return dispatch(2, stage, source.desc().width, source.desc().height);
+                return dispatch(emptySolarDisk ? 3 : 2, stage, source.desc().width, source.desc().height);
             }},
         };
         return context.executeStages(stages);
@@ -253,7 +265,7 @@ private:
     }
 
     Device* device_ = nullptr;
-    std::array<ComputeKernel, 3> kernels_;
+    std::array<ComputeKernel, 4> kernels_;
     std::array<FlareFloat4, kDefaultElements.size()> elements_{};
     uint32_t elementCount_ = 0;
 };

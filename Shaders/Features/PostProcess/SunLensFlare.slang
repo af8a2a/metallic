@@ -174,3 +174,18 @@ void sunLensFlareCompositeMain(uint3 id : SV_DispatchThreadID)
     }
     resolveUniform(p.color)[id.xy] = scene;
 }
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void sunLensFlareEmptyCompositeMain(uint3 id : SV_DispatchThreadID)
+{
+    let p = getParameters<SunLensFlareParams>();
+    let source = resolveUniform(p.source);
+    uint2 extent;
+    source.GetDimensions(extent.x, extent.y);
+    if (any(id.xy >= extent)) { return; }
+
+    float4 scene = source.Load(int3(id.xy, 0));
+    scene.rgb = min(scene.rgb, 65504.0f);
+    resolveUniform(p.color)[id.xy] = scene;
+}

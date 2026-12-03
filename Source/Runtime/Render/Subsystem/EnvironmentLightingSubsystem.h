@@ -92,6 +92,7 @@ struct EnvironmentResourceSet {
     bool producedThisFrame = false;
     bool celestialNeedsHostBarrier = false;
     EnvironmentLightingSnapshot lighting;
+    std::array<float, 4> sunDirectionRadius{};
     CelestialLightingResources celestial;
     GPUCelestialLightRecords celestialRecords{};
     GPUCompletionPoint producerCompletion;
