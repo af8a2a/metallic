@@ -1219,6 +1219,19 @@ uint32_t MeshletStreamResidencyManager::consumeGpuRequests(const StreamGPUReques
     return count;
 }
 
+void MeshletStreamResidencyManager::refreshQuiescentDemand(uint64_t sourceFrame)
+{
+    if (!residentDemandFeedback_ || completeDemandEpoch_ == 0 || sourceFrame < latestDemandSourceFrame_) {
+        return;
+    }
+    const uint64_t epoch = ++demandEpoch_;
+    latestDemandSourceFrame_ = sourceFrame;
+    completeDemandEpoch_ = epoch;
+    completeDemandFrame_ = frameIndex_;
+    completeDemandSourceFrame_ = std::max(completeDemandSourceFrame_, sourceFrame);
+    ++stats_.cpuWork.demandEpochUpdates;
+}
+
 uint32_t MeshletStreamResidencyManager::processUploads(
     Streamer& streamer,
     Buffer& destination,

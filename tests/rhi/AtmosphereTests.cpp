@@ -23,8 +23,8 @@ struct alignas(16) AtmosphereProbeParams {
     render::GPUBufferSpan inputAerial;
     uint32_t reserved = 0;
 };
-constexpr uint64_t kAtmosphereProbeABI = 0x41544d50524f0001ull;
-static_assert(sizeof(AtmosphereProbeParams) == 80 && offsetof(AtmosphereProbeParams, inputAerial) == 64);
+constexpr uint64_t kAtmosphereProbeABI = 0x41544d50524f0002ull;
+static_assert(sizeof(AtmosphereProbeParams) == 96 && offsetof(AtmosphereProbeParams, inputAerial) == 80);
 
 render::Result<> atmosphereProbe(render::Device& device, render::ComputeKernel& kernel,
     const environment::WorldEnvironment& world, ProbeReadback& values, std::string& log,
@@ -572,10 +572,10 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        auto gpuResult = createComputeTestContext(context);
-        if (!gpuResult) { return RHITestResult::fail(gpuResult.error().message); }
-        auto gpu = std::move(*gpuResult);
-        Device& device = *gpu.device;
+        auto created = bench::createTestDevice(context, {.applicationName = "Sky view background gate",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true});
+        if (!created) { return RHITestResult::fail(resultToString(created)); }
+        Device& device = **created;
 
         ComputeKernel kernel;
         std::string log;
@@ -618,7 +618,10 @@ public:
             (*bins)->flush();
             (*bins)->unmap();
 
-            const BufferBarrier readback{.buffer = indirect->get(),
+            bench::GPUCommands gpu(*device.getQueue(QueueType::Graphics));
+            if (!gpu.initialize(device)) { return RHITestResult::fail("Initialize sky view test commands"); }
+            gpu.commands->hostWriteBarrier();
+            const BufferBarrierDesc readback{.buffer = indirect->get(),
                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                 .after = {PipelineStageBits::Host, AccessBits::HostRead}};
             auto packet = writer.encode(params, kSkyViewDispatchABI, ParameterTransport::InlinePush);

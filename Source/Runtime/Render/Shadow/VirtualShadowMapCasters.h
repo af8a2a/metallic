@@ -26,6 +26,7 @@ struct VirtualShadowMapGPUHierarchy
     Buffer* pageRequests = nullptr;
     std::shared_ptr<MeshletStreamRuntime> stream;
     uint32_t pageCount = 0;
+    uint32_t pageTableMutationSerial = 0;
     uint64_t layoutKey = 0;
 };
 

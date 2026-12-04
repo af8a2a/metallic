@@ -1281,6 +1281,7 @@ static Result<VirtualShadowMapCasterResources> recordGPUShadowLOD(Device& device
         gpu->owner = owner;
         auto& context = gpu->context;
         context.requestsEnabled = stream->owner->shadowPageRequestsEnabled();
+        gpu->pageTableMutationSerial = stream->pageTableMutationSerial;
         auto pageTable = (*registry)->storageBuffer(*stream->pageTableBuffer);
         if (!pageTable) { return std::unexpected(pageTable.error()); }
         context.pageTable = pageTable->shaderIndex(); gpu->leases.push_back(*pageTable);

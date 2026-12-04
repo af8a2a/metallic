@@ -135,6 +135,7 @@ enum class Format : uint16_t {
     BC7sRGB,
     BC1Unorm,
     BC3Unorm,
+    BC1sRGB,
 };
 
 enum class QueueType : uint8_t {

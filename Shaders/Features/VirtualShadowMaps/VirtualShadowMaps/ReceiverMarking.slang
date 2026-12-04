@@ -276,6 +276,82 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
         }
     }
 }
+
+void vsmMarkDirectionalPCFFootprint(float3 position, float3 normal, float3 toLight, float ndotl,
+    StructuredBuffer<ShadowProjection> projections, RWStructuredBuffer<uint4> pages,
+    ShadowPush push, uint firstLevel, inout uint3 workCounts)
+{
+    ++workCounts.x;
+    if (firstLevel >= push.clipmapCount) { return; }
+
+    ShadowProjection firstProj = projections[firstLevel];
+    float z0 = dot(projections[0].rowZ, float4(position, 1.0));
+    float zHalfSpan = 0.0;
+    if (abs(ndotl) > 1e-5) {
+        // vsmPCFPosition shifts each tap along -toLight by dot(normal, offsetXY) / ndotl.
+        // Because rowX.xyz = right / extent and rowY.xyz = up / extent with metric.x = extent,
+        // scaling by metric.x recovers unit right/up without normalizing rowX/rowY.
+        float rowZLen = dot(projections[0].rowZ.xyz, toLight);
+        float slopeScale = (abs(push.pcfRadius) * firstProj.metric.y * firstProj.metric.x * rowZLen) / abs(ndotl);
+        zHalfSpan = slopeScale * (abs(dot(normal, firstProj.rowX.xyz)) + abs(dot(normal, firstProj.rowY.xyz)));
+    }
+    if (isfinite(z0) && isfinite(zHalfSpan) && (z0 + zHalfSpan < 0.0 || z0 - zHalfSpan > 1.0)) { return; }
+
+    uint virtualPages = push.virtualPagesPerAxis;
+#if VSM_MARK_PAGE_SHIFT >= 0
+    uint axisTexels = virtualPages << VSM_MARK_PAGE_SHIFT;
+#else
+    uint axisTexels = virtualPages * push.pageSize;
+#endif
+    float resolution = float(axisTexels);
+    float halfRes = 0.5 * resolution;
+    float maxTexel = resolution - 1.0;
+    float maxValid = resolution - 0.5;
+    // Conservative texel margin covering float reassociation and near-grazing
+    // light-axis nonorthogonality in vsmPCFPosition.
+    const float kGuardTexels = 0.0625;
+
+    float2 scaledBase = float2(dot(firstProj.rowX.xyz, position), dot(firstProj.rowY.xyz, position));
+    float spreadBase = max(push.pcfRadius, 0.0);
+    uint pagesPerLevel = virtualPages * virtualPages;
+    uint levelBase = firstLevel * pagesPerLevel;
+
+    for (uint level = firstLevel; level < push.clipmapCount; ++level) {
+        float2 rowW = float2(projections[level].rowX.w, projections[level].rowY.w);
+        float2 centerTexel = fma(scaledBase + rowW, float2(halfRes), float2(halfRes));
+        float spreadTexels = spreadBase + kGuardTexels;
+        float2 lowTexel = centerTexel - spreadTexels;
+        float2 highTexel = centerTexel + spreadTexels;
+        if (all(highTexel >= 0.5) && all(lowTexel < maxValid)) {
+            uint2 firstTexel = uint2(floor(clamp(lowTexel, 0.0, maxTexel)));
+            uint2 lastTexel = uint2(floor(clamp(highTexel, 0.0, maxTexel)));
+#if VSM_MARK_PAGE_SHIFT >= 0
+            uint2 firstPage = firstTexel >> VSM_MARK_PAGE_SHIFT;
+            uint2 lastPage = lastTexel >> VSM_MARK_PAGE_SHIFT;
+#else
+            uint2 firstPage = firstTexel / push.pageSize;
+            uint2 lastPage = lastTexel / push.pageSize;
+#endif
+            if (all(firstPage == lastPage)) {
+                ++workCounts.y;
+                vsmMarkPage(pages, levelBase + firstPage.y * virtualPages + firstPage.x, workCounts);
+            } else {
+                workCounts.y += (lastPage.x - firstPage.x + 1u) * (lastPage.y - firstPage.y + 1u);
+                for (uint y = firstPage.y; y <= lastPage.y; ++y) {
+                    uint rowBase = levelBase + y * virtualPages;
+                    for (uint x = firstPage.x; x <= lastPage.x; ++x) {
+                        vsmMarkPage(pages, rowBase + x, workCounts);
+                    }
+                }
+            }
+        } else {
+            ++workCounts.y;
+        }
+        scaledBase *= 0.5;
+        spreadBase *= 0.5;
+        levelBase += pagesPerLevel;
+    }
+}
 #endif
 
 struct VSMMarkReceiver
@@ -336,11 +412,13 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
     float3 normal = receiver.normal;
     float3 toLight = float3(0.0);
     float sinAngularRadius = 0.0;
+    float ndotl = 0.0;
     if (push.lightType == 0u) {
         toLight = normalize(projections[0].rowZ.xyz);
         sinAngularRadius = sin(push.angularRadius);
         float sinAlpha = max(sinAngularRadius, 0.1);
-        if (dot(normal, toLight) < -sinAlpha) { return; }
+        ndotl = dot(normal, toLight);
+        if (ndotl < -sinAlpha) { return; }
     }
     uint receiverLevel = vsmReceiverLevel(position, projections, push,
         vsmProjectedReceiverFootprint(position, receiver.footprint, projections[0], push));
@@ -349,12 +427,21 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
         return;
     }
     if (push.filterMode == 1u) {
+#if VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK
+        if (VSM_DIRECTIONAL_MARK || push.lightType == 0u) {
+            vsmMarkDirectionalPCFFootprint(position, normal, toLight, ndotl,
+                projections, pages, push, receiverLevel, workCounts);
+            return;
+        }
+#endif
+#if !VSM_DIRECTIONAL_MARK
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
                 vsmMarkPosition(vsmPCFPosition(position, normal, projections[receiverLevel], push, int2(x, y)),
                     projections, pages, push, receiverLevel, workCounts);
             }
         }
+#endif
     } else if (push.filterMode == 2u) {
         ShadowPush trace = push;
         trace.rayLength = vsmSearchLength(position, linearDepth, basis, push);

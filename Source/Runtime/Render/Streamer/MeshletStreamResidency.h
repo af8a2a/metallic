@@ -378,6 +378,7 @@ public:
     bool unloadPage(uint32_t pageIndex);
     uint32_t consumeGpuRequests(std::span<const uint32_t> pageIds);
     uint32_t consumeGpuRequests(const StreamGPURequestBatch& requests, CPUProfileRecorder* profiler = nullptr);
+    void refreshQuiescentDemand(uint64_t sourceFrame);
     // Called once after an upload is admitted, before the decoded payload is released.
     using UploadObserver = std::function<void(uint32_t, std::span<const uint8_t>)>;
     using GPUUploadObserver = std::function<void(uint32_t, const scene::MeshletStreamGPUPage&)>;

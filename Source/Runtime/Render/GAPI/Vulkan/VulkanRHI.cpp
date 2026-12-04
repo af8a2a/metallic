@@ -261,6 +261,7 @@ VkFormat toVkFormat(Format format)
     case Format::BC7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
     case Format::BC7sRGB: return VK_FORMAT_BC7_SRGB_BLOCK;
     case Format::BC1Unorm: return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+    case Format::BC1sRGB: return VK_FORMAT_BC1_RGB_SRGB_BLOCK;
     case Format::BC3Unorm: return VK_FORMAT_BC3_UNORM_BLOCK;
     case Format::RGBA8Snorm:
         return VK_FORMAT_R8G8B8A8_SNORM;
@@ -373,6 +374,7 @@ Format fromVkFormat(VkFormat format)
     case VK_FORMAT_BC7_UNORM_BLOCK: return Format::BC7Unorm;
     case VK_FORMAT_BC7_SRGB_BLOCK: return Format::BC7sRGB;
     case VK_FORMAT_BC1_RGB_UNORM_BLOCK: return Format::BC1Unorm;
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return Format::BC1sRGB;
     case VK_FORMAT_BC3_UNORM_BLOCK: return Format::BC3Unorm;
     case VK_FORMAT_R8G8B8A8_SNORM:
         return Format::RGBA8Snorm;

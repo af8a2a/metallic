@@ -4,6 +4,9 @@ implementing VirtualShadowMaps;
 #ifndef VSM_SHARED_PHYSICAL_POOL
 #define VSM_SHARED_PHYSICAL_POOL 0
 #endif
+#ifndef VSM_PROJECTION_PAGE_SHIFT
+#define VSM_PROJECTION_PAGE_SHIFT -1
+#endif
 
 #if VSM_SHARED_PHYSICAL_POOL
 typealias VSMAtlas = Texture2DArray<float>;
@@ -18,6 +21,31 @@ float vsmAtlasLoad(VSMAtlas atlas, uint2 logicalTexel, ShadowPush push)
     return atlas.Load(int4(logicalTexel.x, logicalTexel.y % layerHeight, logicalTexel.y / layerHeight, 0));
 #else
     return atlas.Load(int3(logicalTexel, 0));
+#endif
+}
+
+void vsmAtlasPageBase(uint2 physical, ShadowPush push, out uint2 pageOrigin, out uint atlasLayer)
+{
+#if VSM_SHARED_PHYSICAL_POOL
+    atlasLayer = physical.y / push.physicalPagesY;
+    uint2 page = uint2(physical.x, physical.y % push.physicalPagesY);
+#else
+    atlasLayer = 0u;
+    uint2 page = physical;
+#endif
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+    pageOrigin = page << VSM_PROJECTION_PAGE_SHIFT;
+#else
+    pageOrigin = page * push.pageSize;
+#endif
+}
+
+float vsmAtlasLoadPage(VSMAtlas atlas, uint2 pageOrigin, uint atlasLayer, uint2 localTexel)
+{
+#if VSM_SHARED_PHYSICAL_POOL
+    return atlas.Load(int4(pageOrigin.x + localTexel.x, pageOrigin.y + localTexel.y, atlasLayer, 0));
+#else
+    return atlas.Load(int3(pageOrigin.x + localTexel.x, pageOrigin.y + localTexel.y, 0));
 #endif
 }
 

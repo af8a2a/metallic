@@ -21,14 +21,14 @@ constexpr uint32_t kSeamBandCount = 8, kSeamPairCount = kSeamBandCount * 2;
 constexpr uint32_t kSeamSweepWidth = 256, kSeamRecordCount = 15;
 constexpr uint32_t kSeamSampleCount = kSeamPairCount + kSeamBandCount * kSeamSweepWidth;
 constexpr uint32_t kSeamImageWidth = 512, kSeamImageHeight = 256;
-constexpr uint64_t kAtmosphereSeamABI = 0x41544d5345410001ull;
+constexpr uint64_t kAtmosphereSeamABI = 0x41544d5345410002ull;
 using SeamValues = std::vector<std::array<float, 4>>;
 struct alignas(16) AtmosphereSeamParams {
     render::AtmospherePrecomputeParams resources;
     render::GPUBufferSpan inputAerial;
     uint32_t reserved = 0;
 };
-static_assert(sizeof(AtmosphereSeamParams) == 80 && offsetof(AtmosphereSeamParams, inputAerial) == 64);
+static_assert(sizeof(AtmosphereSeamParams) == 96 && offsetof(AtmosphereSeamParams, inputAerial) == 80);
 
 render::Result<> seamReadback(render::Device& device, render::ComputeKernel& kernel,
     render::AtmosphereResourcesGPU& resources, render::CommandBuffer& commands,

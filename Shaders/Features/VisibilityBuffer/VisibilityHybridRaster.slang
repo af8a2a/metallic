@@ -206,6 +206,11 @@ void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
             args[resolveArgs + 1u] = count != 0u ? 1u : 0u;
             args[resolveArgs + 2u] = 0u;
             args[resolveArgs + 3u] = 0u;
+            uint hzbArgs = resolveArgs + 4u;
+            bool runLateHzb = bins[9] == 0u;
+            args[hzbArgs] = runLateHzb ? (push.width + 63u) / 64u : 0u;
+            args[hzbArgs + 1u] = runLateHzb ? (push.height + 63u) / 64u : 1u;
+            args[hzbArgs + 2u] = 1u;
         }
     }
 }

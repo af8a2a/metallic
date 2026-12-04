@@ -264,12 +264,24 @@ void vsmLODSelectMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, unifo
         if (totals.z != 0u) { InterlockedOr(gVSMLODChanged, 1u); }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u) { changed[view * context.instanceCount + instanceIndex] = gVSMLODChanged; }
+    if (lane == 0u) {
+        changed[view * context.instanceCount + instanceIndex] = gVSMLODChanged;
+        if (gVSMLODChanged != 0u) {
+            uint summaryBase = context.viewCount * context.instanceCount;
+            changed[summaryBase + view] = 1u;
+            changed[summaryBase + context.viewCount] = 1u;
+        }
+    }
     if (lane < 16u && gVSMLODLevelCounts[lane] != 0u) {
         InterlockedAdd(statistics[stats + 16u + lane], gVSMLODLevelCounts[lane]);
     }
 #else
     changed[view * context.instanceCount + instanceIndex] = differs ? 1u : 0u;
+    if (differs) {
+        uint summaryBase = context.viewCount * context.instanceCount;
+        changed[summaryBase + view] = 1u;
+        changed[summaryBase + context.viewCount] = 1u;
+    }
     InterlockedAdd(statistics[stats + 4u], selectedCount);
     InterlockedAdd(statistics[stats + 5u], selectedSlots);
 #endif
@@ -333,6 +345,7 @@ bool vsmLODPageChanged(ShadowPush push, uint view, uint2 page, bool coarse)
     if (handle == 0xffffffffu) { return false; }
     VirtualShadowMapLODContextGPU context = vsmLODContext(handle);
     StructuredBuffer<uint> changed = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.changed));
+    if (changed[context.viewCount * context.instanceCount + view] == 0u) { return false; }
     StructuredBuffer<VirtualShadowMapLODInstanceGPU> instances =
         resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapLODInstanceGPU>>(context.instances));
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
@@ -349,21 +362,27 @@ bool vsmLODPageChanged(ShadowPush push, uint view, uint2 page, bool coarse)
 #endif
 }
 
-void vsmLODPublishChangedCasters(ShadowPush push)
+void vsmLODPublishChangedCasters(uint threadIndex, ShadowPush push)
 {
 #if VSM_GPU_LOD
     uint handle = vsmCacheMetadata(push, 50u);
     if (handle == 0xffffffffu || (push.cacheMode & 1u) == 0u) { return; }
     VirtualShadowMapLODContextGPU context = vsmLODContext(handle);
+    if (threadIndex >= context.instanceCount) { return; }
     StructuredBuffer<uint> changed = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.changed));
-    uint count = 0u;
-    for (uint instanceIndex = 0u; instanceIndex < context.instanceCount; ++instanceIndex) {
-        bool differs = false;
-        for (uint view = 0u; view < context.viewCount; ++view) {
-            differs = differs || changed[view * context.instanceCount + instanceIndex] != 0u;
+    uint summaryBase = context.viewCount * context.instanceCount;
+    if (changed[summaryBase + context.viewCount] == 0u) { return; }
+    bool differs = false;
+    for (uint view = 0u; view < context.viewCount; ++view) {
+        if (changed[summaryBase + view] != 0u &&
+            changed[view * context.instanceCount + threadIndex] != 0u) {
+            differs = true;
+            break;
         }
-        count += differs ? 1u : 0u;
     }
-    vsmCacheAdd(push, kVSMCacheLODChangedCasters, count);
+    uint waveTotal = WaveActiveSum(differs ? 1u : 0u);
+    if (WaveIsFirstLane() && waveTotal != 0u) {
+        vsmCacheAdd(push, kVSMCacheLODChangedCasters, waveTotal);
+    }
 #endif
 }

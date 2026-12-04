@@ -11,7 +11,8 @@ namespace Metallic.TerrainVT
 using Metallic;
 using Metallic.Material;
 
-// The BC1 texture uses a linear UNORM view so filtering precedes the decode.
+// The BC1 color atlas uses a hardware sRGB view (BC1sRGB) so the TMU decodes
+// sRGB->linear directly during sampling without per-tap shader pow().
 float terrainVTLinearToSrgbChannel(float color)
 {
     if (color < 0.00313067f) { return color * 12.92f; }
@@ -22,12 +23,6 @@ public float3 encodeTerrainVTBaseColor(float3 color)
 {
     return saturate(float3(terrainVTLinearToSrgbChannel(color.r),
         terrainVTLinearToSrgbChannel(color.g), terrainVTLinearToSrgbChannel(color.b)));
-}
-
-float3 decodeTerrainVTBaseColor(float3 color)
-{
-    return select(color > 0.04045f, pow(abs(color) * (1.0f / 1.055f) + 0.0521327f, 2.4f),
-        color * (1.0f / 12.92f));
 }
 
 public float3 encodeTerrainVTNormalRoughness(float3 normal, float roughness)
@@ -43,20 +38,37 @@ float4 decodeTerrainVTNormalRoughness(float4 packed)
     return float4(normalXY, normalZ, packed.y);
 }
 
+void emitCoalescedFeedback(RWByteAddressBuffer counts, bool active, uint page)
+{
+    // Each 8x4 binned wave32 has at most two 4x4 phase-matched lanes; coalesce the common
+    // same-page pair without a general ballot loop to keep VGPR and instruction count minimal.
+    uint mask = WaveActiveBallot(active).x;
+    if (mask == 0u) { return; }
+    uint firstLane = firstbitlow(mask);
+    uint firstPage = WaveReadLaneAt(page, firstLane);
+    uint sameMask = WaveActiveBallot(active && page == firstPage).x;
+    uint lane = WaveGetLaneIndex();
+    if (lane == firstLane) {
+        counts.InterlockedAdd(firstPage * sizeof(uint), countbits(sameMask));
+    } else if (active && page != firstPage) {
+        counts.InterlockedAdd(page * sizeof(uint), 1u);
+    }
+}
+
 void recordTerrainVTFeedback(uint lowerPage, uint upperPage, uint lowerMip, bool sampleUpper, uint2 pixel, uint sampleFrame)
 {
     // Rotate the sampled pixel in each 4x4 group so thin visible pages can request a slot.
     uint phase = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
-    if (phase != (sampleFrame & 15u) || lowerMip >= kTerrainVTFirstPinnedMip) { return; }
+    bool activeLower = phase == (sampleFrame & 15u) && lowerMip < kTerrainVTFirstPinnedMip;
+    if (WaveActiveBallot(activeLower).x == 0u) { return; }
 
     let feedbackHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWByteAddressBuffer>>(
         kSceneTerrainVTFeedbackOffset);
     if (feedbackHandle.index != 0xffffffffu) {
         let counts = resolveUniform(feedbackHandle);
-        counts.InterlockedAdd(lowerPage * sizeof(uint), 1u);
-        if (sampleUpper && lowerMip + 1u < kTerrainVTFirstPinnedMip) {
-            counts.InterlockedAdd(upperPage * sizeof(uint), 1u);
-        }
+        emitCoalescedFeedback(counts, activeLower, lowerPage);
+        bool activeUpper = activeLower && sampleUpper && lowerMip + 1u < kTerrainVTFirstPinnedMip;
+        emitCoalescedFeedback(counts, activeUpper, upperPage);
     }
 }
 
@@ -129,23 +141,19 @@ float2 terrainVTAtlasUv(float2 uv, uint entry, uint columns, float2 invAtlasSize
 }
 
 void sampleTerrainVTAtlases(Texture2D<float4> colorAtlas, Texture2D<float4> normalRoughnessAtlas,
-    SamplerState sampler, float2 atlasUv, bool compressed, out float3 baseColor, out float4 normalRoughness)
+    SamplerState sampler, float2 atlasUv, out float3 baseColor, out float4 normalRoughness)
 {
     baseColor = colorAtlas.SampleLevel(sampler, atlasUv, 0.0f).rgb;
     normalRoughness = normalRoughnessAtlas.SampleLevel(sampler, atlasUv, 0.0f);
-    if (compressed) {
-        baseColor = decodeTerrainVTBaseColor(baseColor);
-        normalRoughness = decodeTerrainVTNormalRoughness(normalRoughness);
-    }
 }
 
 void sampleTerrainVTPage(Texture2D<float4> colorAtlas, Texture2D<float4> normalRoughnessAtlas,
-    SamplerState sampler, float2 uv, uint entry, uint columns, float2 invAtlasSize, bool compressed,
+    SamplerState sampler, float2 uv, uint entry, uint columns, float2 invAtlasSize,
     float2 spanInFinestTexels, out float3 baseColor, out float4 normalRoughness)
 {
     float2 atlasUv = terrainVTAtlasUv(uv, entry, columns, invAtlasSize);
     if (!any(spanInFinestTexels != 0.0f)) {
-        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, atlasUv, compressed, baseColor, normalRoughness);
+        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, atlasUv, baseColor, normalRoughness);
         return;
     }
 
@@ -162,7 +170,7 @@ void sampleTerrainVTPage(Texture2D<float4> colorAtlas, Texture2D<float4> normalR
         float3 color;
         float4 normal;
         float2 tapUv = atlasUv + (float(tap) / 3.0f - 0.5f) * atlasSpan;
-        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, tapUv, compressed, color, normal);
+        sampleTerrainVTAtlases(colorAtlas, normalRoughnessAtlas, sampler, tapUv, color, normal);
         baseColor += color;
         normalRoughness += normal;
     }
@@ -194,10 +202,9 @@ public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, T
         upperPage = terrainVTVirtualPageIndex(uv, lowerMip + 1u);
         upperEntry = table.Load((kTerrainVTHeaderWords + upperPage) * sizeof(uint));
     }
-    // Feedback uses the requested mip addresses from this Deferred lookup,
-    // including when either atlas sample will resolve to a resident ancestor.
-    recordTerrainVTFeedback(lowerPage, upperPage, lowerMip, sampleUpper, pixel, sampleFrame);
     if (lowerEntry == 0u) { lowerEntry = upperEntry; }
+    // Emit wave-coalesced feedback once for both miss and resident lookups.
+    recordTerrainVTFeedback(lowerPage, upperPage, lowerMip, sampleUpper, pixel, sampleFrame);
     if (lowerEntry == 0u) { return false; }
 
     uint2 layout = table.Load2(sizeof(uint));
@@ -209,15 +216,19 @@ public bool sampleTerrainVirtualTexture(float2 uv, TextureFootprint footprint, T
     let sampler = Metallic.SceneSurface::sceneMaterialSampler();
     bool compressed = layout.y == 1u;
     sampleTerrainVTPage(colorAtlas, normalRoughnessAtlas, sampler, uv, lowerEntry, layout.x, invAtlasSize,
-        compressed, filter.spanInFinestTexels, baseColor, normalRoughness);
+        filter.spanInFinestTexels, baseColor, normalRoughness);
     // Both levels can resolve to the same resident ancestor.
     if (upperEntry != 0u && upperEntry != lowerEntry) {
         float3 upperColor;
         float4 upperNormalRoughness;
         sampleTerrainVTPage(colorAtlas, normalRoughnessAtlas, sampler, uv, upperEntry, layout.x, invAtlasSize,
-            compressed, filter.spanInFinestTexels, upperColor, upperNormalRoughness);
+            filter.spanInFinestTexels, upperColor, upperNormalRoughness);
         baseColor = lerp(baseColor, upperColor, blend);
         normalRoughness = lerp(normalRoughness, upperNormalRoughness, blend);
+    }
+    // Packed normal XY and roughness are linear in BC3, so decode once after filtering.
+    if (compressed) {
+        normalRoughness = decodeTerrainVTNormalRoughness(normalRoughness);
     }
     return true;
 }

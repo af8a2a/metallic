@@ -49,6 +49,7 @@ void vsmPublishMarkPage(RWStructuredBuffer<uint4> pages, uint page, inout uint3 
 
 void vsmMarkPage(RWStructuredBuffer<uint4> pages, uint page, inout uint3 workCounts)
 {
+    if (WaveActiveAllEqual(page) && !WaveIsFirstLane()) { return; }
 #if (VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK) && VSM_RECEIVER_MASK
     uint slot;
     if (vsmClaimMarkSlot(page, slot)) { return; }
