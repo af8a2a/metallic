@@ -10,24 +10,28 @@
 #include <string>
 #include <string_view>
 
+#ifndef METALLIC_LOOKDEV_DEFAULT_SAMPLE
+#define METALLIC_LOOKDEV_DEFAULT_SAMPLE "openpbr-lookdev"
+#endif
+
 namespace {
 
-constexpr const char* kDefaultLookDevSampleId = "openpbr-lookdev";
+constexpr const char* kDefaultLookDevSampleId = METALLIC_LOOKDEV_DEFAULT_SAMPLE;
 
 void printUsage()
 {
     std::puts(metallic::render::ShaderWarmupLaunchOptions::kUsage);
     std::puts(metallic::NsightLaunchOptions::kUsage);
     spdlog::info(
-        "LookDev material playground options:\n"
-        "  Default: MaterialX OpenPBR shaderball with fixed exposure and sRGB display\n"
-        "  --sample <id>               Load a built-in sample (default: openpbr-lookdev)\n"
+        "LookDev options:\n"
+        "  --sample <id>               Load a built-in sample (default: {})\n"
         "  --list-samples              List available sample IDs and exit\n"
         "  --scene <path>              Override the selected sample's scene\n"
         "  --render-path <mode>        comparison | pathtrace | deferred (defaults sample to lookdev-vbuffer)\n"
         "  --smoke-test                Render one frame and exit\n"
         "  --debug-control             Enable local Agent debug control\n"
-        "  --wait-for-graphics-debugger Wait before Vulkan initialization");
+        "  --wait-for-graphics-debugger Wait before Vulkan initialization",
+        kDefaultLookDevSampleId);
 }
 
 } // namespace

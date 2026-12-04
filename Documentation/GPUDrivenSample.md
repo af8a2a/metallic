@@ -324,6 +324,8 @@ cmake --build build-ci --target MetallicAncientRiftValley4x4Regression
 
 4×4 场景及其烘焙资源位于当前构建目录内的 `Asset/MeshletCache/AncientRiftValley4x4/`。
 
+IDE 重新加载 CMake 后，可在 **Samples** 中选择并运行 `MetallicPCGWorld`。构建该目标会生成本构建目录的 4×4 Daylight 资源，启动时默认加载 Daylight 样例。CMake 需要找到已安装 `Tools/requirements-terrain.txt` 中依赖的 Python 3。
+
 编辑器样例 **GPUDrivenSample / Ancient Rift Valley 4x4 + VSM** 使用完整的 2049² 源高度场，覆盖 1 km × 1 km。16 个区域独立烘焙，256 个渲染块共享全局边界采样和八层材质。全区保底用于启动与全景验证。普通漫游启用 `geometryRegionSelectionMode="viewAndDirectionalCasters"`，选区包括近眼滞回范围、与视锥相交的接收区，以及能沿太阳或月亮方向向这些接收区投影的候选区域。细节继续由现有页请求驱动。全景机位的远裁剪面为 3500 m，方向光 VSM 从 8 m 半宽开始，使用 9 级 clipmap。
 
 样例启用 `packedRasterWork`。硬件光栅的细页工作队列按实际打包记录限额，每条记录可携带同一簇、同一虚拟页的最多 16 个三角形。请求、接纳和溢出计数以展开后的三角形与页面配对为单位。只有实际打包记录未能入队时才按遗漏的配对计溢出。自动阴影 LOD 使用 0.5 texel 和既有深度误差保护。
@@ -358,7 +360,7 @@ python -B $runner report --output $out
 在仓库根目录启动 4×4 Daylight 场景的 Terrain VT 变体。它使用固定的 1280×720 原生渲染分辨率。
 
 ```powershell
-.\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -ExecutablePath 'Source/LookDev.exe' `
+.\scripts\RunMetallic.ps1 -Target MetallicPCGWorld `
     -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight-vt')
 ```
 
@@ -377,7 +379,7 @@ Deferred 直接用材质求值的 UV 和 footprint 记录所需的虚拟页。�
 压缩样例复用 `-vt` 的页表、165 个物理槽位、4 texel 页边框和原生 1280×720 渲染设置。两张物理图集的纹理数据合计约 4.37 MiB，RGBA16F 版本为 46.57 MiB。这些数字按格式块大小计算。
 
 ```powershell
-.\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -ExecutablePath 'Source/LookDev.exe' `
+.\scripts\RunMetallic.ps1 -Target MetallicPCGWorld `
     -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight-vt-bc')
 ```
 

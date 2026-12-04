@@ -657,6 +657,19 @@ if(WIN32)
     target_compile_options(LookDev PRIVATE /EHsc)
 endif()
 
+if(Python3_Interpreter_FOUND)
+    add_executable(MetallicPCGWorld EXCLUDE_FROM_ALL
+        LookDev/LookDevMain.cpp
+        ${METALLIC_EDITOR_SOURCES}
+    )
+    configure_metallic_editor_sample(MetallicPCGWorld)
+    target_compile_definitions(MetallicPCGWorld PRIVATE
+        METALLIC_LOOKDEV_DEFAULT_SAMPLE="gpu-driven-ancient-rift-valley-4x4-daylight")
+    target_compile_options(MetallicPCGWorld PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>)
+    set_target_properties(MetallicPCGWorld PROPERTIES
+        VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
 add_executable(MetallicPathTracingSample
     Samples/PathTracingSampleMain.cpp
     ${METALLIC_EDITOR_SOURCES}
