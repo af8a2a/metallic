@@ -317,8 +317,13 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
     p.cloudShapeTransform = {weather.cloudPatternOffsetKm.x, weather.cloudPatternOffsetKm.y, weather.cloudVerticalNoiseWorldSizeKm, 0.0f};
     if (weather.voxelCloud) {
         const auto& bounds = *weather.voxelCloud;
-        p.voxelCloudMinKm = {bounds.minimumMetres.x * 0.001f, bounds.minimumMetres.y * 0.001f, bounds.minimumMetres.z * 0.001f, 1.0f};
-        p.voxelCloudMaxKm = {bounds.maximumMetres.x * 0.001f, bounds.maximumMetres.y * 0.001f, bounds.maximumMetres.z * 0.001f, 0.0f};
+        const auto& offset = environment.voxelCloudWindOffsetMetres;
+        const auto movingCornerKm = [&](const float3& corner, float w) -> AtmosphereFloat4 {
+            return {float((corner.x + offset[0]) * 0.001f), corner.y * 0.001f,
+                float((corner.z + offset[1]) * 0.001f), w};
+        };
+        p.voxelCloudMinKm = movingCornerKm(bounds.minimumMetres, 1.0f);
+        p.voxelCloudMaxKm = movingCornerKm(bounds.maximumMetres, 0.0f);
     }
     const auto wind = environment::normalizedWeatherWindDirection(weather);
     // The two material noise layers move by integer UV periods when the wind
@@ -369,10 +374,33 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         anchor[2] = static_cast<float>(planetKm.z);
         if ((shadowPlan.activeMask & (1u << slot)) == 0) { return; }
 
-        // The closest point in the light-plane square to the projected planet center
-        // gives the cloud sphere's nearest surface along the light axis.
         const double3 atlasAnchor(anchor[0], anchor[1], anchor[2]);
         const double3 axis = normalize(forward);
+        if (weather.voxelCloud) {
+            // Use the same world-to-planet origin and translated bounds as the GPU intersection.
+            const double3 minimum(p.voxelCloudMinKm[0], p.voxelCloudMinKm[1], p.voxelCloudMinKm[2]);
+            const double3 maximum(p.voxelCloudMaxKm[0], p.voxelCloudMaxKm[1], p.voxelCloudMaxKm[2]);
+            const double3 observerPlanet(p.observerPlanetBottom[0], p.observerPlanetBottom[1], p.observerPlanetBottom[2]);
+            const double3 observerWorld(p.observerWorldTop[0] * 0.001f, p.observerWorldTop[1] * 0.001f,
+                p.observerWorldTop[2] * 0.001f);
+            const double3 halfSize = (maximum - minimum) * 0.5;
+            const double3 centerFromAnchor = ((minimum + halfSize) - observerWorld) + (observerPlanet - atlasAnchor);
+            const auto projectedRadius = [&](const double3& basis) {
+                return std::abs(basis.x) * halfSize.x + std::abs(basis.y) * halfSize.y + std::abs(basis.z) * halfSize.z;
+            };
+            // Allow for fp32 rounding when the shader constructs its planet-relative ray origin.
+            const double paddingKm = 8.0 * std::numeric_limits<float>::epsilon() *
+                (observerRadius + length(centerFromAnchor) + halfWidthKm);
+            if (std::abs(dot(centerFromAnchor, right)) > halfWidthKm + projectedRadius(right) + paddingKm ||
+                std::abs(dot(centerFromAnchor, vertical)) > halfWidthKm + projectedRadius(vertical) + paddingKm) {
+                return;
+            }
+            const double nearOffsetKm = projectedRadius(axis) - dot(centerFromAnchor, axis) + paddingKm;
+            p.cloudShadowNearExtensionKm[slot] = static_cast<float>(std::max(0.0, nearOffsetKm - halfWidthKm));
+            return;
+        }
+        // The closest point in the light-plane square to the projected planet center
+        // gives the cloud sphere's nearest surface along the light axis.
         const double x = std::max(0.0, std::abs(dot(atlasAnchor, right)) - halfWidthKm);
         const double y = std::max(0.0, std::abs(dot(atlasAnchor, vertical)) - halfWidthKm);
         const double cloudTopRadiusKm = float(a.bottomRadiusKm + weather.cloudTopAltitudeKm);

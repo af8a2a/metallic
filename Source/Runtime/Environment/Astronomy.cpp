@@ -260,7 +260,7 @@ float3 reflectedMoonIrradiance(float3 solarIrradiance, const AstronomyEvaluation
 }
 
 EnvironmentSnapshot evaluateWorldEnvironment(const WorldEnvironment& authored, double elapsedSeconds,
-    std::optional<double> runtimeJulianDateUTC)
+    std::optional<double> runtimeJulianDateUTC, const EnvironmentSnapshot* previous)
 {
     EnvironmentSnapshot result;
     result.celestial = {authored.sun, authored.moon};
@@ -273,6 +273,16 @@ EnvironmentSnapshot evaluateWorldEnvironment(const WorldEnvironment& authored, d
     result.weather = authored.weather;
     result.volumetricFog = authored.volumetricFog;
     result.elapsedSeconds = std::isfinite(elapsedSeconds) ? elapsedSeconds : 0.0;
+    if (authored.weather.voxelCloud) {
+        if (previous) { result.voxelCloudWindOffsetMetres = previous->voxelCloudWindOffsetMetres; }
+        const double deltaSeconds = result.elapsedSeconds - (previous ? previous->elapsedSeconds : 0.0);
+        if (deltaSeconds != 0.0 && weatherMovesClouds(authored.source, authored.weather)) {
+            const auto direction = normalizedWeatherWindDirection(authored.weather);
+            const double travel = deltaSeconds * authored.weather.windSpeed;
+            result.voxelCloudWindOffsetMetres[0] += travel * direction.x;
+            result.voxelCloudWindOffsetMetres[1] += travel * direction.y;
+        }
+    }
     const double julianDate = runtimeJulianDateUTC && std::isfinite(*runtimeJulianDateUTC)
         ? std::clamp(*runtimeJulianDateUTC, kMinimumJulianDateUTC, kMaximumJulianDateUTC)
         : effectiveJulianDateUTC(authored.time, result.elapsedSeconds);

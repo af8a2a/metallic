@@ -25,6 +25,24 @@ void store(uint index, float3 value)
     gProbe.resources.aerial.store(index, float4(value, 1.0));
 }
 
+// Fixed world-space receivers, shared by all wind phases. 125 m spacing also
+// places the expected translation on exact texels of the 8 km-wide shadow tile.
+[numthreads(8, 8, 1)]
+void voxelCloudWindProbeMain(uint3 id : SV_DispatchThreadID)
+{
+    let p = loadParameters(gProbe.resources.parameters);
+    float2 xz = (float2(id.xy) - 15.5f) * 125.0f;
+    float3 ground = worldToAtmosphereKm(p, float3(xz.x, 2.0f, xz.y));
+    float3 inside = worldToAtmosphereKm(p, float3(xz.x, 2050.0f, xz.y));
+    float3 sun = p.sunDirectionRadius.xyz;
+    float viewT = Metallic.Clouds::transmittance(p, ground, float3(0, 1, 0), 8.0f, 96u);
+    float groundT;
+    bool inAtlas = tryCloudShadowMap(p, resolveUniform(gProbe.resources.sourceMip), ground, 0u, groundT);
+    float selfT = Metallic.Clouds::cloudShadowTransmittanceOrders(p, inside, sun,
+        Metallic.Clouds::kCloudShadowSampleCount).x;
+    gProbe.resources.aerial.store(id.y * 32u + id.x, float4(viewT, groundT, selfT, inAtlas ? 1.0f : 0.0f));
+}
+
 [numthreads(1, 1, 1)]
 void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
 {

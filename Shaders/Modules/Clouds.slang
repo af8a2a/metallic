@@ -75,7 +75,8 @@ public float voxelCloudExtinctionLocal(GPUAtmosphereParameters p, float3 localKm
     if (body > 0.0f && p.cloudDetailSampling.x > 0.0f && p.cloudDetailSampling.y > 0.0f) {
         let noise = resolveUniform(ResourceHandle<Texture3D<float4>>(p.cloudShapeResources.z));
         let wrapSampler = resolveUniform(SamplerHandle(p.cloudShapeResources.w));
-        body = erodeCloudBillows(noise, wrapSampler, body, localKm.xzy, cloudSeedOffset(p), p.cloudDetailSampling,
+        // The moving volume already supplies material-local coordinates for both density bands.
+        body = erodeCloudBillows(noise, wrapSampler, body, localKm.xzy, cloudSeedOffset(p), p.cloudDetailSampling.xy,
             sampleSpanKm);
     }
     return saturate(body * (p.cloudOptics.x * 0.001f * p.cloudLayer.w));

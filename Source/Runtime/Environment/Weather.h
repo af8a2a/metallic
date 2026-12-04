@@ -103,6 +103,12 @@ inline bool validWeatherState(const WeatherState& weather)
             double(weather.windDirection.y) * weather.windDirection.y >= 1e-12;
 }
 
+inline bool weatherMovesClouds(EnvironmentSource source, const WeatherState& weather)
+{
+    return source == EnvironmentSource::PhysicalAtmosphere && weather.cloudEnabled && weather.windSpeed > 0.0f &&
+        weather.cloudCoverage > 0.0f && weather.cloudDensity > 0.0f && weather.cloudExtinctionPerKm > 0.0f;
+}
+
 inline bool cloudRegionFitsAtmosphere(EnvironmentSource source, const AtmosphereState& atmosphere, const WeatherState& weather)
 {
     const bool active = source == EnvironmentSource::PhysicalAtmosphere && weather.cloudEnabled &&
@@ -111,7 +117,7 @@ inline bool cloudRegionFitsAtmosphere(EnvironmentSource source, const Atmosphere
     if (double(weather.cloudTopAltitudeKm) > double(atmosphere.topRadiusKm) - atmosphere.bottomRadiusKm) { return false; }
     if (!weather.voxelCloud) { return true; }
 
-    // The ground-shadow projection still bounds the medium with the authored cloud sphere.
+    // Validate the authored placement before wind transports the volume.
     const auto& [minimum, maximum] = *weather.voxelCloud;
     double nearestSquared = 0.0;
     double farthestSquared = 0.0;

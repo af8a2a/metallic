@@ -29,7 +29,7 @@ void RenderWorld::setScene(const scene::Scene* scene)
     environmentJulianDateUTC_ = scene != nullptr ? scene->worldEnvironment().time.julianDateUTC
         : environment::EnvironmentTimeState{}.julianDateUTC;
     (void)setWorldEnvironment(scene != nullptr ? scene->worldEnvironment() : environment::WorldEnvironment{});
-    updateEvaluatedEnvironment();
+    updateEvaluatedEnvironment(nullptr);
     worldEnvironmentOverride_ = false;
     ++sceneRevision_;
     ++sceneContentRevision_;
@@ -123,7 +123,7 @@ bool RenderWorld::setWorldEnvironment(environment::WorldEnvironment environment)
     worldEnvironmentOverride_ = true;
     if (worldEnvironment_ == environment) {
         if (firstOverride) {
-            updateEvaluatedEnvironment(true);
+            updateEvaluatedEnvironment(&evaluatedEnvironment_, true);
         }
         return firstOverride;
     }
@@ -136,7 +136,7 @@ bool RenderWorld::setWorldEnvironment(environment::WorldEnvironment environment)
         environment.astronomy.mode == environment::AstronomyMode::Manual && !environment.moon.enabled &&
         previousWithNewSun == environment;
     worldEnvironment_ = std::move(environment);
-    updateEvaluatedEnvironment(true, sunOnly);
+    updateEvaluatedEnvironment(&evaluatedEnvironment_, true, sunOnly);
     return true;
 }
 
@@ -154,7 +154,7 @@ void RenderWorld::advanceWorldEnvironment(double deltaSeconds)
                 environment::kMinimumJulianDateUTC, environment::kMaximumJulianDateUTC);
         }
     }
-    updateEvaluatedEnvironment();
+    updateEvaluatedEnvironment(&evaluatedEnvironment_);
 }
 
 bool RenderWorld::setEnvironmentElapsedSeconds(double elapsedSeconds)
@@ -162,14 +162,16 @@ bool RenderWorld::setEnvironmentElapsedSeconds(double elapsedSeconds)
     if (!std::isfinite(elapsedSeconds) || elapsedSeconds < 0.0 || elapsedSeconds > 1e12 ||
         elapsedSeconds == environmentElapsedSeconds_) { return false; }
     environmentElapsedSeconds_ = elapsedSeconds;
-    updateEvaluatedEnvironment();
+    // Absolute capture/replay seeks start from the authored position.
+    updateEvaluatedEnvironment(nullptr);
     return true;
 }
 
-void RenderWorld::updateEvaluatedEnvironment(bool authoredChange, bool sunOnly)
+void RenderWorld::updateEvaluatedEnvironment(const environment::EnvironmentSnapshot* previous, bool authoredChange,
+    bool sunOnly)
 {
     auto next = worldEnvironment_.snapshot(celestialRevision_, lightingRevision_, atmosphereRevision_,
-        weatherRevision_, astronomyRevision_, environmentElapsedSeconds_, environmentJulianDateUTC_);
+        weatherRevision_, astronomyRevision_, environmentElapsedSeconds_, environmentJulianDateUTC_, previous);
     const bool celestialChanged = next.celestial != evaluatedEnvironment_.celestial ||
         next.authoredCelestial != evaluatedEnvironment_.authoredCelestial;
     const bool atmosphereChanged = next.source != evaluatedEnvironment_.source ||
@@ -179,12 +181,10 @@ void RenderWorld::updateEvaluatedEnvironment(bool authoredChange, bool sunOnly)
         !(next.astronomy == evaluatedEnvironment_.astronomy) ||
         (next.astronomy.mode != environment::AstronomyMode::Manual &&
          next.evaluatedAstronomy.julianDateUTC != evaluatedEnvironment_.evaluatedAstronomy.julianDateUTC);
-    const bool weatherMotion = next.source == environment::EnvironmentSource::PhysicalAtmosphere &&
-        next.elapsedSeconds != evaluatedEnvironment_.elapsedSeconds &&
-        next.weather.cloudEnabled && next.weather.cloudCoverage > 0.0f &&
-        next.weather.cloudDensity > 0.0f && next.weather.cloudExtinctionPerKm > 0.0f &&
-        next.weather.windSpeed > 0.0f;
-    const bool weatherChanged = !(next.weather == evaluatedEnvironment_.weather) || weatherMotion;
+    const bool weatherMotion = next.elapsedSeconds != evaluatedEnvironment_.elapsedSeconds &&
+        environment::weatherMovesClouds(next.source, next.weather);
+    const bool weatherChanged = !(next.weather == evaluatedEnvironment_.weather) || weatherMotion ||
+        next.voxelCloudWindOffsetMetres != evaluatedEnvironment_.voxelCloudWindOffsetMetres;
     if (celestialChanged) { ++celestialRevision_; }
     if (atmosphereChanged) { ++atmosphereRevision_; }
     if (astronomyChanged) { ++astronomyRevision_; }

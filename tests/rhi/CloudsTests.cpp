@@ -448,6 +448,123 @@ struct CloudProviderRecording {
     }
 };
 
+class VoxelCloudWindTest final : public RHITest {
+public:
+    VoxelCloudWindTest() { name = "voxel_cloud_wind_and_dynamic_shadows"; type = RHITestType::Rendering; }
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::gpuMetadata({"environment.clouds.wind", "environment.clouds.shadow.map",
+            "environment.clouds.voxel.self.shadow"}, bench::Layer::Core, "binding", "binding",
+            {"voxel-wind-initial.tsv", "voxel-wind-moving.tsv", "voxel-wind-stopped.tsv"});
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr size_t width = 32;
+        using Grid = std::array<std::array<float, 4>, width * width>;
+        std::unique_ptr<Device> device;
+        auto result = createDevice({.applicationName = "Local cloud wind and shadows",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+            .transform([&](auto value) { device = std::move(value); });
+        if (!result) { return RHITestResult::fail("Cloud wind device setup: " + std::string(toString(result))); }
+        std::string log;
+        ComputeKernel kernel;
+        result = ShaderRegistry::instance().getComputeKernel(*device,
+            SlangShaderDesc{.moduleName = "CloudsProbe", .entryPointName = "voxelCloudWindProbeMain",
+                .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders"},
+            ComputeKernelDesc{.parameters = parameterAbi<CloudsProbeParams>(kCloudsProbeABI, ParameterTransport::InlinePush),
+                .debugName = "Local cloud wind probe"}, kernel, log);
+        if (!result) { return RHITestResult::fail(log); }
+        std::unique_ptr<Buffer> output;
+        result = device->createBuffer({.size = sizeof(Grid), .structureStride = 16,
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute})
+            .transform([&](auto value) { output = std::move(value); });
+        if (!result) { return RHITestResult::fail("Cloud wind readback allocation failed"); }
+        CloudProviderRecording recording(*device);
+        if (!recording.initialize(log)) { return RHITestResult::fail(log); }
+        auto registry = ResourceRegistry::forDevice(*device);
+        if (!registry) { return RHITestResult::fail("Cloud wind registry unavailable"); }
+        auto capture = [&](Grid& grid) {
+            if (!recording.begin(log)) { return false; }
+            auto publication = recording.host.get<EnvironmentLightingSubsystem>()->resolveRadiance(*device, *recording.commands,
+                recording.host, recording.world.environmentSnapshot(), {0.0, 2.0, 0.0}, log);
+            if (!publication || !publication->cloudShadowView || !publication->atmosphereParametersBuffer) { return false; }
+            ParameterWriter writer(*device, **registry, &recording.frame);
+            CloudsProbeParams probe{};
+            probe.resources.parameters = writer.bufferSpan(publication->atmosphereParametersBuffer, 16, 16);
+            probe.resources.sourceMip = writer.sampledImage(publication->cloudShadowView);
+            probe.resources.aerial = writer.bufferSpan(output.get(), 16, 16);
+            auto encoded = writer.encode(probe, kCloudsProbeABI, ParameterTransport::InlinePush);
+            if (!encoded || !kernel.dispatch(*recording.commands, *encoded, width / 8, width / 8)) { return false; }
+            BufferBarrierDesc barrier{.buffer = output.get(), .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}, .range = {.offset = 0, .size = sizeof(Grid)}};
+            if (!recording.commands->synchronize({.buffers = {&barrier, 1}}) || !recording.submit()) { return false; }
+            output->invalidate();
+            const void* mapped = output->map();
+            if (!mapped) { return false; }
+            std::memcpy(grid.data(), mapped, sizeof(grid));
+            output->unmap();
+            return std::ranges::all_of(grid, [](const auto& pixel) { return cloudBoundedT(pixel) && pixel[3] == 1.0f; });
+        };
+        environment::WorldEnvironment world;
+        world.source = environment::EnvironmentSource::PhysicalAtmosphere;
+        world.time.paused = true;
+        world.sun.enabled = true;
+        world.sun.direction = {0.0f, -1.0f, 0.0f};
+        auto& weather = world.weather;
+        weather.cloudEnabled = true;
+        weather.cloudCoverage = 1.0f;
+        weather.cloudShadowExtentKm = 4.0f;
+        weather.cloudDetailWorldSizeKm = 0.4f;
+        weather.voxelCloud = environment::VoxelCloudBounds{{-1200, 1550, -1200}, {400, 2650, 400}};
+        weather.windDirection = {3.0f, 4.0f};
+        Grid initial, calm, moving, stopped;
+        if (!recording.world.setWorldEnvironment(world) || !capture(initial)) { return RHITestResult::fail("Initial cloud: " + log); }
+        recording.world.advanceWorldEnvironment(12.0);
+        if (!capture(calm) || calm != initial) { return RHITestResult::fail("Zero wind changed voxel cloud or shadows: " + log); }
+        weather.windSpeed = 25.0f;
+        recording.world.setWorldEnvironment(world);
+        recording.world.advanceWorldEnvironment(50.0); // 750 m east and 1000 m north.
+        if (!capture(moving)) { return RHITestResult::fail("Advected cloud: " + log); }
+        weather.windSpeed = 0.0f;
+        recording.world.setWorldEnvironment(world);
+        recording.world.advanceWorldEnvironment(40.0);
+        if (!capture(stopped)) { return RHITestResult::fail("Stopped cloud: " + log); }
+        if (!saveCloudProbe(context, "voxel-wind-initial", initial) || !saveCloudProbe(context, "voxel-wind-moving", moving) ||
+            !saveCloudProbe(context, "voxel-wind-stopped", stopped)) { return RHITestResult::fail("Could not write wind evidence"); }
+        if (stopped != moving) { return RHITestResult::fail("Stopping the wind moved or changed the cloud or its shadows"); }
+        std::array<float, 3> clearAfter{}, shadedAfter{}, alignedError{};
+        bool partiallyLitInterior = false;
+        for (size_t z = 0; z < width; ++z) {
+            for (size_t x = 0; x < width; ++x) {
+                const auto& voxel = moving[z * width + x];
+                partiallyLitInterior |= voxel[2] < 0.95f && voxel[2] > voxel[1] + 0.05f;
+                for (size_t c = 0; c < 3; ++c) {
+                    const float before = initial[z * width + x][c];
+                    const float after = moving[z * width + x][c];
+                    clearAfter[c] = std::max(clearAfter[c], after - before);
+                    shadedAfter[c] = std::max(shadedAfter[c], before - after);
+                    const float expected = x >= 6 && z >= 8 ? initial[(z - 8) * width + x - 6][c] : 1.0f;
+                    alignedError[c] = std::max(alignedError[c], std::abs(after - expected));
+                }
+            }
+        }
+        if (!partiallyLitInterior) {
+            return RHITestResult::fail("No interior receiver showed a shorter attenuated sunlight path than the ground below");
+        }
+        for (size_t c = 0; c < 3; ++c) {
+            if (clearAfter[c] < 0.2f || shadedAfter[c] < 0.2f || alignedError[c] > 0.015f) {
+                return RHITestResult::fail("Incorrect wind translation in " + std::string(std::array{"cloud column", "ground atlas", "self-shadow"}[c]) +
+                    ": clearing=" + std::to_string(clearAfter[c]) + ", darkening=" + std::to_string(shadedAfter[c]) +
+                    ", max aligned error=" + std::to_string(alignedError[c]));
+            }
+        }
+        return RHITestResult::pass("Measured the same 750 m east / 1000 m north displacement in the cloud column, ground atlas and cloud self-shadow, with stationary zero-wind and stopped states");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VoxelCloudWindTest);
+
 class CloudIBLPublicationTest final : public RHITest {
 public:
     CloudIBLPublicationTest() { name = "cloud_provider_capture_sh_specular_pdf"; type = RHITestType::Resource; }

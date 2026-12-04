@@ -19,9 +19,9 @@ public float3 simpleCloudFinestFrequency(float2 warpSettings)
 // Nubis Cubed, Sampling Density: mix the two billow bands over the dimensional
 // profile, then remap the remaining density above the erosion threshold.
 public float erodeCloudBillows(Texture3D<float4> volume, SamplerState samplerState,
-    float body, float3 fieldKm, float2 seedOffset, float4 detailSampling, float sampleSpanKm)
+    float body, float3 fieldKm, float2 textureOffset, float2 detailSampling, float sampleSpanKm)
 {
-    float3 detailUV = fieldKm / detailSampling.x + float3(seedOffset - detailSampling.zw, 0.0f);
+    float3 detailUV = fieldKm / detailSampling.x + float3(textureOffset, 0.0f);
     // Noise mip 0 spans 128 texels across one independently authored world-space period.
     float mip = log2(max(1.0f, sampleSpanKm * kCloudNoiseTextureSize / detailSampling.x));
     float4 noise = volume.SampleLevel(samplerState, detailUV, mip);
@@ -109,7 +109,8 @@ public float4 simpleCloudConservativeDensity(uint4 resources, float3 skyTexScale
 
     float body = saturate(shape.y + noise1);
     if (body > 0.0f && detailSampling.y > 0.0f) {
-        body = erodeCloudBillows(noiseTexture, wrapSampler, body, fieldKm, seedOffset, detailSampling, sampleSpanKm);
+        body = erodeCloudBillows(noiseTexture, wrapSampler, body, fieldKm, seedOffset - detailSampling.zw,
+            detailSampling.xy, sampleSpanKm);
     }
     return float4(shape.xx, body, 0.0f);
 }

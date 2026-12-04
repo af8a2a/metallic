@@ -387,11 +387,13 @@ world-space density samples against an offline evaluation of the reference
 material and verifies half and zero extinction at camera distances of 250 m
 and 0 m.
 
-#### Local voxel cloud prototype
+#### Wind-driven local voxel cloud
 
 In a Daylight scene document, add `voxelCloud` to `world.environment.weather`
 to select the local density field. The bounds use Y-up world metres and must
 lie entirely inside the authored cloud layer when physical clouds are active.
+These are the starting bounds. The local volume replaces the procedural cloud
+layer for this weather setting.
 
 ```json
 {
@@ -410,6 +412,14 @@ the box integrates from the camera. The primary view traces at full render
 resolution using a 16 m midpoint step and a shortened final segment. It uses
 direct self-shadow integration and no cloud reconstruction history. The main
 view, light rays, ground shadows and environment transport use the same field.
+
+Wind translates the volume in world X/Z by `windSpeed` metres per real second
+along the normalized `windDirection`. Turning the wind changes the subsequent
+trajectory. Setting its speed to zero holds the cloud at its current position,
+even while the environment clock runs. Body density and detail erosion stay in
+volume-local coordinates. Each active celestial shadow map uses the translated
+volume for its light-space depth range, and the view's direct self-shadow rays
+sample that same position. Reloading the scene restores the authored placement.
 
 CloudView's **Voxel cloud tracing** setting selects the view integrator for
 this volume. `Fixed` is the default 16 m reference used by existing graphs.

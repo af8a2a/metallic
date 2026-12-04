@@ -78,6 +78,7 @@ struct EnvironmentSnapshot {
     WeatherState weather;
     AstronomyEvaluation evaluatedAstronomy;
     double elapsedSeconds = 0.0;
+    std::array<double, 2> voxelCloudWindOffsetMetres{}; // Integrated horizontal translation in world X/Z.
     uint64_t celestialRevision = 1;
     uint64_t atmosphereRevision = 0;
     uint64_t weatherRevision = 0;
@@ -102,9 +103,10 @@ struct WorldEnvironment {
 
     EnvironmentSnapshot snapshot(uint64_t celestialRevision = 1, uint64_t lightingRevision = 1,
         uint64_t atmosphereRevision = 0, uint64_t weatherRevision = 0, uint64_t astronomyRevision = 0,
-        double elapsedSeconds = 0.0, std::optional<double> runtimeJulianDateUTC = std::nullopt) const
+        double elapsedSeconds = 0.0, std::optional<double> runtimeJulianDateUTC = std::nullopt,
+        const EnvironmentSnapshot* previous = nullptr) const
     {
-        auto result = evaluateWorldEnvironment(*this, elapsedSeconds, runtimeJulianDateUTC);
+        auto result = evaluateWorldEnvironment(*this, elapsedSeconds, runtimeJulianDateUTC, previous);
         result.celestialRevision = celestialRevision;
         result.atmosphereRevision = atmosphereRevision;
         result.weatherRevision = weatherRevision;

@@ -88,7 +88,8 @@ public:
 private:
     void publishSceneChange(RenderChangeBits changes, bool contentChanged);
     void markLightingChanged(bool sunOnly = false);
-    void updateEvaluatedEnvironment(bool authoredChange = false, bool sunOnly = false);
+    void updateEvaluatedEnvironment(const environment::EnvironmentSnapshot* previous, bool authoredChange = false,
+        bool sunOnly = false);
     const scene::Scene* scene_ = nullptr;
     uint64_t sceneResourceIdentity_ = 0;
     uint64_t sceneGraphLifetimeRevision_ = 0;

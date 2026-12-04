@@ -84,6 +84,6 @@ float3 reflectedMoonIrradiance(float3 solarIrradiance, const AstronomyEvaluation
 struct WorldEnvironment;
 struct EnvironmentSnapshot;
 EnvironmentSnapshot evaluateWorldEnvironment(const WorldEnvironment& authored, double elapsedSeconds = 0.0,
-    std::optional<double> runtimeJulianDateUTC = std::nullopt);
+    std::optional<double> runtimeJulianDateUTC = std::nullopt, const EnvironmentSnapshot* previous = nullptr);
 
 } // namespace metallic::environment

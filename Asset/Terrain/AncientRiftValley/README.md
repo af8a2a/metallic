@@ -41,6 +41,8 @@ Metallic 的 **Ancient Rift Valley 4x4 + VSM** 样例使用完整 16 区、两�
 
 **MetallicPCGWorld** 启动此日光样例，并默认启用太阳镜头光晕。将视口朝向太阳，在 **Runtime Settings → SunLensFlare** 调节强度、散焦尺寸和亮度阈值。地形遮挡太阳盘时会抑制鬼影，体积云会按自身透射率减弱鬼影。[光晕配置](../../../Documentation/PhysicalLighting.md#solar-lens-flare)
 
+要观察一团云和它投在峡谷上的移动阴影，构建同一个日光样例后，在 PCGWorld 的 **File → Open Scene** 打开构建目录下的 `Asset/MeshletCache/AncientRiftValley4x4/ancient_rift_valley_4x4_wind_cloud.metallic_scene.json`。[局部体素云预设](WindDrivenVoxelCloudDaylight.json) 固定上午日照和 EV100 14，云团以 18 m/s 沿 +Z 移动。可在 **Runtime Settings → CloudView → Scene cloud settings** 改风向，或把风速设为 0，让云和地面云影停在当前位置。重新打开场景可回到起点。
+
 在已配置的 `build-dev` 构建目录生成样例，再从 **Open Render Graph Editor → Graph Editor Settings → Built-in Sample** 选择 **GPUDrivenSample / Ancient Rift Valley 4x4 Daylight**。
 
 ```powershell
