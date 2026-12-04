@@ -59,8 +59,8 @@ float3 cloudDirectTransmittance(VolumetricCloudViewParams p, GPUAtmosphereParame
     return opaqueShadow * cloudViewShadowTransmittance(p, a, positionKm, lightDir, lightIndex);
 }
 
-CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegment : bool>(
-    VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 originKm,
+CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegment : bool, let integratePixelArea : bool>(
+    VolumetricCloudViewParams p, GPUAtmosphereParameters a, ScreenTraceProjection camera, float3 originKm,
     float3 direction, float maximumDistanceKm, float stepNoise, DirectionalAtmosphereShadow shadow,
     float closestDepthMeters, out CloudViewIntegral closest, out float noCloudDepthKm)
 {
@@ -91,6 +91,21 @@ CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegmen
     uint fullStepCount = voxelCloud ? uint(lengthMeters / kVoxelCloudViewStepMeters) : 0u;
     float stepMeters = voxelCloud ? kVoxelCloudViewStepMeters : lengthMeters / float(stepCount);
     float t = tMin + stepNoise * stepMeters;
+    // One final output pixel in cloud texture coordinates at unit view-plane depth.
+    // Orthographic half extents are metres. Perspective half extents are slopes.
+    float texelsPerDepth = 0.0f;
+    float3 diagonalA = 0.0f, diagonalB = 0.0f;
+    if (integratePixelArea && !voxelCloudEnabled(a) && a.cloudDetailSampling.x == 0.0f) {
+        float2 pixelSize = 2.0f * camera.halfExtent / p.camera.viewport.yz;
+        float3 periodKm = float3(a.cloudAdvection.yy, a.cloudShapeTransform.z);
+        float3 pixelX = camera.right.xzy * pixelSize.x / periodKm;
+        float3 pixelY = camera.up.xzy * pixelSize.y / periodKm;
+        float3 frequency = simpleCloudFinestFrequency(a.cloudDetailSampling.yz);
+        texelsPerDepth = kCloudNoiseTextureSize * max(length(pixelX * frequency), length(pixelY * frequency));
+        diagonalA = pixelX + pixelY;
+        diagonalB = pixelX - pixelY;
+    }
+    float cosView = dot(direction, camera.forward);
     float3 localEntryKm = voxelCloud ? voxelCloudLocalPositionKm(a, originKm) + direction * (tMin * 0.001f) : 0.0f;
     bool accelerated = voxelCloud && p.voxelTraceMode != kVoxelCloudTraceFixed;
     let gridHandle = ResourceHandle<Texture3D<float2>>(a.voxelCloudResources.z);
@@ -158,9 +173,19 @@ CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegmen
         }
         float tKm = sampleMeters * 0.001f;
         float3 positionKm = originKm + direction * tKm;
-        float extinction = voxelCloud ? voxelCloudExtinctionLocal(a,
-            localEntryKm + direction * (sampleFromEntryMeters * 0.001f), min(segmentMeters, stepMeters) * 0.001f) :
-            density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
+        float extinction;
+        float pixelDepth = camera.orthographic ? 0.001f : tKm * cosView;
+        float warpTexels = pixelDepth * texelsPerDepth;
+        if (voxelCloud) {
+            extinction = voxelCloudExtinctionLocal(a, localEntryKm + direction * (sampleFromEntryMeters * 0.001f),
+                min(segmentMeters, stepMeters) * 0.001f);
+        } else if (integratePixelArea && warpTexels > 1.0f) {
+            // Two-point Gauss quadrature on each pixel axis: +/- 1 / (2 sqrt(3)).
+            float radius = 0.288675135f * pixelDepth * smoothstep(1.0f, 2.0f, warpTexels);
+            extinction = cloudPixelExtinctionPerMeter(a, positionKm, diagonalA * radius, diagonalB * radius);
+        } else {
+            extinction = density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
+        }
         if (extinction > 0.0f) {
             float3 sunT = cloudDirectTransmittance(p, a, positionKm, a.sunDirectionRadius.xyz, 0u, sunIlluminance, sunShadow, tKm);
             float3 moonT = cloudDirectTransmittance(p, a, positionKm, a.moonDirectionRadius.xyz, 1u, moonIlluminance, moonShadow, tKm);
@@ -249,7 +274,7 @@ void volumetricCloudViewMain(uint3 id : SV_DispatchThreadID)
         float stepNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), pixel, 0u);
         CloudViewIntegral closest;
         float noCloudDepthKm;
-        CloudViewIntegral cloud = traceViewCloud<false, false>(p, a, originKm, direction, distanceKm, stepNoise, shadow,
+        CloudViewIntegral cloud = traceViewCloud<false, false, true>(p, a, camera, originKm, direction, distanceKm, stepNoise, shadow,
             -1.0f, closest, noCloudDepthKm);
         if (cloud.depthWeightsSum > 0.0f) {
             cloudDepthMeters = cloud.representativeDepthMeters();

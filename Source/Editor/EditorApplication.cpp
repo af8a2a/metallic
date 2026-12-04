@@ -1203,6 +1203,11 @@ bool drawCloudControls(environment::WeatherState& weather, const environment::At
             environment::kMinCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         changed |= ImGui::SliderFloat("Cloud detail erosion", &weather.cloudDetailErosion,
             0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    } else {
+        changed |= ImGui::SliderFloat("Cloud warp strength", &weather.cloudWarpStrength,
+            0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Cloud warp detail scale", &weather.cloudWarpDetailScale,
+            0.01f, 0.25f, 8.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
     }
     changed |= ImGui::DragFloat2("Cloud position offset X/Z (km)", &weather.cloudPatternOffsetKm.x,
         0.001f, -environment::kMaxCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);

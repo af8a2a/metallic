@@ -15,7 +15,7 @@
 namespace metallic::tests {
 namespace {
 
-using CloudReadback = std::array<std::array<float, 4>, 72>;
+using CloudReadback = std::array<std::array<float, 4>, 74>;
 struct alignas(16) CloudsProbeParams {
     render::AtmospherePrecomputeParams resources;
     render::GPUBufferSpan inputAerial;
@@ -208,7 +208,15 @@ public:
         if (denseValues[64][0] <= 0.0f || denseValues[64][1] > 1e-5f || denseValues[64][2] > 1e-5f) {
             return RHITestResult::fail("Cloud placement and vertical noise period failed to transform the complete material sample");
         }
+        const auto& pixel = denseValues[72];
+        if (pixel[0] > 1e-8f || std::abs(pixel[1] - pixel[2]) > 0.0005f ||
+            !(pixel[2] > 0.90f && pixel[2] < 0.98f)) {
+            return RHITestResult::fail("Cloud pixel integration disagrees with point extinction or four independently clamped taps");
+        }
         const auto& body = denseValues[66];
+        if (denseValues[73] != std::array{0.0f, 0.0f, 9.091f, 1.0f}) {
+            return RHITestResult::fail("Changing the fine warp period moved a coarse-only cloud or changed its sampling footprint");
+        }
         const auto& detail = denseValues[67];
         if (denseValues[68] != std::array{128.0f, 128.0f, 8.0f, 1.0f}) {
             return RHITestResult::fail("Cloud detail volume did not expose its full 128-texel mip chain");

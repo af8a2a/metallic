@@ -335,6 +335,8 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         p.cloudDetailSampling = {weather.cloudDetailWorldSizeKm, weather.cloudDetailErosion,
             static_cast<float>(std::remainder(windKm * wind.x, detailPeriodKm) / detailPeriodKm),
             static_cast<float>(std::remainder(windKm * wind.y, detailPeriodKm) / detailPeriodKm)};
+    } else {
+        p.cloudDetailSampling = {0.0f, 1.0f - weather.cloudWarpStrength, 1.0f / weather.cloudWarpDetailScale - 1.0f, 0.0f};
     }
     const double observerRadius = std::sqrt(double(p.observerPlanetBottom[0]) * p.observerPlanetBottom[0] +
         double(p.observerPlanetBottom[1]) * p.observerPlanetBottom[1] + double(p.observerPlanetBottom[2]) * p.observerPlanetBottom[2]);

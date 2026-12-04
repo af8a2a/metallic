@@ -71,7 +71,8 @@ struct CloudFarShadowKey {
     std::array<double, 3> planetCenter;
     float bottomRadiusKm, extinctionPerKm, enabled;
     CloudViewFloat4 gridMinKm, gridInvExtentKm, layer, shape;
-    std::array<float, 2> detail, windDirection;
+    std::array<float, 3> detail;
+    std::array<float, 2> windDirection;
     float patternPeriodKm, windSpeed;
     uint32_t noiseSeed;
     std::array<float, 3> sunDirection, moonDirection;
@@ -527,7 +528,8 @@ Result<> VolumetricCloudViewPass::prepareFarShadow(RenderGraphExecutionContext& 
     const auto wind = environment::normalizedWeatherWindDirection(environment.weather);
     const CloudFarShadowSnapshot snapshot{{raster.sceneIdentity, center, a.observerPlanetBottom[3], a.cloudOptics[0],
         a.cloudOptics[3], p.farShadowGridMinKm, p.farShadowGridInvExtentKm, a.cloudLayer, a.cloudShapeTransform,
-        {a.cloudDetailSampling[0], a.cloudDetailSampling[1]}, {wind.x, wind.y}, a.cloudAdvection[1],
+        {a.cloudDetailSampling[0], a.cloudDetailSampling[1], a.cloudDetailSampling[0] == 0.0f ? a.cloudDetailSampling[2] : 0.0f},
+        {wind.x, wind.y}, a.cloudAdvection[1],
         environment.weather.windSpeed, std::bit_cast<uint32_t>(a.cloudAdvection[3]), sun, moon, p.shadowViewRaySampleMaxCount},
         a.observerPlanetBottom, a.observerWorldTop, a.cloudAdvection, a.cloudDetailSampling, environment.elapsedSeconds};
 
@@ -698,6 +700,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     p.tracingPixelOffset = {offset % 2u, offset / 2u};
     p.noiseFrameIndex = uint32_t(context.frameIndex() % 8u);
     p.staticSamplePhase = stationary ? staticFrameId_ / uint32_t(orderDithering.size()) : uint32_t(-1);
+    p.staticSampleCount = environment.weather.cloudDetailWorldSizeKm == 0.0f ? 2u * kCloudStaticBaseStrata : kCloudStaticBaseStrata;
     p.previousCamera = reuseHistory ? previousCamera_ : p.camera;
     auto reconstruction = p, composite = p;
     composite.skySpatialFilter = properties().value("skySpatialFilter", false);
@@ -778,7 +781,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     previousCamera_ = p.camera;
     previousCelestialRevision_ = environment.celestialRevision;
     frameId_ = frameId;
-    staticFrameId_ = stationary ? (staticFrameId_ + 1u) % (uint32_t(orderDithering.size()) * kCloudStaticSampleCount) : 0u;
+    staticFrameId_ = stationary ? (staticFrameId_ + 1u) % (uint32_t(orderDithering.size()) * p.staticSampleCount) : 0u;
     return {};
 }
 

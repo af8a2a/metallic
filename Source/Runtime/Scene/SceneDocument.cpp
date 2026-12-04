@@ -746,6 +746,7 @@ nlohmann::json serializeWeather(const environment::WeatherState& weather)
         {"cloudTopAltitudeKm", weather.cloudTopAltitudeKm}, {"cloudExtinctionPerKm", weather.cloudExtinctionPerKm},
         {"cloudPatternWorldSizeKm", weather.cloudPatternWorldSizeKm}, {"cloudVerticalNoiseWorldSizeKm", weather.cloudVerticalNoiseWorldSizeKm},
         {"cloudDetailWorldSizeKm", weather.cloudDetailWorldSizeKm}, {"cloudDetailErosion", weather.cloudDetailErosion},
+        {"cloudWarpStrength", weather.cloudWarpStrength}, {"cloudWarpDetailScale", weather.cloudWarpDetailScale},
         {"cloudPatternOffsetKm", {weather.cloudPatternOffsetKm.x, weather.cloudPatternOffsetKm.y}}, {"cloudShadowExtentKm", weather.cloudShadowExtentKm},
         {"aerosolDensity", weather.aerosolDensity}, {"humidity", weather.humidity},
         {"precipitation", weather.precipitation}, {"windSpeed", weather.windSpeed},
@@ -771,6 +772,7 @@ bool parseWeather(const nlohmann::json& value, environment::WeatherState& weathe
         {"cloudPatternWorldSizeKm", &weather.cloudPatternWorldSizeKm}, {"cloudShadowExtentKm", &weather.cloudShadowExtentKm},
         {"cloudVerticalNoiseWorldSizeKm", &weather.cloudVerticalNoiseWorldSizeKm},
         {"cloudDetailWorldSizeKm", &weather.cloudDetailWorldSizeKm}, {"cloudDetailErosion", &weather.cloudDetailErosion},
+        {"cloudWarpStrength", &weather.cloudWarpStrength}, {"cloudWarpDetailScale", &weather.cloudWarpDetailScale},
         {"cloudExtinctionPerKm", &weather.cloudExtinctionPerKm}, {"aerosolDensity", &weather.aerosolDensity},
         {"humidity", &weather.humidity}, {"precipitation", &weather.precipitation}, {"windSpeed", &weather.windSpeed},
     };

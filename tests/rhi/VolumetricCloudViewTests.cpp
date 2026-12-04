@@ -272,23 +272,30 @@ public:
                 return a.scattering == b.scattering && a.transmittance == b.transmittance &&
                     a.cloudDepthMeters == b.cloudDepthMeters;
             };
-            auto accumulated = measure("static-accumulation-reset", spatial);
-            CloudPixel firstCycle{};
-            for (unsigned frame = 1; frame <= 16; ++frame) {
-                accumulated = measure("static-accumulation-" + std::to_string(frame), accumulation);
-                if (frame == 4) { firstCycle = accumulated; }
-            }
-            if (accumulated.sceneDepth != 0.0f || accumulated.transmittance >= 1.0f ||
-                sameCloud(firstCycle, accumulated)) {
-                throw std::runtime_error("Static cloud samples did not accumulate over open sky: " + cases.dump());
-            }
-            // A full checker cycle checks every subpixel refresh after convergence.
-            for (unsigned frame = 0; frame < 4; ++frame) {
-                const auto held = measure("static-accumulation-hold-" + std::to_string(frame), accumulation);
-                if (!sameCloud(held, accumulated)) {
-                    throw std::runtime_error("Converged cloud history did not hold: " + cases.dump());
+            const auto checkStaticHistory = [&](const std::string& label, unsigned frames) {
+                auto accumulated = measure(label + "-reset", spatial);
+                CloudPixel firstCycle{}, fourSamples{};
+                for (unsigned frame = 1; frame <= frames; ++frame) {
+                    accumulated = measure(label + "-" + std::to_string(frame), accumulation);
+                    if (frame == 4) { firstCycle = accumulated; }
+                    if (frame == 16) { fourSamples = accumulated; }
                 }
-            }
+                if (accumulated.sceneDepth != 0.0f || accumulated.transmittance >= 1.0f ||
+                    sameCloud(firstCycle, fourSamples) || (frames > 16 && sameCloud(fourSamples, accumulated))) {
+                    throw std::runtime_error("Static cloud samples did not accumulate over open sky: " + cases.dump());
+                }
+                // A full checker cycle checks every subpixel refresh after convergence.
+                for (unsigned frame = 0; frame < 4; ++frame) {
+                    const auto held = measure(label + "-hold-" + std::to_string(frame), accumulation);
+                    if (!sameCloud(held, accumulated)) {
+                        throw std::runtime_error("Converged cloud history did not hold: " + cases.dump());
+                    }
+                }
+            };
+            checkStaticHistory("static-accumulation", 32);
+            env.weather.cloudDetailWorldSizeKm = 7.0f;
+            world.setWorldEnvironment(env);
+            checkStaticHistory("static-billow-accumulation", 16);
             camera.eye[0] -= 0.25f;
             camera.center[0] -= 0.25f;
             view.setCamera(camera);
@@ -297,6 +304,7 @@ public:
             camera.center[0] += 0.25f;
             view.setCamera(camera);
             env.weather.windSpeed = 10.0f;
+            env.weather.cloudDetailWorldSizeKm = 0.0f;
             world.setWorldEnvironment(env);
 
             // Move a small foreground ceiling into the view. Then move only the
@@ -405,16 +413,16 @@ public:
             setAltitude(740.0f);
             measure("far-cloud-resets-history", spatial, halfTrace);
             CloudPixel corner{};
-            for (unsigned frame = 1; frame <= 20; ++frame) {
+            for (unsigned frame = 1; frame <= 36; ++frame) {
                 const auto sample = measure("far-cloud-bottom-right-" + std::to_string(frame), accumulation, halfTrace, true);
-                if (frame == 16) { corner = sample; }
-                if (frame > 16 && !sameCloud(sample, corner)) {
+                if (frame == 32) { corner = sample; }
+                if (frame > 32 && !sameCloud(sample, corner)) {
                     throw std::runtime_error("Converged far cloud history changed at the bottom-right pixel");
                 }
             }
             if (!(corner.sceneDepth == 0.0f && corner.transmittance < 1.0f && corner.transmittance >= 0.0f &&
                     corner.cloudDepthMeters > 0.0f && corner.scattering[1] > 0.0f)) {
-                throw std::runtime_error("Far cloud missing at the bottom-right pixel: " + cases["far-cloud-bottom-right-16"].dump());
+                throw std::runtime_error("Far cloud missing at the bottom-right pixel: " + cases["far-cloud-bottom-right-32"].dump());
             }
             std::ofstream(context.outputDirectory / "VolumetricCloudView.json") << cases.dump(2);
             const auto identity = [](const CloudPixel& p) {

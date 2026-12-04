@@ -181,7 +181,19 @@ using the body profile, then erodes that profile before applying the layout
 weight and the scene's extinction. The view, self-shadow, ground-shadow
 and atmosphere marches select the detail mip from their integration step
 in kilometres. Setting `cloudDetailErosion` to zero exposes the body alone.
-A zero period selects the original UE material for existing scenes.
+A zero period selects the UE coordinate warp used by existing scenes.
+In this mode, `cloudWarpStrength` scales the fine part of the red-channel
+coordinate displacement and `cloudWarpDetailScale` multiplies its world-space
+period. Both default to 1, which uses the original mip-zero warp directly.
+When tuning the warp, mip 5 (4³) holds the coarse displacement at its original
+position. The remaining displacement is the difference between mip 0 and
+mip 5 at the fine coordinates. A strength of zero keeps only the coarse warp.
+In the full-resolution CloudView trace, a distant output pixel can span
+several texels of the red warp texture. The view march then evaluates the warped green noise and
+extinction at four Gauss points across that pixel, sharing the layout and
+height profile at its centre. The offsets grow smoothly from zero to their
+full size as the footprint grows from one to two warp texels.
+Light rays continue to evaluate extinction at their own sample positions.
 
 The band blend and the density remap follow the cumulus example in
 [Nubis³, Sampling Density](https://d3d3g8mu99pzk9.cloudfront.net/AndrewSchneider/Nubis%20Cubed.pdf#page=109).
@@ -346,7 +358,11 @@ enters the higher resolution at 250 m and returns to the normal resolution
 below 200 m. Crossing either threshold starts a fresh history. A view inside
 the shell uses the normal resolution for all directions. Each resolution covers
 its reconstruction grid in four frames. With `staticAccumulation` enabled,
-stationary sky pixels integrate four ray-step phases over 16 refresh frames.
+stationary sky pixels in the independent-detail material integrate four
+ray-step phases over 16 frames. The older coordinate-warp material refines
+those same samples with four further phases offset by one eighth of a ray
+step. Its history holds the eight-sample average after 32 frames. Both
+materials trace one scheduled ray per tile per frame.
 The optional sky filter keeps the same two-render-pixel radius, sampling 5×5
 full-resolution history texels or 3×3 half-resolution texels.
 

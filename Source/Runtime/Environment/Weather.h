@@ -40,6 +40,8 @@ struct WeatherState {
     float cloudVerticalNoiseWorldSizeKm = 256.0f; // Vertical coordinate scale of the 3D material noise.
     float cloudDetailWorldSizeKm = 0.0f; // Isotropic period of the separate erosion noise. Zero selects the original material.
     float cloudDetailErosion = 0.15f; // Zero shows the body alone when separate detail sampling is enabled.
+    float cloudWarpStrength = 1.0f; // Fine coordinate distortion in the original cloud material.
+    float cloudWarpDetailScale = 1.0f; // World-space period multiplier for the fine warp.
     float2 cloudPatternOffsetKm{0.0f, 0.0f}; // Translation of the entire cloud field along world X/Z.
     float cloudShadowExtentKm = 32.0f; // Half-width of each directional cloud shadow projection.
     float aerosolDensity = 1.0f; // Multiplier of authored Mie density.
@@ -57,6 +59,7 @@ struct WeatherState {
             cloudTopAltitudeKm == other.cloudTopAltitudeKm && cloudExtinctionPerKm == other.cloudExtinctionPerKm &&
             cloudPatternWorldSizeKm == other.cloudPatternWorldSizeKm && cloudVerticalNoiseWorldSizeKm == other.cloudVerticalNoiseWorldSizeKm &&
             cloudDetailWorldSizeKm == other.cloudDetailWorldSizeKm && cloudDetailErosion == other.cloudDetailErosion &&
+            cloudWarpStrength == other.cloudWarpStrength && cloudWarpDetailScale == other.cloudWarpDetailScale &&
             cloudPatternOffsetKm.x == other.cloudPatternOffsetKm.x && cloudPatternOffsetKm.y == other.cloudPatternOffsetKm.y &&
             cloudShadowExtentKm == other.cloudShadowExtentKm &&
             aerosolDensity == other.aerosolDensity && humidity == other.humidity &&
@@ -88,6 +91,7 @@ inline bool validWeatherState(const WeatherState& weather)
         range(weather.cloudVerticalNoiseWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&
         (weather.cloudDetailWorldSizeKm == 0.0f || range(weather.cloudDetailWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm)) &&
         range(weather.cloudDetailErosion, 0.0f, 1.0f) &&
+        range(weather.cloudWarpStrength, 0.0f, 1.0f) && range(weather.cloudWarpDetailScale, 0.25f, 8.0f) &&
         range(weather.cloudPatternOffsetKm.x, -kMaxCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudPatternOffsetKm.y, -kMaxCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudShadowExtentKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&

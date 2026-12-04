@@ -93,14 +93,19 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * tileSize + p.historyDivisor, p.noiseFrameIndex % 4u);
     if (p.staticSamplePhase != 0xffffffffu && nearZ == 0.0f) {
         // Interleave the low and high strata over successive checkerboard cycles.
-        uint stratum = ((p.staticSamplePhase & 1u) << 1u) | (p.staticSamplePhase >> 1u);
+        uint phase = p.staticSamplePhase % kCloudStaticBaseStrata;
+        uint stratum = ((phase & 1u) << 1u) | (phase >> 1u);
         float pixelNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * 2u + p.tracingPixelOffset, 0u);
-        noise = (float(stratum) + pixelNoise) / float(kCloudStaticSampleCount);
+        noise = (float(stratum) + pixelNoise) / float(kCloudStaticBaseStrata);
+        // The warped material fills the gaps between the original four depth samples.
+        if (p.staticSamplePhase >= kCloudStaticBaseStrata) {
+            noise = frac(noise + 0.5f / float(kCloudStaticBaseStrata));
+        }
     }
     CloudViewIntegral nearCloud;
     float noCloudDepthKm;
     // These targets bracket opaque scene depth; both integrate the far suffix in split mode.
-    CloudViewIntegral farCloud = traceViewCloud<false, traceFarSegment>(p, a, originKm, direction, farKm, noise, shadow,
+    CloudViewIntegral farCloud = traceViewCloud<false, traceFarSegment, false>(p, a, camera, originKm, direction, farKm, noise, shadow,
         nearKm * 1000.0f, nearCloud, noCloudDepthKm);
     CloudTargetSample s;
     s.farRGBT = cloudViewRGBT(p, a, farCloud, originMeters, originKm, direction, shadow);
@@ -227,7 +232,7 @@ void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
         if (past.depthKm.z == kCloudMaxDepthKm) {
             uint count = resolveUniform(p.previousStaticSampleCount).Load(int3(id.xy, 0));
             CloudTargetSample s = past;
-            if (useNew && count < kCloudStaticSampleCount) {
+            if (useNew && count < p.staticSampleCount) {
                 s = fresh;
                 if (count != 0u) {
                     float weight = rcp(float(count + 1u));
@@ -404,7 +409,7 @@ void cloudCompose<let composeNearSegment : bool>(uint3 id)
             float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), pixel, 0u);
             CloudViewIntegral closest;
             float noCloudDepthKm;
-            CloudViewIntegral foreground = traceViewCloud<true, false>(p, a, originKm, direction, sceneKm, noise,
+            CloudViewIntegral foreground = traceViewCloud<true, false, false>(p, a, camera, originKm, direction, sceneKm, noise,
                 shadow, -1.0f, closest, noCloudDepthKm);
             if (foreground.depthWeightsSum > 0.0f) {
                 float4 frontRGBT = cloudViewRGBT(p, a, foreground, camera.eye, originKm, direction, shadow);

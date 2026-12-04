@@ -58,7 +58,7 @@ public struct GPUAtmosphereParameters {
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShadowMoonAnchor; // Snapped Moon anchor, planet km; shadow atlas index (asuint).
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShapeTransform;   // X/Z translation km; vertical noise scale km; reserved.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShadowNearExtensionKm; // Sun/Moon extension beyond the original light-side plane.
-    ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudDetailSampling; // Period km, erosion strength, wrapped wind X/Z in detail texture periods.
+    ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudDetailSampling; // Separate: period km, erosion, wind UV. Original: 0, warp attenuation, frequency offset from 1, 0.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMinKm;       // World-space minimum km; W selects the voxel density field.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMaxKm;       // World-space maximum km.
     ATMOSPHERE_PUBLIC AtmosphereUInt4 voxelCloudResources;   // Density texture 3D, linear clamp sampler, conservative traversal grid, reserved.

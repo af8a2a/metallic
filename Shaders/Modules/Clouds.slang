@@ -87,16 +87,25 @@ public float cloudNormalizedHeight(GPUAtmosphereParameters p, float3 planetPosit
     return (altitude - p.cloudLayer.x) / (p.cloudLayer.y - p.cloudLayer.x);
 }
 
-public float4 cloudConservativeDensity(GPUAtmosphereParameters p, float3 cameraRelativeKm, float h,
-    float sampleSpanKm = 0.0f)
+float3 cloudShapeCoordinates(GPUAtmosphereParameters p, float3 cameraRelativeKm,
+    out float3 fieldKm, out float2 seedOffset, out float3 wind)
 {
     float3 worldKm = cameraRelativeKm + p.observerWorldTop.xyz * 0.001f;
     float periodKm = p.cloudAdvection.y;
-    float3 fieldKm = float3(worldKm.xz - p.cloudShapeTransform.xy, worldKm.y);
+    fieldKm = float3(worldKm.xz - p.cloudShapeTransform.xy, worldKm.y);
     float3 skyTexScale = float3(fieldKm.xy / periodKm + 0.5f, fieldKm.z / p.cloudShapeTransform.z);
-    float2 seedOffset = cloudSeedOffset(p);
+    seedOffset = cloudSeedOffset(p);
     skyTexScale.xy += seedOffset;
-    float3 wind = float3(-p.cloudAdvection.xz / periodKm, 0.0f);
+    wind = float3(-p.cloudAdvection.xz / periodKm, 0.0f);
+    return skyTexScale;
+}
+
+public float4 cloudConservativeDensity(GPUAtmosphereParameters p, float3 cameraRelativeKm, float h,
+    float sampleSpanKm = 0.0f)
+{
+    float3 fieldKm, wind;
+    float2 seedOffset;
+    float3 skyTexScale = cloudShapeCoordinates(p, cameraRelativeKm, fieldKm, seedOffset, wind);
     return simpleCloudConservativeDensity(p.cloudShapeResources, skyTexScale, h, wind,
         p.cloudLayer.z - 0.7f, fieldKm, seedOffset, p.cloudDetailSampling, sampleSpanKm);
 }
@@ -105,6 +114,20 @@ public float4 cloudConservativeDensity(GPUAtmosphereParameters p, float3 cameraR
 public bool cloudMaterialContainsHeight(float h)
 {
     return abs(h - 0.5f) <= 0.48f;
+}
+
+// View rays use the pixel area only when the procedural coordinate warp is minified.
+public float cloudPixelExtinctionPerMeter(GPUAtmosphereParameters p, float3 planetPositionKm,
+    float3 diagonalA, float3 diagonalB)
+{
+    float h = cloudNormalizedHeight(p, planetPositionKm);
+    if (!cloudMaterialContainsHeight(h)) { return 0.0f; }
+    float3 cameraRelativeKm = planetPositionKm - p.observerPlanetBottom.xyz;
+    float3 fieldKm, wind;
+    float2 seedOffset;
+    float3 skyTexScale = cloudShapeCoordinates(p, cameraRelativeKm, fieldKm, seedOffset, wind);
+    return simpleCloudPixelExtinction(p.cloudShapeResources, skyTexScale, h, wind, p.cloudLayer.z - 0.7f,
+        p.cloudOptics.x * 0.001f * p.cloudLayer.w, length(cameraRelativeKm), diagonalA, diagonalB, p.cloudDetailSampling.yz);
 }
 
 public float cloudMaterialExtinction(GPUAtmosphereParameters p, float4 conservative, float cameraDistanceKm)

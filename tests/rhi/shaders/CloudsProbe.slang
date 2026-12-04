@@ -2,6 +2,7 @@ module CloudsProbe;
 
 import Atmosphere;
 import Clouds;
+import SimpleVolumetricCloud;
 import CloudShadowMap;
 import CloudLightEnvironment;
 import VolumetricCloudLighting;
@@ -28,7 +29,7 @@ void store(uint index, float3 value)
 void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
 {
     if (any(id != 0u)) { return; }
-    for (uint index = 0u; index < 72u; ++index) { store(index, float3(0.0)); }
+    for (uint index = 0u; index < 74u; ++index) { store(index, float3(0.0)); }
     GPUAtmosphereParameters p = loadParameters(gProbe.resources.parameters);
     let trans = resolveUniform(gProbe.resources.transmittance);
     let multi = resolveUniform(gProbe.resources.multiScattering);
@@ -230,6 +231,38 @@ void cloudsProbeMain(uint3 id : SV_DispatchThreadID)
         float3 b = worldToAtmosphereKm(shape, float3(4000, 3750, 18000));
         float3 c = worldToAtmosphereKm(shape, float3(6000, 2500, 3000));
         store(49, float3(Metallic.Clouds::density(shape, a), Metallic.Clouds::density(shape, b), Metallic.Clouds::density(shape, c)));
+        // The footprint at a spans four occupied body samples, one below the upper extinction clamp.
+        float pointExtinction = Metallic.Clouds::cloudExtinctionPerMeter(shape, a);
+        float zeroArea = Metallic.Clouds::cloudPixelExtinctionPerMeter(shape, a, 0.0f, 0.0f);
+        GPUAtmosphereParameters saturated = shape;
+        saturated.cloudOptics.x = 800.0f;
+        saturated.cloudLayer.w = 10.0f;
+        float3 relative = a - shape.observerPlanetBottom.xyz;
+        float h = Metallic.Clouds::cloudNormalizedHeight(shape, a);
+        float4 center = Metallic.Clouds::cloudConservativeDensity(shape, relative, h);
+        float expected = 0.0f;
+        for (uint corner = 0u; corner < 4u; ++corner) {
+            float3 offsetKm = float3((corner & 1u) ? 0.5f : -0.5f, 0.0f, (corner & 2u) ? 0.5f : -0.5f);
+            // The original point evaluator supplies the warped noise. Hold the pixel-centre profile fixed.
+            float noise = Metallic.Clouds::cloudConservativeDensity(shape, relative + offsetKm, h).w;
+            expected += 0.25f * Metallic.Clouds::cloudMaterialExtinction(saturated, float4(center.xyz, noise),
+                length(relative));
+        }
+        float radius = 0.5f / shape.cloudAdvection.y;
+        float area = Metallic.Clouds::cloudPixelExtinctionPerMeter(saturated, a,
+            float3(radius, radius, 0.0f), float3(radius, -radius, 0.0f));
+        store(72, float3(abs(zeroArea - pointExtinction), area, expected));
+        // At zero fine-warp strength both the displacement and its sampling footprint
+        // must be independent of the fine period, even at opposite ends of the slider.
+        GPUAtmosphereParameters coarse = shape;
+        coarse.cloudDetailSampling = float4(0, 1, 3, 0);
+        GPUAtmosphereParameters resizedCoarse = coarse;
+        resizedCoarse.cloudDetailSampling.z = -0.875f;
+        float coarseNoise = Metallic.Clouds::cloudConservativeDensity(coarse, relative, h).w;
+        float resizedNoise = Metallic.Clouds::cloudConservativeDensity(resizedCoarse, relative, h).w;
+        float3 coarseFrequency = Metallic.Clouds::simpleCloudFinestFrequency(coarse.cloudDetailSampling.yz);
+        float3 resizedFrequency = Metallic.Clouds::simpleCloudFinestFrequency(resizedCoarse.cloudDetailSampling.yz);
+        store(73, float3(coarseNoise - resizedNoise, length(coarseFrequency - resizedFrequency), coarseFrequency.z));
         GPUAtmosphereParameters body = shape;
         body.cloudDetailSampling = float4(3.0f, 0.0f, 0, 0);
         GPUAtmosphereParameters resizedBody = body;

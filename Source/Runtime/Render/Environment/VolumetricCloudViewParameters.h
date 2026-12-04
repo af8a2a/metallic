@@ -80,6 +80,7 @@ struct VolumetricCloudViewParams {
     CloudViewVoxelIn farShadowCache;
     CloudViewSampler farShadowSampler;
     CloudViewUInt voxelTraceMode;
+    CloudViewUInt staticSampleCount;
 };
 
 struct VolumetricCloudFarShadowParams {
@@ -93,11 +94,11 @@ struct VolumetricCloudFarShadowParams {
 };
 
 #ifdef __cplusplus
-inline constexpr uint32_t kCloudStaticSampleCount = 4;
+inline constexpr uint32_t kCloudStaticBaseStrata = 4;
 inline constexpr uint32_t kCloudFarShadowWidth = 256, kCloudFarShadowHeight = 32;
 inline constexpr float kCloudSplitDistanceMeters = 500.0f;
 inline constexpr uint32_t kVoxelCloudTraceFixed = 0, kVoxelCloudTraceSkipEmpty = 1, kVoxelCloudTraceAdaptive = 2;
-inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c440000000aull;
+inline constexpr uint64_t kVolumetricCloudViewABI = 0x56434c440000000bull;
 inline constexpr uint64_t kVolumetricCloudFarShadowABI = 0x5643465300000002ull;
 static_assert(offsetof(VolumetricCloudViewParams, sceneColor) == 88);
 static_assert(offsetof(VolumetricCloudViewParams, cloudDepth) == 136);
@@ -116,13 +117,14 @@ static_assert(offsetof(VolumetricCloudViewParams, farShadowGridMinKm) == 320);
 static_assert(offsetof(VolumetricCloudViewParams, farShadowCache) == 352);
 static_assert(offsetof(VolumetricCloudViewParams, farShadowSampler) == 356);
 static_assert(offsetof(VolumetricCloudViewParams, voxelTraceMode) == 360);
+static_assert(offsetof(VolumetricCloudViewParams, staticSampleCount) == 364);
 static_assert(sizeof(VolumetricCloudViewParams) == 368);
 static_assert(offsetof(VolumetricCloudFarShadowParams, farShadowGridMinKm) == 64);
 static_assert(offsetof(VolumetricCloudFarShadowParams, atmosphereParameters) == 96);
 static_assert(offsetof(VolumetricCloudFarShadowParams, phaseCount) == 112);
 static_assert(sizeof(VolumetricCloudFarShadowParams) == 116);
 #else
-static const uint kCloudStaticSampleCount = 4u;
+static const uint kCloudStaticBaseStrata = 4u;
 static const uint kCloudFarShadowWidth = 256u, kCloudFarShadowHeight = 32u;
 static const float kCloudSplitDistanceMeters = 500.0f;
 static const uint kVoxelCloudTraceFixed = 0u, kVoxelCloudTraceSkipEmpty = 1u, kVoxelCloudTraceAdaptive = 2u;
