@@ -759,7 +759,12 @@ public:
         const auto& candidates = gpuSceneSubsystem->visibleDrawSet(gpuSceneView_, activeFrameSlot_)->instances;
         std::vector<uint32_t> candidateIds;
         candidateIds.reserve(candidates.size());
-        for (GPUSceneInstanceId id : candidates) { candidateIds.push_back(id.index); }
+        for (GPUSceneInstanceId id : candidates) {
+            if (streamEnabled_ && id.index < streamOwnerMask_.size() && streamOwnerMask_[id.index] != 0u) {
+                continue;
+            }
+            candidateIds.push_back(id.index);
+        }
         auto& candidateSlot = activeFrameResources();
         candidateSlot.candidateInstanceCount = static_cast<uint32_t>(candidateIds.size());
         preparePhase.work("candidateInstances", candidateIds.size());
@@ -943,8 +948,8 @@ public:
         stages.push_back({"Initialize / light grid", {}, [&](CommandBuffer& commands) {
             return initializeInternalBuffers(commands);
         }});
-        const auto addHzb = [&](std::string_view name) {
-            stages.push_back({name, hzbUses, [&](CommandBuffer& commands) { return buildHzb(commands); }});
+        const auto addHzb = [&](std::string_view name, bool isLate) {
+            stages.push_back({name, hzbUses, [&, isLate](CommandBuffer& commands) { return buildHzb(commands, isLate); }});
         };
         const auto addClearRaster = [&](uint32_t passIndex, bool frozen) {
             stages.push_back({frozen ? "Clear frozen visibility" : "Clear visibility",
@@ -988,7 +993,7 @@ public:
                 }, RenderGraphPassKind::Unsafe, true});
             if (freezeCullingCamera_) {
                 addClearRaster(passIndex, true);
-                if (passIndex == 0) { addHzb("Early HZB"); }
+                if (passIndex == 0) { addHzb("Early HZB", false); }
             }
             addClearRaster(passIndex, false);
             if (streamEnabled_) {
@@ -999,11 +1004,11 @@ public:
                             passIndex == 0 ? GPUSceneCullPhase::Early : GPUSceneCullPhase::Late, LoadOp::Load);
                     }, RenderGraphPassKind::Unsafe, true});
             }
-            if (passIndex == 0 && !freezeCullingCamera_) { addHzb("Early HZB"); }
+            if (passIndex == 0 && !freezeCullingCamera_) { addHzb("Early HZB", false); }
         }
         // The early HZB remains immutable through both late raster views. Only
         // their completed visibility/depth becomes next frame's HZB history.
-        addHzb("Late HZB");
+        addHzb("Late HZB", true);
         stages.push_back({"Debug composite", compositeUses, [&](CommandBuffer& commands) -> Result<> {
             if (streamEnabled_) {
                 auto deferredResult = streamRuntime_->cmdPrepareDeferred(commands);
@@ -1968,6 +1973,13 @@ private:
         if (gpuSceneSubsystem_ == nullptr || passIndex >= kGPUSceneCullPhaseCount) {
             return makeError(Error::InvalidArgument);
         }
+        const uint32_t instanceGroups = divideRoundUp(activeFrameResources().candidateInstanceCount, 64u);
+        // gpuDrivenPreviewResetMain is an Early-only reset; Late has nothing to do
+        // when no non-streamed candidate instances remain.
+        const uint32_t resetGroups = passIndex == 0 ? std::max(divideRoundUp(instanceCount_, 64u), 1u) : 0u;
+        if (resetGroups == 0 && instanceGroups == 0) {
+            return {};
+        }
         GPUDrivenPreviewUserPush push = makePush(passIndex);
         const GPUSceneInstanceCullRecordDesc desc{
             .phase = passIndex == 0
@@ -1978,8 +1990,8 @@ private:
             .instanceCullPipeline = instanceCullPipeline_.get(),
             .pushData = &push,
             .pushDataSize = sizeof(push),
-            .instanceGroupCountX = divideRoundUp(activeFrameResources().candidateInstanceCount, 64u),
-            .resetGroupCountX = std::max(divideRoundUp(instanceCount_, 64u), 1u),
+            .instanceGroupCountX = instanceGroups,
+            .resetGroupCountX = resetGroups,
         };
         std::string log;
         Result<> result = gpuSceneSubsystem_->recordInstanceCull(
@@ -2043,7 +2055,7 @@ private:
         return {};
     }
 
-    Result<> buildHzb(CommandBuffer& commandBuffer)
+    Result<> buildHzb(CommandBuffer& commandBuffer, bool isLate)
     {
         if (gpuSceneSubsystem_ == nullptr || hzbMipCount_ == 0) {
             return makeError(Error::InvalidArgument);
@@ -2059,12 +2071,25 @@ private:
                 .pushData = &push, .pushDataSize = sizeof(push),
                 .groupCountX = divideRoundUp(frameWidth_, kHZBSPDTileSize),
                 .groupCountY = divideRoundUp(frameHeight_, kHZBSPDTileSize)};
+            std::optional<BufferSlice> indirectArgs;
+            const bool forceHardware = clusterPrebinEnabled() && !tessellationEnabled() &&
+                boolProperty(&properties(), "benchmarkForceHardwareRaster", false);
+            // When Late stream raster skips empty work, Early HZB already holds
+            // the identical depth pyramid unless Late actually rasterized clusters.
+            if (isLate && !freezeCullingCamera_ && streamEnabled_ && clusterPrebinEnabled() &&
+                !tessellationEnabled() && !forceHardware && hybridRasterizer_ != nullptr) {
+                auto slice = hybridRasterizer_->clusterArguments().slice(
+                    {VisibilityHybridRasterizer::kLateHzbArgumentsOffset, 12});
+                if (!slice) { return makeError(slice.error()); }
+                indirectArgs = std::move(*slice);
+            }
             const GPUSceneHZBRecordDesc desc{
                 .bindlessHeap = registry_->heap(),
                 .pipeline = hzbSpdWavePipeline_ && boolProperty(&properties(), "hzbSpdWaveOps", true)
                     ? hzbSpdWavePipeline_.get() : hzbSpdPipeline_.get(),
                 .dispatches = std::span(&dispatch, 1), .singleDispatch = true,
-                .counterBuffer = hzbSpdCounterBuffer_.get(), .counterResetSource = hzbSpdResetBuffer_.get()};
+                .counterBuffer = hzbSpdCounterBuffer_.get(), .counterResetSource = hzbSpdResetBuffer_.get(),
+                .indirectDispatchArguments = std::move(indirectArgs)};
             std::string log;
             const Result<> result = gpuSceneSubsystem_->recordBuildHzb(
                 commandBuffer, gpuSceneView_, activeFrameSlot_, desc, log);
@@ -2532,6 +2557,9 @@ private:
             .pushData = &push,
             .pushDataSize = sizeof(push),
             .instanceGroupCountX = divideRoundUp(streamRuntime_->rasterInstanceCandidateCount(), 64u),
+            // VisibilityBufferPass leaves instanceVisibilityResetCount == 0;
+            // dispatchCulling owns the Early visibility/counter reset.
+            .resetGroupCountX = 0u,
         };
         std::string log;
         Result<> result = gpuSceneSubsystem_->recordInstanceCull(

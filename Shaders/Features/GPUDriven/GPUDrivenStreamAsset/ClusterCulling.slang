@@ -94,6 +94,9 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             uint candidates = totalCandidates <= capacity ? totalCandidates : 0u;
             bins[12] = candidates;
             bins[14] = totalCandidates > capacity ? totalCandidates - capacity : 0u;
+            if (push.traversalPhase != 0u && bins[9] != 0u && totalCandidates > capacity) {
+                bins[9] = 0u;
+            }
             args[0] = min(candidates, kHybridDispatchWidth);
             args[1] = max(1u, (candidates + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
             args[2] = 1u;
@@ -101,6 +104,14 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             args[3] = min(candidateBlocks, kHybridDispatchWidth);
             args[4] = max(1u, (candidateBlocks + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
             args[5] = 1u;
+            // Phase 3 scatter and cull-finalize are no-ops whenever candidates == 0
+            // (including empty Late phases and overflow). Keep args[6..8] intact.
+            args[9] = candidates != 0u ? args[6] : 0u;
+            args[10] = candidates != 0u ? args[7] : 1u;
+            args[11] = 1u;
+            args[12] = candidates != 0u ? 1u : 0u;
+            args[13] = 1u;
+            args[14] = 1u;
         }
         return;
     }

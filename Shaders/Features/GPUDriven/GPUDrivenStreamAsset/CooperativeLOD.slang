@@ -37,11 +37,11 @@ uint streamCooperativePrefix(uint value, uint lane, out uint total)
 void streamCooperativeMasks(StructuredBuffer<GPUDrivenStreamAssetGroup> groups,
     StructuredBuffer<uint> topology, RWStructuredBuffer<uint> state,
     GPUDrivenStreamAssetPrimitive primitive, uint header, uint base, uint sparse,
-    uint count, bool ready, uint lane)
+    uint count, bool ready, uint lane, uint cooperativeWidth)
 {
     uint selected = 0u;
     if (ready) {
-        for (uint index = lane; index < count; index += 64u) {
+        for (uint index = lane; index < count; index += cooperativeWidth) {
             uint localGroup = state[sparse + 4u + index];
             GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + localGroup];
             uint mask = 0u;
@@ -54,7 +54,11 @@ void streamCooperativeMasks(StructuredBuffer<GPUDrivenStreamAssetGroup> groups,
         }
     }
     uint totalSelected;
-    streamCooperativePrefix(selected, lane, totalSelected);
+    if (cooperativeWidth == 32u) {
+        totalSelected = WaveActiveSum(selected);
+    } else {
+        streamCooperativePrefix(selected, lane, totalSelected);
+    }
     if (lane == 0u) { state[header] = totalSelected; }
 }
 
@@ -210,7 +214,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
             return;
         }
         streamCooperativeMasks(groups, topology, state, primitive, header, base, sparse,
-            count, ready, lane);
+            count, ready, lane, cooperativeWidth);
         return;
     }
     if (push.activeBuildPhase == kActiveBuildPhaseEmit) {
@@ -218,7 +222,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         uint count = state[sparse];
         uint output = state[header + 1u];
         bool fallback = (state[header + 3u] & 2u) != 0u;
-        for (uint first = 0u; first < count; first += 64u) {
+        for (uint first = 0u; first < count; first += cooperativeWidth) {
             uint index = first + lane;
             GPUDrivenStreamAssetGroup source;
             uint mask = 0u;
@@ -230,7 +234,14 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
                     (source.clusterCount == 32u ? 0xffffffffu : (1u << source.clusterCount) - 1u); }
             }
             uint emitted;
-            uint offset = streamCooperativePrefix(mask != 0u ? 1u : 0u, lane, emitted);
+            uint offset;
+            if (cooperativeWidth == 32u) {
+                uint activeFlag = mask != 0u ? 1u : 0u;
+                offset = WavePrefixSum(activeFlag);
+                emitted = WaveActiveSum(activeFlag);
+            } else {
+                offset = streamCooperativePrefix(mask != 0u ? 1u : 0u, lane, emitted);
+            }
             if (mask != 0u) {
                 uint localGroup = state[sparse + 4u + count - 1u - index];
                 selectStreamLodTelemetry(state, base, primitive.groupCount, localGroup, mask,
@@ -259,7 +270,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
     if (push.activeBuildPhase == kActiveBuildPhaseClear || params.splitFrontier == 0u) {
         uint previousCount = state[sparse];
         GroupMemoryBarrierWithGroupSync();
-        for (uint index = lane; index < previousCount; index += 64u) {
+        for (uint index = lane; index < previousCount; index += cooperativeWidth) {
             uint localGroup = state[sparse + 4u + index];
             state[base + localGroup * 2u] = 0u;
             state[base + localGroup * 2u + 1u] = 0u;
@@ -448,7 +459,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
     AllMemoryBarrierWithGroupSync();
     if (params.splitFrontier == 0u) {
         streamCooperativeMasks(groups, topology, state, primitive, header, base, sparse,
-            count, g_CooperativeMissingRoots == 0u, lane);
+            count, g_CooperativeMissingRoots == 0u, lane, cooperativeWidth);
     }
     if (lane == 0u) {
         state[sparse] = count; state[sparse + 1u] = visited; state[sparse + 2u] = tested;

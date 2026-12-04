@@ -7,6 +7,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphResourceLifecycle.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
 
+#include <optional>
 #include <span>
 #include <string>
 #include <memory>
@@ -71,6 +72,10 @@ struct GPUSceneHZBRecordDesc {
     bool singleDispatch = false;
     Buffer* counterBuffer = nullptr;
     Buffer* counterResetSource = nullptr;
+    // Optional GPU-driven indirect dispatch for singleDispatch (e.g. skipping
+    // Late HZB when Late raster emitted zero clusters). Requires a prior
+    // completed singleDispatch build in the same frame to leave counter == 0.
+    std::optional<BufferSlice> indirectDispatchArguments;
 };
 
 // Non-owning snapshot of one {View, frame slot} GPU allocation. Buffer and

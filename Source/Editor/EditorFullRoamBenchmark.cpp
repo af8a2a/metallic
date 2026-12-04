@@ -402,6 +402,7 @@ bool EditorApplication::runZorahFullRoamBenchmark()
         report["shaderDebugMode"] = shaderDebugMode == render::SlangShaderDebugMode::ShaderDebug ? "unoptimized-debug"
             : shaderDebugMode == render::SlangShaderDebugMode::CaptureSymbols ? "capture-symbols" : "disabled";
         report["diagnosticRun"] = captureQuality || freezeStreaming || !deferredOverrides.empty() || workloadEvery != 0 || config.value("enableLodTransitionTelemetry", false) ||
+            config.value("nsightGpuTrace", false) ||
             report["graphicsCaptureInjected"].get<bool>() || shaderDebugMode != render::SlangShaderDebugMode::Disabled;
         report["lodTransitionDefinition"] = "Instance-groups in the emitted geometry cut, before raster occlusion and independent of CLAS. Threshold requires continuous auto-visible frames and newly demanded SSE; catchup requires prior-frame demand blocked by own geometry page or dependency. First/reentry and other selected changes are unclassified. History adds 8 bytes per instance-group plus 4 per instance; feedback may lag.";
         const double duration = config.value("durationSeconds",180.0);
@@ -451,8 +452,13 @@ bool EditorApplication::runZorahFullRoamBenchmark()
             captureQuality != captureReflections)) {
             throw std::runtime_error("Detail streaming regression requires MiniZorah and separate timing or shadow/reflection quality modes");
         }
-        if (!render::isGPUDrivenSceneSample(sampleId)) { throw std::runtime_error("Roam requires MiniZorah or ZorahFull sample"); }
+        if (!render::isGPUDrivenSceneSample(sampleId) && !sampleId.starts_with("gpu-driven-ancient-rift-valley")) {
+            throw std::runtime_error("Roam requires MiniZorah, ZorahFull or AncientRiftValley sample");
+        }
         loadBuiltInSample(sampleId.c_str());
+        if (!waitForPendingSceneLoad(60000)) {
+            throw std::runtime_error("Sample scene load failed: " + sceneStatus_);
+        }
         if (config.contains("shadowPointLight")) {
             const auto& source = config.at("shadowPointLight");
             const auto position = source.at("position").get<std::array<float, 3>>();
@@ -506,6 +512,15 @@ bool EditorApplication::runZorahFullRoamBenchmark()
         if (controlledStreaming) {
             // Keep the distributed production path fixed for a reproducible capture.
             renderGraph_.setNodeRuntimeProperty(vbuffer->id, "distributedDemandMinGroups", 0u);
+        }
+        if (config.contains("vbufferOverrides")) {
+            if (!config.at("vbufferOverrides").is_object()) { throw std::runtime_error("Invalid vbufferOverrides"); }
+            for (auto it = config.at("vbufferOverrides").begin(); it != config.at("vbufferOverrides").end(); ++it) {
+                if (!renderGraph_.setNodeRuntimeProperty(vbuffer->id, it.key(), it.value())) {
+                    throw std::runtime_error("Failed to apply VBuffer override: " + it.key());
+                }
+            }
+            report["vbufferOverrides"] = config.at("vbufferOverrides");
         }
         const auto* deferred = renderGraph_.findNode("Deferred");
         const auto* dlss = renderGraph_.findNode("DLSSSR");
@@ -606,6 +621,12 @@ bool EditorApplication::runZorahFullRoamBenchmark()
             auto scope = profiler_.scope("Render Frame");
             return renderFrame() && !viewportCompileFailed_;
         };
+        if (config.contains("camera")) {
+            auto view = viewportCameraProperties();
+            view["camera"] = config.at("camera");
+            applyViewportCameraProperties(std::move(view), nullptr);
+            report["cameraOverride"] = config.at("camera");
+        }
         const auto loadingStart = Clock::now();
         auto readyAt = Clock::time_point{};
         uint32_t loadingFrames = 0;
@@ -648,6 +669,22 @@ bool EditorApplication::runZorahFullRoamBenchmark()
             report["streamingFreeze"]["afterFreezeSettle"] = streamSnapshot(graphExecutor_->executionStats());
         }
         if (!fullRoamWidth_) { fullRoamWidth_=viewportTextureWidth_; fullRoamHeight_=viewportTextureHeight_; }
+        if (config.value("nsightGpuTrace", false)) {
+            if (nsightGraphicsCapture_.state() != render::profiling::NsightGraphicsCaptureState::Ready) {
+                throw std::runtime_error("nsightGpuTrace requires launching Metallic.exe with --nsight-gputrace");
+            }
+            requestNsightGraphicsCapture();
+            const auto deadline = Clock::now() + std::chrono::seconds(300);
+            while ((nsightGraphicsCapture_.hasOutstandingCapture() || nsightGraphicsCapture_.replayTracePending()) &&
+                Clock::now() < deadline) {
+                if (!draw()) { throw std::runtime_error("Nsight GPU Trace frame failed/cancelled"); }
+                pollNsightGraphicsCapture();
+            }
+            if (nsightGraphicsCapture_.state() != render::profiling::NsightGraphicsCaptureState::CaptureCompleted) {
+                throw std::runtime_error(std::string("Nsight GPU Trace did not complete: ") + nsightGraphicsCapture_.statusText());
+            }
+            report["nsightTracePath"] = nsightGraphicsCapture_.capturePath().generic_string();
+        }
         const auto original = viewportCameraProperties();
         const auto cameraAt = [&](double forward, double yaw) {
             auto camera = original;
