@@ -424,6 +424,31 @@ public:
                     corner.cloudDepthMeters > 0.0f && corner.scattering[1] > 0.0f)) {
                 throw std::runtime_error("Far cloud missing at the bottom-right pixel: " + cases["far-cloud-bottom-right-32"].dump());
             }
+            // The first 2% of this 2 km shell has zero density. After crossing the
+            // base, the downward center ray exits that empty band in a few hundred
+            // metres. Its endpoint projects near the previous view's cloudy horizon.
+            camera.fovDegrees = 48.0f;
+            camera.up = {0, 1, 0};
+            const auto lookAcrossCloudBase = [&](float altitude) {
+                camera.eye = {0, altitude, 0};
+                camera.center = {100, altitude - 10, 0};
+                if (!view.setCamera(camera)) { throw std::runtime_error("Invalid cloud base crossing camera"); }
+            };
+            lookAcrossCloudBase(992.5f);
+            view.cameraCut();
+            measure("cloud-base-approach", spatial, quarterTrace);
+            for (uint32_t phase = 0; phase < 4; ++phase) {
+                measure("cloud-base-approach-phase-" + std::to_string(phase), accumulation, quarterTrace);
+            }
+            lookAcrossCloudBase(1030.0f);
+            const auto crossing = measure("cloud-base-crossing", temporal, quarterTrace);
+            view.cameraCut();
+            const auto freshCrossing = measure("cloud-base-crossing-fresh", spatial, quarterTrace);
+            if (freshCrossing.sceneDepth != 0.0f || freshCrossing.transmittance != 1.0f ||
+                crossing.transmittance != freshCrossing.transmittance || crossing.cloudDepthMeters != 0.0f) {
+                return RHITestResult::fail("A clear ray retained distant cloud history on crossing the base: " +
+                    cases["cloud-base-crossing"].dump() + " vs " + cases["cloud-base-crossing-fresh"].dump());
+            }
             std::ofstream(context.outputDirectory / "VolumetricCloudView.json") << cases.dump(2);
             const auto identity = [](const CloudPixel& p) {
                 return p.transmittance == 1 && p.cloudDepthMeters == 0 && p.scattering == std::array<float, 4>{} && p.color == p.background;

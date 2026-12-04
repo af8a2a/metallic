@@ -3,6 +3,7 @@ implementing VolumetricCloudView;
 // UE 5.7.4 VolumetricRenderTarget.usf: mode 0 with min/max tracing,
 // checkerboard reconstruction and bilateral upsampling (mode 4).
 static const float kCloudMaxDepthKm = 65504.0f;
+static const float kCloudTraceEndTransmittance = 0.99f;
 
 struct CloudTargetSample
 {
@@ -111,7 +112,7 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     s.farRGBT = cloudViewRGBT(p, a, farCloud, originMeters, originKm, direction, shadow);
     s.nearRGBT = cloudViewRGBT(p, a, nearCloud, originMeters, originKm, direction, shadow);
     float farCloudDepth = farCloud.representativeDepthMeters();
-    s.depthKm = float4(s.farRGBT.a > 0.99f ? noCloudDepthKm : farCloudDepth * 0.001f, farKm, nearKm, farKm);
+    s.depthKm = float4(s.farRGBT.a > kCloudTraceEndTransmittance ? noCloudDepthKm : farCloudDepth * 0.001f, farKm, nearKm, farKm);
     s.weightedDepthMeters = float2(farCloudDepth, nearCloud.representativeDepthMeters()) *
         (1.0f - float2(s.farRGBT.a, s.nearRGBT.a));
     uint2 outputPixel = id.xy * p.traceStorageStride;
@@ -193,15 +194,25 @@ CloudTargetSample loadCloudTargets(VolumetricCloudViewParams p, bool previous, u
 bool rejectCloudHistory(VolumetricCloudViewParams p, ScreenTraceProjection camera,
     CloudTargetSample fresh, CloudTargetSample history)
 {
-    const float kTransmittanceTolerance = 0.02f;
-    if (fresh.farRGBT.a - history.farRGBT.a <= kTransmittanceTolerance) { return false; }
-
-    // Test at the depth of the old cloud, including when the fresh ray misses it.
-    // Translation across a sparse trace texel makes its excess opacity unreliable.
-    float historyDepthMeters = history.weightedDepthMeters.x / (1.0f - history.farRGBT.a);
-    float traceTexelSize = 4.0f * float(p.historyDivisor) * camera.halfExtent.y / p.camera.viewport.z;
-    float footprintMeters = camera.orthographic ? traceTexelSize : traceTexelSize * historyDepthMeters;
     float3 cameraMotion = camera.eye - p.previousCamera.eye.xyz;
+    float historyOpacity = 1.0f - history.farRGBT.a;
+    if (fresh.farRGBT.a > kCloudTraceEndTransmittance) {
+        // A nearly clear ray reprojects its trace end. A cloud beyond this reach
+        // from the previous eye cannot lie on the current ray segment.
+        float maxPreviousDistanceMeters = fresh.depthKm.x * 1000.0f + length(cameraMotion);
+        if (history.weightedDepthMeters.x > historyOpacity * maxPreviousDistanceMeters) { return true; }
+    }
+    const float kTransmittanceTolerance = 0.02f;
+    if (abs(fresh.farRGBT.a - history.farRGBT.a) <= kTransmittanceTolerance) { return false; }
+
+    // Either a newly visible cloud or an old one can have the smaller footprint.
+    // After translating across that footprint, prefer the current trace neighborhood.
+    float nearestDepthMeters = fresh.depthKm.x * 1000.0f;
+    if (historyOpacity > 0.0f) {
+        nearestDepthMeters = min(nearestDepthMeters, history.weightedDepthMeters.x / historyOpacity);
+    }
+    float traceTexelSize = 4.0f * float(p.historyDivisor) * camera.halfExtent.y / p.camera.viewport.z;
+    float footprintMeters = camera.orthographic ? traceTexelSize : traceTexelSize * nearestDepthMeters;
     return dot(cameraMotion, cameraMotion) > footprintMeters * footprintMeters;
 }
 
