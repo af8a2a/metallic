@@ -59,7 +59,9 @@ public float sampleDirectionalVirtualShadowMap(VirtualShadowMapWorldFace face, f
         uint2 page = texel / face.pageSize;
         uint index = projection.page.x + page.y * projection.page.y + page.x;
         uint4 entry = pages[index];
-        if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
+        // Clean resident cached pages remain valid in the physical pool until evicted or invalidated,
+        // so world-space sampling does not depend on per-frame screen-receiver admission (entry.y & 2u).
+        if (entry.x == 0xffffffffu || (entry.w & 1u) == 0u) { continue; }
         // Layered SMRT may omit casters outside visible receiver subtiles.
         // Volume samples in those tiles must descend to a complete ancestor.
         if (fine && face.validReceiverMaskByteOffset != 0u) {
@@ -97,7 +99,9 @@ public float sampleLocalVirtualShadowMap(VirtualShadowMapWorldFace face, float3 
         uint2 texel = virtualShadowMapLocalTexel(projected.xy, layout.y * face.pageSize);
         uint2 page = texel / face.pageSize;
         uint4 entry = pages[layout.x + page.y * layout.y + page.x];
-        if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
+        // Clean resident cached pages remain valid in the physical pool until evicted or invalidated,
+        // so world-space sampling does not depend on per-frame screen-receiver admission (entry.y & 2u).
+        if (entry.x == 0xffffffffu || (entry.w & 1u) == 0u) { continue; }
 
         // Metallic bounds an unlimited light's shadow far plane to its casters.
         // Beyond it, empty reversed-Z texels still see light and blockers still occlude.

@@ -179,10 +179,10 @@ void vsmFinalizeMain(uint3 id : SV_DispatchThreadID,
         if ((push.cacheMode & kVSMCompareWorldMapping) != 0u) {
             StructuredBuffer<uint4> previous = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.previousPages));
             uint4 old = previous[id.x];
-            uint oldMapping = (old.y & 2u) != 0u && (old.w & 1u) != 0u ? old.x : 0xffffffffu;
-            uint mapping = (entry.y & 2u) != 0u && (entry.w & 1u) != 0u ? entry.x : 0xffffffffu;
-            // Compare the input to world-space sampling, including clean pages
-            // whose admission can change without generating any raster work.
+            uint oldMapping = old.x != 0xffffffffu && (old.w & 1u) != 0u ? old.x : 0xffffffffu;
+            uint mapping = entry.x != 0xffffffffu && (entry.w & 1u) != 0u ? entry.x : 0xffffffffu;
+            // Compare the resident valid input to world-space sampling, ignoring screen-receiver
+            // admission flicker on clean cached pages while still detecting eviction or redraw.
             if (oldMapping != mapping || (mapping != 0xffffffffu && (entry.w & 2u) != 0u)) {
                 RWStructuredBuffer<uint> diagnostics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.sampleReserved));
                 InterlockedOr(diagnostics[kVSMWorldMappingChanged], 1u);
