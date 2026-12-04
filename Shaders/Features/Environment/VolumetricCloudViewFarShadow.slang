@@ -6,8 +6,17 @@ static const uint3 kFarShadowDimensions = uint3(kCloudFarShadowWidth, kCloudFarS
 [numthreads(8, 4, 8)]
 void cloudFarShadowCacheMain(uint3 id : SV_DispatchThreadID)
 {
-    let p = getParameters<VolumetricCloudViewParams>();
+    let p = getParameters<VolumetricCloudFarShadowParams>();
     GPUAtmosphereParameters a = resolveUniform(p.atmosphereParameters)[0];
+    if (p.phaseCount > 1u) {
+        // Use the published texture handles and the first slice's transform and wind.
+        a.observerPlanetBottom = p.observerPlanetBottom;
+        a.observerWorldTop = p.observerWorldTop;
+        a.cloudAdvection = p.cloudAdvection;
+        a.cloudDetailSampling = p.cloudDetailSampling;
+    }
+    // Distribute each phase across the grid while keeping adjacent texels in one group.
+    id.z = ((id.z / 8u) * p.phaseCount + p.phase) * 8u + id.z % 8u;
     float3 uv = (float3(id) + 0.5f) / float3(kFarShadowDimensions);
     float3 worldKm = p.farShadowGridMinKm.xyz + uv / p.farShadowGridInvExtentKm.xyz;
     float3 positionKm = a.observerPlanetBottom.xyz + (worldKm - a.observerWorldTop.xyz * 0.001f);

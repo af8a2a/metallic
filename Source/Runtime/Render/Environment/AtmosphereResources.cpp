@@ -123,20 +123,94 @@ Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& re
     return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), leases[2].shaderIndex(), leases[3].shaderIndex()};
 }
 
+constexpr CloudShapeTexture kVoxelCloudDensity{nullptr, Format::R8Unorm, 96, 64, 96};
+constexpr int kVoxelCloudCellSize = 8;
+static_assert(kVoxelCloudDensity.width % kVoxelCloudCellSize == 0 &&
+    kVoxelCloudDensity.height % kVoxelCloudCellSize == 0 && kVoxelCloudDensity.depth % kVoxelCloudCellSize == 0);
+constexpr CloudShapeTexture kVoxelCloudStepGrid{nullptr, Format::RG32Sfloat,
+    kVoxelCloudDensity.width / kVoxelCloudCellSize, kVoxelCloudDensity.height / kVoxelCloudCellSize,
+    kVoxelCloudDensity.depth / kVoxelCloudCellSize};
+
+struct VoxelCloudStepCell {
+    float minBodyOrEmptyDistance;
+    float maxBody;
+};
+static_assert(sizeof(VoxelCloudStepCell) == 2 * sizeof(float));
+
+using VoxelCloudStepCells = std::array<VoxelCloudStepCell,
+    kVoxelCloudStepGrid.width * kVoxelCloudStepGrid.height * kVoxelCloudStepGrid.depth>;
+
+VoxelCloudStepCells buildVoxelCloudStepCells(const uint8_t* density)
+{
+    constexpr int width = kVoxelCloudStepGrid.width;
+    constexpr int height = kVoxelCloudStepGrid.height;
+    constexpr int depth = kVoxelCloudStepGrid.depth;
+    constexpr int densityWidth = kVoxelCloudDensity.width;
+    constexpr int densityHeight = kVoxelCloudDensity.height;
+    constexpr int densityDepth = kVoxelCloudDensity.depth;
+    const auto cellIndex = [](int x, int y, int z) { return static_cast<size_t>((z * height + y) * width + x); };
+    // At either cell face, a trilinear sample can read the texel just across
+    // that face. Include both halo planes and clamp to the density texture.
+    const auto firstTexel = [](int cell) { return std::max(0, cell * kVoxelCloudCellSize - 1); };
+    const auto lastTexel = [](int cell, int size) { return std::min(size - 1, (cell + 1) * kVoxelCloudCellSize); };
+    VoxelCloudStepCells cells;
+    std::vector<std::array<int, 3>> occupied;
+    occupied.reserve(cells.size());
+    for (int z = 0; z < depth; ++z) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                uint8_t minimum = 255;
+                uint8_t maximum = 0;
+                for (int tz = firstTexel(z); tz <= lastTexel(z, densityDepth); ++tz) {
+                    for (int ty = firstTexel(y); ty <= lastTexel(y, densityHeight); ++ty) {
+                        const auto* row = density + (tz * densityHeight + ty) * densityWidth;
+                        for (int tx = firstTexel(x); tx <= lastTexel(x, densityWidth); ++tx) {
+                            minimum = std::min(minimum, row[tx]);
+                            maximum = std::max(maximum, row[tx]);
+                        }
+                    }
+                }
+                cells[cellIndex(x, y, z)] = {minimum / 255.0f, maximum / 255.0f};
+                if (maximum != 0) { occupied.push_back({x, y, z}); }
+            }
+        }
+    }
+
+    // Empty cells store the minimum L-infinity gap between their closed box
+    // and any occupied cell's box. Multiplying by the smallest world cell
+    // dimension gives a lower bound on the distance to any nonzero texel support.
+    const auto gap = [](int a, int b) { return std::max(0, std::abs(a - b) - 1); };
+    for (int z = 0; z < depth; ++z) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                auto& cell = cells[cellIndex(x, y, z)];
+                if (cell.maxBody > 0.0f) { continue; }
+                int distance = std::max({width, height, depth});
+                for (const auto& other : occupied) {
+                    distance = std::min(distance, std::max({gap(x, other[0]), gap(y, other[1]), gap(z, other[2])}));
+                }
+                cell.minBodyOrEmptyDistance = static_cast<float>(distance);
+            }
+        }
+    }
+    return cells;
+}
+
 Result<AtmosphereUInt4> voxelCloudResources(Device& device, ResourceRegistry& registry, std::string& log)
 {
-    // The prototype shares one static, linear density field across its view and light rays.
-    using Leases = std::array<ResourceLease, 2>;
+    // The density and its derived step grid are immutable across cloud placements.
+    using Leases = std::array<ResourceLease, 3>;
     static const char key = 0;
     auto state = device.sharedState(&key, [&]() -> Result<std::shared_ptr<void>> {
         auto* graphics = device.getQueue(QueueType::Graphics);
         if (!graphics) { log = "Voxel cloud texture requires a graphics upload queue"; return makeError(Error::Unsupported); }
-        constexpr CloudShapeTexture shape{nullptr, Format::R8Unorm, 96, 64, 96};
+        const auto& shape = kVoxelCloudDensity;
         auto staging = device.createBuffer({.size = uint64_t(shape.width) * shape.height * shape.depth,
             .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload});
         if (!staging) { return makeError(staging.error()); }
         auto* density = static_cast<uint8_t*>((*staging)->map());
         if (!density) { return makeError(Error::Failure); }
+        auto* voxel = density;
 
         struct Lobe { float3 centre, radii; float density; };
         const Lobe lobes[]{
@@ -159,21 +233,33 @@ Result<AtmosphereUInt4> voxelCloudResources(Device& device, ResourceRegistry& re
                         const float core = std::clamp((1.0f - dot(q, q)) / 0.66f, 0.0f, 1.0f);
                         body = std::max(body, lobe.density * core * core * (3.0f - 2.0f * core));
                     }
-                    *density++ = static_cast<uint8_t>(std::lround(body * 255.0f));
+                    *voxel++ = static_cast<uint8_t>(std::lround(body * 255.0f));
                 }
             }
         }
+        const auto stepCells = buildVoxelCloudStepCells(density);
         (*staging)->flush();
         (*staging)->unmap();
-        auto texture = uploadCloudShapeTexture(device, registry, shape, *graphics, device.getQueue(QueueType::Compute), **staging);
+        auto* compute = device.getQueue(QueueType::Compute);
+        auto texture = uploadCloudShapeTexture(device, registry, shape, *graphics, compute, **staging);
         if (!texture) { return makeError(texture.error()); }
+        auto gridStaging = device.createBuffer({.size = sizeof(stepCells), .usage = BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::HostUpload});
+        if (!gridStaging) { return makeError(gridStaging.error()); }
+        void* gridData = (*gridStaging)->map();
+        if (!gridData) { return makeError(Error::Failure); }
+        std::memcpy(gridData, stepCells.data(), sizeof(stepCells));
+        (*gridStaging)->flush();
+        (*gridStaging)->unmap();
+        auto grid = uploadCloudShapeTexture(device, registry, kVoxelCloudStepGrid, *graphics, compute, **gridStaging);
+        if (!grid) { return makeError(grid.error()); }
         auto sampler = registry.sampler({});
         if (!sampler) { return makeError(sampler.error()); }
-        return std::make_shared<Leases>(Leases{std::move(*texture), std::move(*sampler)});
+        return std::make_shared<Leases>(Leases{std::move(*texture), std::move(*sampler), std::move(*grid)});
     });
     if (!state) { return makeError(state.error()); }
     const auto& leases = *std::static_pointer_cast<Leases>(*state);
-    return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), 0u, 0u};
+    return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), leases[2].shaderIndex(), 0u};
 }
 
 } // namespace

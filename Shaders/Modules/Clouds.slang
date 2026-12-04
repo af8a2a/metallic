@@ -59,9 +59,13 @@ float2 cloudSeedOffset(GPUAtmosphereParameters p)
     return float2(seed & 0xffffu, seed >> 16u) * (1.0f / 65536.0f);
 }
 
-float voxelCloudExtinction(GPUAtmosphereParameters p, float3 planetPositionKm, float sampleSpanKm)
+public float3 voxelCloudLocalPositionKm(GPUAtmosphereParameters p, float3 planetPositionKm)
 {
-    float3 localKm = cloudWorldPositionKm(p, planetPositionKm) - p.voxelCloudMinKm.xyz;
+    return cloudWorldPositionKm(p, planetPositionKm) - p.voxelCloudMinKm.xyz;
+}
+
+public float voxelCloudExtinctionLocal(GPUAtmosphereParameters p, float3 localKm, float sampleSpanKm)
+{
     float3 uv = localKm / (p.voxelCloudMaxKm.xyz - p.voxelCloudMinKm.xyz);
     if (any(uv < 0.0f) || any(uv > 1.0f)) { return 0.0f; }
 
@@ -112,7 +116,9 @@ public float cloudMaterialExtinction(GPUAtmosphereParameters p, float4 conservat
 // Called within an active cloud layer, where extinction and the shape textures are valid.
 public float cloudExtinctionPerMeter(GPUAtmosphereParameters p, float3 planetPositionKm, float sampleSpanKm = 0.0f)
 {
-    if (voxelCloudEnabled(p)) { return voxelCloudExtinction(p, planetPositionKm, sampleSpanKm); }
+    if (voxelCloudEnabled(p)) {
+        return voxelCloudExtinctionLocal(p, voxelCloudLocalPositionKm(p, planetPositionKm), sampleSpanKm);
+    }
 
     float h = cloudNormalizedHeight(p, planetPositionKm);
     if (!cloudMaterialContainsHeight(h)) { return 0.0f; }

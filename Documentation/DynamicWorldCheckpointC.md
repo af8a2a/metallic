@@ -217,12 +217,16 @@ voxel transitions to direct integration. Rays outside the interpolation
 domain, tails crossing the 500 m camera fade and two-sample budgets use
 direct integration throughout.
 
-CloudView builds the volume in its own compute dispatch. A snapped grid
-can serve subsequent views while the density field, active light directions
-and shadow budget stay fixed. Nubis³ spreads lighting-grid updates over eight
-frames. Here a change to the grid origin, cloud advection, light direction or
-other density inputs rebuilds the entire grid before the same frame samples it.
-The profiler shows this cost under **Build cloud far-shadow voxels** inside CloudView.
+CloudView builds the volume in its own compute dispatch and reuses it while
+the inputs remain fixed. **Spread wind-driven cloud shadow updates**
+(`farShadowAmortizedUpdates`) is optional when the cache is enabled. It builds
+interleaved groups of depth slices across four frames, freezing the material
+and lighting inputs for the entire volume. CloudView samples the previous
+completed volume until the last slice is submitted. The second RG16F volume
+adds 8 MiB. A change to the snapped grid, material controls, light direction
+or shadow budget rebuilds the volume immediately, as does a wind displacement
+over 25 m from the published snapshot. The profiler labels are **Build cloud
+far-shadow voxels** and **Update cloud far-shadow slice** inside CloudView.
 
 The [cloud lighting LUT](../Shaders/Features/Environment/CloudLightingLut.slang)
 stores the distant sky luminance and the ground-level illuminance of the Sun
@@ -286,7 +290,7 @@ full-resolution outputs.
 | --- | --- |
 | `scattering` | Premultiplied, atmosphere-adjusted cloud radiance in scene-linear RGB. Alpha is one minus cloud transmittance. |
 | `transmittance` | Scalar view transmittance in [0, 1]. An empty ray returns 1. |
-| `cloudDepth` | Transmittance-weighted representative distance along the ray, in metres. An empty ray returns 0. |
+| `cloudDepth` | Representative distance along the ray, in metres. An empty ray returns 0. |
 | `color` | Scattering RGB plus transmittance times the incoming scene RGB, preserving scene alpha. |
 
 The trace follows the first contiguous cloud-shell intersection, truncated
@@ -322,6 +326,17 @@ opaque depth to select the cloud contribution before compositing.
 The first frame, a camera cut, a resize or a change to authored weather
 starts with a spatial reconstruction. Ordinary camera motion and advancing
 wind or time of day can reuse history.
+
+**Split near and far cloud integration** (`splitNearFarIntegration`) is an
+opt-in perspective mode. It traces the first 500 metres at output resolution
+with up to eight samples, clipped by the planet and actual opaque depth. The
+sparse trace and its existing opaque-depth variants cover the remaining ray
+interval. Only that far segment enters history. The resolve combines each
+segment's atmosphere-adjusted radiance, transmittance and opacity-weighted
+distance front to back. This segment weighting can shift the reported depth
+where both segments contribute. Views at least 500 metres from the cloud shell use
+the regular trace and skip the near integration. Crossing that boundary resets
+history for the new integration domain.
 
 The opt-in `highResolutionFarClouds` setting lets a perspective view trace
 one ray per 2×2 render pixels and reconstruct into a full-resolution history.
@@ -379,6 +394,22 @@ the box integrates from the camera. The primary view traces at full render
 resolution using a 16 m midpoint step and a shortened final segment. It uses
 direct self-shadow integration and no cloud reconstruction history. The main
 view, light rays, ground shadows and environment transport use the same field.
+
+CloudView's **Voxel cloud tracing** setting selects the view integrator for
+this volume. `Fixed` is the default 16 m reference used by existing graphs.
+`SkipEmpty` keeps its sample positions and skips complete steps proven empty.
+`Adaptive` also merges two or three steps within a cell when the body remains
+positive after erosion, optical depth is at most 0.5 and its variation bound
+is at most 0.04. The noise mip uses the reference footprint and a short final
+step still uses its actual length.
+
+The 12 × 8 × 12 traversal grid stores float32 body bounds that include all
+texels reachable by trilinear interpolation within a cell. Billow erosion
+only removes density. A zero upper bound therefore proves the cell empty.
+Empty cells store a lower bound on the distance to the nearest occupied cell,
+in grid units. The marcher also uses the empty cell's ray exit, then rounds
+down to stay on the original integration lattice. Scene depth, ground and
+local box clipping apply in all three modes.
 
 ## Celestial shadow scheduling
 

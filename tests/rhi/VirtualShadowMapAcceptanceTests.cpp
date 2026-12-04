@@ -1042,15 +1042,45 @@ public:
                 graph.markOutput(displayOutput);
                 if (!comparisons.empty() || (diagnostic && !captures.empty())) { graph.markOutput(comparisonOutput); }
                 const auto cloudFarShadow = spec.find("cloudFarShadowVoxelCache");
-                if (captureCloudView || cloudFarShadow != spec.end()) {
+                const auto cloudAmortizedUpdates = spec.find("cloudFarShadowAmortizedUpdates");
+                const auto cloudVoxelTraceMode = spec.find("cloudVoxelTraceMode");
+                const auto cloudTemporal = spec.find("cloudTemporalReconstruction");
+                const auto cloudSplitIntegration = spec.find("cloudSplitNearFarIntegration");
+                const auto cloudDisableHistory = spec.find("cloudDisableHistory");
+                const bool configureCloudView = cloudFarShadow != spec.end() || cloudAmortizedUpdates != spec.end() ||
+                    cloudVoxelTraceMode != spec.end() || cloudTemporal != spec.end() || cloudDisableHistory != spec.end() ||
+                    cloudSplitIntegration != spec.end();
+                if (captureCloudView || configureCloudView) {
                     const auto* clouds = graph.findNode("CloudView");
                     requireAcceptance(clouds && clouds->type == "VolumetricCloudViewPass", "Missing CloudView pass");
+                    auto properties = clouds->properties;
                     if (cloudFarShadow != spec.end()) {
                         requireAcceptance(cloudFarShadow->is_boolean(), "cloudFarShadowVoxelCache must be boolean");
-                        auto properties = clouds->properties;
                         properties["farShadowVoxelCache"] = *cloudFarShadow;
+                    }
+                    if (cloudAmortizedUpdates != spec.end()) {
+                        requireAcceptance(cloudAmortizedUpdates->is_boolean(), "cloudFarShadowAmortizedUpdates must be boolean");
+                        properties["farShadowAmortizedUpdates"] = *cloudAmortizedUpdates;
+                    }
+                    if (cloudVoxelTraceMode != spec.end()) {
+                        requireAcceptance(cloudVoxelTraceMode->is_string(), "cloudVoxelTraceMode must be a string");
+                        properties["voxelTraceMode"] = *cloudVoxelTraceMode;
+                    }
+                    if (cloudTemporal != spec.end()) {
+                        requireAcceptance(cloudTemporal->is_boolean(), "cloudTemporalReconstruction must be boolean");
+                        properties["temporalReconstruction"] = *cloudTemporal;
+                    }
+                    if (cloudSplitIntegration != spec.end()) {
+                        requireAcceptance(cloudSplitIntegration->is_boolean(), "cloudSplitNearFarIntegration must be boolean");
+                        properties["splitNearFarIntegration"] = *cloudSplitIntegration;
+                    }
+                    if (cloudDisableHistory != spec.end()) {
+                        requireAcceptance(cloudDisableHistory->is_boolean(), "cloudDisableHistory must be boolean");
+                        properties["benchmarkDisableHistory"] = *cloudDisableHistory;
+                    }
+                    if (configureCloudView) {
                         requireAcceptance(graph.setNodeProperties(clouds->id, std::move(properties)),
-                            "Failed to configure CloudView far-shadow cache");
+                            "Failed to configure CloudView options");
                     }
                     if (captureCloudView) {
                         for (const auto& image : kCloudViewOutputs) {

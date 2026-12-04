@@ -316,6 +316,30 @@ public:
             camera.center[0] -= 3.0f;
             view.setCamera(camera);
             const auto covered = measure("covered-cloud", temporal);
+
+            const auto setSplitIntegration = [&](bool enabled) {
+                if (!graph.setNodeRuntimeProperty(cloudId, "splitNearFarIntegration", enabled)) {
+                    throw std::runtime_error("Could not change split cloud integration setting");
+                }
+                checked(executor.compile(context.device, graph, kWidth, kHeight, log), "recompile cloud integration setting");
+            };
+            constexpr std::string_view nearComposite = "Cloud near integration and composite";
+            setSplitIntegration(true);
+            camera.eye[0] += 3.0f;
+            camera.center[0] += 3.0f;
+            view.setCamera(camera);
+            const auto splitRevealed = measure("split-revealed-cloud", spatial, nearComposite);
+            camera.eye[0] -= 3.0f;
+            camera.center[0] -= 3.0f;
+            view.setCamera(camera);
+            const auto splitCovered = measure("split-covered-cloud", temporal, nearComposite);
+            if (splitRevealed.sceneDepth != 0.0f || splitRevealed.transmittance >= 1.0f ||
+                splitRevealed.cloudDepthMeters <= 0.0f || splitCovered.sceneDepth != covered.sceneDepth ||
+                splitCovered.cloudDepthMeters > 32.0f) {
+                throw std::runtime_error("Split cloud history leaked past the 30 m occluder: " + cases.dump());
+            }
+            setSplitIntegration(false);
+
             ViewCamera below = camera;
             below.eye[1] = 400.0f;
             below.center[1] = 399.0f;

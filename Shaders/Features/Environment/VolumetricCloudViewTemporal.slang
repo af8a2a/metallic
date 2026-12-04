@@ -53,9 +53,7 @@ void gatherCloudDepth2x2(Texture2D<float> depth, uint2 start, uint2 last, inout 
     }
 }
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void cloudTraceTemporalMain(uint3 id : SV_DispatchThreadID)
+void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
 {
     let p = getParameters<VolumetricCloudViewParams>();
     uint2 fullSize = uint2(p.camera.viewport.yz);
@@ -101,7 +99,8 @@ void cloudTraceTemporalMain(uint3 id : SV_DispatchThreadID)
     }
     CloudViewIntegral nearCloud;
     float noCloudDepthKm;
-    CloudViewIntegral farCloud = traceViewCloud(p, a, originKm, direction, farKm, noise, shadow,
+    // These targets bracket opaque scene depth; both integrate the far suffix in split mode.
+    CloudViewIntegral farCloud = traceViewCloud<false, traceFarSegment>(p, a, originKm, direction, farKm, noise, shadow,
         nearKm * 1000.0f, nearCloud, noCloudDepthKm);
     CloudTargetSample s;
     s.farRGBT = cloudViewRGBT(p, a, farCloud, originMeters, originKm, direction, shadow);
@@ -118,6 +117,20 @@ void cloudTraceTemporalMain(uint3 id : SV_DispatchThreadID)
         if (outputPixel.y + 1u < historySize.y) { writeCloudTargets(p, outputPixel + uint2(0, 1), s); }
         if (all(outputPixel + 1u < historySize)) { writeCloudTargets(p, outputPixel + 1u, s); }
     }
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cloudTraceTemporalMain(uint3 id : SV_DispatchThreadID)
+{
+    cloudTraceTemporal<false>(id);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cloudTraceSplitMain(uint3 id : SV_DispatchThreadID)
+{
+    cloudTraceTemporal<true>(id);
 }
 
 struct CloudBilinear
@@ -172,6 +185,21 @@ CloudTargetSample loadCloudTargets(VolumetricCloudViewParams p, bool previous, u
     return s;
 }
 
+bool rejectCloudHistory(VolumetricCloudViewParams p, ScreenTraceProjection camera,
+    CloudTargetSample fresh, CloudTargetSample history)
+{
+    const float kTransmittanceTolerance = 0.02f;
+    if (fresh.farRGBT.a - history.farRGBT.a <= kTransmittanceTolerance) { return false; }
+
+    // Test at the depth of the old cloud, including when the fresh ray misses it.
+    // Translation across a sparse trace texel makes its excess opacity unreliable.
+    float historyDepthMeters = history.weightedDepthMeters.x / (1.0f - history.farRGBT.a);
+    float traceTexelSize = 4.0f * float(p.historyDivisor) * camera.halfExtent.y / p.camera.viewport.z;
+    float footprintMeters = camera.orthographic ? traceTexelSize : traceTexelSize * historyDepthMeters;
+    float3 cameraMotion = camera.eye - p.previousCamera.eye.xyz;
+    return dot(cameraMotion, cameraMotion) > footprintMeters * footprintMeters;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
@@ -218,8 +246,8 @@ void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
 
     // UE ConvertToDeviceZ(front depth) treats ray distance as view-axis depth.
     // Current and previous unjittered projections implement ClipToPrevClip.
-    float3 world = screenTraceScreenToWorld(makeScreenTraceProjection(p.camera, 0.0f),
-        screenTraceScreenPosition(uv), fresh.depthKm.x * 1000.0f);
+    ScreenTraceProjection camera = makeScreenTraceProjection(p.camera, 0.0f);
+    float3 world = screenTraceScreenToWorld(camera, screenTraceScreenPosition(uv), fresh.depthKm.x * 1000.0f);
     float4 clip = screenTraceWorldToClip(makeScreenTraceProjection(p.previousCamera, 0.0f), world);
     float2 previousUV = screenTraceScreenUV(clip.xy / clip.w);
     bool validUV = all(previousUV > 0.0f) && all(previousUV < 1.0f) && fresh.depthKm.x >= 0.0f;
@@ -245,6 +273,9 @@ void cloudReconstructMain(uint3 id : SV_DispatchThreadID)
         } else {
             s = sampleCloudTargets(p, true, historyFilter);
             s.depthKm = historyDepth;
+            if (rejectCloudHistory(p, camera, fresh, s)) {
+                s = sampleCloudTargets(p, false, cloudBilinear(traceUV, traceSize));
+            }
         }
         if (!(all(isfinite(s.farRGBT)) && all(isfinite(s.nearRGBT)) && all(isfinite(s.depthKm.xy)))) {
             s.farRGBT = s.nearRGBT = float4(0, 0, 0, 1);
@@ -347,9 +378,7 @@ float4 composeCloudSample(VolumetricCloudViewParams p, uint2 pixel, uint2 histor
     return rgbt;
 }
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void cloudComposeMain(uint3 id : SV_DispatchThreadID)
+void cloudCompose<let composeNearSegment : bool>(uint3 id)
 {
     let p = getParameters<VolumetricCloudViewParams>();
     uint2 fullSize = uint2(p.camera.viewport.yz);
@@ -362,11 +391,49 @@ void cloudComposeMain(uint3 id : SV_DispatchThreadID)
         ScreenTraceProjection camera = makeScreenTraceProjection(p.camera, p.jitter);
         float2 screen = screenTraceScreenPosition((float2(pixel) + 0.5f + p.jitter) / float2(fullSize));
         float cosView = camera.orthographic ? 1.0f : rsqrt(1.0f + dot(screen * camera.halfExtent, screen * camera.halfExtent));
-        rgbt = composeCloudSample(p, pixel, cloudHistorySize(p), cloudSceneDepthKm(camera, z, cosView), depthMeters);
+        float sceneKm = cloudSceneDepthKm(camera, z, cosView);
+        if (!composeNearSegment || sceneKm > kCloudSplitDistanceMeters * 0.001f) {
+            rgbt = composeCloudSample(p, pixel, cloudHistorySize(p), sceneKm, depthMeters);
+        }
+        if (composeNearSegment) {
+            GPUAtmosphereParameters a = resolveUniform(p.atmosphereParameters)[0];
+            float2 offset = screen * camera.halfExtent;
+            float3 direction = (camera.forward + camera.right * offset.x + camera.up * offset.y) * cosView;
+            float3 originKm = worldToAtmosphereKm(a, camera.eye);
+            let shadow = DirectionalAtmosphereShadow::forRay(p.worldShadowFaces.index, p.shadowMask, camera.eye);
+            float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), pixel, 0u);
+            CloudViewIntegral closest;
+            float noCloudDepthKm;
+            CloudViewIntegral foreground = traceViewCloud<true, false>(p, a, originKm, direction, sceneKm, noise,
+                shadow, -1.0f, closest, noCloudDepthKm);
+            if (foreground.depthWeightsSum > 0.0f) {
+                float4 frontRGBT = cloudViewRGBT(p, a, foreground, camera.eye, originKm, direction, shadow);
+                float transmittance = frontRGBT.a * rgbt.a;
+                float opacity = 1.0f - transmittance;
+                float weightedDepth = foreground.representativeDepthMeters() * (1.0f - frontRGBT.a) +
+                    depthMeters * frontRGBT.a * (1.0f - rgbt.a);
+                depthMeters = opacity > 0.0f ? min(weightedDepth / opacity, sceneKm * 1000.0f) : 0.0f;
+                rgbt = float4(frontRGBT.rgb + frontRGBT.a * rgbt.rgb, transmittance);
+            }
+        }
     }
     float4 scene = resolveUniform(p.sceneColor).Load(int3(pixel, 0));
     resolveUniform(p.scattering)[pixel] = float4(rgbt.rgb, 1.0f - rgbt.a);
     resolveUniform(p.transmittance)[pixel] = rgbt.a;
     resolveUniform(p.cloudDepth)[pixel] = depthMeters;
     resolveUniform(p.color)[pixel] = float4(rgbt.rgb + rgbt.a * scene.rgb, scene.a);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cloudComposeMain(uint3 id : SV_DispatchThreadID)
+{
+    cloudCompose<false>(id);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cloudComposeSplitMain(uint3 id : SV_DispatchThreadID)
+{
+    cloudCompose<true>(id);
 }

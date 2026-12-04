@@ -61,7 +61,7 @@ public struct GPUAtmosphereParameters {
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudDetailSampling; // Period km, erosion strength, wrapped wind X/Z in detail texture periods.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMinKm;       // World-space minimum km; W selects the voxel density field.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMaxKm;       // World-space maximum km.
-    ATMOSPHERE_PUBLIC AtmosphereUInt4 voxelCloudResources;   // Linear density texture 3D, linear clamp sampler, two reserved slots.
+    ATMOSPHERE_PUBLIC AtmosphereUInt4 voxelCloudResources;   // Density texture 3D, linear clamp sampler, conservative traversal grid, reserved.
 };
 
 #ifdef __cplusplus

@@ -24,6 +24,32 @@ __include "VolumetricCloudViewTemporal.slang";
 static const float kStopTracingTransmittance = 0.005f;
 static const float kVoxelCloudViewStepMeters = 16.0f;
 
+uint voxelCloudWholeSteps(float distanceMeters, uint remainingSteps)
+{
+    // Round down from the boundary with room for the FP32 ray and cell-exit math.
+    // The last discarded midpoint is then another half step inside the empty span.
+    float conservativeSteps = max(0.0f, distanceMeters - 0.125f) / kVoxelCloudViewStepMeters;
+    return uint(min(conservativeSteps, float(remainingSteps)));
+}
+
+uint voxelCloudCellMergeLimit(GPUAtmosphereParameters a, float2 bodyBounds)
+{
+    // Billow erosion can only lower the body. Use the maximum possible threshold
+    // to bound the low end without reading the detail texture for step selection.
+    float maxErosion = a.cloudDetailSampling.x > 0.0f ? 0.3f * a.cloudDetailSampling.y : 0.0f;
+    float minBody = saturate((bodyBounds.x - maxErosion) / (1.0f - maxErosion));
+    if (minBody <= 0.0f) { return 1u; }
+    float extinctionScale = a.cloudOptics.x * 0.001f * a.cloudLayer.w;
+    float minExtinction = saturate(minBody * extinctionScale);
+    float maxExtinction = saturate(bodyBounds.y * extinctionScale);
+    float variation = maxExtinction - minExtinction;
+    // Limit both the optical depth of a merged interval and its range over the
+    // cell. Keep the reference step in mixed cells and at sharp cloud edges.
+    float stepFraction = max(maxExtinction * (kVoxelCloudViewStepMeters / 0.5f),
+        variation * (kVoxelCloudViewStepMeters / 0.04f));
+    return stepFraction * 3.0f <= 1.0f ? 3u : (stepFraction * 2.0f <= 1.0f ? 2u : 1u);
+}
+
 float3 cloudDirectTransmittance(VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 positionKm,
     float3 lightDir, uint lightIndex, float3 illuminance, DirectionalAtmosphereShadow shadow, float tKm)
 {
@@ -33,7 +59,8 @@ float3 cloudDirectTransmittance(VolumetricCloudViewParams p, GPUAtmosphereParame
     return opaqueShadow * cloudViewShadowTransmittance(p, a, positionKm, lightDir, lightIndex);
 }
 
-CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 originKm,
+CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegment : bool>(
+    VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 originKm,
     float3 direction, float maximumDistanceKm, float stepNoise, DirectionalAtmosphereShadow shadow,
     float closestDepthMeters, out CloudViewIntegral closest, out float noCloudDepthKm)
 {
@@ -48,13 +75,39 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
 
     float tMin = range.x * 1000.0f;
     float tMax = tMin + min(50000.0f, (range.y - range.x) * 1000.0f);
+    if (traceNearSegment) { tMax = min(tMax, kCloudSplitDistanceMeters); }
+    if (traceFarSegment) { tMin = max(tMin, kCloudSplitDistanceMeters); }
     noCloudDepthKm = tMax * 0.001f;
-    bool voxelCloud = voxelCloudEnabled(a);
+    if ((traceNearSegment || traceFarSegment) && tMax <= tMin) { return result; }
+    bool voxelCloud = !traceNearSegment && !traceFarSegment && voxelCloudEnabled(a);
     float lengthMeters = tMax - tMin;
     uint stepCount = voxelCloud ? uint(ceil(lengthMeters / kVoxelCloudViewStepMeters)) :
         uint(max(2.0f, float(p.viewRaySampleMaxCount) * saturate(lengthMeters * p.invDistanceToSampleCountMax)));
+    if (traceNearSegment) {
+        // Bound the per-pixel work to eight samples across the 500 m near segment.
+        const float nearSamplesPerMeter = 8.0f / kCloudSplitDistanceMeters;
+        stepCount = min(p.viewRaySampleMaxCount, uint(clamp(ceil(lengthMeters * nearSamplesPerMeter), 2.0f, 8.0f)));
+    }
+    uint fullStepCount = voxelCloud ? uint(lengthMeters / kVoxelCloudViewStepMeters) : 0u;
     float stepMeters = voxelCloud ? kVoxelCloudViewStepMeters : lengthMeters / float(stepCount);
     float t = tMin + stepNoise * stepMeters;
+    float3 localEntryKm = voxelCloud ? voxelCloudLocalPositionKm(a, originKm) + direction * (tMin * 0.001f) : 0.0f;
+    bool accelerated = voxelCloud && p.voxelTraceMode != kVoxelCloudTraceFixed;
+    let gridHandle = ResourceHandle<Texture3D<float2>>(a.voxelCloudResources.z);
+    uint3 gridSize = 0u;
+    float3 cellSizeKm = 0.0f;
+    float3 inverseDirection = 0.0f;
+    float3 forwardFace = 0.0f;
+    float minCellSizeKm = 0.0f;
+    if (accelerated) {
+        resolveUniform(gridHandle).GetDimensions(gridSize.x, gridSize.y, gridSize.z);
+        cellSizeKm = (a.voxelCloudMaxKm.xyz - a.voxelCloudMinKm.xyz) / float3(gridSize);
+        inverseDirection = 1.0f / select(direction == 0.0f, float3(1.0f), direction);
+        forwardFace = select(direction > 0.0f, float3(1.0f), float3(0.0f));
+        minCellSizeKm = min(cellSizeKm.x, min(cellSizeKm.y, cellSizeKm.z));
+    }
+    uint cellEndStep = 0u;
+    uint cellMergeLimit = 1u;
     float3 sunIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 0u);
     float3 moonIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 1u);
     float3 sunPhase = cloudPhaseOrders(dot(a.sunDirectionRadius.xyz, direction), a.cloudOptics.z);
@@ -65,17 +118,48 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
     sunShadow.selectLight(0u, direction, 0.0f);
     moonShadow.selectLight(1u, direction, 0.0f);
     [loop]
-    for (uint step = 0; step < stepCount; ++step) {
+    for (uint step = 0; step < stepCount;) {
+        uint advance = 1u;
         float segmentMeters = stepMeters;
         float sampleMeters = t;
+        float sampleFromEntryMeters = 0.0f;
         if (voxelCloud) {
             float segmentStart = float(step) * stepMeters;
-            segmentMeters = min(stepMeters, lengthMeters - segmentStart);
-            sampleMeters = tMin + (segmentStart + 0.5f * segmentMeters);
+            if (accelerated && step < fullStepCount) {
+                if (step >= cellEndStep) {
+                    float3 localKm = localEntryKm + direction * (segmentStart * 0.001f);
+                    int3 cell = clamp(int3(floor(localKm / cellSizeKm)), int3(0), int3(gridSize) - 1);
+                    float2 bodyBounds = resolveUniform(gridHandle).Load(int4(cell, 0));
+                    float3 exitPlaneKm = (float3(cell) + forwardFace) * cellSizeKm;
+                    float3 exitDistanceKm = select(direction == 0.0f, float3(1e30f), (exitPlaneKm - localKm) * inverseDirection);
+                    float cellExitMeters = min(exitDistanceKm.x, min(exitDistanceKm.y, exitDistanceKm.z)) * 1000.0f;
+                    uint remainingSteps = fullStepCount - step;
+                    uint stepsInCell = voxelCloudWholeSteps(cellExitMeters, remainingSteps);
+                    cellEndStep = step + max(1u, stepsInCell);
+                    cellMergeLimit = 1u;
+                    if (bodyBounds.y == 0.0f) {
+                        // This empty cell and the distance to any occupied cell are
+                        // independent conservative bounds, so the larger is also safe.
+                        float emptyMeters = max(cellExitMeters, bodyBounds.x * minCellSizeKm * 1000.0f);
+                        uint skip = voxelCloudWholeSteps(emptyMeters, remainingSteps);
+                        if (skip > 0u) {
+                            step += skip;
+                            continue;
+                        }
+                    } else if (p.voxelTraceMode == kVoxelCloudTraceAdaptive && stepsInCell > 1u) {
+                        cellMergeLimit = voxelCloudCellMergeLimit(a, bodyBounds);
+                    }
+                }
+                advance = min(cellMergeLimit, cellEndStep - step);
+            }
+            segmentMeters = min(stepMeters * float(advance), lengthMeters - segmentStart);
+            sampleFromEntryMeters = segmentStart + 0.5f * segmentMeters;
+            sampleMeters = tMin + sampleFromEntryMeters;
         }
         float tKm = sampleMeters * 0.001f;
         float3 positionKm = originKm + direction * tKm;
-        float extinction = voxelCloud ? cloudExtinctionPerMeter(a, positionKm, segmentMeters * 0.001f) :
+        float extinction = voxelCloud ? voxelCloudExtinctionLocal(a,
+            localEntryKm + direction * (sampleFromEntryMeters * 0.001f), min(segmentMeters, stepMeters) * 0.001f) :
             density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
         if (extinction > 0.0f) {
             float3 sunT = cloudDirectTransmittance(p, a, positionKm, a.sunDirectionRadius.xyz, 0u, sunIlluminance, sunShadow, tKm);
@@ -99,6 +183,7 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
             }
             if (result.transmittance < kStopTracingTransmittance) { break; }
         }
+        step += advance;
         t += stepMeters;
     }
     return result;
@@ -164,7 +249,7 @@ void volumetricCloudViewMain(uint3 id : SV_DispatchThreadID)
         float stepNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), pixel, 0u);
         CloudViewIntegral closest;
         float noCloudDepthKm;
-        CloudViewIntegral cloud = traceViewCloud(p, a, originKm, direction, distanceKm, stepNoise, shadow,
+        CloudViewIntegral cloud = traceViewCloud<false, false>(p, a, originKm, direction, distanceKm, stepNoise, shadow,
             -1.0f, closest, noCloudDepthKm);
         if (cloud.depthWeightsSum > 0.0f) {
             cloudDepthMeters = cloud.representativeDepthMeters();
