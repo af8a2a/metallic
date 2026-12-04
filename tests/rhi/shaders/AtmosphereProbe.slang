@@ -4,8 +4,8 @@ import Atmosphere;
 using Metallic;
 using Metallic.Atmosphere;
 
-// The nested production ABI remains 64 B. The probe adds a read-only input
-// aerial span; the production aerial field holds 32 float4 output records.
+// The probe adds a read-only aerial input span to the production parameters.
+// The production aerial field holds 32 float4 output records.
 struct AtmosphereProbeParams
 {
     AtmospherePrecomputeParams resources;

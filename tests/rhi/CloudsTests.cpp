@@ -21,8 +21,8 @@ struct alignas(16) CloudsProbeParams {
     render::GPUBufferSpan inputAerial;
     render::ShaderSampledImage radiance;
 };
-constexpr uint64_t kCloudsProbeABI = 0x434c4f5544500001ull;
-static_assert(sizeof(CloudsProbeParams) == 80 && offsetof(CloudsProbeParams, radiance) == 76);
+constexpr uint64_t kCloudsProbeABI = 0x434c4f5544500002ull;
+static_assert(sizeof(CloudsProbeParams) == 96 && offsetof(CloudsProbeParams, radiance) == 92);
 
 render::Result<> cloudProbe(render::Device& device, render::ComputeKernel& kernel,
     const environment::WorldEnvironment& world, double elapsed, CloudReadback& values, std::string& log,
