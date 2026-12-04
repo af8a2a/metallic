@@ -64,8 +64,8 @@ const bool kDeferredOpaquePrimary = false;
 #define METALLIC_DEFERRED_FAST_PATH 0
 #endif
 
-#ifndef METALLIC_DEFERRED_TERRAIN_VT_ONLY
-#define METALLIC_DEFERRED_TERRAIN_VT_ONLY 0
+#ifndef METALLIC_DEFERRED_TERRAIN_ONLY
+#define METALLIC_DEFERRED_TERRAIN_ONLY 0
 #endif
 
 import VisibilityBufferLighting;
@@ -388,7 +388,7 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
 #endif
     }
     else {
-#if !METALLIC_DEFERRED_TERRAIN_VT_ONLY
+#if !(METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_TERRAIN_VT)
         push = withTextureFeedbackSampling(push, pixel);
 #endif
         uint seed = hash(pixel.x + pixel.y * push.width);

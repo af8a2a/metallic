@@ -520,7 +520,7 @@ bool deferredAtmosphereFastPathCoversScene(
     return true;
 }
 
-bool allMaterialsTerrainVTOnly(std::span<const SceneMaterialData> materials)
+bool allMaterialsTerrainOnly(std::span<const SceneMaterialData> materials)
 {
     if (materials.empty()) { return false; }
     return std::ranges::all_of(materials, [](const SceneMaterialData& material) {
@@ -1167,7 +1167,7 @@ public:
 
         const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
         const bool compileFastPath = classified && !hasValuePrograms() && !pathDiagnosticsEnabled();
-        const bool compileTerrainVTFastPath = compileFastPath && usesTerrainVirtualTexture();
+        const bool compileTerrainFastPath = compileFastPath;
         if (classified && (!context.device->capabilities().computeSubgroupBallotArithmetic ||
             context.device->capabilities().subgroupSize != 32)) {
             log += "Deferred material classification requires native wave32; disable materialBinning on this device\n";
@@ -1184,7 +1184,7 @@ public:
                 [](const ComputeKernel& program) { return program.valid(); })) &&
             (!compileFastPath || std::all_of(fastPathClassifiedPrograms_.begin(), fastPathClassifiedPrograms_.end(),
                 [](const ComputeKernel& program) { return program.valid(); })) &&
-            (!compileTerrainVTFastPath || terrainVTFastPathProgram_.valid());
+            (!compileTerrainFastPath || terrainFastPathProgram_.valid());
         const bool sharcReady = cacheMode_ != kScenePathTraceCacheModeSharc ||
             (programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() &&
                 programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid() &&
@@ -1575,13 +1575,13 @@ public:
                 if (!result) { return result; }
             }
         }
-        if (compileTerrainVTFastPath && !terrainVTFastPathProgram_.valid()) {
-            const SlangMacroDefine terrainVTDefines[] = {
+        if (compileTerrainFastPath && !terrainFastPathProgram_.valid()) {
+            const SlangMacroDefine terrainDefines[] = {
                 {"MATERIAL_CLASS", "1"},
                 {"METALLIC_DEFERRED_FAST_PATH", "1"},
-                {"METALLIC_DEFERRED_TERRAIN_VT_ONLY", "1"},
+                {"METALLIC_DEFERRED_TERRAIN_ONLY", "1"},
             };
-            result = compilePermutation(PathTracePermutation::Base, terrainVTDefines, baseBindings, terrainVTFastPathProgram_);
+            result = compilePermutation(PathTracePermutation::Base, terrainDefines, baseBindings, terrainFastPathProgram_);
             if (!result) { return result; }
         }
 
@@ -2901,7 +2901,7 @@ public:
                 }};
             }
             bool useFastPath = false;
-            bool useTerrainVTOnlyFastPath = false;
+            bool useTerrainOnlyFastPath = false;
             if (visibilityDeferred_ && materialBins.arguments != nullptr && !hasValuePrograms() &&
                 !pathDiagnosticsEnabled() &&
                 push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
@@ -2918,17 +2918,17 @@ public:
                 const GPUAtmosphereParameters atmos = buildGPUAtmosphereParameters(worldEnv, observer);
                 useFastPath = deferredAtmosphereFastPathCoversScene(atmos, sceneResources_.bounds(),
                     environment.cloudShadowView != nullptr);
-                if (useFastPath && compiledTerrainVirtualTexture_ && terrainVTFastPathProgram_.valid()) {
+                if (useFastPath && terrainFastPathProgram_.valid()) {
                     const auto generation = sceneResources_.materialGeneration();
-                    useTerrainVTOnlyFastPath = generation != nullptr &&
-                        allMaterialsTerrainVTOnly(generation->parameters());
+                    useTerrainOnlyFastPath = generation != nullptr &&
+                        allMaterialsTerrainOnly(generation->parameters());
                 }
             }
-            const uint32_t fastPathMode = useTerrainVTOnlyFastPath ? 2u : (useFastPath ? 1u : 0u);
+            const uint32_t fastPathMode = useTerrainOnlyFastPath ? 2u : (useFastPath ? 1u : 0u);
             if (fastPathMode != lastDeferredFastPathMode_) {
                 lastDeferredFastPathMode_ = fastPathMode;
-                spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainVTOnly={}",
-                    useFastPath, useTerrainVTOnlyFastPath);
+                spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={}",
+                    useFastPath, useTerrainOnlyFastPath);
             }
             stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
                 [&](CommandBuffer& commands) -> Result<> {
@@ -2954,9 +2954,9 @@ public:
                                 ? materialProgramBins_[bin].program
                                 : bin < classifiedPrograms_.size() ? &classifiedPrograms_[bin] : renderProgram;
                             if (useFastPath) {
-                                if (useTerrainVTOnlyFastPath && executable == &classifiedPrograms_[1] &&
-                                    terrainVTFastPathProgram_.valid()) {
-                                    executable = &terrainVTFastPathProgram_;
+                                if (useTerrainOnlyFastPath && executable == &classifiedPrograms_[1] &&
+                                    terrainFastPathProgram_.valid()) {
+                                    executable = &terrainFastPathProgram_;
                                 } else {
                                     for (uint32_t cls = 1; cls < classifiedPrograms_.size(); ++cls) {
                                         if (executable == &classifiedPrograms_[cls] && fastPathClassifiedPrograms_[cls - 1].valid()) {
@@ -3591,7 +3591,7 @@ private:
         materialArtifacts_.clear();
         for (ComputeKernel& program : classifiedPrograms_) { program.clear(); }
         for (ComputeKernel& program : fastPathClassifiedPrograms_) { program.clear(); }
-        terrainVTFastPathProgram_.clear();
+        terrainFastPathProgram_.clear();
         lastDeferredFastPathMode_ = 0u;
         closurePrograms_.clear();
         for (ComputeKernel& program : programs_) {
@@ -4356,7 +4356,7 @@ private:
     std::unique_ptr<Buffer> unshadowedParameters_;
     std::array<ComputeKernel, kMaterialClassCount - 1> classifiedPrograms_;
     std::array<ComputeKernel, kMaterialClassCount - 2> fastPathClassifiedPrograms_;
-    ComputeKernel terrainVTFastPathProgram_;
+    ComputeKernel terrainFastPathProgram_;
     uint32_t lastDeferredFastPathMode_ = 0u;
     std::vector<ComputeKernel> closurePrograms_;
     bool compiledMaterialBinning_ = true;

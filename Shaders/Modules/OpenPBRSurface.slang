@@ -32,8 +32,8 @@ import SlabClosure;
 #define METALLIC_DEFERRED_FAST_PATH 0
 #endif
 
-#ifndef METALLIC_DEFERRED_TERRAIN_VT_ONLY
-#define METALLIC_DEFERRED_TERRAIN_VT_ONLY 0
+#ifndef METALLIC_DEFERRED_TERRAIN_ONLY
+#define METALLIC_DEFERRED_TERRAIN_ONLY 0
 #endif
 
 namespace Metallic.SceneOpenPBR
@@ -279,14 +279,21 @@ internal struct TerrainCliffProjection
     float worldLod;
 };
 
+internal static const float kTerrainWeightCutoff = 0.001f;
+
 internal TerrainCliffProjection terrainCliffProjection(HitInfo hit, RayCone rayCone, float3 rayDirection)
 {
     TerrainCliffProjection projection;
-    float3 axes = pow(abs(hit.normal), float3(6.0));
-    projection.weights = axes / ((axes.x + axes.z) + axes.y);
+    float3 absNormal = abs(hit.normal);
+    float3 absNormal2 = absNormal * absNormal;
+    float3 axes = absNormal2 * absNormal2 * absNormal2;
+    float3 weights = axes / ((axes.x + axes.z) + axes.y);
+    weights = select(weights < float3(kTerrainWeightCutoff), float3(0.0f), weights);
+    projection.weights = weights / ((weights.x + weights.z) + weights.y);
     // Cycles authored the noise and its color channels in X, Z, Y order.
-    projection.phase = Metallic.TerrainCliff.cliffTexturePhase(hit.position.xzy).xzy;
-    projection.tint = Metallic.TerrainCliff.cliffTint(hit.position.xzy);
+    float4 phaseTint = Metallic.TerrainCliff.cliffPhaseAndTint(hit.position.xzy);
+    projection.phase = phaseTint.xzy;
+    projection.tint = phaseTint.w;
     float grazing = sqrt(max(abs(dot(rayDirection, hit.geometryNormal)), 0.000001));
     projection.worldLod = Metallic.ScenePath.safeLog2(max(abs(rayCone.width), 0.000001) / grazing);
     return projection;
@@ -319,8 +326,10 @@ internal float sampleTerrainRoughness<TSource : ISceneMaterialTextureSource>(
     TSource source, inout uint seed)
 {
     if (packed && usesDeterministicMaterialFiltering(push)) {
+#if !METALLIC_DEFERRED_FAST_PATH
         // Preserve the random dimensions consumed by an independent deterministic sample.
         if (normalSampled) { Metallic.ScenePath.rand4(seed); }
+#endif
         return normalSample.a;
     }
     bool sampled;
@@ -343,18 +352,18 @@ internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>
     let normalTexture = terrainProjectionTexture(layer.normal);
     let roughnessTexture = terrainProjectionTexture(layer.roughness);
     float3 mappedNormal = float3(0.0);
+    float baseWorldLod = projection.worldLod + 0.5 * Metallic.ScenePath.safeLog2(layer.triplanar.x * layer.triplanar.y);
     for (uint chart = 0u; chart < 3u; ++chart) {
         uint axis = normalAxes[chart];
         float contribution = weight * projection.weights[axis];
-        if (contribution == 0.0) { continue; }
+        if (contribution < kTerrainWeightCutoff) { continue; }
         uint u = uAxes[chart];
         uint v = vAxes[chart];
         float2 uv = float2(hit.position[u], hit.position[v]) * layer.triplanar.xy +
             float2(projection.phase[u], projection.phase[v]);
         // Source image UVs increase up. The engine reads PNG rows from the top.
         uv.y = -uv.y;
-        float area = abs(hit.geometryNormal[axis]) * layer.triplanar.x * layer.triplanar.y;
-        footprint.isotropicLod0 = projection.worldLod + 0.5 * Metallic.ScenePath.safeLog2(area);
+        footprint.isotropicLod0 = baseWorldLod + 0.5 * Metallic.ScenePath.safeLog2(abs(hit.geometryNormal[axis]));
         bool sampled;
         float4 color = source.loadTexture(colorTexture, uv, float4(1.0),
             push, rayCone, hit, rayDirection, false, seed, footprint, sampled);
@@ -394,8 +403,17 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
     }
     float total = dot(layerWeights[0], float4(1.0)) + dot(layerWeights[1], float4(1.0));
     if (total > 0.0) {
-        layerWeights[0] /= total;
-        layerWeights[1] /= total;
+        float invTotal = 1.0 / total;
+        layerWeights[0] *= invTotal;
+        layerWeights[1] *= invTotal;
+        layerWeights[0] = select(layerWeights[0] < float4(kTerrainWeightCutoff), float4(0.0), layerWeights[0]);
+        layerWeights[1] = select(layerWeights[1] < float4(kTerrainWeightCutoff), float4(0.0), layerWeights[1]);
+        float prunedTotal = dot(layerWeights[0], float4(1.0)) + dot(layerWeights[1], float4(1.0));
+        if (prunedTotal > 0.0) {
+            float invPruned = 1.0 / prunedTotal;
+            layerWeights[0] *= invPruned;
+            layerWeights[1] *= invPruned;
+        }
     } else {
         uint defaultLayer = bindings.settings.y;
         layerWeights[defaultLayer / 4u][defaultLayer % 4u] = 1.0;
@@ -483,7 +501,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     float4 transmissionSample = float4(1.0);
     float4 specularSample = float4(1.0);
     float4 specularColorSample = float4(1.0);
-#if !METALLIC_DEFERRED_TERRAIN_VT_ONLY
+#if !METALLIC_DEFERRED_TERRAIN_ONLY
     if (source.hasTextures(push)) {
 #if METALLIC_DEFERRED_FAST_PATH && METALLIC_TERRAIN_VT
         if (!terrain.enabled) {
@@ -742,10 +760,15 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         material = source.loadParameters(instance);
         updateSceneSurfaceHit(hit, context, instance.parameterOffset / kSceneMaterialRecordBytes);
         const bool deterministicMip0 = !opaquePrimary && materialNeedsDeterministicTextureMip0(material);
-#if METALLIC_DEFERRED_TERRAIN_VT_ONLY && METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+#if METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_REALTIME_DEFERRED
+#if METALLIC_TERRAIN_VT
         const bool needsMaterialFootprint = false;
-        const bool terrainLayersEnabled = true;
         const bool terrainVTEnabled = hit.frontFace && hit.geometryNormal.y > 0.0f;
+#else
+        const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(push), deterministicMip0);
+        const bool terrainVTEnabled = false;
+#endif
+        const bool terrainLayersEnabled = true;
 #else
         const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(push), deterministicMip0);
         const bool terrainLayersEnabled = material.terrainLayerOffset != 0u
@@ -797,7 +820,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
             applySceneSurfaceNormalSample(hit, normalSample, 1.0, push, rayDirection,
                 faceForwardNormal, applyDebugNormalOverrides);
         }
-#if !(METALLIC_DEFERRED_TERRAIN_VT_ONLY && METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED)
+#if !(METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_REALTIME_DEFERRED)
         else {
             resolveSceneSurfaceNormal(hit, material.normalTexture, material.textureParams.x, push,
                 rayCone, rayDirection, deterministicMip0, faceForwardNormal,
