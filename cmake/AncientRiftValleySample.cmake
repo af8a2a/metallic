@@ -100,17 +100,21 @@ function(add_metallic_ancient_rift_valley_sample manifest output_directory cook_
     if(valley_FULL_WORLD)
         set(daylight "${authoring_directory}/Daylight.json")
         set(daylight_scene "${sample}_daylight.metallic_scene.json")
+        set(voxel_lighting "${authoring_directory}/WindDrivenVoxelCloudDaylight.json")
+        set(voxel_scene "${sample}_wind_cloud.metallic_scene.json")
         add_custom_command(
-            OUTPUT "${daylight_scene}"
+            OUTPUT "${daylight_scene}" "${voxel_scene}"
             COMMAND "${Python3_EXECUTABLE}" -B "${tools}/BuildAncientRiftValleyDaylight.py"
                 "${sample}.metallic_scene.json" --lighting "${daylight}" --output "${daylight_scene}"
-            DEPENDS "${sample}.metallic_scene.json" "${daylight}" "${tools}/BuildAncientRiftValleyDaylight.py"
+            COMMAND "${Python3_EXECUTABLE}" -B "${tools}/BuildAncientRiftValleyDaylight.py"
+                "${sample}.metallic_scene.json" --lighting "${voxel_lighting}" --output "${voxel_scene}"
+            DEPENDS "${sample}.metallic_scene.json" "${daylight}" "${voxel_lighting}" "${tools}/BuildAncientRiftValleyDaylight.py"
                 "${tools}/BuildTerrainRegions.py" "${tools}/BuildTerrainMesh.py"
             WORKING_DIRECTORY "${repo}"
             COMMENT "Authoring the Ancient Rift Valley daylight scene"
             VERBATIM
         )
-        add_custom_target("${target}DaylightSample" DEPENDS "${daylight_scene}")
+        add_custom_target("${target}DaylightSample" DEPENDS "${daylight_scene}" "${voxel_scene}")
         add_dependencies("${target}DaylightSample" "${target}Sample")
     endif()
 endfunction()

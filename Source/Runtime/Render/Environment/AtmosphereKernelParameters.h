@@ -58,6 +58,10 @@ public struct GPUAtmosphereParameters {
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShadowMoonAnchor; // Snapped Moon anchor, planet km; shadow atlas index (asuint).
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShapeTransform;   // X/Z translation km; vertical noise scale km; reserved.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShadowNearExtensionKm; // Sun/Moon extension beyond the original light-side plane.
+    ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudDetailSampling; // Separate: period km, erosion, wind UV. Original: 0, warp attenuation, frequency offset from 1, 0.
+    ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMinKm;       // World-space minimum km; W selects the voxel density field.
+    ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMaxKm;       // World-space maximum km.
+    ATMOSPHERE_PUBLIC AtmosphereUInt4 voxelCloudResources;   // Density texture 3D, linear clamp sampler, conservative traversal grid, reserved.
 };
 
 #ifdef __cplusplus
@@ -117,11 +121,14 @@ inline constexpr uint64_t kAtmospherePrecomputeABI = 0x41544d4f53500004ull;
 inline constexpr uint64_t kAerialPerspectiveCacheABI = 0x41544d4f53500002ull;
 inline constexpr uint64_t kSkyViewDispatchABI = 0x41544d4f53500003ull;
 inline constexpr uint32_t kAerialPerspectiveCacheStateBytes = 48;
-static_assert(sizeof(GPUAtmosphereParameters) == 384 && alignof(GPUAtmosphereParameters) == 16);
+static_assert(sizeof(GPUAtmosphereParameters) == 448 && alignof(GPUAtmosphereParameters) == 16);
 static_assert(offsetof(GPUAtmosphereParameters, cloudLayer) == 192 && offsetof(GPUAtmosphereParameters, moonPhase) == 304);
 static_assert(offsetof(GPUAtmosphereParameters, cloudShapeResources) == 320);
 static_assert(offsetof(GPUAtmosphereParameters, cloudShapeTransform) == 352);
 static_assert(offsetof(GPUAtmosphereParameters, cloudShadowNearExtensionKm) == 368);
+static_assert(offsetof(GPUAtmosphereParameters, cloudDetailSampling) == 384);
+static_assert(offsetof(GPUAtmosphereParameters, voxelCloudMinKm) == 400);
+static_assert(offsetof(GPUAtmosphereParameters, voxelCloudResources) == 432);
 static_assert(sizeof(AtmospherePrecomputeParams) == 80 && offsetof(AtmospherePrecomputeParams, dimensions) == 48 &&
     offsetof(AtmospherePrecomputeParams, aerialVolume) == 64);
 static_assert(sizeof(AerialPerspectiveCacheParams) == 48 && offsetof(AerialPerspectiveCacheParams, environmentAndOutput) == 32);

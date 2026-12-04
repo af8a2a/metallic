@@ -1,0 +1,56 @@
+{
+  "world": {
+    "environment": {
+      "source": "physicalAtmosphere",
+      "enabled": true,
+      "visible": true,
+      "time": {
+        "julianDateUTC": 2461213.1666666665,
+        "paused": true
+      },
+      "astronomy": {
+        "mode": "astronomical",
+        "latitudeDegrees": 38.58,
+        "longitudeDegrees": -109.58
+      },
+      "sun": {
+        "enabled": true,
+        "castShadowsOnAtmosphere": true,
+        "illuminance": 0.0,
+        "topOfAtmosphereIrradiance": [1.474, 1.8504, 1.91198]
+      },
+      "moon": {
+        "enabled": false
+      },
+      "atmosphere": {
+        "aerialPerspectiveStartDepthKm": 0.035
+      },
+      "weather": {
+        "cloudEnabled": true,
+        "cloudCoverage": 1.0,
+        "cloudDensity": 1.5,
+        "cloudBaseAltitudeKm": 0.5,
+        "cloudTopAltitudeKm": 1.0,
+        "cloudExtinctionPerKm": 12.0,
+        "cloudDetailWorldSizeKm": 0.45,
+        "cloudDetailErosion": 0.25,
+        "cloudShadowExtentKm": 2.0,
+        "voxelCloud": {
+          "minimumMetres": [220, 540, -450],
+          "maximumMetres": [940, 950, 150]
+        },
+        "aerosolDensity": 0.92,
+        "humidity": 0.18,
+        "windSpeed": 18.0,
+        "windDirection": [0.0, 1.0],
+        "noiseSeed": 763
+      }
+    },
+    "lighting": {
+      "exposureEV100": 14.0,
+      "autoExposure": {
+        "enabled": false
+      }
+    }
+  }
+}

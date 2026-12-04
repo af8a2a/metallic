@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -142,6 +143,7 @@ public:
     Result<> activate(std::span<const RenderSubsystemId> ids, std::string& log);
     Result<> activate(RenderSubsystemId id, std::string& log);
     void setWorld(RenderWorld* world);
+    void setFixedEnvironmentStepSeconds(double seconds) { fixedEnvironmentStepSeconds_ = seconds; }
 
     // The previous CPU recording must have been submitted or cancelled; its GPU
     // completion may still be pending in another slot.
@@ -203,6 +205,7 @@ private:
     struct Record;
 
     std::chrono::steady_clock::time_point lastWorldFrameTime_{};
+    std::optional<double> fixedEnvironmentStepSeconds_;
     bool hasWorldFrameTime_ = false;
 
     Result<> activateRecursive(const std::string& id, std::vector<std::string>& stack, std::string& log);

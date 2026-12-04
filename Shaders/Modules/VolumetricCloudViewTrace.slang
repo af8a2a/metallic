@@ -21,7 +21,7 @@ public struct CloudViewIntegral
     }
 
     [mutating] public void integrateOrder(float distanceMeters, float stepMeters,
-        float extinctionPerMeter, float3 scatteredLuminancePerMeter, uint order)
+        float extinctionPerMeter, float3 scatteredLuminancePerMeter, uint order, float depthWeightScale = 1.0f)
     {
         float3 segmentTransmittance;
         float3 luminanceIntegral = integrateCloudScattering(extinctionPerMeter, scatteredLuminancePerMeter,
@@ -29,8 +29,10 @@ public struct CloudViewIntegral
         luminance += transmittance * luminanceIntegral;
         // Accumulate higher octaves first so all three see the same incoming view transmittance.
         if (order == 0u) {
-            depthWeightedSum += distanceMeters * transmittance;
-            depthWeightsSum += transmittance;
+            // A clipped final voxel segment represents only its share of a full step.
+            float depthWeight = transmittance * depthWeightScale;
+            depthWeightedSum += distanceMeters * depthWeight;
+            depthWeightsSum += depthWeight;
             transmittance *= segmentTransmittance.x;
         }
     }

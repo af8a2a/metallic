@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -15,6 +17,18 @@ namespace metallic::environment {
 inline constexpr float kMinCloudLayoutKm = 0.01f;
 inline constexpr float kMaxCloudLayoutKm = 1e5f;
 
+struct VoxelCloudBounds {
+    float3 minimumMetres;
+    float3 maximumMetres;
+
+    bool operator==(const VoxelCloudBounds& other) const
+    {
+        return minimumMetres.x == other.minimumMetres.x && minimumMetres.y == other.minimumMetres.y &&
+            minimumMetres.z == other.minimumMetres.z && maximumMetres.x == other.maximumMetres.x &&
+            maximumMetres.y == other.maximumMetres.y && maximumMetres.z == other.maximumMetres.z;
+    }
+};
+
 struct WeatherState {
     bool cloudEnabled = false;
     float cloudCoverage = 0.0f;
@@ -24,6 +38,10 @@ struct WeatherState {
     float cloudExtinctionPerKm = 8.0f;
     float cloudPatternWorldSizeKm = 256.0f; // Horizontal period of the cloud material's layout texture.
     float cloudVerticalNoiseWorldSizeKm = 256.0f; // Vertical coordinate scale of the 3D material noise.
+    float cloudDetailWorldSizeKm = 0.0f; // Isotropic period of the separate erosion noise. Zero selects the original material.
+    float cloudDetailErosion = 0.15f; // Zero shows the body alone when separate detail sampling is enabled.
+    float cloudWarpStrength = 1.0f; // Fine coordinate distortion in the original cloud material.
+    float cloudWarpDetailScale = 1.0f; // World-space period multiplier for the fine warp.
     float2 cloudPatternOffsetKm{0.0f, 0.0f}; // Translation of the entire cloud field along world X/Z.
     float cloudShadowExtentKm = 32.0f; // Half-width of each directional cloud shadow projection.
     float aerosolDensity = 1.0f; // Multiplier of authored Mie density.
@@ -32,6 +50,7 @@ struct WeatherState {
     float windSpeed = 0.0f; // Metres per real second, independent of clock pause.
     float2 windDirection{1.0f, 0.0f}; // Horizontal ENU X/Z; normalized on evaluation.
     uint32_t noiseSeed = 0;
+    std::optional<VoxelCloudBounds> voxelCloud; // Local density volume in world metres.
 
     bool operator==(const WeatherState& other) const
     {
@@ -39,17 +58,29 @@ struct WeatherState {
             cloudDensity == other.cloudDensity && cloudBaseAltitudeKm == other.cloudBaseAltitudeKm &&
             cloudTopAltitudeKm == other.cloudTopAltitudeKm && cloudExtinctionPerKm == other.cloudExtinctionPerKm &&
             cloudPatternWorldSizeKm == other.cloudPatternWorldSizeKm && cloudVerticalNoiseWorldSizeKm == other.cloudVerticalNoiseWorldSizeKm &&
+            cloudDetailWorldSizeKm == other.cloudDetailWorldSizeKm && cloudDetailErosion == other.cloudDetailErosion &&
+            cloudWarpStrength == other.cloudWarpStrength && cloudWarpDetailScale == other.cloudWarpDetailScale &&
             cloudPatternOffsetKm.x == other.cloudPatternOffsetKm.x && cloudPatternOffsetKm.y == other.cloudPatternOffsetKm.y &&
             cloudShadowExtentKm == other.cloudShadowExtentKm &&
             aerosolDensity == other.aerosolDensity && humidity == other.humidity &&
             precipitation == other.precipitation && windSpeed == other.windSpeed &&
             windDirection.x == other.windDirection.x && windDirection.y == other.windDirection.y &&
-            noiseSeed == other.noiseSeed;
+            noiseSeed == other.noiseSeed && voxelCloud == other.voxelCloud;
     }
 };
 
 inline bool validWeatherState(const WeatherState& weather)
 {
+    if (weather.voxelCloud) {
+        const auto& [minimum, maximum] = *weather.voxelCloud;
+        const auto validAxis = [](float low, float high) {
+            // The volume sampler divides by the extent in GPU world kilometres.
+            const float extentKm = high * 0.001f - low * 0.001f;
+            return extentKm > 0.0f && std::isnormal(extentKm);
+        };
+        if (!validAxis(minimum.x, maximum.x) || !validAxis(minimum.y, maximum.y) ||
+            !validAxis(minimum.z, maximum.z)) { return false; }
+    }
     const auto range = [](float value, float low, float high) {
         return std::isfinite(value) && value >= low && value <= high;
     };
@@ -58,6 +89,9 @@ inline bool validWeatherState(const WeatherState& weather)
         weather.cloudTopAltitudeKm > weather.cloudBaseAltitudeKm &&
         range(weather.cloudPatternWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudVerticalNoiseWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&
+        (weather.cloudDetailWorldSizeKm == 0.0f || range(weather.cloudDetailWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm)) &&
+        range(weather.cloudDetailErosion, 0.0f, 1.0f) &&
+        range(weather.cloudWarpStrength, 0.0f, 1.0f) && range(weather.cloudWarpDetailScale, 0.25f, 8.0f) &&
         range(weather.cloudPatternOffsetKm.x, -kMaxCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudPatternOffsetKm.y, -kMaxCloudLayoutKm, kMaxCloudLayoutKm) &&
         range(weather.cloudShadowExtentKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&
@@ -67,6 +101,38 @@ inline bool validWeatherState(const WeatherState& weather)
         std::isfinite(weather.windDirection.y) &&
         double(weather.windDirection.x) * weather.windDirection.x +
             double(weather.windDirection.y) * weather.windDirection.y >= 1e-12;
+}
+
+inline bool weatherMovesClouds(EnvironmentSource source, const WeatherState& weather)
+{
+    return source == EnvironmentSource::PhysicalAtmosphere && weather.cloudEnabled && weather.windSpeed > 0.0f &&
+        weather.cloudCoverage > 0.0f && weather.cloudDensity > 0.0f && weather.cloudExtinctionPerKm > 0.0f;
+}
+
+inline bool cloudRegionFitsAtmosphere(EnvironmentSource source, const AtmosphereState& atmosphere, const WeatherState& weather)
+{
+    const bool active = source == EnvironmentSource::PhysicalAtmosphere && weather.cloudEnabled &&
+        weather.cloudCoverage > 0.0f && weather.cloudDensity > 0.0f && weather.cloudExtinctionPerKm > 0.0f;
+    if (!active) { return true; }
+    if (double(weather.cloudTopAltitudeKm) > double(atmosphere.topRadiusKm) - atmosphere.bottomRadiusKm) { return false; }
+    if (!weather.voxelCloud) { return true; }
+
+    // Validate the authored placement before wind transports the volume.
+    const auto& [minimum, maximum] = *weather.voxelCloud;
+    double nearestSquared = 0.0;
+    double farthestSquared = 0.0;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const double center = atmosphere.planetCenter[axis];
+        const double lo = minimum.a[axis];
+        const double hi = maximum.a[axis];
+        const double nearest = std::clamp(center, lo, hi) - center;
+        const double farthest = std::max(std::abs(lo - center), std::abs(hi - center));
+        nearestSquared += nearest * nearest;
+        farthestSquared += farthest * farthest;
+    }
+    const double base = (double(atmosphere.bottomRadiusKm) + weather.cloudBaseAltitudeKm) * 1000.0;
+    const double top = (double(atmosphere.bottomRadiusKm) + weather.cloudTopAltitudeKm) * 1000.0;
+    return nearestSquared >= base * base && farthestSquared <= top * top;
 }
 
 inline float2 normalizedWeatherWindDirection(const WeatherState& weather)

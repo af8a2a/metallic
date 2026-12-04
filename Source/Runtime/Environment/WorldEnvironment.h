@@ -78,6 +78,7 @@ struct EnvironmentSnapshot {
     WeatherState weather;
     AstronomyEvaluation evaluatedAstronomy;
     double elapsedSeconds = 0.0;
+    std::array<double, 2> voxelCloudWindOffsetMetres{}; // Integrated horizontal translation in world X/Z.
     uint64_t celestialRevision = 1;
     uint64_t atmosphereRevision = 0;
     uint64_t weatherRevision = 0;
@@ -102,9 +103,10 @@ struct WorldEnvironment {
 
     EnvironmentSnapshot snapshot(uint64_t celestialRevision = 1, uint64_t lightingRevision = 1,
         uint64_t atmosphereRevision = 0, uint64_t weatherRevision = 0, uint64_t astronomyRevision = 0,
-        double elapsedSeconds = 0.0, std::optional<double> runtimeJulianDateUTC = std::nullopt) const
+        double elapsedSeconds = 0.0, std::optional<double> runtimeJulianDateUTC = std::nullopt,
+        const EnvironmentSnapshot* previous = nullptr) const
     {
-        auto result = evaluateWorldEnvironment(*this, elapsedSeconds, runtimeJulianDateUTC);
+        auto result = evaluateWorldEnvironment(*this, elapsedSeconds, runtimeJulianDateUTC, previous);
         result.celestialRevision = celestialRevision;
         result.atmosphereRevision = atmosphereRevision;
         result.weatherRevision = weatherRevision;
@@ -116,15 +118,11 @@ struct WorldEnvironment {
 
 inline bool validWorldEnvironment(const WorldEnvironment& world)
 {
-    const bool activePhysicalClouds = world.source == EnvironmentSource::PhysicalAtmosphere &&
-        world.weather.cloudEnabled && world.weather.cloudCoverage > 0.0f &&
-        world.weather.cloudDensity > 0.0f && world.weather.cloudExtinctionPerKm > 0.0f;
-    const double atmosphereHeightKm = double(world.atmosphere.topRadiusKm) - world.atmosphere.bottomRadiusKm;
     return validCelestialLight(world.sun) && validCelestialLight(world.moon) &&
         (world.source == EnvironmentSource::HDRI || world.source == EnvironmentSource::PhysicalAtmosphere) &&
         validAtmosphereState(world.atmosphere) && validVolumetricFog(world.volumetricFog) && validEnvironmentTimeState(world.time) &&
         validAstronomyState(world.astronomy) && validWeatherState(world.weather) &&
-        (!activePhysicalClouds || double(world.weather.cloudTopAltitudeKm) <= atmosphereHeightKm);
+        cloudRegionFitsAtmosphere(world.source, world.atmosphere, world.weather);
 }
 
 } // namespace metallic::environment

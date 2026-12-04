@@ -70,6 +70,8 @@ build-dev\Source\Metallic.exe --smoke-test
 
 编辑器内置多组渲染样例（路径追踪、OpenPBR LookDev、RTXDI、GPU-Driven Visibility Buffer / Terrain 等），可在顶部菜单 **Built-in Sample** 中切换，也支持直接将 `.gltf` / `.glb` / `.usd` 场景或 `.metallic_graph.json` 管线资产拖入窗口加载。
 
+构建 `MetallicPCGWorld` 后，在编辑器的 **File → Open Scene** 打开构建目录下的 `Asset/MeshletCache/AncientRiftValley4x4/ancient_rift_valley_4x4_wind_cloud.metallic_scene.json`，可观察局部云团和地面云影一起移动。在 **Runtime Settings → CloudView → Scene cloud settings** 中可调整风速和风向。
+
 ### 4. 运行测试
 
 CPU 与工具链基础验证（无需可选闭源 SDK）：

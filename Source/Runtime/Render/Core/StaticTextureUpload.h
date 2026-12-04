@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/TextureFormat.h"
+
+#include <algorithm>
 
 namespace metallic::render {
 
@@ -31,12 +34,10 @@ inline Result<> submitStaticComputeUpload(Device& device, Queue& queue, CommandB
     return uploaded ? published : uploaded;
 }
 
-// Initialize a single-mip, tightly packed lookup texture before its first compute dispatch.
+// Initialize a single-layer lookup texture from tightly packed mips, largest first.
 inline Result<> uploadStaticComputeTexture(Device& device, Queue& queue, Texture& texture, Buffer& staging,
     Queue* computeConsumer = nullptr, PipelineStageBits shaderStages = PipelineStageBits::ComputeShader)
 {
-    auto source = staging.slice();
-    if (!source) { return makeError(source.error()); }
     auto pool = device.createCommandPool(queue);
     if (!pool) { return makeError(pool.error()); }
     auto commands = (*pool)->createCommandBuffer();
@@ -44,15 +45,26 @@ inline Result<> uploadStaticComputeTexture(Device& device, Queue& queue, Texture
     auto result = (*commands)->begin();
     if (!result) { return result; }
 
+    const auto& desc = texture.desc();
     TextureBarrierDesc barrier{.texture = &texture, .oldLayout = TextureLayout::Undefined,
         .newLayout = TextureLayout::TransferDestination,
-        .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite}};
+        .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite}, .range = {.mipCount = desc.mipCount}};
     result = (*commands)->synchronize({.textures = {&barrier, 1}});
     if (!result) { return result; }
-    const auto& extent = texture.desc();
-    result = (*commands)->copyBufferToTexture({.texture = &texture, .buffer = *source,
-        .width = extent.width, .height = extent.height, .depth = extent.depth});
-    if (!result) { return result; }
+    uint64_t offset = 0;
+    for (uint32_t mip = 0; mip < desc.mipCount; ++mip) {
+        const uint32_t width = std::max(1u, desc.width >> mip);
+        const uint32_t height = std::max(1u, desc.height >> mip);
+        const uint32_t depth = std::max(1u, desc.depth >> mip);
+        const auto footprint = textureCopyFootprint(desc.format, width, height, depth);
+        if (!footprint) { return makeError(footprint.error()); }
+        auto source = staging.slice({offset, footprint->requiredBytes});
+        if (!source) { return makeError(source.error()); }
+        result = (*commands)->copyBufferToTexture({.texture = &texture, .buffer = *source,
+            .width = width, .height = height, .depth = depth, .mipLevel = mip});
+        if (!result) { return result; }
+        offset += footprint->requiredBytes;
+    }
     barrier.oldLayout = TextureLayout::TransferDestination;
     barrier.newLayout = TextureLayout::ShaderRead;
     barrier.before = {PipelineStageBits::Transfer, AccessBits::TransferWrite};

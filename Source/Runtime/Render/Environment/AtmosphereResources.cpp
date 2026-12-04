@@ -28,44 +28,67 @@ struct CloudShapeTexture {
     const char* file;
     Format format;
     uint32_t width, height, depth;
+    uint32_t mipCount = 1;
+    const char* mipTailFile = nullptr;
 };
+
+Result<ResourceLease> uploadCloudShapeTexture(Device& device, ResourceRegistry& registry,
+    const CloudShapeTexture& desc, Queue& graphics, Queue* compute, Buffer& staging)
+{
+    auto texture = device.createTexture({.type = desc.depth > 1 ? TextureType::Texture3D : TextureType::Texture2D,
+        .usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination, .format = desc.format,
+        .width = desc.width, .height = desc.height, .depth = desc.depth, .mipCount = desc.mipCount,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
+    if (!texture) { return makeError(texture.error()); }
+    // The shared weather field is also sampled by graphics-queue ray tracing pipelines.
+    auto upload = uploadStaticComputeTexture(device, graphics, **texture, staging, compute, PipelineStageBits::AllCommands);
+    if (!upload) { return makeError(upload.error()); }
+    auto view = device.createTextureView(**texture, {.range = {.mipCount = desc.mipCount}});
+    if (!view) { return makeError(view.error()); }
+    return registry.sampledImage(**view);
+}
 
 Result<ResourceLease> loadCloudShapeTexture(Device& device, ResourceRegistry& registry,
     const CloudShapeTexture& desc, Queue& graphics, Queue* compute, std::string& log)
 {
-    const auto path = std::filesystem::path(PROJECT_SOURCE_DIR "/Asset/Atmosphere/CloudShape") / desc.file;
-    const auto footprint = textureCopyFootprint(desc.format, desc.width, desc.height, desc.depth);
-    if (!footprint) { return makeError(footprint.error()); }
-    const auto size = footprint->requiredBytes;
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file || file.tellg() != static_cast<std::streamoff>(size)) {
-        log = "Expected a " + std::to_string(size) + "-byte cloud shape texture at " + path.string();
-        return makeError(Error::InvalidArgument);
+    const auto base = textureCopyFootprint(desc.format, desc.width, desc.height, desc.depth);
+    if (!base) { return makeError(base.error()); }
+    uint64_t tailBytes = 0;
+    for (uint32_t mip = 1; mip < desc.mipCount; ++mip) {
+        const auto level = textureCopyFootprint(desc.format, std::max(1u, desc.width >> mip),
+            std::max(1u, desc.height >> mip), std::max(1u, desc.depth >> mip));
+        if (!level) { return makeError(level.error()); }
+        tailBytes += level->requiredBytes;
     }
-    auto staging = device.createBuffer({.size = size, .usage = BufferUsageBits::TransferSource,
+    auto staging = device.createBuffer({.size = base->requiredBytes + tailBytes, .usage = BufferUsageBits::TransferSource,
         .memoryLocation = MemoryLocation::HostUpload});
     if (!staging) { return makeError(staging.error()); }
     auto* bytes = static_cast<char*>((*staging)->map());
     if (!bytes) { return makeError(Error::Failure); }
-    file.seekg(0).read(bytes, static_cast<std::streamsize>(size));
-    if (!file) {
+    const auto read = [&](const char* filename, char* destination, uint64_t size) -> Result<> {
+        const auto path = std::filesystem::path(PROJECT_SOURCE_DIR "/Asset/Atmosphere/CloudShape") / filename;
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file || file.tellg() != static_cast<std::streamoff>(size)) {
+            log = "Expected a " + std::to_string(size) + "-byte cloud shape texture at " + path.string();
+            return makeError(Error::InvalidArgument);
+        }
+        if (!file.seekg(0).read(destination, static_cast<std::streamsize>(size))) {
+            log = "Failed to read cloud shape texture " + path.string();
+            return makeError(Error::Failure);
+        }
+        return {};
+    };
+    auto result = read(desc.file, bytes, base->requiredBytes);
+    if (result && tailBytes > 0) {
+        result = read(desc.mipTailFile, bytes + base->requiredBytes, tailBytes);
+    }
+    if (!result) {
         (*staging)->unmap();
-        log = "Failed to read cloud shape texture " + path.string();
-        return makeError(Error::Failure);
+        return makeError(result.error());
     }
     (*staging)->flush();
     (*staging)->unmap();
-    auto texture = device.createTexture({.type = desc.depth > 1 ? TextureType::Texture3D : TextureType::Texture2D,
-        .usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination, .format = desc.format,
-        .width = desc.width, .height = desc.height, .depth = desc.depth,
-        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
-    if (!texture) { return makeError(texture.error()); }
-    // The shared weather field is also sampled by graphics-queue ray tracing pipelines.
-    auto upload = uploadStaticComputeTexture(device, graphics, **texture, **staging, compute, PipelineStageBits::AllCommands);
-    if (!upload) { return makeError(upload.error()); }
-    auto view = device.createTextureView(**texture, {});
-    if (!view) { return makeError(view.error()); }
-    return registry.sampledImage(**view);
+    return uploadCloudShapeTexture(device, registry, desc, graphics, compute, **staging);
 }
 
 Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& registry, std::string& log)
@@ -78,7 +101,7 @@ Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& re
         constexpr CloudShapeTexture textures[]{
             {"Pattern.rgba16f", Format::RGBA16Sfloat, 256, 256, 1},
             {"Profile.rgba16f", Format::RGBA16Sfloat, 256, 256, 1},
-            {"Noise.rgba8srgb", Format::RGBA8sRGB, 128, 128, 128},
+            {"Noise.rgba8srgb", Format::RGBA8sRGB, 128, 128, 128, 8, "NoiseMips.rgba8srgb"},
         };
         auto* graphics = device.getQueue(QueueType::Graphics);
         if (!graphics) { log = "Cloud shape textures require a graphics upload queue"; return makeError(Error::Unsupported); }
@@ -98,6 +121,145 @@ Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& re
     if (!state) { return makeError(state.error()); }
     const auto& leases = *std::static_pointer_cast<Leases>(*state);
     return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), leases[2].shaderIndex(), leases[3].shaderIndex()};
+}
+
+constexpr CloudShapeTexture kVoxelCloudDensity{nullptr, Format::R8Unorm, 96, 64, 96};
+constexpr int kVoxelCloudCellSize = 8;
+static_assert(kVoxelCloudDensity.width % kVoxelCloudCellSize == 0 &&
+    kVoxelCloudDensity.height % kVoxelCloudCellSize == 0 && kVoxelCloudDensity.depth % kVoxelCloudCellSize == 0);
+constexpr CloudShapeTexture kVoxelCloudStepGrid{nullptr, Format::RG32Sfloat,
+    kVoxelCloudDensity.width / kVoxelCloudCellSize, kVoxelCloudDensity.height / kVoxelCloudCellSize,
+    kVoxelCloudDensity.depth / kVoxelCloudCellSize};
+
+struct VoxelCloudStepCell {
+    float minBodyOrEmptyDistance;
+    float maxBody;
+};
+static_assert(sizeof(VoxelCloudStepCell) == 2 * sizeof(float));
+
+using VoxelCloudStepCells = std::array<VoxelCloudStepCell,
+    kVoxelCloudStepGrid.width * kVoxelCloudStepGrid.height * kVoxelCloudStepGrid.depth>;
+
+VoxelCloudStepCells buildVoxelCloudStepCells(const uint8_t* density)
+{
+    constexpr int width = kVoxelCloudStepGrid.width;
+    constexpr int height = kVoxelCloudStepGrid.height;
+    constexpr int depth = kVoxelCloudStepGrid.depth;
+    constexpr int densityWidth = kVoxelCloudDensity.width;
+    constexpr int densityHeight = kVoxelCloudDensity.height;
+    constexpr int densityDepth = kVoxelCloudDensity.depth;
+    const auto cellIndex = [](int x, int y, int z) { return static_cast<size_t>((z * height + y) * width + x); };
+    // At either cell face, a trilinear sample can read the texel just across
+    // that face. Include both halo planes and clamp to the density texture.
+    const auto firstTexel = [](int cell) { return std::max(0, cell * kVoxelCloudCellSize - 1); };
+    const auto lastTexel = [](int cell, int size) { return std::min(size - 1, (cell + 1) * kVoxelCloudCellSize); };
+    VoxelCloudStepCells cells;
+    std::vector<std::array<int, 3>> occupied;
+    occupied.reserve(cells.size());
+    for (int z = 0; z < depth; ++z) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                uint8_t minimum = 255;
+                uint8_t maximum = 0;
+                for (int tz = firstTexel(z); tz <= lastTexel(z, densityDepth); ++tz) {
+                    for (int ty = firstTexel(y); ty <= lastTexel(y, densityHeight); ++ty) {
+                        const auto* row = density + (tz * densityHeight + ty) * densityWidth;
+                        for (int tx = firstTexel(x); tx <= lastTexel(x, densityWidth); ++tx) {
+                            minimum = std::min(minimum, row[tx]);
+                            maximum = std::max(maximum, row[tx]);
+                        }
+                    }
+                }
+                cells[cellIndex(x, y, z)] = {minimum / 255.0f, maximum / 255.0f};
+                if (maximum != 0) { occupied.push_back({x, y, z}); }
+            }
+        }
+    }
+
+    // Empty cells store the minimum L-infinity gap between their closed box
+    // and any occupied cell's box. Multiplying by the smallest world cell
+    // dimension gives a lower bound on the distance to any nonzero texel support.
+    const auto gap = [](int a, int b) { return std::max(0, std::abs(a - b) - 1); };
+    for (int z = 0; z < depth; ++z) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                auto& cell = cells[cellIndex(x, y, z)];
+                if (cell.maxBody > 0.0f) { continue; }
+                int distance = std::max({width, height, depth});
+                for (const auto& other : occupied) {
+                    distance = std::min(distance, std::max({gap(x, other[0]), gap(y, other[1]), gap(z, other[2])}));
+                }
+                cell.minBodyOrEmptyDistance = static_cast<float>(distance);
+            }
+        }
+    }
+    return cells;
+}
+
+Result<AtmosphereUInt4> voxelCloudResources(Device& device, ResourceRegistry& registry, std::string& log)
+{
+    // The density and its derived step grid are immutable across cloud placements.
+    using Leases = std::array<ResourceLease, 3>;
+    static const char key = 0;
+    auto state = device.sharedState(&key, [&]() -> Result<std::shared_ptr<void>> {
+        auto* graphics = device.getQueue(QueueType::Graphics);
+        if (!graphics) { log = "Voxel cloud texture requires a graphics upload queue"; return makeError(Error::Unsupported); }
+        const auto& shape = kVoxelCloudDensity;
+        auto staging = device.createBuffer({.size = uint64_t(shape.width) * shape.height * shape.depth,
+            .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload});
+        if (!staging) { return makeError(staging.error()); }
+        auto* density = static_cast<uint8_t*>((*staging)->map());
+        if (!density) { return makeError(Error::Failure); }
+        auto* voxel = density;
+
+        struct Lobe { float3 centre, radii; float density; };
+        const Lobe lobes[]{
+            {{0.50f, 0.35f, 0.50f}, {0.39f, 0.21f, 0.33f}, 0.85f},
+            {{0.29f, 0.44f, 0.54f}, {0.20f, 0.25f, 0.24f}, 0.90f},
+            {{0.48f, 0.56f, 0.46f}, {0.25f, 0.33f, 0.27f}, 1.00f},
+            {{0.63f, 0.57f, 0.52f}, {0.24f, 0.30f, 0.27f}, 0.89f},
+            {{0.73f, 0.42f, 0.50f}, {0.19f, 0.19f, 0.20f}, 0.74f},
+            {{0.50f, 0.79f, 0.47f}, {0.14f, 0.16f, 0.16f}, 0.83f},
+            {{0.16f, 0.33f, 0.56f}, {0.12f, 0.12f, 0.15f}, 0.61f},
+        };
+        for (uint32_t z = 0; z < shape.depth; ++z) {
+            for (uint32_t y = 0; y < shape.height; ++y) {
+                for (uint32_t x = 0; x < shape.width; ++x) {
+                    const float3 uv{(float(x) + 0.5f) / shape.width, (float(y) + 0.5f) / shape.height,
+                        (float(z) + 0.5f) / shape.depth};
+                    float body = 0.0f;
+                    for (const auto& lobe : lobes) {
+                        const float3 q = (uv - lobe.centre) / lobe.radii;
+                        const float core = std::clamp((1.0f - dot(q, q)) / 0.66f, 0.0f, 1.0f);
+                        body = std::max(body, lobe.density * core * core * (3.0f - 2.0f * core));
+                    }
+                    *voxel++ = static_cast<uint8_t>(std::lround(body * 255.0f));
+                }
+            }
+        }
+        const auto stepCells = buildVoxelCloudStepCells(density);
+        (*staging)->flush();
+        (*staging)->unmap();
+        auto* compute = device.getQueue(QueueType::Compute);
+        auto texture = uploadCloudShapeTexture(device, registry, shape, *graphics, compute, **staging);
+        if (!texture) { return makeError(texture.error()); }
+        auto gridStaging = device.createBuffer({.size = sizeof(stepCells), .usage = BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::HostUpload});
+        if (!gridStaging) { return makeError(gridStaging.error()); }
+        void* gridData = (*gridStaging)->map();
+        if (!gridData) { return makeError(Error::Failure); }
+        std::memcpy(gridData, stepCells.data(), sizeof(stepCells));
+        (*gridStaging)->flush();
+        (*gridStaging)->unmap();
+        auto grid = uploadCloudShapeTexture(device, registry, kVoxelCloudStepGrid, *graphics, compute, **gridStaging);
+        if (!grid) { return makeError(grid.error()); }
+        auto sampler = registry.sampler({});
+        if (!sampler) { return makeError(sampler.error()); }
+        return std::make_shared<Leases>(Leases{std::move(*texture), std::move(*sampler), std::move(*grid)});
+    });
+    if (!state) { return makeError(state.error()); }
+    const auto& leases = *std::static_pointer_cast<Leases>(*state);
+    return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), leases[2].shaderIndex(), 0u};
 }
 
 } // namespace
@@ -153,6 +315,16 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         weather.cloudCoverage, weather.cloudDensity * (1.0f + 0.5f * weather.precipitation)};
     p.cloudOptics = {weather.cloudExtinctionPerKm, 0.98f, 0.8f, weather.cloudEnabled ? 1.0f : 0.0f};
     p.cloudShapeTransform = {weather.cloudPatternOffsetKm.x, weather.cloudPatternOffsetKm.y, weather.cloudVerticalNoiseWorldSizeKm, 0.0f};
+    if (weather.voxelCloud) {
+        const auto& bounds = *weather.voxelCloud;
+        const auto& offset = environment.voxelCloudWindOffsetMetres;
+        const auto movingCornerKm = [&](const float3& corner, float w) -> AtmosphereFloat4 {
+            return {float((corner.x + offset[0]) * 0.001f), corner.y * 0.001f,
+                float((corner.z + offset[1]) * 0.001f), w};
+        };
+        p.voxelCloudMinKm = movingCornerKm(bounds.minimumMetres, 1.0f);
+        p.voxelCloudMaxKm = movingCornerKm(bounds.maximumMetres, 0.0f);
+    }
     const auto wind = environment::normalizedWeatherWindDirection(weather);
     // The two material noise layers move by integer UV periods when the wind
     // displacement wraps by eight layouts. Reduce before narrowing.
@@ -163,6 +335,14 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
     const double windPeriodKm = 8.0 * weather.cloudPatternWorldSizeKm;
     p.cloudAdvection = {static_cast<float>(std::remainder(windKm * wind.x, windPeriodKm)), weather.cloudPatternWorldSizeKm,
         static_cast<float>(std::remainder(windKm * wind.y, windPeriodKm)), std::bit_cast<float>(weather.noiseSeed)};
+    const double detailPeriodKm = weather.cloudDetailWorldSizeKm;
+    if (detailPeriodKm > 0.0) {
+        p.cloudDetailSampling = {weather.cloudDetailWorldSizeKm, weather.cloudDetailErosion,
+            static_cast<float>(std::remainder(windKm * wind.x, detailPeriodKm) / detailPeriodKm),
+            static_cast<float>(std::remainder(windKm * wind.y, detailPeriodKm) / detailPeriodKm)};
+    } else {
+        p.cloudDetailSampling = {0.0f, 1.0f - weather.cloudWarpStrength, 1.0f / weather.cloudWarpDetailScale - 1.0f, 0.0f};
+    }
     const double observerRadius = std::sqrt(double(p.observerPlanetBottom[0]) * p.observerPlanetBottom[0] +
         double(p.observerPlanetBottom[1]) * p.observerPlanetBottom[1] + double(p.observerPlanetBottom[2]) * p.observerPlanetBottom[2]);
     // UE VolumetricCloudRendering.cpp: snap the sub-camera ground point in world
@@ -194,10 +374,33 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         anchor[2] = static_cast<float>(planetKm.z);
         if ((shadowPlan.activeMask & (1u << slot)) == 0) { return; }
 
-        // The closest point in the light-plane square to the projected planet center
-        // gives the cloud sphere's nearest surface along the light axis.
         const double3 atlasAnchor(anchor[0], anchor[1], anchor[2]);
         const double3 axis = normalize(forward);
+        if (weather.voxelCloud) {
+            // Use the same world-to-planet origin and translated bounds as the GPU intersection.
+            const double3 minimum(p.voxelCloudMinKm[0], p.voxelCloudMinKm[1], p.voxelCloudMinKm[2]);
+            const double3 maximum(p.voxelCloudMaxKm[0], p.voxelCloudMaxKm[1], p.voxelCloudMaxKm[2]);
+            const double3 observerPlanet(p.observerPlanetBottom[0], p.observerPlanetBottom[1], p.observerPlanetBottom[2]);
+            const double3 observerWorld(p.observerWorldTop[0] * 0.001f, p.observerWorldTop[1] * 0.001f,
+                p.observerWorldTop[2] * 0.001f);
+            const double3 halfSize = (maximum - minimum) * 0.5;
+            const double3 centerFromAnchor = ((minimum + halfSize) - observerWorld) + (observerPlanet - atlasAnchor);
+            const auto projectedRadius = [&](const double3& basis) {
+                return std::abs(basis.x) * halfSize.x + std::abs(basis.y) * halfSize.y + std::abs(basis.z) * halfSize.z;
+            };
+            // Allow for fp32 rounding when the shader constructs its planet-relative ray origin.
+            const double paddingKm = 8.0 * std::numeric_limits<float>::epsilon() *
+                (observerRadius + length(centerFromAnchor) + halfWidthKm);
+            if (std::abs(dot(centerFromAnchor, right)) > halfWidthKm + projectedRadius(right) + paddingKm ||
+                std::abs(dot(centerFromAnchor, vertical)) > halfWidthKm + projectedRadius(vertical) + paddingKm) {
+                return;
+            }
+            const double nearOffsetKm = projectedRadius(axis) - dot(centerFromAnchor, axis) + paddingKm;
+            p.cloudShadowNearExtensionKm[slot] = static_cast<float>(std::max(0.0, nearOffsetKm - halfWidthKm));
+            return;
+        }
+        // The closest point in the light-plane square to the projected planet center
+        // gives the cloud sphere's nearest surface along the light axis.
         const double x = std::max(0.0, std::abs(dot(atlasAnchor, right)) - halfWidthKm);
         const double y = std::max(0.0, std::abs(dot(atlasAnchor, vertical)) - halfWidthKm);
         const double cloudTopRadiusKm = float(a.bottomRadiusKm + weather.cloudTopAltitudeKm);
@@ -405,10 +608,7 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
     if (impl_->device == nullptr || impl_->recorded || !environment::validAtmosphereState(environment.atmosphere) ||
         !environment::validCelestialLight(environment.celestial[0]) || !environment::validCelestialLight(environment.celestial[1]) ||
         !environment::validWeatherState(environment.weather) || !std::isfinite(environment.elapsedSeconds) ||
-        (environment.source == environment::EnvironmentSource::PhysicalAtmosphere && environment.weather.cloudEnabled &&
-            environment.weather.cloudCoverage > 0.0f && environment.weather.cloudDensity > 0.0f &&
-            environment.weather.cloudExtinctionPerKm > 0.0f && environment.weather.cloudTopAltitudeKm >
-                double(environment.atmosphere.topRadiusKm) - environment.atmosphere.bottomRadiusKm) ||
+        !environment::cloudRegionFitsAtmosphere(environment.source, environment.atmosphere, environment.weather) ||
         !std::all_of(observerWorldMetres.begin(), observerWorldMetres.end(), [](double value) { return std::isfinite(value); })) {
         log = "Invalid or already recorded immutable atmosphere publication";
         return makeError(Error::InvalidArgument);
@@ -432,6 +632,11 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
         auto shapes = cloudShapeResources(*impl_->device, **registry, log);
         if (!shapes) { return makeError(shapes.error()); }
         impl_->parameters.cloudShapeResources = *shapes;
+        if (environment.weather.voxelCloud) {
+            auto voxel = voxelCloudResources(*impl_->device, **registry, log);
+            if (!voxel) { return makeError(voxel.error()); }
+            impl_->parameters.voxelCloudResources = *voxel;
+        }
         if (auto result = impl_->createImage(impl_->cloudLighting, 3, 1, 1, Format::RGBA32Sfloat); !result) { return result; }
         auto sampled = (*registry)->sampledImage(*impl_->cloudLighting.view);
         if (!sampled) { return makeError(sampled.error()); }

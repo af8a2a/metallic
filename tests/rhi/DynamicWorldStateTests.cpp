@@ -2,6 +2,7 @@
 
 #include "RHITest.h"
 #include "harness/Evidence.h"
+#include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
@@ -60,6 +61,19 @@ public:
         authored.weather.cloudEnabled = true;
         authored.weather.cloudCoverage = 0.6f;
         authored.weather.windSpeed = 10.0f;
+        authored.weather.voxelCloud = VoxelCloudBounds{{-500, 1750, -250}, {500, 2750, 250}};
+        const auto volumeAt = [&](const EnvironmentSnapshot& snapshot, double east, double north) {
+            const auto gpu = buildGPUAtmosphereParameters(snapshot, {0.0, 0.0, 0.0});
+            const auto& box = *authored.weather.voxelCloud;
+            const std::array<double, 3> offset{east, 0.0, north};
+            for (size_t i = 0; i < offset.size(); ++i) {
+                if (std::abs(gpu.voxelCloudMinKm[i] * 1000.0 - box.minimumMetres.a[i] - offset[i]) > 0.001 ||
+                    std::abs(gpu.voxelCloudMaxKm[i] * 1000.0 - box.maximumMetres.a[i] - offset[i]) > 0.001) {
+                    return false;
+                }
+            }
+            return gpu.voxelCloudMinKm[3] == 1.0f;
+        };
         WORLD_CHECK(document.setWorldEnvironment(authored));
         document.setDirty(false); // Establish a clean authoring baseline without asset I/O.
         const auto staticDocumentSnapshot = document.environmentSnapshot();
@@ -105,6 +119,22 @@ public:
         WORLD_CHECK(windyPause.weatherRevision > paused.weatherRevision);
         WORLD_CHECK(windyPause.elapsedSeconds == 7.0);
         WORLD_CHECK(!document.dirty());
+        WORLD_CHECK(volumeAt(windyPause, 70.0, 0.0));
+        edited.weather.windDirection = {0.0f, -4.0f};
+        edited.weather.windSpeed = 25.0f;
+        WORLD_CHECK(world.setWorldEnvironment(edited));
+        WORLD_CHECK(volumeAt(world.environmentSnapshot(), 70.0, 0.0));
+        world.advanceWorldEnvironment(8.0);
+        WORLD_CHECK(volumeAt(world.environmentSnapshot(), 70.0, -200.0));
+        edited.weather.windSpeed = 0.0f;
+        WORLD_CHECK(world.setWorldEnvironment(edited));
+        const auto stoppedVolume = world.environmentSnapshot();
+        world.advanceWorldEnvironment(3.0);
+        WORLD_CHECK(volumeAt(world.environmentSnapshot(), 70.0, -200.0));
+        WORLD_CHECK(world.environmentSnapshot().weatherRevision == stoppedVolume.weatherRevision);
+        WORLD_CHECK(volumeAt(document.environmentSnapshot(), 0.0, 0.0));
+        edited.weather.windSpeed = authored.weather.windSpeed;
+        edited.weather.windDirection = authored.weather.windDirection;
 
         edited.time.timeScale = -120.0;
         edited.time.paused = false;
@@ -122,11 +152,13 @@ public:
 
         const auto beforeWindSeek = world.environmentSnapshot();
         WORLD_CHECK(world.setEnvironmentElapsedSeconds(42.5));
+        WORLD_CHECK(volumeAt(world.environmentSnapshot(), 425.0, 0.0));
         WORLD_CHECK(world.environmentElapsedSeconds() == 42.5);
         WORLD_CHECK(world.environmentJulianDateUTC() == beforeWindSeek.evaluatedAstronomy.julianDateUTC);
         WORLD_CHECK(world.environmentSnapshot().weatherRevision > beforeWindSeek.weatherRevision);
         WORLD_CHECK(!world.setEnvironmentElapsedSeconds(42.5));
         WORLD_CHECK(world.setEnvironmentElapsedSeconds(0.0));
+        WORLD_CHECK(volumeAt(world.environmentSnapshot(), 0.0, 0.0));
         WORLD_CHECK(!world.setEnvironmentElapsedSeconds(-1.0));
         WORLD_CHECK(!world.setEnvironmentElapsedSeconds(std::numeric_limits<double>::infinity()));
         WORLD_CHECK(!world.setEnvironmentElapsedSeconds(std::numeric_limits<double>::quiet_NaN()));
@@ -388,7 +420,24 @@ public:
         authored.moon.illuminance = 100.0f;
         const auto hdriPlan = buildCelestialShadowPlan(authored.snapshot(), {0.0, 0.0, 0.0});
         WORLD_CHECK(hdriPlan.dominantIndex == 0u && hdriPlan.importance[0] == 1000.0f && hdriPlan.importance[1] == 100.0f);
-        return RHITestResult::pass("Sun/Moon 48/12 budgets, threshold and horizon exclusion retain both direct irradiances");
+
+        authored.source = EnvironmentSource::PhysicalAtmosphere;
+        authored.sun.direction = {-1.0f, -0.004f, 0.0f};
+        authored.weather.cloudEnabled = true;
+        authored.weather.cloudCoverage = 1.0f;
+        authored.weather.cloudShadowExtentKm = 4.0f;
+        authored.weather.voxelCloud = VoxelCloudBounds{{-800, 1800, -500}, {800, 2400, 500}};
+        authored.weather.windSpeed = 100.0f;
+        const auto windward = evaluateWorldEnvironment(authored, 3300.0);
+        // The sunward face at X=330.8 km remains in the grazing Sun's tile.
+        // Its nominal near plane is 4 km from the ground anchor.
+        const float extension = buildGPUAtmosphereParameters(windward, {0.0, 0.0, 0.0}).cloudShadowNearExtensionKm[0];
+        WORLD_CHECK(extension > 326.8f && extension < 327.0f);
+        authored.weather.windDirection = {0.0f, 1.0f};
+        const auto acrossWind = evaluateWorldEnvironment(authored, 3500.0, std::nullopt, &windward);
+        // Another 20 km, this time across the light's 4 km half-width, clears the tile.
+        WORLD_CHECK(buildGPUAtmosphereParameters(acrossWind, {0.0, 0.0, 0.0}).cloudShadowNearExtensionKm[0] == 0.0f);
+        return RHITestResult::pass("Sun/Moon shadow budgets, horizon exclusion and wind-driven voxel shadow projection");
     }
 };
 METALLIC_REGISTER_RHI_TEST(DynamicWorldCelestialShadowBudgetTest);

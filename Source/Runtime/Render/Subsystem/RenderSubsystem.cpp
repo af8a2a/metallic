@@ -198,7 +198,8 @@ Result<> RenderSubsystemHost::beginFrame(
     preGraphOrder_.clear();
     const auto worldFrameTime = std::chrono::steady_clock::now();
     if (world_ != nullptr && hasWorldFrameTime_) {
-        world_->advanceWorldEnvironment(std::chrono::duration<double>(worldFrameTime - lastWorldFrameTime_).count());
+        const double elapsed = std::chrono::duration<double>(worldFrameTime - lastWorldFrameTime_).count();
+        world_->advanceWorldEnvironment(fixedEnvironmentStepSeconds_.value_or(elapsed));
     }
     lastWorldFrameTime_ = worldFrameTime;
     hasWorldFrameTime_ = true;

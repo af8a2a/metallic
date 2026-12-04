@@ -1,10 +1,12 @@
-"""Import the UE 5.7.4 Windows cloud material's platform mip-zero texels."""
+"""Import the UE 5.7.4 Windows cloud textures and build filtered volume noise mips."""
 
 import argparse
 import hashlib
 from pathlib import Path
 import struct
 import tempfile
+
+import numpy as np
 
 
 CLOUD_TEXTURES = (
@@ -16,6 +18,24 @@ CLOUD_TEXTURES = (
      "f390df7192eed9e39235f5850f3eb5e9f3b20cf7ed16d40a91a11478b5db9c9a"),
 )
 OUTPUT = Path(__file__).resolve().parents[1] / "Asset/Atmosphere/CloudShape"
+
+
+def noise_mip_tail(pixels, size):
+    level = np.frombuffer(pixels, dtype=np.uint8).reshape(size, size, size, 4)
+    srgb = np.arange(256, dtype=np.float64) / 255.0
+    linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    mips = []
+    while size > 1:
+        half = size // 2
+        blocks = level.reshape(half, 2, half, 2, half, 2, 4)
+        rgb = linear[blocks[..., :3]].mean(axis=(1, 3, 5))
+        encoded = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * rgb ** (1.0 / 2.4) - 0.055)
+        level = np.empty((half, half, half, 4), dtype=np.uint8)
+        level[..., :3] = np.rint(encoded * 255.0)
+        level[..., 3] = np.rint(blocks[..., 3].mean(axis=(1, 3, 5)))
+        mips.append(level.tobytes())
+        size = half
+    return b"".join(mips)
 
 
 def platform_pixels(source, name, extent):
@@ -60,6 +80,8 @@ def main():
             if hashlib.sha256(pixels).hexdigest() != digest:
                 raise ValueError(f"{asset} differs from the UE 5.7.4 Windows reference")
             decoded[filename] = pixels
+            if extent[2] > 1:
+                decoded["NoiseMips.rgba8srgb"] = noise_mip_tail(pixels, extent[0])
         args.output.mkdir(parents=True, exist_ok=True)
         for filename, pixels in decoded.items():
             stream = tempfile.NamedTemporaryFile(dir=args.output, delete=False)

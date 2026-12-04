@@ -36,16 +36,20 @@ void main()
     output[21] = parameters.cloudShadowMoonAnchor;
     output[22] = parameters.cloudShapeTransform;
     output[23] = parameters.cloudShadowNearExtensionKm;
+    output[24] = parameters.cloudDetailSampling;
+    output[25] = parameters.voxelCloudMinKm;
+    output[26] = parameters.voxelCloudMaxKm;
+    output[27] = asfloat(parameters.voxelCloudResources);
     uint width, height;
     resolveUniform(environment.transmittance).GetDimensions(width, height);
-    output[24] = float4(width, height, 0.0, 0.0);
+    output[28] = float4(width, height, 0.0, 0.0);
     resolveUniform(environment.multiScattering).GetDimensions(width, height);
-    output[25] = float4(width, height, 0.0, 0.0);
+    output[29] = float4(width, height, 0.0, 0.0);
     resolveUniform(environment.skyView).GetDimensions(width, height);
-    output[26] = float4(width, height, 0.0, 0.0);
+    output[30] = float4(width, height, 0.0, 0.0);
     resolveUniform(environment.cloudShadow).GetDimensions(width, height);
-    output[27] = float4(width, height, 0.0, 0.0);
+    output[31] = float4(width, height, 0.0, 0.0);
     let aerial = resolveBuffer<StructuredBuffer<float4>>(environment.aerialPerspective);
-    output[28] = aerial[0];
-    output[29] = aerial[1];
+    output[32] = aerial[0];
+    output[33] = aerial[1];
 }
