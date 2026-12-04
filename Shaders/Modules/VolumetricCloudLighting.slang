@@ -96,6 +96,11 @@ float cloudShadowOpticalDepthRange(GPUAtmosphereParameters p, float3 positionKm,
 public float3 cloudShadowTransmittanceOrders(GPUAtmosphereParameters p, float3 positionKm, float3 lightDir,
     uint sampleCount)
 {
+    if (voxelCloudEnabled(p)) {
+        float tau = opticalDepth(p, positionKm, lightDir, kCloudShadowLengthKm, sampleCount);
+        return exp(-cloudExtinctionOrders(tau));
+    }
+
     bool leftLayer;
     float tau = cloudShadowOpticalDepthRange(p, positionKm, lightDir, sampleCount, 0u, sampleCount, false, leftLayer);
     return exp(-cloudExtinctionOrders(tau));

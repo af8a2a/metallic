@@ -1166,12 +1166,7 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
         !environment::validCelestialLight(request.environment.celestial[1]) ||
         !environment::validWeatherState(request.environment.weather) ||
         !std::isfinite(request.environment.elapsedSeconds) ||
-        (request.environment.weather.cloudEnabled &&
-            request.environment.weather.cloudCoverage > 0.0f &&
-            request.environment.weather.cloudDensity > 0.0f &&
-            request.environment.weather.cloudExtinctionPerKm > 0.0f &&
-            request.environment.weather.cloudTopAltitudeKm >
-                double(request.environment.atmosphere.topRadiusKm) - request.environment.atmosphere.bottomRadiusKm) ||
+        !environment::cloudRegionFitsAtmosphere(request.environment.source, request.environment.atmosphere, request.environment.weather) ||
         !std::all_of(request.observerWorldMetres.begin(), request.observerWorldMetres.end(),
             [](double value) { return std::isfinite(value); })) {
         log = "Invalid physical environment provider request";

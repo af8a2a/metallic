@@ -22,6 +22,7 @@ __include "VolumetricCloudViewTemporal.slang";
 
 // Reference: UE 5.7.4 NvRTX VolumetricCloud.usf, DistanceFromCloudLayerEntryPoint.
 static const float kStopTracingTransmittance = 0.005f;
+static const float kVoxelCloudViewStepMeters = 16.0f;
 
 float3 cloudDirectTransmittance(VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 positionKm,
     float3 lightDir, uint lightIndex, float3 illuminance, DirectionalAtmosphereShadow shadow, float tKm)
@@ -41,15 +42,18 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
     noCloudDepthKm = maximumDistanceKm;
     float groundKm = groundDistance(a, originKm, direction);
     if (groundKm >= 0.0f) { maximumDistanceKm = min(maximumDistanceKm, groundKm); }
-    // UE's default tracing-distance mode marches the first contiguous spherical layer intersection.
+    // March the first cloud interval in UE's default distance-from-entry mode.
     float2 range = Clouds::intervals(a, originKm, direction, maximumDistanceKm).xy;
     if (range.x < 0.0f || range.y <= range.x || range.x > 350.0f) { return result; }
 
     float tMin = range.x * 1000.0f;
     float tMax = tMin + min(50000.0f, (range.y - range.x) * 1000.0f);
     noCloudDepthKm = tMax * 0.001f;
-    uint stepCount = uint(max(2.0f, float(p.viewRaySampleMaxCount) * saturate((tMax - tMin) * p.invDistanceToSampleCountMax)));
-    float stepMeters = (tMax - tMin) / float(stepCount);
+    bool voxelCloud = voxelCloudEnabled(a);
+    float lengthMeters = tMax - tMin;
+    uint stepCount = voxelCloud ? uint(ceil(lengthMeters / kVoxelCloudViewStepMeters)) :
+        uint(max(2.0f, float(p.viewRaySampleMaxCount) * saturate(lengthMeters * p.invDistanceToSampleCountMax)));
+    float stepMeters = voxelCloud ? kVoxelCloudViewStepMeters : lengthMeters / float(stepCount);
     float t = tMin + stepNoise * stepMeters;
     float3 sunIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 0u);
     float3 moonIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 1u);
@@ -62,26 +66,36 @@ CloudViewIntegral traceViewCloud(VolumetricCloudViewParams p, GPUAtmosphereParam
     moonShadow.selectLight(1u, direction, 0.0f);
     [loop]
     for (uint step = 0; step < stepCount; ++step) {
-        float tKm = t * 0.001f;
+        float segmentMeters = stepMeters;
+        float sampleMeters = t;
+        if (voxelCloud) {
+            float segmentStart = float(step) * stepMeters;
+            segmentMeters = min(stepMeters, lengthMeters - segmentStart);
+            sampleMeters = tMin + (segmentStart + 0.5f * segmentMeters);
+        }
+        float tKm = sampleMeters * 0.001f;
         float3 positionKm = originKm + direction * tKm;
-        float extinction = density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
+        float extinction = voxelCloud ? cloudExtinctionPerMeter(a, positionKm, segmentMeters * 0.001f) :
+            density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
         if (extinction > 0.0f) {
             float3 sunT = cloudDirectTransmittance(p, a, positionKm, a.sunDirectionRadius.xyz, 0u, sunIlluminance, sunShadow, tKm);
             float3 moonT = cloudDirectTransmittance(p, a, positionKm, a.moonDirectionRadius.xyz, 1u, moonIlluminance, moonShadow, tKm);
             float3 scatteringOrders = cloudScatteringOrders(a.cloudOptics.y, extinction);
             float3 extinctionOrders = cloudExtinctionOrders(extinction);
+            float depthWeightScale = voxelCloud ? segmentMeters * (1.0f / kVoxelCloudViewStepMeters) : 1.0f;
             [unroll]
             for (int ms = 2; ms >= 0; --ms) {
                 float3 incident = sunT[ms] * sunIlluminance * sunPhase[ms];
                 incident += moonT[ms] * moonIlluminance * moonPhase[ms];
                 if (ms == 0) { incident += distantSky; }
-                result.integrateOrder(t, stepMeters, extinctionOrders[ms], incident * scatteringOrders[ms], uint(ms));
+                result.integrateOrder(sampleMeters, segmentMeters, extinctionOrders[ms], incident * scatteringOrders[ms],
+                    uint(ms), depthWeightScale);
             }
             // The near integral is the prefix of the same march, including its sample jitter.
-            if (t <= closestDepthMeters) {
+            if (sampleMeters <= closestDepthMeters) {
                 float previousT = closest.transmittance;
                 closest = result;
-                if (t == closestDepthMeters) { closest.transmittance = previousT; }
+                if (sampleMeters == closestDepthMeters) { closest.transmittance = previousT; }
             }
             if (result.transmittance < kStopTracingTransmittance) { break; }
         }

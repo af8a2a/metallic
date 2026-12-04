@@ -116,15 +116,11 @@ struct WorldEnvironment {
 
 inline bool validWorldEnvironment(const WorldEnvironment& world)
 {
-    const bool activePhysicalClouds = world.source == EnvironmentSource::PhysicalAtmosphere &&
-        world.weather.cloudEnabled && world.weather.cloudCoverage > 0.0f &&
-        world.weather.cloudDensity > 0.0f && world.weather.cloudExtinctionPerKm > 0.0f;
-    const double atmosphereHeightKm = double(world.atmosphere.topRadiusKm) - world.atmosphere.bottomRadiusKm;
     return validCelestialLight(world.sun) && validCelestialLight(world.moon) &&
         (world.source == EnvironmentSource::HDRI || world.source == EnvironmentSource::PhysicalAtmosphere) &&
         validAtmosphereState(world.atmosphere) && validVolumetricFog(world.volumetricFog) && validEnvironmentTimeState(world.time) &&
         validAstronomyState(world.astronomy) && validWeatherState(world.weather) &&
-        (!activePhysicalClouds || double(world.weather.cloudTopAltitudeKm) <= atmosphereHeightKm);
+        cloudRegionFitsAtmosphere(world.source, world.atmosphere, world.weather);
 }
 
 } // namespace metallic::environment

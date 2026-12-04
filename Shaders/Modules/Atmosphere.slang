@@ -59,6 +59,9 @@ public GPUAtmosphereParameters loadParameters(RWBufferSpan<float4> data)
     p.cloudShapeTransform = data[22];
     p.cloudShadowNearExtensionKm = data[23];
     p.cloudDetailSampling = data[24];
+    p.voxelCloudMinKm = data[25];
+    p.voxelCloudMaxKm = data[26];
+    p.voxelCloudResources = asuint(data[27]);
     return p;
 }
 public float3 worldToAtmosphereKm(GPUAtmosphereParameters p, float3 worldPosition)

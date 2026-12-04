@@ -741,7 +741,7 @@ bool parseAstronomy(const nlohmann::json& value, environment::AstronomyState& as
 
 nlohmann::json serializeWeather(const environment::WeatherState& weather)
 {
-    return {{"cloudEnabled", weather.cloudEnabled}, {"cloudCoverage", weather.cloudCoverage},
+    nlohmann::json value{{"cloudEnabled", weather.cloudEnabled}, {"cloudCoverage", weather.cloudCoverage},
         {"cloudDensity", weather.cloudDensity}, {"cloudBaseAltitudeKm", weather.cloudBaseAltitudeKm},
         {"cloudTopAltitudeKm", weather.cloudTopAltitudeKm}, {"cloudExtinctionPerKm", weather.cloudExtinctionPerKm},
         {"cloudPatternWorldSizeKm", weather.cloudPatternWorldSizeKm}, {"cloudVerticalNoiseWorldSizeKm", weather.cloudVerticalNoiseWorldSizeKm},
@@ -750,6 +750,12 @@ nlohmann::json serializeWeather(const environment::WeatherState& weather)
         {"aerosolDensity", weather.aerosolDensity}, {"humidity", weather.humidity},
         {"precipitation", weather.precipitation}, {"windSpeed", weather.windSpeed},
         {"windDirection", {weather.windDirection.x, weather.windDirection.y}}, {"noiseSeed", weather.noiseSeed}};
+    if (weather.voxelCloud) {
+        const auto& [minimum, maximum] = *weather.voxelCloud;
+        value["voxelCloud"] = {{"minimumMetres", {minimum.x, minimum.y, minimum.z}},
+            {"maximumMetres", {maximum.x, maximum.y, maximum.z}}};
+    }
+    return value;
 }
 
 bool parseWeather(const nlohmann::json& value, environment::WeatherState& weather, std::string& reason)
@@ -794,8 +800,22 @@ bool parseWeather(const nlohmann::json& value, environment::WeatherState& weathe
         }
         weather.noiseSeed = seed.get<uint32_t>();
     }
+    if (const auto voxelCloud = value.find("voxelCloud"); voxelCloud != value.end()) {
+        if (!voxelCloud->is_object() || !voxelCloud->contains("minimumMetres") ||
+            !voxelCloud->contains("maximumMetres")) {
+            reason = "voxelCloud requires minimumMetres and maximumMetres in world coordinates";
+            return false;
+        }
+        environment::VoxelCloudBounds bounds;
+        if (!readOptionalSpectrum(*voxelCloud, "minimumMetres", bounds.minimumMetres, reason) ||
+            !readOptionalSpectrum(*voxelCloud, "maximumMetres", bounds.maximumMetres, reason)) {
+            reason = "voxelCloud." + reason;
+            return false;
+        }
+        weather.voxelCloud = bounds;
+    }
     if (!environment::validWeatherState(weather)) {
-        reason = "invalid cloud layer, pattern scale or offset, detail size or erosion, shadow extent, coverage/density, aerosol/humidity, precipitation or wind";
+        reason = "invalid cloud layer, voxel bounds, pattern scale or offset, detail size or erosion, shadow extent, coverage/density, aerosol/humidity, precipitation or wind";
         return false;
     }
     return true;
@@ -2763,7 +2783,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
             "' to world.environment.sun; save the document to persist this migration.");
     }
     if (!environment::validWorldEnvironment(worldEnvironment_)) {
-        documentWarning_ = "Invalid world.environment: active physical clouds must fit inside the atmosphere shell.";
+        documentWarning_ = "Invalid world.environment: active physical clouds must fit inside the atmosphere shell and voxel bounds inside the cloud layer.";
         return false;
     }
     if (document.contains("terrain") || document.contains("terrainPlacements")) {

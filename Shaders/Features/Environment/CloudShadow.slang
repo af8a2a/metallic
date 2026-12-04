@@ -15,18 +15,27 @@ float4 traceColumn(GPUAtmosphereParameters p, CloudShadowProjection projection, 
 {
     float farKm = projection.farDepthKm();
     float3 origin = projection.nearPlanePosition(uv);
-    float2 top = sphereRoots(origin, projection.forward, p.observerPlanetBottom.w + p.cloudLayer.y);
-    if (all(top == -1.0f)) { return float4(farKm, 0, 0, 0); }
-    // A positive-length cloud interval on the light side of this plane cannot be represented.
-    // Returning a clipped integral would transmit sunlight through tall or grazing clouds.
-    if (top.x < 0.0f) { return float4(0, 0, 0, 1); }
-    float2 bottom = sphereRoots(origin, projection.forward, p.observerPlanetBottom.w + p.cloudLayer.x);
-    float2 range = top;
-    if (!all(bottom == -1.0f)) {
-        if (!all(bottom > 0.0f)) { return 0.0f; }
-        float firstTop = max(0.0f, min(top.x, top.y));
-        float firstBottom = min(bottom.x, bottom.y);
-        range = float2(min(firstBottom, firstTop), max(firstBottom, firstTop));
+    float2 range;
+    if (voxelCloudEnabled(p)) {
+        if (!voxelCloudIntersection(p, origin, projection.forward, range)) {
+            return float4(farKm, 0, 0, 0);
+        }
+        // Preserve the atlas fallback for a cloud intersected by the near plane.
+        if (range.x < 0.0f) { return float4(0, 0, 0, 1); }
+    } else {
+        float2 top = sphereRoots(origin, projection.forward, p.observerPlanetBottom.w + p.cloudLayer.y);
+        if (all(top == -1.0f)) { return float4(farKm, 0, 0, 0); }
+        // A positive-length cloud interval on the light side of this plane cannot be represented.
+        // Returning a clipped integral would transmit sunlight through tall or grazing clouds.
+        if (top.x < 0.0f) { return float4(0, 0, 0, 1); }
+        float2 bottom = sphereRoots(origin, projection.forward, p.observerPlanetBottom.w + p.cloudLayer.x);
+        range = top;
+        if (!all(bottom == -1.0f)) {
+            if (!all(bottom > 0.0f)) { return 0.0f; }
+            float firstTop = max(0.0f, min(top.x, top.y));
+            float firstBottom = min(bottom.x, bottom.y);
+            range = float2(min(firstBottom, firstTop), max(firstBottom, firstTop));
+        }
     }
     range = max(0.0f, range);
     float3 layerOrigin = origin + projection.forward * range.x;

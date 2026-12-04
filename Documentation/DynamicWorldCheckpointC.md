@@ -356,6 +356,30 @@ world-space density samples against an offline evaluation of the reference
 material and verifies half and zero extinction at camera distances of 250 m
 and 0 m.
 
+#### Local voxel cloud prototype
+
+In a Daylight scene document, add `voxelCloud` to `world.environment.weather`
+to select the local density field. The bounds use Y-up world metres and must
+lie entirely inside the authored cloud layer when physical clouds are active.
+
+```json
+{
+  "voxelCloud": {
+    "minimumMetres": [3500, 1950, -800],
+    "maximumMetres": [5100, 3250, 800]
+  }
+}
+```
+
+The device generates a 96 × 64 × 96 linear R8 body from overlapping ellipsoids.
+Density and extinction scale with the usual weather controls. A positive detail
+period enables the existing billow erosion, with the same step-dependent noise
+mips. The camera fade is bypassed for the voxel cloud, so a ray starting inside
+the box integrates from the camera. The primary view traces at full render
+resolution using a 16 m midpoint step and a shortened final segment. It uses
+direct self-shadow integration and no cloud reconstruction history. The main
+view, light rays, ground shadows and environment transport use the same field.
+
 ## Celestial shadow scheduling
 
 [buildCelestialShadowPlan](../Source/Runtime/Render/SceneLightResources.cpp)

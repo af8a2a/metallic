@@ -6506,7 +6506,14 @@ TEST(WorldEnvironment, DynamicDocumentRoundTripRejectsInvalidStateAndPreservesLe
         .cloudDetailWorldSizeKm = 3.0f, .cloudDetailErosion = 0.4f,
         .cloudPatternOffsetKm = float2(-0.02f, 0.06f), .cloudShadowExtentKm = 0.5f,
         .aerosolDensity = 3.0f, .humidity = 0.8f, .precipitation = 0.6f, .windSpeed = 15.5f,
-        .windDirection = float2(-2.0f, 1.0f), .noiseSeed = UINT32_MAX};
+        .windDirection = float2(-2.0f, 1.0f), .noiseSeed = UINT32_MAX,
+        .voxelCloud = VoxelCloudBounds{float3(-450, 2800, -510), float3(440, 4400, 510)}};
+    ASSERT_TRUE(document.setWorldEnvironment(world));
+    const auto voxelRevision = document.environmentSnapshot().weatherRevision;
+    auto movedCloud = world;
+    movedCloud.weather.voxelCloud->minimumMetres.x += 1.0f;
+    ASSERT_TRUE(document.setWorldEnvironment(movedCloud));
+    EXPECT_GT(document.environmentSnapshot().weatherRevision, voxelRevision);
     ASSERT_TRUE(document.setWorldEnvironment(world));
     std::string message;
     ASSERT_TRUE(document.save(message)) << message;
@@ -6527,7 +6534,7 @@ TEST(WorldEnvironment, DynamicDocumentRoundTripRejectsInvalidStateAndPreservesLe
     EXPECT_EQ(document.worldEnvironment(), world);
     EXPECT_FALSE(document.dirty());
     const auto identity = restored.resourceIdentity();
-    const std::array<nlohmann::json, 25> invalidSettings{
+    const std::array<nlohmann::json, 29> invalidSettings{
         nlohmann::json{{"time", false}}, nlohmann::json{{"time", {{"julianDateUTC", 0.0}}}},
         nlohmann::json{{"time", {{"paused", "false"}}}}, nlohmann::json{{"time", {{"timeScale", 1e10}}}},
         nlohmann::json{{"astronomy", {{"mode", "ephemeris"}}}}, nlohmann::json{{"astronomy", {{"mode", 2}}}},
@@ -6549,6 +6556,13 @@ TEST(WorldEnvironment, DynamicDocumentRoundTripRejectsInvalidStateAndPreservesLe
         nlohmann::json{{"weather", {{"noiseSeed", -1}}}},
         nlohmann::json{{"weather", {{"noiseSeed", 4294967296.0}}}},
         nlohmann::json{{"weather", {{"cloudTopAltitudeKm", 101.0}}}},
+        nlohmann::json{{"weather", {{"voxelCloud", {{"minimumMetres", {-450.0, 2800.0, -510.0}}}}}}},
+        nlohmann::json{{"weather", {{"voxelCloud", {{"minimumMetres", {450.0, 2800.0, -510.0}},
+            {"maximumMetres", {440.0, 4400.0, 510.0}}}}}}},
+        nlohmann::json{{"weather", {{"voxelCloud", {{"minimumMetres", {-450.0, 1950.0, -510.0}},
+            {"maximumMetres", {440.0, 4400.0, 510.0}}}}}}},
+        nlohmann::json{{"weather", {{"voxelCloud", {{"minimumMetres", {-450.0, 2800.0, -510.0}},
+            {"maximumMetres", {440.0, 6000.0, 510.0}}}}}}},
         nlohmann::json{{"atmosphere", {{"topRadiusKm", 6364.0}}}},
     };
     for (const auto& invalid : invalidSettings) {
@@ -6599,6 +6613,7 @@ TEST(WorldEnvironment, DynamicDocumentRoundTripRejectsInvalidStateAndPreservesLe
     legacyWeather.erase("cloudPatternOffsetKm");
     legacyWeather.erase("cloudDetailWorldSizeKm");
     legacyWeather.erase("cloudDetailErosion");
+    legacyWeather.erase("voxelCloud");
     writeTextFile(document.documentPath(), legacy.dump(2));
     ASSERT_TRUE(restored.load(document.documentPath())) << restored.documentWarning();
     EXPECT_FLOAT_EQ(restored.worldEnvironment().weather.cloudPatternWorldSizeKm, 2.0f);
@@ -6607,6 +6622,7 @@ TEST(WorldEnvironment, DynamicDocumentRoundTripRejectsInvalidStateAndPreservesLe
     EXPECT_FLOAT_EQ(restored.worldEnvironment().weather.cloudDetailErosion, WeatherState{}.cloudDetailErosion);
     EXPECT_FLOAT_EQ(restored.worldEnvironment().weather.cloudPatternOffsetKm.x, 0.0f);
     EXPECT_FLOAT_EQ(restored.worldEnvironment().weather.cloudPatternOffsetKm.y, 0.0f);
+    EXPECT_FALSE(restored.worldEnvironment().weather.voxelCloud.has_value());
     for (const auto* name : {"time", "astronomy", "weather"}) { legacy["world"]["environment"].erase(name); }
     writeTextFile(document.documentPath(), legacy.dump(2));
     ASSERT_TRUE(restored.load(document.documentPath())) << restored.documentWarning();

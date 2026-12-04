@@ -32,6 +32,22 @@ struct CloudShapeTexture {
     const char* mipTailFile = nullptr;
 };
 
+Result<ResourceLease> uploadCloudShapeTexture(Device& device, ResourceRegistry& registry,
+    const CloudShapeTexture& desc, Queue& graphics, Queue* compute, Buffer& staging)
+{
+    auto texture = device.createTexture({.type = desc.depth > 1 ? TextureType::Texture3D : TextureType::Texture2D,
+        .usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination, .format = desc.format,
+        .width = desc.width, .height = desc.height, .depth = desc.depth, .mipCount = desc.mipCount,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
+    if (!texture) { return makeError(texture.error()); }
+    // The shared weather field is also sampled by graphics-queue ray tracing pipelines.
+    auto upload = uploadStaticComputeTexture(device, graphics, **texture, staging, compute, PipelineStageBits::AllCommands);
+    if (!upload) { return makeError(upload.error()); }
+    auto view = device.createTextureView(**texture, {.range = {.mipCount = desc.mipCount}});
+    if (!view) { return makeError(view.error()); }
+    return registry.sampledImage(**view);
+}
+
 Result<ResourceLease> loadCloudShapeTexture(Device& device, ResourceRegistry& registry,
     const CloudShapeTexture& desc, Queue& graphics, Queue* compute, std::string& log)
 {
@@ -72,17 +88,7 @@ Result<ResourceLease> loadCloudShapeTexture(Device& device, ResourceRegistry& re
     }
     (*staging)->flush();
     (*staging)->unmap();
-    auto texture = device.createTexture({.type = desc.depth > 1 ? TextureType::Texture3D : TextureType::Texture2D,
-        .usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination, .format = desc.format,
-        .width = desc.width, .height = desc.height, .depth = desc.depth, .mipCount = desc.mipCount,
-        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
-    if (!texture) { return makeError(texture.error()); }
-    // The shared weather field is also sampled by graphics-queue ray tracing pipelines.
-    auto upload = uploadStaticComputeTexture(device, graphics, **texture, **staging, compute, PipelineStageBits::AllCommands);
-    if (!upload) { return makeError(upload.error()); }
-    auto view = device.createTextureView(**texture, {.range = {.mipCount = desc.mipCount}});
-    if (!view) { return makeError(view.error()); }
-    return registry.sampledImage(**view);
+    return uploadCloudShapeTexture(device, registry, desc, graphics, compute, **staging);
 }
 
 Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& registry, std::string& log)
@@ -115,6 +121,59 @@ Result<AtmosphereUInt4> cloudShapeResources(Device& device, ResourceRegistry& re
     if (!state) { return makeError(state.error()); }
     const auto& leases = *std::static_pointer_cast<Leases>(*state);
     return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), leases[2].shaderIndex(), leases[3].shaderIndex()};
+}
+
+Result<AtmosphereUInt4> voxelCloudResources(Device& device, ResourceRegistry& registry, std::string& log)
+{
+    // The prototype shares one static, linear density field across its view and light rays.
+    using Leases = std::array<ResourceLease, 2>;
+    static const char key = 0;
+    auto state = device.sharedState(&key, [&]() -> Result<std::shared_ptr<void>> {
+        auto* graphics = device.getQueue(QueueType::Graphics);
+        if (!graphics) { log = "Voxel cloud texture requires a graphics upload queue"; return makeError(Error::Unsupported); }
+        constexpr CloudShapeTexture shape{nullptr, Format::R8Unorm, 96, 64, 96};
+        auto staging = device.createBuffer({.size = uint64_t(shape.width) * shape.height * shape.depth,
+            .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload});
+        if (!staging) { return makeError(staging.error()); }
+        auto* density = static_cast<uint8_t*>((*staging)->map());
+        if (!density) { return makeError(Error::Failure); }
+
+        struct Lobe { float3 centre, radii; float density; };
+        const Lobe lobes[]{
+            {{0.50f, 0.35f, 0.50f}, {0.39f, 0.21f, 0.33f}, 0.85f},
+            {{0.29f, 0.44f, 0.54f}, {0.20f, 0.25f, 0.24f}, 0.90f},
+            {{0.48f, 0.56f, 0.46f}, {0.25f, 0.33f, 0.27f}, 1.00f},
+            {{0.63f, 0.57f, 0.52f}, {0.24f, 0.30f, 0.27f}, 0.89f},
+            {{0.73f, 0.42f, 0.50f}, {0.19f, 0.19f, 0.20f}, 0.74f},
+            {{0.50f, 0.79f, 0.47f}, {0.14f, 0.16f, 0.16f}, 0.83f},
+            {{0.16f, 0.33f, 0.56f}, {0.12f, 0.12f, 0.15f}, 0.61f},
+        };
+        for (uint32_t z = 0; z < shape.depth; ++z) {
+            for (uint32_t y = 0; y < shape.height; ++y) {
+                for (uint32_t x = 0; x < shape.width; ++x) {
+                    const float3 uv{(float(x) + 0.5f) / shape.width, (float(y) + 0.5f) / shape.height,
+                        (float(z) + 0.5f) / shape.depth};
+                    float body = 0.0f;
+                    for (const auto& lobe : lobes) {
+                        const float3 q = (uv - lobe.centre) / lobe.radii;
+                        const float core = std::clamp((1.0f - dot(q, q)) / 0.66f, 0.0f, 1.0f);
+                        body = std::max(body, lobe.density * core * core * (3.0f - 2.0f * core));
+                    }
+                    *density++ = static_cast<uint8_t>(std::lround(body * 255.0f));
+                }
+            }
+        }
+        (*staging)->flush();
+        (*staging)->unmap();
+        auto texture = uploadCloudShapeTexture(device, registry, shape, *graphics, device.getQueue(QueueType::Compute), **staging);
+        if (!texture) { return makeError(texture.error()); }
+        auto sampler = registry.sampler({});
+        if (!sampler) { return makeError(sampler.error()); }
+        return std::make_shared<Leases>(Leases{std::move(*texture), std::move(*sampler)});
+    });
+    if (!state) { return makeError(state.error()); }
+    const auto& leases = *std::static_pointer_cast<Leases>(*state);
+    return AtmosphereUInt4{leases[0].shaderIndex(), leases[1].shaderIndex(), 0u, 0u};
 }
 
 } // namespace
@@ -170,6 +229,11 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         weather.cloudCoverage, weather.cloudDensity * (1.0f + 0.5f * weather.precipitation)};
     p.cloudOptics = {weather.cloudExtinctionPerKm, 0.98f, 0.8f, weather.cloudEnabled ? 1.0f : 0.0f};
     p.cloudShapeTransform = {weather.cloudPatternOffsetKm.x, weather.cloudPatternOffsetKm.y, weather.cloudVerticalNoiseWorldSizeKm, 0.0f};
+    if (weather.voxelCloud) {
+        const auto& bounds = *weather.voxelCloud;
+        p.voxelCloudMinKm = {bounds.minimumMetres.x * 0.001f, bounds.minimumMetres.y * 0.001f, bounds.minimumMetres.z * 0.001f, 1.0f};
+        p.voxelCloudMaxKm = {bounds.maximumMetres.x * 0.001f, bounds.maximumMetres.y * 0.001f, bounds.maximumMetres.z * 0.001f, 0.0f};
+    }
     const auto wind = environment::normalizedWeatherWindDirection(weather);
     // The two material noise layers move by integer UV periods when the wind
     // displacement wraps by eight layouts. Reduce before narrowing.
@@ -428,10 +492,7 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
     if (impl_->device == nullptr || impl_->recorded || !environment::validAtmosphereState(environment.atmosphere) ||
         !environment::validCelestialLight(environment.celestial[0]) || !environment::validCelestialLight(environment.celestial[1]) ||
         !environment::validWeatherState(environment.weather) || !std::isfinite(environment.elapsedSeconds) ||
-        (environment.source == environment::EnvironmentSource::PhysicalAtmosphere && environment.weather.cloudEnabled &&
-            environment.weather.cloudCoverage > 0.0f && environment.weather.cloudDensity > 0.0f &&
-            environment.weather.cloudExtinctionPerKm > 0.0f && environment.weather.cloudTopAltitudeKm >
-                double(environment.atmosphere.topRadiusKm) - environment.atmosphere.bottomRadiusKm) ||
+        !environment::cloudRegionFitsAtmosphere(environment.source, environment.atmosphere, environment.weather) ||
         !std::all_of(observerWorldMetres.begin(), observerWorldMetres.end(), [](double value) { return std::isfinite(value); })) {
         log = "Invalid or already recorded immutable atmosphere publication";
         return makeError(Error::InvalidArgument);
@@ -455,6 +516,11 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
         auto shapes = cloudShapeResources(*impl_->device, **registry, log);
         if (!shapes) { return makeError(shapes.error()); }
         impl_->parameters.cloudShapeResources = *shapes;
+        if (environment.weather.voxelCloud) {
+            auto voxel = voxelCloudResources(*impl_->device, **registry, log);
+            if (!voxel) { return makeError(voxel.error()); }
+            impl_->parameters.voxelCloudResources = *voxel;
+        }
         if (auto result = impl_->createImage(impl_->cloudLighting, 3, 1, 1, Format::RGBA32Sfloat); !result) { return result; }
         auto sampled = (*registry)->sampledImage(*impl_->cloudLighting.view);
         if (!sampled) { return makeError(sampled.error()); }

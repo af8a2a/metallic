@@ -289,6 +289,7 @@ public:
         p.cloudDepth = writer.storageImageHandle(context.outputTexture("cloudDepth").view());
         CloudViewStages work;
         const auto* set = context.resources<EnvironmentResourceSet>();
+        const bool voxelCloud = set && set->atmosphereParameters->voxelCloudMinKm[3] != 0.0f;
         if (set) {
             std::string log;
             if (!readSampleCounts(p, log)) {
@@ -301,7 +302,7 @@ public:
             p.depth = writer.sampledImageHandle(context.inputTexture("depth").view());
             const auto& lighting = set->lighting;
             p.atmosphereParameters = writer.buffer(lighting.atmosphereParametersBuffer);
-            if (farShadowCacheEnabled() && p.shadowViewRaySampleMaxCount > 2u) {
+            if (!voxelCloud && farShadowCacheEnabled() && p.shadowViewRaySampleMaxCount > 2u) {
                 if (auto r = prepareFarShadow(context, *set->atmosphereParameters, raster, p, writer, work); !r) { return r; }
             }
             p.transmittanceLut = writer.sampledImageHandle(lighting.transmittanceView);
@@ -321,7 +322,7 @@ public:
                 p.worldShadowFaces = writer.buffer(faces.buffer());
             }
         }
-        if (set && temporalEnabled() && p.camera.upProjection[3] == 0.0f) {
+        if (set && !voxelCloud && temporalEnabled() && p.camera.upProjection[3] == 0.0f) {
             return executeTemporal(context, raster, p, writer, work);
         }
         lastContent_.reset();
@@ -332,11 +333,11 @@ public:
             return kernel.dispatch(cmd, *packet, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
         };
         std::vector<StageUse> fullUses;
-        if (p.farShadowCache.index != UINT32_MAX) {
+        if (voxelCloud || p.farShadowCache.index != UINT32_MAX) {
             fullUses = {{"sceneColor", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead},
                 {"color", Access::TextureStorageWrite}, {"scattering", Access::TextureStorageWrite},
-                {"transmittance", Access::TextureStorageWrite}, {"cloudDepth", Access::TextureStorageWrite},
-                {kFarShadowVoxels, Access::TextureSampleRead}};
+                {"transmittance", Access::TextureStorageWrite}, {"cloudDepth", Access::TextureStorageWrite}};
+            if (p.farShadowCache.index != UINT32_MAX) { fullUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
             if (context.inputBuffer("cameraAerial").valid()) { fullUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
             if (context.inputBuffer("worldShadowFaces").valid()) { fullUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
             work.stages.push_back({"Cloud full-resolution trace", fullUses, trace});

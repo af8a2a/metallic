@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
+#include "Runtime/Render/GAPI/TextureFormat.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -36,6 +37,17 @@ namespace metallic::tests {
 namespace {
 using namespace render;
 using Json = nlohmann::json;
+
+struct CloudViewOutput {
+    const char* name;
+    Format format;
+};
+
+constexpr std::array<CloudViewOutput, 3> kCloudViewOutputs{{
+    {"CloudView.scattering", Format::RGBA32Sfloat},
+    {"CloudView.transmittance", Format::R32Sfloat},
+    {"CloudView.cloudDepth", Format::R32Sfloat},
+}};
 
 void requireAcceptance(bool condition, const std::string& message)
 {
@@ -94,6 +106,7 @@ public:
     bool compareDirectBuildLOD = false;
     bool compareWorldError = false;
     bool captureHDR = false;
+    bool captureCloudView = false;
     bool captureStreamingEvidence = false;
     bool captureReceiverCoverage = false;
     bool receiverCoverageRecords = false;
@@ -121,8 +134,10 @@ public:
         std::string_view pass, std::span<const DebugResourceBinding> resources, const debug::DebugValue&) override
     {
         const bool capturePair = captureDepthAtlas && compareShadowPasses;
+        const bool cloudPass = captureCloudView && pass == "CloudView";
         if (checkpoint != "AfterPass" || (pass != "VBuffer" && pass != "Shadows" &&
-            !(capturePair && pass == "ShadowsReference") && (!captureHDR || pass != hdrPass)) || !error.empty()) { return; }
+            !(capturePair && pass == "ShadowsReference") && !(captureHDR && pass == hdrPass) && !cloudPass) ||
+            !error.empty()) { return; }
         for (const auto& binding : resources) {
             if (binding.id == "VBuffer.depth" && binding.texture) {
                 actualRenderWidth = binding.texture->desc().width;
@@ -138,11 +153,15 @@ public:
                 (captureCacheDiagnostics && binding.id == "Shadows.cacheDiagnostics") ||
                 (collectGPUWork && (binding.id == "Shadows.workload" || binding.id == "Shadows.buildDiagnostics" ||
                     binding.id == "Shadows.projectionGridDiagnostics"));
+            const auto cloudOutput = cloudPass
+                ? std::ranges::find_if(kCloudViewOutputs, [&](const auto& output) { return binding.id == output.name; })
+                : kCloudViewOutputs.end();
+            const bool cloudImage = cloudOutput != kCloudViewOutputs.end();
             const bool image = (captureImages && (binding.id == "VBuffer.depth" ||
                 binding.id == "VBuffer.visibility" || binding.id == "Shadows.shadows")) ||
                 (captureDepthAtlas && binding.id == "Shadows.depthAtlas") ||
                 (capturePair && (binding.id == "ShadowsReference.shadows" || binding.id == "ShadowsReference.depthAtlas")) ||
-                (captureHDR && pass == hdrPass && binding.id == hdrOutput);
+                (captureHDR && pass == hdrPass && binding.id == hdrOutput) || cloudImage;
             const bool coverage = captureReceiverCoverage &&
                 (binding.id == "Shadows.receiverCoverageSettings" || binding.id == "Shadows.receiverCoverageProjections" ||
                  binding.id == "Shadows.receiverCoveragePages" || binding.id == "Shadows.receiverCoverageMask" ||
@@ -154,7 +173,7 @@ public:
                     binding.id == "streaming.VBuffer.visibleClusters")));
             if (!stats && !image && !coverage && !streaming) { continue; }
             try {
-                copy(commands, binding, image);
+                copy(commands, binding, image, cloudImage ? cloudOutput->format : Format::Unknown);
             } catch (const std::exception& exception) { error = exception.what(); return; }
         }
     }
@@ -491,6 +510,7 @@ public:
         requireAcceptance(file.good(), "Write diagnostic image: " + filename);
         const char* format = image.format == Format::R8Unorm ? "R8Unorm" :
             image.format == Format::R32Uint ? "R32Uint" : image.format == Format::D32Sfloat ? "D32Sfloat" :
+            image.format == Format::R32Sfloat ? "R32Sfloat" :
             image.format == Format::RGBA16Sfloat ? "RGBA16Sfloat" : "RGBA32Sfloat";
         Json result{{"file", filename}, {"format", format}, {"width", image.width}, {"height", image.height},
             {"layerCount", image.layers}, {"bytesPerPixel", image.pixelBytes}, {"byteLength", bytes.size()},
@@ -573,7 +593,7 @@ private:
         uint32_t width, height, layers, pixelBytes;
     };
     std::map<std::string, ImageDescription> imageDescriptions_;
-    void copy(CommandBuffer& commands, const DebugResourceBinding& binding, bool image)
+    void copy(CommandBuffer& commands, const DebugResourceBinding& binding, bool image, Format cloudFormat)
     {
         const auto* texture = binding.texture;
         const bool hdr = image && binding.id == hdrOutput;
@@ -582,6 +602,11 @@ private:
                 "Diagnostic VSM atlas capture requires D32Sfloat");
         }
         uint32_t pixelBytes = binding.id.ends_with(".shadows") ? 1 : 4;
+        if (cloudFormat != Format::Unknown) {
+            requireAcceptance(texture && texture->desc().layerCount == 1 && texture->desc().format == cloudFormat,
+                "Unexpected cloud image format: " + binding.id);
+            pixelBytes = formatInfo(cloudFormat).bytesPerBlock;
+        }
         if (hdr) {
             requireAcceptance(texture && texture->desc().layerCount == 1 &&
                 (texture->desc().format == Format::RGBA16Sfloat || texture->desc().format == Format::RGBA32Sfloat),
@@ -610,7 +635,7 @@ private:
         }
         if (image) {
             const auto& desc = texture->desc();
-            requireAcceptance(hdr || desc.format == Format::R8Unorm || desc.format == Format::R32Uint ||
+            requireAcceptance(hdr || cloudFormat != Format::Unknown || desc.format == Format::R8Unorm || desc.format == Format::R32Uint ||
                 desc.format == Format::D32Sfloat, "Unexpected diagnostic image format");
             imageDescriptions_[binding.id] = {desc.format, desc.width, desc.height, desc.layerCount, pixelBytes};
             TextureBarrierDesc barrier{.texture = binding.texture,
@@ -814,6 +839,14 @@ public:
                 requireAcceptance(frames > warmup && frames <= 16384, "Invalid frame budget");
                 const auto comparisons = spec.value("comparisonFrames", std::vector<uint32_t>{});
                 const auto captures = spec.value("captureFrames", std::vector<uint32_t>{});
+                const bool captureCloudView = spec.value("captureCloudView", false);
+                const auto fixedEnvironmentStep = spec.find("environmentFixedStepSeconds");
+                if (fixedEnvironmentStep != spec.end()) {
+                    requireAcceptance(fixedEnvironmentStep->is_number(), "environmentFixedStepSeconds must be numeric");
+                    const double seconds = fixedEnvironmentStep->get<double>();
+                    requireAcceptance(std::isfinite(seconds) && seconds > 0.0 && seconds <= 1e12 / frames,
+                        "environmentFixedStepSeconds must be positive and keep elapsed time in range");
+                }
                 const bool captureDepthAtlas = spec.value("captureDepthAtlas", false);
                 const bool compareCoarseInteriorClip = spec.value("compareCoarseInteriorClip", false);
                 const bool fineWorldLODError = spec.contains("compareShadowLODFineWorldErrorTexels");
@@ -840,6 +873,8 @@ public:
                 requireAcceptance(!synchronizationValidation || context.enableValidation,
                     "Synchronization validation requires validation to be enabled");
                 requireAcceptance(diagnostic || (comparisons.empty() && captures.empty()), "Timing mode forbids diagnostic captures");
+                requireAcceptance(!captureCloudView || (diagnostic && !captures.empty()),
+                    "CloudView readback requires diagnostic mode and explicit captureFrames");
                 requireAcceptance(!captureDepthAtlas || (diagnostic && !captures.empty()),
                     "Depth atlas readback requires diagnostic mode and explicit captureFrames");
                 requireAcceptance(comparisonProperty.empty() || (captureDepthAtlas && comparisons.empty()),
@@ -1006,6 +1041,23 @@ public:
                 const std::string comparisonOutput = spec.value("comparisonOutput", std::string("Deferred.color"));
                 graph.markOutput(displayOutput);
                 if (!comparisons.empty() || (diagnostic && !captures.empty())) { graph.markOutput(comparisonOutput); }
+                const auto cloudFarShadow = spec.find("cloudFarShadowVoxelCache");
+                if (captureCloudView || cloudFarShadow != spec.end()) {
+                    const auto* clouds = graph.findNode("CloudView");
+                    requireAcceptance(clouds && clouds->type == "VolumetricCloudViewPass", "Missing CloudView pass");
+                    if (cloudFarShadow != spec.end()) {
+                        requireAcceptance(cloudFarShadow->is_boolean(), "cloudFarShadowVoxelCache must be boolean");
+                        auto properties = clouds->properties;
+                        properties["farShadowVoxelCache"] = *cloudFarShadow;
+                        requireAcceptance(graph.setNodeProperties(clouds->id, std::move(properties)),
+                            "Failed to configure CloudView far-shadow cache");
+                    }
+                    if (captureCloudView) {
+                        for (const auto& image : kCloudViewOutputs) {
+                            requireAcceptance(graph.markOutput(image.name), "Failed to retain CloudView image");
+                        }
+                    }
+                }
                 std::optional<uint32_t> referenceId;
                 if (!comparisonProperty.empty()) {
                     // Both passes consume the very same VBuffer and streaming publication on every frame.
@@ -1130,6 +1182,9 @@ public:
                 loadScene(); setLighting();
                 requireAcceptance(preview.initialize(context.enableValidation, false, false, synchronizationValidation,
                     validation.sink(), enableStreamline), "Initialize acceptance preview");
+                if (fixedEnvironmentStep != spec.end()) {
+                    preview.subsystemHost()->setFixedEnvironmentStepSeconds(fixedEnvironmentStep->get<double>());
+                }
                 if (diagnostic) { preview.setDebugObserver(&receipt); }
                 preview.setRawReadbackEnabled(true);
                 Json previousSceneIdentity;
@@ -1224,6 +1279,7 @@ public:
                     receipt.captureReceiverCoverage = receiverCoverage &&
                         std::binary_search(receiverCoverageFrames.begin(), receiverCoverageFrames.end(), frame);
                     receipt.captureHDR = diagnostic && capture;
+                    receipt.captureCloudView = captureCloudView && capture;
                     const bool extentSnapshot = !diagnostic;
                     preview.setExecutionCaptureEnabled(extentSnapshot);
                     const auto begin = std::chrono::steady_clock::now();
@@ -1266,6 +1322,9 @@ public:
                     auto row = frameStatistics(preview);
                     if (!movedCasters.is_null()) { row["casterTranslations"] = std::move(movedCasters); }
                     row["frame"] = frame; row["warmup"] = frame < warmup; row["width"] = width; row["height"] = height;
+                    if (fixedEnvironmentStep != spec.end()) {
+                        row["environmentElapsedSeconds"] = preview.subsystemHost()->world()->environmentElapsedSeconds();
+                    }
                     row["requestedRenderWidth"] = renderWidth; row["requestedRenderHeight"] = renderHeight;
                     row["extentSnapshot"] = extentSnapshot;
                     row["timingEligible"] = !nsightTraceFrame && frame >= warmup;
@@ -1368,6 +1427,14 @@ public:
                             images["VBuffer.depth"] = receipt.saveImage(directory, "VBuffer.depth", stem + "-depth");
                             images["VBuffer.visibility"] = receipt.saveImage(directory, "VBuffer.visibility", stem + "-visibility");
                             images[comparisonOutput] = receipt.saveImage(directory, comparisonOutput, stem + "-hdr");
+                            if (receipt.captureCloudView) {
+                                captureReceipt["executionId"] = row.at("executionId");
+                                for (const auto& image : kCloudViewOutputs) {
+                                    if (!images.contains(image.name)) {
+                                        images[image.name] = receipt.saveImage(directory, image.name, stem + "-" + image.name);
+                                    }
+                                }
+                            }
                             if (receipt.captureDepthAtlas) {
                                 images["Shadows.depthAtlas"] = receipt.saveImage(directory, "Shadows.depthAtlas", stem + "-atlas");
                                 if (referenceId) {

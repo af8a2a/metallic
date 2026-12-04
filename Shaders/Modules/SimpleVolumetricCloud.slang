@@ -9,12 +9,15 @@ public static const float kCloudCameraFadeKm = 0.5f;
 
 // Nubis Cubed, Sampling Density: mix the two billow bands over the dimensional
 // profile, then remap the remaining density above the erosion threshold.
-float erodeCloudBillows(Texture3D<float4> volume, SamplerState samplerState,
-    float body, float3 uv, float mip, float strength)
+public float erodeCloudBillows(Texture3D<float4> volume, SamplerState samplerState,
+    float body, float3 fieldKm, float2 seedOffset, float4 detailSampling, float sampleSpanKm)
 {
-    float4 noise = volume.SampleLevel(samplerState, uv, mip);
+    float3 detailUV = fieldKm / detailSampling.x + float3(seedOffset - detailSampling.zw, 0.0f);
+    // Noise mip 0 spans 128 texels across one independently authored world-space period.
+    float mip = log2(max(1.0f, sampleSpanKm * 128.0f / detailSampling.x));
+    float4 noise = volume.SampleLevel(samplerState, detailUV, mip);
     float billow = lerp(noise.b * 0.3f, noise.a * 0.3f, pow(body, 0.25f));
-    float erosion = billow * strength;
+    float erosion = billow * detailSampling.y;
     return saturate((body - erosion) / (1.0f - erosion));
 }
 
@@ -55,10 +58,7 @@ public float4 simpleCloudConservativeDensity(uint4 resources, float3 skyTexScale
 
     float body = saturate(profile + noise1);
     if (body > 0.0f && detailSampling.y > 0.0f) {
-        float3 detailUV = fieldKm / detailSampling.x + float3(seedOffset - detailSampling.zw, 0.0f);
-        // Noise mip 0 spans 128 texels across one independently authored world-space period.
-        float mip = log2(max(1.0f, sampleSpanKm * 128.0f / detailSampling.x));
-        body = erodeCloudBillows(noiseTexture, wrapSampler, body, detailUV, mip, detailSampling.y);
+        body = erodeCloudBillows(noiseTexture, wrapSampler, body, fieldKm, seedOffset, detailSampling, sampleSpanKm);
     }
     return float4(maxPattern, maxPattern, body, 0.0f);
 }
