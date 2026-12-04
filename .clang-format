@@ -25,7 +25,7 @@ ColumnLimit: '120'
 ConstructorInitializerAllOnOneLineOrOnePerLine: 'false'
 Cpp11BracedListStyle: 'true'
 IndentCaseLabels: 'true'
-IndentWidth: '2'
+IndentWidth: '4'
 KeepEmptyLinesAtTheStartOfBlocks: 'true'
 Language: Cpp
 MaxEmptyLinesToKeep: '2'
@@ -41,21 +41,21 @@ SpacesInAngles: 'false'
 SpacesInCStyleCastParentheses: 'false'
 SpacesInParentheses: 'false'
 SpacesInSquareBrackets: 'false'
-Standard: Cpp11
-TabWidth: '2'
+Standard: Latest
+TabWidth: '4'
 UseTab: Never
 SortIncludes: 'false'
 ReflowComments: 'false'
 BraceWrapping: {
  AfterClass: 'true'
- AfterControlStatement: 'true'
+ AfterControlStatement: Never
  AfterEnum: 'true'
  AfterFunction: 'true'
  AfterNamespace: 'false' 
  AfterStruct: 'true'
  AfterUnion: 'true'
- BeforeCatch: 'true'
- BeforeElse: 'true'
+ BeforeCatch: 'false'
+ BeforeElse: 'false'
  IndentBraces: 'false'
 }
 PenaltyExcessCharacter: 1

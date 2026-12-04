@@ -17,13 +17,13 @@ endif()
 
 add_test(NAME MetallicWorkingColorAudit COMMAND ${CMAKE_COMMAND}
     "-DSOURCE_DIRECTORY=${CMAKE_SOURCE_DIR}" -P "${CMAKE_SOURCE_DIR}/Tools/CheckWorkingColor.cmake")
-set_tests_properties(MetallicWorkingColorAudit PROPERTIES LABELS "shader;color")
+set_tests_properties(MetallicWorkingColorAudit PROPERTIES LABELS "shader;color;tools;cpu")
 add_test(NAME MetallicShaderRegistryUsageAudit COMMAND ${CMAKE_COMMAND}
     "-DSOURCE_DIRECTORY=${CMAKE_SOURCE_DIR}" -P "${CMAKE_SOURCE_DIR}/Tools/CheckShaderRegistry.cmake")
-set_tests_properties(MetallicShaderRegistryUsageAudit PROPERTIES LABELS "shader;architecture")
+set_tests_properties(MetallicShaderRegistryUsageAudit PROPERTIES LABELS "shader;architecture;tools;cpu")
 add_test(NAME MetallicComputeKernelUsageAudit COMMAND ${CMAKE_COMMAND}
     "-DSOURCE_DIRECTORY=${CMAKE_SOURCE_DIR}" -P "${CMAKE_SOURCE_DIR}/Tools/CheckComputeKernel.cmake")
-set_tests_properties(MetallicComputeKernelUsageAudit PROPERTIES LABELS "shader;architecture")
+set_tests_properties(MetallicComputeKernelUsageAudit PROPERTIES LABELS "shader;architecture;tools;cpu")
 
 find_package(Threads REQUIRED)
 add_executable(MetallicShaderWarmupStartupTests
@@ -1067,6 +1067,18 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME MetallicShaderModuleOwnershipAudit
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/Tools/CheckShaderModules.py" --root "${CMAKE_SOURCE_DIR}")
     set_tests_properties(MetallicShaderModuleOwnershipAudit PROPERTIES LABELS "shader;architecture;tools;cpu" TIMEOUT 30)
+    add_test(NAME MetallicRepositoryConventionsTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestRepositoryConventions.py")
+    set_tests_properties(MetallicRepositoryConventionsTests PROPERTIES LABELS "architecture;tools;cpu" TIMEOUT 30)
+    add_test(NAME MetallicRepositoryConventionsAudit
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/Tools/CheckRepositoryConventions.py" --root "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(MetallicRepositoryConventionsAudit PROPERTIES LABELS "architecture;tools;cpu" TIMEOUT 60)
+    add_test(NAME MetallicSceneStreamingBoundaryAudit
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/Tools/CheckSceneStreamingBoundary.py")
+    set_tests_properties(MetallicSceneStreamingBoundaryAudit PROPERTIES LABELS "render;architecture;tools;cpu" TIMEOUT 30)
+    add_test(NAME MetallicCompareRenderFramesTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestCompareRenderFrames.py")
+    set_tests_properties(MetallicCompareRenderFramesTests PROPERTIES LABELS "tools;cpu" TIMEOUT 30)
     add_test(NAME MetallicShaderPrintfEvidenceTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/rhi/TestShaderPrintfEvidence.py")
     set_tests_properties(MetallicShaderPrintfEvidenceTests PROPERTIES LABELS "tools;shader-printf" TIMEOUT 30)

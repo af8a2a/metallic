@@ -1,4 +1,0 @@
-interface:
-  display_name: "Metallic Render Comparison"
-  short_description: "采集 Metallic 确定性渲染帧，生成并排及差异视频，检查时域回归"
-  default_prompt: "使用 $metallic-render-comparison 按相同渲染帧号配对 Metallic 的 A/B 画面，生成对比视频并检查时域差异。"

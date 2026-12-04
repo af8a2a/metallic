@@ -32,12 +32,16 @@ def digest(path):
     return result.hexdigest()
 
 
+def _reject_json_constant(constant):
+    raise ValueError(f"Non-standard JSON constant is forbidden: {constant}")
+
+
 def write_json(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
 
 
 def record_file(path, role, expected_sha256=None):

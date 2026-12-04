@@ -630,7 +630,7 @@ public:
     // Preserve allocation ownership when composing ranges (also used by AS scratch alignment).
     [[nodiscard]] Result<BufferSlice> subslice(BufferRange range = {}) const;
     // Requires a nonempty addressed range, all usage bits, and absolute alignment.
-    Result<> validate(const void* device, BufferUsageBits usage, uint64_t alignment = 1,
+    [[nodiscard]] Result<> validate(const void* device, BufferUsageBits usage, uint64_t alignment = 1,
         uint64_t minimumSize = 1) const;
 private:
     std::shared_ptr<detail::BufferImpl> allocation_;
@@ -1962,7 +1962,7 @@ class CommandBuffer {
     // Uses the immutable SBT retained by the currently bound RT execution.
     [[nodiscard]] Result<> traceRays(uint32_t width, uint32_t height, uint32_t depth = 1);
     // Three GPU-written uint32 group counts; offset is 4-byte aligned.
-    Result<> dispatchIndirect(const BufferSlice& arguments);
+    [[nodiscard]] Result<> dispatchIndirect(const BufferSlice& arguments);
     Result<> buildClusterAccelerationStructureTriangles(
         const ClusterAccelerationStructureTriangleBuildDesc& desc);
     Result<> buildClusterAccelerationStructureTrianglesIndirect(

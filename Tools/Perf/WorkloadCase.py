@@ -39,8 +39,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def _reject_json_constant(constant: str):
+    raise ValueError(f"Non-standard JSON constant is forbidden: {constant}")
+
+
 def load(path):
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
 
 
 def save(path, value):
@@ -57,7 +61,10 @@ def canonical(value):
 
 
 def file_in(directory, relative):
-    path = (directory / relative).resolve()
+    require(isinstance(relative, str) and bool(relative), "Invalid relative evidence path")
+    rel_path = Path(relative)
+    require(not rel_path.is_absolute() and not rel_path.drive, "Evidence path must be relative")
+    path = (directory / rel_path).resolve()
     require(path.is_relative_to(directory.resolve()), "Evidence path escapes run directory")
     require(path.is_file(), f"Missing evidence: {relative}")
     return path

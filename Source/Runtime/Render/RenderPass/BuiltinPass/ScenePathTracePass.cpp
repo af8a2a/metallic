@@ -3061,7 +3061,7 @@ private:
         request.module = "Features/VisibilityBuffer/TerrainVirtualTextureBake";
         request.entry = "terrainVirtualTextureBakeMain";
         if (compress) { request.defines.emplace_back("METALLIC_TERRAIN_VT_BC", "1"); }
-        auto shader = compileSlangShaderToSpirv(ShaderRequestView(request).desc(), log);
+        auto shader = ShaderRegistry::instance().getShader(ShaderRequestView(request).desc(), log);
         if (!shader) { return makeError(shader.error()); }
         using Kind = ComputeResourceBindingKind;
         std::vector<ComputeResourceBindingDesc> bindings{
@@ -3094,7 +3094,7 @@ private:
             .module = "Features/VisibilityBuffer/TerrainVirtualTextureFeedback",
             .entry = "terrainVirtualTextureFeedbackCompactMain",
         };
-        auto shader = compileSlangShaderToSpirv(ShaderRequestView(request).desc(), log);
+        auto shader = ShaderRegistry::instance().getShader(ShaderRequestView(request).desc(), log);
         if (!shader) { return makeError(shader.error()); }
         const std::array bindings{
             ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, terrainVTFeedback),

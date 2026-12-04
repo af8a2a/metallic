@@ -13,6 +13,9 @@ REQUIRED_LABELS = ("scene", "task", "debug", "build", "tools", "skip-policy")
 REQUIRED_TARGETS = ("MetallicSceneTests", "MetallicTaskTests", "MetallicDebugTests",
                     "MetallicCtl", "MetallicRHITests", "MetallicShaderPipelineBench")
 REQUIRED_CHECKS = ("MetallicShaderModuleOwnershipAudit", "MetallicShaderModuleOwnershipTests",
+                   "MetallicRepositoryConventionsAudit", "MetallicRepositoryConventionsTests",
+                   "MetallicSceneStreamingBoundaryAudit", "MetallicWorkingColorAudit",
+                   "MetallicShaderRegistryUsageAudit", "MetallicComputeKernelUsageAudit",
                    "MetallicShaderPipelineBenchTests", "MetallicCPUWorkflowTests")
 BUILD_DIR = None
 

@@ -108,6 +108,15 @@ class BaselineTests(unittest.TestCase):
             self.assertTrue(collector.commands["slow"]["timed_out"])
             self.assertIsNone(collector.commands["slow"]["exit_code"])
 
+    def test_json_helpers_reject_non_standard_nan_and_infinity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "nan.json"
+            with self.assertRaises(ValueError):
+                baseline.write_json(target, {"x": float("nan")})
+            target.write_text('{"x": Infinity}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-standard JSON constant"):
+                baseline.read_json(target)
+
 
 if __name__ == "__main__":
     unittest.main()

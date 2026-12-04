@@ -100,8 +100,12 @@ class WorkloadTests(unittest.TestCase):
             self.analyze()
 
     def test_missing_phase_and_nan_timestamp(self):
-        self.frames[0]["scopes"][1]["gpuMs"] = float("nan")
+        removed = self.frames[0]["scopes"].pop(1)
         with self.assertRaisesRegex(ValueError, "nonfinite timing"):
+            self.analyze()
+        self.frames[0]["scopes"].insert(1, removed)
+        self.frames[0]["scopes"][1]["gpuMs"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "Non-standard JSON constant"):
             self.analyze()
 
     def test_instrumented_cannot_qualify_aa(self):
@@ -196,6 +200,17 @@ class WorkloadTests(unittest.TestCase):
                     scene.write_text(json.dumps({'buffers': [{'uri': '../outside.bin'}]} if source == 'scene' else {}))
                     with self.assertRaisesRegex(ValueError, 'Asset closure leaves repository'):
                         assets.dependencies(graph, scene, outside if source == 'stream' else stream)
+
+    def test_load_and_file_in_reject_nan_and_absolute_paths(self):
+        bad_json = self.path / 'bad.json'
+        bad_json.write_text('{"x": NaN}', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Non-standard JSON constant'):
+            w.load(bad_json)
+        valid_file = self.path / 'sub.bin'
+        valid_file.write_bytes(b'ok')
+        self.assertEqual(w.file_in(self.path, 'sub.bin'), valid_file.resolve())
+        with self.assertRaisesRegex(ValueError, 'Evidence path must be relative'):
+            w.file_in(self.path, str(valid_file.resolve()))
 
 
 if __name__ == "__main__":

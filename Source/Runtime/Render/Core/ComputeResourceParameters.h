@@ -1,6 +1,6 @@
 #pragma once
 
-// Shared wire layout for the ComputeProgram resource and constant spans.
+// Shared wire layout for ComputeKernel resource and constant spans.
 // It is either uploaded behind ParameterRoot or pushed directly as 24 bytes.
 #ifdef __cplusplus
 #include "Runtime/Render/Core/ShaderResourceABI.h"
