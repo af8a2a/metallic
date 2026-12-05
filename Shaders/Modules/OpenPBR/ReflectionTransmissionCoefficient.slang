@@ -28,6 +28,16 @@ namespace Metallic.OpenPBR
 // ComprehensiveReflectionTransmissionCoefficient //
 ////////////////////////////////////////////////////
 
+#ifdef METALLIC_CUSTOM_MATERIALS
+#if !METALLIC_CUSTOM_MATERIALS
+#define OPENPBR_PRUNE_THIN_FILM 1
+#else
+#define OPENPBR_PRUNE_THIN_FILM 0
+#endif
+#else
+#define OPENPBR_PRUNE_THIN_FILM 0
+#endif
+
 public struct OpenPBRComprehensiveReflectionTransmissionCoefficient
 {
     public float3 eta_t_over_eta_i_for_transparent_part; // ignoring the effect of the thin film
@@ -38,6 +48,7 @@ public struct OpenPBRComprehensiveReflectionTransmissionCoefficient
     public float3 f0_for_metal;
     public float3 f82_tint_for_metal;
     public float metal_amount;
+#if !OPENPBR_PRUNE_THIN_FILM
     public float thin_film_weight;
     public float thin_film_thickness_nm;
     public float thin_film_exterior_ior; // absolute IOR - dispersion not supported - TODO: support dispersion
@@ -45,10 +56,12 @@ public struct OpenPBRComprehensiveReflectionTransmissionCoefficient
     public float thin_film_ior; // absolute IOR - dispersion not supported
     public float3 thin_film_interior_ior; // absolute IOR - dispersion supported
     public float3 rgb_wavelengths_nm;
+#endif
     public float3 thin_wall_constant_reflection_albedo; // albedo of the thin-wall specular reflection component
                                                  // "constant" because it does not dependent on idoth
 };
 
+#if !OPENPBR_PRUNE_THIN_FILM
 // This function returns the degree to which the thin film exists.
 // The returned value is used to blend between standard reflection and transmission and thin-film reflection and transmission.
 
@@ -62,11 +75,30 @@ public float openPBRComputeThinFilmPresence(const OpenPBRComprehensiveReflection
     else
         return 0.0f;
 }
+#endif
 
 public float3 openPBRReflectionCoefficient<TContext : IOpenPBRContext>(
     TContext context, const OpenPBRComprehensiveReflectionTransmissionCoefficient refl_trans_coeff, const float idoth)
 {
     float3 standard_refl_coeff = float3(0.0f);
+#if OPENPBR_PRUNE_THIN_FILM
+    if (TContext.enableTranslucency() && any(refl_trans_coeff.scale_for_reflection_for_transparent_part > float3(0.0f)))
+        standard_refl_coeff += refl_trans_coeff.scale_for_reflection_for_transparent_part *
+                               openPBRFresnelRgb(refl_trans_coeff.eta_t_over_eta_i_for_transparent_part, idoth,
+                                                 TContext.kEnableDispersion);
+
+    if (any(refl_trans_coeff.scale_for_reflection_for_opaque_part > float3(0.0f)))
+        standard_refl_coeff +=
+            refl_trans_coeff.scale_for_reflection_for_opaque_part *
+            openPBRFresnelRgb(refl_trans_coeff.eta_t_over_eta_i_for_opaque_part, idoth, TContext.kEnableDispersion);
+
+    if (TContext.enableMetallic() && refl_trans_coeff.metal_amount > 0.0f)
+        standard_refl_coeff += refl_trans_coeff.metal_amount *
+                               openPBRMetalSchlickWithF82Tint(refl_trans_coeff.f0_for_metal,
+                                                              refl_trans_coeff.f82_tint_for_metal, idoth);
+
+    const float3 refl_coeff = standard_refl_coeff;
+#else
     float3 thin_film_refl_coeff = float3(0.0f);
 
     const float thin_film_presence =
@@ -114,6 +146,7 @@ public float3 openPBRReflectionCoefficient<TContext : IOpenPBRContext>(
     }
 
     const float3 refl_coeff = lerp(standard_refl_coeff, thin_film_refl_coeff, thin_film_presence);
+#endif
 
     // Currently, when thin wall is enabled, the thin wall reflection is calculated elsewhere and added here;
     // the tranmission is zeroed out in the thin-wall case using scale_for_reflection_for_transparent_part
@@ -128,6 +161,14 @@ public float3 openPBRTransmissionCoefficient<TContext : IOpenPBRContext>(
     TContext context, const OpenPBRComprehensiveReflectionTransmissionCoefficient refl_trans_coeff, const float idoth)
 {
     float3 standard_trans_coeff = float3(0.0f);
+#if OPENPBR_PRUNE_THIN_FILM
+    if (TContext.enableTranslucency())
+        standard_trans_coeff +=
+            refl_trans_coeff.transmission *
+            (float3(1.0f) - openPBRFresnelRgb(refl_trans_coeff.eta_t_over_eta_i_for_transparent_part, idoth,
+                                              TContext.kEnableDispersion));
+    return standard_trans_coeff;
+#else
     float3 thin_film_trans_coeff = float3(0.0f);
 
     const float thin_film_presence =
@@ -161,6 +202,7 @@ public float3 openPBRTransmissionCoefficient<TContext : IOpenPBRContext>(
     const float3 trans_coeff = lerp(standard_trans_coeff, thin_film_trans_coeff, thin_film_presence);
 
     return trans_coeff;
+#endif
 }
 
 // The default implementations of the reflection and transmission probabilities use both coefficients.
@@ -171,6 +213,27 @@ public OpenPBRAllCoefficients openPBRAllCoefficients<TContext : IOpenPBRContext>
 {
     float3 standard_refl_coeff = float3(0.0f);
     float3 standard_trans_coeff = float3(0.0f);
+#if OPENPBR_PRUNE_THIN_FILM
+    if (TContext.enableTranslucency()) {
+        const float3 fresnel_for_transparent_part = openPBRFresnelRgb(
+            refl_trans_coeff.eta_t_over_eta_i_for_transparent_part, idoth, TContext.kEnableDispersion);
+        standard_refl_coeff +=
+            refl_trans_coeff.scale_for_reflection_for_transparent_part * fresnel_for_transparent_part;
+        standard_trans_coeff += refl_trans_coeff.transmission * (float3(1.0f) - fresnel_for_transparent_part);
+    }
+
+    standard_refl_coeff +=
+        refl_trans_coeff.scale_for_reflection_for_opaque_part *
+        openPBRFresnelRgb(refl_trans_coeff.eta_t_over_eta_i_for_opaque_part, idoth, TContext.kEnableDispersion);
+
+    if (TContext.enableMetallic())
+        standard_refl_coeff += refl_trans_coeff.metal_amount *
+                               openPBRMetalSchlickWithF82Tint(refl_trans_coeff.f0_for_metal,
+                                                              refl_trans_coeff.f82_tint_for_metal, idoth);
+
+    const float3 refl_coeff = standard_refl_coeff;
+    const float3 trans_coeff = standard_trans_coeff;
+#else
     float3 thin_film_refl_coeff = float3(0.0f);
     float3 thin_film_trans_coeff = float3(0.0f);
 
@@ -225,6 +288,7 @@ public OpenPBRAllCoefficients openPBRAllCoefficients<TContext : IOpenPBRContext>
 
     const float3 refl_coeff = lerp(standard_refl_coeff, thin_film_refl_coeff, thin_film_presence);
     const float3 trans_coeff = lerp(standard_trans_coeff, thin_film_trans_coeff, thin_film_presence);
+#endif
 
     // Currently, when thin wall is enabled, the thin wall reflection is calculated elsewhere and added here;
     // the tranmission is zeroed out in the thin-wall case using scale_for_reflection_for_transparent_part

@@ -62,22 +62,56 @@ public struct OpenPBRDirectLighting
     public uint activeMask;
 };
 
-public OpenPBRDirectLighting openPbrPrepareDirectComponents(
-    SceneOpenPBRPreparedClosure prepared, inout PathSurfaceLights lights, uint replacedMask)
+public OpenPBRDirectLighting openPbrPrepareDirectAndEnvComponents(
+    SceneOpenPBRPreparedClosure prepared,
+    inout PathSurfaceLights lights,
+    uint replacedMask,
+    ScenePathTracePush push,
+    inout uint seed,
+    out bool sampledEnvironment,
+    out EnvironmentLightSample envSample,
+    out float envBsdfPdf,
+    out OpenPBRDiffuseSpecular envComponents)
 {
     OpenPBRDirectLighting result = (OpenPBRDirectLighting)0;
     uint count = lights.count();
-    [unroll]
+    uint candidateMask = 0u;
     for (uint index = 0u; index < kOpenPBRPathDirectLightCount; ++index) {
         if (index >= count) { break; }
         SurfaceLightSample light = lights.sample(index);
         if (light.inverseSourcePdf <= 0.0) { continue; }
-        OpenPBRDiffuseSpecular weight = openPbrSelectComponents(prepared.evalProjectedComponents(light.direction), replacedMask);
-        float3 contribution = openPBRGetSumOfDiffuseSpecular(weight) * light.illuminance;
-        if (max(contribution.x, max(contribution.y, contribution.z)) <= 0.0) { continue; }
         result.samples[index].light = light;
-        result.samples[index].weight = weight;
-        result.activeMask |= 1u << index;
+        candidateMask |= 1u << index;
+    }
+    seed = lights.seed;
+    bool directLightingEnabled = !openPbrDebugFlag(push, kOpenPBRDebugDisableDirectLighting);
+    envSample = (EnvironmentLightSample)0;
+    sampledEnvironment = directLightingEnabled && sampleEnvironmentLight(push, seed, envSample);
+    envBsdfPdf = 0.0;
+    envComponents = openPBRMakeZeroDiffuseSpecular();
+    if (sampledEnvironment) {
+        candidateMask |= 1u << kOpenPBRPathDirectLightCount;
+        envBsdfPdf = prepared.pdf(envSample.direction);
+    }
+
+    // Evaluate all direct + environment NEE candidates through ONE non-unrolled
+    // call site so Slang emits a single copy of openPBREval instead of 4x inlined copies.
+    [loop]
+    for (uint slot = 0u; slot <= kOpenPBRPathDirectLightCount; ++slot) {
+        if ((candidateMask & (1u << slot)) == 0u) { continue; }
+        float3 direction = slot < kOpenPBRPathDirectLightCount
+            ? result.samples[slot].light.direction
+            : envSample.direction;
+        OpenPBRDiffuseSpecular weight = openPbrSelectComponents(
+            prepared.evalProjectedComponents(direction), replacedMask);
+        if (slot < kOpenPBRPathDirectLightCount) {
+            float3 contribution = openPBRGetSumOfDiffuseSpecular(weight) * result.samples[slot].light.illuminance;
+            if (max(contribution.x, max(contribution.y, contribution.z)) <= 0.0) { continue; }
+            result.samples[slot].weight = weight;
+            result.activeMask |= 1u << slot;
+        } else {
+            envComponents = weight;
+        }
     }
     return result;
 }

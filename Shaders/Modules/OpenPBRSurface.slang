@@ -49,11 +49,7 @@ using Metallic.SceneSurface;
 [ForceInline]
 public float4 sampleOpenPBRLut2D(int lutId, float2 uv)
 {
-#if SHARC_UPDATE
-    let resources = getSceneResourceParameters();
-#else
     let resources = getSceneResourceParameterField<SceneOpenPBRLUTResourceParameters>(kSceneOpenPBRLUTsOffset);
-#endif
     let texture = ResourceHandle<Texture2D<float4>>(
         resolveUniform(resources.openPBRLut2D.resource).Load<uint>(
             resources.openPBRLut2D.byteOffset + openPBRLut2DSlot(lutId) * sizeof(uint)));
@@ -63,11 +59,7 @@ public float4 sampleOpenPBRLut2D(int lutId, float2 uv)
 [ForceInline]
 public float4 sampleOpenPBRLut3D(int lutId, float3 uvw)
 {
-#if SHARC_UPDATE
-    let resources = getSceneResourceParameters();
-#else
     let resources = getSceneResourceParameterField<SceneOpenPBRLUTResourceParameters>(kSceneOpenPBRLUTsOffset);
-#endif
     let texture = ResourceHandle<Texture3D<float4>>(
         resolveUniform(resources.openPBRLut3D.resource).Load<uint>(
             resources.openPBRLut3D.byteOffset + openPBRLut3DSlot(lutId) * sizeof(uint)));

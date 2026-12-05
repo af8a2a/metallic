@@ -47,17 +47,18 @@ void writeDlssRrGuides(uint2 pixel, DLSSRRGuideData data, ScenePathTracePush pus
     gDlssDepth[pixel] = cameraHardwareDepth(data.linearDepth, push);
 }
 
-DLSSRRGuideData evaluateStandardDlssRrGuides(
+DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
     Ray ray,
     RayCone rayCone,
     float2 samplePixel,
     ScenePathTracePush push,
-    inout uint seed)
+    inout uint seed,
+    bool primaryFound,
+    HitInfo primaryHit)
 {
     DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
 
-    HitInfo hit;
-    if (!traceClosest(ray, push, hit)) {
+    if (!primaryFound) {
         data.motionVector = skyMotionVectorToPrevious(
             ray.direction,
             samplePixel,
@@ -65,7 +66,7 @@ DLSSRRGuideData evaluateStandardDlssRrGuides(
         return data;
     }
 
-    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, hit);
+    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, primaryHit);
 }
 
 #if METALLIC_TEXTURE_FEEDBACK_WAVE
@@ -100,16 +101,20 @@ void scenePathTraceGuidesMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
         float sampleSpecularHitDistance;
         Metallic.Atmosphere::AtmosphereSegment primaryAerial;
-        color += pathTrace(ray, rayCone, push, cache, seed, sampleSpecularHitDistance, primaryAerial);
+        bool primaryFound;
+        HitInfo primaryHit;
+        color += pathTrace(ray, rayCone, push, cache, seed, sampleSpecularHitDistance, primaryAerial, primaryFound, primaryHit);
 
         if (sampleIndex == 0u) {
             firstSampleSpecularHitDistance = sampleSpecularHitDistance;
-            guides = evaluateStandardDlssRrGuides(
+            guides = evaluateStandardDlssRrGuidesFromPrimaryHit(
                 ray,
                 rayCone,
                 float2(pixel) + float2(0.5, 0.5),
                 push,
-                seed);
+                seed,
+                primaryFound,
+                primaryHit);
             guides.specularHitDistance = firstSampleSpecularHitDistance;
         }
     }

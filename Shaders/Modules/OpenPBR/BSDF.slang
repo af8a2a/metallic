@@ -40,6 +40,19 @@ public struct OpenPBRVolumeDerivedProps
 //   - emission  Surface emission in nits (cd/m^2), attenuated by coat and fuzz.
 //
 // The remaining fields are internal state consumed by openpbr_eval(), openpbr_sample(), and openpbr_pdf().
+#ifdef METALLIC_CUSTOM_MATERIALS
+#if !METALLIC_CUSTOM_MATERIALS
+#define OPENPBR_PRUNE_UNUSED_LAYERS 1
+#define OPENPBR_BASE_LOBE(p) (p).base_lobe
+#else
+#define OPENPBR_PRUNE_UNUSED_LAYERS 0
+#define OPENPBR_BASE_LOBE(p) (p).fuzz_lobe.coating_lobe.base_lobe
+#endif
+#else
+#define OPENPBR_PRUNE_UNUSED_LAYERS 0
+#define OPENPBR_BASE_LOBE(p) (p).fuzz_lobe.coating_lobe.base_lobe
+#endif
+
 public struct OpenPBRPreparedBSDF
 {
     // Public outputs (for direct integrator use):
@@ -47,7 +60,11 @@ public struct OpenPBRPreparedBSDF
     public float3 emission;
 
     // Internal state (do not access directly; used by openpbr_eval(), openpbr_sample(), and openpbr_pdf()):
+#if OPENPBR_PRUNE_UNUSED_LAYERS
+    public OpenPBRAggregateLobe base_lobe;
+#else
     public OpenPBRFuzzLobe fuzz_lobe;
+#endif
     public float3 view_direction;
 };
 
@@ -573,6 +590,11 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
     // Apply dispersion to all of the relative IORs.
     // TODO: Apply dispersion to the original absolute IORs instead of to the derived relative IORs.
 
+#if OPENPBR_PRUNE_UNUSED_LAYERS
+    const float3 relative_ior_for_refraction_with_dispersion = float3(relative_ior_for_refraction);
+    const float3 relative_ior_for_trans_reflection_with_dispersion = float3(relative_ior_for_trans_reflection);
+    const float3 relative_ior_for_opaque_reflection_with_dispersion = float3(relative_ior_for_opaque_reflection);
+#else
     float dispersion; // will be set below if dispersion is enabled
 
     float3 relative_ior_for_refraction_with_dispersion;
@@ -613,6 +635,7 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
         relative_ior_for_trans_reflection_with_dispersion = float3(relative_ior_for_trans_reflection);
         relative_ior_for_opaque_reflection_with_dispersion = float3(relative_ior_for_opaque_reflection);
     }
+#endif
 
     // Now, do some necessary calculations and adjustments to weights and IORs.
 
@@ -641,6 +664,7 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
     //   mismatches between the reflection and the refraction (which is affected by dispersion) when hitting the surface from
     // the inside (in which case the front surface corresponds to the base surface which has dispersion).
     // TODO: Properly handle the interaction between coat, dispersion, and thin film.
+#if !OPENPBR_PRUNE_UNUSED_LAYERS
     float thin_film_exterior_ior;  // absolute IOR of medium above thin film - dispersion not supported
     float3 thin_film_interior_ior; // absolute IOR of medium below thin film - dispersion supported
     if (inside) {
@@ -663,6 +687,7 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
             }
         }
     }
+#endif
 
     // Next, set up the thin-wall lobes if applicable.
 
@@ -691,7 +716,7 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
 
     // Set up thin-wall specular-transmission lobe.
 
-    openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe.thin_wall_specular_trans_lobe, normal_ff,
+    openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared).thin_wall_specular_trans_lobe, normal_ff,
                           microfacet_distr, // TODO: Incorporate IOR so blur reduces as IOR approaches 1.
                           thin_wall_specular_transmission_albedo);
 
@@ -713,7 +738,7 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
 
     // Set up thin-wall diffuse-transmission lobe.
 
-    openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe.thin_wall_diffuse_trans_lobe, normal_ff,
+    openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared).thin_wall_diffuse_trans_lobe, normal_ff,
                           view_direction, thin_wall_subsurface_transmission_albedo,
                           resolved_inputs.base_diffuse_roughness, specular_alpha, relative_ior_for_opaque_reflection);
 
@@ -721,6 +746,14 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
 
     // Next, create a reflection/transmission coefficient.
 
+#if OPENPBR_PRUNE_UNUSED_LAYERS
+    const OpenPBRComprehensiveReflectionTransmissionCoefficient refl_trans_coeff =
+        OpenPBRComprehensiveReflectionTransmissionCoefficient(
+            relative_ior_for_trans_reflection_with_dispersion, relative_ior_for_opaque_reflection_with_dispersion,
+            thin_wall_aware_scale_for_trans_reflection, scale_for_opaque_reflection,
+            thin_wall_aware_tinted_trans_including_sss, weighted_base_color, resolved_inputs.specular_color,
+            darkened_metal, thin_wall_specular_reflection_albedo);
+#else
     const float thin_film_thickness_nm = resolved_inputs.thin_film_thickness * 1000.0f;
 
     const OpenPBRComprehensiveReflectionTransmissionCoefficient refl_trans_coeff =
@@ -731,10 +764,11 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
             darkened_metal, resolved_inputs.thin_film_weight, thin_film_thickness_nm, thin_film_exterior_ior,
             resolved_inputs.thin_film_ior, thin_film_interior_ior, rgb_wavelengths_nm,
             thin_wall_specular_reflection_albedo);
+#endif
 
     // Finally, create the actual specular lobe.
 
-    openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe.specular_lobe, normal_ff, microfacet_distr,
+    openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared).specular_lobe, normal_ff, microfacet_distr,
                           refl_trans_coeff, relative_ior_for_refraction_with_dispersion, path_throughput);
 
     // Add specular microfacet multiple scattering lobe(s) for the base dielectric and metal components.
@@ -742,33 +776,34 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
     // since these lobes depend on alpha to conserve energy but don't directly support anisotropy.
     // TODO: Avoid initializing and using these lobes if they don't contribute.
     if (TContext.enableTranslucency() && (TContext.kEnableSampling || trans_including_sss > 0.0f)) {
-        openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe.dielectric_mms_lobe, normal_ff,
+        openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared).dielectric_mms_lobe, normal_ff,
                               view_direction, specular_alpha, relative_ior_for_refraction, scale_for_trans_reflection,
                               tinted_trans_including_sss);
     } else if (TContext.enableTranslucency()) {
-        prepared.fuzz_lobe.coating_lobe.base_lobe.dielectric_mms_lobe = (OpenPBRDielectricMicrofacetMultipleScatteringLobe)0;
+        OPENPBR_BASE_LOBE(prepared).dielectric_mms_lobe = (OpenPBRDielectricMicrofacetMultipleScatteringLobe)0;
     }
     if (TContext.enableMetallic() && (TContext.kEnableSampling || darkened_metal > 0.0f)) {
         // Note that color is squared to account for the minimum of one additional absorption event (at the
         // secondary microfacet intersection) (although even more than one additional bounce may occur in reality).
         const float3 scale_for_metal_reflection = (darkened_metal > 0.0f) ? (openPBRSquare(metal_average_fresnel) * darkened_metal) : float3(0.0f);
-        openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe.metal_mms_lobe, normal_ff,
+        openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared).metal_mms_lobe, normal_ff,
                               view_direction, specular_alpha, scale_for_metal_reflection);
     } else if (TContext.enableMetallic()) {
-        prepared.fuzz_lobe.coating_lobe.base_lobe.metal_mms_lobe = (OpenPBRMetalMicrofacetMultipleScatteringLobe)0;
+        OPENPBR_BASE_LOBE(prepared).metal_mms_lobe = (OpenPBRMetalMicrofacetMultipleScatteringLobe)0;
     }
 
     // Create and add a diffuse lobe.
     const float3 diffuse_albedo = (opaque_dielectric > 0.0f) ? (weighted_base_color * opaque_dielectric) : float3(0.0f);
     const float3 thin_wall_aware_diffuse_albedo = diffuse_albedo + thin_wall_subsurface_reflection_albedo;
     // TODO: Avoid initializing and using this lobe if it doesn't contribute.
-    openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe.diffuse_lobe, normal_ff, view_direction,
+    openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared).diffuse_lobe, normal_ff, view_direction,
                           thin_wall_aware_diffuse_albedo, resolved_inputs.base_diffuse_roughness, specular_alpha,
                           relative_ior_for_opaque_reflection);
 
     // Finish setting up the aggregate lobe based on its constituent lobes.
-    openPBRInitializeLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe, view_direction, path_throughput);
+    openPBRInitializeLobe(context, OPENPBR_BASE_LOBE(prepared), view_direction, path_throughput);
 
+#if !OPENPBR_PRUNE_UNUSED_LAYERS
     if (TContext.kEnableSheenAndCoat) {
         // Add a coating layer if applicable.
         // The coating is assumed to be on the outside of the object; rays passing from the inside to
@@ -804,6 +839,7 @@ public void openPBRPrepareLobes<TContext : IOpenPBRContext>(TContext context, co
                               resolved_inputs.fuzz_roughness, resolved_inputs.fuzz_color,
                               inside ? 0.0f : resolved_inputs.fuzz_weight);
     }
+#endif
 }
 
 // Computes surface emission attenuated by the coat and fuzz layers, returning it as a vec3.
@@ -832,6 +868,7 @@ public float3 openPBRComputeEmission<TContext : IOpenPBRContext>(TContext contex
         return float3(0.0f);
 
     float3 result = resolved_inputs.emission_luminance * resolved_inputs.emission_color;
+#if !OPENPBR_PRUNE_UNUSED_LAYERS
     if (TContext.kEnableSheenAndCoat) {
         // Coat absorption is wavelength-dependent; scale by the vec3 coat transmittance.
         if (resolved_inputs.coat_weight > 0.0f)
@@ -841,6 +878,7 @@ public float3 openPBRComputeEmission<TContext : IOpenPBRContext>(TContext contex
         if (resolved_inputs.fuzz_weight > 0.0f)
             result *= float3(openPBRBaseLayerScaleIncoming(prepared.fuzz_lobe));
     }
+#endif
     return result;
 }
 
@@ -892,13 +930,18 @@ openPBRPrepareImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRRe
 //
 // BSDF values returned include cosine term.
 
+[noinline]
 public OpenPBRDiffuseSpecular openPBREvalImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRPreparedBSDF prepared,
                                                                    const float3 light_direction)
 {
+#if OPENPBR_PRUNE_UNUSED_LAYERS
+    return openPBRCalculateLobeValue(context, prepared.base_lobe, prepared.view_direction, light_direction);
+#else
     return TContext.kEnableSheenAndCoat
                ? openPBRCalculateLobeValue(context, prepared.fuzz_lobe, prepared.view_direction, light_direction)
                : openPBRCalculateLobeValue(context, prepared.fuzz_lobe.coating_lobe.base_lobe, prepared.view_direction,
                                            light_direction);
+#endif
 }
 
 // The returned weight includes the cosine term; specifically it is the BSDF value
@@ -910,17 +953,23 @@ public OpenPBRDiffuseSpecular openPBREvalImpl<TContext : IOpenPBRContext>(TConte
 //   - pdf == 0: No valid sample; output parameters are undefined
 //   - pdf is never negative
 
+[noinline]
 public void openPBRSampleImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRPreparedBSDF prepared,
                                                    const float3 rand, out float3 light_direction,
                                                    out OpenPBRDiffuseSpecular weight, out float pdf,
                                                    out uint sampled_type)
 {
     const bool valid_sample =
+#if OPENPBR_PRUNE_UNUSED_LAYERS
+        openPBRSampleLobe(context, prepared.base_lobe, rand, prepared.view_direction, light_direction, weight,
+                          pdf, sampled_type);
+#else
         TContext.kEnableSheenAndCoat
             ? openPBRSampleLobe(context, prepared.fuzz_lobe, rand, prepared.view_direction, light_direction, weight,
                                 pdf, sampled_type)
             : openPBRSampleLobe(context, prepared.fuzz_lobe.coating_lobe.base_lobe, rand, prepared.view_direction,
                                 light_direction, weight, pdf, sampled_type);
+#endif
 
     if (!valid_sample) {
         // The caller uses the pdf to determine whether the sample is valid,
@@ -929,13 +978,23 @@ public void openPBRSampleImpl<TContext : IOpenPBRContext>(TContext context, cons
     }
 }
 
+public float3 openPBRPreparedSpecularEta(const OpenPBRPreparedBSDF prepared)
+{
+    return OPENPBR_BASE_LOBE(prepared).specular_lobe.eta_t_over_eta_i;
+}
+
+[noinline]
 public float openPBRPdfImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRPreparedBSDF prepared,
                                                  const float3 light_direction)
 {
+#if OPENPBR_PRUNE_UNUSED_LAYERS
+    return openPBRCalculateLobePdf(context, prepared.base_lobe, prepared.view_direction, light_direction);
+#else
     return TContext.kEnableSheenAndCoat
                ? openPBRCalculateLobePdf(context, prepared.fuzz_lobe, prepared.view_direction, light_direction)
                : openPBRCalculateLobePdf(context, prepared.fuzz_lobe.coating_lobe.base_lobe, prepared.view_direction,
                                          light_direction);
+#endif
 }
 
 // Computes the probability and color weight for a biased straight-through shadow ray.

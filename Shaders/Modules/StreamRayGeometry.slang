@@ -119,6 +119,7 @@ public float2 streamRayTexcoord(uint clusterId, uint triangle, float2 bary,
     return uv[0] * weights.x + uv[1] * weights.y + uv[2] * weights.z;
 }
 
+[noinline]
 public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, float2 bary,
     Ray ray, float t, float bitangentFlip, out HitInfo hit, bool shadowOnly = false,
     uint clusterStride = METALLIC_STREAM_CLAS_CLUSTER_STRIDE, bool committedHit = false)

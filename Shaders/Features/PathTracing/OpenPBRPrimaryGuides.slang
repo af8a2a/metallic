@@ -12,6 +12,9 @@ using Metallic.ScenePath;
 using Metallic.OpenPBRPathTracing;
 using Metallic.OpenPBRPrimaryHit;
 
+#if METALLIC_TEXTURE_FEEDBACK_WAVE
+[MaximallyReconverges]
+#endif
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void openPbrPrimaryGuidesMain(uint3 id : SV_DispatchThreadID)

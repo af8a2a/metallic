@@ -119,7 +119,7 @@ public struct OpenPBRClosure<TContext : IOpenPBRContext> : ISurfaceClosure
         // Use the exact clamped, specular-weight-adjusted refraction IOR from
         // preparation. Dispersion is disabled by this production program.
         result.transmissionEta = inputs.geometry_thin_walled ? 1.0
-            : 1.0 / result.bsdf.fuzz_lobe.coating_lobe.base_lobe.specular_lobe.eta_t_over_eta_i.r;
+            : 1.0 / openPBRPreparedSpecularEta(result.bsdf).r;
         return result;
     }
 

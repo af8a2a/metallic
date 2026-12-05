@@ -237,15 +237,9 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
         // The environment proposal and ordinary secondary BSDF miss exclude
         // celestial disks, so their separate finite NEE estimator has weight one.
         // Local delta sources retain their source-selection PDF.
-        directLighting = openPbrPrepareDirectComponents(prepared, lights, replacedMask);
-        seed = lights.seed;
-        bool directLightingEnabled = !openPbrDebugFlag(push, kOpenPBRDebugDisableDirectLighting);
-        sampledEnvironment = directLightingEnabled && sampleEnvironmentLight(push, seed, lightSample);
-        if (sampledEnvironment) {
-            lightBsdfPdf = prepared.pdf(lightSample.direction);
-            lightComponents = openPbrSelectComponents(
-                prepared.evalProjectedComponents(lightSample.direction), replacedMask);
-        }
+        directLighting = openPbrPrepareDirectAndEnvComponents(
+            prepared, lights, replacedMask, push, seed,
+            sampledEnvironment, lightSample, lightBsdfPdf, lightComponents);
         // Visibility consumes no path RNG. Finish the continuation after all
         // light proposals, before any shadow traversal, for every cache policy.
         // The primary diagnostic returns without continuation random numbers.

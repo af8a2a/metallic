@@ -180,7 +180,9 @@ public float3 pathTrace(
     inout PathTraceCacheContext cache,
     inout uint seed,
     out float specularHitDistance,
-    out Metallic.Atmosphere::AtmosphereSegment primaryAerial)
+    out Metallic.Atmosphere::AtmosphereSegment primaryAerial,
+    out bool primaryFound,
+    out HitInfo primaryHit)
 {
     float3 radiance = float3(0.0, 0.0, 0.0);
     float3 throughput = float3(1.0, 1.0, 1.0);
@@ -193,6 +195,8 @@ public float3 pathTrace(
     float3 primaryEndpoint = float3(0.0);
     float3 primaryOrigin = ray.origin;
     bool primarySurface = false;
+    primaryFound = false;
+    primaryHit = (HitInfo)0;
     primaryAerial.transmittance = float3(1.0);
     primaryAerial.radiance = float3(0.0);
 
@@ -221,7 +225,12 @@ public float3 pathTrace(
             specularHitDistance = hit.t;
             captureSpecularHitDistance = false;
         }
-        if (depth == 0u) { primaryEndpoint = hit.position; primarySurface = true; }
+        if (depth == 0u) {
+            primaryEndpoint = hit.position;
+            primarySurface = true;
+            primaryFound = true;
+            primaryHit = hit;
+        }
 
 #if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
         // SHaRC accumulates each path segment independently: drop the signal
@@ -668,17 +677,18 @@ void writeDlssRrGuides(uint2 pixel, DLSSRRGuideData data, ScenePathTracePush pus
     gDlssDepth[pixel] = cameraHardwareDepth(data.linearDepth, push);
 }
 
-DLSSRRGuideData evaluateStandardDlssRrGuides(
+DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
     Ray ray,
     RayCone rayCone,
     float2 samplePixel,
     ScenePathTracePush push,
-    inout uint seed)
+    inout uint seed,
+    bool primaryFound,
+    HitInfo primaryHit)
 {
     DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
 
-    HitInfo hit;
-    if (!traceClosest(ray, push, hit)) {
+    if (!primaryFound) {
         data.motionVector = skyMotionVectorToPrevious(
             ray.direction,
             samplePixel,
@@ -686,7 +696,7 @@ DLSSRRGuideData evaluateStandardDlssRrGuides(
         return data;
     }
 
-    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, hit);
+    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, primaryHit);
 }
 
 #endif
@@ -764,17 +774,21 @@ public void dispatchScenePathTrace(uint3 dispatchThreadId)
         RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
         float ignoredSpecularHitDistance;
         Metallic.Atmosphere::AtmosphereSegment primaryAerial;
-        color += pathTrace(ray, rayCone, push, cache, seed, ignoredSpecularHitDistance, primaryAerial);
+        bool primaryFound;
+        HitInfo primaryHit;
+        color += pathTrace(ray, rayCone, push, cache, seed, ignoredSpecularHitDistance, primaryAerial, primaryFound, primaryHit);
 #if METALLIC_STANDARD_PT_GUIDE_SPECIALIZATION
         if (kStandardPathGuideEnabled) {
         if (sampleIndex == 0u) {
             firstSampleSpecularHitDistance = ignoredSpecularHitDistance;
-            guides = evaluateStandardDlssRrGuides(
+            guides = evaluateStandardDlssRrGuidesFromPrimaryHit(
                 ray,
                 rayCone,
                 float2(pixel) + float2(0.5, 0.5),
                 push,
-                seed);
+                seed,
+                primaryFound,
+                primaryHit);
             guides.specularHitDistance = firstSampleSpecularHitDistance;
         }
         }

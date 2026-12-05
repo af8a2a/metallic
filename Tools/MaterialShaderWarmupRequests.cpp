@@ -69,13 +69,10 @@ std::vector<render::ShaderRequest> materialShaderWarmupRequests(
         }
     };
     const auto add = [&](ShaderRequest request) {
-        addSource(request);
-        if (isDeferredShaderRequest(request)) {
-            // Cover both the default trusted inline root and explicit legacy graphs,
-            // including custom closure sources with MATERIAL_PROGRAM_ID.
+        if (isDeferredShaderRequest(request) || isPathTraceShaderRequest(request)) {
             applyPathTraceShaderPolicy(request, {.trustedSceneParameters = true});
-            addSource(std::move(request));
         }
+        addSource(std::move(request));
     };
     for (const auto& [catalogPath, prefix] : {
             std::pair{"build/MaterialValidation/PainterLookDev/Catalog.json", "painter-"},
@@ -134,33 +131,29 @@ std::vector<render::ShaderRequest> materialShaderWarmupRequests(
                 if (type != "ScenePathTracePass" && type != "VisibilityBufferDeferredPass") { continue; }
                 const auto properties = node.value("properties", nlohmann::json::object());
                 const bool deferred = type == "VisibilityBufferDeferredPass";
-                const bool guides = properties.value("exportUpscalerGuides", false);
+                const bool guides = deferred ? properties.value("exportUpscalerGuides", false)
+                    : properties.value("exportDenoiserGuides", false);
                 const bool binned = deferred && properties.value("materialBinning", true) && properties.value("programBinning", true);
                 const auto program = deferred ? (binned ? SceneShaderProgram::DeferredBinned : SceneShaderProgram::Deferred)
                     : properties.value("bsdf", "standard") == "openpbr"
                     ? (guides ? SceneShaderProgram::OpenPBRPathTraceGuides : SceneShaderProgram::OpenPBRPathTrace)
                     : (guides ? SceneShaderProgram::PathTraceGuides : SceneShaderProgram::PathTrace);
-                {
-                    for (bool view : {false, true}) {
-                        if (!deferred && view) { continue; }
-                        SceneShaderOptions options{.customMaterials = customMaterials, .globalView = view,
-                            .hasRTXCR = !rtxcrInclude.empty(),
-                            .deferredFloat16 = properties.value("halfPrecision", true), .upscalerGuides = guides,
-                            .materialInclude = include.string(), .rtxcrInclude = rtxcrInclude,
-                            .customCoverage = customCoverage, .coverageInclude = coverageInclude.string()};
-                        if (!binned) { add(makeSceneShaderRequest(program, options)); continue; }
-                        for (int index = 0; index < 5; ++index) {
-                            const auto value = std::to_string(index);
-                            const SlangMacroDefine define{"MATERIAL_CLASS", value.c_str()};
-                            add(makeSceneShaderRequest(program, options, {&define, 1}));
-                        }
-                        for (const auto& manifest : set->manifests()) {
-                            if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
-                            const auto id = std::to_string(manifest.programId);
-                            const SlangMacroDefine defines[] = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", id.c_str()}};
-                            add(makeSceneShaderRequest(program, options, defines));
-                        }
-                    }
+                SceneShaderOptions options{.customMaterials = customMaterials,
+                    .hasRTXCR = !rtxcrInclude.empty(),
+                    .deferredFloat16 = properties.value("halfPrecision", true), .upscalerGuides = guides,
+                    .materialInclude = include.string(), .rtxcrInclude = rtxcrInclude,
+                    .customCoverage = customCoverage, .coverageInclude = coverageInclude.string()};
+                if (!binned) { add(makeSceneShaderRequest(program, options)); continue; }
+                for (int index = 0; index < 5; ++index) {
+                    const auto value = std::to_string(index);
+                    const SlangMacroDefine define{"MATERIAL_CLASS", value.c_str()};
+                    add(makeSceneShaderRequest(program, options, {&define, 1}));
+                }
+                for (const auto& manifest : set->manifests()) {
+                    if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
+                    const auto id = std::to_string(manifest.programId);
+                    const SlangMacroDefine defines[] = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", id.c_str()}};
+                    add(makeSceneShaderRequest(program, options, defines));
                 }
             }
         }

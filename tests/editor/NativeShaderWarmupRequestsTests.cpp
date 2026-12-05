@@ -196,10 +196,12 @@ TEST(NativeShaderWarmupRequests, CompletePathTracePoliciesOwnRuntimeLayoutsAndSp
                         EXPECT_EQ(variant.userPushDataSize, inlineRoot ? 24u : 12u);
                         EXPECT_EQ(std::count(variants.begin(), variants.end(), variant), 1);
                     }
-                    // Standard Guides SHARC policies are not default runtime
-                    // requests; all other permutations belong to the catalog.
-                    if (program != SceneShaderProgram::PathTraceGuides || defines.empty()) {
+                    // Warmup catalog covers the active trusted inline transport;
+                    // legacy DescriptorBuffer opt-out remains supported on demand.
+                    if (inlineRoot && (program != SceneShaderProgram::PathTraceGuides || defines.empty())) {
                         EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 1);
+                    } else if (!inlineRoot) {
+                        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 0);
                     }
                 }
             }
@@ -224,9 +226,9 @@ TEST(NativeShaderWarmupRequests, DeferredRootsPreserveRuntimeLayoutsAndSpecializ
                         {.inlineComputeRoot = inlineRoot, .trustedSceneParameters = inlineRoot});
                     const auto original = request;
                     if (!customMaterials) {
-                        // Warm both the complete default source and explicit
-                        // legacy opt-out, without duplicating either source key.
-                        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 1);
+                        // Warm only the active trusted inline default source;
+                        // legacy DescriptorBuffer opt-out remains supported on demand.
+                        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), inlineRoot ? 1 : 0);
                     }
                     const auto variants = nativeComputeWarmupVariants(request);
                     SCOPED_TRACE(request.module + "." + request.entry);

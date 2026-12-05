@@ -386,7 +386,21 @@ public float3 environmentRadiance<TShadow : Metallic.Atmosphere::IAtmosphereLigh
 
 public float3 environmentRadiance(float3 direction, ScenePathTracePush push, bool primaryMiss, float3 primaryWorldOrigin)
 {
-    return environmentRadiance(direction, push, primaryMiss, primaryWorldOrigin, Metallic.Atmosphere::UnshadowedAtmosphere());
+    if (push.environmentMode == kEnvironmentModeDisabled) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    if (primaryMiss) {
+        if (push.environmentVisible == 0u) {
+            return float3(0.0, 0.0, 0.0);
+        }
+        let physicalResources = getSceneEnvironmentResources();
+        if (physicalEnvironmentEnabled(physicalResources)) {
+            return physicalVisibleEnvironment(physicalResources, direction, primaryWorldOrigin,
+                (push.deferredSettings & kSceneDeferredIndependentViewClouds) == 0u) * max(push.environmentIntensity, 0.0);
+        }
+    }
+
+    return environmentIndirectRadiance(direction, push);
 }
 
 public float3 environmentRadiance(float3 direction, ScenePathTracePush push, bool primaryMiss)

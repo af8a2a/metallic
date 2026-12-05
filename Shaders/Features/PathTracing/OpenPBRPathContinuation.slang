@@ -7,6 +7,9 @@ import OpenPBRPathTracing;
 #error Primary continuation requires the split single-sample guide request.
 #endif
 
+#if METALLIC_TEXTURE_FEEDBACK_WAVE
+[MaximallyReconverges]
+#endif
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void openPbrPathContinuationMain(uint3 id : SV_DispatchThreadID)

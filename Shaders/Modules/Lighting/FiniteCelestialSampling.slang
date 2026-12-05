@@ -58,23 +58,26 @@ public PunctualLightSample samplePhysicalCelestialDisk(GPUAtmosphereParameters a
     return result;
 }
 
+[noinline]
+PunctualLightSample samplePhysicalCelestialDiskHandle(GPUAtmosphereParameters atmosphere,
+    ResourceHandle<Texture2D<float4>> transmittance, uint slot, float3 positionKm, float2 uniform)
+{
+    return samplePhysicalCelestialDisk(atmosphere, resolveUniform(transmittance), slot, positionKm, uniform);
+}
+
 public PunctualLightSample samplePathCelestialLightAtPosition(StructuredBuffer<GPUCelestialLight> lights,
     uint slot, float3 worldPosition, inout uint seed)
 {
     let result = sampleCelestialLight(lights, slot);
     if (!any(result.illuminance > 0.0)) { return result; }
-#if SHARC_UPDATE
-    let resources = getSceneResourceParameters().environment;
-#else
     let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
-#endif
     GPUAtmosphereParameters atmosphere;
     if (resources.transmittance.index == 0xffffffffu || !loadPhysicalAtmosphere(resources, atmosphere)) {
         // HDRI compatibility retains both the authored delta source and RNG.
         return sampleCelestialLightAtPosition(lights, slot, worldPosition);
     }
     float2 uniform = float2(punctualSamplingRandom(seed), punctualSamplingRandom(seed));
-    return samplePhysicalCelestialDisk(atmosphere, resolveUniform(resources.transmittance), slot,
+    return samplePhysicalCelestialDiskHandle(atmosphere, resources.transmittance, slot,
         Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, worldPosition), uniform);
 }
 

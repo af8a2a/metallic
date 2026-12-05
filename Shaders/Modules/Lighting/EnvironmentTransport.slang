@@ -156,9 +156,50 @@ public float3 physicalVisibleEnvironment<TShadow : Metallic.Atmosphere::IAtmosph
         resolveUniform(resources.transmittance), direction, true);
 }
 
-public float3 physicalVisibleEnvironment(EnvironmentResourceParameters resources, float3 direction, float3 primaryWorldOrigin)
+[noinline]
+Metallic.Atmosphere::SpectralSegment integrateUnshadowedEnvironmentHandles(
+    GPUAtmosphereParameters atmosphere,
+    ResourceHandle<Texture2D<float4>> transmittance,
+    ResourceHandle<Texture2D<float4>> multiScattering,
+    float3 positionKm,
+    float3 direction,
+    float distanceKm,
+    bool groundBounce,
+    bool includeViewCloudMedium)
 {
-    return physicalVisibleEnvironment(resources, direction, primaryWorldOrigin, Metallic.Atmosphere::UnshadowedAtmosphere());
+    return Metallic.Atmosphere::integrateEnvironment(
+        atmosphere,
+        resolveUniform(transmittance),
+        resolveUniform(multiScattering),
+        positionKm,
+        direction,
+        distanceKm,
+        groundBounce,
+        Metallic.Atmosphere::UnshadowedAtmosphere(),
+        0.0,
+        includeViewCloudMedium);
+}
+
+[noinline]
+public float3 physicalVisibleEnvironment(EnvironmentResourceParameters resources, float3 direction, float3 primaryWorldOrigin,
+    bool includeViewCloudMedium = true)
+{
+    GPUAtmosphereParameters atmosphere;
+    if (resources.skyView.index == 0xffffffffu || resources.transmittance.index == 0xffffffffu ||
+        !loadPhysicalAtmosphere(resources, atmosphere)) { return float3(0.0); }
+    GPUAtmosphereParameters diskAtmosphere = atmosphere;
+    if (!includeViewCloudMedium) { diskAtmosphere.cloudOptics.w = 0.0; }
+    if (any(primaryWorldOrigin != atmosphere.observerWorldTop.xyz)) {
+        if (resources.multiScattering.index == 0xffffffffu) { return float3(0.0); }
+        float3 positionKm = Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, primaryWorldOrigin);
+        let integrated = integrateUnshadowedEnvironmentHandles(
+            atmosphere, resources.transmittance, resources.multiScattering,
+            positionKm, direction, 1e9, true, includeViewCloudMedium);
+        return max(Metallic.Atmosphere::spectralToWorking(integrated.radiance), 0.0) +
+            Metallic.Atmosphere::visibleSourceDisks(diskAtmosphere, resolveUniform(resources.transmittance), positionKm, direction);
+    }
+    return Metallic.Atmosphere::visibleSky(diskAtmosphere, resolveUniform(resources.skyView),
+        resolveUniform(resources.transmittance), direction, true);
 }
 
 public bool physicalEnvironmentEnabled(EnvironmentResourceParameters resources)
@@ -255,19 +296,50 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
         worldEndpoint, primaryWorldOrigin, shadow, includeViewCloudMedium);
 }
 
+[noinline]
 public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment(EnvironmentResourceParameters resources,
     float3 worldEndpoint, float3 primaryWorldOrigin)
 {
-    return physicalAerialSegment(resources, worldEndpoint, primaryWorldOrigin, Metallic.Atmosphere::UnshadowedAtmosphere());
+    Metallic.Atmosphere::AtmosphereSegment result;
+    result.radiance = float3(0.0);
+    result.transmittance = float3(1.0);
+    if (resources.atmosphereParameters.index == 0xffffffffu) { return result; }
+    let atmosBuffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
+    uint atmosCount, atmosStride;
+    atmosBuffer.GetDimensions(atmosCount, atmosStride);
+    if (atmosCount == 0u) { return result; }
+    float4 settings = atmosBuffer[0].settings;
+    if (settings.y <= 0.5) { return result; }
+    float4 observerWorldTop = atmosBuffer[0].observerWorldTop;
+    float3 deltaKm = (worldEndpoint - primaryWorldOrigin) * 0.001;
+    float distanceKm = length(deltaKm);
+    if (distanceKm < 1e-7 || distanceKm <= settings.z) { return result; }
+    float4 observerPlanetBottom = atmosBuffer[0].observerPlanetBottom;
+    bool differentOrigin = any(primaryWorldOrigin != observerWorldTop.xyz);
+    if ((differentOrigin || distanceKm > settings.x) && resources.transmittance.index != 0xffffffffu &&
+        resources.multiScattering.index != 0xffffffffu) {
+        GPUAtmosphereParameters atmosphere = atmosBuffer[0];
+        float3 direction = deltaKm / distanceKm;
+        float3 rayStartKm = Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, primaryWorldOrigin) + settings.z * direction;
+        let integrated = integrateUnshadowedEnvironmentHandles(
+            atmosphere, resources.transmittance, resources.multiScattering,
+            rayStartKm, direction, max(distanceKm - settings.z, 0.0), false, true);
+        result.radiance = Metallic.Atmosphere::spectralToWorking(integrated.radiance);
+        result.transmittance = Metallic.Atmosphere::spectralTransmittanceToWorking(integrated.transmittance);
+        return result;
+    }
+    if (resources.aerialPerspective.index == 0xffffffffu) { return result; }
+    let buffer = resolveBuffer<StructuredBuffer<float4>>(resources.aerialPerspective);
+    uint count, stride;
+    buffer.GetDimensions(count, stride);
+    if (count < 32u * 32u * 32u * 2u) { return result; }
+    BufferSpan<float4> span = {resources.aerialPerspective, 0u, count};
+    return Metallic.Atmosphere::aerialPerspective(observerPlanetBottom, observerWorldTop, settings, span, worldEndpoint);
 }
 
 public float3 applyPrimaryAerialPerspective(float3 radiance, float3 worldEndpoint, float3 primaryWorldOrigin)
 {
-#if SHARC_UPDATE
-    let resources = getSceneResourceParameters().environment;
-#else
     let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
-#endif
     let segment = physicalAerialSegment(resources, worldEndpoint, primaryWorldOrigin);
     return segment.transmittance * radiance + segment.radiance;
 }
