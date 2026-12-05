@@ -397,7 +397,7 @@ private:
     struct Cache;
     struct ResourcePool;
     std::shared_ptr<ResourcePool> pool_;
-    std::array<std::shared_ptr<Programs>, 2> programsByPackedCoarseRaster_;
+    std::shared_ptr<Programs> programs_;
     std::shared_ptr<State> state_;
     std::shared_ptr<Cache> cache_;
     std::shared_ptr<Cache> pending_;

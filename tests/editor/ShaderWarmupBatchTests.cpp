@@ -757,8 +757,14 @@ TEST(ShaderWarmupBatch, NamespaceEnumerationPreservesHiddenUnicodeAndEmptyDirect
         }
         ASSERT_TRUE(snapshot);
         deliver(*snapshot, source / "Root.slang");
+        // Delivered bytes alone do not list unrelated names. Enumeration makes
+        // the answer depend on every captured name, so the root becomes complete.
+        ASSERT_TRUE(snapshot->sourceProof(0x7103).roots.front().entries.empty());
+        const auto callback = +[](SlangPathType, const char*, void*) {};
+        ASSERT_TRUE(SLANG_SUCCEEDED(snapshot->enumeratePathContents(pathText(source).c_str(), callback, nullptr)));
         const auto proof = snapshot->sourceProof(0x7103);
         ASSERT_EQ(proof.roots.size(), 1u);
+        EXPECT_TRUE(proof.roots.front().complete);
         const auto& entries = proof.roots.front().entries;
         EXPECT_EQ(entries.size(), recursive ? 5u : 3u);
         const auto expectEntry = [&](const fs::path& relative, ShaderNamespaceEntryKind kind) {
@@ -776,6 +782,80 @@ TEST(ShaderWarmupBatch, NamespaceEnumerationPreservesHiddenUnicodeAndEmptyDirect
             expectEntry(nested / "empty", ShaderNamespaceEntryKind::Directory);
         }
     }
+#endif
+}
+
+TEST(ShaderWarmupBatch, CachedProofIgnoresUnrelatedNamesButRejectsObservedChanges)
+{
+#ifndef _WIN32
+    GTEST_SKIP() << "Windows snapshot proof fixture";
+#else
+    WarmupDirectory directory;
+    const auto source = directory.path / "source";
+    const auto input = source / "A.slang", probed = source / "Probed", shadow = source / "Shadow.h";
+    writeText(input, "module A;\n");
+    fs::create_directories(probed);
+    const Json graph{{"mappings", Json::array({{{"logical", pathText(source)}, {"physical", pathText(source)}}})}};
+    constexpr uint64_t producer = 0x7103;
+    slang_shader_cache::Bytes cache;
+    {
+        SlangSnapshotFileSystem snapshot(graph, 1);
+        deliver(snapshot, input);
+        SlangPathType type;
+        ASSERT_TRUE(SLANG_SUCCEEDED(snapshot.getPathType(pathText(probed).c_str(), &type)));
+        ASSERT_TRUE(SLANG_FAILED(snapshot.getPathType(pathText(shadow).c_str(), &type)));
+        const auto proof = snapshot.sourceProof(producer);
+        ASSERT_EQ(proof.roots.size(), 1u);
+        EXPECT_FALSE(proof.roots.front().complete);
+        ASSERT_EQ(proof.roots.front().entries.size(), 1u);
+        EXPECT_EQ(proof.roots.front().entries.front().relativePath, "Probed");
+        EXPECT_EQ(proof.roots.front().entries.front().kind, ShaderNamespaceEntryKind::Directory);
+        cache = slang_shader_cache::encode(0xa, proof, kMinimalCode);
+    }
+    const auto accepts = [&](size_t epoch) {
+        SlangSnapshotFileSystem snapshot(graph, epoch);
+        std::string log; slang_shader_cache::CachedPayload decoded;
+        const bool accepted = snapshot.decodeAndAcceptCache(cache, 0xa, producer, decoded, log);
+        if (accepted) { EXPECT_EQ(snapshot.sourceProof(producer).roots.front().entries.size(), 1u); }
+        return accepted;
+    };
+    EXPECT_TRUE(accepts(2));
+    // Unrelated additions below the root, including new directories, keep the hit.
+    writeText(source / "Unrelated.cpp", "int unrelated;\n");
+    fs::create_directories(source / "NewDirectory");
+    writeText(source / "NewDirectory" / "Other.h", "#define OTHER 1\n");
+    EXPECT_TRUE(accepts(3));
+    // A positively observed name that disappears or changes kind rejects it.
+    fs::remove(probed);
+    EXPECT_FALSE(accepts(4));
+    writeText(probed, "now a file\n");
+    EXPECT_FALSE(accepts(5));
+    fs::remove(probed);
+    fs::create_directories(probed);
+    EXPECT_TRUE(accepts(6));
+    // A recorded miss that now resolves rejects it.
+    writeText(shadow, "#define SHADOW 1\n");
+    EXPECT_FALSE(accepts(7));
+
+    // Enumeration answers depend on every name: additions reject that proof.
+    slang_shader_cache::Bytes enumerated;
+    {
+        SlangSnapshotFileSystem snapshot(graph, 8);
+        deliver(snapshot, input);
+        const auto callback = +[](SlangPathType, const char*, void*) {};
+        ASSERT_TRUE(SLANG_SUCCEEDED(snapshot.enumeratePathContents(pathText(probed).c_str(), callback, nullptr)));
+        const auto proof = snapshot.sourceProof(producer);
+        ASSERT_TRUE(proof.roots.front().complete);
+        enumerated = slang_shader_cache::encode(0xb, proof, kMinimalCode);
+    }
+    const auto acceptsEnumerated = [&](size_t epoch) {
+        SlangSnapshotFileSystem snapshot(graph, epoch);
+        std::string log; slang_shader_cache::CachedPayload decoded;
+        return snapshot.decodeAndAcceptCache(enumerated, 0xb, producer, decoded, log);
+    };
+    EXPECT_TRUE(acceptsEnumerated(9));
+    writeText(source / "AddedAfterEnumeration.h", "#define ADDED 1\n");
+    EXPECT_FALSE(acceptsEnumerated(10));
 #endif
 }
 

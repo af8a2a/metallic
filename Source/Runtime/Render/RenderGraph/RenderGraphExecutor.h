@@ -236,6 +236,7 @@ public:
     void setEnvironment(EnvironmentSettings environment);
     bool setLighting(scene::LightingSettings lighting);
     bool setWorldEnvironment(environment::WorldEnvironment environment);
+    Device* device() const;
     RenderSubsystemHost* subsystemHost();
     const RenderSubsystemHost* subsystemHost() const;
     const std::vector<uint32_t>& pixels() const;

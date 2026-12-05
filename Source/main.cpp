@@ -316,5 +316,5 @@ int main(int argc, char** argv)
         nsightShaderDebug,
         debugControl, false, warmupOptions.skip, metallic::render::LookDevRenderPath::Comparison,
         resourceInspectorSmokeOutput.empty() ? nullptr : resourceInspectorSmokeOutput.c_str(),
-        gizmoSmokeTest);
+        gizmoSmokeTest, warmupOptions.skipSample);
 }

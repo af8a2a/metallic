@@ -24,6 +24,7 @@ inline constexpr bool isGPUDrivenSceneSample(std::string_view id)
 }
 inline constexpr const char* kGPUDrivenVisibilitySampleId = "gpu-driven-visibility-buffer";
 inline constexpr const char* kVSMSponzaSampleId = "virtual-shadow-map-sponza";
+inline constexpr std::string_view kPCGWorldSampleId = "gpu-driven-ancient-rift-valley-4x4-daylight";
 
 struct RenderSampleEnvironmentDesc {
     bool enabled = true;

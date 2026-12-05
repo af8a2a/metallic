@@ -67,8 +67,9 @@ function(metallic_prepare_shader_compiler_identity)
     add_library(MetallicShaderCompilerShared INTERFACE)
     target_link_libraries(MetallicShaderCompilerShared INTERFACE
         MetallicShaderWarmupCore MetallicShaderCompilerBuildIdentity)
-    # Core never links Identity: the provider is generated from the completed
-    # Core archive, excluding its own output and every host main/PDB.
+    # Codegen never links Identity: the provider is generated from the completed
+    # codegen archive, excluding its own output, the warmup/registry glue in
+    # MetallicShaderWarmupCore, and every host main/PDB.
     # Imported SDK targets are local to Source/. Resolve their graph in that
     # scope instead of promoting third-party targets to the global namespace.
     cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL metallic_finalize_shader_compiler_identity)
@@ -97,7 +98,7 @@ function(metallic_finalize_shader_compiler_identity_risks)
     set(_risk_content "set(identity_global_link [==[${CMAKE_EXE_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS_DEBUG};${CMAKE_EXE_LINKER_FLAGS_RELEASE};${CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO};${CMAKE_EXE_LINKER_FLAGS_MINSIZEREL};${CMAKE_SHARED_LINKER_FLAGS}]==])\nset(identity_global_ipo [==[${CMAKE_INTERPROCEDURAL_OPTIMIZATION};${CMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG};${CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE};${CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO};${CMAKE_INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL}]==])\n")
     string(APPEND _risk_content "${_target_content}include([==[${_directory}/BackendRisks.cmake]==])\n")
     file(GENERATE OUTPUT "${_directory}/LinkRisks.cmake" CONTENT "${_risk_content}"
-        CONDITION "$<COMPILE_LANGUAGE:CXX>" TARGET MetallicShaderWarmupCore)
+        CONDITION "$<COMPILE_LANGUAGE:CXX>" TARGET MetallicShaderCodegen)
 endfunction()
 
 function(metallic_finalize_shader_compiler_identity)
@@ -110,7 +111,7 @@ function(metallic_finalize_shader_compiler_identity)
     set(_backend_files)
     set(_backend_targets)
     set(_backend_complete TRUE)
-    get_target_property(_roots MetallicShaderWarmupCore METALLIC_SHADER_IDENTITY_BACKEND_TARGETS)
+    get_target_property(_roots MetallicShaderCodegen METALLIC_SHADER_IDENTITY_BACKEND_TARGETS)
     foreach(_target IN LISTS _roots)
         _metallic_shader_identity_link_inputs("${_target}" _visited _backend_files _backend_targets _backend_complete)
     endforeach()
@@ -138,21 +139,21 @@ function(metallic_finalize_shader_compiler_identity)
     endforeach()
     list(REMOVE_DUPLICATES _tools)
     file(GENERATE OUTPUT "${_inputs}" CONTENT
-"set(identity_files [==[$<TARGET_FILE:MetallicShaderWarmupCore>;${_backend_files};${_tools}]==])
-set(identity_semantics [==[shader-compiler-build-v1;compiler=${CMAKE_CXX_COMPILER_ID}/${CMAKE_CXX_COMPILER_VERSION}/${CMAKE_CXX_COMPILER_FRONTEND_VARIANT};config=$<CONFIG>;platform=${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_SIZEOF_VOID_P};cxx=${CMAKE_CXX_STANDARD};runtime=$<TARGET_PROPERTY:MetallicShaderWarmupCore,MSVC_RUNTIME_LIBRARY>;global-flags=${CMAKE_CXX_FLAGS};debug=${CMAKE_CXX_FLAGS_DEBUG};release=${CMAKE_CXX_FLAGS_RELEASE};relwithdebinfo=${CMAKE_CXX_FLAGS_RELWITHDEBINFO};minsize=${CMAKE_CXX_FLAGS_MINSIZEREL};options=$<TARGET_GENEX_EVAL:MetallicShaderWarmupCore,$<TARGET_PROPERTY:MetallicShaderWarmupCore,COMPILE_OPTIONS>>;definitions=$<TARGET_GENEX_EVAL:MetallicShaderWarmupCore,$<TARGET_PROPERTY:MetallicShaderWarmupCore,COMPILE_DEFINITIONS>>;static-link=${CMAKE_STATIC_LINKER_FLAGS};static-debug=${CMAKE_STATIC_LINKER_FLAGS_DEBUG};static-release=${CMAKE_STATIC_LINKER_FLAGS_RELEASE};static-relwithdebinfo=${CMAKE_STATIC_LINKER_FLAGS_RELWITHDEBINFO};static-minsize=${CMAKE_STATIC_LINKER_FLAGS_MINSIZEREL};static-options=$<TARGET_GENEX_EVAL:MetallicShaderWarmupCore,$<TARGET_PROPERTY:MetallicShaderWarmupCore,STATIC_LIBRARY_OPTIONS>>;launcher=${CMAKE_CXX_COMPILER_LAUNCHER}]==])
-set(identity_runtime [==[$<TARGET_GENEX_EVAL:MetallicShaderWarmupCore,$<TARGET_PROPERTY:MetallicShaderWarmupCore,MSVC_RUNTIME_LIBRARY>>]==])
+"set(identity_files [==[$<TARGET_FILE:MetallicShaderCodegen>;${_backend_files};${_tools}]==])
+set(identity_semantics [==[shader-compiler-build-v1;compiler=${CMAKE_CXX_COMPILER_ID}/${CMAKE_CXX_COMPILER_VERSION}/${CMAKE_CXX_COMPILER_FRONTEND_VARIANT};config=$<CONFIG>;platform=${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_SIZEOF_VOID_P};cxx=${CMAKE_CXX_STANDARD};runtime=$<TARGET_PROPERTY:MetallicShaderCodegen,MSVC_RUNTIME_LIBRARY>;global-flags=${CMAKE_CXX_FLAGS};debug=${CMAKE_CXX_FLAGS_DEBUG};release=${CMAKE_CXX_FLAGS_RELEASE};relwithdebinfo=${CMAKE_CXX_FLAGS_RELWITHDEBINFO};minsize=${CMAKE_CXX_FLAGS_MINSIZEREL};options=$<TARGET_GENEX_EVAL:MetallicShaderCodegen,$<TARGET_PROPERTY:MetallicShaderCodegen,COMPILE_OPTIONS>>;definitions=$<TARGET_GENEX_EVAL:MetallicShaderCodegen,$<TARGET_PROPERTY:MetallicShaderCodegen,COMPILE_DEFINITIONS>>;static-link=${CMAKE_STATIC_LINKER_FLAGS};static-debug=${CMAKE_STATIC_LINKER_FLAGS_DEBUG};static-release=${CMAKE_STATIC_LINKER_FLAGS_RELEASE};static-relwithdebinfo=${CMAKE_STATIC_LINKER_FLAGS_RELWITHDEBINFO};static-minsize=${CMAKE_STATIC_LINKER_FLAGS_MINSIZEREL};static-options=$<TARGET_GENEX_EVAL:MetallicShaderCodegen,$<TARGET_PROPERTY:MetallicShaderCodegen,STATIC_LIBRARY_OPTIONS>>;launcher=${CMAKE_CXX_COMPILER_LAUNCHER}]==])
+set(identity_runtime [==[$<TARGET_GENEX_EVAL:MetallicShaderCodegen,$<TARGET_PROPERTY:MetallicShaderCodegen,MSVC_RUNTIME_LIBRARY>>]==])
 set(identity_compiler [==[${CMAKE_CXX_COMPILER}]==])
 set(identity_supported [==[${MSVC}/${CMAKE_GENERATOR}/${_backend_complete}/${_launcher_complete}]==])
-" CONDITION "$<COMPILE_LANGUAGE:CXX>" TARGET MetallicShaderWarmupCore)
+" CONDITION "$<COMPILE_LANGUAGE:CXX>" TARGET MetallicShaderCodegen)
 
     _metallic_shader_identity_risk_content("${_backend_targets}" _backend_risk_content)
     file(GENERATE OUTPUT "${_directory}/BackendRisks.cmake" CONTENT "${_backend_risk_content}"
-        CONDITION "$<COMPILE_LANGUAGE:CXX>" TARGET MetallicShaderWarmupCore)
+        CONDITION "$<COMPILE_LANGUAGE:CXX>" TARGET MetallicShaderCodegen)
     cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL metallic_finalize_shader_compiler_identity_risks)
     add_custom_command(OUTPUT "${_provider}"
         COMMAND "${CMAKE_COMMAND}" "-DIDENTITY_INPUTS=${_inputs}" "-DIDENTITY_RISKS=${_risks}"
             "-DIDENTITY_OUTPUT=${_provider}" "-DIDENTITY_DEPFILE=${_directory}/Identity.d" -P "${_script}"
-        DEPENDS MetallicShaderWarmupCore "$<TARGET_FILE:MetallicShaderWarmupCore>"
+        DEPENDS MetallicShaderCodegen "$<TARGET_FILE:MetallicShaderCodegen>"
             ${_backend_targets} ${_backend_files} ${_tools} "${_inputs}" "${_risks}"
             "${_directory}/BackendRisks.cmake" "${_script}"
         DEPFILE "${_directory}/Identity.d"

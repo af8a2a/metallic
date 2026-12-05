@@ -5,6 +5,7 @@
 #include "../../../../Shaders/Interop/ClusterAccelerationStructure.h"
 
 #include "RHIHandle.h"
+#include "RHIResult.h"
 
 #include <functional>
 #include <array>
@@ -18,57 +19,6 @@
 #include <span>
 
 namespace metallic::render {
-
-enum class Error : int8_t {
-    Failure = 1,
-    InvalidArgument,
-    OutOfMemory,
-    Unsupported,
-    OutOfDate,
-    DeviceLost,
-};
-
-// Operations return their value on success and Error on failure. Use Result<>
-// for commands with no result value; resource factories return owning pointers.
-template<typename T = void>
-using Result = std::expected<T, Error>;
-
-[[nodiscard]] inline std::unexpected<Error> makeError(Error error)
-{
-    return std::unexpected(error);
-}
-
-template<typename T>
-[[nodiscard]] inline bool hasError(const Result<T>& result, Error error)
-{
-    return !result.has_value() && result.error() == error;
-}
-
-[[nodiscard]] constexpr const char* errorToString(Error error)
-{
-    switch (error) {
-    case Error::Failure:
-        return "Failure";
-    case Error::InvalidArgument:
-        return "InvalidArgument";
-    case Error::OutOfMemory:
-        return "OutOfMemory";
-    case Error::Unsupported:
-        return "Unsupported";
-    case Error::OutOfDate:
-        return "OutOfDate";
-    case Error::DeviceLost:
-        return "DeviceLost";
-    }
-
-    return "Unknown";
-}
-
-template<typename T>
-[[nodiscard]] inline const char* resultToString(const Result<T>& result)
-{
-    return result.has_value() ? "Success" : errorToString(result.error());
-}
 
 enum class WindowSystem : uint8_t {
     SDL3,

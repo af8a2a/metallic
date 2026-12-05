@@ -19,21 +19,24 @@ bool startupShaderWarmupEnabled() noexcept;
 
 struct ShaderWarmupLaunchOptions {
     bool skip = true;
+    bool skipSample = false;
 
     static constexpr const char* kUsage =
-        "  Default: compile shader/PSO variants requested by the active graph and UI\n"
+        "  Default: use the selected sample's PSO manifest when available, then compile on demand\n"
         "  --full-shader-warmup         Warm the complete shader/compute PSO catalog before initialization\n"
-        "  --skip-shader-warmup         Compile on demand (default; overrides an earlier --full-shader-warmup)";
+        "  --skip-shader-warmup         Compile on demand, including for samples with a saved PSO manifest";
 
     bool consume(const char* argument)
     {
         const std::string_view value(argument);
         if (value == "--full-shader-warmup") {
             skip = false;
+            skipSample = false;
             return true;
         }
         if (value == "--skip-shader-warmup") {
             skip = true;
+            skipSample = true;
             return true;
         }
         return false;

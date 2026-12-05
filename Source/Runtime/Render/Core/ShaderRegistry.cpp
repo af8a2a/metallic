@@ -2,6 +2,7 @@
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/DeferredShaderCacheWriter.h"
 #include "Runtime/Render/Core/PipelineCreationHistory.h"
+#include "Runtime/Render/Core/SamplePipelineCache.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/GAPI/PipelineStateHash.h"
 
@@ -154,7 +155,15 @@ template<typename Desc>
 void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std::string& group)
 {
     const auto directory = recipeDirectory();
-    if (directory.empty()) { return; }
+    auto recording = SamplePipelineCache::active(&device);
+    constexpr auto type = std::is_same_v<Desc, ComputePipelineDesc> ? PipelineRecipeType::Compute :
+        std::is_same_v<Desc, RayTracingPipelineDesc> ? PipelineRecipeType::RayTracing : PipelineRecipeType::Graphics;
+    if (desc.pipelineCache) { recording.reset(); }
+    if constexpr (std::is_same_v<Desc, ComputePipelineDesc>) {
+        if (desc.nativeBinaryCacheDirectory && desc.nativeBinaryCacheDirectory[0]) { recording.reset(); }
+    }
+    if (recording && !SamplePipelineCache::wantsPipeline(*recording, type, psoHash)) { recording.reset(); }
+    if (directory.empty() && !recording) { return; }
     auto state = deviceShaders(device);
     if (!state) { return; }
     // Capture is diagnostic and opt-in. Serialize exports per device so shared
@@ -165,7 +174,8 @@ void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std:
         std::is_same_v<Desc, RayTracingPipelineDesc> ? "ray-tracing-" : "graphics-")
         << std::hex << std::setw(16) << std::setfill('0') << psoHash << ".recipe.json";
     const auto path = std::filesystem::path(directory) / filename.str();
-    if ((*state)->exportedRecipes.contains(path.string())) { return; }
+    const bool exportDiagnostic = !directory.empty() && !(*state)->exportedRecipes.contains(path.string());
+    if (!exportDiagnostic && !recording) { return; }
     PipelineRecipe recipe;
     recipe.expectedPsoHash = psoHash;
     recipe.cacheGroup = group;
@@ -205,16 +215,21 @@ void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std:
             recipeStage(**state, desc.fragmentShader, recipe.fragmentShader);
     }
     if (!complete) {
-        spdlog::warn("[ShaderRegistry] Recipe {} requires modules created through the registry while capture is enabled", path.string());
+        if (exportDiagnostic) {
+            spdlog::warn("[ShaderRegistry] Recipe {} requires modules created through the registry while capture is enabled", path.string());
+        }
         return;
     }
-    std::string log;
-    if (!writePipelineRecipe(recipe, path, log)) {
-        spdlog::warn("[ShaderRegistry] {}", log);
-    } else {
-        (*state)->exportedRecipes.insert(path.string());
-        spdlog::info("[ShaderRegistry] Exported pipeline recipe {}", path.string());
+    if (exportDiagnostic) {
+        std::string log;
+        if (!writePipelineRecipe(recipe, path, log)) {
+            spdlog::warn("[ShaderRegistry] {}", log);
+        } else {
+            (*state)->exportedRecipes.insert(path.string());
+            spdlog::info("[ShaderRegistry] Exported pipeline recipe {}", path.string());
+        }
     }
+    if (recording) { SamplePipelineCache::recordPipeline(*recording, std::move(recipe)); }
 }
 
 Result<PipelineCache*> acquireCache(Device& device, const std::string& group)
@@ -397,7 +412,7 @@ Result<> ShaderRegistry::StagedComputeWarmup::commit()
 void ShaderRegistry::registerWarmupShaderModule(Device& device, ShaderModule& module, std::span<const uint32_t> spirv)
 {
     registerShaderModule(spirv, module.contentHash());
-    if (!recipeDirectory().empty()) {
+    if (!recipeDirectory().empty() || SamplePipelineCache::active(&device)) {
         auto state = deviceShaders(device);
         if (state) {
             auto shader = recipeShader(spirv);
@@ -412,7 +427,7 @@ Result<std::unique_ptr<ShaderModule>> ShaderRegistry::getShaderModule(Device& de
     auto module = device.createShaderModule(desc);
     if (module) {
         registerShaderModule(desc.spirv, (*module)->contentHash());
-        if (!recipeDirectory().empty()) {
+        if (!recipeDirectory().empty() || SamplePipelineCache::active(&device)) {
             auto state = deviceShaders(device);
             if (state) {
                 auto shader = recipeShader(desc.spirv);

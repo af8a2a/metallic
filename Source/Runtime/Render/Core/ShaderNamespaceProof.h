@@ -24,6 +24,12 @@ struct ShaderNamespaceRootProof {
     // its namespace; simply hashing current positive files is insufficient.
     bool exists = true;
     bool recursive = true;
+    // Complete roots record every captured name because the resolver
+    // enumerated a directory below them; additions then change the answer.
+    // Otherwise entries hold only names the resolver positively observed.
+    // Positive reads are qualified by actualReads and misses by
+    // negativeLookupPaths, so unrelated names never invalidate the proof.
+    bool complete = false;
     std::string existingWatchedAncestor;
     std::vector<ShaderNamespaceEntry> entries;
     bool operator==(const ShaderNamespaceRootProof&) const = default;
@@ -37,7 +43,7 @@ struct ShaderSourceReadProof {
 };
 
 struct ShaderNamespaceProof {
-    uint32_t schemaVersion = 2;
+    uint32_t schemaVersion = 3;
     uint64_t compilerProducerIdentity = 0;
     // Canonical monitored graph roots, including SDK/vendor/header namespaces.
     // Ordered effective search paths remain in the unchanged request identity.
@@ -70,7 +76,7 @@ inline bool isSafeProofPath(std::string_view text, bool relative)
 
 inline bool isWellFormedNamespaceProof(const ShaderNamespaceProof& proof)
 {
-    if (proof.schemaVersion != 2 || proof.compilerProducerIdentity == 0 || proof.roots.empty() || proof.roots.size() > 128 ||
+    if (proof.schemaVersion != 3 || proof.compilerProducerIdentity == 0 || proof.roots.empty() || proof.roots.size() > 128 ||
         proof.actualReads.empty() || proof.actualReads.size() > 4096 || proof.negativeLookupPaths.size() > 65536) { return false; }
     std::vector<std::string> rootNames;
     for (const auto& root : proof.roots) {
@@ -99,8 +105,8 @@ inline bool isWellFormedNamespaceProof(const ShaderNamespaceProof& proof)
 }
 
 // The current proof is produced from an independently complete validated
-// immutable epoch. In particular, a newly created higher-precedence file
-// changes a namespace before old positive dependency hashes can qualify it.
+// immutable epoch. A newly created higher-precedence file resolves a recorded
+// negative lookup before old positive dependency hashes can qualify it.
 inline bool namespaceProofMatches(const ShaderNamespaceProof& cached, const ShaderNamespaceProof& current)
 {
     return isWellFormedNamespaceProof(cached) && isWellFormedNamespaceProof(current) && cached == current;

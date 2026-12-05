@@ -4,7 +4,7 @@
 // private policy/path helpers. It does not resolve a second compiler policy.
 // Callers pass the policy already resolved by the ordinary compiler.
 #include <optional>
-#include "SlangCompiler.h"
+#include "SlangCompilerApi.h"
 #include <slang.h>
 #include <slang-tag-version.h>
 #include <cstring>

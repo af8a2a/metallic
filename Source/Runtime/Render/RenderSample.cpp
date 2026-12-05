@@ -1502,7 +1502,7 @@ const RenderSample& gpuDrivenAncientRiftValley4x4VSMSample()
 const RenderSample& gpuDrivenAncientRiftValley4x4DaylightSample(TerrainVTMode terrainVT = TerrainVTMode::Disabled)
 {
     static constexpr GPUDrivenAncientRiftValleyVSMSample::Configuration daylight{
-        .id = "gpu-driven-ancient-rift-valley-4x4-daylight",
+        .id = kPCGWorldSampleId.data(),
         .name = "GPUDrivenSample / Ancient Rift Valley 4x4 Daylight",
         .description = "The full Ancient Rift Valley with physical morning daylight, Lumen, volumetric clouds, auto exposure and solar lens flare.",
         .scenePath = "Asset/MeshletCache/AncientRiftValley4x4/ancient_rift_valley_4x4.gltf",

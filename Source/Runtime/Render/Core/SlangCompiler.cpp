@@ -1,4 +1,4 @@
-#include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/Core/SlangCompilerApi.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "ShaderCompilerBuildIdentity.h"
 #include "Runtime/Render/GAPI/ShaderTarget.h"
@@ -55,7 +55,7 @@
 #include "SlangSnapshotFileSystem.h"
 #include "SlangWarmupCacheTransaction.h"
 #include "SlangWarmupSchedule.h"
-#include "SlangCompiler.h"
+#include "SlangCompilerApi.h"
 
 namespace metallic::render {
 using namespace slang_snapshot;
@@ -698,9 +698,11 @@ std::filesystem::path shaderCachePath(
     const SlangShaderCacheOptions& cacheOptions,
     uint64_t requestHash)
 {
+    const auto* configured = std::getenv("METALLIC_SLANG_CACHE_DIRECTORY");
     const std::filesystem::path directory =
         cacheOptions.cacheDirectory != nullptr && cacheOptions.cacheDirectory[0] != '\0'
         ? std::filesystem::path(cacheOptions.cacheDirectory)
+        : configured && configured[0] ? std::filesystem::path(configured)
         : std::filesystem::path(PROJECT_SOURCE_DIR) / ".cache" / "shaders" / "spirv";
     std::array<char, 32> fileName{};
     std::snprintf(

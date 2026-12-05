@@ -58,7 +58,8 @@ inline Bytes encodeProof(const ShaderNamespaceProof& proof)
     integer(bytes, proof.schemaVersion, 4); integer(bytes, proof.compilerProducerIdentity, 8);
     integer(bytes, proof.roots.size(), 4);
     for (const auto& root : proof.roots) {
-        text(bytes, root.absolutePath); integer(bytes, root.exists ? 1 : 0, 4); integer(bytes, root.recursive ? 1 : 0, 4); text(bytes, root.existingWatchedAncestor);
+        text(bytes, root.absolutePath); integer(bytes, root.exists ? 1 : 0, 4); integer(bytes, root.recursive ? 1 : 0, 4);
+        integer(bytes, root.complete ? 1 : 0, 4); text(bytes, root.existingWatchedAncestor);
         integer(bytes, root.entries.size(), 4);
         for (const auto& entry : root.entries) { text(bytes, entry.relativePath); integer(bytes, static_cast<uint32_t>(entry.kind), 4); }
     }
@@ -75,18 +76,19 @@ inline bool decodeProof(std::span<const uint8_t> bytes, ShaderNamespaceProof& ou
     if (bytes.empty() || bytes.size() > kMaximumProofBytes) { return false; }
     Cursor cursor{bytes};
     uint64_t schema, producer, count;
-    if (!cursor.integer(schema, 4) || schema != 2 || !cursor.integer(producer, 8) || !producer ||
+    if (!cursor.integer(schema, 4) || schema != 3 || !cursor.integer(producer, 8) || !producer ||
         !cursor.integer(count, 4) || !count || count > 128) { return false; }
     ShaderNamespaceProof proof;
     proof.schemaVersion = static_cast<uint32_t>(schema); proof.compilerProducerIdentity = producer;
     for (size_t index = 0; index < count; ++index) {
         ShaderNamespaceRootProof root;
-        uint64_t exists, recursive, entries;
+        uint64_t exists, recursive, complete, entries;
         if (!cursor.text(root.absolutePath) || !cursor.integer(exists, 4) || exists > 1 ||
-            !cursor.integer(recursive, 4) || recursive > 1 ||
+            !cursor.integer(recursive, 4) || recursive > 1 || !cursor.integer(complete, 4) || complete > 1 ||
             !cursor.text(root.existingWatchedAncestor, true) || !cursor.integer(entries, 4) || entries > 1000000) { return false; }
         root.exists = exists != 0;
         root.recursive = recursive != 0;
+        root.complete = complete != 0;
         for (size_t entry = 0; entry < entries; ++entry) {
             ShaderNamespaceEntry item;
             uint64_t kind;

@@ -587,8 +587,8 @@ struct VirtualShadowMaps::Programs
     std::array<std::unique_ptr<ComputePipeline>, 2> onePassComputes;
     std::unique_ptr<GraphicsPipeline> raster;
     std::unique_ptr<GraphicsPipeline> packedRaster;
-    std::unique_ptr<ShaderModule> coarseWorkShader, coarseRasterShader;
-    std::unique_ptr<ComputePipeline> buildCoarseWork;
+    std::unique_ptr<ShaderModule> coarseWorkShader, coarseRasterShader, packedCoarseFinalizeShader;
+    std::unique_ptr<ComputePipeline> buildCoarseWork, packedCoarseFinalize;
     std::unique_ptr<GraphicsPipeline> packedCoarseRaster;
     std::unique_ptr<GraphicsPipeline> clear;
 };
@@ -1487,13 +1487,15 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             }
         }
         push.workBase = 0;
-        if (programs.buildCoarseWork) {
+        const bool packedCoarseRaster = bool(state->resources->coarseRasterQueue);
+        if (packedCoarseRaster) {
             constexpr uint32_t slotsPerGroup = kVSMCoarseRasterSlotsPerTicket * 64u;
             const uint32_t groups = uint32_t((uint64_t(push.triangleCount) + slotsPerGroup - 1u) / slotsPerGroup);
             add(coarseWork, *programs.buildCoarseWork, push, groups, push.sampleReserved, kVSMCoarseRasterDispatchGroups);
         }
         const uint32_t pageGroups = (push.totalPages + 63u) / 64u;
-        add(finalize, *programs.compute[4], push, (std::max(push.totalPages, push.batchCount + push.coarseBatchCount) + 63u) / 64u);
+        const auto& finalizePipeline = packedCoarseRaster ? *programs.packedCoarseFinalize : *programs.compute[4];
+        add(finalize, finalizePipeline, push, (std::max(push.totalPages, push.batchCount + push.coarseBatchCount) + 63u) / 64u);
         if (push.clipmapCount != 0) {
             add(hierarchyRetest ? propagateHierarchyPost : propagate, *programs.compute[11], push, pageGroups);
         }
@@ -1527,7 +1529,7 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             const uint32_t rasterLayer = staticPass ? 2u : (work.visibilityBatches ? 4u : 0u);
             const uint32_t drawOffset = work.mergeStatic && !staticPass ? work.mergeDrawOffset : 0u;
             push.rasterCoarse = rasterLayer | 1u;
-            auto& coarsePipeline = programs.packedCoarseRaster ? *programs.packedCoarseRaster : *programs.raster;
+            auto& coarsePipeline = packedCoarseRaster ? *programs.packedCoarseRaster : *programs.raster;
             for (uint32_t batch = 0; batch < push.coarseBatchCount; ++batch) {
                 push.workBase = batch * kDrawBatchSize;
                 add(raster[layer], coarsePipeline, push, kDrawBatchSize, push.arguments,
@@ -1881,8 +1883,8 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                 const bool coarse = (face.rasterCoarse & 1u) != 0u;
                 auto* drawProfiler = coarse ? coarseRasterProfiler : fineRasterProfiler;
                 if (drawProfiler) {
-                    const auto& programs = *states[face.poolFace]->programs;
-                    if (!(coarse ? bool(programs.packedCoarseRaster) : programs.clusterPageRaster)) { drawProfiler = nullptr; }
+                    const auto& state = *states[face.poolFace];
+                    if (!(coarse ? bool(state.resources->coarseRasterQueue) : state.programs->clusterPageRaster)) { drawProfiler = nullptr; }
                 }
                 const uint32_t limit = pool.device->capabilities().maxDrawIndirectCount;
                 for (uint32_t start = 0; start < bin.jobs.size();) {
@@ -2251,9 +2253,11 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const uint32_t coarseTickets = uint32_t((uint64_t(casters.triangleCapacity) + kVSMCoarseRasterSlotsPerTicket - 1u) /
         kVSMCoarseRasterSlotsPerTicket);
     const uint64_t coarseQueueBytes = (uint64_t(coarseTickets) + 1u) * sizeof(uint32_t);
-    const bool requestPackedCoarseRaster = settings.packedCoarseRaster && enabled && directional && sharedPhysicalPool &&
+    const bool supportsPackedCoarseRaster = settings.packedCoarseRaster && directional && sharedPhysicalPool &&
         settings.batchBuildRaster && (!settings.cacheEnabled || !settings.cacheLayering) && !classifyFine &&
-        caps.computeSubgroupBallotArithmetic && !casters.displacedGeometry && coarseTickets != 0u && coarseQueueBytes <= (128ull << 20);
+        caps.computeSubgroupBallotArithmetic && !casters.displacedGeometry;
+    const bool requestPackedCoarseRaster = supportsPackedCoarseRaster && enabled &&
+        coarseTickets != 0u && coarseQueueBytes <= (128ull << 20);
     const bool clusterPageRaster = classifyFine || (hardwareClusterRaster && (settings.clusterPageRaster || packedRasterWork));
     const bool groupedFineRaster = pageWindowRaster || clusterPageRaster;
     const bool fineTicketLOD = settings.fineTicketLOD && gpuLOD && directional && packedRasterWork && !settings.cacheLayering;
@@ -2329,9 +2333,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         }
     }
     const bool packedCoarseRaster = coarseQueueHandle != UINT32_MAX;
-    const bool coarseInteriorClip = packedCoarseRaster && settings.coarseInteriorClip;
+    const bool coarseInteriorClip = supportsPackedCoarseRaster && settings.coarseInteriorClip;
     static_assert((1u << kVSMLODStreamClusterShift) % kVSMCoarseRasterSlotsPerTicket == 0u);
-    const bool coarseTicketLOD = settings.coarseTicketLOD && packedCoarseRaster && gpuLOD && casters.streamed && !settings.cacheLayering;
+    const bool coarseTicketLOD = settings.coarseTicketLOD && supportsPackedCoarseRaster && gpuLOD && casters.streamed && !settings.cacheLayering;
     auto& push = state->push;
     push.receiverGeometry = UINT32_MAX;
     push.physicalPool = UINT32_MAX;
@@ -3170,11 +3174,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     // The requested flag still selects per-face projection for the statistics control.
     const bool groupProjectionStatistics = settings.optimizeProjectionStatistics &&
         push.filterMode == uint32_t(VirtualShadowMapFilter::Hard);
-    // A camera turn can temporarily remove every streamed caster and switch
-    // off the packed coarse queue. Keep each mode's most recent programs.
-    auto& cachedPrograms = programsByPackedCoarseRaster_[packedCoarseRaster];
-    auto& otherPrograms = programsByPackedCoarseRaster_[!packedCoarseRaster];
-    if (otherPrograms && otherPrograms->device != &device) { otherPrograms.reset(); }
+    // The queue can disappear when streamed casters leave the view. Prepare
+    // both Finalize variants with the shared programs before the first draw.
+    auto& cachedPrograms = programs_;
     const bool programMiss = !cachedPrograms || cachedPrograms->device != &device ||
         cachedPrograms->coverageKey != coverage->coverageKey() ||
         cachedPrograms->collectGPUWork != settings.collectGPUWork ||
@@ -3188,6 +3190,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         cachedPrograms->markCacheLevels != markCacheLevels || cachedPrograms->markPageShift != markPageShift ||
         cachedPrograms->compactBuild != compactBuild || cachedPrograms->instanceBuild != instanceBuild ||
         cachedPrograms->clusterPageRaster != clusterPageRaster || cachedPrograms->packedRasterWork != packedRasterWork ||
+        bool(cachedPrograms->packedCoarseRaster) != supportsPackedCoarseRaster ||
         cachedPrograms->coarseInteriorClip != coarseInteriorClip || cachedPrograms->coarseTicketLOD != coarseTicketLOD ||
         cachedPrograms->fineTicketLOD != fineTicketLOD || cachedPrograms->packedHardwareClip != packedHardwareClip ||
         cachedPrograms->streamCandidateCache != streamCandidateCache ||
@@ -3203,6 +3206,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         cachedPrograms->batchBuildRaster != (sharedPhysicalPool && settings.batchBuildRaster) ||
         cachedPrograms->compactShadowViews != compactShadowViews || cachedPrograms->gpuLOD != gpuLOD;
     phase.work("cacheMiss", programMiss);
+    phase.work("packedCoarseRaster", packedCoarseRaster);
     if (programMiss) {
         std::filesystem::path generatedDirectory;
         if (!coverage->writeCoverageInclude(PROJECT_SOURCE_DIR "/.cache/materials", generatedDirectory, log)) {
@@ -3301,9 +3305,6 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 entryMacros.push_back({"VSM_PACKED_RASTER_WORK", "1"});
             }
             if (directBuildGroupLOD && index == 3) { entryMacros.push_back({"VSM_DIRECT_BUILD_GROUP_LOD", "1"}); }
-            if (packedCoarseRaster && index == 4) {
-                entryMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
-            }
             if (fineTicketLOD && index == 20) { entryMacros.push_back({"VSM_FINE_TICKET_LOD", "1"}); }
             if (packedHardwareClip && packedRasterWork && index == 20) { entryMacros.push_back({"VSM_PACKED_HARDWARE_CLIP", "1"}); }
             if (streamCandidateCache && (index == 3 || index == 6 || index == 14 || index == 18 ||
@@ -3347,9 +3348,10 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (buildEntry) { entryMacros.push_back({"VSM_DIRECTIONAL_BUILD", directional ? "1" : "0"}); }
             if (instanceBuild && compactEntry) { entryMacros.push_back({"VSM_INSTANCE_BUILD", "1"}); }
             if (compactEntry) { entryMacros.push_back({"VSM_COMPACT_BUILD", compactBuild ? "1" : "0"}); }
-            auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
+            SlangShaderDesc shaderDesc{.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
                 .entryPointName = entries[index], .searchPath = PROJECT_SOURCE_DIR "/Shaders", .additionalSearchPaths = paths,
-                .capabilities = capabilities, .macroDefines = entryMacros}, log);
+                .capabilities = capabilities, .macroDefines = entryMacros};
+            auto shader = ShaderRegistry::instance().getShader(shaderDesc, log);
             if (!shader) { return std::unexpected(shader.error()); }
             auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entries[index]});
             if (!module) { return std::unexpected(module.error()); }
@@ -3390,6 +3392,21 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 if (!pipeline) { return std::unexpected(pipeline.error()); }
                 programs->compute[index < 6 ? index : index - 4] = std::move(*pipeline);
             }
+            if (index == 4 && supportsPackedCoarseRaster) {
+                entryMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
+                shaderDesc.macroDefines = entryMacros;
+                auto packedShader = ShaderRegistry::instance().getShader(shaderDesc, log);
+                if (!packedShader) { return std::unexpected(packedShader.error()); }
+                auto packedModule = ShaderRegistry::instance().getShaderModule(device,
+                    {.spirv = packedShader->spirv, .debugName = entries[index]});
+                if (!packedModule) { return std::unexpected(packedModule.error()); }
+                programs->packedCoarseFinalizeShader = std::move(*packedModule);
+                auto packedPipeline = ShaderRegistry::instance().getComputePipeline(device,
+                    {.computeShader = {programs->packedCoarseFinalizeShader.get()},
+                     .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
+                if (!packedPipeline) { return std::unexpected(packedPipeline.error()); }
+                programs->packedCoarseFinalize = std::move(*packedPipeline);
+            }
             if (index >= 21) {
                 auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->shaders[index].get()},
                     .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
@@ -3413,7 +3430,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (!packed) { return std::unexpected(packed.error()); }
             programs->packedRaster = std::move(*packed);
         }
-        if (packedCoarseRaster) {
+        if (supportsPackedCoarseRaster) {
             std::vector<SlangMacroDefine> coarseMacros(macros.begin(), macros.end());
             coarseMacros.push_back({"VSM_BATCHED_BUILD_RASTER", "1"});
             coarseMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});

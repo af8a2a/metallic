@@ -132,5 +132,5 @@ int main(int argc, char** argv)
         nullptr,
         nsightOptions.mode,
         false,
-        debugControl, false, warmupOptions.skip, renderPath);
+        debugControl, false, warmupOptions.skip, renderPath, nullptr, false, warmupOptions.skipSample);
 }

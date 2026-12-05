@@ -2300,7 +2300,8 @@ int EditorApplication::run(
     bool skipShaderWarmup,
     render::LookDevRenderPath lookDevRenderPath,
     const char* resourceInspectorSmokeOutput,
-    bool gizmoSmokeTest)
+    bool gizmoSmokeTest,
+    bool skipSampleShaderWarmup)
 {
     lookDevRenderPath_ = lookDevRenderPath;
     gpuDrivenScenesOnly_ = gpuDrivenScenesOnly;
@@ -2350,6 +2351,7 @@ int EditorApplication::run(
         ? render::SlangShaderDebugMode::CaptureSymbols
         : render::SlangShaderDebugMode::Disabled;
     render::setSlangShaderDebugMode(shaderDebugMode);
+    prewarmSamplePipelines_ = !skipSampleShaderWarmup;
     if (const int warmupResult = render::prepareStartupShaderWarmup(skipShaderWarmup); warmupResult != 0) {
         return warmupResult;
     }
@@ -3250,6 +3252,7 @@ void EditorApplication::shutdown()
         stage("device wait idle");
         (void)device_->waitIdle();
     }
+    samplePipelineCache_.reset();
     for (FrameSlot& frame : frameSlots_) {
         if (frame.commandPool != nullptr) {
             (void)frame.commandPool->reset();
@@ -6700,6 +6703,7 @@ void EditorApplication::executePendingSceneAction()
     switch (action) {
     case PendingSceneAction::Clear:
         cancelSceneLoad();
+        samplePipelineCache_.reset();
         scene_.clear();
         renderWorld_.setLighting({});
         renderWorld_.setWorldEnvironment({});
@@ -9095,6 +9099,11 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     }
     preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
 
+    samplePipelineCache_.reset();
+    if (prewarmSamplePipelines_ && sample.desc.id == render::kPCGWorldSampleId) {
+        samplePipelineCache_ = render::SamplePipelineCache::open(*device_, sample.desc.id,
+            sample.graph, sample.desc.scenePath);
+    }
     renderGraph_ = std::move(sample.graph);
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
@@ -9111,7 +9120,7 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     copyToBuffer(activePreviewOutput_, previewOutputBuffer_, sizeof(previewOutputBuffer_));
     renderGraphStatus_ = "Loaded Sample: " + sample.desc.name;
     if (sample.desc.loadSceneInEditor) {
-        loadScene();
+        loadScene(true);
         return;
     }
 
@@ -9240,6 +9249,7 @@ void EditorApplication::loadRenderGraph()
             renderWorld_.setEnvironment(render::EnvironmentSettings{});
         }
     }
+    samplePipelineCache_.reset();
     renderGraph_ = std::move(loadedGraph);
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
@@ -9474,7 +9484,7 @@ void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
     renderGraphStatus_ = "Loaded environment: " + displayPathForProperty(path);
 }
 
-void EditorApplication::loadScene()
+void EditorApplication::loadScene(bool fromSample)
 {
     if (gpuDrivenScenesOnly_) {
         const char* id = render::gpuDrivenSceneSampleIdForPath(resolveSceneAssetPath(sceneFilePath_));
@@ -9507,6 +9517,7 @@ void EditorApplication::loadScene()
     }
 
     cancelSceneLoad();
+    if (!fromSample) { samplePipelineCache_.reset(); }
     ++sceneLoadGeneration_;
     pendingSceneLoadPath_ = path;
     const auto options = editor::streamSceneLoadOptions(renderGraph_, path, PROJECT_SOURCE_DIR);

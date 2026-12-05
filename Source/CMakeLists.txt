@@ -61,6 +61,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Core/PipelineCreationHistory.cpp
     Runtime/Render/Core/NativeShaderWarmup.cpp
     Runtime/Render/Core/PipelineRecipe.cpp
+    Runtime/Render/Core/SamplePipelineCache.cpp
     Runtime/Render/Core/DeferredShaderCacheWriter.cpp
     Runtime/Render/Core/ResourceRegistry.cpp
     Runtime/Render/VisibilityHybridRasterizer.cpp

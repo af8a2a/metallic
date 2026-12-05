@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceState.h"
+#include "Runtime/Render/Core/SamplePipelineCache.h"
 #include "Editor/EditorProfiler.h"
 #include "Editor/EditorRenderGraphViewer.h"
 #include "Editor/EditorResourceInspector.h"
@@ -52,7 +53,8 @@ public:
         bool skipShaderWarmup = true,
         render::LookDevRenderPath lookDevRenderPath = render::LookDevRenderPath::Comparison,
         const char* resourceInspectorSmokeOutput = nullptr,
-        bool gizmoSmokeTest = false);
+        bool gizmoSmokeTest = false,
+        bool skipSampleShaderWarmup = false);
 
 private:
     enum class PendingSceneAction : int32_t;
@@ -239,7 +241,7 @@ private:
     void loadRenderGraph();
     void chooseSceneFile();
     void chooseEnvironmentFile();
-    void loadScene();
+    void loadScene(bool fromSample = false);
     void pollSceneLoad();
     void cancelSceneLoad();
     void commitLoadedScene(std::unique_ptr<scene::SceneDocument> loadedScene);
@@ -323,6 +325,8 @@ private:
 
     SDL_Window* window_ = nullptr;
     std::unique_ptr<render::Device> device_;
+    std::unique_ptr<render::SamplePipelineCache> samplePipelineCache_;
+    bool prewarmSamplePipelines_ = true;
     render::Queue* graphicsQueue_ = nullptr;
     std::unique_ptr<render::Swapchain> swapchain_;
     render::vulkan::VulkanImGuiBackend imguiBackend_;

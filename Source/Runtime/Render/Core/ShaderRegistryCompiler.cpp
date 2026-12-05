@@ -1,4 +1,5 @@
 #include "ShaderRegistry.h"
+#include "SamplePipelineCache.h"
 #include "ShaderRequests.h"
 
 #include <exception>
@@ -288,6 +289,7 @@ Result<ShaderCompileResult> ShaderRegistry::getShaderWithOverride(const SlangSha
 
 void ShaderRegistry::registerCompiledShader(const SlangShaderDesc& desc, const ShaderCompileResult& compiled)
 {
+    SamplePipelineCache::recordShader(desc);
     // Input byte-content identity. Module creation associates the final
     // device code after Vulkan feature finalization with the same group.
     const uint64_t size = compiled.spirv.size() * sizeof(uint32_t);

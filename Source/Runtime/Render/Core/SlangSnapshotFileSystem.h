@@ -216,6 +216,7 @@ public:
             std::scoped_lock provenanceLock(provenanceMutex_);
             const auto key = pathKey(fs::u8path(path));
             if (!files_.contains(key) && !directories_.contains(key)) { misses_.insert(pathText(fs::u8path(path))); return SLANG_E_NOT_FOUND; }
+            observed_.insert(key);
             // Canonical logical identity within immutable epoch; same identity
             // always refers to exactly the same bytes. No content-hash collision
             // can cause distinct paths/files to share a pragma-once identity.
@@ -244,8 +245,8 @@ public:
         try {
             std::scoped_lock provenanceLock(provenanceMutex_);
             const auto key = pathKey(fs::u8path(path));
-            if (files_.contains(key)) { *out = SLANG_PATH_TYPE_FILE; return SLANG_OK; }
-            if (directories_.contains(key)) { *out = SLANG_PATH_TYPE_DIRECTORY; return SLANG_OK; }
+            if (files_.contains(key)) { observed_.insert(key); *out = SLANG_PATH_TYPE_FILE; return SLANG_OK; }
+            if (directories_.contains(key)) { observed_.insert(key); *out = SLANG_PATH_TYPE_DIRECTORY; return SLANG_OK; }
             misses_.insert(pathText(fs::u8path(path))); return SLANG_E_NOT_FOUND;
         } catch (...) { return SLANG_FAIL; }
     }
@@ -268,6 +269,9 @@ public:
                 return SLANG_E_INVALID_ARG;
             }
             auto found = files_.find(key);
+            // A canonical answer, or a delivered logical spelling, depends on
+            // the entry existing with its captured case.
+            if (found != files_.end() || kind == PathKind::Canonical) { observed_.insert(key); }
             *out = new Blob(found != files_.end() ? found->second.logical : pathText(fs::u8path(path)));
             return SLANG_OK;
         } catch (...) { return SLANG_FAIL; }
@@ -300,6 +304,16 @@ public:
                 }
             }
             for (const auto& [name, type] : children) { callback(type, name.c_str(), user); }
+            {
+                // Enumeration answers depend on every captured name, including
+                // later additions. Proofs keep the complete enclosing roots.
+                std::scoped_lock provenanceLock(provenanceMutex_);
+                const auto key = pathKey(fs::u8path(path));
+                for (const auto& mapping : mappings_) {
+                    const auto root = pathKey(mapping.logical);
+                    if (childOf(key, root)) { completeRoots_.insert(root); }
+                }
+            }
             return SLANG_OK;
         } catch (...) { return SLANG_FAIL; }
     }
@@ -367,13 +381,30 @@ public:
         std::scoped_lock provenanceLock(provenanceMutex_);
         metallic::render::ShaderNamespaceProof proof;
         proof.compilerProducerIdentity = producerIdentity;
+        // Record only resolver-visible answers: positive observations,
+        // delivered bytes and misses. Unrelated names below a root cannot
+        // change this compilation and must not invalidate its proof.
+        std::map<std::string, std::set<std::string>> observedByRoot;
+        const auto addObserved = [&](const std::string& key) {
+            const auto found = entryIndex_.find(key);
+            if (found == entryIndex_.end()) { return; } // Mapping roots are qualified by the root list.
+            for (const auto& [root, relative] : found->second) { observedByRoot[root].insert(relative); }
+        };
+        for (const auto& key : observed_) { addObserved(key); }
+        for (const auto& key : qualifiedCacheObserved_) { addObserved(key); }
         for (const auto& mapping : mappings_) {
+            const auto rootKey = pathKey(mapping.logical);
+            const auto& names = namespaces_.at(rootKey);
             metallic::render::ShaderNamespaceRootProof root;
             root.absolutePath = pathText(mapping.logical);
             root.recursive = mapping.recursive;
-            for (const auto& [relative, kind] : namespaces_.at(pathKey(mapping.logical))) {
-                root.entries.push_back({relative, kind == "file" ? metallic::render::ShaderNamespaceEntryKind::File :
-                    metallic::render::ShaderNamespaceEntryKind::Directory});
+            root.complete = completeRoots_.contains(rootKey) || qualifiedCacheCompleteRoots_.contains(rootKey);
+            if (root.complete) {
+                for (const auto& [relative, kind] : names) { root.entries.push_back({relative, namespaceEntryKind(kind)}); }
+            } else if (const auto found = observedByRoot.find(rootKey); found != observedByRoot.end()) {
+                for (const auto& relative : found->second) {
+                    root.entries.push_back({relative, namespaceEntryKind(names.at(relative))});
+                }
             }
             proof.roots.push_back(std::move(root));
         }
@@ -406,14 +437,27 @@ public:
         if (!validateNotifications(reason) || !metallic::render::isWellFormedNamespaceProof(cached) ||
             cached.compilerProducerIdentity != producerIdentity) { return false; }
         std::scoped_lock provenanceLock(provenanceMutex_);
-        current.schemaVersion = 2; current.compilerProducerIdentity = producerIdentity;
-        for (const auto& mapping : mappings_) {
+        current.schemaVersion = 3; current.compilerProducerIdentity = producerIdentity;
+        if (cached.roots.size() != mappings_.size()) { reason = "V3 namespace roots changed"; return false; }
+        for (size_t index = 0; index < mappings_.size(); ++index) {
+            const auto& mapping = mappings_[index];
+            const auto& cachedRoot = cached.roots[index];
             metallic::render::ShaderNamespaceRootProof root;
             root.absolutePath = pathText(mapping.logical);
             root.recursive = mapping.recursive;
-            for (const auto& [relative, kind] : namespaces_.at(pathKey(mapping.logical))) {
-                root.entries.push_back({relative, kind == "file" ? metallic::render::ShaderNamespaceEntryKind::File :
-                    metallic::render::ShaderNamespaceEntryKind::Directory});
+            if (cachedRoot.absolutePath != root.absolutePath) { reason = "V3 namespace roots changed"; return false; }
+            root.complete = cachedRoot.complete;
+            const auto& names = namespaces_.at(pathKey(mapping.logical));
+            if (root.complete) {
+                for (const auto& [relative, kind] : names) { root.entries.push_back({relative, namespaceEntryKind(kind)}); }
+            } else {
+                for (const auto& entry : cachedRoot.entries) {
+                    const auto found = names.find(entry.relativePath);
+                    if (found == names.end() || namespaceEntryKind(found->second) != entry.kind) {
+                        reason = "V3 observed namespace entry changed: " + root.absolutePath + "/" + entry.relativePath; return false;
+                    }
+                    root.entries.push_back(entry);
+                }
             }
             current.roots.push_back(std::move(root));
         }
@@ -452,6 +496,11 @@ public:
             qualifiedCacheReads_.insert(pathKey(fs::u8path(dependency.canonicalPath)));
         }
         qualifiedCacheMisses_.insert(current.negativeLookupPaths.begin(), current.negativeLookupPaths.end());
+        for (const auto& root : current.roots) {
+            const auto rootPath = fs::u8path(root.absolutePath);
+            if (root.complete) { qualifiedCacheCompleteRoots_.insert(pathKey(rootPath)); }
+            for (const auto& entry : root.entries) { qualifiedCacheObserved_.insert(pathKey(rootPath / fs::u8path(entry.relativePath))); }
+        }
         return true;
     }
 
@@ -524,6 +573,11 @@ public:
         });
     }
 private:
+    static metallic::render::ShaderNamespaceEntryKind namespaceEntryKind(const std::string& kind)
+    {
+        return kind == "file" ? metallic::render::ShaderNamespaceEntryKind::File :
+            metallic::render::ShaderNamespaceEntryKind::Directory;
+    }
     bool validateSource(std::string& reason, const std::set<std::string>* reads) const
     {
         try {
@@ -791,6 +845,7 @@ private:
             directories_.insert(pathKey(mapping.logical));
             for (const auto& [relative, type] : names) {
                 const auto logical = mapping.logical / fs::u8path(relative);
+                entryIndex_[pathKey(logical)].emplace_back(pathKey(mapping.logical), relative);
                 if (type == "directory") { directories_.insert(pathKey(logical)); }
                 else {
                     auto extension = logical.extension().string();
@@ -823,6 +878,9 @@ private:
         std::map<std::string, FileImage> files;
         std::set<std::string> directories;
         std::map<std::string, std::map<std::string, std::string>> namespaces;
+        // Captured name key -> (mapping root key, relative name) for each
+        // mapping whose namespace lists it.
+        std::map<std::string, std::vector<std::pair<std::string, std::string>>> entryIndex;
     };
     std::shared_ptr<SourceImage> sourceImage_ = std::make_shared<SourceImage>();
     SlangSnapshotFileSystem* epochOwner_ = nullptr;
@@ -830,7 +888,10 @@ private:
     std::map<std::string, FileImage>& files_ = sourceImage_->files;
     std::set<std::string>& directories_ = sourceImage_->directories;
     std::map<std::string, std::map<std::string, std::string>>& namespaces_ = sourceImage_->namespaces;
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>>& entryIndex_ = sourceImage_->entryIndex;
     std::set<std::string> served_, misses_, qualifiedCacheReads_, qualifiedCacheMisses_;
+    // Positive resolver observations and enumerated roots, per provenance view.
+    std::set<std::string> observed_, qualifiedCacheObserved_, completeRoots_, qualifiedCacheCompleteRoots_;
     std::map<std::string, std::string> issuedIdentities_;
 #ifdef _WIN32
     std::vector<std::unique_ptr<DirectoryWatch>> watches_;

@@ -1,11 +1,13 @@
 #include "RHITest.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
+#include "Runtime/Render/Core/SamplePipelineCache.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanStreamline.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "stb/stb_image_write.h"
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
@@ -536,7 +538,7 @@ public:
         const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
         RenderSampleLoadResult sample;
         std::string log;
-        if (!loadBuiltInRenderSample("gpu-driven-ancient-rift-valley-4x4-daylight", sample, log)) {
+        if (!loadBuiltInRenderSample(kPCGWorldSampleId.data(), sample, log)) {
             return RHITestResult::fail(log);
         }
         scene::SceneDocument document;
@@ -601,11 +603,60 @@ public:
         const bool enableStreamline = vulkan::streamlineSdkAvailable();
         const auto initialized = preview.initialize(context.enableValidation, false, false, false, {}, enableStreamline);
         if (!initialized) { return RHITestResult::fail("Initialize daylight renderer: " + std::string(toString(initialized))); }
+        auto pipelineCapture = std::getenv("METALLIC_SAMPLE_PSO_DIRECTORY") ?
+            SamplePipelineCache::open(*preview.device(), sample.desc.id, graph, sample.desc.scenePath) : nullptr;
         AncientRiftValleyExposureReadback exposure(preview);
         preview.setRawReadbackEnabled(true);
         auto report = RenderGraphProperties{{"sample", sample.desc.id}, {"resolution", {kWidth, kHeight}},
             {"sunDirection", {sun.direction.x, sun.direction.y, sun.direction.z}}, {"cloudCoverage", world.weather.cloudCoverage},
             {"regionCount", graph.findNode("VBuffer")->properties.at("streamRegions").size()}, {"warmupFrames", kWarmupFrames}};
+        // Start at the sample camera outside the region preload radius. Turning
+        // skyward from the same eye excludes the terrain and its directional casters.
+        auto sky = overview;
+        const auto eye = overview.at("eye").get<std::array<float, 3>>();
+        sky["center"] = {eye[0] - 0.565f, eye[1] + 0.304f, eye[2] + 0.766f};
+        sky["up"] = {0.0f, 1.0f, 0.0f};
+        auto& turns = report["cameraTurns"] = RenderGraphProperties::array();
+        for (uint32_t turn = 0; turn < 4; ++turn) {
+            const bool lookingAtSky = turn % 2 != 0;
+            if (pipelineCapture) { spdlog::info("[Sample PSO Check] Begin turn={} sky={}", turn, lookingAtSky); }
+            if (!view.setCameraProperties(lookingAtSky ? sky : overview)) {
+                return RHITestResult::fail("Invalid daylight camera turn");
+            }
+            uint64_t misses = 0;
+            bool observedCache = false;
+            bool packedCoarseRaster = false;
+            for (uint32_t frame = 0; frame < 16; ++frame) {
+                if (!preview.render(graph, kWidth, kHeight, kFinal, false)) {
+                    return RHITestResult::fail("Daylight camera turn: " + preview.lastLog());
+                }
+                const auto& stats = preview.executionStats();
+                packedCoarseRaster = false;
+                for (const auto& node : stats.nodes) {
+                    for (const auto& section : node.sections) {
+                        if (section.name != "Prepare VSM pipeline cache") { continue; }
+                        for (const auto& work : section.cpuWork) {
+                            if (work.name == "cacheMiss") { misses += work.value; observedCache = true; }
+                            if (work.name == "packedCoarseRaster") { packedCoarseRaster |= work.value != 0; }
+                        }
+                    }
+                }
+            }
+            const auto& streams = preview.executionStats().streaming;
+            const auto stream = std::ranges::find(streams, "VBuffer", &SceneStreamingProfile::passName);
+            const bool supportsPackedCoarseRaster = preview.subsystemHost()->device()->capabilities().computeSubgroupBallotArithmetic;
+            if (!observedCache || stream == streams.end() || stream->publishedRegions.empty() != lookingAtSky ||
+                packedCoarseRaster != (supportsPackedCoarseRaster && !lookingAtSky)) {
+                return RHITestResult::fail("Daylight camera turn did not observe the expected region selection and VSM raster mode");
+            }
+            turns.push_back({{"sky", lookingAtSky}, {"regions", stream->publishedRegions},
+                {"packedCoarseRaster", packedCoarseRaster}, {"vsmProgramMisses", misses}});
+            if (pipelineCapture) { spdlog::info("[Sample PSO Check] End turn={} sky={} misses={}", turn, lookingAtSky, misses); }
+            if (turn != 0 && misses != 0) {
+                return RHITestResult::fail("Daylight camera turn loaded VSM programs after startup: " + turns.dump());
+            }
+        }
+        pipelineCapture.reset();
         for (const auto& [name, camera] : cameras) {
             if (!view.setCameraProperties(camera)) { return RHITestResult::fail(std::string("Invalid camera: ") + name); }
             view.cameraCut();
@@ -686,44 +737,6 @@ public:
                 if (litPixels == 0) { return RHITestResult::fail(std::string(name) + ": empty HDR from " + output); }
                 shot[output] = {{"width", preview.width()}, {"height", preview.height()},
                     {"litPixels", litPixels}, {"meanMaxRGB", positiveRGB / (rgba.size() / 4u)}};
-            }
-        }
-        // The overview camera is outside the region preload radius. Looking up
-        // from the same eye excludes the terrain and its directional casters.
-        auto sky = overview;
-        const auto eye = overview.at("eye").get<std::array<float, 3>>();
-        sky["center"] = {eye[0] - 0.565f, eye[1] + 0.304f, eye[2] + 0.766f};
-        sky["up"] = {0.0f, 1.0f, 0.0f};
-        auto& turns = report["cameraTurns"] = RenderGraphProperties::array();
-        for (uint32_t turn = 0; turn < 4; ++turn) {
-            const bool lookingAtSky = turn % 2 != 0;
-            if (!view.setCameraProperties(lookingAtSky ? sky : overview)) {
-                return RHITestResult::fail("Invalid daylight camera turn");
-            }
-            uint64_t misses = 0;
-            bool observedCache = false;
-            for (uint32_t frame = 0; frame < 16; ++frame) {
-                if (!preview.render(graph, kWidth, kHeight, kFinal, false)) {
-                    return RHITestResult::fail("Daylight camera turn: " + preview.lastLog());
-                }
-                const auto& stats = preview.executionStats();
-                for (const auto& node : stats.nodes) {
-                    for (const auto& section : node.sections) {
-                        if (section.name != "Prepare VSM pipeline cache") { continue; }
-                        for (const auto& work : section.cpuWork) {
-                            if (work.name == "cacheMiss") { misses += work.value; observedCache = true; }
-                        }
-                    }
-                }
-            }
-            const auto& streams = preview.executionStats().streaming;
-            const auto stream = std::ranges::find(streams, "VBuffer", &SceneStreamingProfile::passName);
-            if (!observedCache || stream == streams.end() || stream->publishedRegions.empty() != lookingAtSky) {
-                return RHITestResult::fail("Daylight camera turn did not observe VSM preparation and the expected region selection");
-            }
-            turns.push_back({{"sky", lookingAtSky}, {"regions", stream->publishedRegions}, {"vsmProgramMisses", misses}});
-            if (turn >= 2 && misses != 0) {
-                return RHITestResult::fail("Returning to a previously rendered daylight camera reloaded VSM programs: " + turns.dump());
             }
         }
         const bool dlss = vulkan::deviceCapabilities(*preview.subsystemHost()->device()).streamlineDlssSr;

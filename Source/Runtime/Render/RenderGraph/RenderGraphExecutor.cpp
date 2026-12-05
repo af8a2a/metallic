@@ -6765,6 +6765,11 @@ RenderSubsystemHost* RenderGraphPreviewRenderer::subsystemHost()
     return &impl_->subsystemHost;
 }
 
+Device* RenderGraphPreviewRenderer::device() const
+{
+    return impl_->device.get();
+}
+
 const RenderSubsystemHost* RenderGraphPreviewRenderer::subsystemHost() const
 {
     return &impl_->subsystemHost;
