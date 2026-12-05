@@ -428,6 +428,9 @@ public struct GPUDrivenStreamAssetParams
     public float4 renderViewport;
     public float4 renderClipOrtho;
     public float4 prefetchParams;
+    public float4 prefetchEye;
+    public float4 prefetchCenter;
+    public float4 prefetchUp;
     public uint demandBuffer;
     public uint demandTaskOffset;
     public uint demandTaskCount;
@@ -438,12 +441,7 @@ public struct GPUDrivenStreamAssetParams
     public uint blasStorageBytes;
     public uint blasStorageAddressLow;
     public uint blasStorageAddressHigh;
-    public uint blasInstanceReusePadding;
     public uint gpuSceneInstanceBufferIndexPlusOne;
-    public uint blasStoragePadding[32];
-    public float4 prefetchEye;
-    public float4 prefetchCenter;
-    public float4 prefetchUp;
     public uint enableLodTransitionTelemetry;
     public float previousLodPixelError;
     public uint rayClasPageTableBuffer;
@@ -462,14 +460,6 @@ public struct GPUDrivenStreamAssetParams
     public uint rtRepresentationGroupCapacity;
     public uint enableBlasRepresentations;
     public uint rtRepresentationCacheBuffer;
-    public uint rtRepresentationCachePadding0;
-    public uint rtRepresentationCachePadding1;
-    public uint rtRepresentationCachePadding2;
-    public uint blasGPUAllocatorPadding;
-    public uint blasPriorityPadding;
-    public uint blasPriorityCachePadding;
-    public uint blasMergedSharingPadding;
-    public uint blasFallbackPadding;
 };
 
 public struct GPUDrivenStreamAssetVertexOutput

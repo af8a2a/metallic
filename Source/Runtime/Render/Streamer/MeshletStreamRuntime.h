@@ -354,7 +354,7 @@ inline constexpr uint32_t kMeshletStreamRTPriorityControlWords = 7;
 static_assert(sizeof(MeshletStreamGPURTRepresentationImportance) ==
     kMeshletStreamRTImportanceWords * sizeof(uint32_t));
 
-struct MeshletStreamGPUParams {
+struct alignas(16) MeshletStreamGPUParams {
     float eye[4] = {};
     float center[4] = {};
     float upProjection[4] = {};
@@ -400,6 +400,9 @@ struct MeshletStreamGPUParams {
     float renderViewport[4] = {};
     float renderClipOrtho[4] = {};
     float prefetchParams[4] = {}; // Frustum expansion, LOD error scale, enabled, forecast pose valid.
+    float prefetchEye[4] = {};
+    float prefetchCenter[4] = {};
+    float prefetchUp[4] = {};
     uint32_t demandBuffer = UINT32_MAX;
     uint32_t demandTaskOffset = 0; // Tile root indices in LOD topology, grouped by instance.
     uint32_t demandTaskCount = 0;
@@ -410,12 +413,7 @@ struct MeshletStreamGPUParams {
     uint32_t blasStorageBytes = 0;
     uint32_t blasStorageAddressLow = 0;
     uint32_t blasStorageAddressHigh = 0;
-    uint32_t blasInstanceReusePadding = 0;
     uint32_t gpuSceneInstanceBufferIndexPlusOne = 0;
-    uint32_t blasStoragePadding[32] = {};
-    float prefetchEye[4] = {};
-    float prefetchCenter[4] = {};
-    float prefetchUp[4] = {};
     uint32_t enableLodTransitionTelemetry = 0;
     float previousLodPixelError = 1.5f;
     // RT selection may replace an ancestor only after the finer CLAS is published.
@@ -436,12 +434,6 @@ struct MeshletStreamGPUParams {
     uint32_t rtRepresentationGroupCapacity = 0;
     uint32_t enableBlasRepresentations = 0;
     uint32_t rtRepresentationCacheBuffer = UINT32_MAX;
-    uint32_t rtRepresentationCachePadding[3] = {};
-    uint32_t blasGPUAllocatorPadding = 0;
-    uint32_t blasPriorityPadding = 0;
-    uint32_t blasPriorityCachePadding = 0;
-    uint32_t blasMergedSharingPadding = 0;
-    uint32_t blasFallbackPadding = 0;
 };
 
 struct MeshletStreamGPURasterBindings {
@@ -586,12 +578,14 @@ static_assert(offsetof(MeshletStreamGPUBLASHeader, semanticChangeCount) ==
 static_assert(sizeof(MeshletStreamGPUInstanceBLAS) == 64);
 static_assert(sizeof(MeshletStreamGPUBLASBuildInfo) == 16);
 static_assert(sizeof(StreamPageTableEntry) == 8);
-static_assert(sizeof(MeshletStreamGPUParams) == 712);
+static_assert(sizeof(MeshletStreamGPUParams) == 560);
 static_assert(sizeof(MeshletStreamGPURTRepresentationGroup) == 16);
 static_assert(sizeof(MeshletStreamGPURTRepresentationLODMetadata) == 32);
 // VisibilityStreamDecode.slang reads the pool capacity from the immutable frame params.
 static_assert(offsetof(MeshletStreamGPUParams, pageBufferBytes) == 100);
-static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 428);
+static_assert(offsetof(MeshletStreamGPUParams, prefetchEye) == 384);
+static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 472);
+static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 544);
 static_assert(sizeof(MeshletStreamGPURasterBindings) == 112);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 
