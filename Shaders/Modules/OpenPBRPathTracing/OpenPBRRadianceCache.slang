@@ -175,7 +175,7 @@ public OpenPBRCacheContext makeOpenPbrCacheContext()
     return result;
 }
 
-internal OpenPBRCacheContext makeOpenPbrPathCacheContext()
+public OpenPBRCacheContext makeOpenPbrPathCacheContext()
 {
 #if METALLIC_PT_CACHE_QUERY_SPECIALIZATION || METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
     OpenPBRCacheContext result = { makeSelectedSharcParameters(openPbrCacheQueryActive()) };

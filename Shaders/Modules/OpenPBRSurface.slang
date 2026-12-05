@@ -16,6 +16,9 @@ import ScenePathTypes;
 import ScenePathMath;
 import MaterialTextureDecode;
 import TerrainCliffNoise;
+#ifndef METALLIC_PT_OPAQUE_ONLY
+#define METALLIC_PT_OPAQUE_ONLY 0
+#endif
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
 import TerrainVirtualTexture;
 #endif
@@ -92,8 +95,26 @@ public struct SceneOpenPBRContext : IOpenPBRContext
     public float4 sample2D(int id, float2 uv) { return sampleOpenPBRLut2D(id, uv); }
     public float4 sample3D(int id, float3 uvw) { return sampleOpenPBRLut3D(id, uvw); }
 };
-public typealias SceneOpenPBRClosure = OpenPBRClosure<SceneOpenPBRContext>;
-public typealias SceneOpenPBRPreparedClosure = OpenPBRPreparedClosure<SceneOpenPBRContext>;
+#if METALLIC_PT_OPAQUE_ONLY
+public struct SceneOpenPBROpaqueContext : IOpenPBRContext
+{
+    public static const bool kEnableSheenAndCoat = SceneOpenPBRContext.kEnableSheenAndCoat;
+    public static const bool kEnableDispersion = false;
+    public static const bool kEnableThinFilm = false;
+    public static const bool kEnableSampling = true;
+    public static bool enableSheenAndCoat() { return SceneOpenPBRContext.enableSheenAndCoat(); }
+    public static bool enableDispersion() { return false; }
+    public static bool enableTranslucency() { return false; }
+    public static bool enableMetallic() { return true; }
+    public float4 sample2D(int id, float2 uv) { return sampleOpenPBRLut2D(id, uv); }
+    public float4 sample3D(int id, float3 uvw) { return sampleOpenPBRLut3D(id, uvw); }
+};
+public typealias SceneOpenPBRActiveContext = SceneOpenPBROpaqueContext;
+#else
+public typealias SceneOpenPBRActiveContext = SceneOpenPBRContext;
+#endif
+public typealias SceneOpenPBRClosure = OpenPBRClosure<SceneOpenPBRActiveContext>;
+public typealias SceneOpenPBRPreparedClosure = OpenPBRPreparedClosure<SceneOpenPBRActiveContext>;
 
 
 public static const uint kOpenPBRDebugViewFinal = 0u;
@@ -178,8 +199,8 @@ public struct SceneMaterialTextureSource : ISceneMaterialTextureSource
 public struct SceneOpenPBRMaterialSource : IOpenPBRMaterialSource
 {
     public bool hasTextures(ScenePathTracePush push) { return sceneHasMaterialTextures(push); }
-    public typealias Context = SceneOpenPBRContext;
-    public Context context() { return SceneOpenPBRContext(); }
+    public typealias Context = SceneOpenPBRActiveContext;
+    public Context context() { return SceneOpenPBRActiveContext(); }
     public OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
     {
         return loadSceneOpenPBRMaterial(instance.parameterOffset / kSceneMaterialRecordBytes);
@@ -751,6 +772,14 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
     {
         material = source.loadParameters(instance);
         updateSceneSurfaceHit(hit, context, instance.parameterOffset / kSceneMaterialRecordBytes);
+#if METALLIC_PT_OPAQUE_ONLY
+        const bool effectiveOpaquePrimary = true;
+        const bool deterministicMip0 = false;
+        const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(push), false);
+        const bool terrainLayersEnabled = false;
+        const bool terrainVTEnabled = false;
+#else
+        const bool effectiveOpaquePrimary = opaquePrimary;
         const bool deterministicMip0 = !opaquePrimary && materialNeedsDeterministicTextureMip0(material);
 #if METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_REALTIME_DEFERRED
 #if METALLIC_TERRAIN_VT
@@ -778,12 +807,14 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         const bool terrainVTEnabled = false;
 #endif
 #endif
+#endif
         TextureFootprint footprint = context.footprint;
         if (needsMaterialFootprint || terrainVTEnabled) {
             footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, footprint);
             if (needsMaterialFootprint) { context.footprint = footprint; }
         }
         TerrainLayerSurfaceValues terrain = {};
+#if !METALLIC_PT_OPAQUE_ONLY
         if (terrainLayersEnabled) {
             terrain.normalTS = float3(0.0f, 0.0f, 1.0f);
 #if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
@@ -819,9 +850,14 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
                 applyDebugNormalOverrides, context.footprint, source, seed, normalSample);
         }
 #endif
+#else
+        resolveSceneSurfaceNormal(hit, material.normalTexture, material.textureParams.x, push,
+            rayCone, rayDirection, deterministicMip0, faceForwardNormal,
+            applyDebugNormalOverrides, context.footprint, source, seed, normalSample);
+#endif
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
         result.closure = resolveOpenPBRInputsResolved(hit, material, push, rayCone, rayDirection, seed, source,
-            context.footprint, context.shadingNormalWS, faceForwardNormal, fixedMetalness, opaquePrimary,
+            context.footprint, context.shadingNormalWS, faceForwardNormal, fixedMetalness, effectiveOpaquePrimary,
             rasterPixel, rasterSourceMaterial, terrain);
         result.emission = result.closure.inputs.emission_luminance * result.closure.inputs.emission_color;
         result.flags = 0u;

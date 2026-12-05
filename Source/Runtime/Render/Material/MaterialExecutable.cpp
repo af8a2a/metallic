@@ -112,6 +112,24 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
             (mod == "Features/PathTracing/OpenPBRRayQueryPathTrace" &&
                 entry == "openPbrRayQueryPathTraceMain");
     }
+    if (layout.resourceParameterSize == sizeof(SceneWavefrontResourceParameters) &&
+        source.moduleName && source.entryPointName) {
+        // Wavefront material-sorted path tracing and its SHaRC update pass share
+        // SceneWavefrontResourceParameters with the trusted Scene prefix at offset 0.
+        const std::string_view mod(source.moduleName);
+        const std::string_view entry(source.entryPointName);
+        validPacket |=
+            (mod == "Features/PathTracing/OpenPBRWavefrontPrimary" &&
+                entry == "openPbrWavefrontPrimaryMain") ||
+            (mod == "Features/PathTracing/OpenPBRWavefrontIntersect" &&
+                entry == "openPbrWavefrontIntersectMain") ||
+            (mod == "Features/PathTracing/OpenPBRWavefrontShadeOpaque" &&
+                entry == "openPbrWavefrontShadeOpaqueMain") ||
+            (mod == "Features/PathTracing/OpenPBRWavefrontShadeComplex" &&
+                entry == "openPbrWavefrontShadeComplexMain") ||
+            (mod == "Features/PathTracing/OpenPBRRayQueryPathTrace" &&
+                entry == "openPbrRayQueryPathTraceMain");
+    }
     if (value != std::to_string(sizeof(SceneResourceParameters)) ||
         !validPacket ||
         layout.rootTransport != ParameterTransport::InlinePush ||

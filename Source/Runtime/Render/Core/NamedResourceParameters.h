@@ -414,6 +414,67 @@ public static const uint kOpenPBRPrimaryContinuationGroupSize = 64;
 public static const uint kScenePrimaryHitsOffset = 416;
 #endif
 
+// Wavefront material-sorted OpenPBR path tracing extends SceneResourceParameters
+// without changing the base scene ABI. Each queue starts with a 16-byte indirect
+// dispatch/counter header ({groupCountX, 1, 1, activeCount}) followed by compacted
+// 32-byte hit or ray records. pathStates holds 64 bytes/pixel indexed by pixel,
+// and interiorStacks is a sideband 64-byte/slot pool allocated on demand only
+// when a transmissive path enters a dielectric medium.
+DR_PUBLIC struct SceneWavefrontResourceParameters
+{
+    DR_PUBLIC SceneResourceParameters scene;
+    DR_PUBLIC DR_BUFFER rayQueueIn;
+    DR_PUBLIC DR_BUFFER rayQueueOut;
+    DR_PUBLIC DR_BUFFER opaqueHits;
+    DR_PUBLIC DR_BUFFER complexHits;
+    DR_PUBLIC DR_BUFFER pathStates;
+    DR_PUBLIC DR_BUFFER interiorStacks;
+#ifdef __cplusplus
+    uint32_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+#else
+    public uint reserved0;
+    public uint reserved1;
+#endif
+};
+#ifdef __cplusplus
+inline constexpr uint32_t kOpenPBRWavefrontQueueHeaderBytes = 16;
+inline constexpr uint32_t kOpenPBRWavefrontRayStride = 32;
+inline constexpr uint32_t kOpenPBRWavefrontHitStride = 32;
+inline constexpr uint32_t kOpenPBRWavefrontPathStateStride = 64;
+inline constexpr uint32_t kOpenPBRWavefrontInteriorStackHeaderBytes = 16;
+inline constexpr uint32_t kOpenPBRWavefrontInteriorStackStride = 64;
+inline constexpr uint32_t kOpenPBRWavefrontGroupSize = 64;
+inline constexpr uint32_t kSceneWavefrontRayQueueInOffset = 416;
+inline constexpr uint32_t kSceneWavefrontRayQueueOutOffset = 420;
+inline constexpr uint32_t kSceneWavefrontOpaqueHitsOffset = 424;
+inline constexpr uint32_t kSceneWavefrontComplexHitsOffset = 428;
+inline constexpr uint32_t kSceneWavefrontPathStatesOffset = 432;
+inline constexpr uint32_t kSceneWavefrontInteriorStacksOffset = 436;
+static_assert(offsetof(SceneWavefrontResourceParameters, scene) == 0);
+static_assert(offsetof(SceneWavefrontResourceParameters, rayQueueIn) == kSceneWavefrontRayQueueInOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, rayQueueOut) == kSceneWavefrontRayQueueOutOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, opaqueHits) == kSceneWavefrontOpaqueHitsOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, complexHits) == kSceneWavefrontComplexHitsOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, pathStates) == kSceneWavefrontPathStatesOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, interiorStacks) == kSceneWavefrontInteriorStacksOffset);
+static_assert(sizeof(SceneWavefrontResourceParameters) == 448);
+#else
+public static const uint kOpenPBRWavefrontQueueHeaderBytes = 16;
+public static const uint kOpenPBRWavefrontRayStride = 32;
+public static const uint kOpenPBRWavefrontHitStride = 32;
+public static const uint kOpenPBRWavefrontPathStateStride = 64;
+public static const uint kOpenPBRWavefrontInteriorStackHeaderBytes = 16;
+public static const uint kOpenPBRWavefrontInteriorStackStride = 64;
+public static const uint kOpenPBRWavefrontGroupSize = 64;
+public static const uint kSceneWavefrontRayQueueInOffset = 416;
+public static const uint kSceneWavefrontRayQueueOutOffset = 420;
+public static const uint kSceneWavefrontOpaqueHitsOffset = 424;
+public static const uint kSceneWavefrontComplexHitsOffset = 428;
+public static const uint kSceneWavefrontPathStatesOffset = 432;
+public static const uint kSceneWavefrontInteriorStacksOffset = 436;
+#endif
+
 // Opt-in path diagnostics extend only their own packet; production offsets stay fixed.
 DR_PUBLIC struct ScenePathDiagnosticResourceParameters
 {

@@ -201,6 +201,7 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
     Metallic.Atmosphere::AtmosphereSegment result;
     result.radiance = float3(0.0);
     result.transmittance = float3(1.0);
+#if METALLIC_DEFERRED_FAST_PATH
     if (resources.atmosphereParameters.index == 0xffffffffu) { return result; }
     let atmosBuffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
     uint atmosCount, atmosStride;
@@ -213,16 +214,25 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
     float distanceKm = length(deltaKm);
     if (distanceKm < 1e-7 || distanceKm <= settings.z) { return result; }
     float4 observerPlanetBottom = atmosBuffer[0].observerPlanetBottom;
-#if METALLIC_DEFERRED_FAST_PATH
     // Fast-path contract: perspective camera matching observerWorldTop, scene bounds strictly inside
     // maxAerialDistanceKm, and 3D aerialPerspective volume + sampler bound.
     return Metallic.Atmosphere::aerialPerspectiveVolume(observerPlanetBottom, observerWorldTop, settings,
         resolveUniform(aerialVolume), resolveUniform(aerialSampler), worldEndpoint);
 #else
+    // Load atmosphere parameters once inside loadPhysicalAtmosphere so the
+    // optional buffer handle does not stay live across downstream branches
+    // (avoids speculative uniform-load hoisting on absent sentinel 0xffffffffu).
+    GPUAtmosphereParameters atmosphere;
+    if (!loadPhysicalAtmosphere(resources, atmosphere)) { return result; }
+    float4 settings = atmosphere.settings;
+    float4 observerWorldTop = atmosphere.observerWorldTop;
+    float3 deltaKm = (worldEndpoint - primaryWorldOrigin) * 0.001;
+    float distanceKm = length(deltaKm);
+    if (distanceKm < 1e-7 || distanceKm <= settings.z) { return result; }
+    float4 observerPlanetBottom = atmosphere.observerPlanetBottom;
     bool differentOrigin = any(primaryWorldOrigin != observerWorldTop.xyz);
     if ((differentOrigin || distanceKm > settings.x) && resources.transmittance.index != 0xffffffffu &&
         resources.multiScattering.index != 0xffffffffu) {
-        GPUAtmosphereParameters atmosphere = atmosBuffer[0];
         return Metallic.Atmosphere::integrateAerialPerspective(atmosphere, resolveUniform(resources.transmittance),
             resolveUniform(resources.multiScattering), Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, primaryWorldOrigin),
             deltaKm / distanceKm, distanceKm - settings.z, shadow, includeViewCloudMedium);

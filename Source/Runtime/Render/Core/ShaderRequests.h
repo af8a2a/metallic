@@ -513,6 +513,51 @@ inline ShaderRequest makeOpenPBRPrimarySplitShaderRequest(const SceneShaderOptio
     return request;
 }
 
+enum class OpenPBRWavefrontStage { Primary, Intersect, ShadeOpaque, ShadeComplex };
+
+inline ShaderRequest makeOpenPBRWavefrontShaderRequest(const SceneShaderOptions& options,
+    std::span<const SlangMacroDefine> extraDefines, OpenPBRWavefrontStage stage)
+{
+    const bool singleOnly = extraDefines.size() == 1 &&
+        std::string_view(extraDefines[0].name) == "METALLIC_PT_SINGLE_SAMPLE" &&
+        std::string_view(extraDefines[0].value) == "1";
+    const bool sharcQuerySingle = extraDefines.size() == 2 &&
+        ((std::string_view(extraDefines[0].name) == "SHARC_QUERY" && std::string_view(extraDefines[0].value) == "1" &&
+          std::string_view(extraDefines[1].name) == "METALLIC_PT_SINGLE_SAMPLE" && std::string_view(extraDefines[1].value) == "1") ||
+         (std::string_view(extraDefines[0].name) == "METALLIC_PT_SINGLE_SAMPLE" && std::string_view(extraDefines[0].value) == "1" &&
+          std::string_view(extraDefines[1].name) == "SHARC_QUERY" && std::string_view(extraDefines[1].value) == "1"));
+    if (!singleOnly && !sharcQuerySingle) {
+        throw std::invalid_argument("Wavefront path tracing requires single-sample guides with cache off or SHaRC query");
+    }
+    // Primary and Intersect never read SHaRC; canonicalize both to single-only so
+    // cache-off and SHaRC share one Primary and one Intersect SPIR-V/pipeline.
+    const SlangMacroDefine singleDefine{"METALLIC_PT_SINGLE_SAMPLE", "1"};
+    const bool cacheIndependent = stage == OpenPBRWavefrontStage::Primary || stage == OpenPBRWavefrontStage::Intersect;
+    const auto effectiveDefines = cacheIndependent ? std::span<const SlangMacroDefine>(&singleDefine, 1) : extraDefines;
+    auto request = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, effectiveDefines);
+    switch (stage) {
+    case OpenPBRWavefrontStage::Primary:
+        request.module = "Features/PathTracing/OpenPBRWavefrontPrimary";
+        request.entry = "openPbrWavefrontPrimaryMain";
+        break;
+    case OpenPBRWavefrontStage::Intersect:
+        request.module = "Features/PathTracing/OpenPBRWavefrontIntersect";
+        request.entry = "openPbrWavefrontIntersectMain";
+        break;
+    case OpenPBRWavefrontStage::ShadeOpaque:
+        request.module = "Features/PathTracing/OpenPBRWavefrontShadeOpaque";
+        request.entry = "openPbrWavefrontShadeOpaqueMain";
+        request.defines.emplace_back("METALLIC_PT_OPAQUE_ONLY", "1");
+        break;
+    case OpenPBRWavefrontStage::ShadeComplex:
+        request.module = "Features/PathTracing/OpenPBRWavefrontShadeComplex";
+        request.entry = "openPbrWavefrontShadeComplexMain";
+        request.defines.emplace_back("METALLIC_PT_WAVEFRONT_COMPLEX", "1");
+        break;
+    }
+    return request;
+}
+
 enum class SceneRayQueryProgram { RTXDI, MaterialVisualization };
 
 inline ShaderRequest makeSceneRayQueryRequest(SceneRayQueryProgram program, const SceneShaderOptions& options = {})

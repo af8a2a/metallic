@@ -926,7 +926,8 @@ public:
             useVkGltfBsdf(properties()) != compiledVkGltf_ ||
             useSimpleBSDF(properties()) != compiledSimpleBSDF_ ||
             boolProperty(properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_) { return compile(context, log); }
-        if (boolProperty(properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_) {
+        if (boolProperty(properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_ ||
+            boolProperty(properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_) {
             return compile(context, log);
         }
         uint32_t requestedCache = realtime_ ? kScenePathTraceCacheModeOff : cacheModeFromProperties(properties());
@@ -997,7 +998,13 @@ public:
         const bool gltfExperiment = vkGltf || simpleBSDF;
         const bool invocationReorder = boolProperty(properties(), "shaderExecutionReorder", false);
         if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
+        if (!validateWavefrontPathTrace(properties(), log)) { return makeError(Error::Unsupported); }
         const bool splitPrimaryGuides = boolProperty(properties(), "splitPrimaryGuides", false);
+        const bool wavefrontPathTrace = boolProperty(properties(), "wavefrontPathTrace", false);
+        if (wavefrontPathTrace && !context.device->capabilities().computeSubgroupBallotArithmetic) {
+            log = "wavefrontPathTrace requires computeSubgroupBallotArithmetic capability";
+            return makeError(Error::Unsupported);
+        }
         if (context.device == nullptr || context.graphicsQueue == nullptr) {
             log = "ScenePathTracePass requires a device and graphics queue";
             return makeError(Error::InvalidArgument);
@@ -1141,6 +1148,7 @@ public:
             "|simpleBSDF=" + (simpleBSDF ? "1" : "0") +
             "|invocationReorder=" + (invocationReorder ? "1" : "0") +
             "|splitPrimaryGuides=" + (splitPrimaryGuides ? "1" : "0") +
+            "|wavefrontPathTrace=" + (wavefrontPathTrace ? "1" : "0") +
             "|inlineComputeRoot=" + (inlineComputeRoot ? "1" : "0") +
             "|trustedSceneParameters=" + (trustedSceneParameters ? "1" : "0") +
             "|textureFeedbackWave=" + (textureFeedbackWave ? "1" : "0") +
@@ -1191,7 +1199,13 @@ public:
                 return manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure ||
                     (manifest.programId < closurePrograms_.size() && closurePrograms_[manifest.programId].valid());
             });
-        const bool baseReady = closureProgramsReady && (rayPipeline ? rayProgram_.valid() : programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) &&
+        const size_t wavefrontCacheSlot = cacheMode_ == kScenePathTraceCacheModeSharc ? 1u : 0u;
+        const bool wavefrontReady = !wavefrontPathTrace ||
+            (wavefrontPrimaryProgram_.valid() && wavefrontIntersectProgram_.valid() &&
+                wavefrontShadeOpaquePrograms_[wavefrontCacheSlot].valid() &&
+                wavefrontShadeComplexPrograms_[wavefrontCacheSlot].valid());
+        const bool baseReady = closureProgramsReady && wavefrontReady &&
+            (wavefrontPathTrace ? true : (rayPipeline ? rayProgram_.valid() : programs_[static_cast<size_t>(PathTracePermutation::Base)].valid())) &&
             (!splitPrimaryGuides || primaryGuidesProgram_.valid()) &&
             (!classified || std::all_of(classifiedPrograms_.begin(), classifiedPrograms_.end(),
                 [](const ComputeKernel& program) { return program.valid(); })) &&
@@ -1203,7 +1217,7 @@ public:
             (!visibilityDeferred_ || !compileFastPath || aerialCompositeFastProgram_.valid());
         const bool sharcReady = cacheMode_ != kScenePathTraceCacheModeSharc ||
             (programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() &&
-                programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid() &&
+                (wavefrontPathTrace ? wavefrontReady : programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid()) &&
                 sharcClearProgram_.valid() && sharcResolveProgram_.valid());
         if (baseReady && sharcReady) {
             // Legacy fixed/sparse schedules can reuse identical shaders.
@@ -1410,6 +1424,20 @@ public:
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
                 .kind = ComputeResourceBindingKind::StorageBuffer});
         }
+        if (wavefrontPathTrace) {
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, rayQueueIn),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, rayQueueOut),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, opaqueHits),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, complexHits),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, pathStates),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, interiorStacks),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+        }
         if (rayPipeline) {
             std::vector<SlangMacroDefine> defines;
             if (singleSampleGuides) { defines.push_back({"METALLIC_PT_SINGLE_SAMPLE", "1"}); }
@@ -1446,6 +1474,7 @@ public:
             compiledTrustedSceneParameters_ = false;
             compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
             compiledSplitPrimaryGuides_ = false;
+            compiledWavefrontPathTrace_ = false;
             compiledRayPipeline_ = true;
             compiledVkGltf_ = vkGltf;
             compiledSimpleBSDF_ = simpleBSDF;
@@ -1536,7 +1565,7 @@ public:
             return bindings;
         }();
 
-        if (!programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
+        if (!wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
             const SlangMacroDefine transmissionClass[] = {{"MATERIAL_CLASS", "4"}};
             result = compilePermutation(
                 PathTracePermutation::Base,
@@ -1587,6 +1616,7 @@ public:
             std::string overrideModule;
             std::string overrideEntry;
             bool standaloneDeferredStage = false;
+            std::optional<OpenPBRWavefrontStage> wavefrontStage;
             Result<> result;
             std::string diagnostics;
             std::shared_ptr<const MaterialExecutableArtifact> artifact;
@@ -1704,12 +1734,52 @@ public:
                     .target = &programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)],
                 });
             }
-            if (!programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid()) {
+            if (!wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid()) {
                 pendingJobs.push_back(PendingPermutationJob{
                     .permutation = PathTracePermutation::SharcQuery,
                     .extraDefines = {{"SHARC_QUERY", "1"}},
                     .bindings = &sharcBindings,
                     .target = &programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)],
+                });
+            }
+        }
+        if (wavefrontPathTrace) {
+            const bool wfSharc = cacheMode_ == kScenePathTraceCacheModeSharc;
+            const auto* shadeBindings = wfSharc ? &sharcBindings : &baseBindings;
+            std::vector<std::pair<std::string, std::string>> shadeDefines;
+            if (wfSharc) { shadeDefines.emplace_back("SHARC_QUERY", "1"); }
+            if (!wavefrontPrimaryProgram_.valid()) {
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::Base,
+                    .bindings = &baseBindings,
+                    .target = &wavefrontPrimaryProgram_,
+                    .wavefrontStage = OpenPBRWavefrontStage::Primary,
+                });
+            }
+            if (!wavefrontIntersectProgram_.valid()) {
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::Base,
+                    .bindings = &baseBindings,
+                    .target = &wavefrontIntersectProgram_,
+                    .wavefrontStage = OpenPBRWavefrontStage::Intersect,
+                });
+            }
+            if (!wavefrontShadeOpaquePrograms_[wavefrontCacheSlot].valid()) {
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = wfSharc ? PathTracePermutation::SharcQuery : PathTracePermutation::Base,
+                    .extraDefines = shadeDefines,
+                    .bindings = shadeBindings,
+                    .target = &wavefrontShadeOpaquePrograms_[wavefrontCacheSlot],
+                    .wavefrontStage = OpenPBRWavefrontStage::ShadeOpaque,
+                });
+            }
+            if (!wavefrontShadeComplexPrograms_[wavefrontCacheSlot].valid()) {
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = wfSharc ? PathTracePermutation::SharcQuery : PathTracePermutation::Base,
+                    .extraDefines = shadeDefines,
+                    .bindings = shadeBindings,
+                    .target = &wavefrontShadeComplexPrograms_[wavefrontCacheSlot],
+                    .wavefrontStage = OpenPBRWavefrontStage::ShadeComplex,
                 });
             }
         }
@@ -1748,7 +1818,13 @@ public:
                 }
                 ShaderRequest request;
                 std::span<const ShaderSpecializationConstant> specializationConstants{};
-                if (job.standaloneDeferredStage) {
+                if (job.wavefrontStage.has_value()) {
+                    request = makeOpenPBRWavefrontShaderRequest(shaderOptions, defines, *job.wavefrontStage);
+                    if (*job.wavefrontStage == OpenPBRWavefrontStage::ShadeOpaque ||
+                        *job.wavefrontStage == OpenPBRWavefrontStage::ShadeComplex) {
+                        specializationConstants = sceneShaderSpecializationConstants(shaderProgram, shaderOptions, defines);
+                    }
+                } else if (job.standaloneDeferredStage) {
                     request = ShaderRequest{
                         .module = job.overrideModule,
                         .entry = job.overrideEntry,
@@ -1767,15 +1843,28 @@ public:
                 const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
                 applyPathTraceShaderPolicy(request, sourcePolicy);
                 const ShaderRequestView source(request);
-                const std::string debugName = job.standaloneDeferredStage
-                    ? std::string("ScenePathTracePass.") + job.overrideEntry
-                    : std::string("ScenePathTracePass.") + toString(job.permutation);
+                std::string debugName;
+                if (job.wavefrontStage.has_value()) {
+                    switch (*job.wavefrontStage) {
+                    case OpenPBRWavefrontStage::Primary: debugName = "ScenePathTracePass.WavefrontPrimary"; break;
+                    case OpenPBRWavefrontStage::Intersect: debugName = "ScenePathTracePass.WavefrontIntersect"; break;
+                    case OpenPBRWavefrontStage::ShadeOpaque:
+                        debugName = std::string("ScenePathTracePass.WavefrontShadeOpaque.") + toString(job.permutation); break;
+                    case OpenPBRWavefrontStage::ShadeComplex:
+                        debugName = std::string("ScenePathTracePass.WavefrontShadeComplex.") + toString(job.permutation); break;
+                    }
+                } else if (job.standaloneDeferredStage) {
+                    debugName = std::string("ScenePathTracePass.") + job.overrideEntry;
+                } else {
+                    debugName = std::string("ScenePathTracePass.") + toString(job.permutation);
+                }
                 job.result = compileMaterialExecutable(*context.device,
                     source.desc(),
                     {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = *job.bindings,
                         .debugName = debugName.c_str(),
                         .requiresRayQuery = !visibilityDeferred_,
                         .resourceParameterSize = pathDiagnosticsEnabled() ? sizeof(ScenePathDiagnosticResourceParameters) :
+                            wavefrontPathTrace ? sizeof(SceneWavefrontResourceParameters) :
                             splitPrimaryGuides ? sizeof(ScenePrimarySplitResourceParameters) :
                             realtime_ ? sizeof(SceneRealtimeResourceParameters) : sizeof(SceneResourceParameters),
                         .specializationConstants = specializationConstants,
@@ -1807,7 +1896,7 @@ public:
             for (auto& job : pendingJobs) {
                 if (!job.diagnostics.empty()) { log += job.diagnostics + '\n'; }
                 if (!job.result) {
-                    if (splitPrimaryGuides || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers) {
+                    if (splitPrimaryGuides || wavefrontPathTrace || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers) {
                         clearPrograms();
                         compiledShaderKey_.clear();
                     }
@@ -1886,6 +1975,7 @@ public:
         compiledTrustedSceneParameters_ = trustedSceneParameters;
         compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
         compiledSplitPrimaryGuides_ = splitPrimaryGuides;
+        compiledWavefrontPathTrace_ = wavefrontPathTrace;
         compiledRayPipeline_ = false;
         compiledVkGltf_ = false;
         compiledSimpleBSDF_ = false;
@@ -1973,6 +2063,14 @@ public:
         }
         if (boolProperty(context.properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_) {
             spdlog::error("ScenePathTracePass splitPrimaryGuides changed without recompiling the graph");
+            return makeError(Error::InvalidArgument);
+        }
+        if (!validateWavefrontPathTrace(context.properties(), splitLog)) {
+            spdlog::error("{}", splitLog);
+            return makeError(Error::Unsupported);
+        }
+        if (boolProperty(context.properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_) {
+            spdlog::error("ScenePathTracePass wavefrontPathTrace changed without recompiling the graph");
             return makeError(Error::InvalidArgument);
         }
         if (!validateInlineComputeRoot(context.properties(), splitLog)) {
@@ -2148,7 +2246,23 @@ public:
 
         uint32_t cacheMode = cacheMode_;
         ComputeKernel* renderProgram = &programs_[static_cast<size_t>(PathTracePermutation::Base)];
-        if (cacheMode == kScenePathTraceCacheModeSharc) {
+        bool wavefrontValid = false;
+        if (compiledWavefrontPathTrace_) {
+            const size_t wfSlot = cacheMode == kScenePathTraceCacheModeSharc ? 1u : 0u;
+            if (cacheMode == kScenePathTraceCacheModeSharc &&
+                (!wavefrontShadeOpaquePrograms_[1].valid() ||
+                 !wavefrontShadeComplexPrograms_[1].valid() ||
+                 !programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() ||
+                 !sharcClearProgram_.valid() ||
+                 !sharcResolveProgram_.valid())) {
+                cacheMode = kScenePathTraceCacheModeOff;
+            }
+            const size_t activeSlot = cacheMode == kScenePathTraceCacheModeSharc ? 1u : 0u;
+            wavefrontValid = wavefrontPrimaryProgram_.valid() && wavefrontIntersectProgram_.valid() &&
+                wavefrontShadeOpaquePrograms_[activeSlot].valid() &&
+                wavefrontShadeComplexPrograms_[activeSlot].valid();
+            renderProgram = &wavefrontShadeOpaquePrograms_[activeSlot];
+        } else if (cacheMode == kScenePathTraceCacheModeSharc) {
             if (!programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid() ||
                 !programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() ||
                 !sharcClearProgram_.valid() ||
@@ -2164,7 +2278,7 @@ public:
         if (!color.valid() ||
             color.view() == nullptr ||
             renderProgram == nullptr ||
-            !(compiledRayPipeline_ ? rayProgram_.valid() : renderProgram->valid()) ||
+            !(compiledWavefrontPathTrace_ ? wavefrontValid : (compiledRayPipeline_ ? rayProgram_.valid() : renderProgram->valid())) ||
             !sceneResources_.valid() ||
             materialTextureViews[0] == nullptr ||
             environmentTextureView == nullptr ||
@@ -2747,6 +2861,20 @@ public:
             if (!result) {
                 return result;
             }
+        } else if (compiledWavefrontPathTrace_) {
+            auto wfBuffers = acquireWavefrontBuffers(context.commandBuffer(), context.width(), context.height());
+            if (!wfBuffers) { return makeError(wfBuffers.error()); }
+            auto resources = stageResources(context, push);
+            std::vector<RenderGraphStage> stages;
+            std::vector<std::vector<RenderGraphStageUse>> stageUsesStorage;
+            std::array<std::vector<ComputeDispatchBinding>, 2> wfPrimaryBindings;
+            std::array<std::vector<ComputeDispatchBinding>, 2> wfBindings;
+            result = appendWavefrontStages(context, push, bindings, bindings,
+                wavefrontShadeOpaquePrograms_[0], wavefrontShadeComplexPrograms_[0],
+                **wfBuffers, resources, stages, stageUsesStorage, wfPrimaryBindings, wfBindings, profiler);
+            if (!result) { return result; }
+            result = context.executeStages(stages, resources.buffers, resources.textures);
+            if (!result) { return result; }
         } else if (compiledSplitPrimaryGuides_) {
             auto primaryHits = acquirePrimaryHitsBuffer(context.commandBuffer(), context.width(), context.height());
             if (!primaryHits) { return makeError(primaryHits.error()); }
@@ -3518,6 +3646,41 @@ private:
         return true;
     }
 
+    bool validateWavefrontPathTrace(const RenderGraphProperties& properties, std::string& log) const
+    {
+        if (!boolProperty(properties, "wavefrontPathTrace", false)) { return true; }
+        const std::string cacheMode = stringProperty(properties, "cacheMode", "sharc");
+        if (realtime_ || visibilityDeferred_ || !useOpenPBRBsdf(properties) ||
+            !exportDenoiserGuides(properties) ||
+            boolProperty(properties, "splitPrimaryGuides", false) ||
+            uintProperty(properties, "samples", kDefaultPathTraceSamples, 1, kMaxPathTraceSamples) != 1 ||
+            (cacheMode != "off" && cacheMode != "sharc")) {
+            log += "wavefrontPathTrace requires OpenPBR path tracing, exportDenoiserGuides=true, samples=1, splitPrimaryGuides=false and cacheMode=off|sharc\n";
+            return false;
+        }
+        return true;
+    }
+
+    struct WavefrontBufferSet
+    {
+        std::array<std::shared_ptr<Buffer>, 2> rayQueues;
+        std::shared_ptr<Buffer> opaqueHits;
+        std::shared_ptr<Buffer> complexHits;
+        std::shared_ptr<Buffer> pathStates;
+        std::shared_ptr<Buffer> interiorStacks;
+        uint32_t stackCapacity = 0;
+
+        bool freeForReuse() const
+        {
+            return rayQueues[0] && rayQueues[0].use_count() == 1 &&
+                rayQueues[1] && rayQueues[1].use_count() == 1 &&
+                opaqueHits && opaqueHits.use_count() == 1 &&
+                complexHits && complexHits.use_count() == 1 &&
+                pathStates && pathStates.use_count() == 1 &&
+                interiorStacks && interiorStacks.use_count() == 1;
+        }
+    };
+
     const ComputeResourceEncoder& encoderFor(const ComputeKernel& kernel) const
     {
         for (size_t i = 0; i < materialExecutableKeys_.size(); ++i) {
@@ -3531,6 +3694,9 @@ private:
     std::vector<std::shared_ptr<Buffer>> deferredFrameInfoPool_;
     std::vector<std::shared_ptr<Buffer>> primaryHitPool_;
     std::unique_ptr<Buffer> primaryHitHeaderInit_;
+    std::vector<WavefrontBufferSet> wavefrontBufferPool_;
+    std::unique_ptr<Buffer> wavefrontHeaderInit_;
+    uint32_t wavefrontHeaderInitStackCapacity_ = 0;
     ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, skyDispatchKernel_, aerialCacheKernel_;
     std::vector<std::shared_ptr<CameraAtmosphereView>> cameraAtmosphereViews_;
     std::shared_ptr<uint64_t> aerialCacheInitializedAllocation_;
@@ -3805,6 +3971,286 @@ private:
         return {};
     }
 
+    Result<WavefrontBufferSet*> acquireWavefrontBuffers(CommandBuffer& commands, uint32_t width, uint32_t height)
+    {
+        const uint64_t pixels = uint64_t(width) * height;
+        if (pixels == 0 || pixels > (std::numeric_limits<uint32_t>::max() - kOpenPBRWavefrontQueueHeaderBytes) / kOpenPBRWavefrontPathStateStride) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint64_t rayQueueBytes = kOpenPBRWavefrontQueueHeaderBytes + pixels * kOpenPBRWavefrontRayStride;
+        const uint64_t hitQueueBytes = kOpenPBRWavefrontQueueHeaderBytes + pixels * kOpenPBRWavefrontHitStride;
+        const uint64_t pathStateBytes = pixels * kOpenPBRWavefrontPathStateStride;
+        const uint32_t stackCapacity = static_cast<uint32_t>(std::max<uint64_t>(pixels / 4u, 4096u));
+        const uint64_t stackBytes = kOpenPBRWavefrontInteriorStackHeaderBytes + uint64_t(stackCapacity) * kOpenPBRWavefrontInteriorStackStride;
+
+        if (!wavefrontHeaderInit_ || wavefrontHeaderInitStackCapacity_ != stackCapacity) {
+            std::unique_ptr<Buffer> header;
+            auto created = device_->createBuffer(BufferDesc{
+                .size = 32,
+                .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload,
+            }).transform([&](auto buffer) { header = std::move(buffer); });
+            if (!created || !header) { return makeError(created ? Error::Failure : created.error()); }
+            void* mapped = header->map();
+            if (!mapped) { return makeError(Error::Failure); }
+            const std::array<uint32_t, 8> initialHeaders{0u, 1u, 1u, 0u, 0u, stackCapacity, 0u, 0u};
+            std::memcpy(mapped, initialHeaders.data(), sizeof(initialHeaders));
+            header->flush({0, sizeof(initialHeaders)});
+            header->unmap();
+            wavefrontHeaderInit_ = std::move(header);
+            wavefrontHeaderInitStackCapacity_ = stackCapacity;
+        }
+
+        auto freeSlot = std::find_if(wavefrontBufferPool_.begin(), wavefrontBufferPool_.end(),
+            [](const WavefrontBufferSet& set) { return set.freeForReuse(); });
+        const bool needsAlloc = freeSlot == wavefrontBufferPool_.end() ||
+            freeSlot->rayQueues[0]->desc().size < rayQueueBytes ||
+            freeSlot->opaqueHits->desc().size < hitQueueBytes ||
+            freeSlot->pathStates->desc().size < pathStateBytes ||
+            freeSlot->interiorStacks->desc().size < stackBytes;
+        if (needsAlloc) {
+            auto makeDeviceBuf = [&](uint64_t size, BufferUsageBits usage) -> Result<std::shared_ptr<Buffer>> {
+                std::unique_ptr<Buffer> buf;
+                auto res = device_->createBuffer(BufferDesc{
+                    .size = size, .usage = usage, .memoryLocation = MemoryLocation::Device,
+                }).transform([&](auto allocated) { buf = std::move(allocated); });
+                if (!res || !buf) { return makeError(res ? Error::Failure : res.error()); }
+                return std::shared_ptr<Buffer>(std::move(buf));
+            };
+            const auto queueUsage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferDestination;
+            WavefrontBufferSet set;
+            if (auto r = makeDeviceBuf(rayQueueBytes, queueUsage)) { set.rayQueues[0] = std::move(*r); } else { return makeError(r.error()); }
+            if (auto r = makeDeviceBuf(rayQueueBytes, queueUsage)) { set.rayQueues[1] = std::move(*r); } else { return makeError(r.error()); }
+            if (auto r = makeDeviceBuf(hitQueueBytes, queueUsage)) { set.opaqueHits = std::move(*r); } else { return makeError(r.error()); }
+            if (auto r = makeDeviceBuf(hitQueueBytes, queueUsage)) { set.complexHits = std::move(*r); } else { return makeError(r.error()); }
+            if (auto r = makeDeviceBuf(pathStateBytes, BufferUsageBits::Storage)) { set.pathStates = std::move(*r); } else { return makeError(r.error()); }
+            if (auto r = makeDeviceBuf(stackBytes, BufferUsageBits::Storage | BufferUsageBits::TransferDestination)) { set.interiorStacks = std::move(*r); } else { return makeError(r.error()); }
+            set.stackCapacity = stackCapacity;
+            if (freeSlot == wavefrontBufferPool_.end()) {
+                wavefrontBufferPool_.push_back(std::move(set));
+                freeSlot = std::prev(wavefrontBufferPool_.end());
+            } else {
+                *freeSlot = std::move(set);
+            }
+        }
+        for (auto* ptr : {&freeSlot->rayQueues[0], &freeSlot->rayQueues[1], &freeSlot->opaqueHits,
+                          &freeSlot->complexHits, &freeSlot->pathStates, &freeSlot->interiorStacks}) {
+            if (auto r = commands.retainResource(*ptr); !r) { return makeError(r.error()); }
+        }
+        if (auto r = commands.retainResource(wavefrontHeaderInit_->retainAllocation()); !r) { return makeError(r.error()); }
+        return &(*freeSlot);
+    }
+
+    static void appendWavefrontBindings(std::vector<ComputeDispatchBinding>& dst,
+        const WavefrontBufferSet& wf, uint32_t inQueueIndex, uint32_t outQueueIndex)
+    {
+        dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, rayQueueIn),
+            .buffer = wf.rayQueues[inQueueIndex].get()});
+        dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, rayQueueOut),
+            .buffer = wf.rayQueues[outQueueIndex].get()});
+        dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, opaqueHits),
+            .buffer = wf.opaqueHits.get()});
+        dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, complexHits),
+            .buffer = wf.complexHits.get()});
+        dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, pathStates),
+            .buffer = wf.pathStates.get()});
+        dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, interiorStacks),
+            .buffer = wf.interiorStacks.get()});
+    }
+
+    Result<> appendWavefrontStages(
+        RenderGraphExecutionContext& context,
+        const ScenePathTracePush& push,
+        const std::vector<ComputeDispatchBinding>& primaryBaseBindings,
+        const std::vector<ComputeDispatchBinding>& shadeBaseBindings,
+        ComputeKernel& opaqueProgram,
+        ComputeKernel& complexProgram,
+        const WavefrontBufferSet& wf,
+        StageResources& resources,
+        std::vector<RenderGraphStage>& stages,
+        std::vector<std::vector<RenderGraphStageUse>>& stageUsesStorage,
+        std::array<std::vector<ComputeDispatchBinding>, 2>& wfPrimaryBindings,
+        std::array<std::vector<ComputeDispatchBinding>, 2>& wfShadeBindings,
+        CPUProfileRecorder* profiler)
+    {
+        using Access = RenderGraphResourceAccess;
+        const uint32_t maxDepth = std::clamp(push.maxDepth, 1u, 32u);
+        auto queueHeaderSrc = wavefrontHeaderInit_->slice({0, kOpenPBRWavefrontQueueHeaderBytes});
+        auto stackHeaderSrc = wavefrontHeaderInit_->slice({16, kOpenPBRWavefrontInteriorStackHeaderBytes});
+        if (!queueHeaderSrc || !stackHeaderSrc) { return makeError(Error::InvalidArgument); }
+
+        resources.buffers.push_back({"wfHeaderInit", *wavefrontHeaderInit_->slice({0, 32}), Access::BufferTransferRead});
+        if (auto r = importBuffer(resources, "wfRayQueue0", wf.rayQueues[0].get()); !r) { return r; }
+        if (auto r = importBuffer(resources, "wfRayQueue1", wf.rayQueues[1].get()); !r) { return r; }
+        if (auto r = importBuffer(resources, "wfOpaqueHits", wf.opaqueHits.get()); !r) { return r; }
+        if (auto r = importBuffer(resources, "wfComplexHits", wf.complexHits.get()); !r) { return r; }
+        if (auto r = importBuffer(resources, "wfPathStates", wf.pathStates.get()); !r) { return r; }
+        if (auto r = importBuffer(resources, "wfInteriorStacks", wf.interiorStacks.get()); !r) { return r; }
+
+        // Build parity-0 (in=q1, out=q0) and parity-1 (in=q0, out=q1) binding vectors.
+        wfPrimaryBindings[0] = primaryBaseBindings;
+        appendWavefrontBindings(wfPrimaryBindings[0], wf, 1u, 0u);
+        wfPrimaryBindings[1] = primaryBaseBindings;
+        appendWavefrontBindings(wfPrimaryBindings[1], wf, 0u, 1u);
+        wfShadeBindings[0] = shadeBaseBindings;
+        appendWavefrontBindings(wfShadeBindings[0], wf, 1u, 0u);
+        wfShadeBindings[1] = shadeBaseBindings;
+        appendWavefrontBindings(wfShadeBindings[1], wf, 0u, 1u);
+
+        // Pre-reserve stageUsesStorage so spans handed to RenderGraphStage never dangle.
+        stageUsesStorage.reserve(stageUsesStorage.size() + size_t(maxDepth) * 4u + 4u);
+        const auto addUses = [&](std::vector<RenderGraphStageUse> uses) -> std::span<const RenderGraphStageUse> {
+            stageUsesStorage.push_back(std::move(uses));
+            return stageUsesStorage.back();
+        };
+
+        // Base shading uses (everything in resources.uses except primary-only guide textures).
+        std::vector<RenderGraphStageUse> baseShadeUses = resources.uses;
+        std::erase_if(baseShadeUses, [](const RenderGraphStageUse& use) {
+            return use.resource == "albedo" || use.resource == "specularAlbedo" ||
+                use.resource == "normalRoughness" || use.resource == "motionVectors" ||
+                use.resource == "linearDepth" || use.resource == "depth";
+        });
+
+        auto dstRay0Hdr = wf.rayQueues[0]->slice({0, kOpenPBRWavefrontQueueHeaderBytes});
+        auto dstRay1Hdr = wf.rayQueues[1]->slice({0, kOpenPBRWavefrontQueueHeaderBytes});
+        auto dstOpaqueHdr = wf.opaqueHits->slice({0, kOpenPBRWavefrontQueueHeaderBytes});
+        auto dstComplexHdr = wf.complexHits->slice({0, kOpenPBRWavefrontQueueHeaderBytes});
+        auto dstStackHdr = wf.interiorStacks->slice({0, kOpenPBRWavefrontInteriorStackHeaderBytes});
+        if (!dstRay0Hdr || !dstRay1Hdr || !dstOpaqueHdr || !dstComplexHdr || !dstStackHdr) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        // Initial reset of all queue headers + interior stack allocator header.
+        stages.push_back({"Wavefront reset init",
+            addUses({
+                {"wfHeaderInit", Access::BufferTransferRead},
+                {"wfRayQueue0", Access::BufferTransferWrite},
+                {"wfRayQueue1", Access::BufferTransferWrite},
+                {"wfOpaqueHits", Access::BufferTransferWrite},
+                {"wfComplexHits", Access::BufferTransferWrite},
+                {"wfInteriorStacks", Access::BufferTransferWrite},
+            }),
+            [qSrc = *queueHeaderSrc, sSrc = *stackHeaderSrc,
+             r0 = *dstRay0Hdr, r1 = *dstRay1Hdr, op = *dstOpaqueHdr, cx = *dstComplexHdr, st = *dstStackHdr](CommandBuffer& commands) -> Result<> {
+                if (auto r = commands.copyBuffer(qSrc, r0); !r) { return r; }
+                if (auto r = commands.copyBuffer(qSrc, r1); !r) { return r; }
+                if (auto r = commands.copyBuffer(qSrc, op); !r) { return r; }
+                if (auto r = commands.copyBuffer(qSrc, cx); !r) { return r; }
+                return commands.copyBuffer(sSrc, st);
+            }});
+
+        // Bounce 0: Primary guides + sky miss writeout + 2-bin material classification.
+        std::vector<RenderGraphStageUse> primaryUses{
+            {"wfOpaqueHits", Access::BufferStorageReadWrite},
+            {"wfComplexHits", Access::BufferStorageReadWrite},
+            {"output.color", Access::TextureStorageReadWrite},
+            {"albedo", Access::TextureStorageWrite},
+            {"specularAlbedo", Access::TextureStorageWrite},
+            {"normalRoughness", Access::TextureStorageWrite},
+            {"motionVectors", Access::TextureStorageWrite},
+            {"linearDepth", Access::TextureStorageWrite},
+            {"specularHitDistance", Access::TextureStorageWrite},
+            {"depth", Access::TextureStorageWrite},
+        };
+        if (push.enableAccumulation != 0) {
+            primaryUses.push_back({"historyCurrent", Access::TextureStorageReadWrite});
+            primaryUses.push_back({"historyPrevious", Access::TextureStorageRead});
+        }
+        stages.push_back({"Wavefront primary guides", addUses(std::move(primaryUses)),
+            [this, &b = wfPrimaryBindings[0], &push, width = context.width(), height = context.height(), profiler](CommandBuffer& commands) {
+                return dispatchResources(wavefrontPrimaryProgram_, encoderFor(wavefrontPrimaryProgram_), {
+                    .commandBuffer = &commands, .bindings = b,
+                    .pushData = &push, .pushDataSize = sizeof(push),
+                    .groupCountX = (width + 7) / 8,
+                    .groupCountY = (height + 7) / 8,
+                    .groupCountZ = 1, .profiler = profiler,
+                });
+            }});
+
+        // Emit Bounce 0..maxDepth-1 material-sorted shade + intersect wavefront loop.
+        for (uint32_t bounce = 0u; bounce < maxDepth; ++bounce) {
+            const uint32_t parity = bounce & 1u; // b0: in=q1, out=q0 (parity 0); b1: in=q0, out=q1 (parity 1)
+            const char* inRayName = parity == 0u ? "wfRayQueue1" : "wfRayQueue0";
+            const char* outRayName = parity == 0u ? "wfRayQueue0" : "wfRayQueue1";
+            const bool emitsNextRay = (bounce + 1u) < maxDepth;
+
+            if (bounce > 0u) {
+                std::vector<RenderGraphStageUse> resetUses{
+                    {"wfHeaderInit", Access::BufferTransferRead},
+                    {"wfOpaqueHits", Access::BufferTransferWrite},
+                    {"wfComplexHits", Access::BufferTransferWrite},
+                };
+                if (emitsNextRay) {
+                    resetUses.push_back({outRayName, Access::BufferTransferWrite});
+                }
+                const auto outHdr = parity == 0u ? *dstRay0Hdr : *dstRay1Hdr;
+                stages.push_back({"Wavefront reset", addUses(std::move(resetUses)),
+                    [qSrc = *queueHeaderSrc, op = *dstOpaqueHdr, cx = *dstComplexHdr, outHdr, emitsNextRay](CommandBuffer& commands) -> Result<> {
+                        if (auto r = commands.copyBuffer(qSrc, op); !r) { return r; }
+                        if (auto r = commands.copyBuffer(qSrc, cx); !r) { return r; }
+                        if (emitsNextRay) {
+                            if (auto r = commands.copyBuffer(qSrc, outHdr); !r) { return r; }
+                        }
+                        return {};
+                    }});
+
+                std::vector<RenderGraphStageUse> intersectUses{
+                    {inRayName, Access::BufferIndirectRead},
+                    {inRayName, Access::BufferShaderRead},
+                    {"wfPathStates", Access::BufferShaderRead},
+                    {"wfOpaqueHits", Access::BufferStorageReadWrite},
+                    {"wfComplexHits", Access::BufferStorageReadWrite},
+                    {"output.color", Access::TextureStorageReadWrite},
+                    {"specularHitDistance", Access::TextureStorageWrite},
+                };
+                if (push.enableAccumulation != 0) {
+                    intersectUses.push_back({"historyCurrent", Access::TextureStorageReadWrite});
+                    intersectUses.push_back({"historyPrevious", Access::TextureStorageRead});
+                }
+                Buffer* inRayBuf = wf.rayQueues[parity == 0u ? 1u : 0u].get();
+                stages.push_back({"Wavefront intersect", addUses(std::move(intersectUses)),
+                    [this, &b = wfPrimaryBindings[parity], &push, inRayBuf, profiler](CommandBuffer& commands) {
+                        return dispatchResources(wavefrontIntersectProgram_, encoderFor(wavefrontIntersectProgram_), {
+                            .commandBuffer = &commands, .bindings = b,
+                            .pushData = &push, .pushDataSize = sizeof(push),
+                            .indirectArguments = inRayBuf, .indirectOffset = 0, .profiler = profiler,
+                        });
+                    }});
+            }
+
+            // Material-sorted shade stage: ShadeOpaque and ShadeComplex process
+            // strictly disjoint pixels (disjoint hit queues, disjoint pathStates
+            // slots, disjoint output pixels) and append to outRayName atomically,
+            // so dispatching both inside one RenderGraphStage overlaps them on
+            // the GPU without an artificial full-pipeline barrier per bounce.
+            std::vector<RenderGraphStageUse> shadeUses = baseShadeUses;
+            shadeUses.push_back({"wfOpaqueHits", Access::BufferIndirectRead});
+            shadeUses.push_back({"wfOpaqueHits", Access::BufferShaderRead});
+            shadeUses.push_back({"wfComplexHits", Access::BufferIndirectRead});
+            shadeUses.push_back({"wfComplexHits", Access::BufferShaderRead});
+            if (bounce > 0u) { shadeUses.push_back({inRayName, Access::BufferShaderRead}); }
+            shadeUses.push_back({"wfPathStates", Access::BufferStorageReadWrite});
+            shadeUses.push_back({"wfInteriorStacks", Access::BufferStorageReadWrite});
+            if (emitsNextRay) { shadeUses.push_back({outRayName, Access::BufferStorageReadWrite}); }
+            stages.push_back({"Wavefront shade", addUses(std::move(shadeUses)),
+                [this, &opaqueProgram, &complexProgram, &b = wfShadeBindings[parity], &push,
+                 opaqueHits = wf.opaqueHits.get(), complexHits = wf.complexHits.get(), profiler](CommandBuffer& commands) -> Result<> {
+                    if (auto r = dispatchResources(opaqueProgram, encoderFor(opaqueProgram), {
+                        .commandBuffer = &commands, .bindings = b,
+                        .pushData = &push, .pushDataSize = sizeof(push),
+                        .indirectArguments = opaqueHits, .indirectOffset = 0, .profiler = profiler,
+                    }); !r) { return r; }
+                    return dispatchResources(complexProgram, encoderFor(complexProgram), {
+                        .commandBuffer = &commands, .bindings = b,
+                        .pushData = &push, .pushDataSize = sizeof(push),
+                        .indirectArguments = complexHits, .indirectOffset = 0, .profiler = profiler,
+                    });
+                }});
+        }
+        return {};
+    }
+
     static bool validTexture(TextureHandle texture)
     {
         return texture.valid() && texture.texture() != nullptr && texture.view() != nullptr;
@@ -3885,8 +4331,9 @@ private:
         if (backend == "rayQuery") { return true; }
         if (backend != "rayPipeline" || realtime_ || visibilityDeferred_ || (!useOpenPBRBsdf(properties) && !gltfExperiment) ||
             cacheModeFromProperties(properties) != kScenePathTraceCacheModeOff ||
-            boolProperty(properties, "splitPrimaryGuides", false)) {
-            log += "traversalBackend=rayPipeline requires OpenPBR, vkGltf or simple path tracing, cacheMode=off and splitPrimaryGuides=false\n";
+            boolProperty(properties, "splitPrimaryGuides", false) ||
+            boolProperty(properties, "wavefrontPathTrace", false)) {
+            log += "traversalBackend=rayPipeline requires OpenPBR, vkGltf or simple path tracing, cacheMode=off, splitPrimaryGuides=false and wavefrontPathTrace=false\n";
             return false;
         }
         return true;
@@ -3916,6 +4363,10 @@ private:
             program.clear();
         }
         primaryGuidesProgram_.clear();
+        wavefrontPrimaryProgram_.clear();
+        wavefrontIntersectProgram_.clear();
+        for (ComputeKernel& program : wavefrontShadeOpaquePrograms_) { program.clear(); }
+        for (ComputeKernel& program : wavefrontShadeComplexPrograms_) { program.clear(); }
         rayProgram_.clear();
         rayEncoder_.clear();
         sharcClearProgram_.clear();
@@ -4124,7 +4575,13 @@ private:
         std::vector<ComputeDispatchBinding> queryBindings = baseBindings;
         appendSharcDispatchBindings(queryBindings);
         Buffer* primaryHits = nullptr;
-        if (compiledSplitPrimaryGuides_) {
+        WavefrontBufferSet* wfBuffers = nullptr;
+        if (compiledWavefrontPathTrace_) {
+            auto acquired = acquireWavefrontBuffers(commandBuffer, context.width(), context.height());
+            if (!acquired) { return makeError(acquired.error()); }
+            wfBuffers = *acquired;
+            appendWavefrontBindings(updateBindings, *wfBuffers, 1u, 0u);
+        } else if (compiledSplitPrimaryGuides_) {
             auto acquired = acquirePrimaryHitsBuffer(commandBuffer, context.width(), context.height());
             if (!acquired) { return makeError(acquired.error()); }
             primaryHits = *acquired;
@@ -4177,7 +4634,15 @@ private:
         }});
         std::vector<RenderGraphStageUse> primaryUses;
         std::vector<RenderGraphStageUse> continuationUses;
-        if (compiledSplitPrimaryGuides_) {
+        std::vector<std::vector<RenderGraphStageUse>> wfStageUsesStorage;
+        std::array<std::vector<ComputeDispatchBinding>, 2> wfPrimaryBindings;
+        std::array<std::vector<ComputeDispatchBinding>, 2> wfBindings;
+        if (compiledWavefrontPathTrace_) {
+            result = appendWavefrontStages(context, push, baseBindings, queryBindings,
+                wavefrontShadeOpaquePrograms_[1], wavefrontShadeComplexPrograms_[1],
+                *wfBuffers, resources, stages, wfStageUsesStorage, wfPrimaryBindings, wfBindings, nullptr);
+            if (!result) { return result; }
+        } else if (compiledSplitPrimaryGuides_) {
             result = appendSplitPrimaryStages(context, push, primaryBindings, queryBindings, queryProgram, primaryHits,
                 resources, stages, primaryUses, continuationUses, nullptr);
             if (!result) { return result; }
@@ -4762,6 +5227,7 @@ private:
     bool compiledTrustedSceneParameters_ = false;
     bool compiledTextureFeedbackWaveRequested_ = false;
     bool compiledSplitPrimaryGuides_ = false;
+    bool compiledWavefrontPathTrace_ = false;
     bool compiledRayPipeline_ = false;
     bool compiledVkGltf_ = false;
     bool compiledSimpleBSDF_ = false;
@@ -4820,6 +5286,10 @@ private:
     ClusterLightGrid rayLightGrid_;
     std::array<ComputeKernel, static_cast<size_t>(PathTracePermutation::Count)> programs_;
     ComputeKernel primaryGuidesProgram_;
+    ComputeKernel wavefrontPrimaryProgram_;
+    ComputeKernel wavefrontIntersectProgram_;
+    std::array<ComputeKernel, 2> wavefrontShadeOpaquePrograms_;
+    std::array<ComputeKernel, 2> wavefrontShadeComplexPrograms_;
     RayTracingKernel rayProgram_;
     ComputeResourceEncoder rayEncoder_;
     ComputeKernel sharcClearProgram_;

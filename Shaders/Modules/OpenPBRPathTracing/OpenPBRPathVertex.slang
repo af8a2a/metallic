@@ -63,7 +63,7 @@ namespace Metallic.OpenPBRPathTracing
 public const bool kOpenPBRSingleCacheQueryEnabled = false;
 #endif
 
-internal bool openPbrCacheQueryActive()
+public bool openPbrCacheQueryActive()
 {
 #if METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
     return kOpenPBRSingleCacheQueryEnabled;
