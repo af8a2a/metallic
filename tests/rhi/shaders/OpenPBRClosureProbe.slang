@@ -25,24 +25,21 @@ using Metallic.Tests;
 struct TerrainProbeTextureSource : ISceneMaterialTextureSource
 {
     ProbeParams probe;
-    bool hasTextures(ScenePathTracePush push) { return true; }
-    float4 loadTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        ScenePathTracePush push, RayCone cone, HitInfo hit, float3 rayDirection,
-        bool deterministicMip0, inout uint seed, TextureFootprint footprint, out bool sampled)
+    bool hasTextures(MaterialTextureSampler sampler) { return true; }
+    float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
+        inout MaterialTextureSampler sampler, out bool sampled)
     {
         sampled = true;
         uint2 texel = uint2(info.textureIndex % 4u, info.textureIndex / 4u);
         return decodeMaterialTextureSample(resolveUniform(probe.texture).Load(int3(texel, 0)), info.transform0.w);
     }
-    void loadTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
-        ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
+    void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
+        MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
-        uint seed = 0u;
+        MaterialTextureSampler localSampler = sampler;
         bool sampled;
-        firstWeights = loadTexture(first, uv, float4(0), push, RayCone(), HitInfo(), float3(0),
-            false, seed, footprint, sampled);
-        secondWeights = loadTexture(second, uv, float4(0), push, RayCone(), HitInfo(), float3(0),
-            false, seed, footprint, sampled);
+        firstWeights = sampleTexture(first, uv, float4(0), localSampler, sampled);
+        secondWeights = sampleTexture(second, uv, float4(0), localSampler, sampled);
     }
 };
 
@@ -67,21 +64,19 @@ struct GuardedProbeSource : IOpenPBRMaterialSource
 {
     ProbeSource base;
     typealias Context = ProbeOpenPBRContext;
-    bool hasTextures(ScenePathTracePush push) { return push.materialTextureCount > 1u; }
+    bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
     Context context() { return base.context(); }
     OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance) { return base.loadParameters(instance); }
     ByteAddressBuffer terrainBindingBuffer() { return base.terrainBindingBuffer(); }
-    float4 loadTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        ScenePathTracePush push, RayCone cone, HitInfo hit, float3 rayDirection,
-        bool deterministicMip0, inout uint seed, TextureFootprint footprint, out bool sampled)
+    float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
+        inout MaterialTextureSampler sampler, out bool sampled)
     {
-        return base.loadTexture(info, uv, fallback, push, cone, hit, rayDirection,
-            deterministicMip0, seed, footprint, sampled);
+        return base.sampleTexture(info, uv, fallback, sampler, sampled);
     }
-    void loadTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
-        ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
+    void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
+        MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
-        base.loadTerrainWeightPair(first, second, uv, push, footprint, firstWeights, secondWeights);
+        base.sampleTerrainWeightPair(first, second, uv, sampler, firstWeights, secondWeights);
     }
 };
 
@@ -124,9 +119,10 @@ void openPBRTextureGuardProbeMain(uint3 id : SV_DispatchThreadID)
         (forceGeometry ? kOpenPBRDebugForceGeometryNormal : 0u);
     uint seed = 123u;
     float4 normalSample;
+    MaterialTextureSampler normalSampler = makeMaterialTextureSamplerResolved(push, 0.0, false, seed);
     resolveSceneSurfaceNormal(hit, material.normalTexture, material.textureParams.x,
-        push, (RayCone)0, float3(0, 0, 1), false, faceForward, true,
-        (TextureFootprint)0, source, seed, normalSample);
+        push, float3(0, 0, 1), faceForward, true, source, normalSampler, normalSample);
+    seed = normalSampler.seed;
     let closure = resolveOpenPBRInputs(hit, material, push, (RayCone)0,
         float3(0, 0, 1), seed, source, (TextureFootprint)0, float3(0, 0, 1), faceForward);
     let lazyContext = Metallic.SceneSurface.sceneSurfaceMaterialContextForRay(hit, (RayCone)0, float3(0, 0, 1), false);

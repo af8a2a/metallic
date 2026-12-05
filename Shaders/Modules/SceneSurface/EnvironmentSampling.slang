@@ -1,25 +1,15 @@
 implementing SceneSurface;
 
-import MaterialTextureDecode;
-import AlphaCoverage;
 import Core;
-import Material;
-import OpenPBRMaterialParameters;
-import RTXCRMaterialParameters;
-import MaterialProgram;
 import Lighting;
 import Atmosphere;
 import ScenePathTypes;
 import ScenePathMath;
-import MaterialValueTextureSampling;
-import RayMaterialExecution;
-import StreamTextureSampling;
 import WorkingColor;
 
 namespace Metallic.SceneSurface
 {
 using Metallic;
-using Metallic.Material;
 using Metallic.Lighting;
 using Metallic.ScenePath;
 

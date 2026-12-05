@@ -8,4 +8,6 @@ __include "MaterialValueDispatch.slang";
 __include "SceneSurface/SceneResources.slang";
 __include "SceneSurface/EnvironmentSampling.slang";
 __include "SceneSurface/MaterialTextureSampling.slang";
+__include "SceneSurface/TerrainWeightSampling.slang";
+__include "SceneSurface/SceneMaterialExecution.slang";
 __include "SceneSurface/SurfaceMath.slang";

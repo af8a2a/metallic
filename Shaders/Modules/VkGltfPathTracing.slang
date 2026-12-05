@@ -30,12 +30,10 @@ bool flag(ScenePathTracePush push, uint bit) { return (push.debugFlags & (1u << 
 float3 random3(inout uint seed) { return float3(rand(seed), rand(seed), rand(seed)); }
 float3 offsetNormal(float3 direction, float3 normal) { return dot(direction, normal) >= 0.0 ? normal : -normal; }
 
-float4 materialTexture(MaterialTextureInfo texture, float4 fallback, HitInfo hit,
-    RayCone cone, float3 direction, ScenePathTracePush push, bool deterministic, inout uint seed,
-    TextureFootprint footprint)
+float4 materialTexture(MaterialTextureInfo texture, float4 fallback, float2 uv,
+    bool disableTextures, inout MaterialTextureSampler tex)
 {
-    return (flag(push, 2) || !sceneHasMaterialTextures(push)) ? fallback : loadMaterialTextureForMaterialResolved(texture, hit.texcoord,
-        fallback, push, deterministic, seed, footprint);
+    return (disableTextures || !tex.hasTextures()) ? fallback : tex.sample(texture, uv, fallback);
 }
 
 // Only the builtin scene payload is mapped. Custom material programs and Fiber
@@ -49,20 +47,20 @@ PreparedMaterial evaluateMaterial(HitInfo hit, RayCone cone, float3 direction,
 {
     let source = loadSceneMaterial(hit.materialIndex);
     bool deterministic = guides || source.glassParams.x > 0.01;
-    if (!deterministic && sceneHasMaterialTextures(push)) {
-        footprint = resolveRayConeTextureFootprint(hit, cone, direction, footprint);
-    }
-    let base = materialTexture(source.baseColorTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let mr = materialTexture(source.metallicRoughnessTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let emission = materialTexture(source.emissiveTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let normal = materialTexture(source.normalTexture, float4(0.5, 0.5, 1, 1), hit, cone, direction, push, deterministic, seed, footprint);
-    let occlusion = materialTexture(source.occlusionTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let transmission = materialTexture(source.transmissionTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let thickness = materialTexture(source.thicknessTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let specular = materialTexture(source.specularTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let specularColor = materialTexture(source.specularColorTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let diffuseTransmission = materialTexture(source.diffuseTransmissionTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
-    let diffuseTransmissionColor = materialTexture(source.diffuseTransmissionColorTexture, float4(1), hit, cone, direction, push, deterministic, seed, footprint);
+    bool disableTextures = flag(push, 2);
+    MaterialTextureSampler tex = makeMaterialTextureSampler(hit, cone, direction, push, deterministic, seed, footprint);
+    let base = materialTexture(source.baseColorTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let mr = materialTexture(source.metallicRoughnessTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let emission = materialTexture(source.emissiveTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let normal = materialTexture(source.normalTexture, float4(0.5, 0.5, 1, 1), hit.texcoord, disableTextures, tex);
+    let occlusion = materialTexture(source.occlusionTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let transmission = materialTexture(source.transmissionTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let thickness = materialTexture(source.thicknessTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let specular = materialTexture(source.specularTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let specularColor = materialTexture(source.specularColorTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let diffuseTransmission = materialTexture(source.diffuseTransmissionTexture, float4(1), hit.texcoord, disableTextures, tex);
+    let diffuseTransmissionColor = materialTexture(source.diffuseTransmissionColorTexture, float4(1), hit.texcoord, disableTextures, tex);
+    seed = tex.seed;
     PreparedMaterial material = defaultPreparedMaterial();
     material.baseColor = saturate(materialTextureModulate(source.baseColor.rgb, base.rgb, source.baseColorTexture.transform0.w));
     material.opacity = saturate(source.baseColor.a * base.a);

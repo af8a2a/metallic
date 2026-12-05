@@ -31,6 +31,8 @@ FIBER_SOURCE = "Modules/RTXCRMaterialParameters.slang"
 SCENE_SURFACE_SOURCES = ("Modules/SceneSurface/SceneResources.slang",
                         "Modules/SceneSurface/EnvironmentSampling.slang",
                         "Modules/SceneSurface/MaterialTextureSampling.slang",
+                        "Modules/SceneSurface/TerrainWeightSampling.slang",
+                        "Modules/SceneSurface/SceneMaterialExecution.slang",
                         "Modules/SceneSurface/SurfaceMath.slang")
 SOURCE_FILES = (OWNER_SOURCE, *SCENE_SURFACE_SOURCES, VERTEX_SOURCE, SURFACE_SOURCE, GUIDES_SOURCE,
                 MATERIAL_SOURCE, RUNTIME_SOURCE, COVERAGE_SOURCE, FIBER_SOURCE)

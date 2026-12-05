@@ -413,7 +413,7 @@ public struct DeferredOpenPBRContext : IOpenPBRContext
 
 public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
 {
-    public bool hasTextures(ScenePathTracePush push) { return sceneHasMaterialTextures(push); }
+    public bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
     public typealias Context = DeferredOpenPBRContext;
     public Context context() { return DeferredOpenPBRContext(); }
     public OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
@@ -421,18 +421,15 @@ public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
         return loadSceneOpenPBRMaterial(instance.parameterOffset / kSceneMaterialRecordBytes);
     }
     public ByteAddressBuffer terrainBindingBuffer() { return sceneMaterialBuffer(); }
-    public float4 loadTexture(MaterialTextureInfo textureInfo, float2 uv, float4 fallback,
-        ScenePathTracePush push, RayCone cone, HitInfo hit, float3 rayDirection,
-        bool deterministicMip0, inout uint seed, TextureFootprint footprint, out bool sampled)
+    public float4 sampleTexture(MaterialTextureInfo textureInfo, float2 uv, float4 fallback,
+        inout MaterialTextureSampler sampler, out bool sampled)
     {
-        SceneMaterialTextureSource source;
-        return source.loadTexture(textureInfo, uv, fallback, push, cone, hit, rayDirection,
-            deterministicMip0, seed, footprint, sampled);
+        return sampler.sample(textureInfo, uv, fallback, sampled);
     }
-    public void loadTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
-        ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
+    public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
+        MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
-        loadPairedTerrainWeights(first, second, uv, push, footprint, firstWeights, secondWeights);
+        loadPairedTerrainWeights(first, second, uv, sampler, firstWeights, secondWeights);
     }
 };
 

@@ -39,7 +39,7 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
 {
     ProbeParams probe;
     typealias Context = ProbeOpenPBRContext;
-    bool hasTextures(ScenePathTracePush push) { return true; }
+    bool hasTextures(MaterialTextureSampler sampler) { return true; }
     Context context() { Context result; result.probe = probe; return result; }
     ByteAddressBuffer terrainBindingBuffer() { return resolveUniform(probe.parameters.resource); }
     OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
@@ -48,28 +48,26 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
         source.probe = probe;
         return source.loadParameters(instance);
     }
-    float4 loadTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        ScenePathTracePush push, RayCone cone, HitInfo hit, float3 rayDirection,
-        bool deterministicMip0, inout uint seed, TextureFootprint footprint, out bool sampled)
+    float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
+        inout MaterialTextureSampler sampler, out bool sampled)
     {
         ProbeSource source;
         source.probe = probe;
-        return source.loadTexture(info, uv, fallback, push, cone, hit, rayDirection, deterministicMip0, seed, footprint, sampled);
+        return source.sampleTexture(info, uv, fallback, sampler, sampled);
     }
-    void loadTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
-        ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
+    void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
+        MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
         ProbeSource source;
         source.probe = probe;
-        source.loadTerrainWeightPair(first, second, uv, push, footprint, firstWeights, secondWeights);
+        source.sampleTerrainWeightPair(first, second, uv, sampler, firstWeights, secondWeights);
     }
     DebugLambertInputs evaluateInputs(SurfaceMaterialContext context, MaterialInstanceRef instance)
     {
         OpenPBRMaterialParameters material = loadParameters(instance);
-        uint seed = 0;
+        MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved((ScenePathTracePush)0, context.footprint.isotropicLod0, true, 0u);
         bool sampled;
-        float4 color = loadTexture(material.baseColorTexture, context.texCoord0, float4(1),
-            (ScenePathTracePush)0, (RayCone)0, (HitInfo)0, float3(0), true, seed, context.footprint, sampled);
+        float4 color = sampleTexture(material.baseColorTexture, context.texCoord0, float4(1), sampler, sampled);
         DebugLambertInputs result;
         result.albedo = material.baseColor.rgb * color.rgb;
         result.emission = float3(0);

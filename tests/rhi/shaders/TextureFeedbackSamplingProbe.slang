@@ -55,15 +55,13 @@ internal void probeResolvedMaterialFootprint(uint3 id)
     uint seed = 12345u + id.y * 64u + id.x;
     bool sampled = false;
     float4 value = float4(0);
+    MaterialTextureSampler tex = resolvedPath
+        ? makeMaterialTextureSamplerResolved(push, resolved.isotropicLod0, mip0, seed)
+        : makeMaterialTextureSampler(hit, cone, direction, push, mip0, seed, footprint);
     for (uint slot = 0u; slot < 9u; ++slot) {
-        if (resolvedPath) {
-            value = loadMaterialTextureForMaterialResolved(info, float2(0.25), float4(-1),
-                push, mip0, seed, resolved, sampled);
-        } else {
-            value = loadMaterialTextureForMaterial(info, float2(0.25), float4(-1),
-                push, cone, hit, direction, mip0, seed, footprint, sampled);
-        }
+        value = tex.sample(info, float2(0.25), float4(-1), sampled);
     }
+    seed = tex.seed;
     uint index = (id.z * 4096u + id.y * 64u + id.x) * 3u;
     RWStructuredBuffer<float4> output = resolveBuffer<RWStructuredBuffer<float4>>(
         getResourceParameters<SceneResourceParameters>().probeOutput);
@@ -101,6 +99,7 @@ void textureFeedbackSamplingMain(uint3 id : SV_DispatchThreadID)
     footprint.isotropicLod0 = -1.0;
     uint seed = 12345u;
     float4 sampled = float4(0);
+    MaterialTextureSampler tex = makeMaterialTextureSampler(hit, cone, float3(0, 0, 1), push, id.z >= 16u, seed, footprint);
     // Nine material slots may alias one hot texture. Each selected use contributes
     // exactly one demand hit, including the deterministic Mip0 path.
     for (uint slot = 0; slot < 9u; ++slot) {
@@ -108,10 +107,10 @@ void textureFeedbackSamplingMain(uint3 id : SV_DispatchThreadID)
             float alpha = loadMaterialAlphaCoverage(info, float2(0.25), push);
             sampled = float4(0, alpha, 0, alpha);
         } else {
-            sampled = loadMaterialTextureForMaterial(info, float2(0.25), float4(-1),
-                push, cone, hit, float3(0, 0, 1), id.z >= 16u, seed, footprint);
+            sampled = tex.sample(info, float2(0.25), float4(-1));
         }
     }
+    seed = tex.seed;
     uint index = (id.z * 4096u + id.y * 64u + id.x) * 3u;
     RWStructuredBuffer<float4> output = resolveBuffer<RWStructuredBuffer<float4>>(
         getResourceParameters<SceneResourceParameters>().probeOutput);

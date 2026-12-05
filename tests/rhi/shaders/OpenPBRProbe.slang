@@ -87,7 +87,7 @@ public struct ProbeSource : IOpenPBRMaterialSource
 {
     public ProbeParams probe;
     public typealias Context = ProbeOpenPBRContext;
-    public bool hasTextures(ScenePathTracePush push) { return true; }
+    public bool hasTextures(MaterialTextureSampler sampler) { return true; }
     public Context context() { Context result; result.probe = probe; return result; }
     public ByteAddressBuffer terrainBindingBuffer() { return resolveUniform(probe.parameters.resource); }
     public OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
@@ -109,9 +109,8 @@ public struct ProbeSource : IOpenPBRMaterialSource
         if (variant == 7) { material.baseColor = float4(0); material.specular = float4(0); }
         return material;
     }
-    public float4 loadTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        ScenePathTracePush push, RayCone cone, HitInfo hit, float3 rayDirection,
-        bool deterministicMip0, inout uint seed, TextureFootprint footprint, out bool sampled)
+    public float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
+        inout MaterialTextureSampler sampler, out bool sampled)
     {
         countStage(probe, 1);
         // Deliberately independent of push.materialTextureCount: generic
@@ -126,15 +125,13 @@ public struct ProbeSource : IOpenPBRMaterialSource
         if (info.textureIndex == 3) { sample.a = 0.25; }
         return sample;
     }
-    public void loadTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
-        ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
+    public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
+        MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
-        uint seed = 0u;
+        MaterialTextureSampler localSampler = sampler;
         bool sampled;
-        firstWeights = loadTexture(first, uv, float4(0), push, RayCone(), HitInfo(), float3(0),
-            false, seed, footprint, sampled);
-        secondWeights = loadTexture(second, uv, float4(0), push, RayCone(), HitInfo(), float3(0),
-            false, seed, footprint, sampled);
+        firstWeights = sampleTexture(first, uv, float4(0), localSampler, sampled);
+        secondWeights = sampleTexture(second, uv, float4(0), localSampler, sampled);
     }
 };
 
