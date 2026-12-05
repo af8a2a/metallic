@@ -179,7 +179,9 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         float3 p, n; float2 uv;
         tessSourceDomain(bary, g_StreamTessSource, g_StreamTessNormal, g_StreamTessUv, p, n, uv);
         p += n * tessHeight(material, uv);
-        float4 clip = projectPosition(p, c.params); clip.y = -clip.y;
+        StructuredBuffer<ViewConstants> views =
+            resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rh[0].viewConstantsBuffer));
+        float4 clip = streamProjectWorldToClip(p, views[0]);
         vertices[lane].streamInstance = c.group.gpuSceneInstanceIndex;
         vertices[lane].position = clip; vertices[lane].uv = uv;
         vertices[lane].bary = bary.yz;

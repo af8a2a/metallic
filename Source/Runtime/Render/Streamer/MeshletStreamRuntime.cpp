@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/GAPI/Hash.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -2513,6 +2514,15 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
     if (!result) {
         return result;
     }
+    result = createHostStorageBuffer(
+        device,
+        sizeof(ViewConstants),
+        fallbackViewConstantsBuffer_,
+        log,
+        "MeshletStreamRuntime fallback view constants");
+    if (!result) {
+        return result;
+    }
 
     residentPageFrames_.resize(std::max(desc.queuedFrameCount, 1u));
     for (ResidentPageFrame& frame : residentPageFrames_) {
@@ -2570,6 +2580,15 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         rasterBindingsHandle_,
         log,
         "meshlet stream raster bindings");
+    if (!result) {
+        return result;
+    }
+    result = allocateAndWriteBuffer(
+        *registry_,
+        *fallbackViewConstantsBuffer_,
+        fallbackViewConstantsHandle_,
+        log,
+        "meshlet stream fallback view constants");
     if (!result) {
         return result;
     }
@@ -2793,8 +2812,10 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
             !(result = device.createBuffer(rasterBindingsBuffer_->desc()).transform([&](auto rhiValue) { slot.raster = std::move(rhiValue); })) ||
             !(result = device.createBuffer(requestClearBuffer_->desc()).transform([&](auto rhiValue) { slot.clear = std::move(rhiValue); })) ||
             !(result = device.createBuffer(rasterInstanceCandidatesBuffer_->desc()).transform([&](auto rhiValue) { slot.instanceCandidates = std::move(rhiValue); })) ||
+            !(result = device.createBuffer(fallbackViewConstantsBuffer_->desc()).transform([&](auto rhiValue) { slot.fallbackView = std::move(rhiValue); })) ||
             !(result = allocateAndWriteBuffer(*registry_, *slot.params, slot.paramsHandle, log, "stream frame params")) ||
             !(result = allocateAndWriteBuffer(*registry_, *slot.instanceCandidates, slot.instanceCandidatesHandle, log, "stream frame instance candidates")) ||
+            !(result = allocateAndWriteBuffer(*registry_, *slot.fallbackView, slot.fallbackViewHandle, log, "stream frame fallback view")) ||
             !(result = allocateAndWriteBuffer(*registry_, *slot.raster, slot.rasterHandle, log, "stream frame raster"))) {
             return result;
         }
@@ -2846,6 +2867,7 @@ void MeshletStreamRuntime::reset()
     paramsBuffer_.reset();
     visibleClusterBuffer_.reset();
     rasterBindingsBuffer_.reset();
+    fallbackViewConstantsBuffer_.reset();
     residentPageFrames_.clear();
     instanceBuffer_.reset();
     rasterInstanceCandidatesBuffer_.reset();
@@ -2940,6 +2962,7 @@ void MeshletStreamRuntime::reset()
     paramsHandle_ = {};
     visibleClusterHandle_ = {};
     rasterBindingsHandle_ = {};
+    fallbackViewConstantsHandle_ = {};
     requestHandle_ = {};
     instanceHandle_ = {};
     rasterInstanceCandidatesHandle_ = {};
@@ -3605,9 +3628,11 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
         slot.raster.swap(rasterBindingsBuffer_);
         slot.clear.swap(requestClearBuffer_);
         slot.instanceCandidates.swap(rasterInstanceCandidatesBuffer_);
+        slot.fallbackView.swap(fallbackViewConstantsBuffer_);
         std::swap(slot.paramsHandle, paramsHandle_);
         std::swap(slot.rasterHandle, rasterBindingsHandle_);
         std::swap(slot.instanceCandidatesHandle, rasterInstanceCandidatesHandle_);
+        std::swap(slot.fallbackViewHandle, fallbackViewConstantsHandle_);
     };
     if (uploadSlot != currentUploadSlot_) {
         swapUpload(frameUploads_[currentUploadSlot_]);
@@ -4165,6 +4190,9 @@ Result<> MeshletStreamRuntime::updateRasterBindings(
     // Global and Stream instance indices stay stable when scene visibility changes.
     resolved.candidateInstanceIdsBuffer = rasterInstanceCandidatesHandle_.shaderIndex();
     resolved.candidateInstanceCount = rasterInstanceCandidateCount();
+    if (resolved.viewConstantsBuffer == UINT32_MAX && fallbackViewConstantsHandle_.valid()) {
+        resolved.viewConstantsBuffer = fallbackViewConstantsHandle_.shaderIndex();
+    }
     if (!rasterInstanceCandidates_.empty()) {
         auto result = updateHostBuffer(*rasterInstanceCandidatesBuffer_,
             rasterInstanceCandidates_.data(), rasterInstanceCandidates_.size() * sizeof(uint32_t));
@@ -5339,6 +5367,21 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     std::copy_n(prefetchForecast_.camera.up.data(), 3u, params.prefetchUp);
     params.enableLodTransitionTelemetry = lodTransitionTelemetry_ && !frame.freezeRasterSnapshot ? 1u : 0u;
     Result<> result = updateHostBuffer(*paramsBuffer_, &params, sizeof(params));
+    if (result && fallbackViewConstantsBuffer_ != nullptr) {
+        ViewConstants fallbackView;
+        std::copy_n(params.renderEye, 3u, fallbackView.current.eye);
+        std::copy_n(params.renderCenter, 3u, fallbackView.current.center);
+        std::copy_n(params.renderUpProjection, 4u, fallbackView.current.upProjection);
+        std::copy_n(params.renderViewport, 4u, fallbackView.current.viewport);
+        std::copy_n(params.renderClipOrtho, 4u, fallbackView.current.clipOrtho);
+        fallbackView.jitter[0] = params.renderEye[3];
+        fallbackView.jitter[1] = params.renderCenter[3];
+        fallbackView.frame[0] = params.frameIndex;
+        fallbackView.frame[2] = (params.renderEye[3] != 0.0f || params.renderCenter[3] != 0.0f) ? 1u : 0u;
+        fallbackView.previous = fallbackView.current;
+        populateViewConstantsBases(fallbackView);
+        result = updateHostBuffer(*fallbackViewConstantsBuffer_, &fallbackView, sizeof(fallbackView));
+    }
     if (result) {
         previousFrameParams_ = params;
         previousFrameParamsValid_ = true;
@@ -6043,6 +6086,7 @@ void MeshletStreamRuntime::appendReplayBindings(std::vector<profiling::WorkContr
         {"pageTable", pageTableBuffer_.get(), pageTableHandle_.shaderIndex()},
         {"params", paramsBuffer_.get(), paramsHandle_.shaderIndex()},
         {"rasterBindings", rasterBindingsBuffer_.get(), rasterBindingsHandle_.shaderIndex()},
+        {"fallbackViewConstants", fallbackViewConstantsBuffer_.get(), fallbackViewConstantsHandle_.shaderIndex()},
         {"instanceCandidates", rasterInstanceCandidatesBuffer_.get(), rasterInstanceCandidatesHandle_.shaderIndex()},
         {"requests", requestBuffer_.get(), UINT32_MAX},
         {"visibleRecords", visibleClusterBuffer_.get(), UINT32_MAX},

@@ -474,6 +474,7 @@ struct MeshletStreamGPURasterBindings {
     uint32_t candidateInstanceIdsBuffer = UINT32_MAX;
     uint32_t candidateInstanceCount = 0;
     uint32_t instanceVisibilityResetCount = 0;
+    uint32_t viewConstantsBuffer = UINT32_MAX;
 };
 
 // Full scene geometry for an independent shadow view. This deliberately omits
@@ -591,7 +592,7 @@ static_assert(sizeof(MeshletStreamGPURTRepresentationLODMetadata) == 32);
 // VisibilityStreamDecode.slang reads the pool capacity from the immutable frame params.
 static_assert(offsetof(MeshletStreamGPUParams, pageBufferBytes) == 100);
 static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 428);
-static_assert(sizeof(MeshletStreamGPURasterBindings) == 108);
+static_assert(sizeof(MeshletStreamGPURasterBindings) == 112);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 
 struct MeshletStreamRegionRange {
@@ -880,8 +881,8 @@ private:
     uint32_t diagnosticBlasResetEpoch_ = 0;
     std::shared_ptr<bool> blasCacheInitialized_ = std::make_shared<bool>(false);
     struct FrameUploads {
-        std::unique_ptr<Buffer> params, raster, clear, instanceCandidates;
-        ResourceLease paramsHandle, rasterHandle, instanceCandidatesHandle;
+        std::unique_ptr<Buffer> params, raster, clear, instanceCandidates, fallbackView;
+        ResourceLease paramsHandle, rasterHandle, instanceCandidatesHandle, fallbackViewHandle;
         GPUCompletionPoint completion;
     };
     std::vector<FrameUploads> frameUploads_;
@@ -992,6 +993,7 @@ private:
     std::unique_ptr<Buffer> paramsBuffer_;
     std::unique_ptr<Buffer> visibleClusterBuffer_;
     std::unique_ptr<Buffer> rasterBindingsBuffer_;
+    std::unique_ptr<Buffer> fallbackViewConstantsBuffer_;
     std::vector<ResidentPageFrame> residentPageFrames_;
     std::unique_ptr<Buffer> instanceBuffer_;
     std::unique_ptr<Buffer> rasterInstanceCandidatesBuffer_;
@@ -1072,6 +1074,7 @@ private:
     ResourceLease paramsHandle_;
     ResourceLease visibleClusterHandle_;
     ResourceLease rasterBindingsHandle_;
+    ResourceLease fallbackViewConstantsHandle_;
     ResourceLease requestHandle_;
     ResourceLease instanceHandle_;
     ResourceLease rasterInstanceCandidatesHandle_;

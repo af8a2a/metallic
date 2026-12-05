@@ -320,7 +320,28 @@ public bool loadStreamRasterCluster(uint localRecordIndex, bool testVisibility, 
     return true;
 }
 
-public float4 streamClusterClip(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetPush push)
+// Single unified clip projection from ViewConstants.currentBasis, shared by HW
+// mesh shading, SW rasterization, tessellation, and exact classification so
+// HW/SW cluster seams are bit-exact with zero per-cluster camera math.
+public float4 streamProjectWorldToClip(float3 worldPosition, ViewConstants view)
+{
+    float3 delta = worldPosition - view.current.eye.xyz;
+    float viewZ = dot(delta, view.currentBasis.forward.xyz);
+    bool ortho = view.currentBasis.upHalfFov.w > 0.5;
+    float nearZ = max(view.current.clipOrtho.x, 0.0001);
+    float farZ = max(view.current.clipOrtho.y, nearZ + 0.0001);
+    float depth = conservativeProjectDepth(viewZ, nearZ, farZ, ortho);
+    float clipX = dot(delta, view.currentBasis.rightHalfFov.xyz) * view.currentBasis.projection.x;
+    float clipY = dot(delta, view.currentBasis.upHalfFov.xyz) * view.currentBasis.projection.y;
+    float4 clip = ortho ? float4(clipX, clipY, depth, 1.0) : float4(clipX, clipY, depth * viewZ, viewZ);
+    if (view.frame.z != 0u) {
+        clip.xy -= 2.0 * float2(view.jitter.x * view.currentBasis.forward.w, -view.jitter.y * view.currentBasis.rightHalfFov.w) * clip.w;
+    }
+    clip.y = -clip.y;
+    return clip;
+}
+
+public float4 streamClusterClipWithView(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetPush push, ViewConstants view)
 {
     StructuredBuffer<uint> pages =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
@@ -328,55 +349,17 @@ public float4 streamClusterClip(StreamRasterCluster c, uint vertex, GPUDrivenStr
     float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
     float3 world = c.group.world0.xyz * local.x + c.group.world1.xyz * local.y +
         c.group.world2.xyz * local.z + c.group.world3.xyz;
-    float4 clip = projectPosition(world, c.params);
-    clip.y = -clip.y;
-    return clip;
+    return streamProjectWorldToClip(world, view);
 }
 
-// Preserve projection arithmetic, but build camera-only terms once per cluster.
-public struct StreamRasterProjection
+public float4 streamClusterClip(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetPush push)
 {
-    public float3 eye; float3 forward; float3 right; float3 up;
-    public float nearZ; float farZ; float aspect; float halfHeight; float yScale;
-    public float2 jitter;
-    public bool ortho; bool jitterEnabled;
-};
-public StreamRasterProjection prepareStreamRasterProjection(GPUDrivenStreamAssetParams p)
-{
-    StreamRasterProjection r;
-    r.jitterEnabled = p.renderViewport.y > 0.0;
-    r.jitter = r.jitterEnabled ? 2.0 * float2(p.renderEye.w,-p.renderCenter.w) / p.renderViewport.yz : float2(0);
-    if (r.jitterEnabled) {
-        p.eye=p.renderEye; p.center=p.renderCenter; p.upProjection=p.renderUpProjection;
-        p.viewport=p.renderViewport; p.clipOrtho=p.renderClipOrtho;
-    }
-    r.eye=p.eye.xyz;
-    r.forward=safeNormalize(p.center.xyz-p.eye.xyz,float3(0,0,-1));
-    float3 cameraUp=safeNormalize(p.upProjection.xyz,float3(0,1,0));
-    r.right=safeNormalize(cross(r.forward,cameraUp),float3(1,0,0));
-    r.up=safeNormalize(cross(r.right,r.forward),float3(0,1,0));
-    r.nearZ=max(p.clipOrtho.x,0.0001); r.farZ=max(p.clipOrtho.y,r.nearZ+0.0001);
-    r.aspect=max(p.viewport.x,0.001); r.halfHeight=max(p.clipOrtho.z*0.5,0.0001);
-    r.yScale=1.0/tan(clamp(p.viewport.w,0.017453292,3.12413936)*0.5);
-    r.ortho=p.upProjection.w>0.5;
-    return r;
+    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindings =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    StructuredBuffer<ViewConstants> views =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(bindings[0].viewConstantsBuffer));
+    return streamClusterClipWithView(c, vertex, push, views[0]);
 }
-public float4 streamClusterClipCached(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetPush push, StreamRasterProjection r)
-{
-    StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
-    uint word=c.pageWord+c.positionOffsetBytes/4u+(c.vertexOffset+vertex)*c.positionStrideWords;
-    float3 local=asfloat(uint3(pages[word],pages[word+1u],pages[word+2u]));
-    float3 world=c.group.world0.xyz*local.x+c.group.world1.xyz*local.y+c.group.world2.xyz*local.z+c.group.world3.xyz;
-    float3 delta=world-r.eye;
-    float3 view=float3(dot(delta,r.right),dot(delta,r.up),dot(delta,r.forward));
-    float z=conservativeProjectDepth(view.z,r.nearZ,r.farZ,r.ortho);
-    float4 clip=r.ortho ? float4(view.x/(r.halfHeight*r.aspect),view.y/r.halfHeight,z,1.0) :
-        float4(view.x*r.yScale/r.aspect,view.y*r.yScale,z*view.z,view.z);
-    if (r.jitterEnabled) { clip.xy-=r.jitter*clip.w; }
-    clip.y=-clip.y;
-    return clip;
-}
-public groupshared StreamRasterProjection g_StreamRasterProjection;
 
 public uint3 streamClusterTriangle(StreamRasterCluster c, uint triangle, GPUDrivenStreamAssetPush push)
 {

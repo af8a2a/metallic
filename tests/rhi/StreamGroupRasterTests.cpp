@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
@@ -28,11 +29,11 @@ public:
             return RHITestResult::skip("Requires fixed wave32 and 64-bit buffer atomics");
         }
         constexpr uint32_t extent = 64, pixelCount = extent * extent, pageBytes = 4096;
-        enum Input { Header, Groups, Params, Pages, PageTable, Bindings, Bins, Pixels, Instances, Count };
+        enum Input { Header, Groups, Params, Pages, PageTable, Bindings, Bins, Pixels, Instances, View, Count };
         const uint32_t strides[] = {sizeof(MeshletStreamGPUActiveHeader), sizeof(MeshletStreamGPUActiveGroup),
             sizeof(MeshletStreamGPUParams), 4, sizeof(StreamPageTableEntry), sizeof(MeshletStreamGPURasterBindings),
-            4, 8, sizeof(GPUSceneGPUInstanceRecord)};
-        const uint32_t counts[] = {1, 1, 1, pageBytes / 4, 1, 1, 21, pixelCount + 16, 1};
+            4, 8, sizeof(GPUSceneGPUInstanceRecord), sizeof(ViewConstants)};
+        const uint32_t counts[] = {1, 1, 1, pageBytes / 4, 1, 1, 21, pixelCount + 16, 1, 1};
         std::unique_ptr<BindlessHeap> heap;
         GROUP_REQUIRE(device->createBindlessHeap({.maxBuffers = Count}).transform([&](auto v) { heap = std::move(v); }));
         std::array<std::unique_ptr<Buffer>, Count> buffers;
@@ -124,7 +125,16 @@ public:
             StreamPageTableEntry table;
             table.deviceOffsetAndState=packStreamPageTableEntry(0,test.fault == 4 ? MeshletStreamPageResidencyState::Unloaded : MeshletStreamPageResidencyState::Resident);
             MeshletStreamGPURasterBindings bindings{.visibleRecordBase=371, .visibleRecordCapacity=1,
-                .gpuSceneInstanceBuffer=handles[Instances].shaderIndex};
+                .gpuSceneInstanceBuffer=handles[Instances].shaderIndex,
+                .viewConstantsBuffer=handles[View].shaderIndex};
+            ViewConstants view{};
+            std::memcpy(view.current.eye, params.eye, 16);
+            std::memcpy(view.current.center, params.center, 16);
+            std::memcpy(view.current.upProjection, params.upProjection, 16);
+            std::memcpy(view.current.viewport, params.viewport, 16);
+            std::memcpy(view.current.clipOrtho, params.clipOrtho, 16);
+            view.previous = view.current;
+            populateViewConstantsBases(view);
             GPUSceneGPUInstanceRecord instance;
             instance.identity[3]=2; // two-sided; reflected winding must preserve coverage
             std::array<uint32_t,21> bins{};
@@ -134,6 +144,7 @@ public:
             GROUP_REQUIRE(upload(Params,&params,sizeof(params))); GROUP_REQUIRE(upload(Pages,page.data(),page.size()));
             GROUP_REQUIRE(upload(PageTable,&table,sizeof(table))); GROUP_REQUIRE(upload(Bindings,&bindings,sizeof(bindings)));
             GROUP_REQUIRE(upload(Instances,&instance,sizeof(instance))); GROUP_REQUIRE(upload(Bins,bins.data(),sizeof(bins)));
+            GROUP_REQUIRE(upload(View,&view,sizeof(view)));
             std::vector<uint64_t> reference;
             for (uint32_t variant=0; variant<4; ++variant) {
                 std::vector<uint64_t> pixels(pixelCount+16,0);

@@ -2,6 +2,7 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/VisibilityHybridRasterizer.h"
@@ -35,11 +36,11 @@ public:
             return RHITestResult::skip("Requires hybrid raster capabilities");
         }
         constexpr uint32_t width = 97, height = 73, pixels = width * height, capacity = 4, pageBytes = 8192;
-        enum Input { Header, Groups, Params, Pages, PageTable, Bindings, Visibility, Records, Instances, Bins, Queue, InputCount };
+        enum Input { Header, Groups, Params, Pages, PageTable, Bindings, Visibility, Records, Instances, Bins, View, Queue, InputCount };
         const uint32_t strides[] = {sizeof(MeshletStreamGPUActiveHeader), sizeof(MeshletStreamGPUActiveGroup),
             sizeof(MeshletStreamGPUParams), 4, sizeof(StreamPageTableEntry), sizeof(MeshletStreamGPURasterBindings),
-            4, sizeof(CompactStreamVisibleRecord), sizeof(GPUSceneGPUInstanceRecord), 4};
-        const uint32_t counts[] = {1, 2, 1, pageBytes / 4, 1, 1, 2, capacity, 2, 16 + 9 * capacity + 5};
+            4, sizeof(CompactStreamVisibleRecord), sizeof(GPUSceneGPUInstanceRecord), 4, sizeof(ViewConstants)};
+        const uint32_t counts[] = {1, 2, 1, pageBytes / 4, 1, 1, 2, capacity, 2, 16 + 9 * capacity + 5, 1};
         std::unique_ptr<BindlessHeap> heap;
         MESH_REQUIRE(device->createBindlessHeap({.maxBuffers = InputCount}).transform([&](auto rhiValue) { heap = std::move(rhiValue); }));
         std::array<BindlessHandle, InputCount> handles;
@@ -165,7 +166,22 @@ public:
             const StreamPageTableEntry entry{.deviceOffsetAndState = packStreamPageTableEntry(0, MeshletStreamPageResidencyState::Resident)};
             MeshletStreamGPURasterBindings bindings{.visibleClusterBuffer = handles[Records].shaderIndex,
                 .instanceVisibilityBuffer = handles[Visibility].shaderIndex, .visibleRecordBase = kVisibilityMaxRecordCount - capacity,
-                .visibleRecordCapacity = capacity, .gpuSceneInstanceBuffer = handles[Instances].shaderIndex};
+                .visibleRecordCapacity = capacity, .gpuSceneInstanceBuffer = handles[Instances].shaderIndex,
+                .viewConstantsBuffer = handles[View].shaderIndex};
+            ViewConstants view{};
+            const bool useRender = test == 7;
+            std::memcpy(view.current.eye, useRender ? params.renderEye : params.eye, 12);
+            std::memcpy(view.current.center, useRender ? params.renderCenter : params.center, 12);
+            std::memcpy(view.current.upProjection, useRender ? params.renderUpProjection : params.upProjection, 16);
+            std::memcpy(view.current.viewport, useRender ? params.renderViewport : params.viewport, 16);
+            std::memcpy(view.current.clipOrtho, useRender ? params.renderClipOrtho : params.clipOrtho, 16);
+            if (useRender) {
+                view.jitter[0] = params.renderEye[3];
+                view.jitter[1] = params.renderCenter[3];
+                view.frame[2] = 1u;
+            }
+            view.previous = view.current;
+            populateViewConstantsBases(view);
             const std::array<uint32_t, 2> visibility{test == 7 ? 3u : 1u, test == 7 ? 3u : 1u};
             std::array<uint32_t, 16 + 9 * capacity + 5> bins{};
             bins[0] = capacity; bins[5] = capacity;
@@ -175,6 +191,7 @@ public:
             MESH_REQUIRE(upload(Params, &params, sizeof(params))); MESH_REQUIRE(upload(Pages, page.data(), page.size()));
             MESH_REQUIRE(upload(PageTable, &entry, sizeof(entry))); MESH_REQUIRE(upload(Bindings, &bindings, sizeof(bindings)));
             MESH_REQUIRE(upload(Visibility, visibility.data(), sizeof(visibility))); MESH_REQUIRE(upload(Instances, instances.data(), sizeof(instances)));
+            MESH_REQUIRE(upload(View, &view, sizeof(view)));
             for (uint32_t mode = 0; mode < 4; ++mode) {
                 const bool fallback = mode == 3;
                 const bool prebinned = mode == 0 || fallback, hybridQueue = mode == 2;

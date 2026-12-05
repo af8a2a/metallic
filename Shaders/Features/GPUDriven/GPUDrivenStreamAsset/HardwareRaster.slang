@@ -40,15 +40,16 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         bool retryLate;
         g_StreamMeshValid = loadStreamRasterCluster(record, !prebinned || overflowHardware,
             (!prebinned || overflowHardware) && chunk == 0u, push, g_StreamMeshCluster, retryLate) ? 1u : 0u;
-        if (g_StreamMeshValid != 0u) {
-            g_StreamRasterProjection = prepareStreamRasterProjection(g_StreamMeshCluster.params);
-        }
         if (overflowHardware) { publishStreamHardwareRetry(record, retryLate, push); }
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamMeshValid == 0u) { SetMeshOutputCounts(0, 0); return; }
     StreamRasterCluster c = g_StreamMeshCluster;
-    StreamRasterProjection proj = g_StreamRasterProjection;
+    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    StructuredBuffer<ViewConstants> views =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rasterBindings[0].viewConstantsBuffer));
+    ViewConstants view = views[0];
     uint start = chunk * kMeshletTriangleChunkSize;
     if (start >= c.triangleCount) { SetMeshOutputCounts(0, 0); return; }
     uint count = prebinned ? c.triangleCount : min(c.triangleCount - start, kMeshletTriangleChunkSize);
@@ -56,7 +57,7 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     bool queueTriangles = !prebinned && push.hybridQueueBuffer != 0xffffffffu && (c.instanceFlags & 12u) == 0u;
     uint vertexFlags = ((c.instanceFlags & 2u) != 0u ? 1u : 0u) | ((c.instanceFlags & 12u) != 0u ? 2u : 0u);
     for (uint vertex = lane; vertex < c.vertexCount; vertex += 64u) {
-        float4 clip = streamClusterClipCached(c, vertex, push, proj);
+        float4 clip = streamClusterClipWithView(c, vertex, push, view);
         vertices[vertex].position = clip;
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = (c.instanceFlags & 12u) != 0u ? streamClusterUv(c, vertex, push) : float2(0);

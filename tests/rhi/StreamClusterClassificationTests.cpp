@@ -2,6 +2,7 @@
 #include <limits>
 #include "RHITest.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/VisibilityHybridRasterizer.h"
@@ -50,15 +51,15 @@ public:
         std::array<VisibilityHybridRasterizer, 2> rasterizers;
         for (auto& rasterizer : rasterizers) { CLASSIFY_REQUIRE(rasterizer.initialize(*device, 128, 128, log, 1, capacity)); }
         std::unique_ptr<BindlessHeap> heap;
-        CLASSIFY_REQUIRE(device->createBindlessHeap({.maxBuffers = 18}).transform([&](auto rhiValue) { heap = std::move(rhiValue); }));
-        std::array<BindlessHandle, 18> handles;
+        CLASSIFY_REQUIRE(device->createBindlessHeap({.maxBuffers = 19}).transform([&](auto rhiValue) { heap = std::move(rhiValue); }));
+        std::array<BindlessHandle, 19> handles;
         for (auto& handle : handles) { CLASSIFY_REQUIRE(heap->allocate(metallic::render::BindlessHandleKind::Buffer).transform([&](auto rhiValue) { handle = std::move(rhiValue); })); }
-        enum Input { Header, Groups, Params, Pages, PageTable, Bindings, Visibility, Requests, Records, HZB0, HZB1, Instances, InputCount };
+        enum Input { Header, Groups, Params, Pages, PageTable, Bindings, Visibility, Requests, Records, HZB0, HZB1, Instances, View, InputCount };
         const uint32_t strides[] = {sizeof(MeshletStreamGPUActiveHeader), sizeof(MeshletStreamGPUActiveGroup),
             sizeof(MeshletStreamGPUParams), 4, sizeof(StreamPageTableEntry), sizeof(MeshletStreamGPURasterBindings),
-            4, 4, sizeof(CompactStreamVisibleRecord), 4, 4, sizeof(GPUSceneGPUInstanceRecord)};
+            4, 4, sizeof(CompactStreamVisibleRecord), 4, 4, sizeof(GPUSceneGPUInstanceRecord), sizeof(ViewConstants)};
         const uint32_t counts[] = {1, groupCapacity, 1, pageBytes / 4, 3, 1, instanceCount, 16, capacity,
-            hzbElements, hzbElements, instanceCount};
+            hzbElements, hzbElements, instanceCount, 1};
         std::array<std::unique_ptr<Buffer>, InputCount> inputs;
         for (size_t i = 0; i < inputs.size(); ++i) {
             CLASSIFY_REQUIRE(device->createBuffer({.size = uint64_t(strides[i]) * counts[i], .structureStride = strides[i],
@@ -67,9 +68,9 @@ public:
             CLASSIFY_REQUIRE((*inputs[i]).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[i], bufferSlice); }));
         }
         for (size_t i = 0; i < 2; ++i) {
-            CLASSIFY_REQUIRE((rasterizers[i].clusterBuffer()).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[12 + i * 2], bufferSlice); }));
-            CLASSIFY_REQUIRE((rasterizers[i].candidateArguments()).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[13 + i * 2], bufferSlice); }));
-            CLASSIFY_REQUIRE((rasterizers[i].workloadBuffer()).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[16 + i], bufferSlice); }));
+            CLASSIFY_REQUIRE((rasterizers[i].clusterBuffer()).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[13 + i * 2], bufferSlice); }));
+            CLASSIFY_REQUIRE((rasterizers[i].candidateArguments()).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[14 + i * 2], bufferSlice); }));
+            CLASSIFY_REQUIRE((rasterizers[i].workloadBuffer()).slice().and_then([&](const auto& bufferSlice) { return heap->writeStorageBuffer(handles[17 + i], bufferSlice); }));
         }
         const auto upload = [&](size_t index, const void* data, size_t size) -> Result<> {
             void* mapped = inputs[index]->map();
@@ -265,7 +266,22 @@ public:
                 .visibleRecordBase = 371, .visibleRecordCapacity = capacity, .hzbMipCount = 8, .hzbValid = 1,
                 .cullingFlags = test.culling, .width = 128, .height = 128, .gpuSceneInstanceBuffer = handles[Instances].shaderIndex,
                 .tessellationBuffer = test.tessellation ? 0u : UINT32_MAX,
-                .classificationFlags = (test.dense || test.disableMetadata) ? 1u : 0u};
+                .classificationFlags = (test.dense || test.disableMetadata) ? 1u : 0u,
+                .viewConstantsBuffer = handles[View].shaderIndex};
+            ViewConstants view{};
+            const bool useRender = test.jitter;
+            std::memcpy(view.current.eye, useRender ? params.renderEye : params.eye, 12);
+            std::memcpy(view.current.center, useRender ? params.renderCenter : params.center, 12);
+            std::memcpy(view.current.upProjection, useRender ? params.renderUpProjection : params.upProjection, 16);
+            std::memcpy(view.current.viewport, useRender ? params.renderViewport : params.viewport, 16);
+            std::memcpy(view.current.clipOrtho, useRender ? params.renderClipOrtho : params.clipOrtho, 16);
+            if (useRender) {
+                view.jitter[0] = params.renderEye[3];
+                view.jitter[1] = params.renderCenter[3];
+                view.frame[2] = 1u;
+            }
+            view.previous = view.current;
+            populateViewConstantsBases(view);
             std::array<uint32_t, instanceCount> visibility;
             std::array<GPUSceneGPUInstanceRecord, instanceCount> instances;
             for (uint32_t i = 0; i < instanceCount; ++i) {
@@ -284,6 +300,7 @@ public:
             CLASSIFY_REQUIRE(upload(Bindings, &bindings, sizeof(bindings)));
             CLASSIFY_REQUIRE(upload(Visibility, visibility.data(), sizeof(visibility)));
             CLASSIFY_REQUIRE(upload(Instances, instances.data(), sizeof(instances)));
+            CLASSIFY_REQUIRE(upload(View, &view, sizeof(view)));
             for (uint32_t phase = 0; phase < 2; ++phase) {
                 std::vector<uint32_t> reference;
                 uint32_t p1Exact = 0, p1Hardware = 0, p1Software = 0;
@@ -306,7 +323,7 @@ public:
                         .pageTableBuffer = handles[PageTable].shaderIndex, .paramsBuffer = handles[Params].shaderIndex,
                         .requestBuffer = handles[Requests].shaderIndex, .activeHeaderBuffer = handles[Header].shaderIndex,
                         .traversalPhase = phase, .rasterBindingsBuffer = handles[Bindings].shaderIndex,
-                        .hybridQueueBuffer = handles[13 + bufferSet * 2].shaderIndex, .hybridClusterBuffer = handles[12 + bufferSet * 2].shaderIndex};
+                        .hybridQueueBuffer = handles[14 + bufferSet * 2].shaderIndex, .hybridClusterBuffer = handles[13 + bufferSet * 2].shaderIndex};
                     CLASSIFY_REQUIRE(rasterizer.prepareStreamClusterCandidates(*commands, *pipelines[0], push));
                     if (schedule != 0) {
                         if (auto commandResult = commands->bindExecution((pipelines[4])->execution()); !commandResult) { return RHITestResult::fail(std::string("bindExecution failed: ") + render::resultToString(commandResult)); }
@@ -381,7 +398,7 @@ public:
                     if (schedule != 0) {
                         if (auto commandResult = commands->bindBindlessHeap(*heap); !commandResult) { return RHITestResult::fail(std::string("bindBindlessHeap failed: ") + render::resultToString(commandResult)); }
                         auto diagnosticPush = push;
-                        diagnosticPush.hybridQueueBuffer = handles[16 + bufferSet].shaderIndex;
+                        diagnosticPush.hybridQueueBuffer = handles[17 + bufferSet].shaderIndex;
                         BufferBarrierDesc ready{
                             .buffer = &rasterizer.workloadBuffer(),
                             .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},

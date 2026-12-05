@@ -159,6 +159,7 @@ public struct GPUDrivenStreamAssetRasterBindings
     public uint candidateInstanceIdsBuffer;
     public uint candidateInstanceCount;
     public uint instanceVisibilityResetCount;
+    public uint viewConstantsBuffer;
 };
 
 public struct GPUDrivenStreamAssetActiveHeader

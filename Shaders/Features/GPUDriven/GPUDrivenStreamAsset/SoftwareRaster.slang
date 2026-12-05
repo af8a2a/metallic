@@ -24,13 +24,11 @@ public void rasterStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush
     if (lane == 0u) {
         bool retryLate;
         g_StreamBinVisible = loadStreamRasterCluster(record, false, false, push, g_StreamRasterCluster, retryLate) ? 1u : 0u;
-        if (prepared && g_StreamBinVisible != 0u) { g_StreamRasterProjection = prepareStreamRasterProjection(g_StreamRasterCluster.params); }
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamBinVisible == 0u) { return; }
     if (lane < g_StreamRasterCluster.vertexCount) {
-        float4 clip = prepared ? streamClusterClipCached(g_StreamRasterCluster, lane, push, g_StreamRasterProjection) :
-            streamClusterClip(g_StreamRasterCluster, lane, push);
+        float4 clip = streamClusterClip(g_StreamRasterCluster, lane, push);
         if (prepared) {
             HybridScreenVertex vertex = hybridPrepareVertex(clip, float2(bins[6],bins[7]), bins[10]);
             // Reuse the clip scratch: one shared allocation in both A/B paths.

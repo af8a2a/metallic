@@ -831,14 +831,15 @@ public:
             result = bindStreamViewResources(
                 *gpuSceneSubsystem,
                 visibility,
-                depth);
+                depth,
+                context.viewConstantsBuffer());
             if (!result) {
                 return result;
             }
         }
         for (const auto& lease : {streamWorkloadHandle_, streamHybridClusterHandle_, streamHybridPixelHandle_,
              streamCandidateArgumentsHandle_, streamHybridQueueHandle_, streamTessellationHandle_,
-             streamGPUSceneInstanceHandle_, streamMaterialHandle_, streamMaterialTextureRemapHandle_, streamCoverageHandle_,
+             streamGPUSceneInstanceHandle_, streamViewConstantsHandle_, streamMaterialHandle_, streamMaterialTextureRemapHandle_, streamCoverageHandle_,
              streamVisibilityImageHandle_, streamDepthImageHandle_, streamInstanceVisibilityHandle_,
              streamVisibleInstanceIdsHandle_, streamVisibleInstanceCounterHandle_, streamHzbHandles_[0], streamHzbHandles_[1]}) {
             if (lease.valid()) {
@@ -1193,6 +1194,7 @@ private:
         streamDepthImageHandle_ = {};
         streamInstanceVisibilityHandle_ = {};
         streamGPUSceneInstanceHandle_ = {};
+        streamViewConstantsHandle_ = {};
         streamMaterialHandle_ = {};
         streamMaterialTextureRemapHandle_ = {};
         streamVisibleInstanceIdsHandle_ = {};
@@ -2369,7 +2371,8 @@ private:
     Result<> bindStreamViewResources(
         GPUSceneSubsystem& subsystem,
         TextureHandle visibility,
-        TextureHandle depth)
+        TextureHandle depth,
+        Buffer* viewConstantsBuffer)
     {
         if (!streamEnabled_ || streamRuntime_->bindlessHeap() == nullptr ||
             !visibility.valid() || !depth.valid()) {
@@ -2393,6 +2396,11 @@ private:
         if (coverageBinding_ && coverageBinding_->valueBuffer()) {
             auto coverageResult = heap.storageBuffer(*coverageBinding_->valueBuffer()).transform([&](auto value) { streamCoverageHandle_ = std::move(value); });
             if (!coverageResult) { return coverageResult; }
+        }
+        streamViewConstantsHandle_ = {};
+        if (viewConstantsBuffer != nullptr) {
+            auto viewResult = heap.storageBuffer(*viewConstantsBuffer).transform([&](auto value) { streamViewConstantsHandle_ = std::move(value); });
+            if (!viewResult) { return viewResult; }
         }
         Result<> instanceBinding = heap.storageBuffer(*subsystem.globalBufferViews().instances.buffer).transform([&](auto value) { streamGPUSceneInstanceHandle_ = std::move(value); });
         if (!instanceBinding) { return instanceBinding; }
@@ -2469,6 +2477,7 @@ private:
                 .materialTextureRemapBuffer = streamMaterialTextureRemapHandle_.shaderIndex(),
                 .materialTextureCount = materialTextureCount_,
                 .coverageInputs = streamCoverageHandle_.valid() ? streamCoverageHandle_.shaderIndex() : UINT32_MAX,
+                .viewConstantsBuffer = streamViewConstantsHandle_.valid() ? streamViewConstantsHandle_.shaderIndex() : UINT32_MAX,
             });
         if (!result || streamOwnerMaskBuffer_ == nullptr) {
             return result ? makeError(Error::InvalidArgument) : result;
@@ -2726,6 +2735,10 @@ private:
                 bindings.push_back({"pixels", &hybridRasterizer_->pixelBuffer(), streamHybridPixelHandle_.shaderIndex()});
                 bindings.push_back({"instances", gpuSceneSubsystem_->globalBufferViews().instances.buffer,
                     streamGPUSceneInstanceHandle_.shaderIndex()});
+                if (streamViewConstantsHandle_.valid() && context.viewConstantsBuffer() != nullptr) {
+                    bindings.push_back({"viewConstants", context.viewConstantsBuffer(),
+                        streamViewConstantsHandle_.shaderIndex()});
+                }
                 GPUSceneViewGPUResourcesView guards;
                 if (!gpuSceneSubsystem_->viewGpuResources(gpuSceneView_, activeFrameSlot_, guards)) {
                     return makeError(Error::InvalidArgument);
@@ -3821,6 +3834,7 @@ private:
     ResourceLease streamDebugGroupsHandle_;
     MeshletStreamDeferredGPUResourcesView streamDebugResources_;
     ResourceLease streamGPUSceneInstanceHandle_;
+    ResourceLease streamViewConstantsHandle_;
     ResourceLease streamMaterialHandle_;
     ResourceLease streamMaterialTextureRemapHandle_;
     ResourceLease streamVisibilityImageHandle_;
