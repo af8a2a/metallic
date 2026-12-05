@@ -45,46 +45,6 @@ float3 transformNormal(SceneTransform transform, float3 localNormal)
         float3(0.0, 0.0, 1.0));
 }
 
-float3 worldToView(float3 worldPosition, GPUDrivenPreviewParams params)
-{
-    float3 forward = safeNormalize(params.renderCenter.xyz - params.renderEye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(params.renderUpProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-    float3 cameraVector = worldPosition - params.renderEye.xyz;
-    return float3(dot(cameraVector, right), dot(cameraVector, up), dot(cameraVector, forward));
-}
-
-float projectDepth(float viewZ, GPUDrivenPreviewParams params)
-{
-    float zNear = max(params.renderClipOrtho.x, 0.0001);
-    float zFar = max(params.renderClipOrtho.y, zNear + 0.0001);
-    return conservativeProjectDepth(viewZ, zNear, zFar, params.renderUpProjection.w > 0.5);
-}
-
-float4 projectPosition(float3 worldPosition, GPUDrivenPreviewParams params)
-{
-    float3 viewPosition = worldToView(worldPosition, params);
-    float ndcZ = projectDepth(viewPosition.z, params);
-    float aspect = max(params.renderViewport.x, 0.001);
-    if (params.renderUpProjection.w > 0.5) {
-        float halfHeight = max(params.renderClipOrtho.z * 0.5, 0.0001);
-        return float4(
-            viewPosition.x / (halfHeight * aspect),
-            -viewPosition.y / halfHeight,
-            ndcZ,
-            1.0);
-    }
-    float fovRadians = clamp(params.renderViewport.w, 0.017453292, 3.12413936);
-    float yScale = 1.0 / tan(fovRadians * 0.5);
-    float w = viewPosition.z;
-    return float4(
-        viewPosition.x * yScale / aspect,
-        -viewPosition.y * yScale,
-        ndcZ * w,
-        w);
-}
-
 float2 screenPosition(float4 clipPosition, GPUDrivenPreviewParams params)
 {
     float reciprocalW = 1.0 / max(abs(clipPosition.w), 0.000001);

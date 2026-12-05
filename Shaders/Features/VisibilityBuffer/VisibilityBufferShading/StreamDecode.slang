@@ -14,12 +14,12 @@ import OpenPBRTextureLUT;
 import MaterialProgram;
 using Metallic.OpenPBR;
 
-uint streamDeferredPageState(GPUDrivenStreamDeferredPageTableEntry entry)
+uint streamDeferredPageState(StreamPageTableEntry entry)
 {
     return entry.deviceOffsetAndState & kStreamPageStateMask;
 }
 
-uint streamDeferredPageOffset(GPUDrivenStreamDeferredPageTableEntry entry)
+uint streamDeferredPageOffset(StreamPageTableEntry entry)
 {
     return streamDeferredPageState(entry) == 0u
         ? kStreamInvalidDeviceOffset
@@ -59,20 +59,6 @@ float3 streamDeferredLoadPosition(StructuredBuffer<uint> words, uint pageWord, u
     return asfloat(uint3(words[base], words[base + 1u], words[base + 2u]));
 }
 
-float4 streamDeferredLoadFloat4(
-    StructuredBuffer<uint> words,
-    uint pageWord,
-    uint byteOffset,
-    uint elementIndex)
-{
-    uint word = pageWord + byteOffset / 4u + elementIndex * 4u;
-    return float4(
-        asfloat(words[word + 0u]),
-        asfloat(words[word + 1u]),
-        asfloat(words[word + 2u]),
-        asfloat(words[word + 3u]));
-}
-
 float2 streamDeferredLoadFloat2(
     StructuredBuffer<uint> words,
     uint pageWord,
@@ -83,7 +69,7 @@ float2 streamDeferredLoadFloat2(
     return float2(asfloat(words[word + 0u]), asfloat(words[word + 1u]));
 }
 
-SceneTransform streamDeferredTransform(GPUDrivenStreamDeferredActiveGroup group)
+SceneTransform streamDeferredTransform(StreamActiveGroup group)
 {
     SceneTransform transform;
     transform.world0 = group.world0;
@@ -95,48 +81,10 @@ SceneTransform streamDeferredTransform(GPUDrivenStreamDeferredActiveGroup group)
 
 float4 projectStreamDeferredPosition(
     float3 worldPosition,
-    GPUDrivenStreamDeferredParams params)
+    GPUDrivenPreviewParams params)
 {
-    if (params.renderViewport.y > 0.0) {
-        params.eye = params.renderEye;
-        params.center = params.renderCenter;
-        params.upProjection = params.renderUpProjection;
-        params.viewport = params.renderViewport;
-        params.clipOrtho = params.renderClipOrtho;
-    }
-    float3 forward = safeNormalize(
-        params.center.xyz - params.eye.xyz,
-        float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(params.upProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-    float3 cameraVector = worldPosition - params.eye.xyz;
-    float3 viewPosition = float3(
-        dot(cameraVector, right),
-        dot(cameraVector, up),
-        dot(cameraVector, forward));
-    float zNear = max(params.clipOrtho.x, 0.0001);
-    float zFar = max(params.clipOrtho.y, zNear + 0.0001);
-    float ndcZ = conservativeProjectDepth(viewPosition.z, zNear, zFar, params.upProjection.w > 0.5);
-    float aspect = max(params.viewport.x, 0.001);
-    float4 clip;
-    if (params.upProjection.w > 0.5) {
-        float halfHeight = max(params.clipOrtho.z * 0.5, 0.0001);
-        clip = float4(
-            viewPosition.x / (halfHeight * aspect),
-            viewPosition.y / halfHeight,
-            ndcZ,
-            1.0);
-    } else {
-        float fovRadians = clamp(params.viewport.w, 0.017453292, 3.12413936);
-        float yScale = 1.0 / tan(fovRadians * 0.5);
-        float w = viewPosition.z;
-        clip = float4(
-            viewPosition.x * yScale / aspect,
-            viewPosition.y * yScale,
-            ndcZ * w,
-            w);
-    }
+    ViewCameraConstants cam = params.renderViewport.y > 0.0 ? renderCamera(params) : cullingCamera(params);
+    float4 clip = projectPosition(worldPosition, cam);
     if (params.renderViewport.y > 0.0) {
         // The caller flips clip Y for Vulkan after this projection. Negate the
         // Y jitter here to match the post-flip raster pixel offset.
@@ -165,40 +113,37 @@ bool decodeStreamDeferredSurface(
     surface.primitiveIndex = 0u;
     surface.lodLevel = 0u;
 
-    StructuredBuffer<GPUDrivenStreamDeferredParams> streamParamsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamDeferredParams>>(bindings.paramsBuffer));
-    StructuredBuffer<GPUDrivenStreamDeferredActiveHeader> activeHeaderHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamDeferredActiveHeader>>(bindings.activeHeaderBuffer));
-    StructuredBuffer<GPUDrivenStreamDeferredActiveGroup> activeGroupHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamDeferredActiveGroup>>(bindings.activeGroupBuffer));
-    StructuredBuffer<GPUDrivenStreamDeferredPageTableEntry> pageTableHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamDeferredPageTableEntry>>(bindings.pageTableBuffer));
-    StructuredBuffer<uint> pageHandle =
+    ByteAddressBuffer streamParamsBuffer =
+        resolveUniform(ResourceHandle<ByteAddressBuffer>(bindings.paramsBuffer));
+    StructuredBuffer<StreamActiveHeader> activeHeaders =
+        resolveUniform(ResourceHandle<StructuredBuffer<StreamActiveHeader>>(bindings.activeHeaderBuffer));
+    StructuredBuffer<StreamActiveGroup> activeGroups =
+        resolveUniform(ResourceHandle<StructuredBuffer<StreamActiveGroup>>(bindings.activeGroupBuffer));
+    StructuredBuffer<StreamPageTableEntry> pageTable =
+        resolveUniform(ResourceHandle<StructuredBuffer<StreamPageTableEntry>>(bindings.pageTableBuffer));
+    StructuredBuffer<uint> pageWords =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindings.pageBuffer));
-    StructuredBuffer<GPUDrivenStreamDeferredParams> streamParamsBuffer = streamParamsHandle;
-    StructuredBuffer<GPUDrivenStreamDeferredActiveHeader> activeHeaders = activeHeaderHandle;
-    StructuredBuffer<GPUDrivenStreamDeferredActiveGroup> activeGroups = activeGroupHandle;
-    StructuredBuffer<GPUDrivenStreamDeferredPageTableEntry> pageTable = pageTableHandle;
-    StructuredBuffer<uint> pageWords = pageHandle;
-    GPUDrivenStreamDeferredParams streamParams = streamParamsBuffer[0];
-    GPUDrivenStreamDeferredActiveHeader activeHeader = activeHeaders[0];
+    uint pageBufferBytes = streamPageWordCount(streamParamsBuffer) * 4u;
+    StreamActiveHeader activeHeader = activeHeaders[0];
     uint activeGroupCount = min(activeHeader.activeGroupCount, activeHeader.activeGroupCapacity);
     if (record.dataIndex >= activeGroupCount) {
         return false;
     }
-    GPUDrivenStreamDeferredActiveGroup group = activeGroups[record.dataIndex];
+    StreamActiveGroup group = activeGroups[record.dataIndex];
     record.instanceIndex = group.gpuSceneInstanceIndex;
+    uint pageTableCount = 0u, pageTableStride = 0u;
+    pageTable.GetDimensions(pageTableCount, pageTableStride);
     if (record.instanceIndex >= previewParams.instanceCount ||
-        group.pageIndex >= streamParams.scenePageCount ||
+        group.pageIndex >= pageTableCount ||
         record.clusterIndex >= group.clusterCount) {
         return false;
     }
-    GPUDrivenStreamDeferredPageTableEntry pageEntry = pageTable[group.pageIndex];
+    StreamPageTableEntry pageEntry = pageTable[group.pageIndex];
     uint pageDeviceOffset = streamDeferredPageOffset(pageEntry);
     if (!streamDeferredPageDrawable(streamDeferredPageState(pageEntry)) ||
         pageDeviceOffset == kStreamInvalidDeviceOffset ||
-        streamParams.pageBufferBytes < kStreamPayloadHeaderBytes ||
-        pageDeviceOffset > streamParams.pageBufferBytes - kStreamPayloadHeaderBytes) {
+        pageBufferBytes < kStreamPayloadHeaderBytes ||
+        pageDeviceOffset > pageBufferBytes - kStreamPayloadHeaderBytes) {
         return false;
     }
 
@@ -208,8 +153,8 @@ bool decodeStreamDeferredSurface(
     uint payloadVertexCount = pageWords[pageWord + 3u];
     uint triangleIndexCount = pageWords[pageWord + 4u];
     if (payloadBytes < kStreamPayloadHeaderBytes ||
-        payloadBytes > streamParams.pageBufferBytes ||
-        pageDeviceOffset > streamParams.pageBufferBytes - payloadBytes ||
+        payloadBytes > pageBufferBytes ||
+        pageDeviceOffset > pageBufferBytes - payloadBytes ||
         record.clusterIndex >= clusterCount) {
         return false;
     }
@@ -319,9 +264,9 @@ bool decodeStreamDeferredSurface(
     float3 world0 = transformPoint(transform, local0);
     float3 world1 = transformPoint(transform, local1);
     float3 world2 = transformPoint(transform, local2);
-    float4 clip0 = projectStreamDeferredPosition(world0, streamParams);
-    float4 clip1 = projectStreamDeferredPosition(world1, streamParams);
-    float4 clip2 = projectStreamDeferredPosition(world2, streamParams);
+    float4 clip0 = projectStreamDeferredPosition(world0, previewParams);
+    float4 clip1 = projectStreamDeferredPosition(world1, previewParams);
+    float4 clip2 = projectStreamDeferredPosition(world2, previewParams);
     clip0.y = -clip0.y;
     clip1.y = -clip1.y;
     clip2.y = -clip2.y;

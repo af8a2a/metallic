@@ -162,37 +162,8 @@ public struct GPUDrivenStreamAssetRasterBindings
     public uint viewConstantsBuffer;
 };
 
-public struct GPUDrivenStreamAssetActiveHeader
-{
-    public uint activeGroupCount;
-    public uint activeGroupCapacity;
-    public uint maxActiveGroupClusters;
-    public uint overflowCount;
-    public uint frameIndex;
-    public uint padding0;
-    public uint padding1;
-    public uint padding2;
-};
-
-public struct GPUDrivenStreamAssetActiveGroup
-{
-    public uint pageDeviceOffsetBytes;
-    public uint pageIndex;
-    public uint clusterCount;
-    public uint primitiveIndex;
-    public uint lodLevel;
-    public uint materialIndex;
-    public uint clusterSelectionMask;
-    public uint flags;
-    public uint instanceIndex;
-    public uint gpuSceneInstanceIndex;
-    public uint padding1;
-    public uint padding2;
-    public float4 world0;
-    public float4 world1;
-    public float4 world2;
-    public float4 world3;
-};
+public typealias GPUDrivenStreamAssetActiveHeader = StreamActiveHeader;
+public typealias GPUDrivenStreamAssetActiveGroup = StreamActiveGroup;
 
 public struct GPUDrivenStreamAssetInstance
 {
@@ -396,11 +367,7 @@ public struct GPUDrivenStreamAssetTLASInstance
     public uint accelerationStructureReferenceHigh;
 };
 
-public struct GPUDrivenStreamAssetPageTableEntry
-{
-    public uint deviceOffsetAndState;
-    public uint lastRequestFrame;
-};
+public typealias GPUDrivenStreamAssetPageTableEntry = StreamPageTableEntry;
 
 public uint streamPageDeviceOffset(GPUDrivenStreamAssetPageTableEntry entry)
 {
