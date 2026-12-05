@@ -1,0 +1,8 @@
+#pragma once
+
+namespace precision
+{
+inline constexpr char demoShader[] = R"shader(@DEMO_SHADER@)shader";
+inline constexpr char measureShader[] = R"shader(@MEASURE_SHADER@)shader";
+inline constexpr char reportTemplate[] = R"html(@REPORT_TEMPLATE@)html";
+}

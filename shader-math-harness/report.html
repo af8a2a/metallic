@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{title}} · Shader 精度报告</title>
+<style>
+:root{color-scheme:light;--ink:#142d32;--muted:#53686b;--line:#d1dcda;--paper:#fff;--canvas:#f1f5f3;--gain:#006a54;--loss:#ad412e;--tie:#566c7c;--invalid:#895500}
+*{box-sizing:border-box}body{margin:0;background:var(--canvas);color:var(--ink);font:15px/1.6 "Inter","Segoe UI","Microsoft YaHei",sans-serif}main,header{max-width:1100px;margin:auto}header{display:flex;align-items:baseline;justify-content:space-between;padding:26px 4px 14px;border-bottom:1px solid var(--line)}header strong{font-weight:700;letter-spacing:-.03em}header span,small,.note,dt{color:var(--muted)}main{padding:32px 0 60px}
+.hero{background:#173c40;color:#fff;padding:36px 38px;border-radius:12px}.hero small{color:#c5ddda}.hero h1{font:600 clamp(28px,5vw,52px)/1.15 "IBM Plex Mono",Consolas,"Microsoft YaHei",monospace;letter-spacing:-.04em;margin:10px 0 26px;overflow-wrap:anywhere}.hero p{margin:0;padding-top:14px;border-top:1px solid #466669}.hero b{color:#c5e9e0;margin-right:12px}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:24px 28px;margin-top:16px}h2{font-size:20px;line-height:1.3;margin:0 0 16px}h3{font-size:15px;margin:18px 0 8px}p{margin:8px 0}.note{font-size:13px}.counts{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:14px 0}.counts div{border-left:3px solid currentColor;padding-left:12px}.counts b{font-size:clamp(21px,3vw,32px);line-height:1.3;display:block}.counts span{font-size:14px}.gain{color:var(--gain)}.loss{color:var(--loss)}.tie{color:var(--tie)}.invalid{color:var(--invalid)}.track{display:flex;height:8px;border-radius:4px;overflow:hidden;margin-top:20px}.track i{background:currentColor}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}thead th{font-size:12px;color:var(--muted);font-weight:600;background:#f4f7f6}th:first-child,td:first-child{text-align:left}tbody th{font-weight:500}td,.counts b,time,code,pre{font-family:"IBM Plex Mono",Consolas,"Microsoft YaHei",monospace}tbody tr:last-child>*{border-bottom:0}.note:last-child{margin-bottom:0}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 18px;margin:0}dd{margin:0;overflow-wrap:anywhere}details{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}summary{cursor:pointer;font-weight:600}pre{overflow:auto;background:#f2f6f4;padding:16px;tab-size:4;font-size:13px}time{font-size:12px}
+@media(max-width:1132px){header,main{margin-inline:16px}}@media(max-width:650px){header{padding-top:12px}main{padding-top:14px}.hero,.panel{padding:20px 16px}.counts{grid-template-columns:1fr 1fr}.hero b{display:block}th,td{padding:8px 6px}dl{grid-template-columns:1fr;gap:0}dd{margin-bottom:8px}}
+@media print{body{background:white}main{padding:8px 0}.hero{background:white;color:var(--ink);border:1px solid var(--line)}.hero small,.hero b{color:var(--ink)}.panel{break-inside:avoid}.scroll{overflow:visible}header,main{margin:0}.track,.counts{print-color-adjust:exact}table{font-size:11px}}
+</style>
+</head>
+<body>
+<header><strong>Shader Math Harness</strong><time>{{utc}}</time></header>
+<main>
+<section class="hero"><small>Shader 数值精度报告</small><h1>{{title}}</h1>
+<p><b>{{verdict}}</b>{{headline}}</p></section>
+<section class="panel"><h2>逐样本比较</h2>
+<p class="note">共 {{total}} 个输入。对同一参考值，按绝对误差的变化判定收益与回归。</p>
+<div class="counts">{{counts}}</div><div class="track" aria-hidden="true">{{track}}</div></section>
+<section class="panel"><h2>误差指标</h2><div class="scroll"><table>
+<thead><tr><th>指标</th><th>基线</th><th>候选</th><th>候选 − 基线</th><th>变化率</th></tr></thead>
+<tbody>{{metrics}}</tbody></table></div>
+<p class="note">前四项使用两侧均为有限值的 {{paired}} 个样本。P95 取最近秩，ULP 衡量与舍入至 FP32 的参考值相隔多少个可表示数。非有限输出按全部 {{total}} 个样本计数。</p></section>
+<section class="panel"><h2>输入区间分布</h2><div class="scroll"><table>
+<thead><tr><th>输入绝对值 |x|</th><th>收益</th><th>回归</th><th>持平</th><th>双方非有限</th></tr></thead>
+<tbody>{{bands}}</tbody></table></div></section>
+<section class="panel"><h2>代表样本</h2>{{examples}}
+<p class="note">每类最多显示 5 行。有限与非有限之间的变化优先，其余按绝对误差变化量的大小排序。样本序号从 1 开始。</p></section>
+<section class="panel"><h2>测量条件</h2><dl>
+<dt>GPU</dt><dd>{{adapter}}</dd><dt>执行环境</dt><dd>Vulkan · Slang {{compiler}} · precise</dd>
+<dt>Shader 源文件</dt><dd>{{shaderpath}}</dd><dt>参考值来源</dt><dd>{{reference}}</dd>
+<dt>输入范围</dt><dd>{{range}}</dd><dt>计算精度</dt><dd>输入与输出为 FP32，参考值与绝对误差计算为 FP64。</dd></dl>
+<details><summary>查看本次测量的 Slang 函数</summary><pre><code>{{source}}</code></pre></details></section>
+</main></body></html>
