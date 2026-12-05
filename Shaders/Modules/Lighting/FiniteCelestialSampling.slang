@@ -58,13 +58,6 @@ public PunctualLightSample samplePhysicalCelestialDisk(GPUAtmosphereParameters a
     return result;
 }
 
-[noinline]
-PunctualLightSample samplePhysicalCelestialDiskHandle(GPUAtmosphereParameters atmosphere,
-    ResourceHandle<Texture2D<float4>> transmittance, uint slot, float3 positionKm, float2 uniform)
-{
-    return samplePhysicalCelestialDisk(atmosphere, resolveUniform(transmittance), slot, positionKm, uniform);
-}
-
 public PunctualLightSample samplePathCelestialLightAtPosition(StructuredBuffer<GPUCelestialLight> lights,
     uint slot, float3 worldPosition, inout uint seed)
 {
@@ -77,7 +70,7 @@ public PunctualLightSample samplePathCelestialLightAtPosition(StructuredBuffer<G
         return sampleCelestialLightAtPosition(lights, slot, worldPosition);
     }
     float2 uniform = float2(punctualSamplingRandom(seed), punctualSamplingRandom(seed));
-    return samplePhysicalCelestialDiskHandle(atmosphere, resources.transmittance, slot,
+    return samplePhysicalCelestialDisk(atmosphere, resolveUniform(resources.transmittance), slot,
         Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, worldPosition), uniform);
 }
 

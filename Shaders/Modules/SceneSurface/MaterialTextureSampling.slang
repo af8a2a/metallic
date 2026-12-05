@@ -116,21 +116,13 @@ internal float4 sampleClampedTerrainWeights(MaterialTextureInfo info, TextureSam
         texture.SampleLevel(sampler, upperUv, float(upper)), frac(lod));
 }
 
-internal struct TerrainWeightPair
+public void loadPairedTerrainWeights(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
+    ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
 {
-    float4 firstWeights;
-    float4 secondWeights;
-};
-
-[noinline]
-internal TerrainWeightPair loadPairedTerrainWeightsImpl(MaterialTextureInfo first, MaterialTextureInfo second,
-    float2 uv, ScenePathTracePush push, TextureFootprint footprint)
-{
-    TerrainWeightPair result;
     if (!hasMaterialTexture(first, push) || !hasMaterialTexture(second, push)) {
-        result.firstWeights = float4(0.0);
-        result.secondWeights = float4(0.0);
-        return result;
+        firstWeights = float4(0.0);
+        secondWeights = float4(0.0);
+        return;
     }
     let a = sceneTextureSamplingMetadata()[first.textureIndex];
     let b = sceneTextureSamplingMetadata()[second.textureIndex];
@@ -151,19 +143,10 @@ internal TerrainWeightPair loadPairedTerrainWeightsImpl(MaterialTextureInfo firs
     float commonLod = max(wantedLod, max(firstResidentMip + max(a.samplingFloor, 0.0),
         secondResidentMip + max(b.samplingFloor, 0.0)));
     float2 mappedUv = transformMaterialUv(first, uv);
-    result.firstWeights = sampleClampedTerrainWeights(first, a, mappedUv,
+    firstWeights = sampleClampedTerrainWeights(first, a, mappedUv,
         clamp(commonLod - firstResidentMip, 0.0, float(a.residentMipCount - 1u)));
-    result.secondWeights = sampleClampedTerrainWeights(second, b, mappedUv,
+    secondWeights = sampleClampedTerrainWeights(second, b, mappedUv,
         clamp(commonLod - secondResidentMip, 0.0, float(b.residentMipCount - 1u)));
-    return result;
-}
-
-public void loadPairedTerrainWeights(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
-    ScenePathTracePush push, TextureFootprint footprint, out float4 firstWeights, out float4 secondWeights)
-{
-    let result = loadPairedTerrainWeightsImpl(first, second, uv, push, footprint);
-    firstWeights = result.firstWeights;
-    secondWeights = result.secondWeights;
 }
 
 public SurfaceMaterialContext sceneSurfaceMaterialContextForRay(HitInfo hit, RayCone rayCone, float3 rayDirection,
@@ -233,7 +216,6 @@ public float materialTextureSamplingFloor(uint textureIndex)
     return streamTextureSamplingFloor(sceneTextureSamplingMetadata(), textureIndex);
 }
 
-[noinline]
 public float4 loadMaterialTextureMip0(
     MaterialTextureInfo textureInfo,
     float2 uv,
@@ -287,13 +269,6 @@ public bool usesDeterministicMaterialFiltering(ScenePathTracePush push)
     return false;
 #endif
 }
-
-internal struct MaterialTextureLoadResult
-{
-    float4 value;
-    uint seed;
-    bool sampled;
-};
 
 internal float4 loadResidentMaterialTexture(
     MaterialTextureInfo textureInfo,
@@ -355,45 +330,6 @@ public float4 loadMaterialTexture(
     return loadResidentMaterialTexture(textureInfo, uv, push, metadata, mipLevel, seed, textureInfo.textureIndex);
 }
 
-// Pure-value [noinline] core avoids Slang SPIR-V pointer-parameter inlining
-// when called through generic material source wrappers (ISceneMaterialTextureSource).
-[noinline]
-internal MaterialTextureLoadResult loadMaterialTextureForMaterialResolvedImpl(
-    MaterialTextureInfo textureInfo,
-    float2 uv,
-    float4 fallback,
-    ScenePathTracePush push,
-    bool deterministicMip0,
-    uint seed,
-    TextureFootprint footprint)
-{
-    MaterialTextureLoadResult result;
-    result.seed = seed;
-    result.sampled = hasMaterialTexture(textureInfo, push);
-    if (!result.sampled) {
-        result.value = fallback;
-        return result;
-    }
-    if (deterministicMip0) {
-        result.value = loadMaterialTextureMip0(textureInfo, uv, fallback, push);
-        return result;
-    }
-    TextureSamplingMetadata metadata = sceneTextureSamplingMetadata()[textureInfo.textureIndex];
-    float uvBias = textureTransformLodBias(textureInfo);
-    // The host publishes metadata for every material slot with its image generation.
-    // Demand and sampling reuse the per-hit footprint and per-slot UV transform.
-    if (push.textureFeedbackEnabled != 0u && (metadata.residentFirstMipAndFlags & 0x80000000u) != 0u) {
-        float wanted = materialSourceTextureLod(textureInfo, footprint.isotropicLod0, uvBias);
-        recordTextureDemand(sceneTextureDemandMip(), sceneTextureDemandHits(),
-            textureInfo.textureIndex, uint(floor(wanted)));
-    }
-    float mipLevel = materialResidentTextureLod(metadata, footprint.isotropicLod0, uvBias);
-    uint localSeed = seed;
-    result.value = loadResidentMaterialTexture(textureInfo, uv, push, metadata, mipLevel, localSeed, textureInfo.textureIndex);
-    result.seed = localSeed;
-    return result;
-}
-
 // Batch callers resolve the ray footprint once before sampling their slots.
 // deterministicMip0 ignores the footprint; otherwise isotropicLod0 must be resolved.
 public float4 loadMaterialTextureForMaterialResolved(
@@ -406,11 +342,22 @@ public float4 loadMaterialTextureForMaterialResolved(
     TextureFootprint footprint,
     out bool sampled)
 {
-    let result = loadMaterialTextureForMaterialResolvedImpl(
-        textureInfo, uv, fallback, push, deterministicMip0, seed, footprint);
-    seed = result.seed;
-    sampled = result.sampled;
-    return result.value;
+    sampled = hasMaterialTexture(textureInfo, push);
+    if (!sampled) { return fallback; }
+    if (deterministicMip0) {
+        return loadMaterialTextureMip0(textureInfo, uv, fallback, push);
+    }
+    TextureSamplingMetadata metadata = sceneTextureSamplingMetadata()[textureInfo.textureIndex];
+    float uvBias = textureTransformLodBias(textureInfo);
+    // The host publishes metadata for every material slot with its image generation.
+    // Demand and sampling reuse the per-hit footprint and per-slot UV transform.
+    if (push.textureFeedbackEnabled != 0u && (metadata.residentFirstMipAndFlags & 0x80000000u) != 0u) {
+        float wanted = materialSourceTextureLod(textureInfo, footprint.isotropicLod0, uvBias);
+        recordTextureDemand(sceneTextureDemandMip(), sceneTextureDemandHits(),
+            textureInfo.textureIndex, uint(floor(wanted)));
+    }
+    float mipLevel = materialResidentTextureLod(metadata, footprint.isotropicLod0, uvBias);
+    return loadResidentMaterialTexture(textureInfo, uv, push, metadata, mipLevel, seed, textureInfo.textureIndex);
 }
 
 public float4 loadMaterialTextureForMaterialResolved(

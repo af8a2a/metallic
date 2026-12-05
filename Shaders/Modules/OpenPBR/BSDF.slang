@@ -930,7 +930,6 @@ openPBRPrepareImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRRe
 //
 // BSDF values returned include cosine term.
 
-[noinline]
 public OpenPBRDiffuseSpecular openPBREvalImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRPreparedBSDF prepared,
                                                                    const float3 light_direction)
 {
@@ -953,7 +952,6 @@ public OpenPBRDiffuseSpecular openPBREvalImpl<TContext : IOpenPBRContext>(TConte
 //   - pdf == 0: No valid sample; output parameters are undefined
 //   - pdf is never negative
 
-[noinline]
 public void openPBRSampleImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRPreparedBSDF prepared,
                                                    const float3 rand, out float3 light_direction,
                                                    out OpenPBRDiffuseSpecular weight, out float pdf,
@@ -983,7 +981,6 @@ public float3 openPBRPreparedSpecularEta(const OpenPBRPreparedBSDF prepared)
     return OPENPBR_BASE_LOBE(prepared).specular_lobe.eta_t_over_eta_i;
 }
 
-[noinline]
 public float openPBRPdfImpl<TContext : IOpenPBRContext>(TContext context, const OpenPBRPreparedBSDF prepared,
                                                  const float3 light_direction)
 {

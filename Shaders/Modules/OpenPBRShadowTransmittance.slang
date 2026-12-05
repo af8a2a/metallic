@@ -151,7 +151,6 @@ public float3 openPbrRayOffsetNormal(float3 direction, float3 geometryNormal)
 
 public static const uint kOpenPBRShadowTransmissionMaxHits = 16u;
 
-[noinline]
 public float3 openPbrShadowTransmittance(
     float3 origin,
     float3 direction,

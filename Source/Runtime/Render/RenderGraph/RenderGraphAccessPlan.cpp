@@ -72,13 +72,15 @@ void mergeScope(SyncScope& destination, SyncScope source)
 bool mergeUse(GraphAccessUse& destination, const GraphAccessUse& source, RenderGraphResourceType type)
 {
     if (destination.state != source.state) {
-        // Buffers have no image layout. Both shader declarations can share one
-        // binding while retaining their separate read/write scope information.
-        const auto shaderState = [](ResourceState state) {
-            return state == ResourceState::ShaderRead || state == ResourceState::General;
+        // Buffers have no image layout. Co-used shader/indirect buffer declarations
+        // can share one boundary while retaining their merged stage/access scopes.
+        const auto bufferCoUseState = [](ResourceState state) {
+            return state == ResourceState::ShaderRead ||
+                state == ResourceState::General ||
+                state == ResourceState::IndirectArgument;
         };
         if (type != RenderGraphResourceType::Buffer ||
-            !shaderState(destination.state) || !shaderState(source.state)) {
+            !bufferCoUseState(destination.state) || !bufferCoUseState(source.state)) {
             return false;
         }
         destination.state = ResourceState::General;

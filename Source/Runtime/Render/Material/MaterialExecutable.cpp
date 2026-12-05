@@ -98,6 +98,20 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
             (mod == "Features/VisibilityBuffer/VisibilityBufferDebug" &&
                 entry == "visibilityBufferDebugMain");
     }
+    if (layout.resourceParameterSize == sizeof(ScenePrimarySplitResourceParameters) &&
+        source.moduleName && source.entryPointName) {
+        // Split primary-guides path tracing and its SHaRC update pass share the
+        // ScenePrimarySplitResourceParameters packet with its trusted Scene prefix at offset 0.
+        const std::string_view mod(source.moduleName);
+        const std::string_view entry(source.entryPointName);
+        validPacket |=
+            (mod == "Features/PathTracing/OpenPBRPrimaryGuides" &&
+                entry == "openPbrPrimaryGuidesMain") ||
+            (mod == "Features/PathTracing/OpenPBRPathContinuation" &&
+                entry == "openPbrPathContinuationMain") ||
+            (mod == "Features/PathTracing/OpenPBRRayQueryPathTrace" &&
+                entry == "openPbrRayQueryPathTraceMain");
+    }
     if (value != std::to_string(sizeof(SceneResourceParameters)) ||
         !validPacket ||
         layout.rootTransport != ParameterTransport::InlinePush ||
