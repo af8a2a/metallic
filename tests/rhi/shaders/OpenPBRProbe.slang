@@ -109,29 +109,30 @@ public struct ProbeSource : IOpenPBRMaterialSource
         if (variant == 7) { material.baseColor = float4(0); material.specular = float4(0); }
         return material;
     }
-    public float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    public bool trySampleTexture(MaterialTextureInfo info, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
         countStage(probe, 1);
         // Deliberately independent of push.materialTextureCount: generic
         // material resolution must respect the provider's presence decision.
-        sampled = info.textureIndex != 0;
-        if (!sampled) { return fallback; }
+        if (info.textureIndex == 0) { return false; }
         countStage(probe, 2);
         uint2 texel = info.textureIndex == 2 ? uint2(0, 1) : min(uint2(frac(uv) * 2), uint2(1));
         float4 sample = resolveUniform(probe.texture).Load(int3(texel, 0));
         // Index 3 exercises nontrivial opacity without changing the texture
         // payload shared by the existing normal and lighting probes.
         if (info.textureIndex == 3) { sample.a = 0.25; }
-        return sample;
+        value = sample;
+        return true;
     }
     public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
         MaterialTextureSampler localSampler = sampler;
-        bool sampled;
-        firstWeights = sampleTexture(first, uv, float4(0), localSampler, sampled);
-        secondWeights = sampleTexture(second, uv, float4(0), localSampler, sampled);
+        firstWeights = float4(0);
+        secondWeights = float4(0);
+        trySampleTexture(first, uv, localSampler, firstWeights);
+        trySampleTexture(second, uv, localSampler, secondWeights);
     }
 };
 

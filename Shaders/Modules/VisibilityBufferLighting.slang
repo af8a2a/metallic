@@ -421,10 +421,10 @@ public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
         return loadSceneOpenPBRMaterial(instance.parameterOffset / kSceneMaterialRecordBytes);
     }
     public ByteAddressBuffer terrainBindingBuffer() { return sceneMaterialBuffer(); }
-    public float4 sampleTexture(MaterialTextureInfo textureInfo, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
-        return sampler.sample(textureInfo, uv, fallback, sampled);
+        return sampler.trySample(textureInfo, uv, value);
     }
     public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)

@@ -209,10 +209,9 @@ public struct MaterialTextureSampler
     public bool deterministicFilter() { return (flags & kMaterialTextureSamplerDeterministicFilter) != 0u; }
 
     [mutating]
-    public float4 sample(MaterialTextureInfo info, float2 uv, float4 fallback, out bool sampled)
+    public bool trySample(MaterialTextureInfo info, float2 uv, inout float4 value)
     {
-        sampled = hasTexture(info);
-        if (!sampled) { return fallback; }
+        if (!hasTexture(info)) { return false; }
 
         uint textureIndex = info.textureIndex;
         TextureSamplingMetadata metadata = sceneTextureSamplingMetadata()[textureIndex];
@@ -230,14 +229,8 @@ public struct MaterialTextureSampler
         float4 raw = sampleResidentTexel(textureIndex, mappedUv, metadata, mipLevel,
             mip0, deterministicFilter(), accumulationFrame, localSeed);
         seed = localSeed;
-        return decodeMaterialTextureSample(raw, info.transform0.w);
-    }
-
-    [mutating]
-    public float4 sample(MaterialTextureInfo info, float2 uv, float4 fallback)
-    {
-        bool ignored;
-        return sample(info, uv, fallback, ignored);
+        value = decodeMaterialTextureSample(raw, info.transform0.w);
+        return true;
     }
 };
 
@@ -281,7 +274,8 @@ public float4 loadMaterialTextureMip0(
     ScenePathTracePush push)
 {
     MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, 0.0, true, 0u);
-    return sampler.sample(textureInfo, uv, fallback);
+    sampler.trySample(textureInfo, uv, fallback);
+    return fallback;
 }
 
 } // namespace Metallic.SceneSurface

@@ -167,15 +167,15 @@ public float3 pathTrace(
         float4 diffuseTransmissionColorSample = float4(1.0);
         if (sceneHasMaterialTextures(push)) {
             MaterialTextureSampler tex = makeMaterialTextureSampler(hit, rayCone, ray.direction, push, deterministicGlassTextures, seed);
-            baseColorSample = tex.sample(material.baseColorTexture, hit.texcoord, float4(1.0));
-            metallicRoughnessSample = tex.sample(material.metallicRoughnessTexture, hit.texcoord, float4(1.0));
-            emissiveSample = tex.sample(material.emissiveTexture, hit.texcoord, float4(1.0));
-            normalSample = tex.sample(material.normalTexture, hit.texcoord, float4(0.5, 0.5, 1.0, 1.0));
-            occlusionSample = tex.sample(material.occlusionTexture, hit.texcoord, float4(1.0));
-            transmissionSample = tex.sample(material.transmissionTexture, hit.texcoord, float4(1.0));
-            thicknessSample = tex.sample(material.thicknessTexture, hit.texcoord, float4(1.0));
-            diffuseTransmissionSample = tex.sample(material.diffuseTransmissionTexture, hit.texcoord, float4(1.0));
-            diffuseTransmissionColorSample = tex.sample(material.diffuseTransmissionColorTexture, hit.texcoord, float4(1.0));
+            tex.trySample(material.baseColorTexture, hit.texcoord, baseColorSample);
+            tex.trySample(material.metallicRoughnessTexture, hit.texcoord, metallicRoughnessSample);
+            tex.trySample(material.emissiveTexture, hit.texcoord, emissiveSample);
+            tex.trySample(material.normalTexture, hit.texcoord, normalSample);
+            tex.trySample(material.occlusionTexture, hit.texcoord, occlusionSample);
+            tex.trySample(material.transmissionTexture, hit.texcoord, transmissionSample);
+            tex.trySample(material.thicknessTexture, hit.texcoord, thicknessSample);
+            tex.trySample(material.diffuseTransmissionTexture, hit.texcoord, diffuseTransmissionSample);
+            tex.trySample(material.diffuseTransmissionColorTexture, hit.texcoord, diffuseTransmissionColorSample);
             seed = tex.seed;
         }
         hit.normal = applyNormalMap(hit.normal, hit.geometryNormal, hit.tangent, hit.bitangent, normalSample, material.textureParams.x);

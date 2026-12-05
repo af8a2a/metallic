@@ -162,10 +162,10 @@ public float3 openPbrDebugIdColor(uint id)
 public interface ISceneMaterialTextureSource
 {
     public bool hasTextures(MaterialTextureSampler sampler);
-    // The provider owns slot validity; sampled is false when returning fallback.
+    // The provider owns slot validity; leaves value untouched and returns false when unbound.
     // Callers supply a sampler with resolved isotropicLod0 unless deterministicMip0.
-    public float4 sampleTexture(MaterialTextureInfo textureInfo, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled);
+    public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value);
     public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights);
 };
@@ -181,10 +181,10 @@ public interface IOpenPBRMaterialSource : ISceneMaterialTextureSource
 public struct SceneMaterialTextureSource : ISceneMaterialTextureSource
 {
     public bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
-    public float4 sampleTexture(MaterialTextureInfo textureInfo, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
-        return sampler.sample(textureInfo, uv, fallback, sampled);
+        return sampler.trySample(textureInfo, uv, value);
     }
     public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
@@ -203,10 +203,10 @@ public struct SceneOpenPBRMaterialSource : IOpenPBRMaterialSource
         return loadSceneOpenPBRMaterial(instance.parameterOffset / kSceneMaterialRecordBytes);
     }
     public ByteAddressBuffer terrainBindingBuffer() { return sceneMaterialBuffer(); }
-    public float4 sampleTexture(MaterialTextureInfo textureInfo, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
-        return sampler.sample(textureInfo, uv, fallback, sampled);
+        return sampler.trySample(textureInfo, uv, value);
     }
     public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
@@ -261,8 +261,7 @@ public void resolveSceneSurfaceNormal<TSource : ISceneMaterialTextureSource>(
 {
     normalSample = float4(0.5, 0.5, 1.0, 1.0);
     if (source.hasTextures(sampler)) {
-        bool sampled;
-        normalSample = source.sampleTexture(normalTexture, hit.texcoord, normalSample, sampler, sampled);
+        source.trySampleTexture(normalTexture, hit.texcoord, sampler, normalSample);
     }
     applySceneSurfaceNormalSample(hit, normalSample, normalScale, push, rayDirection,
         faceForwardNormal, applyDebugNormalOverrides);
@@ -336,8 +335,8 @@ internal float sampleTerrainRoughness<TSource : ISceneMaterialTextureSource>(
 #endif
         return normalSample.a;
     }
-    bool sampled;
-    float4 roughness = source.sampleTexture(texture, uv, float4(1.0), sampler, sampled);
+    float4 roughness = float4(1.0);
+    source.trySampleTexture(texture, uv, sampler, roughness);
     return packed ? roughness.a : roughness.r;
 }
 
@@ -368,13 +367,14 @@ internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>
         uv.y = -uv.y;
         MaterialTextureSampler chartSampler = sampler;
         chartSampler.isotropicLod0 = baseWorldLod + 0.5 * Metallic.ScenePath.safeLog2(abs(hit.geometryNormal[axis]));
-        bool sampled;
-        float4 color = source.sampleTexture(colorTexture, uv, float4(1.0), chartSampler, sampled);
-        float3 linearColor = sampled ? materialTextureColor(color.rgb, colorTexture.transform0.w) : float3(1.0);
+        float4 color = float4(1.0);
+        bool colorSampled = source.trySampleTexture(colorTexture, uv, chartSampler, color);
+        float3 linearColor = colorSampled ? materialTextureColor(color.rgb, colorTexture.transform0.w) : float3(1.0);
         values.baseColor += contribution * lerp(layer.triplanarBaseColor.rgb, linearColor, layer.triplanar.w) * projection.tint;
-        float4 normal = source.sampleTexture(normalTexture, uv, float4(0.5, 0.5, 1.0, 1.0), chartSampler, sampled);
+        float4 normal = float4(0.5, 0.5, 1.0, 1.0);
+        bool normalSampled = source.trySampleTexture(normalTexture, uv, chartSampler, normal);
         mappedNormal += contribution * terrainProjectedNormal(hit.normal, basis[u], basis[v], normal.xyz, layer.triplanar.z);
-        float roughness = sampleTerrainRoughness(roughnessTexture, packed, normal, sampled, uv, source, chartSampler);
+        float roughness = sampleTerrainRoughness(roughnessTexture, packed, normal, normalSampled, uv, source, chartSampler);
         sampler.seed = chartSampler.seed;
         values.roughness += contribution * roughness;
     }
@@ -389,13 +389,13 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
 {
     MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, footprint.isotropicLod0, false, seed);
     let bindings = layerMaterials.Load<TerrainLayerMaterialHeader>(byteOffset);
-    bool sampled;
     float4 sampledWeights[2];
     if (bindings.settings.z == 2u) {
         source.sampleTerrainWeightPair(bindings.weightMaps[0], bindings.weightMaps[1], hit.texcoord, sampler,
             sampledWeights[0], sampledWeights[1]);
     } else {
-        sampledWeights[0] = source.sampleTexture(bindings.weightMaps[0], hit.texcoord, float4(0.0), sampler, sampled);
+        sampledWeights[0] = float4(0.0);
+        source.trySampleTexture(bindings.weightMaps[0], hit.texcoord, sampler, sampledWeights[0]);
         sampledWeights[1] = float4(0.0);
     }
     float4 layerWeights[2] = {float4(0.0), float4(0.0)};
@@ -440,12 +440,14 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
             accumulateTerrainCliffLayer(layer, packed, projection, weight, hit, source, sampler, values);
             continue;
         }
-        float4 colorSample = source.sampleTexture(layer.baseColor, hit.texcoord, float4(1.0), sampler, sampled);
-        values.baseColor += weight * (sampled ? materialTextureColor(colorSample.rgb, layer.baseColor.transform0.w)
+        float4 colorSample = float4(1.0);
+        bool colorSampled = source.trySampleTexture(layer.baseColor, hit.texcoord, sampler, colorSample);
+        values.baseColor += weight * (colorSampled ? materialTextureColor(colorSample.rgb, layer.baseColor.transform0.w)
             : float3(1.0));
-        float4 normalSample = source.sampleTexture(layer.normal, hit.texcoord, float4(0.5, 0.5, 1.0, 1.0), sampler, sampled);
+        float4 normalSample = float4(0.5, 0.5, 1.0, 1.0);
+        bool normalSampled = source.trySampleTexture(layer.normal, hit.texcoord, sampler, normalSample);
         values.normalTS += weight * Metallic.SceneSurface.safeNormalize(normalSample.xyz * 2.0 - 1.0, neutralNormal);
-        float roughness = sampleTerrainRoughness(layer.roughness, packed, normalSample, sampled, hit.texcoord, source, sampler);
+        float roughness = sampleTerrainRoughness(layer.roughness, packed, normalSample, normalSampled, hit.texcoord, source, sampler);
         values.roughness += weight * roughness;
     }
     seed = sampler.seed;
@@ -491,7 +493,6 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     bool baseColorSampled = false;
     bool emissiveSampled = false;
     bool specularColorSampled = false;
-    bool sampled;
     float4 baseColorSample = float4(1.0);
     float4 metallicRoughnessSample = float4(1.0);
     float4 emissiveSample = float4(1.0);
@@ -503,21 +504,21 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     if (source.hasTextures(sampler)) {
 #if METALLIC_DEFERRED_FAST_PATH && METALLIC_TERRAIN_VT
         if (!terrain.enabled) {
-            baseColorSample = source.sampleTexture(material.baseColorTexture, hit.texcoord, float4(1.0), sampler, baseColorSampled);
-            metallicRoughnessSample = source.sampleTexture(material.metallicRoughnessTexture, hit.texcoord, float4(1.0), sampler, sampled);
+            baseColorSampled = source.trySampleTexture(material.baseColorTexture, hit.texcoord, sampler, baseColorSample);
+            source.trySampleTexture(material.metallicRoughnessTexture, hit.texcoord, sampler, metallicRoughnessSample);
         }
 #else
-        baseColorSample = source.sampleTexture(material.baseColorTexture, hit.texcoord, float4(1.0), sampler, baseColorSampled);
-        metallicRoughnessSample = source.sampleTexture(material.metallicRoughnessTexture, hit.texcoord, float4(1.0), sampler, sampled);
+        baseColorSampled = source.trySampleTexture(material.baseColorTexture, hit.texcoord, sampler, baseColorSample);
+        source.trySampleTexture(material.metallicRoughnessTexture, hit.texcoord, sampler, metallicRoughnessSample);
 #endif
-        emissiveSample = source.sampleTexture(material.emissiveTexture, hit.texcoord, float4(1.0), sampler, emissiveSampled);
-        occlusionSample = source.sampleTexture(material.occlusionTexture, hit.texcoord, float4(1.0), sampler, sampled);
+        emissiveSampled = source.trySampleTexture(material.emissiveTexture, hit.texcoord, sampler, emissiveSample);
+        source.trySampleTexture(material.occlusionTexture, hit.texcoord, sampler, occlusionSample);
         if (!opaquePrimary) {
-            transmissionSample = source.sampleTexture(material.transmissionTexture, hit.texcoord, float4(1.0), sampler, sampled);
+            source.trySampleTexture(material.transmissionTexture, hit.texcoord, sampler, transmissionSample);
         }
         if (fixedMetalness != 1) {
-            specularSample = source.sampleTexture(material.specularTexture, hit.texcoord, float4(1.0), sampler, sampled);
-            specularColorSample = source.sampleTexture(material.specularColorTexture, hit.texcoord, float4(1.0), sampler, specularColorSampled);
+            source.trySampleTexture(material.specularTexture, hit.texcoord, sampler, specularSample);
+            specularColorSampled = source.trySampleTexture(material.specularColorTexture, hit.texcoord, sampler, specularColorSample);
         }
     }
 #endif

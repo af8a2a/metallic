@@ -33,7 +33,10 @@ float3 offsetNormal(float3 direction, float3 normal) { return dot(direction, nor
 float4 materialTexture(MaterialTextureInfo texture, float4 fallback, float2 uv,
     bool disableTextures, inout MaterialTextureSampler tex)
 {
-    return (disableTextures || !tex.hasTextures()) ? fallback : tex.sample(texture, uv, fallback);
+    if (!disableTextures && tex.hasTextures()) {
+        tex.trySample(texture, uv, fallback);
+    }
+    return fallback;
 }
 
 // Only the builtin scene payload is mapped. Custom material programs and Fiber

@@ -48,12 +48,12 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
         source.probe = probe;
         return source.loadParameters(instance);
     }
-    float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    bool trySampleTexture(MaterialTextureInfo info, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
         ProbeSource source;
         source.probe = probe;
-        return source.sampleTexture(info, uv, fallback, sampler, sampled);
+        return source.trySampleTexture(info, uv, sampler, value);
     }
     void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
@@ -66,8 +66,8 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
     {
         OpenPBRMaterialParameters material = loadParameters(instance);
         MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved((ScenePathTracePush)0, context.footprint.isotropicLod0, true, 0u);
-        bool sampled;
-        float4 color = sampleTexture(material.baseColorTexture, context.texCoord0, float4(1), sampler, sampled);
+        float4 color = float4(1);
+        trySampleTexture(material.baseColorTexture, context.texCoord0, sampler, color);
         DebugLambertInputs result;
         result.albedo = material.baseColor.rgb * color.rgb;
         result.emission = float3(0);

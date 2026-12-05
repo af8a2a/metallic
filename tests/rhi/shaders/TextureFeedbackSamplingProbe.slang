@@ -59,7 +59,8 @@ internal void probeResolvedMaterialFootprint(uint3 id)
         ? makeMaterialTextureSamplerResolved(push, resolved.isotropicLod0, mip0, seed)
         : makeMaterialTextureSampler(hit, cone, direction, push, mip0, seed, footprint);
     for (uint slot = 0u; slot < 9u; ++slot) {
-        value = tex.sample(info, float2(0.25), float4(-1), sampled);
+        value = float4(-1);
+        sampled = tex.trySample(info, float2(0.25), value);
     }
     seed = tex.seed;
     uint index = (id.z * 4096u + id.y * 64u + id.x) * 3u;
@@ -107,7 +108,8 @@ void textureFeedbackSamplingMain(uint3 id : SV_DispatchThreadID)
             float alpha = loadMaterialAlphaCoverage(info, float2(0.25), push);
             sampled = float4(0, alpha, 0, alpha);
         } else {
-            sampled = tex.sample(info, float2(0.25), float4(-1));
+            sampled = float4(-1);
+            tex.trySample(info, float2(0.25), sampled);
         }
     }
     seed = tex.seed;

@@ -26,20 +26,21 @@ struct TerrainProbeTextureSource : ISceneMaterialTextureSource
 {
     ProbeParams probe;
     bool hasTextures(MaterialTextureSampler sampler) { return true; }
-    float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    bool trySampleTexture(MaterialTextureInfo info, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
-        sampled = true;
         uint2 texel = uint2(info.textureIndex % 4u, info.textureIndex / 4u);
-        return decodeMaterialTextureSample(resolveUniform(probe.texture).Load(int3(texel, 0)), info.transform0.w);
+        value = decodeMaterialTextureSample(resolveUniform(probe.texture).Load(int3(texel, 0)), info.transform0.w);
+        return true;
     }
     void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
     {
         MaterialTextureSampler localSampler = sampler;
-        bool sampled;
-        firstWeights = sampleTexture(first, uv, float4(0), localSampler, sampled);
-        secondWeights = sampleTexture(second, uv, float4(0), localSampler, sampled);
+        firstWeights = float4(0);
+        secondWeights = float4(0);
+        trySampleTexture(first, uv, localSampler, firstWeights);
+        trySampleTexture(second, uv, localSampler, secondWeights);
     }
 };
 
@@ -68,10 +69,10 @@ struct GuardedProbeSource : IOpenPBRMaterialSource
     Context context() { return base.context(); }
     OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance) { return base.loadParameters(instance); }
     ByteAddressBuffer terrainBindingBuffer() { return base.terrainBindingBuffer(); }
-    float4 sampleTexture(MaterialTextureInfo info, float2 uv, float4 fallback,
-        inout MaterialTextureSampler sampler, out bool sampled)
+    bool trySampleTexture(MaterialTextureInfo info, float2 uv,
+        inout MaterialTextureSampler sampler, inout float4 value)
     {
-        return base.sampleTexture(info, uv, fallback, sampler, sampled);
+        return base.trySampleTexture(info, uv, sampler, value);
     }
     void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights)
