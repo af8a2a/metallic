@@ -439,6 +439,7 @@ std::unique_ptr<SamplePipelineCache> SamplePipelineCache::open(Device& device, s
     } catch (const std::exception& error) {
         spdlog::warn("[Sample PSO] Ignoring manifest for '{}': {}", sampleId, error.what());
     }
+    ShaderRegistry::setCompiledShaderHook(&SamplePipelineCache::recordShader);
     activeRecording.store(recording);
     return std::unique_ptr<SamplePipelineCache>(new SamplePipelineCache(std::move(recording)));
 }

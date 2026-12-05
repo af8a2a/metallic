@@ -155,6 +155,10 @@ public:
     // barrier blocks until pending attempts finish; ordinary acquisition never
     // calls it. Device teardown drains the worker before native cache teardown.
     [[nodiscard]] Result<> flushPipelineCaches(Device& device);
+    // Optional runtime observer invoked when a shader is acquired or compiled
+    // (used by SamplePipelineCache without coupling MetallicShaderWarmupCore).
+    using CompiledShaderHook = void (*)(const SlangShaderDesc&);
+    static void setCompiledShaderHook(CompiledShaderHook hook) noexcept;
 
 private:
     friend struct ShaderRegistryIdentityTestAccess;

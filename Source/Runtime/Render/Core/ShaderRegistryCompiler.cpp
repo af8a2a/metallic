@@ -1,6 +1,7 @@
 #include "ShaderRegistry.h"
-#include "SamplePipelineCache.h"
 #include "ShaderRequests.h"
+
+#include <atomic>
 
 #include <exception>
 #include <filesystem>
@@ -336,9 +337,20 @@ Result<ShaderCompileResult> ShaderRegistry::getShaderWithOverride(const SlangSha
     return compiled;
 }
 
+namespace {
+std::atomic<ShaderRegistry::CompiledShaderHook> gCompiledShaderHook{nullptr};
+}
+
+void ShaderRegistry::setCompiledShaderHook(CompiledShaderHook hook) noexcept
+{
+    gCompiledShaderHook.store(hook, std::memory_order_release);
+}
+
 void ShaderRegistry::registerCompiledShader(const SlangShaderDesc& desc, const ShaderCompileResult& compiled)
 {
-    SamplePipelineCache::recordShader(desc);
+    if (auto hook = gCompiledShaderHook.load(std::memory_order_acquire)) {
+        hook(desc);
+    }
     // Input byte-content identity. Module creation associates the final
     // device code after Vulkan feature finalization with the same group.
     const uint64_t size = compiled.spirv.size() * sizeof(uint32_t);
