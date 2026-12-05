@@ -19,55 +19,8 @@ using Metallic.ScenePath;
 import ScenePathTracing;
 using Metallic.ScenePathTracing;
 
-#define gDlssRrAlbedo resolveUniform(getSceneResourceParameters().guideAlbedo)
-
-#define gDlssRrSpecularAlbedo resolveUniform(getSceneResourceParameters().guideSpecularAlbedo)
-
-#define gDlssRrNormalRoughness resolveUniform(getSceneResourceParameters().guideNormalRoughness)
-
-#define gDlssRrMotionVectors resolveUniform(getSceneResourceParameters().guideMotion)
-
-#define gDlssRrLinearDepth resolveUniform(getSceneResourceParameters().guideLinearDepth)
-
-#define gDlssRrSpecularHitDistance resolveUniform(getSceneResourceParameters().guideSpecularHitDistance)
-
-#define gDlssDepth resolveUniform(getSceneResourceParameters().guideDepth)
-
 import SceneStandardGuides;
 using Metallic.SceneStandardGuides;
-
-void writeDlssRrGuides(uint2 pixel, DLSSRRGuideData data, ScenePathTracePush push)
-{
-    gDlssRrAlbedo[pixel] = float4(saturate(data.albedo), 1.0);
-    gDlssRrSpecularAlbedo[pixel] = float4(saturate(data.specularAlbedo), 1.0);
-    gDlssRrNormalRoughness[pixel] = float4(Metallic.ScenePath::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
-    gDlssRrMotionVectors[pixel] = data.motionVector;
-    gDlssRrLinearDepth[pixel] = max(data.linearDepth, 0.0);
-    gDlssRrSpecularHitDistance[pixel] = max(data.specularHitDistance, 0.0);
-    gDlssDepth[pixel] = cameraHardwareDepth(data.linearDepth, push);
-}
-
-DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
-    Ray ray,
-    RayCone rayCone,
-    float2 samplePixel,
-    ScenePathTracePush push,
-    inout uint seed,
-    bool primaryFound,
-    HitInfo primaryHit)
-{
-    DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
-
-    if (!primaryFound) {
-        data.motionVector = skyMotionVectorToPrevious(
-            ray.direction,
-            samplePixel,
-            push);
-        return data;
-    }
-
-    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, primaryHit);
-}
 
 #if METALLIC_TEXTURE_FEEDBACK_WAVE
 [MaximallyReconverges]

@@ -5,19 +5,14 @@ import NRDEncoding;
 using Metallic.Interop.NRDEncoding;
 import Material;
 import MaterialProgram;
-import OpenPBRMaterialParameters;
-import RTXCRMaterialParameters;
-import Lighting;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
-import Atmosphere;
 using Metallic;
 using Metallic.Material;
-using Metallic.Lighting;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
-import ScenePathTracing;
+import SceneRayTraversal;
 using Metallic.ScenePathTracing;
 namespace Metallic.SceneShadowQueries
 {

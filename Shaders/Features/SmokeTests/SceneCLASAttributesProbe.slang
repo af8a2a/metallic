@@ -16,7 +16,7 @@ using Metallic.Material;
 using Metallic.Lighting;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
-import ScenePathTracing;
+import SceneRayTraversal;
 using Metallic.ScenePathTracing;
 
 #define gProbeOutput resolveBuffer<RWStructuredBuffer<float4>>(getResourceParameters<SceneResourceParameters>().probeOutput)

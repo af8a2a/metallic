@@ -16,7 +16,7 @@ using Metallic.Material;
 using Metallic.Lighting;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
-import ScenePathTracing;
+import SceneRayTraversal;
 using Metallic.ScenePathTracing;
 #include "../../Interop/MeshletStreamBLAS.h"
 

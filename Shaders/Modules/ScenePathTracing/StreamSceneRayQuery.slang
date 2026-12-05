@@ -1,21 +1,13 @@
-implementing ScenePathTracing;
+implementing SceneRayTraversal;
 
 import Core;
-import MaterialTextureDecode;
-import RTXCRMaterialAdapter;
-import RayMaterialExecution;
 import Material;
 import MaterialProgram;
-import OpenPBRMaterialParameters;
-import RTXCRMaterialParameters;
-import Lighting;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
-import Atmosphere;
 using Metallic;
 using Metallic.Material;
-using Metallic.Lighting;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
 import StreamRayGeometry;
@@ -27,6 +19,18 @@ using Metallic.StreamGeometry;
 namespace Metallic.ScenePathTracing
 {
 #include "../../Interop/MeshletStreamBLAS.h"
+
+#if SHARC_UPDATE
+public RaytracingAccelerationStructure sceneAccelerationStructure()
+{
+    return resolveAccelerationStructure(getSceneResourceParameters().scene);
+}
+#else
+public RaytracingAccelerationStructure sceneAccelerationStructure()
+{
+    return resolveAccelerationStructure(getSceneResourceParameterField<uint64_t>(kSceneSceneOffset));
+}
+#endif
 
 public bool streamRayGeometryChanged()
 {
@@ -168,5 +172,43 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
 {
     bool unusedOpaqueShadow;
     return traceStreamClosest(ray, nearDistance, farDistance, push, hit, unusedOpaqueShadow, false, occlusionOnly);
+}
+
+public bool traceShadow(float3 origin, float3 direction, float maxDistance, ScenePathTracePush push)
+{
+#if METALLIC_REALTIME_DEFERRED
+    return false;
+#else
+    Ray ray; ray.origin = origin; ray.direction = direction;
+    HitInfo hit;
+    return traceStreamClosest(ray, 0.001, max(maxDistance, 0.001), push, hit, true);
+#endif
+}
+
+public bool traceClosestImpl(Ray ray, ScenePathTracePush push, bool classifyShadow,
+    out bool opaqueShadow, out HitInfo hit)
+{
+    opaqueShadow = false;
+#if METALLIC_REALTIME_DEFERRED
+    hit = (HitInfo)0;
+    return false;
+#else
+    return traceStreamClosest(ray, max(push.clipOrtho.x, 0.0001), max(push.clipOrtho.y, 0.001),
+        push, hit, opaqueShadow, classifyShadow);
+#endif
+}
+
+public bool traceClosest(Ray ray, ScenePathTracePush push, out HitInfo hit)
+{
+    bool unusedOpaqueShadow;
+    return traceClosestImpl(ray, push, false, unusedOpaqueShadow, hit);
+}
+
+public bool traceClosestShadow(Ray ray, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)
+{
+    // Ordered traversal is essential for nested media and transparent layers.
+    // Opaque hits provide only t/materialIndex; transparent hits provide the
+    // position, geometric normal, UV and facing needed by shadow transport.
+    return traceClosestImpl(ray, push, true, opaqueShadow, hit);
 }
 } // namespace Metallic.ScenePathTracing

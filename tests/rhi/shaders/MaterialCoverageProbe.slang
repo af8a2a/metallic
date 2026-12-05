@@ -4,7 +4,7 @@ import Core;
 import Material;
 import ScenePathTypes;
 import SceneSurface;
-import ScenePathTracing;
+import SceneRayTraversal;
 import StreamRayGeometry;
 import SceneShadowQueries;
 using Metallic;

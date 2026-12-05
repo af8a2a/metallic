@@ -2,51 +2,23 @@
 module SceneStandardGuides;
 import Core;
 import MaterialTextureDecode;
-import RTXCRMaterialAdapter;
 import RayMaterialExecution;
 import Material;
 import MaterialProgram;
 import OpenPBRMaterialParameters;
 import RTXCRMaterialParameters;
-import Lighting;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
-import Atmosphere;
+__exported import SceneGuideOutput;
 using Metallic;
 using Metallic.Material;
-using Metallic.Lighting;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
-import RTXCRFiber;
 namespace Metallic.SceneStandardGuides
 {
 // Standard renderer guide evaluation from an authored hit. Traversal remains
 // with the caller; the compute probe exercises this same production function.
-
-public struct DLSSRRGuideData
-{
-    public float3 albedo;
-    public float3 specularAlbedo;
-    public float3 normal;
-    public float roughness;
-    public float2 motionVector;
-    public float linearDepth;
-    public float specularHitDistance;
-};
-
-public DLSSRRGuideData makeDefaultDlssRrGuideData(ScenePathTracePush push)
-{
-    DLSSRRGuideData data;
-    data.albedo = float3(0.0, 0.0, 0.0);
-    data.specularAlbedo = float3(0.0, 0.0, 0.0);
-    data.normal = float3(0.0, 1.0, 0.0);
-    data.roughness = 1.0;
-    data.motionVector = float2(0.0, 0.0);
-    data.linearDepth = max(push.clipOrtho.y, 0.0);
-    data.specularHitDistance = 0.0;
-    return data;
-}
 
 public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     Ray ray,
@@ -122,5 +94,27 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     data.motionVector = motionVectorToPrevious(hit.position, samplePixel, push);
     data.linearDepth = cameraLinearDepth(hit.position, push);
     return data;
+}
+
+public DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
+    Ray ray,
+    RayCone rayCone,
+    float2 samplePixel,
+    ScenePathTracePush push,
+    inout uint seed,
+    bool primaryFound,
+    HitInfo primaryHit)
+{
+    DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
+
+    if (!primaryFound) {
+        data.motionVector = skyMotionVectorToPrevious(
+            ray.direction,
+            samplePixel,
+            push);
+        return data;
+    }
+
+    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, primaryHit);
 }
 }

@@ -13,11 +13,10 @@ import RTXCRMaterialParameters;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
-import Atmosphere;
 using Metallic.Material;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
-import ScenePathTracing;
+import SceneRayTraversal;
 using Metallic.ScenePathTracing;
 
 import NRDEncoding;

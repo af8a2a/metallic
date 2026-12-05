@@ -2,7 +2,7 @@
 module OpenPBRRayPipelineHit;
 import Core;
 import ScenePathTypes;
-import ScenePathTracing;
+import SceneRayTraversal;
 import StreamRayHit;
 using Metallic;
 using Metallic.ScenePathTracing;

@@ -2,8 +2,6 @@ implementing OpenPBRPathTracing;
 import PathDiagnostics;
 
 import Core;
-import MaterialTextureDecode;
-import RTXCRMaterialAdapter;
 import RayMaterialExecution;
 import Material;
 import MaterialProgram;
@@ -24,7 +22,8 @@ import OpenPBRClosure;
 import OpenPBRSurface;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
-import ScenePathTracing;
+import SceneRayTraversal;
+import ScenePathCache;
 import SHARC;
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
@@ -104,14 +103,19 @@ public struct OpenPBRPrimaryQuery
 };
 
 
-public float3 pathTraceOpenPBRWithPrimaryQuery(
+[ForceInline]
+internal float3 pathTraceOpenPBRCore(
     Ray ray,
     RayCone rayCone,
     ScenePathTracePush push,
     inout uint seed,
     out float specularHitDistance,
+    bool hasSuppliedPrimary,
+    bool suppliedPrimaryFound,
+    HitInfo suppliedPrimaryHit,
+    bool capturePrimaryQuery,
     inout OpenPBRPrimaryQuery primaryQuery,
-    uint2 guidePixel = uint2(0xffffffffu)
+    uint2 guidePixel
 #if METALLIC_PT_PATH_DIAGNOSTICS
     , uint diagnosticRow = 0xffffffffu
 #endif
@@ -134,75 +138,39 @@ public float3 pathTraceOpenPBRWithPrimaryQuery(
     uint diagnosticVisits = 0u;
 #endif
 #if (SHARC_UPDATE || SHARC_QUERY)
-#if METALLIC_PT_CACHE_QUERY_SPECIALIZATION
-    // Select only numeric values and engine handle indices across the policy branch.
-    // Materials is mandatory for every accepted production dispatch, including misses.
-    let inactiveMaterials = getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneMaterialsOffset);
-    float3 cacheCameraPosition = float3(0.0, 0.0, 0.0);
-    float cacheLogarithmBase = 0.0;
-    float cacheSceneScale = 0.0;
-    float cacheLevelBias = 0.0;
-    uint cacheCapacity = 0u;
-    float cacheRadianceScale = 0.0;
-    ResourceHandle<ByteAddressBuffer> cacheHashEntries = inactiveMaterials;
-    ResourceHandle<ByteAddressBuffer> cacheAccumulation = inactiveMaterials;
-    ResourceHandle<ByteAddressBuffer> cacheResolved = inactiveMaterials;
-    if (kOpenPBRCacheQueryEnabled) {
-        // Keep these expressions and their order in sync with makeCacheContext().
-        ScenePathTraceCacheParams params = scenePathCacheParams()[0];
-        let resources = getSceneResourceParameterField<SceneSharcResourceParameters>(kSceneSharcOffset);
-        cacheCameraPosition = params.sharcCameraPosition.xyz;
-        cacheLogarithmBase = kSHARCGridLogarithmBase;
-        cacheSceneScale = max(params.sharcSceneScale, 0.0001);
-        cacheLevelBias = kSHARCGridLevelBias;
-        cacheCapacity = params.sharcEntriesNum;
-        cacheHashEntries = resources.sharcHashEntries;
-        cacheAccumulation = resources.sharcAccumulation;
-        cacheResolved = resources.sharcResolved;
-        cacheRadianceScale = 1.0e3;
-    }
-    // Resolve after the merge; no opaque descriptor value crosses the branch.
-    SHARCParameters selectedSharc;
-    selectedSharc.hashGridParameters.cameraPosition = cacheCameraPosition;
-    selectedSharc.hashGridParameters.logarithmBase = cacheLogarithmBase;
-    selectedSharc.hashGridParameters.sceneScale = cacheSceneScale;
-    selectedSharc.hashGridParameters.levelBias = cacheLevelBias;
-    selectedSharc.hashGridData.capacity = cacheCapacity;
-    selectedSharc.hashGridData.hashEntriesBuffer = resolveBuffer<RWStructuredBuffer<uint64_t>>(cacheHashEntries);
-    selectedSharc.accumulationBuffer = resolveBuffer<RWStructuredBuffer<SHARCAccumulationData>>(cacheAccumulation);
-    selectedSharc.resolvedBuffer = resolveBuffer<RWStructuredBuffer<SHARCPackedData>>(cacheResolved);
-    selectedSharc.radianceScale = cacheRadianceScale;
-    OpenPBRCacheContext cache = { selectedSharc };
-#else
-    OpenPBRCacheContext cache = makeOpenPbrCacheContext();
-#endif
+    OpenPBRCacheContext cache = makeOpenPbrPathCacheContext();
 #endif
 
     for (uint depth = 0u; depth < maxDepth; ++depth) {
         HitInfo hit;
         bool found;
-        if (primaryQueryConsumed || !primaryQuery.queried) {
-            found = traceClosest(ray, push, hit);
-        } else {
-            hit = primaryQuery.hit;
-            found = primaryQuery.found;
-        }
         if (!primaryQueryConsumed) {
             // BLEND continuation can revisit depth zero from another origin.
             primaryQueryConsumed = true;
-            if (!primaryQuery.queried) {
-                primaryQuery.hit = hit;
-                primaryQuery.found = found;
-                primaryQuery.queried = true;
+            if (hasSuppliedPrimary) {
+                hit = suppliedPrimaryHit;
+                found = suppliedPrimaryFound;
+            } else if (capturePrimaryQuery && primaryQuery.queried) {
+                hit = primaryQuery.hit;
+                found = primaryQuery.found;
+            } else {
+                found = traceClosest(ray, push, hit);
+                if (capturePrimaryQuery) {
+                    primaryQuery.hit = hit;
+                    primaryQuery.found = found;
+                    primaryQuery.queried = true;
 #if !SHARC_UPDATE
-                // Keep reconstruction in the original loop. Consume only an
-                // independent guide evaluation here, before any path closure.
-                if (guidePixel.x < push.width && guidePixel.y < push.height) {
-                    evaluateAndWriteOpenPbrPrimaryGuides(guidePixel, ray, rayCone,
-                        push, found, hit);
-                }
+                    // Keep reconstruction in the original loop. Consume only an
+                    // independent guide evaluation here, before any path closure.
+                    if (guidePixel.x < push.width && guidePixel.y < push.height) {
+                        evaluateAndWriteOpenPbrPrimaryGuides(guidePixel, ray, rayCone,
+                            push, found, hit);
+                    }
 #endif
+                }
             }
+        } else {
+            found = traceClosest(ray, push, hit);
         }
 #if METALLIC_PT_PATH_DIAGNOSTICS
         uint diagnosticDepth = depth;
@@ -251,6 +219,28 @@ public float3 pathTraceOpenPBRWithPrimaryQuery(
 #endif
 }
 
+public float3 pathTraceOpenPBRWithPrimaryQuery(
+    Ray ray,
+    RayCone rayCone,
+    ScenePathTracePush push,
+    inout uint seed,
+    out float specularHitDistance,
+    inout OpenPBRPrimaryQuery primaryQuery,
+    uint2 guidePixel = uint2(0xffffffffu)
+#if METALLIC_PT_PATH_DIAGNOSTICS
+    , uint diagnosticRow = 0xffffffffu
+#endif
+)
+{
+    HitInfo unusedSupplied = {};
+    return pathTraceOpenPBRCore(ray, rayCone, push, seed, specularHitDistance,
+        false, false, unusedSupplied, true, primaryQuery, guidePixel
+#if METALLIC_PT_PATH_DIAGNOSTICS
+        , diagnosticRow
+#endif
+    );
+}
+
 public float3 pathTraceOpenPBRWithPrimaryHit(Ray ray, RayCone rayCone, ScenePathTracePush push,
     inout uint seed, out float specularHitDistance, bool hasPrimaryHit, HitInfo primaryHit)
 {
@@ -271,10 +261,9 @@ public float3 pathTraceOpenPBR(Ray ray, RayCone rayCone, ScenePathTracePush push
         specularHitDistance, false, unusedHit);
 }
 
-#if METALLIC_PT_GUIDE_SPECIALIZATION
 #if !SHARC_UPDATE
-// One trace core serves both dispatch-uniform policies. The public guide entry
-// remains a compatibility caller; the shared entry reads the guide specialization.
+// Unified trace dispatch core serving both standard and guide-export policies,
+// whether specialized via kOpenPBRGuideExportEnabled or compile-time constant.
 public void dispatchOpenPbrRayQueryPathTracePolicy(
     uint3 dispatchThreadId, ScenePathTracePush push, bool exportGuides)
 {
@@ -284,39 +273,39 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
         return;
     }
 
-    bool debugViewEnabled = push.debugView != kOpenPBRDebugViewFinal;
-    uint samples;
-    uint seed;
-    float3 color;
-    Ray guideRay;
-    RayCone guideRayCone;
-    float firstSampleSpecularHitDistance;
-    OpenPBRPrimaryQuery primaryQuery;
+    bool debugViewEnabled = !exportGuides && push.debugView != kOpenPBRDebugViewFinal;
+    uint samples = debugViewEnabled ? 1u : clamp(push.samples, 1u, 16u);
+    // Keep diagnostic environment/shadow samples stable between frames.
+    uint sampleFrame = debugViewEnabled ? 0u : push.sampleFrame;
+    uint seed = hash(
+        pixel.x +
+        pixel.y * push.width +
+        (sampleFrame + 1u) * 0x9e3779b9u);
+    float3 color = float3(0.0, 0.0, 0.0);
+    Ray guideRay = (Ray)0;
+    RayCone guideRayCone = (RayCone)0;
+    float firstSampleSpecularHitDistance = 0.0;
+    OpenPBRPrimaryQuery primaryQuery = (OpenPBRPrimaryQuery)0;
     if (exportGuides) {
-        samples = clamp(push.samples, 1u, 16u);
-        seed = hash(
-            pixel.x +
-            pixel.y * push.width +
-            (push.sampleFrame + 1u) * 0x9e3779b9u);
+        // RR samples share the jittered camera ray, but retain independent BSDF,
+        // coverage and texture RNG consumption. Share only authored hit data;
+        // guides still evaluate their own material and face-forward policy.
         float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
         float2 samplePixel = float2(pixel) + jitter;
         guideRay.origin = rayOriginFromPixel(samplePixel, push);
         guideRay.direction = rayDirectionFromPixel(samplePixel, push);
         guideRayCone = primaryRayConeFromPixel(samplePixel, push);
-        color = float3(0.0);
-        firstSampleSpecularHitDistance = 0.0;
-        primaryQuery = (OpenPBRPrimaryQuery)0;
-    } else {
-        samples = debugViewEnabled ? 1u : clamp(push.samples, 1u, 16u);
-        // Keep diagnostic environment/shadow samples stable between frames.
-        uint sampleFrame = debugViewEnabled ? 0u : push.sampleFrame;
-        seed = hash(
-            pixel.x +
-            pixel.y * push.width +
-            (sampleFrame + 1u) * 0x9e3779b9u);
-        color = float3(0.0, 0.0, 0.0);
     }
+#if METALLIC_PT_PATH_DIAGNOSTICS
+    if (!exportGuides) {
+        Metallic.PathDiagnostics.clearPixel(pixel);
+    }
+#endif
     for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex) {
+#if METALLIC_PT_PATH_DIAGNOSTICS
+        uint diagnosticSeedBeforeJitter = seed;
+        float2 diagnosticJitter = float2(0.5, 0.5);
+#endif
         Ray ray;
         RayCone rayCone;
         uint2 guidePixel = uint2(0xffffffffu);
@@ -328,8 +317,10 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
             float2 jitter = push.temporalJitter != 0u
                 ? float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY)
                 : (samples == 1u ? float2(0.5, 0.5) : float2(rand(seed), rand(seed)));
+#if METALLIC_PT_PATH_DIAGNOSTICS
+            diagnosticJitter = jitter;
+#endif
             float2 samplePixel = float2(pixel) + jitter;
-
             ray.origin = rayOriginFromPixel(samplePixel, push);
             ray.direction = rayDirectionFromPixel(samplePixel, push);
             rayCone = primaryRayConeFromPixel(samplePixel, push);
@@ -341,8 +332,23 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
             primaryQuery.found = false;
         }
         float sampleSpecularHitDistance;
-        color += pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed,
-            sampleSpecularHitDistance, primaryQuery, guidePixel);
+#if METALLIC_PT_PATH_DIAGNOSTICS
+        if (!exportGuides) {
+            uint diagnosticRow = Metallic.PathDiagnostics.row(pixel, sampleIndex);
+            Metallic.PathDiagnostics.write(diagnosticRow, 0u, asfloat(uint4(pixel, sampleIndex, diagnosticSeedBeforeJitter)));
+            Metallic.PathDiagnostics.write(diagnosticRow, 1u, float4(ray.origin, asfloat(seed)));
+            Metallic.PathDiagnostics.write(diagnosticRow, 2u, float4(ray.direction, asfloat(sampleFrame)));
+            Metallic.PathDiagnostics.write(diagnosticRow, 4u, float4(diagnosticJitter, asfloat(uint2(samples, push.maxDepth))));
+            float3 sampleRadiance = pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed,
+                sampleSpecularHitDistance, primaryQuery, guidePixel, diagnosticRow);
+            Metallic.PathDiagnostics.write(diagnosticRow, 3u, float4(sampleRadiance, asfloat(seed)));
+            color += sampleRadiance;
+        } else
+#endif
+        {
+            color += pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed,
+                sampleSpecularHitDistance, primaryQuery, guidePixel);
+        }
         if (exportGuides && sampleIndex == 0u) {
             firstSampleSpecularHitDistance = sampleSpecularHitDistance;
         }
@@ -350,37 +356,18 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
     color /= float(samples);
     if (exportGuides) {
         writeOpenPbrPathColor(pixel, color, push);
-        let resources = getSceneResourceParameterField<SceneGuideResourceParameters>(kSceneGuidesOffset);
-        resolveUniform(resources.guideSpecularHitDistance)[pixel] = max(firstSampleSpecularHitDistance, 0.0);
+        writeGuideSpecularHitDistance(pixel, firstSampleSpecularHitDistance);
     } else {
-        if (debugViewEnabled) {
-            color = openPbrDisplayDebugColor(push, color);
-        } else if (push.outputLinear == 0u) {
-            color = Metallic.WorkingColor::toLinearRec709(color);
-            color *= lightingExposure(sceneLights());
-            color = color / (color + float3(1.0, 1.0, 1.0));
-            color = pow(max(color, float3(0.0, 0.0, 0.0)), 1.0 / 2.2);
-            color = saturate(color);
-        }
-
-        if (push.enableAccumulation != 0u && !debugViewEnabled) {
-            color = accumulateStreamPathTrace(pixel, color, push);
-        }
-
-        sceneOutput()[pixel] = float4(color, 1.0);
+        writeOpenPbrDisplayOutput(pixel, color, debugViewEnabled, push);
     }
 }
 #endif
 
-#endif
 public void dispatchOpenPbrRayQueryPathTrace(uint3 dispatchThreadId)
 {
+#if SHARC_UPDATE
     ScenePathTracePush push = withTextureFeedbackSampling(getConstants<ScenePathTracePush>(), dispatchThreadId.xy);
     uint2 pixel = dispatchThreadId.xy;
-#if METALLIC_PT_GUIDE_SPECIALIZATION
-    dispatchOpenPbrRayQueryPathTracePolicy(dispatchThreadId, push, kOpenPBRGuideExportEnabled);
-#else
-#if SHARC_UPDATE
     ScenePathTraceCacheParams cacheParams = scenePathCacheParams()[0];
     uint stride = max(cacheParams.sharcUpdateStride, 1u);
     if (any(pixel >= (uint2(push.width, push.height) + stride - 1u) / stride)) { return; }
@@ -392,70 +379,10 @@ public void dispatchOpenPbrRayQueryPathTrace(uint3 dispatchThreadId)
     ray.direction = rayDirectionFromPixel(samplePixel, push);
     float ignoredHitDistance;
     pathTraceOpenPBR(ray, primaryRayConeFromPixel(samplePixel, push), push, seed, ignoredHitDistance);
+#elif METALLIC_PT_GUIDE_SPECIALIZATION
+    dispatchOpenPbrRayQueryPathTracePolicy(dispatchThreadId, getConstants<ScenePathTracePush>(), kOpenPBRGuideExportEnabled);
 #else
-    if (pixel.x >= push.width || pixel.y >= push.height) {
-        return;
-    }
-
-    bool debugViewEnabled = push.debugView != kOpenPBRDebugViewFinal;
-    uint samples = debugViewEnabled ? 1u : clamp(push.samples, 1u, 16u);
-    // Keep diagnostic environment/shadow samples stable between frames.
-    uint sampleFrame = debugViewEnabled ? 0u : push.sampleFrame;
-    uint seed = hash(
-        pixel.x +
-        pixel.y * push.width +
-        (sampleFrame + 1u) * 0x9e3779b9u);
-    float3 color = float3(0.0, 0.0, 0.0);
-#if METALLIC_PT_PATH_DIAGNOSTICS
-    Metallic.PathDiagnostics.clearPixel(pixel);
-#endif
-    for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex) {
-#if METALLIC_PT_PATH_DIAGNOSTICS
-        uint diagnosticSeedBeforeJitter = seed;
-#endif
-        float2 jitter = push.temporalJitter != 0u
-            ? float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY)
-            : (samples == 1u ? float2(0.5, 0.5) : float2(rand(seed), rand(seed)));
-        float2 samplePixel = float2(pixel) + jitter;
-
-        Ray ray;
-        ray.origin = rayOriginFromPixel(samplePixel, push);
-        ray.direction = rayDirectionFromPixel(samplePixel, push);
-        RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
-        float ignoredSpecularHitDistance;
-#if METALLIC_PT_PATH_DIAGNOSTICS
-        uint diagnosticRow = Metallic.PathDiagnostics.row(pixel, sampleIndex);
-        Metallic.PathDiagnostics.write(diagnosticRow, 0u, asfloat(uint4(pixel, sampleIndex, diagnosticSeedBeforeJitter)));
-        Metallic.PathDiagnostics.write(diagnosticRow, 1u, float4(ray.origin, asfloat(seed)));
-        Metallic.PathDiagnostics.write(diagnosticRow, 2u, float4(ray.direction, asfloat(sampleFrame)));
-        Metallic.PathDiagnostics.write(diagnosticRow, 4u, float4(jitter, asfloat(uint2(samples, push.maxDepth))));
-        OpenPBRPrimaryQuery diagnosticQuery = (OpenPBRPrimaryQuery)0;
-        float3 sampleRadiance = pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed,
-            ignoredSpecularHitDistance, diagnosticQuery, uint2(0xffffffffu), diagnosticRow);
-        Metallic.PathDiagnostics.write(diagnosticRow, 3u, float4(sampleRadiance, asfloat(seed)));
-        color += sampleRadiance;
-#else
-        color += pathTraceOpenPBR(ray, rayCone, push, seed, ignoredSpecularHitDistance);
-#endif
-    }
-    color /= float(samples);
-
-    if (debugViewEnabled) {
-        color = openPbrDisplayDebugColor(push, color);
-    } else if (push.outputLinear == 0u) {
-        color = Metallic.WorkingColor::toLinearRec709(color);
-        color *= lightingExposure(sceneLights());
-        color = color / (color + float3(1.0, 1.0, 1.0));
-        color = pow(max(color, float3(0.0, 0.0, 0.0)), 1.0 / 2.2);
-        color = saturate(color);
-    }
-
-    if (push.enableAccumulation != 0u && !debugViewEnabled) {
-        color = accumulateStreamPathTrace(pixel, color, push);
-    }
-
-    sceneOutput()[pixel] = float4(color, 1.0);
-#endif
+    dispatchOpenPbrRayQueryPathTracePolicy(dispatchThreadId, getConstants<ScenePathTracePush>(), false);
 #endif
 }
 

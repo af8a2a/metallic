@@ -4,7 +4,7 @@ module OpenPBRPrimaryGuides;
 import Core;
 import ScenePathTypes;
 import ScenePathMath;
-import OpenPBRPathTracing;
+import OpenPBRGuidesCore;
 import OpenPBRPrimaryHit;
 
 using Metallic;

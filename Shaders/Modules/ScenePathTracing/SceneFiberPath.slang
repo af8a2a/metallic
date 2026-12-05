@@ -1,18 +1,16 @@
-implementing ScenePathTracing;
+implementing SceneFiberPath;
 
 import Core;
-import MaterialTextureDecode;
 import RTXCRMaterialAdapter;
 import RayMaterialExecution;
 import Material;
 import MaterialProgram;
-import OpenPBRMaterialParameters;
 import RTXCRMaterialParameters;
 import Lighting;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
-import Atmosphere;
+import SceneRayTraversal;
 using Metallic;
 using Metallic.Material;
 using Metallic.Lighting;

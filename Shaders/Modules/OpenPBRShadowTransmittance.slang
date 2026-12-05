@@ -11,7 +11,7 @@ import ScenePathMath;
 import SceneSurface;
 import OpenPBR;
 import OpenPBRSurface;
-import ScenePathTracing;
+import SceneRayTraversal;
 using Metallic;
 using Metallic.Material;
 using Metallic.SceneSurface;

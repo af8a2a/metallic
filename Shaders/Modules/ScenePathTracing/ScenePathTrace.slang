@@ -74,104 +74,8 @@ public const bool kStandardPathGuideEnabled = false;
 //   SHARC_UPDATE=1    sparse SHaRC update pass (populates the hash-grid cache)
 //   SHARC_QUERY=1     full-resolution pass with SHaRC early termination
 // ---------------------------------------------------------------------------
-
-
-#if (SHARC_UPDATE || SHARC_QUERY)
-#endif
-
-// Cache mode pushed through the per-frame parameter buffer.
-public static const uint kCacheModeOff = 0u;
-public static const uint kCacheModeSharc = 1u;
-
-// Per-frame radiance-cache parameters (binding 24). Layout must match
-// ScenePathTraceCacheParams in BuiltinPassCommon.h byte for byte.
-public struct ScenePathTraceCacheParams
-{
-    public float4 sharcCameraPosition;
-    public float4 sharcCameraPositionPrev;
-    public float sharcSceneScale;
-    public uint sharcEntriesNum;
-    public uint sharcAccumulationFrameNum;
-    public uint sharcStaleFrameNumMax;
-    public uint frameIndex;
-    public uint cacheMode;
-    public uint sharcUpdateStride;
-    public uint width;
-    public uint height;
-    public uint sharcQueryMinDepth;
-    public float sharcMinRoughness;
-    public uint sharcLobeMask;
-};
-
-// Match the tightly packed 80-byte CPU constants.
-public typedef StructuredBuffer<ScenePathTraceCacheParams, ScalarDataLayout> ScenePathTraceCacheBuffer;
-// Keep sparse training code unchanged: hash insertion/atomic order can affect
-// temporal cache contents. Narrow resource reads are for the shading/query path.
-#if SHARC_UPDATE
-public ScenePathTraceCacheBuffer scenePathCacheParams() { return resolveBuffer<ScenePathTraceCacheBuffer>(getSceneResourceParameters().cacheParams); }
-#else
-public ScenePathTraceCacheBuffer scenePathCacheParams() { return resolveBuffer<ScenePathTraceCacheBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneCacheParamsOffset)); }
-#endif
-
-#if SHARC_UPDATE
-public RaytracingAccelerationStructure sceneAccelerationStructure() { return resolveAccelerationStructure(getSceneResourceParameters().scene); }
-#else
-public RaytracingAccelerationStructure sceneAccelerationStructure() { return resolveAccelerationStructure(getSceneResourceParameterField<uint64_t>(kSceneSceneOffset)); }
-#endif
-
-#if !METALLIC_REALTIME_DEFERRED
-#endif
-
-public bool traceShadow(float3 origin, float3 direction, float maxDistance, ScenePathTracePush push)
-{
-#if METALLIC_REALTIME_DEFERRED
-    return false;
-#else
-    Ray ray; ray.origin = origin; ray.direction = direction;
-    HitInfo hit;
-    return traceStreamClosest(ray, 0.001, max(maxDistance, 0.001), push, hit, true);
-#endif
-}
-
-public bool traceClosestImpl(Ray ray, ScenePathTracePush push, bool classifyShadow,
-    out bool opaqueShadow, out HitInfo hit)
-{
-    opaqueShadow = false;
-#if METALLIC_REALTIME_DEFERRED
-    hit = (HitInfo)0;
-    return false;
-#else
-    return traceStreamClosest(ray, max(push.clipOrtho.x, 0.0001), max(push.clipOrtho.y, 0.001),
-        push, hit, opaqueShadow, classifyShadow);
-#endif
-}
-
-public bool traceClosest(Ray ray, ScenePathTracePush push, out HitInfo hit)
-{
-    bool unusedOpaqueShadow;
-    return traceClosestImpl(ray, push, false, unusedOpaqueShadow, hit);
-}
-
-public bool traceClosestShadow(Ray ray, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)
-{
-    // Ordered traversal is essential for nested media and transparent layers.
-    // Opaque hits provide only t/materialIndex; transparent hits provide the
-    // position, geometric normal, UV and facing needed by shadow transport.
-    return traceClosestImpl(ray, push, true, opaqueShadow, hit);
-}
-
-// Per-path radiance-cache state. Members exist only in permutations that use
-// them; the plain permutation carries just the glossy cone tracker.
-public struct PathTraceCacheContext
-{
-#if (SHARC_UPDATE || SHARC_QUERY)
-    public SHARCParameters sharc;
-#if SHARC_UPDATE
-    public SHARCState sharcState;
-#endif
-#endif
-    public float materialRoughnessPrev;
-};
+// Ray traversal, cache types, and fiber path integration are exported from
+// SceneRayTraversal, ScenePathCache, and SceneFiberPath via ScenePathTracing.slang.
 
 public float3 pathTrace(
     Ray ray,
@@ -581,125 +485,18 @@ public float3 pathTrace(
 
 public PathTraceCacheContext makeCacheContext()
 {
+    PathTraceCacheContext cache;
 #if METALLIC_STANDARD_PT_CACHE_QUERY_SPECIALIZATION
-    // Select numeric leaves only; mandatory materials supplies inactive valid handles.
-    let inactiveMaterials = getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneMaterialsOffset);
-    float3 cacheCameraPosition = float3(0.0, 0.0, 0.0);
-    float cacheLogarithmBase = 0.0;
-    float cacheSceneScale = 0.0;
-    float cacheLevelBias = 0.0;
-    uint cacheCapacity = 0u;
-    float cacheRadianceScale = 0.0;
-    ResourceHandle<ByteAddressBuffer> cacheHashEntries = inactiveMaterials;
-    ResourceHandle<ByteAddressBuffer> cacheAccumulation = inactiveMaterials;
-    ResourceHandle<ByteAddressBuffer> cacheResolved = inactiveMaterials;
-    if (kStandardPathCacheQueryEnabled) {
-        ScenePathTraceCacheParams params = scenePathCacheParams()[0];
-        let resources = getSceneResourceParameterField<SceneSharcResourceParameters>(kSceneSharcOffset);
-        cacheCameraPosition = params.sharcCameraPosition.xyz;
-        cacheLogarithmBase = kSHARCGridLogarithmBase;
-        cacheSceneScale = max(params.sharcSceneScale, 0.0001);
-        cacheLevelBias = kSHARCGridLevelBias;
-        cacheCapacity = params.sharcEntriesNum;
-        cacheHashEntries = resources.sharcHashEntries;
-        cacheAccumulation = resources.sharcAccumulation;
-        cacheResolved = resources.sharcResolved;
-        cacheRadianceScale = 1.0e3;
-    }
-    // Opaque typed views are resolved after the branch; no opaque merge is authored.
-    PathTraceCacheContext cache;
-    cache.sharc.hashGridParameters.cameraPosition = cacheCameraPosition;
-    cache.sharc.hashGridParameters.logarithmBase = cacheLogarithmBase;
-    cache.sharc.hashGridParameters.sceneScale = cacheSceneScale;
-    cache.sharc.hashGridParameters.levelBias = cacheLevelBias;
-    cache.sharc.hashGridData.capacity = cacheCapacity;
-    cache.sharc.hashGridData.hashEntriesBuffer = resolveBuffer<RWStructuredBuffer<uint64_t>>(cacheHashEntries);
-    cache.sharc.accumulationBuffer = resolveBuffer<RWStructuredBuffer<SHARCAccumulationData>>(cacheAccumulation);
-    cache.sharc.resolvedBuffer = resolveBuffer<RWStructuredBuffer<SHARCPackedData>>(cacheResolved);
-    cache.sharc.radianceScale = cacheRadianceScale;
-    cache.materialRoughnessPrev = 1.0;
-    return cache;
-#else
-    PathTraceCacheContext cache;
-    ScenePathTraceCacheParams params = scenePathCacheParams()[0];
-#if (SHARC_UPDATE || SHARC_QUERY)
-#if !SHARC_UPDATE
-    let resources = getSceneResourceParameterField<SceneSharcResourceParameters>(kSceneSharcOffset);
-#endif
-    cache.sharc.hashGridParameters.cameraPosition = params.sharcCameraPosition.xyz;
-    cache.sharc.hashGridParameters.logarithmBase = kSHARCGridLogarithmBase;
-    cache.sharc.hashGridParameters.sceneScale = max(params.sharcSceneScale, 0.0001);
-    cache.sharc.hashGridParameters.levelBias = kSHARCGridLevelBias;
-
-    cache.sharc.hashGridData.capacity = params.sharcEntriesNum;
-#if SHARC_UPDATE
-    cache.sharc.hashGridData.hashEntriesBuffer = resolveBuffer<RWStructuredBuffer<uint64_t>>(getSceneResourceParameters().sharcHashEntries);
-    cache.sharc.accumulationBuffer = resolveBuffer<RWStructuredBuffer<SHARCAccumulationData>>(getSceneResourceParameters().sharcAccumulation);
-    cache.sharc.resolvedBuffer = resolveBuffer<RWStructuredBuffer<SHARCPackedData>>(getSceneResourceParameters().sharcResolved);
-#else
-    cache.sharc.hashGridData.hashEntriesBuffer = resolveBuffer<RWStructuredBuffer<uint64_t>>(resources.sharcHashEntries);
-    cache.sharc.accumulationBuffer = resolveBuffer<RWStructuredBuffer<SHARCAccumulationData>>(resources.sharcAccumulation);
-    cache.sharc.resolvedBuffer = resolveBuffer<RWStructuredBuffer<SHARCPackedData>>(resources.sharcResolved);
-#endif
-    cache.sharc.radianceScale = 1.0e3;
+    cache.sharc = makeSelectedSharcParameters(kStandardPathCacheQueryEnabled);
+#elif (SHARC_UPDATE || SHARC_QUERY)
+    cache.sharc = makeDefaultSharcParameters();
 #if SHARC_UPDATE
     sharcInit(cache.sharcState);
 #endif
 #endif
     cache.materialRoughnessPrev = 1.0;
     return cache;
-#endif
 }
-
-#if METALLIC_STANDARD_PT_GUIDE_SPECIALIZATION
-#define gDlssRrAlbedo resolveUniform(getSceneResourceParameters().guideAlbedo)
-
-#define gDlssRrSpecularAlbedo resolveUniform(getSceneResourceParameters().guideSpecularAlbedo)
-
-#define gDlssRrNormalRoughness resolveUniform(getSceneResourceParameters().guideNormalRoughness)
-
-#define gDlssRrMotionVectors resolveUniform(getSceneResourceParameters().guideMotion)
-
-#define gDlssRrLinearDepth resolveUniform(getSceneResourceParameters().guideLinearDepth)
-
-#define gDlssRrSpecularHitDistance resolveUniform(getSceneResourceParameters().guideSpecularHitDistance)
-
-#define gDlssDepth resolveUniform(getSceneResourceParameters().guideDepth)
-
-void writeDlssRrGuides(uint2 pixel, DLSSRRGuideData data, ScenePathTracePush push)
-{
-    gDlssRrAlbedo[pixel] = float4(saturate(data.albedo), 1.0);
-    gDlssRrSpecularAlbedo[pixel] = float4(saturate(data.specularAlbedo), 1.0);
-    gDlssRrNormalRoughness[pixel] = float4(Metallic.ScenePath::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
-    gDlssRrMotionVectors[pixel] = data.motionVector;
-    gDlssRrLinearDepth[pixel] = max(data.linearDepth, 0.0);
-    gDlssRrSpecularHitDistance[pixel] = max(data.specularHitDistance, 0.0);
-    gDlssDepth[pixel] = cameraHardwareDepth(data.linearDepth, push);
-}
-
-DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
-    Ray ray,
-    RayCone rayCone,
-    float2 samplePixel,
-    ScenePathTracePush push,
-    inout uint seed,
-    bool primaryFound,
-    HitInfo primaryHit)
-{
-    DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
-
-    if (!primaryFound) {
-        data.motionVector = skyMotionVectorToPrevious(
-            ray.direction,
-            samplePixel,
-            push);
-        return data;
-    }
-
-    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, primaryHit);
-}
-
-#endif
 public void dispatchScenePathTrace(uint3 dispatchThreadId)
 {
     ScenePathTracePush push = withTextureFeedbackSampling(getConstants<ScenePathTracePush>(), dispatchThreadId.xy);

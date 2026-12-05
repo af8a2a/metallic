@@ -2,8 +2,6 @@ implementing OpenPBRPathTracing;
 
 import Core;
 import PathDiagnostics;
-import MaterialTextureDecode;
-import RTXCRMaterialAdapter;
 import RayMaterialExecution;
 import Material;
 import MaterialProgram;
@@ -24,7 +22,8 @@ import OpenPBRClosure;
 import OpenPBRSurface;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
-import ScenePathTracing;
+import SceneRayTraversal;
+import ScenePathCache;
 import SHARC;
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
@@ -169,11 +168,21 @@ public struct OpenPBRCacheContext
 public OpenPBRCacheContext makeOpenPbrCacheContext()
 {
     OpenPBRCacheContext result;
-    result.sharc = makeCacheContext().sharc;
+    result.sharc = makeDefaultSharcParameters();
 #if SHARC_UPDATE
     result.count = 0u;
 #endif
     return result;
+}
+
+internal OpenPBRCacheContext makeOpenPbrPathCacheContext()
+{
+#if METALLIC_PT_CACHE_QUERY_SPECIALIZATION || METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
+    OpenPBRCacheContext result = { makeSelectedSharcParameters(openPbrCacheQueryActive()) };
+    return result;
+#else
+    return makeOpenPbrCacheContext();
+#endif
 }
 
 public uint openPbrCacheDirectionBin(float3 direction, uint resolution)

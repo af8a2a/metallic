@@ -16,7 +16,7 @@ import OpenPBRClosure;
 import OpenPBRSurface;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
-import ScenePathTracing;
+import SceneRayTraversal;
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
 #endif

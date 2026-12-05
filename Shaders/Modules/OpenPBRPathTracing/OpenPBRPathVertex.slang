@@ -2,8 +2,6 @@ implementing OpenPBRPathTracing;
 
 import Core;
 import PathDiagnostics;
-import MaterialTextureDecode;
-import RTXCRMaterialAdapter;
 import RayMaterialExecution;
 import Material;
 import MaterialProgram;
@@ -24,7 +22,9 @@ import OpenPBRClosure;
 import OpenPBRSurface;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
-import ScenePathTracing;
+import SceneRayTraversal;
+import ScenePathCache;
+import SceneFiberPath;
 import SHARC;
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
@@ -62,6 +62,18 @@ namespace Metallic.OpenPBRPathTracing
 [SpecializationConstant]
 public const bool kOpenPBRSingleCacheQueryEnabled = false;
 #endif
+
+internal bool openPbrCacheQueryActive()
+{
+#if METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
+    return kOpenPBRSingleCacheQueryEnabled;
+#elif METALLIC_PT_CACHE_QUERY_SPECIALIZATION
+    return kOpenPBRCacheQueryEnabled;
+#else
+    return true;
+#endif
+}
+
 // Shared vertex transition. Callers own traversal and the compact transport state.
 // Explicit control results preserve termination, alpha retry and debug-return behavior.
 public enum OpenPBRPathControl { Stop, Next, Return };
@@ -113,91 +125,43 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
     float3 viewDirection = Metallic.ScenePath::safeNormalize(-ray.direction, hit.normal);
     uint replacedMask = 0u;
 #if (SHARC_UPDATE || SHARC_QUERY)
-#if METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
     OpenPBRCacheAddress cacheAddress = (OpenPBRCacheAddress)0;
-#if METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
-    if (kOpenPBRSingleCacheQueryEnabled) {
-#endif
+    if (openPbrCacheQueryActive()) {
 #if SHARC_UPDATE
-    // Training registers hits even when depth, delta or footprint rejects reuse.
-    bool queryAllowed = false;
+        // Training registers hits even when depth, delta or footprint rejects reuse.
+        bool queryAllowed = false;
 #else
-    bool queryAllowed = push.debugView == kOpenPBRDebugViewFinal &&
-        openPbrCacheCanQuery(cache, hit, rayCone, depth, previousScatterDelta);
-    if (queryAllowed)
+        bool queryAllowed = push.debugView == kOpenPBRDebugViewFinal &&
+            openPbrCacheCanQuery(cache, hit, rayCone, depth, previousScatterDelta);
+        if (queryAllowed)
 #endif
-    {
-        cacheAddress = openPbrCacheAddress(cache, hit, materialEval.inputs, material, interiorStack, viewDirection);
-    }
+        {
+            cacheAddress = openPbrCacheAddress(cache, hit, materialEval.inputs, material, interiorStack, viewDirection);
+        }
 #if SHARC_UPDATE
-    queryAllowed = push.debugView == kOpenPBRDebugViewFinal && cacheAddress.eligibleMask != 0u &&
-        openPbrCacheCanQuery(cache, hit, rayCone, depth, previousScatterDelta);
+        queryAllowed = push.debugView == kOpenPBRDebugViewFinal && cacheAddress.eligibleMask != 0u &&
+            openPbrCacheCanQuery(cache, hit, rayCone, depth, previousScatterDelta);
 #endif
-    float3 cachedRadiance;
-    if (queryAllowed) {
-        uint queryMask = openPbrCacheQuery(cache, cacheAddress, cachedRadiance);
+        float3 cachedRadiance;
+        if (queryAllowed) {
+            uint queryMask = openPbrCacheQuery(cache, cacheAddress, cachedRadiance);
 #if SHARC_UPDATE
-        // Bootstrap only a complete suffix, after at least one exact bounce.
-        if (cache.count > 0u && depth >= 2u && (queryMask | cacheAddress.absentMask) == 3u) {
-            openPbrCacheAddLighting(cache, cachedRadiance);
+            // Bootstrap only a complete suffix, after at least one exact bounce.
+            if (cache.count > 0u && depth >= 2u && (queryMask | cacheAddress.absentMask) == 3u) {
+                openPbrCacheAddLighting(cache, cachedRadiance);
+                radiance += throughput * cachedRadiance;
+                return OpenPBRPathControl.Stop;
+            }
+#else
+            replacedMask = queryMask;
             radiance += throughput * cachedRadiance;
-            return OpenPBRPathControl.Stop;
+            if ((replacedMask | cacheAddress.absentMask) == 3u) {
+                // The real first specular endpoint was recorded before lookup.
+                return OpenPBRPathControl.Stop;
+            }
+#endif
         }
-#else
-        replacedMask = queryMask;
-        radiance += throughput * cachedRadiance;
-        if ((replacedMask | cacheAddress.absentMask) == 3u) {
-            // The real first specular endpoint was recorded before lookup.
-            return OpenPBRPathControl.Stop;
-        }
-#endif
     }
-#if METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION
-    }
-#endif
-#else
-    OpenPBRCacheAddress cacheAddress = (OpenPBRCacheAddress)0;
-#if METALLIC_PT_CACHE_QUERY_SPECIALIZATION
-    if (kOpenPBRCacheQueryEnabled) {
-#endif
-#if SHARC_UPDATE
-    // Training registers hits even when depth, delta or footprint rejects reuse.
-    bool queryAllowed = false;
-#else
-    bool queryAllowed = push.debugView == kOpenPBRDebugViewFinal &&
-        openPbrCacheCanQuery(cache, hit, rayCone, depth, previousScatterDelta);
-    if (queryAllowed)
-#endif
-    {
-        cacheAddress = openPbrCacheAddress(cache, hit, materialEval.inputs, material, interiorStack, viewDirection);
-    }
-#if SHARC_UPDATE
-    queryAllowed = push.debugView == kOpenPBRDebugViewFinal && cacheAddress.eligibleMask != 0u &&
-        openPbrCacheCanQuery(cache, hit, rayCone, depth, previousScatterDelta);
-#endif
-    float3 cachedRadiance;
-    if (queryAllowed) {
-        uint queryMask = openPbrCacheQuery(cache, cacheAddress, cachedRadiance);
-#if SHARC_UPDATE
-        // Bootstrap only a complete suffix, after at least one exact bounce.
-        if (cache.count > 0u && depth >= 2u && (queryMask | cacheAddress.absentMask) == 3u) {
-            openPbrCacheAddLighting(cache, cachedRadiance);
-            radiance += throughput * cachedRadiance;
-            return OpenPBRPathControl.Stop;
-        }
-#else
-        replacedMask = queryMask;
-        radiance += throughput * cachedRadiance;
-        if ((replacedMask | cacheAddress.absentMask) == 3u) {
-            // The real first specular endpoint was recorded before lookup.
-            return OpenPBRPathControl.Stop;
-        }
-#endif
-    }
-#if METALLIC_PT_CACHE_QUERY_SPECIALIZATION
-    }
-#endif
-#endif
 #endif
     PathSurfaceLights lights;
     lights.push = push;
