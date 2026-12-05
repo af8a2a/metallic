@@ -22,8 +22,7 @@ public void rasterStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush
     uint record;
     if (!hybridBinRecord(bins, kHybridSoftwareBin, hybridFlatGroup(group), record)) { return; }
     if (lane == 0u) {
-        bool retryLate;
-        g_StreamBinVisible = loadStreamRasterCluster(record, false, false, push, g_StreamRasterCluster, retryLate) ? 1u : 0u;
+        g_StreamBinVisible = loadStreamRasterCluster(record, push, g_StreamRasterCluster) ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamBinVisible == 0u) { return; }

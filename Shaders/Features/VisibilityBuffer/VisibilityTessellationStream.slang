@@ -56,8 +56,12 @@ void streamTessellationTask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     if (lane == 0u) {
         bool retry = false;
         // Only the first task publishes records and the early/late retry mask.
-        g_StreamMeshValid = valid && loadStreamRasterCluster(record, !prebinned || overflowHardware,
-            (!prebinned || overflowHardware) && first == 0u, push, g_StreamMeshCluster, retry) ? 1u : 0u;
+        if (!prebinned || overflowHardware) {
+            g_StreamMeshValid = valid && loadStreamRasterCluster(record, true,
+                first == 0u, push, g_StreamMeshCluster, retry) ? 1u : 0u;
+        } else {
+            g_StreamMeshValid = valid && loadStreamRasterCluster(record, push, g_StreamMeshCluster) ? 1u : 0u;
+        }
         if (overflowHardware && first == 0u) { publishStreamHardwareRetry(record, retry, push); }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -67,34 +71,41 @@ void streamTessellationTask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     if (valid) {
         StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
         GPUDrivenStreamAssetRasterBindings bindings = rh[0];
+        StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
         StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
         StructuredBuffer<uint> data = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindings.tessellationBuffer));
         StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
-        uint material = instances[c.group.gpuSceneInstanceIndex].identity.y;
+        GPUDrivenStreamAssetActiveGroup activeGroup = activeGroups[c.groupIndex];
+        uint material = instances[activeGroup.gpuSceneInstanceIndex].identity.y;
         bool attributes = (pages[c.pageWord + 14u] & 6u) == 6u && streamNormalStride(pages[c.pageWord + 21u]) != 0u && pages[c.pageWord + 22u] == 1u;
         bool enabled = attributes && tessMaterial(data, material).enabled != 0u;
+        uint triangleCount = c.triangleCount;
+        uint vertexCount = c.vertexCount;
         if (lane == 0u) {
             g_TessPatches.record = record; g_TessPatches.first = first;
-            g_TessPatches.count = c.triangleCount; g_TessPatches.material = material;
+            g_TessPatches.count = triangleCount; g_TessPatches.material = material;
             g_TessPatches.enabled = enabled ? 1u : 0u;
         }
         if (!enabled) { count = first == 0u && lane == 0u ? 1u : 0u; }
-        else if (lane < kTessRootsPerTask && first + lane < c.triangleCount) {
+        else if (lane < kTessRootsPerTask && first + lane < triangleCount) {
             uint address = c.triangleBaseByte + (first + lane) * 3u;
             uint3 tri = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
-            if (all(tri < c.vertexCount)) {
+            if (all(tri < vertexCount)) {
+                uint positionStride = c.positionStrideWords;
                 float3 source[3];
                 for (uint i = 0u; i < 3u; ++i) {
-                    uint p = c.pageWord + c.positionOffsetBytes / 4u + (c.vertexOffset + tri[i]) * c.positionStrideWords;
+                    uint p = c.positionWord + tri[i] * positionStride;
                     float3 local = asfloat(uint3(pages[p], pages[p + 1u], pages[p + 2u]));
-                    source[i] = c.group.world0.xyz * local.x + c.group.world1.xyz * local.y + c.group.world2.xyz * local.z + c.group.world3.xyz;
+                    source[i] = activeGroup.world0.xyz * local.x + activeGroup.world1.xyz * local.y + activeGroup.world2.xyz * local.z + activeGroup.world3.xyz;
                 }
+                StructuredBuffer<ViewConstants> views = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(c.viewConstantsBuffer));
+                ViewConstants vc = views[0];
                 TessView view;
-                view.eye = c.params.renderEye.xyz;
-                view.forward = normalize(c.params.renderCenter.xyz - c.params.renderEye.xyz);
-                view.orthographic = c.params.renderUpProjection.w > 0.5;
-                view.pixelScale = c.params.renderViewport.z / (view.orthographic ? c.params.renderClipOrtho.z : 2.0 * tan(c.params.renderViewport.w * 0.5));
-                view.nearPlane = c.params.renderClipOrtho.x;
+                view.eye = vc.current.eye.xyz;
+                view.forward = vc.currentBasis.forward.xyz;
+                view.orthographic = vc.currentBasis.upHalfFov.w > 0.5;
+                view.pixelScale = vc.current.viewport.z / max(2.0 * length(vc.currentBasis.upHalfFov.xyz), 0.0001);
+                view.nearPlane = vc.current.clipOrtho.x;
                 count = tessBuildLeaves(lane, source, view, push.tessellationEdgePixels, push.tessellationMaxFactor, push.tessellationMaxSplitDepth);
             }
         }
@@ -110,22 +121,28 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     out indices uint3 triangles[128], out primitives TessPrimitive primitives[128], uniform GPUDrivenStreamAssetPush push)
 {
     if (lane == 0u) {
-        bool retry;
-        g_StreamMeshValid = loadStreamRasterCluster(payload.record, false, false, push, g_StreamMeshCluster, retry) ? 1u : 0u;
+        g_StreamMeshValid = loadStreamRasterCluster(payload.record, push, g_StreamMeshCluster) ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamMeshValid == 0u) { SetMeshOutputCounts(0, 0); return; }
     StreamRasterCluster c = g_StreamMeshCluster;
+    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    GPUDrivenStreamAssetActiveGroup activeGroup = activeGroups[c.groupIndex];
+    StructuredBuffer<ViewConstants> views =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(c.viewConstantsBuffer));
+    ViewConstants vc = views[0];
     if (payload.enabled == 0u) {
-        SetMeshOutputCounts(c.vertexCount, payload.count);
-        for (uint v = lane; v < c.vertexCount; v += 64u) {
-            vertices[v].position = streamClusterClip(c, v, push);
+        uint vertexCount = c.vertexCount;
+        SetMeshOutputCounts(vertexCount, payload.count);
+        for (uint v = lane; v < vertexCount; v += 64u) {
+            vertices[v].position = streamClusterClipWithView(c, v, push, vc);
             vertices[v].uv = float2(0); vertices[v].bary = float2(-1);
-            vertices[v].streamInstance = c.group.gpuSceneInstanceIndex;
+            vertices[v].streamInstance = activeGroup.gpuSceneInstanceIndex;
             vertices[v].uv = streamClusterUv(c, v, push);
             vertices[v].world = float3(0); vertices[v].doubleSided = (c.instanceFlags & 2u) != 0u;
             vertices[v].originalVisibilityId = 0u;
-            vertices[v].debugPatchSeed = tessDebugHash(c.group.pageIndex ^ 0x9e3779b9u) ^ tessDebugHash(c.clusterIndex + 1u);
+            vertices[v].debugPatchSeed = tessDebugHash(activeGroup.pageIndex ^ 0x9e3779b9u) ^ tessDebugHash(c.clusterIndex + 1u);
         }
         for (uint t = lane; t < payload.count; t += 64u) {
             triangles[t] = streamClusterTriangle(c, payload.first + t, push);
@@ -147,28 +164,30 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     uint3 original = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
     uint payloadBytes = pages[c.pageWord + 12u], normalOffset = pages[c.pageWord + 16u], uvOffset = pages[c.pageWord + 17u];
     uint normalFormat = pages[c.pageWord + 21u], normalStride = streamNormalStride(normalFormat);
-    uint required = c.vertexOffset + c.vertexCount;
-    if (any(original >= c.vertexCount) || (normalOffset | uvOffset) % 4u != 0u ||
+    uint vertexCount = c.vertexCount;
+    uint required = c.vertexOffset + vertexCount;
+    if (any(original >= vertexCount) || (normalOffset | uvOffset) % 4u != 0u ||
         normalStride == 0u || normalOffset > payloadBytes || required > (payloadBytes - normalOffset) / max(normalStride, 1u) ||
         uvOffset > payloadBytes || required > (payloadBytes - uvOffset) / 8u) { SetMeshOutputCounts(0, 0); return; }
+    bool reflected = c.reflected;
     if (lane < 3u) {
         uint v = c.vertexOffset + original[lane];
-        uint p = c.pageWord + c.positionOffsetBytes / 4u + v * c.positionStrideWords;
+        uint p = c.positionWord + original[lane] * c.positionStrideWords;
         float3 local = asfloat(uint3(pages[p], pages[p + 1u], pages[p + 2u]));
-        g_StreamTessSource[lane] = c.group.world0.xyz * local.x + c.group.world1.xyz * local.y + c.group.world2.xyz * local.z + c.group.world3.xyz;
-        g_StreamTessNormal[lane] = transformStreamNormal(c.group, streamLoadNormal(pages,c.pageWord,normalOffset,v,normalFormat), float3(0, 1, 0)) *
-            (dot(cross(c.group.world0.xyz, c.group.world1.xyz), c.group.world2.xyz) < 0.0 ? -1.0 : 1.0);
+        g_StreamTessSource[lane] = activeGroup.world0.xyz * local.x + activeGroup.world1.xyz * local.y + activeGroup.world2.xyz * local.z + activeGroup.world3.xyz;
+        g_StreamTessNormal[lane] = transformStreamNormal(activeGroup, streamLoadNormal(pages,c.pageWord,normalOffset,v,normalFormat), float3(0, 1, 0)) *
+            (reflected ? -1.0 : 1.0);
         uint uv = c.pageWord + uvOffset / 4u + v * 2u;
         g_StreamTessUv[lane] = asfloat(uint2(pages[uv], pages[uv + 1u]));
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane == 0u) {
         TessView view;
-        view.eye = c.params.renderEye.xyz;
-        view.forward = normalize(c.params.renderCenter.xyz - c.params.renderEye.xyz);
-        view.orthographic = c.params.renderUpProjection.w > 0.5;
-        view.pixelScale = c.params.renderViewport.z / (view.orthographic ? c.params.renderClipOrtho.z : 2.0 * tan(c.params.renderViewport.w * 0.5));
-        view.nearPlane = c.params.renderClipOrtho.x;
+        view.eye = vc.current.eye.xyz;
+        view.forward = vc.currentBasis.forward.xyz;
+        view.orthographic = vc.currentBasis.upHalfFov.w > 0.5;
+        view.pixelScale = vc.current.viewport.z / max(2.0 * length(vc.currentBasis.upHalfFov.xyz), 0.0001);
+        view.nearPlane = vc.current.clipOrtho.x;
         g_StreamTessRates = tessPatchRates(patch, g_StreamTessSource, view, push.tessellationEdgePixels, push.tessellationMaxFactor);
         g_StreamTessPattern = tessPattern(data, g_StreamTessRates);
     }
@@ -179,18 +198,15 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         float3 p, n; float2 uv;
         tessSourceDomain(bary, g_StreamTessSource, g_StreamTessNormal, g_StreamTessUv, p, n, uv);
         p += n * tessHeight(material, uv);
-        StructuredBuffer<ViewConstants> views =
-            resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rh[0].viewConstantsBuffer));
-        float4 clip = streamProjectWorldToClip(p, views[0]);
-        vertices[lane].streamInstance = c.group.gpuSceneInstanceIndex;
+        float4 clip = streamProjectWorldToClip(p, vc);
+        vertices[lane].streamInstance = activeGroup.gpuSceneInstanceIndex;
         vertices[lane].position = clip; vertices[lane].uv = uv;
         vertices[lane].bary = bary.yz;
         vertices[lane].world = p; vertices[lane].doubleSided = (c.instanceFlags & 2u) != 0u;
         vertices[lane].originalVisibilityId = packVisibilityId(c.recordIndex, originalTriangle);
         vertices[lane].debugPatchSeed = tessDebugPatchSeed(
-            tessDebugHash(c.group.pageIndex ^ 0x9e3779b9u) ^ tessDebugHash(c.clusterIndex + 1u), originalTriangle, patch);
+            tessDebugHash(activeGroup.pageIndex ^ 0x9e3779b9u) ^ tessDebugHash(c.clusterIndex + 1u), originalTriangle, patch);
     }
-    bool reflected = dot(cross(c.group.world0.xyz, c.group.world1.xyz), c.group.world2.xyz) < 0.0;
     for (uint t = lane; t < g_StreamTessPattern.w; t += 64u) {
         uint3 tri = tessTriangle(data, g_StreamTessPattern, t);
         triangles[t] = reflected ? tri.xzy : tri;

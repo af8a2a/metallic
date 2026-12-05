@@ -37,42 +37,57 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         if (!hybridStreamHardwareRecord(bins, item, record)) { SetMeshOutputCounts(0, 0); return; }
     }
     if (lane == 0u) {
-        bool retryLate;
-        g_StreamMeshValid = loadStreamRasterCluster(record, !prebinned || overflowHardware,
-            (!prebinned || overflowHardware) && chunk == 0u, push, g_StreamMeshCluster, retryLate) ? 1u : 0u;
+        bool retryLate = false;
+        if (!prebinned || overflowHardware) {
+            g_StreamMeshValid = loadStreamRasterCluster(record, true, chunk == 0u, push, g_StreamMeshCluster, retryLate) ? 1u : 0u;
+        } else {
+            g_StreamMeshValid = loadStreamRasterCluster(record, push, g_StreamMeshCluster) ? 1u : 0u;
+        }
         if (overflowHardware) { publishStreamHardwareRetry(record, retryLate, push); }
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamMeshValid == 0u) { SetMeshOutputCounts(0, 0); return; }
     StreamRasterCluster c = g_StreamMeshCluster;
-    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
-    StructuredBuffer<ViewConstants> views =
-        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rasterBindings[0].viewConstantsBuffer));
-    ViewConstants view = views[0];
+    uint vertexCount = c.vertexCount;
+    uint triangleCount = c.triangleCount;
     uint start = chunk * kMeshletTriangleChunkSize;
-    if (start >= c.triangleCount) { SetMeshOutputCounts(0, 0); return; }
-    uint count = prebinned ? c.triangleCount : min(c.triangleCount - start, kMeshletTriangleChunkSize);
-    SetMeshOutputCounts(c.vertexCount, count);
+    if (start >= triangleCount) { SetMeshOutputCounts(0, 0); return; }
+    uint count = prebinned ? triangleCount : min(triangleCount - start, kMeshletTriangleChunkSize);
+    SetMeshOutputCounts(vertexCount, count);
+    StructuredBuffer<uint> pages =
+        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    StructuredBuffer<ViewConstants> views =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(c.viewConstantsBuffer));
+    ViewConstants view = views[0];
+    uint groupIndex = c.groupIndex;
+    float3 w0 = activeGroups[groupIndex].world0.xyz;
+    float3 w1 = activeGroups[groupIndex].world1.xyz;
+    float3 w2 = activeGroups[groupIndex].world2.xyz;
+    float3 w3 = activeGroups[groupIndex].world3.xyz;
+    uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
+    uint positionStride = c.positionStrideWords;
     bool queueTriangles = !prebinned && push.hybridQueueBuffer != 0xffffffffu && (c.instanceFlags & 12u) == 0u;
     uint vertexFlags = ((c.instanceFlags & 2u) != 0u ? 1u : 0u) | ((c.instanceFlags & 12u) != 0u ? 2u : 0u);
-    for (uint vertex = lane; vertex < c.vertexCount; vertex += 64u) {
-        float4 clip = streamClusterClipWithView(c, vertex, push, view);
+    for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
+        uint word = c.positionWord + vertex * positionStride;
+        float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
+        float3 world = w0 * local.x + w1 * local.y + w2 * local.z + w3;
+        float4 clip = streamProjectWorldToClip(world, view);
         vertices[vertex].position = clip;
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = (c.instanceFlags & 12u) != 0u ? streamClusterUv(c, vertex, push) : float2(0);
-        vertices[vertex].instanceIndex = c.group.gpuSceneInstanceIndex;
+        vertices[vertex].instanceIndex = instanceIndex;
         if (queueTriangles) { g_StreamMeshClip[vertex] = clip; }
     }
     if (queueTriangles) { GroupMemoryBarrierWithGroupSync(); }
-    bool reflected = dot(cross(c.group.world0.xyz, c.group.world1.xyz), c.group.world2.xyz) < 0.0;
-    StructuredBuffer<uint> pages =
-        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    bool reflected = c.reflected;
     for (uint i = lane; i < count; i += 64u) {
         uint address = c.triangleBaseByte + (start + i) * 3u;
         uint3 indices = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
-        indices = uint3(indices.x < c.vertexCount ? indices.x : 0u,
-            indices.y < c.vertexCount ? indices.y : 0u, indices.z < c.vertexCount ? indices.z : 0u);
+        indices = uint3(indices.x < vertexCount ? indices.x : 0u,
+            indices.y < vertexCount ? indices.y : 0u, indices.z < vertexCount ? indices.z : 0u);
         if (reflected) { indices = indices.xzy; }
         uint id = packVisibilityId(c.recordIndex, start + i);
         bool queued = false;

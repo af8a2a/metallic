@@ -186,11 +186,12 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
     }
     uint candidate = hybridFlatGroup(group) * 128u + lane;
     StreamRasterCluster cluster = (StreamRasterCluster)0;
+    StreamClusterCullInfo cullInfo = (StreamClusterCullInfo)0;
     bool visible = false;
     if (candidate < bins[12]) {
         uint record = bins[hybridCandidateBase(bins[5]) + candidate * 2u];
         bool retryLate;
-        visible = loadStreamRasterCluster(record, true, true, push, cluster, retryLate) && cluster.triangleCount != 0u;
+        visible = loadStreamRasterClusterForCull(record, true, true, push, cluster, cullInfo, retryLate) && cluster.triangleCount != 0u;
         if (push.traversalPhase == 0u && retryLate) {
             InterlockedOr(bins[hybridRetryBase(bins[5]) + record / bins[13]], 1u << (record % bins[13]));
         }
@@ -201,12 +202,16 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
         if (visible) { hybridClassifyCluster(bins, 0u, bins[hybridCandidateBase(bins[5]) + candidate * 2u], candidate); }
         return;
     }
+    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    StructuredBuffer<ViewConstants> views =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rasterBindings[0].viewConstantsBuffer));
     // Coverage/tessellation is a semantic HW requirement, independent of
     // the optional sphere fast path and its malformed-sphere fallback.
-    bool fastHardware = visible && cluster.forceHardware &&
-        (divertHardware || (cluster.classificationFlags & 1u) == 0u);
-    bool fastSoftware = visible && (cluster.classificationFlags & 1u) == 0u && !cluster.forceHardware &&
-        streamSphereFitsSoftware(cluster, float2(bins[6], bins[7]), asfloat(bins[8]));
+    bool fastHardware = visible && cullInfo.forceHardware &&
+        (divertHardware || (cullInfo.classificationFlags & 1u) == 0u);
+    bool fastSoftware = visible && (cullInfo.classificationFlags & 1u) == 0u && !cullInfo.forceHardware &&
+        streamSphereFitsSoftware(cullInfo, views[0], float2(bins[6], bins[7]), asfloat(bins[8]));
     if (fastHardware || fastSoftware) {
         hybridClassifyCluster(bins, fastHardware ? 0u : kHybridSoftwareBin,
             bins[hybridCandidateBase(bins[5]) + candidate * 2u], candidate);
@@ -226,7 +231,7 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
     if (visible) {
         uint item = hybridStreamClassifyBase(base + offset);
         bins[item] = candidate;
-        bins[item + 1u] = cluster.pageWord + cluster.positionOffsetBytes / 4u + cluster.vertexOffset * cluster.positionStrideWords;
+        bins[item + 1u] = cluster.positionWord;
         bins[item + 2u] = cluster.vertexCount | (cluster.triangleCount << 16u) | (cluster.positionStrideWords == 3u ? 0x80000000u : 0u);
         bins[item + 3u] = cluster.triangleBaseByte;
     }

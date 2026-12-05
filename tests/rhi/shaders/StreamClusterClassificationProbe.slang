@@ -66,8 +66,7 @@ void verifyStreamSoftwareLoadMain(uint3 group : SV_GroupID, uint lane : SV_Group
         if (lane == 0u) { g_StreamSoftwareValid = valid ? 1u : 0u; }
     }
     if (lane == 0u) {
-        bool retry;
-        g_ReferenceLoadValid = loadStreamRasterCluster(record, false, false, push, g_StreamRasterCluster, retry) ? 1u : 0u;
+        g_ReferenceLoadValid = loadStreamRasterCluster(record, push, g_StreamRasterCluster) ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamSoftwareValid != g_ReferenceLoadValid) { InterlockedOr(bins[14], 0x40000000u); return; }
@@ -110,18 +109,14 @@ void legacyStreamClusterBinMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         return;
     }
     if (lane == 0u) {
-        DescriptorHandle<StructuredBuffer<GPUDrivenStreamAssetParams>> params =
-            DescriptorHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(uint2(push.paramsBuffer, 0));
-        DescriptorHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>> groups =
-            DescriptorHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(uint2(push.activeGroupBuffer, 0));
+        uint counts = bins[item + 2u];
         g_StreamRasterCluster = (StreamRasterCluster)0;
-        g_StreamRasterCluster.params = params[0];
-        g_StreamRasterCluster.group = groups[record / bins[13]];
-        g_StreamRasterCluster.pageWord = bins[item + 1u];
-        g_StreamRasterCluster.vertexCount = bins[item + 2u] & 0xffffu;
-        g_StreamRasterCluster.triangleCount = (bins[item + 2u] >> 16u) & 0x7fffu;
-        g_StreamRasterCluster.positionStrideWords = (bins[item + 2u] & 0x80000000u) != 0u ? 3u : 4u;
+        g_StreamRasterCluster.groupIndex = record / bins[13];
+        g_StreamRasterCluster.positionWord = bins[item + 1u];
         g_StreamRasterCluster.triangleBaseByte = bins[item + 3u];
+        g_StreamRasterCluster.packedMeta = packStreamClusterMeta(
+            counts & 0xffffu, (counts >> 16u) & 0x7fffu, 0u, (counts & 0x80000000u) != 0u, false);
+        g_StreamRasterCluster.viewConstantsBuffer = raster[0].viewConstantsBuffer;
         g_StreamBinHardware = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
