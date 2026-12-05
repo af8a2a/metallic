@@ -103,7 +103,11 @@ void hybridClusterResetMain(uniform HybridPush push)
     RWStructuredBuffer<uint> handle =
         resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterBuffer));
     RWStructuredBuffer<uint> bins = handle;
-    for (uint i = 0; i < kHybridBinHeaderWords; ++i) { bins[i] = 0u; }
+    bins[0] = 0u;
+    bins[1] = 0u;
+    bins[2] = 0u;
+    bins[3] = 0u;
+    bins[4] = 0u;
     bins[5] = push.clusterCapacity;
     bins[6] = push.width;
     bins[7] = push.height;
@@ -112,11 +116,15 @@ void hybridClusterResetMain(uniform HybridPush push)
     bins[10] = push.subpixelBits;
     bins[11] = push.producerPixelBuffer;
     bins[12] = push.inputClusterCount;
+    bins[14] = 0u;
+    if ((push.streamMode & 1u) == 0u) {
+        bins[13] = 0u;
+        bins[15] = 0u;
+    }
 }
 
-groupshared uint g_BinTags[128];
-groupshared uint g_BinCounts[5];
-groupshared uint g_BinPrefix[128];
+groupshared uint g_WaveBinCounts[8][5];
+groupshared uint g_BinWaveTotals[8];
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
@@ -129,19 +137,29 @@ void hybridClusterHistogramMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     uint item = block * kHybridBinBlockSize + lane;
     uint tag = 0xffffffffu;
     if (item < bins[12]) { tag = bins[hybridCandidateBase(push.clusterCapacity) + item * 2u + 1u]; }
-    g_BinTags[lane] = tag;
-    if (lane < kHybridBinCount) { g_BinCounts[lane] = 0u; }
-    GroupMemoryBarrierWithGroupSync();
-    if (tag < kHybridBinCount) {
-        uint rank = 0u;
-        for (uint i = 0; i < lane; ++i) { rank += g_BinTags[i] == tag ? 1u : 0u; }
-        bins[hybridRankBase(push.clusterCapacity) + item] = rank;
-        InterlockedAdd(g_BinCounts[tag], 1u);
+    uint laneCount = WaveGetLaneCount();
+    uint waveIndex = lane / laneCount;
+    uint numWaves = 128u / laneCount;
+    uint localRank = 0u;
+    [unroll]
+    for (uint b = 0u; b < kHybridBinCount; ++b) {
+        bool match = tag == b;
+        uint prefix = WavePrefixCountBits(match);
+        uint total = WaveActiveCountBits(match);
+        if (match) { localRank = prefix; }
+        if (WaveIsFirstLane()) { g_WaveBinCounts[waveIndex][b] = total; }
     }
     GroupMemoryBarrierWithGroupSync();
+    if (tag < kHybridBinCount) {
+        uint rank = localRank;
+        for (uint w = 0u; w < waveIndex; ++w) { rank += g_WaveBinCounts[w][tag]; }
+        bins[hybridRankBase(push.clusterCapacity) + item] = rank;
+    }
     uint blockCapacity = (push.clusterCapacity + 127u) / 128u;
     if (lane < kHybridBinCount && block < (bins[12] + 127u) / 128u) {
-        bins[hybridBlockBase(push.clusterCapacity) + lane * blockCapacity + block] = g_BinCounts[lane];
+        uint total = 0u;
+        for (uint w = 0u; w < numWaves; ++w) { total += g_WaveBinCounts[w][lane]; }
+        bins[hybridBlockBase(push.clusterCapacity) + lane * blockCapacity + block] = total;
     }
 }
 
@@ -154,21 +172,21 @@ uint prefixClusterBinBlocks(RWStructuredBuffer<uint> bins, uint bin, uint lane, 
     uint base = hybridBlockBase(capacity) + bin * ((capacity + 127u) / 128u);
     uint total = 0u;
     for (uint block = first; block < end; ++block) { total += bins[base + block]; }
-    g_BinPrefix[lane] = total;
+    uint laneCount = WaveGetLaneCount();
+    uint waveIndex = lane / laneCount;
+    uint waveInclusive = WavePrefixSum(total) + total;
+    if (WaveGetLaneIndex() == laneCount - 1u) { g_BinWaveTotals[waveIndex] = waveInclusive; }
     GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 1u; stride < 128u; stride *= 2u) {
-        uint previous = lane >= stride ? g_BinPrefix[max(lane, stride) - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        g_BinPrefix[lane] += previous;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    uint offset = lane != 0u ? g_BinPrefix[max(lane, 1u) - 1u] : 0u;
+    uint waveOffset = 0u;
+    for (uint w = 0u; w < waveIndex; ++w) { waveOffset += g_BinWaveTotals[w]; }
+    uint inclusive = waveInclusive + waveOffset;
+    uint offset = inclusive - total;
     for (uint block = first; block < end; ++block) {
         uint count = bins[base + block];
         bins[base + block] = offset;
         offset += count;
     }
-    return g_BinPrefix[lane];
+    return inclusive;
 }
 
 [shader("compute")]

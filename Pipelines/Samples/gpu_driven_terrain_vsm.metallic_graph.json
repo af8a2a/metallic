@@ -23,7 +23,8 @@
                 "instanceHzbCull": true,
                 "meshletFrustumCull": true,
                 "meshletNormalConeCull": false,
-                "hybridRaster": true
+                "hybridRaster": true,
+                "asyncSoftwareRaster": false
             }
         },
         {

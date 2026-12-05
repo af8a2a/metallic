@@ -8,7 +8,7 @@ import GPUDriven;
 using Metallic.GPUDriven;
 
 // Cluster candidate scans, visibility culling and hybrid bin admission.
-public groupshared uint g_StreamCandidatePrefix[128];
+public groupshared uint g_StreamCandidateWaveTotals[8];
 
 uint streamPhaseCandidateMask(GPUDrivenStreamAssetActiveGroup group, uint index,
     RWStructuredBuffer<uint> bins, StructuredBuffer<uint> visibility, bool early)
@@ -24,15 +24,14 @@ uint streamPhaseCandidateMask(GPUDrivenStreamAssetActiveGroup group, uint index,
 
 uint streamCandidateInclusiveScan(uint value, uint lane)
 {
-    g_StreamCandidatePrefix[lane] = value;
+    uint laneCount = WaveGetLaneCount();
+    uint waveIndex = lane / laneCount;
+    uint waveInclusive = WavePrefixSum(value) + value;
+    if (WaveGetLaneIndex() == laneCount - 1u) { g_StreamCandidateWaveTotals[waveIndex] = waveInclusive; }
     GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 1u; stride < 128u; stride *= 2u) {
-        uint previous = lane >= stride ? g_StreamCandidatePrefix[max(lane, stride) - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        g_StreamCandidatePrefix[lane] += previous;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    return g_StreamCandidatePrefix[lane];
+    uint waveOffset = 0u;
+    for (uint w = 0u; w < waveIndex; ++w) { waveOffset += g_StreamCandidateWaveTotals[w]; }
+    return waveInclusive + waveOffset;
 }
 
 // Setup/count/prefix/scatter use activeBuildPhase, independently of the
@@ -57,7 +56,6 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     StructuredBuffer<uint> visibility =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindingHandle[0].instanceVisibilityBuffer));
-    uint capacity = bins[5];
     if (push.activeBuildPhase == 0u) {
         if (lane == 0u) {
             GPUDrivenStreamAssetActiveHeader header = headers[0];
@@ -73,6 +71,7 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         return;
     }
 
+    uint capacity = bins[5];
     uint count = bins[15];
     uint blocks = (count + 127u) / 128u;
     uint blockBase = hybridBlockBase(capacity);
@@ -81,14 +80,15 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         uint first = min(lane * perLane, blocks), end = min(first + perLane, blocks);
         uint total = 0u;
         for (uint block = first; block < end; ++block) { total += bins[blockBase + block]; }
-        uint offset = streamCandidateInclusiveScan(total, lane) - total;
+        uint inclusive = streamCandidateInclusiveScan(total, lane);
+        uint offset = inclusive - total;
         for (uint block = first; block < end; ++block) {
             uint blockCount = bins[blockBase + block];
             bins[blockBase + block] = offset;
             offset += blockCount;
         }
         if (lane == 127u) {
-            uint totalCandidates = g_StreamCandidatePrefix[127];
+            uint totalCandidates = inclusive;
             // Never partially render a cut. Keep the phase masks and route the
             // entire stage to HW when the independent candidate budget is exceeded.
             uint candidates = totalCandidates <= capacity ? totalCandidates : 0u;
@@ -105,9 +105,9 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             args[4] = max(1u, (candidateBlocks + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
             args[5] = 1u;
             // Phase 3 scatter and cull-finalize are no-ops whenever candidates == 0
-            // (including empty Late phases and overflow). Keep args[6..8] intact.
-            args[9] = candidates != 0u ? args[6] : 0u;
-            args[10] = candidates != 0u ? args[7] : 1u;
+            // (including empty Late phases and overflow).
+            args[9] = candidates != 0u ? min(blocks, kHybridDispatchWidth) : 0u;
+            args[10] = candidates != 0u ? max(1u, (blocks + kHybridDispatchWidth - 1u) / kHybridDispatchWidth) : 1u;
             args[11] = 1u;
             args[12] = candidates != 0u ? 1u : 0u;
             args[13] = 1u;
@@ -117,6 +117,15 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     }
 
     uint block = hybridFlatGroup(groupID);
+    if (push.activeBuildPhase == 1u) {
+        GPUDrivenStreamAssetActiveHeader header = headers[0];
+        count = min(header.activeGroupCount, header.activeGroupCapacity);
+        blocks = (count + 127u) / 128u;
+        if (block == 0u && lane == 0u) {
+            bins[13] = header.maxActiveGroupClusters;
+            bins[15] = count;
+        }
+    }
     if (block >= blocks) { return; }
     uint index = block * 128u + lane;
     if (push.activeBuildPhase == 1u) {
@@ -125,12 +134,13 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             mask = streamPhaseCandidateMask(groups[index], index, bins, visibility, push.traversalPhase == 0u);
         }
         uint localCount = countbits(mask);
-        uint offset = streamCandidateInclusiveScan(localCount, lane) - localCount;
+        uint inclusive = streamCandidateInclusiveScan(localCount, lane);
+        uint offset = inclusive - localCount;
         if (index < count) {
             bins[kHybridBinHeaderWords + index] = mask;
             bins[hybridRankBase(capacity) + index] = offset;
         }
-        if (lane == 127u) { bins[blockBase + block] = g_StreamCandidatePrefix[127]; }
+        if (lane == 127u) { bins[blockBase + block] = inclusive; }
     } else if (push.activeBuildPhase == 3u && index < count && bins[14] == 0u) {
         uint mask = bins[kHybridBinHeaderWords + index];
         uint offset = bins[blockBase + block] + bins[hybridRankBase(capacity) + index];

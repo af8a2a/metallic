@@ -43,6 +43,7 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     }
     initialized_ = false;
     clusterInitialized_ = false;
+    deferredSoftwareClearBarrier_ = false;
     push_.clusterCapacity = clusterCapacity;
     push_.width = width;
     push_.height = height;
@@ -160,10 +161,11 @@ Result<> VisibilityHybridRasterizer::begin(CommandBuffer& commands, float maxPix
 {
     push_.skipEmptyLateRaster = 0;
     push_.maxPixels = normalizedSoftwareMaxPixels(maxPixels);
+    deferredSoftwareClearBarrier_ = false;
     return clearSoftwareBuffers(commands);
 }
 
-Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& commands, bool emitPreBarrier)
+Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& commands, bool emitPreBarrier, bool emitPostBarrier)
 {
     commands.beginDebugLabel({.name = "Hybrid raster: clear queue and depth"});
     if (emitPreBarrier) {
@@ -189,11 +191,13 @@ Result<> VisibilityHybridRasterizer::clearSoftwareBuffers(CommandBuffer& command
             [&](const auto& args) { return commands.dispatchIndirect(args); })
         : commands.dispatch((push_.width + 63u) / 64u, push_.height);
     if (!clear) { return clear; }
-    const BufferBarrierDesc postBarriers[] = {
-        {.buffer = buffers_[0].get(), .before = kComputeWrite, .after = kRasterClusterRW},
-        {.buffer = buffers_[1].get(), .before = kComputeWrite, .after = kSoftwarePixelConsumer},
-    };
-    if (auto commandResult = commands.synchronize({.buffers = {postBarriers, 2}}); !commandResult) { return commandResult; }
+    if (emitPostBarrier) {
+        const BufferBarrierDesc postBarriers[] = {
+            {.buffer = buffers_[0].get(), .before = kComputeWrite, .after = kRasterClusterRW},
+            {.buffer = buffers_[1].get(), .before = kComputeWrite, .after = kSoftwarePixelConsumer},
+        };
+        if (auto commandResult = commands.synchronize({.buffers = {postBarriers, 2}}); !commandResult) { return commandResult; }
+    }
     commands.endDebugLabel();
     return {};
 }
@@ -281,31 +285,51 @@ Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, floa
     const bool fullHardware = stream && maxPixels == 0.0f;
     push_.skipEmptyLateRaster = skipEmptyLateRaster && !fullHardware;
     push_.maxPixels = fullHardware ? 0.0f : normalizedSoftwareMaxPixels(maxPixels);
-    if (!fullHardware && !skipEmptyLateRaster) {
-        if (auto result = clearSoftwareBuffers(commands); !result) { return result; }
-    }
-    if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
     push_.producerPixelBuffer = producerPixelBuffer;
     push_.inputClusterCount = inputCount;
     push_.streamMode = (stream ? 1u : 0u) | (tessellation ? 2u : 0u);
     compactCandidates_ = compact;
-    const BufferBarrierDesc barriers[] = {
-        {
-            .buffer = clusterBuffer_.get(),
-            .before = clusterInitialized_ ? kRasterClusterRW : SyncScope{},
-            .after = kComputeRW,
-        },
-        {
-            .buffer = clusterArguments_.get(),
-            .before = clusterInitialized_ ? kIndirectRead : SyncScope{},
+    deferredSoftwareClearBarrier_ = false;
+    const bool overlapSoftwareClear = !fullHardware && !skipEmptyLateRaster;
+    std::array<BufferBarrierDesc, 5> barriers{};
+    uint32_t barrierCount = 0;
+    barriers[barrierCount++] = {
+        .buffer = clusterBuffer_.get(),
+        .before = clusterInitialized_ ? kRasterClusterRW : SyncScope{},
+        .after = kComputeRW,
+    };
+    barriers[barrierCount++] = {
+        .buffer = clusterArguments_.get(),
+        .before = clusterInitialized_ ? kIndirectRead : SyncScope{},
+        .after = kComputeWrite,
+    };
+    barriers[barrierCount++] = {
+        .buffer = candidateArguments_.get(),
+        .before = clusterInitialized_ ? kIndirectRead : SyncScope{},
+        .after = kComputeWrite,
+    };
+    if (overlapSoftwareClear) {
+        barriers[barrierCount++] = {
+            .buffer = buffers_[0].get(),
+            .before = initialized_ ? kRasterClusterRW : SyncScope{},
             .after = kComputeWrite,
-        },
-        {
-            .buffer = candidateArguments_.get(),
-            .before = clusterInitialized_ ? kIndirectRead : SyncScope{},
+        };
+        barriers[barrierCount++] = {
+            .buffer = buffers_[1].get(),
+            .before = initialized_ ? SyncScope{PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite} : SyncScope{},
             .after = kComputeWrite,
-        }};
-    if (auto commandResult = commands.synchronize({.buffers = {barriers, 3}}); !commandResult) { return commandResult; }
+        };
+    }
+    if (auto commandResult = commands.synchronize({.buffers = {barriers.data(), barrierCount}}); !commandResult) { return commandResult; }
+    if (overlapSoftwareClear) {
+        // Defer the software pixel clear's post-barrier to finishClusterBins so
+        // clearing the 64-bit pixel buffer overlaps with candidate/cull/classify/bin.
+        if (auto result = clearSoftwareBuffers(commands, false, false); !result) { return result; }
+        deferredSoftwareClearBarrier_ = true;
+    } else {
+        if (auto commandResult = registry_->bind(commands, resources_); !commandResult) { return commandResult; }
+    }
     if (auto commandResult = commands.bindExecution((clusterPipelines_[0])->execution(), &push_, sizeof(push_)); !commandResult) { return commandResult; }
     if (auto commandResult = commands.dispatch(1); !commandResult) { return commandResult; }
     const BufferBarrierDesc ready{
@@ -328,17 +352,25 @@ Result<> VisibilityHybridRasterizer::prepareClusterCandidates(CommandBuffer& com
 }
 
 Result<> VisibilityHybridRasterizer::prepareStreamClusterCandidates(CommandBuffer& commands,
-    ComputePipeline& pipeline, MeshletStreamUserPush push)
+    ComputePipeline& pipeline, MeshletStreamUserPush push, uint32_t maxActiveGroups)
 {
     if (auto commandResult = commands.bindExecution((pipeline).execution()); !commandResult) { return commandResult; }
-    // The prepare entry uses activeBuildPhase for setup/count/prefix/scatter.
-    // Only the small block-count prefix stays on a single workgroup.
-    for (uint32_t phase = 0; phase < 4; ++phase) {
+    // When the host provides activeGroupCapacity, dispatch phase 1 directly
+    // (excess blocks exit on instruction 1) and skip the phase 0 setup dispatch + barrier.
+    const bool directCount = maxActiveGroups != 0;
+    const uint32_t startPhase = directCount ? 1u : 0u;
+    for (uint32_t phase = startPhase; phase < 4; ++phase) {
         push.activeBuildPhase = phase;
         if (auto commandResult = commands.pushBindlessData(&push, sizeof(push)); !commandResult) { return commandResult; }
         if (phase == 0 || phase == 2) {
             if (auto commandResult = commands.dispatch(1); !commandResult) { return commandResult; }
             if (auto commandResult = prepareClusterCandidates(commands); !commandResult) { return commandResult; }
+        } else if (phase == 1 && directCount) {
+            const uint32_t blocks = std::max(1u, (maxActiveGroups + 127u) / 128u);
+            if (auto commandResult = commands.dispatch(std::min(blocks, kDispatchWidth),
+                    std::max(1u, (blocks + kDispatchWidth - 1u) / kDispatchWidth)); !commandResult) { return commandResult; }
+            const BufferBarrierDesc barrier{.buffer = clusterBuffer_.get(), .before = kComputeWrite, .after = kComputeRW};
+            if (auto commandResult = commands.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
         } else {
             const uint32_t argsOffset = phase == 1 ? kCandidateBuildArgumentsOffset : kCandidateScatterArgumentsOffset;
             const Result<> result = (*candidateArguments_).slice({argsOffset, 12}).and_then(
@@ -401,8 +433,8 @@ Result<> VisibilityHybridRasterizer::finishClusterBins(CommandBuffer& commands)
             if (auto commandResult = commands.synchronize({.buffers = {&computeBarrier, 1}}); !commandResult) { return commandResult; }
         }
     }
-    // Coalesce final cluster/argument transitions (and Late pre-clear barriers)
-    // into one narrow barrier instead of three sequential AllCommands drains.
+    // Coalesce final cluster/argument transitions (and deferred Early clear
+    // post-barriers or Late pre-clear barriers) into one narrow barrier.
     std::array<BufferBarrierDesc, 5> finalBarriers{};
     uint32_t finalCount = 0;
     // Overflow HW raster publishes early-phase retry masks in this buffer.
@@ -411,7 +443,11 @@ Result<> VisibilityHybridRasterizer::finishClusterBins(CommandBuffer& commands)
     if (!compactCandidates_) {
         finalBarriers[finalCount++] = {.buffer = candidateArguments_.get(), .before = kComputeWrite, .after = kIndirectRead};
     }
-    if (push_.skipEmptyLateRaster != 0u) {
+    if (deferredSoftwareClearBarrier_) {
+        finalBarriers[finalCount++] = {.buffer = buffers_[0].get(), .before = kComputeWrite, .after = kRasterClusterRW};
+        finalBarriers[finalCount++] = {.buffer = buffers_[1].get(), .before = kComputeWrite, .after = kSoftwarePixelConsumer};
+        deferredSoftwareClearBarrier_ = false;
+    } else if (push_.skipEmptyLateRaster != 0u) {
         finalBarriers[finalCount++] = {
             .buffer = buffers_[0].get(),
             .before = initialized_ ? kRasterClusterRW : SyncScope{},

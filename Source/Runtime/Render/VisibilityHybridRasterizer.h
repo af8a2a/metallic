@@ -26,7 +26,7 @@ public:
         bool skipEmptyLateRaster = false);
     // beginClusters and the producer heap/bindings must be ready first.
     Result<> prepareStreamClusterCandidates(CommandBuffer& commands, ComputePipeline& pipeline,
-        MeshletStreamUserPush push);
+        MeshletStreamUserPush push, uint32_t maxActiveGroups = 0);
     // Batch metadata culling, then dispatch geometry classification only for
     // survivors. Both kernels share the producer's bindless heap.
     Result<> cullStreamClusters(CommandBuffer& commands, ComputePipeline& pipeline,
@@ -50,7 +50,7 @@ public:
     static constexpr uint32_t pipelineUserPushDataSize() { return sizeof(Push); }
 
 private:
-    Result<> clearSoftwareBuffers(CommandBuffer& commands, bool emitPreBarrier = true);
+    Result<> clearSoftwareBuffers(CommandBuffer& commands, bool emitPreBarrier = true, bool emitPostBarrier = true);
     [[nodiscard]] Result<> prepareClusterCandidates(CommandBuffer& commands);
     struct Push {
         uint32_t queueBuffer = 0;
@@ -84,6 +84,7 @@ private:
     std::array<std::unique_ptr<ComputePipeline>, 4> clusterPipelines_;
     bool clusterInitialized_ = false;
     bool initialized_ = false;
+    bool deferredSoftwareClearBarrier_ = false;
 };
 
 } // namespace metallic::render

@@ -137,15 +137,19 @@ public void hybridRasterPreparedTriangleDecision(HybridScreenVertex a, HybridScr
     decision.evaluatedStages |= 4;
     if (abs(determinant) < 1e-12) { decision.reason = 4; return; }
     float3 z = float3(a.depth,b.depth,c.depth);
-    float2 gradient = float2(e2.y*(z.y-z.x)-e1.y*(z.z-z.x), e1.x*(z.z-z.x)-e2.x*(z.y-z.x)) / determinant;
+    float2 gradient = float2(0.0, 0.0);
+    if (incrementalDepth) {
+        gradient = float2(e2.y*(z.y-z.x)-e1.y*(z.z-z.x), e1.x*(z.z-z.x)-e2.x*(z.y-z.x)) / determinant;
+    }
     RWStructuredBuffer<uint64_t> handle = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
     RWStructuredBuffer<uint64_t> pixels = handle;
     for (int y = lower.y; y <= upper.y; ++y) {
         int3 edges = rowEdges;
         // Rebase the optional float plane at each row to limit drift. The
         // default path preserves reference depth arithmetic at covered pixels.
-        float rowDepth = z.x + (float(lower.x) + 0.5 - s0.x) * gradient.x + (float(y) + 0.5 - s0.y) * gradient.y;
-        float scannedDepth = rowDepth;
+        float scannedDepth = incrementalDepth
+            ? z.x + (float(lower.x) + 0.5 - s0.x) * gradient.x + (float(y) + 0.5 - s0.y) * gradient.y
+            : 0.0;
         for (int x = lower.x; x <= upper.x; ++x) {
             if (all(edges >= 0)) {
                 float depth;

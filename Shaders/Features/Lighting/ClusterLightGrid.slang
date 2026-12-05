@@ -141,6 +141,17 @@ void clusterLightGridMain(uint3 groupId : SV_GroupID, uint threadIndex : SV_Grou
     // ClusterLightGrid::record dispatches exactly one workgroup per grid cell.
     uint cellIndex = (groupId.z * params.grid.y + groupId.y) * params.grid.x + groupId.x;
     uint offset = cellIndex * params.viewport.z;
+    if (params.counts.x == 0u) {
+        if (threadIndex == 0u) {
+            ClusterLightGridCell cell;
+            cell.offset = offset;
+            cell.count = 0u;
+            cell.overflow = 0u;
+            cell.totalCount = 0u;
+            gClusterCells.store(cellIndex, cell);
+        }
+        return;
+    }
     if (threadIndex == 0u) {
         gClusterIntersectionCount = 0u;
         ClusterCellBounds bounds = clusterLightGridCellBounds(params, groupId);

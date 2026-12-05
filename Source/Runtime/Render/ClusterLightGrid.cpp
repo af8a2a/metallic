@@ -176,12 +176,18 @@ struct ClusterLightGrid::Resources {
     std::shared_ptr<IESProfilePublication> iesProfiles;
     GPUCompletionPoint completion;
     bool cancelled = false;
+    bool emptyGridReady = false;
+    uint64_t emptyCellCount = 0;
+    uint32_t emptyMaxLightsPerCell = 0;
 };
 
 class ClusterLightGrid::Publication final : public SubmissionTransaction {
 public:
     explicit Publication(std::shared_ptr<Resources> resources)
-        : SubmissionTransaction([]() {}, [resources]() { resources->cancelled = true; })
+        : SubmissionTransaction([]() {}, [resources]() {
+            resources->cancelled = true;
+            resources->emptyGridReady = false;
+        })
         , resources_(std::move(resources))
     {
     }
@@ -340,49 +346,56 @@ Result<> ClusterLightGrid::record(Device& device, CommandBuffer& commands, Rende
     result = commands.addSubmissionTransaction(publication);
     if (!result) { return result; }
     commands.hostWriteBarrier();
-    const ResourceState previousState = reuse ? ResourceState::ShaderRead : ResourceState::Undefined;
-    const std::array<BufferBarrierDesc, 2> toWrite{{
-        {
-            .buffer = next->buffers[3].get(),
-            .before = resourceSyncScope(previousState, PipelineStageBits::AllCommands),
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        },
-        {
-            .buffer = next->buffers[4].get(),
-            .before = resourceSyncScope(previousState, PipelineStageBits::AllCommands),
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-        }}};
-    if (auto commandResult = commands.synchronize({.buffers = toWrite}); !commandResult) { return commandResult; }
-    auto registry = metallic::render::ResourceRegistry::forDevice(device);
-    if (!registry) { return makeError(registry.error()); }
-    ParameterWriter writer(device, **registry, frame);
-    const ClusterLightGridBuildParams arguments{
-        .grid = writer.bufferSpan(next->buffers[0].get(), sizeof(ClusterLightGridParams), alignof(ClusterLightGridParams)),
-        .lights = writer.bufferSpan(next->buffers[1].get(), sizeof(GPUPunctualLight), 16),
-        .candidates = writer.bufferSpan(next->buffers[2].get(), sizeof(uint32_t), alignof(uint32_t)),
-        .cells = writer.bufferSpan(next->buffers[3].get(), sizeof(ClusterLightGridCell), alignof(ClusterLightGridCell)),
-        .indices = writer.bufferSpan(next->buffers[4].get(), sizeof(uint32_t), alignof(uint32_t)),
-    };
-    auto encoded = writer.encode(arguments, kClusterLightGridBuildABI, ParameterTransport::InlinePush);
-    if (!encoded) { return makeError(encoded.error()); }
-    result = program_.dispatch(commands, *encoded, params.grid[0], params.grid[1], params.grid[2]);
-    if (!result) {
-        publication->cancel();
-        log = "ClusterLightGrid compute dispatch failed";
-        return result;
+    const bool skipEmptyDispatch = params.counts[0] == 0 && reuse && next->emptyGridReady &&
+        next->emptyCellCount == cellCount && next->emptyMaxLightsPerCell == desc.maxLightsPerCell;
+    if (!skipEmptyDispatch) {
+        const ResourceState previousState = reuse ? ResourceState::ShaderRead : ResourceState::Undefined;
+        const std::array<BufferBarrierDesc, 2> toWrite{{
+            {
+                .buffer = next->buffers[3].get(),
+                .before = resourceSyncScope(previousState, PipelineStageBits::AllCommands),
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            },
+            {
+                .buffer = next->buffers[4].get(),
+                .before = resourceSyncScope(previousState, PipelineStageBits::AllCommands),
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            }}};
+        if (auto commandResult = commands.synchronize({.buffers = toWrite}); !commandResult) { return commandResult; }
+        auto registry = metallic::render::ResourceRegistry::forDevice(device);
+        if (!registry) { return makeError(registry.error()); }
+        ParameterWriter writer(device, **registry, frame);
+        const ClusterLightGridBuildParams arguments{
+            .grid = writer.bufferSpan(next->buffers[0].get(), sizeof(ClusterLightGridParams), alignof(ClusterLightGridParams)),
+            .lights = writer.bufferSpan(next->buffers[1].get(), sizeof(GPUPunctualLight), 16),
+            .candidates = writer.bufferSpan(next->buffers[2].get(), sizeof(uint32_t), alignof(uint32_t)),
+            .cells = writer.bufferSpan(next->buffers[3].get(), sizeof(ClusterLightGridCell), alignof(ClusterLightGridCell)),
+            .indices = writer.bufferSpan(next->buffers[4].get(), sizeof(uint32_t), alignof(uint32_t)),
+        };
+        auto encoded = writer.encode(arguments, kClusterLightGridBuildABI, ParameterTransport::InlinePush);
+        if (!encoded) { return makeError(encoded.error()); }
+        result = program_.dispatch(commands, *encoded, params.grid[0], params.grid[1], params.grid[2]);
+        if (!result) {
+            publication->cancel();
+            log = "ClusterLightGrid compute dispatch failed";
+            return result;
+        }
+        const std::array<BufferBarrierDesc, 2> toRead{{
+            {
+                .buffer = next->buffers[3].get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+            },
+            {
+                .buffer = next->buffers[4].get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+            }}};
+        if (auto commandResult = commands.synchronize({.buffers = toRead}); !commandResult) { return commandResult; }
+        next->emptyGridReady = params.counts[0] == 0;
+        next->emptyCellCount = cellCount;
+        next->emptyMaxLightsPerCell = desc.maxLightsPerCell;
     }
-    const std::array<BufferBarrierDesc, 2> toRead{{
-        {
-            .buffer = next->buffers[3].get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
-        },
-        {
-            .buffer = next->buffers[4].get(),
-            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
-        }}};
-    if (auto commandResult = commands.synchronize({.buffers = toRead}); !commandResult) { return commandResult; }
     if (frame && !reuse) {
         std::erase_if(resourcePool_, [&](const auto& candidate) {
             return candidate->completion.isComplete() && !reusable(candidate);

@@ -845,6 +845,7 @@ public:
     Result<> cmdCollectShadowPageRequests(CommandBuffer& commandBuffer, Buffer& flags, uint32_t pageCount);
     uint32_t frameIndex() const { return frameIndex_; }
     uint32_t visibleClusterCapacity() const;
+    uint32_t activeGroupCapacity() const { return maxActiveGroups_; }
     uint32_t rasterCandidateCapacity() const { return rasterCandidateCapacity_; }
     uint32_t rasterInstanceCandidateCount() const { return static_cast<uint32_t>(rasterInstanceCandidates_.size()); }
     uint32_t drawTaskCount() const;

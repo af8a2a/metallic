@@ -7,10 +7,15 @@ using Metallic;
 // SW-only descriptor. No traversal/culling params, bounds, material or request state.
 public struct StreamSoftwareRasterDesc
 {
-    public float4 eye, center, upProjection, viewport, clipOrtho;
+    public float3 eye; public float nearZ;
+    public float3 right; public float farZ;
+    public float3 up; public float aspect;
+    public float3 forward; public float yScale;
+    public float2 jitter; public float halfHeight; public uint projFlags;
     public float4 world0, world1, world2, world3;
     public uint positionWord, positionStride, vertexCount, triangleCount;
     public uint triangleByte, recordIndex, instanceFlags, renderCamera;
+    public uint reflected;
 };
 public groupshared StreamSoftwareRasterDesc g_StreamSoftware;
 public groupshared uint g_StreamSoftwareValid;
@@ -116,12 +121,34 @@ public bool loadStreamSoftwareWave(uint record, GPUDrivenStreamAssetPush push)
     if (vertices == 0u || vertices > kMaxMeshletVertices || vertexOffset > vertexCount || vertices > vertexCount - vertexOffset ||
         triangles > kMaxMeshletTriangles || triangleStart > indexCount || triangles > (indexCount - triangleStart) / 3u) { return false; }
     // Disjoint writes need no wave/group shared reads before the outer barrier.
+    if (lane == 0u) {
+        float4 eye = renderCamera ? params[0].renderEye : params[0].eye;
+        float4 center = renderCamera ? params[0].renderCenter : params[0].center;
+        float4 upProjection = renderCamera ? params[0].renderUpProjection : params[0].upProjection;
+        float4 viewport = renderCamera ? params[0].renderViewport : params[0].viewport;
+        float4 clipOrtho = renderCamera ? params[0].renderClipOrtho : params[0].clipOrtho;
+        float3 forward = safeNormalize(center.xyz - eye.xyz, float3(0, 0, -1));
+        float3 cameraUp = safeNormalize(upProjection.xyz, float3(0, 1, 0));
+        float3 right = safeNormalize(cross(forward, cameraUp), float3(1, 0, 0));
+        float3 up = safeNormalize(cross(right, forward), float3(0, 1, 0));
+        float nearZ = max(clipOrtho.x, 0.0001);
+        float farZ = max(clipOrtho.y, nearZ + 0.0001);
+        float aspect = max(viewport.x, 0.001);
+        float halfHeight = max(clipOrtho.z * 0.5, 0.0001);
+        float yScale = 1.0 / tan(clamp(viewport.w, 0.017453292, 3.12413936) * 0.5);
+        g_StreamSoftware.eye = eye.xyz;
+        g_StreamSoftware.nearZ = nearZ;
+        g_StreamSoftware.right = right;
+        g_StreamSoftware.farZ = farZ;
+        g_StreamSoftware.up = up;
+        g_StreamSoftware.aspect = aspect;
+        g_StreamSoftware.forward = forward;
+        g_StreamSoftware.yScale = yScale;
+        g_StreamSoftware.jitter = renderCamera ? 2.0 * float2(eye.w, -center.w) / viewport.yz : float2(0.0);
+        g_StreamSoftware.halfHeight = halfHeight;
+        g_StreamSoftware.projFlags = upProjection.w > 0.5 ? 1u : 0u;
+    }
     switch (lane) {
-    case 0: g_StreamSoftware.eye = renderCamera ? params[0].renderEye : params[0].eye; break;
-    case 1: g_StreamSoftware.center = renderCamera ? params[0].renderCenter : params[0].center; break;
-    case 2: g_StreamSoftware.upProjection = renderCamera ? params[0].renderUpProjection : params[0].upProjection; break;
-    case 3: g_StreamSoftware.viewport = renderCamera ? params[0].renderViewport : params[0].viewport; break;
-    case 4: g_StreamSoftware.clipOrtho = renderCamera ? params[0].renderClipOrtho : params[0].clipOrtho; break;
     case 5: g_StreamSoftware.world0 = groups[groupIndex].world0; break;
     case 6: g_StreamSoftware.world1 = groups[groupIndex].world1; break;
     case 7: g_StreamSoftware.world2 = groups[groupIndex].world2; break;
@@ -134,6 +161,13 @@ public bool loadStreamSoftwareWave(uint record, GPUDrivenStreamAssetPush push)
     case 14: g_StreamSoftware.recordIndex = recordIndex; break;
     case 15: g_StreamSoftware.instanceFlags = instanceFlags; break;
     case 16: g_StreamSoftware.renderCamera = renderCamera ? 1u : 0u; break;
+    case 17: {
+        float3 w0 = groups[groupIndex].world0.xyz;
+        float3 w1 = groups[groupIndex].world1.xyz;
+        float3 w2 = groups[groupIndex].world2.xyz;
+        g_StreamSoftware.reflected = dot(cross(w0, w1), w2) < 0.0 ? 1u : 0u;
+        break;
+    }
     }
     return true;
 }
@@ -147,26 +181,20 @@ public float4 streamSoftwareClip(uint vertex, GPUDrivenStreamAssetPush push)
     float3 worldPosition = g_StreamSoftware.world0.xyz * local.x + g_StreamSoftware.world1.xyz * local.y +
         g_StreamSoftware.world2.xyz * local.z + g_StreamSoftware.world3.xyz;
     // Keep the reference transform/projection expression order and jitter signs.
-    float3 forward = safeNormalize(g_StreamSoftware.center.xyz - g_StreamSoftware.eye.xyz, float3(0, 0, -1));
-    float3 cameraUp = safeNormalize(g_StreamSoftware.upProjection.xyz, float3(0, 1, 0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1, 0, 0));
-    float3 up = safeNormalize(cross(right, forward), float3(0, 1, 0));
-    float3 delta = worldPosition - g_StreamSoftware.eye.xyz;
-    float3 view = float3(dot(delta, right), dot(delta, up), dot(delta, forward));
-    float nearZ = max(g_StreamSoftware.clipOrtho.x, 0.0001);
-    float farZ = max(g_StreamSoftware.clipOrtho.y, nearZ + 0.0001);
-    float depth = conservativeProjectDepth(view.z, nearZ, farZ, g_StreamSoftware.upProjection.w > 0.5);
-    float aspect = max(g_StreamSoftware.viewport.x, 0.001);
+    float3 delta = worldPosition - g_StreamSoftware.eye;
+    float3 view = float3(dot(delta, g_StreamSoftware.right), dot(delta, g_StreamSoftware.up), dot(delta, g_StreamSoftware.forward));
+    bool ortho = (g_StreamSoftware.projFlags & 1u) != 0u;
+    float depth = conservativeProjectDepth(view.z, g_StreamSoftware.nearZ, g_StreamSoftware.farZ, ortho);
     float4 clip;
-    if (g_StreamSoftware.upProjection.w > 0.5) {
-        float h = max(g_StreamSoftware.clipOrtho.z * 0.5, 0.0001);
-        clip = float4(view.x / (h * aspect), view.y / h, depth, 1.0);
+    if (ortho) {
+        clip = float4(view.x / (g_StreamSoftware.halfHeight * g_StreamSoftware.aspect),
+            view.y / g_StreamSoftware.halfHeight, depth, 1.0);
     } else {
-        float yScale = 1.0 / tan(clamp(g_StreamSoftware.viewport.w, 0.017453292, 3.12413936) * 0.5);
-        clip = float4(view.x * yScale / aspect, view.y * yScale, depth * view.z, view.z);
+        clip = float4(view.x * g_StreamSoftware.yScale / g_StreamSoftware.aspect,
+            view.y * g_StreamSoftware.yScale, depth * view.z, view.z);
     }
     if (g_StreamSoftware.renderCamera != 0u) {
-        clip.xy -= 2.0 * float2(g_StreamSoftware.eye.w, -g_StreamSoftware.center.w) / g_StreamSoftware.viewport.yz * clip.w;
+        clip.xy -= g_StreamSoftware.jitter * clip.w;
     }
     clip.y = -clip.y;
     return clip;
@@ -180,8 +208,7 @@ public uint3 streamSoftwareTriangle(uint triangle, GPUDrivenStreamAssetPush push
     uint3 indices = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
     indices = uint3(indices.x < g_StreamSoftware.vertexCount ? indices.x : 0u,
         indices.y < g_StreamSoftware.vertexCount ? indices.y : 0u, indices.z < g_StreamSoftware.vertexCount ? indices.z : 0u);
-    bool reflected = dot(cross(g_StreamSoftware.world0.xyz, g_StreamSoftware.world1.xyz), g_StreamSoftware.world2.xyz) < 0.0;
-    return reflected ? indices.xzy : indices;
+    return g_StreamSoftware.reflected != 0u ? indices.xzy : indices;
 }
 
 void rasterStreamClusterCooperative(uint3 group, uint lane, GPUDrivenStreamAssetPush push)

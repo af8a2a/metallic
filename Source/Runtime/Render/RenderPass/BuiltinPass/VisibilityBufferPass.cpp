@@ -2642,7 +2642,8 @@ private:
             // The prepare entry uses this otherwise unused handle for its
             // indirect dispatches; raster entries retain the queue contract.
             push.hybridQueueBuffer = streamCandidateArgumentsHandle_.shaderIndex();
-            result = hybridRasterizer_->prepareStreamClusterCandidates(commandBuffer, *streamClusterPreparePipeline_, push);
+            result = hybridRasterizer_->prepareStreamClusterCandidates(commandBuffer, *streamClusterPreparePipeline_, push,
+                streamRuntime_->activeGroupCapacity());
             commandBuffer.endDebugLabel();
             if (!result) { return result; }
             context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyCandidates" : "AfterStreamLateCandidates");

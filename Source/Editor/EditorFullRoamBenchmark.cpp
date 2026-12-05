@@ -551,6 +551,15 @@ bool EditorApplication::runZorahFullRoamBenchmark()
             viewportView_.setTemporalJitter(jitter);
             renderGraph_.setNodeRuntimeProperty(vbuffer->id, "temporalJitter", jitter);
         }
+        if (config.contains("renderResolution")) {
+            const auto& res = config.at("renderResolution");
+            if (!res.is_object() || !viewportView_.setRenderResolutionProperties(res)) {
+                throw std::runtime_error("Invalid Full renderResolution");
+            }
+            auto viewProps = renderGraph_.viewProperties();
+            viewProps["renderResolution"] = viewportView_.renderResolutionProperties();
+            renderGraph_.setViewProperties(std::move(viewProps));
+        }
         if (captureReflections) {
             // Reuse the raster producer's scene binding, stream budgets and
             // global camera. An asset-bound sample must not accidentally trace

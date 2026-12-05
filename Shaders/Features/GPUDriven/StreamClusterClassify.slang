@@ -8,7 +8,11 @@ using Metallic;
 // the cull pass's prevalidated geometry addresses. Keep the raster ABI unchanged.
 public struct StreamClassifyDesc
 {
-    public float4 eye, center, upProjection, viewport, clipOrtho;
+    public float3 eye; public float nearZ;
+    public float3 right; public float farZ;
+    public float3 up; public float aspect;
+    public float3 forward; public float yScale;
+    public float2 jitter; public float halfHeight; public uint projFlags;
     public float4 world0, world1, world2, world3;
     public uint positionWord, positionStrideWords, vertexCount, triangleCount;
     public uint triangleBaseByte, renderCamera;
@@ -18,46 +22,35 @@ public groupshared StreamClassifyDesc g_StreamClassify;
 // Keep the original projectPosition arithmetic, including render-camera jitter.
 float4 projectStreamClassifyPosition(float3 worldPosition, StreamClassifyDesc c)
 {
-    float3 forward = safeNormalize(c.center.xyz - c.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(c.upProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-
-    float3 cameraVector = worldPosition - c.eye.xyz;
+    float3 cameraVector = worldPosition - c.eye;
     float3 viewPosition = float3(
-        dot(cameraVector, right),
-        dot(cameraVector, up),
-        dot(cameraVector, forward));
+        dot(cameraVector, c.right),
+        dot(cameraVector, c.up),
+        dot(cameraVector, c.forward));
 
-    float zNear = max(c.clipOrtho.x, 0.0001);
-    float zFar = max(c.clipOrtho.y, zNear + 0.0001);
-    float ndcZ = conservativeProjectDepth(viewPosition.z, zNear, zFar,
-        c.upProjection.w > 0.5);
-    float aspect = max(c.viewport.x, 0.001);
+    bool ortho = (c.projFlags & 1u) != 0u;
+    float ndcZ = conservativeProjectDepth(viewPosition.z, c.nearZ, c.farZ, ortho);
 
-    if (c.upProjection.w > 0.5) {
-        float halfHeight = max(c.clipOrtho.z * 0.5, 0.0001);
+    if (ortho) {
         float4 clip = float4(
-            viewPosition.x / (halfHeight * aspect),
-            viewPosition.y / halfHeight,
+            viewPosition.x / (c.halfHeight * c.aspect),
+            viewPosition.y / c.halfHeight,
             ndcZ,
             1.0);
         if (c.renderCamera != 0u) {
-            clip.xy -= 2.0 * float2(c.eye.w, -c.center.w) / c.viewport.yz * clip.w;
+            clip.xy -= c.jitter * clip.w;
         }
         return clip;
     }
 
-    float fovRadians = clamp(c.viewport.w, 0.017453292, 3.12413936);
-    float yScale = 1.0 / tan(fovRadians * 0.5);
     float w = viewPosition.z;
     float4 clip = float4(
-        viewPosition.x * yScale / aspect,
-        viewPosition.y * yScale,
+        viewPosition.x * c.yScale / c.aspect,
+        viewPosition.y * c.yScale,
         ndcZ * w,
         w);
     if (c.renderCamera != 0u) {
-        clip.xy -= 2.0 * float2(c.eye.w, -c.center.w) / c.viewport.yz * clip.w;
+        clip.xy -= c.jitter * clip.w;
     }
     return clip;
 }
@@ -82,13 +75,10 @@ uint3 streamClassifyTriangle(StreamClassifyDesc c, uint triangle, GPUDrivenStrea
     uint address = c.triangleBaseByte + triangle * 3u;
     uint3 indices = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
     // Retain the existing malformed-index fallback in the stream HW decoder.
-    indices = uint3(indices.x < c.vertexCount ? indices.x : 0u,
+    // Classification bounds are symmetric in triangle winding, so reflected
+    // instances do not need a winding swap here.
+    return uint3(indices.x < c.vertexCount ? indices.x : 0u,
         indices.y < c.vertexCount ? indices.y : 0u, indices.z < c.vertexCount ? indices.z : 0u);
-    // A reflected instance reverses projected winding. Keep authored front
-    // faces front-facing in both hardware and software rasterization; the
-    // visibility ID still names the original payload triangle for shading.
-    bool reflected = dot(cross(c.world0.xyz, c.world1.xyz), c.world2.xyz) < 0.0;
-    return reflected ? indices.xzy : indices;
 }
 
 void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push, bool checkHardware)
@@ -126,55 +116,111 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         bool renderCamera = params[0].renderViewport.y > 0.0;
         uint groupIndex = record / bins[13];
         // Also covers subgroups smaller than the number of descriptor fields.
-        for (uint field = lane; field < 14u; field += WaveGetLaneCount()) {
+        for (uint field = lane; field < 10u; field += WaveGetLaneCount()) {
             switch (field) {
-            case 0: g_StreamClassify.eye = renderCamera ? params[0].renderEye : params[0].eye; break;
-            case 1: g_StreamClassify.center = renderCamera ? params[0].renderCenter : params[0].center; break;
-            case 2: g_StreamClassify.upProjection = renderCamera ? params[0].renderUpProjection : params[0].upProjection; break;
-            case 3: g_StreamClassify.viewport = renderCamera ? params[0].renderViewport : params[0].viewport; break;
-            case 4: g_StreamClassify.clipOrtho = renderCamera ? params[0].renderClipOrtho : params[0].clipOrtho; break;
-            case 5: g_StreamClassify.world0 = groups[groupIndex].world0; break;
-            case 6: g_StreamClassify.world1 = groups[groupIndex].world1; break;
-            case 7: g_StreamClassify.world2 = groups[groupIndex].world2; break;
-            case 8: g_StreamClassify.world3 = groups[groupIndex].world3; break;
-            case 9: g_StreamClassify.positionWord = bins[item + 1u]; break;
-            case 10:
+            case 0: {
+                float4 eye = renderCamera ? params[0].renderEye : params[0].eye;
+                float4 center = renderCamera ? params[0].renderCenter : params[0].center;
+                float4 upProjection = renderCamera ? params[0].renderUpProjection : params[0].upProjection;
+                float4 viewport = renderCamera ? params[0].renderViewport : params[0].viewport;
+                float4 clipOrtho = renderCamera ? params[0].renderClipOrtho : params[0].clipOrtho;
+                float3 forward = safeNormalize(center.xyz - eye.xyz, float3(0.0, 0.0, -1.0));
+                float3 cameraUp = safeNormalize(upProjection.xyz, float3(0.0, 1.0, 0.0));
+                float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
+                float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
+                float nearZ = max(clipOrtho.x, 0.0001);
+                float farZ = max(clipOrtho.y, nearZ + 0.0001);
+                float aspect = max(viewport.x, 0.001);
+                float halfHeight = max(clipOrtho.z * 0.5, 0.0001);
+                float yScale = 1.0 / tan(clamp(viewport.w, 0.017453292, 3.12413936) * 0.5);
+                g_StreamClassify.eye = eye.xyz;
+                g_StreamClassify.nearZ = nearZ;
+                g_StreamClassify.right = right;
+                g_StreamClassify.farZ = farZ;
+                g_StreamClassify.up = up;
+                g_StreamClassify.aspect = aspect;
+                g_StreamClassify.forward = forward;
+                g_StreamClassify.yScale = yScale;
+                g_StreamClassify.jitter = renderCamera ? 2.0 * float2(eye.w, -center.w) / viewport.yz : float2(0.0);
+                g_StreamClassify.halfHeight = halfHeight;
+                g_StreamClassify.projFlags = upProjection.w > 0.5 ? 1u : 0u;
+                break;
+            }
+            case 1: g_StreamClassify.world0 = groups[groupIndex].world0; break;
+            case 2: g_StreamClassify.world1 = groups[groupIndex].world1; break;
+            case 3: g_StreamClassify.world2 = groups[groupIndex].world2; break;
+            case 4: g_StreamClassify.world3 = groups[groupIndex].world3; break;
+            case 5: g_StreamClassify.positionWord = bins[item + 1u]; break;
+            case 6: {
                 uint counts = bins[item + 2u];
                 g_StreamClassify.vertexCount = counts & 0xffffu;
                 g_StreamClassify.triangleCount = (counts >> 16u) & 0x7fffu;
                 g_StreamClassify.positionStrideWords = (counts & 0x80000000u) != 0u ? 3u : 4u;
                 break;
-            case 11: g_StreamClassify.triangleBaseByte = bins[item + 3u]; break;
-            case 12: g_StreamBinHardware = 0u; break;
-            case 13: g_StreamClassify.renderCamera = renderCamera ? 1u : 0u; break;
+            }
+            case 7: g_StreamClassify.triangleBaseByte = bins[item + 3u]; break;
+            case 8: g_StreamBinHardware = 0u; break;
+            case 9: g_StreamClassify.renderCamera = renderCamera ? 1u : 0u; break;
             }
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane < g_StreamClassify.vertexCount) { g_StreamRasterClip[lane] = streamClassifyClip(g_StreamClassify, lane, push); }
-    GroupMemoryBarrierWithGroupSync();
-    bool hardware = false;
-    if (lane < g_StreamClassify.triangleCount) {
-        uint3 tri = streamClassifyTriangle(g_StreamClassify, lane, push);
-        hardware = !hybridTriangleFits(g_StreamRasterClip[tri.x], g_StreamRasterClip[tri.y], g_StreamRasterClip[tri.z],
-            float2(bins[6], bins[7]), asfloat(bins[8]));
+    float2 viewport = float2(bins[6], bins[7]);
+    uint vertexCount = g_StreamClassify.vertexCount;
+    for (uint v = lane; v < vertexCount; v += 32u) {
+        float4 clip = streamClassifyClip(g_StreamClassify, v, push);
+        bool valid = all(isfinite(clip)) && clip.w > 0.000001 && clip.z >= 0.0 && (clip.w - clip.z) >= 0.0;
+        float2 screen = valid ? (clip.xy / clip.w * 0.5 + 0.5) * viewport : float2(0.0);
+        valid = valid && all(isfinite(screen)) && all(screen >= -32.0) && all(screen <= viewport + 32.0);
+        g_StreamRasterClip[v] = float4(screen, valid ? 1.0 : 0.0, 0.0);
     }
-    bool waveHardware = WaveActiveAnyTrue(hardware);
-    if (WaveIsFirstLane() && waveHardware) { InterlockedOr(g_StreamBinHardware, 1u); }
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u) { hybridClassifyCluster(bins, g_StreamBinHardware != 0u ? 0u : kHybridSoftwareBin, record, candidate); }
+    float maxPixels = asfloat(bins[8]);
+    uint triangleCount = g_StreamClassify.triangleCount;
+    bool hardware = false;
+    if (WaveGetLaneCount() >= 32u) {
+        for (uint base = 0u; base < triangleCount; base += 32u) {
+            uint t = base + lane;
+            if (t < triangleCount) {
+                uint3 tri = streamClassifyTriangle(g_StreamClassify, t, push);
+                float3 v0 = g_StreamRasterClip[tri.x].xyz;
+                float3 v1 = g_StreamRasterClip[tri.y].xyz;
+                float3 v2 = g_StreamRasterClip[tri.z].xyz;
+                float2 extent = max(v0.xy, max(v1.xy, v2.xy)) - min(v0.xy, min(v1.xy, v2.xy));
+                hardware = v0.z < 0.5 || v1.z < 0.5 || v2.z < 0.5 || max(extent.x, extent.y) > maxPixels;
+            }
+            if (WaveActiveAnyTrue(hardware)) {
+                hardware = true;
+                break;
+            }
+        }
+        if (lane == 0u) { hybridClassifyCluster(bins, hardware ? 0u : kHybridSoftwareBin, record, candidate); }
+    } else {
+        for (uint t = lane; t < triangleCount && !hardware; t += 32u) {
+            uint3 tri = streamClassifyTriangle(g_StreamClassify, t, push);
+            float3 v0 = g_StreamRasterClip[tri.x].xyz;
+            float3 v1 = g_StreamRasterClip[tri.y].xyz;
+            float3 v2 = g_StreamRasterClip[tri.z].xyz;
+            float2 extent = max(v0.xy, max(v1.xy, v2.xy)) - min(v0.xy, min(v1.xy, v2.xy));
+            hardware = v0.z < 0.5 || v1.z < 0.5 || v2.z < 0.5 || max(extent.x, extent.y) > maxPixels;
+        }
+        bool waveHardware = WaveActiveAnyTrue(hardware);
+        if (WaveIsFirstLane() && waveHardware) { InterlockedOr(g_StreamBinHardware, 1u); }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0u) { hybridClassifyCluster(bins, g_StreamBinHardware != 0u ? 0u : kHybridSoftwareBin, record, candidate); }
+    }
 }
 
 
 [shader("compute")]
-[numthreads(128, 1, 1)]
+[numthreads(32, 1, 1)]
 void streamClusterBinMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
     classifyStreamCluster(group, lane, push, false);
 }
 
 [shader("compute")]
-[numthreads(128, 1, 1)]
+[numthreads(32, 1, 1)]
 void streamClusterBinP0Main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
     classifyStreamCluster(group, lane, push, true);

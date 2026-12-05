@@ -1257,6 +1257,7 @@ public:
             return false;
         }
         RenderGraphProperties properties = visibility->properties;
+        properties["asyncSoftwareRaster"] = false;
         if (configuration_.terrainVT != TerrainVTMode::Disabled) {
             const auto* deferred = graph.findNode("Deferred");
             const auto* dlss = graph.findNode("DLSSSR");
@@ -1264,7 +1265,6 @@ public:
                 outMessage = "Ancient Rift Valley Terrain VT requires the Daylight Deferred and DLSSSR passes";
                 return false;
             }
-            properties["asyncSoftwareRaster"] = false;
             auto heightfieldPath = sourcePath;
             heightfieldPath.replace_extension(".heightfield.bin");
             auto deferredProperties = deferred->properties;
