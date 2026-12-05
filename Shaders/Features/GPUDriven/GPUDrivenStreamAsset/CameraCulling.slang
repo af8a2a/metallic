@@ -113,18 +113,9 @@ float4 projectPosition(float3 worldPosition, GPUDrivenStreamAssetParams params)
     return clip;
 }
 
-public struct GPUDrivenStreamAssetCameraData
+ViewCameraConstants currentStreamCamera(GPUDrivenStreamAssetParams params)
 {
-    public float4 eye;
-    public float4 center;
-    public float4 upProjection;
-    public float4 viewport;
-    public float4 clipOrtho;
-};
-
-GPUDrivenStreamAssetCameraData currentStreamCamera(GPUDrivenStreamAssetParams params)
-{
-    GPUDrivenStreamAssetCameraData camera;
+    ViewCameraConstants camera;
     camera.eye = params.eye;
     camera.center = params.center;
     camera.upProjection = params.upProjection;
@@ -133,9 +124,9 @@ GPUDrivenStreamAssetCameraData currentStreamCamera(GPUDrivenStreamAssetParams pa
     return camera;
 }
 
-GPUDrivenStreamAssetCameraData previousStreamCamera(GPUDrivenStreamAssetParams params)
+ViewCameraConstants previousStreamCamera(GPUDrivenStreamAssetParams params)
 {
-    GPUDrivenStreamAssetCameraData camera;
+    ViewCameraConstants camera;
     camera.eye = params.previousEye;
     camera.center = params.previousCenter;
     camera.upProjection = params.previousUpProjection;
@@ -144,7 +135,7 @@ GPUDrivenStreamAssetCameraData previousStreamCamera(GPUDrivenStreamAssetParams p
     return camera;
 }
 
-float3 streamWorldToView(float3 worldPosition, GPUDrivenStreamAssetCameraData camera)
+float3 streamWorldToView(float3 worldPosition, ViewCameraConstants camera)
 {
     float3 forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
     float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
@@ -157,7 +148,7 @@ float3 streamWorldToView(float3 worldPosition, GPUDrivenStreamAssetCameraData ca
         dot(cameraVector, forward));
 }
 
-float streamProjectDepth(float viewZ, GPUDrivenStreamAssetCameraData camera)
+float streamProjectDepth(float viewZ, ViewCameraConstants camera)
 {
     float zNear = max(camera.clipOrtho.x, 0.0001);
     float zFar = max(camera.clipOrtho.y, zNear + 0.0001);
@@ -168,7 +159,7 @@ float streamProjectDepth(float viewZ, GPUDrivenStreamAssetCameraData camera)
 bool streamSphereInsideFrustum(
     float3 center,
     float radius,
-    GPUDrivenStreamAssetCameraData camera)
+    ViewCameraConstants camera)
 {
     float3 viewCenter = streamWorldToView(center, camera);
     float zNear = max(camera.clipOrtho.x, 0.0001);
@@ -389,7 +380,7 @@ float loadStreamHzb(
 bool streamSphereOccluded(
     float3 center,
     float radius,
-    GPUDrivenStreamAssetCameraData camera,
+    ViewCameraConstants camera,
     GPUDrivenStreamAssetRasterBindings bindings,
     GPUDrivenStreamAssetPush push,
     uint hzbIndex)
@@ -514,7 +505,7 @@ void gpuDrivenStreamAssetInstanceCullMain(
 
     float3 center = instance.boundsCenterRadius.xyz;
     float radius = max(instance.boundsCenterRadius.w, 0.000001) + bindings.displacementBound;
-    GPUDrivenStreamAssetCameraData currentCamera = currentStreamCamera(params);
+    ViewCameraConstants currentCamera = currentStreamCamera(params);
     if ((bindings.cullingFlags & (1u << 0u)) != 0u &&
         !streamSphereInsideFrustum(center, radius, currentCamera)) {
         visibility[gpuSceneInstanceIndex] = 0u;
@@ -526,7 +517,7 @@ void gpuDrivenStreamAssetInstanceCullMain(
         (rasterPhase != 0u || bindings.hzbValid != 0u)) {
         uint currentHzb = params.frameIndex & 1u;
         uint hzbIndex = rasterPhase == 0u ? (currentHzb ^ 1u) : currentHzb;
-        GPUDrivenStreamAssetCameraData hzbCamera = rasterPhase == 0u
+        ViewCameraConstants hzbCamera = rasterPhase == 0u
             ? previousStreamCamera(params)
             : currentCamera;
         occluded = streamSphereOccluded(

@@ -73,17 +73,16 @@ void hybridRasterMain(uint3 id : SV_DispatchThreadID, uniform HybridPush push)
         push.width, push.height, push.subpixelBits, push.pixelBuffer);
 }
 
-struct HybridVertexOutput { float4 position : SV_Position; };
 [shader("vertex")]
-HybridVertexOutput hybridResolveVertexMain(uint vertex : SV_VertexID)
+FullscreenVertexOutput hybridResolveVertexMain(uint vertex : SV_VertexID)
 {
-    HybridVertexOutput output;
+    FullscreenVertexOutput output;
     output.position = float4(float2((vertex << 1u) & 2u, vertex & 2u) * 2.0 - 1.0, 0.0, 1.0);
     return output;
 }
 struct HybridFragmentOutput { uint visibility : SV_Target0; float depth : SV_Depth; };
 [shader("fragment")]
-HybridFragmentOutput hybridResolveFragmentMain(HybridVertexOutput input, uniform HybridPush push)
+HybridFragmentOutput hybridResolveFragmentMain(FullscreenVertexOutput input, uniform HybridPush push)
 {
     StructuredBuffer<uint64_t> pixels =
         resolveUniform(ResourceHandle<StructuredBuffer<uint64_t>>(push.pixelBuffer));

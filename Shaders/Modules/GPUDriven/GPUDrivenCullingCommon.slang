@@ -14,15 +14,6 @@ public static const uint kInstanceAlphaMasked = 1u << 2u;
 public static const uint kInstanceAlphaBlend = 1u << 3u;
 public static const uint kDrawBucketCount = 4u;
 
-public struct CameraData
-{
-    public float4 eye;
-    public float4 center;
-    public float4 upProjection;
-    public float4 viewport;
-    public float4 clipOrtho;
-};
-
 public float3 safeNormalize(float3 value, float3 fallback)
 {
     float lengthSquared = dot(value, value);
@@ -61,9 +52,9 @@ public float3 transformNormal(SceneTransform transform, float3 localNormal)
         ? normalize(normal / maxComponent) : float3(0.0);
 }
 
-public CameraData cullingCamera(GPUDrivenPreviewParams params)
+public ViewCameraConstants cullingCamera(GPUDrivenPreviewParams params)
 {
-    CameraData camera;
+    ViewCameraConstants camera;
     camera.eye = params.eye;
     camera.center = params.center;
     camera.upProjection = params.upProjection;
@@ -72,9 +63,9 @@ public CameraData cullingCamera(GPUDrivenPreviewParams params)
     return camera;
 }
 
-public CameraData renderCamera(GPUDrivenPreviewParams params)
+public ViewCameraConstants renderCamera(GPUDrivenPreviewParams params)
 {
-    CameraData camera;
+    ViewCameraConstants camera;
     camera.eye = params.renderEye;
     camera.center = params.renderCenter;
     camera.upProjection = params.renderUpProjection;
@@ -83,9 +74,9 @@ public CameraData renderCamera(GPUDrivenPreviewParams params)
     return camera;
 }
 
-public CameraData previousCullingCamera(GPUDrivenPreviewParams params)
+public ViewCameraConstants previousCullingCamera(GPUDrivenPreviewParams params)
 {
-    CameraData camera;
+    ViewCameraConstants camera;
     camera.eye = params.previousEye;
     camera.center = params.previousCenter;
     camera.upProjection = params.previousUpProjection;
@@ -94,7 +85,7 @@ public CameraData previousCullingCamera(GPUDrivenPreviewParams params)
     return camera;
 }
 
-public float3 worldToView(float3 worldPosition, CameraData camera)
+public float3 worldToView(float3 worldPosition, ViewCameraConstants camera)
 {
     float3 forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
     float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
@@ -107,14 +98,14 @@ public float3 worldToView(float3 worldPosition, CameraData camera)
         dot(cameraVector, forward));
 }
 
-public float projectDepth(float viewZ, CameraData camera)
+public float projectDepth(float viewZ, ViewCameraConstants camera)
 {
     float zNear = max(camera.clipOrtho.x, 0.0001);
     float zFar = max(camera.clipOrtho.y, zNear + 0.0001);
     return conservativeProjectDepth(viewZ, zNear, zFar, camera.upProjection.w > 0.5);
 }
 
-public float4 projectPosition(float3 worldPosition, CameraData camera)
+public float4 projectPosition(float3 worldPosition, ViewCameraConstants camera)
 {
     float3 viewPosition = worldToView(worldPosition, camera);
     float ndcZ = projectDepth(viewPosition.z, camera);
@@ -139,7 +130,7 @@ public float4 projectPosition(float3 worldPosition, CameraData camera)
         w);
 }
 
-public bool sphereInsideFrustum(float3 center, float radius, CameraData camera)
+public bool sphereInsideFrustum(float3 center, float radius, ViewCameraConstants camera)
 {
     float3 viewCenter = worldToView(center, camera);
     float zNear = max(camera.clipOrtho.x, 0.0001);
@@ -204,7 +195,7 @@ public float loadHzb(
 public bool sphereOccluded(
     float3 center,
     float radius,
-    CameraData camera,
+    ViewCameraConstants camera,
     GPUDrivenPreviewParams params,
     GPUDrivenPreviewPush push,
     uint hzbBufferIndex)
@@ -268,7 +259,7 @@ public bool meshletVisible(
     SceneTransform transform,
     GPUDrivenPreviewParams params)
 {
-    CameraData camera = cullingCamera(params);
+    ViewCameraConstants camera = cullingCamera(params);
     float radius = max(meshlet.boundingSphere.w * transformMaxScale(transform), 0.0) + params.displacementBound;
     float3 center = transformPoint(transform, meshlet.boundingSphere.xyz);
     if ((params.cullingFlags & kCullMeshletFrustum) != 0 &&

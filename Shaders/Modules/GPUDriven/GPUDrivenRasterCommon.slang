@@ -14,6 +14,11 @@ public static const uint kVisibleClusterSourceShift = 28u;
 public static const uint kVisibleClusterSourceMask = 0x3u << kVisibleClusterSourceShift;
 public static const uint kVisibleClusterSourceStreamPage = 1u;
 
+public struct FullscreenVertexOutput
+{
+    public float4 position : SV_Position;
+};
+
 public struct VisibleClusterRecord
 {
     public uint clusterIndex;

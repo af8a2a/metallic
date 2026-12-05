@@ -375,10 +375,10 @@ void gpuDrivenStreamAssetDeferredMain(
 }
 
 [shader("vertex")]
-GPUDrivenStreamAssetFullscreenOutput gpuDrivenStreamAssetCompositeVertexMain(
+FullscreenVertexOutput gpuDrivenStreamAssetCompositeVertexMain(
     uint vertexID : SV_VertexID)
 {
-    GPUDrivenStreamAssetFullscreenOutput output;
+    FullscreenVertexOutput output;
     float2 position = vertexID == 0u
         ? float2(-1.0, -1.0)
         : (vertexID == 1u ? float2(3.0, -1.0) : float2(-1.0, 3.0));
@@ -388,7 +388,7 @@ GPUDrivenStreamAssetFullscreenOutput gpuDrivenStreamAssetCompositeVertexMain(
 
 [shader("fragment")]
 float4 gpuDrivenStreamAssetCompositeFragmentMain(
-    GPUDrivenStreamAssetFullscreenOutput input,
+    FullscreenVertexOutput input,
     uniform GPUDrivenStreamAssetPush push) : SV_Target0
 {
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindingsHandle =

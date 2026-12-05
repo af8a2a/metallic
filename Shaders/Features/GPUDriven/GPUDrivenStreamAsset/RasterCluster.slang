@@ -388,7 +388,7 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
         group.world3.xyz;
     float worldScale = conservativeTransformScale(group.world0.xyz, group.world1.xyz, group.world2.xyz);
     float worldSphereRadius = localSphereRadius * worldScale + rasterBindings.displacementBound;
-    GPUDrivenStreamAssetCameraData rasterCamera = currentStreamCamera(params);
+    ViewCameraConstants rasterCamera = currentStreamCamera(params);
     if (testVisibility && (rasterBindings.cullingFlags & (1u << 2u)) != 0u &&
         !streamSphereInsideFrustum(
             worldSphereCenter,

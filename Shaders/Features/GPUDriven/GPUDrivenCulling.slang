@@ -78,7 +78,7 @@ void gpuDrivenPreviewInstanceCullMain(
     float radius = max(
         instance.localBoundingSphere.w * transformMaxScale(transform),
         0.000001) + params.displacementBound;
-    CameraData camera = cullingCamera(params);
+    ViewCameraConstants camera = cullingCamera(params);
 
     if ((params.cullingFlags & kCullInstanceFrustum) != 0 &&
         !sphereInsideFrustum(center, radius, camera)) {
@@ -98,7 +98,7 @@ void gpuDrivenPreviewInstanceCullMain(
 
     uint currentHzb = params.frameIndex & 1u;
     uint hzbIndex = push.passIndex == 0 ? (currentHzb ^ 1u) : currentHzb;
-    CameraData hzbCamera = push.passIndex == 0 ? previousCullingCamera(params) : camera;
+    ViewCameraConstants hzbCamera = push.passIndex == 0 ? previousCullingCamera(params) : camera;
     bool occluded = sphereOccluded(center, radius, hzbCamera, params, push, hzbIndex);
     visibility[instanceIndex] = occluded ? (push.passIndex == 0 ? 2u : 0u) :
         (push.passIndex == 0 ? 1u : 3u);

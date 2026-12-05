@@ -199,7 +199,7 @@ void streamAccumulateRTOwnerImportance(RWStructuredBuffer<uint> state, uint owne
         instance.world2.xyz * sphere.z + instance.world3.xyz;
     float radius = sphere.w * scale + padding;
     bool finiteBounds = all(isfinite(center)) && isfinite(radius);
-    GPUDrivenStreamAssetCameraData camera = currentStreamCamera(params);
+    ViewCameraConstants camera = currentStreamCamera(params);
     float guard = 1.0 + 2.0 / max(min(params.viewport.y, params.viewport.z), 1.0);
     camera.viewport.w = 2.0 * atan(tan(params.viewport.w * 0.5) * guard);
     camera.clipOrtho.z *= guard;

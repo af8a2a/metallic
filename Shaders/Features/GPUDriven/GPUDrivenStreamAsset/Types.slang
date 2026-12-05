@@ -414,46 +414,6 @@ public uint streamPageState(GPUDrivenStreamAssetPageTableEntry entry)
     return entry.deviceOffsetAndState & kStreamPageStateMask;
 }
 
-public struct GPUDrivenStreamAssetRequestHeader
-{
-    public uint maxLoadRequests;
-    public uint maxUnloadRequests;
-    public uint loadCounter;
-    public uint unloadCounter;
-    public uint frameIndex;
-    public uint loadOverflowCounter;
-    public uint unloadOverflowCounter;
-    public uint invalidPageCounter;
-    public uint lastLoadOverflowFrame;
-    public uint lastUnloadOverflowFrame;
-    public uint lastInvalidPageFrame;
-    public uint padding0;
-    public uint padding1;
-    public uint padding2;
-    public uint padding3;
-    public uint padding4;
-};
-
-public struct GPUDrivenStreamAssetUpdateHeader
-{
-    public uint patchUnloadPageCount;
-    public uint patchPageCount;
-    public uint frameIndex;
-    public uint patchOverflowCounter;
-    public uint padding0;
-    public uint padding1;
-    public uint padding2;
-    public uint padding3;
-    public uint padding4;
-    public uint padding5;
-    public uint padding6;
-    public uint padding7;
-    public uint padding8;
-    public uint padding9;
-    public uint padding10;
-    public uint padding11;
-};
-
 public struct GPUDrivenStreamAssetParams
 {
     public float4 eye;
@@ -557,10 +517,5 @@ public struct GPUDrivenStreamAssetVertexOutput
 public struct GPUDrivenStreamAssetPrimitiveOutput
 {
     public uint visibilityId : SV_PrimitiveID;
-};
-
-public struct GPUDrivenStreamAssetFullscreenOutput
-{
-    public float4 position : SV_Position;
 };
 

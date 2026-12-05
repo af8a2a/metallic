@@ -40,16 +40,6 @@ public struct GPUDrivenPreviewPush
     public uint candidateInstanceCount;
 };
 
-public struct GPUDrivenPreviewVertex
-{
-    public float4 position;
-    public float4 normal;
-    public float4 tangent;
-    public float2 texcoord;
-    public uint flags;
-    public uint reserved;
-};
-
 public struct SceneTransform
 {
     public float4 world0;
@@ -65,16 +55,6 @@ public struct GPUDrivenPreviewMeshlet
     public float4 boundingSphere;
     public float4 coneApexCutoff;
     public float4 coneAxisLodError;
-};
-
-public struct GPUDrivenPreviewGeometry
-{
-    public uint4 source;
-    public uint4 counts;
-    public uint4 payload;
-    public uint4 meshletPayload;
-    public float4 localBoundingSphere;
-    public uint4 identity;
 };
 
 public struct GPUDrivenPreviewInstance

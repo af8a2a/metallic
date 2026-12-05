@@ -17,21 +17,6 @@ struct VisibilityBufferCompositePush
     uint shadedColors;
 };
 
-// Matches MeshletStreamGPUActiveGroup. Logical pageIndex survives compaction
-// and physical page eviction/reload; dataIndex and pageDeviceOffset do not.
-struct VisibilityDebugActiveGroup
-{
-    uint pageDeviceOffset, pageIndex, clusterCount, primitiveIndex;
-    uint lodLevel, materialIndex, mask, flags;
-    uint instanceIndex, gpuSceneInstanceIndex, padding0, padding1;
-    float4 world0, world1, world2, world3;
-};
-
-struct FullscreenVertexOutput
-{
-    float4 position : SV_Position;
-};
-
 static const float2 kFullscreenTrianglePositions[3] =
 {
     float2(-1.0, -1.0),
@@ -77,16 +62,16 @@ bool visibilityDebugIdentity(uint index, VisibilityBufferCompositePush push,
     if (push.streamRecords == 0xffffffffu || push.streamGroups == 0xffffffffu) { return false; }
     StructuredBuffer<CompactStreamVisibleRecord> recordsHandle =
         resolveUniform(ResourceHandle<StructuredBuffer<CompactStreamVisibleRecord>>(push.streamRecords));
-    StructuredBuffer<VisibilityDebugActiveGroup> groupsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<VisibilityDebugActiveGroup>>(push.streamGroups));
+    StructuredBuffer<StreamActiveGroup> groupsHandle =
+        resolveUniform(ResourceHandle<StructuredBuffer<StreamActiveGroup>>(push.streamGroups));
     StructuredBuffer<CompactStreamVisibleRecord> records = recordsHandle;
-    StructuredBuffer<VisibilityDebugActiveGroup> groups = groupsHandle;
+    StructuredBuffer<StreamActiveGroup> groups = groupsHandle;
     records.GetDimensions(count, stride);
     if (index >= count) { return false; }
     VisibleClusterRecord record = unpackStreamVisibleRecord(records[index]);
     groups.GetDimensions(count, stride);
     if (record.dataIndex >= count) { return false; }
-    VisibilityDebugActiveGroup group = groups[record.dataIndex];
+    StreamActiveGroup group = groups[record.dataIndex];
     record.instanceIndex = group.gpuSceneInstanceIndex;
     if (record.clusterIndex >= group.clusterCount || record.instanceIndex == 0xffffffffu) { return false; }
     clusterSeed = visibilityHash(group.pageIndex ^ 0x9e3779b9u) ^ visibilityHash(record.clusterIndex + 1u);
