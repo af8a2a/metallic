@@ -76,7 +76,5 @@ void streamClusterRasterPlaneMain(uint3 group : SV_GroupID, uint lane : SV_Group
 [numthreads(128, 1, 1)]
 void streamClusterRasterCooperativeMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
-    // The cooperative decoder uses lanes 0..20. Keep the reference on narrow subgroups.
-    if (WaveGetLaneCount() < 32u) { rasterStreamCluster(group, lane, push, false, false); return; }
     rasterStreamClusterCooperative(group, lane, push);
 }

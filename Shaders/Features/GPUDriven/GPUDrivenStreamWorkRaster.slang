@@ -127,7 +127,6 @@ void rasterStreamClusterWorkBins(uint3 group, uint lane, GPUDrivenStreamAssetPus
 [numthreads(128, 1, 1)]
 void streamClusterRasterWorkBinsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
-    if (WaveGetLaneCount() < 32u) { rasterStreamCluster(group, lane, push, false, false); return; }
 #if METALLIC_WORK_CONTROL_TRACE
     uint3 traceCounts = 0;
     rasterStreamClusterWorkBins(group, lane, push, true, traceCounts);
@@ -146,14 +145,12 @@ void streamClusterRasterWorkControlMain(uint3 group : SV_GroupID, uint lane : SV
     ShaderTraceIdentity id = workControlTraceIdentity(group, lane);
     bool selected = workControlTraceSelected(group, lane);
     if (selected) { shaderTraceBegin(id); }
-    if (WaveGetLaneCount() < 32u) { rasterStreamCluster(group, lane, push, false, false); }
-    else { rasterStreamClusterWorkBins(group, lane, push, false, traceCounts); }
+    rasterStreamClusterWorkBins(group, lane, push, false, traceCounts);
     if (selected) {
         shaderTraceWords5(id, 2, traceCounts.z + 1,
-            uint4(traceCounts, WaveGetLaneCount() < 32u ? 1u : 0u), traceCounts.y > traceCounts.z ? 1u : 0u);
+            uint4(traceCounts, 0u), traceCounts.y > traceCounts.z ? 1u : 0u);
     }
 #else
-    if (WaveGetLaneCount() < 32u) { rasterStreamCluster(group, lane, push, false, false); return; }
     rasterStreamClusterWorkBins(group, lane, push, false);
 #endif
 }
