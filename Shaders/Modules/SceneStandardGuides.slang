@@ -77,17 +77,6 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     return data;
 }
 
-public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
-    Ray ray,
-    RayCone rayCone,
-    float2 samplePixel,
-    ScenePathTracePush push,
-    inout uint seed,
-    HitInfo hit)
-{
-    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, viewConstantsFromPush(push), seed, hit);
-}
-
 public DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
     Ray ray,
     RayCone rayCone,

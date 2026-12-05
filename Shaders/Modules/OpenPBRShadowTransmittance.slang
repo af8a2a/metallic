@@ -171,12 +171,9 @@ public float3 openPbrShadowTransmittance(
 #endif
 
     for (uint hitIndex = 0u; hitIndex < kOpenPBRShadowTransmissionMaxHits; ++hitIndex) {
-        ScenePathTracePush shadowPush = push;
-        shadowPush.clipOrtho.x = 0.001;
-        shadowPush.clipOrtho.y = remainingDistance;
         HitInfo shadowHit;
         bool opaqueShadow;
-        if (!traceClosestShadow(ray, shadowPush, opaqueShadow, shadowHit) || shadowHit.t >= remainingDistance) {
+        if (!traceClosestShadow(ray, 0.001, remainingDistance, push, opaqueShadow, shadowHit) || shadowHit.t >= remainingDistance) {
             return transmittance;
         }
         if (opaqueShadow) { return float3(0.0); }

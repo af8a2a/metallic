@@ -270,7 +270,46 @@ public:
             }
             return RHITestResult::pass();
         };
-        for (auto result : {check.operator()<ScenePathTracePush>(), check.operator()<SceneMaterialVisualizationPush>(),
+        const auto checkViewCamera = [&]() -> RHITestResult {
+            ViewCameraConstants camera{};
+            camera.eye[0] = 2.f;
+            camera.eye[1] = 3.f;
+            camera.eye[2] = 4.f;
+            camera.center[0] = -2.f;
+            camera.center[1] = -3.f;
+            camera.center[2] = -4.f;
+            camera.upProjection[1] = 1.f;
+            camera.viewport[3] = 1.0471975512f;
+            camera.clipOrtho[0] = .01f;
+            camera.clipOrtho[1] = 200.f;
+            camera.clipOrtho[2] = 6.f;
+            for (bool orthographic : {false, true}) {
+                camera.upProjection[3] = orthographic ? 1.f : 0.f;
+                for (uint32_t height : {1080u, 720u, 540u, 2160u}) {
+                    const uint32_t width = height * 16u / 9u;
+                    MeshletStreamFrameDesc view;
+                    describeStreamRayView(camera, width, height, 1080, {{"lodPixelError", 2.25f}, {"lodBias", -1.f},
+                        {"rtOffscreenErrorScale", 4.f}, {"rtLodHysteresis", .3f}}, view);
+                    if (view.width != width || view.height != height || view.displayHeight != 1080 ||
+                        view.lodPixelError != 2.25f || view.lodBias != -1.f || view.rtOffscreenErrorScale != 4.f ||
+                        view.rtLodHysteresis != .3f || view.preserveRasterLod) {
+                        return RHITestResult::fail("ViewCameraConstants dropped quality properties or confused render/display extent");
+                    }
+                    if (std::abs(view.camera.fovDegrees - 60.f) > 1e-4f || view.camera.znear != .01f ||
+                        view.camera.zfar != 200.f || view.camera.orthoHeight != 6.f ||
+                        view.camera.orthographic != orthographic) {
+                        return RHITestResult::fail("ViewCameraConstants projection parameters changed during quality binding");
+                    }
+                    describeStreamRayView(camera, width, height, 0, RenderGraphProperties::object(), view);
+                    if (view.displayHeight != 0 || view.lodPixelError != 1.5f || view.lodBias != 0.f ||
+                        view.rtOffscreenErrorScale != 2.f || view.rtLodHysteresis != .2f || view.preserveRasterLod) {
+                        return RHITestResult::fail("ViewCameraConstants quality defaults retained stale properties");
+                    }
+                }
+            }
+            return RHITestResult::pass();
+        };
+        for (auto result : {checkViewCamera(), check.operator()<SceneMaterialVisualizationPush>(),
                  check.operator()<SceneRTXDIPush>()}) {
             if (!result.passed) { return result; }
         }

@@ -64,7 +64,6 @@ void clasTessellationProbeMain(uint3 id : SV_DispatchThreadID)
     const float3 scale = gProbePush.scaleTranslationX.xyz;
     const float3 translation = float3(gProbePush.scaleTranslationX.w, gProbePush.translationYZ.xy);
     ScenePathTracePush push = {};
-    push.clipOrtho = float4(0.001, 100.0, 0.0, 1.0);
     push.bitangentFlip = 1.0;
     if (id.x >= 8u) {
         // Oblique rays provide an inspectable surface image from the same
@@ -84,7 +83,7 @@ void clasTessellationProbeMain(uint3 id : SV_DispatchThreadID)
             imageRay.direction = -normal;
         }
         HitInfo imageHit;
-        const bool imageFound = traceClosest(imageRay, push, imageHit);
+        const bool imageFound = traceClosest(imageRay, 0.001, 100.0, push, imageHit);
         float3 color = float3(0.035, 0.045, 0.065);
         if (imageFound) {
             const float light = 0.15 + 0.85 * saturate(dot(imageHit.geometryNormal, normalize(float3(-0.6, -0.3, 1.0))));
@@ -104,7 +103,7 @@ void clasTessellationProbeMain(uint3 id : SV_DispatchThreadID)
         ray.direction = normal * (back ? 1.0 : -1.0);
     }
     HitInfo hit = {};
-    const bool found = traceClosest(ray, push, hit);
+    const bool found = traceClosest(ray, 0.001, 100.0, push, hit);
     if (!found) { hit = (HitInfo)0; }
     const uint base = id.x * 8u;
     gProbeOutput[base + 0u] = float4(hit.position, hit.t);

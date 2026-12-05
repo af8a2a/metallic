@@ -6,10 +6,10 @@
 #include <vector>
 
 namespace metallic::scene { struct RenderDecal; }
-namespace metallic::render::builtin_pass { struct ScenePathTracePush; }
 
 namespace metallic::render {
 
+struct ViewConstants;
 class ScenePathTraceResources;
 
 struct DecalTileRange {
@@ -30,7 +30,7 @@ struct RealtimeDecalView {
 // Both modes blend in ascending priority, then persistent projector ID. The
 // full scan includes offscreen projectors so it can serve as a culling oracle.
 RealtimeDecalView buildRealtimeDecalView(std::span<const scene::RenderDecal> decals,
-    const builtin_pass::ScenePathTracePush& camera, const ScenePathTraceResources& resources,
+    const ViewConstants& camera, const ScenePathTraceResources& resources,
     bool fullScan = false);
 
 } // namespace metallic::render

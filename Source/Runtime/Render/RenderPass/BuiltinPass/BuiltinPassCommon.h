@@ -757,16 +757,6 @@ static_assert((kScenePathTraceStrictOpaqueShadows &
 inline constexpr uint32_t kScenePathTraceHasDecals = 1u << 30u;
 
 struct ScenePathTracePush {
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
-    float previousEye[4] = {};
-    float previousCenter[4] = {};
-    float previousUpProjection[4] = {};
-    float previousViewport[4] = {};
-    float previousClipOrtho[4] = {};
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t maxDepth = kDefaultPathTraceMaxDepth;
@@ -774,7 +764,6 @@ struct ScenePathTracePush {
     uint32_t accumulationFrame = 0;
     uint32_t hasHistory = 0;
     uint32_t enableAccumulation = 1;
-    uint32_t previousCameraValid = 0;
     uint32_t materialTextureCount = 0;
     float bitangentFlip = 1.0f;
     float environmentIntensity = 1.0f;
@@ -786,14 +775,12 @@ struct ScenePathTracePush {
     uint32_t cacheMode = kScenePathTraceCacheModeOff;
     uint32_t debugView = kScenePathTraceDebugViewFinal;
     uint32_t debugFlags = 0;
-    float jitterOffsetX = 0.0f;
-    float jitterOffsetY = 0.0f;
     uint32_t sampleFrame = 0;
-    uint32_t temporalJitter = 0;
-    // Keep the shared push ABI within the descriptor heap's 256-byte limit.
+    // Camera/view parameters live in SceneResourceParameters::view (ViewConstants).
     // Bits 0:15 material bin, 16:20 transmission samples, 21:25 ray depth,
-    // Bit 26 Deferred upscaler guides, bit 27 global view, bit 28 FP16 precision,
-    // bit 29 strictly opaque shadow scene, bit 30 projected decals.
+    // Bit 26 Deferred upscaler guides, bit 27 reserved, bit 28 FP16 precision,
+    // bit 29 strictly opaque shadow scene, bit 30 projected decals,
+    // bit 31 independent view clouds.
     uint32_t deferredSettings = (2u << 16u) | (8u << 21u);
     // Frame-level demand collection; sampling LOD metadata remains valid when disabled.
     uint32_t textureFeedbackEnabled = 0;
@@ -823,10 +810,10 @@ static_assert(sizeof(ScenePathTraceCacheParams) == 80);
 static_assert(offsetof(ScenePathTraceCacheParams, height) == 64);
 static_assert(offsetof(ScenePathTraceCacheParams, sharcMinRoughness) == 72);
 static_assert(offsetof(ScenePathTraceCacheParams, sharcLobeMask) == 76);
-static_assert(sizeof(ScenePathTracePush) == 256);
-static_assert(offsetof(ScenePathTracePush, debugView) == 224);
-static_assert(offsetof(ScenePathTracePush, deferredSettings) == 248);
-static_assert(offsetof(ScenePathTracePush, textureFeedbackEnabled) == 252);
+static_assert(sizeof(ScenePathTracePush) == 80);
+static_assert(offsetof(ScenePathTracePush, debugView) == 60);
+static_assert(offsetof(ScenePathTracePush, deferredSettings) == 72);
+static_assert(offsetof(ScenePathTracePush, textureFeedbackEnabled) == 76);
 
 struct SceneRTXDIPush {
     float eye[4] = {};

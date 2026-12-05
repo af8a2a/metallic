@@ -38,20 +38,22 @@ void fiberGuideProbeMain(uint3 id : SV_DispatchThreadID)
     hit.bitangent = float3(0, 0, 1);
     hit.position = float3(0, 2, 0);
     hit.t = 2.0;
-    ScenePathTracePush push = (ScenePathTracePush)0;
-    push.center = float4(0, 1, 0, 0);
+    ScenePathTracePush push = {};
     push.width = 8u;
     push.height = 1u;
     // Surface indices in the alternating inputs are in range, while this Fiber
     // probe intentionally supplies no Surface textures or feedback resources.
     push.materialTextureCount = 1u;
-    push.clipOrtho = float4(0.001, 10, 1, 1);
+    ViewConstants view = {};
+    view.current.center = float4(0, 1, 0, 0);
+    view.current.viewport = float4(8.0, 8.0, 1.0, 0.0);
+    view.current.clipOrtho = float4(0.001, 10, 1, 1);
     Ray ray;
     ray.origin = float3(0);
     ray.direction = float3(0, 1, 0);
     uint standardSeed = 97u;
     let standard = evaluateStandardDlssRrGuidesAtHit(ray, (RayCone)0,
-        float2(0.5), push, standardSeed, hit);
+        float2(0.5), push, view, standardSeed, hit);
     uint seed = 97u;
     let summary = evaluateSceneSurfaceGuides(hit, push,
         (RayCone)0, float3(0, 1, 0), seed);

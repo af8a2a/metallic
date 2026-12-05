@@ -207,7 +207,7 @@ public bool traceShadow(float3 origin, float3 direction, float maxDistance, Scen
 #endif
 }
 
-public bool traceClosestImpl(Ray ray, ScenePathTracePush push, bool classifyShadow,
+public bool traceClosestImpl(Ray ray, float tMin, float tMax, ScenePathTracePush push, bool classifyShadow,
     out bool opaqueShadow, out HitInfo hit)
 {
     opaqueShadow = false;
@@ -215,15 +215,21 @@ public bool traceClosestImpl(Ray ray, ScenePathTracePush push, bool classifyShad
     hit = (HitInfo)0;
     return false;
 #else
-    return traceStreamClosest(ray, max(push.clipOrtho.x, 0.0001), max(push.clipOrtho.y, 0.001),
+    return traceStreamClosest(ray, max(tMin, 0.0001), max(tMax, 0.001),
         push, hit, opaqueShadow, classifyShadow);
 #endif
 }
 
-public bool traceClosest(Ray ray, ScenePathTracePush push, out HitInfo hit)
+public bool traceClosest(Ray ray, float tMin, float tMax, ScenePathTracePush push, out HitInfo hit)
 {
     bool unusedOpaqueShadow;
-    return traceClosestImpl(ray, push, false, unusedOpaqueShadow, hit);
+    return traceClosestImpl(ray, tMin, tMax, push, false, unusedOpaqueShadow, hit);
+}
+
+public bool traceClosest(Ray ray, ScenePathTracePush push, out HitInfo hit)
+{
+    ViewCameraConstants camera = sceneView().current;
+    return traceClosest(ray, camera.clipOrtho.x, camera.clipOrtho.y, push, hit);
 }
 
 public bool traceClosestWithRawHit(Ray ray, ScenePathTracePush push, out HitInfo hit, out StreamRawHit rawHit)
@@ -234,16 +240,23 @@ public bool traceClosestWithRawHit(Ray ray, ScenePathTracePush push, out HitInfo
     rawHit = (StreamRawHit)0;
     return false;
 #else
-    return traceStreamClosest(ray, max(push.clipOrtho.x, 0.0001), max(push.clipOrtho.y, 0.001),
+    ViewCameraConstants camera = sceneView().current;
+    return traceStreamClosest(ray, max(camera.clipOrtho.x, 0.0001), max(camera.clipOrtho.y, 0.001),
         push, hit, unusedOpaqueShadow, false, false, rawHit);
 #endif
 }
 
-public bool traceClosestShadow(Ray ray, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)
+public bool traceClosestShadow(Ray ray, float tMin, float tMax, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)
 {
     // Ordered traversal is essential for nested media and transparent layers.
     // Opaque hits provide only t/materialIndex; transparent hits provide the
     // position, geometric normal, UV and facing needed by shadow transport.
-    return traceClosestImpl(ray, push, true, opaqueShadow, hit);
+    return traceClosestImpl(ray, tMin, tMax, push, true, opaqueShadow, hit);
+}
+
+public bool traceClosestShadow(Ray ray, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)
+{
+    ViewCameraConstants camera = sceneView().current;
+    return traceClosestShadow(ray, camera.clipOrtho.x, camera.clipOrtho.y, push, opaqueShadow, hit);
 }
 } // namespace Metallic.ScenePathTracing

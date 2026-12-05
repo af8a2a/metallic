@@ -132,46 +132,6 @@ public RayCone primaryRayConeFromPixel(float2 pixel, ViewCameraConstants camera)
     return makeRayCone(cone.x, cone.y);
 }
 
-public ViewCameraConstants viewCameraFromPush(ScenePathTracePush push)
-{
-    ViewCameraConstants camera;
-    camera.eye = push.eye;
-    camera.center = push.center;
-    camera.upProjection = push.upProjection;
-    camera.viewport = float4(push.viewport.x, float(max(push.width, 1u)), float(max(push.height, 1u)), push.viewport.w);
-    camera.clipOrtho = push.clipOrtho;
-    return camera;
-}
-
-public ViewConstants viewConstantsFromPush(ScenePathTracePush push)
-{
-    ViewConstants view = {};
-    view.current = viewCameraFromPush(push);
-    view.previous.eye = push.previousEye;
-    view.previous.center = push.previousCenter;
-    view.previous.upProjection = push.previousUpProjection;
-    view.previous.viewport = push.previousViewport;
-    view.previous.clipOrtho = push.previousClipOrtho;
-    view.jitter = float4(push.jitterOffsetX, push.jitterOffsetY, 0.0, 0.0);
-    view.frame = uint4(0u, push.previousCameraValid, push.temporalJitter, 0u);
-    return view;
-}
-
-public float3 rayDirectionFromPixel(float2 pixel, ScenePathTracePush push)
-{
-    return rayDirectionFromPixel(pixel, viewCameraFromPush(push));
-}
-
-public float3 rayOriginFromPixel(float2 pixel, ScenePathTracePush push)
-{
-    return rayOriginFromPixel(pixel, viewCameraFromPush(push));
-}
-
-public RayCone primaryRayConeFromPixel(float2 pixel, ScenePathTracePush push)
-{
-    return primaryRayConeFromPixel(pixel, viewCameraFromPush(push));
-}
-
 public float3 offsetRay(float3 position, float3 normal)
 {
     return position + normal * 0.001;
@@ -284,26 +244,6 @@ public float2 skyMotionVectorToPrevious(float3 direction, float2 currentPixelCen
         view.previous.eye.xyz + direction * max(view.previous.clipOrtho.y, 1.0),
         currentPixelCenter,
         view);
-}
-
-public float cameraLinearDepth(float3 worldPosition, ScenePathTracePush push)
-{
-    return cameraLinearDepth(worldPosition, viewCameraFromPush(push));
-}
-
-public float cameraHardwareDepth(float linearDepth, ScenePathTracePush push)
-{
-    return cameraHardwareDepth(linearDepth, viewCameraFromPush(push));
-}
-
-public float2 motionVectorToPrevious(float3 worldPosition, float2 currentPixelCenter, ScenePathTracePush push)
-{
-    return motionVectorToPrevious(worldPosition, currentPixelCenter, viewConstantsFromPush(push));
-}
-
-public float2 skyMotionVectorToPrevious(float3 direction, float2 currentPixelCenter, ScenePathTracePush push)
-{
-    return skyMotionVectorToPrevious(direction, currentPixelCenter, viewConstantsFromPush(push));
 }
 
 public void computeTriangleTangentSpace(

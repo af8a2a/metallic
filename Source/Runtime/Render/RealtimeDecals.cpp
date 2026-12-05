@@ -1,6 +1,7 @@
 #include "Runtime/Render/RealtimeDecals.h"
 
-#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 
 #include <algorithm>
 #include <array>
@@ -24,8 +25,9 @@ struct Projection {
     bool orthographic;
 };
 
-Projection projection(const builtin_pass::ScenePathTracePush& camera)
+Projection projection(const ViewConstants& view)
 {
+    const ViewCameraConstants& camera = view.current;
     // Same ray basis as makeCameraRayBasis in VisibilityBufferDeferred.slang.
     const auto normalized = [](float3 v, float3 fallback) {
         const float lengthSquared = dot(v, v);
@@ -41,10 +43,12 @@ Projection projection(const builtin_pass::ScenePathTracePush& camera)
     const float halfHeight = orthographic ? std::max(camera.clipOrtho[2] * 0.5f, 0.0001f)
         : std::tan(std::clamp(camera.viewport[3], 0.017453292f, 3.12413936f) * 0.5f);
     const float nearZ = std::max(camera.clipOrtho[0], 0.0001f);
+    const uint32_t width = static_cast<uint32_t>(std::max(camera.viewport[1], 1.0f));
+    const uint32_t height = static_cast<uint32_t>(std::max(camera.viewport[2], 1.0f));
     // The camera's temporal sample offsets stay within one render pixel.
     return {eye, forward, right, up, halfHeight * std::max(camera.viewport[0], 0.001f), halfHeight,
-        nearZ, std::max(camera.clipOrtho[1], nearZ + 0.0001f), camera.temporalJitter ? 1.0f : 0.0f,
-        camera.width, camera.height, orthographic};
+        nearZ, std::max(camera.clipOrtho[1], nearZ + 0.0001f), view.frame[2] != 0u ? 1.0f : 0.0f,
+        width, height, orthographic};
 }
 
 std::optional<TileRect> projectedTiles(const float4x4& worldFromDecal, const Projection& view)
@@ -122,7 +126,7 @@ DeferredDecalMaterial packMaterial(const scene::RenderDecal& decal, const SceneP
 } // namespace
 
 RealtimeDecalView buildRealtimeDecalView(std::span<const scene::RenderDecal> decals,
-    const builtin_pass::ScenePathTracePush& camera, const ScenePathTraceResources& resources, bool fullScan)
+    const ViewConstants& camera, const ScenePathTraceResources& resources, bool fullScan)
 {
     struct Candidate {
         const scene::RenderDecal* decal;
@@ -158,8 +162,8 @@ RealtimeDecalView buildRealtimeDecalView(std::span<const scene::RenderDecal> dec
     // A single typed shader buffer must fit Vulkan's portable 128 MiB
     // storage-buffer range. Dense views can evaluate the same ordered records.
     if (entries * sizeof(uint32_t) > 128ull * 1024 * 1024) { return result; }
-    result.tilesX = (camera.width + kDeferredDecalTileSize - 1) / kDeferredDecalTileSize;
-    const auto tilesY = (camera.height + kDeferredDecalTileSize - 1) / kDeferredDecalTileSize;
+    result.tilesX = (view.width + kDeferredDecalTileSize - 1) / kDeferredDecalTileSize;
+    const auto tilesY = (view.height + kDeferredDecalTileSize - 1) / kDeferredDecalTileSize;
     result.tileRanges.resize(size_t(result.tilesX) * tilesY);
     const auto visitTiles = [&](const TileRect& rect, auto visit) {
         for (uint32_t y = rect.y0; y <= rect.y1; ++y) {

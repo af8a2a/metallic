@@ -559,9 +559,9 @@ public:
 
     void describeSceneView(const RenderGraphExecutionContext& context, MeshletStreamFrameDesc& view) const override
     {
-        ScenePathTracePush push{};
-        buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(), {}, false, push);
-        describeStreamRayView(push, context.displayHeight(), context.properties(), view);
+        const ViewCameraConstants camera = buildCameraConstants(
+            context.width(), context.height(), context.properties(), sceneResources_.bounds());
+        describeStreamRayView(camera, context.width(), context.height(), context.displayHeight(), context.properties(), view);
     }
 
     RenderGraphSceneDependency sceneDependency() const override
@@ -2009,18 +2009,14 @@ public:
                 if (const auto upstreamObserver = context.inputObserver("rasterInfo")) {
                     observer = *upstreamObserver;
                 } else {
-                    ScenePathTracePush observerPush{};
-                    const auto& snap = environmentSubsystem->snapshot();
-                    buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(),
-                        snap.settings, snap.mapAvailable, observerPush);
-                    observer = {observerPush.eye[0], observerPush.eye[1], observerPush.eye[2]};
+                    const ViewCameraConstants camera = buildCameraConstants(
+                        context.width(), context.height(), context.properties(), sceneResources_.bounds());
+                    observer = {camera.eye[0], camera.eye[1], camera.eye[2]};
                 }
             } else {
-                ScenePathTracePush observerPush{};
-                const auto& snap = environmentSubsystem->snapshot();
-                buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(),
-                    snap.settings, snap.mapAvailable, observerPush);
-                observer = {observerPush.eye[0], observerPush.eye[1], observerPush.eye[2]};
+                const ViewCameraConstants camera = buildCameraConstants(
+                    context.width(), context.height(), context.properties(), sceneResources_.bounds());
+                observer = {camera.eye[0], camera.eye[1], camera.eye[2]};
             }
         }
         auto declared = environmentSubsystem->declareEnvironmentRequest(
@@ -2294,10 +2290,22 @@ public:
             context.width(),
             context.height(),
             context.properties(),
-            sceneResources_.bounds(),
             environment.settings,
             environment.mapAvailable,
             push);
+        ViewConstants viewConstants{};
+        viewConstants.current = buildCameraConstants(
+            context.width(),
+            context.height(),
+            context.properties(),
+            sceneResources_.bounds());
+        const float outputW = static_cast<float>(std::max(push.width, 1u));
+        const float outputH = static_cast<float>(std::max(push.height, 1u));
+        viewConstants.outputSize[0] = outputW;
+        viewConstants.outputSize[1] = outputH;
+        viewConstants.outputSize[2] = 1.0f / outputW;
+        viewConstants.outputSize[3] = 1.0f / outputH;
+        viewConstants.frame[0] = static_cast<uint32_t>(context.frameIndex());
         if (realtime_) {
             push.samples = uintProperty(context.properties(), "samples", kDefaultRealtimeEnvironmentSamples,
                 1, kMaxRealtimeEnvironmentSamples);
@@ -2376,14 +2384,14 @@ public:
             if (!deferredViews->validFor(gpuScene->drawSet().generation, gpuScene->drawSet().revision)) {
                 return makeError(Error::InvalidArgument);
             }
-            std::memcpy(push.eye, info.eye, sizeof(info.eye));
-            std::memcpy(push.center, info.center, sizeof(info.center));
-            std::memcpy(push.upProjection, info.upProjection, sizeof(info.upProjection));
-            std::memcpy(push.viewport, info.viewport, sizeof(info.viewport));
-            std::memcpy(push.clipOrtho, info.clipOrtho, sizeof(info.clipOrtho));
+            std::memcpy(viewConstants.current.eye, info.eye, sizeof(info.eye));
+            std::memcpy(viewConstants.current.center, info.center, sizeof(info.center));
+            std::memcpy(viewConstants.current.upProjection, info.upProjection, sizeof(info.upProjection));
+            std::memcpy(viewConstants.current.viewport, info.viewport, sizeof(info.viewport));
+            std::memcpy(viewConstants.current.clipOrtho, info.clipOrtho, sizeof(info.clipOrtho));
             // Jitter is metadata, not part of the unjittered camera history.
-            push.eye[3] = 0.0f;
-            push.center[3] = 0.0f;
+            viewConstants.current.eye[3] = 0.0f;
+            viewConstants.current.center[3] = 0.0f;
             push.deferredSettings = 0;
             if (visibilityDeferred_ && boolProperty(context.properties(), "halfPrecision", true)) {
                 push.deferredSettings |= kScenePathTraceUseFP16Precision;
@@ -2398,52 +2406,50 @@ public:
         if (context.properties().contains("diagnosticSampleFrame")) {
             push.sampleFrame = uintProperty(context.properties(), "diagnosticSampleFrame", 0u, 0u, UINT32_MAX);
         }
-        push.temporalJitter = exportGuides ? 1u : 0u;
+        viewConstants.frame[2] = exportGuides ? 1u : 0u;
         if (exportGuides) {
             const std::array<float, 2> jitter = dlssTemporalJitter(context.frameIndex());
-            push.jitterOffsetX = jitter[0];
-            push.jitterOffsetY = jitter[1];
+            viewConstants.jitter[0] = jitter[0];
+            viewConstants.jitter[1] = jitter[1];
         }
         if (visibilityDeferred_) {
-            push.temporalJitter = info.temporalJitter;
-            push.jitterOffsetX = info.jitter[0];
-            push.jitterOffsetY = info.jitter[1];
+            viewConstants.frame[2] = info.temporalJitter;
+            viewConstants.jitter[0] = info.jitter[0];
+            viewConstants.jitter[1] = info.jitter[1];
         }
         if (const auto* view = context.viewConstants()) {
-            applyViewCamera(view->current, push);
-            push.temporalJitter = view->frame[2];
-            push.jitterOffsetX = view->jitter[0];
-            push.jitterOffsetY = view->jitter[1];
+            viewConstants.current = view->current;
+            viewConstants.frame[2] = view->frame[2];
+            viewConstants.jitter[0] = view->jitter[0];
+            viewConstants.jitter[1] = view->jitter[1];
         }
         if (diagnosticUsesVisibilityStream()) {
-            std::memcpy(push.eye, diagnosticInfo.eye, sizeof(push.eye));
-            std::memcpy(push.center, diagnosticInfo.center, sizeof(push.center));
-            std::memcpy(push.upProjection, diagnosticInfo.upProjection, sizeof(push.upProjection));
-            std::memcpy(push.viewport, diagnosticInfo.viewport, sizeof(push.viewport));
-            std::memcpy(push.clipOrtho, diagnosticInfo.clipOrtho, sizeof(push.clipOrtho));
-            push.eye[3] = push.center[3] = 0.0f;
-            push.temporalJitter = diagnosticInfo.temporalJitter;
-            push.jitterOffsetX = diagnosticInfo.jitter[0];
-            push.jitterOffsetY = diagnosticInfo.jitter[1];
+            std::memcpy(viewConstants.current.eye, diagnosticInfo.eye, sizeof(viewConstants.current.eye));
+            std::memcpy(viewConstants.current.center, diagnosticInfo.center, sizeof(viewConstants.current.center));
+            std::memcpy(viewConstants.current.upProjection, diagnosticInfo.upProjection, sizeof(viewConstants.current.upProjection));
+            std::memcpy(viewConstants.current.viewport, diagnosticInfo.viewport, sizeof(viewConstants.current.viewport));
+            std::memcpy(viewConstants.current.clipOrtho, diagnosticInfo.clipOrtho, sizeof(viewConstants.current.clipOrtho));
+            viewConstants.current.eye[3] = viewConstants.current.center[3] = 0.0f;
+            viewConstants.frame[2] = diagnosticInfo.temporalJitter;
+            viewConstants.jitter[0] = diagnosticInfo.jitter[0];
+            viewConstants.jitter[1] = diagnosticInfo.jitter[1];
         }
         if (realtime_ && !visibilityDeferred_) {
             profile.next("Build ray-query light grid");
-            auto grid = buildRayQueryLightGrid(context, *lightScene, resolvedLighting, push);
+            auto grid = buildRayQueryLightGrid(context, *lightScene, resolvedLighting, viewConstants, push.width, push.height);
             if (!grid) { return makeError(grid.error()); }
             lightGrid = *grid;
         }
-        const ScenePathTraceCameraSnapshot currentCamera = cameraSnapshotFromPush(push);
+        const ScenePathTraceCameraSnapshot currentCamera = cameraSnapshotFromView(viewConstants.current);
         const bool previousCameraValid =
             hasPreviousCamera_ &&
             previousCameraWidth_ == context.width() &&
             previousCameraHeight_ == context.height();
-        applyPreviousCameraSnapshot(previousCameraValid ? previousCamera_ : currentCamera, push);
-        push.previousCameraValid = previousCameraValid ? 1u : 0u;
+        applyCameraSnapshot(previousCameraValid ? previousCamera_ : currentCamera, viewConstants.previous);
+        viewConstants.frame[1] = previousCameraValid ? 1u : 0u;
         if (const auto* view = context.viewConstants()) {
-            ScenePathTraceCameraSnapshot previous;
-            applyViewCamera(view->previous, previous);
-            applyPreviousCameraSnapshot(previous, push);
-            push.previousCameraValid = view->frame[1];
+            viewConstants.previous = view->previous;
+            viewConstants.frame[1] = view->frame[1];
         }
 
         TextureView* historyCurrentView = color.view();
@@ -2529,7 +2535,7 @@ public:
                 .textureViews = {environmentImportancePdfViews, static_cast<uint32_t>(std::size(environmentImportancePdfViews))},
             },
         };
-        auto viewBuffer = resolveViewBuffer(context, push);
+        auto viewBuffer = resolveViewBuffer(context, viewConstants, push.width, push.height);
         if (!viewBuffer) {
             return makeError(viewBuffer.error());
         }
@@ -2732,7 +2738,7 @@ public:
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .sampler = &materialSampler_});
             {
                 CPUProfileScope decalProfile(profiler, "Prepare decal tiles");
-                result = prepareDecals(*lightScene, push, boolProperty(context.properties(), "decalFullScan", false), profiler);
+                result = prepareDecals(*lightScene, viewConstants, push.width, push.height, boolProperty(context.properties(), "decalFullScan", false), profiler);
                 if (!result) { return result; }
             }
             if (decalBuffers_[0]) {
@@ -2846,6 +2852,7 @@ public:
             result = executeSharcFrame(
                 context,
                 push,
+                viewConstants,
                 bindings,
                 *renderProgram,
                 programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)]);
@@ -3163,13 +3170,13 @@ public:
                 decalBuffers_[0] == nullptr &&
                 lightGrid != nullptr && lightGrid->params.counts[3] == 0u &&
                 virtualShadowsBound && legacyShadowParametersZero &&
-                push.upProjection[3] <= 0.5f &&
+                viewConstants.current.upProjection[3] <= 0.5f &&
                 environment.atmosphereParametersBuffer != nullptr &&
                 environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
                 cameraAerial != nullptr && cameraAerialVolumeView != nullptr &&
                 (!compiledTerrainVirtualTexture_ || (terrainVT != nullptr && (terrainVT->initialized || terrainUpdate.has_value())))) {
                 const auto worldEnv = resolveWorldEnvironment(lightScene, context.world());
-                const std::array<double, 3> observer{push.eye[0], push.eye[1], push.eye[2]};
+                const std::array<double, 3> observer{viewConstants.current.eye[0], viewConstants.current.eye[1], viewConstants.current.eye[2]};
                 const GPUAtmosphereParameters atmos = buildGPUAtmosphereParameters(worldEnv, observer);
                 useFastPath = deferredAtmosphereFastPathCoversScene(atmos, sceneResources_.bounds(),
                     environment.cloudShadowView != nullptr);
@@ -3497,20 +3504,20 @@ private:
         return cache;
     }
 
-    Result<> prepareDecals(const scene::Scene& scene, const ScenePathTracePush& push, bool fullScan,
-        CPUProfileRecorder* profiler)
+    Result<> prepareDecals(const scene::Scene& scene, const ViewConstants& viewConstants, uint32_t width, uint32_t height,
+        bool fullScan, CPUProfileRecorder* profiler)
     {
         if (scene.decals().empty()) {
             decalViewKey_.reset();
             decalBuffers_ = {};
             return {};
         }
-        const DecalViewKey key{cameraSnapshotFromPush(push), scene.resourceIdentity(), scene.decalRevision(),
-            sceneResources_.revision(), push.width, push.height, push.temporalJitter != 0, fullScan};
+        const DecalViewKey key{cameraSnapshotFromView(viewConstants.current), scene.resourceIdentity(), scene.decalRevision(),
+            sceneResources_.revision(), width, height, viewConstants.frame[2] != 0u, fullScan};
         if (decalViewKey_ == key) { return {}; }
 
         CPUProfileScope buildProfile(profiler, "Build decal candidates");
-        const auto view = buildRealtimeDecalView(scene.decals(), push, sceneResources_, fullScan);
+        const auto view = buildRealtimeDecalView(scene.decals(), viewConstants, sceneResources_, fullScan);
         buildProfile.end();
         std::vector<uint32_t> receiverMasks;
         if (!view.records.empty() && std::ranges::any_of(scene.materials(),
@@ -3544,25 +3551,27 @@ private:
     }
 
     Result<const ClusterLightGridSnapshot*> buildRayQueryLightGrid(RenderGraphExecutionContext& context,
-        const scene::Scene& scene, const scene::LightingSettings& lighting, const ScenePathTracePush& push)
+        const scene::Scene& scene, const scene::LightingSettings& lighting, const ViewConstants& viewConstants,
+        uint32_t width, uint32_t height)
     {
         const auto rectLights = buildRectLightRecords(lighting.rectLights);
         if (!rectLights) { return makeError(rectLights.error()); }
         // This pass owns its camera and source. Its view has no geometry DrawSet.
         rayLightScene_.syncLights(scene.lights(), lighting.lights);
         if (!rayLightView_.valid()) { rayLightView_ = rayLightScene_.createView(); }
+        const ViewCameraConstants& cam = viewConstants.current;
         const ClusterLightGridDesc desc{
-            .width = push.width,
-            .height = push.height,
-            .eye = {push.eye[0], push.eye[1], push.eye[2]},
-            .center = {push.center[0], push.center[1], push.center[2]},
-            .up = {push.upProjection[0], push.upProjection[1], push.upProjection[2]},
-            .aspect = push.viewport[0],
-            .fovRadians = push.viewport[3],
-            .zNear = push.clipOrtho[0],
-            .zFar = push.clipOrtho[1],
-            .orthoHeight = push.upProjection[3] > 0.5f ? push.clipOrtho[2] : 0.0f,
-            .jitterGuardPixels = push.temporalJitter != 0 ? 1.0f : 0.0f,
+            .width = width,
+            .height = height,
+            .eye = {cam.eye[0], cam.eye[1], cam.eye[2]},
+            .center = {cam.center[0], cam.center[1], cam.center[2]},
+            .up = {cam.upProjection[0], cam.upProjection[1], cam.upProjection[2]},
+            .aspect = cam.viewport[0],
+            .fovRadians = cam.viewport[3],
+            .zNear = cam.clipOrtho[0],
+            .zFar = cam.clipOrtho[1],
+            .orthoHeight = cam.upProjection[3] > 0.5f ? cam.clipOrtho[2] : 0.0f,
+            .jitterGuardPixels = viewConstants.frame[2] != 0u ? 1.0f : 0.0f,
         };
         const float guardX = 1.0f + 2.0f * desc.jitterGuardPixels / desc.width;
         const float guardY = 1.0f + 2.0f * desc.jitterGuardPixels / desc.height;
@@ -4462,6 +4471,7 @@ private:
     Result<> executeSharcFrame(
         RenderGraphExecutionContext& context,
         ScenePathTracePush& push,
+        const ViewConstants& viewConstants,
         const std::vector<ComputeDispatchBinding>& baseBindings,
         ComputeKernel& queryProgram,
         ComputeKernel& updateProgram)
@@ -4493,8 +4503,8 @@ private:
         CommandBuffer& commandBuffer = context.commandBuffer();
 
         ScenePathTraceCacheParams params;
-        copyFloat4(push.eye, params.sharcCameraPosition);
-        copyFloat4(push.previousEye, params.sharcCameraPositionPrev);
+        copyFloat4(viewConstants.current.eye, params.sharcCameraPosition);
+        copyFloat4(viewConstants.previous.eye, params.sharcCameraPositionPrev);
         params.sharcEntriesNum = sharcEntryCount_;
         params.frameIndex = push.sampleFrame;
         params.cacheMode = kScenePathTraceCacheModeSharc;
@@ -4554,8 +4564,8 @@ private:
         const uint32_t updateHeight = (push.height + stride - 1u) / stride;
         // SHaRC resolve: combine per-frame accumulation with previous data.
         SceneSharcMaintenancePush resolvePush{};
-        copyFloat4(push.eye, resolvePush.cameraPosition);
-        copyFloat4(push.previousEye, resolvePush.cameraPositionPrev);
+        copyFloat4(viewConstants.current.eye, resolvePush.cameraPosition);
+        copyFloat4(viewConstants.previous.eye, resolvePush.cameraPositionPrev);
         resolvePush.sceneScale = params.sharcSceneScale;
         resolvePush.entriesNum = sharcEntryCount_;
         resolvePush.accumulationFrameNum = params.sharcAccumulationFrameNum;
@@ -5005,38 +5015,35 @@ private:
         std::copy(source, source + 4, target);
     }
 
-    static ScenePathTraceCameraSnapshot cameraSnapshotFromPush(const ScenePathTracePush& push)
+    static ScenePathTraceCameraSnapshot cameraSnapshotFromView(const ViewCameraConstants& camera)
     {
         ScenePathTraceCameraSnapshot snapshot;
-        copyFloat4(push.eye, snapshot.eye);
-        copyFloat4(push.center, snapshot.center);
-        copyFloat4(push.upProjection, snapshot.upProjection);
-        copyFloat4(push.viewport, snapshot.viewport);
-        copyFloat4(push.clipOrtho, snapshot.clipOrtho);
+        copyFloat4(camera.eye, snapshot.eye);
+        copyFloat4(camera.center, snapshot.center);
+        copyFloat4(camera.upProjection, snapshot.upProjection);
+        copyFloat4(camera.viewport, snapshot.viewport);
+        copyFloat4(camera.clipOrtho, snapshot.clipOrtho);
         return snapshot;
     }
 
-    static void applyPreviousCameraSnapshot(
+    static void applyCameraSnapshot(
         const ScenePathTraceCameraSnapshot& snapshot,
-        ScenePathTracePush& push)
+        ViewCameraConstants& camera)
     {
-        copyFloat4(snapshot.eye, push.previousEye);
-        copyFloat4(snapshot.center, push.previousCenter);
-        copyFloat4(snapshot.upProjection, push.previousUpProjection);
-        copyFloat4(snapshot.viewport, push.previousViewport);
-        copyFloat4(snapshot.clipOrtho, push.previousClipOrtho);
+        copyFloat4(snapshot.eye, camera.eye);
+        copyFloat4(snapshot.center, camera.center);
+        copyFloat4(snapshot.upProjection, camera.upProjection);
+        copyFloat4(snapshot.viewport, camera.viewport);
+        copyFloat4(snapshot.clipOrtho, camera.clipOrtho);
     }
 
-    static void buildPush(
+    static ViewCameraConstants buildCameraConstants(
         uint32_t width,
         uint32_t height,
         const RenderGraphProperties& properties,
-        const scene::Bounds& drawBounds,
-        const EnvironmentSettings& environment,
-        bool environmentMapAvailable,
-        ScenePathTracePush& outPush)
+        const scene::Bounds& drawBounds)
     {
-        outPush = ScenePathTracePush{};
+        ViewCameraConstants camera{};
         const float3 center = drawBounds.center();
         const float3 halfExtent = (drawBounds.max - drawBounds.min) * 0.5f;
         const float radius = std::max(drawBounds.radius(), 0.01f);
@@ -5068,17 +5075,30 @@ private:
             cameraFloat(cameraProperties, "orthoHeight", defaultOrthoHeight),
             0.0001f);
 
-        writeParamVec3(eye, outPush.eye, 0.0f);
-        writeParamVec3(target, outPush.center, 0.0f);
-        writeParamVec3(up, outPush.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
-        outPush.viewport[0] = aspect;
-        outPush.viewport[1] = static_cast<float>(width);
-        outPush.viewport[2] = static_cast<float>(height);
-        outPush.viewport[3] = fovRadians;
-        outPush.clipOrtho[0] = zNear;
-        outPush.clipOrtho[1] = zFar;
-        outPush.clipOrtho[2] = orthoHeight;
-        outPush.clipOrtho[3] = 1.0f;
+        writeParamVec3(eye, camera.eye, 0.0f);
+        writeParamVec3(target, camera.center, 0.0f);
+        writeParamVec3(up, camera.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
+        camera.viewport[0] = aspect;
+        camera.viewport[1] = static_cast<float>(width);
+        camera.viewport[2] = static_cast<float>(height);
+        camera.viewport[3] = fovRadians;
+        camera.clipOrtho[0] = zNear;
+        camera.clipOrtho[1] = zFar;
+        camera.clipOrtho[2] = orthoHeight;
+        camera.clipOrtho[3] = 1.0f;
+        return camera;
+    }
+
+    static void buildPush(
+        uint32_t width,
+        uint32_t height,
+        const RenderGraphProperties& properties,
+        const EnvironmentSettings& environment,
+        bool environmentMapAvailable,
+        ScenePathTracePush& outPush)
+    {
+        outPush = ScenePathTracePush{};
+        constexpr float kPi = 3.14159265358979323846f;
         outPush.width = width;
         outPush.height = height;
         outPush.maxDepth = uintProperty(properties, "maxDepth", kDefaultPathTraceMaxDepth, 1, kMaxPathTraceMaxDepth);
@@ -5233,41 +5253,20 @@ private:
     bool compiledExportLumenPreviousPosition_ = false;
     bool compiledExportLumenSpecular_ = false;
     bool compiledExportLumenDiffuseAlbedo_ = false;
-    Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ScenePathTracePush& push)
+    Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
+        uint32_t width, uint32_t height)
     {
         if (!diagnosticUsesVisibilityStream() &&
             context.viewConstants() != nullptr &&
             context.viewConstantsBuffer() != nullptr &&
             context.viewConstantsBuffer()->desc().size >= sizeof(ViewConstants) &&
-            static_cast<uint32_t>(context.viewConstants()->current.viewport[1]) == push.width &&
-            static_cast<uint32_t>(context.viewConstants()->current.viewport[2]) == push.height) {
+            static_cast<uint32_t>(context.viewConstants()->current.viewport[1]) == width &&
+            static_cast<uint32_t>(context.viewConstants()->current.viewport[2]) == height) {
             return context.viewConstantsBuffer();
         }
         if (device_ == nullptr) {
             return makeError(Error::InvalidArgument);
         }
-        ViewConstants view{};
-        copyFloat4(push.eye, view.current.eye);
-        copyFloat4(push.center, view.current.center);
-        copyFloat4(push.upProjection, view.current.upProjection);
-        copyFloat4(push.viewport, view.current.viewport);
-        copyFloat4(push.clipOrtho, view.current.clipOrtho);
-        copyFloat4(push.previousEye, view.previous.eye);
-        copyFloat4(push.previousCenter, view.previous.center);
-        copyFloat4(push.previousUpProjection, view.previous.upProjection);
-        copyFloat4(push.previousViewport, view.previous.viewport);
-        copyFloat4(push.previousClipOrtho, view.previous.clipOrtho);
-        view.jitter[0] = push.jitterOffsetX;
-        view.jitter[1] = push.jitterOffsetY;
-        view.frame[0] = static_cast<uint32_t>(context.frameIndex());
-        view.frame[1] = push.previousCameraValid;
-        view.frame[2] = push.temporalJitter;
-        const float w = static_cast<float>(std::max(push.width, 1u));
-        const float h = static_cast<float>(std::max(push.height, 1u));
-        view.outputSize[0] = w;
-        view.outputSize[1] = h;
-        view.outputSize[2] = 1.0f / w;
-        view.outputSize[3] = 1.0f / h;
 
         const BufferDesc viewDesc{
             .size = sizeof(ViewConstants),

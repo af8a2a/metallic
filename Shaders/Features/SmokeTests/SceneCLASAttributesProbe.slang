@@ -41,10 +41,9 @@ void sceneCLASAttributesProbeMain(uint3 id : SV_DispatchThreadID)
         ray.origin.y = 20.0;
     }
     ScenePathTracePush push = {};
-    push.clipOrtho = float4(0.001, 100.0, 0.0, 1.0);
     push.bitangentFlip = 1.0;
     HitInfo hit;
-    bool found = traceClosest(ray, push, hit);
+    bool found = traceClosest(ray, 0.001, 100.0, push, hit);
     uint base = id.x * 6u;
     gProbeOutput[base + 0u] = float4(hit.position, hit.t);
     gProbeOutput[base + 1u] = float4(hit.normal, hit.frontFace ? 1.0 : 0.0);

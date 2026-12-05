@@ -33,11 +33,6 @@ public DLSSRRGuideData makeDefaultDlssRrGuideData(ViewCameraConstants camera)
     return data;
 }
 
-public DLSSRRGuideData makeDefaultDlssRrGuideData(ScenePathTracePush push)
-{
-    return makeDefaultDlssRrGuideData(viewCameraFromPush(push));
-}
-
 #if !SHARC_UPDATE
 // Static guides are consumed before any deep path. Only the first specular
 // endpoint depends on continuation and is stored after it completes.

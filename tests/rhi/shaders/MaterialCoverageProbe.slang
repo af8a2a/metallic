@@ -76,10 +76,10 @@ bool referenceAlphaAccepts(uint instanceIndex, uint clusterId, uint triangle, fl
 // Compare the production specialized shadow hit against the previous full-hit
 // classification contract. Opaque callers consume only t and materialIndex;
 // transparent callers also consume position, geometry normal, UV and front face.
-uint compareShadowHit(Ray ray, ScenePathTracePush push, float expectedDistance)
+uint compareShadowHit(Ray ray, ScenePathTracePush push, float nearDistance, float farDistance, float expectedDistance)
 {
     HitInfo reference;
-    bool referenceFound = traceClosest(ray, push, reference);
+    bool referenceFound = traceClosest(ray, nearDistance, farDistance, push, reference);
     bool referenceOpaque = false;
     if (referenceFound) {
         SceneMaterialData material = loadSceneMaterial(reference.materialIndex);
@@ -87,7 +87,7 @@ uint compareShadowHit(Ray ray, ScenePathTracePush push, float expectedDistance)
     }
     HitInfo actual;
     bool actualOpaque;
-    bool actualFound = traceClosestShadow(ray, push, actualOpaque, actual);
+    bool actualFound = traceClosestShadow(ray, nearDistance, farDistance, push, actualOpaque, actual);
     uint failures = referenceFound != (expectedDistance > 0.0) ? 1u : 0u;
     failures |= actualFound != referenceFound ? 2u : 0u;
     failures |= actualOpaque != referenceOpaque ? 4u : 0u;
@@ -106,10 +106,9 @@ uint compareShadowHit(Ray ray, ScenePathTracePush push, float expectedDistance)
 
 uint compareStrictOpaqueShadow(Ray ray, ScenePathTracePush push, float nearDistance, float farDistance)
 {
-    push.clipOrtho.xy = float2(nearDistance, farDistance);
     HitInfo reference;
     bool opaque;
-    bool found = traceClosestShadow(ray, push, opaque, reference);
+    bool found = traceClosestShadow(ray, nearDistance, farDistance, push, opaque, reference);
     bool blocked = found && reference.t < farDistance;
     // The fixture contains two occluders. An any-hit query need not select the
     // closest one; only its boolean visibility result is part of the contract.
@@ -183,17 +182,14 @@ void materialCoverageProbeMain(uint3 id : SV_DispatchThreadID)
     traversalFailures |= !allOpaque && hardwareCallbacks == 0u ? 32768u : 0u;
     float shadow = traceGeometryShadow(ray.Origin, ray.Direction, 4.0);
     float opacity = evaluateSceneCoverage(0,sceneMaterialCoverageParameters(loadSceneMaterial(0)),uv,push).opacity;
-    push.clipOrtho = float4(0.001, 4.0, 0.0, 0.0);
-    uint failures = traversalFailures | compareShadowHit(surfaceRay, push, t);
+    uint failures = traversalFailures | compareShadowHit(surfaceRay, push, 0.001, 4.0, t);
     Ray backRay; backRay.origin = float3(uv, 4); backRay.direction = float3(0, 0, -1);
-    failures |= compareShadowHit(backRay, push, 1.0);
+    failures |= compareShadowHit(backRay, push, 0.001, 4.0, 1.0);
     Ray missRay = surfaceRay; missRay.origin.x += 2.0;
-    failures |= compareShadowHit(missRay, push, 0.0);
-    push.clipOrtho.y = 1.0;
-    failures |= compareShadowHit(surfaceRay, push, 0.0);
-    push.clipOrtho.y = 4.0;
+    failures |= compareShadowHit(missRay, push, 0.001, 4.0, 0.0);
+    failures |= compareShadowHit(surfaceRay, push, 0.001, 1.0, 0.0);
     surfaceRay.direction *= 2.0;
-    failures |= compareShadowHit(surfaceRay, push, t * 0.5);
+    failures |= compareShadowHit(surfaceRay, push, 0.001, 4.0, t * 0.5);
     if ((push.deferredSettings & kScenePathTraceStrictOpaqueShadows) != 0u) {
         uint strictFailures = 0u;
         surfaceRay.direction = float3(0, 0, 1);

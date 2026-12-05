@@ -1683,9 +1683,9 @@ TEST(ShaderRequests, DeferredRuntimeGuidesKeepPushAndPacketLayout)
 {
     using metallic::render::builtin_pass::ScenePathTracePush;
     using metallic::render::builtin_pass::kScenePathTraceExportUpscalerGuides;
-    static_assert(sizeof(ScenePathTracePush) == 256);
-    static_assert(offsetof(ScenePathTracePush, deferredSettings) == 248);
-    static_assert(offsetof(ScenePathTracePush, textureFeedbackEnabled) == 252);
+    static_assert(sizeof(ScenePathTracePush) == 80);
+    static_assert(offsetof(ScenePathTracePush, deferredSettings) == 72);
+    static_assert(offsetof(ScenePathTracePush, textureFeedbackEnabled) == 76);
     EXPECT_EQ(ScenePathTracePush{}.textureFeedbackEnabled, 0u);
     static_assert(sizeof(metallic::render::SceneResourceParameters) == 416);
     static_assert(kScenePathTraceExportUpscalerGuides == (1u << 26u));
@@ -1762,8 +1762,8 @@ TEST(ShaderRequests, DeferredRuntimeGlobalViewKeepsPushPacketRootAndIndependentF
     using metallic::render::builtin_pass::ScenePathTracePush;
     using metallic::render::builtin_pass::kScenePathTraceExportUpscalerGuides;
     using metallic::render::builtin_pass::kScenePathTraceUseGlobalView;
-    static_assert(sizeof(ScenePathTracePush) == 256);
-    static_assert(offsetof(ScenePathTracePush, deferredSettings) == 248);
+    static_assert(sizeof(ScenePathTracePush) == 80);
+    static_assert(offsetof(ScenePathTracePush, deferredSettings) == 72);
     static_assert(sizeof(metallic::render::SceneResourceParameters) == 416);
     static_assert(sizeof(metallic::render::GPUBufferSpan) == 12);
     static_assert(kScenePathTraceExportUpscalerGuides == (1u << 26u));
@@ -2321,8 +2321,8 @@ TEST(ShaderRequests, DeferredRuntimePrecisionKeepsPushPacketRootAndAllHighFlags)
     using metallic::render::builtin_pass::kScenePathTraceExportUpscalerGuides;
     using metallic::render::builtin_pass::kScenePathTraceUseGlobalView;
     using metallic::render::builtin_pass::kScenePathTraceUseFP16Precision;
-    static_assert(sizeof(ScenePathTracePush) == 256);
-    static_assert(offsetof(ScenePathTracePush, deferredSettings) == 248);
+    static_assert(sizeof(ScenePathTracePush) == 80);
+    static_assert(offsetof(ScenePathTracePush, deferredSettings) == 72);
     static_assert(sizeof(metallic::render::SceneResourceParameters) == 416);
     static_assert(sizeof(metallic::render::GPUBufferSpan) == 12);
     static_assert(kScenePathTraceExportUpscalerGuides == (1u << 26u));

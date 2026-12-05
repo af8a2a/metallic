@@ -52,16 +52,6 @@ public const bool kOpenPBRGuideExportEnabled = false;
 #endif
 public struct ScenePathTracePush
 {
-    public float4 eye;
-    public float4 center;
-    public float4 upProjection;
-    public float4 viewport;
-    public float4 clipOrtho;
-    public float4 previousEye;
-    public float4 previousCenter;
-    public float4 previousUpProjection;
-    public float4 previousViewport;
-    public float4 previousClipOrtho;
     public uint width;
     public uint height;
     public uint maxDepth;
@@ -69,7 +59,6 @@ public struct ScenePathTracePush
     public uint accumulationFrame;
     public uint hasHistory;
     public uint enableAccumulation;
-    public uint previousCameraValid;
     public uint materialTextureCount;
     public float bitangentFlip;
     public float environmentIntensity;
@@ -80,11 +69,8 @@ public struct ScenePathTracePush
     public uint cacheMode;         // METALLIC_CACHE_MODE_*
     public uint debugView;
     public uint debugFlags;
-    public float jitterOffsetX;
-    public float jitterOffsetY;
     public uint sampleFrame;
-    public uint temporalJitter;
-    public uint deferredSettings; // bin0:15, samples16:20, depth21:25, guides26, global view27, FP16 precision28, strict opaque shadows29, decals30, independent view clouds31
+    public uint deferredSettings; // bin0:15, samples16:20, depth21:25, guides26, reserved27, FP16 precision28, strict opaque shadows29, decals30, independent view clouds31
     public uint textureFeedbackEnabled; // host capture decision, then launch-tile sampling
 };
 

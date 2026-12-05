@@ -35,26 +35,38 @@ inline void appendStreamRayBindings(std::vector<ComputeDispatchBinding>& binding
 }
 
 // Streaming selection must use the exact camera that generates primary rays.
-template<typename Push>
-void describeStreamRayView(const Push& push, uint32_t displayHeight,
-    const RenderGraphProperties& properties, MeshletStreamFrameDesc& view)
+inline void describeStreamRayView(const ViewCameraConstants& camera, uint32_t width, uint32_t height,
+    uint32_t displayHeight, const RenderGraphProperties& properties, MeshletStreamFrameDesc& view)
 {
-    view.width = push.width;
-    view.height = push.height;
+    view.width = width;
+    view.height = height;
     // The runtime converts this display-pixel error to render pixels after
     // clamping and applying bias. Keep dynamic-resolution scaling there.
     view.displayHeight = displayHeight;
     view.lodPixelError = properties.value("lodPixelError", 1.5f);
     view.lodBias = properties.value("lodBias", 0.0f);
     applyStreamRayLODSettings(properties, view);
-    view.camera.eye = float3(push.eye[0], push.eye[1], push.eye[2]);
-    view.camera.center = float3(push.center[0], push.center[1], push.center[2]);
-    view.camera.up = float3(push.upProjection[0], push.upProjection[1], push.upProjection[2]);
-    view.camera.fovDegrees = push.viewport[3] * (180.0f / 3.14159265358979323846f);
-    view.camera.znear = push.clipOrtho[0];
-    view.camera.zfar = push.clipOrtho[1];
-    view.camera.orthographic = push.upProjection[3] != 0.0f;
-    view.camera.orthoHeight = push.clipOrtho[2];
+    view.camera.eye = float3(camera.eye[0], camera.eye[1], camera.eye[2]);
+    view.camera.center = float3(camera.center[0], camera.center[1], camera.center[2]);
+    view.camera.up = float3(camera.upProjection[0], camera.upProjection[1], camera.upProjection[2]);
+    view.camera.fovDegrees = camera.viewport[3] * (180.0f / 3.14159265358979323846f);
+    view.camera.znear = camera.clipOrtho[0];
+    view.camera.zfar = camera.clipOrtho[1];
+    view.camera.orthographic = camera.upProjection[3] != 0.0f;
+    view.camera.orthoHeight = camera.clipOrtho[2];
+}
+
+template<typename Push>
+void describeStreamRayView(const Push& push, uint32_t displayHeight,
+    const RenderGraphProperties& properties, MeshletStreamFrameDesc& view)
+{
+    ViewCameraConstants camera{};
+    std::copy_n(push.eye, 4, camera.eye);
+    std::copy_n(push.center, 4, camera.center);
+    std::copy_n(push.upProjection, 4, camera.upProjection);
+    std::copy_n(push.viewport, 4, camera.viewport);
+    std::copy_n(push.clipOrtho, 4, camera.clipOrtho);
+    describeStreamRayView(camera, push.width, push.height, displayHeight, properties, view);
 }
 
 } // namespace metallic::render::builtin_pass

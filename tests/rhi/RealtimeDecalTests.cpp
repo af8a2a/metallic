@@ -1,24 +1,26 @@
 #include "Runtime/Render/RealtimeDecals.h"
-#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 
 #include <gtest/gtest.h>
 
 namespace metallic::tests {
 namespace {
 
-render::builtin_pass::ScenePathTracePush decalCamera(bool orthographic = false)
+render::ViewConstants decalCamera(bool orthographic = false)
 {
-    render::builtin_pass::ScenePathTracePush camera;
-    camera.width = camera.height = 64;
-    camera.center[2] = -1.0f;
-    camera.upProjection[1] = 1.0f;
-    camera.upProjection[3] = orthographic ? 1.0f : 0.0f;
-    camera.viewport[0] = 1.0f;
-    camera.viewport[3] = 1.5707963f;
-    camera.clipOrtho[0] = 0.1f;
-    camera.clipOrtho[1] = 20.0f;
-    camera.clipOrtho[2] = 4.0f;
-    return camera;
+    render::ViewConstants view;
+    view.current.center[2] = -1.0f;
+    view.current.upProjection[1] = 1.0f;
+    view.current.upProjection[3] = orthographic ? 1.0f : 0.0f;
+    view.current.viewport[0] = 1.0f;
+    view.current.viewport[1] = 64.0f;
+    view.current.viewport[2] = 64.0f;
+    view.current.viewport[3] = 1.5707963f;
+    view.current.clipOrtho[0] = 0.1f;
+    view.current.clipOrtho[1] = 20.0f;
+    view.current.clipOrtho[2] = 4.0f;
+    return view;
 }
 
 scene::RenderDecal projector(uint32_t id, int priority, float3 center, float3 size)
@@ -98,7 +100,7 @@ TEST(RealtimeDecals, OrthographicProjectionAccountsForJitterAtATileBoundary)
     ASSERT_EQ(fixed.tileRanges.size(), 16u);
     EXPECT_EQ(fixed.tileRanges[4].count, 0u);
     EXPECT_EQ(fixed.tileRanges[5].count, 1u);
-    camera.temporalJitter = 1;
+    camera.frame[2] = 1u;
     const auto jittered = render::buildRealtimeDecalView(decals, camera, resources);
     ASSERT_EQ(jittered.tileRanges.size(), 16u);
     EXPECT_EQ(jittered.tileRanges[4].count, 1u);
@@ -123,7 +125,7 @@ TEST(RealtimeDecals, PackedAffineRowsRecoverLocalCoordinates)
 TEST(RealtimeDecals, DenseViewFallsBackToOrderedRecordsWithoutTruncation)
 {
     auto camera = decalCamera();
-    camera.width = camera.height = 8192;
+    camera.current.viewport[1] = camera.current.viewport[2] = 8192.0f;
     std::vector<scene::RenderDecal> decals;
     for (uint32_t id = 129; id > 0; --id) {
         decals.push_back(projector(id, 0, float3(0.0f), float3(2.0f)));
