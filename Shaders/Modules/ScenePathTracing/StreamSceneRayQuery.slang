@@ -103,10 +103,20 @@ public bool traceStrictOpaqueShadow(Ray ray, float nearDistance, float farDistan
 }
 #endif
 
+public struct StreamRawHit
+{
+    public uint instanceId;
+    public uint clusterId;
+    public uint primitiveId;
+    public float2 barycentrics;
+    public float t;
+};
+
 public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, ScenePathTracePush push,
-    out HitInfo hit, out bool opaqueShadow, bool classifyShadow, bool occlusionOnly = false)
+    out HitInfo hit, out bool opaqueShadow, bool classifyShadow, bool occlusionOnly, out StreamRawHit rawHit)
 {
     hit = (HitInfo)0;
+    rawHit = (StreamRawHit)0;
     opaqueShadow = false;
     RayDesc desc;
     desc.Origin = ray.origin; desc.Direction = ray.direction;
@@ -149,6 +159,11 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
     bary = query.CommittedTriangleBarycentrics();
     hitT = query.CommittedRayT();
 #endif
+    rawHit.instanceId = instanceIndex;
+    rawHit.clusterId = clusterId;
+    rawHit.primitiveId = triangle;
+    rawHit.barycentrics = bary;
+    rawHit.t = hitT;
     if (classifyShadow) {
         uint materialIndex;
         if (!streamRayMaterialIndex(instanceIndex, materialIndex)) { return false; }
@@ -165,6 +180,13 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
     }
     return streamRaySurface(instanceIndex, clusterId, triangle, bary, ray, hitT,
         push.bitangentFlip, hit, classifyShadow, METALLIC_STREAM_CLAS_CLUSTER_STRIDE, true);
+}
+
+public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, ScenePathTracePush push,
+    out HitInfo hit, out bool opaqueShadow, bool classifyShadow, bool occlusionOnly = false)
+{
+    StreamRawHit unusedRawHit;
+    return traceStreamClosest(ray, nearDistance, farDistance, push, hit, opaqueShadow, classifyShadow, occlusionOnly, unusedRawHit);
 }
 
 public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, ScenePathTracePush push,
@@ -202,6 +224,19 @@ public bool traceClosest(Ray ray, ScenePathTracePush push, out HitInfo hit)
 {
     bool unusedOpaqueShadow;
     return traceClosestImpl(ray, push, false, unusedOpaqueShadow, hit);
+}
+
+public bool traceClosestWithRawHit(Ray ray, ScenePathTracePush push, out HitInfo hit, out StreamRawHit rawHit)
+{
+    bool unusedOpaqueShadow = false;
+#if METALLIC_REALTIME_DEFERRED
+    hit = (HitInfo)0;
+    rawHit = (StreamRawHit)0;
+    return false;
+#else
+    return traceStreamClosest(ray, max(push.clipOrtho.x, 0.0001), max(push.clipOrtho.y, 0.001),
+        push, hit, unusedOpaqueShadow, false, false, rawHit);
+#endif
 }
 
 public bool traceClosestShadow(Ray ray, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)

@@ -1524,18 +1524,26 @@ TEST(ShaderRequests, PrimaryGuideSplitIsOptInAndKeepsSingleSourcePolicy)
     EXPECT_EQ(sizeof(ScenePrimarySplitResourceParameters), 424u);
     EXPECT_EQ(offsetof(ScenePathDiagnosticResourceParameters, pathDiagnostics), 416u);
     EXPECT_EQ(sizeof(ScenePathDiagnosticResourceParameters), 424u);
-    EXPECT_EQ(kOpenPBRPrimaryHitStride, 100u);
+    EXPECT_EQ(kOpenPBRPrimaryHitHeaderBytes, 16u);
+    EXPECT_EQ(kOpenPBRPrimaryHitStride, 32u);
+    EXPECT_EQ(kOpenPBRPrimaryContinuationGroupSize, 64u);
 }
 
-TEST(ShaderRequests, PrimaryGuideSplitRejectsUnqualifiedCacheAndSampleRequests)
+TEST(ShaderRequests, PrimaryGuideSplitSupportsCacheOffAndSharcQueryAndRejectsUnqualifiedRequests)
 {
     const auto options = standardSceneOptions();
+    const SlangMacroDefine single[]{{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
     const SlangMacroDefine query[]{{"SHARC_QUERY", "1"}, {"METALLIC_PT_SINGLE_SAMPLE", "1"}};
     const SlangMacroDefine update[]{{"SHARC_UPDATE", "1"}, {"METALLIC_PT_SINGLE_SAMPLE", "1"}};
     const SlangMacroDefine multi[]{{"METALLIC_PT_SINGLE_SAMPLE", "0"}};
+    const auto primaryOff = makeOpenPBRPrimarySplitShaderRequest(options, single, true);
+    const auto primaryQuery = makeOpenPBRPrimarySplitShaderRequest(options, query, true);
+    EXPECT_EQ(primaryOff, primaryQuery);
+    const auto contOff = makeOpenPBRPrimarySplitShaderRequest(options, single, false);
+    const auto contQuery = makeOpenPBRPrimarySplitShaderRequest(options, query, false);
+    EXPECT_EQ(contOff, contQuery);
     for (bool primary : {true, false}) {
         EXPECT_THROW(makeOpenPBRPrimarySplitShaderRequest(options, {}, primary), std::invalid_argument);
-        EXPECT_THROW(makeOpenPBRPrimarySplitShaderRequest(options, query, primary), std::invalid_argument);
         EXPECT_THROW(makeOpenPBRPrimarySplitShaderRequest(options, update, primary), std::invalid_argument);
         EXPECT_THROW(makeOpenPBRPrimarySplitShaderRequest(options, multi, primary), std::invalid_argument);
     }

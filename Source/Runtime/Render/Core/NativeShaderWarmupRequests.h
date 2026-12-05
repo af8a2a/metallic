@@ -33,7 +33,7 @@ namespace native_warmup_detail {
 // must declare its actual pipeline ABI; it never inherits a guessed 12-byte root.
 inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
 {
-    if (isPathTraceShaderRequest(request) || isDeferredShaderRequest(request)) {
+    if (isPathTraceShaderRequest(request) || isPrimarySplitShaderRequest(request) || isDeferredShaderRequest(request)) {
         const auto policy = parsePathTraceShaderPolicy(request);
         // Deferred shares the inline/trusted Scene packet transport contracts and
         // does not enable the path tracer's texture-feedback reconvergence policy.
@@ -206,11 +206,20 @@ inline std::vector<NativeComputeWarmupVariant> nativeComputeWarmupVariants(const
         if (std::find(variants.begin(), variants.end(), variant) == variants.end()) { variants.push_back(std::move(variant)); }
     };
     if (splitPrimary || splitContinuation) {
+        const auto transport = parsePathTraceShaderPolicy(request);
+        if (!transport) { return variants; }
         const SlangMacroDefine single{"METALLIC_PT_SINGLE_SAMPLE", "1"};
-        if (native_warmup_detail::sameSourcePolicy(makeOpenPBRPrimarySplitShaderRequest(options, {&single, 1}, splitPrimary), request)) {
-            if (splitPrimary) { append({}); }
-            else { append(sceneShaderSpecializationConstants(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&single, 1})); }
-        }
+        const SlangMacroDefine querySingle[]{{"SHARC_QUERY", "1"}, single};
+        const auto addSplit = [&](std::span<const SlangMacroDefine> defines) {
+            auto generated = makeOpenPBRPrimarySplitShaderRequest(options, defines, splitPrimary);
+            applyPathTraceShaderPolicy(generated, *transport);
+            if (native_warmup_detail::sameSourcePolicy(std::move(generated), request)) {
+                if (splitPrimary) { append({}); }
+                else { append(sceneShaderSpecializationConstants(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines)); }
+            }
+        };
+        addSplit({&single, 1});
+        if (splitContinuation) { addSplit(querySingle); }
         return variants;
     }
     const auto addPolicy = [&](SceneShaderProgram program, const SceneShaderOptions& policy,

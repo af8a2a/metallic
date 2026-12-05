@@ -2,6 +2,7 @@
 module OpenPBRGuidesCore;
 
 import Core;
+import Lighting;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
@@ -13,6 +14,7 @@ __exported import SceneGuideOutput;
 namespace Metallic.OpenPBRPathTracing
 {
 using Metallic;
+using Metallic.Lighting;
 using Metallic.ScenePath;
 using Metallic.SceneSurface;
 using Metallic.SceneOpenPBR;
@@ -51,6 +53,18 @@ public DLSSRRGuideData evaluateOpenPbrDlssRrGuides(
 }
 
 #if !SHARC_UPDATE
+public void writeOpenPbrPathColor(uint2 pixel, float3 color, ScenePathTracePush push)
+{
+    color = push.debugView != kOpenPBRDebugViewFinal
+        ? openPbrDisplayDebugColor(push, color) : max(color, float3(0.0));
+
+    if (push.enableAccumulation != 0u) {
+        color = accumulateStreamPathTrace(pixel, color, push);
+    }
+
+    sceneOutput()[pixel] = float4(color * (push.outputLinear != 0u ? 1.0 : lightingExposure(sceneLights())), 1.0);
+}
+
 public void evaluateAndWriteOpenPbrPrimaryGuides(uint2 pixel, Ray ray, RayCone rayCone,
     ScenePathTracePush push, bool found, HitInfo primaryHit)
 {
@@ -69,6 +83,25 @@ public bool queryOpenPbrPrimaryStage(uint2 pixel, Ray ray, RayCone rayCone,
 {
     bool found = traceClosest(ray, push, primaryHit);
     evaluateAndWriteOpenPbrPrimaryGuides(pixel, ray, rayCone, push, found, primaryHit);
+    return found;
+}
+
+// Compacted primary-stage query: traces the primary ray, writes primary guides,
+// resolves sky misses immediately (so Pass 2 skips them), and returns the raw
+// stream hit coordinates for 32-byte compaction of active surface pixels.
+public bool queryOpenPbrPrimaryStageCompacted(uint2 pixel, Ray ray, RayCone rayCone,
+    ScenePathTracePush push, out StreamRawHit rawHit)
+{
+    HitInfo primaryHit;
+    bool found = traceClosestWithRawHit(ray, push, primaryHit, rawHit);
+    evaluateAndWriteOpenPbrPrimaryGuides(pixel, ray, rayCone, push, found, primaryHit);
+    if (!found) {
+        float3 missColor = push.debugView != kOpenPBRDebugViewFinal
+            ? float3(0.0)
+            : environmentRadiance(ray.direction, push, true, ray.origin);
+        writeOpenPbrPathColor(pixel, missColor, push);
+        writeGuideSpecularHitDistance(pixel, 0.0);
+    }
     return found;
 }
 #endif

@@ -3,59 +3,77 @@ module OpenPBRPrimaryHit;
 
 import Core;
 import ScenePathTypes;
+import ScenePathMath;
+import StreamRayGeometry;
+import SceneRayTraversal;
 
 namespace Metallic.OpenPBRPrimaryHit
 {
-using Metallic;
+#include "../Interop/MeshletStreamBLAS.h"
 
-// Explicit scalar wire layout: 24 authored words plus found/frontFace flags.
-// No closure, evaluated normal, RNG or propagated ray cone crosses this boundary.
-// Retain position and bitangent bits rather than recomputing them in another kernel.
-public void storeOpenPbrPrimaryHit(uint2 pixel, ScenePathTracePush push, bool found, HitInfo hit)
+using Metallic;
+using Metallic.ScenePath;
+using Metallic.StreamGeometry;
+using Metallic.ScenePathTracing;
+
+// Compact wire layout (32 bytes / active hit, preceded by a 16-byte header):
+//   Header [0..15]:  uint4(groupCountX, groupCountY=1, groupCountZ=1, activeCount)
+//   Record [0..15]:  uint4(pixel.x | (pixel.y << 16), instanceId, clusterId, primitiveId)
+//   Record [16..31]: uint4(asuint(bary.x), asuint(bary.y), asuint(t), flags)
+// Only surface-hit pixels are appended via wave-ballot compaction; sky misses
+// are shaded and written directly in the primary-guides pass and skipped here.
+public void appendOpenPbrActivePrimaryHit(bool activeHit, uint2 pixel, StreamRawHit rawHit)
 {
+    uint waveCount = WaveActiveCountBits(activeHit);
+    if (waveCount == 0u) { return; }
+
     let handle = getResourceParameterField<ScenePrimarySplitResourceParameters,
         ResourceHandle<ByteAddressBuffer>>(kScenePrimaryHitsOffset);
     RWByteAddressBuffer buffer = resolveBuffer<RWByteAddressBuffer>(handle);
-    uint offset = (pixel.x + pixel.y * push.width) * kOpenPBRPrimaryHitStride;
-    if (!found) { hit = (HitInfo)0; }
-    buffer.Store4(offset, asuint(float4(hit.t, hit.position)));
-    buffer.Store4(offset + 16u, asuint(float4(hit.normal, hit.geometryNormal.x)));
-    buffer.Store4(offset + 32u, asuint(float4(hit.geometryNormal.yz, hit.tangent.xy)));
-    buffer.Store4(offset + 48u, asuint(float4(hit.tangent.zw, hit.bitangent.xy)));
-    buffer.Store4(offset + 64u, uint4(asuint(hit.bitangent.z), asuint(hit.texcoord), hit.materialIndex));
-    buffer.Store4(offset + 80u, uint4(hit.instanceIndex, hit.primitiveIndex, hit.triangleIndex,
-        asuint(hit.rayConeLodConstant)));
-    buffer.Store(offset + 96u, (found ? 1u : 0u) | (hit.frontFace ? 2u : 0u));
+
+    uint baseIndex = 0u;
+    if (WaveIsFirstLane()) {
+        buffer.InterlockedAdd(12u, waveCount, baseIndex);
+        uint newTotal = baseIndex + waveCount;
+        uint groups = (newTotal + (kOpenPBRPrimaryContinuationGroupSize - 1u)) / kOpenPBRPrimaryContinuationGroupSize;
+        buffer.InterlockedMax(0u, groups);
+    }
+    baseIndex = WaveReadLaneFirst(baseIndex);
+
+    if (!activeHit) { return; }
+    uint slot = baseIndex + WavePrefixCountBits(activeHit);
+    uint offset = kOpenPBRPrimaryHitHeaderBytes + slot * kOpenPBRPrimaryHitStride;
+    uint packedPixel = (pixel.x & 0xffffu) | ((pixel.y & 0xffffu) << 16u);
+    buffer.Store4(offset, uint4(packedPixel, rawHit.instanceId, rawHit.clusterId, rawHit.primitiveId));
+    buffer.Store4(offset + 16u, uint4(asuint(rawHit.barycentrics.x), asuint(rawHit.barycentrics.y), asuint(rawHit.t), 0u));
 }
 
-public bool loadOpenPbrPrimaryHit(uint2 pixel, ScenePathTracePush push, out HitInfo hit)
+public uint loadOpenPbrActivePrimaryHitCount()
 {
     let handle = getResourceParameterField<ScenePrimarySplitResourceParameters,
         ResourceHandle<ByteAddressBuffer>>(kScenePrimaryHitsOffset);
     ByteAddressBuffer buffer = resolveBuffer<ByteAddressBuffer>(handle);
-    uint offset = (pixel.x + pixel.y * push.width) * kOpenPBRPrimaryHitStride;
-    uint flags = buffer.Load(offset + 96u);
-    hit = (HitInfo)0;
-    if ((flags & 1u) == 0u) { return false; }
-    float4 a = asfloat(buffer.Load4(offset));
-    float4 b = asfloat(buffer.Load4(offset + 16u));
-    float4 c = asfloat(buffer.Load4(offset + 32u));
-    float4 d = asfloat(buffer.Load4(offset + 48u));
-    uint4 e = buffer.Load4(offset + 64u);
-    uint4 f = buffer.Load4(offset + 80u);
-    hit.t = a.x;
-    hit.position = a.yzw;
-    hit.normal = b.xyz;
-    hit.geometryNormal = float3(b.w, c.xy);
-    hit.tangent = float4(c.zw, d.xy);
-    hit.bitangent = float3(d.zw, asfloat(e.x));
-    hit.texcoord = asfloat(e.yz);
-    hit.materialIndex = e.w;
-    hit.instanceIndex = f.x;
-    hit.primitiveIndex = f.y;
-    hit.triangleIndex = f.z;
-    hit.rayConeLodConstant = asfloat(f.w);
-    hit.frontFace = (flags & 2u) != 0u;
-    return true;
+    return buffer.Load(12u);
+}
+
+public bool loadOpenPbrActivePrimaryHit(uint activeIndex, ScenePathTracePush push,
+    out uint2 pixel, out Ray ray, out RayCone rayCone, out HitInfo hit)
+{
+    let handle = getResourceParameterField<ScenePrimarySplitResourceParameters,
+        ResourceHandle<ByteAddressBuffer>>(kScenePrimaryHitsOffset);
+    ByteAddressBuffer buffer = resolveBuffer<ByteAddressBuffer>(handle);
+    uint offset = kOpenPBRPrimaryHitHeaderBytes + activeIndex * kOpenPBRPrimaryHitStride;
+    uint4 a = buffer.Load4(offset);
+    uint4 b = buffer.Load4(offset + 16u);
+    pixel = uint2(a.x & 0xffffu, a.x >> 16u);
+
+    float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+    float2 samplePixel = float2(pixel) + jitter;
+    ray.origin = rayOriginFromPixel(samplePixel, push);
+    ray.direction = rayDirectionFromPixel(samplePixel, push);
+    rayCone = primaryRayConeFromPixel(samplePixel, push);
+
+    return streamRaySurface(a.y, a.z, a.w, asfloat(b.xy), ray, asfloat(b.z),
+        push.bitangentFlip, hit, false, METALLIC_STREAM_CLAS_CLUSTER_STRIDE, true);
 }
 } // namespace Metallic.OpenPBRPrimaryHit

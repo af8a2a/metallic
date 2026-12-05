@@ -384,8 +384,10 @@ public static const uint kSceneCameraAerialVolumeOffset = 504;
 public static const uint kSceneCameraAerialSamplerOffset = 508;
 #endif
 
-// Experimental primary-guide split extends the packet without changing the
-// scene ABI used by existing pipelines.
+// Primary-guide split extends the packet without changing the scene ABI used
+// by existing pipelines. primaryHits holds a 16-byte indirect dispatch/counter
+// header ({groupCountX, groupCountY, groupCountZ, activeCount}) followed by
+// compacted 32-byte raw primary-hit records for surface-hit pixels only.
 DR_PUBLIC struct ScenePrimarySplitResourceParameters
 {
     DR_PUBLIC SceneResourceParameters scene;
@@ -397,14 +399,18 @@ DR_PUBLIC struct ScenePrimarySplitResourceParameters
 #endif
 };
 #ifdef __cplusplus
-inline constexpr uint32_t kOpenPBRPrimaryHitStride = 100;
+inline constexpr uint32_t kOpenPBRPrimaryHitHeaderBytes = 16;
+inline constexpr uint32_t kOpenPBRPrimaryHitStride = 32;
+inline constexpr uint32_t kOpenPBRPrimaryContinuationGroupSize = 64;
 inline constexpr uint32_t kScenePrimaryHitsOffset = 416;
 static_assert(offsetof(ScenePrimarySplitResourceParameters, scene) == 0);
 static_assert(offsetof(ScenePrimarySplitResourceParameters, primaryHits) == kScenePrimaryHitsOffset);
 static_assert(offsetof(ScenePrimarySplitResourceParameters, reserved) == 420);
 static_assert(sizeof(ScenePrimarySplitResourceParameters) == 424);
 #else
-public static const uint kOpenPBRPrimaryHitStride = 100;
+public static const uint kOpenPBRPrimaryHitHeaderBytes = 16;
+public static const uint kOpenPBRPrimaryHitStride = 32;
+public static const uint kOpenPBRPrimaryContinuationGroupSize = 64;
 public static const uint kScenePrimaryHitsOffset = 416;
 #endif
 

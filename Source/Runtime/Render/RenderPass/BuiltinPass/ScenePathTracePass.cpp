@@ -1481,7 +1481,8 @@ public:
             if (singleSampleGuides && permutation != PathTracePermutation::SharcUpdate) {
                 defines.push_back({"METALLIC_PT_SINGLE_SAMPLE", "1"});
             }
-            auto request = splitPrimaryGuides
+            const bool useSplitRequest = splitPrimaryGuides && permutation != PathTracePermutation::SharcUpdate;
+            auto request = useSplitRequest
                 ? makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, false)
                 : makeSceneShaderRequest(shaderProgram, shaderOptions, defines);
             // Select transport and the fixed packet contract after the factory
@@ -1550,14 +1551,17 @@ public:
         if (errorProgram_.valid()) { return {}; }
         if (splitPrimaryGuides && !primaryGuidesProgram_.valid()) {
             const SlangMacroDefine defines[] = {{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
-            const auto request = makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, true);
+            auto request = makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, true);
+            const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
+            applyPathTraceShaderPolicy(request, sourcePolicy);
             const ShaderRequestView source(request);
             std::shared_ptr<const MaterialExecutableArtifact> artifact;
             std::string diagnostics;
             result = compileMaterialExecutable(*context.device, source.desc(),
                 {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = baseBindings,
                     .debugName = "ScenePathTracePass.PrimaryGuides",
-                    .resourceParameterSize = sizeof(ScenePrimarySplitResourceParameters)},
+                    .resourceParameterSize = sizeof(ScenePrimarySplitResourceParameters),
+                    .rootTransport = sourcePolicy.rootTransport()},
                 primaryGuidesProgram_, artifact, diagnostics,
                 {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
             if (!diagnostics.empty()) { log += diagnostics + '\n'; }
@@ -1754,7 +1758,8 @@ public:
                         request.defines.emplace_back(define.name, define.value);
                     }
                 } else {
-                    request = splitPrimaryGuides
+                    const bool useSplitRequest = splitPrimaryGuides && job.permutation != PathTracePermutation::SharcUpdate;
+                    request = useSplitRequest
                         ? makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, false)
                         : makeSceneShaderRequest(shaderProgram, shaderOptions, defines);
                     specializationConstants = sceneShaderSpecializationConstants(shaderProgram, shaderOptions, defines);
@@ -2743,59 +2748,18 @@ public:
                 return result;
             }
         } else if (compiledSplitPrimaryGuides_) {
-            // Each recording owns its scratch allocation. Retaining its backing
-            // storage makes resize, overlapping frames and cancelled recordings
-            // independent of this pass object's lifetime.
-            const uint64_t pixels = uint64_t(context.width()) * context.height();
-            if (pixels == 0 || pixels > std::numeric_limits<uint32_t>::max() / kOpenPBRPrimaryHitStride) {
-                return makeError(Error::InvalidArgument);
-            }
-            std::unique_ptr<Buffer> primaryHits;
-            result = device_->createBuffer(BufferDesc{
-                .size = pixels * kOpenPBRPrimaryHitStride,
-                .usage = BufferUsageBits::Storage,
-                .memoryLocation = MemoryLocation::Device,
-            }).transform([&](auto buffer) { primaryHits = std::move(buffer); });
-            if (!result || !primaryHits) { return result ? makeError(Error::Failure) : result; }
-            result = context.commandBuffer().retainResource(primaryHits->retainAllocation());
-            if (!result) { return result; }
+            auto primaryHits = acquirePrimaryHitsBuffer(context.commandBuffer(), context.width(), context.height());
+            if (!primaryHits) { return makeError(primaryHits.error()); }
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
-                .buffer = primaryHits.get()});
+                .buffer = *primaryHits});
 
             auto resources = stageResources(context, push);
-            result = importBuffer(resources, "primaryHits", primaryHits.get());
+            std::vector<RenderGraphStage> stages;
+            std::vector<RenderGraphStageUse> primaryUses;
+            std::vector<RenderGraphStageUse> continuationUses;
+            result = appendSplitPrimaryStages(context, push, bindings, bindings, *renderProgram, *primaryHits,
+                resources, stages, primaryUses, continuationUses, profiler);
             if (!result) { return result; }
-            using Access = RenderGraphResourceAccess;
-            const std::array primaryUses{
-                RenderGraphStageUse{"primaryHits", Access::BufferStorageWrite},
-                RenderGraphStageUse{"albedo", Access::TextureStorageWrite},
-                RenderGraphStageUse{"specularAlbedo", Access::TextureStorageWrite},
-                RenderGraphStageUse{"normalRoughness", Access::TextureStorageWrite},
-                RenderGraphStageUse{"motionVectors", Access::TextureStorageWrite},
-                RenderGraphStageUse{"linearDepth", Access::TextureStorageWrite},
-                RenderGraphStageUse{"depth", Access::TextureStorageWrite},
-            };
-            std::erase_if(resources.uses, [](const RenderGraphStageUse& use) {
-                return use.resource == "albedo" || use.resource == "specularAlbedo" ||
-                    use.resource == "normalRoughness" || use.resource == "motionVectors" ||
-                    use.resource == "linearDepth" || use.resource == "depth";
-            });
-            resources.uses.push_back({"primaryHits", Access::BufferShaderRead});
-            auto dispatch = [&](CommandBuffer& commands, ComputeKernel& program) {
-                return dispatchResources(program, encoderFor(program), {
-                    .commandBuffer = &commands, .bindings = bindings,
-                    .pushData = &push, .pushDataSize = sizeof(push),
-                    .groupCountX = (context.width() + 7) / 8,
-                    .groupCountY = (context.height() + 7) / 8,
-                    .groupCountZ = 1, .profiler = profiler,
-                });
-            };
-            const std::array stages{
-                RenderGraphStage{"Primary guides", primaryUses,
-                    [&](CommandBuffer& commands) { return dispatch(commands, primaryGuidesProgram_); }},
-                RenderGraphStage{"Path continuation", resources.uses,
-                    [&](CommandBuffer& commands) { return dispatch(commands, *renderProgram); }},
-            };
             result = context.executeStages(stages, resources.buffers, resources.textures);
             if (!result) { return result; }
         } else {
@@ -3502,8 +3466,7 @@ private:
 
     bool supportsInlineComputeRoot(const RenderGraphProperties& properties) const
     {
-        return (visibilityDeferred_ || !realtime_) && !rayPipelineEnabled(properties) &&
-            !boolProperty(properties, "splitPrimaryGuides", false);
+        return (visibilityDeferred_ || !realtime_) && !rayPipelineEnabled(properties);
     }
 
     bool inlineComputeRootEnabled(const RenderGraphProperties& properties) const
@@ -3517,7 +3480,7 @@ private:
     bool validateInlineComputeRoot(const RenderGraphProperties& properties, std::string& log) const
     {
         if (inlineComputeRootEnabled(properties) && !supportsInlineComputeRoot(properties)) {
-            log += "inlineComputeRoot requires the unsplit compute path tracer or visibility-buffer Deferred\n";
+            log += "inlineComputeRoot requires the compute path tracer or visibility-buffer Deferred\n";
             return false;
         }
         return true;
@@ -3535,7 +3498,7 @@ private:
         if (trustedSceneParametersEnabled(properties) &&
             (properties.contains("diagnosticPixels") ||
                 !supportsInlineComputeRoot(properties) || !inlineComputeRootEnabled(properties))) {
-            log += "trustedSceneParameters requires inlineComputeRoot on the unsplit compute path tracer or visibility-buffer Deferred without path diagnostics\n";
+            log += "trustedSceneParameters requires inlineComputeRoot on the compute path tracer or visibility-buffer Deferred without path diagnostics\n";
             return false;
         }
         return true;
@@ -3544,11 +3507,12 @@ private:
     bool validatePrimaryGuideSplit(const RenderGraphProperties& properties, std::string& log) const
     {
         if (!boolProperty(properties, "splitPrimaryGuides", false)) { return true; }
+        const std::string cacheMode = stringProperty(properties, "cacheMode", "sharc");
         if (realtime_ || visibilityDeferred_ || !useOpenPBRBsdf(properties) ||
             !exportDenoiserGuides(properties) ||
             uintProperty(properties, "samples", kDefaultPathTraceSamples, 1, kMaxPathTraceSamples) != 1 ||
-            stringProperty(properties, "cacheMode", "sharc") != "off") {
-            log += "splitPrimaryGuides requires OpenPBR path tracing, exportDenoiserGuides=true, samples=1 and cacheMode=off\n";
+            (cacheMode != "off" && cacheMode != "sharc")) {
+            log += "splitPrimaryGuides requires OpenPBR path tracing, exportDenoiserGuides=true, samples=1 and cacheMode=off|sharc\n";
             return false;
         }
         return true;
@@ -3565,6 +3529,8 @@ private:
     }
 
     std::vector<std::shared_ptr<Buffer>> deferredFrameInfoPool_;
+    std::vector<std::shared_ptr<Buffer>> primaryHitPool_;
+    std::unique_ptr<Buffer> primaryHitHeaderInit_;
     ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, skyDispatchKernel_, aerialCacheKernel_;
     std::vector<std::shared_ptr<CameraAtmosphereView>> cameraAtmosphereViews_;
     std::shared_ptr<uint64_t> aerialCacheInitializedAllocation_;
@@ -3716,6 +3682,126 @@ private:
         auto slice = buffer->slice({0, buffer->desc().size});
         if (!slice) { return makeError(slice.error()); }
         resources.buffers.push_back({name, *slice});
+        return {};
+    }
+
+    Result<Buffer*> acquirePrimaryHitsBuffer(CommandBuffer& commands, uint32_t width, uint32_t height)
+    {
+        const uint64_t pixels = uint64_t(width) * height;
+        if (pixels == 0 || pixels > (std::numeric_limits<uint32_t>::max() - kOpenPBRPrimaryHitHeaderBytes) / kOpenPBRPrimaryHitStride) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (!primaryHitHeaderInit_) {
+            std::unique_ptr<Buffer> header;
+            auto created = device_->createBuffer(BufferDesc{
+                .size = kOpenPBRPrimaryHitHeaderBytes,
+                .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload,
+            }).transform([&](auto buffer) { header = std::move(buffer); });
+            if (!created || !header) { return makeError(created ? Error::Failure : created.error()); }
+            void* mapped = header->map();
+            if (!mapped) { return makeError(Error::Failure); }
+            const std::array<uint32_t, 4> initialHeader{0u, 1u, 1u, 0u};
+            std::memcpy(mapped, initialHeader.data(), sizeof(initialHeader));
+            header->flush({0, sizeof(initialHeader)});
+            header->unmap();
+            primaryHitHeaderInit_ = std::move(header);
+        }
+        const uint64_t requiredBytes = kOpenPBRPrimaryHitHeaderBytes + pixels * kOpenPBRPrimaryHitStride;
+        auto freeSlot = std::find_if(primaryHitPool_.begin(), primaryHitPool_.end(),
+            [](const auto& buffer) { return buffer.use_count() == 1; });
+        if (freeSlot == primaryHitPool_.end() || (*freeSlot)->desc().size < requiredBytes) {
+            std::unique_ptr<Buffer> buffer;
+            auto created = device_->createBuffer(BufferDesc{
+                .size = requiredBytes,
+                .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device,
+            }).transform([&](auto allocated) { buffer = std::move(allocated); });
+            if (!created || !buffer) { return makeError(created ? Error::Failure : created.error()); }
+            if (freeSlot == primaryHitPool_.end()) {
+                primaryHitPool_.emplace_back(std::move(buffer));
+                freeSlot = std::prev(primaryHitPool_.end());
+            } else {
+                *freeSlot = std::shared_ptr<Buffer>(std::move(buffer));
+            }
+        }
+        if (auto retained = commands.retainResource(*freeSlot); !retained) { return makeError(retained.error()); }
+        if (auto retained = commands.retainResource(primaryHitHeaderInit_->retainAllocation()); !retained) { return makeError(retained.error()); }
+        return freeSlot->get();
+    }
+
+    Result<> appendSplitPrimaryStages(
+        RenderGraphExecutionContext& context,
+        const ScenePathTracePush& push,
+        std::span<const ComputeDispatchBinding> primaryBindings,
+        std::span<const ComputeDispatchBinding> continuationBindings,
+        ComputeKernel& continuationProgram,
+        Buffer* primaryHits,
+        StageResources& resources,
+        std::vector<RenderGraphStage>& stages,
+        std::vector<RenderGraphStageUse>& primaryUses,
+        std::vector<RenderGraphStageUse>& continuationUses,
+        CPUProfileRecorder* profiler)
+    {
+        using Access = RenderGraphResourceAccess;
+        auto headerSlice = primaryHitHeaderInit_->slice({0, kOpenPBRPrimaryHitHeaderBytes});
+        if (!headerSlice) { return makeError(headerSlice.error()); }
+        resources.buffers.push_back({"primaryHitHeaderInit", *headerSlice, Access::BufferTransferRead});
+        if (auto result = importBuffer(resources, "primaryHits", primaryHits); !result) { return result; }
+
+        static constexpr std::array resetUses{
+            RenderGraphStageUse{"primaryHitHeaderInit", Access::BufferTransferRead},
+            RenderGraphStageUse{"primaryHits", Access::BufferTransferWrite},
+        };
+        primaryUses = {
+            {"primaryHits", Access::BufferStorageReadWrite},
+            {"output.color", Access::TextureStorageReadWrite},
+            {"albedo", Access::TextureStorageWrite},
+            {"specularAlbedo", Access::TextureStorageWrite},
+            {"normalRoughness", Access::TextureStorageWrite},
+            {"motionVectors", Access::TextureStorageWrite},
+            {"linearDepth", Access::TextureStorageWrite},
+            {"specularHitDistance", Access::TextureStorageWrite},
+            {"depth", Access::TextureStorageWrite},
+        };
+        if (push.enableAccumulation != 0) {
+            primaryUses.push_back({"historyCurrent", Access::TextureStorageReadWrite});
+            primaryUses.push_back({"historyPrevious", Access::TextureStorageRead});
+        }
+        continuationUses = resources.uses;
+        std::erase_if(continuationUses, [](const RenderGraphStageUse& use) {
+            return use.resource == "albedo" || use.resource == "specularAlbedo" ||
+                use.resource == "normalRoughness" || use.resource == "motionVectors" ||
+                use.resource == "linearDepth" || use.resource == "depth";
+        });
+        continuationUses.push_back({"primaryHits", Access::BufferIndirectRead});
+        continuationUses.push_back({"primaryHits", Access::BufferShaderRead});
+
+        auto dstHeaderSlice = primaryHits->slice({0, kOpenPBRPrimaryHitHeaderBytes});
+        if (!dstHeaderSlice) { return makeError(dstHeaderSlice.error()); }
+        stages.push_back({"Reset primary hits", resetUses,
+            [src = *headerSlice, dst = *dstHeaderSlice](CommandBuffer& commands) {
+                return commands.copyBuffer(src, dst);
+            }});
+        stages.push_back({"Primary guides", primaryUses,
+            [this, primaryBindings, &push, width = context.width(), height = context.height(), profiler](CommandBuffer& commands) {
+                return dispatchResources(primaryGuidesProgram_, encoderFor(primaryGuidesProgram_), {
+                    .commandBuffer = &commands, .bindings = primaryBindings,
+                    .pushData = &push, .pushDataSize = sizeof(push),
+                    .groupCountX = (width + 7) / 8,
+                    .groupCountY = (height + 7) / 8,
+                    .groupCountZ = 1, .profiler = profiler,
+                });
+            }});
+        stages.push_back({"Path continuation", continuationUses,
+            [this, &continuationProgram, continuationBindings, &push, primaryHits, profiler](CommandBuffer& commands) {
+                return dispatchResources(continuationProgram, encoderFor(continuationProgram), {
+                    .commandBuffer = &commands, .bindings = continuationBindings,
+                    .pushData = &push, .pushDataSize = sizeof(push),
+                    .indirectArguments = primaryHits,
+                    .indirectOffset = 0, .profiler = profiler,
+                });
+            }});
         return {};
     }
 
@@ -4034,8 +4120,22 @@ private:
         resolvePush.staleFrameNumMax = params.sharcStaleFrameNumMax;
         resolvePush.frameIndex = push.sampleFrame;
         // SHaRC render/query at full resolution with early termination.
+        std::vector<ComputeDispatchBinding> primaryBindings;
         std::vector<ComputeDispatchBinding> queryBindings = baseBindings;
         appendSharcDispatchBindings(queryBindings);
+        Buffer* primaryHits = nullptr;
+        if (compiledSplitPrimaryGuides_) {
+            auto acquired = acquirePrimaryHitsBuffer(commandBuffer, context.width(), context.height());
+            if (!acquired) { return makeError(acquired.error()); }
+            primaryHits = *acquired;
+            primaryBindings = baseBindings;
+            primaryBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
+                .buffer = primaryHits});
+            updateBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
+                .buffer = primaryHits});
+            queryBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
+                .buffer = primaryHits});
+        }
         auto resources = stageResources(context, push);
         const std::array buffers{cacheParamsBuffer_.get(), sharcHashEntriesBuffer_.get(),
             sharcAccumulationBuffer_.get(), sharcResolvedBuffer_.get()};
@@ -4075,17 +4175,25 @@ private:
         stages.push_back({"SHaRC resolve", maintenanceUses, [&](CommandBuffer& commands) {
             return dispatchSharcMaintenance(commands, sharcResolveProgram_, resolvePush, maintenanceGroups, geometryChanges);
         }});
-        stages.push_back({"SHaRC query", resources.uses, [&](CommandBuffer& commands) {
-            return dispatchResources(queryProgram, encoderFor(queryProgram), {
-                .commandBuffer = &commands,
-                .bindings = queryBindings,
-                .pushData = &push,
-                .pushDataSize = sizeof(push),
-                .groupCountX = (push.width + 7) / 8,
-                .groupCountY = (push.height + 7) / 8,
-                .groupCountZ = 1,
-            });
-        }});
+        std::vector<RenderGraphStageUse> primaryUses;
+        std::vector<RenderGraphStageUse> continuationUses;
+        if (compiledSplitPrimaryGuides_) {
+            result = appendSplitPrimaryStages(context, push, primaryBindings, queryBindings, queryProgram, primaryHits,
+                resources, stages, primaryUses, continuationUses, nullptr);
+            if (!result) { return result; }
+        } else {
+            stages.push_back({"SHaRC query", resources.uses, [&](CommandBuffer& commands) {
+                return dispatchResources(queryProgram, encoderFor(queryProgram), {
+                    .commandBuffer = &commands,
+                    .bindings = queryBindings,
+                    .pushData = &push,
+                    .pushDataSize = sizeof(push),
+                    .groupCountX = (push.width + 7) / 8,
+                    .groupCountY = (push.height + 7) / 8,
+                    .groupCountZ = 1,
+                });
+            }});
+        }
         const auto discarded = sharcDiscarded_;
         result = commandBuffer.addSubmissionTransaction(std::make_shared<SubmissionTransaction>([] {},
             [discarded] { *discarded = true; }));

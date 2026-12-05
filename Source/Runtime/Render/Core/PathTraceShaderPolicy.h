@@ -36,6 +36,12 @@ inline bool isPathTraceShaderRequest(const ShaderRequest& request)
     return false;
 }
 
+inline bool isPrimarySplitShaderRequest(const ShaderRequest& request)
+{
+    return (request.module == "Features/PathTracing/OpenPBRPrimaryGuides" && request.entry == "openPbrPrimaryGuidesMain") ||
+        (request.module == "Features/PathTracing/OpenPBRPathContinuation" && request.entry == "openPbrPathContinuationMain");
+}
+
 inline bool isDeferredShaderRequest(const ShaderRequest& request)
 {
     for (const auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {

@@ -487,14 +487,26 @@ inline ShaderRequest makeOpenPBRRayPipelineShaderRequest(SceneShaderProgram prog
 
 // Opt-in kernel split. Keep the original Single source policy and specialization
 // ownership; only the entry point and the continuation's primary-hit source differ.
+// Supports both cache-off ({SINGLE=1}) and SHaRC query ({SHARC_QUERY=1, SINGLE=1}).
 inline ShaderRequest makeOpenPBRPrimarySplitShaderRequest(const SceneShaderOptions& options,
     std::span<const SlangMacroDefine> extraDefines, bool primaryStage)
 {
-    if (extraDefines.size() != 1 || std::string_view(extraDefines[0].name) != "METALLIC_PT_SINGLE_SAMPLE" ||
-        std::string_view(extraDefines[0].value) != "1") {
-        throw std::invalid_argument("Primary guides split requires single-sample guides with cache off");
+    const bool singleOnly = extraDefines.size() == 1 &&
+        std::string_view(extraDefines[0].name) == "METALLIC_PT_SINGLE_SAMPLE" &&
+        std::string_view(extraDefines[0].value) == "1";
+    const bool sharcQuerySingle = extraDefines.size() == 2 &&
+        ((std::string_view(extraDefines[0].name) == "SHARC_QUERY" && std::string_view(extraDefines[0].value) == "1" &&
+          std::string_view(extraDefines[1].name) == "METALLIC_PT_SINGLE_SAMPLE" && std::string_view(extraDefines[1].value) == "1") ||
+         (std::string_view(extraDefines[0].name) == "METALLIC_PT_SINGLE_SAMPLE" && std::string_view(extraDefines[0].value) == "1" &&
+          std::string_view(extraDefines[1].name) == "SHARC_QUERY" && std::string_view(extraDefines[1].value) == "1"));
+    if (!singleOnly && !sharcQuerySingle) {
+        throw std::invalid_argument("Primary guides split requires single-sample guides with cache off or SHaRC query");
     }
-    auto request = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, extraDefines);
+    // Primary guides never read SHaRC; canonicalize primaryStage to single-only so
+    // cache-off and SHaRC share one primary-guides SPIR-V and pipeline.
+    const SlangMacroDefine singleDefine{"METALLIC_PT_SINGLE_SAMPLE", "1"};
+    const auto effectiveDefines = primaryStage ? std::span<const SlangMacroDefine>(&singleDefine, 1) : extraDefines;
+    auto request = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, effectiveDefines);
     request.module = primaryStage ? "Features/PathTracing/OpenPBRPrimaryGuides" : "Features/PathTracing/OpenPBRPathContinuation";
     request.entry = primaryStage ? "openPbrPrimaryGuidesMain" : "openPbrPathContinuationMain";
     if (!primaryStage) { request.defines.emplace_back("METALLIC_PT_SPLIT_PRIMARY", "1"); }

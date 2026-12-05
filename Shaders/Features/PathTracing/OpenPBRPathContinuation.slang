@@ -1,6 +1,7 @@
 #language slang 2026
 module OpenPBRPathContinuation;
 
+import Core;
 import OpenPBRPathTracing;
 
 #if !METALLIC_PT_SPLIT_PRIMARY || !METALLIC_PT_SINGLE_SAMPLE || SHARC_UPDATE
@@ -11,8 +12,8 @@ import OpenPBRPathTracing;
 [MaximallyReconverges]
 #endif
 [shader("compute")]
-[numthreads(8, 8, 1)]
+[numthreads(64, 1, 1)]
 void openPbrPathContinuationMain(uint3 id : SV_DispatchThreadID)
 {
-    Metallic.OpenPBRPathTracing::dispatchOpenPbrRayQueryPathTraceGuides(id);
+    Metallic.OpenPBRPathTracing::dispatchOpenPbrPrimarySplitContinuation(id.x);
 }

@@ -20,18 +20,6 @@ namespace Metallic.OpenPBRPathTracing
 // (and SceneGuideOutput) via OpenPBRPathTracing.slang.
 
 #if !SHARC_UPDATE
-public void writeOpenPbrPathColor(uint2 pixel, float3 color, ScenePathTracePush push)
-{
-    color = push.debugView != kOpenPBRDebugViewFinal
-        ? openPbrDisplayDebugColor(push, color) : max(color, float3(0.0));
-
-    if (push.enableAccumulation != 0u) {
-        color = accumulateStreamPathTrace(pixel, color, push);
-    }
-
-    sceneOutput()[pixel] = float4(color * (push.outputLinear != 0u ? 1.0 : lightingExposure(sceneLights())), 1.0);
-}
-
 internal void writeOpenPbrDisplayOutput(uint2 pixel, float3 color, bool debugViewEnabled, ScenePathTracePush push)
 {
     if (debugViewEnabled) {
@@ -52,7 +40,7 @@ internal void writeOpenPbrDisplayOutput(uint2 pixel, float3 color, bool debugVie
 }
 #endif
 
-#if !SHARC_UPDATE && METALLIC_PT_SINGLE_SAMPLE
+#if !SHARC_UPDATE && METALLIC_PT_SINGLE_SAMPLE && !METALLIC_PT_SPLIT_PRIMARY
 internal void dispatchOpenPbrRayQuerySingleSampleGuides(uint3 dispatchThreadId, ScenePathTracePush push)
 {
     push = withTextureFeedbackSampling(push, dispatchThreadId.xy);
@@ -82,7 +70,7 @@ public void dispatchOpenPbrRayQueryPathTraceGuides(uint3 dispatchThreadId)
 #if SHARC_UPDATE
     // Sparse cache training never touches the full-resolution RR inputs.
     dispatchOpenPbrRayQueryPathTrace(dispatchThreadId);
-#elif METALLIC_PT_SINGLE_SAMPLE
+#elif METALLIC_PT_SINGLE_SAMPLE && !METALLIC_PT_SPLIT_PRIMARY
     dispatchOpenPbrRayQuerySingleSampleGuides(dispatchThreadId, getConstants<ScenePathTracePush>());
 #elif METALLIC_PT_GUIDE_SPECIALIZATION
     dispatchOpenPbrRayQueryPathTracePolicy(dispatchThreadId, getConstants<ScenePathTracePush>(), kOpenPBRGuideExportEnabled);
