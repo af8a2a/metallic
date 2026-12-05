@@ -16,6 +16,13 @@ public struct MaterialTextureInfo
     public float4 transform1;
 };
 
+public float2 transformMaterialUv(MaterialTextureInfo textureInfo, float2 uv)
+{
+    return float2(
+        dot(textureInfo.transform0.xy, uv) + textureInfo.transform0.z,
+        dot(textureInfo.transform1.xy, uv) + textureInfo.transform1.z);
+}
+
 public struct TerrainLayerTextureBindings
 {
     public MaterialTextureInfo baseColor;

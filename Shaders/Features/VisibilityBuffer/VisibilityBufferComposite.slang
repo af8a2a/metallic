@@ -81,17 +81,17 @@ bool visibilityDebugIdentity(uint index, VisibilityBufferCompositePush push,
 
 float3 debugViewPosition(int2 pixel, float depth, GPUDrivenPreviewParams params)
 {
-    float nearZ = max(params.renderClipOrtho.x, 0.0001);
-    float farZ = max(params.renderClipOrtho.y, nearZ + 0.0001);
-    bool ortho = params.renderUpProjection.w > 0.5;
+    float nearZ = max(params.render.clipOrtho.x, 0.0001);
+    float farZ = max(params.render.clipOrtho.y, nearZ + 0.0001);
+    bool ortho = params.render.upProjection.w > 0.5;
     float z = ortho ? farZ - depth * (farZ - nearZ)
         : nearZ * farZ / max(nearZ + depth * (farZ - nearZ), 1e-8);
-    float2 uv = (float2(pixel) + 0.5 + float2(params.renderEye.w, params.renderCenter.w)) /
+    float2 uv = (float2(pixel) + 0.5 + float2(params.render.eye.w, params.render.center.w)) /
         float2(params.width, params.height);
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float halfHeight = ortho ? max(params.renderClipOrtho.z * 0.5, 0.0001)
-        : z * tan(clamp(params.renderViewport.w, 0.017453292, 3.12413936) * 0.5);
-    return float3(ndc * float2(max(params.renderViewport.x, 0.001), 1.0) * halfHeight, z);
+    float halfHeight = ortho ? max(params.render.clipOrtho.z * 0.5, 0.0001)
+        : z * tan(clamp(params.render.viewport.w, 0.017453292, 3.12413936) * 0.5);
+    return float3(ndc * float2(max(params.render.viewport.x, 0.001), 1.0) * halfHeight, z);
 }
 
 bool debugNeighbor(int2 pixel, Texture2D<uint> visibility, Texture2D<float> depth,
@@ -107,7 +107,7 @@ bool debugNeighbor(int2 pixel, Texture2D<uint> visibility, Texture2D<float> dept
 float debugGeometryLighting(uint2 pixel, Texture2D<uint> visibility, Texture2D<float> depth,
     GPUDrivenPreviewParams params)
 {
-    if (params.renderViewport.y <= 0.0 || params.width < 2u || params.height < 2u) { return 1.0; }
+    if (params.render.viewport.y <= 0.0 || params.width < 2u || params.height < 2u) { return 1.0; }
     float3 p = debugViewPosition(int2(pixel), depth.Load(int3(pixel, 0)), params);
     float3 l, r, t, b;
     bool vl = debugNeighbor(int2(pixel) + int2(-1, 0), visibility, depth, params, l);
@@ -124,8 +124,8 @@ float debugGeometryLighting(uint2 pixel, Texture2D<uint> visibility, Texture2D<f
     if (!isfinite(scale) || scale < 1e-20) { return 0.65; }
     n = normalize(n / scale);
     if (n.z > 0.0) { n = -n; }
-    float3 forward = safeNormalize(params.renderCenter.xyz - params.renderEye.xyz, float3(0, 0, -1));
-    float3 right = safeNormalize(cross(forward, params.renderUpProjection.xyz), float3(1, 0, 0));
+    float3 forward = safeNormalize(params.render.center.xyz - params.render.eye.xyz, float3(0, 0, -1));
+    float3 right = safeNormalize(cross(forward, params.render.upProjection.xyz), float3(1, 0, 0));
     float3 up = cross(right, forward);
     float3 worldNormal = right * n.x + up * n.y + forward * n.z;
     // A soft view fill keeps back-lit surfaces readable while the world-space

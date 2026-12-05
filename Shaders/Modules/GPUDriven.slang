@@ -3,6 +3,8 @@ module GPUDriven;
 
 import ShaderCore;
 using Metallic;
+import Material;
+using Metallic.Material;
 
 __include "GPUDriven/ConservativeOcclusion.slang";
 __include "GPUDriven/GPUDrivenCullingCommon.slang";

@@ -84,15 +84,15 @@ float3 cameraRayDirection(float2 pixel, GPUDrivenPreviewParams params)
 {
     float2 uv = pixel / float2(max(params.width, 1u), max(params.height, 1u));
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float3 forward = safeNormalize(params.renderCenter.xyz - params.renderEye.xyz, float3(0.0, 0.0, -1.0));
-    if (params.renderUpProjection.w > 0.5) {
+    float3 forward = safeNormalize(params.render.center.xyz - params.render.eye.xyz, float3(0.0, 0.0, -1.0));
+    if (params.render.upProjection.w > 0.5) {
         return forward;
     }
-    float3 cameraUp = safeNormalize(params.renderUpProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 cameraUp = safeNormalize(params.render.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-    float halfHeight = tan(clamp(params.renderViewport.w, 0.017453292, 3.12413936) * 0.5);
+    float halfHeight = tan(clamp(params.render.viewport.w, 0.017453292, 3.12413936) * 0.5);
     return safeNormalize(
-        forward + right * (ndc.x * max(params.renderViewport.x, 0.001) * halfHeight) + up * (ndc.y * halfHeight),
+        forward + right * (ndc.x * max(params.render.viewport.x, 0.001) * halfHeight) + up * (ndc.y * halfHeight),
         forward);
 }

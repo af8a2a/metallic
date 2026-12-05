@@ -565,12 +565,11 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, GPUDrivenStreamAssetPush 
         needsAlpha = program.usesBaseAlpha(reference);
     }
     float alpha = material.baseColor.a;
-    GPUDrivenPreviewTextureInfo info = material.baseColorTexture;
+    MaterialTextureInfo info = material.baseColorTexture;
     if (needsAlpha && info.textureIndex < bindings.materialTextureCount && bindings.materialTextureRemapBuffer != 0xffffffffu) {
         StructuredBuffer<uint> remap = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindings.materialTextureRemapBuffer));
         Texture2D<float4> texture = resolveNonUniform(ResourceHandle<Texture2D<float4>>(remap[info.textureIndex]));
-        float2 transformed = float2(dot(info.transform0.xy, uv) + info.transform0.z, dot(info.transform1.xy, uv) + info.transform1.z);
-        alpha *= sampleAlphaCoverage(texture, transformed);
+        alpha *= sampleAlphaCoverage(texture, transformMaterialUv(info, uv));
     }
     context.baseAlpha = alpha;
     if (bindings.coverageInputs != 0xffffffffu && material.identity.z != 0xffffffffu) {

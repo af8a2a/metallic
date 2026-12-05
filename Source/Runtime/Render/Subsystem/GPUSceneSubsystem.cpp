@@ -53,9 +53,6 @@ materialTextures(const scene::RenderMaterial& material)
         &material.occlusionTexture,
         &material.emissiveTexture,
         &material.transmissionTexture,
-        &material.thicknessTexture,
-        &material.diffuseTransmissionTexture,
-        &material.diffuseTransmissionColorTexture,
     };
 }
 
@@ -116,18 +113,14 @@ GPUSceneGPUMaterialTextureInfo buildGpuMaterialTextureInfo(
     GPUSceneGPUMaterialTextureInfo texture;
     texture.textureIndex = gpuCount(data.descriptorRemap.size());
     texture.texCoord = static_cast<uint32_t>(std::max(source.texCoord, 0));
-    texture.transform0 = {
-        source.uvTransform[0],
-        source.uvTransform[1],
-        source.uvTransform[2],
-        float(textureColorFlags(source.colorMetadata)),
-    };
-    texture.transform1 = {
-        source.uvTransform[3],
-        source.uvTransform[4],
-        source.uvTransform[5],
-        0.0f,
-    };
+    texture.transform0[0] = source.uvTransform[0];
+    texture.transform0[1] = source.uvTransform[1];
+    texture.transform0[2] = source.uvTransform[2];
+    texture.transform0[3] = float(textureColorFlags(source.colorMetadata));
+    texture.transform1[0] = source.uvTransform[3];
+    texture.transform1[1] = source.uvTransform[4];
+    texture.transform1[2] = source.uvTransform[5];
+    texture.transform1[3] = 0.0f;
     data.descriptorRemap.push_back(GPUSceneGPUDescriptorRemapRecord{
         .logicalTextureId = source.textureIndex,
         .descriptorIndex = std::numeric_limits<uint32_t>::max(),
@@ -225,18 +218,6 @@ GPUSceneCPUUploadData buildGpuUploadData(
             source.thicknessFactor,
             source.attenuationDistance,
         };
-        gpu.attenuationColor = {
-            source.attenuationColor.x,
-            source.attenuationColor.y,
-            source.attenuationColor.z,
-            0.0f,
-        };
-        gpu.diffuseTransmission = {
-            source.diffuseTransmissionColor.x,
-            source.diffuseTransmissionColor.y,
-            source.diffuseTransmissionColor.z,
-            source.diffuseTransmissionFactor,
-        };
         const auto textures = materialTextures(source);
         std::array<GPUSceneGPUMaterialTextureInfo*, kGPUSceneMaterialTextureSlotCount>
             gpuTextures{
@@ -246,9 +227,6 @@ GPUSceneCPUUploadData buildGpuUploadData(
                 &gpu.occlusionTexture,
                 &gpu.emissiveTexture,
                 &gpu.transmissionTexture,
-                &gpu.thicknessTexture,
-                &gpu.diffuseTransmissionTexture,
-                &gpu.diffuseTransmissionColorTexture,
             };
         for (uint32_t textureSlot = 0; textureSlot < textures.size(); ++textureSlot) {
             *gpuTextures[textureSlot] = buildGpuMaterialTextureInfo(

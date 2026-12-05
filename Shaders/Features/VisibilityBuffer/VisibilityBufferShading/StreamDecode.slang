@@ -83,13 +83,13 @@ float4 projectStreamDeferredPosition(
     float3 worldPosition,
     GPUDrivenPreviewParams params)
 {
-    ViewCameraConstants cam = params.renderViewport.y > 0.0 ? renderCamera(params) : cullingCamera(params);
+    ViewCameraConstants cam = params.render.viewport.y > 0.0 ? params.render : params.culling;
     float4 clip = projectPosition(worldPosition, cam);
-    if (params.renderViewport.y > 0.0) {
+    if (params.render.viewport.y > 0.0) {
         // The caller flips clip Y for Vulkan after this projection. Negate the
         // Y jitter here to match the post-flip raster pixel offset.
-        clip.xy -= 2.0 * float2(params.renderEye.w, -params.renderCenter.w) /
-            max(params.renderViewport.yz, float2(1.0)) * clip.w;
+        clip.xy -= 2.0 * float2(params.render.eye.w, -params.render.center.w) /
+            max(params.render.viewport.yz, float2(1.0)) * clip.w;
     }
     return clip;
 }

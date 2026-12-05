@@ -6,6 +6,7 @@
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/RenderPass/RuntimeSceneBinding.h"
 #include "Runtime/Render/Core/HistoryResources.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
@@ -134,6 +135,7 @@ inline constexpr uint32_t kGPUDrivenPreviewCullInstanceHZB = 1u << 1u;
 inline constexpr uint32_t kGPUDrivenPreviewCullMeshletFrustum = 1u << 2u;
 inline constexpr uint32_t kGPUDrivenPreviewCullMeshletNormalCone = 1u << 3u;
 inline constexpr uint32_t kGPUDrivenPreviewCullMeshletHZB = 1u << 4u;
+inline constexpr uint32_t kGPUDrivenPreviewCullHZBValid = 1u << 5u;
 inline constexpr uint32_t kGPUDrivenStreamAssetDebugPage = 0;
 inline constexpr uint32_t kGPUDrivenStreamAssetDebugLOD = 1;
 inline constexpr uint32_t kGPUDrivenStreamAssetDebugPrimitive = 2;
@@ -469,35 +471,6 @@ struct GPUDrivenPreviewGPUVertex {
     float texcoord[4] = {};
 };
 
-struct GPUDrivenPreviewGPUTextureInfo {
-    uint32_t textureIndex = UINT32_MAX;
-    uint32_t texCoord = 0;
-    uint32_t padding0 = 0;
-    uint32_t padding1 = 0;
-    float transform0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-    float transform1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
-};
-
-struct GPUDrivenPreviewGPUMaterial {
-    float baseColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float emissive[4] = {};
-    float params[4] = {1.0f, 1.0f, 0.5f, 0.0f};
-    float textureParams[4] = {1.0f, 1.0f, 0.0f, 0.0f};
-    float glassParams[4] = {0.0f, 1.5f, 0.0f, 0.0f};
-    float attenuationColor[4] = {1.0f, 1.0f, 1.0f, 0.0f};
-    float diffuseTransmission[4] = {1.0f, 1.0f, 1.0f, 0.0f};
-    GPUDrivenPreviewGPUTextureInfo baseColorTexture;
-    GPUDrivenPreviewGPUTextureInfo metallicRoughnessTexture;
-    GPUDrivenPreviewGPUTextureInfo normalTexture;
-    GPUDrivenPreviewGPUTextureInfo occlusionTexture;
-    GPUDrivenPreviewGPUTextureInfo emissiveTexture;
-    GPUDrivenPreviewGPUTextureInfo transmissionTexture;
-    GPUDrivenPreviewGPUTextureInfo thicknessTexture;
-    GPUDrivenPreviewGPUTextureInfo diffuseTransmissionTexture;
-    GPUDrivenPreviewGPUTextureInfo diffuseTransmissionColorTexture;
-    uint32_t identity[4] = {};
-};
-
 struct GPUDrivenPreviewGPUMeshlet {
     uint32_t vertexOffset = 0;
     uint32_t vertexCount = 0;
@@ -634,49 +607,26 @@ struct GPUDrivenPreviewGPUInstance {
     uint32_t padding1 = 0;
 };
 
-struct GPUDrivenPreviewGPUParams {
+struct alignas(16) GPUDrivenPreviewGPUParams {
     // Culling camera. This matches the render camera unless culling is frozen.
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
-    float clearColor[4] = {};
-    float previousEye[4] = {};
-    float previousCenter[4] = {};
-    float previousUpProjection[4] = {};
-    float previousViewport[4] = {};
-    float previousClipOrtho[4] = {};
+    ViewCameraConstants culling;
+    ViewCameraConstants previous;
     // Viewport camera used only to project the surviving meshlets.
-    float renderEye[4] = {};
-    float renderCenter[4] = {};
-    float renderUpProjection[4] = {};
-    float renderViewport[4] = {};
-    float renderClipOrtho[4] = {};
+    ViewCameraConstants render;
+    float clearColor[4] = {};
     uint32_t mode = kGPUDrivenPreviewModeMeshlet;
-    uint32_t selectedLodLevel = 0;
     uint32_t instanceCount = 0;
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t hzbMipCount = 1;
     uint32_t frameIndex = 0;
-    uint32_t hzbValid = 0;
     uint32_t cullingFlags =
         kGPUDrivenPreviewCullInstanceFrustum |
         kGPUDrivenPreviewCullInstanceHZB |
         kGPUDrivenPreviewCullMeshletFrustum |
         kGPUDrivenPreviewCullMeshletNormalCone |
         kGPUDrivenPreviewCullMeshletHZB;
-    uint32_t materialTextureCount = 0;
-    float environmentIntensity = 1.0f;
-    float environmentRotationRadians = 0.0f;
-    uint32_t environmentMode = 2;
-    uint32_t environmentVisible = 1;
-    uint32_t materialCount = 1;
-    uint32_t visibleMeshletCapacity = 0;
-    uint32_t tessellationBuffer = UINT32_MAX;
     float displacementBound = 0.0f;
-    uint32_t tessellationPadding[2] = {};
 };
 
 struct GPUDrivenPreviewUserPush {
@@ -713,10 +663,6 @@ struct GPUDrivenPreviewUserPush {
 };
 
 static_assert(sizeof(GPUDrivenPreviewGPUVertex) == 64);
-static_assert(sizeof(GPUDrivenPreviewGPUTextureInfo) == 48);
-static_assert(sizeof(GPUDrivenPreviewGPUMaterial) == sizeof(GPUSceneGPUMaterialRecord));
-static_assert(offsetof(GPUDrivenPreviewGPUMaterial, identity) ==
-    offsetof(GPUSceneGPUMaterialRecord, identity));
 static_assert(sizeof(GPUDrivenPreviewGPUMeshlet) == 80);
 static_assert(sizeof(GPUDrivenPreviewGPUMeshletDraw) == 32);
 static_assert(sizeof(GPUDrivenPreviewGPUInstance) == 32);
@@ -725,7 +671,12 @@ static_assert(sizeof(GPUDrivenPreviewGPUMeshlet) == sizeof(GPUSceneGPUMeshletRec
 static_assert(sizeof(GPUSceneGPUMeshletDrawRecord) == 16);
 static_assert(sizeof(GPUSceneGPUInstanceRecord) == 160);
 static_assert(sizeof(GPUSceneGPUGeometryRecord) == 96);
-static_assert(sizeof(GPUDrivenPreviewGPUParams) == 336);
+static_assert(sizeof(GPUDrivenPreviewGPUParams) == 288);
+static_assert(offsetof(GPUDrivenPreviewGPUParams, previous) == 80);
+static_assert(offsetof(GPUDrivenPreviewGPUParams, render) == 160);
+static_assert(offsetof(GPUDrivenPreviewGPUParams, clearColor) == 240);
+static_assert(offsetof(GPUDrivenPreviewGPUParams, mode) == 256);
+static_assert(offsetof(GPUDrivenPreviewGPUParams, displacementBound) == 284);
 static_assert(sizeof(GPUDrivenPreviewUserPush) == 120);
 
 struct SceneMaterialVisualizationPush {

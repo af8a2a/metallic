@@ -75,13 +75,6 @@ float3 linearToSrgb(float3 color)
         color.z <= 0.0031308 ? low.z : high.z);
 }
 
-float2 transformMaterialUv(GPUDrivenPreviewTextureInfo textureInfo, float2 uv)
-{
-    return float2(
-        dot(textureInfo.transform0.xy, uv) + textureInfo.transform0.z,
-        dot(textureInfo.transform1.xy, uv) + textureInfo.transform1.z);
-}
-
 float4 sampleImageBilinear(Texture2D<float4> texture, float2 uv, bool wrapY)
 {
     uint width = 1u;
@@ -105,22 +98,23 @@ float4 sampleImageBilinear(Texture2D<float4> texture, float2 uv, bool wrapY)
 }
 
 float4 sampleMaterialTexture(
-    GPUDrivenPreviewTextureInfo textureInfo,
+    MaterialTextureInfo textureInfo,
     float2 uv,
     float4 fallback,
-    GPUDrivenPreviewParams params,
     GPUDrivenPreviewPush push)
 {
-    if (textureInfo.textureIndex == kInvalidTextureIndex ||
-        textureInfo.textureIndex >= params.materialTextureCount) {
+    if (textureInfo.textureIndex == kInvalidTextureIndex) {
         return fallback;
     }
-    StructuredBuffer<uint> remapHandle =
+    StructuredBuffer<uint> remap =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.materialTextureRemapBuffer));
-    StructuredBuffer<uint> remap = remapHandle;
-    Texture2D<float4> textureHandle =
+    uint remapCount, remapStride;
+    remap.GetDimensions(remapCount, remapStride);
+    if (textureInfo.textureIndex >= remapCount) {
+        return fallback;
+    }
+    Texture2D<float4> texture =
         resolveNonUniform(ResourceHandle<Texture2D<float4>>(remap[textureInfo.textureIndex]));
-    Texture2D<float4> texture = textureHandle;
     return sampleImageBilinear(texture, transformMaterialUv(textureInfo, uv), true);
 }
 
@@ -142,13 +136,13 @@ float3 proceduralSky(float3 direction, float rotationRadians)
     return Metallic.WorkingColor::fromLinearRec709(sky + pow(saturate(dot(direction, sunDirection)), 256.0) * float3(7.0, 6.4, 5.3));
 }
 
-float3 environmentRadiance(float3 direction, GPUDrivenPreviewParams params, GPUDrivenPreviewPush push)
+float3 environmentRadiance(float3 direction, GPUDrivenPreviewPush push)
 {
-    if (params.environmentMode == kEnvironmentModeDisabled || params.environmentIntensity <= 0.0) {
+    if (kPreviewEnvironmentMode == kEnvironmentModeDisabled || kPreviewEnvironmentIntensity <= 0.0) {
         return float3(0.0);
     }
-    if (params.environmentMode == kEnvironmentModeProcedural) {
-        return proceduralSky(direction, params.environmentRotationRadians) * params.environmentIntensity;
+    if (kPreviewEnvironmentMode == kEnvironmentModeProcedural) {
+        return proceduralSky(direction, kPreviewEnvironmentRotationRadians) * kPreviewEnvironmentIntensity;
     }
     Texture2D<float4> environmentHandle =
         resolveUniform(ResourceHandle<Texture2D<float4>>(push.environmentImage));
@@ -156,18 +150,17 @@ float3 environmentRadiance(float3 direction, GPUDrivenPreviewParams params, GPUD
     return max(
         sampleImageBilinear(
             environmentMap,
-            environmentUv(safeNormalize(direction, float3(0.0, 1.0, 0.0)), params.environmentRotationRadians),
+            environmentUv(safeNormalize(direction, float3(0.0, 1.0, 0.0)), kPreviewEnvironmentRotationRadians),
             false).rgb,
-        float3(0.0)) * params.environmentIntensity;
+        float3(0.0)) * kPreviewEnvironmentIntensity;
 }
 
 float3 environmentSHIrradiance(
     float3 direction,
-    GPUDrivenPreviewParams params,
     GPUDrivenPreviewPush push)
 {
-    float sine = sin(params.environmentRotationRadians);
-    float cosine = cos(params.environmentRotationRadians);
+    float sine = sin(kPreviewEnvironmentRotationRadians);
+    float cosine = cos(kPreviewEnvironmentRotationRadians);
     float3 rotatedDirection = float3(
         direction.x * cosine - direction.z * sine,
         direction.y,
@@ -176,7 +169,7 @@ float3 environmentSHIrradiance(
         resolveUniform(ResourceHandle<StructuredBuffer<float4>>(push.environmentSHBuffer));
     StructuredBuffer<float4> coefficients = coefficientsHandle;
     SH::IrradianceL2RGB environment = SH::loadIrradianceL2RGB(coefficients);
-    return max(environment.evaluate(rotatedDirection), float3(0.0)) * params.environmentIntensity;
+    return max(environment.evaluate(rotatedDirection), float3(0.0)) * kPreviewEnvironmentIntensity;
 }
 
 float3 hashColor(uint seed)
@@ -228,20 +221,20 @@ uint shadeDeferredSurface(
         cross(normal, tangent) * tangentSign,
         float3(0.0, 1.0, 0.0));
     float3 viewDirection = safeNormalize(
-        params.renderEye.xyz - surface.worldPosition,
+        params.render.eye.xyz - surface.worldPosition,
         -cameraRayDirection(pixelCenter, params));
 
-    uint materialIndex = min(surface.materialIndex, max(params.materialCount, 1u) - 1u);
-    StructuredBuffer<GPUDrivenPreviewMaterial> materialHandle =
+    StructuredBuffer<GPUDrivenPreviewMaterial> materials =
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewMaterial>>(push.materialBuffer));
-    StructuredBuffer<GPUDrivenPreviewMaterial> materials = materialHandle;
+    uint materialCount, materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+    uint materialIndex = min(surface.materialIndex, max(materialCount, 1u) - 1u);
     GPUDrivenPreviewMaterial material = materials[materialIndex];
 
     float4 normalSample = sampleMaterialTexture(
         material.normalTexture,
         surface.texcoord,
         float4(0.5, 0.5, 1.0, 1.0),
-        params,
         push);
     float3 tangentNormal = normalSample.xyz * 2.0 - 1.0;
     tangentNormal.xy *= material.textureParams.x;
@@ -262,31 +255,26 @@ uint shadeDeferredSurface(
         material.baseColorTexture,
         surface.texcoord,
         float4(1.0),
-        params,
         push);
     float4 metallicRoughnessSample = sampleMaterialTexture(
         material.metallicRoughnessTexture,
         surface.texcoord,
         float4(1.0),
-        params,
         push);
     float4 occlusionSample = sampleMaterialTexture(
         material.occlusionTexture,
         surface.texcoord,
         float4(1.0),
-        params,
         push);
     float4 emissiveSample = sampleMaterialTexture(
         material.emissiveTexture,
         surface.texcoord,
         float4(1.0),
-        params,
         push);
     float4 transmissionSample = sampleMaterialTexture(
         material.transmissionTexture,
         surface.texcoord,
         float4(1.0),
-        params,
         push);
 
     float3 baseColor = saturate(
@@ -340,8 +328,8 @@ uint shadeDeferredSurface(
     closure.inputs = inputs;
     closure.occlusion = occlusion;
     let prepared = closure.prepare(viewDirection, TransportMode.Radiance);
-    float3 reflectedEnvironment = params.environmentMode == kEnvironmentModeDisabled ? float3(0.0)
-        : environmentSHIrradiance(normal, params, push) * baseColor *
+    float3 reflectedEnvironment = kPreviewEnvironmentMode == kEnvironmentModeDisabled ? float3(0.0)
+        : environmentSHIrradiance(normal, push) * baseColor *
             (1.0 - metallic) * (1.0 - transmission) / kPi;
     float3 radiance = max(prepared.emission(), float3(0.0)) +
         reflectedEnvironment * occlusion;

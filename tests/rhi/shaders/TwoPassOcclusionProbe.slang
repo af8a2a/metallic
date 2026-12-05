@@ -19,16 +19,15 @@ void twoPassOcclusionProbeMain(uint3 id : SV_DispatchThreadID)
     }
     AllMemoryBarrierWithGroupSync();
     GPUDrivenPreviewParams params = {};
-    params.center = params.previousCenter = float4(0, 0, 1, 0);
-    params.upProjection = params.previousUpProjection = float4(0, 1, 0, 0);
-    params.viewport = params.previousViewport = float4(17.0 / 9.0, 17, 9, 1.57079632679);
-    params.clipOrtho = params.previousClipOrtho = float4(0.1, 10.0, 12.0, 1);
+    params.culling.center = params.previous.center = float4(0, 0, 1, 0);
+    params.culling.upProjection = params.previous.upProjection = float4(0, 1, 0, 0);
+    params.culling.viewport = params.previous.viewport = float4(17.0 / 9.0, 17, 9, 1.57079632679);
+    params.culling.clipOrtho = params.previous.clipOrtho = float4(0.1, 10.0, 12.0, 1);
     params.width = 17;
     params.height = 9;
     params.hzbMipCount = 6;
-    params.hzbValid = 1;
     params.frameIndex = 1;
-    params.cullingFlags = kCullMeshletHZB;
+    params.cullingFlags = kCullMeshletHZB | kCullHZBValid;
     GPUDrivenPreviewPush push = {};
     push.hzbBuffer0 = getResourceParameters<TwoPassOcclusionProbeResources>().previousHzb.index;
     push.hzbBuffer1 = getResourceParameters<TwoPassOcclusionProbeResources>().currentHzb.index;
@@ -37,18 +36,18 @@ void twoPassOcclusionProbeMain(uint3 id : SV_DispatchThreadID)
     uint instanceState = 1;
     // History chooses a phase; only this frame's depth may reject permanently.
     switch (id.x) {
-    case 0: params.hzbValid = 0; break;                       // no history
+    case 0: params.cullingFlags &= ~kCullHZBValid; break;   // no history
     case 1: break;                                          // disoccluded this frame
     case 2: push.hzbBuffer1 = push.hzbBuffer0; break;         // occluded in both
     case 3: params.frameIndex = 0; break;                    // already drawn early
     case 4: instanceState = 3; break;                       // recovered instance
-    case 5: params.cullingFlags = 0; break;                 // disabled
+    case 5: params.cullingFlags = kCullHZBValid; break;     // disabled
     case 6: center.z = 0.2; break;                          // near-plane crossing
-    case 7: params.upProjection.w = params.previousUpProjection.w = 1; break;
-    case 8: params.clipOrtho.w = params.previousClipOrtho.w = 0; break; // legacy flag is ignored
+    case 7: params.culling.upProjection.w = params.previous.upProjection.w = 1; break;
+    case 8: params.culling.clipOrtho.w = params.previous.clipOrtho.w = 0; break; // legacy flag is ignored
     case 9: instanceState = 0; break;                       // frustum rejected
     case 10: instanceState = 2; break;                      // still instance occluded
-    case 11: params.hzbValid = 0; instanceState = 3; break;  // late uses current HZB
+    case 11: params.cullingFlags &= ~kCullHZBValid; instanceState = 3; break;  // late uses current HZB
     default: break;
     }
     push.passIndex = 0;

@@ -78,7 +78,7 @@ void gpuDrivenPreviewInstanceCullMain(
     float radius = max(
         instance.localBoundingSphere.w * transformMaxScale(transform),
         0.000001) + params.displacementBound;
-    ViewCameraConstants camera = cullingCamera(params);
+    ViewCameraConstants camera = params.culling;
 
     if ((params.cullingFlags & kCullInstanceFrustum) != 0 &&
         !sphereInsideFrustum(center, radius, camera)) {
@@ -86,7 +86,7 @@ void gpuDrivenPreviewInstanceCullMain(
         return;
     }
 
-    if ((params.cullingFlags & kCullInstanceHZB) == 0 || (push.passIndex == 0u && params.hzbValid == 0u)) {
+    if ((params.cullingFlags & kCullInstanceHZB) == 0 || (push.passIndex == 0u && (params.cullingFlags & kCullHZBValid) == 0u)) {
         visibility[instanceIndex] = push.passIndex == 0 ? 1u : 3u;
         uint outputIndex = 0u;
         InterlockedAdd(visibleInstanceCounterHandle[0], 1u, outputIndex);
@@ -98,7 +98,7 @@ void gpuDrivenPreviewInstanceCullMain(
 
     uint currentHzb = params.frameIndex & 1u;
     uint hzbIndex = push.passIndex == 0 ? (currentHzb ^ 1u) : currentHzb;
-    ViewCameraConstants hzbCamera = push.passIndex == 0 ? previousCullingCamera(params) : camera;
+    ViewCameraConstants hzbCamera = push.passIndex == 0 ? params.previous : camera;
     bool occluded = sphereOccluded(center, radius, hzbCamera, params, push, hzbIndex);
     visibility[instanceIndex] = occluded ? (push.passIndex == 0 ? 2u : 0u) :
         (push.passIndex == 0 ? 1u : 3u);

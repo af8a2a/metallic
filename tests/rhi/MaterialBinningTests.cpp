@@ -5,6 +5,7 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "RHITest.h"
 #include "Runtime/Render/MaterialBinning.h"
+#include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -43,7 +44,7 @@ public:
             reflection.addBufferOutput("records").buffer((materialCount_ + 3) * 4, 4).storageReadWrite();
             reflection.addBufferOutput("groups").buffer((materialCount_ + 3) * 112, 112).storageReadWrite();
             reflection.addBufferOutput("instances").buffer((materialCount_ + 3) * 160, 160).storageReadWrite();
-            reflection.addBufferOutput("materials").buffer(materialCount_ * 560, 560).storageReadWrite();
+            reflection.addBufferOutput("materials").buffer(materialCount_ * sizeof(render::GPUSceneGPUMaterialRecord), sizeof(render::GPUSceneGPUMaterialRecord)).storageReadWrite();
             reflection.addBufferOutput("shadingMaterials").buffer(materialCount_ * sizeof(render::SceneMaterialData), sizeof(render::SceneMaterialData)).storageReadWrite();
         } else {
             reflection.addTextureInput("visibility").sampledRead();

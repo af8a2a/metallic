@@ -5,6 +5,7 @@
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Material/SceneMaterialData.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Scene/scene.h"
 
@@ -75,7 +76,7 @@ struct GPUSceneDrawKey {
 
 // Fixed C++/Slang ABI records uploaded by GPUSceneSubsystem. Keep these records
 // free of compiler-specific vector and matrix types so their layout is stable.
-inline constexpr uint32_t kGPUSceneMaterialTextureSlotCount = 9;
+inline constexpr uint32_t kGPUSceneMaterialTextureSlotCount = 6;
 
 enum GPUSceneGPUInstanceFlags : uint32_t {
     GPUSceneGPUInstanceVisible = 1u << 0,
@@ -101,19 +102,10 @@ struct alignas(16) GPUSceneGPUGeometryRecord {
     std::array<uint32_t, 4> identity{};
 };
 
-struct alignas(16) GPUSceneGPUMaterialTextureInfo {
-    // Index into GPUSceneGPUDescriptorRemapRecord, not a consumer descriptor.
-    uint32_t textureIndex = std::numeric_limits<uint32_t>::max();
-    uint32_t texCoord = 0;
-    uint32_t padding0 = 0;
-    uint32_t padding1 = 0;
-    // Row-major 2x3 UV transform, padded to two float4 rows.
-    std::array<float, 4> transform0{1.0f, 0.0f, 0.0f, 0.0f};
-    std::array<float, 4> transform1{0.0f, 1.0f, 0.0f, 0.0f};
-};
+using GPUSceneGPUMaterialTextureInfo = SceneMaterialData::TextureInfo;
 
 struct alignas(16) GPUSceneGPUMaterialRecord {
-    // The first 544 bytes intentionally match GPUDrivenPreviewMaterial.
+    // Matches Metallic.GPUDriven.GPUDrivenPreviewMaterial (384 B).
     std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<float, 4> emissive{};
     // metallic, roughness, alpha cutoff, double-sided.
@@ -122,18 +114,12 @@ struct alignas(16) GPUSceneGPUMaterialRecord {
     std::array<float, 4> textureParams{1.0f, 1.0f, 0.0f, 0.0f};
     // transmission, ior, thickness, attenuation distance.
     std::array<float, 4> glassParams{0.0f, 1.5f, 0.0f, 0.0f};
-    std::array<float, 4> attenuationColor{1.0f, 1.0f, 1.0f, 0.0f};
-    // diffuse-transmission color rgb and factor.
-    std::array<float, 4> diffuseTransmission{1.0f, 1.0f, 1.0f, 0.0f};
     GPUSceneGPUMaterialTextureInfo baseColorTexture;
     GPUSceneGPUMaterialTextureInfo metallicRoughnessTexture;
     GPUSceneGPUMaterialTextureInfo normalTexture;
     GPUSceneGPUMaterialTextureInfo occlusionTexture;
     GPUSceneGPUMaterialTextureInfo emissiveTexture;
     GPUSceneGPUMaterialTextureInfo transmissionTexture;
-    GPUSceneGPUMaterialTextureInfo thicknessTexture;
-    GPUSceneGPUMaterialTextureInfo diffuseTransmissionTexture;
-    GPUSceneGPUMaterialTextureInfo diffuseTransmissionColorTexture;
     // material ID index/generation, source material index, material flags.
     std::array<uint32_t, 4> identity{};
 };
@@ -189,8 +175,9 @@ struct alignas(16) GPUSceneGPUDescriptorRemapRecord {
 
 static_assert(sizeof(GPUSceneGPUGeometryRecord) == 96);
 static_assert(sizeof(GPUSceneGPUMaterialTextureInfo) == 48);
-static_assert(sizeof(GPUSceneGPUMaterialRecord) == 560);
-static_assert(offsetof(GPUSceneGPUMaterialRecord, identity) == 544);
+static_assert(sizeof(GPUSceneGPUMaterialRecord) == 384);
+static_assert(offsetof(GPUSceneGPUMaterialRecord, baseColorTexture) == 80);
+static_assert(offsetof(GPUSceneGPUMaterialRecord, identity) == 368);
 static_assert(sizeof(GPUSceneGPUInstanceRecord) == 160);
 static_assert(sizeof(GPUSceneGPUDrawKeyRecord) == 32);
 static_assert(sizeof(GPUSceneGPUVertexRecord) == 64);

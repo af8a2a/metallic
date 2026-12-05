@@ -274,15 +274,14 @@ public:
             frameIndex_,
             hzbValid_,
             nullptr,
-            materialTextureCount_,
-            materialCount_,
             camera);
         if (const ViewConstants* view = context.viewConstants()) {
-            applyViewCamera(view->current, camera);
+            camera.culling = view->current;
+            camera.render = view->current;
         }
         builder.publishOutputObserver(
             "rasterInfo",
-            {double(camera.renderEye[0]), double(camera.renderEye[1]), double(camera.renderEye[2])});
+            {double(camera.render.eye[0]), double(camera.render.eye[1]), double(camera.render.eye[2])});
         return {};
     }
 
@@ -567,8 +566,6 @@ public:
             frameIndex_,
             false,
             nullptr,
-            materialTextureCount_,
-            materialCount_,
             params);
 
         compileStageBegin = GPUDrivenCompileClock::now();
@@ -796,11 +793,7 @@ public:
         const auto rasterInfo = context.outputBuffer("rasterInfo");
         if (!rasterInfo.valid()) { return makeError(Error::InvalidArgument); }
         VisibilityBufferFrameInfo info;
-        std::memcpy(info.eye, previousParams_.renderEye, sizeof(info.eye));
-        std::memcpy(info.center, previousParams_.renderCenter, sizeof(info.center));
-        std::memcpy(info.upProjection, previousParams_.renderUpProjection, sizeof(info.upProjection));
-        std::memcpy(info.viewport, previousParams_.renderViewport, sizeof(info.viewport));
-        std::memcpy(info.clipOrtho, previousParams_.renderClipOrtho, sizeof(info.clipOrtho));
+        applyViewCamera(previousParams_.render, info);
         info.width = context.width();
         info.height = context.height();
         info.sceneIdentity = sceneResourceIdentity_;
@@ -809,8 +802,8 @@ public:
         info.lightGridViewGeneration = gpuSceneView_.generation;
         info.lightGridFrameSlot = activeFrameSlot_;
         info.temporalJitter = boolProperty(&context.properties(), "temporalJitter", false) ? 1u : 0u;
-        info.jitter[0] = previousParams_.renderEye[3];
-        info.jitter[1] = previousParams_.renderCenter[3];
+        info.jitter[0] = previousParams_.render.eye[3];
+        info.jitter[1] = previousParams_.render.center[3];
         info.frameIndex = context.frameIndex();
         auto rasterProperties = context.properties();
         // The actual camera is published above. Normal camera motion must not
@@ -1123,7 +1116,7 @@ private:
             {"forceHardware", boolProperty(&properties(), "benchmarkForceHardwareRaster", false)},
             {"asyncRequested", boolProperty(&properties(), "asyncSoftwareRaster", true)},
             {"workloadEnabled", boolProperty(&properties(), "softwareRasterWorkload", false)},
-            {"hzbValid", hzbValid_}, {"paramsHzbValid", previousParams_.hzbValid},
+            {"hzbValid", hzbValid_}, {"paramsHzbValid", (previousParams_.cullingFlags & kGPUDrivenPreviewCullHZBValid) != 0u ? 1u : 0u},
             {"snapshotFrozen", boolProperty(&properties(), "benchmarkFreezeStreaming", false)}};
     }
 
@@ -2209,21 +2202,21 @@ private:
         // Light visibility follows the render camera even while geometry culling is frozen.
         buildParams(frameWidth_, frameHeight_, frameProperties, drawBounds_,
             instanceCount_, hzbMipCount_,
-            frameIndex_, hzbValid_, nullptr, materialTextureCount_, materialCount_, camera);
-        if (view != nullptr) { applyViewCamera(view->current, camera); }
+            frameIndex_, hzbValid_, nullptr, camera);
+        if (view != nullptr) { camera.culling = view->current; }
         lightGridDesc_ = ClusterLightGridDesc{
             .width = frameWidth_,
             .height = frameHeight_,
-            .eye = float3(camera.eye[0], camera.eye[1], camera.eye[2]),
-            .center = float3(camera.center[0], camera.center[1], camera.center[2]),
-            .up = float3(camera.upProjection[0], camera.upProjection[1], camera.upProjection[2]),
+            .eye = float3(camera.culling.eye[0], camera.culling.eye[1], camera.culling.eye[2]),
+            .center = float3(camera.culling.center[0], camera.culling.center[1], camera.culling.center[2]),
+            .up = float3(camera.culling.upProjection[0], camera.culling.upProjection[1], camera.culling.upProjection[2]),
             // Light coverage always uses the current render aspect.
-            .aspect = std::max(camera.viewport[0], 0.001f),
-            .fovRadians = std::clamp(camera.viewport[3], 0.017453292f, 3.12413936f),
-            .zNear = std::max(camera.clipOrtho[0], 0.0001f),
-            .zFar = std::max(camera.clipOrtho[1], std::max(camera.clipOrtho[0], 0.0001f) + 0.0001f),
-            .orthoHeight = camera.upProjection[3] > 0.5f
-                ? std::max(camera.clipOrtho[2], 0.0002f) : 0.0f,
+            .aspect = std::max(camera.culling.viewport[0], 0.001f),
+            .fovRadians = std::clamp(camera.culling.viewport[3], 0.017453292f, 3.12413936f),
+            .zNear = std::max(camera.culling.clipOrtho[0], 0.0001f),
+            .zFar = std::max(camera.culling.clipOrtho[1], std::max(camera.culling.clipOrtho[0], 0.0001f) + 0.0001f),
+            .orthoHeight = camera.culling.upProjection[3] > 0.5f
+                ? std::max(camera.culling.clipOrtho[2], 0.0002f) : 0.0f,
             .jitterGuardPixels = boolProperty(&frameProperties, "temporalJitter", false) ? 1.0f : 0.0f,
         };
         const float guardX = 1.0f + 2.0f * lightGridDesc_.jitterGuardPixels / frameWidth_;
@@ -2520,29 +2513,29 @@ private:
             .lodBias = cameraFloat(&context.properties(), "lodBias", 0.0f),
             .debugColorMode = debugMode,
             .camera = MeshletStreamCameraDesc{
-                .eye = float3(camera.eye[0], camera.eye[1], camera.eye[2]),
-                .center = float3(camera.center[0], camera.center[1], camera.center[2]),
-                .up = float3(camera.upProjection[0], camera.upProjection[1], camera.upProjection[2]),
-                .fovDegrees = camera.viewport[3] * (180.0f / 3.14159265359f),
-                .znear = camera.clipOrtho[0],
-                .zfar = camera.clipOrtho[1],
-                .orthographic = camera.upProjection[3] > 0.5f,
-                .orthoHeight = camera.clipOrtho[2],
+                .eye = float3(camera.culling.eye[0], camera.culling.eye[1], camera.culling.eye[2]),
+                .center = float3(camera.culling.center[0], camera.culling.center[1], camera.culling.center[2]),
+                .up = float3(camera.culling.upProjection[0], camera.culling.upProjection[1], camera.culling.upProjection[2]),
+                .fovDegrees = camera.culling.viewport[3] * (180.0f / 3.14159265359f),
+                .znear = camera.culling.clipOrtho[0],
+                .zfar = camera.culling.clipOrtho[1],
+                .orthographic = camera.culling.upProjection[3] > 0.5f,
+                .orthoHeight = camera.culling.clipOrtho[2],
             },
         };
         frame.renderCamera = MeshletStreamCameraDesc{
-            .eye = float3(camera.renderEye[0], camera.renderEye[1], camera.renderEye[2]),
-            .center = float3(camera.renderCenter[0], camera.renderCenter[1], camera.renderCenter[2]),
-            .up = float3(camera.renderUpProjection[0], camera.renderUpProjection[1], camera.renderUpProjection[2]),
-            .fovDegrees = camera.renderViewport[3] * (180.0f / 3.14159265359f),
-            .znear = camera.renderClipOrtho[0],
-            .zfar = camera.renderClipOrtho[1],
-            .orthographic = camera.renderUpProjection[3] > 0.5f,
-            .orthoHeight = camera.renderClipOrtho[2],
+            .eye = float3(camera.render.eye[0], camera.render.eye[1], camera.render.eye[2]),
+            .center = float3(camera.render.center[0], camera.render.center[1], camera.render.center[2]),
+            .up = float3(camera.render.upProjection[0], camera.render.upProjection[1], camera.render.upProjection[2]),
+            .fovDegrees = camera.render.viewport[3] * (180.0f / 3.14159265359f),
+            .znear = camera.render.clipOrtho[0],
+            .zfar = camera.render.clipOrtho[1],
+            .orthographic = camera.render.upProjection[3] > 0.5f,
+            .orthoHeight = camera.render.clipOrtho[2],
         };
         frame.useSeparateRenderCamera = true;
-        frame.jitterX = camera.renderEye[3];
-        frame.jitterY = camera.renderCenter[3];
+        frame.jitterX = camera.render.eye[3];
+        frame.jitterY = camera.render.center[3];
         applyStreamRayLODSettings(context.properties(), frame, true);
         return frame;
     }
@@ -3141,9 +3134,6 @@ private:
                 &material.occlusionTexture,
                 &material.emissiveTexture,
                 &material.transmissionTexture,
-                &material.thicknessTexture,
-                &material.diffuseTransmissionTexture,
-                &material.diffuseTransmissionColorTexture,
             };
             return textures[slot];
         };
@@ -3518,37 +3508,6 @@ private:
         out[3] = w;
     }
 
-    static void copyCullingCamera(
-        const GPUDrivenPreviewGPUParams& source,
-        GPUDrivenPreviewGPUParams& destination)
-    {
-        std::memcpy(destination.eye, source.eye, sizeof(destination.eye));
-        std::memcpy(destination.center, source.center, sizeof(destination.center));
-        std::memcpy(destination.upProjection, source.upProjection, sizeof(destination.upProjection));
-        std::memcpy(destination.viewport, source.viewport, sizeof(destination.viewport));
-        std::memcpy(destination.clipOrtho, source.clipOrtho, sizeof(destination.clipOrtho));
-    }
-
-    static void copyCullingCameraToPrevious(
-        const GPUDrivenPreviewGPUParams& source,
-        GPUDrivenPreviewGPUParams& destination)
-    {
-        std::memcpy(destination.previousEye, source.eye, sizeof(destination.previousEye));
-        std::memcpy(destination.previousCenter, source.center, sizeof(destination.previousCenter));
-        std::memcpy(destination.previousUpProjection, source.upProjection, sizeof(destination.previousUpProjection));
-        std::memcpy(destination.previousViewport, source.viewport, sizeof(destination.previousViewport));
-        std::memcpy(destination.previousClipOrtho, source.clipOrtho, sizeof(destination.previousClipOrtho));
-    }
-
-    static void copyCullingCameraToRender(GPUDrivenPreviewGPUParams& params)
-    {
-        std::memcpy(params.renderEye, params.eye, sizeof(params.renderEye));
-        std::memcpy(params.renderCenter, params.center, sizeof(params.renderCenter));
-        std::memcpy(params.renderUpProjection, params.upProjection, sizeof(params.renderUpProjection));
-        std::memcpy(params.renderViewport, params.viewport, sizeof(params.renderViewport));
-        std::memcpy(params.renderClipOrtho, params.clipOrtho, sizeof(params.renderClipOrtho));
-    }
-
     static void buildParams(
         uint32_t width,
         uint32_t height,
@@ -3558,9 +3517,7 @@ private:
         uint32_t hzbMipCount,
         uint32_t frameIndex,
         bool hzbValid,
-        const GPUDrivenPreviewGPUParams* previousParams,
-        uint32_t materialTextureCount,
-        uint32_t materialCount,
+        const ViewCameraConstants* previousCullingCamera,
         GPUDrivenPreviewGPUParams& outParams)
     {
         outParams = GPUDrivenPreviewGPUParams{};
@@ -3595,31 +3552,29 @@ private:
             cameraFloat(cameraProperties, "orthoHeight", defaultOrthoHeight),
             0.0001f);
 
-        writeParamVec3(eye, outParams.eye, 0.0f);
-        writeParamVec3(target, outParams.center, 0.0f);
-        writeParamVec3(up, outParams.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
-        outParams.viewport[0] = aspect;
-        outParams.viewport[1] = static_cast<float>(width);
-        outParams.viewport[2] = static_cast<float>(height);
-        outParams.viewport[3] = fovRadians;
-        outParams.clipOrtho[0] = zNear;
-        outParams.clipOrtho[1] = zFar;
-        outParams.clipOrtho[2] = orthoHeight;
-        outParams.clipOrtho[3] = 1.0f;
-        copyCullingCameraToRender(outParams);
+        writeParamVec3(eye, outParams.culling.eye, 0.0f);
+        writeParamVec3(target, outParams.culling.center, 0.0f);
+        writeParamVec3(up, outParams.culling.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
+        outParams.culling.viewport[0] = aspect;
+        outParams.culling.viewport[1] = static_cast<float>(width);
+        outParams.culling.viewport[2] = static_cast<float>(height);
+        outParams.culling.viewport[3] = fovRadians;
+        outParams.culling.clipOrtho[0] = zNear;
+        outParams.culling.clipOrtho[1] = zFar;
+        outParams.culling.clipOrtho[2] = orthoHeight;
+        outParams.culling.clipOrtho[3] = 1.0f;
+        outParams.render = outParams.culling;
+        outParams.previous = previousCullingCamera != nullptr ? *previousCullingCamera : outParams.culling;
         outParams.clearColor[0] = 0.015f;
         outParams.clearColor[1] = 0.018f;
         outParams.clearColor[2] = 0.024f;
         outParams.clearColor[3] = 1.0f;
-        const uint32_t mode = previewModeFromProperties(properties);
-        outParams.mode = mode;
-        outParams.selectedLodLevel = lodLevelFromProperties(properties);
+        outParams.mode = previewModeFromProperties(properties);
         outParams.instanceCount = instanceCount;
         outParams.width = std::max(width, 1u);
         outParams.height = std::max(height, 1u);
         outParams.hzbMipCount = std::max(hzbMipCount, 1u);
         outParams.frameIndex = frameIndex;
-        outParams.hzbValid = hzbValid ? 1u : 0u;
         outParams.cullingFlags = 0;
         if (boolProperty(&properties, "instanceFrustumCull", true)) {
             outParams.cullingFlags |= kGPUDrivenPreviewCullInstanceFrustum;
@@ -3636,31 +3591,25 @@ private:
         if (boolProperty(&properties, "meshletHzbCull", true)) {
             outParams.cullingFlags |= kGPUDrivenPreviewCullMeshletHZB;
         }
-        outParams.materialTextureCount = std::max(materialTextureCount, 1u);
-        outParams.materialCount = std::max(materialCount, 1u);
-        outParams.visibleMeshletCapacity = 1u;
-        const GPUDrivenPreviewGPUParams& previous = previousParams != nullptr ? *previousParams : outParams;
-        std::memcpy(outParams.previousEye, previous.eye, sizeof(outParams.previousEye));
-        std::memcpy(outParams.previousCenter, previous.center, sizeof(outParams.previousCenter));
-        std::memcpy(outParams.previousUpProjection, previous.upProjection, sizeof(outParams.previousUpProjection));
-        std::memcpy(outParams.previousViewport, previous.viewport, sizeof(outParams.previousViewport));
-        std::memcpy(outParams.previousClipOrtho, previous.clipOrtho, sizeof(outParams.previousClipOrtho));
+        if (hzbValid) {
+            outParams.cullingFlags |= kGPUDrivenPreviewCullHZBValid;
+        }
     }
 
     struct CameraPreparationInput {
         RenderGraphProperties properties;
         ViewConstants view;
         scene::Bounds bounds;
-        GPUDrivenPreviewGPUParams previous, frozen;
+        ViewCameraConstants previous, frozen;
         uint64_t temporalFrameIndex = 0;
         uint32_t width = 1, height = 1, instanceCount = 0, hzbMipCount = 1, frameIndex = 0;
-        uint32_t textureCount = 1, materialCount = 1, tessellation = UINT32_MAX;
         float displacementBound = 0;
         bool hasView = false, hzbValid = false, previousValid = false, frozenValid = false;
         bool freeze = false, freezeChanged = false;
     };
     struct CameraPreparationOutput {
-        GPUDrivenPreviewGPUParams params, frozen;
+        GPUDrivenPreviewGPUParams params;
+        ViewCameraConstants frozen;
         bool frozenValid = false;
     };
     static Result<> prepareCamera(const CameraPreparationInput& input, CameraPreparationOutput& output)
@@ -3679,37 +3628,32 @@ private:
             input.frameIndex,
             input.hzbValid,
             input.previousValid ? &input.previous : nullptr,
-            input.textureCount,
-            input.materialCount,
             params);
 
         if (view != nullptr) {
-            applyViewCamera(view->current, params);
-            copyCullingCameraToRender(params);
-            if (view->frame[1] == 0) { params.hzbValid = 0; }
+            params.culling = view->current;
+            params.render = view->current;
+            if (view->frame[1] == 0) { params.cullingFlags &= ~kGPUDrivenPreviewCullHZBValid; }
         }
 
         if (input.freeze &&
             (!output.frozenValid || input.freezeChanged)) {
-            output.frozen = params;
+            output.frozen = params.culling;
             output.frozenValid = true;
         }
         if (input.freeze) {
-            copyCullingCamera(output.frozen, params);
+            params.culling = output.frozen;
         }
 
-        const GPUDrivenPreviewGPUParams& previousCullingCamera =
-            input.previousValid ? input.previous : params;
-        copyCullingCameraToPrevious(previousCullingCamera, params);
+        params.previous = input.previousValid ? input.previous : params.culling;
 
         // The unused render camera w components carry pixel jitter. Culling and
         // HZB cameras remain unjittered; consumers receive the same sample offset.
         const auto jitter = view != nullptr ? std::array<float, 2>{view->jitter[0], view->jitter[1]} :
             boolProperty(&input.properties, "temporalJitter", false) ? dlssTemporalJitter(input.temporalFrameIndex) : std::array<float, 2>{};
-        params.renderEye[3] = jitter[0];
-        params.renderCenter[3] = jitter[1];
+        params.render.eye[3] = jitter[0];
+        params.render.center[3] = jitter[1];
 
-        params.tessellationBuffer = input.tessellation;
         params.displacementBound = input.displacementBound;
         output.params = params;
         return {};
@@ -3727,15 +3671,13 @@ private:
         input.temporalFrameIndex = context.frameIndex();
         input.bounds = drawBounds_;
         input.instanceCount = instanceCount_; input.hzbMipCount = hzbMipCount_; input.frameIndex = frameIndex_;
-        input.textureCount = materialTextureCount_; input.materialCount = materialCount_;
-        input.previous = previousParams_; input.frozen = frozenCullingCamera_;
+        input.previous = previousParams_.culling; input.frozen = frozenCullingCamera_;
         input.freeze = boolProperty(&input.properties, "freezeCullingCamera", false);
         input.freezeChanged = input.freeze != freezeCullingCamera_;
         input.hzbValid = hzbValid_ && !input.freezeChanged;
         input.previousValid = previousCameraValid_ && !input.freezeChanged;
         input.frozenValid = frozenCullingCameraValid_ && !(input.freezeChanged && !input.freeze);
 
-        input.tessellation = tessellationEnabled() ? tessellationHandle_.shaderIndex() : UINT32_MAX;
         input.displacementBound = tessellationEnabled() && gpuSceneSource_
             ? tessellationDisplacementBound(gpuSceneSource_->materials()) : 0.0f;
         CameraPreparationOutput camera;
@@ -3884,7 +3826,7 @@ private:
     GPUDrivenPreviewGPUParams previousParams_;
     RenderGraphProperties rasterHistoryProperties_;
     uint64_t rasterSettingsRevision_ = 0;
-    GPUDrivenPreviewGPUParams frozenCullingCamera_;
+    ViewCameraConstants frozenCullingCamera_;
     ClusterLightGridDesc lightGridDesc_;
     uint32_t instanceCount_ = 0;
     uint32_t materialCount_ = 1;

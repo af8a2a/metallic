@@ -1264,13 +1264,13 @@ public:
         }
         if (materialRecords[0].baseColorTexture.textureIndex != 0 ||
             materialRecords[0].baseColorTexture.texCoord != 1 ||
-            materialRecords[0].baseColorTexture.transform0 !=
+            std::to_array(materialRecords[0].baseColorTexture.transform0) !=
                 std::array<float, 4>{2.0f, 0.0f, 0.25f, 0.0f} ||
-            materialRecords[0].baseColorTexture.transform1 !=
+            std::to_array(materialRecords[0].baseColorTexture.transform1) !=
                 std::array<float, 4>{0.0f, 3.0f, 0.5f, 0.0f} ||
-            materialRecords[0].diffuseTransmissionColorTexture.textureIndex != 8 ||
+            materialRecords[0].transmissionTexture.textureIndex != 5 ||
             materialRecords[0].identity[0] != 0 ||
-            materialRecords[1].baseColorTexture.textureIndex != 9 ||
+            materialRecords[1].baseColorTexture.textureIndex != 6 ||
             materialRecords[1].identity[0] != 1) {
             return RHITestResult::fail(
                 "GPUScene OpenPBR material ABI or texture-remap indices are incorrect");
@@ -1287,11 +1287,11 @@ public:
                     "GPUScene descriptor remap lost a logical material texture reference");
             }
         }
-        if (descriptorRemapRecords[9].logicalTextureId != scene::kInvalidSceneIndex ||
-            descriptorRemapRecords[9].descriptorIndex !=
+        if (descriptorRemapRecords[render::kGPUSceneMaterialTextureSlotCount].logicalTextureId != scene::kInvalidSceneIndex ||
+            descriptorRemapRecords[render::kGPUSceneMaterialTextureSlotCount].descriptorIndex !=
                 std::numeric_limits<uint32_t>::max() ||
-            descriptorRemapRecords[9].materialIndex != 1 ||
-            descriptorRemapRecords[9].textureSlot != 0) {
+            descriptorRemapRecords[render::kGPUSceneMaterialTextureSlotCount].materialIndex != 1 ||
+            descriptorRemapRecords[render::kGPUSceneMaterialTextureSlotCount].textureSlot != 0) {
             return RHITestResult::fail(
                 "GPUScene invalid logical textures were written back as consumer descriptors");
         }

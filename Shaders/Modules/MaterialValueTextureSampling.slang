@@ -11,13 +11,6 @@ namespace Metallic
 {
 using Metallic.Material;
 
-public float2 transformMaterialUv(MaterialTextureInfo textureInfo, float2 uv)
-{
-    return float2(
-        dot(textureInfo.transform0.xy, uv) + textureInfo.transform0.z,
-        dot(textureInfo.transform1.xy, uv) + textureInfo.transform1.z);
-}
-
 public float textureTransformLodBias(MaterialTextureInfo textureInfo)
 {
     float determinant =

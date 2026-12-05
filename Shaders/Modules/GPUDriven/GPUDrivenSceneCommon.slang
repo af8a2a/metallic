@@ -92,16 +92,6 @@ public uint loadPackedMeshletTriangleIndex(
     return (word >> ((byteOffset & 3u) * 8u)) & 0xffu;
 }
 
-public struct GPUDrivenPreviewTextureInfo
-{
-    public uint textureIndex;
-    public uint texCoord;
-    public uint padding0;
-    public uint padding1;
-    public float4 transform0;
-    public float4 transform1;
-};
-
 public struct GPUDrivenPreviewMaterial
 {
     public float4 baseColor;
@@ -109,57 +99,29 @@ public struct GPUDrivenPreviewMaterial
     public float4 params;
     public float4 textureParams;
     public float4 glassParams;
-    public float4 attenuationColor;
-    public float4 diffuseTransmission;
-    public GPUDrivenPreviewTextureInfo baseColorTexture;
-    public GPUDrivenPreviewTextureInfo metallicRoughnessTexture;
-    public GPUDrivenPreviewTextureInfo normalTexture;
-    public GPUDrivenPreviewTextureInfo occlusionTexture;
-    public GPUDrivenPreviewTextureInfo emissiveTexture;
-    public GPUDrivenPreviewTextureInfo transmissionTexture;
-    public GPUDrivenPreviewTextureInfo thicknessTexture;
-    public GPUDrivenPreviewTextureInfo diffuseTransmissionTexture;
-    public GPUDrivenPreviewTextureInfo diffuseTransmissionColorTexture;
+    public MaterialTextureInfo baseColorTexture;
+    public MaterialTextureInfo metallicRoughnessTexture;
+    public MaterialTextureInfo normalTexture;
+    public MaterialTextureInfo occlusionTexture;
+    public MaterialTextureInfo emissiveTexture;
+    public MaterialTextureInfo transmissionTexture;
     public uint4 identity;
 };
 
 public struct GPUDrivenPreviewParams
 {
-    public float4 eye;
-    public float4 center;
-    public float4 upProjection;
-    public float4 viewport;
-    public float4 clipOrtho;
+    public ViewCameraConstants culling;
+    public ViewCameraConstants previous;
+    public ViewCameraConstants render;
     public float4 clearColor;
-    public float4 previousEye;
-    public float4 previousCenter;
-    public float4 previousUpProjection;
-    public float4 previousViewport;
-    public float4 previousClipOrtho;
-    public float4 renderEye;
-    public float4 renderCenter;
-    public float4 renderUpProjection;
-    public float4 renderViewport;
-    public float4 renderClipOrtho;
     public uint mode;
-    public uint selectedLodLevel;
     public uint instanceCount;
     public uint width;
     public uint height;
     public uint hzbMipCount;
     public uint frameIndex;
-    public uint hzbValid;
     public uint cullingFlags;
-    public uint materialTextureCount;
-    public float environmentIntensity;
-    public float environmentRotationRadians;
-    public uint environmentMode;
-    public uint environmentVisible;
-    public uint materialCount;
-    public uint visibleMeshletCapacity;
-    public uint tessellationBuffer;
     public float displacementBound;
-    public uint2 tessellationPadding;
 };
 
 } // namespace Metallic.GPUDriven

@@ -23,14 +23,6 @@ bool hasMaterialTexture(MaterialTextureInfo textureInfo, SceneRTXDIPush push)
         textureInfo.textureIndex < push.materialTextureCount;
 }
 
-float2 transformMaterialUv(MaterialTextureInfo textureInfo, float2 uv)
-{
-    return float2(
-        dot(textureInfo.transform0.xy, uv) + textureInfo.transform0.z,
-        dot(textureInfo.transform1.xy, uv) + textureInfo.transform1.z);
-}
-
-
 StructuredBuffer<TextureSamplingMetadata> sceneStreamTextureMetadata()
 {
     return resolveBuffer<StructuredBuffer<TextureSamplingMetadata>>(getResourceParameterField<SceneResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneTextureSamplingMetadataOffset));

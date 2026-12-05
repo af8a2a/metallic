@@ -8,6 +8,7 @@ public static const uint kCullInstanceHZB = 1u << 1u;
 public static const uint kCullMeshletFrustum = 1u << 2u;
 public static const uint kCullMeshletNormalCone = 1u << 3u;
 public static const uint kCullMeshletHZB = 1u << 4u;
+public static const uint kCullHZBValid = 1u << 5u;
 public static const uint kInstanceVisible = 1u << 0u;
 public static const uint kInstanceDoubleSided = 1u << 1u;
 public static const uint kInstanceAlphaMasked = 1u << 2u;
@@ -50,39 +51,6 @@ public float3 transformNormal(SceneTransform transform, float3 localNormal)
     float maxComponent = max(abs(normal.x), max(abs(normal.y), abs(normal.z)));
     return maxComponent > 0.0 && isfinite(maxComponent)
         ? normalize(normal / maxComponent) : float3(0.0);
-}
-
-public ViewCameraConstants cullingCamera(GPUDrivenPreviewParams params)
-{
-    ViewCameraConstants camera;
-    camera.eye = params.eye;
-    camera.center = params.center;
-    camera.upProjection = params.upProjection;
-    camera.viewport = params.viewport;
-    camera.clipOrtho = params.clipOrtho;
-    return camera;
-}
-
-public ViewCameraConstants renderCamera(GPUDrivenPreviewParams params)
-{
-    ViewCameraConstants camera;
-    camera.eye = params.renderEye;
-    camera.center = params.renderCenter;
-    camera.upProjection = params.renderUpProjection;
-    camera.viewport = params.renderViewport;
-    camera.clipOrtho = params.renderClipOrtho;
-    return camera;
-}
-
-public ViewCameraConstants previousCullingCamera(GPUDrivenPreviewParams params)
-{
-    ViewCameraConstants camera;
-    camera.eye = params.previousEye;
-    camera.center = params.previousCenter;
-    camera.upProjection = params.previousUpProjection;
-    camera.viewport = params.previousViewport;
-    camera.clipOrtho = params.previousClipOrtho;
-    return camera;
 }
 
 public float3 worldToView(float3 worldPosition, ViewCameraConstants camera)
@@ -247,10 +215,10 @@ public bool meshletVisibleInOcclusionPhase(float3 center, float radius, uint ins
     // Re-evaluate the immutable early predicate in the second task-shader pass.
     // This reconstructs the deferred set without a bounded append queue (and
     // without dropping geometry if a queue would overflow).
-    bool deferred = instanceState == 3u || (params.hzbValid != 0u &&
-        sphereOccluded(center, radius, previousCullingCamera(params), params, push, currentHzb ^ 1u));
+    bool deferred = instanceState == 3u || ((params.cullingFlags & kCullHZBValid) != 0u &&
+        sphereOccluded(center, radius, params.previous, params, push, currentHzb ^ 1u));
     if (early) { return !deferred; }
-    return deferred && !sphereOccluded(center, radius, cullingCamera(params), params, push, currentHzb);
+    return deferred && !sphereOccluded(center, radius, params.culling, params, push, currentHzb);
 }
 
 public bool meshletVisible(
@@ -259,7 +227,7 @@ public bool meshletVisible(
     SceneTransform transform,
     GPUDrivenPreviewParams params)
 {
-    ViewCameraConstants camera = cullingCamera(params);
+    ViewCameraConstants camera = params.culling;
     float radius = max(meshlet.boundingSphere.w * transformMaxScale(transform), 0.0) + params.displacementBound;
     float3 center = transformPoint(transform, meshlet.boundingSphere.xyz);
     if ((params.cullingFlags & kCullMeshletFrustum) != 0 &&

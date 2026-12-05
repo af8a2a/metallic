@@ -45,9 +45,9 @@ void visibilityBufferShadeMain(
     float2 pixelCenter = float2(dispatchThreadId.xy) + 0.5;
     uint background = packColor(params.clearColor.xyz);
     if (packedVisibility == 0u) {
-        if (params.mode == kModeShaded && params.environmentVisible != 0u) {
+        if (params.mode == kModeShaded && kPreviewEnvironmentVisible != 0u) {
             background = packHdrColor(environmentRadiance(
-                cameraRayDirection(pixelCenter, params), params, push));
+                cameraRayDirection(pixelCenter, params), push));
         }
         colors[outputIndex] = background;
         return;

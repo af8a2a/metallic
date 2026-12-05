@@ -26,9 +26,9 @@ void gpuDrivenConeProbeMain(uint3 id : SV_DispatchThreadID)
     meshlet.coneAxisLodError = float4(0, 1, 0, 0);
     GPUDrivenPreviewParams params = {};
     params.cullingFlags = kCullMeshletNormalCone;
-    params.eye = float4(expected, 0);
+    params.culling.eye = float4(expected, 0);
     bool front = meshletVisible(meshlet, 0, transform, params);
-    params.eye = float4(-expected, 0);
+    params.culling.eye = float4(-expected, 0);
     bool back = meshletVisible(meshlet, 0, transform, params);
     float3 axis = transformNormal(transform, float3(0, 1, 0));
     if (id.x >= 16u) {

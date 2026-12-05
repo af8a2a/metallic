@@ -6,6 +6,7 @@
 #include "Runtime/Render/MaterialBinning.h"
 #include "Runtime/Render/Material/SceneMaterialData.h"
 #include "Runtime/Render/MaterialBinningParams.h"
+#include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 
 #include <algorithm>
@@ -237,7 +238,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
     const MaterialBinningParams params{
         .visibility = writer.sampledImage(desc.visibility),
         .instances = writer.bufferSpan(desc.instances, 160, 16),
-        .materials = writer.bufferSpan(desc.materials, 560, 16),
+        .materials = writer.bufferSpan(desc.materials, sizeof(GPUSceneGPUMaterialRecord), 16),
         .shadingMaterials = writer.bufferSpan(desc.shadingMaterials, {0, shadingMaterialBytes}, sizeof(SceneMaterialData), 16),
         .bins = writer.bufferSpan(buffers[0].get(), 8, 8), .tiles = writer.bufferSpan(buffers[1].get(), 8, 8),
         .arguments = writer.bufferSpan(buffers[2].get(), 4, 4),
