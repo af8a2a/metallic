@@ -82,9 +82,10 @@ public float materialResidentTextureLod(TextureSamplingMetadata metadata, float 
         0.0, float(max(metadata.residentMipCount, 1u) - 1u));
 }
 
-public static const uint kMaterialTextureSamplerFeedback = 1u << 0u;
-public static const uint kMaterialTextureSamplerDeterministicMip0 = 1u << 1u;
-public static const uint kMaterialTextureSamplerDeterministicFilter = 1u << 2u;
+public static const uint kMaterialTextureCountMask = 0x1fffffffu;
+public static const uint kMaterialTextureSamplerFeedback = 1u << 31u;
+public static const uint kMaterialTextureSamplerDeterministicMip0 = 1u << 30u;
+public static const uint kMaterialTextureSamplerDeterministicFilter = 1u << 29u;
 
 public bool usesDeterministicMaterialFiltering(ScenePathTracePush push)
 {
@@ -97,6 +98,18 @@ public bool usesDeterministicMaterialFiltering(ScenePathTracePush push)
 #else
     return false;
 #endif
+}
+
+internal uint packMaterialTextureCountAndFlags(
+    uint textureCount,
+    bool feedbackEnabled,
+    bool deterministicMip0,
+    bool deterministicFilter)
+{
+    return (textureCount & kMaterialTextureCountMask) |
+        (feedbackEnabled ? kMaterialTextureSamplerFeedback : 0u) |
+        (deterministicMip0 ? kMaterialTextureSamplerDeterministicMip0 : 0u) |
+        (deterministicFilter ? kMaterialTextureSamplerDeterministicFilter : 0u);
 }
 
 #if !METALLIC_REALTIME_DEFERRED || METALLIC_DEFERRED_STOCHASTIC_FILTERING
@@ -135,6 +148,20 @@ internal STF_SamplerState makeMaterialStfSampler(uint accumulationFrame, inout u
     samplerState.SetReseedOnSample(false);
     return samplerState;
 }
+
+internal float4 sampleResidentTexelStf(
+    uint textureIndex,
+    float2 mappedUv,
+    TextureSamplingMetadata metadata,
+    float mipLevel,
+    uint accumulationFrame,
+    inout uint seed)
+{
+    STF_SamplerState samplerState = makeMaterialStfSampler(accumulationFrame, seed);
+    return loadMaterialSTFTextureFromSamplePosition(samplerState,
+        sceneMaterialTexture(textureIndex), mappedUv, max(mipLevel, max(metadata.samplingFloor, 0.0)),
+        metadata.residentWidth, metadata.residentHeight, metadata.residentMipCount);
+}
 #endif
 
 public float materialTextureSamplingFloor(uint textureIndex)
@@ -142,71 +169,125 @@ public float materialTextureSamplingFloor(uint textureIndex)
     return streamTextureSamplingFloor(sceneTextureSamplingMetadata(), textureIndex);
 }
 
-internal float4 sampleResidentTexel(
+internal float4 sampleResidentTexelMip0(
     uint textureIndex,
     float2 mappedUv,
-    TextureSamplingMetadata metadata,
-    float mipLevel,
-    bool deterministicMip0,
-    bool deterministicFilter,
-    uint accumulationFrame,
-    inout uint seed)
+    TextureSamplingMetadata metadata)
 {
     float mipFloor = max(metadata.samplingFloor, 0.0);
-    if (deterministicMip0) {
-        float2 wrappedUv = frac(mappedUv);
+    float2 wrappedUv = frac(mappedUv);
 #if METALLIC_REALTIME_DEFERRED
-        // Glass explicitly requests deterministic finest-available sampling in
-        // both comparison modes, including the streaming publication floor.
-        return sampleResidentMaterialTexture(sceneMaterialTexture(textureIndex),
-            sceneMaterialSampler(), wrappedUv, 0.0, mipFloor);
-#else
-        uint mip = uint(ceil(mipFloor));
-        uint width = max(metadata.residentWidth >> mip, 1u);
-        uint height = max(metadata.residentHeight >> mip, 1u);
-        uint2 texel = min(uint2(wrappedUv * float2(width, height)), uint2(width - 1u, height - 1u));
-        return sceneMaterialTexture(textureIndex).Load(int3(texel, mip));
-#endif
-    }
-#if METALLIC_REALTIME_DEFERRED
-#if !METALLIC_DEFERRED_STOCHASTIC_FILTERING
-    rand4(seed);
+    // Glass explicitly requests deterministic finest-available sampling in
+    // both comparison modes, including the streaming publication floor.
     return sampleResidentMaterialTexture(sceneMaterialTexture(textureIndex),
-        sceneMaterialSampler(), mappedUv, mipLevel, mipFloor);
+        sceneMaterialSampler(), wrappedUv, 0.0, mipFloor);
 #else
-    if (deterministicFilter) {
-        // Preserve the subsequent lighting/feedback random dimensions when
-        // comparing filtering modes; only the texture estimator changes.
-        rand4(seed);
-        return sampleResidentMaterialTexture(sceneMaterialTexture(textureIndex),
-            sceneMaterialSampler(), mappedUv, mipLevel, mipFloor);
-    }
-#endif
-#endif
-#if !METALLIC_REALTIME_DEFERRED || METALLIC_DEFERRED_STOCHASTIC_FILTERING
-    STF_SamplerState samplerState = makeMaterialStfSampler(accumulationFrame, seed);
-    return loadMaterialSTFTextureFromSamplePosition(samplerState,
-        sceneMaterialTexture(textureIndex), mappedUv, max(mipLevel, mipFloor),
-        metadata.residentWidth, metadata.residentHeight, metadata.residentMipCount);
+    uint mip = uint(ceil(mipFloor));
+    uint width = max(metadata.residentWidth >> mip, 1u);
+    uint height = max(metadata.residentHeight >> mip, 1u);
+    uint2 texel = min(uint2(wrappedUv * float2(width, height)), uint2(width - 1u, height - 1u));
+    return sceneMaterialTexture(textureIndex).Load(int3(texel, mip));
 #endif
 }
 
-// Per-hit texture sampling context holding the resolved ray-cone LOD and
-// uniform frame/filtering flags so multi-slot material evaluation avoids
-// passing push constants, hit/cone structs, and footprints on every slot.
-public struct MaterialTextureSampler
+internal float prepareMaterialTextureSample(
+    MaterialTextureInfo info,
+    float2 uv,
+    TextureSamplingMetadata metadata,
+    float isotropicLod0,
+    bool feedbackEnabled,
+    bool mip0,
+    out float2 mappedUv)
+{
+    float uvBias = mip0 ? 0.0 : textureTransformLodBias(info);
+    // The host publishes metadata for every material slot with its image generation.
+    // Demand and sampling reuse the per-hit footprint and per-slot UV transform.
+    if (feedbackEnabled && streamTextureDemandEnabled(metadata)) {
+        uint wantedMip = mip0 ? 0u : uint(floor(materialSourceTextureLod(info, isotropicLod0, uvBias)));
+        recordTextureDemand(sceneTextureDemandMip(), sceneTextureDemandHits(), info.textureIndex, wantedMip);
+    }
+    mappedUv = transformMaterialUv(info, uv);
+    return mip0 ? 0.0 : materialResidentTextureLod(metadata, isotropicLod0, uvBias);
+}
+
+// Static polymorphism interface for per-hit material texture sampling contexts.
+// Concrete implementations carry only the scalar state needed by their policy
+// (4 B Mip0, 8 B deterministic/hardware-filtered, 16 B stochastic STF).
+public interface IMaterialTextureSampler
+{
+    public bool hasTextures();
+    public bool hasTexture(MaterialTextureInfo info);
+    public bool feedbackEnabled();
+    public bool usesDeterministicFilter();
+    public float lod0();
+    [mutating] public void setLod0(float lod);
+    public MaterialTextureSampler asDeterministic();
+    [mutating] public void advanceDeterministicRng();
+    [mutating] public void setSeed(uint value);
+    public void writeBackSeed(inout uint outSeed);
+    [mutating] public bool trySample(MaterialTextureInfo info, float2 uv, inout float4 value);
+};
+
+// 4-byte deterministic Mip0 sampler (shadow transmittance and Mip0 probes).
+public struct Mip0MaterialTextureSampler : IMaterialTextureSampler
+{
+    // bits [0..28]: materialTextureCount, bit 31: feedbackEnabled.
+    public uint countAndFlags;
+
+    public uint textureCount() { return countAndFlags & kMaterialTextureCountMask; }
+    public bool hasTextures() { return textureCount() > 1u; }
+    public bool hasTexture(MaterialTextureInfo info) { return info.textureIndex < textureCount(); }
+    public bool feedbackEnabled() { return (countAndFlags & kMaterialTextureSamplerFeedback) != 0u; }
+    public bool usesDeterministicFilter() { return true; }
+    public float lod0() { return 0.0; }
+    [mutating] public void setLod0(float lod) {}
+    public MaterialTextureSampler asDeterministic()
+    {
+        MaterialTextureSampler result;
+        result.isotropicLod0 = 0.0;
+        result.countAndFlags = countAndFlags | kMaterialTextureSamplerDeterministicMip0;
+        return result;
+    }
+    [mutating] public void advanceDeterministicRng() {}
+    [mutating] public void setSeed(uint value) {}
+    public void writeBackSeed(inout uint outSeed) {}
+
+    [mutating]
+    public bool trySample(MaterialTextureInfo info, float2 uv, inout float4 value)
+    {
+        if (!hasTexture(info)) { return false; }
+
+        uint textureIndex = info.textureIndex;
+        TextureSamplingMetadata metadata = sceneTextureSamplingMetadata()[textureIndex];
+        if (feedbackEnabled() && streamTextureDemandEnabled(metadata)) {
+            recordTextureDemand(sceneTextureDemandMip(), sceneTextureDemandHits(), textureIndex, 0u);
+        }
+        float2 mappedUv = transformMaterialUv(info, uv);
+        float4 raw = sampleResidentTexelMip0(textureIndex, mappedUv, metadata);
+        value = decodeMaterialTextureSample(raw, info.transform0.w);
+        return true;
+    }
+};
+
+// 8-byte deterministic / hardware-filtered sampler (Deferred, Debug, Terrain weights).
+public struct MaterialTextureSampler : IMaterialTextureSampler
 {
     public float isotropicLod0;
-    public uint materialTextureCount;
-    public uint accumulationFrame;
-    public uint flags;
-    public uint seed;
+    // bits [0..28]: materialTextureCount, bit 30: deterministicMip0, bit 31: feedbackEnabled.
+    public uint countAndFlags;
 
-    public bool hasTextures() { return materialTextureCount > 1u; }
-    public bool hasTexture(MaterialTextureInfo info) { return info.textureIndex < materialTextureCount; }
-    public bool feedbackEnabled() { return (flags & kMaterialTextureSamplerFeedback) != 0u; }
-    public bool deterministicMip0() { return (flags & kMaterialTextureSamplerDeterministicMip0) != 0u; }
-    public bool deterministicFilter() { return (flags & kMaterialTextureSamplerDeterministicFilter) != 0u; }
+    public uint textureCount() { return countAndFlags & kMaterialTextureCountMask; }
+    public bool hasTextures() { return textureCount() > 1u; }
+    public bool hasTexture(MaterialTextureInfo info) { return info.textureIndex < textureCount(); }
+    public bool feedbackEnabled() { return (countAndFlags & kMaterialTextureSamplerFeedback) != 0u; }
+    public bool deterministicMip0() { return (countAndFlags & kMaterialTextureSamplerDeterministicMip0) != 0u; }
+    public bool usesDeterministicFilter() { return true; }
+    public float lod0() { return isotropicLod0; }
+    [mutating] public void setLod0(float lod) { isotropicLod0 = lod; }
+    public MaterialTextureSampler asDeterministic() { return this; }
+    [mutating] public void advanceDeterministicRng() {}
+    [mutating] public void setSeed(uint value) {}
+    public void writeBackSeed(inout uint outSeed) {}
 
     [mutating]
     public bool trySample(MaterialTextureInfo info, float2 uv, inout float4 value)
@@ -216,43 +297,133 @@ public struct MaterialTextureSampler
         uint textureIndex = info.textureIndex;
         TextureSamplingMetadata metadata = sceneTextureSamplingMetadata()[textureIndex];
         bool mip0 = deterministicMip0();
-        float uvBias = mip0 ? 0.0 : textureTransformLodBias(info);
-        // The host publishes metadata for every material slot with its image generation.
-        // Demand and sampling reuse the per-hit footprint and per-slot UV transform.
-        if (feedbackEnabled() && streamTextureDemandEnabled(metadata)) {
-            uint wantedMip = mip0 ? 0u : uint(floor(materialSourceTextureLod(info, isotropicLod0, uvBias)));
-            recordTextureDemand(sceneTextureDemandMip(), sceneTextureDemandHits(), textureIndex, wantedMip);
-        }
-        float mipLevel = mip0 ? 0.0 : materialResidentTextureLod(metadata, isotropicLod0, uvBias);
-        float2 mappedUv = transformMaterialUv(info, uv);
-        uint localSeed = seed;
-        float4 raw = sampleResidentTexel(textureIndex, mappedUv, metadata, mipLevel,
-            mip0, deterministicFilter(), accumulationFrame, localSeed);
-        seed = localSeed;
+        float2 mappedUv;
+        float mipLevel = prepareMaterialTextureSample(info, uv, metadata, isotropicLod0, feedbackEnabled(), mip0, mappedUv);
+        float4 raw = mip0
+            ? sampleResidentTexelMip0(textureIndex, mappedUv, metadata)
+            : sampleResidentMaterialTexture(sceneMaterialTexture(textureIndex),
+                sceneMaterialSampler(), mappedUv, mipLevel, max(metadata.samplingFloor, 0.0));
         value = decodeMaterialTextureSample(raw, info.transform0.w);
         return true;
     }
 };
 
-public MaterialTextureSampler makeMaterialTextureSamplerResolved(
+#if !METALLIC_REALTIME_DEFERRED || METALLIC_DEFERRED_STOCHASTIC_FILTERING
+// 16-byte stochastic texture filtering (STF) sampler (PathTracing and Deferred STF comparison).
+public struct StochasticMaterialTextureSampler : IMaterialTextureSampler
+{
+    public MaterialTextureSampler base;
+    public uint accumulationFrame;
+    public uint seed;
+
+    public bool hasTextures() { return base.hasTextures(); }
+    public bool hasTexture(MaterialTextureInfo info) { return base.hasTexture(info); }
+    public bool feedbackEnabled() { return base.feedbackEnabled(); }
+    public bool deterministicMip0() { return base.deterministicMip0(); }
+    public bool usesDeterministicFilter()
+    {
+#if METALLIC_REALTIME_DEFERRED
+        return (base.countAndFlags & kMaterialTextureSamplerDeterministicFilter) != 0u;
+#else
+        return false;
+#endif
+    }
+    public float lod0() { return base.isotropicLod0; }
+    [mutating] public void setLod0(float lod) { base.isotropicLod0 = lod; }
+    public MaterialTextureSampler asDeterministic() { return base; }
+    [mutating] public void advanceDeterministicRng() { rand4(seed); }
+    [mutating] public void setSeed(uint value) { seed = value; }
+    public void writeBackSeed(inout uint outSeed) { outSeed = seed; }
+
+    [mutating]
+    public bool trySample(MaterialTextureInfo info, float2 uv, inout float4 value)
+    {
+        if (!hasTexture(info)) { return false; }
+
+        uint textureIndex = info.textureIndex;
+        TextureSamplingMetadata metadata = sceneTextureSamplingMetadata()[textureIndex];
+        bool mip0 = deterministicMip0();
+        float2 mappedUv;
+        float mipLevel = prepareMaterialTextureSample(info, uv, metadata, base.isotropicLod0, feedbackEnabled(), mip0, mappedUv);
+        float mipFloor = max(metadata.samplingFloor, 0.0);
+        float4 raw;
+        if (mip0) {
+            raw = sampleResidentTexelMip0(textureIndex, mappedUv, metadata);
+        }
+#if METALLIC_REALTIME_DEFERRED
+        else if (usesDeterministicFilter()) {
+            // Preserve the subsequent lighting/feedback random dimensions when
+            // comparing filtering modes; only the texture estimator changes.
+            rand4(seed);
+            raw = sampleResidentMaterialTexture(sceneMaterialTexture(textureIndex),
+                sceneMaterialSampler(), mappedUv, mipLevel, mipFloor);
+        }
+#endif
+        else {
+            uint localSeed = seed;
+            raw = sampleResidentTexelStf(textureIndex, mappedUv, metadata, mipLevel, accumulationFrame, localSeed);
+            seed = localSeed;
+        }
+        value = decodeMaterialTextureSample(raw, info.transform0.w);
+        return true;
+    }
+};
+#endif
+
+public Mip0MaterialTextureSampler makeMip0MaterialTextureSampler(ScenePathTracePush push)
+{
+    Mip0MaterialTextureSampler sampler;
+    sampler.countAndFlags = packMaterialTextureCountAndFlags(
+        push.materialTextureCount, push.textureFeedbackEnabled != 0u, false, false);
+    return sampler;
+}
+
+public MaterialTextureSampler makeDeterministicMaterialTextureSamplerResolved(
+    ScenePathTracePush push,
+    float isotropicLod0,
+    bool deterministicMip0 = false)
+{
+    MaterialTextureSampler sampler;
+    sampler.isotropicLod0 = isotropicLod0;
+    sampler.countAndFlags = packMaterialTextureCountAndFlags(
+        push.materialTextureCount, push.textureFeedbackEnabled != 0u, deterministicMip0, false);
+    return sampler;
+}
+
+public MaterialTextureSampler makeDeterministicMaterialTextureSampler(
+    HitInfo hit,
+    RayCone rayCone,
+    float3 rayDirection,
+    ScenePathTracePush push,
+    bool deterministicMip0 = false,
+    TextureFootprint footprint = (TextureFootprint)0)
+{
+    if (!deterministicMip0 && sceneHasMaterialTextures(push)) {
+        footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, footprint);
+    }
+    return makeDeterministicMaterialTextureSamplerResolved(push, footprint.isotropicLod0, deterministicMip0);
+}
+
+#if !METALLIC_REALTIME_DEFERRED || METALLIC_DEFERRED_STOCHASTIC_FILTERING
+public StochasticMaterialTextureSampler makeStochasticMaterialTextureSamplerResolved(
     ScenePathTracePush push,
     float isotropicLod0,
     bool deterministicMip0,
     uint seed)
 {
-    MaterialTextureSampler sampler;
-    sampler.isotropicLod0 = isotropicLod0;
-    sampler.materialTextureCount = push.materialTextureCount;
+    StochasticMaterialTextureSampler sampler;
+    sampler.base.isotropicLod0 = isotropicLod0;
+    sampler.base.countAndFlags = packMaterialTextureCountAndFlags(
+        push.materialTextureCount,
+        push.textureFeedbackEnabled != 0u,
+        deterministicMip0,
+        usesDeterministicMaterialFiltering(push));
     sampler.accumulationFrame = push.accumulationFrame;
-    sampler.flags =
-        (push.textureFeedbackEnabled != 0u ? kMaterialTextureSamplerFeedback : 0u) |
-        (deterministicMip0 ? kMaterialTextureSamplerDeterministicMip0 : 0u) |
-        (usesDeterministicMaterialFiltering(push) ? kMaterialTextureSamplerDeterministicFilter : 0u);
     sampler.seed = seed;
     return sampler;
 }
 
-public MaterialTextureSampler makeMaterialTextureSampler(
+public StochasticMaterialTextureSampler makeStochasticMaterialTextureSampler(
     HitInfo hit,
     RayCone rayCone,
     float3 rayDirection,
@@ -264,18 +435,30 @@ public MaterialTextureSampler makeMaterialTextureSampler(
     if (!deterministicMip0 && sceneHasMaterialTextures(push)) {
         footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, footprint);
     }
-    return makeMaterialTextureSamplerResolved(push, footprint.isotropicLod0, deterministicMip0, seed);
+    return makeStochasticMaterialTextureSamplerResolved(push, footprint.isotropicLod0, deterministicMip0, seed);
 }
+#endif
 
-public float4 loadMaterialTextureMip0(
-    MaterialTextureInfo textureInfo,
-    float2 uv,
-    float4 fallback,
-    ScenePathTracePush push)
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_STOCHASTIC_FILTERING
+public typealias SceneDefaultMaterialTextureSampler = MaterialTextureSampler;
+public SceneDefaultMaterialTextureSampler makeSceneMaterialTextureSamplerResolved(
+    ScenePathTracePush push,
+    float isotropicLod0,
+    bool deterministicMip0,
+    uint seed)
 {
-    MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, 0.0, true, 0u);
-    sampler.trySample(textureInfo, uv, fallback);
-    return fallback;
+    return makeDeterministicMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0);
 }
+#else
+public typealias SceneDefaultMaterialTextureSampler = StochasticMaterialTextureSampler;
+public SceneDefaultMaterialTextureSampler makeSceneMaterialTextureSamplerResolved(
+    ScenePathTracePush push,
+    float isotropicLod0,
+    bool deterministicMip0,
+    uint seed)
+{
+    return makeStochasticMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0, seed);
+}
+#endif
 
 } // namespace Metallic.SceneSurface

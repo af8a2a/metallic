@@ -25,7 +25,12 @@ using Metallic.Tests;
 struct TerrainProbeTextureSource : ISceneMaterialTextureSource
 {
     ProbeParams probe;
-    bool hasTextures(MaterialTextureSampler sampler) { return true; }
+    typealias Sampler = MaterialTextureSampler;
+    Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return makeDeterministicMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0);
+    }
+    bool hasTextures(Sampler sampler) { return true; }
     bool trySampleTexture(MaterialTextureInfo info, float2 uv,
         inout MaterialTextureSampler sampler, inout float4 value)
     {
@@ -65,7 +70,12 @@ struct GuardedProbeSource : IOpenPBRMaterialSource
 {
     ProbeSource base;
     typealias Context = ProbeOpenPBRContext;
-    bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
+    typealias Sampler = ProbeSource.Sampler;
+    Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return base.makeSampler(push, isotropicLod0, deterministicMip0, seed);
+    }
+    bool hasTextures(Sampler sampler) { return sampler.hasTextures(); }
     Context context() { return base.context(); }
     OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance) { return base.loadParameters(instance); }
     ByteAddressBuffer terrainBindingBuffer() { return base.terrainBindingBuffer(); }
@@ -120,10 +130,10 @@ void openPBRTextureGuardProbeMain(uint3 id : SV_DispatchThreadID)
         (forceGeometry ? kOpenPBRDebugForceGeometryNormal : 0u);
     uint seed = 123u;
     float4 normalSample;
-    MaterialTextureSampler normalSampler = makeMaterialTextureSamplerResolved(push, 0.0, false, seed);
+    GuardedProbeSource.Sampler normalSampler = source.makeSampler(push, 0.0, false, seed);
     resolveSceneSurfaceNormal(hit, material.normalTexture, material.textureParams.x,
         push, float3(0, 0, 1), faceForward, true, source, normalSampler, normalSample);
-    seed = normalSampler.seed;
+    normalSampler.writeBackSeed(seed);
     let closure = resolveOpenPBRInputs(hit, material, push, (RayCone)0,
         float3(0, 0, 1), seed, source, (TextureFootprint)0, float3(0, 0, 1), faceForward);
     let lazyContext = Metallic.SceneSurface.sceneSurfaceMaterialContextForRay(hit, (RayCone)0, float3(0, 0, 1), false);

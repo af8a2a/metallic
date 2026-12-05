@@ -55,9 +55,9 @@ internal void probeResolvedMaterialFootprint(uint3 id)
     uint seed = 12345u + id.y * 64u + id.x;
     bool sampled = false;
     float4 value = float4(0);
-    MaterialTextureSampler tex = resolvedPath
-        ? makeMaterialTextureSamplerResolved(push, resolved.isotropicLod0, mip0, seed)
-        : makeMaterialTextureSampler(hit, cone, direction, push, mip0, seed, footprint);
+    StochasticMaterialTextureSampler tex = resolvedPath
+        ? makeStochasticMaterialTextureSamplerResolved(push, resolved.isotropicLod0, mip0, seed)
+        : makeStochasticMaterialTextureSampler(hit, cone, direction, push, mip0, seed, footprint);
     for (uint slot = 0u; slot < 9u; ++slot) {
         value = float4(-1);
         sampled = tex.trySample(info, float2(0.25), value);
@@ -100,7 +100,7 @@ void textureFeedbackSamplingMain(uint3 id : SV_DispatchThreadID)
     footprint.isotropicLod0 = -1.0;
     uint seed = 12345u;
     float4 sampled = float4(0);
-    MaterialTextureSampler tex = makeMaterialTextureSampler(hit, cone, float3(0, 0, 1), push, id.z >= 16u, seed, footprint);
+    StochasticMaterialTextureSampler tex = makeStochasticMaterialTextureSampler(hit, cone, float3(0, 0, 1), push, id.z >= 16u, seed, footprint);
     // Nine material slots may alias one hot texture. Each selected use contributes
     // exactly one demand hit, including the deterministic Mip0 path.
     for (uint slot = 0; slot < 9u; ++slot) {

@@ -161,11 +161,13 @@ public float3 openPbrDebugIdColor(uint id)
 // and counts logical texture reads without adding counters to production.
 public interface ISceneMaterialTextureSource
 {
-    public bool hasTextures(MaterialTextureSampler sampler);
+    public associatedtype Sampler : IMaterialTextureSampler;
+    public Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed);
+    public bool hasTextures(Sampler sampler);
     // The provider owns slot validity; leaves value untouched and returns false when unbound.
     // Callers supply a sampler with resolved isotropicLod0 unless deterministicMip0.
     public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
-        inout MaterialTextureSampler sampler, inout float4 value);
+        inout Sampler sampler, inout float4 value);
     public void sampleTerrainWeightPair(MaterialTextureInfo first, MaterialTextureInfo second, float2 uv,
         MaterialTextureSampler sampler, out float4 firstWeights, out float4 secondWeights);
 };
@@ -180,9 +182,14 @@ public interface IOpenPBRMaterialSource : ISceneMaterialTextureSource
 
 public struct SceneMaterialTextureSource : ISceneMaterialTextureSource
 {
-    public bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
+    public typealias Sampler = SceneDefaultMaterialTextureSampler;
+    public Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return makeSceneMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0, seed);
+    }
+    public bool hasTextures(Sampler sampler) { return sampler.hasTextures(); }
     public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
-        inout MaterialTextureSampler sampler, inout float4 value)
+        inout Sampler sampler, inout float4 value)
     {
         return sampler.trySample(textureInfo, uv, value);
     }
@@ -195,7 +202,12 @@ public struct SceneMaterialTextureSource : ISceneMaterialTextureSource
 
 public struct SceneOpenPBRMaterialSource : IOpenPBRMaterialSource
 {
-    public bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
+    public typealias Sampler = SceneDefaultMaterialTextureSampler;
+    public Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return makeSceneMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0, seed);
+    }
+    public bool hasTextures(Sampler sampler) { return sampler.hasTextures(); }
     public typealias Context = SceneOpenPBRActiveContext;
     public Context context() { return SceneOpenPBRActiveContext(); }
     public OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
@@ -204,7 +216,7 @@ public struct SceneOpenPBRMaterialSource : IOpenPBRMaterialSource
     }
     public ByteAddressBuffer terrainBindingBuffer() { return sceneMaterialBuffer(); }
     public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
-        inout MaterialTextureSampler sampler, inout float4 value)
+        inout Sampler sampler, inout float4 value)
     {
         return sampler.trySample(textureInfo, uv, value);
     }
@@ -257,7 +269,7 @@ public void resolveSceneSurfaceNormal<TSource : ISceneMaterialTextureSource>(
     inout HitInfo hit, MaterialTextureInfo normalTexture, float normalScale,
     ScenePathTracePush push, float3 rayDirection,
     bool faceForwardNormal, bool applyDebugNormalOverrides,
-    TSource source, inout MaterialTextureSampler sampler, out float4 normalSample)
+    TSource source, inout TSource.Sampler sampler, out float4 normalSample)
 {
     normalSample = float4(0.5, 0.5, 1.0, 1.0);
     if (source.hasTextures(sampler)) {
@@ -326,12 +338,12 @@ internal float3 terrainProjectedNormal(float3 normal, float3 axisU, float3 axisV
 
 internal float sampleTerrainRoughness<TSource : ISceneMaterialTextureSource>(
     MaterialTextureInfo texture, bool packed, float4 normalSample, bool normalSampled, float2 uv,
-    TSource source, inout MaterialTextureSampler sampler)
+    TSource source, inout TSource.Sampler sampler)
 {
-    if (packed && sampler.deterministicFilter()) {
+    if (packed && sampler.usesDeterministicFilter()) {
 #if !METALLIC_DEFERRED_FAST_PATH
         // Preserve the random dimensions consumed by an independent deterministic sample.
-        if (normalSampled) { Metallic.ScenePath.rand4(sampler.seed); }
+        if (normalSampled) { sampler.advanceDeterministicRng(); }
 #endif
         return normalSample.a;
     }
@@ -343,7 +355,7 @@ internal float sampleTerrainRoughness<TSource : ISceneMaterialTextureSource>(
 [ForceInline]
 internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>(
     TerrainLayerTextureBindings layer, bool packed, TerrainCliffProjection projection, float weight, HitInfo hit,
-    TSource source, inout MaterialTextureSampler sampler, inout TerrainLayerSurfaceValues values)
+    TSource source, inout TSource.Sampler sampler, inout TerrainLayerSurfaceValues values)
 {
     // Order of authored UV charts is XZ, XY, ZY in Metallic's Y-up coordinates.
     const uint3 normalAxes = uint3(1u, 2u, 0u);
@@ -365,8 +377,8 @@ internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>
             float2(projection.phase[u], projection.phase[v]);
         // Source image UVs increase up. The engine reads PNG rows from the top.
         uv.y = -uv.y;
-        MaterialTextureSampler chartSampler = sampler;
-        chartSampler.isotropicLod0 = baseWorldLod + 0.5 * Metallic.ScenePath.safeLog2(abs(hit.geometryNormal[axis]));
+        TSource.Sampler chartSampler = sampler;
+        chartSampler.setLod0(baseWorldLod + 0.5 * Metallic.ScenePath.safeLog2(abs(hit.geometryNormal[axis])));
         float4 color = float4(1.0);
         bool colorSampled = source.trySampleTexture(colorTexture, uv, chartSampler, color);
         float3 linearColor = colorSampled ? materialTextureColor(color.rgb, colorTexture.transform0.w) : float3(1.0);
@@ -375,7 +387,9 @@ internal void accumulateTerrainCliffLayer<TSource : ISceneMaterialTextureSource>
         bool normalSampled = source.trySampleTexture(normalTexture, uv, chartSampler, normal);
         mappedNormal += contribution * terrainProjectedNormal(hit.normal, basis[u], basis[v], normal.xyz, layer.triplanar.z);
         float roughness = sampleTerrainRoughness(roughnessTexture, packed, normal, normalSampled, uv, source, chartSampler);
-        sampler.seed = chartSampler.seed;
+        uint chartSeed = 0u;
+        chartSampler.writeBackSeed(chartSeed);
+        sampler.setSeed(chartSeed);
         values.roughness += contribution * roughness;
     }
     // Preserve the existing OpenPBR mapped-normal and debug path. Converting
@@ -387,12 +401,12 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
     ByteAddressBuffer layerMaterials, uint byteOffset, HitInfo hit, ScenePathTracePush push, RayCone rayCone,
     float3 rayDirection, TextureFootprint footprint, TSource source, inout uint seed)
 {
-    MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, footprint.isotropicLod0, false, seed);
+    TSource.Sampler sampler = source.makeSampler(push, footprint.isotropicLod0, false, seed);
     let bindings = layerMaterials.Load<TerrainLayerMaterialHeader>(byteOffset);
     float4 sampledWeights[2];
     if (bindings.settings.z == 2u) {
-        source.sampleTerrainWeightPair(bindings.weightMaps[0], bindings.weightMaps[1], hit.texcoord, sampler,
-            sampledWeights[0], sampledWeights[1]);
+        source.sampleTerrainWeightPair(bindings.weightMaps[0], bindings.weightMaps[1], hit.texcoord,
+            sampler.asDeterministic(), sampledWeights[0], sampledWeights[1]);
     } else {
         sampledWeights[0] = float4(0.0);
         source.trySampleTexture(bindings.weightMaps[0], hit.texcoord, sampler, sampledWeights[0]);
@@ -450,7 +464,7 @@ public TerrainLayerSurfaceValues evaluateTerrainLayerSurface<TSource : ISceneMat
         float roughness = sampleTerrainRoughness(layer.roughness, packed, normalSample, normalSampled, hit.texcoord, source, sampler);
         values.roughness += weight * roughness;
     }
-    seed = sampler.seed;
+    sampler.writeBackSeed(seed);
     values.normalTS = Metallic.SceneSurface.safeNormalize(values.normalTS, neutralNormal);
     return values;
 }
@@ -470,14 +484,14 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     ScenePathTracePush push,
     RayCone rayCone,
     float3 rayDirection,
-    inout MaterialTextureSampler sampler, TSource source, float3 authoredNormal, bool faceForwardNormal,
+    inout TSource.Sampler sampler, TSource source, float3 authoredNormal, bool faceForwardNormal,
     int fixedMetalness = -1, bool opaquePrimary = false, uint2 rasterPixel = uint2(0),
     uint rasterSourceMaterial = 0xffffffffu,
     TerrainLayerSurfaceValues terrain = {})
 {
 #if METALLIC_CUSTOM_MATERIALS
     MaterialValueTextureContext valueContext;
-    valueContext.normalizedRayLod = sampler.isotropicLod0;
+    valueContext.normalizedRayLod = sampler.lod0();
     valueContext.textureCount = push.materialTextureCount;
     MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs();
     material = evaluateMaterialValue(hit.materialIndex, hit.position, hit.geometryNormal, hit.texcoord, material, valueContext, surface);
@@ -654,14 +668,14 @@ public OpenPBRClosure<TSource.Context> resolveOpenPBRInputs<TSource : IOpenPBRMa
     inout uint seed, TSource source, TextureFootprint footprint, float3 authoredNormal, bool faceForwardNormal)
 {
     bool deterministicMip0 = materialNeedsDeterministicTextureMip0(material);
-    MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, footprint.isotropicLod0, deterministicMip0, seed);
+    TSource.Sampler sampler = source.makeSampler(push, footprint.isotropicLod0, deterministicMip0, seed);
     if (materialNeedsRayFootprint(source.hasTextures(sampler), deterministicMip0)) {
         footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, footprint);
-        sampler.isotropicLod0 = footprint.isotropicLod0;
+        sampler.setLod0(footprint.isotropicLod0);
     }
     let closure = resolveOpenPBRInputsResolved(hit, material, push, rayCone, rayDirection, sampler,
         source, authoredNormal, faceForwardNormal);
-    seed = sampler.seed;
+    sampler.writeBackSeed(seed);
     return closure;
 }
 
@@ -701,14 +715,14 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #if METALLIC_PT_OPAQUE_ONLY
         const bool effectiveOpaquePrimary = true;
         const bool deterministicMip0 = false;
-        MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, context.footprint.isotropicLod0, false, seed);
+        TSource.Sampler sampler = source.makeSampler(push, context.footprint.isotropicLod0, false, seed);
         const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(sampler), false);
         const bool terrainLayersEnabled = false;
         const bool terrainVTEnabled = false;
 #else
         const bool effectiveOpaquePrimary = opaquePrimary;
         const bool deterministicMip0 = !opaquePrimary && materialNeedsDeterministicTextureMip0(material);
-        MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, context.footprint.isotropicLod0, deterministicMip0, seed);
+        TSource.Sampler sampler = source.makeSampler(push, context.footprint.isotropicLod0, deterministicMip0, seed);
 #if METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_REALTIME_DEFERRED
 #if METALLIC_TERRAIN_VT
         const bool needsMaterialFootprint = false;
@@ -741,7 +755,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
             footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, footprint);
             if (needsMaterialFootprint) {
                 context.footprint = footprint;
-                sampler.isotropicLod0 = footprint.isotropicLod0;
+                sampler.setLod0(footprint.isotropicLod0);
             }
         }
         TerrainLayerSurfaceValues terrain = {};
@@ -761,8 +775,11 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #endif
 #if !(METALLIC_DEFERRED_FAST_PATH && METALLIC_TERRAIN_VT)
             if (!terrain.enabled) {
+                uint terrainSeed = seed;
+                sampler.writeBackSeed(terrainSeed);
                 terrain = evaluateTerrainLayerSurface(source.terrainBindingBuffer(), material.terrainLayerOffset, hit,
-                    push, rayCone, rayDirection, context.footprint, source, sampler.seed);
+                    push, rayCone, rayDirection, context.footprint, source, terrainSeed);
+                sampler.setSeed(terrainSeed);
             }
 #endif
 #if METALLIC_DEFERRED_FAST_PATH
@@ -788,7 +805,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         result.closure = resolveOpenPBRInputsResolved(hit, material, push, rayCone, rayDirection, sampler, source,
             context.shadingNormalWS, faceForwardNormal, fixedMetalness, effectiveOpaquePrimary,
             rasterPixel, rasterSourceMaterial, terrain);
-        seed = sampler.seed;
+        sampler.writeBackSeed(seed);
         result.emission = result.closure.inputs.emission_luminance * result.closure.inputs.emission_color;
         result.flags = 0u;
         summary = summarizeOpenPBRSurface(result.closure, material.emissive.w != 0.0);
@@ -874,10 +891,10 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
         }
         let transport = loadSceneMaterial(materialIndex);
         SceneMaterialTextureSource textureSource;
-        MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved(push, context.footprint.isotropicLod0, false, seed);
+        SceneMaterialTextureSource.Sampler sampler = textureSource.makeSampler(push, context.footprint.isotropicLod0, false, seed);
         resolveSceneSurfaceNormal(hit, transport.normalTexture, transport.textureParams.x, push,
             rayDirection, faceForwardNormal, applyDebugNormalOverrides, textureSource, sampler, normalSample);
-        seed = sampler.seed;
+        sampler.writeBackSeed(seed);
         MaterialValueTextureContext valueContext;
         valueContext.normalizedRayLod = context.footprint.isotropicLod0;
         valueContext.textureCount = push.materialTextureCount;

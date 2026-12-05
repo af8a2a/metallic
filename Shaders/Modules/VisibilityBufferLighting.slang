@@ -413,7 +413,12 @@ public struct DeferredOpenPBRContext : IOpenPBRContext
 
 public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
 {
-    public bool hasTextures(MaterialTextureSampler sampler) { return sampler.hasTextures(); }
+    public typealias Sampler = SceneDefaultMaterialTextureSampler;
+    public Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return makeSceneMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0, seed);
+    }
+    public bool hasTextures(Sampler sampler) { return sampler.hasTextures(); }
     public typealias Context = DeferredOpenPBRContext;
     public Context context() { return DeferredOpenPBRContext(); }
     public OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
@@ -422,7 +427,7 @@ public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
     }
     public ByteAddressBuffer terrainBindingBuffer() { return sceneMaterialBuffer(); }
     public bool trySampleTexture(MaterialTextureInfo textureInfo, float2 uv,
-        inout MaterialTextureSampler sampler, inout float4 value)
+        inout Sampler sampler, inout float4 value)
     {
         return sampler.trySample(textureInfo, uv, value);
     }

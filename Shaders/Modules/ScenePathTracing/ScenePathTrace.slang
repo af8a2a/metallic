@@ -166,7 +166,7 @@ public float3 pathTrace(
         float4 diffuseTransmissionSample = float4(1.0);
         float4 diffuseTransmissionColorSample = float4(1.0);
         if (sceneHasMaterialTextures(push)) {
-            MaterialTextureSampler tex = makeMaterialTextureSampler(hit, rayCone, ray.direction, push, deterministicGlassTextures, seed);
+            StochasticMaterialTextureSampler tex = makeStochasticMaterialTextureSampler(hit, rayCone, ray.direction, push, deterministicGlassTextures, seed);
             tex.trySample(material.baseColorTexture, hit.texcoord, baseColorSample);
             tex.trySample(material.metallicRoughnessTexture, hit.texcoord, metallicRoughnessSample);
             tex.trySample(material.emissiveTexture, hit.texcoord, emissiveSample);

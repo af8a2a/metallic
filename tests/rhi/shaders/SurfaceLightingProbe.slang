@@ -39,7 +39,12 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
 {
     ProbeParams probe;
     typealias Context = ProbeOpenPBRContext;
-    bool hasTextures(MaterialTextureSampler sampler) { return true; }
+    typealias Sampler = ProbeSource.Sampler;
+    Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return makeDeterministicMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0);
+    }
+    bool hasTextures(Sampler sampler) { return true; }
     Context context() { Context result; result.probe = probe; return result; }
     ByteAddressBuffer terrainBindingBuffer() { return resolveUniform(probe.parameters.resource); }
     OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
@@ -65,7 +70,7 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
     DebugLambertInputs evaluateInputs(SurfaceMaterialContext context, MaterialInstanceRef instance)
     {
         OpenPBRMaterialParameters material = loadParameters(instance);
-        MaterialTextureSampler sampler = makeMaterialTextureSamplerResolved((ScenePathTracePush)0, context.footprint.isotropicLod0, true, 0u);
+        Sampler sampler = makeDeterministicMaterialTextureSamplerResolved((ScenePathTracePush)0, context.footprint.isotropicLod0, true);
         float4 color = float4(1);
         trySampleTexture(material.baseColorTexture, context.texCoord0, sampler, color);
         DebugLambertInputs result;

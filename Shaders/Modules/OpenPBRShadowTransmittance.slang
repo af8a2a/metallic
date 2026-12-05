@@ -198,19 +198,14 @@ public float3 openPbrShadowTransmittance(
         if (materialDomain(shadowTransport) == kMaterialDomainFiber ||
             sceneSurfaceMaterialFamily(shadowHit.materialIndex) != 0u) { return float3(0); }
         let shadowMaterial = sceneOpenPBRParameters(shadowTransport);
-        float4 transmissionSample = loadMaterialTextureMip0(
-            shadowMaterial.transmissionTexture,
-            shadowHit.texcoord,
-            float4(1.0, 1.0, 1.0, 1.0),
-            push);
-        float4 metallicRoughnessSample = loadMaterialTextureMip0(
-            shadowMaterial.metallicRoughnessTexture,
-            shadowHit.texcoord,
-            float4(1.0, 1.0, 1.0, 1.0),
-            push);
+        Mip0MaterialTextureSampler mip0Sampler = makeMip0MaterialTextureSampler(push);
+        float4 transmissionSample = float4(1.0);
+        float4 metallicRoughnessSample = float4(1.0);
+        mip0Sampler.trySample(shadowMaterial.transmissionTexture, shadowHit.texcoord, transmissionSample);
+        mip0Sampler.trySample(shadowMaterial.metallicRoughnessTexture, shadowHit.texcoord, metallicRoughnessSample);
         if (openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
-            transmissionSample = float4(1.0, 1.0, 1.0, 1.0);
-            metallicRoughnessSample = float4(1.0, 1.0, 1.0, 1.0);
+            transmissionSample = float4(1.0);
+            metallicRoughnessSample = float4(1.0);
         }
         float metallic = saturate(shadowMaterial.params.x * metallicRoughnessSample.b);
         float surfaceTransmission =
@@ -223,13 +218,10 @@ public float3 openPbrShadowTransmittance(
             return float3(0.0, 0.0, 0.0);
         }
 
-        float4 baseColorSample = loadMaterialTextureMip0(
-            shadowMaterial.baseColorTexture,
-            shadowHit.texcoord,
-            float4(1.0, 1.0, 1.0, 1.0),
-            push);
+        float4 baseColorSample = float4(1.0);
+        mip0Sampler.trySample(shadowMaterial.baseColorTexture, shadowHit.texcoord, baseColorSample);
         if (openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
-            baseColorSample = float4(1.0, 1.0, 1.0, 1.0);
+            baseColorSample = float4(1.0);
         }
         float3 baseColor = saturate(
             materialTextureModulate(shadowMaterial.baseColor.rgb, baseColorSample.rgb, shadowMaterial.baseColorTexture.transform0.w));

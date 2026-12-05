@@ -31,7 +31,7 @@ float3 random3(inout uint seed) { return float3(rand(seed), rand(seed), rand(see
 float3 offsetNormal(float3 direction, float3 normal) { return dot(direction, normal) >= 0.0 ? normal : -normal; }
 
 float4 materialTexture(MaterialTextureInfo texture, float4 fallback, float2 uv,
-    bool disableTextures, inout MaterialTextureSampler tex)
+    bool disableTextures, inout StochasticMaterialTextureSampler tex)
 {
     if (!disableTextures && tex.hasTextures()) {
         tex.trySample(texture, uv, fallback);
@@ -51,7 +51,7 @@ PreparedMaterial evaluateMaterial(HitInfo hit, RayCone cone, float3 direction,
     let source = loadSceneMaterial(hit.materialIndex);
     bool deterministic = guides || source.glassParams.x > 0.01;
     bool disableTextures = flag(push, 2);
-    MaterialTextureSampler tex = makeMaterialTextureSampler(hit, cone, direction, push, deterministic, seed, footprint);
+    StochasticMaterialTextureSampler tex = makeStochasticMaterialTextureSampler(hit, cone, direction, push, deterministic, seed, footprint);
     let base = materialTexture(source.baseColorTexture, float4(1), hit.texcoord, disableTextures, tex);
     let mr = materialTexture(source.metallicRoughnessTexture, float4(1), hit.texcoord, disableTextures, tex);
     let emission = materialTexture(source.emissiveTexture, float4(1), hit.texcoord, disableTextures, tex);

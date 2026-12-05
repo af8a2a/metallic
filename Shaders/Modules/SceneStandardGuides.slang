@@ -49,7 +49,7 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     float4 metallicRoughnessSample = float4(1.0);
     float4 normalSample = float4(0.5, 0.5, 1.0, 1.0);
     if (sceneHasMaterialTextures(push)) {
-        MaterialTextureSampler tex = makeMaterialTextureSampler(hit, rayCone, ray.direction, push, deterministicGlassTextures, seed);
+        StochasticMaterialTextureSampler tex = makeStochasticMaterialTextureSampler(hit, rayCone, ray.direction, push, deterministicGlassTextures, seed);
         tex.trySample(material.baseColorTexture, hit.texcoord, baseColorSample);
         tex.trySample(material.metallicRoughnessTexture, hit.texcoord, metallicRoughnessSample);
         tex.trySample(material.normalTexture, hit.texcoord, normalSample);

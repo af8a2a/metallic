@@ -87,7 +87,12 @@ public struct ProbeSource : IOpenPBRMaterialSource
 {
     public ProbeParams probe;
     public typealias Context = ProbeOpenPBRContext;
-    public bool hasTextures(MaterialTextureSampler sampler) { return true; }
+    public typealias Sampler = MaterialTextureSampler;
+    public Sampler makeSampler(ScenePathTracePush push, float isotropicLod0, bool deterministicMip0, uint seed)
+    {
+        return makeDeterministicMaterialTextureSamplerResolved(push, isotropicLod0, deterministicMip0);
+    }
+    public bool hasTextures(Sampler sampler) { return true; }
     public Context context() { Context result; result.probe = probe; return result; }
     public ByteAddressBuffer terrainBindingBuffer() { return resolveUniform(probe.parameters.resource); }
     public OpenPBRMaterialParameters loadParameters(MaterialInstanceRef instance)
