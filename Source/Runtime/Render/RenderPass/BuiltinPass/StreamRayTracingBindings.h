@@ -56,17 +56,4 @@ inline void describeStreamRayView(const ViewCameraConstants& camera, uint32_t wi
     view.camera.orthoHeight = camera.clipOrtho[2];
 }
 
-template<typename Push>
-void describeStreamRayView(const Push& push, uint32_t displayHeight,
-    const RenderGraphProperties& properties, MeshletStreamFrameDesc& view)
-{
-    ViewCameraConstants camera{};
-    std::copy_n(push.eye, 4, camera.eye);
-    std::copy_n(push.center, 4, camera.center);
-    std::copy_n(push.upProjection, 4, camera.upProjection);
-    std::copy_n(push.viewport, 4, camera.viewport);
-    std::copy_n(push.clipOrtho, 4, camera.clipOrtho);
-    describeStreamRayView(camera, push.width, push.height, displayHeight, properties, view);
-}
-
 } // namespace metallic::render::builtin_pass

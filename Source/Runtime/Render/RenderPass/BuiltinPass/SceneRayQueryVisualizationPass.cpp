@@ -131,8 +131,20 @@ public:
             !drawBounds_.valid) {
             return makeError(Error::InvalidArgument);
         }
-        SceneRayQueryVisualizationPush push;
-        buildPush(context.width(), context.height(), context.properties(), geometry_->bounds(), push);
+        ViewConstants view{};
+        if (const ViewConstants* contextView = context.viewConstants()) {
+            view = *contextView;
+        } else {
+            buildCamera(context.width(), context.height(), context.properties(), geometry_->bounds(), view.current);
+            view.previous = view.current;
+        }
+        auto viewBuffer = localViewBuffer_.resolve(*device_, context, view, context.width(), context.height());
+        if (!viewBuffer) { return makeError(viewBuffer.error()); }
+        SceneRayQueryVisualizationPush push{
+            .mode = visualizationModeFromProperties(context.properties()),
+            .width = context.width(),
+            .height = context.height(),
+        };
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) { return makeError(registry.error()); }
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
@@ -140,6 +152,7 @@ public:
         resources.scene = writer.accelerationStructure(context.inputAccelerationStructure("accelerationStructure")
             ? context.inputAccelerationStructure("accelerationStructure") : geometry_->accelerationStructure()).value;
         resources.output = writer.storageImageHandle(color.view());
+        resources.view = writer.buffer(*viewBuffer);
         auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return rayQueryProgram_.dispatch(context.commandBuffer(), *encoded,
@@ -148,9 +161,13 @@ public:
 
     void describeSceneView(const RenderGraphExecutionContext& context, MeshletStreamFrameDesc& view) const override
     {
-        SceneRayQueryVisualizationPush push;
-        buildPush(context.width(), context.height(), context.properties(), geometry_->bounds(), push);
-        describeStreamRayView(push, context.displayHeight(), context.properties(), view);
+        ViewCameraConstants camera{};
+        if (const ViewConstants* contextView = context.viewConstants()) {
+            camera = contextView->current;
+        } else {
+            buildCamera(context.width(), context.height(), context.properties(), geometry_->bounds(), camera);
+        }
+        describeStreamRayView(camera, context.width(), context.height(), context.displayHeight(), context.properties(), view);
     }
 
 private:
@@ -250,14 +267,14 @@ private:
         out[3] = w;
     }
 
-    static void buildPush(
+    static void buildCamera(
         uint32_t width,
         uint32_t height,
         const RenderGraphProperties& properties,
         const scene::Bounds& drawBounds,
-        SceneRayQueryVisualizationPush& outPush)
+        ViewCameraConstants& outCamera)
     {
-        outPush = SceneRayQueryVisualizationPush{};
+        outCamera = ViewCameraConstants{};
         const float3 center = drawBounds.center();
         const float3 halfExtent = (drawBounds.max - drawBounds.min) * 0.5f;
         const float radius = std::max(drawBounds.radius(), 0.01f);
@@ -289,24 +306,22 @@ private:
             cameraFloat(cameraProperties, "orthoHeight", defaultOrthoHeight),
             0.0001f);
 
-        writeParamVec3(eye, outPush.eye, 0.0f);
-        writeParamVec3(target, outPush.center, 0.0f);
-        writeParamVec3(up, outPush.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
-        outPush.viewport[0] = aspect;
-        outPush.viewport[1] = static_cast<float>(width);
-        outPush.viewport[2] = static_cast<float>(height);
-        outPush.viewport[3] = fovRadians;
-        outPush.clipOrtho[0] = zNear;
-        outPush.clipOrtho[1] = zFar;
-        outPush.clipOrtho[2] = orthoHeight;
-        outPush.clipOrtho[3] = 1.0f;
-        outPush.mode = visualizationModeFromProperties(properties);
-        outPush.width = width;
-        outPush.height = height;
+        writeParamVec3(eye, outCamera.eye, 0.0f);
+        writeParamVec3(target, outCamera.center, 0.0f);
+        writeParamVec3(up, outCamera.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
+        outCamera.viewport[0] = aspect;
+        outCamera.viewport[1] = static_cast<float>(width);
+        outCamera.viewport[2] = static_cast<float>(height);
+        outCamera.viewport[3] = fovRadians;
+        outCamera.clipOrtho[0] = zNear;
+        outCamera.clipOrtho[1] = zFar;
+        outCamera.clipOrtho[2] = orthoHeight;
+        outCamera.clipOrtho[3] = 1.0f;
     }
 
     std::shared_ptr<MeshletStreamRuntime> geometry_;
     ComputeKernel rayQueryProgram_;
+    LocalViewBufferPool localViewBuffer_;
     scene::Bounds drawBounds_;
     Device* device_ = nullptr;
 };

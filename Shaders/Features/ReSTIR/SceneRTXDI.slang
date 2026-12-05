@@ -65,12 +65,13 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         pixel.x +
         pixel.y * max(push.width, 1u) +
         (push.frameIndex + 1u) * 0x9e3779b9u);
+    ViewConstants view = sceneView();
     float2 samplePixel = float2(pixel) + float2(0.5, 0.5);
     Ray ray;
-    ray.origin = rayOriginFromPixel(samplePixel, push);
-    ray.direction = rayDirectionFromPixel(samplePixel, push);
+    ray.origin = rayOriginFromPixel(samplePixel, view);
+    ray.direction = rayDirectionFromPixel(samplePixel, view);
     HitInfo hit;
-    if (!traceClosest(ray, push, hit)) {
+    if (!traceClosest(ray, view.current.clipOrtho.x, view.current.clipOrtho.y, push, hit)) {
         // Background visibility is independent of whether an HDR map has
         // finished loading. Hidden environments also hide the preview fallback.
         float3 sky = behaviorEnabled(push, kBehaviorEnvironmentVisible)
@@ -93,12 +94,13 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             0.0);
         gNrdMotionVectors[pixel] = float4(
             motionVectorToPrevious(
-                ray.origin + ray.direction * max(push.clipOrtho.y, 1.0),
+                ray.origin + ray.direction * max(view.current.clipOrtho.y, 1.0),
                 samplePixel,
+                view,
                 push),
             0.0,
             0.0);
-        gNrdViewZ[pixel] = max(push.clipOrtho.y, 1.0);
+        gNrdViewZ[pixel] = max(view.current.clipOrtho.y, 1.0);
         gBaseColorMetalness[pixel] = float4(0.0, 0.0, 0.0, 0.0);
         sky *= physicalExposure;
         // Alpha carries the frame-wide inverse pre-exposure for composition;
@@ -117,10 +119,10 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         surface.roughness,
         0.0);
     gNrdMotionVectors[pixel] = float4(
-        motionVectorToPrevious(surface.position, samplePixel, push),
+        motionVectorToPrevious(surface.position, samplePixel, view, push),
         0.0,
         0.0);
-    gNrdViewZ[pixel] = cameraLinearDepth(surface.position, push);
+    gNrdViewZ[pixel] = cameraLinearDepth(surface.position, view);
     gBaseColorMetalness[pixel] = float4(surface.baseColor, surface.metalness);
     gEmissive[pixel] = float4(surface.emissive * physicalExposure, nrdInversePreExposure);
 
@@ -200,7 +202,7 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     float positionThreshold = max(push.sceneCenterRadius.w * push.depthThreshold, 0.0001);
     if (push.hasHistory != 0u && behaviorEnabled(push, kBehaviorTemporalReuse)) {
         float2 previousUv;
-        if (projectWorldToPreviousUv(surface.position, push, previousUv)) {
+        if (projectWorldToPreviousUv(surface.position, view, previousUv)) {
             int2 previousPixel = int2(previousUv * float2(push.width, push.height));
             if (previousSurfaceMatches(previousPixel, surface, positionThreshold, push)) {
                 DIReservoir previousReservoir = unpackReservoir(gReservoirPrevious[previousPixel]);
@@ -265,7 +267,7 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             noisyDiffuse += selected.diffuseRadiance;
             noisySpecular += selected.specularRadiance;
             color += selected.contribution;
-            lightDistance = min(max(push.clipOrtho.y, push.sceneCenterRadius.w * 16.0), 65504.0);
+            lightDistance = min(max(view.current.clipOrtho.y, push.sceneCenterRadius.w * 16.0), 65504.0);
         }
     }
     if (reservoirValid(reservoir, push)) {
@@ -286,7 +288,7 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             // Environment visibility can use an unbounded shadow ray; NRD stores
             // hit distance in a finite, half-float-sized channel.
             lightDistance = min(selected.distance,
-                min(max(push.clipOrtho.y, push.sceneCenterRadius.w * 16.0), 65504.0));
+                min(max(view.current.clipOrtho.y, push.sceneCenterRadius.w * 16.0), 65504.0));
             color += selected.contribution * reservoirWeight;
         }
     }

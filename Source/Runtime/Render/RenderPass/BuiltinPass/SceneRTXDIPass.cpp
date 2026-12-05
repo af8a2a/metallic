@@ -15,14 +15,6 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-struct SceneRTXDICameraSnapshot {
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
-};
-
 struct SceneRTXDIHistoryViews {
     TextureView* current = nullptr;
     TextureView* previous = nullptr;
@@ -41,9 +33,13 @@ public:
 
     void describeSceneView(const RenderGraphExecutionContext& context, MeshletStreamFrameDesc& view) const override
     {
-        SceneRTXDIPush push{};
-        buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(), {}, push);
-        describeStreamRayView(push, context.displayHeight(), context.properties(), view);
+        ViewCameraConstants camera{};
+        if (const ViewConstants* contextView = context.viewConstants()) {
+            camera = contextView->current;
+        } else {
+            buildCamera(context.width(), context.height(), context.properties(), sceneResources_.bounds(), camera);
+        }
+        describeStreamRayView(camera, context.width(), context.height(), context.displayHeight(), context.properties(), view);
     }
 
     RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
@@ -296,6 +292,7 @@ public:
             {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.cloudShadow), .kind = ComputeResourceBindingKind::SampledImage, .optional = true},
             {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, regirGrid), .kind = ComputeResourceBindingKind::StorageBuffer},
             {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lightsPdf), .kind = ComputeResourceBindingKind::SampledImage},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .kind = ComputeResourceBindingKind::StorageBuffer},
         };
         appendStreamRayLayout(bindings);
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata), .kind = ComputeResourceBindingKind::StorageBuffer});
@@ -342,10 +339,13 @@ public:
         const auto worldEnvironment = resolveWorldEnvironment(lightScene, context.world());
         std::array<double, 3> observer{0.0, 0.0, 0.0};
         if (worldEnvironment.source == environment::EnvironmentSource::PhysicalAtmosphere) {
-            SceneRTXDIPush observerPush{};
-            buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(),
-                environmentSubsystem->snapshot().settings, observerPush);
-            observer = {observerPush.eye[0], observerPush.eye[1], observerPush.eye[2]};
+            ViewCameraConstants observerCamera{};
+            if (const ViewConstants* contextView = context.viewConstants()) {
+                observerCamera = contextView->current;
+            } else {
+                buildCamera(context.width(), context.height(), context.properties(), sceneResources_.bounds(), observerCamera);
+            }
+            observer = {observerCamera.eye[0], observerCamera.eye[1], observerCamera.eye[2]};
         }
         auto declared = environmentSubsystem->declareEnvironmentRequest(
             context,
@@ -492,7 +492,13 @@ public:
         }
         push.frameIndex = frameIndex_++;
 
-        const SceneRTXDICameraSnapshot currentCamera = cameraSnapshotFromPush(push);
+        ViewConstants view{};
+        if (const ViewConstants* contextView = context.viewConstants()) {
+            view = *contextView;
+        } else {
+            buildCamera(context.width(), context.height(), context.properties(), sceneResources_.bounds(), view.current);
+        }
+        const ViewCameraConstants currentCamera = view.current;
         const bool cameraHistoryValid =
             hasPreviousCamera_ &&
             previousCameraWidth_ == context.width() &&
@@ -503,8 +509,14 @@ public:
             reservoirHistory.previousValid &&
             positionHistory.previousValid &&
             normalHistory.previousValid;
-        applyPreviousCameraSnapshot(historyValid ? previousCamera_ : currentCamera, push);
+        if (context.viewConstants() == nullptr) {
+            view.previous = historyValid ? previousCamera_ : currentCamera;
+        } else if (!historyValid) {
+            view.previous = currentCamera;
+        }
         push.hasHistory = historyValid ? 1u : 0u;
+        auto viewBuffer = localViewBuffer_.resolve(*device_, context, view, context.width(), context.height(), historyValid);
+        if (!viewBuffer) { return makeError(viewBuffer.error()); }
 
         {
             ReGIRBuildParameters reGIRBuild;
@@ -588,6 +600,7 @@ public:
             {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lights), .buffer = lights_.buffer()},
             {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.celestialLights), .buffer = celestial.buffer.get()},
             {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, regirGrid), .buffer = lights_.reGIRBuffer()},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .buffer = *viewBuffer},
         };
         appendStreamRayBindings(bindings, streamGeometry, prepared->geometry->shadingChangeBuffer());
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata), .buffer = prepared->textureFeedback.samplingMetadata});
@@ -904,42 +917,14 @@ private:
         out[3] = w;
     }
 
-    static void copyFloat4(const float source[4], float target[4])
-    {
-        std::copy(source, source + 4, target);
-    }
-
-    static SceneRTXDICameraSnapshot cameraSnapshotFromPush(const SceneRTXDIPush& push)
-    {
-        SceneRTXDICameraSnapshot snapshot;
-        copyFloat4(push.eye, snapshot.eye);
-        copyFloat4(push.center, snapshot.center);
-        copyFloat4(push.upProjection, snapshot.upProjection);
-        copyFloat4(push.viewport, snapshot.viewport);
-        copyFloat4(push.clipOrtho, snapshot.clipOrtho);
-        return snapshot;
-    }
-
-    static void applyPreviousCameraSnapshot(
-        const SceneRTXDICameraSnapshot& snapshot,
-        SceneRTXDIPush& push)
-    {
-        copyFloat4(snapshot.eye, push.previousEye);
-        copyFloat4(snapshot.center, push.previousCenter);
-        copyFloat4(snapshot.upProjection, push.previousUpProjection);
-        copyFloat4(snapshot.viewport, push.previousViewport);
-        copyFloat4(snapshot.clipOrtho, push.previousClipOrtho);
-    }
-
-    static void buildPush(
+    static void buildCamera(
         uint32_t width,
         uint32_t height,
         const RenderGraphProperties& properties,
         const scene::Bounds& drawBounds,
-        const EnvironmentSettings& environment,
-        SceneRTXDIPush& outPush)
+        ViewCameraConstants& outCamera)
     {
-        outPush = SceneRTXDIPush{};
+        outCamera = ViewCameraConstants{};
         const float3 center = drawBounds.center();
         const float3 halfExtent = (drawBounds.max - drawBounds.min) * 0.5f;
         const float radius = std::max(drawBounds.radius(), 0.01f);
@@ -966,16 +951,31 @@ private:
         const float defaultOrthoHeight = std::max(2.0f * cameraDistance * std::tan(fovRadians * 0.5f), 0.0001f);
         const float orthoHeight = std::max(cameraFloat(camera, "orthoHeight", defaultOrthoHeight), 0.0001f);
 
-        writeParamVec3(eye, outPush.eye, 0.0f);
-        writeParamVec3(target, outPush.center, 0.0f);
-        writeParamVec3(up, outPush.upProjection, cameraIsOrthographic(camera) ? 1.0f : 0.0f);
-        outPush.viewport[0] = aspect;
-        outPush.viewport[1] = static_cast<float>(width);
-        outPush.viewport[2] = static_cast<float>(height);
-        outPush.viewport[3] = fovRadians;
-        outPush.clipOrtho[0] = zNear;
-        outPush.clipOrtho[1] = zFar;
-        outPush.clipOrtho[2] = orthoHeight;
+        writeParamVec3(eye, outCamera.eye, 0.0f);
+        writeParamVec3(target, outCamera.center, 0.0f);
+        writeParamVec3(up, outCamera.upProjection, cameraIsOrthographic(camera) ? 1.0f : 0.0f);
+        outCamera.viewport[0] = aspect;
+        outCamera.viewport[1] = static_cast<float>(width);
+        outCamera.viewport[2] = static_cast<float>(height);
+        outCamera.viewport[3] = fovRadians;
+        outCamera.clipOrtho[0] = zNear;
+        outCamera.clipOrtho[1] = zFar;
+        outCamera.clipOrtho[2] = orthoHeight;
+        outCamera.clipOrtho[3] = 1.0f;
+    }
+
+    static void buildPush(
+        uint32_t width,
+        uint32_t height,
+        const RenderGraphProperties& properties,
+        const scene::Bounds& drawBounds,
+        const EnvironmentSettings& environment,
+        SceneRTXDIPush& outPush)
+    {
+        outPush = SceneRTXDIPush{};
+        constexpr float kPi = 3.14159265358979323846f;
+        const float3 center = drawBounds.center();
+        const float radius = std::max(drawBounds.radius(), 0.01f);
         writeParamVec3(center, outPush.sceneCenterRadius, radius);
         outPush.width = width;
         outPush.height = height;
@@ -1030,6 +1030,7 @@ private:
     ScenePathTraceResources sceneResources_;
     ComputeKernel rayQueryProgram_;
     ComputeResourceEncoder rayQueryProgramEncoder_;
+    LocalViewBufferPool localViewBuffer_;
     uint32_t compiledTextureCount_ = 0;
     uint64_t compiledCoverageKey_ = 0;
     Device* device_ = nullptr;
@@ -1044,7 +1045,7 @@ private:
     bool celestialRecordsInitialized_ = false;
     uint64_t environmentSettingsRevision_ = 0;
     uint32_t frameIndex_ = 0;
-    SceneRTXDICameraSnapshot previousCamera_;
+    ViewCameraConstants previousCamera_;
     uint32_t previousCameraWidth_ = 0;
     uint32_t previousCameraHeight_ = 0;
     bool hasPreviousCamera_ = false;

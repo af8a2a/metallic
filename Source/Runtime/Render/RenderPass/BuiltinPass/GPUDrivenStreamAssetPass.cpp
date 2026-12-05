@@ -1478,31 +1478,37 @@ private:
             return makeError(Error::InvalidArgument);
         }
 
-        SceneRayQueryVisualizationPush push;
-        push.eye[0] = frame.camera.eye.x;
-        push.eye[1] = frame.camera.eye.y;
-        push.eye[2] = frame.camera.eye.z;
-        push.eye[3] = 0.0f;
-        push.center[0] = frame.camera.center.x;
-        push.center[1] = frame.camera.center.y;
-        push.center[2] = frame.camera.center.z;
-        push.center[3] = 0.0f;
-        push.upProjection[0] = frame.camera.up.x;
-        push.upProjection[1] = frame.camera.up.y;
-        push.upProjection[2] = frame.camera.up.z;
-        push.upProjection[3] = frame.camera.orthographic ? 1.0f : 0.0f;
-        push.viewport[0] = static_cast<float>(std::max(context.width(), 1u)) /
+        ViewConstants view{};
+        view.current.eye[0] = frame.camera.eye.x;
+        view.current.eye[1] = frame.camera.eye.y;
+        view.current.eye[2] = frame.camera.eye.z;
+        view.current.eye[3] = 0.0f;
+        view.current.center[0] = frame.camera.center.x;
+        view.current.center[1] = frame.camera.center.y;
+        view.current.center[2] = frame.camera.center.z;
+        view.current.center[3] = 0.0f;
+        view.current.upProjection[0] = frame.camera.up.x;
+        view.current.upProjection[1] = frame.camera.up.y;
+        view.current.upProjection[2] = frame.camera.up.z;
+        view.current.upProjection[3] = frame.camera.orthographic ? 1.0f : 0.0f;
+        view.current.viewport[0] = static_cast<float>(std::max(context.width(), 1u)) /
             static_cast<float>(std::max(context.height(), 1u));
-        push.viewport[1] = static_cast<float>(context.width());
-        push.viewport[2] = static_cast<float>(context.height());
-        push.viewport[3] = frame.camera.fovDegrees * 0.017453292519943295f;
-        push.clipOrtho[0] = frame.camera.znear;
-        push.clipOrtho[1] = frame.camera.zfar;
-        push.clipOrtho[2] = std::max(frame.camera.orthoHeight, 0.0001f);
-        push.clipOrtho[3] = 1.0f;
-        push.mode = rtasGranularityFromProperties(context.properties());
-        push.width = context.width();
-        push.height = context.height();
+        view.current.viewport[1] = static_cast<float>(context.width());
+        view.current.viewport[2] = static_cast<float>(context.height());
+        view.current.viewport[3] = frame.camera.fovDegrees * 0.017453292519943295f;
+        view.current.clipOrtho[0] = frame.camera.znear;
+        view.current.clipOrtho[1] = frame.camera.zfar;
+        view.current.clipOrtho[2] = std::max(frame.camera.orthoHeight, 0.0001f);
+        view.current.clipOrtho[3] = 1.0f;
+        view.previous = view.current;
+        auto viewBuffer = localViewBuffer_.resolve(*device_, context, view, context.width(), context.height(), false);
+        if (!viewBuffer) { return makeError(viewBuffer.error()); }
+
+        SceneRayQueryVisualizationPush push{
+            .mode = rtasGranularityFromProperties(context.properties()),
+            .width = context.width(),
+            .height = context.height(),
+        };
 
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) { return makeError(registry.error()); }
@@ -1510,6 +1516,7 @@ private:
         SceneResourceParameters resources{};
         resources.scene = writer.accelerationStructure(streamRuntime_->accelerationStructure()).value;
         resources.output = writer.storageImageHandle(color.view());
+        resources.view = writer.buffer(*viewBuffer);
         auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return rayQueryProgram_.dispatch(context.commandBuffer(), *encoded,
@@ -1555,6 +1562,7 @@ private:
     GPUSceneSourceOverrideToken gpuSceneSourceToken_;
     bool hzbValid_ = false;
     ComputeKernel rayQueryProgram_;
+    LocalViewBufferPool localViewBuffer_;
     bool rtasVisualization_ = false;
     uint64_t compiledSourceIdentity_ = 0;
     uint64_t compiledSourceContentRevision_ = 0;

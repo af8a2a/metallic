@@ -21,9 +21,13 @@ public:
 
     void describeSceneView(const RenderGraphExecutionContext& context, MeshletStreamFrameDesc& view) const override
     {
-        SceneMaterialVisualizationPush push{};
-        buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(), push);
-        describeStreamRayView(push, context.displayHeight(), context.properties(), view);
+        ViewCameraConstants camera{};
+        if (const ViewConstants* contextView = context.viewConstants()) {
+            camera = contextView->current;
+        } else {
+            buildCamera(context.width(), context.height(), context.properties(), sceneResources_.bounds(), camera);
+        }
+        describeStreamRayView(camera, context.width(), context.height(), context.displayHeight(), context.properties(), view);
     }
 
     RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
@@ -157,6 +161,7 @@ public:
             },
         };
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .kind = ComputeResourceBindingKind::StorageBuffer});
+        bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .kind = ComputeResourceBindingKind::StorageBuffer});
         appendStreamRayLayout(bindings);
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata), .kind = ComputeResourceBindingKind::StorageBuffer});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureDemandMip), .kind = ComputeResourceBindingKind::StorageBuffer});
@@ -201,8 +206,18 @@ public:
             return makeError(Error::InvalidArgument);
         }
 
+        ViewConstants view{};
+        if (const ViewConstants* contextView = context.viewConstants()) {
+            view = *contextView;
+        } else {
+            buildCamera(context.width(), context.height(), context.properties(), sceneResources_.bounds(), view.current);
+            view.previous = view.current;
+        }
+        auto viewBuffer = localViewBuffer_.resolve(*device_, context, view, context.width(), context.height());
+        if (!viewBuffer) { return makeError(viewBuffer.error()); }
+
         SceneMaterialVisualizationPush push;
-        buildPush(context.width(), context.height(), context.properties(), sceneResources_.bounds(), push);
+        buildPush(context.width(), context.height(), context.properties(), push);
         push.materialTextureCount = sceneResources_.materialTextureCount();
 
         Result<> result;
@@ -237,6 +252,7 @@ public:
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureDemandHits), .buffer = prepared->textureFeedback.demandHits});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .buffer = sceneResources_.materialBinding()->valueBuffer()
             ? sceneResources_.materialBinding()->valueBuffer() : sceneResources_.materialBuffer()});
+        bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .buffer = *viewBuffer});
         result = dispatchResources(rayQueryProgram_, rayQueryProgramEncoder_, ComputeDispatchDesc{
             .commandBuffer = &context.commandBuffer(),
             .bindings = bindings,
@@ -376,14 +392,14 @@ private:
         out[3] = w;
     }
 
-    static void buildPush(
+    static void buildCamera(
         uint32_t width,
         uint32_t height,
         const RenderGraphProperties& properties,
         const scene::Bounds& drawBounds,
-        SceneMaterialVisualizationPush& outPush)
+        ViewCameraConstants& outCamera)
     {
-        outPush = SceneMaterialVisualizationPush{};
+        outCamera = ViewCameraConstants{};
         const float3 center = drawBounds.center();
         const float3 halfExtent = (drawBounds.max - drawBounds.min) * 0.5f;
         const float radius = std::max(drawBounds.radius(), 0.01f);
@@ -415,17 +431,26 @@ private:
             cameraFloat(cameraProperties, "orthoHeight", defaultOrthoHeight),
             0.0001f);
 
-        writeParamVec3(eye, outPush.eye, 0.0f);
-        writeParamVec3(target, outPush.center, 0.0f);
-        writeParamVec3(up, outPush.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
-        outPush.viewport[0] = aspect;
-        outPush.viewport[1] = static_cast<float>(width);
-        outPush.viewport[2] = static_cast<float>(height);
-        outPush.viewport[3] = fovRadians;
-        outPush.clipOrtho[0] = zNear;
-        outPush.clipOrtho[1] = zFar;
-        outPush.clipOrtho[2] = orthoHeight;
-        outPush.clipOrtho[3] = 1.0f;
+        writeParamVec3(eye, outCamera.eye, 0.0f);
+        writeParamVec3(target, outCamera.center, 0.0f);
+        writeParamVec3(up, outCamera.upProjection, cameraIsOrthographic(cameraProperties) ? 1.0f : 0.0f);
+        outCamera.viewport[0] = aspect;
+        outCamera.viewport[1] = static_cast<float>(width);
+        outCamera.viewport[2] = static_cast<float>(height);
+        outCamera.viewport[3] = fovRadians;
+        outCamera.clipOrtho[0] = zNear;
+        outCamera.clipOrtho[1] = zFar;
+        outCamera.clipOrtho[2] = orthoHeight;
+        outCamera.clipOrtho[3] = 1.0f;
+    }
+
+    static void buildPush(
+        uint32_t width,
+        uint32_t height,
+        const RenderGraphProperties& properties,
+        SceneMaterialVisualizationPush& outPush)
+    {
+        outPush = SceneMaterialVisualizationPush{};
         outPush.width = width;
         outPush.height = height;
         outPush.mode = visualizationModeFromProperties(properties);
@@ -439,6 +464,7 @@ private:
     Queue* graphicsQueue_ = nullptr;
     ComputeKernel rayQueryProgram_;
     ComputeResourceEncoder rayQueryProgramEncoder_;
+    LocalViewBufferPool localViewBuffer_;
     uint32_t compiledTextureCount_ = 0;
     uint64_t compiledCoverageKey_ = 0;
 };

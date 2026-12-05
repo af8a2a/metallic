@@ -96,13 +96,13 @@ float3 transformObjectNormalToWorld(float3 normal, float3x4 worldToObject)
 }
 
 
-bool traceClosest(Ray ray, SceneRTXDIPush push, out HitInfo hit, bool occlusionOnly = false)
+bool traceClosest(Ray ray, float tMin, float tMax, SceneRTXDIPush push, out HitInfo hit, bool occlusionOnly = false)
 {
     hit = (HitInfo)0;
     RayDesc desc;
     desc.Origin = ray.origin; desc.Direction = ray.direction;
-    desc.TMin = max(push.clipOrtho.x, 0.0001);
-    desc.TMax = max(push.clipOrtho.y, desc.TMin + 0.0001);
+    desc.TMin = max(tMin, 0.0001);
+    desc.TMax = max(tMax, desc.TMin + 0.0001);
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, desc);
     while (query.Proceed()) {
@@ -167,10 +167,8 @@ float3 faceForwardShadingNormal(float3 normal, float3 geometryNormal, float3 ray
 bool traceShadow(float3 origin, float3 direction, float maxDistance, SceneRTXDIPush push)
 {
     Ray ray; ray.origin = origin; ray.direction = direction;
-    push.clipOrtho.x = 0.001;
-    push.clipOrtho.y = max(maxDistance, 0.001);
     HitInfo hit;
-    return traceClosest(ray, push, hit, true);
+    return traceClosest(ray, 0.001, max(maxDistance, 0.001), push, hit, true);
 }
 
 

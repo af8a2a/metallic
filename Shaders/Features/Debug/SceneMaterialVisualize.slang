@@ -36,11 +36,6 @@ static const uint kModeNormalDeviation = 12u;
 
 struct SceneMaterialVisualizationPush
 {
-    float4 eye;
-    float4 center;
-    float4 upProjection;
-    float4 viewport;
-    float4 clipOrtho;
     uint width;
     uint height;
     uint mode;
@@ -72,46 +67,6 @@ float3 srgbToLinear(float3 color)
         color.r <= 0.04045 ? color.r / 12.92 : pow((color.r + 0.055) / 1.055, 2.4),
         color.g <= 0.04045 ? color.g / 12.92 : pow((color.g + 0.055) / 1.055, 2.4),
         color.b <= 0.04045 ? color.b / 12.92 : pow((color.b + 0.055) / 1.055, 2.4));
-}
-
-float3 rayDirectionFromPixel(float2 pixel, SceneMaterialVisualizationPush push)
-{
-    float aspect = max(push.viewport.x, 0.001);
-    float2 uv = pixel / float2(max(push.width, 1u), max(push.height, 1u));
-    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-
-    float3 forward = safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-
-    if (push.upProjection.w > 0.5) {
-        return forward;
-    }
-
-    float fovRadians = clamp(push.viewport.w, 0.017453292, 3.12413936);
-    float halfHeight = tan(fovRadians * 0.5);
-    return safeNormalize(
-        forward + right * (ndc.x * aspect * halfHeight) + up * (ndc.y * halfHeight),
-        forward);
-}
-
-float3 rayOriginFromPixel(float2 pixel, SceneMaterialVisualizationPush push)
-{
-    if (push.upProjection.w <= 0.5) {
-        return push.eye.xyz;
-    }
-
-    float aspect = max(push.viewport.x, 0.001);
-    float2 uv = pixel / float2(max(push.width, 1u), max(push.height, 1u));
-    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-
-    float3 forward = safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-    float halfHeight = max(push.clipOrtho.z * 0.5, 0.0001);
-    return push.eye.xyz + right * (ndc.x * halfHeight * aspect) + up * (ndc.y * halfHeight);
 }
 
 bool hasMaterialTexture(MaterialTextureInfo textureInfo, SceneMaterialVisualizationPush push)
@@ -201,13 +156,13 @@ float3 transformObjectNormalToWorld(float3 normal, float3x4 worldToObject)
 import StreamRayGeometry;
 using Metallic.StreamGeometry;
 
-bool traceClosest(Ray ray, SceneMaterialVisualizationPush push, out HitInfo hit)
+bool traceClosest(Ray ray, ViewConstants view, SceneMaterialVisualizationPush push, out HitInfo hit)
 {
     hit = (HitInfo)0;
     RayDesc desc;
     desc.Origin = ray.origin; desc.Direction = ray.direction;
-    desc.TMin = max(push.clipOrtho.x, 0.0001);
-    desc.TMax = max(push.clipOrtho.y, desc.TMin + 0.0001);
+    desc.TMin = max(view.current.clipOrtho.x, 0.0001);
+    desc.TMax = max(view.current.clipOrtho.y, desc.TMin + 0.0001);
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, desc);
     while (query.Proceed()) {
@@ -334,14 +289,15 @@ void sceneMaterialVisualizeMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
+    ViewConstants view = sceneView();
     float2 pixelCenter = float2(pixel) + 0.5;
     Ray ray;
-    ray.origin = rayOriginFromPixel(pixelCenter, push);
-    ray.direction = rayDirectionFromPixel(pixelCenter, push);
+    ray.origin = rayOriginFromPixel(pixelCenter, view);
+    ray.direction = rayDirectionFromPixel(pixelCenter, view);
 
     HitInfo hit;
     float3 color = float3(0.010, 0.012, 0.016);
-    if (traceClosest(ray, push, hit)) {
+    if (traceClosest(ray, view, push, hit)) {
         color = visualizeHit(hit, push);
     }
 

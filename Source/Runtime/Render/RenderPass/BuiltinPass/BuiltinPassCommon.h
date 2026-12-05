@@ -6,6 +6,7 @@
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/RenderPass/RuntimeSceneBinding.h"
 #include "Runtime/Render/Core/HistoryResources.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
@@ -453,16 +454,12 @@ struct MaterialShaderObjectBatch {
 };
 
 struct SceneRayQueryVisualizationPush {
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
     uint32_t mode = kRayQueryVisualizationGranularityInstance;
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t padding = 0;
 };
+static_assert(sizeof(SceneRayQueryVisualizationPush) == 16);
 
 struct GPUDrivenPreviewGPUVertex {
     float position[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -680,11 +677,6 @@ static_assert(offsetof(GPUDrivenPreviewGPUParams, displacementBound) == 284);
 static_assert(sizeof(GPUDrivenPreviewUserPush) == 120);
 
 struct SceneMaterialVisualizationPush {
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t mode = kSceneMaterialVisualizationModeMaterial;
@@ -692,7 +684,7 @@ struct SceneMaterialVisualizationPush {
     float bitangentFlip = 1.0f;
 };
 
-static_assert(sizeof(SceneMaterialVisualizationPush) == 100);
+static_assert(sizeof(SceneMaterialVisualizationPush) == 20);
 
 // Deferred only: preserve the bin, transmission-sample and depth bits.
 inline constexpr uint32_t kScenePathTraceExportUpscalerGuides = 1u << 26u;
@@ -767,16 +759,6 @@ static_assert(offsetof(ScenePathTracePush, deferredSettings) == 72);
 static_assert(offsetof(ScenePathTracePush, textureFeedbackEnabled) == 76);
 
 struct SceneRTXDIPush {
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
-    float previousEye[4] = {};
-    float previousCenter[4] = {};
-    float previousUpProjection[4] = {};
-    float previousViewport[4] = {};
-    float previousClipOrtho[4] = {};
     float sceneCenterRadius[4] = {};
     uint32_t width = 1;
     uint32_t height = 1;
@@ -806,8 +788,77 @@ struct SceneRTXDIPush {
     uint32_t outputLinear = 0;
 };
 
-static_assert(sizeof(SceneRTXDIPush) == 252);
-static_assert(offsetof(SceneRTXDIPush, outputLinear) == 248);
+static_assert(sizeof(SceneRTXDIPush) == 92);
+static_assert(offsetof(SceneRTXDIPush, outputLinear) == 88);
+
+struct LocalViewBufferPool {
+    struct Entry {
+        std::shared_ptr<Buffer> buffer;
+        GPUCompletionPoint completion;
+    };
+    std::vector<Entry> allocations;
+    std::shared_ptr<Buffer> fallback;
+
+    Result<Buffer*> resolve(
+        Device& device,
+        RenderGraphExecutionContext& context,
+        const ViewConstants& view,
+        uint32_t width,
+        uint32_t height,
+        bool preferContextBuffer = true)
+    {
+        if (preferContextBuffer &&
+            context.viewConstants() != nullptr &&
+            context.viewConstantsBuffer() != nullptr &&
+            context.viewConstantsBuffer()->desc().size >= sizeof(ViewConstants) &&
+            static_cast<uint32_t>(context.viewConstants()->current.viewport[1]) == width &&
+            static_cast<uint32_t>(context.viewConstants()->current.viewport[2]) == height) {
+            return context.viewConstantsBuffer();
+        }
+        const BufferDesc viewDesc{
+            .size = sizeof(ViewConstants),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::HostUpload,
+        };
+        std::shared_ptr<Buffer> target;
+        if (RenderFrameContext* frame = RenderFrameContext::from(context.commandBuffer())) {
+            auto it = std::find_if(allocations.begin(), allocations.end(),
+                [](const Entry& candidate) { return candidate.completion.isComplete(); });
+            if (it == allocations.end()) {
+                std::unique_ptr<Buffer> buffer;
+                Result<> created = device.createBuffer(viewDesc).transform([&](auto value) { buffer = std::move(value); });
+                if (!created) { return makeError(created.error()); }
+                allocations.push_back({std::move(buffer), frame->completion()});
+                it = std::prev(allocations.end());
+            }
+            it->completion = frame->completion();
+            target = it->buffer;
+            frame->retain(target);
+        } else {
+            if (!fallback) {
+                std::unique_ptr<Buffer> buffer;
+                Result<> created = device.createBuffer(viewDesc).transform([&](auto value) { buffer = std::move(value); });
+                if (!created) { return makeError(created.error()); }
+                fallback = std::move(buffer);
+            }
+            target = fallback;
+        }
+        ViewConstants uploadView = view;
+        populateViewConstantsBases(uploadView);
+        void* mapped = target->map();
+        if (mapped == nullptr) { return makeError(Error::Failure); }
+        std::memcpy(mapped, &uploadView, sizeof(uploadView));
+        target->flush({0, sizeof(uploadView)});
+        target->unmap();
+        return target.get();
+    }
+
+    void clear()
+    {
+        allocations.clear();
+        fallback.reset();
+    }
+};
 
 inline std::string resultMessage(std::string_view label, const Result<>& result)
 {

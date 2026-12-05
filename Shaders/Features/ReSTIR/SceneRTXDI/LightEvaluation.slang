@@ -116,7 +116,7 @@ float3 environmentRadiance(float3 direction, SceneRTXDIPush push)
 LightEvaluation evaluateEnvironmentSample(uint encodedSample, Surface surface, SceneRTXDIPush push)
 {
     LightEvaluation evaluation = emptyLightEvaluation();
-    evaluation.distance = max(push.clipOrtho.y, push.sceneCenterRadius.w * 16.0);
+    evaluation.distance = max(sceneView().current.clipOrtho.y, push.sceneCenterRadius.w * 16.0);
 
     uint width = 0u;
     uint height = 0u;

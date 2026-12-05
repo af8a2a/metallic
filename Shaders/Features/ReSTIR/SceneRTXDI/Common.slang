@@ -26,16 +26,6 @@ static const float kPi = 3.14159265358979323846;
 
 struct SceneRTXDIPush
 {
-    float4 eye;
-    float4 center;
-    float4 upProjection;
-    float4 viewport;
-    float4 clipOrtho;
-    float4 previousEye;
-    float4 previousCenter;
-    float4 previousUpProjection;
-    float4 previousViewport;
-    float4 previousClipOrtho;
     float4 sceneCenterRadius;
     uint width;
     uint height;
