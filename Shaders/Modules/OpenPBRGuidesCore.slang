@@ -49,7 +49,7 @@ public DLSSRRGuideData evaluateOpenPbrDlssRrGuides(
     data.specularAlbedo = saturate(approxSpecularIntegralGGX(summary.guideSpecularReflectance, roughness * roughness, nDotV));
     data.roughness = roughness;
     data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
-    data.linearDepth = cameraLinearDepth(hit.position, view.current);
+    data.linearDepth = cameraLinearDepth(hit.position, view);
     return data;
 }
 

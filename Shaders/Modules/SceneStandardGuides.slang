@@ -41,7 +41,7 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
             guides.roughness * guides.roughness, nDotV));
         data.roughness = guides.roughness;
         data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
-        data.linearDepth = cameraLinearDepth(hit.position, view.current);
+        data.linearDepth = cameraLinearDepth(hit.position, view);
         return data;
     }
     OpenPBRMaterialParameters material = sceneOpenPBRParameters(sceneMaterial);
@@ -73,7 +73,7 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     data.specularAlbedo = saturate(approxSpecularIntegralGGX(specularReflectance, roughness * roughness, nDotV));
     data.roughness = roughness;
     data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
-    data.linearDepth = cameraLinearDepth(hit.position, view.current);
+    data.linearDepth = cameraLinearDepth(hit.position, view);
     return data;
 }
 

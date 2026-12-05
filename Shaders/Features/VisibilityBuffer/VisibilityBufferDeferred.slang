@@ -163,7 +163,7 @@ void visibilityBufferDeferredMain(uint3 dispatchId : SV_DispatchThreadID)
 {
     ScenePathTracePush push = getConstants<ScenePathTracePush>();
     ViewConstants view = sceneView();
-    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    CameraRayBasis basis = makeCameraRayBasis(view);
     shadeVisibilityPixel(dispatchId.xy, push, view, basis);
 }
 
@@ -173,7 +173,7 @@ void visibilityBufferDeferredBinnedMain(uint3 group : SV_GroupID)
 {
     ScenePathTracePush push = getConstants<ScenePathTracePush>();
     ViewConstants view = sceneView();
-    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    CameraRayBasis basis = makeCameraRayBasis(view);
     uint binIndex = push.deferredSettings & 0xffffu;
     if (!gMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gMaterialBins[binIndex];

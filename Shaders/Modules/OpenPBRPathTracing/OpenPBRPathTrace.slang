@@ -293,9 +293,9 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
         // guides still evaluate their own material and face-forward policy.
         float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
         float2 samplePixel = float2(pixel) + jitter;
-        guideRay.origin = rayOriginFromPixel(samplePixel, view.current);
-        guideRay.direction = rayDirectionFromPixel(samplePixel, view.current);
-        guideRayCone = primaryRayConeFromPixel(samplePixel, view.current);
+        guideRay.origin = rayOriginFromPixel(samplePixel, view);
+        guideRay.direction = rayDirectionFromPixel(samplePixel, view);
+        guideRayCone = primaryRayConeFromPixel(samplePixel, view);
     }
 #if METALLIC_PT_PATH_DIAGNOSTICS
     if (!exportGuides) {
@@ -322,9 +322,9 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
             diagnosticJitter = jitter;
 #endif
             float2 samplePixel = float2(pixel) + jitter;
-            ray.origin = rayOriginFromPixel(samplePixel, view.current);
-            ray.direction = rayDirectionFromPixel(samplePixel, view.current);
-            rayCone = primaryRayConeFromPixel(samplePixel, view.current);
+            ray.origin = rayOriginFromPixel(samplePixel, view);
+            ray.direction = rayDirectionFromPixel(samplePixel, view);
+            rayCone = primaryRayConeFromPixel(samplePixel, view);
             // Match pathTraceOpenPBR -> pathTraceOpenPBRWithPrimaryHit(false):
             // each ordinary sample owns a fresh zero hit/query.
             HitInfo unusedHit = {};
@@ -375,12 +375,12 @@ public void dispatchOpenPbrRayQueryPathTrace(uint3 dispatchThreadId)
     uint seed = hash(pixel.x + pixel.y * push.width + (cacheParams.frameIndex + 1u) * 0x9e3779b9u);
     float2 samplePixel = (float2(pixel) + float2(rand(seed), rand(seed))) * float(stride);
     if (any(samplePixel >= float2(push.width, push.height))) { return; }
-    ViewCameraConstants camera = sceneView().current;
+    ViewConstants view = sceneView();
     Ray ray;
-    ray.origin = rayOriginFromPixel(samplePixel, camera);
-    ray.direction = rayDirectionFromPixel(samplePixel, camera);
+    ray.origin = rayOriginFromPixel(samplePixel, view);
+    ray.direction = rayDirectionFromPixel(samplePixel, view);
     float ignoredHitDistance;
-    pathTraceOpenPBR(ray, primaryRayConeFromPixel(samplePixel, camera), push, seed, ignoredHitDistance);
+    pathTraceOpenPBR(ray, primaryRayConeFromPixel(samplePixel, view), push, seed, ignoredHitDistance);
 #elif METALLIC_PT_GUIDE_SPECIALIZATION
     dispatchOpenPbrRayQueryPathTracePolicy(dispatchThreadId, getConstants<ScenePathTracePush>(), kOpenPBRGuideExportEnabled);
 #else

@@ -40,10 +40,10 @@ void sceneRealtimeLightingMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint2 pixel = dispatchThreadId.xy;
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
     float2 samplePixel = float2(pixel) + 0.5;
-    ViewCameraConstants camera = sceneView().current;
+    ViewConstants view = sceneView();
     Ray ray;
-    ray.origin = rayOriginFromPixel(samplePixel, camera);
-    ray.direction = rayDirectionFromPixel(samplePixel, camera);
+    ray.origin = rayOriginFromPixel(samplePixel, view);
+    ray.direction = rayDirectionFromPixel(samplePixel, view);
     HitInfo hit;
     uint seed = hash(pixel.x + pixel.y * push.width);
     bool hasSurface = traceClosest(ray, push, hit);

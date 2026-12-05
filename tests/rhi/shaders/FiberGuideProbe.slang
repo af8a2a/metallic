@@ -48,6 +48,8 @@ void fiberGuideProbeMain(uint3 id : SV_DispatchThreadID)
     view.current.center = float4(0, 1, 0, 0);
     view.current.viewport = float4(8.0, 8.0, 1.0, 0.0);
     view.current.clipOrtho = float4(0.001, 10, 1, 1);
+    view.currentBasis = computeViewCameraBasis(view.current);
+    view.previousBasis = view.currentBasis;
     Ray ray;
     ray.origin = float3(0);
     ray.direction = float3(0, 1, 0);

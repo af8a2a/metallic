@@ -84,7 +84,7 @@ void visibilityBufferSkyBinnedMain(uint3 group : SV_GroupID)
 {
     ScenePathTracePush push = getConstants<ScenePathTracePush>();
     ViewConstants view = sceneView();
-    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    CameraRayBasis basis = makeCameraRayBasis(view);
     uint binIndex = push.deferredSettings & 0xffffu;
     if (!gSkyMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gSkyMaterialBins[binIndex];
@@ -106,6 +106,6 @@ void visibilityBufferSkyMain(uint3 dispatchId : SV_DispatchThreadID)
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
     if (gSkyVisibility.Load(int3(pixel, 0)) != 0u) { return; }
     ViewConstants view = sceneView();
-    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    CameraRayBasis basis = makeCameraRayBasis(view);
     shadeSkyPixel(pixel, push, view, basis);
 }

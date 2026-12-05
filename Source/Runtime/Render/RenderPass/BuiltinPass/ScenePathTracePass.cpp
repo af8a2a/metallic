@@ -5296,10 +5296,12 @@ private:
             }
             target = localViewBuffer_;
         }
+        ViewConstants uploadView = view;
+        populateViewConstantsBases(uploadView);
         void* mapped = target->map();
         if (mapped == nullptr) { return makeError(Error::Failure); }
-        std::memcpy(mapped, &view, sizeof(view));
-        target->flush({0, sizeof(view)});
+        std::memcpy(mapped, &uploadView, sizeof(uploadView));
+        target->flush({0, sizeof(uploadView)});
         target->unmap();
         return target.get();
     }

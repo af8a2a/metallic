@@ -28,14 +28,28 @@ struct alignas(16) ViewCameraConstants {
     float clipOrtho[4]{}; // near, far, orthographic height, reserved (always 1 for reversed Z)
 };
 
+// Precomputed orthonormal camera basis and reciprocal viewport/projection scales
+// derived from ViewCameraConstants on CPU. Shared with Core/ViewConstants.slang.
+struct alignas(16) ViewCameraBasis {
+    float forward[4]{};      // xyz = unit forward,          w = 1.0f / max(renderWidth, 1)
+    float rightHalfFov[4]{}; // xyz = right * halfWidth,     w = 1.0f / max(renderHeight, 1)
+    float upHalfFov[4]{};    // xyz = up * halfHeight,       w = orthographic ? 1.0f : 0.0f
+    float projection[4]{};   // x = 1/(halfWidth*denomX), y = 1/(halfHeight^2), z = coneWidth, w = coneSpread
+};
+
 struct alignas(16) ViewConstants {
     ViewCameraConstants current;
     ViewCameraConstants previous;
     float jitter[4]{}; // current xy, previous xy, in render pixels
     uint32_t frame[4]{}; // frame index, previous valid, temporal jitter enabled, camera cut serial
     float outputSize[4]{}; // display width, height, reciprocal width, reciprocal height
+    ViewCameraBasis currentBasis;
+    ViewCameraBasis previousBasis;
 };
-static_assert(sizeof(ViewCameraConstants) == 80 && sizeof(ViewConstants) == 208);
+static_assert(sizeof(ViewCameraConstants) == 80 && sizeof(ViewCameraBasis) == 64 && sizeof(ViewConstants) == 336);
+
+ViewCameraBasis computeViewCameraBasis(const ViewCameraConstants& camera);
+void populateViewConstantsBases(ViewConstants& view);
 
 // Adapter for existing raster/shading parameter blocks with this camera layout.
 template<class T>

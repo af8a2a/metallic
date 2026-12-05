@@ -24,7 +24,7 @@ struct LumenScreenTraceView {
     ViewConstants cameras;
     std::array<uint32_t, 4> state;
 };
-static_assert(sizeof(LumenScreenTraceView) == 224);
+static_assert(sizeof(LumenScreenTraceView) == sizeof(ViewConstants) + 16);
 
 struct LumenScreenTraceSetupParams {
     LumenScreenTraceView traceView;
@@ -33,7 +33,7 @@ struct LumenScreenTraceSetupParams {
     ShaderBuffer closestHZB, view;
     uint32_t writeCurrentHistory, padding;
 };
-static_assert(sizeof(LumenScreenTraceSetupParams) == 272);
+static_assert(sizeof(LumenScreenTraceSetupParams) == sizeof(LumenScreenTraceView) + 48);
 
 struct LumenClosestHZBReduceParams {
     ShaderBuffer closestHZB;

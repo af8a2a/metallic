@@ -72,7 +72,7 @@ void openPbrWavefrontShadeOpaqueMain(uint3 id : SV_DispatchThreadID)
             if (primaryHit) {
                 ViewConstants view = sceneView();
                 float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
-                rayCone = primaryRayConeFromPixel(float2(pixel) + jitter, view.current);
+                rayCone = primaryRayConeFromPixel(float2(pixel) + jitter, view);
                 radiance = float3(0.0);
                 throughput = float3(1.0);
                 seed = hash(pixel.x + pixel.y * push.width + (push.sampleFrame + 1u) * 0x9e3779b9u);

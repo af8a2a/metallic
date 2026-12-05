@@ -197,8 +197,8 @@ public bool loadWavefrontHitFromQueue(uint queueFieldOffset, uint hitIndex, Scen
         ViewConstants view = sceneView();
         float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
         float2 samplePixel = float2(pixel) + jitter;
-        ray.origin = rayOriginFromPixel(samplePixel, view.current);
-        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
+        ray.origin = rayOriginFromPixel(samplePixel, view);
+        ray.direction = rayDirectionFromPixel(samplePixel, view);
         rayFlags = packWavefrontFlags(0u, 0u, 0u, true, false, false);
     } else {
         WavefrontRayRecord rayRec = loadWavefrontRayIn(rayIndex);
@@ -302,7 +302,7 @@ public float3 primaryOriginForPixel(uint2 pixel, ScenePathTracePush push)
 {
     ViewConstants view = sceneView();
     float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
-    return rayOriginFromPixel(float2(pixel) + jitter, view.current);
+    return rayOriginFromPixel(float2(pixel) + jitter, view);
 }
 
 #if !SHARC_UPDATE

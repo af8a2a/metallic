@@ -325,7 +325,7 @@ void writePrimaryGuides(uint2 pixel, Ray ray, RayCone cone, bool found, HitInfo 
         specular = saturate(approxSpecularIntegralGGX(lerp(f0 * material.specular * material.specularColor, material.baseColor,
             material.metallic), material.roughness.x, saturate(dot(normal, -ray.direction))));
         motion = motionVectorToPrevious(hit.position, float2(pixel) + 0.5, view);
-        linearDepth = cameraLinearDepth(hit.position, view.current);
+        linearDepth = cameraLinearDepth(hit.position, view);
     }
     let resources = getSceneResourceParameterField<SceneGuideResourceParameters>(kSceneGuidesOffset);
     resolveUniform(resources.guideAlbedo)[pixel] = float4(saturate(albedo), 1);
@@ -518,11 +518,11 @@ public void dispatchVkGltf(uint2 pixel)
 #endif
         float2 samplePixel = float2(pixel) + jitter;
 #if METALLIC_VKGLTF_GUIDES
-        Ray ray = {rayOriginFromPixel(samplePixel, view.current), guidesCameraDirectionFromPixel(samplePixel, view.current)};
+        Ray ray = {rayOriginFromPixel(samplePixel, view), guidesCameraDirectionFromPixel(samplePixel, view.current)};
 #else
-        Ray ray = {rayOriginFromPixel(samplePixel, view.current), rayDirectionFromPixel(samplePixel, view.current)};
+        Ray ray = {rayOriginFromPixel(samplePixel, view), rayDirectionFromPixel(samplePixel, view)};
 #endif
-        RayCone cone = primaryRayConeFromPixel(samplePixel, view.current);
+        RayCone cone = primaryRayConeFromPixel(samplePixel, view);
         float specularDistance;
         color += tracePath(pixel, ray, cone, push, view, seed, sample == 0u, specularDistance);
         if (sample == 0u) { firstSpecularDistance = specularDistance; }

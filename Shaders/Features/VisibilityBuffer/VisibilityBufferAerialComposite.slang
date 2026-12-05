@@ -88,10 +88,10 @@ void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
         kSceneCameraAerialSamplerOffset);
 
     ViewConstants view = sceneView();
-    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    CameraRayBasis basis = makeCameraRayBasis(view);
     float2 rayPixel = float2(pixel) + 0.5 + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);
-    float t = rasterRayDistance(pixel, ray, view.current);
+    float t = rasterRayDistance(pixel, ray, view);
     float3 hitPosition = ray.origin + ray.direction * t;
 
 #if METALLIC_DEFERRED_FAST_PATH

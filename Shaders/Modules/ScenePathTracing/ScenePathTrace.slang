@@ -511,9 +511,9 @@ public void dispatchScenePathTrace(uint3 dispatchThreadId)
 #endif
 
         Ray ray;
-        ray.origin = rayOriginFromPixel(samplePixel, view.current);
-        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
-        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view.current);
+        ray.origin = rayOriginFromPixel(samplePixel, view);
+        ray.direction = rayDirectionFromPixel(samplePixel, view);
+        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view);
         float ignoredSpecularHitDistance;
         Metallic.Atmosphere::AtmosphereSegment primaryAerial;
         bool primaryFound;

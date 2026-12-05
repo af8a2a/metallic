@@ -50,9 +50,9 @@ void scenePathTraceGuidesMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         float2 samplePixel = float2(pixel) + jitter;
 
         Ray ray;
-        ray.origin = rayOriginFromPixel(samplePixel, view.current);
-        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
-        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view.current);
+        ray.origin = rayOriginFromPixel(samplePixel, view);
+        ray.direction = rayDirectionFromPixel(samplePixel, view);
+        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view);
         float sampleSpecularHitDistance;
         Metallic.Atmosphere::AtmosphereSegment primaryAerial;
         bool primaryFound;

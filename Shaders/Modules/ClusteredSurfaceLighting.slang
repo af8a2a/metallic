@@ -141,7 +141,7 @@ public ClusteredSurfaceLights<TVisibility> makeClusteredSurfaceLights<TVisibilit
     if (grid.counts.x > 0u) {
         let cells = resolveBuffer<StructuredBuffer<ClusterLightGridCell>>(
             getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneLightGridCellsOffset));
-        lights.lookup = clusterLightGridLookup(grid, cells, uint2(pixel), cameraLinearDepth(hit.position, sceneView().current));
+        lights.lookup = clusterLightGridLookup(grid, cells, uint2(pixel), cameraLinearDepth(hit.position, sceneView()));
     }
 #endif
     return lights;

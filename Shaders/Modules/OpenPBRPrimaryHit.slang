@@ -70,9 +70,9 @@ public bool loadOpenPbrActivePrimaryHit(uint activeIndex, ScenePathTracePush pus
     ViewConstants view = sceneView();
     float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
     float2 samplePixel = float2(pixel) + jitter;
-    ray.origin = rayOriginFromPixel(samplePixel, view.current);
-    ray.direction = rayDirectionFromPixel(samplePixel, view.current);
-    rayCone = primaryRayConeFromPixel(samplePixel, view.current);
+    ray.origin = rayOriginFromPixel(samplePixel, view);
+    ray.direction = rayDirectionFromPixel(samplePixel, view);
+    rayCone = primaryRayConeFromPixel(samplePixel, view);
 
     return streamRaySurface(a.y, a.z, a.w, asfloat(b.xy), ray, asfloat(b.z),
         push.bitangentFlip, hit, false, METALLIC_STREAM_CLAS_CLUSTER_STRIDE, true);

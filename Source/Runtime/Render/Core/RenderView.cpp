@@ -111,6 +111,86 @@ nlohmann::json RenderView::cameraProperties() const
         {"orthoHeight", camera_.orthoHeight}, {"projection", camera_.orthographic ? "orthographic" : "perspective"}};
 }
 
+ViewCameraBasis computeViewCameraBasis(const ViewCameraConstants& camera)
+{
+    const auto safeNorm = [](float x, float y, float z, float fx, float fy, float fz) -> std::array<float, 3> {
+        const float lenSq = x * x + y * y + z * z;
+        if (lenSq > 1e-8f) {
+            const float inv = 1.0f / std::sqrt(lenSq);
+            return {x * inv, y * inv, z * inv};
+        }
+        return {fx, fy, fz};
+    };
+    const auto forward = safeNorm(
+        camera.center[0] - camera.eye[0],
+        camera.center[1] - camera.eye[1],
+        camera.center[2] - camera.eye[2],
+        0.0f, 0.0f, -1.0f);
+    const auto cameraUp = safeNorm(
+        camera.upProjection[0], camera.upProjection[1], camera.upProjection[2],
+        0.0f, 1.0f, 0.0f);
+    const auto right = safeNorm(
+        forward[1] * cameraUp[2] - forward[2] * cameraUp[1],
+        forward[2] * cameraUp[0] - forward[0] * cameraUp[2],
+        forward[0] * cameraUp[1] - forward[1] * cameraUp[0],
+        1.0f, 0.0f, 0.0f);
+    const auto up = safeNorm(
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+        0.0f, 1.0f, 0.0f);
+
+    const float aspect = std::max(camera.viewport[0], 0.001f);
+    const float width = std::max(camera.viewport[1], 1.0f);
+    const float height = std::max(camera.viewport[2], 1.0f);
+    const float invWidth = 1.0f / width;
+    const float invHeight = 1.0f / height;
+    const bool orthographic = camera.upProjection[3] > 0.5f;
+    float halfHeight = 0.0001f;
+    if (orthographic) {
+        halfHeight = std::max(camera.clipOrtho[2] * 0.5f, 0.0001f);
+    } else {
+        const float fovRadians = std::clamp(camera.viewport[3], 0.017453292f, 3.12413936f);
+        halfHeight = std::max(std::tan(fovRadians * 0.5f), 0.0001f);
+    }
+    const float halfWidth = aspect * halfHeight;
+    const float denomX = std::max(halfWidth, 0.0001f);
+
+    const uint32_t renderW = std::max(static_cast<uint32_t>(width), 1u);
+    const uint32_t renderH = std::max(static_cast<uint32_t>(height), 1u);
+    const float pixelScale = std::max(camera.viewport[0] / float(renderW), 1.0f / float(renderH));
+    const float coneWidth = orthographic ? camera.clipOrtho[2] * pixelScale : 0.0f;
+    const float coneSpread = orthographic ? 0.0f : 2.0f * std::tan(camera.viewport[3] * 0.5f) * pixelScale;
+
+    ViewCameraBasis basis{};
+    basis.forward[0] = forward[0];
+    basis.forward[1] = forward[1];
+    basis.forward[2] = forward[2];
+    basis.forward[3] = invWidth;
+
+    basis.rightHalfFov[0] = right[0] * halfWidth;
+    basis.rightHalfFov[1] = right[1] * halfWidth;
+    basis.rightHalfFov[2] = right[2] * halfWidth;
+    basis.rightHalfFov[3] = invHeight;
+
+    basis.upHalfFov[0] = up[0] * halfHeight;
+    basis.upHalfFov[1] = up[1] * halfHeight;
+    basis.upHalfFov[2] = up[2] * halfHeight;
+    basis.upHalfFov[3] = orthographic ? 1.0f : 0.0f;
+
+    basis.projection[0] = 1.0f / (halfWidth * denomX);
+    basis.projection[1] = 1.0f / (halfHeight * halfHeight);
+    basis.projection[2] = coneWidth;
+    basis.projection[3] = coneSpread;
+    return basis;
+}
+
+void populateViewConstantsBases(ViewConstants& view)
+{
+    view.currentBasis = computeViewCameraBasis(view.current);
+    view.previousBasis = computeViewCameraBasis(view.previous);
+}
+
 ViewConstants RenderView::constants(uint64_t frameIndex, uint32_t renderWidth, uint32_t renderHeight,
     uint32_t outputWidth, uint32_t outputHeight, const ViewConstants* previous) const
 {
@@ -151,6 +231,8 @@ ViewConstants RenderView::constants(uint64_t frameIndex, uint32_t renderWidth, u
     view.previous = view.frame[1] ? previous->current : view.current;
     view.jitter[2] = view.frame[1] ? previous->jitter[0] : view.jitter[0];
     view.jitter[3] = view.frame[1] ? previous->jitter[1] : view.jitter[1];
+    view.currentBasis = computeViewCameraBasis(view.current);
+    view.previousBasis = view.frame[1] ? previous->currentBasis : view.currentBasis;
     return view;
 }
 
