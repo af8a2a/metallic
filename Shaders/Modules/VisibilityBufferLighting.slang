@@ -218,7 +218,7 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
     inout DeferredLumenReceiver receiver, bool useRectLights)
 {
     let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
-        propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t), ray.direction, false),
+        propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView().current), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     program.program.applyEvaluatedFrame(hit);
     seed = program.program.evaluatedSeed();
@@ -328,7 +328,7 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
 #endif
 
         if (replaceDiffuse) {
-            receiver.positionAndDepth = float4(hit.position, cameraLinearDepth(hit.position, push));
+            receiver.positionAndDepth = float4(hit.position, cameraLinearDepth(hit.position, sceneView().current));
             receiver.normal = normal;
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
             if (!summary.numericalEnvironment) {
@@ -443,7 +443,7 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver,
     Metallic.TerrainVT::TerrainVTProjection terrainVTProjection, int fixedMetalness = -1, bool opaquePrimary = false)
 {
-    RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t);
+    RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView().current), hit.t);
 #if METALLIC_CUSTOM_MATERIALS
 #if defined(MATERIAL_PROGRAM_ID)
     uint specializedProgram = MATERIAL_PROGRAM_ID;

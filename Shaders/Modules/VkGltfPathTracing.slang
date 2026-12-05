@@ -268,12 +268,12 @@ float3 directLighting(PreparedMaterial material, HitInfo hit, float3 view, Mediu
     return sum;
 }
 
-float guideHardwareDepth(float linearDepth, ScenePathTracePush push)
+float guideHardwareDepth(float linearDepth, ViewCameraConstants camera)
 {
     // Slang 2026.18.2 drops source-level precise on SPIR-V. Keep the depth
     // projection's rounding boundaries explicit across TraceRay/SER codegen.
-    float nearPlane = max(push.clipOrtho.x, 0.0001);
-    float farPlane = max(push.clipOrtho.y, nearPlane + 0.0001);
+    float nearPlane = max(camera.clipOrtho.x, 0.0001);
+    float farPlane = max(camera.clipOrtho.y, nearPlane + 0.0001);
     float viewDepth = clamp(linearDepth, nearPlane, farPlane);
     float range = spirv_asm {
         %range : $$float = OpFSub $farPlane $nearPlane;
@@ -281,7 +281,7 @@ float guideHardwareDepth(float linearDepth, ScenePathTracePush push)
         result : $$float = OpCopyObject %range
     };
     float result;
-    if (push.upProjection.w > 0.5) {
+    if (camera.upProjection.w > 0.5) {
         result = spirv_asm {
             %offset : $$float = OpFSub $viewDepth $nearPlane;
             %depth : $$float = OpFDiv %offset $range;
@@ -308,12 +308,12 @@ float guideHardwareDepth(float linearDepth, ScenePathTracePush push)
     return saturate(result);
 }
 
-void writePrimaryGuides(uint2 pixel, Ray ray, RayCone cone, bool found, HitInfo hit, ScenePathTracePush push)
+void writePrimaryGuides(uint2 pixel, Ray ray, RayCone cone, bool found, HitInfo hit, ScenePathTracePush push, ViewConstants view)
 {
 #if METALLIC_VKGLTF_GUIDES
     float3 albedo = float3(0), specular = float3(0), normal = float3(0, 1, 0);
-    float roughness = 1.0, linearDepth = max(push.clipOrtho.y, 0.0);
-    float2 motion = skyMotionVectorToPrevious(ray.direction, float2(pixel) + 0.5, push);
+    float roughness = 1.0, linearDepth = max(view.current.clipOrtho.y, 0.0);
+    float2 motion = skyMotionVectorToPrevious(ray.direction, float2(pixel) + 0.5, view);
     if (found) {
         uint seed = hash(pixel.x + pixel.y * max(push.width, 1u) + (push.sampleFrame + 1u) * 0x85ebca6bu);
         let material = evaluateMaterial(hit, propagateRayCone(cone, hit.t), ray.direction, push, true, seed);
@@ -324,8 +324,8 @@ void writePrimaryGuides(uint2 pixel, Ray ray, RayCone cone, bool found, HitInfo 
         float f0 = (ior - 1.0) / (ior + 1.0); f0 *= f0;
         specular = saturate(approxSpecularIntegralGGX(lerp(f0 * material.specular * material.specularColor, material.baseColor,
             material.metallic), material.roughness.x, saturate(dot(normal, -ray.direction))));
-        motion = motionVectorToPrevious(hit.position, float2(pixel) + 0.5, push);
-        linearDepth = cameraLinearDepth(hit.position, push);
+        motion = motionVectorToPrevious(hit.position, float2(pixel) + 0.5, view);
+        linearDepth = cameraLinearDepth(hit.position, view.current);
     }
     let resources = getSceneResourceParameterField<SceneGuideResourceParameters>(kSceneGuidesOffset);
     resolveUniform(resources.guideAlbedo)[pixel] = float4(saturate(albedo), 1);
@@ -333,11 +333,11 @@ void writePrimaryGuides(uint2 pixel, Ray ray, RayCone cone, bool found, HitInfo 
     resolveUniform(resources.guideNormalRoughness)[pixel] = float4(normal, roughness);
     resolveUniform(resources.guideMotion)[pixel] = motion;
     resolveUniform(resources.guideLinearDepth)[pixel] = linearDepth;
-    resolveUniform(resources.guideDepth)[pixel] = guideHardwareDepth(linearDepth, push);
+    resolveUniform(resources.guideDepth)[pixel] = guideHardwareDepth(linearDepth, view.current);
 #endif
 }
 
-float3 tracePath(uint2 pixel, Ray ray, RayCone cone, ScenePathTracePush push,
+float3 tracePath(uint2 pixel, Ray ray, RayCone cone, ScenePathTracePush push, ViewConstants view,
     inout uint seed, bool writeGuides, out float specularDistance)
 {
     float3 radiance = float3(0), throughput = float3(1);
@@ -351,9 +351,9 @@ float3 tracePath(uint2 pixel, Ray ray, RayCone cone, ScenePathTracePush push,
     [loop]
     while (depth < clamp(push.maxDepth, 1u, 32u)) {
         HitInfo hit;
-        bool found = traceClosest(ray, max(push.clipOrtho.x, 0.0001), max(push.clipOrtho.y, 0.001), push, hit);
+        bool found = traceClosest(ray, max(view.current.clipOrtho.x, 0.0001), max(view.current.clipOrtho.y, 0.001), push, hit);
         if (firstQuery) {
-            if (writeGuides) { writePrimaryGuides(pixel, ray, cone, found, hit, push); }
+            if (writeGuides) { writePrimaryGuides(pixel, ray, cone, found, hit, push, view); }
             firstQuery = false;
         }
         if (!found) {
@@ -471,22 +471,22 @@ float3 guidesCameraNormalize(float3 value, float3 fallback)
     return fallback;
 }
 
-float3 guidesCameraDirectionFromPixel(float2 pixel, ScenePathTracePush push)
+float3 guidesCameraDirectionFromPixel(float2 pixel, ViewCameraConstants camera)
 {
-    float aspect = max(push.viewport.x, 0.001);
-    float2 uv = pixel / float2(max(push.width, 1u), max(push.height, 1u));
+    float aspect = max(camera.viewport.x, 0.001);
+    float2 uv = pixel / max(camera.viewport.yz, float2(1.0));
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    float3 forward = Metallic.ScenePath::safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = Metallic.ScenePath::safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 forward = Metallic.ScenePath::safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = Metallic.ScenePath::safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = Metallic.ScenePath::safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = Metallic.ScenePath::safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
 
-    if (push.upProjection.w > 0.5) {
+    if (camera.upProjection.w > 0.5) {
         return forward;
     }
 
-    float fovRadians = clamp(push.viewport.w, 0.017453292, 3.12413936);
+    float fovRadians = clamp(camera.viewport.w, 0.017453292, 3.12413936);
     float halfHeight = tan(fovRadians * 0.5);
     float horizontal = guidesCameraMultiply(guidesCameraMultiply(ndc.x, aspect), halfHeight);
     float vertical = guidesCameraMultiply(ndc.y, halfHeight);
@@ -501,6 +501,7 @@ public void dispatchVkGltf(uint2 pixel)
 {
     ScenePathTracePush push = withTextureFeedbackSampling(getConstants<ScenePathTracePush>(), pixel);
     if (any(pixel >= uint2(push.width, push.height))) { return; }
+    ViewConstants view = sceneView();
     uint seed = hash(pixel.x + pixel.y * push.width + (push.sampleFrame + 1u) * 0x9e3779b9u);
     uint samples = clamp(push.samples, 1u, 16u);
 #if METALLIC_PT_SINGLE_SAMPLE
@@ -510,20 +511,20 @@ public void dispatchVkGltf(uint2 pixel)
     float firstSpecularDistance = 0.0;
     for (uint sample = 0u; sample < samples; ++sample) {
 #if METALLIC_VKGLTF_GUIDES
-        float2 jitter = float2(0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+        float2 jitter = float2(0.5) + view.jitter.xy;
 #else
-        float2 jitter = push.temporalJitter != 0u ? float2(0.5) + float2(push.jitterOffsetX, push.jitterOffsetY)
+        float2 jitter = view.frame.z != 0u ? float2(0.5) + view.jitter.xy
             : (samples == 1u ? float2(0.5) : float2(rand(seed), rand(seed)));
 #endif
         float2 samplePixel = float2(pixel) + jitter;
 #if METALLIC_VKGLTF_GUIDES
-        Ray ray = {rayOriginFromPixel(samplePixel, push), guidesCameraDirectionFromPixel(samplePixel, push)};
+        Ray ray = {rayOriginFromPixel(samplePixel, view.current), guidesCameraDirectionFromPixel(samplePixel, view.current)};
 #else
-        Ray ray = {rayOriginFromPixel(samplePixel, push), rayDirectionFromPixel(samplePixel, push)};
+        Ray ray = {rayOriginFromPixel(samplePixel, view.current), rayDirectionFromPixel(samplePixel, view.current)};
 #endif
-        RayCone cone = primaryRayConeFromPixel(samplePixel, push);
+        RayCone cone = primaryRayConeFromPixel(samplePixel, view.current);
         float specularDistance;
-        color += tracePath(pixel, ray, cone, push, seed, sample == 0u, specularDistance);
+        color += tracePath(pixel, ray, cone, push, view, seed, sample == 0u, specularDistance);
         if (sample == 0u) { firstSpecularDistance = specularDistance; }
     }
     color = max(color / float(samples), float3(0));

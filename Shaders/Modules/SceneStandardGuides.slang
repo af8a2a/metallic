@@ -25,10 +25,11 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     RayCone rayCone,
     float2 samplePixel,
     ScenePathTracePush push,
+    ViewConstants view,
     inout uint seed,
     HitInfo hit)
 {
-    DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
+    DLSSRRGuideData data = makeDefaultDlssRrGuideData(view.current);
     rayCone = propagateRayCone(rayCone, hit.t);
     SceneMaterialData sceneMaterial = loadSceneMaterial(hit.materialIndex);
     if (materialDomain(sceneMaterial) == kMaterialDomainFiber) {
@@ -39,8 +40,8 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
         data.specularAlbedo = saturate(approxSpecularIntegralGGX(guides.specularReflectance,
             guides.roughness * guides.roughness, nDotV));
         data.roughness = guides.roughness;
-        data.motionVector = motionVectorToPrevious(hit.position, samplePixel, push);
-        data.linearDepth = cameraLinearDepth(hit.position, push);
+        data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
+        data.linearDepth = cameraLinearDepth(hit.position, view.current);
         return data;
     }
     OpenPBRMaterialParameters material = sceneOpenPBRParameters(sceneMaterial);
@@ -71,9 +72,43 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     float3 specularReflectance = lerp(float3(dielectricF0, dielectricF0, dielectricF0), baseColor, metallic);
     data.specularAlbedo = saturate(approxSpecularIntegralGGX(specularReflectance, roughness * roughness, nDotV));
     data.roughness = roughness;
-    data.motionVector = motionVectorToPrevious(hit.position, samplePixel, push);
-    data.linearDepth = cameraLinearDepth(hit.position, push);
+    data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
+    data.linearDepth = cameraLinearDepth(hit.position, view.current);
     return data;
+}
+
+public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
+    Ray ray,
+    RayCone rayCone,
+    float2 samplePixel,
+    ScenePathTracePush push,
+    inout uint seed,
+    HitInfo hit)
+{
+    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, viewConstantsFromPush(push), seed, hit);
+}
+
+public DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
+    Ray ray,
+    RayCone rayCone,
+    float2 samplePixel,
+    ScenePathTracePush push,
+    ViewConstants view,
+    inout uint seed,
+    bool primaryFound,
+    HitInfo primaryHit)
+{
+    DLSSRRGuideData data = makeDefaultDlssRrGuideData(view.current);
+
+    if (!primaryFound) {
+        data.motionVector = skyMotionVectorToPrevious(
+            ray.direction,
+            samplePixel,
+            view);
+        return data;
+    }
+
+    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, view, seed, primaryHit);
 }
 
 public DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
@@ -85,16 +120,7 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesFromPrimaryHit(
     bool primaryFound,
     HitInfo primaryHit)
 {
-    DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
-
-    if (!primaryFound) {
-        data.motionVector = skyMotionVectorToPrevious(
-            ray.direction,
-            samplePixel,
-            push);
-        return data;
-    }
-
-    return evaluateStandardDlssRrGuidesAtHit(ray, rayCone, samplePixel, push, seed, primaryHit);
+    return evaluateStandardDlssRrGuidesFromPrimaryHit(ray, rayCone, samplePixel, push,
+        sceneView(), seed, primaryFound, primaryHit);
 }
 }

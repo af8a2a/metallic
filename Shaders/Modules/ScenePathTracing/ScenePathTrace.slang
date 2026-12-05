@@ -37,8 +37,8 @@ namespace Metallic.ScenePathTracing
 #if defined(METALLIC_PT_SINGLE_SAMPLE) || defined(MATERIAL_CLASS) || defined(MATERIAL_PROGRAM_ID) || defined(METALLIC_DEFERRED_FP16) || defined(METALLIC_DEFERRED_RUNTIME_PRECISION) || defined(METALLIC_DEFERRED_CLASS_SPECIALIZATION)
 #error Standard cache-query specialization excludes SINGLE and manual material/deferred shapes.
 #endif
-#if !defined(METALLIC_CUSTOM_MATERIALS) || METALLIC_CUSTOM_MATERIALS != 0 || !defined(METALLIC_GLOBAL_VIEW) || METALLIC_GLOBAL_VIEW != 0 || !defined(METALLIC_HAS_RTXCR) || METALLIC_HAS_RTXCR != 1
-#error Standard cache-query specialization requires the builtin local-view RTXCR family.
+#if !defined(METALLIC_CUSTOM_MATERIALS) || METALLIC_CUSTOM_MATERIALS != 0 || !defined(METALLIC_HAS_RTXCR) || METALLIC_HAS_RTXCR != 1
+#error Standard cache-query specialization requires the builtin RTXCR family.
 #endif
 #if !defined(METALLIC_DEFERRED_LIGHT_GRID) || METALLIC_DEFERRED_LIGHT_GRID != 0 || !defined(METALLIC_REALTIME_DEFERRED) || METALLIC_REALTIME_DEFERRED != 0 || !defined(METALLIC_DEFERRED_UPSCALER_GUIDES) || METALLIC_DEFERRED_UPSCALER_GUIDES != 0
 #error Standard cache-query specialization excludes Deferred source families.
@@ -478,8 +478,9 @@ public void dispatchScenePathTrace(uint3 dispatchThreadId)
     float2 samplePixel = float2(pixel);
 #endif
 
+    ViewConstants view = sceneView();
 #if METALLIC_STANDARD_PT_GUIDE_SPECIALIZATION
-    DLSSRRGuideData guides = makeDefaultDlssRrGuideData(push);
+    DLSSRRGuideData guides = makeDefaultDlssRrGuideData(view.current);
     float firstSampleSpecularHitDistance = 0.0;
 #endif
     PathTraceCacheContext cache = makeCacheContext();
@@ -492,16 +493,16 @@ public void dispatchScenePathTrace(uint3 dispatchThreadId)
 #if METALLIC_STANDARD_PT_GUIDE_SPECIALIZATION
         float2 jitter = float2(0.0, 0.0);
         if (kStandardPathGuideEnabled) {
-            jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+            jitter = float2(0.5, 0.5) + view.jitter.xy;
         }
         if (!kStandardPathGuideEnabled) {
-            jitter = push.temporalJitter != 0u
-            ? float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY)
+            jitter = view.frame.z != 0u
+            ? float2(0.5, 0.5) + view.jitter.xy
             : (samples == 1u ? float2(0.5, 0.5) : float2(rand(seed), rand(seed)));
         }
 #else
-        float2 jitter = push.temporalJitter != 0u
-            ? float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY)
+        float2 jitter = view.frame.z != 0u
+            ? float2(0.5, 0.5) + view.jitter.xy
             : (samples == 1u ? float2(0.5, 0.5) : float2(rand(seed), rand(seed)));
 #endif
 #endif
@@ -510,9 +511,9 @@ public void dispatchScenePathTrace(uint3 dispatchThreadId)
 #endif
 
         Ray ray;
-        ray.origin = rayOriginFromPixel(samplePixel, push);
-        ray.direction = rayDirectionFromPixel(samplePixel, push);
-        RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
+        ray.origin = rayOriginFromPixel(samplePixel, view.current);
+        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
+        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view.current);
         float ignoredSpecularHitDistance;
         Metallic.Atmosphere::AtmosphereSegment primaryAerial;
         bool primaryFound;
@@ -527,6 +528,7 @@ public void dispatchScenePathTrace(uint3 dispatchThreadId)
                 rayCone,
                 float2(pixel) + float2(0.5, 0.5),
                 push,
+                view,
                 seed,
                 primaryFound,
                 primaryHit);

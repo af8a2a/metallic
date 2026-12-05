@@ -24,7 +24,7 @@ def requests(role, arm):
     result = {}
     for stage in evidence.traversal.RT_STAGES:
         raygen = stage == 'ray_generation'
-        defines = [['METALLIC_CUSTOM_MATERIALS', '0'], ['METALLIC_GLOBAL_VIEW', '0'], ['METALLIC_HAS_RTXCR', '0'],
+        defines = [['METALLIC_CUSTOM_MATERIALS', '0'], ['METALLIC_HAS_RTXCR', '0'],
             ['METALLIC_VKGLTF_GUIDES', '1' if raygen else '0'],
             ['METALLIC_PT_SINGLE_SAMPLE', '1' if raygen and role == 'single' else '0'], ['METALLIC_VKGLTF_SER', '0']]
         if raygen and arm == 'B':

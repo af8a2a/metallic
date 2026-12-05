@@ -14,30 +14,6 @@ using Metallic.ScenePath;
 namespace Metallic.VisibilityView
 {
 
-public ScenePathTracePush deferredViewPush()
-{
-    ScenePathTracePush push = getConstants<ScenePathTracePush>();
-    if ((push.deferredSettings & kScenePathTraceUseGlobalView) != 0u) {
-        ViewConstants view = resolveBuffer<StructuredBuffer<ViewConstants>>(
-            getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneViewOffset))[0];
-        push.eye = view.current.eye;
-        push.center = view.current.center;
-        push.upProjection = view.current.upProjection;
-        push.viewport = view.current.viewport;
-        push.clipOrtho = view.current.clipOrtho;
-        push.previousEye = view.previous.eye;
-        push.previousCenter = view.previous.center;
-        push.previousUpProjection = view.previous.upProjection;
-        push.previousViewport = view.previous.viewport;
-        push.previousClipOrtho = view.previous.clipOrtho;
-        push.jitterOffsetX = view.jitter.x;
-        push.jitterOffsetY = view.jitter.y;
-        push.previousCameraValid = view.frame.y;
-        push.temporalJitter = view.frame.z;
-    }
-    return push;
-}
-
 public struct CameraRayBasis
 {
     public float3 origin;
@@ -48,31 +24,31 @@ public struct CameraRayBasis
     public bool isOrthographic;
 };
 
-public CameraRayBasis makeCameraRayBasis(ScenePathTracePush push)
+public CameraRayBasis makeCameraRayBasis(ViewCameraConstants camera)
 {
     CameraRayBasis basis;
 #if METALLIC_DEFERRED_FAST_PATH
     basis.isOrthographic = false;
 #else
-    basis.isOrthographic = push.upProjection.w > 0.5;
+    basis.isOrthographic = camera.upProjection.w > 0.5;
 #endif
-    basis.origin = push.eye.xyz;
-    basis.forward = Metallic.ScenePath::safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = Metallic.ScenePath::safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    basis.origin = camera.eye.xyz;
+    basis.forward = Metallic.ScenePath::safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = Metallic.ScenePath::safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = Metallic.ScenePath::safeNormalize(cross(basis.forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = Metallic.ScenePath::safeNormalize(cross(right, basis.forward), float3(0.0, 1.0, 0.0));
-    float aspect = max(push.viewport.x, 0.001);
-    basis.invResolution = 1.0 / float2(max(push.width, 1u), max(push.height, 1u));
+    float aspect = max(camera.viewport.x, 0.001);
+    basis.invResolution = 1.0 / max(camera.viewport.yz, float2(1.0));
 
 #if !METALLIC_DEFERRED_FAST_PATH
     if (basis.isOrthographic) {
-        float halfHeight = max(push.clipOrtho.z * 0.5, 0.0001);
+        float halfHeight = max(camera.clipOrtho.z * 0.5, 0.0001);
         basis.rightHalfFov = right * (halfHeight * aspect);
         basis.upHalfFov = up * halfHeight;
     } else
 #endif
     {
-        float fovRadians = clamp(push.viewport.w, 0.017453292, 3.12413936);
+        float fovRadians = clamp(camera.viewport.w, 0.017453292, 3.12413936);
         float halfHeight = tan(fovRadians * 0.5);
         basis.rightHalfFov = right * (aspect * halfHeight);
         basis.upHalfFov = up * halfHeight;
@@ -97,17 +73,17 @@ public Ray cameraRayFromPixel(CameraRayBasis basis, float2 pixel)
     return ray;
 }
 
-public float rasterRayDistance(uint2 pixel, Ray ray, ScenePathTracePush push)
+public float rasterRayDistance(uint2 pixel, Ray ray, ViewCameraConstants camera)
 {
     float depth = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset)).Load(int3(pixel, 0));
 #if METALLIC_DEFERRED_FAST_PATH
-    float viewDepth = push.clipOrtho.x * push.clipOrtho.y / max(push.clipOrtho.x + depth * (push.clipOrtho.y - push.clipOrtho.x), 1e-6);
+    float viewDepth = camera.clipOrtho.x * camera.clipOrtho.y / max(camera.clipOrtho.x + depth * (camera.clipOrtho.y - camera.clipOrtho.x), 1e-6);
 #else
-    float viewDepth = push.upProjection.w > 0.5 ? lerp(push.clipOrtho.y, push.clipOrtho.x, depth)
-        : push.clipOrtho.x * push.clipOrtho.y / max(push.clipOrtho.x + depth * (push.clipOrtho.y - push.clipOrtho.x), 1e-6);
+    float viewDepth = camera.upProjection.w > 0.5 ? lerp(camera.clipOrtho.y, camera.clipOrtho.x, depth)
+        : camera.clipOrtho.x * camera.clipOrtho.y / max(camera.clipOrtho.x + depth * (camera.clipOrtho.y - camera.clipOrtho.x), 1e-6);
 #endif
-    float3 forward = cameraForwardFrom(push.eye, push.center);
-    return (viewDepth - dot(ray.origin - push.eye.xyz, forward)) / max(dot(ray.direction, forward), 1e-6);
+    float3 forward = cameraForwardFrom(camera.eye, camera.center);
+    return (viewDepth - dot(ray.origin - camera.eye.xyz, forward)) / max(dot(ray.direction, forward), 1e-6);
 }
 
 } // namespace Metallic.VisibilityView

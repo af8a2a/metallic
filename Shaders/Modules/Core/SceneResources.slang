@@ -46,4 +46,11 @@ public TField getSceneResourceParameterField<TField>(uint byteOffset)
     return getResourceParameterField<SceneResourceParameters, TField>(byteOffset);
 #endif
 }
+
+[ForceInline]
+public ViewConstants sceneView()
+{
+    return resolveBuffer<StructuredBuffer<ViewConstants>>(
+        getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneViewOffset))[0];
+}
 } // namespace Metallic

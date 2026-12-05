@@ -85,7 +85,6 @@ inline ShaderProgramIdentity sceneShaderIdentity(SceneShaderProgram program)
 
 struct SceneShaderOptions {
     bool customMaterials = false;
-    bool globalView = false;
     bool hasRTXCR = false;
     bool deferredFloat16 = true;
     bool deferredStochasticFiltering = false;
@@ -111,7 +110,7 @@ inline int32_t openPBRCacheQuerySpecializationValue(SceneShaderProgram program, 
     std::span<const SlangMacroDefine> extraDefines)
 {
     if ((program != SceneShaderProgram::OpenPBRPathTrace && program != SceneShaderProgram::OpenPBRPathTraceGuides) ||
-        options.customMaterials || options.globalView || !options.hasRTXCR ||
+        options.customMaterials || !options.hasRTXCR ||
         sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg) { return -1; }
     if (extraDefines.empty()) { return 0; }
     return extraDefines.size() == 1 && std::string_view(extraDefines[0].name) == "SHARC_QUERY" &&
@@ -123,7 +122,7 @@ inline int32_t standardPathCacheQuerySpecializationValue(SceneShaderProgram prog
     std::span<const SlangMacroDefine> extraDefines)
 {
     if ((program != SceneShaderProgram::PathTrace && program != SceneShaderProgram::PathTraceGuides) ||
-        options.customMaterials || options.globalView || !options.hasRTXCR ||
+        options.customMaterials || !options.hasRTXCR ||
         sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg) { return -1; }
     if (extraDefines.empty()) { return program == SceneShaderProgram::PathTrace ? -1 : 0; }
     return program == SceneShaderProgram::PathTrace && extraDefines.size() == 1 && std::string_view(extraDefines[0].name) == "SHARC_QUERY" &&
@@ -134,7 +133,7 @@ inline int32_t standardPathCacheQuerySpecializationValue(SceneShaderProgram prog
 inline int32_t singleGuideCacheQuerySpecializationValue(SceneShaderProgram program, const SceneShaderOptions& options,
     std::span<const SlangMacroDefine> extraDefines)
 {
-    if (program != SceneShaderProgram::OpenPBRPathTraceGuides || options.customMaterials || options.globalView ||
+    if (program != SceneShaderProgram::OpenPBRPathTraceGuides || options.customMaterials ||
         !options.hasRTXCR || sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg) { return -1; }
     const auto single = [](const SlangMacroDefine& define) {
         return std::string_view(define.name) == "METALLIC_PT_SINGLE_SAMPLE" && std::string_view(define.value) == "1";
@@ -315,13 +314,10 @@ inline ShaderRequest makeSceneShaderRequest(SceneShaderProgram program, const Sc
     const auto flag = [](bool value) { return value ? "1" : "0"; };
     request.defines = {
         {"METALLIC_CUSTOM_MATERIALS", flag(options.customMaterials)},
-        {"METALLIC_GLOBAL_VIEW", flag(options.globalView)},
         {"METALLIC_HAS_RTXCR", flag(!deferred && options.hasRTXCR)},
         {"METALLIC_DEFERRED_LIGHT_GRID", flag(deferred)},
         {"METALLIC_REALTIME_DEFERRED", flag(deferred)},
     };
-    // Deferred camera selection uses a push-buffer flag. Preserve all other ordered defines.
-    if (deferred) { request.defines.erase(request.defines.begin() + 1); }
     // Preserve non-Deferred descriptors; Deferred guides are a runtime output policy.
     if (!deferred) { request.defines.emplace_back("METALLIC_DEFERRED_UPSCALER_GUIDES", "0"); }
     if (deferred) {
@@ -418,7 +414,7 @@ inline ShaderRequest makeVkGltfRayPipelineShaderRequest(bool guides, bool single
     default: throw std::invalid_argument("Unknown glTF ray-pipeline shader stage");
     }
     const bool rayGeneration = stage == OpenPBRRayPipelineStage::RayGeneration;
-    request.defines = {{"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_GLOBAL_VIEW", "0"},
+    request.defines = {{"METALLIC_CUSTOM_MATERIALS", "0"},
         {"METALLIC_HAS_RTXCR", "0"}, {"METALLIC_VKGLTF_GUIDES", guides && rayGeneration ? "1" : "0"},
         {"METALLIC_PT_SINGLE_SAMPLE", singleSample && rayGeneration ? "1" : "0"},
         {"METALLIC_VKGLTF_SER", reorder && rayGeneration ? "1" : "0"}};

@@ -65,7 +65,7 @@ ShaderRequest legacyOpenPBRFactoryRequest(SceneShaderProgram program, const Scen
         .capabilities = {"spvRayQueryKHR", "SPV_NV_cluster_acceleration_structure",
             "spvRayTracingClusterAccelerationStructureNV", "spvGroupNonUniformBallot"},
         .defines = {{"METALLIC_CUSTOM_MATERIALS", flag(options.customMaterials)},
-            {"METALLIC_GLOBAL_VIEW", flag(options.globalView)}, {"METALLIC_HAS_RTXCR", flag(options.hasRTXCR)},
+            {"METALLIC_HAS_RTXCR", flag(options.hasRTXCR)},
             {"METALLIC_DEFERRED_LIGHT_GRID", "0"}, {"METALLIC_REALTIME_DEFERRED", "0"},
             {"METALLIC_DEFERRED_UPSCALER_GUIDES", "0"}}};
     for (const auto& define : defines) { result.defines.emplace_back(define.name, define.value); }
@@ -84,7 +84,7 @@ ShaderRequest legacyStandardPathFactoryRequest(SceneShaderProgram program, const
         .capabilities = {"spvRayQueryKHR", "SPV_NV_cluster_acceleration_structure",
             "spvRayTracingClusterAccelerationStructureNV", "spvGroupNonUniformBallot"},
         .defines = {{"METALLIC_CUSTOM_MATERIALS", flag(options.customMaterials)},
-            {"METALLIC_GLOBAL_VIEW", flag(options.globalView)}, {"METALLIC_HAS_RTXCR", flag(options.hasRTXCR)},
+            {"METALLIC_HAS_RTXCR", flag(options.hasRTXCR)},
             {"METALLIC_DEFERRED_LIGHT_GRID", "0"}, {"METALLIC_REALTIME_DEFERRED", "0"},
             {"METALLIC_DEFERRED_UPSCALER_GUIDES", "0"}}};
     for (const auto& define : defines) { result.defines.emplace_back(define.name, define.value); }
@@ -664,7 +664,7 @@ TEST(ShaderRequests, IncludesTheRuntimeCustomMaterialDefaultInItsOriginalPositio
 {
     const auto request = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, {});
     const std::vector<std::pair<std::string, std::string>> expected{
-        {"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_GLOBAL_VIEW", "0"},
+        {"METALLIC_CUSTOM_MATERIALS", "0"},
         {"METALLIC_HAS_RTXCR", "0"},
         {"METALLIC_DEFERRED_LIGHT_GRID", "0"},
         {"METALLIC_REALTIME_DEFERRED", "0"}, {"METALLIC_DEFERRED_UPSCALER_GUIDES", "0"},
@@ -807,7 +807,7 @@ TEST(ShaderRequests, CatalogCoversProductionSceneVariantsWithoutDuplicateRequest
     {
         for (bool guides : {false, true}) {
             auto options = standardSceneOptions();
-            options.globalView = true; options.upscalerGuides = guides;
+            options.upscalerGuides = guides;
             EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::Deferred, options)));
             for (int materialClass = 0; materialClass < 5; ++materialClass) {
                 const std::string value = std::to_string(materialClass);
@@ -959,7 +959,6 @@ TEST_F(ShaderRequestCompileTest, LocalMaterialProgramsWarmBeforeRuntimeCreatesTh
         auto options = standardSceneOptions();
         options.customMaterials = true;
         options.materialInclude = directory.string();
-        options.globalView = program == SceneShaderProgram::Deferred;
         auto runtime = makeSceneShaderRequest(program, options);
         if (program == SceneShaderProgram::Deferred) {
             EXPECT_TRUE(contains(requests, runtime));
@@ -1017,12 +1016,9 @@ TEST(ShaderRequests, CoversStreamPrecisionViewAndDisplaySettings)
     const auto requests = builtinShaderWarmupRequests(METALLIC_RTXCR_SHADER_INCLUDE_DIR);
     auto scene = standardSceneOptions();
     EXPECT_TRUE(contains(requests, makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, scene)));
-    for (bool view : {false, true}) {
-        for (bool half : {false, true}) {
-            scene.globalView = view;
-            scene.deferredFloat16 = half;
-            EXPECT_TRUE(contains(requests, makeSceneShaderRequest(SceneShaderProgram::Deferred, scene)));
-        }
+    for (bool half : {false, true}) {
+        scene.deferredFloat16 = half;
+        EXPECT_TRUE(contains(requests, makeSceneShaderRequest(SceneShaderProgram::Deferred, scene)));
     }
     EXPECT_TRUE(contains(requests, makeEditorDisplayShaderRequest("editorDisplayFragment", false,
         true, true, std::to_string(203.0f))));
@@ -1105,7 +1101,7 @@ TEST(ShaderRequests, EditorDisplayFragmentOnlyCanonicalizesKnownInactiveSettings
 
 TEST(ShaderRequests, DeferredBackgroundOnlySharesUnambiguousUnusedPrecision)
 {
-    const SceneShaderOptions half{.customMaterials = true, .globalView = true, .hasRTXCR = true,
+    const SceneShaderOptions half{.customMaterials = true, .hasRTXCR = true,
         .deferredFloat16 = true, .upscalerGuides = true, .materialInclude = "C:/MaterialPrograms",
         .rtxcrInclude = "C:/RTXCR"};
     auto full = half;
@@ -1202,12 +1198,10 @@ TEST_F(ShaderRequestCompileTest, DeferredBackgroundCanonicalizationPreservesAllF
     std::vector<ShaderRequest> compiledRequests;
     const SlangMacroDefine materialClass{"MATERIAL_CLASS", "0"};
     for (bool guides : {false, true}) {
-        for (bool view : {false, true}) {
-            for (bool half : {false, true}) {
-                SCOPED_TRACE(guides);
-                SCOPED_TRACE(view);
-                SCOPED_TRACE(half);
-                const SceneShaderOptions options{.globalView = view, .deferredFloat16 = half, .upscalerGuides = guides};
+        for (bool half : {false, true}) {
+            SCOPED_TRACE(guides);
+            SCOPED_TRACE(half);
+            const SceneShaderOptions options{.deferredFloat16 = half, .upscalerGuides = guides};
                 const auto runtime = makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&materialClass, 1});
                 auto original = runtime;
                 original.descriptorHeapMode = SlangDescriptorHeapMode::Mapped;
@@ -1238,7 +1232,6 @@ TEST_F(ShaderRequestCompileTest, DeferredBackgroundCanonicalizationPreservesAllF
                 EXPECT_TRUE(hit);
                 EXPECT_EQ(reused->spirv, reference->spirv);
                 EXPECT_FALSE(reused->metrics.compilerExecuted);
-            }
         }
     }
     EXPECT_EQ(compiledRequests.size(), 1u);
@@ -1338,7 +1331,7 @@ TEST(ShaderRequests, SingleSampleGuideWarmupMatchesRuntimeOrderedDescriptors)
         EXPECT_NE(runtime, multi);
         EXPECT_EQ(std::count(catalog.begin(), catalog.end(), multi), 1);
         std::vector<std::pair<std::string, std::string>> expected{
-            {"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_GLOBAL_VIEW", "0"},
+            {"METALLIC_CUSTOM_MATERIALS", "0"},
             {"METALLIC_HAS_RTXCR", options.hasRTXCR ? "1" : "0"},
             {"METALLIC_DEFERRED_LIGHT_GRID", "0"}, {"METALLIC_REALTIME_DEFERRED", "0"},
             {"METALLIC_DEFERRED_UPSCALER_GUIDES", "0"}};
@@ -1595,7 +1588,7 @@ TEST(ShaderRequests, OpenPBRGuideTrainingSharesThePathTraceRequest)
 
 TEST(ShaderRequests, OpenPBRGuideTrainingPreservesCustomOptionsAndDefineOrder)
 {
-    const SceneShaderOptions options{.customMaterials = true, .globalView = true, .hasRTXCR = true,
+    const SceneShaderOptions options{.customMaterials = true, .hasRTXCR = true,
         .materialInclude = "C:/MaterialPrograms", .rtxcrInclude = "C:/RTXCR"};
     const SlangMacroDefine defines[]{{"BEFORE_UPDATE", "3"}, {"SHARC_UPDATE", "1"}, {"AFTER_UPDATE", "7"}};
     const auto path = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options, defines);
@@ -1630,24 +1623,22 @@ TEST(ShaderRequests, OpenPBRGuideTrainingOnlySharesAnUnambiguousUpdateDefine)
 TEST(ShaderRequests, DeferredRuntimeGuidesShareCompleteDescriptors)
 {
     for (bool custom : {false, true}) {
-        for (bool view : {false, true}) {
-            for (bool half : {false, true}) {
-                for (auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {
-                    const SceneShaderOptions off{.customMaterials = custom, .globalView = view,
-                        .deferredFloat16 = half, .upscalerGuides = false,
-                        .materialInclude = custom ? "C:/GuidesContractMaterials" : ""};
-                    auto on = off;
-                    on.upscalerGuides = true;
-                    for (int materialClass = 0; materialClass < 5; ++materialClass) {
-                        const auto value = std::to_string(materialClass);
-                        const SlangMacroDefine define{"MATERIAL_CLASS", value.c_str()};
-                        const auto a = makeSceneShaderRequest(program, off, {&define, 1});
-                        const auto c = makeSceneShaderRequest(program, on, {&define, 1});
-                        EXPECT_EQ(a, c);
-                        EXPECT_EQ(std::count_if(c.defines.begin(), c.defines.end(), [](const auto& item) {
-                            return item.first == "METALLIC_DEFERRED_UPSCALER_GUIDES";
-                        }), 0);
-                    }
+        for (bool half : {false, true}) {
+            for (auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {
+                const SceneShaderOptions off{.customMaterials = custom,
+                    .deferredFloat16 = half, .upscalerGuides = false,
+                    .materialInclude = custom ? "C:/GuidesContractMaterials" : ""};
+                auto on = off;
+                on.upscalerGuides = true;
+                for (int materialClass = 0; materialClass < 5; ++materialClass) {
+                    const auto value = std::to_string(materialClass);
+                    const SlangMacroDefine define{"MATERIAL_CLASS", value.c_str()};
+                    const auto a = makeSceneShaderRequest(program, off, {&define, 1});
+                    const auto c = makeSceneShaderRequest(program, on, {&define, 1});
+                    EXPECT_EQ(a, c);
+                    EXPECT_EQ(std::count_if(c.defines.begin(), c.defines.end(), [](const auto& item) {
+                        return item.first == "METALLIC_DEFERRED_UPSCALER_GUIDES";
+                    }), 0);
                 }
             }
         }
@@ -1678,9 +1669,6 @@ TEST(ShaderRequests, DeferredRuntimeGuidesKeepCatalogAndOtherProgramAxes)
     }
     const auto base = makeSceneShaderRequest(SceneShaderProgram::Deferred, off);
     auto changed = off;
-    changed.globalView = true;
-    EXPECT_EQ(base, makeSceneShaderRequest(SceneShaderProgram::Deferred, changed));
-    changed = off;
     changed.deferredFloat16 = false;
     EXPECT_EQ(base == makeSceneShaderRequest(SceneShaderProgram::Deferred, changed),
         sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg);
@@ -1719,17 +1707,14 @@ TEST(ShaderRequests, DeferredRuntimeGlobalViewAndGuidePoliciesShareCompleteDescr
                     const auto value = std::to_string(materialClass);
                     const SlangMacroDefine define{"MATERIAL_CLASS", value.c_str()};
                     const auto expected = makeSceneShaderRequest(program, base, {&define, 1});
-                    for (bool view : {false, true}) {
-                        for (bool guides : {false, true}) {
-                            auto options = base;
-                            options.globalView = view;
-                            options.upscalerGuides = guides;
-                            const auto actual = makeSceneShaderRequest(program, options, {&define, 1});
-                            EXPECT_EQ(actual, expected);
-                            EXPECT_EQ(std::count_if(actual.defines.begin(), actual.defines.end(), [](const auto& item) {
-                                return item.first == "METALLIC_GLOBAL_VIEW" || item.first == "METALLIC_DEFERRED_UPSCALER_GUIDES";
-                            }), 0);
-                        }
+                    for (bool guides : {false, true}) {
+                        auto options = base;
+                        options.upscalerGuides = guides;
+                        const auto actual = makeSceneShaderRequest(program, options, {&define, 1});
+                        EXPECT_EQ(actual, expected);
+                        EXPECT_EQ(std::count_if(actual.defines.begin(), actual.defines.end(), [](const auto& item) {
+                            return item.first == "METALLIC_GLOBAL_VIEW" || item.first == "METALLIC_DEFERRED_UPSCALER_GUIDES";
+                        }), 0);
                     }
                 }
             }
@@ -1740,15 +1725,16 @@ TEST(ShaderRequests, DeferredRuntimeGlobalViewAndGuidePoliciesShareCompleteDescr
 TEST(ShaderRequests, DeferredRuntimeGlobalViewKeepsOtherAxesAndDefineOrder)
 {
     const SceneShaderOptions base;
-    auto changed = base;
-    changed.globalView = true;
     for (auto program : {SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides,
             SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides,
             SceneShaderProgram::RealtimeLighting}) {
-        EXPECT_NE(makeSceneShaderRequest(program, base), makeSceneShaderRequest(program, changed));
+        const auto request = makeSceneShaderRequest(program, base);
+        EXPECT_EQ(std::count_if(request.defines.begin(), request.defines.end(), [](const auto& item) {
+            return item.first == "METALLIC_GLOBAL_VIEW";
+        }), 0);
     }
     const auto deferred = makeSceneShaderRequest(SceneShaderProgram::Deferred, base);
-    changed = base;
+    auto changed = base;
     changed.customMaterials = true;
     changed.materialInclude = "C:/GlobalViewContractMaterials";
     EXPECT_NE(deferred, makeSceneShaderRequest(SceneShaderProgram::Deferred, changed));
@@ -1799,45 +1785,42 @@ TEST(ShaderRequests, DeferredRuntimePrecisionUsesOnlyCoveredBuiltinShapes)
         const SceneShaderOptions base{.deferredFloat16 = false};
         const auto reference = makeSceneShaderRequest(program, base, defines);
         for (bool half : {false, true}) {
-            for (bool view : {false, true}) {
-                for (bool guides : {false, true}) {
-                    auto options = base;
-                    options.deferredFloat16 = half;
-                    options.globalView = view;
-                    options.upscalerGuides = guides;
-                    const auto actual = makeSceneShaderRequest(program, options, defines);
-                    EXPECT_EQ(actual == reference, runtimePrecision || !half);
-                    std::vector<std::pair<std::string, std::string>> expected{
-                        {"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_HAS_RTXCR", "0"},
-                        {"METALLIC_DEFERRED_LIGHT_GRID", "1"}, {"METALLIC_REALTIME_DEFERRED", "1"},
-                        {runtimePrecision ? "METALLIC_DEFERRED_RUNTIME_PRECISION" : "METALLIC_DEFERRED_FP16",
-                            runtimePrecision || half ? "1" : "0"}};
-                    if (runtimePrecision && program == SceneShaderProgram::DeferredBinned) {
-                        expected.emplace_back("METALLIC_DEFERRED_CLASS_SPECIALIZATION", "1");
-                    } else {
-                        for (const auto& define : defines) { expected.emplace_back(define.name, define.value); }
-                    }
-                    EXPECT_EQ(actual.defines, expected);
-                    EXPECT_EQ(actual.capabilities, (std::vector<std::string>{"spvGroupNonUniformBallot"}));
-                    EXPECT_TRUE(actual.searchPaths.empty());
-                    EXPECT_EQ(deferredPrecisionSpecializationValue(program, options, defines),
-                        runtimePrecision ? (half ? 1 : 0) : -1);
-                    const auto policy = sceneShaderSpecializationConstants(program, options, defines);
-                    if (!runtimePrecision) {
-                        EXPECT_TRUE(policy.empty());
-                    } else {
-                        const bool flat = program == SceneShaderProgram::Deferred;
-                        ASSERT_EQ(policy.size(), flat ? 1u : 3u);
-                        EXPECT_EQ(policy[flat ? 0u : 2u], (ShaderSpecializationConstant{
-                            flat ? 0u : 2u, ShaderSpecializationType::Bool32, half ? 1u : 0u}));
-                        EXPECT_EQ(policy.data(), sceneShaderSpecializationConstants(program, options, defines).data());
-                        auto opposite = options;
-                        opposite.deferredFloat16 = !half;
-                        const auto other = sceneShaderSpecializationConstants(program, opposite, defines);
-                        EXPECT_NE(policy.data(), other.data());
-                        EXPECT_NE(std::vector<ShaderSpecializationConstant>(policy.begin(), policy.end()),
-                            std::vector<ShaderSpecializationConstant>(other.begin(), other.end()));
-                    }
+            for (bool guides : {false, true}) {
+                auto options = base;
+                options.deferredFloat16 = half;
+                options.upscalerGuides = guides;
+                const auto actual = makeSceneShaderRequest(program, options, defines);
+                EXPECT_EQ(actual == reference, runtimePrecision || !half);
+                std::vector<std::pair<std::string, std::string>> expected{
+                    {"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_HAS_RTXCR", "0"},
+                    {"METALLIC_DEFERRED_LIGHT_GRID", "1"}, {"METALLIC_REALTIME_DEFERRED", "1"},
+                    {runtimePrecision ? "METALLIC_DEFERRED_RUNTIME_PRECISION" : "METALLIC_DEFERRED_FP16",
+                        runtimePrecision || half ? "1" : "0"}};
+                if (runtimePrecision && program == SceneShaderProgram::DeferredBinned) {
+                    expected.emplace_back("METALLIC_DEFERRED_CLASS_SPECIALIZATION", "1");
+                } else {
+                    for (const auto& define : defines) { expected.emplace_back(define.name, define.value); }
+                }
+                EXPECT_EQ(actual.defines, expected);
+                EXPECT_EQ(actual.capabilities, (std::vector<std::string>{"spvGroupNonUniformBallot"}));
+                EXPECT_TRUE(actual.searchPaths.empty());
+                EXPECT_EQ(deferredPrecisionSpecializationValue(program, options, defines),
+                    runtimePrecision ? (half ? 1 : 0) : -1);
+                const auto policy = sceneShaderSpecializationConstants(program, options, defines);
+                if (!runtimePrecision) {
+                    EXPECT_TRUE(policy.empty());
+                } else {
+                    const bool flat = program == SceneShaderProgram::Deferred;
+                    ASSERT_EQ(policy.size(), flat ? 1u : 3u);
+                    EXPECT_EQ(policy[flat ? 0u : 2u], (ShaderSpecializationConstant{
+                        flat ? 0u : 2u, ShaderSpecializationType::Bool32, half ? 1u : 0u}));
+                    EXPECT_EQ(policy.data(), sceneShaderSpecializationConstants(program, options, defines).data());
+                    auto opposite = options;
+                    opposite.deferredFloat16 = !half;
+                    const auto other = sceneShaderSpecializationConstants(program, opposite, defines);
+                    EXPECT_NE(policy.data(), other.data());
+                    EXPECT_NE(std::vector<ShaderSpecializationConstant>(policy.begin(), policy.end()),
+                        std::vector<ShaderSpecializationConstant>(other.begin(), other.end()));
                 }
             }
         }
@@ -1864,7 +1847,7 @@ TEST(ShaderRequests, DeferredPrecisionOtherShapesPreserveOldStaticDefines)
     for (bool custom : {false, true}) {
         for (auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {
             for (bool half : {false, true}) {
-                const SceneShaderOptions options{.customMaterials = custom, .globalView = true,
+                const SceneShaderOptions options{.customMaterials = custom,
                     .deferredFloat16 = half, .upscalerGuides = true,
                     .materialInclude = custom ? "C:/PrecisionDependentCustomSource" : ""};
                 for (const auto& list : lists) {
@@ -1908,7 +1891,7 @@ TEST(ShaderRequests, DeferredExplicitStaticPrecisionPreservesCompleteOrderedOver
         {{"BEFORE", "3"}, {"METALLIC_DEFERRED_FP16", "custom-token"}, {"AFTER", "7"}}};
     for (auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {
         for (bool half : {false, true}) {
-            const SceneShaderOptions options{.customMaterials = false, .globalView = true, .hasRTXCR = true,
+            const SceneShaderOptions options{.customMaterials = false, .hasRTXCR = true,
                 .deferredFloat16 = half, .upscalerGuides = true,
                 .materialInclude = "C:/PrecisionContractMaterials", .rtxcrInclude = "C:/RTXCR"};
             for (const auto& list : lists) {
@@ -2397,23 +2380,20 @@ TEST(ShaderRequests, DeferredClassSpecializationSharesSourceAndKeepsDistinctNati
             EXPECT_TRUE(policy.empty());
         }
         for (bool half : {false, true}) {
-            for (bool view : {false, true}) {
-                for (bool guides : {false, true}) {
-                    auto options = base;
-                    options.deferredFloat16 = half;
-                    options.globalView = view;
-                    options.upscalerGuides = guides;
-                    const auto other = sceneShaderSpecializationConstants(SceneShaderProgram::DeferredBinned, options, {&define, 1});
-                    auto expected = policies.back();
-                    if (enabled) { expected[2].bits = half ? 1u : 0u; }
-                    EXPECT_EQ(std::vector<ShaderSpecializationConstant>(other.begin(), other.end()), expected);
-                    if (enabled) {
-                        EXPECT_EQ(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&define, 1}), sources.back());
-                        EXPECT_EQ(other.data(), sceneShaderSpecializationConstants(
-                            SceneShaderProgram::DeferredBinned, options, {&define, 1}).data());
-                        EXPECT_EQ(other.data() == policy.data(), half);
-                        if (!view && !guides) { precisionPolicies.emplace_back(other.begin(), other.end()); }
-                    }
+            for (bool guides : {false, true}) {
+                auto options = base;
+                options.deferredFloat16 = half;
+                options.upscalerGuides = guides;
+                const auto other = sceneShaderSpecializationConstants(SceneShaderProgram::DeferredBinned, options, {&define, 1});
+                auto expected = policies.back();
+                if (enabled) { expected[2].bits = half ? 1u : 0u; }
+                EXPECT_EQ(std::vector<ShaderSpecializationConstant>(other.begin(), other.end()), expected);
+                if (enabled) {
+                    EXPECT_EQ(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&define, 1}), sources.back());
+                    EXPECT_EQ(other.data(), sceneShaderSpecializationConstants(
+                        SceneShaderProgram::DeferredBinned, options, {&define, 1}).data());
+                    EXPECT_EQ(other.data() == policy.data(), half);
+                    if (!guides) { precisionPolicies.emplace_back(other.begin(), other.end()); }
                 }
             }
         }
@@ -2542,30 +2522,28 @@ TEST(ShaderRequests, OpenPBRCacheQueryPreservesCompleteStaticFallbackDescriptors
         {{"BEFORE", "3"}, {"SHARC_QUERY", "1"}, {"AFTER", "7"}},
         {{"MATERIAL_CLASS", "1"}}, {{"SHARC_QUERY", "1"}, {"OTHER", "2"}}};
     for (bool custom : {false, true}) {
-        for (bool global : {false, true}) {
-            for (bool rtxcr : {false, true}) {
-                const SceneShaderOptions options{.customMaterials = custom, .globalView = global, .hasRTXCR = rtxcr,
-                    .materialInclude = "C:/Custom", .rtxcrInclude = "C:/RTXCR"};
-                for (auto program : {SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides}) {
-                    for (const auto& list : lists) {
-                        const bool eligible = !custom && !global && rtxcr &&
-                            sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg &&
-                            (list.empty() || (list.size() == 1 && list[0].first == "SHARC_QUERY" && list[0].second == "1"));
-                        if (eligible) { continue; }
-                        std::vector<SlangMacroDefine> defines;
-                        for (const auto& [name, value] : list) { defines.push_back({name.c_str(), value.c_str()}); }
-                        EXPECT_EQ(openPBRCacheQuerySpecializationValue(program, options, defines), -1);
-                        const int32_t singlePolicy = singleGuideCacheQuerySpecializationValue(program, options, defines);
-                        if (singlePolicy >= 0) {
-                            const auto native = sceneShaderSpecializationConstants(program, options, defines);
-                            ASSERT_EQ(native.size(), 1u);
-                            EXPECT_EQ(native[0], (ShaderSpecializationConstant{0, ShaderSpecializationType::Bool32,
-                                static_cast<uint32_t>(singlePolicy)}));
-                        } else {
-                            EXPECT_EQ(makeSceneShaderRequest(program, options, defines),
-                                legacyOpenPBRFactoryRequest(program, options, defines));
-                            EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, defines).empty());
-                        }
+        for (bool rtxcr : {false, true}) {
+            const SceneShaderOptions options{.customMaterials = custom, .hasRTXCR = rtxcr,
+                .materialInclude = "C:/Custom", .rtxcrInclude = "C:/RTXCR"};
+            for (auto program : {SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides}) {
+                for (const auto& list : lists) {
+                    const bool eligible = !custom && rtxcr &&
+                        sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg &&
+                        (list.empty() || (list.size() == 1 && list[0].first == "SHARC_QUERY" && list[0].second == "1"));
+                    if (eligible) { continue; }
+                    std::vector<SlangMacroDefine> defines;
+                    for (const auto& [name, value] : list) { defines.push_back({name.c_str(), value.c_str()}); }
+                    EXPECT_EQ(openPBRCacheQuerySpecializationValue(program, options, defines), -1);
+                    const int32_t singlePolicy = singleGuideCacheQuerySpecializationValue(program, options, defines);
+                    if (singlePolicy >= 0) {
+                        const auto native = sceneShaderSpecializationConstants(program, options, defines);
+                        ASSERT_EQ(native.size(), 1u);
+                        EXPECT_EQ(native[0], (ShaderSpecializationConstant{0, ShaderSpecializationType::Bool32,
+                            static_cast<uint32_t>(singlePolicy)}));
+                    } else {
+                        EXPECT_EQ(makeSceneShaderRequest(program, options, defines),
+                            legacyOpenPBRFactoryRequest(program, options, defines));
+                        EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, defines).empty());
                     }
                 }
             }
@@ -2704,25 +2682,23 @@ TEST(ShaderRequests, StandardPathCacheQueryPreservesCompleteStaticFallbackDescri
         {{"METALLIC_GLOBAL_VIEW", "0"}}, {{"METALLIC_DEFERRED_RUNTIME_PRECISION", "1"}},
         {{"SHARC_QUERY", "1"}, {"OTHER", "2"}}};
     for (bool custom : {false, true}) {
-        for (bool global : {false, true}) {
-            for (bool rtxcr : {false, true}) {
-                const SceneShaderOptions options{.customMaterials = custom, .globalView = global, .hasRTXCR = rtxcr,
-                    .materialInclude = "C:/Custom", .rtxcrInclude = "C:/RTXCR"};
-                for (auto program : {SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides}) {
-                    for (const auto& list : lists) {
-                        const bool eligible = !custom && !global && rtxcr &&
-                            sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg &&
-                            ((program == SceneShaderProgram::PathTraceGuides && list.empty()) ||
-                                (program == SceneShaderProgram::PathTrace && list.size() == 1 &&
-                                    list[0].first == "SHARC_QUERY" && list[0].second == "1"));
-                        if (eligible) { continue; }
-                        std::vector<SlangMacroDefine> defines;
-                        for (const auto& [name, value] : list) { defines.push_back({name.c_str(), value.c_str()}); }
-                        EXPECT_EQ(standardPathCacheQuerySpecializationValue(program, options, defines), -1);
-                        EXPECT_EQ(makeSceneShaderRequest(program, options, defines),
-                            legacyStandardPathFactoryRequest(program, options, defines));
-                        EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, defines).empty());
-                    }
+        for (bool rtxcr : {false, true}) {
+            const SceneShaderOptions options{.customMaterials = custom, .hasRTXCR = rtxcr,
+                .materialInclude = "C:/Custom", .rtxcrInclude = "C:/RTXCR"};
+            for (auto program : {SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides}) {
+                for (const auto& list : lists) {
+                    const bool eligible = !custom && rtxcr &&
+                        sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg &&
+                        ((program == SceneShaderProgram::PathTraceGuides && list.empty()) ||
+                            (program == SceneShaderProgram::PathTrace && list.size() == 1 &&
+                                list[0].first == "SHARC_QUERY" && list[0].second == "1"));
+                    if (eligible) { continue; }
+                    std::vector<SlangMacroDefine> defines;
+                    for (const auto& [name, value] : list) { defines.push_back({name.c_str(), value.c_str()}); }
+                    EXPECT_EQ(standardPathCacheQuerySpecializationValue(program, options, defines), -1);
+                    EXPECT_EQ(makeSceneShaderRequest(program, options, defines),
+                        legacyStandardPathFactoryRequest(program, options, defines));
+                    EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, defines).empty());
                 }
             }
         }
@@ -2740,7 +2716,7 @@ TEST(ShaderRequests, StandardPathCacheQueryMarkerIsFactoryOwned)
     for (const char* value : {"0", "1", "", "2", "-1"}) {
         const SlangMacroDefine marker{"METALLIC_STANDARD_PT_CACHE_QUERY_SPECIALIZATION", value};
         for (const auto& options : {SceneShaderOptions{}, SceneShaderOptions{.hasRTXCR = true, .rtxcrInclude = "C:/RTXCR"},
-                SceneShaderOptions{.customMaterials = true, .hasRTXCR = true}, SceneShaderOptions{.globalView = true, .hasRTXCR = true}}) {
+                SceneShaderOptions{.customMaterials = true, .hasRTXCR = true}}) {
             EXPECT_THROW(makeSceneShaderRequest(program, options, {&marker, 1}), std::invalid_argument);
             const SlangMacroDefine mixed[] = {{"SHARC_QUERY", "1"}, marker};
             EXPECT_THROW(makeSceneShaderRequest(program, options, mixed), std::invalid_argument);
@@ -2764,7 +2740,7 @@ TEST(ShaderRequests, StandardPathCacheQueryMarkerIsFactoryOwned)
         for (const char* value : {"0", "1", "", "2", "-1"}) {
             const SlangMacroDefine marker{"METALLIC_STANDARD_PT_GUIDE_SPECIALIZATION", value};
             for (const auto& options : {SceneShaderOptions{}, SceneShaderOptions{.hasRTXCR = true, .rtxcrInclude = "C:/RTXCR"},
-                    SceneShaderOptions{.customMaterials = true, .hasRTXCR = true}, SceneShaderOptions{.globalView = true, .hasRTXCR = true}}) {
+                    SceneShaderOptions{.customMaterials = true, .hasRTXCR = true}}) {
                 EXPECT_THROW(makeSceneShaderRequest(standardProgram, options, {&marker, 1}), std::invalid_argument);
                 const SlangMacroDefine mixed[] = {{"SHARC_QUERY", "1"}, marker};
                 const SlangMacroDefine duplicate[] = {marker, marker};
@@ -2882,24 +2858,22 @@ TEST(ShaderRequests, SingleGuideCacheQueryRejectsEveryOtherOrderedShape)
         {{"MATERIAL_PROGRAM_ID", "1"}, {"METALLIC_PT_SINGLE_SAMPLE", "1"}},
         {{"METALLIC_PT_SINGLE_SAMPLE", "1"}, {"OTHER", "2"}}};
     for (bool custom : {false, true}) {
-        for (bool global : {false, true}) {
-            for (bool rtxcr : {false, true}) {
-                const SceneShaderOptions options{.customMaterials = custom, .globalView = global, .hasRTXCR = rtxcr,
-                    .materialInclude = "C:/Custom", .rtxcrInclude = "C:/RTXCR"};
-                for (auto program : {SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides}) {
-                    for (const auto& list : lists) {
-                        std::vector<SlangMacroDefine> defines;
-                        for (const auto& [name, value] : list) { defines.push_back({name.c_str(), value.c_str()}); }
-                        const bool eligible = program == SceneShaderProgram::OpenPBRPathTraceGuides && !custom && !global && rtxcr &&
-                            sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg &&
-                            (list == lists[0] || list == lists[1]);
-                        EXPECT_EQ(openPBRCacheQuerySpecializationValue(program, options, defines), -1);
-                        if (eligible) { continue; }
-                        EXPECT_EQ(singleGuideCacheQuerySpecializationValue(program, options, defines), -1);
-                        EXPECT_EQ(makeSceneShaderRequest(program, options, defines),
-                            legacyOpenPBRFactoryRequest(program, options, defines));
-                        EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, defines).empty());
-                    }
+        for (bool rtxcr : {false, true}) {
+            const SceneShaderOptions options{.customMaterials = custom, .hasRTXCR = rtxcr,
+                .materialInclude = "C:/Custom", .rtxcrInclude = "C:/RTXCR"};
+            for (auto program : {SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides}) {
+                for (const auto& list : lists) {
+                    std::vector<SlangMacroDefine> defines;
+                    for (const auto& [name, value] : list) { defines.push_back({name.c_str(), value.c_str()}); }
+                    const bool eligible = program == SceneShaderProgram::OpenPBRPathTraceGuides && !custom && rtxcr &&
+                        sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg &&
+                        (list == lists[0] || list == lists[1]);
+                    EXPECT_EQ(openPBRCacheQuerySpecializationValue(program, options, defines), -1);
+                    if (eligible) { continue; }
+                    EXPECT_EQ(singleGuideCacheQuerySpecializationValue(program, options, defines), -1);
+                    EXPECT_EQ(makeSceneShaderRequest(program, options, defines),
+                        legacyOpenPBRFactoryRequest(program, options, defines));
+                    EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, defines).empty());
                 }
             }
         }
@@ -2918,7 +2892,7 @@ TEST(ShaderRequests, SingleGuideCacheQueryMarkerIsFactoryOwned)
         const SlangMacroDefine marker{"METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION", value};
         for (auto program : {SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides}) {
             for (const auto& options : {SceneShaderOptions{}, SceneShaderOptions{.hasRTXCR = true, .rtxcrInclude = "C:/RTXCR"},
-                    SceneShaderOptions{.customMaterials = true, .hasRTXCR = true}, SceneShaderOptions{.globalView = true, .hasRTXCR = true}}) {
+                    SceneShaderOptions{.customMaterials = true, .hasRTXCR = true}}) {
                 EXPECT_THROW(makeSceneShaderRequest(program, options, {&marker, 1}), std::invalid_argument);
                 const SlangMacroDefine mixed[]{{"METALLIC_PT_SINGLE_SAMPLE", "1"}, marker};
                 const SlangMacroDefine duplicate[]{marker, marker};

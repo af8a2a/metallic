@@ -27,12 +27,13 @@ void openPbrPrimaryGuidesMain(uint3 id : SV_DispatchThreadID)
     StreamRawHit rawHit = (StreamRawHit)0;
     bool found = false;
     if (inBounds) {
-        float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+        ViewConstants view = sceneView();
+        float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
         float2 samplePixel = float2(pixel) + jitter;
         Ray ray;
-        ray.origin = rayOriginFromPixel(samplePixel, push);
-        ray.direction = rayDirectionFromPixel(samplePixel, push);
-        RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
+        ray.origin = rayOriginFromPixel(samplePixel, view.current);
+        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
+        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view.current);
         found = queryOpenPbrPrimaryStageCompacted(pixel, ray, rayCone, push, rawHit);
     }
     // Keep all wave lanes reconverged for subgroup ballot compaction.

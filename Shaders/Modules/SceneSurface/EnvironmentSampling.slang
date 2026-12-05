@@ -393,7 +393,7 @@ public float3 environmentRadiance(float3 direction, ScenePathTracePush push, boo
 
 public float3 environmentRadiance(float3 direction, ScenePathTracePush push, bool primaryMiss)
 {
-    return environmentRadiance(direction, push, primaryMiss, push.eye.xyz);
+    return environmentRadiance(direction, push, primaryMiss, sceneView().current.eye.xyz);
 }
 
 } // namespace Metallic.SceneSurface

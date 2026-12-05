@@ -67,11 +67,12 @@ public bool loadOpenPbrActivePrimaryHit(uint activeIndex, ScenePathTracePush pus
     uint4 b = buffer.Load4(offset + 16u);
     pixel = uint2(a.x & 0xffffu, a.x >> 16u);
 
-    float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+    ViewConstants view = sceneView();
+    float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
     float2 samplePixel = float2(pixel) + jitter;
-    ray.origin = rayOriginFromPixel(samplePixel, push);
-    ray.direction = rayDirectionFromPixel(samplePixel, push);
-    rayCone = primaryRayConeFromPixel(samplePixel, push);
+    ray.origin = rayOriginFromPixel(samplePixel, view.current);
+    ray.direction = rayDirectionFromPixel(samplePixel, view.current);
+    rayCone = primaryRayConeFromPixel(samplePixel, view.current);
 
     return streamRaySurface(a.y, a.z, a.w, asfloat(b.xy), ray, asfloat(b.z),
         push.bitangentFlip, hit, false, METALLIC_STREAM_CLAS_CLUSTER_STRIDE, true);

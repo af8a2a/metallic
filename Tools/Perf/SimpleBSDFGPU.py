@@ -59,7 +59,7 @@ def schedule(stage, cases):
 def expected_request(role, arm, stage):
     raygen = stage == 'ray_generation'
     ser = ARMS[arm]['shaderExecutionReorder'] and raygen
-    defines = [['METALLIC_CUSTOM_MATERIALS', '0'], ['METALLIC_GLOBAL_VIEW', '0'], ['METALLIC_HAS_RTXCR', '0'],
+    defines = [['METALLIC_CUSTOM_MATERIALS', '0'], ['METALLIC_HAS_RTXCR', '0'],
         ['METALLIC_VKGLTF_GUIDES', '1' if raygen else '0'],
         ['METALLIC_PT_SINGLE_SAMPLE', '1' if raygen and role == 'single' else '0'],
         ['METALLIC_VKGLTF_SER', '1' if ser else '0']]

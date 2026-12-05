@@ -29,13 +29,14 @@ public DLSSRRGuideData evaluateOpenPbrDlssRrGuides(
     bool primaryFound,
     HitInfo hit)
 {
-    DLSSRRGuideData data = makeDefaultDlssRrGuideData(push);
+    ViewConstants view = sceneView();
+    DLSSRRGuideData data = makeDefaultDlssRrGuideData(view.current);
 
     if (!primaryFound) {
         data.motionVector = skyMotionVectorToPrevious(
             ray.direction,
             samplePixel,
-            push);
+            view);
         return data;
     }
 
@@ -47,8 +48,8 @@ public DLSSRRGuideData evaluateOpenPbrDlssRrGuides(
     float nDotV = saturate(dot(data.normal, -ray.direction));
     data.specularAlbedo = saturate(approxSpecularIntegralGGX(summary.guideSpecularReflectance, roughness * roughness, nDotV));
     data.roughness = roughness;
-    data.motionVector = motionVectorToPrevious(hit.position, samplePixel, push);
-    data.linearDepth = cameraLinearDepth(hit.position, push);
+    data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
+    data.linearDepth = cameraLinearDepth(hit.position, view.current);
     return data;
 }
 

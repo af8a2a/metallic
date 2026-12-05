@@ -80,11 +80,11 @@ using Metallic.VisibilityLighting;
 #define gUpscalerMotion resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float2>>>(kSceneUpscalerMotionOffset))
 #define gUpscalerDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerDepthOffset))
 
-void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis basis)
+void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, CameraRayBasis basis)
 {
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
     float2 samplePixel = float2(pixel) + 0.5;
-    float2 rayPixel = samplePixel + float2(push.jitterOffsetX, push.jitterOffsetY);
+    float2 rayPixel = samplePixel + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);
     HitInfo hit;
     float3 previousPosition = 0.0f;
@@ -96,7 +96,7 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = gVisibilityDepth.Load(int3(pixel, 0));
         gUpscalerDepth[pixel] = 1.0 - deviceDepth;
-        gUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, push);
+        gUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
     radiance = environmentRadiance(ray.direction, push, true, ray.origin);
 #else
@@ -105,8 +105,8 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
         float deviceDepth = gVisibilityDepth.Load(int3(pixel, 0));
         // Upscaler guides retain the standard-depth contract.
         gUpscalerDepth[pixel] = 1.0 - deviceDepth;
-        gUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(hit.position, samplePixel, push)
-            : skyMotionVectorToPrevious(ray.direction, samplePixel, push);
+        gUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(hit.position, samplePixel, view)
+            : skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
     if (!hasSurface) {
         radiance = environmentIndirectRadiance(ray.direction, push);
@@ -150,7 +150,7 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
         resolveUniform(resources.noisySpecular)[pixel] = receiver.specularAndRoughness;
 #endif
 #if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-        resolveUniform(resources.positionPrevious)[pixel] = receiver.positionAndDepth.w > 0.0f && push.previousCameraValid != 0u
+        resolveUniform(resources.positionPrevious)[pixel] = receiver.positionAndDepth.w > 0.0f && view.frame.y != 0u
             ? float4(previousPosition, 1.0f) : 0.0f;
 #endif
     }
@@ -161,17 +161,19 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis b
 [numthreads(8, 8, 1)]
 void visibilityBufferDeferredMain(uint3 dispatchId : SV_DispatchThreadID)
 {
-    ScenePathTracePush push = deferredViewPush();
-    CameraRayBasis basis = makeCameraRayBasis(push);
-    shadeVisibilityPixel(dispatchId.xy, push, basis);
+    ScenePathTracePush push = getConstants<ScenePathTracePush>();
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    shadeVisibilityPixel(dispatchId.xy, push, view, basis);
 }
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void visibilityBufferDeferredBinnedMain(uint3 group : SV_GroupID)
 {
-    ScenePathTracePush push = deferredViewPush();
-    CameraRayBasis basis = makeCameraRayBasis(push);
+    ScenePathTracePush push = getConstants<ScenePathTracePush>();
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view.current);
     uint binIndex = push.deferredSettings & 0xffffu;
     if (!gMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gMaterialBins[binIndex];
@@ -181,5 +183,5 @@ void visibilityBufferDeferredBinnedMain(uint3 group : SV_GroupID)
     MaterialTile tile = gMaterialTiles[bin.offset + index];
     uint lane = WaveGetLaneIndex();
     if ((tile.laneMask & (1u << lane)) == 0u) { return; }
-    shadeVisibilityPixel(materialTilePixel(tile, lane, push.width), push, basis);
+    shadeVisibilityPixel(materialTilePixel(tile, lane, push.width), push, view, basis);
 }

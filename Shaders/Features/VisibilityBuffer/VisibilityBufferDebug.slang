@@ -94,10 +94,10 @@ public struct DebugOpenPBRMaterialSource : IOpenPBRMaterialSource
 };
 
 float3 evaluateDebugProgram<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, HitInfo hit,
-    float2 rayPixel, ScenePathTracePush push)
+    float2 rayPixel, ScenePathTracePush push, ViewCameraConstants camera)
 {
     let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
-        propagateRayCone(primaryRayConeFromPixel(rayPixel, push), hit.t), ray.direction, false),
+        propagateRayCone(primaryRayConeFromPixel(rayPixel, camera), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     float3 authoredNormal = hit.normal;
     program.program.applyEvaluatedFrame(hit);
@@ -110,13 +110,14 @@ float3 evaluateDebugProgram<TProgram : ISceneSurfaceMaterialProgram>(inout Mater
 [numthreads(8, 8, 1)]
 void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
 {
-    ScenePathTracePush push = deferredViewPush();
+    ScenePathTracePush push = getConstants<ScenePathTracePush>();
     uint2 pixel = dispatchId.xy;
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
 
-    CameraRayBasis basis = makeCameraRayBasis(push);
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view.current);
     float2 samplePixel = float2(pixel) + 0.5;
-    float2 rayPixel = samplePixel + float2(push.jitterOffsetX, push.jitterOffsetY);
+    float2 rayPixel = samplePixel + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);
 
     HitInfo hit;
@@ -126,25 +127,25 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = gDebugVisibilityDepth.Load(int3(pixel, 0));
         gDebugUpscalerDepth[pixel] = 1.0 - deviceDepth;
-        gDebugUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(hit.position, samplePixel, push)
-            : skyMotionVectorToPrevious(ray.direction, samplePixel, push);
+        gDebugUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(hit.position, samplePixel, view)
+            : skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
 
     float3 color = float3(0.0);
     if (hasSurface) {
         push = withTextureFeedbackSampling(push, pixel);
         uint seed = hash(pixel.x + pixel.y * push.width);
-        RayCone cone = propagateRayCone(primaryRayConeFromPixel(rayPixel, push), hit.t);
+        RayCone cone = propagateRayCone(primaryRayConeFromPixel(rayPixel, view.current), hit.t);
         bool evaluatedCustom = false;
 #if METALLIC_CUSTOM_MATERIALS
         uint family = sceneSurfaceMaterialFamily(hit.materialIndex, 0u);
         if (family == 1u) {
             var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
-            color = evaluateDebugProgram(program, ray, hit, rayPixel, push);
+            color = evaluateDebugProgram(program, ray, hit, rayPixel, push, view.current);
             evaluatedCustom = true;
         } else if (family == 2u) {
             var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
-            color = evaluateDebugProgram(program, ray, hit, rayPixel, push);
+            color = evaluateDebugProgram(program, ray, hit, rayPixel, push, view.current);
             evaluatedCustom = true;
         }
 #endif
@@ -167,7 +168,7 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
             program.program.terrainVTProjection.stepY = basis.upHalfFov * pixelScale.y;
 #endif
             program.program.rasterSourceMaterial = hit.materialIndex;
-            color = evaluateDebugProgram(program, ray, hit, rayPixel, push);
+            color = evaluateDebugProgram(program, ray, hit, rayPixel, push, view.current);
         }
     }
 

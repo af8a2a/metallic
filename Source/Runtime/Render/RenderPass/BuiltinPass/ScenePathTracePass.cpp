@@ -1124,8 +1124,6 @@ public:
             log += cacheWarning;
         }
 
-        const bool globalView = visibilityDeferred_ && context.renderView != nullptr &&
-            properties().value("sceneBinding", "world") != "asset" && properties().value("viewBinding", "global") != "local";
         const bool exportLumenReceivers = visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false);
         const bool retainEnvironmentDiffuse = visibilityDeferred_ && boolProperty(properties(), "retainEnvironmentDiffuse", false);
         const bool exportLumenPreviousPosition = visibilityDeferred_ && boolProperty(properties(), "exportLumenPreviousPosition", false);
@@ -1140,7 +1138,6 @@ public:
             "|valuePrograms=" + std::to_string(hasValuePrograms() ? valuePrograms->key() : 0) +
             "|coveragePrograms=" + std::to_string(materialCoverageShaderKey(valuePrograms.get())) +
             "|textureCount=" + std::to_string(sceneResources_.materialTextureCount()) +
-            "|view=" + (globalView ? "1" : "0") +
             "|cache=" + std::to_string(cacheMode_) +
             "|singleSampleGuides=" + (singleSampleGuides ? "1" : "0") +
             "|rayPipeline=" + (rayPipeline ? "1" : "0") +
@@ -1228,7 +1225,6 @@ public:
 
         SceneShaderOptions shaderOptions{
             .customMaterials = hasValuePrograms(),
-            .globalView = globalView,
             .hasRTXCR = METALLIC_HAS_RTXCR != 0,
             .deferredFloat16 = boolProperty(properties(), "halfPrecision", true),
             .deferredStochasticFiltering = visibilityDeferred_ && boolProperty(properties(), "stochasticTextureFiltering", false),
@@ -1309,8 +1305,8 @@ public:
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, regirGrid), .kind = ComputeResourceBindingKind::StorageBuffer});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lightsPdf), .kind = ComputeResourceBindingKind::SampledImage});
         }
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .kind = ComputeResourceBindingKind::StorageBuffer});
         if (visibilityDeferred_) {
-            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, previousEnvironmentIrradianceSH), .kind = ComputeResourceBindingKind::StorageBuffer});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environmentSpecularTexture), .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environmentSpecularSampler), .kind = ComputeResourceBindingKind::Sampler, .optional = true});
@@ -1468,7 +1464,6 @@ public:
                 rayProgram_, rayEncoder_, log);
             if (!result) { return result; }
             compiledShaderKey_ = shaderKey;
-            compiledGlobalView_ = globalView;
             compiledSingleSampleGuides_ = singleSampleGuides;
             compiledInlineComputeRoot_ = false;
             compiledTrustedSceneParameters_ = false;
@@ -1969,7 +1964,6 @@ public:
         }
 
         compiledShaderKey_ = shaderKey;
-        compiledGlobalView_ = globalView;
         compiledSingleSampleGuides_ = singleSampleGuides;
         compiledInlineComputeRoot_ = inlineComputeRoot;
         compiledTrustedSceneParameters_ = trustedSceneParameters;
@@ -2535,6 +2529,11 @@ public:
                 .textureViews = {environmentImportancePdfViews, static_cast<uint32_t>(std::size(environmentImportancePdfViews))},
             },
         };
+        auto viewBuffer = resolveViewBuffer(context, push);
+        if (!viewBuffer) {
+            return makeError(viewBuffer.error());
+        }
+        bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .buffer = *viewBuffer});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata), .buffer = textureFeedback.samplingMetadata});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureDemandMip), .buffer = textureFeedback.demandMip});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureDemandHits), .buffer = textureFeedback.demandHits});
@@ -2649,14 +2648,6 @@ public:
                     .textureView = virtualShadows.view()});
                 bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, virtualShadowLights),
                     .buffer = virtualLights.buffer()});
-            }
-            if (compiledGlobalView_) {
-                if (context.viewConstants() == nullptr || context.viewConstantsBuffer() == nullptr ||
-                    context.viewConstantsBuffer()->desc().size < sizeof(ViewConstants)) {
-                    return makeError(Error::InvalidArgument);
-                }
-                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, view), .buffer = context.viewConstantsBuffer()});
-                push.deferredSettings |= kScenePathTraceUseGlobalView;
             }
             {
                 bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, previousEnvironmentIrradianceSH), .buffer = environment.prefilteredSpecularBuffer});
@@ -5242,7 +5233,77 @@ private:
     bool compiledExportLumenPreviousPosition_ = false;
     bool compiledExportLumenSpecular_ = false;
     bool compiledExportLumenDiffuseAlbedo_ = false;
-    bool compiledGlobalView_ = false;
+    Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ScenePathTracePush& push)
+    {
+        if (!diagnosticUsesVisibilityStream() &&
+            context.viewConstants() != nullptr &&
+            context.viewConstantsBuffer() != nullptr &&
+            context.viewConstantsBuffer()->desc().size >= sizeof(ViewConstants) &&
+            static_cast<uint32_t>(context.viewConstants()->current.viewport[1]) == push.width &&
+            static_cast<uint32_t>(context.viewConstants()->current.viewport[2]) == push.height) {
+            return context.viewConstantsBuffer();
+        }
+        if (device_ == nullptr) {
+            return makeError(Error::InvalidArgument);
+        }
+        ViewConstants view{};
+        copyFloat4(push.eye, view.current.eye);
+        copyFloat4(push.center, view.current.center);
+        copyFloat4(push.upProjection, view.current.upProjection);
+        copyFloat4(push.viewport, view.current.viewport);
+        copyFloat4(push.clipOrtho, view.current.clipOrtho);
+        copyFloat4(push.previousEye, view.previous.eye);
+        copyFloat4(push.previousCenter, view.previous.center);
+        copyFloat4(push.previousUpProjection, view.previous.upProjection);
+        copyFloat4(push.previousViewport, view.previous.viewport);
+        copyFloat4(push.previousClipOrtho, view.previous.clipOrtho);
+        view.jitter[0] = push.jitterOffsetX;
+        view.jitter[1] = push.jitterOffsetY;
+        view.frame[0] = static_cast<uint32_t>(context.frameIndex());
+        view.frame[1] = push.previousCameraValid;
+        view.frame[2] = push.temporalJitter;
+        const float w = static_cast<float>(std::max(push.width, 1u));
+        const float h = static_cast<float>(std::max(push.height, 1u));
+        view.outputSize[0] = w;
+        view.outputSize[1] = h;
+        view.outputSize[2] = 1.0f / w;
+        view.outputSize[3] = 1.0f / h;
+
+        const BufferDesc viewDesc{
+            .size = sizeof(ViewConstants),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::HostUpload,
+        };
+        std::shared_ptr<Buffer> target;
+        if (RenderFrameContext* frame = metallic::render::RenderFrameContext::from(context.commandBuffer())) {
+            auto allocation = std::find_if(localViewAllocations_.begin(), localViewAllocations_.end(),
+                [](const auto& candidate) { return candidate.completion.isComplete(); });
+            if (allocation == localViewAllocations_.end()) {
+                std::unique_ptr<Buffer> buffer;
+                Result<> created = device_->createBuffer(viewDesc).transform([&](auto value) { buffer = std::move(value); });
+                if (!created) { return makeError(created.error()); }
+                localViewAllocations_.push_back({std::move(buffer), frame->completion()});
+                allocation = std::prev(localViewAllocations_.end());
+            }
+            allocation->completion = frame->completion();
+            target = allocation->buffer;
+            frame->retain(target);
+        } else {
+            if (!localViewBuffer_) {
+                std::unique_ptr<Buffer> buffer;
+                Result<> created = device_->createBuffer(viewDesc).transform([&](auto value) { buffer = std::move(value); });
+                if (!created) { return makeError(created.error()); }
+                localViewBuffer_ = std::move(buffer);
+            }
+            target = localViewBuffer_;
+        }
+        void* mapped = target->map();
+        if (mapped == nullptr) { return makeError(Error::Failure); }
+        std::memcpy(mapped, &view, sizeof(view));
+        target->flush({0, sizeof(view)});
+        target->unmap();
+        return target.get();
+    }
     SceneLightResources lights_;
     ScenePathTraceResources sceneResources_;
     std::optional<DecalViewKey> decalViewKey_;
@@ -5302,6 +5363,8 @@ private:
     };
     std::vector<CacheParamsAllocation> cacheParamsAllocations_;
     std::shared_ptr<Buffer> cacheParamsBuffer_;
+    std::vector<CacheParamsAllocation> localViewAllocations_;
+    std::shared_ptr<Buffer> localViewBuffer_;
     std::unique_ptr<Buffer> sharcHashEntriesBuffer_;
     std::unique_ptr<Buffer> sharcAccumulationBuffer_;
     std::unique_ptr<Buffer> sharcResolvedBuffer_;

@@ -194,10 +194,11 @@ public bool loadWavefrontHitFromQueue(uint queueFieldOffset, uint hitIndex, Scen
     rayIndex = b.w;
 
     if (rayIndex == kWavefrontPrimaryRayIndex) {
-        float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+        ViewConstants view = sceneView();
+        float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
         float2 samplePixel = float2(pixel) + jitter;
-        ray.origin = rayOriginFromPixel(samplePixel, push);
-        ray.direction = rayDirectionFromPixel(samplePixel, push);
+        ray.origin = rayOriginFromPixel(samplePixel, view.current);
+        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
         rayFlags = packWavefrontFlags(0u, 0u, 0u, true, false, false);
     } else {
         WavefrontRayRecord rayRec = loadWavefrontRayIn(rayIndex);
@@ -299,8 +300,9 @@ public void storeWavefrontInteriorStack(inout uint slot, OpenPBRInteriorStack st
 
 public float3 primaryOriginForPixel(uint2 pixel, ScenePathTracePush push)
 {
-    float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
-    return rayOriginFromPixel(float2(pixel) + jitter, push);
+    ViewConstants view = sceneView();
+    float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
+    return rayOriginFromPixel(float2(pixel) + jitter, view.current);
 }
 
 #if !SHARC_UPDATE

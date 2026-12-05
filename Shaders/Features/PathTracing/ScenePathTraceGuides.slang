@@ -41,17 +41,18 @@ void scenePathTraceGuidesMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         pixel.y * push.width +
         (push.sampleFrame + 1u) * 0x9e3779b9u);
     float3 color = float3(0.0, 0.0, 0.0);
-    DLSSRRGuideData guides = makeDefaultDlssRrGuideData(push);
+    ViewConstants view = sceneView();
+    DLSSRRGuideData guides = makeDefaultDlssRrGuideData(view.current);
     float firstSampleSpecularHitDistance = 0.0;
     PathTraceCacheContext cache = makeCacheContext();
     for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex) {
-        float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+        float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
         float2 samplePixel = float2(pixel) + jitter;
 
         Ray ray;
-        ray.origin = rayOriginFromPixel(samplePixel, push);
-        ray.direction = rayDirectionFromPixel(samplePixel, push);
-        RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
+        ray.origin = rayOriginFromPixel(samplePixel, view.current);
+        ray.direction = rayDirectionFromPixel(samplePixel, view.current);
+        RayCone rayCone = primaryRayConeFromPixel(samplePixel, view.current);
         float sampleSpecularHitDistance;
         Metallic.Atmosphere::AtmosphereSegment primaryAerial;
         bool primaryFound;
@@ -65,6 +66,7 @@ void scenePathTraceGuidesMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 rayCone,
                 float2(pixel) + float2(0.5, 0.5),
                 push,
+                view,
                 seed,
                 primaryFound,
                 primaryHit);

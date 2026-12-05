@@ -20,7 +20,7 @@ public struct DLSSRRGuideData
     public float specularHitDistance;
 };
 
-public DLSSRRGuideData makeDefaultDlssRrGuideData(ScenePathTracePush push)
+public DLSSRRGuideData makeDefaultDlssRrGuideData(ViewCameraConstants camera)
 {
     DLSSRRGuideData data;
     data.albedo = float3(0.0, 0.0, 0.0);
@@ -28,9 +28,14 @@ public DLSSRRGuideData makeDefaultDlssRrGuideData(ScenePathTracePush push)
     data.normal = float3(0.0, 1.0, 0.0);
     data.roughness = 1.0;
     data.motionVector = float2(0.0, 0.0);
-    data.linearDepth = max(push.clipOrtho.y, 0.0);
+    data.linearDepth = max(camera.clipOrtho.y, 0.0);
     data.specularHitDistance = 0.0;
     return data;
+}
+
+public DLSSRRGuideData makeDefaultDlssRrGuideData(ScenePathTracePush push)
+{
+    return makeDefaultDlssRrGuideData(viewCameraFromPush(push));
 }
 
 #if !SHARC_UPDATE
@@ -45,7 +50,7 @@ public void writeDlssRrPrimaryGuides(uint2 pixel, DLSSRRGuideData data, ScenePat
         Metallic.ScenePath::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
     resolveUniform(resources.guideMotion)[pixel] = data.motionVector;
     resolveUniform(resources.guideLinearDepth)[pixel] = max(data.linearDepth, 0.0);
-    resolveUniform(resources.guideDepth)[pixel] = cameraHardwareDepth(data.linearDepth, push);
+    resolveUniform(resources.guideDepth)[pixel] = cameraHardwareDepth(data.linearDepth, sceneView().current);
 }
 
 public void writeGuideSpecularHitDistance(uint2 pixel, float specularHitDistance)
@@ -65,7 +70,7 @@ public void writeDlssRrGuides(uint2 pixel, DLSSRRGuideData data, ScenePathTraceP
     resolveUniform(resources.guideMotion)[pixel] = data.motionVector;
     resolveUniform(resources.guideLinearDepth)[pixel] = max(data.linearDepth, 0.0);
     resolveUniform(resources.guideSpecularHitDistance)[pixel] = max(data.specularHitDistance, 0.0);
-    resolveUniform(resources.guideDepth)[pixel] = cameraHardwareDepth(data.linearDepth, push);
+    resolveUniform(resources.guideDepth)[pixel] = cameraHardwareDepth(data.linearDepth, sceneView().current);
 }
 
 } // namespace Metallic

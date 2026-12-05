@@ -94,7 +94,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     float4 domain = float4(-1, -1, 0, 0);
     if (hasDomain) {
         domain = gVisDecodeRasterDomain.Load(int3(pixel, 0));
-        hit.t = rasterRayDistance(pixel, ray, push);
+        hit.t = rasterRayDistance(pixel, ray, sceneView().current);
         hit.position = ray.origin + ray.direction * hit.t;
         hit.geometryNormal = domainNormal(domain.w);
         bary = float3(1.0 - domain.x - domain.y, domain.xy);

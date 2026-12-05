@@ -106,7 +106,7 @@ internal float3 shadeSceneDirectSurfaceRadiance<TProgram : ISceneSurfaceMaterial
 {
     applyAerial = true;
     let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
-        propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t), ray.direction, false),
+        propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView().current), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     float3 authoredNormal = hit.normal;
     program.program.applyEvaluatedFrame(hit);
@@ -165,7 +165,7 @@ internal float3 shadeSceneDirectSurfaceRadiance<TProgram : ISceneSurfaceMaterial
             if (scatter.pdf <= 0.0 || scatter.flags == 0u) { continue; }
             float3 direction = scatter.wiWS;
             float3 origin = offsetRay(hit.position, openPbrRayOffsetNormal(direction, hit.geometryNormal));
-            float3 visibility = openPbrDirectVisibility(origin, direction, max(push.clipOrtho.y, 1.0), push);
+            float3 visibility = openPbrDirectVisibility(origin, direction, max(sceneView().current.clipOrtho.y, 1.0), push);
             environment += max(scatter.weight, float3(0.0)) *
                 environmentIndirectRadiance(direction, push) * visibility;
         }
@@ -196,7 +196,7 @@ public float3 shadeOpenPBRDirectSurface(Ray ray, HitInfo hit, float2 samplePixel
     ScenePathTracePush push, inout uint seed, bool sampledEnvironment,
     int fixedMetalness = -1, bool opaquePrimary = false)
 {
-    RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t);
+    RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView().current), hit.t);
 #if METALLIC_CUSTOM_MATERIALS
 #if defined(MATERIAL_PROGRAM_ID)
     uint specializedProgram = MATERIAL_PROGRAM_ID;

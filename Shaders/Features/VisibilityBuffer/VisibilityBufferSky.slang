@@ -44,17 +44,17 @@ Metallic.Atmosphere::DirectionalAtmosphereShadow skyAtmosphereShadow(float3 rayO
     return Metallic.Atmosphere::DirectionalAtmosphereShadow::forRay(faces.index, 3u, rayOriginMeters);
 }
 
-void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis basis)
+void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, CameraRayBasis basis)
 {
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
     float2 samplePixel = float2(pixel) + 0.5;
-    float2 rayPixel = samplePixel + float2(push.jitterOffsetX, push.jitterOffsetY);
+    float2 rayPixel = samplePixel + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);
 
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = gSkyVisibilityDepth.Load(int3(pixel, 0));
         gSkyUpscalerDepth[pixel] = 1.0 - deviceDepth;
-        gSkyUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, push);
+        gSkyUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
 
     float3 radiance = environmentRadiance(ray.direction, push, true, ray.origin, skyAtmosphereShadow(ray.origin));
@@ -82,8 +82,9 @@ void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, CameraRayBasis basis)
 [numthreads(32, 1, 1)]
 void visibilityBufferSkyBinnedMain(uint3 group : SV_GroupID)
 {
-    ScenePathTracePush push = deferredViewPush();
-    CameraRayBasis basis = makeCameraRayBasis(push);
+    ScenePathTracePush push = getConstants<ScenePathTracePush>();
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view.current);
     uint binIndex = push.deferredSettings & 0xffffu;
     if (!gSkyMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gSkyMaterialBins[binIndex];
@@ -93,17 +94,18 @@ void visibilityBufferSkyBinnedMain(uint3 group : SV_GroupID)
     MaterialTile tile = gSkyMaterialTiles[bin.offset + index];
     uint lane = WaveGetLaneIndex();
     if ((tile.laneMask & (1u << lane)) == 0u) { return; }
-    shadeSkyPixel(materialTilePixel(tile, lane, push.width), push, basis);
+    shadeSkyPixel(materialTilePixel(tile, lane, push.width), push, view, basis);
 }
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void visibilityBufferSkyMain(uint3 dispatchId : SV_DispatchThreadID)
 {
-    ScenePathTracePush push = deferredViewPush();
+    ScenePathTracePush push = getConstants<ScenePathTracePush>();
     uint2 pixel = dispatchId.xy;
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
     if (gSkyVisibility.Load(int3(pixel, 0)) != 0u) { return; }
-    CameraRayBasis basis = makeCameraRayBasis(push);
-    shadeSkyPixel(pixel, push, basis);
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    shadeSkyPixel(pixel, push, view, basis);
 }

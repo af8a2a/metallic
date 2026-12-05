@@ -52,12 +52,13 @@ internal void dispatchOpenPbrRayQuerySingleSampleGuides(uint3 dispatchThreadId, 
         pixel.x +
         pixel.y * push.width +
         (push.sampleFrame + 1u) * 0x9e3779b9u);
-    float2 jitter = float2(0.5, 0.5) + float2(push.jitterOffsetX, push.jitterOffsetY);
+    ViewConstants view = sceneView();
+    float2 jitter = float2(0.5, 0.5) + view.jitter.xy;
     float2 samplePixel = float2(pixel) + jitter;
     Ray ray;
-    ray.origin = rayOriginFromPixel(samplePixel, push);
-    ray.direction = rayDirectionFromPixel(samplePixel, push);
-    RayCone rayCone = primaryRayConeFromPixel(samplePixel, push);
+    ray.origin = rayOriginFromPixel(samplePixel, view.current);
+    ray.direction = rayDirectionFromPixel(samplePixel, view.current);
+    RayCone rayCone = primaryRayConeFromPixel(samplePixel, view.current);
     float specularHitDistance;
     float3 color = pathTraceOpenPbrSingleSample(pixel, ray, rayCone, push, seed, specularHitDistance);
     writeOpenPbrPathColor(pixel, color, push);

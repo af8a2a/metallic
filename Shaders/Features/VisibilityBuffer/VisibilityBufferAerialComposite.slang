@@ -45,7 +45,7 @@ Metallic.Atmosphere::DirectionalAtmosphereShadow aerialAtmosphereShadow(float3 r
 [numthreads(8, 8, 1)]
 void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
 {
-    ScenePathTracePush push = deferredViewPush();
+    ScenePathTracePush push = getConstants<ScenePathTracePush>();
     uint2 pixel = dispatchId.xy;
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
 
@@ -87,10 +87,11 @@ void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
     let aerialSampler = getResourceParameterField<SceneRealtimeResourceParameters, SamplerHandle>(
         kSceneCameraAerialSamplerOffset);
 
-    CameraRayBasis basis = makeCameraRayBasis(push);
-    float2 rayPixel = float2(pixel) + 0.5 + float2(push.jitterOffsetX, push.jitterOffsetY);
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view.current);
+    float2 rayPixel = float2(pixel) + 0.5 + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);
-    float t = rasterRayDistance(pixel, ray, push);
+    float t = rasterRayDistance(pixel, ray, view.current);
     float3 hitPosition = ray.origin + ray.direction * t;
 
 #if METALLIC_DEFERRED_FAST_PATH

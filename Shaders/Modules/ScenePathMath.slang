@@ -1,6 +1,7 @@
 #language slang 2026
 module ScenePathMath;
 
+import ShaderCore;
 import ScenePathTypes;
 import Material;
 
@@ -82,53 +83,93 @@ public RayCone expandRayConeAfterScatter(RayCone rayCone, float bsdfScatterPdf)
     return rayCone;
 }
 
-public float3 rayDirectionFromPixel(float2 pixel, ScenePathTracePush push)
+public float3 rayDirectionFromPixel(float2 pixel, ViewCameraConstants camera)
 {
-    float aspect = max(push.viewport.x, 0.001);
-    float2 uv = pixel / float2(max(push.width, 1u), max(push.height, 1u));
+    float aspect = max(camera.viewport.x, 0.001);
+    float2 uv = pixel / max(camera.viewport.yz, float2(1.0));
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    float3 forward = safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
 
-    if (push.upProjection.w > 0.5) {
+    if (camera.upProjection.w > 0.5) {
         return forward;
     }
 
-    float fovRadians = clamp(push.viewport.w, 0.017453292, 3.12413936);
+    float fovRadians = clamp(camera.viewport.w, 0.017453292, 3.12413936);
     float halfHeight = tan(fovRadians * 0.5);
     return safeNormalize(
         forward + right * (ndc.x * aspect * halfHeight) + up * (ndc.y * halfHeight),
         forward);
 }
 
-public float3 rayOriginFromPixel(float2 pixel, ScenePathTracePush push)
+public float3 rayOriginFromPixel(float2 pixel, ViewCameraConstants camera)
 {
-    if (push.upProjection.w <= 0.5) {
-        return push.eye.xyz;
+    if (camera.upProjection.w <= 0.5) {
+        return camera.eye.xyz;
     }
 
-    float aspect = max(push.viewport.x, 0.001);
-    float2 uv = pixel / float2(max(push.width, 1u), max(push.height, 1u));
+    float aspect = max(camera.viewport.x, 0.001);
+    float2 uv = pixel / max(camera.viewport.yz, float2(1.0));
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    float3 forward = safeNormalize(push.center.xyz - push.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(push.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
-    float halfHeight = max(push.clipOrtho.z * 0.5, 0.0001);
-    return push.eye.xyz + right * (ndc.x * halfHeight * aspect) + up * (ndc.y * halfHeight);
+    float halfHeight = max(camera.clipOrtho.z * 0.5, 0.0001);
+    return camera.eye.xyz + right * (ndc.x * halfHeight * aspect) + up * (ndc.y * halfHeight);
+}
+
+public RayCone primaryRayConeFromPixel(float2 pixel, ViewCameraConstants camera)
+{
+    // One internal-render pixel, matching the reference ray-cone diameter.
+    // Analytic projection avoids acos precision steps at small pixel angles.
+    float2 cone = primaryTextureRayCone(uint2(max(camera.viewport.yz, float2(1.0))), camera.viewport.x,
+        camera.viewport.w, camera.clipOrtho.z, camera.upProjection.w > 0.5);
+    return makeRayCone(cone.x, cone.y);
+}
+
+public ViewCameraConstants viewCameraFromPush(ScenePathTracePush push)
+{
+    ViewCameraConstants camera;
+    camera.eye = push.eye;
+    camera.center = push.center;
+    camera.upProjection = push.upProjection;
+    camera.viewport = float4(push.viewport.x, float(max(push.width, 1u)), float(max(push.height, 1u)), push.viewport.w);
+    camera.clipOrtho = push.clipOrtho;
+    return camera;
+}
+
+public ViewConstants viewConstantsFromPush(ScenePathTracePush push)
+{
+    ViewConstants view = {};
+    view.current = viewCameraFromPush(push);
+    view.previous.eye = push.previousEye;
+    view.previous.center = push.previousCenter;
+    view.previous.upProjection = push.previousUpProjection;
+    view.previous.viewport = push.previousViewport;
+    view.previous.clipOrtho = push.previousClipOrtho;
+    view.jitter = float4(push.jitterOffsetX, push.jitterOffsetY, 0.0, 0.0);
+    view.frame = uint4(0u, push.previousCameraValid, push.temporalJitter, 0u);
+    return view;
+}
+
+public float3 rayDirectionFromPixel(float2 pixel, ScenePathTracePush push)
+{
+    return rayDirectionFromPixel(pixel, viewCameraFromPush(push));
+}
+
+public float3 rayOriginFromPixel(float2 pixel, ScenePathTracePush push)
+{
+    return rayOriginFromPixel(pixel, viewCameraFromPush(push));
 }
 
 public RayCone primaryRayConeFromPixel(float2 pixel, ScenePathTracePush push)
 {
-    // One internal-render pixel, matching the reference ray-cone diameter.
-    // Analytic projection avoids acos precision steps at small pixel angles.
-    float2 cone = primaryTextureRayCone(uint2(push.width, push.height), push.viewport.x,
-        push.viewport.w, push.clipOrtho.z, push.upProjection.w > 0.5);
-    return makeRayCone(cone.x, cone.y);
+    return primaryRayConeFromPixel(pixel, viewCameraFromPush(push));
 }
 
 public float3 offsetRay(float3 position, float3 normal)
@@ -187,20 +228,26 @@ public bool projectWorldToUv(
     return true;
 }
 
-public float cameraLinearDepth(float3 worldPosition, ScenePathTracePush push)
+public bool projectWorldToUv(float3 worldPosition, ViewCameraConstants camera, out float2 uv)
 {
-    float3 forward = cameraForwardFrom(push.eye, push.center);
-    return max(dot(worldPosition - push.eye.xyz, forward), 0.0);
+    return projectWorldToUv(worldPosition, camera.eye, camera.center, camera.upProjection,
+        camera.viewport, camera.clipOrtho, uv);
+}
+
+public float cameraLinearDepth(float3 worldPosition, ViewCameraConstants camera)
+{
+    float3 forward = cameraForwardFrom(camera.eye, camera.center);
+    return max(dot(worldPosition - camera.eye.xyz, forward), 0.0);
 }
 
 // SDK guide textures use standard depth (near 0, far 1), independently of the
 // renderer's reversed-Z attachments and projection.
-public float cameraHardwareDepth(float linearDepth, ScenePathTracePush push)
+public float cameraHardwareDepth(float linearDepth, ViewCameraConstants camera)
 {
-    float zNear = max(push.clipOrtho.x, 0.0001);
-    float zFar = max(push.clipOrtho.y, zNear + 0.0001);
+    float zNear = max(camera.clipOrtho.x, 0.0001);
+    float zFar = max(camera.clipOrtho.y, zNear + 0.0001);
     float viewDepth = clamp(linearDepth, zNear, zFar);
-    if (push.upProjection.w > 0.5) {
+    if (camera.upProjection.w > 0.5) {
         return saturate((viewDepth - zNear) / (zFar - zNear));
     }
     return saturate(
@@ -208,42 +255,55 @@ public float cameraHardwareDepth(float linearDepth, ScenePathTracePush push)
         (zNear * zFar) / ((zFar - zNear) * viewDepth));
 }
 
-public float2 motionVectorToPrevious(float3 worldPosition, float2 currentPixelCenter, ScenePathTracePush push)
+public float2 motionVectorToPrevious(float3 worldPosition, float2 currentPixelCenter, ViewConstants view)
 {
-    if (push.previousCameraValid == 0u) {
+    if (view.frame.y == 0u) {
         return float2(0.0, 0.0);
     }
 
     float2 previousUv;
-    if (!projectWorldToUv(
-        worldPosition,
-        push.previousEye,
-        push.previousCenter,
-        push.previousUpProjection,
-        push.previousViewport,
-        push.previousClipOrtho,
-        previousUv)) {
+    if (!projectWorldToUv(worldPosition, view.previous, previousUv)) {
         return float2(0.0, 0.0);
     }
     // The hit came from the jittered primary ray. Subtract that same sample
     // position so a stationary camera produces zero motion, as required by
     // Streamline's motionVectorsJittered = false contract.
-    float2 samplePixel = currentPixelCenter + float2(push.jitterOffsetX, push.jitterOffsetY);
-    float2 currentUv = samplePixel / float2(max(push.width, 1u), max(push.height, 1u));
+    float2 samplePixel = currentPixelCenter + view.jitter.xy;
+    float2 currentUv = samplePixel / max(view.current.viewport.yz, float2(1.0));
     return previousUv - currentUv;
+}
+
+public float2 skyMotionVectorToPrevious(float3 direction, float2 currentPixelCenter, ViewConstants view)
+{
+    // A sky direction is a point at infinity (w = 0). Project it relative to
+    // the previous eye so camera translation cannot create sky parallax.
+    if (view.current.upProjection.w > 0.5) {
+        return float2(0.0, 0.0);
+    }
+    return motionVectorToPrevious(
+        view.previous.eye.xyz + direction * max(view.previous.clipOrtho.y, 1.0),
+        currentPixelCenter,
+        view);
+}
+
+public float cameraLinearDepth(float3 worldPosition, ScenePathTracePush push)
+{
+    return cameraLinearDepth(worldPosition, viewCameraFromPush(push));
+}
+
+public float cameraHardwareDepth(float linearDepth, ScenePathTracePush push)
+{
+    return cameraHardwareDepth(linearDepth, viewCameraFromPush(push));
+}
+
+public float2 motionVectorToPrevious(float3 worldPosition, float2 currentPixelCenter, ScenePathTracePush push)
+{
+    return motionVectorToPrevious(worldPosition, currentPixelCenter, viewConstantsFromPush(push));
 }
 
 public float2 skyMotionVectorToPrevious(float3 direction, float2 currentPixelCenter, ScenePathTracePush push)
 {
-    // A sky direction is a point at infinity (w = 0). Project it relative to
-    // the previous eye so camera translation cannot create sky parallax.
-    if (push.upProjection.w > 0.5) {
-        return float2(0.0, 0.0);
-    }
-    return motionVectorToPrevious(
-        push.previousEye.xyz + direction * max(push.previousClipOrtho.y, 1.0),
-        currentPixelCenter,
-        push);
+    return skyMotionVectorToPrevious(direction, currentPixelCenter, viewConstantsFromPush(push));
 }
 
 public void computeTriangleTangentSpace(
