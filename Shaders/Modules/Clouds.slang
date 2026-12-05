@@ -45,17 +45,10 @@ public bool voxelCloudIntersection(GPUAtmosphereParameters p, float3 position, f
     return range.y > range.x;
 }
 
-uint hash(uint value)
-{
-    value ^= value >> 16; value *= 0x7feb352du;
-    value ^= value >> 15; value *= 0x846ca68bu;
-    return value ^ (value >> 16);
-}
-
 float2 cloudSeedOffset(GPUAtmosphereParameters p)
 {
     // Seed zero preserves the reference placement. Other seeds translate the same field.
-    uint seed = hash(asuint(p.cloudAdvection.w));
+    uint seed = Metallic::hash(asuint(p.cloudAdvection.w));
     return float2(seed & 0xffffu, seed >> 16u) * (1.0f / 65536.0f);
 }
 

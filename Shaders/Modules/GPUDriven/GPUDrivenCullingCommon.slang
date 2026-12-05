@@ -15,12 +15,6 @@ public static const uint kInstanceAlphaMasked = 1u << 2u;
 public static const uint kInstanceAlphaBlend = 1u << 3u;
 public static const uint kDrawBucketCount = 4u;
 
-public float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
 public float3 transformPoint(SceneTransform transform, float3 localPosition)
 {
     return

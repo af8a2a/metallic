@@ -4,28 +4,7 @@ implementing SceneRTXDI;
 import Core;
 using Metallic;
 
-struct RTXDIPrimitive
-{
-    uint firstVertex;
-    uint vertexCount;
-    uint firstIndex;
-    uint indexCount;
-    uint flags;
-    uint padding0;
-    uint padding1;
-    uint padding2;
-};
-
-struct RTXDIInstance
-{
-    uint primitiveIndex;
-    uint materialIndex;
-    uint flags;
-    float padding;
-};
-
 static const uint kInvalidMaterialTextureIndex = 0xffffffffu;
-static const uint kPrimitiveHasAuthoredTangents = 1u;
 static const uint kVisualizationShaded = 0u;
 static const uint kVisualizationLightId = 1u;
 static const uint kVisualizationHistory = 2u;
@@ -132,22 +111,6 @@ LightEvaluation emptyLightEvaluation()
     evaluation.distance = 0.0;
     evaluation.target = 0.0;
     return evaluation;
-}
-
-float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
-uint hash(uint value)
-{
-    value ^= value >> 16;
-    value *= 0x7feb352du;
-    value ^= value >> 15;
-    value *= 0x846ca68bu;
-    value ^= value >> 16;
-    return value;
 }
 
 float hashToFloat(uint value)

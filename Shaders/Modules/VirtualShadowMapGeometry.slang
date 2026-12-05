@@ -81,13 +81,6 @@ void orientVirtualShadowMapTriangle(bool reflected, inout VirtualShadowMapTriang
     }
 }
 
-struct VirtualShadowMapStreamInstance
-{
-    uint primitiveIndex, materialIndex, visible, gpuSceneInstanceIndex;
-    float4 world0, world1, world2, world3;
-    float4 boundsCenterRadius;
-};
-
 public struct VirtualShadowMapCasterClusterBounds
 {
     public float4 minimum, maximum;
@@ -129,9 +122,9 @@ public bool loadVirtualShadowMapClusterBounds(uint geometryResourceIndex, uint f
     } else {
         StructuredBuffer<uint4> candidates = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(p.candidates));
         uint4 candidate = candidates[firstTriangle / 128u];
-        StructuredBuffer<VirtualShadowMapStreamInstance> instances =
-            resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapStreamInstance>>(p.instances));
-        VirtualShadowMapStreamInstance instance = instances[candidate.x];
+        StructuredBuffer<StreamInstance> instances =
+            resolveUniform(ResourceHandle<StructuredBuffer<StreamInstance>>(p.instances));
+        StreamInstance instance = instances[candidate.x];
         if (instance.visible == 0u) { return false; }
         StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(p.pages));
         StructuredBuffer<uint2> pageTable = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(p.pageTable));
@@ -237,9 +230,9 @@ public bool loadVirtualShadowMapTriangle(uint geometryResourceIndex, uint triang
     // including offscreen casters. No camera-visible or camera-LOD list is read.
     StructuredBuffer<uint4> candidates = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(p.candidates));
     uint4 candidate = candidates[triangleIndex / 128u];
-    StructuredBuffer<VirtualShadowMapStreamInstance> instances =
-        resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapStreamInstance>>(p.instances));
-    VirtualShadowMapStreamInstance instance = instances[candidate.x];
+    StructuredBuffer<StreamInstance> instances =
+        resolveUniform(ResourceHandle<StructuredBuffer<StreamInstance>>(p.instances));
+    StreamInstance instance = instances[candidate.x];
     if (instance.visible == 0u) { return false; }
     StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(p.pages));
     StructuredBuffer<uint2> pageTable = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(p.pageTable));
@@ -292,9 +285,9 @@ public void prepareVirtualShadowMapStreamCandidate(uint geometryResourceIndex, u
     VirtualShadowMapGeometryParameters p = parameters[0];
     StructuredBuffer<uint4> candidates = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(p.candidates));
     uint4 candidate = candidates[candidateIndex];
-    StructuredBuffer<VirtualShadowMapStreamInstance> instances =
-        resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapStreamInstance>>(p.instances));
-    VirtualShadowMapStreamInstance instance = instances[candidate.x];
+    StructuredBuffer<StreamInstance> instances =
+        resolveUniform(ResourceHandle<StructuredBuffer<StreamInstance>>(p.instances));
+    StreamInstance instance = instances[candidate.x];
     if (instance.visible == 0u) {
         outBounds[candidateIndex] = invalidBounds;
         outLocators[candidateIndex] = invalidLocator;
@@ -474,9 +467,9 @@ public bool loadCachedVirtualShadowMapTriangle(uint geometryResourceIndex, uint 
             triangle.vertices[i].uv = float4(uvs[i], 0.0, 0.0);
         }
     } else {
-        StructuredBuffer<VirtualShadowMapStreamInstance> instances =
-            resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapStreamInstance>>(p.instances));
-        VirtualShadowMapStreamInstance instance = instances[loc.instanceIndex];
+        StructuredBuffer<StreamInstance> instances =
+            resolveUniform(ResourceHandle<StructuredBuffer<StreamInstance>>(p.instances));
+        StreamInstance instance = instances[loc.instanceIndex];
         [unroll]
         for (uint i = 0u; i < 3u; ++i) {
             float3 v = positions[i];

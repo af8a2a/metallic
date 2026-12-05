@@ -25,27 +25,6 @@ struct SceneRayQueryVisualizationPush
     uint padding;
 };
 
-float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
-float3 hashColor(uint value)
-{
-    value ^= value >> 16;
-    value *= 0x7feb352du;
-    value ^= value >> 15;
-    value *= 0x846ca68bu;
-    value ^= value >> 16;
-
-    float3 color = float3(
-        float(value & 255u),
-        float((value >> 8) & 255u),
-        float((value >> 16) & 255u)) / 255.0;
-    return lerp(float3(0.16, 0.20, 0.26), color, 0.82);
-}
-
 float3 rayDirectionFromPixel(uint2 pixel, SceneRayQueryVisualizationPush push)
 {
     float aspect = max(push.viewport.x, 0.001);
@@ -121,7 +100,7 @@ void sceneRayQueryVisualizeMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             colorId = ((instanceIndex + 1u) * 16777619u) ^ (primitiveIndex + 1u);
         }
         float distanceFade = saturate(1.0 - query.CommittedRayT() / max(push.clipOrtho.y, 0.0001));
-        color = hashColor(colorId) * (0.55 + distanceFade * 0.45);
+        color = debugHashColor(colorId) * (0.55 + distanceFade * 0.45);
     }
 
     gOutput[pixel] = float4(color, 1.0);

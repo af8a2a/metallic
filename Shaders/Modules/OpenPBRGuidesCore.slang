@@ -44,7 +44,7 @@ public DLSSRRGuideData evaluateOpenPbrDlssRrGuides(
     SceneSurfaceSummary summary = evaluateSceneSurfaceGuides(hit, push, rayCone, ray.direction, seed);
     float roughness = clamp(summary.roughness, 0.001, 1.0);
     data.albedo = summary.albedo;
-    data.normal = Metallic.ScenePath::safeNormalize(hit.normal, hit.geometryNormal);
+    data.normal = Metallic::safeNormalize(hit.normal, hit.geometryNormal);
     float nDotV = saturate(dot(data.normal, -ray.direction));
     data.specularAlbedo = saturate(approxSpecularIntegralGGX(summary.guideSpecularReflectance, roughness * roughness, nDotV));
     data.roughness = roughness;

@@ -50,7 +50,7 @@ float3 rasterWorldNormal(GPUDrivenPreviewInstance instance, float3 normal)
     float3 c2 = cross(instance.world0.xyz, instance.world1.xyz);
     float determinant = dot(instance.world0.xyz, c0);
     // Preserve authored orientation under mirrored transforms, as the ray path does.
-    return Metallic.ScenePath::safeNormalize((c0 * normal.x + c1 * normal.y + c2 * normal.z) *
+    return Metallic::safeNormalize((c0 * normal.x + c1 * normal.y + c2 * normal.z) *
         (determinant < 0.0 ? -1.0 : 1.0), normal);
 }
 
@@ -121,7 +121,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     uint attributes = decodeStreamAttributes(streamPages, decodeContext, normals, uv, tangents, !hasDomain);
     if (!hasDomain) {
         hit.normal = rasterWorldNormal(instance,
-            Metallic.ScenePath::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal));
+            Metallic::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal));
     }
     hit.texcoord = uv[0] * bary.x + uv[1] * bary.y + uv[2] * bary.z;
     float2 du = uv[1] - uv[0], dv = uv[2] - uv[0];
@@ -150,16 +150,16 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         float3 uvTangent, uvBitangent;
         if (uvArea <= 0.0000001) {
             float3 referenceAxis = abs(hit.normal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
-            uvTangent = Metallic.ScenePath::safeNormalize(cross(referenceAxis, hit.normal), float3(1.0, 0.0, 0.0));
-            uvBitangent = Metallic.ScenePath::safeNormalize(cross(hit.normal, uvTangent), float3(1.0, 0.0, 0.0));
+            uvTangent = Metallic::safeNormalize(cross(referenceAxis, hit.normal), float3(1.0, 0.0, 0.0));
+            uvBitangent = Metallic::safeNormalize(cross(hit.normal, uvTangent), float3(1.0, 0.0, 0.0));
         } else {
             float invDet = 1.0 / det;
             uvTangent = (e0 * dv.y - e1 * du.y) * invDet;
             uvBitangent = (e1 * du.x - e0 * dv.x) * invDet;
         }
         float3 axis = abs(hit.normal.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
-        tangent = Metallic.ScenePath::safeNormalize(uvTangent - hit.normal * dot(hit.normal, uvTangent),
-            Metallic.ScenePath::safeNormalize(cross(axis, hit.normal), float3(1, 0, 0)));
+        tangent = Metallic::safeNormalize(uvTangent - hit.normal * dot(hit.normal, uvTangent),
+            Metallic::safeNormalize(cross(axis, hit.normal), float3(1, 0, 0)));
         if (!hasAuthoredTangent) {
             tangentSign = dot(cross(hit.normal, tangent), uvBitangent) < 0.0 ? -1.0 : 1.0;
         }

@@ -11,21 +11,9 @@ struct BindlessHeapPush
     uint padding;
 };
 
-struct SceneTransform
-{
-    float4 world0;
-    float4 world1;
-    float4 world2;
-    float4 world3;
-};
-
 struct BunnyWireframeParams
 {
-    float4 eye;
-    float4 center;
-    float4 upProjection;
-    float4 viewport;
-    float4 clipOrtho;
+    ViewCameraConstants camera;
     float4 clearColor;
     float4 wireColor;
     float4 settings;
@@ -37,32 +25,26 @@ struct BunnyWireframeVertexOutput
     float3 barycentric : TEXCOORD0;
 };
 
-float3 safeNormalize(float3 value, float3 fallback)
+float4 projectPosition(float3 worldPosition, ViewCameraConstants camera)
 {
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
-float4 projectPosition(float3 worldPosition, BunnyWireframeParams params)
-{
-    float3 forward = safeNormalize(params.center.xyz - params.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(params.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
 
-    float3 cameraVector = worldPosition - params.eye.xyz;
+    float3 cameraVector = worldPosition - camera.eye.xyz;
     float3 viewPosition = float3(
         dot(cameraVector, right),
         dot(cameraVector, up),
         dot(cameraVector, forward));
 
-    float zNear = max(params.clipOrtho.x, 0.0001);
-    float zFar = max(params.clipOrtho.y, zNear + 0.0001);
+    float zNear = max(camera.clipOrtho.x, 0.0001);
+    float zFar = max(camera.clipOrtho.y, zNear + 0.0001);
     float ndcZ = saturate((zFar - viewPosition.z) / (zFar - zNear));
-    float aspect = max(params.viewport.x, 0.001);
+    float aspect = max(camera.viewport.x, 0.001);
 
-    if (params.upProjection.w > 0.5) {
-        float halfHeight = max(params.clipOrtho.z * 0.5, 0.0001);
+    if (camera.upProjection.w > 0.5) {
+        float halfHeight = max(camera.clipOrtho.z * 0.5, 0.0001);
         return float4(
             viewPosition.x / (halfHeight * aspect),
             viewPosition.y / halfHeight,
@@ -70,7 +52,7 @@ float4 projectPosition(float3 worldPosition, BunnyWireframeParams params)
             1.0);
     }
 
-    float fovRadians = clamp(params.viewport.w, 0.017453292, 3.12413936);
+    float fovRadians = clamp(camera.viewport.w, 0.017453292, 3.12413936);
     float yScale = 1.0 / tan(fovRadians * 0.5);
     float w = max(viewPosition.z, 0.0001);
     return float4(
@@ -111,7 +93,7 @@ BunnyWireframeVertexOutput bunnyWireframeVertexMain(uint vertexIndex : SV_Vertex
         transform.world3.xyz;
 
     BunnyWireframeVertexOutput output;
-    output.position = projectPosition(worldPosition, params);
+    output.position = projectPosition(worldPosition, params.camera);
 
     uint corner = vertexIndex % 3;
     output.barycentric = corner == 0 ? float3(1.0, 0.0, 0.0) :

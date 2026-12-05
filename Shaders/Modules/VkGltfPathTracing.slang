@@ -76,7 +76,7 @@ PreparedMaterial evaluateMaterial(HitInfo hit, RayCone cone, float3 direction,
         material.N = faceForwardShadingNormal(material.N, material.Ng, direction);
     }
     float3 fallbackTangent = cross(abs(material.N.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0), material.N);
-    material.T = Metallic.ScenePath::safeNormalize(hit.tangent.xyz - material.N * dot(material.N, hit.tangent.xyz), normalize(fallbackTangent));
+    material.T = Metallic::safeNormalize(hit.tangent.xyz - material.N * dot(material.N, hit.tangent.xyz), normalize(fallbackTangent));
     material.B = cross(material.N, material.T) * (hit.tangent.w >= 0.0 ? 1.0 : -1.0);
     material.Nc = material.N;
     material.transmission = flag(push, 5) ? 0.0 : saturate(source.glassParams.x * transmission.r);
@@ -405,7 +405,7 @@ float3 tracePath(uint2 pixel, Ray ray, RayCone cone, ScenePathTracePush push, Vi
         if (depth == 0u) { captureSpecular = (scatter.eventType & (2 | 4)) != 0 && (scatter.eventType & kEventTransmission) == 0; }
         if ((scatter.eventType & kEventTransmission) != 0) { crossMedium(stack, hit, material); }
         if (!previousDelta) { cone = expandRayConeAfterScatter(cone, max(scatter.pdf, 0.0)); }
-        ray.direction = Metallic.ScenePath::safeNormalize(scatter.direction, material.N);
+        ray.direction = Metallic::safeNormalize(scatter.direction, material.N);
         ray.origin = offsetRay(hit.position, offsetNormal(ray.direction, hit.geometryNormal));
         if (depth >= 2u) {
             float probability = min(luminanceMax(throughput) + 0.05, 0.92);
@@ -477,10 +477,10 @@ float3 guidesCameraDirectionFromPixel(float2 pixel, ViewCameraConstants camera)
     float2 uv = pixel / max(camera.viewport.yz, float2(1.0));
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    float3 forward = Metallic.ScenePath::safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = Metallic.ScenePath::safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = Metallic.ScenePath::safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = Metallic.ScenePath::safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
+    float3 forward = Metallic::safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = Metallic::safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 right = Metallic::safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
+    float3 up = Metallic::safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
 
     if (camera.upProjection.w > 0.5) {
         return forward;

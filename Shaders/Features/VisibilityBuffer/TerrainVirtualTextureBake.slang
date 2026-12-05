@@ -91,7 +91,7 @@ HitInfo terrainVTBakeSurface(BufferSpan<float4> heightfield, uint2 gridSize, flo
     HitInfo hit = {};
     hit.position = float3(positionXZ.x, surface.x, positionXZ.y);
     hit.geometryNormal = normalize(float3(-slope.x, 1.0f, -slope.y));
-    hit.normal = Metallic.SceneSurface::safeNormalize(surface.yzw, hit.geometryNormal);
+    hit.normal = Metallic::safeNormalize(surface.yzw, hit.geometryNormal);
     float3 tangent = float3(1.0f, slope.x, 0.0f);
     tangent = normalize(tangent - hit.normal * dot(tangent, hit.normal));
     // The +Z terrain V axis gives the XZ chart negative handedness.

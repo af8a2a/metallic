@@ -150,7 +150,7 @@ public bool openPbrDebugFlag(ScenePathTracePush push, uint flag)
 
 public float3 openPbrDebugIdColor(uint id)
 {
-    uint value = Metallic.ScenePath.hash(id + 1u);
+    uint value = Metallic::hash(id + 1u);
     return float3(
         float(value & 0xffu),
         float((value >> 8u) & 0xffu),
@@ -240,12 +240,12 @@ internal void applySceneSurfaceNormalSample(inout EvaluatedSurfaceFrame frame, f
     if (applyDebugNormalOverrides && openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
         frame.normal = geometryNormal;
         float3 referenceAxis = abs(frame.normal.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
-        float3 fallbackTangent = Metallic.SceneSurface.safeNormalize(cross(referenceAxis, frame.normal), float3(1, 0, 0));
+        float3 fallbackTangent = Metallic::safeNormalize(cross(referenceAxis, frame.normal), float3(1, 0, 0));
         float3 tangent = frame.tangent.xyz - frame.normal * dot(frame.normal, frame.tangent.xyz);
-        tangent = Metallic.SceneSurface.safeNormalize(tangent, fallbackTangent);
+        tangent = Metallic::safeNormalize(tangent, fallbackTangent);
         float tangentSign = frame.tangent.w >= 0.0 ? 1.0 : -1.0;
         frame.tangent = float4(tangent, tangentSign);
-        frame.bitangent = Metallic.SceneSurface.safeNormalize(cross(frame.normal, tangent) * tangentSign,
+        frame.bitangent = Metallic::safeNormalize(cross(frame.normal, tangent) * tangentSign,
             cross(frame.normal, fallbackTangent));
     }
     // Apply the per-pass face-forward policy only after authored TBN mapping.
@@ -332,12 +332,12 @@ internal float3 terrainProjectedNormal(float3 normal, float3 axisU, float3 axisV
     // The source normal node uses the unwarped UV basis. The affine chart's
     // +U tangent follows constant V on the smooth terrain tangent plane.
     float handedness = dot(cross(axisU, axisV), normal) < 0.0 ? -1.0 : 1.0;
-    float3 tangent = Metallic.SceneSurface.safeNormalize(cross(axisV, normal) * handedness, axisU);
+    float3 tangent = Metallic::safeNormalize(cross(axisV, normal) * handedness, axisU);
     float3 bitangent = cross(normal, tangent) * handedness;
     float3 decoded = 2.0 * (sample - 0.5);
     decoded.xy *= strength;
     decoded.z = lerp(1.0, decoded.z, saturate(strength));
-    return Metallic.SceneSurface.safeNormalize(tangent * decoded.x + bitangent * decoded.y + normal * decoded.z, normal);
+    return Metallic::safeNormalize(tangent * decoded.x + bitangent * decoded.y + normal * decoded.z, normal);
 }
 
 internal float sampleTerrainRoughness<TSource : ISceneMaterialTextureSource>(
@@ -464,12 +464,12 @@ internal TerrainLayerSurfaceValues evaluateTerrainLayerSurfaceContext<TSource : 
             : float3(1.0));
         float4 normalSample = float4(0.5, 0.5, 1.0, 1.0);
         bool normalSampled = source.trySampleTexture(layer.normal, context.texCoord0, sampler, normalSample);
-        values.normalTS += weight * Metallic.SceneSurface.safeNormalize(normalSample.xyz * 2.0 - 1.0, neutralNormal);
+        values.normalTS += weight * Metallic::safeNormalize(normalSample.xyz * 2.0 - 1.0, neutralNormal);
         float roughness = sampleTerrainRoughness(layer.roughness, packed, normalSample, normalSampled, context.texCoord0, source, sampler);
         values.roughness += weight * roughness;
     }
     sampler.writeBackSeed(seed);
-    values.normalTS = Metallic.SceneSurface.safeNormalize(values.normalTS, neutralNormal);
+    values.normalTS = Metallic::safeNormalize(values.normalTS, neutralNormal);
     return values;
 }
 
@@ -514,7 +514,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
         // Graph normals replace the legacy map, using stable authored TBN before face-forward.
         frame.normal = applyNormalMap(authoredNormal, context.geometryNormalWS, frame.tangent, frame.bitangent,
-            float4(Metallic.SceneSurface.safeNormalize(surface.normalTS, float3(0,0,1)) * 0.5 + 0.5, 1), 1.0);
+            float4(Metallic::safeNormalize(surface.normalTS, float3(0,0,1)) * 0.5 + 0.5, 1), 1.0);
         if (faceForwardNormal) { frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection); }
     }
 #endif
@@ -645,9 +645,9 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.inputs.geometry_opacity = saturate(material.baseColor.a * baseColorSample.a);
     result.inputs.geometry_thin_walled = false;
     result.inputs.geometry_basis = openPBRMakeBasis(
-        Metallic.SceneSurface.safeNormalize(frame.normal, context.geometryNormalWS),
-        Metallic.SceneSurface.safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
-        Metallic.SceneSurface.safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
+        Metallic::safeNormalize(frame.normal, context.geometryNormalWS),
+        Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
+        Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
     result.inputs.geometry_coat_basis = result.inputs.geometry_basis;
 #if METALLIC_CUSTOM_MATERIALS
     result.inputs.coat_weight = surface.coatWeight;
@@ -797,7 +797,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
                 Metallic.TerrainVT::sampleTerrainVirtualTexture(context.texCoord0, footprint, terrainVTProjection,
                     context.geometryNormalWS, rayDirection,
                     rasterPixel, push.sampleFrame, terrain.baseColor, normalRoughness)) {
-                terrain.normalTS = Metallic.SceneSurface::safeNormalize(normalRoughness.xyz, float3(0.0f, 0.0f, 1.0f));
+                terrain.normalTS = Metallic::safeNormalize(normalRoughness.xyz, float3(0.0f, 0.0f, 1.0f));
                 terrain.roughness = normalRoughness.w;
                 terrain.enabled = true;
             }
@@ -1049,7 +1049,7 @@ public SceneSurfaceSummary evaluateSceneSurfaceGuides(inout HitInfo hit, ScenePa
 {
     let transport = loadSceneMaterial(hit.materialIndex);
     if (materialDomain(transport) == kMaterialDomainFiber) {
-        hit.normal = faceForwardShadingNormal(Metallic.SceneSurface.safeNormalize(hit.normal, hit.geometryNormal),
+        hit.normal = faceForwardShadingNormal(Metallic::safeNormalize(hit.normal, hit.geometryNormal),
             hit.geometryNormal, rayDirection);
         return summarizeFiberGuides(sceneFiberParameters(transport));
     }
@@ -1088,10 +1088,10 @@ public float3 openPbrPrimaryDebugColor(
         return hit.normal * 0.5 + 0.5;
     }
     if (push.debugView == kOpenPBRDebugViewTangent) {
-        return Metallic.SceneSurface.safeNormalize(hit.tangent.xyz, float3(1.0, 0.0, 0.0)) * 0.5 + 0.5;
+        return Metallic::safeNormalize(hit.tangent.xyz, float3(1.0, 0.0, 0.0)) * 0.5 + 0.5;
     }
     if (push.debugView == kOpenPBRDebugViewBitangent) {
-        return Metallic.SceneSurface.safeNormalize(hit.bitangent, float3(0.0, 1.0, 0.0)) * 0.5 + 0.5;
+        return Metallic::safeNormalize(hit.bitangent, float3(0.0, 1.0, 0.0)) * 0.5 + 0.5;
     }
     if (push.debugView == kOpenPBRDebugViewTangentHandedness) {
         return hit.tangent.w >= 0.0

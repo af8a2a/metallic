@@ -15,36 +15,13 @@ struct MaterialShaderObjectPush
     uint padding;
 };
 
-struct SceneTransform
-{
-    float4 world0;
-    float4 world1;
-    float4 world2;
-    float4 world3;
-};
-
-struct MaterialCameraParams
-{
-    float4 eye;
-    float4 center;
-    float4 upProjection;
-    float4 viewport;
-    float4 clipOrtho;
-};
-
 struct MaterialVertexOutput
 {
     float4 position : SV_Position;
     nointerpolation uint materialIndex : TEXCOORD0;
 };
 
-float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
-float4 projectPosition(float3 worldPosition, MaterialCameraParams params)
+float4 projectPosition(float3 worldPosition, ViewCameraConstants params)
 {
     float3 forward = safeNormalize(params.center.xyz - params.eye.xyz, float3(0.0, 0.0, -1.0));
     float3 cameraUp = safeNormalize(params.upProjection.xyz, float3(0.0, 1.0, 0.0));
@@ -88,14 +65,14 @@ MaterialVertexOutput materialShaderObjectVertexMain(uint vertexIndex : SV_Vertex
         resolveUniform(ResourceHandle<StructuredBuffer<float4>>(push.positionBuffer));
     StructuredBuffer<uint> materialIndexHandle =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.materialIndexBuffer));
-    StructuredBuffer<MaterialCameraParams> paramsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<MaterialCameraParams>>(push.paramsBuffer));
+    StructuredBuffer<ViewCameraConstants> paramsHandle =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewCameraConstants>>(push.paramsBuffer));
     StructuredBuffer<SceneTransform> transformHandle =
         resolveUniform(ResourceHandle<StructuredBuffer<SceneTransform>>(push.transformBuffer));
 
     StructuredBuffer<float4> positions = positionHandle;
     StructuredBuffer<uint> materialIndices = materialIndexHandle;
-    StructuredBuffer<MaterialCameraParams> paramsBuffer = paramsHandle;
+    StructuredBuffer<ViewCameraConstants> paramsBuffer = paramsHandle;
     StructuredBuffer<SceneTransform> transforms = transformHandle;
 
     uint globalVertexIndex = push.vertexOffset + vertexIndex;

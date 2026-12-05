@@ -14,12 +14,6 @@ import OpenPBRTextureLUT;
 import MaterialProgram;
 using Metallic.OpenPBR;
 
-float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
 float3 transformPoint(SceneTransform transform, float3 localPosition)
 {
     return transform.world0.xyz * localPosition.x +

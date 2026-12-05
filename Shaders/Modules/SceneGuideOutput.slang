@@ -42,7 +42,7 @@ public void writeDlssRrPrimaryGuides(uint2 pixel, DLSSRRGuideData data, ScenePat
     resolveUniform(resources.guideAlbedo)[pixel] = float4(saturate(data.albedo), 1.0);
     resolveUniform(resources.guideSpecularAlbedo)[pixel] = float4(saturate(data.specularAlbedo), 1.0);
     resolveUniform(resources.guideNormalRoughness)[pixel] = float4(
-        Metallic.ScenePath::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
+        Metallic::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
     resolveUniform(resources.guideMotion)[pixel] = data.motionVector;
     resolveUniform(resources.guideLinearDepth)[pixel] = max(data.linearDepth, 0.0);
     resolveUniform(resources.guideDepth)[pixel] = cameraHardwareDepth(data.linearDepth, sceneView().current);
@@ -61,7 +61,7 @@ public void writeDlssRrGuides(uint2 pixel, DLSSRRGuideData data, ScenePathTraceP
     resolveUniform(resources.guideAlbedo)[pixel] = float4(saturate(data.albedo), 1.0);
     resolveUniform(resources.guideSpecularAlbedo)[pixel] = float4(saturate(data.specularAlbedo), 1.0);
     resolveUniform(resources.guideNormalRoughness)[pixel] = float4(
-        Metallic.ScenePath::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
+        Metallic::safeNormalize(data.normal, float3(0.0, 1.0, 0.0)), saturate(data.roughness));
     resolveUniform(resources.guideMotion)[pixel] = data.motionVector;
     resolveUniform(resources.guideLinearDepth)[pixel] = max(data.linearDepth, 0.0);
     resolveUniform(resources.guideSpecularHitDistance)[pixel] = max(data.specularHitDistance, 0.0);

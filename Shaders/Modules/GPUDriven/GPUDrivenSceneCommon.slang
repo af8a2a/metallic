@@ -40,14 +40,6 @@ public struct GPUDrivenPreviewPush
     public uint candidateInstanceCount;
 };
 
-public struct SceneTransform
-{
-    public float4 world0;
-    public float4 world1;
-    public float4 world2;
-    public float4 world3;
-};
-
 public struct GPUDrivenPreviewMeshlet
 {
     public uint4 ranges;

@@ -67,7 +67,7 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
     dielectricF0 *= dielectricF0;
 
     data.albedo = baseColor * (1.0 - metallic);
-    data.normal = Metallic.ScenePath::safeNormalize(hit.normal, hit.geometryNormal);
+    data.normal = Metallic::safeNormalize(hit.normal, hit.geometryNormal);
     float nDotV = saturate(dot(data.normal, -ray.direction));
     float3 specularReflectance = lerp(float3(dielectricF0, dielectricF0, dielectricF0), baseColor, metallic);
     data.specularAlbedo = saturate(approxSpecularIntegralGGX(specularReflectance, roughness * roughness, nDotV));

@@ -7,10 +7,6 @@ namespace Metallic.SceneSurface
 using Metallic.ScenePath;
 
 // Keep path math unambiguous when programs also import GPUDriven helpers.
-public float3 safeNormalize(float3 value, float3 fallback)
-{
-    return Metallic.ScenePath.safeNormalize(value, fallback);
-}
 public float3 sampleCosineHemisphere(float3 normal, inout uint seed)
 {
     float r0 = rand(seed);

@@ -164,19 +164,7 @@ public struct GPUDrivenStreamAssetRasterBindings
 
 public typealias GPUDrivenStreamAssetActiveHeader = StreamActiveHeader;
 public typealias GPUDrivenStreamAssetActiveGroup = StreamActiveGroup;
-
-public struct GPUDrivenStreamAssetInstance
-{
-    public uint primitiveIndex;
-    public uint materialIndex;
-    public uint visible;
-    public uint gpuSceneInstanceIndex;
-    public float4 world0;
-    public float4 world1;
-    public float4 world2;
-    public float4 world3;
-    public float4 boundsCenterRadius;
-};
+public typealias GPUDrivenStreamAssetInstance = StreamInstance;
 
 public struct GPUDrivenStreamAssetPrimitive
 {

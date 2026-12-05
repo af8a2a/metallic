@@ -103,7 +103,7 @@ public bool integrateSceneFiber<TPrepared : IPreparedFiberClosure>(TPrepared pre
     };
     FiberSample scatter = prepared.sampleWeighted(float4(fiberRandom[0], fiberRandom[1]));
     if (scatter.pdf <= 0.0) { return false; }
-    ray.direction = Metallic.ScenePath::safeNormalize(scatter.wiWS, reflect(ray.direction, hit.normal));
+    ray.direction = Metallic::safeNormalize(scatter.wiWS, reflect(ray.direction, hit.normal));
     throughput *= scatter.weight;
     previousBsdfPdf = max(scatter.pdf, 0.000001);
     previousScatterDelta = false;

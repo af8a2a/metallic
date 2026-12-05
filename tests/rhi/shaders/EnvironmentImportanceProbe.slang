@@ -325,7 +325,7 @@ void environmentImportanceProbeMain(uint3 id : SV_DispatchThreadID)
         frozenProbability = 1.0 / float(count);
     }
     float2 uv = (float2(frozenTexel) + float2(rand(frozenSeed), rand(frozenSeed))) / float2(width, height);
-    float3 frozenDirection = Metallic.SceneSurface.safeNormalize(
+    float3 frozenDirection = Metallic::safeNormalize(
         environmentLocalDirectionToWorld(environmentLocalDirectionFromUv(uv), push.environmentRotationRadians),
         float3(0.0, 1.0, 0.0));
     float frozenPdf = frozenProbability / referenceSolidAngle(frozenTexel.y, width, height);

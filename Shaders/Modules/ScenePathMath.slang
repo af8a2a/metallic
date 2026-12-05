@@ -7,15 +7,10 @@ import Material;
 
 namespace Metallic.ScenePath
 {
+using Metallic;
 using Metallic.Material;
 
 internal static const float kPi = 3.14159265358979323846;
-
-public float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
 
 public float3 safeTriangleNormal(float3 edge1, float3 edge2, float3 fallback)
 {
@@ -27,16 +22,6 @@ public float3 safeTriangleNormal(float3 edge1, float3 edge2, float3 fallback)
         return fallback;
     }
     return unnormalizedNormal * rsqrt(normalLengthSquared);
-}
-
-public uint hash(uint value)
-{
-    value ^= value >> 16;
-    value *= 0x7feb352du;
-    value ^= value >> 15;
-    value *= 0x846ca68bu;
-    value ^= value >> 16;
-    return value;
 }
 
 public float rand(inout uint state)

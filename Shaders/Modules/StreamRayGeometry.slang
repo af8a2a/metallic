@@ -26,15 +26,9 @@ public uint2 streamRayClusterAddress(uint clusterId, uint clusterStride = METALL
 }
 
 // CLAS IDs are pageIndex * maxPageClusters + localCluster. IDs survive arena moves.
-struct StreamRayInstance
-{
-    uint primitiveIndex, materialIndex, visible, gpuSceneInstanceIndex;
-    float4 world0, world1, world2, world3;
-    float4 bounds;
-};
 #define gRayStreamPages resolveBuffer<StructuredBuffer<uint>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamPagesOffset))
 #define gRayStreamPageTable resolveBuffer<StructuredBuffer<uint2>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamPageTableOffset))
-#define gRayStreamInstances resolveBuffer<StructuredBuffer<StreamRayInstance>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamInstancesOffset))
+#define gRayStreamInstances resolveBuffer<StructuredBuffer<StreamInstance>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamInstancesOffset))
 #define gRayStreamHeader resolveBuffer<StructuredBuffer<uint>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamHeaderOffset))
 #define gRayStreamPageCount resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))
 
@@ -86,16 +80,16 @@ float3 streamRayTriangleNormal(float3 a, float3 b, float3 fallback)
     return n2 > dot(a, a) * dot(b, b) * 1e-12 && n2 > 0.0 ? n * rsqrt(n2) : fallback;
 }
 
-float3 streamRayVector(StreamRayInstance instance, float3 v)
+float3 streamRayVector(StreamInstance instance, float3 v)
 {
     return instance.world0.xyz * v.x + instance.world1.xyz * v.y + instance.world2.xyz * v.z;
 }
-float3 streamRayNormal(StreamRayInstance instance, float3 n)
+float3 streamRayNormal(StreamInstance instance, float3 n)
 {
     float3 c0 = cross(instance.world1.xyz, instance.world2.xyz);
     float3 c1 = cross(instance.world2.xyz, instance.world0.xyz);
     float3 c2 = cross(instance.world0.xyz, instance.world1.xyz);
-    return Metallic.ScenePath.safeNormalize((c0 * n.x + c1 * n.y + c2 * n.z) *
+    return Metallic::safeNormalize((c0 * n.x + c1 * n.y + c2 * n.z) *
         (dot(instance.world0.xyz, c0) < 0.0 ? -1.0 : 1.0), n);
 }
 
@@ -128,7 +122,7 @@ public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, 
     uint count, stride;
     instances.GetDimensions(count, stride);
     if (instanceIndex >= count) { return false; }
-    StreamRayInstance instance = instances[instanceIndex];
+    StreamInstance instance = instances[instanceIndex];
     if (clusterStride == 0u) { return false; }
     StreamCLASTessellationLeaf leaf;
     float3 microPositions[3], microDomains[3];
@@ -178,7 +172,7 @@ public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, 
     // Shadow transport consumes geometric orientation and UVs, but no shading frame or ray cone.
     if (shadowOnly) { return true; }
 
-    float3 localNormal = Metallic.ScenePath.safeNormalize(n[0] * weights.x + n[1] * weights.y + n[2] * weights.z, localGeometry);
+    float3 localNormal = Metallic::safeNormalize(n[0] * weights.x + n[1] * weights.y + n[2] * weights.z, localGeometry);
     hit.normal = tessellated ? hit.geometryNormal : streamRayNormal(instance, localNormal);
     float3 wt = streamRayVector(instance, b - a), wb = streamRayVector(instance, c - a);
     float uvArea = abs((uv[1].x - uv[0].x) * (uv[2].y - uv[0].y) - (uv[1].y - uv[0].y) * (uv[2].x - uv[0].x));
@@ -186,7 +180,7 @@ public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, 
     float3 triangleTangent, triangleBitangent;
     Metallic.ScenePath.computeTriangleTangentSpace(float3(0), wt, wb, uv[0], uv[1], uv[2], hit.normal, triangleTangent, triangleBitangent);
     float3 axis = abs(hit.normal.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
-    float3 fallback = Metallic.ScenePath.safeNormalize(cross(axis, hit.normal), float3(1, 0, 0));
+    float3 fallback = Metallic::safeNormalize(cross(axis, hit.normal), float3(1, 0, 0));
     float3 tangent = triangleTangent;
     float sign;
     if ((attributes & 16u) != 0u) {
@@ -195,7 +189,7 @@ public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, 
         sign = (authored.w < 0.0 ? -1.0 : 1.0) *
             (dot(instance.world0.xyz, cross(instance.world1.xyz, instance.world2.xyz)) < 0.0 ? -1.0 : 1.0);
     } else { sign = dot(cross(hit.normal, tangent), triangleBitangent) < 0.0 ? -1.0 : 1.0; }
-    tangent = Metallic.ScenePath.safeNormalize(tangent - hit.normal * dot(hit.normal, tangent), fallback);
+    tangent = Metallic::safeNormalize(tangent - hit.normal * dot(hit.normal, tangent), fallback);
     hit.tangent = float4(tangent, sign * bitangentFlip);
     hit.bitangent = cross(hit.normal, tangent) * hit.tangent.w;
     return true;

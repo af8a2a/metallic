@@ -122,7 +122,7 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
             ray.direction);
         return OpenPBRPathControl.Return;
     }
-    float3 viewDirection = Metallic.ScenePath::safeNormalize(-ray.direction, hit.normal);
+    float3 viewDirection = Metallic::safeNormalize(-ray.direction, hit.normal);
     uint replacedMask = 0u;
 #if (SHARC_UPDATE || SHARC_QUERY)
     OpenPBRCacheAddress cacheAddress = (OpenPBRCacheAddress)0;
@@ -307,7 +307,7 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
             bool(scatter.flags & (kBSDFGlossy | kBSDFDelta));
     }
 
-    sampledDirection = Metallic.ScenePath::safeNormalize(sampledDirection, hit.normal);
+    sampledDirection = Metallic::safeNormalize(sampledDirection, hit.normal);
     throughput *= max(scatter.weight, float3(0.0, 0.0, 0.0));
     previousBsdfPdf = scatter.pdf;
     previousScatterDelta = bool(scatter.flags & kBSDFDelta);
@@ -372,7 +372,7 @@ public OpenPBRPathControl shadeSlabSurfacePathVertex<TProgram : ISceneSurfaceMat
     lights.surfaceIor = 1.0;
     lights.transmittingSurface = false;
     lights.interiorStack = interiorStack;
-    lights.viewDirection = Metallic.ScenePath::safeNormalize(-ray.direction, hit.normal);
+    lights.viewDirection = Metallic::safeNormalize(-ray.direction, hit.normal);
     lights.seed = seed;
     localRadiance = integrateDirectLighting(prepared, lights, localRadiance);
     seed = lights.seed;
@@ -418,7 +418,7 @@ public OpenPBRPathControl shadeSlabSurfacePathVertex<TProgram : ISceneSurfaceMat
     previousBsdfPdf = scatter.pdf;
     previousScatterDelta = bool(scatter.flags & kBSDFDelta);
     if (!previousScatterDelta) { rayCone = expandRayConeAfterScatter(rayCone, previousBsdfPdf); }
-    ray.direction = Metallic.ScenePath::safeNormalize(scatter.wiWS, hit.normal);
+    ray.direction = Metallic::safeNormalize(scatter.wiWS, hit.normal);
     ray.origin = offsetRay(hit.position, openPbrRayOffsetNormal(ray.direction, hit.geometryNormal));
 #if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
     openPbrCacheSetThroughput(cache, max(scatter.weight, float3(0)));

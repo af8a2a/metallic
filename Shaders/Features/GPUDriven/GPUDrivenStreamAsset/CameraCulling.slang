@@ -8,12 +8,6 @@ import GPUDriven;
 using Metallic.GPUDriven;
 
 // Camera projection, LOD metrics, instance visibility and HZB generation.
-float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
 bool streamPayloadRangeValid(
     uint byteOffset,
     uint byteCount,

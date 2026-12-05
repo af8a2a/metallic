@@ -49,6 +49,19 @@ public struct StreamPageTableEntry
     public uint deviceOffsetAndState;
     public uint lastRequestFrame;
 };
+
+public struct StreamInstance
+{
+    public uint primitiveIndex;
+    public uint materialIndex;
+    public uint visible;
+    public uint gpuSceneInstanceIndex;
+    public float4 world0;
+    public float4 world1;
+    public float4 world2;
+    public float4 world3;
+    public float4 boundsCenterRadius;
+};
 public uint streamPageByte(StructuredBuffer<uint> pages, uint address)
 {
     return (pages[address / 4] >> ((address & 3u) * 8u)) & 255u;

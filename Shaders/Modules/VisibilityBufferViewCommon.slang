@@ -52,7 +52,7 @@ public Ray cameraRayFromPixel(CameraRayBasis basis, float2 pixel)
 #endif
     {
         ray.origin = basis.origin;
-        ray.direction = Metallic.ScenePath::safeNormalize(basis.forward + basis.rightHalfFov * ndc.x + basis.upHalfFov * ndc.y, basis.forward);
+        ray.direction = Metallic::safeNormalize(basis.forward + basis.rightHalfFov * ndc.x + basis.upHalfFov * ndc.y, basis.forward);
     }
     return ray;
 }

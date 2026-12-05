@@ -112,7 +112,7 @@ void openPbrWavefrontShadeOpaqueMain(uint3 id : SV_DispatchThreadID)
                 program.program.applyEvaluatedFrame(hit);
                 seed = program.program.seed;
 
-                float3 viewDirection = Metallic.ScenePath::safeNormalize(-ray.direction, hit.normal);
+                float3 viewDirection = Metallic::safeNormalize(-ray.direction, hit.normal);
                 OpenPBRInteriorStack emptyStack = makeOpenPBRInteriorStack();
                 uint replacedMask = 0u;
 #if SHARC_QUERY
@@ -212,7 +212,7 @@ void openPbrWavefrontShadeOpaqueMain(uint3 id : SV_DispatchThreadID)
                                     bool(scatter.flags & kBSDFReflection) &&
                                     bool(scatter.flags & (kBSDFGlossy | kBSDFDelta));
                             }
-                            float3 sampledDirection = Metallic.ScenePath::safeNormalize(scatter.wiWS, hit.normal);
+                            float3 sampledDirection = Metallic::safeNormalize(scatter.wiWS, hit.normal);
                             throughput *= max(scatter.weight, float3(0.0));
                             previousBsdfPdf = scatter.pdf;
                             previousScatterDelta = bool(scatter.flags & kBSDFDelta);

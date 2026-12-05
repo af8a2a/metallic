@@ -209,12 +209,12 @@ public float3 pathTrace(
                 ? fresnelDielectric(ior, saturate(dot(-ray.direction, hit.normal)))
                 : 1.0;
             if (!canRefract || rand(seed) < reflectProbability) {
-                ray.direction = Metallic.ScenePath::safeNormalize(reflect(ray.direction, hit.normal), hit.normal);
+                ray.direction = Metallic::safeNormalize(reflect(ray.direction, hit.normal), hit.normal);
                 if (depth == 0u) {
                     captureSpecularHitDistance = true;
                 }
             } else {
-                ray.direction = Metallic.ScenePath::safeNormalize(refractedDirection, ray.direction);
+                ray.direction = Metallic::safeNormalize(refractedDirection, ray.direction);
                 throughput *= volumeTransmittance(
                     baseColor,
                     transmission,
@@ -317,7 +317,7 @@ public float3 pathTrace(
                 bool occluded = traceShadow(offsetRay(hit.position, hit.geometryNormal), lightDirection, 10000.0, push);
                 if (!occluded) {
                     float3 viewDirection = -ray.direction;
-                    float3 halfVector = Metallic.ScenePath::safeNormalize(lightDirection + viewDirection, hit.normal);
+                    float3 halfVector = Metallic::safeNormalize(lightDirection + viewDirection, hit.normal);
                     float nDotH = saturate(dot(hit.normal, halfVector));
                     float specularPower = lerp(96.0, 8.0, roughness);
                     float3 diffuse = baseColor * occlusion * (1.0 - metallic) * (1.0 - diffuseTransmission) * (nDotL / kPi);
@@ -361,7 +361,7 @@ public float3 pathTrace(
         if (rand(seed) < specularChance) {
             sampledSpecularLobe = true;
             float glossMix = roughness * roughness;
-            ray.direction = Metallic.ScenePath::safeNormalize(lerp(reflectedDirection, diffuseDirection, glossMix), reflectedDirection);
+            ray.direction = Metallic::safeNormalize(lerp(reflectedDirection, diffuseDirection, glossMix), reflectedDirection);
             throughput *= lerp(f0, baseColor, metallic * 0.35);
         } else if (rand(seed) < diffuseTransmission * (1.0 - metallic)) {
             ray.direction = sampleCosineHemisphere(-hit.normal, seed);

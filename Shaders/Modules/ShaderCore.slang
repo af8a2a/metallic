@@ -9,3 +9,4 @@ __include "Core/SphericalHarmonics.slang";
 __include "Core/DescriptorHandles.slang";
 __include "Core/Resources.slang";
 __include "Core/GeometryEncoding.slang";
+__include "Core/MathUtils.slang";

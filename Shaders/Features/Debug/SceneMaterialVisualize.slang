@@ -14,26 +14,6 @@ using Metallic;
 
 #define gOutput resolveUniform(getResourceParameters<SceneResourceParameters>().output)
 
-struct MaterialVisualizePrimitive
-{
-    uint firstVertex;
-    uint vertexCount;
-    uint firstIndex;
-    uint indexCount;
-    uint flags;
-    uint padding0;
-    uint padding1;
-    uint padding2;
-};
-
-struct MaterialVisualizeInstance
-{
-    uint primitiveIndex;
-    uint materialIndex;
-    uint flags;
-    uint padding;
-};
-
 #define gMaterials resolveBuffer<StructuredBuffer<SceneMaterialData>>(getResourceParameters<SceneResourceParameters>().materials)
 
 #define gMaterialTextures(index) resolveNonUniform(ResourceHandle<Texture2D<float4>>(getResourceParameters<SceneResourceParameters>().materialTextures.load(index)))
@@ -53,7 +33,6 @@ static const uint kModeTangent = 9u;
 static const uint kModeBitangent = 10u;
 static const uint kModeNRDNormalRoughness = 11u;
 static const uint kModeNormalDeviation = 12u;
-static const uint kPrimitiveHasAuthoredTangents = 1u;
 
 struct SceneMaterialVisualizationPush
 {
@@ -70,27 +49,6 @@ struct SceneMaterialVisualizationPush
 };
 
 import ScenePathTypes;
-
-float3 safeNormalize(float3 value, float3 fallback)
-{
-    float lengthSquared = dot(value, value);
-    return lengthSquared > 0.00000001 ? value * rsqrt(lengthSquared) : fallback;
-}
-
-float3 hashColor(uint value)
-{
-    value ^= value >> 16;
-    value *= 0x7feb352du;
-    value ^= value >> 15;
-    value *= 0x846ca68bu;
-    value ^= value >> 16;
-
-    float3 color = float3(
-        float(value & 255u),
-        float((value >> 8) & 255u),
-        float((value >> 16) & 255u)) / 255.0;
-    return lerp(float3(0.16, 0.20, 0.26), color, 0.82);
-}
 
 float3 packNrdNormalRoughnessForDisplay(float3 normal, float roughness)
 {
@@ -363,7 +321,7 @@ float3 visualizeHit(HitInfo hit, SceneMaterialVisualizationPush push)
         float ao = lerp(1.0, saturate(occlusionSample.r), saturate(material.textureParams.y));
         return float3(ao, ao, ao);
     }
-    return hashColor(hit.materialIndex + 1u);
+    return debugHashColor(hit.materialIndex + 1u);
 }
 
 [shader("compute")]
