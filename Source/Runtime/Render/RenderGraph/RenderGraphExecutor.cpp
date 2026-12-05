@@ -39,6 +39,7 @@
 #include <map>
 #include <mutex>
 #include <queue>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -341,6 +342,10 @@ struct RenderGraphExecutor::Impl {
         SceneBinding sceneBinding;
         uint32_t executionWidth = 0;
         uint32_t executionHeight = 0;
+        std::shared_ptr<ShaderHotReloadDependencyTracker> shaderDependencies =
+            std::make_shared<ShaderHotReloadDependencyTracker>();
+        std::shared_ptr<ShaderHotReloadDependencyTracker> sceneShaderDependencies =
+            std::make_shared<ShaderHotReloadDependencyTracker>();
     };
 
     struct QueueCommandContext {
@@ -597,6 +602,7 @@ struct RenderGraphExecutor::Impl {
     std::shared_ptr<SubmissionTransaction> capturedExternalSubmission;
     uint32_t preparationWorkerLimit = 1, preparationBatchWorkload = 1;
     uint64_t executionFrameIndex = 0;
+    uint64_t compileGeneration = 0;
     uint64_t profilingGeneration = 0;
     inline static std::atomic_uint64_t nextProfilingGeneration{1};
     std::vector<GPUCompletionPoint> externalCompletions;
@@ -1215,6 +1221,7 @@ struct RenderGraphExecutor::Impl {
             .displayOutput = displayOutput,
             .presentationWidth = width, .presentationHeight = height,
         };
+        auto cacheSaveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(*device);
         uint32_t recompiledPasses = 0;
         for (size_t index = 0; index < executionList.size(); ++index) {
             auto& node = executionList[index];
@@ -1223,6 +1230,7 @@ struct RenderGraphExecutor::Impl {
                 bindings[index].matchesExceptTransform(node.sceneBinding);
             if (keepCompiledPass) {
                 if (node.preparedScene != nullptr) {
+                    ScopedShaderDependencyCapture sceneCapture(node.sceneShaderDependencies.get());
                     result = streamerSubsystem()->prepareScene(node.sceneRequirements, node.effectiveProperties,
                         bindings[index].source, node.preparedScene, log, context.debugReadback);
                     if (!result) { return result; }
@@ -1231,10 +1239,16 @@ struct RenderGraphExecutor::Impl {
             }
             applySceneProperties(node, bindings[index]);
             auto nodeContext = contextForScene(context, bindings[index]);
-            result = prepareNodeScene(node, nodeContext, log);
+            {
+                ScopedShaderDependencyCapture sceneCapture(node.sceneShaderDependencies.get());
+                result = prepareNodeScene(node, nodeContext, log);
+            }
             if (!result) { return result; }
-            result = node.pass->prepare(nodeContext, log);
-            if (result) { result = node.pass->compile(nodeContext, log); }
+            {
+                ScopedShaderDependencyCapture passCapture(node.shaderDependencies.get());
+                result = node.pass->prepare(nodeContext, log);
+                if (result) { result = node.pass->compile(nodeContext, log); }
+            }
             if (!result) { log = "Scene refresh failed for pass '" + node.name + "': " + log; return result; }
             ++recompiledPasses;
             // Scene refresh keeps exported graph handles stable for external users.
@@ -3723,6 +3737,7 @@ struct RenderGraphExecutor::Impl {
         const auto begin = std::chrono::steady_clock::now();
         {
             profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::workerExecuteNs);
+            ScopedShaderDependencyCapture executeCapture(recording.node->shaderDependencies.get());
             recording.result = recording.node->pass->execute(context);
         }
         const RenderGraphCPUInterval interval{begin, RenderGraphLogClock::now()};
@@ -3891,7 +3906,10 @@ struct RenderGraphExecutor::Impl {
         if (result && sceneReady) {
             profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::serialExecuteNs);
             const auto begin = workerIntervals ? RenderGraphLogClock::now() : RenderGraphLogClock::time_point{};
-            result = node.pass->execute(context);
+            {
+                ScopedShaderDependencyCapture executeCapture(node.shaderDependencies.get());
+                result = node.pass->execute(context);
+            }
             if (result && outTemporalPublications != nullptr) {
                 result = collectTemporalPublications(context.commandBuffer(), context, node, *outTemporalPublications);
             }
@@ -4310,9 +4328,16 @@ Result<> RenderGraphExecutor::compile(
         node.sceneBinding = sceneBindings[index];
         impl_->applySceneProperties(node, node.sceneBinding);
         auto nodeContext = impl_->contextForScene(compileContext, node.sceneBinding);
-        Result<> result = impl_->prepareNodeScene(node, nodeContext, log);
+        Result<> result;
+        {
+            ScopedShaderDependencyCapture sceneCapture(node.sceneShaderDependencies.get());
+            result = impl_->prepareNodeScene(node, nodeContext, log);
+        }
         if (!result) { return result; }
-        result = node.pass->prepare(nodeContext, log);
+        {
+            ScopedShaderDependencyCapture passCapture(node.shaderDependencies.get());
+            result = node.pass->prepare(nodeContext, log);
+        }
         if (!result) { log = "RenderGraph prepare failed for pass '" + node.name + "': " + log; return result; }
         node.kind = node.pass->kind();
         node.queueType = node.pass->queueType();
@@ -4371,6 +4396,7 @@ Result<> RenderGraphExecutor::compile(
             }, [&work] {
                 RenderGraphLogScope scope(
                     "compile pass '" + work.node->name + "' (" + work.node->type + ")");
+                ScopedShaderDependencyCapture passCapture(work.node->shaderDependencies.get());
                 work.result = work.node->pass->compile(work.context, work.log);
             });
         }
@@ -4391,6 +4417,7 @@ Result<> RenderGraphExecutor::compile(
             for (auto& work : compileWorks) {
                 RenderGraphLogScope scope(
                     "compile pass '" + work.node->name + "' (" + work.node->type + ")");
+                ScopedShaderDependencyCapture passCapture(work.node->shaderDependencies.get());
                 work.result = work.node->pass->compile(work.context, work.log);
             }
         }
@@ -4398,6 +4425,7 @@ Result<> RenderGraphExecutor::compile(
         for (auto& work : compileWorks) {
             RenderGraphLogScope scope(
                 "compile pass '" + work.node->name + "' (" + work.node->type + ")");
+            ScopedShaderDependencyCapture passCapture(work.node->shaderDependencies.get());
             work.result = work.node->pass->compile(work.context, work.log);
         }
     }
@@ -4431,6 +4459,7 @@ Result<> RenderGraphExecutor::compile(
     impl_->initializeGpuTiming(device);
     impl_->sceneBindingsReady = true;
     impl_->isCompiled = true;
+    ++impl_->compileGeneration;
     impl_->firstFeatureReservations = std::move(featureReservations);
     device.logMemoryBudget("graph compiled / external feature pending");
     log = "RenderGraph compiled";
@@ -4440,11 +4469,322 @@ Result<> RenderGraphExecutor::compile(
 
 Result<> RenderGraphExecutor::reloadShaders(std::string& log)
 {
+    return reloadShaders({}, log);
+}
+
+ShaderHotReloadPlan RenderGraphExecutor::planShaderHotReload(std::span<const std::string> changedFiles) const
+{
+    ShaderHotReloadPlan plan;
+    plan.changedFiles.assign(changedFiles.begin(), changedFiles.end());
+    if (!impl_->isCompiled || impl_->device == nullptr || impl_->executionList.empty()) {
+        return plan;
+    }
+    plan.graphGeneration = impl_->compileGeneration;
+
+    std::unordered_set<std::string> normalizedChanged;
+    normalizedChanged.reserve(changedFiles.size());
+    for (const std::string& path : changedFiles) {
+        if (!path.empty()) { normalizedChanged.insert(normalizeHotReloadDependencyPath(path)); }
+    }
+    const bool filterByChanges = !normalizedChanged.empty();
+
+    std::unordered_map<std::string, RecordedHotReloadShaderRequest> allRequests;
+    std::unordered_map<uint64_t, std::string> allSpirvToIdentity;
+    std::unordered_set<std::string> affectedIdentitySet;
+    std::unordered_map<uint64_t, RecordedHotReloadPipelineTemplate> candidatePipelines;
+
+    auto inspectTracker = [&](const ShaderHotReloadDependencyTracker& tracker) -> bool {
+        if (filterByChanges && !tracker.intersects(normalizedChanged)) { return false; }
+        std::lock_guard lock(tracker.mutex);
+        for (const auto& [identity, req] : tracker.requests) {
+            allRequests.try_emplace(identity, req);
+            if (!filterByChanges) {
+                affectedIdentitySet.insert(identity);
+            } else {
+                for (const std::string& changed : normalizedChanged) {
+                    if (req.normalizedDependencies.contains(changed)) {
+                        affectedIdentitySet.insert(identity);
+                        break;
+                    }
+                }
+            }
+        }
+        for (const auto& [spirvHash, identity] : tracker.spirvHashToRequestIdentity) {
+            allSpirvToIdentity.try_emplace(spirvHash, identity);
+        }
+        for (const auto& [psoHash, tmpl] : tracker.pipelines) {
+            candidatePipelines.try_emplace(psoHash, tmpl);
+        }
+        return true;
+    };
+
+    for (const Impl::CompiledNode& node : impl_->executionList) {
+        const bool passDirty = node.shaderDependencies && inspectTracker(*node.shaderDependencies);
+        const bool sceneDirty = node.sceneShaderDependencies && inspectTracker(*node.sceneShaderDependencies);
+        if (passDirty || sceneDirty || !filterByChanges) {
+            ++plan.affectedPassCount;
+        }
+    }
+    if (impl_->subsystemHost != nullptr) {
+        for (const auto& tracker : impl_->subsystemHost->shaderDependencyTrackers()) {
+            if (tracker && inspectTracker(*tracker)) {
+                ++plan.affectedSubsystemCount;
+            }
+        }
+    }
+
+    plan.affectedRequests.reserve(affectedIdentitySet.size());
+    for (const std::string& identity : affectedIdentitySet) {
+        if (const auto found = allRequests.find(identity); found != allRequests.end()) {
+            plan.affectedRequests.push_back(found->second);
+        }
+    }
+
+    std::unordered_set<std::string> unchangedNeeded;
+    for (auto& [psoHash, tmpl] : candidatePipelines) {
+        (void)psoHash;
+        bool touchesAffected = false;
+        bool allStagesResolved = true;
+        std::vector<std::string> stageIdentities;
+        for (uint64_t stageHash : tmpl.stageSpirvHashes) {
+            if (stageHash == 0) { continue; }
+            const auto foundId = allSpirvToIdentity.find(stageHash);
+            if (foundId == allSpirvToIdentity.end()) {
+                allStagesResolved = false;
+                break;
+            }
+            if (affectedIdentitySet.contains(foundId->second)) {
+                touchesAffected = true;
+            } else {
+                stageIdentities.push_back(foundId->second);
+            }
+        }
+        if (touchesAffected && allStagesResolved) {
+            for (const std::string& id : stageIdentities) { unchangedNeeded.insert(id); }
+            plan.affectedPipelines.push_back(std::move(tmpl));
+        }
+    }
+    for (const std::string& identity : unchangedNeeded) {
+        if (const auto found = allRequests.find(identity); found != allRequests.end()) {
+            plan.unchangedStageRequests.push_back(found->second);
+        }
+    }
+    return plan;
+}
+
+Result<PreparedHotReloadArtifacts> RenderGraphExecutor::precompileShaderHotReload(
+    Device& device, const ShaderHotReloadPlan& plan, std::string& log)
+{
+    const auto begin = std::chrono::steady_clock::now();
+    log.clear();
+    PreparedHotReloadArtifacts artifacts;
+    artifacts.changedFiles = plan.changedFiles;
+    artifacts.graphGeneration = plan.graphGeneration;
+    artifacts.affectedPassCount = plan.affectedPassCount;
+    artifacts.affectedSubsystemCount = plan.affectedSubsystemCount;
+
+    if (plan.affectedRequests.empty()) {
+        artifacts.precompileMilliseconds = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - begin).count();
+        return artifacts;
+    }
+
+    struct OwnedDescView {
+        std::vector<const char*> searchPaths;
+        std::vector<const char*> capabilities;
+        std::vector<SlangMacroDefine> macros;
+        SlangShaderDesc desc{};
+    };
+    auto buildView = [](const RecordedHotReloadShaderRequest& req) -> OwnedDescView {
+        OwnedDescView view;
+        view.searchPaths.reserve(req.additionalSearchPaths.size());
+        for (const std::string& path : req.additionalSearchPaths) { view.searchPaths.push_back(path.c_str()); }
+        view.capabilities.reserve(req.capabilities.size());
+        for (const std::string& cap : req.capabilities) { view.capabilities.push_back(cap.c_str()); }
+        view.macros.reserve(req.macroDefines.size());
+        for (const auto& [name, value] : req.macroDefines) {
+            view.macros.push_back({name.c_str(), value.c_str()});
+        }
+        view.desc = SlangShaderDesc{
+            .moduleName = req.moduleName.c_str(),
+            .entryPointName = req.entryPointName.c_str(),
+            .searchPath = req.searchPath.c_str(),
+            .profileName = req.profileName.empty() ? kDefaultSlangProfileName : req.profileName.c_str(),
+            .additionalSearchPaths = view.searchPaths,
+            .capabilities = view.capabilities,
+            .macroDefines = view.macros,
+            .descriptorHeapMode = req.descriptorHeapMode,
+            .descriptorHeapStrides = req.descriptorHeapStrides,
+            .optimizationLevel = req.optimizationLevel,
+            .postprocessMode = req.postprocessMode,
+        };
+        return view;
+    };
+
+    std::vector<OwnedDescView> views;
+    std::vector<SlangShaderDesc> descs;
+    views.reserve(plan.affectedRequests.size());
+    descs.reserve(plan.affectedRequests.size());
+    for (const auto& req : plan.affectedRequests) {
+        views.push_back(buildView(req));
+        descs.push_back(views.back().desc);
+    }
+
+    const size_t hardwareThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t workerCount = std::clamp<size_t>(hardwareThreads, 1, 8);
+    std::string batchLog;
+    auto batch = ShaderRegistry::instance().getWarmupShaders(descs, SlangWarmupBatchOptions{
+        .cache = SlangShaderCacheOptions{},
+        .jobs = std::min(workerCount, descs.size()),
+        .shareSessions = true,
+    }, batchLog);
+    if (!batch) {
+        log = batchLog.empty() ? "Background shader hot-reload compilation failed" : std::move(batchLog);
+        return makeError(batch.error());
+    }
+    if (batch->shaders.size() != plan.affectedRequests.size()) {
+        log = "Background shader hot-reload produced incomplete shader results";
+        return makeError(Error::Failure);
+    }
+
+    std::unordered_map<uint64_t, const std::vector<uint32_t>*> oldHashToNewSpirv;
+    artifacts.shaders.reserve(plan.affectedRequests.size() + plan.unchangedStageRequests.size());
+    for (size_t i = 0; i < plan.affectedRequests.size(); ++i) {
+        const auto& req = plan.affectedRequests[i];
+        auto [it, inserted] = artifacts.shaders.insert_or_assign(req.identityKey, std::move(batch->shaders[i]));
+        (void)inserted;
+        if (req.lastSpirvHash != 0) {
+            oldHashToNewSpirv[req.lastSpirvHash] = &it->second.spirv;
+        }
+    }
+    artifacts.recompiledShaderCount = plan.affectedRequests.size();
+
+    for (const auto& req : plan.unchangedStageRequests) {
+        const auto view = buildView(req);
+        std::string stageLog;
+        auto shader = ShaderRegistry::instance().getShader(view.desc, stageLog);
+        if (!shader) { continue; }
+        auto [it, inserted] = artifacts.shaders.insert_or_assign(req.identityKey, std::move(*shader));
+        (void)inserted;
+        if (req.lastSpirvHash != 0) {
+            oldHashToNewSpirv[req.lastSpirvHash] = &it->second.spirv;
+        }
+    }
+
+    if (!plan.affectedPipelines.empty()) {
+        auto cacheSaveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(device);
+        const size_t pipelineJobs = std::min<size_t>(workerCount, plan.affectedPipelines.size());
+        std::vector<std::unique_ptr<ComputePipeline>> compiledCompute(plan.affectedPipelines.size());
+        std::vector<std::unique_ptr<GraphicsPipeline>> compiledGraphics(plan.affectedPipelines.size());
+        std::atomic<size_t> nextIndex{0};
+        std::vector<std::jthread> workers;
+        workers.reserve(pipelineJobs);
+        for (size_t worker = 0; worker < pipelineJobs; ++worker) {
+            workers.emplace_back([&] {
+                auto& registry = ShaderRegistry::instance();
+                for (;;) {
+                    const size_t index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= plan.affectedPipelines.size()) { return; }
+                    const auto& tmpl = plan.affectedPipelines[index];
+                    auto makeStageModule = [&](uint64_t oldHash, const char* debugName) -> std::unique_ptr<ShaderModule> {
+                        if (oldHash == 0) { return {}; }
+                        const auto found = oldHashToNewSpirv.find(oldHash);
+                        if (found == oldHashToNewSpirv.end() || !found->second || found->second->empty()) { return {}; }
+                        auto mod = registry.getShaderModule(device, {.spirv = *found->second, .debugName = debugName});
+                        return mod ? std::move(*mod) : std::unique_ptr<ShaderModule>{};
+                    };
+                    if (tmpl.recipe.type == PipelineRecipeType::Compute) {
+                        auto shader = makeStageModule(tmpl.stageSpirvHashes[0], tmpl.recipe.computeShader.sourceEntryPoint.c_str());
+                        if (!shader) { continue; }
+                        const auto desc = tmpl.recipe.computeDesc(shader.get());
+                        if (auto pipe = registry.getComputePipeline(device, desc)) {
+                            compiledCompute[index] = std::move(*pipe);
+                        }
+                    } else if (tmpl.recipe.type == PipelineRecipeType::Graphics) {
+                        auto v = makeStageModule(tmpl.stageSpirvHashes[1], tmpl.recipe.vertexShader.sourceEntryPoint.c_str());
+                        auto t = makeStageModule(tmpl.stageSpirvHashes[2], tmpl.recipe.taskShader.sourceEntryPoint.c_str());
+                        auto m = makeStageModule(tmpl.stageSpirvHashes[3], tmpl.recipe.meshShader.sourceEntryPoint.c_str());
+                        auto f = makeStageModule(tmpl.stageSpirvHashes[4], tmpl.recipe.fragmentShader.sourceEntryPoint.c_str());
+                        if ((tmpl.stageSpirvHashes[1] && !v) || (tmpl.stageSpirvHashes[2] && !t) ||
+                            (tmpl.stageSpirvHashes[3] && !m) || (tmpl.stageSpirvHashes[4] && !f)) {
+                            continue;
+                        }
+                        const auto desc = tmpl.recipe.graphicsDesc(v.get(), t.get(), m.get(), f.get());
+                        if (auto pipe = registry.getGraphicsPipeline(device, desc)) {
+                            compiledGraphics[index] = std::move(*pipe);
+                        }
+                    }
+                }
+            });
+        }
+        workers.clear();
+        for (auto& pipe : compiledCompute) {
+            if (pipe) { artifacts.computePipelines.push_back(std::move(pipe)); }
+        }
+        for (auto& pipe : compiledGraphics) {
+            if (pipe) { artifacts.graphicsPipelines.push_back(std::move(pipe)); }
+        }
+        artifacts.precompiledPipelineCount = artifacts.computePipelines.size() + artifacts.graphicsPipelines.size();
+    }
+
+    artifacts.precompileMilliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    return artifacts;
+}
+
+Result<> RenderGraphExecutor::applyShaderHotReload(PreparedHotReloadArtifacts&& prepared, std::string& log)
+{
+    if (!impl_->isCompiled || impl_->device == nullptr) {
+        log = "RenderGraph was cleared before async shader hot-reload could be applied";
+        return makeError(Error::InvalidArgument);
+    }
+    if (prepared.graphGeneration != 0 && prepared.graphGeneration != impl_->compileGeneration) {
+        log = "RenderGraph was recompiled while async shader hot-reload was in flight";
+        return makeError(Error::InvalidArgument);
+    }
+    ScopedPreparedHotReloadShaders preparedScope(&prepared);
+    return reloadShaders(prepared.changedFiles, log);
+}
+
+Result<> RenderGraphExecutor::reloadShaders(std::span<const std::string> changedFiles, std::string& log)
+{
     RenderGraphLogScope reloadScope("transactional shader reload");
     log.clear();
     if (!impl_->isCompiled || impl_->device == nullptr || impl_->executionList.empty()) {
         log = "RenderGraph shader reload requires a compiled graph";
         return makeError(Error::InvalidArgument);
+    }
+
+    std::unordered_set<std::string> normalizedChanged;
+    normalizedChanged.reserve(changedFiles.size());
+    for (const std::string& path : changedFiles) {
+        if (!path.empty()) { normalizedChanged.insert(normalizeHotReloadDependencyPath(path)); }
+    }
+    const bool filterByChanges = !normalizedChanged.empty();
+
+    std::vector<bool> nodePassDirty(impl_->executionList.size(), !filterByChanges);
+    std::vector<bool> nodeSceneDirty(impl_->executionList.size(), !filterByChanges);
+    size_t dirtyPassCount = 0;
+    bool anySceneDirty = !filterByChanges;
+    if (filterByChanges) {
+        for (size_t index = 0; index < impl_->executionList.size(); ++index) {
+            const auto& node = impl_->executionList[index];
+            const bool passDirty = node.shaderDependencies && node.shaderDependencies->intersects(normalizedChanged);
+            const bool sceneDirty = node.sceneShaderDependencies && node.sceneShaderDependencies->intersects(normalizedChanged);
+            nodePassDirty[index] = passDirty || sceneDirty;
+            nodeSceneDirty[index] = sceneDirty;
+            if (nodePassDirty[index]) { ++dirtyPassCount; }
+            if (sceneDirty) { anySceneDirty = true; }
+        }
+    } else {
+        dirtyPassCount = impl_->executionList.size();
+    }
+
+    const bool subsystemsDirty = !filterByChanges ||
+        (impl_->subsystemHost != nullptr && impl_->subsystemHost->hasDirtyShaders(normalizedChanged));
+    if (filterByChanges && dirtyPassCount == 0 && !subsystemsDirty) {
+        log = "No active render passes or subsystems depend on the changed shader file(s)";
+        return {};
     }
 
     Result<> result = impl_->waitForSubmittedWork(UINT64_MAX);
@@ -4479,26 +4819,43 @@ Result<> RenderGraphExecutor::reloadShaders(std::string& log)
         .shaderReload = true,
     };
 
-    result = impl_->refreshFrameSceneBindings(nullptr, log);
-    if (!result) { return result; }
+    auto cacheSaveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(*impl_->device);
 
-    std::vector<Impl::CompiledNode> replacements;
-    replacements.reserve(impl_->executionList.size());
-    std::string reloadDetails;
-    for (const Impl::CompiledNode& compiledNode : impl_->executionList) {
+    if (anySceneDirty) {
+        result = impl_->refreshFrameSceneBindings(nullptr, log);
+        if (!result) { return result; }
+    }
+
+    struct PendingPassReload {
+        size_t nodeIndex = 0;
+        Impl::CompiledNode replacement;
+        RenderGraphCompileContext context;
+        Result<> result;
+        std::string passLog;
+    };
+    std::vector<PendingPassReload> pendingReloads;
+    pendingReloads.reserve(dirtyPassCount);
+    for (size_t index = 0; index < impl_->executionList.size(); ++index) {
+        if (!nodePassDirty[index]) { continue; }
+        const Impl::CompiledNode& compiledNode = impl_->executionList[index];
         std::unique_ptr<RenderGraphPass> pass = createRenderGraphPass(compiledNode.type);
         if (pass == nullptr) {
             log = "Shader reload could not recreate pass '" + compiledNode.name +
                 "' of type '" + compiledNode.type + "'";
             return makeError(Error::InvalidArgument);
         }
+        auto nextPassDeps = std::make_shared<ShaderHotReloadDependencyTracker>();
+        auto nextSceneDeps = nodeSceneDirty[index]
+            ? std::make_shared<ShaderHotReloadDependencyTracker>()
+            : compiledNode.sceneShaderDependencies;
         auto preparedScene = compiledNode.preparedScene;
-        if (preparedScene && preparedScene->geometry) {
+        if (nodeSceneDirty[index] && preparedScene && preparedScene->geometry) {
             // Reload internal traversal/streaming shaders transactionally as well.
             // A failed replacement must leave the active session and its heap intact.
             preparedScene = std::make_shared<PreparedSceneResources>(*preparedScene);
             preparedScene->state.reset();
             preparedScene->geometry.reset();
+            ScopedShaderDependencyCapture sceneCapture(nextSceneDeps.get());
             result = impl_->streamerSubsystem()->prepareScene(compiledNode.sceneRequirements,
                 compiledNode.effectiveProperties, compiledNode.sceneBinding.source,
                 preparedScene, log, compileContext.debugReadback);
@@ -4507,7 +4864,10 @@ Result<> RenderGraphExecutor::reloadShaders(std::string& log)
         const auto nodeContext = impl_->contextForScene(compileContext, compiledNode.sceneBinding, preparedScene);
         pass->setProperties(compiledNode.effectiveProperties);
         std::string prepareLog;
-        result = pass->prepare(nodeContext, prepareLog);
+        {
+            ScopedShaderDependencyCapture passCapture(nextPassDeps.get());
+            result = pass->prepare(nodeContext, prepareLog);
+        }
         if (!result) {
             log = "Shader reload could not prepare pass '" + compiledNode.name + "' (" +
                 compiledNode.type + ")";
@@ -4535,65 +4895,113 @@ Result<> RenderGraphExecutor::reloadShaders(std::string& log)
             return makeError(Error::InvalidArgument);
         }
 
-        std::string passLog;
-        {
-            RenderGraphLogScope scope(
-                "reload shaders for pass '" + compiledNode.name + "' (" +
-                compiledNode.type + ")");
-            result = pass->compile(nodeContext, passLog);
-        }
-        if (!result) {
-            log = "Shader reload failed for pass '" + compiledNode.name + "' (" +
-                compiledNode.type + ")";
-            if (!passLog.empty()) {
-                log += ": " + passLog;
-            }
-            return result;
-        }
-        if (!passLog.empty()) {
-            if (!reloadDetails.empty()) {
-                reloadDetails += '\n';
-            }
-            reloadDetails += compiledNode.name + ": " + passLog;
-        }
-        pass->setProperties(compiledNode.effectiveProperties);
-        replacements.push_back(Impl::CompiledNode{
-            .id = compiledNode.id,
-            .name = compiledNode.name,
-            .type = compiledNode.type,
-            .kind = kind,
-            .queueType = queueType,
-            .staticProperties = compiledNode.staticProperties,
-            .runtimeProperties = compiledNode.runtimeProperties,
-            .effectiveProperties = compiledNode.effectiveProperties,
-            .pass = std::move(pass),
-            .reflection = std::move(reflection),
-            .sceneDependency = compiledNode.sceneDependency,
-            .preparedScene = std::move(preparedScene),
-            .sceneRequirements = compiledNode.sceneRequirements,
-            .sceneBinding = compiledNode.sceneBinding,
-            .executionWidth = compiledNode.executionWidth,
-            .executionHeight = compiledNode.executionHeight,
+        pendingReloads.push_back(PendingPassReload{
+            .nodeIndex = index,
+            .replacement = Impl::CompiledNode{
+                .id = compiledNode.id,
+                .name = compiledNode.name,
+                .type = compiledNode.type,
+                .kind = kind,
+                .queueType = queueType,
+                .staticProperties = compiledNode.staticProperties,
+                .runtimeProperties = compiledNode.runtimeProperties,
+                .effectiveProperties = compiledNode.effectiveProperties,
+                .sceneProperties = compiledNode.sceneProperties,
+                .pass = std::move(pass),
+                .reflection = std::move(reflection),
+                .sceneDependency = compiledNode.sceneDependency,
+                .preparedScene = std::move(preparedScene),
+                .sceneRequirements = compiledNode.sceneRequirements,
+                .sceneBinding = compiledNode.sceneBinding,
+                .executionWidth = compiledNode.executionWidth,
+                .executionHeight = compiledNode.executionHeight,
+                .shaderDependencies = std::move(nextPassDeps),
+                .sceneShaderDependencies = std::move(nextSceneDeps),
+            },
+            .context = nodeContext,
         });
     }
 
-    std::string subsystemLog;
-    result = impl_->subsystemHost->reloadShaders(subsystemLog);
-    if (!result) {
-        log = subsystemLog.empty()
-            ? "Render subsystem shader reload failed"
-            : std::move(subsystemLog);
-        return result;
+    const auto* activePreparedShaders = ScopedPreparedHotReloadShaders::current();
+    const auto compilePending = [activePreparedShaders](PendingPassReload& work) {
+        RenderGraphLogScope scope(
+            "reload shaders for pass '" + work.replacement.name + "' (" +
+            work.replacement.type + ")");
+        ScopedPreparedHotReloadShaders preparedScope(activePreparedShaders);
+        ScopedShaderDependencyCapture passCapture(work.replacement.shaderDependencies.get());
+        work.result = work.replacement.pass->compile(work.context, work.passLog);
+    };
+
+    const auto taskSystem = task::detail::tryAcquireTaskSystem();
+    const bool parallelReload = taskSystem != nullptr &&
+        !task::isInsideTaskCallback() &&
+        pendingReloads.size() > 1;
+    if (parallelReload) {
+        task::TaskGraph reloadGraph("RenderGraph reload shaders");
+        for (auto& work : pendingReloads) {
+            reloadGraph.addTask({
+                .name = "Reload " + work.replacement.name,
+                .category = "Render compilation",
+            }, [&work, &compilePending] { compilePending(work); });
+        }
+        auto run = taskSystem->submit(std::move(reloadGraph));
+        if (run) {
+            auto joined = run->wait();
+            if (!joined || joined->status != task::TaskGraphStatus::Succeeded) {
+                for (auto& work : pendingReloads) {
+                    if (work.result) {
+                        work.result = makeError(Error::Failure);
+                        if (work.passLog.empty()) {
+                            work.passLog = "task graph execution failed or was interrupted";
+                        }
+                    }
+                }
+            }
+        } else {
+            for (auto& work : pendingReloads) { compilePending(work); }
+        }
+    } else {
+        for (auto& work : pendingReloads) { compilePending(work); }
     }
 
-    impl_->executionList = std::move(replacements);
+    std::string reloadDetails;
+    for (auto& work : pendingReloads) {
+        if (!work.result) {
+            log = "Shader reload failed for pass '" + work.replacement.name + "' (" +
+                work.replacement.type + ")";
+            if (!work.passLog.empty()) {
+                log += ": " + work.passLog;
+            }
+            return work.result;
+        }
+        if (!work.passLog.empty()) {
+            if (!reloadDetails.empty()) { reloadDetails += '\n'; }
+            reloadDetails += work.replacement.name + ": " + work.passLog;
+        }
+        work.replacement.pass->setProperties(work.replacement.effectiveProperties);
+    }
+
+    std::string subsystemLog;
+    if (subsystemsDirty && impl_->subsystemHost != nullptr) {
+        result = impl_->subsystemHost->reloadShaders(changedFiles, subsystemLog);
+        if (!result) {
+            log = subsystemLog.empty()
+                ? "Render subsystem shader reload failed"
+                : std::move(subsystemLog);
+            return result;
+        }
+    }
+
+    for (auto& work : pendingReloads) {
+        impl_->executionList[work.nodeIndex] = std::move(work.replacement);
+    }
     if (impl_->debugReadback) {
         impl_->debugGraph["generation"] = ++impl_->debugGeneration;
         for (auto& resource : impl_->debugGraph["resources"]) { resource["allocation"] = impl_->debugGeneration; }
         if (impl_->debugObserver) { impl_->debugObserver->compiled(impl_->debugGraph); }
     }
-    log = "Reloaded shaders for " + std::to_string(impl_->executionList.size()) +
-        " render pass(es)";
+    log = "Reloaded shaders for " + std::to_string(pendingReloads.size()) +
+        "/" + std::to_string(impl_->executionList.size()) + " render pass(es)";
     if (!subsystemLog.empty()) {
         log += '\n';
         log += subsystemLog;

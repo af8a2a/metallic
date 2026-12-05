@@ -144,16 +144,40 @@ inline int32_t singleGuideCacheQuerySpecializationValue(SceneShaderProgram progr
         std::string_view(extraDefines[0].value) == "1" && single(extraDefines[1]) ? 1 : -1;
 }
 
+inline bool isDeferredLumenDefine(const SlangMacroDefine& define)
+{
+    if (!define.name || !define.value || std::string_view(define.value) != "1") { return false; }
+    const std::string_view name(define.name);
+    return name == "METALLIC_DEFERRED_LUMEN_RECEIVERS" ||
+        name == "METALLIC_DEFERRED_RETAIN_ENVIRONMENT_DIFFUSE" ||
+        name == "METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION" ||
+        name == "METALLIC_DEFERRED_LUMEN_SPECULAR" ||
+        name == "METALLIC_DEFERRED_LUMEN_AO_ALBEDO";
+}
+
 // Return zero for every shape outside the closed built-in class family.
+// Lumen receiver export macros stay orthogonal to material class specialization
+// so classes 1..4 still share one compiled SPIR-V module under Lumen.
 inline uint32_t deferredSpecializedMaterialClass(SceneShaderProgram program, const SceneShaderOptions& options,
     std::span<const SlangMacroDefine> extraDefines)
 {
     if (program != SceneShaderProgram::DeferredBinned || options.customMaterials ||
-        sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg || extraDefines.size() != 1 ||
-        std::string_view(extraDefines[0].name) != "MATERIAL_CLASS") { return 0; }
-    const std::string_view value(extraDefines[0].value);
-    return value.size() == 1 && value[0] >= '1' && value[0] <= '4'
-        ? static_cast<uint32_t>(value[0] - '0') : 0;
+        sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg) { return 0; }
+    uint32_t materialClass = 0;
+    uint32_t classCount = 0;
+    for (const auto& define : extraDefines) {
+        if (!define.name || !define.value) { return 0; }
+        const std::string_view name(define.name);
+        if (name == "MATERIAL_CLASS") {
+            const std::string_view value(define.value);
+            if (value.size() != 1 || value[0] < '1' || value[0] > '4') { return 0; }
+            materialClass = static_cast<uint32_t>(value[0] - '0');
+            ++classCount;
+        } else if (!isDeferredLumenDefine(define)) {
+            return 0;
+        }
+    }
+    return classCount == 1 ? materialClass : 0;
 }
 
 // -1 keeps the original static request; 0/1 select the closed native precision policy.
@@ -161,7 +185,8 @@ inline int32_t deferredPrecisionSpecializationValue(SceneShaderProgram program, 
     std::span<const SlangMacroDefine> extraDefines)
 {
     if (options.customMaterials || sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg) { return -1; }
-    if ((program == SceneShaderProgram::Deferred && extraDefines.empty()) ||
+    const bool onlyLumenDefines = std::all_of(extraDefines.begin(), extraDefines.end(), isDeferredLumenDefine);
+    if ((program == SceneShaderProgram::Deferred && onlyLumenDefines) ||
         deferredSpecializedMaterialClass(program, options, extraDefines) != 0u) {
         return options.deferredFloat16 ? 1 : 0;
     }
@@ -361,6 +386,11 @@ inline ShaderRequest makeSceneShaderRequest(SceneShaderProgram program, const Sc
         request.defines.emplace_back("METALLIC_STANDARD_PT_GUIDE_SPECIALIZATION", "1");
     } else if (specializedClass) {
         request.defines.emplace_back("METALLIC_DEFERRED_CLASS_SPECIALIZATION", "1");
+        for (const auto& define : extraDefines) {
+            if (isDeferredLumenDefine(define)) {
+                request.defines.emplace_back(define.name, define.value);
+            }
+        }
     } else {
         for (const auto& define : extraDefines) { request.defines.emplace_back(define.name, define.value); }
     }
@@ -551,6 +581,41 @@ struct VirtualShadowMapShaderOptions {
     std::string coverageInclude;
 };
 
+inline const char* virtualShadowMapStageModule(std::string_view entry)
+{
+    if (entry == "vsmDepthFragmentMain") {
+        return "Features/VirtualShadowMaps/VsmDepthFragment";
+    }
+    if (entry == "vsmMarkMain" || entry == "vsmMarkViewMain") {
+        return "Features/VirtualShadowMaps/VsmMark";
+    }
+    if (entry == "vsmProjectMain" || entry == "vsmProjectOnePassMain") {
+        return "Features/VirtualShadowMaps/VsmProject";
+    }
+    if (entry == "vsmResetMain" || entry == "vsmAllocateMain" || entry == "vsmCountMain" ||
+        entry == "vsmAdmitMain" || entry == "vsmPhysicalMain" || entry == "vsmAssignMain" ||
+        entry == "vsmProjectChangedBoundsMain" || entry == "vsmSharedPoolPrepareMain" ||
+        entry == "vsmSharedPoolPhysicalMain" || entry == "vsmSharedPoolPublishMain" ||
+        entry == "vsmBatchPrepareMain") {
+        return "Features/VirtualShadowMaps/VsmPageAlloc";
+    }
+    if (entry == "vsmClearMeshMain" || entry == "vsmClearFragmentMain" || entry == "vsmRasterMeshMain" ||
+        entry == "vsmRasterPackedMeshMain" || entry == "vsmRasterWindowMeshMain" ||
+        entry == "vsmHybridClearMain" || entry == "vsmHybridRasterMain" || entry == "vsmRetestRasterHZBMain") {
+        return "Features/VirtualShadowMaps/VsmRaster";
+    }
+    if (entry == "vsmBuildMain" || entry == "vsmCompactMain" || entry == "vsmFinalizeMain" ||
+        entry == "vsmPropagateMappingMain" || entry == "vsmBuildPageHierarchyMain" ||
+        entry == "vsmLODSelectMain" || entry == "vsmBuildStaticPageHZBMain" ||
+        entry == "vsmCullDynamicClustersHZBMain" || entry == "vsmBuildCoarseWorkMain" ||
+        entry == "vsmBuildRasterHZBMain" || entry == "vsmPrepareHierarchyHZBMain" ||
+        entry == "vsmResetHierarchyPostMain" || entry == "vsmRetestHierarchyHZBMain" ||
+        entry == "vsmFinalizeHierarchyPostMain") {
+        return "Features/VirtualShadowMaps/VsmBuild";
+    }
+    return "Features/VirtualShadowMaps/VirtualShadowMaps";
+}
+
 inline std::vector<ShaderRequest> makeVirtualShadowMapRequests(const VirtualShadowMapShaderOptions& options)
 {
     const char* entries[]{"vsmResetMain", "vsmMarkMain", "vsmAllocateMain", "vsmBuildMain", "vsmFinalizeMain", "vsmProjectMain",
@@ -559,20 +624,11 @@ inline std::vector<ShaderRequest> makeVirtualShadowMapRequests(const VirtualShad
         "vsmBuildPageHierarchyMain", "vsmBuildStaticPageHZBMain", "vsmCullDynamicClustersHZBMain", "vsmProjectChangedBoundsMain",
         options.pageWindowRaster ? "vsmRasterWindowMeshMain" : "vsmRasterPackedMeshMain", "vsmLODSelectMain"};
 
-    const std::vector<std::string> capabilities{"spvMeshShadingEXT"};
-    std::vector<std::string> searchPaths;
+    const std::vector<std::string> meshCapabilities{"spvMeshShadingEXT"};
+    std::vector<std::string> coverageSearchPaths;
     if (!options.coverageInclude.empty()) {
-        searchPaths.push_back(options.coverageInclude);
+        coverageSearchPaths.push_back(options.coverageInclude);
     }
-
-    const std::vector<std::pair<std::string, std::string>> baseMacros{
-        {"METALLIC_CUSTOM_COVERAGE", "0"},
-        {"VSM_GPU_LOD", options.gpuLOD ? "1" : "0"},
-        {"VSM_WORKLOAD_DIAGNOSTICS", "0"},
-        {"VSM_OPTIMIZE_PROJECTION_STATISTICS", "0"},
-        {"VSM_LOCAL_MARK", options.directional ? "0" : "1"},
-        {"VSM_RECEIVER_MASK", options.receiverMask ? "1" : "0"},
-        {"VSM_CLUSTER_PAGE_BITSET", "1"}};
 
     const uint32_t markCacheLevels = options.directional ? options.clipmapCount : 12u;
     const int markPageShift = options.directional ? std::countr_zero(options.pageSize) : -1;
@@ -590,7 +646,25 @@ inline std::vector<ShaderRequest> makeVirtualShadowMapRequests(const VirtualShad
 
         const bool buildEntry = index == 3 || index == 14;
         const bool compactEntry = index == 0 || buildEntry;
-        std::vector<std::pair<std::string, std::string>> entryMacros = baseMacros;
+        const bool depthFragmentEntry = index == 7;
+        const bool meshEntry = index == 6 || index == 8 || index == 20;
+        const bool usesGpuLod = index == 0 || index == 3 || index == 6 || index == 14 || index == 18 || index == 20 || index == 21;
+        const bool usesWorkloadDiag = index != 7 && index != 9 && index != 17 && index != 19 && index != 21;
+        const bool usesReceiverMask = index == 0 || index == 1 || index == 2 || index == 3 || index == 4 ||
+            (index >= 10 && index <= 14) || index == 16;
+        const bool usesClusterBitset = index == 0 || index == 2 || (index >= 10 && index <= 13);
+
+        std::vector<std::pair<std::string, std::string>> entryMacros;
+        if (depthFragmentEntry) {
+            entryMacros.emplace_back("METALLIC_CUSTOM_COVERAGE", "0");
+        } else {
+            if (usesGpuLod) { entryMacros.emplace_back("VSM_GPU_LOD", options.gpuLOD ? "1" : "0"); }
+            if (usesWorkloadDiag) { entryMacros.emplace_back("VSM_WORKLOAD_DIAGNOSTICS", "0"); }
+            if (index == 5) { entryMacros.emplace_back("VSM_OPTIMIZE_PROJECTION_STATISTICS", "0"); }
+            if (index == 1) { entryMacros.emplace_back("VSM_LOCAL_MARK", options.directional ? "0" : "1"); }
+            if (usesReceiverMask) { entryMacros.emplace_back("VSM_RECEIVER_MASK", options.receiverMask ? "1" : "0"); }
+            if (usesClusterBitset) { entryMacros.emplace_back("VSM_CLUSTER_PAGE_BITSET", "1"); }
+        }
 
         if (options.staticPageHZB && (index == 0 || buildEntry || index == 4 || index == 17 || index == 18 || index == 19)) {
             entryMacros.emplace_back("VSM_STATIC_PAGE_HZB", "1");
@@ -621,11 +695,11 @@ inline std::vector<ShaderRequest> makeVirtualShadowMapRequests(const VirtualShad
         if (compactEntry) { entryMacros.emplace_back("VSM_COMPACT_BUILD", options.compactBuild ? "1" : "0"); }
 
         requests.push_back({
-            .module = "Features/VirtualShadowMaps/VirtualShadowMaps",
+            .module = virtualShadowMapStageModule(entries[index]),
             .entry = entries[index],
-            .capabilities = capabilities,
+            .capabilities = meshEntry ? meshCapabilities : std::vector<std::string>{},
             .defines = std::move(entryMacros),
-            .searchPaths = searchPaths,
+            .searchPaths = depthFragmentEntry ? coverageSearchPaths : std::vector<std::string>{},
         });
     }
     return requests;

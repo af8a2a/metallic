@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 
+#define CLOUD_VIEW_PUBLIC
 namespace metallic::render {
 using CloudViewFloat2 = std::array<float, 2>;
 using CloudViewFloat4 = std::array<float, 4>;
@@ -25,6 +26,7 @@ using CloudViewVoxelIn = ShaderSampledImage;
 using CloudViewVoxelOut = ShaderStorageImage;
 using CloudViewSampler = GPUSamplerHandle;
 #else
+#define CLOUD_VIEW_PUBLIC public
 import ShaderCore;
 import AtmosphereTypes;
 using Metallic;
@@ -48,49 +50,49 @@ typealias CloudViewVoxelOut = ResourceHandle<RWTexture3D<float2>>;
 typealias CloudViewSampler = SamplerHandle;
 #endif
 
-struct VolumetricCloudViewParams {
-    ViewCameraConstants camera;
-    CloudViewFloat2 jitter;
-    CloudViewColorIn sceneColor;
-    CloudViewScalarIn depth;
-    CloudViewAtmosphere atmosphereParameters;
-    CloudViewColorIn transmittanceLut, multiScatteringLut;
-    CloudViewBuffer aerialPerspective, worldShadowFaces;
-    CloudViewUInt shadowMask;
-    CloudViewScalarIn blueNoise;
-    CloudViewColorOut color, scattering;
-    CloudViewScalarOut transmittance, cloudDepth;
-    CloudViewUInt skyVisible;
-    ViewCameraConstants previousCamera;
-    CloudViewUInt2 tracingPixelOffset;
-    CloudViewUInt noiseFrameIndex;
-    float invDistanceToSampleCountMax; // Reciprocal metres.
-    CloudViewColorIn currentFar, currentNear, currentDepth;
-    CloudViewColorIn previousFar, previousNear, previousDepth;
-    CloudViewColorOut writeFar, writeNear, writeDepth;
-    CloudViewDepthPairIn currentRepresentativeDepth, previousRepresentativeDepth;
-    CloudViewDepthPairOut writeRepresentativeDepth;
-    CloudViewUInt viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
-    CloudViewCountIn previousStaticSampleCount;
-    CloudViewCountOut writeStaticSampleCount;
-    CloudViewUInt staticSamplePhase;
-    CloudViewUInt skySpatialFilter;
-    CloudViewUInt historyDivisor, traceStorageStride;
-    CloudViewFloat4 farShadowGridMinKm, farShadowGridInvExtentKm;
-    CloudViewVoxelIn farShadowCache;
-    CloudViewSampler farShadowSampler;
-    CloudViewUInt voxelTraceMode;
-    CloudViewUInt staticSampleCount;
+CLOUD_VIEW_PUBLIC struct VolumetricCloudViewParams {
+    CLOUD_VIEW_PUBLIC ViewCameraConstants camera;
+    CLOUD_VIEW_PUBLIC CloudViewFloat2 jitter;
+    CLOUD_VIEW_PUBLIC CloudViewColorIn sceneColor;
+    CLOUD_VIEW_PUBLIC CloudViewScalarIn depth;
+    CLOUD_VIEW_PUBLIC CloudViewAtmosphere atmosphereParameters;
+    CLOUD_VIEW_PUBLIC CloudViewColorIn transmittanceLut, multiScatteringLut;
+    CLOUD_VIEW_PUBLIC CloudViewBuffer aerialPerspective, worldShadowFaces;
+    CLOUD_VIEW_PUBLIC CloudViewUInt shadowMask;
+    CLOUD_VIEW_PUBLIC CloudViewScalarIn blueNoise;
+    CLOUD_VIEW_PUBLIC CloudViewColorOut color, scattering;
+    CLOUD_VIEW_PUBLIC CloudViewScalarOut transmittance, cloudDepth;
+    CLOUD_VIEW_PUBLIC CloudViewUInt skyVisible;
+    CLOUD_VIEW_PUBLIC ViewCameraConstants previousCamera;
+    CLOUD_VIEW_PUBLIC CloudViewUInt2 tracingPixelOffset;
+    CLOUD_VIEW_PUBLIC CloudViewUInt noiseFrameIndex;
+    CLOUD_VIEW_PUBLIC float invDistanceToSampleCountMax; // Reciprocal metres.
+    CLOUD_VIEW_PUBLIC CloudViewColorIn currentFar, currentNear, currentDepth;
+    CLOUD_VIEW_PUBLIC CloudViewColorIn previousFar, previousNear, previousDepth;
+    CLOUD_VIEW_PUBLIC CloudViewColorOut writeFar, writeNear, writeDepth;
+    CLOUD_VIEW_PUBLIC CloudViewDepthPairIn currentRepresentativeDepth, previousRepresentativeDepth;
+    CLOUD_VIEW_PUBLIC CloudViewDepthPairOut writeRepresentativeDepth;
+    CLOUD_VIEW_PUBLIC CloudViewUInt viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
+    CLOUD_VIEW_PUBLIC CloudViewCountIn previousStaticSampleCount;
+    CLOUD_VIEW_PUBLIC CloudViewCountOut writeStaticSampleCount;
+    CLOUD_VIEW_PUBLIC CloudViewUInt staticSamplePhase;
+    CLOUD_VIEW_PUBLIC CloudViewUInt skySpatialFilter;
+    CLOUD_VIEW_PUBLIC CloudViewUInt historyDivisor, traceStorageStride;
+    CLOUD_VIEW_PUBLIC CloudViewFloat4 farShadowGridMinKm, farShadowGridInvExtentKm;
+    CLOUD_VIEW_PUBLIC CloudViewVoxelIn farShadowCache;
+    CLOUD_VIEW_PUBLIC CloudViewSampler farShadowSampler;
+    CLOUD_VIEW_PUBLIC CloudViewUInt voxelTraceMode;
+    CLOUD_VIEW_PUBLIC CloudViewUInt staticSampleCount;
 };
 
-struct VolumetricCloudFarShadowParams {
-    CloudViewFloat4 observerPlanetBottom, observerWorldTop;
-    CloudViewFloat4 cloudAdvection, cloudDetailSampling;
-    CloudViewFloat4 farShadowGridMinKm, farShadowGridInvExtentKm;
-    CloudViewAtmosphere atmosphereParameters;
-    CloudViewVoxelOut writeFarShadowCache;
-    CloudViewUInt shadowViewRaySampleMaxCount;
-    CloudViewUInt phase, phaseCount;
+CLOUD_VIEW_PUBLIC struct VolumetricCloudFarShadowParams {
+    CLOUD_VIEW_PUBLIC CloudViewFloat4 observerPlanetBottom, observerWorldTop;
+    CLOUD_VIEW_PUBLIC CloudViewFloat4 cloudAdvection, cloudDetailSampling;
+    CLOUD_VIEW_PUBLIC CloudViewFloat4 farShadowGridMinKm, farShadowGridInvExtentKm;
+    CLOUD_VIEW_PUBLIC CloudViewAtmosphere atmosphereParameters;
+    CLOUD_VIEW_PUBLIC CloudViewVoxelOut writeFarShadowCache;
+    CLOUD_VIEW_PUBLIC CloudViewUInt shadowViewRaySampleMaxCount;
+    CLOUD_VIEW_PUBLIC CloudViewUInt phase, phaseCount;
 };
 
 #ifdef __cplusplus
@@ -124,9 +126,10 @@ static_assert(offsetof(VolumetricCloudFarShadowParams, atmosphereParameters) == 
 static_assert(offsetof(VolumetricCloudFarShadowParams, phaseCount) == 112);
 static_assert(sizeof(VolumetricCloudFarShadowParams) == 116);
 #else
-static const uint kCloudStaticBaseStrata = 4u;
-static const uint kCloudFarShadowWidth = 256u, kCloudFarShadowHeight = 32u;
-static const float kCloudSplitDistanceMeters = 500.0f;
-static const uint kVoxelCloudTraceFixed = 0u, kVoxelCloudTraceSkipEmpty = 1u, kVoxelCloudTraceAdaptive = 2u;
+public static const uint kCloudStaticBaseStrata = 4u;
+public static const uint kCloudFarShadowWidth = 256u, kCloudFarShadowHeight = 32u;
+public static const float kCloudSplitDistanceMeters = 500.0f;
+public static const uint kVoxelCloudTraceFixed = 0u, kVoxelCloudTraceSkipEmpty = 1u, kVoxelCloudTraceAdaptive = 2u;
 #endif
+#undef CLOUD_VIEW_PUBLIC
 } // namespace metallic::render (C++) / Metallic (Slang)

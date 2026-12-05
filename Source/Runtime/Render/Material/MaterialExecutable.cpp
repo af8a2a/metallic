@@ -82,12 +82,21 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
     bool validPacket = layout.resourceParameterSize == sizeof(SceneResourceParameters);
     if (layout.resourceParameterSize == sizeof(SceneRealtimeResourceParameters) &&
         source.moduleName && source.entryPointName) {
-        // Deferred retains the trusted Scene prefix. Its LTC tail uses the checked getter.
+        // Deferred shading and its split sky/aerial/debug stages share the
+        // SceneRealtimeResourceParameters packet and retain its trusted Scene prefix.
+        const std::string_view mod(source.moduleName);
+        const std::string_view entry(source.entryPointName);
         for (const auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {
             const auto identity = sceneShaderIdentity(program);
-            validPacket |= std::string_view(source.moduleName) == identity.module &&
-                std::string_view(source.entryPointName) == identity.entry;
+            validPacket |= mod == identity.module && entry == identity.entry;
         }
+        validPacket |=
+            (mod == "Features/VisibilityBuffer/VisibilityBufferSky" &&
+                (entry == "visibilityBufferSkyBinnedMain" || entry == "visibilityBufferSkyMain")) ||
+            (mod == "Features/VisibilityBuffer/VisibilityBufferAerialComposite" &&
+                entry == "visibilityBufferAerialCompositeMain") ||
+            (mod == "Features/VisibilityBuffer/VisibilityBufferDebug" &&
+                entry == "visibilityBufferDebugMain");
     }
     if (value != std::to_string(sizeof(SceneResourceParameters)) ||
         !validPacket ||

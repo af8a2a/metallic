@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 #ifndef VSM_SHARED_PHYSICAL_POOL
 #define VSM_SHARED_PHYSICAL_POOL 0
@@ -129,4 +128,27 @@ void vsmBuildStaticPageHZBMain(uint3 group : SV_GroupID, uint lane : SV_GroupInd
             hzb[start + vsmStaticHZBLevelOffset(axis) + cell] = furthest;
         }
     }
+}
+
+bool vsmStaticPageHidesBounds(ShadowPush push, ShadowProjection projection, uint2 page,
+    uint physicalPage, float3 minimum, float3 maximum)
+{
+    // Match fine Raster's canonical page translation, including after clipmap scroll.
+    float axis = float(projection.page.y);
+    float halfPage = 1.0 / axis;
+    if (projection.page.w == 0u) {
+        float2 center = projection.originNear.xy + float2(page) + 0.5 - 0.5 * axis;
+        projection.rowX.w = -center.x * (2.0 * halfPage);
+        projection.rowY.w = -center.y * (2.0 * halfPage);
+    }
+    float2 x = vsmHZBProjectedRange(minimum, maximum, projection.rowX);
+    float2 y = vsmHZBProjectedRange(minimum, maximum, projection.rowY);
+    float closestDepth = vsmHZBProjectedRange(minimum, maximum, projection.rowZ).y;
+    float scale = float(push.pageSize) / (2.0 * halfPage);
+    float2 lo = (float2(x.x, y.x) + halfPage) * scale - 1.0;
+    float2 hi = (float2(x.y, y.y) + halfPage) * scale + 1.0;
+    if (!all(isfinite(lo)) || !all(isfinite(hi)) || !isfinite(closestDepth)) { return false; }
+    float last = float(push.pageSize - 1u);
+    return vsmStaticHZBOccludes(push, physicalPage, uint2(clamp(lo, 0.0, last)),
+        uint2(clamp(hi, 0.0, last)), closestDepth);
 }

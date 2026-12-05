@@ -29,6 +29,9 @@ constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070002ull;
 constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080001ull;
 constexpr char kShaderModule[] = "Features/DistanceField/LumenReflection";
 constexpr char kScheduleModule[] = "Features/DistanceField/LumenReflectionSchedule";
+constexpr char kTemporalModule[] = "Features/DistanceField/LumenReflectionTemporal";
+constexpr char kBilateralModule[] = "Features/DistanceField/LumenReflectionBilateral";
+constexpr char kCompositeModule[] = "Features/DistanceField/LumenReflectionComposite";
 constexpr SlangMacroDefine kDownsample2X{"METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X", "1"};
 constexpr std::array kHistoryNames{"lighting", "depth", "age"};
 constexpr std::array kHistoryFormats{Format::RGBA16Sfloat, Format::R32Sfloat, Format::R8Unorm};
@@ -153,7 +156,7 @@ Result<> compileComposite(Device& device, bool roughSpecular, ComputeKernel& ker
     std::vector<SlangMacroDefine> defines;
     if (roughSpecular) { defines.push_back({"METALLIC_LUMEN_REFLECTION_ROUGH_SPECULAR", "1"}); }
     return ShaderRegistry::instance().getComputeKernel(device,
-        {.moduleName = kShaderModule, .entryPointName = "lumenReflectionCompositeMain",
+        {.moduleName = kCompositeModule, .entryPointName = "lumenReflectionCompositeMain",
             .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = defines},
         {.parameters = parameterAbi<LumenReflectionCompositeParams>(kLumenReflectionCompositeABI), .debugName = "LumenReflectionComposite"},
         kernel, log);
@@ -527,13 +530,13 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     }
     const auto temporalDefines = halfResolution() ? std::span(&kDownsample2X, 1u) : std::span<const SlangMacroDefine>{};
     auto result = registry.getComputeKernel(*device_,
-        {.moduleName = kShaderModule, .entryPointName = "lumenReflectionTemporalMain",
+        {.moduleName = kTemporalModule, .entryPointName = "lumenReflectionTemporalMain",
             .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = temporalDefines},
         {.parameters = parameterAbi<LumenReflectionTemporalParams>(kLumenReflectionTemporalABI),
             .debugName = "LumenReflectionTemporal"}, temporal_, log);
     if (!result) { return result; }
     result = registry.getComputeKernel(*device_,
-        {.moduleName = kShaderModule, .entryPointName = "lumenReflectionBilateralMain",
+        {.moduleName = kBilateralModule, .entryPointName = "lumenReflectionBilateralMain",
             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
         {.parameters = parameterAbi<LumenReflectionBilateralParams>(kLumenReflectionBilateralABI),
             .debugName = "LumenReflectionBilateral"}, bilateral_, log);

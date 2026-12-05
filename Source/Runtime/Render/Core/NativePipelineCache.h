@@ -27,6 +27,7 @@ struct NativePipelineKey {
     NativePipelineType type;
     uint64_t psoHash;
     std::vector<ShaderSpecializationConstant> specializationConstants;
+    ComputePipelineBackend computeBackend = ComputePipelineBackend::Pipeline;
     bool operator==(const NativePipelineKey&) const = default;
 };
 
@@ -40,7 +41,7 @@ struct NativePipelineAcquisition {
 // all external handles obey the ordinary RHI Device lifetime contract.
 class NativePipelineCache {
 public:
-    explicit NativePipelineCache(size_t strongCapacity = 128);
+    explicit NativePipelineCache(size_t strongCapacity = 512);
     ~NativePipelineCache();
     NativePipelineCache(const NativePipelineCache&) = delete;
     NativePipelineCache& operator=(const NativePipelineCache&) = delete;

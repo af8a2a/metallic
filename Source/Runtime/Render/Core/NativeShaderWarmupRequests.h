@@ -48,8 +48,10 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
     if (matches("Features/Environment/EnvironmentLightingPrecompute", {"environmentLightingPrecomputeMain"})) {
         return static_cast<uint32_t>(sizeof(EnvironmentLightingPrecomputeParams));
     }
-    if (matches("Features/Environment/VolumetricCloudView", {"volumetricCloudViewMain", "clearCloudViewMain",
-        "cloudTraceTemporalMain", "cloudReconstructMain", "cloudComposeMain"})) { return static_cast<uint32_t>(sizeof(GPUBufferSpan)); }
+    if (matches("Features/Environment/VolumetricCloudView", {"volumetricCloudViewMain", "cloudTraceTemporalMain"}) ||
+        matches("Features/Environment/VolumetricCloudComposite", {"clearCloudViewMain", "cloudReconstructMain", "cloudComposeMain"})) {
+        return static_cast<uint32_t>(sizeof(GPUBufferSpan));
+    }
     if (matches("Features/Environment/Transmittance", {"transmittanceMain"}) ||
         matches("Features/Environment/MultiScattering", {"multiScatteringMain"}) ||
         matches("Features/Environment/SkyView", {"skyViewMain", "shadowedSkyViewMain"}) ||
@@ -131,7 +133,20 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
             "vsmResetMain", "vsmMarkMain", "vsmAllocateMain", "vsmBuildMain", "vsmFinalizeMain", "vsmProjectMain",
             "vsmCountMain", "vsmAdmitMain", "vsmPhysicalMain", "vsmAssignMain", "vsmCompactMain", "vsmPropagateMappingMain",
             "vsmBuildPageHierarchyMain", "vsmBuildStaticPageHZBMain", "vsmCullDynamicClustersHZBMain", "vsmProjectChangedBoundsMain",
-            "vsmLODSelectMain"})) {
+            "vsmLODSelectMain"}) ||
+        matches("Features/VirtualShadowMaps/VsmMark", {"vsmMarkMain", "vsmMarkViewMain"}) ||
+        matches("Features/VirtualShadowMaps/VsmProject", {"vsmProjectMain", "vsmProjectOnePassMain"}) ||
+        matches("Features/VirtualShadowMaps/VsmPageAlloc", {
+            "vsmResetMain", "vsmAllocateMain", "vsmCountMain", "vsmAdmitMain", "vsmPhysicalMain",
+            "vsmAssignMain", "vsmProjectChangedBoundsMain"}) ||
+        matches("Features/VirtualShadowMaps/VsmBuild", {
+            "vsmBuildMain", "vsmCompactMain", "vsmFinalizeMain", "vsmPropagateMappingMain",
+            "vsmBuildPageHierarchyMain", "vsmLODSelectMain", "vsmBuildStaticPageHZBMain",
+            "vsmCullDynamicClustersHZBMain", "vsmBuildCoarseWorkMain", "vsmBuildRasterHZBMain",
+            "vsmPrepareHierarchyHZBMain", "vsmResetHierarchyPostMain", "vsmRetestHierarchyHZBMain",
+            "vsmFinalizeHierarchyPostMain"}) ||
+        matches("Features/VirtualShadowMaps/VsmRaster", {
+            "vsmHybridClearMain", "vsmHybridRasterMain", "vsmRetestRasterHZBMain"})) {
         return static_cast<uint32_t>(sizeof(ShadowPush));
     }
     if (matches("Features/VirtualShadowMaps/VirtualShadowMapLODStatistics", {"vsmAggregateLODStatisticsMain"})) {

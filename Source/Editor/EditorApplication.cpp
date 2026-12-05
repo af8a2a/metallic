@@ -2347,7 +2347,8 @@ int EditorApplication::run(
     const render::SlangShaderDebugMode shaderDebugMode = nsightShaderDebugRequested_
         ? render::SlangShaderDebugMode::ShaderDebug
         : environmentFlagEnabled(
-            "METALLIC_SHADER_CAPTURE_SYMBOLS", METALLIC_DEFAULT_SHADER_CAPTURE_SYMBOLS != 0)
+            "METALLIC_SHADER_CAPTURE_SYMBOLS",
+            METALLIC_DEFAULT_SHADER_CAPTURE_SYMBOLS != 0 && nsightGraphicsCaptureRequested_)
         ? render::SlangShaderDebugMode::CaptureSymbols
         : render::SlangShaderDebugMode::Disabled;
     render::setSlangShaderDebugMode(shaderDebugMode);
@@ -3248,6 +3249,7 @@ void EditorApplication::shutdown()
     stage("cancel scene load");
     if (debugRuntime_) { debugRuntime_->stop(); }
     cancelSceneLoad();
+    waitForPendingShaderHotReload();
     if (device_ != nullptr) {
         stage("device wait idle");
         (void)device_->waitIdle();
@@ -3348,8 +3350,70 @@ void EditorApplication::pollEvents()
     }
 }
 
+void EditorApplication::waitForPendingShaderHotReload()
+{
+    if (pendingShaderHotReload_.valid()) {
+        pendingShaderHotReload_.wait();
+        (void)pendingShaderHotReload_.get();
+        pendingShaderHotReloadFiles_.clear();
+    }
+}
+
 void EditorApplication::pollShaderHotReload()
 {
+    if (pendingShaderHotReload_.valid()) {
+        if (pendingShaderHotReload_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return;
+        }
+        AsyncShaderHotReloadOutcome outcome = pendingShaderHotReload_.get();
+        pendingShaderHotReloadFiles_.clear();
+        if (!outcome.artifacts) {
+            renderGraphStatus_ = "Shader hot reload failed; kept the previous pipelines: " + outcome.log;
+            spdlog::error(
+                "[ShaderHotReload] Background precompile failed for {} with Result {}: {}",
+                outcome.changedFileList,
+                render::resultToString(outcome.artifacts),
+                outcome.log);
+            return;
+        }
+        if (graphExecutor_ == nullptr || !graphExecutor_->compiled()) {
+            renderGraphStatus_ = "Shader source changed; the next RenderGraph compile will use "
+                "the new source: " + outcome.changedFileList;
+            viewportPreviewNeedsRender_ = true;
+            return;
+        }
+        const auto swapStart = std::chrono::steady_clock::now();
+        const double precompileMs = outcome.artifacts->precompileMilliseconds;
+        const size_t recompiledShaders = outcome.artifacts->recompiledShaderCount;
+        const size_t precompiledPipelines = outcome.artifacts->precompiledPipelineCount;
+        std::string reloadLog;
+        const render::Result<> result = graphExecutor_->applyShaderHotReload(
+            std::move(*outcome.artifacts), reloadLog);
+        const double swapMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - swapStart).count();
+        if (!result) {
+            renderGraphStatus_ = "Shader hot reload failed; kept the previous pipelines: " + reloadLog;
+            spdlog::error(
+                "[ShaderHotReload] Reload apply failed with Result {}: {}",
+                render::resultToString(result),
+                reloadLog);
+            return;
+        }
+        render::acknowledgeSlangShaderChanges();
+        historyResources_.invalidateAll();
+        historyFrameIndex_ = 0;
+        viewportPreviewNeedsRender_ = true;
+        renderGraphStatus_ = "Shader hot reload succeeded for " + outcome.changedFileList +
+            " (bg=" + std::to_string(static_cast<int>(precompileMs)) + " ms, swap=" +
+            std::to_string(static_cast<int>(swapMs)) + " ms, shaders=" +
+            std::to_string(recompiledShaders) + ", psos=" + std::to_string(precompiledPipelines) + ")";
+        if (!reloadLog.empty()) {
+            renderGraphStatus_ += "\n" + reloadLog;
+        }
+        spdlog::info("[ShaderHotReload] {}", renderGraphStatus_);
+        return;
+    }
+
     const std::vector<std::string> changedFiles = render::pollSlangShaderChanges();
     if (changedFiles.empty()) {
         return;
@@ -3370,33 +3434,40 @@ void EditorApplication::pollShaderHotReload()
         changedFiles.size(),
         changedFileList);
 
-    if (graphExecutor_ == nullptr || !graphExecutor_->compiled()) {
+    if (graphExecutor_ == nullptr || !graphExecutor_->compiled() || device_ == nullptr) {
         renderGraphStatus_ = "Shader source changed; the next RenderGraph compile will use "
             "the new source: " + changedFileList;
         viewportPreviewNeedsRender_ = true;
         return;
     }
 
-    std::string reloadLog;
-    const render::Result<> result = graphExecutor_->reloadShaders(reloadLog);
-    if (!result) {
-        renderGraphStatus_ = "Shader hot reload failed; kept the previous pipelines: " + reloadLog;
-        spdlog::error(
-            "[ShaderHotReload] Reload failed with Result {}: {}",
-            render::resultToString(result),
-            reloadLog);
+    render::ShaderHotReloadPlan plan = graphExecutor_->planShaderHotReload(changedFiles);
+    if (plan.affectedPassCount == 0 && plan.affectedSubsystemCount == 0) {
+        render::acknowledgeSlangShaderChanges();
+        spdlog::info(
+            "[ShaderHotReload] Ignored {} changed shader file(s) not referenced by any active pass or subsystem: {}",
+            changedFiles.size(),
+            changedFileList);
         return;
     }
 
-    render::acknowledgeSlangShaderChanges();
-    historyResources_.invalidateAll();
-    historyFrameIndex_ = 0;
-    viewportPreviewNeedsRender_ = true;
-    renderGraphStatus_ = "Shader hot reload succeeded for " + changedFileList;
-    if (!reloadLog.empty()) {
-        renderGraphStatus_ += "\n" + reloadLog;
-    }
+    pendingShaderHotReloadFiles_ = changedFileList;
+    renderGraphStatus_ = "Hot-reloading " + changedFileList + " in background (" +
+        std::to_string(plan.affectedPassCount) + " pass(es), " +
+        std::to_string(plan.affectedRequests.size()) + " shader(s), " +
+        std::to_string(plan.affectedPipelines.size()) + " PSO(s))...";
     spdlog::info("[ShaderHotReload] {}", renderGraphStatus_);
+
+    render::Device* device = device_.get();
+    pendingShaderHotReload_ = std::async(
+        std::launch::async,
+        [device, plan = std::move(plan), changedFileList = std::move(changedFileList)]() mutable {
+            AsyncShaderHotReloadOutcome outcome;
+            outcome.changedFileList = std::move(changedFileList);
+            outcome.artifacts = render::RenderGraphExecutor::precompileShaderHotReload(
+                *device, plan, outcome.log);
+            return outcome;
+        });
 }
 
 bool EditorApplication::waitForFrameSlotBeforeInput()
@@ -9100,7 +9171,7 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
 
     samplePipelineCache_.reset();
-    if (prewarmSamplePipelines_ && sample.desc.id == render::kPCGWorldSampleId) {
+    if (prewarmSamplePipelines_ && !sample.desc.id.empty()) {
         samplePipelineCache_ = render::SamplePipelineCache::open(*device_, sample.desc.id,
             sample.graph, sample.desc.scenePath);
     }

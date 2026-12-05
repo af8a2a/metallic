@@ -182,7 +182,7 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
                                 context.stage = [&](uint64_t requestHash, const fs::path&, const ShaderCompileResult& shader) {
                                     if (pending[index] || requestHash != planned[index].prepared->requestHash) { return false; }
                                     pending[index] = SlangWarmupCacheTransaction<SlangSnapshotFileSystem>::Item{
-                                        index, requestHash, shader.spirv, context.sourceProof()}; return true;
+                                        index, requestHash, shader.spirv, context.sourceProof(), shader.metrics.cacheHit}; return true;
                                 };
                                 std::string diagnostics;
                                 auto shader = compileSlangShaderToSpirv(ownedDescriptors[index], options.cache, diagnostics);

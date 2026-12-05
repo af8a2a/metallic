@@ -5,7 +5,7 @@ module ClusterLightGrid;
 
 import ShaderCore;
 using Metallic;
-import Lighting;
+import LightingCore;
 import VolumetricFogPunctual;
 using Metallic.Lighting;
 

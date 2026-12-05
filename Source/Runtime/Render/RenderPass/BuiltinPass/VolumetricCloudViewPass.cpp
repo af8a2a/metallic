@@ -272,23 +272,25 @@ public:
         CloudParams sampling{};
         if (!readSampleCounts(sampling, log)) { return makeError(Error::InvalidArgument); }
         device_ = context.device;
-        const auto compileKernel = [&](const char* entry, ComputeKernel& kernel) {
+        const auto compileKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
             return ShaderRegistry::instance().getComputeKernel(*device_,
-                {.moduleName = "Features/Environment/VolumetricCloudView", .entryPointName = entry,
+                {.moduleName = module, .entryPointName = entry,
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
                 {.parameters = parameterAbi<VolumetricCloudViewParams>(kVolumetricCloudViewABI), .debugName = entry}, kernel, log);
         };
-        auto result = compileKernel("volumetricCloudViewMain", kernel_);
+        constexpr char kCloudTraceModule[] = "Features/Environment/VolumetricCloudView";
+        constexpr char kCloudCompositeModule[] = "Features/Environment/VolumetricCloudComposite";
+        auto result = compileKernel(kCloudTraceModule, "volumetricCloudViewMain", kernel_);
         if (!result) { return result; }
-        result = compileKernel("clearCloudViewMain", clearKernel_);
+        result = compileKernel(kCloudCompositeModule, "clearCloudViewMain", clearKernel_);
         if (!result) { return result; }
         if (temporalEnabled()) {
-            if (!(result = compileKernel("cloudTraceTemporalMain", trace_))) { return result; }
-            if (!(result = compileKernel("cloudReconstructMain", reconstruct_))) { return result; }
-            if (!(result = compileKernel("cloudComposeMain", compose_))) { return result; }
+            if (!(result = compileKernel(kCloudTraceModule, "cloudTraceTemporalMain", trace_))) { return result; }
+            if (!(result = compileKernel(kCloudCompositeModule, "cloudReconstructMain", reconstruct_))) { return result; }
+            if (!(result = compileKernel(kCloudCompositeModule, "cloudComposeMain", compose_))) { return result; }
             if (splitNearFarEnabled()) {
-                if (!(result = compileKernel("cloudTraceSplitMain", traceSplit_))) { return result; }
-                if (!(result = compileKernel("cloudComposeSplitMain", composeSplit_))) { return result; }
+                if (!(result = compileKernel(kCloudTraceModule, "cloudTraceSplitMain", traceSplit_))) { return result; }
+                if (!(result = compileKernel(kCloudTraceModule, "cloudComposeSplitMain", composeSplit_))) { return result; }
             }
         }
         if (farShadowCacheEnabled()) {

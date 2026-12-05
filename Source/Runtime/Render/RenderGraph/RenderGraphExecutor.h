@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceState.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/RenderGraph/RenderGraphNode.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutionSnapshot.h"
@@ -113,6 +114,16 @@ struct RenderGraphExecutionStats {
     std::vector<std::string> conservativeFallbackReasons;
 };
 
+struct ShaderHotReloadPlan {
+    std::vector<std::string> changedFiles;
+    uint64_t graphGeneration = 0;
+    size_t affectedPassCount = 0;
+    size_t affectedSubsystemCount = 0;
+    std::vector<RecordedHotReloadShaderRequest> affectedRequests;
+    std::vector<RecordedHotReloadShaderRequest> unchangedStageRequests;
+    std::vector<RecordedHotReloadPipelineTemplate> affectedPipelines;
+};
+
 class RenderGraphExecutor {
 public:
     RenderGraphExecutor();
@@ -144,6 +155,14 @@ public:
     // Call between frames, with no recorded-but-unsubmitted command buffers that
     // reference this graph. On failure the current passes and resources stay valid.
     Result<> reloadShaders(std::string& log);
+    Result<> reloadShaders(std::span<const std::string> changedFiles, std::string& log);
+    // Two-phase non-blocking hot reload: plan on the main thread (<1 ms),
+    // precompile Slang + Vulkan PSOs on a background thread (no VkQueue use),
+    // then atomically swap only dirty passes on the main thread.
+    [[nodiscard]] ShaderHotReloadPlan planShaderHotReload(std::span<const std::string> changedFiles) const;
+    [[nodiscard]] static Result<PreparedHotReloadArtifacts> precompileShaderHotReload(
+        Device& device, const ShaderHotReloadPlan& plan, std::string& log);
+    Result<> applyShaderHotReload(PreparedHotReloadArtifacts&& prepared, std::string& log);
     Result<> execute(CommandBuffer& commandBuffer, HistoryResourceManager* historyResources = nullptr);
     Result<> execute(const RenderGraphSubmitDesc& desc);
     GPUCompletionPoint lastSubmittedCompletion() const;

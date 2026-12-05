@@ -16,7 +16,7 @@ static const uint kStreamBLASHeaderWords = METALLIC_STREAM_BLAS_HEADER_WORDS;
 import VisibilityTessellation;
 
 // Keep program identity and registered entry points stable; implementations are grouped by responsibility.
-__include "GPUDrivenStreamAsset/Types.slang";
+__exported import GPUDrivenStreamTypes;
 __include "GPUDrivenStreamAsset/CameraCulling.slang";
 __include "GPUDrivenStreamAsset/PageRequests.slang";
 __include "GPUDrivenStreamAsset/TraversalSelection.slang";

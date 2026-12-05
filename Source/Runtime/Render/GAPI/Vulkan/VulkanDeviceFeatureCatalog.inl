@@ -65,6 +65,10 @@ MT_VK_FEATURE(shaderIntegerDotProduct, true, false,
     probe.vulkan13Features.shaderIntegerDotProduct == VK_TRUE, 0,
     vulkan13Features.shaderIntegerDotProduct = selection.shaderIntegerDotProduct;, caps.shaderIntegerDotProduct = shaderIntegerDotProduct;)
 
+MT_VK_FEATURE(pipelineCreationCacheControl, true, false,
+    probe.vulkan13Features.pipelineCreationCacheControl == VK_TRUE, 0,
+    vulkan13Features.pipelineCreationCacheControl = selection.pipelineCreationCacheControl;, caps.pipelineCreationCacheControl = pipelineCreationCacheControl;)
+
 #ifdef VK_NV_cooperative_vector
 MT_VK_SIMPLE(cooperativeVector, VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME,
     VkPhysicalDeviceCooperativeVectorFeaturesNV, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,

@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 #ifndef VSM_GPU_LOD
 #define VSM_GPU_LOD 0

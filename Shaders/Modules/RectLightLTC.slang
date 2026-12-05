@@ -6,12 +6,19 @@ module RectLightLTC;
 // Horizon-clipped quad from selfshadow/ltc_code, webgl/shaders/ltc/ltc_quad.fs.
 // See Shaders/Licenses/PolygonalLightLTC.txt.
 
-import OpenPBR;
 import ShaderCore;
 
 namespace Metallic.Lighting
 {
-using Metallic.OpenPBR;
+float3 rectLightOrthonormalTangent(float3 normal)
+{
+    // Duff et al., "Building an Orthonormal Basis, Revisited" (JCGT 2017);
+    // bit-identical to openPBRMakeBasis(normal).t without importing Modules/OpenPBR/*.
+    const float nzSign = normal.z < 0.0f ? -1.0f : 1.0f;
+    const float a = -1.0f / (nzSign + normal.z);
+    const float b = normal.x * normal.y * a;
+    return float3(b, nzSign + normal.y * normal.y * a, -normal.y);
+}
 
 public struct GPURectLight
 {
@@ -191,7 +198,7 @@ public RectLightLTCReceiver prepareRectLightLTC(float3 N, float3 V, float3 diffu
     result.diffuseColor = diffuseColor;
 
     float3 T1 = V - N * dot(V, N);
-    T1 = dot(T1, T1) > 1e-12 ? normalize(T1) : openPBRMakeBasis(N).t;
+    T1 = dot(T1, T1) > 1e-12 ? normalize(T1) : rectLightOrthonormalTangent(N);
     float3 T2 = cross(N, T1);
     result.basis = float3x3(T1, T2, N);
     return result;
@@ -222,7 +229,7 @@ void makeRectLightCorners(GPURectLight light, float3 center, out float3 points[4
 
 public float3x3 rectLightLambertBasis(float3 normal)
 {
-    float3 tangent = openPBRMakeBasis(normal).t;
+    float3 tangent = rectLightOrthonormalTangent(normal);
     return float3x3(tangent, cross(normal, tangent), normal);
 }
 

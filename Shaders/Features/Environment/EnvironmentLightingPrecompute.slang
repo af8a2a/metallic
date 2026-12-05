@@ -5,7 +5,7 @@ module EnvironmentLightingPrecompute;
 
 import ShaderCore;
 using Metallic;
-import Lighting;
+import LightingCore;
 using Metallic.Lighting;
 
 // GPU projection and cosine convolution: irradiance SH through l=2.

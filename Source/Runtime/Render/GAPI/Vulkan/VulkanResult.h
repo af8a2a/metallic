@@ -11,6 +11,8 @@ inline Result<> mapVkResult(VkResult result)
     switch (result) {
     case VK_SUCCESS:
         return {};
+    case VK_PIPELINE_COMPILE_REQUIRED:
+        return makeError(Error::PipelineCompileRequired);
     case VK_ERROR_OUT_OF_HOST_MEMORY:
     case VK_ERROR_OUT_OF_DEVICE_MEMORY:
         return makeError(Error::OutOfMemory);

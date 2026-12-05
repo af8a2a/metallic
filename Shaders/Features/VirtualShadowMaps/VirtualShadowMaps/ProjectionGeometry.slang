@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 #ifndef VSM_SHARED_PHYSICAL_POOL
 #define VSM_SHARED_PHYSICAL_POOL 0
@@ -363,4 +362,61 @@ uint vsmClipProjection(inout ShadowClipVertex polygon[9], float4 bounds, bool pe
     count = vsmClipPlane(polygon, count, 1u, bounds.y, 1.0);
     return vsmClipPlane(polygon, count, 1u, bounds.w, -1.0);
 }
+
+#ifndef VSM_CLUSTER_HYBRID_RASTER
+#define VSM_CLUSTER_HYBRID_RASTER 0
+#endif
+
+// Shared stage helpers used across PageAlloc, Build, Raster, and Project.
+uint vsmPackDirectionalMappingAddress(uint level, uint physicalPage, uint physicalPagesX)
+{
+    uint2 physical = vsmPhysicalPageCoord(physicalPage, physicalPagesX);
+#if VSM_SHARED_PHYSICAL_POOL
+    return level | (physical.x << 4u) | (physical.y << 10u);
+#else
+    return level | (physical.x << 16u) | (physical.y << 24u);
+#endif
+}
+
+bool vsmRasterClearsEntry(uint4 entry, uint rasterCoarse)
+{
+    bool staticPass = (rasterCoarse & 2u) != 0u;
+    return (entry.y & 2u) != 0u && (staticPass ? (entry.w & (8u | kVSMPageMergeStatic)) == 8u : (entry.w & 2u) != 0u);
+}
+
+float4 vsmDirectionalPageBounds(uint virtualPage, inout ShadowProjection projection)
+{
+    uint local = virtualPage - projection.page.x;
+    uint2 pageXY = uint2(local % projection.page.y, local / projection.page.y);
+    // The snapped world-page translation belongs inside the vertex dot product.
+    // Subtracting rolling clipmap bounds afterwards changes cached depths.
+    float2 center = projection.originNear.xy + float2(pageXY) + 0.5 - 0.5 * float(projection.page.y);
+    float halfPage = 1.0 / float(projection.page.y);
+    projection.rowX.w = -center.x * (2.0 * halfPage);
+    projection.rowY.w = -center.y * (2.0 * halfPage);
+    return float4(-halfPage, -halfPage, halfPage, halfPage);
+}
+
+uint vsmHardwareTicketByteOffset(uint index, ShadowPush push)
+{
+    return (1u + push.workCapacity) * 16u + index * (VSM_CLUSTER_HYBRID_RASTER ? 8u : 4u);
+}
+
+uint vsmDeferredRasterTicketByteOffset(uint index, ShadowPush push)
+{
+    return vsmHardwareTicketByteOffset(push.workCapacity, push) + index * 4u;
+}
+
+#if VSM_STATIC_PAGE_HZB || VSM_TWO_PASS_HZB
+// Support points give the extrema of an orthographic row over the entire world AABB.
+// Bound dot/clip rounding by operand magnitude even when translation nearly cancels.
+float2 vsmHZBProjectedRange(float3 minimum, float3 maximum, float4 row)
+{
+    float low = dot(row, float4(select(row.xyz >= 0.0, minimum, maximum), 1.0));
+    float high = dot(row, float4(select(row.xyz >= 0.0, maximum, minimum), 1.0));
+    float error = (dot(abs(row.xyz), max(abs(minimum), abs(maximum))) + abs(row.w) + 1.0) *
+        (256.0 * 5.960464477539063e-8);
+    return float2(low - error, high + error);
+}
+#endif
 

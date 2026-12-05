@@ -17,9 +17,10 @@ import OpenPBRSurface;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
 import ScenePathTracing;
-import SHARC;
+#if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
-import OpenPBRPathTracing;
+#endif
+import OpenPBRShadowTransmittance;
 namespace Metallic.SceneDirectLighting
 {
 using Metallic;
@@ -28,12 +29,9 @@ using Metallic.Lighting;
 using Metallic.Material;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
-#if METALLIC_CUSTOM_MATERIALS
-#endif
 using Metallic.OpenPBR;
 using Metallic.SceneOpenPBR;
 using Metallic.ScenePathTracing;
-using Metallic.SHARC;
 using Metallic.OpenPBRPathTracing;
 
 #define gEnvironmentIrradianceSH resolveBuffer<StructuredBuffer<float4>>(getResourceParameters<SceneResourceParameters>().environmentIrradianceSH)

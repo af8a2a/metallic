@@ -97,5 +97,37 @@ TEST_F(NativeBinaryCacheFile, RejectsEmptyAndExcessEntriesAndKeepsGoodFile)
     EXPECT_EQ(loadNativeBinaryCacheFile(path, data, loaded, reason), NativeBinaryCacheLoadStatus::Loaded);
 }
 
+TEST_F(NativeBinaryCacheFile, PrunesOldestBinaryFilesWhilePreservingActiveEntry)
+{
+    std::string reason;
+    const auto oldest = directory / "compat-a" / "0001.pipelinebin";
+    const auto middle = directory / "compat-b" / "0002.computeshaderbin";
+    const auto newest = directory / "compat-b" / "0003.pipelinebin";
+    const auto unrelated = directory / "compat-b" / "keep.txt";
+
+    ASSERT_TRUE(saveNativeBinaryCacheFile(oldest, data, reason)) << reason;
+    ASSERT_TRUE(saveNativeBinaryCacheFile(middle, data, reason)) << reason;
+    ASSERT_TRUE(saveNativeBinaryCacheFile(newest, data, reason)) << reason;
+    {
+        std::ofstream extra(unrelated, std::ios::binary);
+        extra << "unrelated file must never be pruned";
+    }
+
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::filesystem::last_write_time(oldest, now - std::chrono::seconds(30));
+    std::filesystem::last_write_time(middle, now - std::chrono::seconds(20));
+    std::filesystem::last_write_time(newest, now - std::chrono::seconds(10));
+
+    const uint64_t oneFileBytes = std::filesystem::file_size(newest);
+    const size_t removed = pruneNativeBinaryCacheDirectory(directory, oneFileBytes + 1, newest);
+    EXPECT_EQ(removed, 2u);
+    EXPECT_FALSE(std::filesystem::exists(oldest));
+    EXPECT_FALSE(std::filesystem::exists(middle));
+    EXPECT_TRUE(std::filesystem::exists(newest));
+    EXPECT_TRUE(std::filesystem::exists(unrelated));
+    // Empty parent directory compat-a should also be cleaned up.
+    EXPECT_FALSE(std::filesystem::exists(oldest.parent_path()));
+}
+
 } // namespace
 } // namespace metallic::render::detail

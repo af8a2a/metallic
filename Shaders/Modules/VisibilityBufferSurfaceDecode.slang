@@ -1,0 +1,187 @@
+#language slang 2026
+module VisibilityBufferSurfaceDecode;
+
+import Core;
+import ScenePathTypes;
+import ScenePathMath;
+import GPUDriven;
+import VisibilityBufferViewCommon;
+using Metallic;
+using Metallic.ScenePath;
+using Metallic.GPUDriven;
+using Metallic.VisibilityView;
+
+#ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
+#define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
+#endif
+
+namespace Metallic.VisibilitySurface
+{
+
+#define gVisDecodeVisibility resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<uint>>>(kSceneVisibilityOffset))
+#define gVisDecodeRasterInstances resolveBuffer<StructuredBuffer<GPUDrivenPreviewInstance>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRasterInstancesOffset))
+#define gVisDecodeRasterMaterials resolveBuffer<StructuredBuffer<GPUDrivenPreviewMaterial>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRasterMaterialsOffset))
+#define gVisDecodeStreamRecords resolveBuffer<StructuredBuffer<CompactStreamVisibleRecord>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamRecordsOffset))
+#define gVisDecodeStreamGroups resolveBuffer<StructuredBuffer<StreamActiveGroup>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamGroupsOffset))
+#define gVisDecodeStreamPages resolveBuffer<StructuredBuffer<uint>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPagesOffset))
+#define gVisDecodeStreamPageTable resolveBuffer<StructuredBuffer<uint2>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageTableOffset))
+#define gVisDecodeRasterFrameInfo resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRasterFrameInfoOffset))
+#define gVisDecodeRasterDomain resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float4>>>(kSceneRasterDomainOffset))
+
+float3 domainNormal(float packed)
+{
+    uint bits = uint(packed);
+    float2 xy = float2(bits & 4095u, (bits >> 12u) & 4095u) / 4095.0 * 2.0 - 1.0;
+    float3 n = float3(xy, 1.0 - abs(xy.x) - abs(xy.y));
+    if (n.z < 0.0) { n.xy = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0); }
+    return normalize(n);
+}
+
+float3 rasterWorldPosition(GPUDrivenPreviewInstance instance, float3 position)
+{
+    return instance.world0.xyz * position.x + instance.world1.xyz * position.y +
+        instance.world2.xyz * position.z + instance.world3.xyz;
+}
+
+float3 rasterWorldNormal(GPUDrivenPreviewInstance instance, float3 normal)
+{
+    float3 c0 = cross(instance.world1.xyz, instance.world2.xyz);
+    float3 c1 = cross(instance.world2.xyz, instance.world0.xyz);
+    float3 c2 = cross(instance.world0.xyz, instance.world1.xyz);
+    float determinant = dot(instance.world0.xyz, c0);
+    // Preserve authored orientation under mirrored transforms, as the ray path does.
+    return Metallic.ScenePath::safeNormalize((c0 * normal.x + c1 * normal.y + c2 * normal.z) *
+        (determinant < 0.0 ? -1.0 : 1.0), normal);
+}
+
+float3 rasterWorldVector(GPUDrivenPreviewInstance instance, float3 v)
+{
+    return instance.world0.xyz * v.x + instance.world1.xyz * v.y + instance.world2.xyz * v.z;
+}
+
+float rasterHandedness(GPUDrivenPreviewInstance instance)
+{
+    return dot(instance.world0.xyz, cross(instance.world1.xyz, instance.world2.xyz)) < 0.0 ? -1.0 : 1.0;
+}
+
+public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
+    out HitInfo hit, out float3 previousPosition)
+{
+    hit = (HitInfo)0;
+    previousPosition = 0.0f;
+    VisibleClusterRecord record;
+    float3 a, b, c;
+    StreamTriangleDecodeContext decodeContext;
+    let streamPages = gVisDecodeStreamPages;
+    if (!decodeStreamTriangle(recordIndex, triangleIndex, gVisDecodeStreamRecords, gVisDecodeStreamGroups,
+        streamPages, gVisDecodeStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, a, b, c, decodeContext)) { return false; }
+    GPUDrivenPreviewInstance instance = gVisDecodeRasterInstances[record.instanceIndex];
+    float3 ab = b - a;
+    float3 ac = c - a;
+    float3 localNormal = safeTriangleNormal(ab, ac, float3(0, 1, 0));
+    float3 p = rasterWorldPosition(instance, a);
+    hit.geometryNormal = rasterWorldNormal(instance, localNormal);
+    hit.normal = hit.geometryNormal;
+
+    float3 e0 = rasterWorldVector(instance, ab);
+    float3 e1 = rasterWorldVector(instance, ac);
+    float3 crossEdges = cross(e0, e1);
+    float area = dot(crossEdges, crossEdges);
+    if (area < 1e-20) { return false; }
+
+    bool hasDomain = (gVisDecodeRasterFrameInfo.Load(96) & 1u) != 0u;
+    float3 bary;
+    float4 domain = float4(-1, -1, 0, 0);
+    if (hasDomain) {
+        domain = gVisDecodeRasterDomain.Load(int3(pixel, 0));
+        hit.t = rasterRayDistance(pixel, ray, push);
+        hit.position = ray.origin + ray.direction * hit.t;
+        hit.geometryNormal = domainNormal(domain.w);
+        bary = float3(1.0 - domain.x - domain.y, domain.xy);
+    } else {
+        float denominator = dot(ray.direction, hit.geometryNormal);
+        if (abs(denominator) < 1e-8) { return false; }
+        hit.t = dot(p - ray.origin, hit.geometryNormal) / denominator;
+        hit.position = ray.origin + ray.direction * hit.t;
+        float2 yz = float2(dot(cross(hit.position - p, e1), crossEdges), dot(cross(e0, hit.position - p), crossEdges)) / area;
+        bary = float3(1.0 - yz.x - yz.y, yz);
+    }
+
+#if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
+    // Add rigid mesh motion to the actual current raster hit, preserving its
+    // depth and jitter convention when the two instance transforms match.
+    float3 localPosition = a * bary.x + b * bary.y + c * bary.z;
+    previousPosition = hit.position + (
+        (instance.previousWorld0.xyz - instance.world0.xyz) * localPosition.x +
+        (instance.previousWorld1.xyz - instance.world1.xyz) * localPosition.y +
+        (instance.previousWorld2.xyz - instance.world2.xyz) * localPosition.z +
+        (instance.previousWorld3.xyz - instance.world3.xyz));
+#endif
+    float3 normals[3]; float2 uv[3]; float4 tangents[3];
+    uint attributes = decodeStreamAttributes(streamPages, decodeContext, normals, uv, tangents, !hasDomain);
+    if (!hasDomain) {
+        hit.normal = rasterWorldNormal(instance,
+            Metallic.ScenePath::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal));
+    }
+    hit.texcoord = uv[0] * bary.x + uv[1] * bary.y + uv[2] * bary.z;
+    float2 du = uv[1] - uv[0], dv = uv[2] - uv[0];
+    float det = du.x * dv.y - du.y * dv.x;
+    float uvArea = abs(det);
+    hit.rayConeLodConstant = hasDomain ? domain.z : (uvArea > 1e-7 ? 0.5 * log2(uvArea / sqrt(area)) : 0.0);
+
+    hit.frontFace = dot(hit.geometryNormal, -ray.direction) >= 0.0;
+    // Keep the authored geometric normal stable until normal map evaluation.
+    float3 tangent = float3(1.0, 0.0, 0.0);
+    float tangentSign = 1.0;
+    bool hasAuthoredTangent = (attributes & 16u) != 0u && !hasDomain;
+    bool needFallbackTangent = true;
+    if (hasAuthoredTangent) {
+        float4 authored = tangents[0] * bary.x + tangents[1] * bary.y + tangents[2] * bary.z;
+        float3 worldTangent = rasterWorldVector(instance, authored.xyz);
+        float3 projectedTangent = worldTangent - hit.normal * dot(hit.normal, worldTangent);
+        float projectedLenSq = dot(projectedTangent, projectedTangent);
+        tangentSign = (authored.w < 0.0 ? -1.0 : 1.0) * rasterHandedness(instance);
+        if (projectedLenSq > 0.00000001) {
+            tangent = projectedTangent * rsqrt(projectedLenSq);
+            needFallbackTangent = false;
+        }
+    }
+    if (needFallbackTangent) {
+        float3 uvTangent, uvBitangent;
+        if (uvArea <= 0.0000001) {
+            float3 referenceAxis = abs(hit.normal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+            uvTangent = Metallic.ScenePath::safeNormalize(cross(referenceAxis, hit.normal), float3(1.0, 0.0, 0.0));
+            uvBitangent = Metallic.ScenePath::safeNormalize(cross(hit.normal, uvTangent), float3(1.0, 0.0, 0.0));
+        } else {
+            float invDet = 1.0 / det;
+            uvTangent = (e0 * dv.y - e1 * du.y) * invDet;
+            uvBitangent = (e1 * du.x - e0 * dv.x) * invDet;
+        }
+        float3 axis = abs(hit.normal.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
+        tangent = Metallic.ScenePath::safeNormalize(uvTangent - hit.normal * dot(hit.normal, uvTangent),
+            Metallic.ScenePath::safeNormalize(cross(axis, hit.normal), float3(1, 0, 0)));
+        if (!hasAuthoredTangent) {
+            tangentSign = dot(cross(hit.normal, tangent), uvBitangent) < 0.0 ? -1.0 : 1.0;
+        }
+    }
+    hit.tangent = float4(tangent, tangentSign * push.bitangentFlip);
+    hit.bitangent = cross(hit.normal, tangent) * tangentSign * push.bitangentFlip;
+
+    hit.materialIndex = gVisDecodeRasterMaterials[instance.identity.y].identity.z;
+    hit.instanceIndex = instance.identity.z;
+    hit.primitiveIndex = gVisDecodeStreamGroups[record.dataIndex].primitiveIndex;
+    hit.triangleIndex = triangleIndex;
+    return true;
+}
+
+public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
+    out float3 previousPosition)
+{
+    hit = (HitInfo)0;
+    previousPosition = 0.0f;
+    uint recordIndex, triangleIndex;
+    if (!unpackVisibilityId(gVisDecodeVisibility.Load(int3(pixel, 0)), recordIndex, triangleIndex)) { return false; }
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition);
+}
+
+} // namespace Metallic.VisibilitySurface

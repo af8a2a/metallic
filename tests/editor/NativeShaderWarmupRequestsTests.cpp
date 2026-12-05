@@ -54,6 +54,12 @@ bool graphicsEntry(const ShaderRequest& request)
         {"Features/VirtualShadowMaps/VirtualShadowMaps", "vsmClearFragmentMain"},
         {"Features/VirtualShadowMaps/VirtualShadowMaps", "vsmRasterWindowMeshMain"},
         {"Features/VirtualShadowMaps/VirtualShadowMaps", "vsmRasterPackedMeshMain"},
+        {"Features/VirtualShadowMaps/VsmRaster", "vsmRasterMeshMain"},
+        {"Features/VirtualShadowMaps/VsmDepthFragment", "vsmDepthFragmentMain"},
+        {"Features/VirtualShadowMaps/VsmRaster", "vsmClearMeshMain"},
+        {"Features/VirtualShadowMaps/VsmRaster", "vsmClearFragmentMain"},
+        {"Features/VirtualShadowMaps/VsmRaster", "vsmRasterWindowMeshMain"},
+        {"Features/VirtualShadowMaps/VsmRaster", "vsmRasterPackedMeshMain"},
     };
     return std::find(entries.begin(), entries.end(),
         std::pair<std::string_view, std::string_view>{request.module, request.entry}) != entries.end();
@@ -113,6 +119,11 @@ TEST(NativeShaderWarmupRequests, InlineLayoutsMatchRuntimeTypesIncludingSPDPipel
         {"Features/GPUDriven/GPUDrivenStreamWorkRaster", "streamClusterRasterWorkControlMain", sizeof(MeshletStreamUserPush)},
         {"Features/VisibilityBuffer/VisibilityHybridRaster", "hybridRasterMain", VisibilityHybridRasterizer::pipelineUserPushDataSize()},
         {"Features/VirtualShadowMaps/VirtualShadowMaps", "vsmResetMain", sizeof(ShadowPush)},
+        {"Features/VirtualShadowMaps/VsmPageAlloc", "vsmResetMain", sizeof(ShadowPush)},
+        {"Features/VirtualShadowMaps/VsmMark", "vsmMarkMain", sizeof(ShadowPush)},
+        {"Features/VirtualShadowMaps/VsmBuild", "vsmBuildMain", sizeof(ShadowPush)},
+        {"Features/VirtualShadowMaps/VsmProject", "vsmProjectMain", sizeof(ShadowPush)},
+        {"Features/Environment/VolumetricCloudComposite", "cloudComposeMain", sizeof(GPUBufferSpan)},
         {"Features/VirtualShadowMaps/VirtualShadowMapTemporal", "vsmTemporalMain", sizeof(VirtualShadowMapTemporalParams)},
     };
     for (const auto& test : cases) {
@@ -362,6 +373,38 @@ TEST(NativeShaderWarmupRequests, NativeAcquisitionControlsPreserveTheRuntimeTupl
     request.descriptorHeapMode = SlangDescriptorHeapMode::Native;
     request.descriptorHeapStrides = {48, 16};
     EXPECT_EQ(nativeComputeWarmupVariants(request), expected);
+}
+
+TEST(NativeShaderWarmupRequests, DeferredLumenMacrosPreserveClassSpecializationSpirvSharing)
+{
+    const SceneShaderOptions options{.deferredFloat16 = true, .terrainVirtualTexture = true};
+    std::array<ShaderRequest, 4> requests;
+    std::array<std::vector<ShaderSpecializationConstant>, 4> policies;
+    for (uint32_t cls = 1; cls <= 4; ++cls) {
+        const std::string classValue = std::to_string(cls);
+        const std::array<SlangMacroDefine, 4> defines{{
+            {"MATERIAL_CLASS", classValue.c_str()},
+            {"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"},
+            {"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"},
+            {"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"},
+        }};
+        EXPECT_EQ(deferredSpecializedMaterialClass(SceneShaderProgram::DeferredBinned, options, defines), cls);
+        requests[cls - 1] = makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, defines);
+        const auto policy = sceneShaderSpecializationConstants(SceneShaderProgram::DeferredBinned, options, defines);
+        ASSERT_EQ(policy.size(), 3u);
+        policies[cls - 1].assign(policy.begin(), policy.end());
+    }
+    for (size_t i = 1; i < requests.size(); ++i) {
+        EXPECT_EQ(requests[i], requests[0]);
+        EXPECT_NE(policies[i], policies[0]);
+    }
+    const std::array<SlangMacroDefine, 3> fastDefines{{
+        {"MATERIAL_CLASS", "1"},
+        {"METALLIC_DEFERRED_FAST_PATH", "1"},
+        {"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"},
+    }};
+    EXPECT_EQ(deferredSpecializedMaterialClass(SceneShaderProgram::DeferredBinned, options, fastDefines), 0u);
+    EXPECT_TRUE(sceneShaderSpecializationConstants(SceneShaderProgram::DeferredBinned, options, fastDefines).empty());
 }
 
 } // namespace

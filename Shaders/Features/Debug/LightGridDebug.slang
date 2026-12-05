@@ -5,7 +5,7 @@ module LightGridDebug;
 
 import ShaderCore;
 using Metallic;
-import Lighting;
+import LightingCore;
 using Metallic.Lighting;
 
 #define gLightGridDebugParams gParams.grid

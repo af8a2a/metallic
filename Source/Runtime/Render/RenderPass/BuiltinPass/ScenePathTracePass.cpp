@@ -38,9 +38,11 @@
 #include "Runtime/Render/Material/OpenPBRLutData.h"
 #include "Runtime/Render/Material/RectLightLTCData.h"
 
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <ranges>
+#include <thread>
 
 #ifndef METALLIC_HAS_RTXCR
 #define METALLIC_HAS_RTXCR 0
@@ -907,10 +909,14 @@ public:
     }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
-        if (usesCameraAtmosphere() && (!shadowedSkyKernel_.valid() || !skyDispatchKernel_.valid())) { return compile(context, log); }
         if (!validateTraversalBackend(properties(), log)) { return makeError(Error::Unsupported); }
         if (!validateInlineComputeRoot(properties(), log)) { return makeError(Error::Unsupported); }
         if (!validateTrustedSceneParameters(properties(), log)) { return makeError(Error::Unsupported); }
+        if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
+        // Brand-new passes have not compiled yet; let RenderGraphExecutor run
+        // compile() in its parallel TaskGraph + deferPipelineCacheSaves scope.
+        if (compiledShaderKey_.empty()) { return {}; }
+        if (usesCameraAtmosphere() && (!shadowedSkyKernel_.valid() || !skyDispatchKernel_.valid())) { return compile(context, log); }
         if (inlineComputeRootEnabled(properties()) != compiledInlineComputeRoot_ ||
             trustedSceneParametersEnabled(properties()) != compiledTrustedSceneParameters_ ||
             boolProperty(properties(), "textureFeedbackWave", false) != compiledTextureFeedbackWaveRequested_) {
@@ -920,7 +926,6 @@ public:
             useVkGltfBsdf(properties()) != compiledVkGltf_ ||
             useSimpleBSDF(properties()) != compiledSimpleBSDF_ ||
             boolProperty(properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_) { return compile(context, log); }
-        if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
         if (boolProperty(properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_) {
             return compile(context, log);
         }
@@ -1166,8 +1171,16 @@ public:
         }
 
         const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
-        const bool compileFastPath = classified && !hasValuePrograms() && !pathDiagnosticsEnabled();
+        // Skip optional fast-path specialization variants during interactive shader
+        // hot-reload: execute() falls back cleanly to classifiedPrograms_ with
+        // identical shading while cutting VisibilityBufferDeferred reload work nearly in half.
+        const bool compileFastPath = classified && !hasValuePrograms() && !pathDiagnosticsEnabled() && !context.shaderReload;
         const bool compileTerrainFastPath = compileFastPath;
+        if (context.shaderReload) {
+            for (auto& program : fastPathClassifiedPrograms_) { program.clear(); }
+            terrainFastPathProgram_.clear();
+            aerialCompositeFastProgram_.clear();
+        }
         if (classified && (!context.device->capabilities().computeSubgroupBallotArithmetic ||
             context.device->capabilities().subgroupSize != 32)) {
             log += "Deferred material classification requires native wave32; disable materialBinning on this device\n";
@@ -1184,7 +1197,10 @@ public:
                 [](const ComputeKernel& program) { return program.valid(); })) &&
             (!compileFastPath || std::all_of(fastPathClassifiedPrograms_.begin(), fastPathClassifiedPrograms_.end(),
                 [](const ComputeKernel& program) { return program.valid(); })) &&
-            (!compileTerrainFastPath || terrainFastPathProgram_.valid());
+            (!compileTerrainFastPath || terrainFastPathProgram_.valid()) &&
+            (!visibilityDeferred_ || aerialCompositeProgram_.valid()) &&
+            (!visibilityDeferred_ || classified || skyFlatProgram_.valid()) &&
+            (!visibilityDeferred_ || !compileFastPath || aerialCompositeFastProgram_.valid());
         const bool sharcReady = cacheMode_ != kScenePathTraceCacheModeSharc ||
             (programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() &&
                 programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid() &&
@@ -1553,100 +1569,251 @@ public:
             materialExecutableKeys_.push_back({&primaryGuidesProgram_, artifact->programKey});
             materialArtifacts_.push_back(std::move(artifact));
         }
+        if (classified && closurePrograms_.empty()) {
+            // Resize once before retaining element addresses in executable keys.
+            closurePrograms_.resize(valuePrograms->programCount() + 1);
+        }
+
+        struct PendingPermutationJob {
+            PathTracePermutation permutation = PathTracePermutation::Base;
+            std::vector<std::pair<std::string, std::string>> extraDefines;
+            const std::vector<ComputeResourceBindingDesc>* bindings = nullptr;
+            ComputeKernel* target = nullptr;
+            MaterialProgramId definition = MaterialProgramId::OpenPBRComposite;
+            std::string overrideModule;
+            std::string overrideEntry;
+            bool standaloneDeferredStage = false;
+            Result<> result;
+            std::string diagnostics;
+            std::shared_ptr<const MaterialExecutableArtifact> artifact;
+        };
+        std::vector<PendingPermutationJob> pendingJobs;
         if (classified) {
             for (uint32_t type = 0; type < classifiedPrograms_.size(); ++type) {
                 if (classifiedPrograms_[type].valid()) { continue; }
-                const std::string typeValue = std::to_string(type);
-                const SlangMacroDefine classDefine[] = {{"MATERIAL_CLASS", typeValue.c_str()}};
-                result = compilePermutation(PathTracePermutation::Base, classDefine, baseBindings, classifiedPrograms_[type]);
-                if (!result) { return result; }
+                if (type == 0) {
+                    pendingJobs.push_back(PendingPermutationJob{
+                        .permutation = PathTracePermutation::Base,
+                        .bindings = &baseBindings,
+                        .target = &classifiedPrograms_[0],
+                        .overrideModule = "Features/VisibilityBuffer/VisibilityBufferSky",
+                        .overrideEntry = "visibilityBufferSkyBinnedMain",
+                        .standaloneDeferredStage = true,
+                    });
+                } else {
+                    pendingJobs.push_back(PendingPermutationJob{
+                        .permutation = PathTracePermutation::Base,
+                        .extraDefines = {{"MATERIAL_CLASS", std::to_string(type)}},
+                        .bindings = &baseBindings,
+                        .target = &classifiedPrograms_[type],
+                    });
+                }
             }
+        } else if (visibilityDeferred_ && !skyFlatProgram_.valid()) {
+            pendingJobs.push_back(PendingPermutationJob{
+                .permutation = PathTracePermutation::Base,
+                .bindings = &baseBindings,
+                .target = &skyFlatProgram_,
+                .overrideModule = "Features/VisibilityBuffer/VisibilityBufferSky",
+                .overrideEntry = "visibilityBufferSkyMain",
+                .standaloneDeferredStage = true,
+            });
+        }
+        if (visibilityDeferred_ && !aerialCompositeProgram_.valid()) {
+            pendingJobs.push_back(PendingPermutationJob{
+                .permutation = PathTracePermutation::Base,
+                .bindings = &baseBindings,
+                .target = &aerialCompositeProgram_,
+                .overrideModule = "Features/VisibilityBuffer/VisibilityBufferAerialComposite",
+                .overrideEntry = "visibilityBufferAerialCompositeMain",
+                .standaloneDeferredStage = true,
+            });
+        }
+        if (visibilityDeferred_ && compileFastPath && !aerialCompositeFastProgram_.valid()) {
+            pendingJobs.push_back(PendingPermutationJob{
+                .permutation = PathTracePermutation::Base,
+                .extraDefines = {{"METALLIC_DEFERRED_FAST_PATH", "1"}},
+                .bindings = &baseBindings,
+                .target = &aerialCompositeFastProgram_,
+                .overrideModule = "Features/VisibilityBuffer/VisibilityBufferAerialComposite",
+                .overrideEntry = "visibilityBufferAerialCompositeMain",
+                .standaloneDeferredStage = true,
+            });
         }
         if (compileFastPath) {
             for (uint32_t type = 1; type < classifiedPrograms_.size(); ++type) {
                 auto& fastProgram = fastPathClassifiedPrograms_[type - 1];
                 if (fastProgram.valid()) { continue; }
-                const std::string typeValue = std::to_string(type);
-                const SlangMacroDefine fastDefines[] = {
-                    {"MATERIAL_CLASS", typeValue.c_str()},
-                    {"METALLIC_DEFERRED_FAST_PATH", "1"},
-                };
-                result = compilePermutation(PathTracePermutation::Base, fastDefines, baseBindings, fastProgram);
-                if (!result) { return result; }
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::Base,
+                    .extraDefines = {{"MATERIAL_CLASS", std::to_string(type)}, {"METALLIC_DEFERRED_FAST_PATH", "1"}},
+                    .bindings = &baseBindings,
+                    .target = &fastProgram,
+                });
             }
         }
         if (compileTerrainFastPath && !terrainFastPathProgram_.valid()) {
-            const SlangMacroDefine terrainDefines[] = {
-                {"MATERIAL_CLASS", "1"},
-                {"METALLIC_DEFERRED_FAST_PATH", "1"},
-                {"METALLIC_DEFERRED_TERRAIN_ONLY", "1"},
-            };
-            result = compilePermutation(PathTracePermutation::Base, terrainDefines, baseBindings, terrainFastPathProgram_);
-            if (!result) { return result; }
-        }
-
-        if (errorProgram_.valid()) { return {}; }
-        if (classified && closurePrograms_.empty()) {
-            // Resize once before retaining element addresses in executable keys.
-            closurePrograms_.resize(valuePrograms->programCount() + 1);
+            pendingJobs.push_back(PendingPermutationJob{
+                .permutation = PathTracePermutation::Base,
+                .extraDefines = {{"MATERIAL_CLASS", "1"}, {"METALLIC_DEFERRED_FAST_PATH", "1"}, {"METALLIC_DEFERRED_TERRAIN_ONLY", "1"}},
+                .bindings = &baseBindings,
+                .target = &terrainFastPathProgram_,
+            });
         }
         if (classified) {
             for (const auto& manifest : valuePrograms->manifests()) {
                 if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
                 auto& program = closurePrograms_[manifest.programId];
                 if (program.valid()) { continue; }
-                const auto id = std::to_string(manifest.programId);
-                const SlangMacroDefine defines[] = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", id.c_str()}};
-                result = compilePermutation(PathTracePermutation::Base, defines, baseBindings, program,
-                    manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure ? MaterialProgramId::SingleSlab : MaterialProgramId::DualSlab);
-                if (!result || errorProgram_.valid()) { return result; }
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::Base,
+                    .extraDefines = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", std::to_string(manifest.programId)}},
+                    .bindings = &baseBindings,
+                    .target = &program,
+                    .definition = manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure
+                        ? MaterialProgramId::SingleSlab : MaterialProgramId::DualSlab,
+                });
             }
         }
+        const std::vector<ComputeResourceBindingDesc> sharcBindings = [cacheBindings]() {
+            std::vector<ComputeResourceBindingDesc> bindings = cacheBindings;
+            bindings.push_back(ComputeResourceBindingDesc{
+                .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, sharcHashEntries),
+                .kind = ComputeResourceBindingKind::StorageBuffer,
+            });
+            bindings.push_back(ComputeResourceBindingDesc{
+                .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, sharcAccumulation),
+                .kind = ComputeResourceBindingKind::StorageBuffer,
+            });
+            bindings.push_back(ComputeResourceBindingDesc{
+                .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, sharcResolved),
+                .kind = ComputeResourceBindingKind::StorageBuffer,
+            });
+            return bindings;
+        }();
         if (cacheMode_ == kScenePathTraceCacheModeSharc) {
-            const std::vector<ComputeResourceBindingDesc> sharcBindings = [cacheBindings]() {
-                std::vector<ComputeResourceBindingDesc> bindings = cacheBindings;
-                bindings.push_back(ComputeResourceBindingDesc{
-                    .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, sharcHashEntries),
-                    .kind = ComputeResourceBindingKind::StorageBuffer,
-                });
-                bindings.push_back(ComputeResourceBindingDesc{
-                    .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, sharcAccumulation),
-                    .kind = ComputeResourceBindingKind::StorageBuffer,
-                });
-                bindings.push_back(ComputeResourceBindingDesc{
-                    .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, sharcResolved),
-                    .kind = ComputeResourceBindingKind::StorageBuffer,
-                });
-                return bindings;
-            }();
-
-            const std::array<SlangMacroDefine, 1> sharcUpdateDefines{
-                SlangMacroDefine{.name = "SHARC_UPDATE", .value = "1"},
-            };
             if (!programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid()) {
-                result = compilePermutation(
-                    PathTracePermutation::SharcUpdate,
-                    sharcUpdateDefines,
-                    sharcBindings,
-                    programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)]);
-                if (!result) {
-                    return result;
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::SharcUpdate,
+                    .extraDefines = {{"SHARC_UPDATE", "1"}},
+                    .bindings = &sharcBindings,
+                    .target = &programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)],
+                });
+            }
+            if (!programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid()) {
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::SharcQuery,
+                    .extraDefines = {{"SHARC_QUERY", "1"}},
+                    .bindings = &sharcBindings,
+                    .target = &programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)],
+                });
+            }
+        }
+
+        if (!pendingJobs.empty()) {
+            auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
+            const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
+            auto runJob = [&](PendingPermutationJob& job) {
+                ScopedPreparedHotReloadShaders preparedScope(inheritedPreparedShaders);
+                ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
+                std::vector<SlangMacroDefine> defines;
+                defines.reserve(job.extraDefines.size() + 24);
+                for (const auto& [name, value] : job.extraDefines) {
+                    defines.push_back({name.c_str(), value.c_str()});
                 }
+                if (exportLumenReceivers) { defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"}); }
+                if (retainEnvironmentDiffuse) { defines.push_back({"METALLIC_DEFERRED_RETAIN_ENVIRONMENT_DIFFUSE", "1"}); }
+                if (exportLumenPreviousPosition) { defines.push_back({"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"}); }
+                if (exportLumenSpecular) { defines.push_back({"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"}); }
+                if (exportLumenDiffuseAlbedo) { defines.push_back({"METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"}); }
+                std::array<std::pair<std::string, std::string>, 17> diagnosticDefines;
+                if (pathDiagnosticsEnabled()) {
+                    const auto& pixels = properties().at("diagnosticPixels");
+                    defines.push_back({"METALLIC_PT_PATH_DIAGNOSTICS", "1"});
+                    diagnosticDefines[0] = {"METALLIC_PT_DIAGNOSTIC_COUNT", std::to_string(pixels.size())};
+                    for (size_t i = 0; i < 8u; ++i) {
+                        diagnosticDefines[1 + i * 2] = {"METALLIC_PT_DIAGNOSTIC_X" + std::to_string(i), std::to_string(i < pixels.size() ? pixels[i][0].get<uint32_t>() : 0u)};
+                        diagnosticDefines[2 + i * 2] = {"METALLIC_PT_DIAGNOSTIC_Y" + std::to_string(i), std::to_string(i < pixels.size() ? pixels[i][1].get<uint32_t>() : 0u)};
+                    }
+                    for (const auto& [name, value] : diagnosticDefines) {
+                        defines.push_back({name.c_str(), value.c_str()});
+                    }
+                }
+                if (singleSampleGuides && job.permutation != PathTracePermutation::SharcUpdate) {
+                    defines.push_back({"METALLIC_PT_SINGLE_SAMPLE", "1"});
+                }
+                ShaderRequest request;
+                std::span<const ShaderSpecializationConstant> specializationConstants{};
+                if (job.standaloneDeferredStage) {
+                    request = ShaderRequest{
+                        .module = job.overrideModule,
+                        .entry = job.overrideEntry,
+                        .capabilities = {"spvGroupNonUniformBallot"},
+                    };
+                    for (const auto& define : defines) {
+                        request.defines.emplace_back(define.name, define.value);
+                    }
+                } else {
+                    request = splitPrimaryGuides
+                        ? makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, false)
+                        : makeSceneShaderRequest(shaderProgram, shaderOptions, defines);
+                    specializationConstants = sceneShaderSpecializationConstants(shaderProgram, shaderOptions, defines);
+                }
+                const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
+                applyPathTraceShaderPolicy(request, sourcePolicy);
+                const ShaderRequestView source(request);
+                const std::string debugName = job.standaloneDeferredStage
+                    ? std::string("ScenePathTracePass.") + job.overrideEntry
+                    : std::string("ScenePathTracePass.") + toString(job.permutation);
+                job.result = compileMaterialExecutable(*context.device,
+                    source.desc(),
+                    {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = *job.bindings,
+                        .debugName = debugName.c_str(),
+                        .requiresRayQuery = !visibilityDeferred_,
+                        .resourceParameterSize = pathDiagnosticsEnabled() ? sizeof(ScenePathDiagnosticResourceParameters) :
+                            splitPrimaryGuides ? sizeof(ScenePrimarySplitResourceParameters) :
+                            realtime_ ? sizeof(SceneRealtimeResourceParameters) : sizeof(SceneResourceParameters),
+                        .specializationConstants = specializationConstants,
+                        .rootTransport = sourcePolicy.rootTransport()},
+                    *job.target, job.artifact, job.diagnostics,
+                    {.definitionHash = useOpenPBR ? findMaterialProgram(job.definition)->key.definitionHash : 0,
+                        .qualityProfile = visibilityDeferred_ && shaderOptions.deferredFloat16 ? 1u : 0u});
+            };
+
+            const size_t hardwareThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
+            const size_t workerCount = std::min<size_t>(pendingJobs.size(), std::clamp<size_t>(hardwareThreads, 1, 8));
+            if (workerCount > 1) {
+                std::atomic<size_t> nextJob{0};
+                std::vector<std::jthread> workers;
+                workers.reserve(workerCount);
+                for (size_t worker = 0; worker < workerCount; ++worker) {
+                    workers.emplace_back([&] {
+                        for (;;) {
+                            const size_t idx = nextJob.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= pendingJobs.size()) { return; }
+                            runJob(pendingJobs[idx]);
+                        }
+                    });
+                }
+            } else {
+                for (auto& job : pendingJobs) { runJob(job); }
             }
 
-            const std::array<SlangMacroDefine, 1> sharcQueryDefines{
-                SlangMacroDefine{.name = "SHARC_QUERY", .value = "1"},
-            };
-            if (!programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid()) {
-                result = compilePermutation(
-                    PathTracePermutation::SharcQuery,
-                    sharcQueryDefines,
-                    sharcBindings,
-                    programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)]);
-                if (!result) {
-                    return result;
+            for (auto& job : pendingJobs) {
+                if (!job.diagnostics.empty()) { log += job.diagnostics + '\n'; }
+                if (!job.result) {
+                    if (splitPrimaryGuides || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers) {
+                        clearPrograms();
+                        compiledShaderKey_.clear();
+                    }
+                    return job.result;
                 }
+                materialExecutableKeys_.push_back({job.target, job.artifact->programKey});
+                materialArtifacts_.push_back(std::move(job.artifact));
             }
+        }
+
+        if (cacheMode_ == kScenePathTraceCacheModeSharc) {
 
             // SHaRC maintenance programs (clear + resolve).
             auto compileMaintenance =
@@ -1730,6 +1897,8 @@ public:
         compiledExportLumenPreviousPosition_ = exportLumenPreviousPosition;
         compiledExportLumenSpecular_ = exportLumenSpecular;
         compiledExportLumenDiffuseAlbedo_ = exportLumenDiffuseAlbedo;
+        compiledShaderOptions_ = shaderOptions;
+        compiledBaseBindings_ = baseBindings;
         return {};
     }
 
@@ -2661,7 +2830,7 @@ public:
                 {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
             std::array<RenderGraphStageUse, 4> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
             size_t aerialUseCount = 1;
-            std::array<RenderGraphStage, 8> stages{};
+            std::array<RenderGraphStage, 10> stages{};
             size_t stageCount = 0;
             std::vector<ComputeDispatchBinding> bakeBindings;
             const bool compressTerrain = compiledTerrainVirtualTextureCompression_;
@@ -2902,7 +3071,10 @@ public:
             }
             bool useFastPath = false;
             bool useTerrainOnlyFastPath = false;
-            if (visibilityDeferred_ && materialBins.arguments != nullptr && !hasValuePrograms() &&
+            const bool hasFastPathPrograms = terrainFastPathProgram_.valid() ||
+                std::any_of(fastPathClassifiedPrograms_.begin(), fastPathClassifiedPrograms_.end(),
+                    [](const ComputeKernel& program) { return program.valid(); });
+            if (visibilityDeferred_ && hasFastPathPrograms && materialBins.arguments != nullptr && !hasValuePrograms() &&
                 !pathDiagnosticsEnabled() &&
                 push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
                 decalBuffers_[0] == nullptr &&
@@ -2930,64 +3102,119 @@ public:
                 spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={}",
                     useFastPath, useTerrainOnlyFastPath);
             }
-            stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
-                [&](CommandBuffer& commands) -> Result<> {
-                    if (compiledRayPipeline_) {
-                        return dispatchResources(rayProgram_, rayEncoder_, RayTracingDispatchDesc{
-                            .commandBuffer = &commands, .bindings = bindings,
-                            .pushData = &push, .pushDataSize = sizeof(push),
-                            .width = context.width(), .height = context.height(), .depth = 1,
+            const bool useDeferredDebugView = visibilityDeferred_ && push.debugView != kScenePathTraceDebugViewFinal;
+            if (useDeferredDebugView) {
+                std::string debugLog;
+                if (auto debugReady = ensureDeferredDebugProgram(debugLog); !debugReady) {
+                    spdlog::error("Deferred debug view shader compilation failed: {}", debugLog);
+                    return debugReady;
+                }
+                stages[stageCount++] = {"Deferred debug view", resources.uses,
+                    [&](CommandBuffer& commands) -> Result<> {
+                        return dispatchResources(deferredDebugProgram_, encoderFor(deferredDebugProgram_), {
+                            .commandBuffer = &commands,
+                            .bindings = bindings,
+                            .pushData = &push,
+                            .pushDataSize = sizeof(push),
+                            .groupCountX = (context.width() + 7) / 8,
+                            .groupCountY = (context.height() + 7) / 8,
+                            .groupCountZ = 1,
                             .profiler = profiler,
                         });
-                    }
-                    if (materialBins.arguments != nullptr) {
-                        // Mixed tiles carry disjoint masks. Permutations share one immutable
-                        // descriptor table, avoiding repeated scene texture writes per class.
-                        std::vector<ScenePathTracePush> binPushes(materialBins.binCount);
-                        std::vector<ComputeIndirectDispatch> dispatches(materialBins.binCount);
-                        const bool sparsePrograms = boolProperty(context.properties(), "programBinning", true);
-                        for (uint32_t slot = 0; slot < materialBins.binCount; ++slot) {
-                            const uint32_t bin = sparsePrograms ? materialClosureClassification_.programOrder[slot] : slot;
-                            binPushes[bin] = push;
-                            binPushes[bin].deferredSettings = (push.deferredSettings & 0xffff0000u) | bin;
-                            ComputeKernel* executable = sparsePrograms
-                                ? materialProgramBins_[bin].program
-                                : bin < classifiedPrograms_.size() ? &classifiedPrograms_[bin] : renderProgram;
-                            if (useFastPath) {
-                                if (useTerrainOnlyFastPath && executable == &classifiedPrograms_[1] &&
-                                    terrainFastPathProgram_.valid()) {
-                                    executable = &terrainFastPathProgram_;
-                                } else {
-                                    for (uint32_t cls = 1; cls < classifiedPrograms_.size(); ++cls) {
-                                        if (executable == &classifiedPrograms_[cls] && fastPathClassifiedPrograms_[cls - 1].valid()) {
-                                            executable = &fastPathClassifiedPrograms_[cls - 1];
-                                            break;
+                    }, RenderGraphPassKind::Compute};
+            } else {
+                stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
+                    [&](CommandBuffer& commands) -> Result<> {
+                        if (compiledRayPipeline_) {
+                            return dispatchResources(rayProgram_, rayEncoder_, RayTracingDispatchDesc{
+                                .commandBuffer = &commands, .bindings = bindings,
+                                .pushData = &push, .pushDataSize = sizeof(push),
+                                .width = context.width(), .height = context.height(), .depth = 1,
+                                .profiler = profiler,
+                            });
+                        }
+                        if (materialBins.arguments != nullptr) {
+                            // Mixed tiles carry disjoint masks. Permutations share one immutable
+                            // descriptor table, avoiding repeated scene texture writes per class.
+                            std::vector<ScenePathTracePush> binPushes(materialBins.binCount);
+                            std::vector<ComputeIndirectDispatch> dispatches(materialBins.binCount);
+                            const bool sparsePrograms = boolProperty(context.properties(), "programBinning", true);
+                            for (uint32_t slot = 0; slot < materialBins.binCount; ++slot) {
+                                const uint32_t bin = sparsePrograms ? materialClosureClassification_.programOrder[slot] : slot;
+                                binPushes[bin] = push;
+                                binPushes[bin].deferredSettings = (push.deferredSettings & 0xffff0000u) | bin;
+                                ComputeKernel* executable = sparsePrograms
+                                    ? materialProgramBins_[bin].program
+                                    : bin < classifiedPrograms_.size() ? &classifiedPrograms_[bin] : renderProgram;
+                                if (useFastPath) {
+                                    if (useTerrainOnlyFastPath && executable == &classifiedPrograms_[1] &&
+                                        terrainFastPathProgram_.valid()) {
+                                        executable = &terrainFastPathProgram_;
+                                    } else {
+                                        for (uint32_t cls = 1; cls < classifiedPrograms_.size(); ++cls) {
+                                            if (executable == &classifiedPrograms_[cls] && fastPathClassifiedPrograms_[cls - 1].valid()) {
+                                                executable = &fastPathClassifiedPrograms_[cls - 1];
+                                                break;
+                                            }
                                         }
                                     }
                                 }
+                                dispatches[slot] = {.pushData = &binPushes[bin], .argumentOffset = uint64_t(bin) * 12,
+                                    .kernel = executable, .encoder = &encoderFor(*executable)};
                             }
-                            dispatches[slot] = {.pushData = &binPushes[bin], .argumentOffset = uint64_t(bin) * 12,
-                                .kernel = executable, .encoder = &encoderFor(*executable)};
+                            return dispatchResources(*renderProgram, encoderFor(*renderProgram), {
+                                .commandBuffer = &commands,
+                                .bindings = bindings,
+                                .pushDataSize = sizeof(push),
+                                .indirectArguments = materialBins.arguments,
+                                .profiler = profiler,
+                            }, dispatches);
                         }
                         return dispatchResources(*renderProgram, encoderFor(*renderProgram), {
                             .commandBuffer = &commands,
                             .bindings = bindings,
+                            .pushData = &push,
                             .pushDataSize = sizeof(push),
-                            .indirectArguments = materialBins.arguments,
+                            .groupCountX = (context.width() + 7) / 8,
+                            .groupCountY = (context.height() + 7) / 8,
+                            .groupCountZ = 1,
                             .profiler = profiler,
-                        }, dispatches);
-                    }
-                    return dispatchResources(*renderProgram, encoderFor(*renderProgram), {
-                        .commandBuffer = &commands,
-                        .bindings = bindings,
-                        .pushData = &push,
-                        .pushDataSize = sizeof(push),
-                        .groupCountX = (context.width() + 7) / 8,
-                        .groupCountY = (context.height() + 7) / 8,
-                        .groupCountZ = 1,
-                        .profiler = profiler,
-                    });
-                }, compiledRayPipeline_ ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
+                        });
+                    }, compiledRayPipeline_ ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
+                if (visibilityDeferred_ && materialBins.arguments == nullptr && skyFlatProgram_.valid()) {
+                    stages[stageCount++] = {"Deferred sky", resources.uses,
+                        [&](CommandBuffer& commands) -> Result<> {
+                            return dispatchResources(skyFlatProgram_, encoderFor(skyFlatProgram_), {
+                                .commandBuffer = &commands,
+                                .bindings = bindings,
+                                .pushData = &push,
+                                .pushDataSize = sizeof(push),
+                                .groupCountX = (context.width() + 7) / 8,
+                                .groupCountY = (context.height() + 7) / 8,
+                                .groupCountZ = 1,
+                                .profiler = profiler,
+                            });
+                        }, RenderGraphPassKind::Compute};
+                }
+                if (visibilityDeferred_ && aerialCompositeProgram_.valid() &&
+                    (environment.source == environment::EnvironmentSource::PhysicalAtmosphere || !legacyShadowParametersZero)) {
+                    ComputeKernel* aerialKernel = (useFastPath && aerialCompositeFastProgram_.valid())
+                        ? &aerialCompositeFastProgram_ : &aerialCompositeProgram_;
+                    stages[stageCount++] = {"Deferred aerial composite", resources.uses,
+                        [&, aerialKernel](CommandBuffer& commands) -> Result<> {
+                            return dispatchResources(*aerialKernel, encoderFor(*aerialKernel), {
+                                .commandBuffer = &commands,
+                                .bindings = bindings,
+                                .pushData = &push,
+                                .pushDataSize = sizeof(push),
+                                .groupCountX = (context.width() + 7) / 8,
+                                .groupCountY = (context.height() + 7) / 8,
+                                .groupCountZ = 1,
+                                .profiler = profiler,
+                            });
+                        }, RenderGraphPassKind::Compute};
+                }
+            }
             result = context.executeStages(std::span(stages).first(stageCount),
                 resources.buffers, resources.textures);
             if (!result) { return result; }
@@ -3592,6 +3819,11 @@ private:
         for (ComputeKernel& program : classifiedPrograms_) { program.clear(); }
         for (ComputeKernel& program : fastPathClassifiedPrograms_) { program.clear(); }
         terrainFastPathProgram_.clear();
+        skyFlatProgram_.clear();
+        aerialCompositeProgram_.clear();
+        aerialCompositeFastProgram_.clear();
+        deferredDebugProgram_.clear();
+        compiledBaseBindings_.clear();
         lastDeferredFastPathMode_ = 0u;
         closurePrograms_.clear();
         for (ComputeKernel& program : programs_) {
@@ -4354,9 +4586,65 @@ private:
     std::vector<uint32_t> materialInstanceProgramBins_;
     uint64_t materialProgramBinGeneration_ = 0;
     std::unique_ptr<Buffer> unshadowedParameters_;
+    Result<> ensureDeferredDebugProgram(std::string& log)
+    {
+        if (deferredDebugProgram_.valid()) { return {}; }
+        if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+        ShaderRequest request{
+            .module = "Features/VisibilityBuffer/VisibilityBufferDebug",
+            .entry = "visibilityBufferDebugMain",
+            .capabilities = {"spvGroupNonUniformBallot"},
+        };
+        const auto flag = [](bool value) { return value ? "1" : "0"; };
+        request.defines = {
+            {"METALLIC_CUSTOM_MATERIALS", flag(compiledShaderOptions_.customMaterials)},
+            {"METALLIC_HAS_RTXCR", "0"},
+            {"METALLIC_DEFERRED_LIGHT_GRID", "1"},
+            {"METALLIC_REALTIME_DEFERRED", "1"},
+        };
+        if (compiledTerrainVirtualTexture_ && !compiledStochasticFiltering_) {
+            request.defines.emplace_back("METALLIC_TERRAIN_VT", "1");
+        }
+        if (compiledStochasticFiltering_) {
+            request.defines.emplace_back("METALLIC_DEFERRED_STOCHASTIC_FILTERING", "1");
+        }
+        if (compiledExportLumenReceivers_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"); }
+        if (compiledExportLumenPreviousPosition_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"); }
+        if (compiledExportLumenSpecular_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_SPECULAR", "1"); }
+        if (compiledExportLumenDiffuseAlbedo_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"); }
+        if (compiledShaderOptions_.customMaterials) {
+            request.searchPaths.push_back(compiledShaderOptions_.materialInclude);
+        }
+        appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
+        const PathTraceShaderPolicy sourcePolicy{
+            compiledInlineComputeRoot_, compiledTrustedSceneParameters_, compiledTextureFeedbackWaveRequested_};
+        applyPathTraceShaderPolicy(request, sourcePolicy);
+        const ShaderRequestView source(request);
+        std::shared_ptr<const MaterialExecutableArtifact> artifact;
+        std::string diagnostics;
+        auto compiled = compileMaterialExecutable(*device_,
+            source.desc(),
+            {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = compiledBaseBindings_,
+                .debugName = "ScenePathTracePass.DeferredDebug",
+                .requiresRayQuery = false,
+                .resourceParameterSize = sizeof(SceneRealtimeResourceParameters),
+                .rootTransport = sourcePolicy.rootTransport()},
+            deferredDebugProgram_, artifact, diagnostics,
+            {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
+        if (!diagnostics.empty()) { log += diagnostics + '\n'; }
+        if (compiled && artifact) { materialArtifacts_.push_back(std::move(artifact)); }
+        return compiled;
+    }
+
     std::array<ComputeKernel, kMaterialClassCount - 1> classifiedPrograms_;
     std::array<ComputeKernel, kMaterialClassCount - 2> fastPathClassifiedPrograms_;
     ComputeKernel terrainFastPathProgram_;
+    ComputeKernel skyFlatProgram_;
+    ComputeKernel aerialCompositeProgram_;
+    ComputeKernel aerialCompositeFastProgram_;
+    ComputeKernel deferredDebugProgram_;
+    SceneShaderOptions compiledShaderOptions_;
+    std::vector<ComputeResourceBindingDesc> compiledBaseBindings_;
     uint32_t lastDeferredFastPathMode_ = 0u;
     std::vector<ComputeKernel> closurePrograms_;
     bool compiledMaterialBinning_ = true;

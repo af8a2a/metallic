@@ -1,7 +1,7 @@
 #language slang 2026
 module StreamBLASAllocator;
 
-import GPUDrivenStreamAsset;
+import GPUDrivenStreamTypes;
 
 // Serialized topology mutation is representation-granular, never per cluster.
 // Raw ABI mirrored in MeshletStreamBLASAllocator.h.
@@ -699,210 +699,279 @@ void recordImportance(Parameters p, uint owner, bool live)
     }
 }
 
+void allocatorRunInit(Parameters p, uint id)
+{
+    if (id < p.ownerCount) {
+        Allocation allocation = { kInvalid, 0u, 0u, kInvalid, kInvalid, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        p.allocations[id] = allocation;
+    }
+    if (id == 0u) {
+        for (uint word = 0u; word < kStateWords; ++word) p.state[word] = 0u;
+        for (uint bin = 0u; bin < kBinCount; ++bin) p.state[bin] = kInvalid;
+        p.state[kNextNode] = 1u;
+        p.state[kFreeNode] = kInvalid;
+        p.state[kEpoch] = 1u;
+        p.state[kFreeBytes] = p.storageBytes;
+        Gap initial = { 0u, p.storageBytes, kInvalid, kInvalid, kInvalid, kInvalid, 0u, kInvalid };
+        p.gaps[0] = initial;
+        insertFree(p, 0u);
+        p.moveCounts[0] = 0u; p.moveCounts[1] = 0u;
+    }
+}
+
+void allocatorRunDiff(Parameters p, uint id)
+{
+    if (id >= p.ownerCount) return;
+    Allocation allocation = p.allocations[id];
+    GPUDrivenStreamAssetInstanceBLAS info = p.owners[id];
+    allocation.status = 0u;
+    allocation.oldNode = kInvalid;
+    allocation.pendingNode = kInvalid;
+    bool dynamic = (info.flags & kBLASInstanceDynamic) != 0u;
+    bool dirty = (info.flags & kBLASInstanceDirty) != 0u;
+    if (allocation.inputDynamic != uint(dynamic) || allocation.inputSelectedClusterCount != info.selectedClusterCount ||
+        (dynamic && (dirty || (allocation.node == kInvalid && allocation.encodedBytes == 0u)))) {
+        InterlockedOr(p.state[kInputsChanged], 1u);
+    }
+    allocation.inputDynamic = uint(dynamic);
+    allocation.inputSelectedClusterCount = info.selectedClusterCount;
+    if (dirty && allocation.node == kInvalid) allocation.encodedBytes = 0u;
+    if (allocation.node != kInvalid && (!dynamic || dirty)) {
+        uint index;
+        InterlockedAdd(p.state[kReleaseCount], 1u, index);
+        p.buildOwners[index] = id;
+    }
+    p.allocations[id] = allocation;
+}
+
+void allocatorRunPrepare(Parameters p, uint id)
+{
+    if (p.state[kAdmissionReused] != 0u) {
+        restorePriorityAdmission(p, id);
+        return;
+    }
+    if (id < 64u) preparePriorityBuilds(p, id);
+}
+
+void allocatorRunCommit(Parameters p, uint id)
+{
+    if (id >= p.ownerCount) return;
+    Allocation allocation = p.allocations[id];
+    GPUDrivenStreamAssetInstanceBLAS info = p.owners[id];
+    if (allocation.status == kRejected) {
+        rejectOwner(p, id);
+        info = p.owners[id];
+    } else if (allocation.status == kPendingBuild || allocation.status == kPendingRelocate) {
+        info.storageOffset = allocation.pendingOffset;
+        info.storageCapacity = allocation.pendingBytes;
+        info.cachedValid = 1u;
+        allocation.node = allocation.pendingNode;
+        if (allocation.status == kPendingBuild)
+            InterlockedAdd(p.header[0].liveClusterReferences, info.selectedClusterCount);
+        allocation.oldNode = kInvalid;
+        allocation.pendingNode = kInvalid;
+    }
+    // Key publication follows this dispatch, including negative cut entries.
+    info.previousFirstGroup = info.firstGroup;
+    info.previousGroupCount = info.groupCount;
+    if (allocation.node != kInvalid) {
+        Gap gap = p.gaps[allocation.node];
+        InterlockedAdd(p.state[kEncodedBytes], allocation.encodedBytes);
+        InterlockedAdd(p.state[kAllocatedBytes], gap.size);
+        InterlockedMax(p.header[0].arenaUsedBytes, gap.offset + gap.size);
+    }
+    bool resident = allocation.node != kInvalid && (info.flags & kBLASInstanceDynamic) != 0u &&
+        (info.flags & (kBLASInstanceFallback | kBLASInstanceOverflow)) == 0u &&
+        info.cachedValid == 1u && info.storageCapacity != 0u;
+    if (resident && allocation.status != kPendingBuild) {
+        info.insertedClusterCount = info.selectedClusterCount;
+        InterlockedAdd(p.header[0].reusedInstances, 1u);
+        InterlockedAdd(p.header[0].liveClusterReferences, info.selectedClusterCount);
+    }
+    recordImportance(p, id, resident && info.insertedClusterCount == info.selectedClusterCount);
+    p.allocations[id] = allocation;
+    p.owners[id] = info;
+}
+
+void allocatorRunRelease(Parameters p, uint id)
+{
+    if (id != 0u) return;
+    uint releaseCount = p.state[kReleaseCount];
+    // Readers of the previous frame have completed before arena mutation.
+    for (uint index = 0u; index < releaseCount; ++index) {
+        uint owner = p.buildOwners[index];
+        Allocation allocation = p.allocations[owner];
+        releaseAllocation(p, allocation.node);
+        allocation.node = kInvalid;
+        allocation.encodedBytes = 0u;
+        p.allocations[owner] = allocation;
+        p.owners[owner].storageOffset = 0u;
+        p.owners[owner].storageCapacity = 0u;
+    }
+    // A fragmented request survives frames where the bounded scan finds no
+    // movable owner. Negative-cache suppression must not stop its progress.
+    for (uint word = kReleaseCount; word < kCompactionTarget; ++word) {
+        if (word != kFreeBytes) p.state[word] = 0u;
+    }
+    // Gap sizes are aligned, so encodedBytes <= largestFree is equivalent
+    // to the aligned allocation fitting. Phase 6 consumes this snapshot.
+    p.state[kLargestFree] = largestFreeGap(p);
+    p.moveCounts[0] = 0u; p.moveCounts[1] = 0u;
+    p.header[0].blasBuildCount = 0u;
+    p.header[0].arenaRepack = 0u;
+    p.state[kPriorityWaitingCount] = 0u;
+    for (uint word = kRequestedVisible; word < kSortReused; ++word) p.state[word] = 0u;
+    p.state[kSortReused] = p.priorityCacheControl[1];
+    p.state[kAdmissionReused] =
+        p.state[kCacheValid] != 0u && p.priorityCacheControl[0] == 0u && p.state[kInputsChanged] == 0u &&
+        p.state[kCachedFree] == p.state[kFreeBytes] && p.state[kCachedLargest] == p.state[kLargestFree] &&
+        p.state[kCachedReferenceCapacity] == p.referenceCapacity && p.state[kCachedBuildCapacity] == p.buildCapacity &&
+        p.state[kCachedStorageBytes] == p.storageBytes && p.state[kCachedEvictionCapacity] == p.relocateScanCount ? 1u : 0u;
+    p.state[kInputsChanged] = 0u;
+}
+
+void allocatorRunAllocate(Parameters p, uint id)
+{
+    if (id >= 64u) return;
+    allocatePriorityBuilds(p, id);
+    if (id != 0u) return;
+    uint target = p.state[kCompactionTarget];
+    if (target != 0u && p.relocateBudget != 0u) {
+        // Releases and dirty allocations changed the bins this frame; the
+        // previous telemetry snapshot cannot decide current pressure.
+        uint largest = largestFreeGap(p);
+        uint available = p.state[kFreeBytes];
+        // A larger rejected request must not prevent smaller requests from
+        // benefiting from coalescing the capacity that is actually free.
+        target = min(target, available);
+        if (largest >= target) target = 0u;
+        p.state[kCompactionTarget] = target;
+    }
+    uint relocatedBytes = 0u;
+    uint relocatedCount = 0u;
+    uint cursor = p.state[kCursor];
+    uint scans = target != 0u ? min(p.ownerCount, p.relocateScanCount) : 0u;
+    for (uint scan = 0u; scan < scans && relocatedBytes < p.relocateBudget; ++scan) {
+        uint owner = cursor++;
+        if (cursor == p.ownerCount) cursor = 0u;
+        Allocation allocation = p.allocations[owner];
+        if (allocation.node == kInvalid || allocation.status != 0u) continue;
+        Gap source = p.gaps[allocation.node];
+        if (source.size > p.relocateBudget - relocatedBytes || source.previous == kInvalid ||
+            p.gaps[source.previous].free == 0u) continue;
+        allocation.oldNode = allocation.node;
+        allocation.pendingOffset = relocatedBytes;
+        allocation.pendingBytes = source.size;
+        allocation.status = kPendingRelocate;
+        // Stage first: even a hole smaller than every live BLAS can then
+        // merge with its following source, without overlapping native Move.
+        p.moveSources[p.ownerCount + relocatedCount] = p.arena + uint64_t(source.offset);
+        p.moveDestinations[p.ownerCount + relocatedCount] = p.relocationArena + uint64_t(relocatedBytes);
+        p.buildOwners[relocatedCount] = owner;
+        ++relocatedCount;
+        relocatedBytes += source.size;
+        p.allocations[owner] = allocation;
+    }
+    p.state[kCursor] = cursor;
+    p.state[kRelocated] = relocatedCount;
+    p.state[kRelocatedBytes] = relocatedBytes;
+    p.moveCounts[1] = relocatedCount;
+}
+
+void allocatorRunFinish(Parameters p, uint id)
+{
+    if (id != 0u) return;
+    for (uint move = 0u; move < p.moveCounts[1]; ++move) {
+        uint owner = p.buildOwners[move];
+        Allocation allocation = p.allocations[owner];
+        uint previous = p.gaps[allocation.oldNode].previous;
+        uint destination = previous != kInvalid && p.gaps[previous].free != 0u ? previous : allocation.oldNode;
+        // All clean sources have reached separate staging. Reserve from
+        // this source's newly coalesced gap so concurrent relocation plans
+        // cannot consume each other's only fitting destination.
+        releaseAllocation(p, allocation.oldNode);
+        takeGap(p, destination, allocation.pendingBytes);
+        p.moveSources[p.ownerCount + move] = p.relocationArena + uint64_t(allocation.pendingOffset);
+        allocation.pendingNode = destination;
+        allocation.pendingOffset = p.gaps[destination].offset;
+        p.moveDestinations[p.ownerCount + move] = p.arena + uint64_t(allocation.pendingOffset);
+        p.allocations[owner] = allocation;
+    }
+    uint largestFree = largestFreeGap(p);
+    uint freeBytes = p.state[kFreeBytes];
+    p.state[kEncodedBytes] = 0u;
+    p.state[kAllocatedBytes] = 0u;
+    p.state[kLargestFree] = largestFree;
+    uint target = min(p.state[kCompactionTarget], freeBytes);
+    p.state[kCompactionTarget] = largestFree >= target ? 0u : target;
+    p.header[0].arenaUsedBytes = 0u;
+}
+
+uint allocatorDispatchId(uint3 dispatchThreadID)
+{
+    return dispatchThreadID.x + dispatchThreadID.y * 65535u * 64u;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorInitMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunInit(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorReleaseMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunRelease(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorAllocateMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunAllocate(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorCommitMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunCommit(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorDiffMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunDiff(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorPrepareMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunPrepare(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void allocatorFinishMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    allocatorRunFinish(*gPush.parameters, allocatorDispatchId(dispatchThreadID));
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void allocatorMain(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     Parameters p = *gPush.parameters;
-    uint id = dispatchThreadID.x + dispatchThreadID.y * 65535u * 64u;
-    if (gPush.phase == 0u) {
-        if (id < p.ownerCount) {
-            Allocation allocation = { kInvalid, 0u, 0u, kInvalid, kInvalid, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-            p.allocations[id] = allocation;
-        }
-        if (id == 0u) {
-            for (uint word = 0u; word < kStateWords; ++word) p.state[word] = 0u;
-            for (uint bin = 0u; bin < kBinCount; ++bin) p.state[bin] = kInvalid;
-            p.state[kNextNode] = 1u;
-            p.state[kFreeNode] = kInvalid;
-            p.state[kEpoch] = 1u;
-            p.state[kFreeBytes] = p.storageBytes;
-            Gap initial = { 0u, p.storageBytes, kInvalid, kInvalid, kInvalid, kInvalid, 0u, kInvalid };
-            p.gaps[0] = initial;
-            insertFree(p, 0u);
-            p.moveCounts[0] = 0u; p.moveCounts[1] = 0u;
-        }
-        return;
-    }
-    if (gPush.phase == 5u) {
-        if (id >= p.ownerCount) return;
-        Allocation allocation = p.allocations[id];
-        GPUDrivenStreamAssetInstanceBLAS info = p.owners[id];
-        allocation.status = 0u;
-        allocation.oldNode = kInvalid;
-        allocation.pendingNode = kInvalid;
-        bool dynamic = (info.flags & kBLASInstanceDynamic) != 0u;
-        bool dirty = (info.flags & kBLASInstanceDirty) != 0u;
-        if (allocation.inputDynamic != uint(dynamic) || allocation.inputSelectedClusterCount != info.selectedClusterCount ||
-            (dynamic && (dirty || (allocation.node == kInvalid && allocation.encodedBytes == 0u)))) {
-            InterlockedOr(p.state[kInputsChanged], 1u);
-        }
-        allocation.inputDynamic = uint(dynamic);
-        allocation.inputSelectedClusterCount = info.selectedClusterCount;
-        if (dirty && allocation.node == kInvalid) allocation.encodedBytes = 0u;
-        if (allocation.node != kInvalid && (!dynamic || dirty)) {
-            uint index;
-            InterlockedAdd(p.state[kReleaseCount], 1u, index);
-            p.buildOwners[index] = id;
-        }
-        p.allocations[id] = allocation;
-        return;
-    }
-    if (gPush.phase == 6u) {
-        if (p.state[kAdmissionReused] != 0u) {
-            restorePriorityAdmission(p, id);
-            return;
-        }
-        if (id < 64u) preparePriorityBuilds(p, id);
-        return;
-    }
-    if (gPush.phase == 3u) {
-        if (id >= p.ownerCount) return;
-        Allocation allocation = p.allocations[id];
-        GPUDrivenStreamAssetInstanceBLAS info = p.owners[id];
-        if (allocation.status == kRejected) {
-            rejectOwner(p, id);
-            info = p.owners[id];
-        } else if (allocation.status == kPendingBuild || allocation.status == kPendingRelocate) {
-            info.storageOffset = allocation.pendingOffset;
-            info.storageCapacity = allocation.pendingBytes;
-            info.cachedValid = 1u;
-            allocation.node = allocation.pendingNode;
-            if (allocation.status == kPendingBuild)
-                InterlockedAdd(p.header[0].liveClusterReferences, info.selectedClusterCount);
-            allocation.oldNode = kInvalid;
-            allocation.pendingNode = kInvalid;
-        }
-        // Key publication follows this dispatch, including negative cut entries.
-        info.previousFirstGroup = info.firstGroup;
-        info.previousGroupCount = info.groupCount;
-        if (allocation.node != kInvalid) {
-            Gap gap = p.gaps[allocation.node];
-            InterlockedAdd(p.state[kEncodedBytes], allocation.encodedBytes);
-            InterlockedAdd(p.state[kAllocatedBytes], gap.size);
-            InterlockedMax(p.header[0].arenaUsedBytes, gap.offset + gap.size);
-        }
-        bool resident = allocation.node != kInvalid && (info.flags & kBLASInstanceDynamic) != 0u &&
-            (info.flags & (kBLASInstanceFallback | kBLASInstanceOverflow)) == 0u &&
-            info.cachedValid == 1u && info.storageCapacity != 0u;
-        if (resident && allocation.status != kPendingBuild) {
-            info.insertedClusterCount = info.selectedClusterCount;
-            InterlockedAdd(p.header[0].reusedInstances, 1u);
-            InterlockedAdd(p.header[0].liveClusterReferences, info.selectedClusterCount);
-        }
-        recordImportance(p, id, resident && info.insertedClusterCount == info.selectedClusterCount);
-        p.allocations[id] = allocation;
-        p.owners[id] = info;
-        return;
-    }
-    if (gPush.phase == 2u) {
-        if (id >= 64u) return;
-        allocatePriorityBuilds(p, id);
-    }
-    if (id != 0u) return;
-    if (gPush.phase == 1u) {
-        uint releaseCount = p.state[kReleaseCount];
-        // Readers of the previous frame have completed before arena mutation.
-        for (uint index = 0u; index < releaseCount; ++index) {
-            uint owner = p.buildOwners[index];
-            Allocation allocation = p.allocations[owner];
-            releaseAllocation(p, allocation.node);
-            allocation.node = kInvalid;
-            allocation.encodedBytes = 0u;
-            p.allocations[owner] = allocation;
-            p.owners[owner].storageOffset = 0u;
-            p.owners[owner].storageCapacity = 0u;
-        }
-        // A fragmented request survives frames where the bounded scan finds no
-        // movable owner. Negative-cache suppression must not stop its progress.
-        for (uint word = kReleaseCount; word < kCompactionTarget; ++word) {
-            if (word != kFreeBytes) p.state[word] = 0u;
-        }
-        // Gap sizes are aligned, so encodedBytes <= largestFree is equivalent
-        // to the aligned allocation fitting. Phase 6 consumes this snapshot.
-        p.state[kLargestFree] = largestFreeGap(p);
-        p.moveCounts[0] = 0u; p.moveCounts[1] = 0u;
-        p.header[0].blasBuildCount = 0u;
-        p.header[0].arenaRepack = 0u;
-        p.state[kPriorityWaitingCount] = 0u;
-        for (uint word = kRequestedVisible; word < kSortReused; ++word) p.state[word] = 0u;
-        p.state[kSortReused] = p.priorityCacheControl[1];
-        p.state[kAdmissionReused] =
-            p.state[kCacheValid] != 0u && p.priorityCacheControl[0] == 0u && p.state[kInputsChanged] == 0u &&
-            p.state[kCachedFree] == p.state[kFreeBytes] && p.state[kCachedLargest] == p.state[kLargestFree] &&
-            p.state[kCachedReferenceCapacity] == p.referenceCapacity && p.state[kCachedBuildCapacity] == p.buildCapacity &&
-            p.state[kCachedStorageBytes] == p.storageBytes && p.state[kCachedEvictionCapacity] == p.relocateScanCount ? 1u : 0u;
-        p.state[kInputsChanged] = 0u;
-        return;
-    }
-    if (gPush.phase == 2u) {
-        uint target = p.state[kCompactionTarget];
-        if (target != 0u && p.relocateBudget != 0u) {
-            // Releases and dirty allocations changed the bins this frame; the
-            // previous telemetry snapshot cannot decide current pressure.
-            uint largest = largestFreeGap(p);
-            uint available = p.state[kFreeBytes];
-            // A larger rejected request must not prevent smaller requests from
-            // benefiting from coalescing the capacity that is actually free.
-            target = min(target, available);
-            if (largest >= target) target = 0u;
-            p.state[kCompactionTarget] = target;
-        }
-        uint relocatedBytes = 0u;
-        uint relocatedCount = 0u;
-        uint cursor = p.state[kCursor];
-        uint scans = target != 0u ? min(p.ownerCount, p.relocateScanCount) : 0u;
-        for (uint scan = 0u; scan < scans && relocatedBytes < p.relocateBudget; ++scan) {
-            uint owner = cursor++;
-            if (cursor == p.ownerCount) cursor = 0u;
-            Allocation allocation = p.allocations[owner];
-            if (allocation.node == kInvalid || allocation.status != 0u) continue;
-            Gap source = p.gaps[allocation.node];
-            if (source.size > p.relocateBudget - relocatedBytes || source.previous == kInvalid ||
-                p.gaps[source.previous].free == 0u) continue;
-            allocation.oldNode = allocation.node;
-            allocation.pendingOffset = relocatedBytes;
-            allocation.pendingBytes = source.size;
-            allocation.status = kPendingRelocate;
-            // Stage first: even a hole smaller than every live BLAS can then
-            // merge with its following source, without overlapping native Move.
-            p.moveSources[p.ownerCount + relocatedCount] = p.arena + uint64_t(source.offset);
-            p.moveDestinations[p.ownerCount + relocatedCount] = p.relocationArena + uint64_t(relocatedBytes);
-            p.buildOwners[relocatedCount] = owner;
-            ++relocatedCount;
-            relocatedBytes += source.size;
-            p.allocations[owner] = allocation;
-        }
-        p.state[kCursor] = cursor;
-        p.state[kRelocated] = relocatedCount;
-        p.state[kRelocatedBytes] = relocatedBytes;
-        p.moveCounts[1] = relocatedCount;
-        return;
-    }
-    if (gPush.phase == 8u) {
-        for (uint move = 0u; move < p.moveCounts[1]; ++move) {
-            uint owner = p.buildOwners[move];
-            Allocation allocation = p.allocations[owner];
-            uint previous = p.gaps[allocation.oldNode].previous;
-            uint destination = previous != kInvalid && p.gaps[previous].free != 0u ? previous : allocation.oldNode;
-            // All clean sources have reached separate staging. Reserve from
-            // this source's newly coalesced gap so concurrent relocation plans
-            // cannot consume each other's only fitting destination.
-            releaseAllocation(p, allocation.oldNode);
-            takeGap(p, destination, allocation.pendingBytes);
-            p.moveSources[p.ownerCount + move] = p.relocationArena + uint64_t(allocation.pendingOffset);
-            allocation.pendingNode = destination;
-            allocation.pendingOffset = p.gaps[destination].offset;
-            p.moveDestinations[p.ownerCount + move] = p.arena + uint64_t(allocation.pendingOffset);
-            p.allocations[owner] = allocation;
-        }
-        uint largestFree = largestFreeGap(p);
-        uint freeBytes = p.state[kFreeBytes];
-        p.state[kEncodedBytes] = 0u;
-        p.state[kAllocatedBytes] = 0u;
-        p.state[kLargestFree] = largestFree;
-        uint target = min(p.state[kCompactionTarget], freeBytes);
-        p.state[kCompactionTarget] = largestFree >= target ? 0u : target;
-        p.header[0].arenaUsedBytes = 0u;
-    }
+    uint id = allocatorDispatchId(dispatchThreadID);
+    if (gPush.phase == 0u) { allocatorRunInit(p, id); return; }
+    if (gPush.phase == 5u) { allocatorRunDiff(p, id); return; }
+    if (gPush.phase == 6u) { allocatorRunPrepare(p, id); return; }
+    if (gPush.phase == 3u) { allocatorRunCommit(p, id); return; }
+    if (gPush.phase == 1u) { allocatorRunRelease(p, id); return; }
+    if (gPush.phase == 2u) { allocatorRunAllocate(p, id); return; }
+    if (gPush.phase == 8u) { allocatorRunFinish(p, id); return; }
 }

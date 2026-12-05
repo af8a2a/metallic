@@ -8,6 +8,7 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/RenderGraph/RenderGraphNode.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 
 #include <json.hpp>
@@ -28,7 +30,7 @@ namespace metallic::render {
 namespace {
 
 using Json = nlohmann::json;
-constexpr size_t kResidentPipelineLimit = 128;
+constexpr size_t kResidentPipelineLimit = 512;
 constexpr uint32_t kManifestVersion = 1;
 
 std::atomic<std::shared_ptr<SamplePipelineCache::Recording>> activeRecording;
@@ -62,35 +64,50 @@ Json shaderRequest(const SlangShaderDesc& desc, const std::string& identity)
         {"optimization", static_cast<uint32_t>(desc.optimizationLevel)}, {"postprocess", static_cast<uint32_t>(desc.postprocessMode)}};
 }
 
-Result<ShaderCompileResult> warmShader(const Json& source, std::string& log)
-{
+struct ParsedManifestShader {
+    Json source;
+    std::string identity;
     ShaderRequest request;
-    request.module = source.at("module").get<std::string>();
-    request.entry = source.at("entry").get<std::string>();
-    request.searchPath = source.at("root").get<std::string>();
-    request.profile = source.at("profile").get<std::string>();
-    request.searchPaths = source.at("paths").get<std::vector<std::string>>();
-    request.capabilities = source.at("capabilities").get<std::vector<std::string>>();
-    request.defines = source.at("macros").get<std::vector<std::pair<std::string, std::string>>>();
-    request.descriptorHeapStrides.resource = source.at("resourceStride").get<uint32_t>();
-    request.descriptorHeapStrides.sampler = source.at("samplerStride").get<uint32_t>();
+    SlangShaderPostprocessMode postprocess = SlangShaderPostprocessMode::SlangDeadBranches;
+};
+
+bool parseManifestShader(const Json& source, ParsedManifestShader& out, std::string& log)
+{
+    out = {};
+    out.source = source;
+    out.identity = source.at("identity").get<std::string>();
+    out.request.module = source.at("module").get<std::string>();
+    out.request.entry = source.at("entry").get<std::string>();
+    out.request.searchPath = source.at("root").get<std::string>();
+    out.request.profile = source.at("profile").get<std::string>();
+    out.request.searchPaths = source.at("paths").get<std::vector<std::string>>();
+    out.request.capabilities = source.at("capabilities").get<std::vector<std::string>>();
+    out.request.defines = source.at("macros").get<std::vector<std::pair<std::string, std::string>>>();
+    out.request.descriptorHeapStrides.resource = source.at("resourceStride").get<uint32_t>();
+    out.request.descriptorHeapStrides.sampler = source.at("samplerStride").get<uint32_t>();
     const auto heap = source.at("heap").get<uint32_t>();
     const auto optimization = source.at("optimization").get<uint32_t>();
     const auto postprocess = source.at("postprocess").get<uint32_t>();
     if (heap > static_cast<uint32_t>(SlangDescriptorHeapMode::Native) ||
         optimization > static_cast<uint32_t>(SlangShaderOptimizationLevel::O3) ||
         postprocess > static_cast<uint32_t>(SlangShaderPostprocessMode::SlangDeadBranches)) {
-        return makeError(Error::InvalidArgument);
+        return false;
     }
-    request.descriptorHeapMode = static_cast<SlangDescriptorHeapMode>(heap);
-    request.optimizationLevel = static_cast<SlangShaderOptimizationLevel>(optimization);
-    const ShaderRequestView view(request);
+    out.request.descriptorHeapMode = static_cast<SlangDescriptorHeapMode>(heap);
+    out.request.optimizationLevel = static_cast<SlangShaderOptimizationLevel>(optimization);
+    out.postprocess = static_cast<SlangShaderPostprocessMode>(postprocess);
+    const ShaderRequestView view(out.request);
     auto desc = view.desc();
-    desc.postprocessMode = static_cast<SlangShaderPostprocessMode>(postprocess);
+    desc.postprocessMode = out.postprocess;
     auto identity = slangShaderRequestIdentity(desc, log);
-    if (!identity || debug::debugSha256(*identity) != source.at("identity").get<std::string>()) {
-        return makeError(Error::InvalidArgument);
-    }
+    return identity && debug::debugSha256(*identity) == out.identity;
+}
+
+Result<ShaderCompileResult> warmShader(const ParsedManifestShader& parsed, std::string& log)
+{
+    const ShaderRequestView view(parsed.request);
+    auto desc = view.desc();
+    desc.postprocessMode = parsed.postprocess;
     return ShaderRegistry::instance().getShader(desc, log);
 }
 
@@ -135,46 +152,8 @@ public:
     std::vector<std::unique_ptr<GraphicsPipeline>> graphicsPipelines;
 
     void warmup();
-    bool warmPipeline(const PipelineRecipe& recipe, const std::unordered_set<std::string>& currentShaders);
     void save();
 };
-
-bool SamplePipelineCache::Recording::warmPipeline(const PipelineRecipe& recipe,
-    const std::unordered_set<std::string>& currentShaders)
-{
-    auto& registry = ShaderRegistry::instance();
-    const auto makeModule = [&](const PipelineRecipeShader& shader) -> Result<std::unique_ptr<ShaderModule>> {
-        if (shader.spirv.empty()) { return std::unique_ptr<ShaderModule>{}; }
-        // Resolve source through the ordinary Slang cache first. Old recipe
-        // bytecode is useful only if the current request still produces it.
-        if (!currentShaders.contains(hashWords(shader.spirv))) { return makeError(Error::InvalidArgument); }
-        return registry.getShaderModule(*device, {.spirv = shader.spirv, .debugName = shader.sourceEntryPoint.c_str()});
-    };
-    if (recipe.type == PipelineRecipeType::Compute) {
-        auto shader = makeModule(recipe.computeShader);
-        if (!shader) { return false; }
-        const auto desc = recipe.computeDesc(shader->get());
-        if (detail::computePipelineStateHash(desc) != recipe.expectedPsoHash) { return false; }
-        auto pipeline = registry.getComputePipeline(*device, desc);
-        if (!pipeline || (*pipeline)->psoHash() != recipe.expectedPsoHash) { return false; }
-        computePipelines.push_back(std::move(*pipeline));
-        return true;
-    }
-    if (recipe.type == PipelineRecipeType::Graphics) {
-        auto vertex = makeModule(recipe.vertexShader);
-        auto task = makeModule(recipe.taskShader);
-        auto mesh = makeModule(recipe.meshShader);
-        auto fragment = makeModule(recipe.fragmentShader);
-        if (!vertex || !task || !mesh || !fragment) { return false; }
-        const auto desc = recipe.graphicsDesc(vertex->get(), task->get(), mesh->get(), fragment->get());
-        if (detail::graphicsPipelineStateHash(desc) != recipe.expectedPsoHash) { return false; }
-        auto pipeline = registry.getGraphicsPipeline(*device, desc);
-        if (!pipeline || (*pipeline)->psoHash() != recipe.expectedPsoHash) { return false; }
-        graphicsPipelines.push_back(std::move(*pipeline));
-        return true;
-    }
-    return false;
-}
 
 void SamplePipelineCache::Recording::warmup()
 {
@@ -190,19 +169,97 @@ void SamplePipelineCache::Recording::warmup()
         throw std::runtime_error("Incompatible sample PSO manifest");
     }
     spdlog::info("[Sample PSO] Begin warmup '{}' from '{}'", sampleId, path.string());
-    auto deferral = ShaderRegistry::instance().deferPipelineCacheSaves(*device);
+    auto& registry = ShaderRegistry::instance();
+    auto deferral = registry.deferPipelineCacheSaves(*device);
+    const size_t workerBudget = std::clamp<size_t>(std::thread::hardware_concurrency(), 1u, 8u);
+
     std::unordered_set<std::string> currentShaders;
     size_t shaderCompilations = 0;
     size_t skippedShaders = 0;
     size_t skippedPipelines = 0;
+
+    std::vector<ParsedManifestShader> parsedShaders;
+    parsedShaders.reserve(manifest.at("shaders").size());
     for (const auto& source : manifest.at("shaders")) {
-        std::string log;
-        auto shader = warmShader(source, log);
-        if (!shader) { ++skippedShaders; continue; }
-        shaderCompilations += shader->metrics.compilerExecuted;
-        currentShaders.insert(hashWords(shader->spirv));
-        if (sourceIdentities.insert(source.at("identity").get<std::string>()).second) { sourceRequests.push_back(source); }
+        ParsedManifestShader parsed;
+        std::string parseLog;
+        if (!parseManifestShader(source, parsed, parseLog)) {
+            ++skippedShaders;
+            continue;
+        }
+        parsedShaders.push_back(std::move(parsed));
     }
+
+    if (!parsedShaders.empty()) {
+        std::vector<std::unique_ptr<ShaderRequestView>> views;
+        std::vector<SlangShaderDesc> descs;
+        views.reserve(parsedShaders.size());
+        descs.reserve(parsedShaders.size());
+        for (const auto& parsed : parsedShaders) {
+            views.push_back(std::make_unique<ShaderRequestView>(parsed.request));
+            auto desc = views.back()->desc();
+            desc.postprocessMode = parsed.postprocess;
+            descs.push_back(desc);
+        }
+        std::string batchLog;
+        auto batch = registry.getWarmupShaders(descs, {.jobs = workerBudget, .shareSessions = true}, batchLog);
+        if (batch && batch->shaders.size() == parsedShaders.size()) {
+            for (size_t i = 0; i < parsedShaders.size(); ++i) {
+                const auto& compiled = batch->shaders[i];
+                shaderCompilations += compiled.metrics.compilerExecuted;
+                currentShaders.insert(hashWords(compiled.spirv));
+                if (sourceIdentities.insert(parsedShaders[i].identity).second) {
+                    sourceRequests.push_back(parsedShaders[i].source);
+                }
+            }
+        } else {
+            // Fall back to parallel per-shader acquisition if any single entry in an
+            // older manifest fails compilation, preserving warmup for all other shaders.
+            std::vector<Result<ShaderCompileResult>> individual(parsedShaders.size(), makeError(Error::Failure));
+            std::atomic<size_t> nextShader{0};
+            const size_t threads = std::min(workerBudget, parsedShaders.size());
+            std::vector<std::jthread> workers;
+            workers.reserve(threads);
+            for (size_t w = 0; w < threads; ++w) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t idx = nextShader.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= parsedShaders.size()) { return; }
+                        std::string shaderLog;
+                        individual[idx] = warmShader(parsedShaders[idx], shaderLog);
+                    }
+                });
+            }
+            workers.clear();
+            for (size_t i = 0; i < parsedShaders.size(); ++i) {
+                if (!individual[i]) { ++skippedShaders; continue; }
+                shaderCompilations += individual[i]->metrics.compilerExecuted;
+                currentShaders.insert(hashWords(individual[i]->spirv));
+                if (sourceIdentities.insert(parsedShaders[i].identity).second) {
+                    sourceRequests.push_back(parsedShaders[i].source);
+                }
+            }
+        }
+    }
+
+    struct PipelineWarmupJob {
+        std::string name;
+        PipelineRecipe recipe;
+        std::unique_ptr<ShaderModule> computeModule;
+        uint64_t estimatedDurationNs = 0;
+        std::unique_ptr<ComputePipeline> computePipeline;
+        std::unique_ptr<GraphicsPipeline> graphicsPipeline;
+        bool succeeded = false;
+    };
+
+    const auto stageMatchesCurrent = [&](const PipelineRecipeShader& shader) -> bool {
+        return shader.spirv.empty() || currentShaders.contains(hashWords(shader.spirv));
+    };
+
+    std::vector<PipelineWarmupJob> jobs;
+    std::vector<std::string> deferredNames;
+    std::unordered_set<std::string> seenManifestNames;
+    jobs.reserve(std::min<size_t>(manifest.at("pipelines").size(), kResidentPipelineLimit));
     for (const auto& entry : manifest.at("pipelines")) {
         const auto name = entry.get<std::string>();
         const std::filesystem::path filename(name);
@@ -210,18 +267,128 @@ void SamplePipelineCache::Recording::warmup()
             ++skippedPipelines;
             continue;
         }
-        if (pipelineKeys.contains(name)) { continue; }
-        if (computePipelines.size() + graphicsPipelines.size() == kResidentPipelineLimit) {
-            pipelineKeys.insert(name);
-            pipelineNames.push_back(name);
+        if (!seenManifestNames.insert(name).second || pipelineKeys.contains(name)) { continue; }
+        if (jobs.size() == kResidentPipelineLimit) {
+            deferredNames.push_back(name);
             continue;
         }
-        std::string log;
-        const auto recipe = readPipelineRecipe(directory / filename, log);
-        if (!recipe || name != recipeName(recipe->type, recipe->expectedPsoHash) || !warmPipeline(*recipe, currentShaders)) { ++skippedPipelines; continue; }
-        pipelineKeys.insert(name);
-        pipelineNames.push_back(name);
+        std::string recipeLog;
+        auto recipe = readPipelineRecipe(directory / filename, recipeLog);
+        if (!recipe || name != recipeName(recipe->type, recipe->expectedPsoHash)) {
+            ++skippedPipelines;
+            continue;
+        }
+        if (recipe->type == PipelineRecipeType::Compute) {
+            if (recipe->computeShader.spirv.empty() || !stageMatchesCurrent(recipe->computeShader)) {
+                ++skippedPipelines;
+                continue;
+            }
+            auto module = registry.getShaderModule(*device, {
+                .spirv = recipe->computeShader.spirv,
+                .debugName = recipe->computeShader.sourceEntryPoint.c_str(),
+            });
+            if (!module) { ++skippedPipelines; continue; }
+            const auto desc = recipe->computeDesc(module->get());
+            if (detail::computePipelineStateHash(desc) != recipe->expectedPsoHash) {
+                ++skippedPipelines;
+                continue;
+            }
+            uint64_t estimateNs = 0;
+            if (auto est = registry.estimateComputePipelineWarmup(*device, desc)) {
+                estimateNs = est->historicalTimeNanoseconds;
+            }
+            jobs.push_back(PipelineWarmupJob{
+                .name = name,
+                .recipe = std::move(*recipe),
+                .computeModule = std::move(*module),
+                .estimatedDurationNs = estimateNs,
+            });
+        } else if (recipe->type == PipelineRecipeType::Graphics) {
+            if (!stageMatchesCurrent(recipe->vertexShader) ||
+                !stageMatchesCurrent(recipe->taskShader) ||
+                !stageMatchesCurrent(recipe->meshShader) ||
+                !stageMatchesCurrent(recipe->fragmentShader)) {
+                ++skippedPipelines;
+                continue;
+            }
+            jobs.push_back(PipelineWarmupJob{
+                .name = name,
+                .recipe = std::move(*recipe),
+            });
+        } else {
+            ++skippedPipelines;
+        }
     }
+
+    if (!jobs.empty()) {
+        // Schedule heaviest historical compute pipelines first (LPT) so long-pole
+        // PSOs start immediately alongside smaller pipelines across worker threads.
+        std::vector<size_t> order(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) { order[i] = i; }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            if (jobs[a].estimatedDurationNs != jobs[b].estimatedDurationNs) {
+                return jobs[a].estimatedDurationNs > jobs[b].estimatedDurationNs;
+            }
+            return a < b;
+        });
+
+        const auto executeJob = [&](PipelineWarmupJob& job) {
+            if (job.recipe.type == PipelineRecipeType::Compute) {
+                const auto desc = job.recipe.computeDesc(job.computeModule.get());
+                auto pipeline = registry.getComputePipeline(*device, desc);
+                if (!pipeline || (*pipeline)->psoHash() != job.recipe.expectedPsoHash) { return; }
+                job.computePipeline = std::move(*pipeline);
+                job.succeeded = true;
+                return;
+            }
+            const auto makeModule = [&](const PipelineRecipeShader& shader) -> Result<std::unique_ptr<ShaderModule>> {
+                if (shader.spirv.empty()) { return std::unique_ptr<ShaderModule>{}; }
+                return registry.getShaderModule(*device, {.spirv = shader.spirv, .debugName = shader.sourceEntryPoint.c_str()});
+            };
+            auto vertex = makeModule(job.recipe.vertexShader);
+            auto task = makeModule(job.recipe.taskShader);
+            auto mesh = makeModule(job.recipe.meshShader);
+            auto fragment = makeModule(job.recipe.fragmentShader);
+            if (!vertex || !task || !mesh || !fragment) { return; }
+            const auto desc = job.recipe.graphicsDesc(vertex->get(), task->get(), mesh->get(), fragment->get());
+            if (detail::graphicsPipelineStateHash(desc) != job.recipe.expectedPsoHash) { return; }
+            auto pipeline = registry.getGraphicsPipeline(*device, desc);
+            if (!pipeline || (*pipeline)->psoHash() != job.recipe.expectedPsoHash) { return; }
+            job.graphicsPipeline = std::move(*pipeline);
+            job.succeeded = true;
+        };
+
+        const size_t pipelineThreads = std::min(workerBudget, jobs.size());
+        if (pipelineThreads > 1) {
+            std::atomic<size_t> nextOrder{0};
+            std::vector<std::jthread> workers;
+            workers.reserve(pipelineThreads);
+            for (size_t w = 0; w < pipelineThreads; ++w) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t slot = nextOrder.fetch_add(1, std::memory_order_relaxed);
+                        if (slot >= order.size()) { return; }
+                        executeJob(jobs[order[slot]]);
+                    }
+                });
+            }
+        } else {
+            for (size_t idx : order) { executeJob(jobs[idx]); }
+        }
+
+        for (auto& job : jobs) {
+            if (!job.succeeded) { ++skippedPipelines; continue; }
+            if (job.computePipeline) { computePipelines.push_back(std::move(job.computePipeline)); }
+            if (job.graphicsPipeline) { graphicsPipelines.push_back(std::move(job.graphicsPipeline)); }
+            pipelineKeys.insert(job.name);
+            pipelineNames.push_back(std::move(job.name));
+        }
+    }
+    for (auto& name : deferredNames) {
+        pipelineKeys.insert(name);
+        pipelineNames.push_back(std::move(name));
+    }
+
     dirty = skippedShaders != 0 || skippedPipelines != 0;
     spdlog::info("[Sample PSO] End warmup '{}' shaders={} sourceCompiles={} compute={} graphics={} skippedShaders={} skippedPipelines={} budgetDeferred={} ms={:.1f}",
         sampleId, sourceRequests.size(), shaderCompilations, computePipelines.size(), graphicsPipelines.size(), skippedShaders,

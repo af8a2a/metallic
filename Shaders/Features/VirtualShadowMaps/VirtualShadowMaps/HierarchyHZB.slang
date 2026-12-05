@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 // Preorder forest from the caster publication. Escape skips this complete
 // subtree; an internal node's first child is the immediately following node.

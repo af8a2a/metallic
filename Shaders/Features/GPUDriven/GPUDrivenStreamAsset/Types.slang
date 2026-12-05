@@ -1,5 +1,5 @@
 #language slang 2026
-implementing GPUDrivenStreamAsset;
+implementing GPUDrivenStreamTypes;
 
 // Shared push data, GPU records and streaming constants.
 public static const uint kMaxMeshletVertices = 128;
@@ -48,6 +48,12 @@ public static const uint kActiveBuildPhaseDemandReset = 12u;
 public static const uint kActiveBuildPhaseDemand = 13u;
 public static const uint kStreamDemandStatsWords = 32u;
 public static const uint kLODTelemetryFrameMask = 0x03ffffffu;
+// BLAS publication state constants shared with StreamBLASAllocator.
+public static const uint kBLASInstanceDirty = 8u;
+public static const uint kBLASInstanceSemanticCutDirty = 1u << 4u;
+public static const uint kBLASInstancePublishedFallback = 1u << 5u;
+public static const uint kBLASInstancePublishedDynamic = 2u << 5u;
+public static const uint kBLASInstancePublishedMask = 3u << 5u;
 public static const uint kLODObservedDemand = 1u;
 public static const uint kLODObservedSelected = 2u;
 public static const uint kLODPreviouslySelected = 4u;
@@ -301,12 +307,12 @@ public struct GPUDrivenStreamAssetCLASPageEntry
     public uint publicationGeneration;
 };
 
-uint clasPageAddressOffset(GPUDrivenStreamAssetCLASPageEntry entry)
+public uint clasPageAddressOffset(GPUDrivenStreamAssetCLASPageEntry entry)
 {
     return entry.addressOffsetAndState & kCLASPageAddressOffsetMask;
 }
 
-uint clasPageState(GPUDrivenStreamAssetCLASPageEntry entry)
+public uint clasPageState(GPUDrivenStreamAssetCLASPageEntry entry)
 {
     return entry.addressOffsetAndState >> kCLASPageStateShift;
 }
@@ -395,14 +401,14 @@ public struct GPUDrivenStreamAssetPageTableEntry
     public uint lastRequestFrame;
 };
 
-uint streamPageDeviceOffset(GPUDrivenStreamAssetPageTableEntry entry)
+public uint streamPageDeviceOffset(GPUDrivenStreamAssetPageTableEntry entry)
 {
     return (entry.deviceOffsetAndState & kStreamPageStateMask) == 0u
         ? kInvalidStreamDeviceOffset
         : entry.deviceOffsetAndState & kStreamPageDeviceOffsetMask;
 }
 
-uint streamPageState(GPUDrivenStreamAssetPageTableEntry entry)
+public uint streamPageState(GPUDrivenStreamAssetPageTableEntry entry)
 {
     return entry.deviceOffsetAndState & kStreamPageStateMask;
 }

@@ -1950,6 +1950,7 @@ struct PipelineCacheImpl {
     std::mutex saveMutex;
     bool saveOnDestroy = true;
     bool serializeCreation = false;
+    bool externallySynchronized = false;
 
     ~PipelineCacheImpl();
     Result<> initialize(DeviceImpl& owningDevice, const PipelineCacheDesc& desc);
@@ -2623,7 +2624,8 @@ Result<> PipelineCacheImpl::initialize(DeviceImpl& owningDevice, const PipelineC
 {
     device = &owningDevice;
     saveOnDestroy = desc.saveOnDestroy;
-    serializeCreation = desc.serializeCreation;
+    externallySynchronized = desc.externallySynchronized && owningDevice.capabilities.pipelineCreationCacheControl;
+    serializeCreation = desc.serializeCreation || externallySynchronized;
     fileIdentity = owningDevice.pipelineCacheFileIdentity;
     if (desc.filePath != nullptr && desc.filePath[0] != '\0') {
         filePath = desc.filePath;
@@ -2636,13 +2638,17 @@ Result<> PipelineCacheImpl::initialize(DeviceImpl& owningDevice, const PipelineC
     PipelineCacheFileLoadStatus fileStatus = PipelineCacheFileLoadStatus::NotFound;
     std::string reason;
     if (!filePath.empty()) {
-        uint64_t maxCacheBytes = 0;
+        constexpr uint64_t kDefaultMaxPipelineCacheBytes = 64ull * 1024 * 1024;
+        uint64_t maxCacheBytes = kDefaultMaxPipelineCacheBytes;
         if (const char* value = std::getenv("METALLIC_PSO_CACHE_MAX_BYTES"); value && value[0]) {
             const char* end = value + std::strlen(value);
-            const auto parsed = std::from_chars(value, end, maxCacheBytes);
+            uint64_t configuredBytes = 0;
+            const auto parsed = std::from_chars(value, end, configuredBytes);
             if (parsed.ec != std::errc{} || parsed.ptr != end) {
                 maxCacheBytes = 0;
                 spdlog::warn("Ignoring invalid METALLIC_PSO_CACHE_MAX_BYTES; expected an unsigned byte count (0 disables rebuilding)");
+            } else {
+                maxCacheBytes = configuredBytes;
             }
         }
         std::error_code sizeError;
@@ -2676,6 +2682,7 @@ Result<> PipelineCacheImpl::initialize(DeviceImpl& owningDevice, const PipelineC
 
     VkPipelineCacheCreateInfo createInfo{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .flags = externallySynchronized ? VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : VkPipelineCacheCreateFlags{0},
         .initialDataSize = fileStatus == PipelineCacheFileLoadStatus::Loaded
             ? fileData.backendData.size()
             : 0,
@@ -2765,44 +2772,18 @@ Result<> PipelineCacheImpl::save()
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
     };
     const auto extractBegin = std::chrono::steady_clock::now();
-    // Cache flags are zero: Vulkan internally synchronizes native cache access.
     // Snapshot hashes BEFORE extraction so they never describe a later PSO
     // that is missing from the extracted blob. Extra native entries are safe.
-    size_t byteSize = 0;
-    VkResult vkResult = device->functions.vkGetPipelineCacheData(
-        device->device,
-        pipelineCache,
-        &byteSize,
-        nullptr);
-    if (vkResult != VK_SUCCESS) {
-        return resultFromVk(vkResult);
-    }
-
-    std::vector<uint8_t> backendData(byteSize);
-    constexpr uint32_t kMaxExtractAttempts = 3;
-    for (uint32_t retry = 0; retry < kMaxExtractAttempts; ++retry) {
-        size_t writtenSize = backendData.size();
-        vkResult = device->functions.vkGetPipelineCacheData(
-            device->device,
-            pipelineCache,
-            &writtenSize,
-            backendData.empty() ? nullptr : backendData.data());
-        if (vkResult == VK_SUCCESS) {
-            backendData.resize(writtenSize);
-            break;
+    // Externally-synchronized caches require host synchronization around
+    // vkGetPipelineCacheData; release before ~SaveAttempt or disk I/O.
+    std::vector<uint8_t> backendData;
+    {
+        std::unique_lock<std::mutex> externalSyncLock;
+        if (externallySynchronized) {
+            externalSyncLock = std::unique_lock(metadataMutex);
         }
-        if (vkResult != VK_INCOMPLETE) {
-            return resultFromVk(vkResult);
-        }
-        if (retry + 1 == kMaxExtractAttempts) {
-            // A successful size query is not a successful data extraction.
-            // Leave the revision pending if concurrent cache growth exhausted
-            // retries instead of persisting a truncated/unfilled buffer.
-            return resultFromVk(VK_INCOMPLETE);
-        }
-
-        byteSize = 0;
-        vkResult = device->functions.vkGetPipelineCacheData(
+        size_t byteSize = 0;
+        VkResult vkResult = device->functions.vkGetPipelineCacheData(
             device->device,
             pipelineCache,
             &byteSize,
@@ -2810,10 +2791,44 @@ Result<> PipelineCacheImpl::save()
         if (vkResult != VK_SUCCESS) {
             return resultFromVk(vkResult);
         }
+
         backendData.resize(byteSize);
-    }
-    if (vkResult != VK_SUCCESS) {
-        return resultFromVk(vkResult);
+        constexpr uint32_t kMaxExtractAttempts = 3;
+        for (uint32_t retry = 0; retry < kMaxExtractAttempts; ++retry) {
+            size_t writtenSize = backendData.size();
+            vkResult = device->functions.vkGetPipelineCacheData(
+                device->device,
+                pipelineCache,
+                &writtenSize,
+                backendData.empty() ? nullptr : backendData.data());
+            if (vkResult == VK_SUCCESS) {
+                backendData.resize(writtenSize);
+                break;
+            }
+            if (vkResult != VK_INCOMPLETE) {
+                return resultFromVk(vkResult);
+            }
+            if (retry + 1 == kMaxExtractAttempts) {
+                // A successful size query is not a successful data extraction.
+                // Leave the revision pending if concurrent cache growth exhausted
+                // retries instead of persisting a truncated/unfilled buffer.
+                return resultFromVk(VK_INCOMPLETE);
+            }
+
+            byteSize = 0;
+            vkResult = device->functions.vkGetPipelineCacheData(
+                device->device,
+                pipelineCache,
+                &byteSize,
+                nullptr);
+            if (vkResult != VK_SUCCESS) {
+                return resultFromVk(vkResult);
+            }
+            backendData.resize(byteSize);
+        }
+        if (vkResult != VK_SUCCESS) {
+            return resultFromVk(vkResult);
+        }
     }
 
     const auto extractEnd = std::chrono::steady_clock::now();
@@ -8915,6 +8930,9 @@ Result<> Device::validateGraphicsPipelineDesc(const GraphicsPipelineDesc& desc) 
     if (desc.usesBindlessHeap && !impl_->capabilities.bindlessDescriptorHeap) {
         return makeError(Error::Unsupported);
     }
+    if (desc.failOnCompileRequired && !impl_->capabilities.pipelineCreationCacheControl) {
+        return makeError(Error::Unsupported);
+    }
     const uint32_t colorCount = desc.colorAttachmentCount;
     if (colorCount > desc.colorFormats.size()) { return makeError(Error::InvalidArgument); }
     for (uint32_t index = 0; index < colorCount; ++index) {
@@ -9113,11 +9131,12 @@ Result<std::unique_ptr<GraphicsPipeline>> Device::createGraphicsPipeline(
         .pNext = &renderingInfo,
         .flags = (desc.usesBindlessHeap ? VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT : 0) |
             (desc.indirectBindable ? VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT : 0) |
-            (desc.disableOptimization ? VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT : 0),
+            (desc.disableOptimization ? VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT : 0) |
+            (desc.failOnCompileRequired ? VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0),
     };
     VkGraphicsPipelineCreateInfo pipelineInfo{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = (desc.usesBindlessHeap || desc.indirectBindable || desc.disableOptimization) ? static_cast<const void*>(&bindlessPipelineFlags) :
+        .pNext = (desc.usesBindlessHeap || desc.indirectBindable || desc.disableOptimization || desc.failOnCompileRequired) ? static_cast<const void*>(&bindlessPipelineFlags) :
             static_cast<const void*>(&renderingInfo),
         .stageCount = static_cast<uint32_t>(stages.size()),
         .pStages = stages.data(),
@@ -9189,6 +9208,10 @@ Result<> Device::validateComputePipelineDesc(const ComputePipelineDesc& desc) co
         return makeError(Error::Unsupported);
     }
     if (desc.backend == ComputePipelineBackend::PipelineBinary && !impl_->pipelineBinaryEnabled) {
+        return makeError(Error::Unsupported);
+    }
+    if (desc.failOnCompileRequired &&
+        (!impl_->capabilities.pipelineCreationCacheControl || desc.backend == ComputePipelineBackend::ShaderObject)) {
         return makeError(Error::Unsupported);
     }
     // The pipeline execution-set API accepts VkPipeline only. Compute shader
@@ -9615,11 +9638,12 @@ Result<std::unique_ptr<ComputePipeline>> Device::createComputePipeline(
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
         .flags = (desc.usesBindlessHeap ? VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT : 0) |
             (desc.indirectBindable ? VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT : 0) |
-            (desc.disableOptimization ? VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT : 0),
+            (desc.disableOptimization ? VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT : 0) |
+            (desc.failOnCompileRequired ? VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0),
     };
     VkComputePipelineCreateInfo pipelineInfo{
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .pNext = (desc.usesBindlessHeap || desc.indirectBindable || desc.disableOptimization) ? static_cast<const void*>(&bindlessPipelineFlags) : nullptr,
+        .pNext = (desc.usesBindlessHeap || desc.indirectBindable || desc.disableOptimization || desc.failOnCompileRequired) ? static_cast<const void*>(&bindlessPipelineFlags) : nullptr,
         .stage = stage,
         .layout = layout,
     };
@@ -9845,10 +9869,21 @@ Result<> createComputeShaderObject(detail::DeviceImpl& device, const ComputePipe
             desc.computeShader.specializationConstants);
     }
     const auto path = nativeBinaryPath(desc, identity);
-    std::unique_lock<std::mutex> cacheLock;
-    if (!path.empty()) {
-        cacheLock = std::unique_lock(device.shaderObjectCacheMutexes[owner.psoHash % device.shaderObjectCacheMutexes.size()]);
-    }
+    auto maybePruneNativeBinaryDir = [&](const std::filesystem::path& savedPath) {
+        static std::atomic<uint64_t> saveCounter{0};
+        if ((saveCounter.fetch_add(1, std::memory_order_relaxed) & 31u) != 31u) { return; }
+        constexpr uint64_t kDefaultMaxNativeBinaryCacheBytes = 512ull * 1024 * 1024;
+        uint64_t maxBytes = kDefaultMaxNativeBinaryCacheBytes;
+        if (const char* env = std::getenv("METALLIC_NATIVE_BINARY_CACHE_MAX_BYTES"); env && env[0]) {
+            uint64_t configured = 0;
+            const char* end = env + std::strlen(env);
+            const auto parsed = std::from_chars(env, end, configured);
+            if (parsed.ec == std::errc{} && parsed.ptr == end) { maxBytes = configured; }
+        }
+        if (maxBytes != 0 && desc.nativeBinaryCacheDirectory && desc.nativeBinaryCacheDirectory[0]) {
+            (void)detail::pruneNativeBinaryCacheDirectory(desc.nativeBinaryCacheDirectory, maxBytes, savedPath);
+        }
+    };
     auto create = [&](const VkShaderCreateInfoEXT& supplied) {
         const auto begin = std::chrono::steady_clock::now();
         const VkResult result = device.functions.vkCreateShadersEXT(device.device, 1, &supplied, nullptr, &owner.shaderObject);
@@ -9896,7 +9931,11 @@ Result<> createComputeShaderObject(detail::DeviceImpl& device, const ComputePipe
             std::string reason;
             if (exportShaderObjectBinary(device, owner.shaderObject, data.entries[0].data)) {
                 stats.nativeBinaryDataSize = data.entries[0].data.size();
-                stats.nativeBinaryPersisted = detail::saveNativeBinaryCacheFile(path, data, reason);
+                {
+                    std::lock_guard saveLock(device.shaderObjectCacheMutexes[owner.psoHash % device.shaderObjectCacheMutexes.size()]);
+                    stats.nativeBinaryPersisted = detail::saveNativeBinaryCacheFile(path, data, reason);
+                }
+                if (stats.nativeBinaryPersisted) { maybePruneNativeBinaryDir(path); }
             }
             stats.nativeBinaryExportTimeNanoseconds = pipelineElapsedNanoseconds(begin);
             if (!stats.nativeBinaryPersisted) { spdlog::warn("[ComputeShaderBinary] Export unavailable for {}: {}", path.string(), reason); }
@@ -9967,10 +10006,6 @@ VkResult createComputePipelineBinary(detail::DeviceImpl& device, const ComputePi
             desc.computeShader.specializationConstants);
     }
     const auto path = nativeBinaryPath(desc, identity);
-    std::unique_lock<std::mutex> cacheLock;
-    if (!path.empty()) {
-        cacheLock = std::unique_lock(device.shaderObjectCacheMutexes[owner.psoHash % device.shaderObjectCacheMutexes.size()]);
-    }
     PipelineCreationStats binaryStats{.computeBackend = ComputePipelineBackend::PipelineBinary};
     auto create = [&](VkComputePipelineCreateInfo info, const char* kind) {
         PipelineCreationStats measured;
@@ -10068,7 +10103,28 @@ VkResult createComputePipelineBinary(detail::DeviceImpl& device, const ComputePi
                 binaryStats.nativeBinaryDataSize += size;
                 saved.entries.push_back(std::move(entry));
             }
-            if (valid) { binaryStats.nativeBinaryPersisted = detail::saveNativeBinaryCacheFile(path, saved, reason); }
+            if (valid) {
+                {
+                    std::lock_guard saveLock(device.shaderObjectCacheMutexes[owner.psoHash % device.shaderObjectCacheMutexes.size()]);
+                    binaryStats.nativeBinaryPersisted = detail::saveNativeBinaryCacheFile(path, saved, reason);
+                }
+                if (binaryStats.nativeBinaryPersisted) {
+                    static std::atomic<uint64_t> saveCounter{0};
+                    if ((saveCounter.fetch_add(1, std::memory_order_relaxed) & 31u) == 31u) {
+                        constexpr uint64_t kDefaultMaxNativeBinaryCacheBytes = 512ull * 1024 * 1024;
+                        uint64_t maxBytes = kDefaultMaxNativeBinaryCacheBytes;
+                        if (const char* env = std::getenv("METALLIC_NATIVE_BINARY_CACHE_MAX_BYTES"); env && env[0]) {
+                            uint64_t configured = 0;
+                            const char* end = env + std::strlen(env);
+                            const auto parsed = std::from_chars(env, end, configured);
+                            if (parsed.ec == std::errc{} && parsed.ptr == end) { maxBytes = configured; }
+                        }
+                        if (maxBytes != 0 && desc.nativeBinaryCacheDirectory && desc.nativeBinaryCacheDirectory[0]) {
+                            (void)detail::pruneNativeBinaryCacheDirectory(desc.nativeBinaryCacheDirectory, maxBytes, path);
+                        }
+                    }
+                }
+            }
             const VkReleaseCapturedPipelineDataInfoKHR release{
                 .sType = VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR, .pipeline = owner.pipeline};
             const VkResult released = device.functions.vkReleaseCapturedPipelineDataKHR(device.device, &release, nullptr);

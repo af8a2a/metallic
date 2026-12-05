@@ -184,4 +184,73 @@ bool saveNativeBinaryCacheFile(const std::filesystem::path& path,
     }
 }
 
+size_t pruneNativeBinaryCacheDirectory(const std::filesystem::path& directory,
+    uint64_t maxTotalBytes, const std::filesystem::path& preservePath)
+{
+    if (maxTotalBytes == 0 || directory.empty()) { return 0; }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(directory, ec) || ec) { return 0; }
+
+    struct Candidate {
+        std::filesystem::path path;
+        uint64_t size = 0;
+        std::filesystem::file_time_type modified{};
+        bool preserved = false;
+    };
+
+    std::filesystem::path normalizedPreserve;
+    if (!preservePath.empty()) {
+        normalizedPreserve = preservePath.lexically_normal();
+    }
+
+    std::vector<Candidate> candidates;
+    uint64_t totalBytes = 0;
+    std::filesystem::recursive_directory_iterator it(
+        directory, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (const std::filesystem::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        std::error_code entryError;
+        if (!it->is_regular_file(entryError) || entryError) { continue; }
+        const auto ext = it->path().extension();
+        if (ext != ".pipelinebin" && ext != ".computeshaderbin") { continue; }
+        const uint64_t size = it->file_size(entryError);
+        if (entryError) { continue; }
+        const auto mtime = it->last_write_time(entryError);
+        if (entryError) { continue; }
+        totalBytes += size;
+        const bool preserved = !normalizedPreserve.empty() &&
+            it->path().lexically_normal() == normalizedPreserve;
+        candidates.push_back(Candidate{
+            .path = it->path(),
+            .size = size,
+            .modified = mtime,
+            .preserved = preserved,
+        });
+    }
+    if (totalBytes <= maxTotalBytes) { return 0; }
+
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.modified != b.modified) { return a.modified < b.modified; }
+        return a.path < b.path;
+    });
+
+    size_t removedCount = 0;
+    for (const auto& candidate : candidates) {
+        if (totalBytes <= maxTotalBytes) { break; }
+        if (candidate.preserved) { continue; }
+        std::error_code removeError;
+        if (std::filesystem::remove(candidate.path, removeError) && !removeError) {
+            totalBytes = totalBytes >= candidate.size ? totalBytes - candidate.size : 0;
+            ++removedCount;
+            const auto parent = candidate.path.parent_path();
+            if (parent != directory) {
+                std::error_code emptyError;
+                if (std::filesystem::is_empty(parent, emptyError) && !emptyError) {
+                    std::filesystem::remove(parent, emptyError);
+                }
+            }
+        }
+    }
+    return removedCount;
+}
+
 } // namespace metallic::render::detail

@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/NativePipelineCache.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 
 #include <gtest/gtest.h>
 
@@ -399,6 +400,76 @@ TEST(NativePipelineCache, EmptySuccessfulOwnersAreRejectedAndCanBeRetried)
     EXPECT_TRUE(retry);
     EXPECT_EQ(cache.stats().nativeCreateCount, 2);
     EXPECT_EQ(cache.stats().failedCreateCount, 1);
+}
+
+TEST(ShaderHotReloadCapture, DependencyNormalizationAndIntersectionMatchesWindowsCaseAndSlashes)
+{
+    ShaderHotReloadDependencyTracker tracker;
+    const SlangShaderDesc desc{
+        .moduleName = "Features/Environment/VolumetricCloudView",
+        .entryPointName = "volumetricCloudViewMain",
+        .searchPath = "E:/metallic/Shaders",
+    };
+    const std::array<std::string, 2> deps{
+        "E:\\metallic\\Shaders\\Features\\Environment\\VolumetricCloudView.slang",
+        "E:/metallic/Shaders/Modules/Atmosphere.slang",
+    };
+    tracker.recordShader(desc, "req-id-1", 0x12345678ull, deps);
+
+    std::unordered_set<std::string> unrelated{normalizeHotReloadDependencyPath("e:/metallic/Shaders/Features/PostProcess/FinalBlit.slang")};
+    EXPECT_FALSE(tracker.intersects(unrelated));
+
+    std::unordered_set<std::string> hitDifferentCase{normalizeHotReloadDependencyPath("e:/METALLIC/shaders/features/environment/VolumetricCloudView.slang")};
+    EXPECT_TRUE(tracker.intersects(hitDifferentCase));
+
+    std::unordered_set<std::string> hitInclude{normalizeHotReloadDependencyPath("E:\\metallic\\Shaders\\Modules\\Atmosphere.slang")};
+    EXPECT_TRUE(tracker.intersects(hitInclude));
+
+    PipelineRecipe recipe;
+    recipe.type = PipelineRecipeType::Compute;
+    recipe.expectedPsoHash = 0xdeadbeefull;
+    recipe.computeShader.spirv = {0x07230203u, 0x00010600u, 0u, 1u, 0u};
+    const uint64_t expectedHash = hashHotReloadSpirvWords(recipe.computeShader.spirv);
+    tracker.recordPipeline(std::move(recipe));
+    ASSERT_TRUE(tracker.pipelines.contains(0xdeadbeefull));
+    EXPECT_TRUE(tracker.pipelines.at(0xdeadbeefull).recipe.computeShader.spirv.empty());
+    EXPECT_EQ(tracker.pipelines.at(0xdeadbeefull).stageSpirvHashes[0], expectedHash);
+}
+
+TEST(NativePipelineCache, ComputeBackendDistinguishesEntriesWithIdenticalHash)
+{
+    NativePipelineCache cache(8);
+    int pipelineToken = 1;
+    int binaryToken = 2;
+    int shaderObjectToken = 3;
+    const NativePipelineKey pipelineKey{NativePipelineType::Compute, 0x12345678ull, {}, ComputePipelineBackend::Pipeline};
+    const NativePipelineKey binaryKey{NativePipelineType::Compute, 0x12345678ull, {}, ComputePipelineBackend::PipelineBinary};
+    const NativePipelineKey shaderObjectKey{NativePipelineType::Compute, 0x12345678ull, {}, ComputePipelineBackend::ShaderObject};
+
+    auto a = cache.acquire(pipelineKey, [&]() -> Result<std::shared_ptr<void>> {
+        return std::shared_ptr<void>(&pipelineToken, [](void*) {});
+    });
+    auto b = cache.acquire(binaryKey, [&]() -> Result<std::shared_ptr<void>> {
+        return std::shared_ptr<void>(&binaryToken, [](void*) {});
+    });
+    auto c = cache.acquire(shaderObjectKey, [&]() -> Result<std::shared_ptr<void>> {
+        return std::shared_ptr<void>(&shaderObjectToken, [](void*) {});
+    });
+    ASSERT_TRUE(a && b && c);
+    EXPECT_FALSE(a->nativeObjectReused);
+    EXPECT_FALSE(b->nativeObjectReused);
+    EXPECT_FALSE(c->nativeObjectReused);
+    EXPECT_EQ(a->owner.get(), &pipelineToken);
+    EXPECT_EQ(b->owner.get(), &binaryToken);
+    EXPECT_EQ(c->owner.get(), &shaderObjectToken);
+
+    auto bHit = cache.acquire(binaryKey, [&]() -> Result<std::shared_ptr<void>> {
+        ADD_FAILURE() << "Expected cached PipelineBinary hit";
+        return makeError(Error::Failure);
+    });
+    ASSERT_TRUE(bHit);
+    EXPECT_TRUE(bHit->nativeObjectReused);
+    EXPECT_EQ(bHit->owner.get(), &binaryToken);
 }
 
 } // namespace

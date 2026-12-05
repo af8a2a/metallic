@@ -98,7 +98,19 @@ inline bool normalizeNativeDescriptorHeapSpirv(
         if (op == Capability) {
             native |= code[offset + 1] == DescriptorHeap;
             untyped |= code[offset + 1] == UntypedPointers;
-        } else if (op == TypeInt) {
+            continue;
+        }
+        if (op == Decorate && code[offset + 2] == ArrayStride && count != 4) {
+            return fail("invalid ArrayStride decoration");
+        }
+        if (op == MemberDecorate && code[offset + 3] == Offset && count != 5) {
+            return fail("invalid member Offset decoration");
+        }
+        // Per SPIR-V module layout, all OpCapability instructions precede
+        // decorations, types and functions. Skip populating rewrite tables for
+        // mapped (non-native) shaders while preserving structural validation.
+        if (!native) { continue; }
+        if (op == TypeInt) {
             integers[code[offset + 1]] = {code[offset + 2], code[offset + 3]};
         } else if (op == TypeRuntimeArray) {
             arrayElements[code[offset + 1]] = code[offset + 2];
@@ -107,11 +119,9 @@ inline bool normalizeNativeDescriptorHeapSpirv(
         } else if (op == Decorate) {
             if (code[offset + 2] == Block && count == 3) { blocks.insert(code[offset + 1]); }
             if (code[offset + 2] == ArrayStride) {
-                if (count != 4) { return fail("invalid ArrayStride decoration"); }
                 arrayStrides[code[offset + 1]] = code[offset + 3];
             }
         } else if (op == MemberDecorate && code[offset + 3] == Offset) {
-            if (count != 5) { return fail("invalid member Offset decoration"); }
             if (code[offset + 2] == 0) { firstOffsets[code[offset + 1]] = code[offset + 4]; }
         } else if (op == TypePointer) {
             pointerTypes[code[offset + 1]] = {code[offset + 2], code[offset + 3]};
@@ -121,9 +131,16 @@ inline bool normalizeNativeDescriptorHeapSpirv(
             functionsBegin = offset;
         }
     }
+    if (!native) {
+        if (output.data() != code.data() || output.size() != code.size()) {
+            output.assign(code.begin(), code.end());
+        }
+        error.clear();
+        return true;
+    }
     // Reject the unsafe stdlib AS heap lowering even if a new caller bypasses
     // Core's resolver. The backend's AS handle ABI is a 64-bit device address.
-    if (native && untypedTypes.contains(0)) {
+    if (untypedTypes.contains(0)) {
         std::unordered_set<uint32_t> heapPointers, heapLoads;
         for (const auto& [offset, count, op] : walker.instructions()) {
             if ((op == UntypedAccessChain || op == UntypedInBoundsAccessChain) &&
@@ -135,11 +152,6 @@ inline bool normalizeNativeDescriptorHeapSpirv(
                 return fail("AS heap-address loads are unsupported; use Metallic::resolveDescriptor for AS device-address handles");
             }
         }
-    }
-    if (!native) {
-        output = std::vector<uint32_t>(code.begin(), code.end());
-        error.clear();
-        return true;
     }
 
     // Recognize only the proven layout, independent of shader names and type IDs.
@@ -289,12 +301,16 @@ inline bool normalizeNativeDescriptorHeapSpirv(
         return fail("mixed 32/64-bit untyped buffer atomics are unsupported; place uint64 atomics in a flat RWStructuredBuffer<uint64_t>");
     }
     if (pointers.empty()) {
-        output = std::vector<uint32_t>(code.begin(), code.end());
+        if (output.data() != code.data() || output.size() != code.size()) {
+            output.assign(code.begin(), code.end());
+        }
         error.clear();
         return true;
     }
     if (functionsBegin == code.size()) { return fail("missing function section"); }
-    std::vector<uint32_t> normalized(code.begin(), code.begin() + SpirvWalker::kHeaderWords);
+    std::vector<uint32_t> normalized;
+    normalized.reserve(code.size() + 64);
+    normalized.insert(normalized.end(), code.begin(), code.begin() + SpirvWalker::kHeaderWords);
     std::vector<uint32_t> declarations;
     constexpr std::array<uint32_t, 2> storageClasses{Uniform, StorageBuffer};
     for (size_t i = 0; i < storageClasses.size(); ++i) {
@@ -306,11 +322,12 @@ inline bool normalizeNativeDescriptorHeapSpirv(
             declarations.insert(declarations.end(), {(3u << 16) | TypeUntypedPointer, id, storage});
         }
     }
+    std::vector<uint32_t> instruction;
     for (const auto& [offset, count, op] : walker.instructions()) {
         if (offset == functionsBegin) {
             normalized.insert(normalized.end(), declarations.begin(), declarations.end());
         }
-        std::vector<uint32_t> instruction(code.begin() + offset, code.begin() + offset + count);
+        instruction.assign(code.begin() + offset, code.begin() + offset + count);
         if ((op == BufferPointer || op == AccessChain || op == InBoundsAccessChain ||
              op == CopyObject || op == Select || op == Phi) && pointers.contains(instruction[2]) &&
             pointers.at(instruction[2]).policy == NormalizeExplicitLayout) {

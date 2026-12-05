@@ -93,6 +93,24 @@ TEST_F(DeviceFeatures, ExtendedStorageImageFormatsAreOptionalAndEnabledWhenSuppo
     EXPECT_TRUE(caps.shaderStorageImageExtendedFormats);
 }
 
+TEST_F(DeviceFeatures, PipelineCreationCacheControlIsOptionalAndEnabledWhenSupported)
+{
+    const auto requested = request();
+    EXPECT_TRUE(requested.pipelineCreationCacheControl);
+    EXPECT_FALSE(select().pipelineCreationCacheControl);
+    EXPECT_TRUE(select().matches(requested));
+
+    probe.vulkan13Features.pipelineCreationCacheControl = VK_TRUE;
+    const auto selected = select();
+    EXPECT_TRUE(selected.pipelineCreationCacheControl);
+    VulkanEnabledFeatureChain enabled(selected);
+    EXPECT_EQ(enabled.vulkan13Features.pipelineCreationCacheControl, VK_TRUE);
+    DeviceCapabilities caps;
+    VulkanDeviceCapabilities backend;
+    selected.publish(caps, backend);
+    EXPECT_TRUE(caps.pipelineCreationCacheControl);
+}
+
 TEST_F(DeviceFeatures, MaximalReconvergenceIsOptionalAndRequiresExtensionAndFeature)
 {
     const auto requested = request();

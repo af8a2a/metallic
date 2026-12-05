@@ -9,6 +9,7 @@
 #include <functional>
 #include <iomanip>
 #include <sstream>
+#include <unordered_set>
 
 namespace metallic::render {
 
@@ -30,6 +31,7 @@ public:
         uint64_t requestHash = 0;
         std::vector<uint32_t> finalizedSpirv;
         ShaderNamespaceProof sourceProof;
+        bool alreadyPersisted = false;
     };
 
     SlangWarmupCacheTransaction(Snapshot& snapshot, uint64_t compilerProducerIdentity,
@@ -42,10 +44,8 @@ public:
             !isWellFormedNamespaceProof(item.sourceProof) || item.sourceProof.compilerProducerIdentity != producerIdentity_) {
             log = "Invalid warmup cache transaction state or source proof"; return false;
         }
-        for (const auto& previous : items_) {
-            if (previous.requestIndex == item.requestIndex || previous.requestHash == item.requestHash) {
-                log = "Duplicate warmup request identity"; failed_ = true; return false;
-            }
+        if (!stagedIndices_.insert(item.requestIndex).second || !stagedHashes_.insert(item.requestHash).second) {
+            log = "Duplicate warmup request identity"; failed_ = true; return false;
         }
         items_.push_back(std::move(item));
         return true;
@@ -102,48 +102,54 @@ public:
                 return qualifyCurrentProof(proofs[proofIndex]);
             }
         };
-        std::vector<slang_shader_cache::Bytes> encoded;
+        std::vector<slang_shader_cache::Bytes> encoded(items_.size());
+        bool hasWrites = false;
         for (size_t index = 0; index < items_.size(); ++index) {
             const auto& item = items_[index];
+            if (item.alreadyPersisted) { continue; }
+            hasWrites = true;
             auto bytes = prepared[proofIndices[index]].encodeItem(item.requestHash, item.finalizedSpirv);
             // The persisted envelope still requires a live source check,
             // checksum, exact known proof, expected SPIR-V and exact bytes.
             // No result or registry registration precedes complete acceptance.
             if (bytes.empty()) { log = "Pending V3 warmup encode failed"; return discard(log); }
-            encoded.push_back(std::move(bytes));
+            encoded[index] = std::move(bytes);
         }
         timings_.proofEncodeNanoseconds = elapsed(encodeStart);
-        if (!validateSource()) { return discard(log); }
-        for (size_t index = 0; index < items_.size(); ++index) {
-            const auto& item = items_[index];
-            std::ostringstream name;
-            name << std::hex << std::setw(16) << std::setfill('0') << item.requestHash << ".spv";
-            const auto path = cacheDirectory_ / name.str();
-            const auto writeStart = std::chrono::steady_clock::now();
-            const bool written = atomicWrite(path, encoded[index]);
-            timings_.atomicWriteNanoseconds += elapsed(writeStart);
-            if (!written) { log = "Atomic V3 warmup cache persistence failed"; return discard(log); }
-            const auto readStart = std::chrono::steady_clock::now();
-            std::error_code fileError;
-            const auto size = std::filesystem::file_size(path, fileError);
-            if (fileError || size != encoded[index].size() || size > slang_shader_cache::kMaximumFileBytes) {
-                log = "Actual V3 warmup file size differs from expected envelope"; return discard(log);
+        if (hasWrites) {
+            if (!validateSource()) { return discard(log); }
+            for (size_t index = 0; index < items_.size(); ++index) {
+                const auto& item = items_[index];
+                if (item.alreadyPersisted) { continue; }
+                std::ostringstream name;
+                name << std::hex << std::setw(16) << std::setfill('0') << item.requestHash << ".spv";
+                const auto path = cacheDirectory_ / name.str();
+                const auto writeStart = std::chrono::steady_clock::now();
+                const bool written = atomicWrite(path, encoded[index]);
+                timings_.atomicWriteNanoseconds += elapsed(writeStart);
+                if (!written) { log = "Atomic V3 warmup cache persistence failed"; return discard(log); }
+                const auto readStart = std::chrono::steady_clock::now();
+                std::error_code fileError;
+                const auto size = std::filesystem::file_size(path, fileError);
+                if (fileError || size != encoded[index].size() || size > slang_shader_cache::kMaximumFileBytes) {
+                    log = "Actual V3 warmup file size differs from expected envelope"; return discard(log);
+                }
+                std::ifstream stream(path, std::ios::binary);
+                if (!stream) { log = "Actual V3 warmup file cannot be opened"; return discard(log); }
+                slang_shader_cache::Bytes real(static_cast<size_t>(size));
+                stream.read(reinterpret_cast<char*>(real.data()), static_cast<std::streamsize>(real.size()));
+                if (stream.gcount() != static_cast<std::streamsize>(real.size()) || stream.bad() ||
+                    stream.peek() != std::char_traits<char>::eof()) {
+                    log = "Actual V3 warmup file short read or trailing bytes"; return discard(log);
+                }
+                if (stream.bad() || !validateReadbackSource(proofIndices[index]) ||
+                    !prepared[proofIndices[index]].readback(real, item.requestHash, item.finalizedSpirv) || real != encoded[index]) {
+                    log = "Actual V3 warmup file readback failed"; return discard(log);
+                }
+                timings_.fileReadDecodeNanoseconds += elapsed(readStart);
             }
-            std::ifstream stream(path, std::ios::binary);
-            if (!stream) { log = "Actual V3 warmup file cannot be opened"; return discard(log); }
-            slang_shader_cache::Bytes real(static_cast<size_t>(size));
-            stream.read(reinterpret_cast<char*>(real.data()), static_cast<std::streamsize>(real.size()));
-            if (stream.gcount() != static_cast<std::streamsize>(real.size()) || stream.bad() ||
-                stream.peek() != std::char_traits<char>::eof()) {
-                log = "Actual V3 warmup file short read or trailing bytes"; return discard(log);
-            }
-            if (stream.bad() || !validateReadbackSource(proofIndices[index]) ||
-                !prepared[proofIndices[index]].readback(real, item.requestHash, item.finalizedSpirv) || real != encoded[index]) {
-                log = "Actual V3 warmup file readback failed"; return discard(log);
-            }
-            timings_.fileReadDecodeNanoseconds += elapsed(readStart);
+            if (!validateSource()) { return discard(log); }
         }
-        if (!validateSource()) { return discard(log); }
         // The callback is ShaderRegistry's normal identity helper, preserving
         // compilation metrics and genuine cache-hit status for each result.
         for (const auto& item : items_) { registerNormal(item.requestIndex); }
@@ -172,6 +178,8 @@ private:
     uint64_t producerIdentity_;
     std::filesystem::path cacheDirectory_;
     std::vector<Item> items_;
+    std::unordered_set<size_t> stagedIndices_;
+    std::unordered_set<uint64_t> stagedHashes_;
     bool published_ = false, failed_ = false;
     Timings timings_;
 };

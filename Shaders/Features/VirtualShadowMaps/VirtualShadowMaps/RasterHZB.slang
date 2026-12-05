@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 // Each slot stores a reversed-Z minimum hierarchy: 1, 2x2, 4x4 and 8x8.
 // Static and composite raster reuse it sequentially, as do history and retest.

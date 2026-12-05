@@ -1440,7 +1440,7 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     }
     metrics.outputSpirvByteSize = outResult.spirv.size() * sizeof(uint32_t);
     const auto dependencyValidationStart = Clock::now();
-    if (!(snapshotContext ? snapshotContext->guard(log, ordinaryContext ? SnapshotValidation::Complete : SnapshotValidation::Notifications) :
+    if (!(snapshotContext ? snapshotContext->guard(log, SnapshotValidation::Notifications) :
             shaderDependencySnapshotsMatch(dependencySnapshots))) {
         outResult.spirv.clear();
         log +=

@@ -2,6 +2,7 @@
 
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Core/SamplePipelineCache.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Editor/EditorProfiler.h"
 #include "Editor/EditorRenderGraphViewer.h"
 #include "Editor/EditorResourceInspector.h"
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <array>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -64,6 +66,7 @@ private:
     void shutdown();
     void pollEvents();
     void pollShaderHotReload();
+    void waitForPendingShaderHotReload();
     bool waitForFrameSlotBeforeInput();
     bool renderFrame();
     bool runMultiViewportSmokeTest();
@@ -502,6 +505,13 @@ private:
     std::string visibilityPreviewOutput_;
     std::string visibilityPreviewReturnOutput_;
     std::string renderGraphStatus_;
+    struct AsyncShaderHotReloadOutcome {
+        render::Result<render::PreparedHotReloadArtifacts> artifacts;
+        std::string changedFileList;
+        std::string log;
+    };
+    std::future<AsyncShaderHotReloadOutcome> pendingShaderHotReload_;
+    std::string pendingShaderHotReloadFiles_;
     std::string sceneStatus_ = "No scene loaded.";
     std::string startupSampleId_;
     bool gpuDrivenScenesOnly_ = false;

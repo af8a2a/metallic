@@ -14,6 +14,8 @@ namespace metallic::render {
 struct RenderSubsystemHost::Record {
     RenderSubsystemRegistration registration;
     std::unique_ptr<IRenderSubsystem> instance;
+    std::shared_ptr<ShaderHotReloadDependencyTracker> shaderDependencies =
+        std::make_shared<ShaderHotReloadDependencyTracker>();
     bool activating = false;
 };
 
@@ -133,7 +135,12 @@ Result<> RenderSubsystemHost::activateRecursive(
         log = "Render subsystem factory returned null for '" + id + "'";
         return makeError(Error::Failure);
     }
-    Result<> result = instance->initialize(RenderSubsystemInitContext{*device_, *this}, log);
+    record.shaderDependencies->clear();
+    Result<> result;
+    {
+        ScopedShaderDependencyCapture capture(record.shaderDependencies.get());
+        result = instance->initialize(RenderSubsystemInitContext{*device_, *this}, log);
+    }
     if (!result) {
         log = "Render subsystem '" + id + "' initialization failed: " + log;
         return result;
@@ -210,7 +217,9 @@ Result<> RenderSubsystemHost::beginFrame(
     for (const std::string& id : activeOrder_) {
         RenderChangeBits subsystemChanges = RenderChangeBits::None;
         CPUProfileScope hookProfile(profiler, id);
-        Result<> result = records_.at(id)->instance->beginFrame(context, subsystemChanges, log);
+        auto& record = *records_.at(id);
+        ScopedShaderDependencyCapture capture(record.shaderDependencies.get());
+        Result<> result = record.instance->beginFrame(context, subsystemChanges, log);
         hookProfile.end();
         ++begunSubsystemCount_;
         lastChanges_ |= subsystemChanges;
@@ -294,7 +303,9 @@ Result<> RenderSubsystemHost::recordPreGraph(
     const RenderSubsystemFrameContext context = frameContext(&commandBuffer, streamer);
     for (const std::string& id : closure) {
         CPUProfileScope hookProfile(profiler, id);
-        Result<> result = records_.at(id)->instance->recordPreGraph(context, log);
+        auto& record = *records_.at(id);
+        ScopedShaderDependencyCapture capture(record.shaderDependencies.get());
+        Result<> result = record.instance->recordPreGraph(context, log);
         hookProfile.end();
         preGraphOrder_.push_back(id);
         if (!result) {
@@ -324,7 +335,9 @@ Result<> RenderSubsystemHost::recordPostGraph(
     for (auto iter = preGraphOrder_.rbegin(); iter != preGraphOrder_.rend(); ++iter) {
         std::string hookLog;
         CPUProfileScope hookProfile(profiler, *iter);
-        Result<> result = records_.at(*iter)->instance->recordPostGraph(context, hookLog);
+        auto& record = *records_.at(*iter);
+        ScopedShaderDependencyCapture capture(record.shaderDependencies.get());
+        Result<> result = record.instance->recordPostGraph(context, hookLog);
         hookProfile.end();
         if (!result) {
             if (firstFailure) {
@@ -370,18 +383,72 @@ void RenderSubsystemHost::publishDebugResources(CommandBuffer& commands, Streame
 
 Result<> RenderSubsystemHost::reloadShaders(std::string& log)
 {
+    return reloadShaders({}, log);
+}
+
+bool RenderSubsystemHost::hasDirtyShaders(const std::unordered_set<std::string>& normalizedChangedFiles) const
+{
+    if (normalizedChangedFiles.empty()) { return !activeOrder_.empty(); }
+    for (const std::string& id : activeOrder_) {
+        const auto iter = records_.find(id);
+        if (iter != records_.end() && iter->second->shaderDependencies &&
+            iter->second->shaderDependencies->intersects(normalizedChangedFiles)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::shared_ptr<const ShaderHotReloadDependencyTracker>> RenderSubsystemHost::shaderDependencyTrackers() const
+{
+    std::vector<std::shared_ptr<const ShaderHotReloadDependencyTracker>> result;
+    result.reserve(activeOrder_.size());
+    for (const std::string& id : activeOrder_) {
+        const auto iter = records_.find(id);
+        if (iter != records_.end() && iter->second->shaderDependencies) {
+            result.push_back(iter->second->shaderDependencies);
+        }
+    }
+    return result;
+}
+
+Result<> RenderSubsystemHost::reloadShaders(std::span<const std::string> changedFiles, std::string& log)
+{
     log.clear();
     if (device_ == nullptr || frameActive_) {
         log = "RenderSubsystemHost shader reload requires an initialized host outside a frame";
         return makeError(Error::InvalidArgument);
     }
 
-    std::vector<std::unique_ptr<RenderSubsystemShaderReload>> preparedReloads;
+    std::unordered_set<std::string> normalizedChanged;
+    normalizedChanged.reserve(changedFiles.size());
+    for (const std::string& path : changedFiles) {
+        if (!path.empty()) { normalizedChanged.insert(normalizeHotReloadDependencyPath(path)); }
+    }
+    const bool filterByChanges = !normalizedChanged.empty();
+
+    struct PendingSubsystemReload {
+        Record* record = nullptr;
+        std::unique_ptr<RenderSubsystemShaderReload> reload;
+        std::shared_ptr<ShaderHotReloadDependencyTracker> nextDependencies;
+    };
+    std::vector<PendingSubsystemReload> preparedReloads;
     preparedReloads.reserve(activeOrder_.size());
     for (const std::string& id : activeOrder_) {
+        Record& record = *records_.at(id);
+        if (filterByChanges &&
+            (!record.shaderDependencies || !record.shaderDependencies->intersects(normalizedChanged))) {
+            continue;
+        }
         std::string subsystemLog;
         std::unique_ptr<RenderSubsystemShaderReload> preparedReload;
-        Result<> result = records_.at(id)->instance->prepareShaderReload(RenderSubsystemInitContext{*device_, *this}, subsystemLog).transform([&](auto value) { preparedReload = std::move(value); });
+        auto nextDependencies = std::make_shared<ShaderHotReloadDependencyTracker>();
+        Result<> result;
+        {
+            ScopedShaderDependencyCapture capture(nextDependencies.get());
+            result = record.instance->prepareShaderReload(RenderSubsystemInitContext{*device_, *this}, subsystemLog)
+                .transform([&](auto value) { preparedReload = std::move(value); });
+        }
         if (!result) {
             log = "Render subsystem '" + id + "' shader reload failed";
             if (!subsystemLog.empty()) {
@@ -396,11 +463,14 @@ Result<> RenderSubsystemHost::reloadShaders(std::string& log)
             log += "Render subsystem '" + id + "': " + subsystemLog;
         }
         if (preparedReload != nullptr) {
-            preparedReloads.push_back(std::move(preparedReload));
+            preparedReloads.push_back({&record, std::move(preparedReload), std::move(nextDependencies)});
         }
     }
-    for (const std::unique_ptr<RenderSubsystemShaderReload>& preparedReload : preparedReloads) {
-        preparedReload->commit();
+    for (auto& pending : preparedReloads) {
+        pending.reload->commit();
+        if (pending.nextDependencies && !pending.nextDependencies->normalizedDependencies.empty()) {
+            pending.record->shaderDependencies = std::move(pending.nextDependencies);
+        }
     }
     return {};
 }

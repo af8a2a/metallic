@@ -12,6 +12,7 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
@@ -1000,7 +1001,7 @@ Result<> VirtualShadowMapPhysicalPool::Impl::recordViewMark(CommandBuffer& comma
             SlangMacroDefine{"VSM_LIGHT_GRID_PROJECTION", permutation.lightGrid ? "1" : "0"},
             SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", "1"}};
         auto& shaders = ShaderRegistry::instance();
-        auto shader = shaders.getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
+        auto shader = shaders.getShader({.moduleName = "Features/VirtualShadowMaps/VsmMark",
             .entryPointName = "vsmMarkViewMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = macros}, log);
         if (!shader) { return std::unexpected(shader.error()); }
         auto module = shaders.getShaderModule(*device, {.spirv = shader->spirv, .debugName = "vsmMarkViewMain"});
@@ -1204,7 +1205,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     for (size_t index = 0; index < (inputSettings.batchBuildRaster ? 4u : 3u); ++index) {
         if (!pool.pipelines[index]) {
             const std::array macros{SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", "1"}};
-            auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
+            auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VsmPageAlloc",
                 .entryPointName = entries[index], .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = macros}, log);
             if (!shader) { return std::unexpected(shader.error()); }
             auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entries[index]});
@@ -3257,17 +3258,15 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             "vsmHybridClearMain", "vsmHybridRasterMain", "vsmBuildRasterHZBMain", "vsmRetestRasterHZBMain",
             "vsmPrepareHierarchyHZBMain", "vsmResetHierarchyPostMain", "vsmRetestHierarchyHZBMain", "vsmFinalizeHierarchyPostMain"};
         const auto generated = generatedDirectory.string();
-        const std::array paths{generated.c_str()};
-        const std::array capabilities{"spvMeshShadingEXT"};
-        // Reuse Mark invariants only for local lights; directional hoisting regressed Mark.
-        const std::array macros{SlangMacroDefine{"METALLIC_CUSTOM_COVERAGE", coverage->coverageProgramCount() ? "1" : "0"},
-            SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", sharedPhysicalPool ? "1" : "0"},
-            SlangMacroDefine{"VSM_GPU_LOD", gpuLOD ? "1" : "0"},
-            SlangMacroDefine{"VSM_WORKLOAD_DIAGNOSTICS", settings.collectGPUWork ? "1" : "0"},
-            SlangMacroDefine{"VSM_OPTIMIZE_PROJECTION_STATISTICS", groupProjectionStatistics ? "1" : "0"},
-            SlangMacroDefine{"VSM_LOCAL_MARK", !directional ? "1" : "0"},
-            SlangMacroDefine{"VSM_RECEIVER_MASK", receiverMask ? "1" : "0"},
-            SlangMacroDefine{"VSM_CLUSTER_PAGE_BITSET", "1"}};
+        const std::array coveragePaths{generated.c_str()};
+        const std::array meshCapabilities{"spvMeshShadingEXT"};
+        const char* customCoverageVal = coverage->coverageProgramCount() ? "1" : "0";
+        const char* sharedPoolVal = sharedPhysicalPool ? "1" : "0";
+        const char* gpuLodVal = gpuLOD ? "1" : "0";
+        const char* workloadDiagVal = settings.collectGPUWork ? "1" : "0";
+        const char* optProjStatsVal = groupProjectionStatistics ? "1" : "0";
+        const char* localMarkVal = !directional ? "1" : "0";
+        const char* receiverMaskVal = receiverMask ? "1" : "0";
         const std::string markCacheLevelsDefine = std::to_string(markCacheLevels);
         const std::string markPageShiftDefine = std::to_string(markPageShift);
         const std::string projectionFilterModeDefine = std::to_string(push.filterMode);
@@ -3284,7 +3283,27 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (index >= 26 && !hierarchyHZB) { continue; }
             const bool buildEntry = index == 3 || index == 14;
             const bool compactEntry = index == 0 || buildEntry || index >= 26;
-            std::vector<SlangMacroDefine> entryMacros(macros.begin(), macros.end());
+            const bool depthFragmentEntry = index == 7;
+            const bool meshEntry = index == 6 || index == 8 || index == 20;
+            const bool usesSharedPool = index != 7 && index != 9 && index != 21;
+            const bool usesGpuLod = index == 0 || index == 3 || index == 6 || index == 14 || index == 18 ||
+                index == 20 || index == 21 || index == 23 || index == 25;
+            const bool usesWorkloadDiag = index != 7 && index != 9 && index != 17 && index != 19 && index != 21 && index != 24;
+            const bool usesReceiverMask = index == 0 || index == 1 || index == 2 || index == 3 || index == 4 ||
+                (index >= 10 && index <= 14) || index == 16 || index >= 26;
+            const bool usesClusterBitset = index == 0 || index == 2 || (index >= 10 && index <= 13);
+            std::vector<SlangMacroDefine> entryMacros;
+            if (depthFragmentEntry) {
+                entryMacros.push_back({"METALLIC_CUSTOM_COVERAGE", customCoverageVal});
+            } else {
+                if (usesSharedPool) { entryMacros.push_back({"VSM_SHARED_PHYSICAL_POOL", sharedPoolVal}); }
+                if (usesGpuLod) { entryMacros.push_back({"VSM_GPU_LOD", gpuLodVal}); }
+                if (usesWorkloadDiag) { entryMacros.push_back({"VSM_WORKLOAD_DIAGNOSTICS", workloadDiagVal}); }
+                if (index == 5) { entryMacros.push_back({"VSM_OPTIMIZE_PROJECTION_STATISTICS", optProjStatsVal}); }
+                if (index == 1) { entryMacros.push_back({"VSM_LOCAL_MARK", localMarkVal}); }
+                if (usesReceiverMask) { entryMacros.push_back({"VSM_RECEIVER_MASK", receiverMaskVal}); }
+                if (usesClusterBitset) { entryMacros.push_back({"VSM_CLUSTER_PAGE_BITSET", "1"}); }
+            }
             if (compactShadowViews && (buildEntry || index == 11 || index == 13 || index == 28)) {
                 entryMacros.push_back({"VSM_COMPACT_SHADOW_VIEWS", "1"});
             }
@@ -3348,9 +3367,11 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (buildEntry) { entryMacros.push_back({"VSM_DIRECTIONAL_BUILD", directional ? "1" : "0"}); }
             if (instanceBuild && compactEntry) { entryMacros.push_back({"VSM_INSTANCE_BUILD", "1"}); }
             if (compactEntry) { entryMacros.push_back({"VSM_COMPACT_BUILD", compactBuild ? "1" : "0"}); }
-            SlangShaderDesc shaderDesc{.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
-                .entryPointName = entries[index], .searchPath = PROJECT_SOURCE_DIR "/Shaders", .additionalSearchPaths = paths,
-                .capabilities = capabilities, .macroDefines = entryMacros};
+            SlangShaderDesc shaderDesc{.moduleName = virtualShadowMapStageModule(entries[index]),
+                .entryPointName = entries[index], .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                .additionalSearchPaths = depthFragmentEntry ? std::span<const char* const>(coveragePaths) : std::span<const char* const>{},
+                .capabilities = meshEntry ? std::span<const char* const>(meshCapabilities) : std::span<const char* const>{},
+                .macroDefines = entryMacros};
             auto shader = ShaderRegistry::instance().getShader(shaderDesc, log);
             if (!shader) { return std::unexpected(shader.error()); }
             auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entries[index]});
@@ -3431,30 +3452,45 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             programs->packedRaster = std::move(*packed);
         }
         if (supportsPackedCoarseRaster) {
-            std::vector<SlangMacroDefine> coarseMacros(macros.begin(), macros.end());
-            coarseMacros.push_back({"VSM_BATCHED_BUILD_RASTER", "1"});
-            coarseMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
-            if (streamCandidateCache) { coarseMacros.push_back({"VSM_STREAM_CANDIDATE_CACHE", "1"}); }
-            const auto compileCoarse = [&](const char* entry, const char* name) -> Result<std::unique_ptr<ShaderModule>> {
-                auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
-                    .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders", .additionalSearchPaths = paths,
-                    .capabilities = capabilities, .macroDefines = coarseMacros}, log);
+            const auto compileCoarse = [&](const char* module, const char* entry, const char* name, bool meshStage,
+                                           std::span<const SlangMacroDefine> macroSpan) -> Result<std::unique_ptr<ShaderModule>> {
+                auto shader = ShaderRegistry::instance().getShader({.moduleName = module,
+                    .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = meshStage ? std::span<const char* const>(meshCapabilities) : std::span<const char* const>{},
+                    .macroDefines = macroSpan}, log);
                 if (!shader) { return std::unexpected(shader.error()); }
                 const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
                 spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={} coarseRasterTicketLOD={} packedHardwareClip={} streamCandidateCache={}", entry, debug::debugSha256(bytes), coarseTicketLOD, packedHardwareClip, streamCandidateCache);
                 return ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = name});
             };
-            auto workShader = compileCoarse("vsmBuildCoarseWorkMain", "VSMBuildCoarseWork");
+            std::vector<SlangMacroDefine> coarseWorkMacros{
+                {"VSM_SHARED_PHYSICAL_POOL", sharedPoolVal},
+                {"VSM_GPU_LOD", gpuLodVal},
+                {"VSM_WORKLOAD_DIAGNOSTICS", workloadDiagVal},
+                {"VSM_RECEIVER_MASK", receiverMaskVal},
+                {"VSM_BATCHED_BUILD_RASTER", "1"},
+                {"VSM_PACKED_COARSE_RASTER", "1"},
+            };
+            if (streamCandidateCache) { coarseWorkMacros.push_back({"VSM_STREAM_CANDIDATE_CACHE", "1"}); }
+            auto workShader = compileCoarse("Features/VirtualShadowMaps/VsmBuild", "vsmBuildCoarseWorkMain", "VSMBuildCoarseWork", false, coarseWorkMacros);
             if (!workShader) { return std::unexpected(workShader.error()); }
             programs->coarseWorkShader = std::move(*workShader);
             auto work = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->coarseWorkShader.get()},
                 .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
             if (!work) { return std::unexpected(work.error()); }
             programs->buildCoarseWork = std::move(*work);
-            coarseMacros.push_back({"VSM_COARSE_INTERIOR_CLIP", coarseInteriorClip ? "1" : "0"});
-            if (coarseTicketLOD) { coarseMacros.push_back({"VSM_COARSE_TICKET_LOD", "1"}); }
-            if (packedHardwareClip) { coarseMacros.push_back({"VSM_PACKED_HARDWARE_CLIP", "1"}); }
-            auto rasterShader = compileCoarse("vsmRasterPackedMeshMain", "VSMPackedCoarseRaster");
+            std::vector<SlangMacroDefine> coarseRasterMacros{
+                {"VSM_SHARED_PHYSICAL_POOL", sharedPoolVal},
+                {"VSM_GPU_LOD", gpuLodVal},
+                {"VSM_WORKLOAD_DIAGNOSTICS", workloadDiagVal},
+                {"VSM_BATCHED_BUILD_RASTER", "1"},
+                {"VSM_PACKED_COARSE_RASTER", "1"},
+            };
+            if (streamCandidateCache) { coarseRasterMacros.push_back({"VSM_STREAM_CANDIDATE_CACHE", "1"}); }
+            coarseRasterMacros.push_back({"VSM_COARSE_INTERIOR_CLIP", coarseInteriorClip ? "1" : "0"});
+            if (coarseTicketLOD) { coarseRasterMacros.push_back({"VSM_COARSE_TICKET_LOD", "1"}); }
+            if (packedHardwareClip) { coarseRasterMacros.push_back({"VSM_PACKED_HARDWARE_CLIP", "1"}); }
+            auto rasterShader = compileCoarse("Features/VirtualShadowMaps/VsmRaster", "vsmRasterPackedMeshMain", "VSMPackedCoarseRaster", true, coarseRasterMacros);
             if (!rasterShader) { return std::unexpected(rasterShader.error()); }
             programs->coarseRasterShader = std::move(*rasterShader);
             rasterDesc.meshShader = {programs->coarseRasterShader.get()};
@@ -4338,10 +4374,9 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
             SlangMacroDefine{"VSM_WORKLOAD_DIAGNOSTICS", programs.collectGPUWork ? "1" : "0"},
             SlangMacroDefine{"VSM_OPTIMIZE_PROJECTION_STATISTICS", programs.groupProjectionStatistics ? "1" : "0"},
             SlangMacroDefine{"VSM_REFINED_RECEIVER", programs.refinedReceiver ? "1" : "0"}};
-        const std::array capabilities{"spvMeshShadingEXT"};
-        auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VirtualShadowMaps",
+        auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VsmProject",
             .entryPointName = "vsmProjectOnePassMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-            .capabilities = capabilities, .macroDefines = macros}, log);
+            .macroDefines = macros}, log);
         if (!shader) { return std::unexpected(shader.error()); }
         auto module = ShaderRegistry::instance().getShaderModule(device,
             {.spirv = shader->spirv, .debugName = "vsmProjectOnePassMain"});

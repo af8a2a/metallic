@@ -5,7 +5,7 @@ module PrepareLightsPdf;
 
 import ShaderCore;
 using Metallic;
-import Lighting;
+import LightingCore;
 import RectLightLTC;
 using Metallic.Lighting;
 

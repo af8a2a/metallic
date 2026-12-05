@@ -1,6 +1,6 @@
 module VolumetricFogPunctual;
 
-import Lighting;
+import LightingCore;
 import VirtualShadowMapWorld;
 using Metallic.Lighting;
 using Metallic.Shadow;

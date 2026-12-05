@@ -15,6 +15,7 @@ enum class Error : int8_t {
     Unsupported,
     OutOfDate,
     DeviceLost,
+    PipelineCompileRequired,
 };
 
 // Operations return their value on success and Error on failure. Use Result<>
@@ -48,6 +49,8 @@ template<typename T>
         return "OutOfDate";
     case Error::DeviceLost:
         return "DeviceLost";
+    case Error::PipelineCompileRequired:
+        return "PipelineCompileRequired";
     }
 
     return "Unknown";

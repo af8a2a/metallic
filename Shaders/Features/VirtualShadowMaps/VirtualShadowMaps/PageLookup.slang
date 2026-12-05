@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 #ifndef VSM_SHARED_PHYSICAL_POOL
 #define VSM_SHARED_PHYSICAL_POOL 0
@@ -37,21 +36,6 @@ ShadowProjection vsmLookupProjection(ShadowLookup sample)
 #endif
         ResourceHandle<StructuredBuffer<ShadowProjection>>(sample.projectionsHandle));
     return projections[sample.level];
-}
-
-// The directional mapping producer certifies a dyadic ancestor and shared Z.
-// Preserve its integer page ownership while continuing the continuous ray XY.
-// Only the derived mapping tail uses this address. The host caps physical
-// Each shared atlas layer holds at most 64 by 64 pages. Shared coordinates
-// retain logical Y across layers; standalone keeps its existing representation.
-uint vsmPackDirectionalMappingAddress(uint level, uint physicalPage, uint physicalPagesX)
-{
-    uint2 physical = vsmPhysicalPageCoord(physicalPage, physicalPagesX);
-#if VSM_SHARED_PHYSICAL_POOL
-    return level | (physical.x << 4u) | (physical.y << 10u);
-#else
-    return level | (physical.x << 16u) | (physical.y << 24u);
-#endif
 }
 
 uint vsmMappingLevel(uint address)

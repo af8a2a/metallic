@@ -20,7 +20,6 @@ import OpenPBRMaterialParameters;
 import SurfaceLighting;
 import VirtualShadowMapCommon;
 import VirtualShadowMapWorld;
-import AtmosphereVirtualShadowMap;
 import ClusteredSurfaceLighting;
 #include "../../Source/Runtime/Render/Shadow/VirtualShadowMapLights.h"
 using Metallic.SceneOpenPBR;
@@ -215,24 +214,15 @@ public struct RasterLightVisibility : IClusteredLightVisibility
 
 [ForceInline]
 internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, inout HitInfo hit, float2 samplePixel,
-    ScenePathTracePush push, inout uint seed, int fixedMetalness, bool opaquePrimary, out bool applyAerial,
+    ScenePathTracePush push, inout uint seed, int fixedMetalness, bool opaquePrimary,
     inout DeferredLumenReceiver receiver, bool useRectLights)
 {
-    applyAerial = true;
     let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
         propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
-    float3 authoredNormal = hit.normal;
     hit = program.program.evaluatedHit();
     seed = program.program.evaluatedSeed();
-    float4 normalSample = program.program.sampledNormal();
     SceneSurfaceSummary summary = program.program.surfaceSummary();
-#if !METALLIC_DEFERRED_FAST_PATH
-    if (push.debugView != kOpenPBRDebugViewFinal) {
-        applyAerial = false;
-        return openPbrPrimaryDebugColor(push, hit, authoredNormal, normalSample, summary, ray.direction);
-    }
-#endif
     if (summary.unlit) { return summary.baseColor; }
     float3 viewDirection = -ray.direction;
     RasterLightVisibility visibility;
@@ -383,42 +373,16 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
     return radiance;
 }
 
-public Metallic.Atmosphere::DirectionalAtmosphereShadow deferredAtmosphereShadow(float3 rayOriginMeters)
-{
-    let faces = getSceneResourceParameterField<Metallic.Shadow::WorldShadowFaces>(kSceneAtmosphereWorldShadowFacesOffset);
-    return Metallic.Atmosphere::DirectionalAtmosphereShadow::forRay(faces.index, 3u, rayOriginMeters);
-}
-
 [ForceInline]
 public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, HitInfo hit, float2 samplePixel,
     ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver, int fixedMetalness,
     bool opaquePrimary, bool useRectLights)
 {
-    bool applyAerial;
-    float3 radiance = shadeSceneVisibilitySurfaceRadiance(program, ray, hit, samplePixel, push, seed,
-        fixedMetalness, opaquePrimary, applyAerial, receiver, useRectLights);
-    if (applyAerial) {
-        let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
-        let aerialVolume = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<Texture3D<float4>>>(
-            kSceneCameraAerialVolumeOffset);
-        let aerialSampler = getResourceParameterField<SceneRealtimeResourceParameters, SamplerHandle>(
-            kSceneCameraAerialSamplerOffset);
-#if METALLIC_DEFERRED_FAST_PATH
-        let segment = physicalAerialSegment(resources, aerialVolume, aerialSampler, hit.position, ray.origin);
-#else
-        let shadow = deferredAtmosphereShadow(ray.origin);
-        let segment = physicalAerialSegment(resources, aerialVolume, aerialSampler, hit.position, ray.origin, shadow,
-            (push.deferredSettings & kSceneDeferredIndependentViewClouds) == 0u);
-#endif
-        if (kExportLumenReceivers) {
-            receiver.diffuse *= segment.transmittance;
-#if METALLIC_DEFERRED_LUMEN_SPECULAR
-            receiver.specularAndRoughness.rgb *= segment.transmittance;
-#endif
-        }
-        return segment.transmittance * radiance + segment.radiance;
-    }
-    return radiance;
+    // Aerial perspective and shadow-debug overrides are applied in the dedicated
+    // VisibilityBufferAerialComposite pass so material shading variants do not
+    // inline atmospheric raymarch fallbacks.
+    return shadeSceneVisibilitySurfaceRadiance(program, ray, hit, samplePixel, push, seed,
+        fixedMetalness, opaquePrimary, receiver, useRectLights);
 }
 
 

@@ -6,6 +6,7 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/GAPI/PipelineStateHash.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -19,9 +20,15 @@
 namespace metallic::render {
 namespace {
 
+struct CacheSlot {
+    std::mutex initMutex;
+    std::unique_ptr<PipelineCache> cache;
+    std::atomic<PipelineCache*> ready{nullptr};
+};
+
 struct DeviceShaders {
     std::mutex mutex;
-    std::map<std::string, std::unique_ptr<PipelineCache>> caches;
+    std::map<std::string, std::shared_ptr<CacheSlot>> caches;
     // Input code is retained only for an explicitly requested recipe capture.
     std::map<const ShaderModule*, PipelineRecipeShader> recipeShaders;
     std::set<std::string> exportedRecipes;
@@ -99,12 +106,29 @@ Result<> configureComputePipelineDesc(ComputePipelineDesc& desc,
         std::strcmp(backend, "pipeline-binary") != 0 && std::strcmp(backend, "pipeline") != 0) {
         return makeError(Error::InvalidArgument);
     }
+    bool backendFromEnv = false;
     if (desc.backend == ComputePipelineBackend::Pipeline && !desc.pipelineCache && !desc.nativeBinaryCacheDirectory) {
-        if (backend && std::strcmp(backend, "shader-object") == 0) { desc.backend = ComputePipelineBackend::ShaderObject; }
-        if (backend && std::strcmp(backend, "pipeline-binary") == 0) { desc.backend = ComputePipelineBackend::PipelineBinary; }
+        if (backend && std::strcmp(backend, "shader-object") == 0) {
+            desc.backend = ComputePipelineBackend::ShaderObject;
+            backendFromEnv = true;
+        }
+        if (backend && std::strcmp(backend, "pipeline-binary") == 0) {
+            desc.backend = ComputePipelineBackend::PipelineBinary;
+            backendFromEnv = true;
+        }
     }
     if (desc.backend != ComputePipelineBackend::Pipeline && !desc.nativeBinaryCacheDirectory) {
-        desc.nativeBinaryCacheDirectory = std::getenv("METALLIC_VK_NATIVE_BINARY_CACHE_DIR");
+        if (const char* envDir = std::getenv("METALLIC_VK_NATIVE_BINARY_CACHE_DIR"); envDir && envDir[0]) {
+            desc.nativeBinaryCacheDirectory = envDir;
+        } else if (backendFromEnv) {
+            static const std::string kDefaultPipelineBinaryDir =
+                (std::filesystem::path(PROJECT_SOURCE_DIR) / ".cache" / "pipeline-binaries").string();
+            static const std::string kDefaultShaderObjectDir =
+                (std::filesystem::path(PROJECT_SOURCE_DIR) / ".cache" / "shader-objects" / "compute").string();
+            desc.nativeBinaryCacheDirectory = desc.backend == ComputePipelineBackend::PipelineBinary
+                ? kDefaultPipelineBinaryDir.c_str()
+                : kDefaultShaderObjectDir.c_str();
+        }
     }
     return {};
 }
@@ -152,18 +176,18 @@ bool recipeStage(const DeviceShaders& state, const ShaderStageDesc& stage, Pipel
 }
 
 template<typename Desc>
-void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std::string& group)
+void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std::string& group,
+    bool explicitExternalCache = false)
 {
     const auto directory = recipeDirectory();
     auto recording = SamplePipelineCache::active(&device);
+    auto* hotReloadTracker = ScopedShaderDependencyCapture::current();
     constexpr auto type = std::is_same_v<Desc, ComputePipelineDesc> ? PipelineRecipeType::Compute :
         std::is_same_v<Desc, RayTracingPipelineDesc> ? PipelineRecipeType::RayTracing : PipelineRecipeType::Graphics;
-    if (desc.pipelineCache) { recording.reset(); }
-    if constexpr (std::is_same_v<Desc, ComputePipelineDesc>) {
-        if (desc.nativeBinaryCacheDirectory && desc.nativeBinaryCacheDirectory[0]) { recording.reset(); }
-    }
+    if (type == PipelineRecipeType::RayTracing) { hotReloadTracker = nullptr; }
+    if (desc.pipelineCache || explicitExternalCache) { recording.reset(); hotReloadTracker = nullptr; }
     if (recording && !SamplePipelineCache::wantsPipeline(*recording, type, psoHash)) { recording.reset(); }
-    if (directory.empty() && !recording) { return; }
+    if (directory.empty() && !recording && !hotReloadTracker) { return; }
     auto state = deviceShaders(device);
     if (!state) { return; }
     // Capture is diagnostic and opt-in. Serialize exports per device so shared
@@ -175,7 +199,7 @@ void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std:
         << std::hex << std::setw(16) << std::setfill('0') << psoHash << ".recipe.json";
     const auto path = std::filesystem::path(directory) / filename.str();
     const bool exportDiagnostic = !directory.empty() && !(*state)->exportedRecipes.contains(path.string());
-    if (!exportDiagnostic && !recording) { return; }
+    if (!exportDiagnostic && !recording && !hotReloadTracker) { return; }
     PipelineRecipe recipe;
     recipe.expectedPsoHash = psoHash;
     recipe.cacheGroup = group;
@@ -229,25 +253,43 @@ void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std:
             spdlog::info("[ShaderRegistry] Exported pipeline recipe {}", path.string());
         }
     }
-    if (recording) { SamplePipelineCache::recordPipeline(*recording, std::move(recipe)); }
+    if (recording && hotReloadTracker) {
+        hotReloadTracker->recordPipeline(recipe);
+        SamplePipelineCache::recordPipeline(*recording, std::move(recipe));
+    } else if (recording) {
+        SamplePipelineCache::recordPipeline(*recording, std::move(recipe));
+    } else if (hotReloadTracker) {
+        hotReloadTracker->recordPipeline(std::move(recipe));
+    }
 }
 
 Result<PipelineCache*> acquireCache(Device& device, const std::string& group)
 {
     auto state = deviceShaders(device);
     if (!state) { return makeError(state.error()); }
-    std::lock_guard lock((*state)->mutex);
-    auto& cache = (*state)->caches[group];
-    if (!cache) {
+    std::shared_ptr<CacheSlot> slot;
+    {
+        std::lock_guard lock((*state)->mutex);
+        auto& entry = (*state)->caches[group];
+        if (!entry) { entry = std::make_shared<CacheSlot>(); }
+        slot = entry;
+    }
+    if (PipelineCache* ready = slot->ready.load(std::memory_order_acquire)) {
+        return ready;
+    }
+    // Load and initialize each group's .pso cache under its own per-group lock
+    // so parallel pass compilation never stalls unrelated groups behind disk I/O.
+    std::lock_guard initLock(slot->initMutex);
+    if (!slot->cache) {
         const std::string path = (pipelineCacheDirectory() / (group + ".pso")).string();
         auto created = device.createPipelineCache({.filePath = path.c_str()});
         if (!created) {
-            (*state)->caches.erase(group);
             return makeError(created.error());
         }
-        cache = std::move(*created);
+        slot->cache = std::move(*created);
+        slot->ready.store(slot->cache.get(), std::memory_order_release);
     }
-    return cache.get();
+    return slot->cache.get();
 }
 
 void persist(Device& device, PipelineCache& cache, const std::string& group)
@@ -392,8 +434,14 @@ Result<> ShaderRegistry::StagedComputeWarmup::commit()
         if (!state_->destination->caches.empty() || native.readyEntryCount || native.inFlightCount) {
             return makeError(Error::Failure);
         }
-        for (const auto& [group, cache] : state_->caches) { adopted.emplace_back(group, cache.get()); }
-        state_->destination->caches.merge(state_->caches);
+        for (auto& [group, cache] : state_->caches) {
+            auto slot = std::make_shared<CacheSlot>();
+            slot->ready.store(cache.get(), std::memory_order_relaxed);
+            slot->cache = std::move(cache);
+            adopted.emplace_back(group, slot->cache.get());
+            state_->destination->caches.emplace(group, std::move(slot));
+        }
+        state_->caches.clear();
         state_->committed = true;
     }
     for (const auto& [hash, stats] : state_->timings) { recordComputePipelineTiming(*state_->destination, hash, stats); }
@@ -427,7 +475,7 @@ Result<std::unique_ptr<ShaderModule>> ShaderRegistry::getShaderModule(Device& de
     auto module = device.createShaderModule(desc);
     if (module) {
         registerShaderModule(desc.spirv, (*module)->contentHash());
-        if (!recipeDirectory().empty() || SamplePipelineCache::active(&device)) {
+        if (!recipeDirectory().empty() || SamplePipelineCache::active(&device) || ScopedShaderDependencyCapture::current()) {
             auto state = deviceShaders(device);
             if (state) {
                 auto shader = recipeShader(desc.spirv);
@@ -459,24 +507,31 @@ Result<> ShaderRegistry::getComputeKernel(Device& device, const SlangShaderDesc&
 
 Result<std::unique_ptr<ComputePipeline>> ShaderRegistry::getComputePipeline(Device& device, const ComputePipelineDesc& requestedDesc)
 {
+    const bool explicitExternalCache = requestedDesc.pipelineCache != nullptr ||
+        (requestedDesc.nativeBinaryCacheDirectory != nullptr && requestedDesc.nativeBinaryCacheDirectory[0] != '\0');
     auto desc = requestedDesc;
     std::vector<ShaderSpecializationConstant> specialization;
     if (auto configured = configureComputePipelineDesc(desc, specialization); !configured) { return makeError(configured.error()); }
     auto valid = device.validateComputePipelineDesc(desc);
     if (!valid) { return makeError(valid.error()); }
     const std::string group = cacheGroup(desc.computeShader.module->contentHash());
-    if (desc.pipelineCache || (desc.nativeBinaryCacheDirectory && desc.nativeBinaryCacheDirectory[0])) {
+    if (explicitExternalCache) {
         auto pipeline = device.createComputePipeline(desc);
-        if (pipeline) { exportRecipe(device, desc, (*pipeline)->psoHash(), group); }
+        if (pipeline) { exportRecipe(device, desc, (*pipeline)->psoHash(), group, true); }
         return pipeline;
     }
     auto state = deviceShaders(device);
     if (!state) { return makeError(state.error()); }
-    const auto key = detail::NativePipelineKey{detail::NativePipelineType::Compute, detail::computePipelineStateHash(desc), specialization};
+    const auto key = detail::NativePipelineKey{
+        detail::NativePipelineType::Compute,
+        detail::computePipelineStateHash(desc),
+        specialization,
+        desc.backend};
     auto acquired = (*state)->nativePipelines.acquire(key, [&]() -> Result<std::shared_ptr<void>> {
         if (desc.backend != ComputePipelineBackend::Pipeline) {
             auto pipeline = device.createComputePipeline(desc);
             if (!pipeline) { return makeError(pipeline.error()); }
+            recordComputePipelineTiming(**state, (*pipeline)->psoHash(), (*pipeline)->creationStats());
             return std::shared_ptr<void>((*pipeline)->impl_);
         }
         auto cache = acquireCache(device, group);
@@ -497,7 +552,7 @@ Result<std::unique_ptr<ComputePipeline>> ShaderRegistry::getComputePipeline(Devi
             .singleFlightWaitTimeNanoseconds = acquired->singleFlightWaitTimeNanoseconds,
             .nativeObjectReused = true, .computeBackend = desc.backend};
     }
-    exportRecipe(device, desc, pipeline->psoHash(), group);
+    exportRecipe(device, desc, pipeline->psoHash(), group, false);
     return pipeline;
 }
 
@@ -634,9 +689,19 @@ Result<std::vector<ShaderRegistryCacheStats>> ShaderRegistry::pipelineCacheStats
 {
     auto state = deviceShaders(device);
     if (!state) { return makeError(state.error()); }
-    std::lock_guard lock((*state)->mutex);
+    std::vector<std::pair<std::string, std::shared_ptr<CacheSlot>>> snapshot;
+    {
+        std::lock_guard lock((*state)->mutex);
+        snapshot.reserve((*state)->caches.size());
+        for (const auto& [group, slot] : (*state)->caches) { snapshot.emplace_back(group, slot); }
+    }
     std::vector<ShaderRegistryCacheStats> result;
-    for (const auto& [group, cache] : (*state)->caches) { result.push_back({group, cache->stats()}); }
+    result.reserve(snapshot.size());
+    for (const auto& [group, slot] : snapshot) {
+        if (PipelineCache* cache = slot->ready.load(std::memory_order_acquire)) {
+            result.push_back({group, cache->stats()});
+        }
+    }
     return result;
 }
 
@@ -669,8 +734,15 @@ Result<> ShaderRegistry::flushPipelineCaches(Device& device)
     // Never hold the map mutex while waiting for callbacks. The device-owned
     // state keeps all borrowed cache pointers alive through this barrier.
     (*state)->writer.flush();
-    std::lock_guard lock((*state)->mutex);
-    for (const auto& [group, cache] : (*state)->caches) {
+    std::vector<std::shared_ptr<CacheSlot>> snapshot;
+    {
+        std::lock_guard lock((*state)->mutex);
+        snapshot.reserve((*state)->caches.size());
+        for (const auto& [group, slot] : (*state)->caches) { snapshot.push_back(slot); }
+    }
+    for (const auto& slot : snapshot) {
+        PipelineCache* cache = slot->ready.load(std::memory_order_acquire);
+        if (!cache) { continue; }
         const auto stats = cache->stats();
         if (stats.dirtyRevision != stats.persistedRevision) { return makeError(Error::Failure); }
     }

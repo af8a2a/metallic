@@ -7,14 +7,7 @@ using Metallic;
 import GPUDriven;
 using Metallic.GPUDriven;
 
-// BLAS publication state, RT owner priority and representation helpers.
-public static const uint kBLASInstanceDirty = 8u;
-public static const uint kBLASInstanceSemanticCutDirty = 1u << 4u;
-// Persist the representation actually published to the TLAS, including failed
-// admissions. Address relocations and requested cuts do not change this state.
-public static const uint kBLASInstancePublishedFallback = 1u << 5u;
-public static const uint kBLASInstancePublishedDynamic = 2u << 5u;
-public static const uint kBLASInstancePublishedMask = 3u << 5u;
+// BLAS publication state constants live in GPUDrivenStreamAsset/Types.slang (GPUDrivenStreamTypes).
 
 public bool streamBlasDynamicReady(GPUDrivenStreamAssetInstanceBLAS blas)
 {

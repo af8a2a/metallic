@@ -2,7 +2,7 @@
 module ScreenSpaceShadows;
 import Core;
 using Metallic;
-import Lighting;
+import LightingCore;
 using Metallic.Lighting;
 
 // Reuse scene alpha-mask and neural-texture evaluation for closest-hit shadow rays.

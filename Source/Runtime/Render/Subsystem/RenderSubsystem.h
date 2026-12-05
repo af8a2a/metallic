@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
@@ -167,6 +168,9 @@ public:
         std::string& log,
         CPUProfileRecorder* profiler = nullptr);
     Result<> reloadShaders(std::string& log);
+    Result<> reloadShaders(std::span<const std::string> changedFiles, std::string& log);
+    [[nodiscard]] bool hasDirtyShaders(const std::unordered_set<std::string>& normalizedChangedFiles) const;
+    [[nodiscard]] std::vector<std::shared_ptr<const ShaderHotReloadDependencyTracker>> shaderDependencyTrackers() const;
     std::vector<std::string> debugSubsystemIds(std::span<const RenderSubsystemId> requiredSubsystems) const;
     void publishDebugResources(CommandBuffer& commands, Streamer* streamer,
         std::span<const RenderSubsystemId> requiredSubsystems, IRenderDebugObserver& observer);

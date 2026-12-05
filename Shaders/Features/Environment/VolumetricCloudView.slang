@@ -11,12 +11,12 @@ import VolumetricCloudLighting;
 import VolumetricCloudViewTrace;
 import LumenProbeMath;
 import LumenScreenTrace;
+import VolumetricCloudComposite;
 using Metallic;
 using Metallic.Atmosphere;
 using Metallic.Clouds;
 using Metallic.Lumen;
 
-#include "../../../Source/Runtime/Render/Environment/VolumetricCloudViewParameters.h"
 __include "VolumetricCloudViewFarShadow.slang";
 __include "VolumetricCloudViewTemporal.slang";
 
@@ -231,18 +231,6 @@ AtmosphereSegment cloudAerialPerspective(VolumetricCloudViewParams p, GPUAtmosph
     }
     return integrateAerialPerspective(a, resolveUniform(p.transmittanceLut), resolveUniform(p.multiScatteringLut),
         originKm, direction, distanceKm - a.settings.z, shadow, false);
-}
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void clearCloudViewMain(uint3 id : SV_DispatchThreadID)
-{
-    let p = getParameters<VolumetricCloudViewParams>();
-    if (any(id.xy >= uint2(p.camera.viewport.yz))) { return; }
-    resolveUniform(p.scattering)[id.xy] = 0.0f;
-    resolveUniform(p.transmittance)[id.xy] = 1.0f;
-    resolveUniform(p.cloudDepth)[id.xy] = 0.0f;
-    resolveUniform(p.color)[id.xy] = resolveUniform(p.sceneColor).Load(int3(id.xy, 0));
 }
 
 [shader("compute")]

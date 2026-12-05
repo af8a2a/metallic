@@ -513,6 +513,7 @@ struct DeviceCapabilities {
     uint32_t maxBindlessSampledImages = 0;
     uint32_t maxBindlessBuffers = 0;
     bool textureCompressionBC = false;
+    bool pipelineCreationCacheControl = false;
 };
 
 struct BufferDesc {
@@ -1178,6 +1179,10 @@ struct PipelineCacheDesc {
     // Benchmark A/B control: hold the application metadata lock across native
     // creation, reproducing a broad-lock baseline. Default creation overlaps.
     bool serializeCreation = false;
+    // Enables VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT when
+    // DeviceCapabilities::pipelineCreationCacheControl is available, removing
+    // driver-internal locking on private/single-owner caches.
+    bool externallySynchronized = false;
 };
 
 // Immutable feedback for one pipeline acquisition; unlike cache-wide last* fields,
@@ -1264,6 +1269,8 @@ struct GraphicsPipelineDesc {
     bool indirectBindable = false;
     // Experimental driver creation policy; part of the PSO identity.
     bool disableOptimization = false;
+    // Fail with Error::PipelineCompileRequired instead of invoking driver compilation on cache miss.
+    bool failOnCompileRequired = false;
 };
 
 struct ComputePipelineDesc {
@@ -1274,6 +1281,8 @@ struct ComputePipelineDesc {
     // Required for membership in a DGC indirect execution set.
     bool indirectBindable = false;
     bool disableOptimization = false;
+    // Fail with Error::PipelineCompileRequired instead of invoking driver compilation on cache miss.
+    bool failOnCompileRequired = false;
     ComputePipelineBackend backend = ComputePipelineBackend::Pipeline;
     // Shader-object and pipeline-binary paths never fill a VkPipelineCache.
     // This directory opts into their separate native binary persistence.

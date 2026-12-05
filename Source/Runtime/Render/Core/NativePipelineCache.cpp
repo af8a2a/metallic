@@ -12,7 +12,9 @@ struct NativePipelineCache::State {
     struct KeyHash {
         size_t operator()(const NativePipelineKey& key) const
         {
-            return std::hash<uint64_t>{}(key.psoHash) ^ (static_cast<size_t>(key.type) << 1);
+            return std::hash<uint64_t>{}(key.psoHash) ^
+                (static_cast<size_t>(key.type) << 1) ^
+                (static_cast<size_t>(key.computeBackend) << 4);
         }
     };
 

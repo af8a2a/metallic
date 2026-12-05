@@ -5,12 +5,7 @@ namespace metallic::render {
 namespace {
 bool finalizeVulkanSpirv(std::vector<uint32_t>& code, std::string& diagnostics)
 {
-    std::vector<uint32_t> normalized;
-    if (!vulkan::normalizeNativeDescriptorHeapSpirv(code, normalized, diagnostics)) {
-        return false;
-    }
-    code = std::move(normalized);
-    return true;
+    return vulkan::normalizeNativeDescriptorHeapSpirv(code, code, diagnostics);
 }
 } // namespace
 

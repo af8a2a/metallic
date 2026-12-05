@@ -1,5 +1,5 @@
 #language slang 2026
-implementing Lighting;
+implementing LightingCore;
 
 import ShaderCore;
 using Metallic;

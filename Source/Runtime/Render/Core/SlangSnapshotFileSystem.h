@@ -91,8 +91,15 @@ inline bool childOf(const std::string& child, const std::string& parent)
 
 class Blob final : public ISlangBlob {
 public:
-    explicit Blob(Bytes bytes) : bytes_(std::move(bytes)) {}
-    explicit Blob(const std::string& text) : bytes_(text.begin(), text.end()) { bytes_.push_back(0); }
+    explicit Blob(Bytes bytes) : bytes_(std::move(bytes)), data_(bytes_.data()), size_(bytes_.size()) {}
+    explicit Blob(const std::string& text) : bytes_(text.begin(), text.end())
+    {
+        bytes_.push_back(0);
+        data_ = bytes_.data();
+        size_ = bytes_.size();
+    }
+    Blob(std::shared_ptr<const void> owner, const void* data, size_t size) noexcept
+        : owner_(std::move(owner)), data_(data), size_(size) {}
     SLANG_NO_THROW SlangResult SLANG_MCALL queryInterface(const SlangUUID& uuid, void** object) override
     {
         if (!object) { return SLANG_E_INVALID_ARG; }
@@ -107,11 +114,14 @@ public:
     {
         const uint32_t count = --refs_; if (!count) { delete this; } return count;
     }
-    SLANG_NO_THROW const void* SLANG_MCALL getBufferPointer() override { return bytes_.data(); }
-    SLANG_NO_THROW size_t SLANG_MCALL getBufferSize() override { return bytes_.size(); }
+    SLANG_NO_THROW const void* SLANG_MCALL getBufferPointer() override { return data_; }
+    SLANG_NO_THROW size_t SLANG_MCALL getBufferSize() override { return size_; }
 private:
     std::atomic<uint32_t> refs_{1};
+    std::shared_ptr<const void> owner_;
     Bytes bytes_;
+    const void* data_ = nullptr;
+    size_t size_ = 0;
 };
 
 struct Mapping {
@@ -204,7 +214,7 @@ public:
             const auto found = files_.find(key);
             if (found == files_.end()) { misses_.insert(pathText(fs::u8path(path))); return SLANG_E_NOT_FOUND; }
             served_.insert(key);
-            *out = new Blob(found->second.bytes);
+            *out = new Blob(sourceImage_, found->second.bytes.data(), found->second.bytes.size());
             return SLANG_OK;
         } catch (...) { return SLANG_FAIL; }
     }

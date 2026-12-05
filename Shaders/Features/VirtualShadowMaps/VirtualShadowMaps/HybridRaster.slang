@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 #ifndef VSM_BATCHED_BUILD_RASTER
 #define VSM_BATCHED_BUILD_RASTER 0
@@ -12,17 +11,6 @@ implementing VirtualShadowMaps;
 #endif
 
 // Packed tickets stay immutable. Hybrid HW entries carry a second word for
-// the quarter's hardware lanes. Deferred entries still refer to whole tickets.
-uint vsmHardwareTicketByteOffset(uint index, ShadowPush push)
-{
-    return (1u + push.workCapacity) * 16u + index * (VSM_CLUSTER_HYBRID_RASTER ? 8u : 4u);
-}
-
-uint vsmDeferredRasterTicketByteOffset(uint index, ShadowPush push)
-{
-    return vsmHardwareTicketByteOffset(push.workCapacity, push) + index * 4u;
-}
-
 static const uint kVSMMainDraw = 0u, kVSMDeferredRetest = 1u, kVSMRecoveredDraw = 2u;
 
 void vsmQueueRasterTicket(ShadowPush push, uint ticketIndex, uint stage, uint hardwareMask = 0xffffu)

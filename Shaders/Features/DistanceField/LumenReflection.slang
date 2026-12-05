@@ -13,9 +13,6 @@ import LumenReflectionSampling;
 import LumenScreenTrace;
 import MeshDistanceField;
 
-__include "LumenReflectionTemporal.slang";
-__include "LumenReflectionBilateral.slang";
-
 using Metallic;
 using Metallic.DistanceField;
 using Metallic.Lumen;
@@ -75,11 +72,9 @@ struct LumenReflectionParams
 static const float kGGXSamplingBias = 0.1f;
 static const float kMinReflectionConeAngle = 0.00001f;
 static const float kSurfaceBias = 0.05f; // UE SurfaceBias defaults to 5 cm.
-static const float kInvRoughnessFadeLength = 1.0f / 0.1f;
 static const uint kReflectionScreenHit = 5u;
 static const uint kReflectionMeshSDFHit = 9u;
 static const float4 kEmptyReflectionTrace = float4(-1.0f, float(kGlobalDistanceFieldEmpty), -1.0f, 0.0f);
-static const float3 kInvalidReflectionLighting = float3(65024.0f, 65024.0f, 64512.0f);
 
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
 static const uint kReflectionDownsampleFactor = 2u;
@@ -246,12 +241,6 @@ float3 traceSoftwareReflection(LumenReflectionParams params, uint2 pixel, float4
 #endif
     return traceReflectionVoxels(params, scene, pixel, position.xyz, samplePosition, rayData, traceHitDistance,
         maxTraceDistance, maxTraceDistanceCm, debugTrace, rayHitDistance);
-}
-
-float reflectionRoughnessFade(float maxRoughness, float roughness)
-{
-    // UE 5.7.4 LumenReflectionsCombine.ush, opaque single-lobe fade.
-    return saturate((maxRoughness - roughness) * kInvRoughnessFadeLength);
 }
 
 float4 clampReflectionLighting(float3 lighting, float fadeAlpha, float maxRayIntensity)
@@ -474,21 +463,6 @@ void lumenReflectionTraceGDFTiledMain(uint3 group : SV_GroupID, uint lane : SV_G
 
 static const uint kSpatialReconstructionNumSamples = 5u;
 static const float kSpatialReconstructionKernelRadius = 8.0f;
-static const float kDenoiserOneOverTonemapRange = 1.0f / 10.0f;
-
-// UE 5.7.4 MonteCarlo.ush, UniformSampleDiskConcentric.
-float2 uniformSampleDiskConcentric(float2 e)
-{
-    float2 p = 2.0f * e - 0.99999994f;
-    float2 a = abs(p);
-    float lo = min(a.x, a.y);
-    float hi = max(a.x, a.y);
-    float epsilon = 5.42101086243e-20f;
-    float phi = (kLumenProbePi / 4.0f) * (lo / (hi + epsilon) + 2.0f * float(a.y >= a.x));
-    const uint signMask = 0x80000000u;
-    float2 disk = asfloat((asuint(float2(cos(phi), sin(phi))) & ~signMask) | (asuint(p) & signMask));
-    return disk * hi;
-}
 
 // UE 5.7.4 LumenReflectionResolve.usf, GetSampleWeight and BRDF.ush, D_GGX.
 float getReflectionSampleWeight(float3 rayDirection, float rayPDF, float3x3 tangentBasis, float3 v, float a2)
@@ -497,19 +471,6 @@ float getReflectionSampleWeight(float3 rayDirection, float rayPDF, float3x3 tang
     float d = (h.z * a2 - h.z) * h.z + 1.0f;
     float sampleNDF = a2 / (kLumenProbePi * d * d);
     return sampleNDF / rayPDF;
-}
-
-// UE 5.7.4 LumenReflectionDenoiserCommon.ush. Callers supply valid lighting in the working color space.
-float3 reflectionRGBToDenoiserSpace(float3 lighting)
-{
-    float weight = 1.0f / (1.0f + WorkingColor.luminance(lighting) * kDenoiserOneOverTonemapRange);
-    return lighting * weight;
-}
-
-float3 reflectionDenoiserSpaceToRGB(float3 lighting)
-{
-    float invWeight = 1.0f / (1.0f - WorkingColor.luminance(lighting) * kDenoiserOneOverTonemapRange);
-    return lighting * invWeight;
 }
 
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
@@ -707,49 +668,3 @@ void lumenReflectionResolveTiledMain(uint3 group : SV_GroupID, uint3 lane : SV_G
     resolveReflectionPixel(params, pixel);
 }
 #endif
-
-struct LumenReflectionCompositeParams
-{
-    ResourceHandle<Texture2D<float4>> sceneColor, specular, bilateralReflections, position, roughSpecular;
-    ResourceHandle<RWTexture2D<float4>> color;
-    uint width, height;
-    float maxRoughness;
-};
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void lumenReflectionCompositeMain(uint3 thread : SV_DispatchThreadID)
-{
-    LumenReflectionCompositeParams params = getParameters<LumenReflectionCompositeParams>();
-    uint2 pixel = thread.xy;
-    if (any(pixel >= uint2(params.width, params.height))) { return; }
-
-    const float4 sceneColor = resolveUniform(params.sceneColor).Load(int3(pixel, 0));
-    float3 lighting = 0.0f;
-#if defined(METALLIC_LUMEN_REFLECTION_ROUGH_SPECULAR)
-    // UE 5.7.4 DiffuseIndirectComposite.usf, default opaque non-clear-coat Lumen composition.
-    const float4 specular = resolveUniform(params.specular).Load(int3(pixel, 0));
-    if (any(specular.xyz > 0.0f) && resolveUniform(params.position).Load(int3(pixel, 0)).w > 0.0f) {
-        const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
-        if (fadeAlpha < 1.0f) {
-            lighting = resolveUniform(params.roughSpecular).Load(int3(pixel, 0)).rgb * (1.0f - fadeAlpha);
-        }
-        // Resolved dedicated lighting is invalid wherever no dedicated ray was generated.
-        if (fadeAlpha > 0.0f) {
-            const float4 reflection = resolveUniform(params.bilateralReflections).Load(int3(pixel, 0));
-            if (reflection.a > 0.0f) { lighting += reflection.rgb * fadeAlpha; }
-        }
-        lighting *= specular.xyz;
-    }
-#else
-    const float4 reflection = resolveUniform(params.bilateralReflections).Load(int3(pixel, 0));
-    // UE 5.7.4 ReflectionEnvironmentPixelShader.usf, standalone Lumen
-    // reflection composite. The supported permutation has no sky or probe fallback.
-    if (reflection.a > 0.0f) {
-        const float3 specular = resolveUniform(params.specular).Load(int3(pixel, 0)).xyz;
-        lighting = reflection.rgb * reflection.a;
-        lighting *= specular;
-    }
-#endif
-    resolveUniform(params.color)[pixel] = float4(sceneColor.rgb - min(-lighting, 0.0f), sceneColor.a);
-}

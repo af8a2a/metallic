@@ -21,14 +21,12 @@ import OpenPBRSurface;
 import SceneSurfaceMaterial;
 import SurfaceLighting;
 import ScenePathTracing;
-import SHARC;
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
 #endif
 using Metallic.OpenPBR;
 using Metallic.SceneOpenPBR;
 using Metallic.ScenePathTracing;
-using Metallic.SHARC;
 
 import OpenPBRDirectLighting;
 using Metallic.SceneDirectLighting;

@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 // Implementation units preprocess independently; retain this unit's permutation defaults.
 #ifndef VSM_WORKLOAD_DIAGNOSTICS

@@ -1,5 +1,4 @@
-#language slang 2026
-implementing VirtualShadowMaps;
+// Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
 // Implementation units preprocess independently; retain this unit's permutation defaults.
 #ifndef VSM_WORKLOAD_DIAGNOSTICS
@@ -77,12 +76,6 @@ float vsmClearFragmentMain(ShadowClearVertex input,
     }
 #endif
     return depth;
-}
-
-bool vsmRasterClearsEntry(uint4 entry, uint rasterCoarse)
-{
-    bool staticPass = (rasterCoarse & 2u) != 0u;
-    return (entry.y & 2u) != 0u && (staticPass ? (entry.w & (8u | kVSMPageMergeStatic)) == 8u : (entry.w & 2u) != 0u);
 }
 
 bool vsmRasterClearsPage(uint physicalPage, ShadowPush clearPush, out ShadowPush push)
@@ -180,19 +173,6 @@ bool vsmRasterPageLayerActive(inout uint triangleIndex, uint4 page, ShadowPush p
 }
 
 #endif
-
-float4 vsmDirectionalPageBounds(uint virtualPage, inout ShadowProjection projection)
-{
-    uint local = virtualPage - projection.page.x;
-    uint2 pageXY = uint2(local % projection.page.y, local / projection.page.y);
-    // The snapped world-page translation belongs inside the vertex dot product.
-    // Subtracting rolling clipmap bounds afterwards changes cached depths.
-    float2 center = projection.originNear.xy + float2(pageXY) + 0.5 - 0.5 * float(projection.page.y);
-    float halfPage = 1.0 / float(projection.page.y);
-    projection.rowX.w = -center.x * (2.0 * halfPage);
-    projection.rowY.w = -center.y * (2.0 * halfPage);
-    return float4(-halfPage, -halfPage, halfPage, halfPage);
-}
 
 static const uint kVSMHardwareOnlyPolygon = 0xffffffffu;
 
@@ -647,29 +627,4 @@ void vsmRasterWindowMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
     }
 }
 #endif
-
-[shader("fragment")]
-void vsmDepthFragmentMain(ShadowRasterVertex input, bool frontFace : SV_IsFrontFace, uniform ShadowPush push)
-{
-    StructuredBuffer<ShadowMaterial> materials = resolveUniform(ResourceHandle<StructuredBuffer<ShadowMaterial>>(push.materials));
-    ShadowMaterial material = materials[input.materialIndex];
-    if (!frontFace && material.resources.y == 0u) { discard; }
-    if (material.alpha.z < 0.5) { return; }
-    CoverageContext context;
-    context.uv = input.uv;
-    context.baseAlpha = material.alpha.x;
-    context.cutoff = material.alpha.y;
-    context.alphaMode = material.alpha.z;
-    CoverageProgram program;
-    program.inputs = resolveUniform(ResourceHandle<ByteAddressBuffer>(push.coverageInputs));
-    MaterialInstanceRef instance = coverageInstanceRef(input.materialIndex);
-    if (program.usesBaseAlpha(instance) && material.resources.x != 0xffffffffu) {
-        Texture2D<float4> texture = resolveNonUniform(ResourceHandle<Texture2D<float4>>(material.resources.x));
-        SamplerState sampler = resolveUniform(SamplerHandle(push.sampler));
-        float3 uv = float3(input.uv, 1.0);
-        float2 textureUV = float2(dot(material.uvX.xyz, uv), dot(material.uvY.xyz, uv));
-        context.baseAlpha *= texture.Sample(sampler, textureUV).a;
-    }
-    if (!program.evaluateCoverage(context, instance).accepted) { discard; }
-}
 

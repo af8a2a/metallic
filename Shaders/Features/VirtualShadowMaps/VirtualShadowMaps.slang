@@ -1,10 +1,6 @@
 #language slang 2026
 module VirtualShadowMaps;
 
-#if VSM_STATIC_PAGE_HZB
-__include "VirtualShadowMapStaticHZB.slang";
-#endif
-
 #if VSM_PROPAGATED_MAPPING_PROBE
 __include "../../../tests/rhi/shaders/VirtualShadowMapPropagatedMappingProbe.slang";
 #endif
@@ -16,7 +12,7 @@ import VirtualShadowMapGeometry;
 import VirtualShadowMapReceiver;
 import VirtualShadowMapCommon;
 import VirtualShadowMapWorld;
-import Lighting;
+import LightingCore;
 
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
@@ -41,32 +37,38 @@ using Metallic.Material;
 using Metallic.Shadow;
 using Metallic.Lighting;
 
-// Keep pass entry points and shared implementation under one stable module.
-__include "VirtualShadowMaps/ParametersAndDiagnostics.slang";
-__include "VirtualShadowMaps/BatchExecution.slang";
-__include "VirtualShadowMaps/ProjectionGeometry.slang";
-__include "VirtualShadowMaps/ShadowViewLOD.slang";
-__include "VirtualShadowMaps/ReceiverReconstruction.slang";
-__include "VirtualShadowMaps/ShadowSampling.slang";
-__include "VirtualShadowMaps/PageLookup.slang";
-__include "VirtualShadowMaps/DirectionalRayLookup.slang";
-__include "VirtualShadowMaps/ShadowFiltering.slang";
-__include "VirtualShadowMaps/PageMarking.slang";
-__include "VirtualShadowMaps/PageReset.slang";
-__include "VirtualShadowMaps/ReceiverMarking.slang";
-__include "VirtualShadowMaps/PageAllocation.slang";
-__include "VirtualShadowMaps/SharedPhysicalPool.slang";
-__include "VirtualShadowMaps/ClusterCulling.slang";
-__include "VirtualShadowMaps/BuildWork.slang";
-__include "VirtualShadowMaps/PageFinalize.slang";
-__include "VirtualShadowMaps/ShadowRaster.slang";
+// Compatibility union module for RHI tests and probes. Production passes compile
+// lean stage modules (VsmMark, VsmPageAlloc, VsmBuild, VsmRaster, VsmDepthFragment, VsmProject).
+#include "VirtualShadowMaps/ParametersAndDiagnostics.slang"
+#include "VirtualShadowMaps/BatchExecution.slang"
+#include "VirtualShadowMaps/ProjectionGeometry.slang"
+#include "VirtualShadowMaps/ShadowViewLOD.slang"
+#if VSM_STATIC_PAGE_HZB
+#include "VirtualShadowMapStaticHZB.slang"
+#endif
+#include "VirtualShadowMaps/ReceiverReconstruction.slang"
+#include "VirtualShadowMaps/ShadowSampling.slang"
+#include "VirtualShadowMaps/PageLookup.slang"
+#include "VirtualShadowMaps/DirectionalRayLookup.slang"
+#include "VirtualShadowMaps/ShadowFiltering.slang"
+#include "VirtualShadowMaps/LightGridMask.slang"
+#include "VirtualShadowMaps/PageMarking.slang"
+#include "VirtualShadowMaps/PageReset.slang"
+#include "VirtualShadowMaps/ReceiverMarking.slang"
+#include "VirtualShadowMaps/PageAllocation.slang"
+#include "VirtualShadowMaps/SharedPhysicalPool.slang"
+#include "VirtualShadowMaps/ClusterCulling.slang"
+#include "VirtualShadowMaps/BuildWork.slang"
+#include "VirtualShadowMaps/PageFinalize.slang"
+#include "VirtualShadowMaps/ShadowRaster.slang"
+#include "VirtualShadowMaps/ShadowDepthFragment.slang"
 #if VSM_TWO_PASS_HZB
-__include "VirtualShadowMaps/RasterHZB.slang";
+#include "VirtualShadowMaps/RasterHZB.slang"
 #endif
 #if VSM_HIERARCHY_HZB && VSM_INSTANCE_BUILD && VSM_COMPACT_BUILD
-__include "VirtualShadowMaps/HierarchyHZB.slang";
+#include "VirtualShadowMaps/HierarchyHZB.slang"
 #endif
 #if VSM_CLUSTER_HYBRID_RASTER || VSM_TWO_PASS_HZB
-__include "VirtualShadowMaps/HybridRaster.slang";
+#include "VirtualShadowMaps/HybridRaster.slang"
 #endif
-__include "VirtualShadowMaps/ShadowProjection.slang";
+#include "VirtualShadowMaps/ShadowProjection.slang"

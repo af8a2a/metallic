@@ -104,13 +104,12 @@ public:
                 currentInformation.nFileIndexLow == file.information.nFileIndexLow;
             if (current != INVALID_HANDLE_VALUE) { CloseHandle(current); }
             if (!sameFile) { log += "Compiler producer path no longer identifies the sealed binary\n"; return false; }
-            if (full) {
-                try {
-                    if (!file.sealedBytes || read(file.path) != *file.sealedBytes) {
-                        log += "Compiler producer exact byte seal changed\n"; return false;
-                    }
-                } catch (...) { log += "Compiler producer exact byte read failed\n"; return false; }
-            }
+            // The pinned FILE_SHARE_READ handle excludes existing writers and
+            // writable mappings and denies future writes/deletes; initial bytes
+            // were already verified at seal creation, so handle + path + loaded
+            // module checks prove immutability without re-reading >32 MB of DLLs
+            // from disk on every compilation.
+            (void)full;
             const auto name = file.path.filename().wstring();
             if (name == L"slang.dll" || name == L"slang-compiler.dll" || name == L"slang-glslang.dll") {
                 const HMODULE loaded = GetModuleHandleW(name.c_str());
@@ -200,12 +199,24 @@ SourceEpochCapturePlan planSourceEpoch(const std::vector<std::vector<fs::path>>&
         roots.push_back(path);
     };
     for (const auto& paths : searchRoots) { for (const auto& path : paths) { add(path); } }
-    for (const char* path : {"Shaders", "Source", ".cache/materials", "External/RTXCR-Material/shaders",
+    for (const char* path : {"Shaders", ".cache/materials", "External/RTXCR-Material/shaders",
             "External/RTXCR-Geometry/shaders", "External/Rtxtf", "External/slang/include"}) { add(fs::path(PROJECT_SOURCE_DIR) / path); }
+    const auto renderSourceRoot = normalizedAbsolutePath(fs::path(PROJECT_SOURCE_DIR) / "Source/Runtime/Render");
+    const bool explicitRenderSource = std::ranges::any_of(roots, [&](const auto& root) {
+        return childOf(pathKey(renderSourceRoot), pathKey(root));
+    });
+    if (!explicitRenderSource) {
+        std::error_code renderSourceError;
+        if (fs::is_directory(renderSourceRoot, renderSourceError)) {
+            std::erase_if(roots, [&](const auto& root) { return childOf(pathKey(root), pathKey(renderSourceRoot)); });
+            roots.push_back(renderSourceRoot);
+        }
+    }
     std::sort(roots.begin(), roots.end(), [](const auto& a, const auto& b) { return pathKey(a) < pathKey(b); });
     for (const auto& root : roots) {
+        const bool headersOnly = !explicitRenderSource && pathKey(root) == pathKey(renderSourceRoot);
         plan.manifest["mappings"].push_back({{"logical", pathText(root)}, {"physical", pathText(root)},
-            {"recursive", true}, {"namespace_only", false}, {"monitor_original", false}});
+            {"recursive", true}, {"namespace_only", headersOnly}, {"monitor_original", false}});
     }
     const bool cwdCovered = std::ranges::any_of(roots, [&](const auto& root) { return childOf(pathKey(plan.cwd), pathKey(root)); });
     if (!cwdCovered) {
@@ -409,23 +420,22 @@ bool completeSnapshotInvocation(SnapshotCompileContext& context, const SlangShad
     // Misses retain complete publication/readback guards.
     if (result.metrics.cacheHit) { return context.guard(log, SnapshotValidation::CacheHit); }
     if (!context.guard(log, SnapshotValidation::Complete)) { return false; }
-    if (options.enableDiskCache && !result.metrics.cacheHit) {
-        if (context.snapshot.covers(path) || context.snapshot.covers(path.parent_path())) {
-            log += "[ShaderCacheV3] Cache/source namespace overlaps; persistence bypassed\n";
-            return context.guard(log, SnapshotValidation::Complete);
-        }
-        const auto proof = context.sourceProof();
-        const auto bytes = slang_shader_cache::encode(request, proof, result.spirv);
-        if (bytes.empty() || !writeEncodedShaderCache(path, bytes)) {
-            log += "[ShaderCacheV3] Persistence unavailable; returning validated compiled code\n";
-            return context.guard(log, SnapshotValidation::Complete);
-        }
-        const auto real = read(path); slang_shader_cache::CachedPayload output;
-        if (real != bytes || !context.provenance->decodeAndAcceptCache(real, request, context.producer->identity(), output, log) ||
-            output.spirv != result.spirv) {
-            log += "[ShaderCacheV3] Actual persistence readback failed; returning validated compiled code\n";
-            return context.guard(log, SnapshotValidation::Complete);
-        }
+    if (!options.enableDiskCache) { return true; }
+    if (context.snapshot.covers(path) || context.snapshot.covers(path.parent_path())) {
+        log += "[ShaderCacheV3] Cache/source namespace overlaps; persistence bypassed\n";
+        return true;
+    }
+    const auto proof = context.sourceProof();
+    const auto bytes = slang_shader_cache::encode(request, proof, result.spirv);
+    if (bytes.empty() || !writeEncodedShaderCache(path, bytes)) {
+        log += "[ShaderCacheV3] Persistence unavailable; returning validated compiled code\n";
+        return context.guard(log, SnapshotValidation::Complete);
+    }
+    const auto real = read(path); slang_shader_cache::CachedPayload output;
+    if (real != bytes || !context.provenance->decodeAndAcceptCache(real, request, context.producer->identity(), output, log) ||
+        output.spirv != result.spirv) {
+        log += "[ShaderCacheV3] Actual persistence readback failed; returning validated compiled code\n";
+        return context.guard(log, SnapshotValidation::Complete);
     }
     return context.guard(log, SnapshotValidation::Complete);
     } catch (const std::exception& error) {

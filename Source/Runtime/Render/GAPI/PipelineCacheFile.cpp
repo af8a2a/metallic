@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <thread>
@@ -19,7 +20,8 @@ namespace metallic::render::detail {
 namespace {
 
 constexpr std::array<char, 8> kPipelineCacheMagic{'M', 'T', 'L', 'P', 'S', 'O', '0', '1'};
-constexpr uint32_t kPipelineCacheFileVersion = 1;
+constexpr uint32_t kPipelineCacheFileVersionV1 = 1;
+constexpr uint32_t kPipelineCacheFileVersion = 2;
 constexpr uint64_t kMaxPSOHashCount = 1'048'576;
 constexpr uint64_t kMaxBackendDataSize = 1ull << 32u;
 
@@ -38,7 +40,7 @@ struct PipelineCacheFileHeader {
 static_assert(std::is_trivially_copyable_v<PipelineCacheFileHeader>);
 static_assert(sizeof(PipelineCacheFileHeader) == 80);
 
-uint64_t payloadHash(
+uint64_t payloadHashV1(
     std::span<const uint64_t> psoHashes,
     std::span<const uint8_t> backendData)
 {
@@ -48,6 +50,68 @@ uint64_t payloadHash(
     }
     if (!backendData.empty()) {
         hash = hashBytes(hash, backendData.data(), backendData.size_bytes());
+    }
+    return hash;
+}
+
+uint64_t mix64(uint64_t value)
+{
+    value ^= value >> 30u;
+    value *= 0xbf58476d1ce4e5b9ull;
+    value ^= value >> 27u;
+    value *= 0x94d049bb133111ebull;
+    return value ^ (value >> 31u);
+}
+
+uint64_t fastHashBytes(uint64_t seed, const void* data, size_t size)
+{
+    constexpr uint64_t kPrime1 = 0x9e3779b185ebca87ull;
+    constexpr uint64_t kPrime2 = 0xc2b2ae3d27d4eb4full;
+    constexpr uint64_t kPrime3 = 0x165667b19e3779f9ull;
+    constexpr uint64_t kPrime4 = 0x85ebca77c2b2ae63ull;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t acc0 = seed ^ kPrime1;
+    uint64_t acc1 = seed + kPrime2;
+    uint64_t acc2 = seed ^ kPrime3;
+    uint64_t acc3 = seed + kPrime4;
+    size_t offset = 0;
+    while (offset + 32 <= size) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, bytes + offset, 8);
+        std::memcpy(&w1, bytes + offset + 8, 8);
+        std::memcpy(&w2, bytes + offset + 16, 8);
+        std::memcpy(&w3, bytes + offset + 24, 8);
+        acc0 = (acc0 ^ (w0 * kPrime2)) * kPrime1;
+        acc1 = (acc1 ^ (w1 * kPrime3)) * kPrime2;
+        acc2 = (acc2 ^ (w2 * kPrime4)) * kPrime3;
+        acc3 = (acc3 ^ (w3 * kPrime1)) * kPrime4;
+        offset += 32;
+    }
+    uint64_t hash = mix64(acc0) ^ mix64(acc1 + 1) ^ mix64(acc2 + 2) ^ mix64(acc3 + 3);
+    while (offset + 8 <= size) {
+        uint64_t word = 0;
+        std::memcpy(&word, bytes + offset, 8);
+        hash = (hash ^ (word * kPrime2)) * kPrime1;
+        offset += 8;
+    }
+    if (offset < size) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, bytes + offset, size - offset);
+        hash = (hash ^ (tail * kPrime3)) * kPrime2;
+    }
+    return mix64(hash ^ static_cast<uint64_t>(size));
+}
+
+uint64_t payloadHashV2(
+    std::span<const uint64_t> psoHashes,
+    std::span<const uint8_t> backendData)
+{
+    uint64_t hash = kFnvOffset;
+    if (!psoHashes.empty()) {
+        hash = fastHashBytes(hash, psoHashes.data(), psoHashes.size_bytes());
+    }
+    if (!backendData.empty()) {
+        hash = fastHashBytes(hash, backendData.data(), backendData.size_bytes());
     }
     return hash;
 }
@@ -129,8 +193,11 @@ PipelineCacheFileLoadStatus loadPipelineCacheFile(
         reason = "cannot read .pso header";
         return PipelineCacheFileLoadStatus::Invalid;
     }
+    const bool supportedVersion =
+        header.version == kPipelineCacheFileVersionV1 ||
+        header.version == kPipelineCacheFileVersion;
     if (header.magic != kPipelineCacheMagic ||
-        header.version != kPipelineCacheFileVersion ||
+        !supportedVersion ||
         header.headerSize != sizeof(PipelineCacheFileHeader) ||
         header.reserved != 0) {
         reason = ".pso header magic or version is invalid";
@@ -172,10 +239,13 @@ PipelineCacheFileLoadStatus loadPipelineCacheFile(
         reason = "cannot read .pso payload";
         return PipelineCacheFileLoadStatus::Invalid;
     }
+    const uint64_t computedHash = header.version == kPipelineCacheFileVersionV1
+        ? payloadHashV1(outData.psoHashes, outData.backendData)
+        : payloadHashV2(outData.psoHashes, outData.backendData);
     if (!std::is_sorted(outData.psoHashes.begin(), outData.psoHashes.end()) ||
         std::adjacent_find(outData.psoHashes.begin(), outData.psoHashes.end()) !=
             outData.psoHashes.end() ||
-        payloadHash(outData.psoHashes, outData.backendData) != header.payloadHash) {
+        computedHash != header.payloadHash) {
         outData = {};
         reason = ".pso payload hash or PSO hash table is invalid";
         return PipelineCacheFileLoadStatus::Invalid;
@@ -213,7 +283,7 @@ bool savePipelineCacheFile(
         .headerSize = sizeof(PipelineCacheFileHeader),
         .psoHashCount = sortedHashes.size(),
         .backendDataSize = backendData.size(),
-        .payloadHash = payloadHash(sortedHashes, backendData),
+        .payloadHash = payloadHashV2(sortedHashes, backendData),
         .compatibilityKey = identity.compatibilityKey,
     };
 

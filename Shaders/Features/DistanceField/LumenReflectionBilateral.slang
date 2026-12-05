@@ -1,8 +1,9 @@
-implementing LumenReflection;
+module LumenReflectionBilateral;
 
 import ShaderCore;
 import ParameterRoot;
 import LumenProbeMath;
+import LumenReflectionSampling;
 
 using Metallic;
 using Metallic.Lumen;
@@ -50,6 +51,15 @@ float3 tonemapReflectionDisocclusion(float3 lighting, float disocclusionFactor)
 float3 inverseTonemapReflectionDisocclusion(float3 lighting, float disocclusionFactor)
 {
     return lighting / (1.0f - disocclusionFactor * WorkingColor.luminance(lighting));
+}
+
+float getReflectionMaxFramesAccumulated(float roughness)
+{
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+    return kReflectionTemporalMaxFrames;
+#else
+    return lerp(2.0f, kReflectionTemporalMaxFrames, saturate(roughness / 0.05f));
+#endif
 }
 
 // UE 5.7.4 LumenReflectionDenoiserSpatial.usf, full-resolution opaque permutation.

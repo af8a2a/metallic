@@ -13,6 +13,9 @@
 namespace metallic::render {
 namespace {
 
+thread_local ShaderHotReloadDependencyTracker* gActiveShaderDependencyCapture = nullptr;
+thread_local const PreparedHotReloadArtifacts* gActivePreparedHotReloadShaders = nullptr;
+
 uint64_t hashBytes(uint64_t hash, const void* data, size_t size)
 {
     const auto* bytes = static_cast<const unsigned char*>(data);
@@ -212,6 +215,38 @@ void ShaderRegistry::removeArtifactOverride(uint64_t installation) noexcept
     // Its final shared reference is released after unlocking, like callbacks.
 }
 
+ScopedShaderDependencyCapture::ScopedShaderDependencyCapture(ShaderHotReloadDependencyTracker* tracker) noexcept
+    : previous_(gActiveShaderDependencyCapture)
+{
+    gActiveShaderDependencyCapture = tracker;
+}
+
+ScopedShaderDependencyCapture::~ScopedShaderDependencyCapture() noexcept
+{
+    gActiveShaderDependencyCapture = previous_;
+}
+
+ShaderHotReloadDependencyTracker* ScopedShaderDependencyCapture::current() noexcept
+{
+    return gActiveShaderDependencyCapture;
+}
+
+ScopedPreparedHotReloadShaders::ScopedPreparedHotReloadShaders(const PreparedHotReloadArtifacts* prepared) noexcept
+    : previous_(gActivePreparedHotReloadShaders)
+{
+    gActivePreparedHotReloadShaders = prepared;
+}
+
+ScopedPreparedHotReloadShaders::~ScopedPreparedHotReloadShaders() noexcept
+{
+    gActivePreparedHotReloadShaders = previous_;
+}
+
+const PreparedHotReloadArtifacts* ScopedPreparedHotReloadShaders::current() noexcept
+{
+    return gActivePreparedHotReloadShaders;
+}
+
 Result<ShaderCompileResult> ShaderRegistry::getShader(const SlangShaderDesc& desc, std::string& log)
 {
     return getShader(desc, {}, log);
@@ -279,6 +314,20 @@ Result<ShaderCompileResult> ShaderRegistry::getShaderWithOverride(const SlangSha
             return std::move(shader);
         }
     }
+    if (const auto* prepared = ScopedPreparedHotReloadShaders::current();
+        prepared != nullptr && options.enableDiskCache && !options.cacheDirectory && !options.reportDetailedCompilerPerf) {
+        std::string identityLog;
+        if (auto identity = slangShaderRequestIdentity(desc, identityLog)) {
+            const std::string key(reinterpret_cast<const char*>(identity->data()), identity->size());
+            if (const auto found = prepared->shaders.find(key); found != prepared->shaders.end()) {
+                ShaderCompileResult hit = found->second;
+                hit.fromArtifactOverride = false;
+                if (options.outCacheHit) { *options.outCacheHit = true; }
+                registerCompiledShader(desc, hit);
+                return hit;
+            }
+        }
+    }
     auto compiled = compileSlangShaderToSpirv(desc, options, log);
     if (compiled) {
         compiled->fromArtifactOverride = false;
@@ -295,6 +344,13 @@ void ShaderRegistry::registerCompiledShader(const SlangShaderDesc& desc, const S
     const uint64_t size = compiled.spirv.size() * sizeof(uint32_t);
     auto hash = hashBytes(14695981039346656037ull, &size, sizeof(size));
     hash = hashBytes(hash, compiled.spirv.data(), size_t(size));
+    if (auto* tracker = ScopedShaderDependencyCapture::current()) {
+        std::string identityLog;
+        if (auto identity = slangShaderRequestIdentity(desc, identityLog)) {
+            const std::string key(reinterpret_cast<const char*>(identity->data()), identity->size());
+            tracker->recordShader(desc, key, hash, compiled.dependencies);
+        }
+    }
     std::lock_guard lock(sourceMutex_);
     const std::string group = groupForSource(desc.moduleName);
     auto [it, inserted] = sourceGroups_.try_emplace(hash, group);

@@ -805,10 +805,25 @@ public:
     uint32_t ownerCount = 0;
     uint32_t relocateBudget = 0;
     std::unique_ptr<Buffer> state, gaps, allocations, buildOwners, moveSources, moveDestinations, moveCounts;
+    static constexpr size_t kPhasePipelineCount = 7u;
     std::unique_ptr<Buffer> parameters, staging, relocationStaging, scratch;
-    std::unique_ptr<ShaderModule> shader;
-    std::unique_ptr<ComputePipeline> pipeline;
+    std::array<std::unique_ptr<ShaderModule>, kPhasePipelineCount> shaders;
+    std::array<std::unique_ptr<ComputePipeline>, kPhasePipelineCount> pipelines;
     std::array<Buffer*, 6> referenced{};
+
+    static int phaseSlot(uint32_t phase)
+    {
+        switch (phase) {
+        case 0u: return 0;
+        case 1u: return 1;
+        case 2u: return 2;
+        case 3u: return 3;
+        case 5u: return 4;
+        case 6u: return 5;
+        case 8u: return 6;
+        default: return -1;
+        }
+    }
     std::shared_ptr<bool> initialized = std::make_shared<bool>(false);
     MeshletStreamBLASAllocatorParameters parameterValues{};
 
@@ -863,17 +878,31 @@ public:
             priorityOrderAddress, importanceAddress, referenceCapacity, buildCapacity, priorityCacheControlAddress};
         if (!(result = updateHostBuffer(*parameters, &params, sizeof(params)))) { return result; }
         parameterValues = params;
-        ShaderCompileResult compiled;
-        result = ShaderRegistry::instance().getShader({.moduleName = "Features/GPUDriven/StreamBLASAllocator",
-            .entryPointName = "allocatorMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, log)
-            .transform([&](auto value) { compiled = std::move(value); });
-        if (!result) { return result; }
-        result = ShaderRegistry::instance().getShaderModule(device, {.spirv = compiled.spirv,
-            .debugName = "StreamBLASAllocator.allocatorMain"}).transform([&](auto value) { shader = std::move(value); });
-        if (!result) { return result; }
-        return ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {shader.get(), "main"},
-            .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(MeshletStreamBLASAllocatorPush),
-            .pipelineCache = pipelineCache}).transform([&](auto value) { pipeline = std::move(value); });
+        static constexpr std::array<const char*, kPhasePipelineCount> kPhaseEntries{
+            "allocatorInitMain",
+            "allocatorReleaseMain",
+            "allocatorAllocateMain",
+            "allocatorCommitMain",
+            "allocatorDiffMain",
+            "allocatorPrepareMain",
+            "allocatorFinishMain",
+        };
+        for (size_t slot = 0; slot < kPhasePipelineCount; ++slot) {
+            ShaderCompileResult compiled;
+            result = ShaderRegistry::instance().getShader({.moduleName = "Features/GPUDriven/StreamBLASAllocator",
+                .entryPointName = kPhaseEntries[slot], .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, log)
+                .transform([&](auto value) { compiled = std::move(value); });
+            if (!result) { return result; }
+            std::string debugName = std::string("StreamBLASAllocator.") + kPhaseEntries[slot];
+            result = ShaderRegistry::instance().getShaderModule(device, {.spirv = compiled.spirv,
+                .debugName = debugName.c_str()}).transform([&](auto value) { shaders[slot] = std::move(value); });
+            if (!result) { return result; }
+            result = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {shaders[slot].get(), "main"},
+                .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(MeshletStreamBLASAllocatorPush),
+                .pipelineCache = pipelineCache}).transform([&](auto value) { pipelines[slot] = std::move(value); });
+            if (!result) { return result; }
+        }
+        return {};
     }
 
     Result<> barrier(CommandBuffer& commandBuffer, Buffer& buffer)
@@ -898,8 +927,10 @@ public:
             .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}};
         if (auto result = commandBuffer.synchronize({.memory = {&dependency, 1}}); !result) { return result; }
         if (auto result = commandBuffer.bindBindlessHeap(heap); !result) { return result; }
+        const int slot = phaseSlot(phase);
+        if (slot < 0 || !pipelines[size_t(slot)]) { return makeError(Error::InvalidArgument); }
         const MeshletStreamBLASAllocatorPush push{parameters->deviceAddress(), phase, 0u};
-        if (auto result = commandBuffer.bindExecution(pipeline->execution(), &push, sizeof(push)); !result) { return result; }
+        if (auto result = commandBuffer.bindExecution(pipelines[size_t(slot)]->execution(), &push, sizeof(push)); !result) { return result; }
         const bool parallel = phase == 0u || phase == 3u || phase == 4u || phase == 5u || phase == 6u;
         const uint32_t groups = parallel ? (ownerCount + 63u) / 64u : 1u;
         return commandBuffer.dispatch(std::min(groups, 65535u), (groups + 65534u) / 65535u, 1u);

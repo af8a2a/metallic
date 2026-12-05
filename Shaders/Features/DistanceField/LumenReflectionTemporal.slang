@@ -1,4 +1,4 @@
-implementing LumenReflection;
+module LumenReflectionTemporal;
 
 import ShaderCore;
 import ParameterRoot;
@@ -27,14 +27,8 @@ struct LumenReflectionTemporalParams
 static const uint kReflectionTemporalTileSize = 8u;
 static const int kReflectionTemporalTileBorder = 2;
 static const uint kReflectionTemporalSharedSize = kReflectionTemporalTileSize + 2u * kReflectionTemporalTileBorder;
-static const float kReflectionTemporalMaxFrames = 12.0f;
 static const float kReflectionHistoryDistanceThreshold = 0.03f;
 groupshared float3 sharedResolvedSpecularYCoCg[kReflectionTemporalSharedSize][kReflectionTemporalSharedSize];
-
-bool isReflectionLightingValid(float3 lighting)
-{
-    return !all(lighting == kInvalidReflectionLighting);
-}
 
 // UE 5.7.4 LumenReflectionDenoiserCommon.ush.
 float3 reflectionRGBToYCoCg(float3 rgb)
