@@ -140,12 +140,10 @@ public SurfaceMaterialContext sceneSurfaceMaterialContext(HitInfo hit, TextureFo
     context.positionWS = hit.position;
     context.geometryNormalWS = hit.geometryNormal;
     context.shadingNormalWS = hit.normal;
-    context.tangentWS = hit.tangent.xyz;
-    context.bitangentWS = hit.bitangent;
+    context.tangentWS = hit.tangent;
     context.texCoord0 = hit.texcoord;
-    context.texCoordMask = 1u;
-    context.frontFace = hit.frontFace ? 1u : 0u;
-    context.footprint = footprint;
+    context.setFrontFace(hit.frontFace);
+    context.setTextureFootprint(footprint);
     return context;
 }
 

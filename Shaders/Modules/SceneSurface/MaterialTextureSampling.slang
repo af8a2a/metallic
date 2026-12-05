@@ -48,17 +48,27 @@ public bool sceneHasMaterialTextures(ScenePathTracePush push)
 }
 
 public TextureFootprint resolveRayConeTextureFootprint(
-    HitInfo hit,
+    float rayConeLodConstant,
+    float3 geometryNormal,
     RayCone rayCone,
     float3 rayDirection,
     TextureFootprint footprint)
 {
     if ((footprint.flags & kTextureFootprintIsotropic0) == 0u) {
-        float normalTerm = sqrt(max(abs(dot(rayDirection, hit.geometryNormal)), 0.000001));
-        footprint.isotropicLod0 = hit.rayConeLodConstant + safeLog2(max(abs(rayCone.width), 0.000001) / normalTerm);
+        float normalTerm = sqrt(max(abs(dot(rayDirection, geometryNormal)), 0.000001));
+        footprint.isotropicLod0 = rayConeLodConstant + safeLog2(max(abs(rayCone.width), 0.000001) / normalTerm);
         footprint.flags |= kTextureFootprintIsotropic0;
     }
     return footprint;
+}
+
+public TextureFootprint resolveRayConeTextureFootprint(
+    HitInfo hit,
+    RayCone rayCone,
+    float3 rayDirection,
+    TextureFootprint footprint)
+{
+    return resolveRayConeTextureFootprint(hit.rayConeLodConstant, hit.geometryNormal, rayCone, rayDirection, footprint);
 }
 
 public float textureDimensionLod(float term)

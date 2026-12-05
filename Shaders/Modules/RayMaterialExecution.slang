@@ -12,7 +12,6 @@ public struct RayMaterialWork
 {
     public SurfaceMaterialContext surface;
     public float3 woWS;
-    public uint pathIndex;
     public MaterialInstanceRef instance;
     public uint seed;
     public uint bounce;
@@ -29,10 +28,10 @@ public FiberMaterialContext rayFiberContext(RayMaterialWork work)
     FiberMaterialContext context = (FiberMaterialContext)0;
     context.positionWS = work.surface.positionWS;
     context.normalWS = work.surface.shadingNormalWS;
-    context.tangentWS = work.surface.tangentWS;
-    context.bitangentWS = work.surface.bitangentWS;
+    context.tangentWS = work.surface.tangentWS.xyz;
+    context.bitangentWS = work.surface.bitangentWS();
     context.materialCoordinates = work.surface.texCoord0;
-    context.footprint = work.surface.footprint;
+    context.footprint = work.surface.textureFootprint();
     context.flags = kFiberHasMaterialCoordinates;
     return context; // Triangle/DOTS hits cannot invent radius or strand parameter.
 }

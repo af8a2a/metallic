@@ -42,8 +42,8 @@ internal float4 sampleDecal(MaterialTextureInfo info, uint2 sourceExtent, Sample
         resolveUniform(sampler), uv, residentLod, max(metadata.samplingFloor, 0.0)), info.transform0.w);
 }
 
-public void applyProjectedDecals(uint2 pixel, uint sourceMaterialIndex, HitInfo hit, RayCone cone, float3 rayDirection,
-    ScenePathTracePush push, inout float3 baseColor, inout float roughness)
+public void applyProjectedDecals(uint2 pixel, uint sourceMaterialIndex, float3 positionWS, float3 geometryNormalWS,
+    RayCone cone, float3 rayDirection, ScenePathTracePush push, inout float3 baseColor, inout float roughness)
 {
     let resources = getResourceParameterField<SceneRealtimeResourceParameters, DecalResourceParameters>(kSceneDecalsOffset);
     let records = resolveBuffer<StructuredBuffer<DeferredDecalData>>(resources.records);
@@ -67,14 +67,14 @@ public void applyProjectedDecals(uint2 pixel, uint sourceMaterialIndex, HitInfo 
         uint index = i;
         if (tiled) { index = resolveBuffer<StructuredBuffer<uint>>(resources.tileIndices)[first + i]; }
         DeferredDecalData decal = records[index];
-        if ((decal.receiverMask & receiverMask) == 0u || dot(decal.worldToDecal[2].xyz, hit.geometryNormal) <= 0.0) { continue; }
-        float4 position = float4(hit.position, 1.0);
+        if ((decal.receiverMask & receiverMask) == 0u || dot(decal.worldToDecal[2].xyz, geometryNormalWS) <= 0.0) { continue; }
+        float4 position = float4(positionWS, 1.0);
         float3 local = float3(dot(decal.worldToDecal[0], position), dot(decal.worldToDecal[1], position),
             dot(decal.worldToDecal[2], position));
         if (any(abs(local) > 0.5)) { continue; }
         let material = resolveBuffer<StructuredBuffer<DeferredDecalMaterial>>(resources.materials)[decal.materialIndex];
         float2 uv = local.xy + 0.5;
-        float2 footprint = decalUvFootprint(decal, hit.geometryNormal, rayDirection, cone.width);
+        float2 footprint = decalUvFootprint(decal, geometryNormalWS, rayDirection, cone.width);
         float4 colorSample = sampleDecal(material.baseColorTexture, material.baseColorSourceExtent,
             resources.sampler, uv, footprint, push);
         float3 tint = WorkingColor::fromLinearRec709(material.baseColor.rgb);

@@ -13,11 +13,11 @@ namespace {
 
 // Independent CPU expectations for Slang scalar-layout records. Context is a
 // transient shader value in production; this test deliberately transports it.
-struct ProbeContext { std::array<uint32_t, 32> words; };
+struct ProbeContext { std::array<uint32_t, 17> words; };
 struct ProbeInstance { uint32_t parameterOffset, resourceOffset; };
 struct ProbeResult { std::array<uint32_t, 16> words; };
 struct ProbeParams { render::GPUBufferSpan parameters, resources, instances, contexts, contextOutput, resultOutput; };
-static_assert(sizeof(ProbeContext) == 128 && sizeof(ProbeInstance) == 8 && sizeof(ProbeResult) == 64);
+static_assert(sizeof(ProbeContext) == 68 && sizeof(ProbeInstance) == 8 && sizeof(ProbeResult) == 64);
 static_assert(sizeof(ProbeParams) == 72 && offsetof(ProbeParams, resultOutput) == 60);
 constexpr uint64_t kProbeABI = 0x4d50524f47000001ull;
 
@@ -77,14 +77,11 @@ public:
         const std::array<ProbeInstance, 8> instances{{{12, 4}, {0, 12}, {8, 0}, {4, 8}, {12, 4}, {8, 12}, {0, 8}, {4, 0}}};
         std::array<ProbeContext, 2> contexts{};
         for (uint32_t index = 0; index < contexts.size(); ++index) {
-            for (uint32_t word = 0; word < 29; ++word) {
+            for (uint32_t word = 0; word < 16; ++word) {
                 contexts[index].words[word] = std::bit_cast<uint32_t>(float(word + 1) * (index == 0 ? 0.125f : -0.25f));
             }
-            // A back face keeps the same authored TBN signs. One producer has
-            // UV derivatives, the other an already projected ray-cone footprint.
-            contexts[index].words[29] = index == 0 ? 3u : 12u;
-            contexts[index].words[30] = 3u;
-            contexts[index].words[31] = index;
+            // Bit 0 encodes frontFace, bit 1 encodes resolved isotropicLod0.
+            contexts[index].words[16] = index == 0 ? 1u : 3u;
         }
         std::unique_ptr<Buffer> parameterBuffer, resourceBuffer, instanceBuffer, contextBuffer, contextOutput, resultOutput;
         const auto buffer = [&](size_t size, MemoryLocation location, std::unique_ptr<Buffer>& output) {
@@ -131,7 +128,7 @@ public:
                 const auto& instance = instances[lane];
                 const auto p = std::bit_cast<uint32_t>(parameters[instance.parameterOffset / 4]);
                 const auto r = std::bit_cast<uint32_t>(resources[instance.resourceOffset / 4]);
-                const auto c = std::bit_cast<uint32_t>(std::bit_cast<float>(source[0]) + std::bit_cast<float>(source[17]));
+                const auto c = std::bit_cast<uint32_t>(std::bit_cast<float>(source[0]) + std::bit_cast<float>(source[13]));
                 const auto quarter = std::bit_cast<uint32_t>(0.25f);
                 const std::array<uint32_t, 16> expected{p, r, c, quarter, 5u, source[6], source[7], source[8],
                     p, r, c, quarter, std::bit_cast<uint32_t>(1.0f), 5u, instance.parameterOffset, instance.resourceOffset};

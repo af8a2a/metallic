@@ -39,19 +39,11 @@ internal void probeResolvedMaterialFootprint(uint3 id)
     TextureFootprint footprint = (TextureFootprint)0;
     footprint.flags = (footprintCase & 1u) != 0u ? kTextureFootprintIsotropic0 : 0u;
     if ((footprintCase & 2u) != 0u) {
-        footprint.flags |= kTextureFootprintGradients0 | kTextureFootprintGradients1 | kTextureFootprintIsotropic1;
+        footprint.flags |= 2u;
     }
     footprint.isotropicLod0 = -0.75;
-    footprint.isotropicLod1 = 2.5;
-    footprint.uv0Dx = float2(0.25, 0.03125);
-    footprint.uv0Dy = float2(-0.0625, 0.5);
-    footprint.uv1Dx = float2(0.5, 0.125);
-    footprint.uv1Dy = float2(-0.25, 0.75);
     TextureFootprint resolved = resolveRayConeTextureFootprint(hit, cone, direction, footprint);
-    bool preserved = resolved.flags == (footprint.flags | kTextureFootprintIsotropic0)
-        && all(resolved.uv0Dx == footprint.uv0Dx) && all(resolved.uv0Dy == footprint.uv0Dy)
-        && all(resolved.uv1Dx == footprint.uv1Dx) && all(resolved.uv1Dy == footprint.uv1Dy)
-        && resolved.isotropicLod1 == footprint.isotropicLod1;
+    bool preserved = resolved.flags == (footprint.flags | kTextureFootprintIsotropic0);
     uint seed = 12345u + id.y * 64u + id.x;
     bool sampled = false;
     float4 value = float4(0);

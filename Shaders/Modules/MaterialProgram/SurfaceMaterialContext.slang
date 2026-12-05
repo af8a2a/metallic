@@ -3,26 +3,20 @@ implementing MaterialProgram;
 
 namespace Metallic.Material
 {
-public static const uint kTextureFootprintGradients0 = 1u;
-public static const uint kTextureFootprintGradients1 = 2u;
-public static const uint kTextureFootprintIsotropic0 = 4u;
-public static const uint kTextureFootprintIsotropic1 = 8u;
+public static const uint kTextureFootprintIsotropic0 = 1u;
 
-// Texture-independent normalized UV footprint, before a texture's UV transform.
-// Gradients are per render pixel. Isotropic LOD is log2 of the normalized UV
-// footprint, before adding 0.5 * log2(width * height). It can be negative.
-// A producer may project a ray cone into this scalar; no view/light enters the
-// context. Flags explicitly distinguish unavailable data from a zero footprint.
+// Texture-independent normalized UV0 isotropic footprint, before a texture's UV transform.
+// Isotropic LOD is log2 of the normalized UV footprint, before adding 0.5 * log2(width * height).
+// A producer may project a ray cone into this scalar; no view/light enters the context.
+// Flags explicitly distinguish unavailable data from a zero footprint.
 public struct TextureFootprint
 {
-    public float2 uv0Dx;
-    public float2 uv0Dy;
-    public float2 uv1Dx;
-    public float2 uv1Dy;
     public float isotropicLod0;
-    public float isotropicLod1;
     public uint flags;
 };
+
+public static const uint kSurfaceMaterialContextFrontFace = 1u << 0u;
+public static const uint kSurfaceMaterialContextHasIsotropicLod0 = 1u << 1u;
 
 public struct SurfaceMaterialContext
 {
@@ -30,12 +24,35 @@ public struct SurfaceMaterialContext
     public float3 geometryNormalWS;
     // Authored/interpolated normal, before normal mapping or BSDF face-forward.
     public float3 shadingNormalWS;
-    public float3 tangentWS;
-    public float3 bitangentWS;
+    public float4 tangentWS;        // xyz = tangent, w = bitangent handedness (+1 / -1)
     public float2 texCoord0;
-    public float2 texCoord1;
-    public TextureFootprint footprint;
-    public uint texCoordMask; // bit 0/1: UV0/UV1 available; absent coordinates are zero
-    public uint frontFace; // 0 or 1; explicit uint gives a stable storage representation
+    public float isotropicLod0;
+    public uint flags;              // bit 0: frontFace, bit 1: hasIsotropicLod0
+
+    public bool isFrontFace() { return (flags & kSurfaceMaterialContextFrontFace) != 0u; }
+    public bool hasIsotropicLod0() { return (flags & kSurfaceMaterialContextHasIsotropicLod0) != 0u; }
+    public float3 bitangentWS() { return cross(shadingNormalWS, tangentWS.xyz) * tangentWS.w; }
+    public TextureFootprint textureFootprint()
+    {
+        TextureFootprint result;
+        result.isotropicLod0 = isotropicLod0;
+        result.flags = hasIsotropicLod0() ? kTextureFootprintIsotropic0 : 0u;
+        return result;
+    }
+    [mutating]
+    public void setFrontFace(bool frontFace)
+    {
+        flags = frontFace
+            ? (flags | kSurfaceMaterialContextFrontFace)
+            : (flags & ~kSurfaceMaterialContextFrontFace);
+    }
+    [mutating]
+    public void setTextureFootprint(TextureFootprint footprint)
+    {
+        isotropicLod0 = footprint.isotropicLod0;
+        flags = (footprint.flags & kTextureFootprintIsotropic0) != 0u
+            ? (flags | kSurfaceMaterialContextHasIsotropicLod0)
+            : (flags & ~kSurfaceMaterialContextHasIsotropicLod0);
+    }
 };
 } // namespace Metallic.Material

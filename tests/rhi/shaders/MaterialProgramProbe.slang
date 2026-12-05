@@ -33,7 +33,7 @@ struct ProbeProgram : IProbeProgram
     {
         BSDFEval result;
         result.f = float3(gParams.parameters.load(instance.parameterOffset / 4u),
-            gParams.resources.load(instance.resourceOffset / 4u), context.positionWS.x + context.texCoord1.x);
+            gParams.resources.load(instance.resourceOffset / 4u), context.positionWS.x + context.texCoord0.x);
         result.pdf = 0.25;
         result.flags = kBSDFReflection | kBSDFDiffuse;
         return result;

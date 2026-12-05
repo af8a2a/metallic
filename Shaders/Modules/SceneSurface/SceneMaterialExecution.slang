@@ -23,7 +23,7 @@ public SurfaceMaterialContext sceneSurfaceMaterialContextForRay(HitInfo hit, Ray
 {
     SurfaceMaterialContext context = sceneSurfaceMaterialContext(hit, (TextureFootprint)0);
     if (resolveFootprint) {
-        context.footprint = resolveRayConeTextureFootprint(hit, rayCone, rayDirection, context.footprint);
+        context.setTextureFootprint(resolveRayConeTextureFootprint(hit, rayCone, rayDirection, context.textureFootprint()));
     }
     return context;
 }

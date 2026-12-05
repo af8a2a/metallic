@@ -199,14 +199,13 @@ public float3 openPbrShadowTransmittance(
             sceneSurfaceMaterialFamily(shadowHit.materialIndex) != 0u) { return float3(0); }
         let shadowMaterial = sceneOpenPBRParameters(shadowTransport);
         Mip0MaterialTextureSampler mip0Sampler = makeMip0MaterialTextureSampler(push);
+        if (openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
+            mip0Sampler.countAndFlags = 0u;
+        }
         float4 transmissionSample = float4(1.0);
         float4 metallicRoughnessSample = float4(1.0);
         mip0Sampler.trySample(shadowMaterial.transmissionTexture, shadowHit.texcoord, transmissionSample);
         mip0Sampler.trySample(shadowMaterial.metallicRoughnessTexture, shadowHit.texcoord, metallicRoughnessSample);
-        if (openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
-            transmissionSample = float4(1.0);
-            metallicRoughnessSample = float4(1.0);
-        }
         float metallic = saturate(shadowMaterial.params.x * metallicRoughnessSample.b);
         float surfaceTransmission =
             saturate(shadowMaterial.glassParams.x * transmissionSample.r) *
@@ -220,9 +219,6 @@ public float3 openPbrShadowTransmittance(
 
         float4 baseColorSample = float4(1.0);
         mip0Sampler.trySample(shadowMaterial.baseColorTexture, shadowHit.texcoord, baseColorSample);
-        if (openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
-            baseColorSample = float4(1.0);
-        }
         float3 baseColor = saturate(
             materialTextureModulate(shadowMaterial.baseColor.rgb, baseColorSample.rgb, shadowMaterial.baseColorTexture.transform0.w));
         transmittance *= surfaceTransmission * powColor(baseColor, 0.5);

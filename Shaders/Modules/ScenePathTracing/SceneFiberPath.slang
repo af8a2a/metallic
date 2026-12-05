@@ -131,8 +131,7 @@ public bool shadeSceneFiber(RTXCRHairMaterialParameters material, HitInfo hit, f
     RayMaterialWork work = sceneRayMaterialWork(hit, rayCone, ray.direction, seed, depth);
     let frame = makeRTXCRHairSurface(stableNormal, hit.tangent.xyz, stableNormal);
     work.surface.shadingNormalWS = frame.shadingNormal;
-    work.surface.tangentWS = frame.tangent;
-    work.surface.bitangentWS = cross(frame.shadingNormal, frame.tangent);
+    work.surface.tangentWS = float4(frame.tangent, 1.0);
     Material<RTXCRChiangMaterialProgram<SceneRTXCRHairParameters>> program;
     program.program.parameters.value = material;
     // Adapter holds the already selected instance, so offsets are relative to it.

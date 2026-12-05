@@ -37,9 +37,16 @@ public struct SceneSurfaceSummary
     public bool numericalEnvironment;
 };
 
+public struct EvaluatedSurfaceFrame
+{
+    public float3 normal;
+    public float4 tangent;
+    public float3 bitangent;
+};
+
 public interface ISceneSurfaceMaterialProgram : ISurfaceMaterialProgram
 {
-    public HitInfo evaluatedHit();
+    public void applyEvaluatedFrame(inout HitInfo hit);
     public uint evaluatedSeed();
     public float4 sampledNormal();
     public SceneSurfaceSummary surfaceSummary();

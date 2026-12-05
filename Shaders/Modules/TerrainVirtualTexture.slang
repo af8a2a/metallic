@@ -88,20 +88,16 @@ TerrainVTFilter terrainVTSampleFilter(ByteAddressBuffer table, TextureFootprint 
     TerrainVTProjection projection, float3 normal, float3 rayDirection)
 {
     const float finestTexels = float(kTerrainVTFinestPages * kTerrainVTPageTexels);
-    float2 dx = footprint.uv0Dx;
-    float2 dy = footprint.uv0Dy;
-    if ((footprint.flags & kTextureFootprintGradients0) == 0u) {
-        float facing = dot(normal, rayDirection);
-        if (abs(facing) < 1e-5f) {
-            return {clamp(footprint.isotropicLod0 + log2(finestTexels), 0.0f, float(kTerrainVTMaxMip)), float2(0.0f)};
-        }
-        // Intersect the screen-space ray differential with the hit plane. UV0
-        // in this heightfield is the affine XZ chart over the full terrain bounds.
-        float2 invWorldSize = 1.0f / asfloat(table.Load2(8u * sizeof(uint)));
-        float2 rayXZOverFacing = rayDirection.xz / facing;
-        dx = (projection.stepX.xz - rayXZOverFacing * dot(normal, projection.stepX)) * invWorldSize;
-        dy = (projection.stepY.xz - rayXZOverFacing * dot(normal, projection.stepY)) * invWorldSize;
+    float facing = dot(normal, rayDirection);
+    if (abs(facing) < 1e-5f) {
+        return {clamp(footprint.isotropicLod0 + log2(finestTexels), 0.0f, float(kTerrainVTMaxMip)), float2(0.0f)};
     }
+    // Intersect the screen-space ray differential with the hit plane. UV0
+    // in this heightfield is the affine XZ chart over the full terrain bounds.
+    float2 invWorldSize = 1.0f / asfloat(table.Load2(8u * sizeof(uint)));
+    float2 rayXZOverFacing = rayDirection.xz / facing;
+    float2 dx = (projection.stepX.xz - rayXZOverFacing * dot(normal, projection.stepX)) * invWorldSize;
+    float2 dy = (projection.stepY.xz - rayXZOverFacing * dot(normal, projection.stepY)) * invWorldSize;
     dx *= finestTexels;
     dy *= finestTexels;
     float2 x = float2(dx.x, dy.x);

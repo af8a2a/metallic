@@ -30,15 +30,6 @@ bool flag(ScenePathTracePush push, uint bit) { return (push.debugFlags & (1u << 
 float3 random3(inout uint seed) { return float3(rand(seed), rand(seed), rand(seed)); }
 float3 offsetNormal(float3 direction, float3 normal) { return dot(direction, normal) >= 0.0 ? normal : -normal; }
 
-float4 materialTexture(MaterialTextureInfo texture, float4 fallback, float2 uv,
-    bool disableTextures, inout StochasticMaterialTextureSampler tex)
-{
-    if (!disableTextures && tex.hasTextures()) {
-        tex.trySample(texture, uv, fallback);
-    }
-    return fallback;
-}
-
 // Only the builtin scene payload is mapped. Custom material programs and Fiber
 // are rejected by the CPU contract; they must never silently become glTF lobes.
 #if METALLIC_SIMPLE_BSDF
@@ -50,20 +41,26 @@ PreparedMaterial evaluateMaterial(HitInfo hit, RayCone cone, float3 direction,
 {
     let source = loadSceneMaterial(hit.materialIndex);
     bool deterministic = guides || source.glassParams.x > 0.01;
-    bool disableTextures = flag(push, 2);
-    StochasticMaterialTextureSampler tex = makeStochasticMaterialTextureSampler(hit, cone, direction, push, deterministic, seed, footprint);
-    let base = materialTexture(source.baseColorTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let mr = materialTexture(source.metallicRoughnessTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let emission = materialTexture(source.emissiveTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let normal = materialTexture(source.normalTexture, float4(0.5, 0.5, 1, 1), hit.texcoord, disableTextures, tex);
-    let occlusion = materialTexture(source.occlusionTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let transmission = materialTexture(source.transmissionTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let thickness = materialTexture(source.thicknessTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let specular = materialTexture(source.specularTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let specularColor = materialTexture(source.specularColorTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let diffuseTransmission = materialTexture(source.diffuseTransmissionTexture, float4(1), hit.texcoord, disableTextures, tex);
-    let diffuseTransmissionColor = materialTexture(source.diffuseTransmissionColorTexture, float4(1), hit.texcoord, disableTextures, tex);
-    seed = tex.seed;
+    float4 base = float4(1), mr = float4(1), emission = float4(1);
+    float4 normal = float4(0.5, 0.5, 1, 1), occlusion = float4(1);
+    float4 transmission = float4(1), thickness = float4(1);
+    float4 specular = float4(1), specularColor = float4(1);
+    float4 diffuseTransmission = float4(1), diffuseTransmissionColor = float4(1);
+    if (!flag(push, 2) && sceneHasMaterialTextures(push)) {
+        StochasticMaterialTextureSampler tex = makeStochasticMaterialTextureSampler(hit, cone, direction, push, deterministic, seed, footprint);
+        tex.trySample(source.baseColorTexture, hit.texcoord, base);
+        tex.trySample(source.metallicRoughnessTexture, hit.texcoord, mr);
+        tex.trySample(source.emissiveTexture, hit.texcoord, emission);
+        tex.trySample(source.normalTexture, hit.texcoord, normal);
+        tex.trySample(source.occlusionTexture, hit.texcoord, occlusion);
+        tex.trySample(source.transmissionTexture, hit.texcoord, transmission);
+        tex.trySample(source.thicknessTexture, hit.texcoord, thickness);
+        tex.trySample(source.specularTexture, hit.texcoord, specular);
+        tex.trySample(source.specularColorTexture, hit.texcoord, specularColor);
+        tex.trySample(source.diffuseTransmissionTexture, hit.texcoord, diffuseTransmission);
+        tex.trySample(source.diffuseTransmissionColorTexture, hit.texcoord, diffuseTransmissionColor);
+        seed = tex.seed;
+    }
     PreparedMaterial material = defaultPreparedMaterial();
     material.baseColor = saturate(materialTextureModulate(source.baseColor.rgb, base.rgb, source.baseColorTexture.transform0.w));
     material.opacity = saturate(source.baseColor.a * base.a);
@@ -118,12 +115,12 @@ public struct SceneSimpleBSDFSource : ISimpleBSDFSource
         hit.position = context.positionWS;
         hit.geometryNormal = context.geometryNormalWS;
         hit.normal = context.shadingNormalWS;
-        hit.tangent.xyz = context.tangentWS;
-        hit.bitangent = context.bitangentWS;
+        hit.tangent = context.tangentWS;
+        hit.bitangent = context.bitangentWS();
         hit.texcoord = context.texCoord0;
-        hit.frontFace = context.frontFace != 0u;
+        hit.frontFace = context.isFrontFace();
         hit.materialIndex = instance.parameterOffset / kSceneMaterialRecordBytes;
-        return resolveSimpleBSDFInputs(hit, cone, direction, push, guides, seed, context.footprint);
+        return resolveSimpleBSDFInputs(hit, cone, direction, push, guides, seed, context.textureFootprint());
     }
 };
 

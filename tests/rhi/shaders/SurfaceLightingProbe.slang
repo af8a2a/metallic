@@ -70,7 +70,7 @@ struct LightingProbeSource : IOpenPBRMaterialSource, IDebugLambertSource
     DebugLambertInputs evaluateInputs(SurfaceMaterialContext context, MaterialInstanceRef instance)
     {
         OpenPBRMaterialParameters material = loadParameters(instance);
-        Sampler sampler = makeDeterministicMaterialTextureSamplerResolved((ScenePathTracePush)0, context.footprint.isotropicLod0, true);
+        Sampler sampler = makeDeterministicMaterialTextureSamplerResolved((ScenePathTracePush)0, context.isotropicLod0, true);
         float4 color = float4(1);
         trySampleTexture(material.baseColorTexture, context.texCoord0, sampler, color);
         DebugLambertInputs result;
@@ -103,8 +103,7 @@ bool traceDiagnosticScene(float3 origin, float3 direction, out SurfaceMaterialCo
     context.texCoord0 = materialIndex == 0u
         ? float2(atan2(normal.z, normal.x) / 6.28318530718 + 0.5, acos(clamp(normal.y, -1.0, 1.0)) / 3.14159265359)
         : context.positionWS.xz * 0.25;
-    context.texCoordMask = 1u;
-    context.frontFace = dot(normal, -direction) > 0.0 ? 1u : 0u;
+    context.setFrontFace(dot(normal, -direction) > 0.0);
     return true;
 }
 
@@ -152,8 +151,7 @@ void surfaceLightingProbeMain(uint3 id : SV_DispatchThreadID)
             radiance += throughput * float3(0.08, 0.12, 0.2);
             break;
         }
-        context.tangentWS = normalize(cross(abs(context.shadingNormalWS.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), context.shadingNormalWS));
-        context.bitangentWS = cross(context.shadingNormalWS, context.tangentWS);
+        context.tangentWS = float4(normalize(cross(abs(context.shadingNormalWS.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), context.shadingNormalWS)), 1.0);
         MaterialInstanceRef instance;
         instance.parameterOffset = materialIndex * 16;
         instance.resourceOffset = 0;

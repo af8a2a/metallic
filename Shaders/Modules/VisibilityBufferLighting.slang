@@ -220,7 +220,7 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
     let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
         propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
-    hit = program.program.evaluatedHit();
+    program.program.applyEvaluatedFrame(hit);
     seed = program.program.evaluatedSeed();
     SceneSurfaceSummary summary = program.program.surfaceSummary();
     if (summary.unlit) { return summary.baseColor; }
@@ -452,16 +452,16 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
 #endif
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex, specializedProgram);
     if (family == 1u) {
-        var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit, push, cone, ray.direction, seed, true, false, specializedProgram);
+        var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
         return shadeSceneVisibilitySurface(program, ray, hit, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
     }
     if (family == 2u) {
-        var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit, push, cone, ray.direction, seed, true, false, specializedProgram);
+        var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
         return shadeSceneVisibilitySurface(program, ray, hit, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
     }
 #endif
     Material<OpenPBRMaterialProgram<DeferredOpenPBRMaterialSource>> program = {};
-    program.program.hit = hit;
+    program.program.rayConeLodConstant = hit.rayConeLodConstant;
     program.program.push = push;
     program.program.rayCone = cone;
     program.program.rayDirection = ray.direction;

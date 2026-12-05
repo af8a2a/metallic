@@ -91,8 +91,7 @@ void materialClosureContractMain(uint3 id : SV_DispatchThreadID)
     SurfaceMaterialContext context = (SurfaceMaterialContext)0;
     context.geometryNormalWS = context.shadingNormalWS = (lane & 1u) ? float3(0, 0.6, 0.8) : float3(0, 0, 1);
     context.texCoord0 = (float2(lane & 1u, (lane >> 1u) & 1u) + 0.5) / 2.0;
-    context.texCoordMask = 1u;
-    context.frontFace = 1u;
+    context.setFrontFace(true);
     MaterialInstanceRef instance;
     instance.parameterOffset = (lane & 1u) * 16u;
     instance.resourceOffset = 0u;
@@ -150,8 +149,7 @@ bool traceDiagnosticScene(float3 origin, float3 direction, out SurfaceMaterialCo
     context.texCoord0 = materialIndex == 0u
         ? float2(atan2(normal.z, normal.x) / 6.28318530718 + 0.5, acos(clamp(normal.y, -1.0, 1.0)) / 3.14159265359)
         : context.positionWS.xz * 0.25;
-    context.texCoordMask = 1u;
-    context.frontFace = dot(normal, -direction) > 0.0 ? 1u : 0u;
+    context.setFrontFace(dot(normal, -direction) > 0.0);
     return true;
 }
 

@@ -37,7 +37,7 @@ SurfaceMaterialContext makeContext(float3 n)
 {
     SurfaceMaterialContext context = (SurfaceMaterialContext)0;
     context.shadingNormalWS = context.geometryNormalWS = n;
-    context.frontFace = 1u;
+    context.setFrontFace(true);
     return context;
 }
 MaterialInstanceRef instanceRef()

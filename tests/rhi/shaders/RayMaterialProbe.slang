@@ -33,7 +33,7 @@ struct SurfaceSource : ISlabMaterialSource
         // Two programs share DualSlab family but have distinct value expressions.
         float value = 0.25+0.1*sin(context.texCoord0.x*(program+1)+context.positionWS.x);
         result.first.reflectance = float4(value,0.2,0.1,0);
-        result.first.opticalDepth = float4(0.15+abs(context.footprint.isotropicLod0)*0.02,0.3,0.5,0);
+        result.first.opticalDepth = float4(0.15+abs(context.isotropicLod0)*0.02,0.3,0.5,0);
         result.second.reflectance = float4(0.6,0.3,0.2,0)*(1+float(instance.parameterOffset)*0.0001);
         result.control = float4(2,0,0,0);
         return result;
@@ -77,16 +77,15 @@ void executeProbeMain(uint3 tid : SV_DispatchThreadID)
     uint programId = p.programs.load(hit.x);
     if (programId >= p.programCount) { return; }
     RayMaterialWork work = (RayMaterialWork)0;
-    work.pathIndex = hit.y; work.seed = hit.y; work.bounce = p.bounce;
+    work.seed = hit.y; work.bounce = p.bounce;
     work.instance.parameterOffset = hit.x*16; work.instance.resourceOffset = hit.x*32;
     float v = random(work.seed);
     work.surface.positionWS = float3(v,p.bounce,0);
     work.surface.texCoord0 = float2(v,1-v);
     work.surface.shadingNormalWS = work.surface.geometryNormalWS = float3(0,0,1);
-    work.surface.tangentWS = float3(1,0,0); work.surface.bitangentWS = float3(0,1,0);
-    work.surface.frontFace = 1; work.surface.texCoordMask = 1;
-    work.surface.footprint.flags = kTextureFootprintIsotropic0;
-    work.surface.footprint.isotropicLod0 = -7+float(p.bounce);
+    work.surface.tangentWS = float4(1,0,0,1);
+    work.surface.setFrontFace(true);
+    work.surface.setTextureFootprint({-7+float(p.bounce), kTextureFootprintIsotropic0});
     work.woWS = normalize(float3(v-0.5,0.2+0.1*p.bounce,1));
     float4 u = float4(random(work.seed),random(work.seed),random(work.seed),random(work.seed));
     float3 wi = normalize(float3(-0.3,0.4,1));

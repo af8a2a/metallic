@@ -100,7 +100,7 @@ float3 evaluateDebugProgram<TProgram : ISceneSurfaceMaterialProgram>(inout Mater
         propagateRayCone(primaryRayConeFromPixel(rayPixel, push), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     float3 authoredNormal = hit.normal;
-    hit = program.program.evaluatedHit();
+    program.program.applyEvaluatedFrame(hit);
     float4 normalSample = program.program.sampledNormal();
     SceneSurfaceSummary summary = program.program.surfaceSummary();
     return openPbrPrimaryDebugColor(push, hit, authoredNormal, normalSample, summary, ray.direction);
@@ -139,18 +139,18 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
 #if METALLIC_CUSTOM_MATERIALS
         uint family = sceneSurfaceMaterialFamily(hit.materialIndex, 0u);
         if (family == 1u) {
-            var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit, push, cone, ray.direction, seed, true, false, 0u);
+            var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
             color = evaluateDebugProgram(program, ray, hit, rayPixel, push);
             evaluatedCustom = true;
         } else if (family == 2u) {
-            var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit, push, cone, ray.direction, seed, true, false, 0u);
+            var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
             color = evaluateDebugProgram(program, ray, hit, rayPixel, push);
             evaluatedCustom = true;
         }
 #endif
         if (!evaluatedCustom) {
             Material<OpenPBRMaterialProgram<DebugOpenPBRMaterialSource>> program = {};
-            program.program.hit = hit;
+            program.program.rayConeLodConstant = hit.rayConeLodConstant;
             program.program.push = push;
             program.program.rayCone = cone;
             program.program.rayDirection = ray.direction;

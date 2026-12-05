@@ -147,9 +147,9 @@ void openPBRTextureGuardProbeMain(uint3 id : SV_DispatchThreadID)
         closure.inputs.transmission_weight, closure.occlusion));
     gProbe.output.store(base + 5u, float4(dot(hit.tangent.xyz, hit.normal), dot(hit.bitangent, hit.normal),
         length(hit.tangent.xyz), length(hit.bitangent)));
-    gProbe.output.store(base + 6u, float4(float(lazyContext.footprint.flags), lazyContext.footprint.isotropicLod0,
-        (resolvedContext.footprint.flags & kTextureFootprintIsotropic0) != 0u ? 1.0 : 0.0,
-        resolvedContext.footprint.isotropicLod0));
+    gProbe.output.store(base + 6u, float4(float(lazyContext.hasIsotropicLod0() ? kTextureFootprintIsotropic0 : 0u), lazyContext.isotropicLod0,
+        resolvedContext.hasIsotropicLod0() ? 1.0 : 0.0,
+        resolvedContext.isotropicLod0));
 }
 
 // Resolve all color-slot presence combinations through a custom provider with
@@ -204,14 +204,11 @@ void openPBRClosureProbeMain(uint3 id : SV_DispatchThreadID)
     Material<OpenPBRMaterialProgram<ProbeSource>> material = {};
     material.program.source.probe = gProbe;
     material.program.fixedMetalness = -1;
-    material.program.hit.tangent = float4(1, 0, 0, 1);
     SurfaceMaterialContext context = (SurfaceMaterialContext)0;
     context.shadingNormalWS = context.geometryNormalWS = float3(0, 0, 1);
-    context.tangentWS = float3(1, 0, 0);
-    context.bitangentWS = float3(0, 1, 0);
+    context.tangentWS = float4(1, 0, 0, 1);
     context.texCoord0 = float2((lane & 1) * 0.5 + 0.25, ((lane >> 1) & 1) * 0.5 + 0.25);
-    context.texCoordMask = 1;
-    context.frontFace = variant == 6 ? 0 : 1;
+    context.setFrontFace(variant != 6);
     MaterialInstanceRef instance;
     instance.parameterOffset = (lane & 1) * 16;
     instance.resourceOffset = variant;

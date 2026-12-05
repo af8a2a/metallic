@@ -104,11 +104,11 @@ void openPbrWavefrontShadeOpaqueMain(uint3 id : SV_DispatchThreadID)
 
             if (!terminated) {
                 RayMaterialWork work = sceneRayMaterialWork(hit, rayCone, ray.direction, seed, depth, false);
-                var program = makeOpenPBRMaterialProgram(hit, push, rayCone, ray.direction, seed, false, true);
+                var program = makeOpenPBRMaterialProgram(hit.rayConeLodConstant, push, rayCone, ray.direction, seed, false, true);
                 let evaluated = evaluateRaySurface(program, work);
                 let materialEval = evaluated.closure;
                 OpenPBRMaterialParameters material = program.program.material;
-                hit = program.program.hit;
+                program.program.applyEvaluatedFrame(hit);
                 seed = program.program.seed;
 
                 float3 viewDirection = Metallic.ScenePath::safeNormalize(-ray.direction, hit.normal);

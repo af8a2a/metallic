@@ -94,14 +94,14 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
 {
     float3 shadingNormal = hit.normal;
     RayMaterialWork work = sceneRayMaterialWork(hit, rayCone, ray.direction, seed, depth, false);
-    var program = makeOpenPBRMaterialProgram(hit, push, rayCone, ray.direction, seed, false, true);
+    var program = makeOpenPBRMaterialProgram(hit.rayConeLodConstant, push, rayCone, ray.direction, seed, false, true);
     // Always dispatch from this hit's instance. Raster specialization and
     // primary PreparedClosure are never inherited by a secondary hit.
     let evaluated = evaluateRaySurface(program, work);
     let materialEval = evaluated.closure;
     // Value inputs (including textured volume absorption) belong to this hit.
     OpenPBRMaterialParameters material = program.program.material;
-    hit = program.program.hit;
+    program.program.applyEvaluatedFrame(hit);
     seed = program.program.seed;
     float4 normalSample = program.program.normalSample;
 #if METALLIC_PT_PATH_DIAGNOSTICS
@@ -351,7 +351,7 @@ public OpenPBRPathControl shadeSlabSurfacePathVertex<TProgram : ISceneSurfaceMat
     float3 authoredNormal = hit.normal;
     RayMaterialWork work = sceneRayMaterialWork(hit, rayCone, ray.direction, seed, depth, false);
     let evaluated = evaluateRaySurface(material, work);
-    hit = material.program.evaluatedHit();
+    material.program.applyEvaluatedFrame(hit);
     seed = material.program.evaluatedSeed();
     let summary = material.program.surfaceSummary();
     if (depth == 0u && push.debugView != kOpenPBRDebugViewFinal &&
@@ -524,7 +524,7 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
 #if METALLIC_CUSTOM_MATERIALS
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex);
     if (family == 1u) {
-        var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit, push, rayCone, ray.direction, seed, false, true);
+        var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, rayCone, ray.direction, seed, false, true);
         return shadeSlabSurfacePathVertex(material, hit, push, ray, rayCone, seed, depth,
             radiance, throughput, previousBsdfPdf, previousScatterDelta,
             interiorStack, captureSpecularHitDistance
@@ -534,7 +534,7 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
         );
     }
     if (family == 2u) {
-        var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit, push, rayCone, ray.direction, seed, false, true);
+        var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, rayCone, ray.direction, seed, false, true);
         return shadeSlabSurfacePathVertex(material, hit, push, ray, rayCone, seed, depth,
             radiance, throughput, previousBsdfPdf, previousScatterDelta,
             interiorStack, captureSpecularHitDistance

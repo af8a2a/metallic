@@ -85,7 +85,7 @@ SurfaceMaterialContext contextAt(uint pixel)
     float2 xy = (frac(uv * float2(4, 2)) * 2 - 1) * 0.65;
     context.shadingNormalWS = context.geometryNormalWS = float3(xy, sqrt(1-dot(xy, xy)));
     context.texCoord0 = uv;
-    context.frontFace = 1;
+    context.setFrontFace(true);
     return context;
 }
 struct Source : ISlabMaterialSource

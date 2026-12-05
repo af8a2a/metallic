@@ -109,7 +109,7 @@ internal float3 shadeSceneDirectSurfaceRadiance<TProgram : ISceneSurfaceMaterial
         propagateRayCone(primaryRayConeFromPixel(samplePixel, push), hit.t), ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     float3 authoredNormal = hit.normal;
-    hit = program.program.evaluatedHit();
+    program.program.applyEvaluatedFrame(hit);
     seed = program.program.evaluatedSeed();
     float4 normalSample = program.program.sampledNormal();
     SceneSurfaceSummary summary = program.program.surfaceSummary();
@@ -205,15 +205,15 @@ public float3 shadeOpenPBRDirectSurface(Ray ray, HitInfo hit, float2 samplePixel
 #endif
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex, specializedProgram);
     if (family == 1u) {
-        var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit, push, cone, ray.direction, seed, true, false, specializedProgram);
+        var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
         return shadeSceneDirectSurface(program, ray, hit, samplePixel, push, seed, sampledEnvironment, false);
     }
     if (family == 2u) {
-        var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit, push, cone, ray.direction, seed, true, false, specializedProgram);
+        var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
         return shadeSceneDirectSurface(program, ray, hit, samplePixel, push, seed, sampledEnvironment, false);
     }
 #endif
-    var program = makeOpenPBRMaterialProgram(hit, push, cone, ray.direction, seed, true, false);
+    var program = makeOpenPBRMaterialProgram(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false);
     program.program.fixedMetalness = fixedMetalness;
     program.program.opaquePrimary = opaquePrimary;
     return shadeSceneDirectSurface(program, ray, hit, samplePixel, push, seed, sampledEnvironment, true);
