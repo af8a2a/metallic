@@ -57,7 +57,8 @@ public:
         render::LookDevRenderPath lookDevRenderPath = render::LookDevRenderPath::Comparison,
         const char* resourceInspectorSmokeOutput = nullptr,
         bool gizmoSmokeTest = false,
-        bool skipSampleShaderWarmup = false);
+        bool skipSampleShaderWarmup = false,
+        const char* startupEnvironmentPath = nullptr);
 
 private:
     enum class PendingSceneAction : int32_t;
@@ -259,6 +260,11 @@ private:
     void applyLoadedSceneCamera();
     void applySceneCamera(const scene::RenderCamera& camera);
     void setEnvironmentPath(const std::filesystem::path& path);
+    void clearEnvironmentPath();
+    void reloadEnvironmentMap();
+    void ensureDiscoveredEnvironmentPaths();
+    void rememberEnvironmentPath(const std::filesystem::path& path);
+    void drawEnvironmentQuickControls();
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
     void markRenderGraphOutput(std::string outputName);
     void setActivePreviewOutput(std::string outputName);
@@ -519,7 +525,12 @@ private:
     std::string startupSampleId_;
     bool gpuDrivenScenesOnly_ = false;
     std::string startupScenePath_;
+    std::string startupEnvironmentPath_;
     std::string startupStreamAssetPath_;
+    char environmentPathBuffer_[1024]{};
+    std::filesystem::path environmentPathBufferSynced_;
+    std::vector<std::filesystem::path> discoveredEnvironmentPaths_;
+    bool environmentPathsDiscovered_ = false;
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };

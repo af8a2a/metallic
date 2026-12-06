@@ -153,6 +153,7 @@ public:
         std::string& log);
 
     const EnvironmentLightingSnapshot& snapshot() const { return snapshot_; }
+    void reloadEnvironment();
     Result<CelestialLightingResources> updateCelestial(Device& device, CommandBuffer& commands, RenderSubsystemHost& host,
         const environment::EnvironmentSnapshot& environment);
     Result<EnvironmentLightingSnapshot> resolveRadiance(Device& device, CommandBuffer& commands,

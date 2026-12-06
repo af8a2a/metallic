@@ -27,6 +27,7 @@ void printUsage()
         "  --sample <id>               Load a built-in sample (default: {})\n"
         "  --list-samples              List available sample IDs and exit\n"
         "  --scene <path>              Override the selected sample's scene\n"
+        "  --hdri <path>               Override the environment HDRI (.exr or .hdr)\n"
         "  --render-path <mode>        comparison | pathtrace | deferred (defaults sample to lookdev-vbuffer)\n"
         "  --smoke-test                Render one frame and exit\n"
         "  --debug-control             Enable local Agent debug control\n"
@@ -47,6 +48,7 @@ int main(int argc, char** argv)
     bool listSamples = false;
     std::string sampleId = kDefaultLookDevSampleId;
     std::string scenePath;
+    std::string hdriPath;
     bool explicitSample = false;
     bool explicitRenderPath = false;
     auto renderPath = metallic::render::LookDevRenderPath::Comparison;
@@ -86,14 +88,20 @@ int main(int argc, char** argv)
             explicitRenderPath = true;
             continue;
         }
-        if (argument == "--sample" || argument == "--scene") {
+        if (argument == "--sample" || argument == "--scene" || argument == "--hdri") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
                 return 1;
             }
-            (argument == "--sample" ? sampleId : scenePath) = argv[++index];
-            explicitSample |= argument == "--sample";
+            if (argument == "--sample") {
+                sampleId = argv[++index];
+                explicitSample = true;
+            } else if (argument == "--scene") {
+                scenePath = argv[++index];
+            } else {
+                hdriPath = argv[++index];
+            }
             continue;
         }
         spdlog::error("Unknown argument: {}", argument);
@@ -132,5 +140,6 @@ int main(int argc, char** argv)
         nullptr,
         nsightOptions.mode,
         false,
-        debugControl, false, warmupOptions.skip, renderPath, nullptr, false, warmupOptions.skipSample);
+        debugControl, false, warmupOptions.skip, renderPath, nullptr, false, warmupOptions.skipSample,
+        hdriPath.empty() ? nullptr : hdriPath.c_str());
 }

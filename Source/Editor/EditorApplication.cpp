@@ -16,6 +16,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -331,6 +332,12 @@ bool isRenderGraphFilePath(const std::filesystem::path& path)
         path.filename().string().find(".metallic_graph") != std::string::npos;
 }
 
+bool isEnvironmentFilePath(const std::filesystem::path& path)
+{
+    const std::string extension = lowerPathExtension(path);
+    return extension == ".exr" || extension == ".hdr";
+}
+
 bool isSceneAwareRenderPass(const render::RenderGraphNode& node)
 {
     auto properties = node.properties;
@@ -544,8 +551,12 @@ std::filesystem::path openAssetFileDialog(
     openFilename.hwndOwner = owner;
     switch (purpose) {
     case AssetFilePurpose::Environment:
-        openFilename.lpstrFilter = L"HDR Environment (*.hdr)\0*.hdr\0All Files (*.*)\0*.*\0";
-        openFilename.lpstrTitle = L"Load Environment";
+        openFilename.lpstrFilter =
+            L"HDRI Environment (*.exr;*.hdr;*.png;*.jpg;*.jpeg)\0*.exr;*.hdr;*.png;*.jpg;*.jpeg\0"
+            L"OpenEXR (*.exr)\0*.exr\0"
+            L"Radiance HDR (*.hdr)\0*.hdr\0"
+            L"All Files (*.*)\0*.*\0";
+        openFilename.lpstrTitle = L"Load Environment HDRI";
         break;
     case AssetFilePurpose::Decal:
         openFilename.lpstrFilter = L"Decal textures (*.png;*.jpg;*.jpeg;*.tga;*.bmp;*.ktx2)\0*.png;*.jpg;*.jpeg;*.tga;*.bmp;*.ktx2\0";
@@ -2301,7 +2312,8 @@ int EditorApplication::run(
     render::LookDevRenderPath lookDevRenderPath,
     const char* resourceInspectorSmokeOutput,
     bool gizmoSmokeTest,
-    bool skipSampleShaderWarmup)
+    bool skipSampleShaderWarmup,
+    const char* startupEnvironmentPath)
 {
     lookDevRenderPath_ = lookDevRenderPath;
     gpuDrivenScenesOnly_ = gpuDrivenScenesOnly;
@@ -2359,6 +2371,7 @@ int EditorApplication::run(
     render::resetSlangShaderHotReloadTracking();
     startupSampleId_ = startupSampleId != nullptr ? startupSampleId : "";
     startupScenePath_ = startupScenePath != nullptr ? startupScenePath : "";
+    startupEnvironmentPath_ = startupEnvironmentPath != nullptr ? startupEnvironmentPath : "";
     if (smokeTest_ && startupSampleId_.empty()) {
         // Allow headless verification of a specific built-in sample, e.g.
         // METALLIC_SMOKE_TEST_SAMPLE=pathtracing-sharc-meet-mat
@@ -2500,6 +2513,7 @@ int EditorApplication::run(
             return passed ? 0 : 1;
         }
         if (environmentFlagEnabled("METALLIC_SMOKE_TEST_LOOKDEV_PATHS") ||
+            environmentFlagEnabled("METALLIC_SMOKE_TEST_HDRI_SWAP") ||
             environmentFlagEnabled("METALLIC_SMOKE_TEST_PAINTER_SWITCH") ||
             environmentFlagEnabled("METALLIC_SMOKE_TEST_STUDIO_SWITCH") ||
             environmentFlagEnabled("METALLIC_SMOKE_TEST_SCENE_SWITCH") ||
@@ -3500,6 +3514,8 @@ void EditorApplication::pollEvents()
                 loadDroppedScene(droppedPath);
             } else if (isRenderGraphFilePath(droppedPath)) {
                 loadDroppedRenderGraph(droppedPath);
+            } else if (isEnvironmentFilePath(droppedPath)) {
+                setEnvironmentPath(droppedPath);
             } else {
                 sceneStatus_ = "Ignored dropped file: " + droppedPath.string();
             }
@@ -5390,17 +5406,139 @@ void EditorApplication::drawEnvironmentControls()
     }
 
     if (!physicalAtmosphere) {
-        const std::string displayPath = environment.path.empty()
-            ? std::string("-")
-            : displayPathForProperty(environment.path);
-        ImGui::TextWrapped("HDRI: %s", displayPath.c_str());
+        ensureDiscoveredEnvironmentPaths();
+        if (environmentPathBufferSynced_ != environment.path) {
+            const std::string displayPath = environment.path.empty()
+                ? std::string()
+                : displayPathForProperty(environment.path);
+            copyToBuffer(displayPath, environmentPathBuffer_, sizeof(environmentPathBuffer_));
+            environmentPathBufferSynced_ = environment.path;
+        }
+
+        const std::string presetPreview = environment.path.empty()
+            ? std::string("(Procedural sky)")
+            : environment.path.filename().string();
+        if (ImGui::BeginCombo("HDRI preset", presetPreview.c_str())) {
+            if (ImGui::Selectable("(Procedural sky)", environment.path.empty())) {
+                clearEnvironmentPath();
+                ImGui::EndCombo();
+                ImGui::PopID();
+                return;
+            }
+            for (const std::filesystem::path& candidate : discoveredEnvironmentPaths_) {
+                const std::string label = displayPathForProperty(candidate);
+                std::error_code eqError;
+                const bool selected = !environment.path.empty() &&
+                    (candidate == environment.path ||
+                        std::filesystem::equivalent(candidate, environment.path, eqError));
+                if (ImGui::Selectable(label.c_str(), selected)) {
+                    setEnvironmentPath(candidate);
+                    ImGui::EndCombo();
+                    ImGui::PopID();
+                    return;
+                }
+            }
+            ImGui::EndCombo();
+        }
 
         ImGui::PushItemWidth(-1.0f);
-        if (ImGui::SliderFloat("HDRI intensity", &environment.intensity, 0.0f, 16.0f, "%.3f")) {
+        const bool submittedPath = ImGui::InputTextWithHint(
+            "##HDRIPathInput",
+            "Drop or enter .exr / .hdr path...",
+            environmentPathBuffer_,
+            sizeof(environmentPathBuffer_),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::PopItemWidth();
+        if (submittedPath) {
+            const std::string entered(environmentPathBuffer_);
+            if (entered.empty()) {
+                clearEnvironmentPath();
+            } else {
+                setEnvironmentPath(std::filesystem::path(entered));
+            }
+            ImGui::PopID();
+            return;
+        }
+        if (ImGui::Button("Browse...")) {
+            chooseEnvironmentFile();
+            ImGui::PopID();
+            return;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load")) {
+            const std::string entered(environmentPathBuffer_);
+            if (entered.empty()) {
+                clearEnvironmentPath();
+            } else {
+                setEnvironmentPath(std::filesystem::path(entered));
+            }
+            ImGui::PopID();
+            return;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(environment.path.empty());
+        if (ImGui::Button("Reload")) {
+            reloadEnvironmentMap();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) {
+            clearEnvironmentPath();
+            ImGui::EndDisabled();
+            ImGui::PopID();
+            return;
+        }
+        ImGui::EndDisabled();
+
+        if (const auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>()) {
+            const auto& snap = envSubsystem->snapshot();
+            if (snap.status == render::EnvironmentLightingStatus::Loading) {
+                ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.30f, 1.0f), "Status: Loading HDRI...");
+            } else if (snap.status == render::EnvironmentLightingStatus::Degraded && !snap.error.empty()) {
+                ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "Error: %s", snap.error.c_str());
+            } else if (snap.mapAvailable) {
+                ImGui::TextDisabled("Status: Ready (%ux%u)", snap.width, snap.height);
+            } else {
+                ImGui::TextDisabled("Status: Procedural sky");
+            }
+        }
+
+        static constexpr std::array<std::pair<const char*, render::ColorSpaceDesc>, 5> kEnvironmentColorSpaces{{
+            {"Linear Rec.709 (D65)", render::kLinearRec709},
+            {"ACEScg (AP1 D60)", render::kACEScg},
+            {"sRGB (LDR)", render::ksRGB},
+            {"Linear Rec.2020 (D65)", {render::ColorPrimaries::Rec2020, render::WhitePoint::D65, render::TransferFunction::Linear}},
+            {"Linear AP0 (ACES)", {render::ColorPrimaries::ACESAP0, render::WhitePoint::ACESD60, render::TransferFunction::Linear}},
+        }};
+        int colorSpaceIndex = 0;
+        for (size_t i = 0; i < kEnvironmentColorSpaces.size(); ++i) {
+            if (environment.sourceColorSpace == kEnvironmentColorSpaces[i].second) {
+                colorSpaceIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (ImGui::BeginCombo("Color space", kEnvironmentColorSpaces[colorSpaceIndex].first)) {
+            for (size_t i = 0; i < kEnvironmentColorSpaces.size(); ++i) {
+                const bool selected = static_cast<int>(i) == colorSpaceIndex;
+                if (ImGui::Selectable(kEnvironmentColorSpaces[i].first, selected)) {
+                    environment.sourceColorSpace = kEnvironmentColorSpaces[i].second;
+                    environment.sourceColorSpaceExplicit = true;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::PushItemWidth(-1.0f);
+        const float dragSpeed = std::max(environment.intensity * 0.01f, 0.01f);
+        if (ImGui::DragFloat("HDRI intensity", &environment.intensity, dragSpeed, 0.0f, 100000.0f, "%.3f",
+                ImGuiSliderFlags_AlwaysClamp)) {
             environment.intensity = std::max(environment.intensity, 0.0f);
             changed = true;
         }
-        if (ImGui::SliderFloat("HDRI rotation", &environment.rotationDegrees, -180.0f, 180.0f, "%.1f deg")) {
+        float rotationWrapped = std::fmod(environment.rotationDegrees, 360.0f);
+        if (rotationWrapped < 0.0f) { rotationWrapped += 360.0f; }
+        if (ImGui::SliderFloat("HDRI rotation", &rotationWrapped, 0.0f, 360.0f, "%.1f deg")) {
+            environment.rotationDegrees = rotationWrapped;
             changed = true;
         }
         ImGui::PopItemWidth();
@@ -9713,16 +9851,86 @@ void EditorApplication::applySceneCamera(const scene::RenderCamera& camera)
     renderGraphStatus_ = "Applied scene camera: " + camera.name;
 }
 
-void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
+void EditorApplication::ensureDiscoveredEnvironmentPaths()
 {
-    if (path.empty()) {
-        renderGraphStatus_ = "Environment path is empty.";
-        return;
+    if (environmentPathsDiscovered_) { return; }
+    environmentPathsDiscovered_ = true;
+    const std::filesystem::path projectRoot(PROJECT_SOURCE_DIR);
+    const std::array<std::filesystem::path, 4> roots{
+        projectRoot / "build/MaterialValidation/WhiteStudio02",
+        projectRoot / "Asset/LookDev",
+        projectRoot / "Asset/ABeautifulGame",
+        projectRoot / "External/RTXCR-Assets/EnvironmentMaps",
+    };
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec)) { continue; }
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (!it->is_regular_file(ec)) { continue; }
+            const auto candidate = it->path();
+            if (!isEnvironmentFilePath(candidate)) { continue; }
+            rememberEnvironmentPath(candidate);
+            if (discoveredEnvironmentPaths_.size() >= 32) { return; }
+        }
     }
+}
 
+void EditorApplication::rememberEnvironmentPath(const std::filesystem::path& path)
+{
+    if (path.empty()) { return; }
+    std::error_code ec;
+    const auto normalized = path.is_relative()
+        ? (std::filesystem::path(PROJECT_SOURCE_DIR) / path).lexically_normal()
+        : path.lexically_normal();
+    for (const auto& existing : discoveredEnvironmentPaths_) {
+        if (existing == normalized || std::filesystem::equivalent(existing, normalized, ec)) {
+            return;
+        }
+    }
+    discoveredEnvironmentPaths_.push_back(normalized);
+}
+
+void EditorApplication::drawEnvironmentQuickControls()
+{
+    ensureDiscoveredEnvironmentPaths();
+    const render::EnvironmentSettings currentEnv = renderWorld_.environment();
+    const std::string preview = currentEnv.path.empty()
+        ? std::string("(Procedural sky)")
+        : currentEnv.path.filename().string();
+    if (ImGui::BeginCombo("HDRI Environment", preview.c_str())) {
+        if (ImGui::Selectable("(Procedural sky)", currentEnv.path.empty())) {
+            clearEnvironmentPath();
+        }
+        for (const std::filesystem::path& candidate : discoveredEnvironmentPaths_) {
+            const std::string label = displayPathForProperty(candidate);
+            std::error_code eqError;
+            const bool selected = !currentEnv.path.empty() &&
+                (candidate == currentEnv.path ||
+                    std::filesystem::equivalent(candidate, currentEnv.path, eqError));
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                setEnvironmentPath(candidate);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::Button("Browse HDRI...")) {
+        chooseEnvironmentFile();
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(currentEnv.path.empty());
+    if (ImGui::Button("Reload HDRI")) {
+        reloadEnvironmentMap();
+    }
+    ImGui::EndDisabled();
+}
+
+void EditorApplication::clearEnvironmentPath()
+{
     render::EnvironmentSettings environment = renderWorld_.environment();
-    environment.enabled = true;
-    environment.path = path;
+    environment.path.clear();
     beginEnvironmentEdit();
     renderWorld_.setEnvironment(environment);
     if (scene_.valid()) {
@@ -9731,11 +9939,77 @@ void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
             updateSceneDirtyState();
         }
     }
+    environmentPathBuffer_[0] = '\0';
+    environmentPathBufferSynced_.clear();
     environmentUserEdited_ = true;
     environmentFromSample_ = false;
     preserveSampleEnvironmentForNextSceneLoad_ = false;
     viewportPreviewNeedsRender_ = true;
-    renderGraphStatus_ = "Loaded environment: " + displayPathForProperty(path);
+    renderGraphStatus_ = "Cleared HDRI environment (procedural sky active)";
+}
+
+void EditorApplication::reloadEnvironmentMap()
+{
+    if (auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>()) {
+        envSubsystem->reloadEnvironment();
+    }
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Reloading HDRI environment from disk";
+}
+
+void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
+{
+    if (path.empty()) {
+        renderGraphStatus_ = "Environment path is empty.";
+        return;
+    }
+
+    std::filesystem::path resolvedPath = path;
+    std::error_code ec;
+    if (resolvedPath.is_relative() && !std::filesystem::is_regular_file(resolvedPath, ec)) {
+        const auto projectCandidate = std::filesystem::path(PROJECT_SOURCE_DIR) / resolvedPath;
+        if (std::filesystem::is_regular_file(projectCandidate, ec)) {
+            resolvedPath = projectCandidate;
+        }
+    }
+
+    const render::EnvironmentSettings previous = renderWorld_.environment();
+    const bool samePath = !previous.path.empty() &&
+        (previous.path == resolvedPath || std::filesystem::equivalent(previous.path, resolvedPath, ec));
+
+    render::EnvironmentSettings environment = previous;
+    environment.enabled = true;
+    environment.path = resolvedPath;
+    if (isEnvironmentFilePath(resolvedPath)) {
+        environment.sourceColorSpace = render::kLinearRec709;
+        environment.sourceColorSpaceExplicit = true;
+    }
+    beginEnvironmentEdit();
+    if (scene_.valid() && scene_.worldEnvironment().source == environment::EnvironmentSource::PhysicalAtmosphere) {
+        auto worldEnv = scene_.worldEnvironment();
+        worldEnv.source = environment::EnvironmentSource::HDRI;
+        applyWorldEnvironmentEdit(std::move(worldEnv));
+    }
+    renderWorld_.setEnvironment(environment);
+    if (scene_.valid()) {
+        if (scene_.setEnvironment(environment)) {
+            sceneNonTransformDirty_ = true;
+            updateSceneDirtyState();
+        }
+    }
+    if (samePath) {
+        if (auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>()) {
+            envSubsystem->reloadEnvironment();
+        }
+    }
+    rememberEnvironmentPath(resolvedPath);
+    copyToBuffer(displayPathForProperty(resolvedPath), environmentPathBuffer_, sizeof(environmentPathBuffer_));
+    environmentPathBufferSynced_ = resolvedPath;
+    environmentUserEdited_ = true;
+    environmentFromSample_ = false;
+    preserveSampleEnvironmentForNextSceneLoad_ = false;
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Loaded environment: " + displayPathForProperty(resolvedPath);
 }
 
 void EditorApplication::loadScene(bool fromSample)
@@ -9954,6 +10228,11 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
         } else {
             renderWorld_.setEnvironment(render::EnvironmentSettings{});
         }
+    }
+    if (!startupEnvironmentPath_.empty()) {
+        const std::filesystem::path startupHdri = std::move(startupEnvironmentPath_);
+        startupEnvironmentPath_.clear();
+        setEnvironmentPath(startupHdri);
     }
     pendingSceneLoad_ = {};
     pendingSceneResourcePreparation_ = false;
@@ -10546,13 +10825,16 @@ void EditorApplication::drawRenderGraphSettingsPanel()
             return sample.category == "Studio LookDev" && sample.graphPath == graphFilePath_;
         });
         if (ImGui::BeginCombo("Studio LookDev Scene", studio != samples.end() ? studio->name.c_str() : "Select studio scene...")) {
+            bool available = false;
             for (const auto& sample : samples) {
                 if (sample.category != "Studio LookDev") { continue; }
+                available = true;
                 if (ImGui::Selectable(sample.name.c_str(), studio != samples.end() && sample.id == studio->id)) {
                     loadBuiltInSample(sample.id.c_str());
                 }
                 if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", sample.description.c_str()); }
             }
+            if (!available) { ImGui::TextDisabled("No Studio LookDev scenes. Run BuildStudioLookDev.py and restart."); }
             ImGui::EndCombo();
         }
         const auto current = std::find_if(samples.begin(), samples.end(), [&](const auto& sample) {
@@ -10581,6 +10863,9 @@ void EditorApplication::drawRenderGraphSettingsPanel()
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Only modes remove the inactive passes. Scene, camera and display settings are retained.");
         }
+    }
+    if (!gpuDrivenScenesOnly_) {
+        drawEnvironmentQuickControls();
     }
     ImGui::Separator();
     const std::string presentationOutput = renderGraph_.presentationOutputName();

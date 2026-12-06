@@ -214,6 +214,18 @@ target_include_directories(MetallicRuntimeRender SYSTEM PRIVATE
     "${CMAKE_SOURCE_DIR}/External/VulkanMemoryAllocator/include"
 )
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/External/OpenUSD/pxr/imaging/plugin/hioOpenEXR/OpenEXR/OpenEXRCoreUnity.h")
+    target_sources(MetallicRuntimeRender PRIVATE
+        Runtime/Render/Environment/OpenEXRDecode.c
+    )
+    target_include_directories(MetallicRuntimeRender SYSTEM PRIVATE
+        "${CMAKE_SOURCE_DIR}/External/OpenUSD/pxr/imaging/plugin/hioOpenEXR/OpenEXR"
+    )
+    target_compile_definitions(MetallicRuntimeRender PRIVATE METALLIC_HAS_OPENEXR_CORE=1)
+else()
+    target_compile_definitions(MetallicRuntimeRender PRIVATE METALLIC_HAS_OPENEXR_CORE=0)
+endif()
+
 target_link_libraries(MetallicRuntimeRender PUBLIC
     MetallicDebugCore
     MetallicRuntimeTask

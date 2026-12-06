@@ -5,6 +5,7 @@
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 
 #include "imgui.h"
@@ -612,13 +613,120 @@ bool EditorApplication::runSceneSwitchSmokeTest()
         spdlog::info("[Smoke LookDev Paths] Passed live mode switches, active GPU passes, camera/unsaved scene retention and sample reload");
         return true;
     }
+    if (std::getenv("METALLIC_SMOKE_TEST_HDRI_SWAP")) {
+        const auto waitForEnv = [&](uint64_t previousRevision, bool expectMap, bool expectDegraded,
+                                    uint32_t settleFrames, const char* stepName) -> bool {
+            uint32_t settled = 0;
+            for (uint32_t frame = 0; frame < 300; ++frame) {
+                auto profileFrame = profiler_.beginFrame();
+                const render::vulkan::StreamlineFrameScope streamlineFrame;
+                if (!waitForFrameSlotBeforeInput()) { return false; }
+                pollEvents();
+                if (!renderFrame()) { return false; }
+                const auto* envSub = subsystemHost_.get<render::EnvironmentLightingSubsystem>();
+                if (!envSub) { return false; }
+                const auto& snap = envSub->snapshot();
+                if (expectDegraded) {
+                    if (snap.status == render::EnvironmentLightingStatus::Degraded && !snap.error.empty()) {
+                        spdlog::info("[Smoke HDRI Swap] {} degraded as expected: {}", stepName, snap.error);
+                        return true;
+                    }
+                    continue;
+                }
+                const bool ready = viewportPreviewValid_ &&
+                    snap.status == render::EnvironmentLightingStatus::Ready &&
+                    snap.mapAvailable == expectMap &&
+                    snap.resourceRevision > previousRevision;
+                if (ready && ++settled >= settleFrames) {
+                    spdlog::info("[Smoke HDRI Swap] {} ready rev={} {}x{} map={}", stepName,
+                        snap.resourceRevision, snap.width, snap.height, snap.mapAvailable);
+                    return true;
+                }
+            }
+            spdlog::error("[Smoke HDRI Swap] {} timed out", stepName);
+            return false;
+        };
+        const auto currentRev = [&]() -> uint64_t {
+            const auto* envSub = subsystemHost_.get<render::EnvironmentLightingSubsystem>();
+            return envSub ? envSub->snapshot().resourceRevision : 0ull;
+        };
+        const char* captureDir = std::getenv("METALLIC_SMOKE_TEST_OUTPUT_DIR");
+        const auto captureStep = [&](const char* filename) -> bool {
+            if (!captureDir || !*captureDir) { return true; }
+            std::filesystem::create_directories(captureDir);
+            return exportSmokeMainViewport(std::filesystem::path(captureDir) / filename);
+        };
+        const char* exrOverride = std::getenv("METALLIC_SMOKE_TEST_HDRI_EXR");
+        const std::filesystem::path exrPath = (exrOverride && *exrOverride)
+            ? std::filesystem::path(exrOverride)
+            : std::filesystem::path("build/MaterialValidation/WhiteStudio02/WhiteStudio02.hdr");
+
+        // Ensure initial scene & environment are ready before swapping.
+        if (!waitForEnv(0, true, false, 8, "initial")) { return false; }
+
+        // 1. Live swap to native EXR (or override path) preserving studio EV/intensity.
+        uint64_t prevRev = currentRev();
+        setEnvironmentPath(exrPath);
+        if (!waitForEnv(prevRev, true, false, 24, "swap-exr") || !captureStep("swap_01_exr.ppm")) { return false; }
+
+        // 2. Live swap to outdoor HDRI (different resolution + intensity/rotation edit).
+        prevRev = currentRev();
+        setEnvironmentPath("Asset/LookDev/OpenPbrDefault/san_giuseppe_bridge_split.hdr");
+        {
+            auto env = renderWorld_.environment();
+            env.intensity = 256.0f;
+            env.rotationDegrees = 45.0f;
+            renderWorld_.setEnvironment(env);
+        }
+        if (!waitForEnv(prevRev, true, false, 24, "swap-bridge") || !captureStep("swap_02_bridge.ppm")) { return false; }
+
+        // 3. Live swap to indoor HDRI.
+        prevRev = currentRev();
+        setEnvironmentPath("Asset/ABeautifulGame/environment.hdr");
+        {
+            auto env = renderWorld_.environment();
+            env.intensity = 512.0f;
+            env.rotationDegrees = 120.0f;
+            renderWorld_.setEnvironment(env);
+        }
+        if (!waitForEnv(prevRev, true, false, 24, "swap-abg") || !captureStep("swap_03_abg.ppm")) { return false; }
+
+        // 4. Clear back to procedural sky.
+        prevRev = currentRev();
+        clearEnvironmentPath();
+        if (!waitForEnv(prevRev, false, false, 12, "clear-procedural") || !captureStep("swap_04_procedural.ppm")) { return false; }
+
+        // 5. Restore EXR + verify explicit reload increments resourceRevision.
+        prevRev = currentRev();
+        setEnvironmentPath(exrPath);
+        if (!waitForEnv(prevRev, true, false, 8, "restore-exr")) { return false; }
+        prevRev = currentRev();
+        reloadEnvironmentMap();
+        if (!waitForEnv(prevRev, true, false, 8, "reload-exr")) { return false; }
+
+        // 6. Missing/invalid file degrades cleanly without crashing.
+        setEnvironmentPath("Asset/does_not_exist_runtime_hdri.exr");
+        if (!waitForEnv(0, false, true, 1, "missing-file")) { return false; }
+
+        spdlog::info("[Smoke HDRI Swap] Passed native EXR/HDR runtime replacement, reload, clear, and error recovery");
+        return true;
+    }
     const bool studioSwitch = std::getenv("METALLIC_SMOKE_TEST_STUDIO_SWITCH") != nullptr;
     if (std::getenv("METALLIC_SMOKE_TEST_PAINTER_SWITCH") || studioSwitch) {
         const char* label = studioSwitch ? "Studio" : "Painter";
-        const std::vector<const char*> ids = studioSwitch
-            ? std::vector<const char*>{"studio-white-overview", "studio-white-chart", "studio-white-M03_CoatedPaint-textured", "studio-white-overview"}
-            : std::vector<const char*>{"painter-M01_NeutralDielectric-uniform", "painter-M03_CoatedPaint-textured",
+        std::vector<const char*> ids;
+        if (studioSwitch) {
+            ids = {"studio-white-stage", "studio-white-overview", "studio-white-chart"};
+            const auto available = render::listBuiltInRenderSamples();
+            if (std::any_of(available.begin(), available.end(),
+                    [](const auto& sample) { return sample.id == "studio-white-M03_CoatedPaint-textured"; })) {
+                ids.push_back("studio-white-M03_CoatedPaint-textured");
+            }
+            ids.push_back("studio-white-stage");
+        } else {
+            ids = {"painter-M01_NeutralDielectric-uniform", "painter-M03_CoatedPaint-textured",
                 "painter-M08_MaskedCard-textured", "painter-H01_HDREmission-textured", "painter-M01_NeutralDielectric-uniform"};
+        }
         for (const char* id : ids) {
             // A complete studio preset must reset previously edited environment settings.
             if (studioSwitch) { environmentUserEdited_ = true; }
@@ -626,16 +734,24 @@ bool EditorApplication::runSceneSwitchSmokeTest()
             render::RenderSampleLoadResult expected;
             std::string message;
             if (!render::loadBuiltInRenderSample(id, expected, message)) { return false; }
+            const char* captureDir = std::getenv("METALLIC_SMOKE_TEST_OUTPUT_DIR");
+            const uint32_t settleFrames = (captureDir && *captureDir) ? 32u : 4u;
             bool ready = false;
-            for (uint32_t frame = 0; frame < 180; ++frame) {
+            uint32_t readyFrames = 0;
+            for (uint32_t frame = 0; frame < 240; ++frame) {
                 auto profileFrame = profiler_.beginFrame();
                 const render::vulkan::StreamlineFrameScope streamlineFrame;
                 if (!waitForFrameSlotBeforeInput()) { return false; }
                 pollEvents();
                 if (!renderFrame()) { return false; }
-                if (viewportPreviewValid_ && scene_.sourcePath() == std::filesystem::path(expected.desc.scenePath)) {
+                const auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>();
+                const bool envReady = !studioSwitch ||
+                    (envSubsystem && envSubsystem->snapshot().status == render::EnvironmentLightingStatus::Ready &&
+                        envSubsystem->snapshot().mapAvailable);
+                if (viewportPreviewValid_ && envReady &&
+                    scene_.sourcePath() == std::filesystem::path(expected.desc.scenePath)) {
                     ready = true;
-                    if (frame > 4) { break; }
+                    if (++readyFrames > settleFrames) { break; }
                 }
             }
             if (!ready || !scene_.documentWarning().empty()) {
@@ -643,7 +759,16 @@ bool EditorApplication::runSceneSwitchSmokeTest()
                 return false;
             }
             if (studioSwitch && (renderWorld_.environment().path.filename() != "WhiteStudio02.hdr" ||
-                !renderWorld_.environment().hasExplicitSourceColorSpace())) { return false; }
+                !renderWorld_.environment().hasExplicitSourceColorSpace() ||
+                renderWorld_.lighting().autoExposure.enabled ||
+                renderWorld_.environment().intensity < 100.0f)) { return false; }
+            if (captureDir && *captureDir) {
+                std::filesystem::create_directories(captureDir);
+                if (!exportSmokeMainViewport(std::filesystem::path(captureDir) / (std::string(id) + ".ppm"))) {
+                    spdlog::error("[Smoke {} Switch] Failed viewport capture for {}", label, id);
+                    return false;
+                }
+            }
             spdlog::info("[Smoke {} Switch] Rendered {} with {} materials and {} textures", label, id,
                 scene_.materials().size(), scene_.textures().size());
         }

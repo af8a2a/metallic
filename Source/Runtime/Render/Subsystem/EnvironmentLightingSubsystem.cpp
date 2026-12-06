@@ -7,6 +7,7 @@
 #include "Runtime/Render/Core/LightingKernelParameters.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
+#include "Runtime/Render/Environment/OpenEXRDecode.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 
 #define STB_IMAGE_STATIC
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <numbers>
 #include <span>
@@ -406,6 +408,14 @@ void EnvironmentLightingSubsystem::onWorldChanged(RenderWorld* world)
     requestEnvironment(world_->environment(), world_->environmentRevision());
 }
 
+void EnvironmentLightingSubsystem::reloadEnvironment()
+{
+    requestInitialized_ = false;
+    if (world_ != nullptr) {
+        requestEnvironment(world_->environment(), world_->environmentRevision());
+    }
+}
+
 void EnvironmentLightingSubsystem::requestEnvironment(
     const EnvironmentSettings& settings,
     uint64_t settingsRevision)
@@ -475,53 +485,131 @@ void EnvironmentLightingSubsystem::startDecodeJob(
     job.future = std::async(std::launch::async, [pathToDecode, generation, sourceColorSpace, explicitSourceColorSpace]() {
         DecodedEnvironment decoded;
         decoded.generation = generation;
-        int width = 0;
-        int height = 0;
-        int channels = 0;
-        const auto fileName = pathToDecode.string();
-        const bool encodedLDR = explicitSourceColorSpace && !stbi_is_hdr(fileName.c_str());
-        const bool highBitDepth = encodedLDR && stbi_is_16_bit(fileName.c_str());
-        // loadf applies an implicit gamma 2.2 to LDR. Keep that only for
-        // untagged legacy environments; tagged samples decode exactly once below.
-        void* pixels = !encodedLDR
-            ? static_cast<void*>(stbi_loadf(fileName.c_str(), &width, &height, &channels, 4))
-            : highBitDepth
-                ? static_cast<void*>(stbi_load_16(fileName.c_str(), &width, &height, &channels, 4))
-                : static_cast<void*>(stbi_load(fileName.c_str(), &width, &height, &channels, 4));
-        if (pixels == nullptr || width <= 0 || height <= 0) {
-            decoded.error = "Failed to decode environment map '" + pathToDecode.string() + "'";
-            if (const char* reason = stbi_failure_reason()) {
-                decoded.error += ": ";
-                decoded.error += reason;
-            }
-            if (pixels != nullptr) {
-                stbi_image_free(pixels);
+        constexpr uint64_t kMaxEnvironmentFileBytes = 512ull * 1024ull * 1024ull;
+        std::error_code sizeError;
+        const uint64_t fileSize = std::filesystem::file_size(pathToDecode, sizeError);
+        if (sizeError || fileSize == 0 || fileSize > kMaxEnvironmentFileBytes) {
+            decoded.error = "Failed to open environment map '" + pathToDecode.string() + "'";
+            if (sizeError) {
+                decoded.error += ": " + sizeError.message();
+            } else if (fileSize == 0) {
+                decoded.error += ": file is empty";
+            } else {
+                decoded.error += ": file exceeds 512 MiB limit";
             }
             return decoded;
         }
-        const uint64_t componentCount = static_cast<uint64_t>(width) * height * 4ull;
-        if (componentCount > std::numeric_limits<size_t>::max()) {
-            stbi_image_free(pixels);
-            decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+        std::ifstream file(pathToDecode, std::ios::binary);
+        if (!file) {
+            decoded.error = "Failed to open environment map '" + pathToDecode.string() + "'";
             return decoded;
         }
-        decoded.width = static_cast<uint32_t>(width);
-        decoded.height = static_cast<uint32_t>(height);
-        if (encodedLDR) {
-            decoded.pixels.resize(static_cast<size_t>(componentCount));
-            for (size_t index = 0; index < decoded.pixels.size(); ++index) {
-                decoded.pixels[index] = highBitDepth
-                    ? static_cast<const stbi_us*>(pixels)[index] / 65535.0f
-                    : static_cast<const stbi_uc*>(pixels)[index] / 255.0f;
+        std::vector<uint8_t> encodedBytes(static_cast<size_t>(fileSize));
+        file.read(reinterpret_cast<char*>(encodedBytes.data()), static_cast<std::streamsize>(fileSize));
+        if (!file || static_cast<uint64_t>(file.gcount()) != fileSize) {
+            decoded.error = "Failed to read environment map '" + pathToDecode.string() + "'";
+            return decoded;
+        }
+
+        const bool isOpenEXR = encodedBytes.size() >= 4 &&
+            encodedBytes[0] == 0x76u && encodedBytes[1] == 0x2fu &&
+            encodedBytes[2] == 0x31u && encodedBytes[3] == 0x01u;
+        if (isOpenEXR) {
+#if defined(METALLIC_HAS_OPENEXR_CORE) && METALLIC_HAS_OPENEXR_CORE
+            float* exrPixels = nullptr;
+            uint32_t exrWidth = 0;
+            uint32_t exrHeight = 0;
+            char exrError[512]{};
+            if (!metallicDecodeOpenEXRMemory(
+                    encodedBytes.data(),
+                    encodedBytes.size(),
+                    &exrPixels,
+                    &exrWidth,
+                    &exrHeight,
+                    exrError,
+                    sizeof(exrError)) ||
+                exrPixels == nullptr || exrWidth == 0 || exrHeight == 0) {
+                decoded.error = "Failed to decode OpenEXR environment map '" + pathToDecode.string() + "'";
+                if (exrError[0] != '\0') {
+                    decoded.error += ": ";
+                    decoded.error += exrError;
+                }
+                if (exrPixels != nullptr) { metallicFreeOpenEXRPixels(exrPixels); }
+                return decoded;
             }
+            const uint64_t componentCount = static_cast<uint64_t>(exrWidth) * exrHeight * 4ull;
+            if (componentCount > std::numeric_limits<size_t>::max()) {
+                metallicFreeOpenEXRPixels(exrPixels);
+                decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+                return decoded;
+            }
+            decoded.width = exrWidth;
+            decoded.height = exrHeight;
+            decoded.pixels.assign(exrPixels, exrPixels + static_cast<size_t>(componentCount));
+            metallicFreeOpenEXRPixels(exrPixels);
+#else
+            decoded.error = "OpenEXR environment decoding is unavailable in this build: " + pathToDecode.string();
+            return decoded;
+#endif
         } else {
-            const auto* floatPixels = static_cast<const float*>(pixels);
-            decoded.pixels.assign(floatPixels, floatPixels + static_cast<size_t>(componentCount));
+            if (encodedBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                decoded.error = "Environment map exceeds decoder size limit: " + pathToDecode.string();
+                return decoded;
+            }
+            const int byteCount = static_cast<int>(encodedBytes.size());
+            int width = 0;
+            int height = 0;
+            int channels = 0;
+            const bool encodedLDR = explicitSourceColorSpace &&
+                !stbi_is_hdr_from_memory(encodedBytes.data(), byteCount);
+            const bool highBitDepth = encodedLDR &&
+                stbi_is_16_bit_from_memory(encodedBytes.data(), byteCount);
+            // loadf applies an implicit gamma 2.2 to LDR. Keep that only for
+            // untagged legacy environments; tagged samples decode exactly once below.
+            void* pixels = !encodedLDR
+                ? static_cast<void*>(stbi_loadf_from_memory(encodedBytes.data(), byteCount, &width, &height, &channels, 4))
+                : highBitDepth
+                    ? static_cast<void*>(stbi_load_16_from_memory(encodedBytes.data(), byteCount, &width, &height, &channels, 4))
+                    : static_cast<void*>(stbi_load_from_memory(encodedBytes.data(), byteCount, &width, &height, &channels, 4));
+            if (pixels == nullptr || width <= 0 || height <= 0) {
+                decoded.error = "Failed to decode environment map '" + pathToDecode.string() + "'";
+                if (const char* reason = stbi_failure_reason()) {
+                    decoded.error += ": ";
+                    decoded.error += reason;
+                }
+                if (pixels != nullptr) {
+                    stbi_image_free(pixels);
+                }
+                return decoded;
+            }
+            const uint64_t componentCount = static_cast<uint64_t>(width) * height * 4ull;
+            if (componentCount > std::numeric_limits<size_t>::max()) {
+                stbi_image_free(pixels);
+                decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+                return decoded;
+            }
+            decoded.width = static_cast<uint32_t>(width);
+            decoded.height = static_cast<uint32_t>(height);
+            if (encodedLDR) {
+                decoded.pixels.resize(static_cast<size_t>(componentCount));
+                for (size_t index = 0; index < decoded.pixels.size(); ++index) {
+                    decoded.pixels[index] = highBitDepth
+                        ? static_cast<const stbi_us*>(pixels)[index] / 65535.0f
+                        : static_cast<const stbi_uc*>(pixels)[index] / 255.0f;
+                }
+            } else {
+                const auto* floatPixels = static_cast<const float*>(pixels);
+                decoded.pixels.assign(floatPixels, floatPixels + static_cast<size_t>(componentCount));
+            }
+            stbi_image_free(pixels);
         }
-        stbi_image_free(pixels);
         for (size_t index = 0; index < decoded.pixels.size(); index += 4) {
-            const auto rgb = color::fromSource({decoded.pixels[index], decoded.pixels[index + 1], decoded.pixels[index + 2]}, sourceColorSpace);
+            const float r = std::isfinite(decoded.pixels[index]) ? std::max(decoded.pixels[index], 0.0f) : 0.0f;
+            const float g = std::isfinite(decoded.pixels[index + 1]) ? std::max(decoded.pixels[index + 1], 0.0f) : 0.0f;
+            const float b = std::isfinite(decoded.pixels[index + 2]) ? std::max(decoded.pixels[index + 2], 0.0f) : 0.0f;
+            const auto rgb = color::fromSource({r, g, b}, sourceColorSpace);
             std::copy(rgb.begin(), rgb.end(), decoded.pixels.begin() + index);
+            decoded.pixels[index + 3] = 1.0f;
         }
         decoded.buildMipChain();
         decoded.mapAvailable = true;
