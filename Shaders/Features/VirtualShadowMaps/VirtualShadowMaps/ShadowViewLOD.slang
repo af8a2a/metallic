@@ -1,14 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-#ifndef VSM_GPU_LOD
-#define VSM_GPU_LOD 0
-#endif
-#ifndef VSM_SINGLE_SCAN_STREAM_LOD
-#define VSM_SINGLE_SCAN_STREAM_LOD 0
-#endif
-#ifndef VSM_PARALLEL_STREAM_LOD
-#define VSM_PARALLEL_STREAM_LOD 0
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_PARALLEL_STREAM_LOD
 groupshared uint gVSMLODLevelCounts[16];

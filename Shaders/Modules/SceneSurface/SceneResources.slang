@@ -14,16 +14,15 @@ using Metallic.Material;
 using Metallic.Lighting;
 
 #if SHARC_UPDATE
-public RWTexture2D<float4> sceneOutput()
-{
-    return resolveUniform(getSceneResourceParameters().output);
-}
+#define SCENE_RESOURCE_FIELD(fieldName, FieldType, fieldOffset) (getSceneResourceParameters().fieldName)
 #else
+#define SCENE_RESOURCE_FIELD(fieldName, FieldType, fieldOffset) (getSceneResourceParameterField<FieldType>(fieldOffset))
+#endif
+
 public RWTexture2D<float4> sceneOutput()
 {
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kSceneOutputOffset));
+    return resolveUniform(SCENE_RESOURCE_FIELD(output, ResourceHandle<RWTexture2D<float4>>, kSceneOutputOffset));
 }
-#endif
 
 public struct PathTracePrimitive
 {
@@ -45,18 +44,10 @@ public struct PathTraceInstance
     public float rayConeLodConstant;
 };
 
-
-#if SHARC_UPDATE
 internal ResourceHandle<ByteAddressBuffer> sceneMaterialBufferHandle()
 {
-    return getSceneResourceParameters().materials;
+    return SCENE_RESOURCE_FIELD(materials, ResourceHandle<ByteAddressBuffer>, kSceneMaterialsOffset);
 }
-#else
-internal ResourceHandle<ByteAddressBuffer> sceneMaterialBufferHandle()
-{
-    return getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneMaterialsOffset);
-}
-#endif
 
 public StructuredBuffer<SceneMaterialData> sceneMaterials()
 {
@@ -68,93 +59,51 @@ public ByteAddressBuffer sceneMaterialBuffer()
     return resolveUniform(sceneMaterialBufferHandle());
 }
 
-#if SHARC_UPDATE
 public RWTexture2D<float4> sceneHistoryCurrent()
 {
-    return resolveUniform(getSceneResourceParameters().accumulationCurrent);
+    return resolveUniform(SCENE_RESOURCE_FIELD(accumulationCurrent, ResourceHandle<RWTexture2D<float4>>, kSceneAccumulationCurrentOffset));
 }
-#else
-public RWTexture2D<float4> sceneHistoryCurrent()
-{
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kSceneAccumulationCurrentOffset));
-}
-#endif
 
-#if SHARC_UPDATE
 public RWTexture2D<float4> sceneHistoryPrevious()
 {
-    return resolveUniform(getSceneResourceParameters().accumulationPrevious);
+    return resolveUniform(SCENE_RESOURCE_FIELD(accumulationPrevious, ResourceHandle<RWTexture2D<float4>>, kSceneAccumulationPreviousOffset));
 }
-#else
-public RWTexture2D<float4> sceneHistoryPrevious()
-{
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kSceneAccumulationPreviousOffset));
-}
-#endif
 
-#if SHARC_UPDATE
 [ForceInline]
 public Texture2D<float4> sceneMaterialTexture(uint index)
 {
     return resolveNonUniform(ResourceHandle<Texture2D<float4>>(getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialTexturesOffset).load(index)));
 }
+
 [ForceInline]
 public SamplerState sceneMaterialSampler()
 {
-    return resolveUniform(getSceneResourceParameters().materialSampler);
+    return resolveUniform(SCENE_RESOURCE_FIELD(materialSampler, SamplerHandle, kSceneMaterialSamplerOffset));
 }
+
 [ForceInline]
 public StructuredBuffer<TextureSamplingMetadata> sceneTextureSamplingMetadata()
 {
     return resolveBuffer<StructuredBuffer<TextureSamplingMetadata>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneTextureSamplingMetadataOffset));
 }
+
 [ForceInline]
 public ByteAddressBuffer sceneMaterialValues()
 {
-    return resolveUniform(getSceneResourceParameters().materialValues);
+    return resolveUniform(SCENE_RESOURCE_FIELD(materialValues, ResourceHandle<ByteAddressBuffer>, kSceneMaterialValuesOffset));
 }
+
 [ForceInline]
 public Texture2D<float4> sceneEnvironmentMap()
 {
     return resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float4>>>(kSceneEnvironmentMapOffset));
 }
+
 [ForceInline]
 public Texture2D<float> sceneEnvironmentImportancePdf()
 {
     return resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneEnvironmentPdfOffset));
 }
-#else
-[ForceInline]
-public Texture2D<float4> sceneMaterialTexture(uint index)
-{
-    return resolveNonUniform(ResourceHandle<Texture2D<float4>>(getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialTexturesOffset).load(index)));
-}
-[ForceInline]
-public SamplerState sceneMaterialSampler()
-{
-    return resolveUniform(getSceneResourceParameterField<SamplerHandle>(kSceneMaterialSamplerOffset));
-}
-[ForceInline]
-public StructuredBuffer<TextureSamplingMetadata> sceneTextureSamplingMetadata()
-{
-    return resolveBuffer<StructuredBuffer<TextureSamplingMetadata>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneTextureSamplingMetadataOffset));
-}
-[ForceInline]
-public ByteAddressBuffer sceneMaterialValues()
-{
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneMaterialValuesOffset));
-}
-[ForceInline]
-public Texture2D<float4> sceneEnvironmentMap()
-{
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float4>>>(kSceneEnvironmentMapOffset));
-}
-[ForceInline]
-public Texture2D<float> sceneEnvironmentImportancePdf()
-{
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneEnvironmentPdfOffset));
-}
-#endif
 
 [ForceInline]
 public RWStructuredBuffer<uint> sceneTextureDemandMip()
@@ -168,42 +117,27 @@ public RWStructuredBuffer<uint> sceneTextureDemandHits()
     return resolveBuffer<RWStructuredBuffer<uint>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneTextureDemandHitsOffset));
 }
 
-#if SHARC_UPDATE
 public StructuredBuffer<GPUPunctualLight> sceneLights()
 {
-    return resolveBuffer<StructuredBuffer<GPUPunctualLight>>(getSceneResourceParameters().lights);
+    return resolveBuffer<StructuredBuffer<GPUPunctualLight>>(SCENE_RESOURCE_FIELD(lights, ResourceHandle<ByteAddressBuffer>, kSceneLightsOffset));
 }
+
 public Texture2D<float> sceneLightsPdf()
 {
-    return resolveUniform(getSceneResourceParameters().lightsPdf);
+    return resolveUniform(SCENE_RESOURCE_FIELD(lightsPdf, ResourceHandle<Texture2D<float>>, kSceneLightsPdfOffset));
 }
+
 public StructuredBuffer<uint4> sceneReGIRGrid()
 {
-    return resolveBuffer<StructuredBuffer<uint4>>(getSceneResourceParameters().regirGrid);
+    return resolveBuffer<StructuredBuffer<uint4>>(SCENE_RESOURCE_FIELD(regirGrid, ResourceHandle<ByteAddressBuffer>, kSceneReGIRGridOffset));
 }
-#else
-public StructuredBuffer<GPUPunctualLight> sceneLights()
-{
-    return resolveBuffer<StructuredBuffer<GPUPunctualLight>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneLightsOffset));
-}
-public Texture2D<float> sceneLightsPdf()
-{
-    return resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneLightsPdfOffset));
-}
-public StructuredBuffer<uint4> sceneReGIRGrid()
-{
-    return resolveBuffer<StructuredBuffer<uint4>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneReGIRGridOffset));
-}
-#endif
 
 public EnvironmentResourceParameters getSceneEnvironmentResources()
 {
-#if SHARC_UPDATE
-    return getSceneResourceParameters().environment;
-#else
-    return getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
-#endif
+    return SCENE_RESOURCE_FIELD(environment, EnvironmentResourceParameters, kSceneEnvironmentOffset);
 }
+
+#undef SCENE_RESOURCE_FIELD
 
 
 public static const uint kInvalidMaterialTextureIndex = 0xffffffffu;

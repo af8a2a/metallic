@@ -1,21 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_DIRECTIONAL_PROJECTION
-#define VSM_DIRECTIONAL_PROJECTION 0
-#endif
-#ifndef VSM_ADAPTIVE_RAY_COUNT
-#define VSM_ADAPTIVE_RAY_COUNT 0
-#endif
-#ifndef VSM_PROJECTION_PAGE_SHIFT
-#define VSM_PROJECTION_PAGE_SHIFT -1
-#endif
-#ifndef VSM_LOCAL_SMRT_STATE_REUSE
-#define VSM_LOCAL_SMRT_STATE_REUSE 0
-#endif
-#ifndef VSM_PROJECTION_FILTER_MODE
-#define VSM_PROJECTION_FILTER_MODE -1
-#endif
+#include "PermutationDefaults.slang"
 
 float vsmRayDepth(float depth, ShadowProjection projection, uint2 virtualTexel, float3 receiver, uint pageSize)
 {

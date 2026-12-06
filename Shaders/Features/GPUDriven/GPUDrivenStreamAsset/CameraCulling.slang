@@ -513,12 +513,8 @@ void gpuDrivenStreamAssetInstanceCullMain(
         ? (rasterPhase == 0u ? kStreamInstanceVisEarlyOccluded : 0u)
         : visibleState;
     if (!occluded) {
-        RWStructuredBuffer<uint> visibleIdsHandle =
-            resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(bindings.visibleInstanceIdsBuffer));
-        RWStructuredBuffer<uint> counterHandle =
-            resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(bindings.visibleInstanceCounterBuffer));
-        RWStructuredBuffer<uint> visibleIds = visibleIdsHandle;
-        RWStructuredBuffer<uint> counter = counterHandle;
+        let visibleIds = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(bindings.visibleInstanceIdsBuffer));
+        let counter = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(bindings.visibleInstanceCounterBuffer));
         uint outputIndex = 0u;
         InterlockedAdd(counter[0], 1u, outputIndex);
         if (outputIndex < params.sceneInstanceCount) {
@@ -533,14 +529,10 @@ void gpuDrivenStreamAssetHzbMain(
     uint3 dispatchThreadID : SV_DispatchThreadID,
     uniform GPUDrivenStreamAssetPush push)
 {
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindingsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer = paramsHandle;
-    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindingsBuffer = bindingsHandle;
-    GPUDrivenStreamAssetParams params = paramsBuffer[0];
-    GPUDrivenStreamAssetRasterBindings bindings = bindingsBuffer[0];
+    GPUDrivenStreamAssetParams params =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer))[0];
+    GPUDrivenStreamAssetRasterBindings bindings =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer))[0];
     uint mipLevel = push.activeBuildPhase;
     if (mipLevel >= bindings.hzbMipCount) {
         return;
@@ -552,15 +544,11 @@ void gpuDrivenStreamAssetHzbMain(
     }
     uint currentHzb = params.frameIndex & 1u;
     uint hzbHandleIndex = currentHzb == 0u ? bindings.hzbBuffer0 : bindings.hzbBuffer1;
-    RWStructuredBuffer<float> hzbHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<float>>(hzbHandleIndex));
-    RWStructuredBuffer<float> hzb = hzbHandle;
+    let hzb = resolveUniform(ResourceHandle<RWStructuredBuffer<float>>(hzbHandleIndex));
     uint destinationIndex = streamHzbMipOffset(bindings, mipLevel) +
         dispatchThreadID.y * mipWidth + dispatchThreadID.x;
     if (mipLevel == 0u) {
-        Texture2D<float> depthHandle =
-            resolveUniform(ResourceHandle<Texture2D<float>>(bindings.depthImage));
-        Texture2D<float> depth = depthHandle;
+        let depth = resolveUniform(ResourceHandle<Texture2D<float>>(bindings.depthImage));
         hzb[destinationIndex] = depth.Load(int3(dispatchThreadID.xy, 0));
         return;
     }

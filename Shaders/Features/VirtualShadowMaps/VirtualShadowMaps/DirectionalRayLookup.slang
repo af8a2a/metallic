@@ -1,12 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_DIRECTIONAL_PROJECTION
-#define VSM_DIRECTIONAL_PROJECTION 0
-#endif
-#ifndef VSM_PROJECTION_PAGE_SHIFT
-#define VSM_PROJECTION_PAGE_SHIFT -1
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_DIRECTIONAL_PROJECTION
 // makeProjections owns this contract: fine XY axes are dyadic, every level
@@ -181,6 +175,18 @@ struct VSMDirectionalRayCache
     bool lastPageHit;
 };
 
+[ForceInline]
+uint2 vsmDirectionalAtlasTexel(uint2 physical, uint2 virtualTexel, VSMDirectionalRayBase rayBase, ShadowPush push)
+{
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+    return vsmAtlasTexel(physical, vsmPageLocalTexel(virtualTexel, push.pageSize), push.pageSize);
+#else
+    return rayBase.powerOfTwoLayout
+        ? ((physical << rayBase.pageSizeShift) | (virtualTexel & rayBase.pageSizeMask))
+        : vsmAtlasTexelFromVirtual(physical, virtualTexel, push.pageSize);
+#endif
+}
+
 ShadowLookup vsmSampleDirectionalAtlasPage(
     uint2 physical, uint level, float3 projected, uint2 virtualTexel,
     VSMDirectionalRayBase rayBase, VSMAtlas atlas, ShadowPush push)
@@ -190,17 +196,7 @@ ShadowLookup vsmSampleDirectionalAtlasPage(
     result.level = level;
     result.projected = projected;
     result.virtualTexel = virtualTexel;
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-    uint2 atlasTexel = vsmAtlasTexel(physical, vsmPageLocalTexel(virtualTexel, push.pageSize), push.pageSize);
-#else
-    uint2 atlasTexel;
-    if (rayBase.powerOfTwoLayout) {
-        atlasTexel = (physical << rayBase.pageSizeShift) | (virtualTexel & rayBase.pageSizeMask);
-    } else {
-        atlasTexel = vsmAtlasTexelFromVirtual(physical, virtualTexel, push.pageSize);
-    }
-#endif
-    result.storedDepth = vsmAtlasLoad(atlas, atlasTexel, push);
+    result.storedDepth = vsmAtlasLoad(atlas, vsmDirectionalAtlasTexel(physical, virtualTexel, rayBase, push), push);
     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
     result.valid = true;
     return result;
@@ -311,22 +307,9 @@ ShadowLookup vsmDirectionalRayLookupSlow(
         return result;
     }
     uint2 coarsePhysicalCoord = vsmPhysicalPageCoord(coarseEntry.x, push.physicalPagesX);
-    result.virtualTexel = vsmVirtualTexel(result.projected, coarse, push.pageSize);
+    uint2 coarseTexel = vsmVirtualTexel(result.projected, coarse, push.pageSize);
     ++counts.y;
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-    uint2 finalAtlasTexel = vsmAtlasTexel(coarsePhysicalCoord, vsmPageLocalTexel(result.virtualTexel, push.pageSize), push.pageSize);
-#else
-    uint2 finalAtlasTexel;
-    if (rayBase.powerOfTwoLayout) {
-        finalAtlasTexel = (coarsePhysicalCoord << rayBase.pageSizeShift) | (result.virtualTexel & rayBase.pageSizeMask);
-    } else {
-        finalAtlasTexel = vsmAtlasTexelFromVirtual(coarsePhysicalCoord, result.virtualTexel, push.pageSize);
-    }
-#endif
-    result.storedDepth = vsmAtlasLoad(atlas, finalAtlasTexel, push);
-    vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
-    result.valid = true;
-    return result;
+    return vsmSampleDirectionalAtlasPage(coarsePhysicalCoord, push.clipmapCount, result.projected, coarseTexel, rayBase, atlas, push);
 }
 
 ShadowLookup vsmDirectionalRayLookup(float time, float3 stepOffset, VSMDirectionalRay ray, VSMDirectionalRayBase rayBase,

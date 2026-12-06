@@ -1,8 +1,6 @@
 // Shared VSM light-grid helper included by VsmMark, VsmProject, and VirtualShadowMaps.
 
-#ifndef VSM_LIGHT_GRID_PROJECTION
-#define VSM_LIGHT_GRID_PROJECTION 0
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_LIGHT_GRID_PROJECTION
 uint2 vsmGridLocalLightMask(uint2 pixel, float linearDepth, bool valid,

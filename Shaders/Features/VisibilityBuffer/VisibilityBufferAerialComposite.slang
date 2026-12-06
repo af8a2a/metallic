@@ -22,14 +22,8 @@ using Metallic.VisibilityView;
 #ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
 #define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
 #endif
-#ifndef METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-#define METALLIC_DEFERRED_LUMEN_AO_ALBEDO 0
-#endif
 #ifndef METALLIC_DEFERRED_LUMEN_SPECULAR
 #define METALLIC_DEFERRED_LUMEN_SPECULAR 0
-#endif
-#ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-#define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
 #endif
 
 #define gAerialVisibility resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<uint>>>(kSceneVisibilityOffset))
@@ -54,21 +48,7 @@ void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
             getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneShadowParametersOffset))[0].control.w != 0u) {
         float encoded = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneShadowVisibilityOffset)).Load(int3(pixel, 0));
         sceneOutput()[pixel] = float4(float3(encoded * encoded), 1.0);
-#if METALLIC_DEFERRED_LUMEN_RECEIVERS
-        let resources = getSceneResourceParameters();
-        resolveUniform(resources.positionCurrent)[pixel] = 0.0f;
-        resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
-        resolveUniform(resources.baseColorMetalness)[pixel] = 0.0f;
-#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-        resolveUniform(resources.noisyDiffuse)[pixel] = 0.0f;
-#endif
-#if METALLIC_DEFERRED_LUMEN_SPECULAR
-        resolveUniform(resources.noisySpecular)[pixel] = 0.0f;
-#endif
-#if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-        resolveUniform(resources.positionPrevious)[pixel] = 0.0f;
-#endif
-#endif
+        clearDeferredLumenReceivers(pixel);
         return;
     }
 #endif

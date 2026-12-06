@@ -1,39 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
-#endif
-#ifndef VSM_PAGE_WINDOW_RASTER
-#define VSM_PAGE_WINDOW_RASTER 0
-#endif
-#ifndef VSM_CLUSTER_PAGE_RASTER
-#define VSM_CLUSTER_PAGE_RASTER 0
-#endif
-#ifndef VSM_SHARED_PHYSICAL_POOL
-#define VSM_SHARED_PHYSICAL_POOL 0
-#endif
-#ifndef VSM_BATCHED_BUILD_RASTER
-#define VSM_BATCHED_BUILD_RASTER 0
-#endif
-#ifndef VSM_CLUSTER_HYBRID_RASTER
-#define VSM_CLUSTER_HYBRID_RASTER 0
-#endif
-#ifndef VSM_PACKED_COARSE_RASTER
-#define VSM_PACKED_COARSE_RASTER 0
-#endif
-#ifndef VSM_COARSE_INTERIOR_CLIP
-#define VSM_COARSE_INTERIOR_CLIP 1
-#endif
-#ifndef VSM_COARSE_TICKET_LOD
-#define VSM_COARSE_TICKET_LOD 0
-#endif
-#ifndef VSM_FINE_TICKET_LOD
-#define VSM_FINE_TICKET_LOD 0
-#endif
-#ifndef VSM_PACKED_HARDWARE_CLIP
-#define VSM_PACKED_HARDWARE_CLIP 0
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_SHARED_PHYSICAL_POOL
 struct ShadowAtlasPrimitive

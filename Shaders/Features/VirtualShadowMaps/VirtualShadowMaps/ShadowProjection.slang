@@ -1,27 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
-#endif
-#ifndef VSM_OPTIMIZE_PROJECTION_STATISTICS
-#define VSM_OPTIMIZE_PROJECTION_STATISTICS 0
-#endif
-#ifndef VSM_ONE_PASS_PROJECTION
-#define VSM_ONE_PASS_PROJECTION 0
-#endif
-#ifndef VSM_LIGHT_GRID_PROJECTION
-#define VSM_LIGHT_GRID_PROJECTION 0
-#endif
-#ifndef VSM_REFINED_RECEIVER
-#define VSM_REFINED_RECEIVER 0
-#endif
-#ifndef VSM_DIRECTIONAL_PROJECTION
-#define VSM_DIRECTIONAL_PROJECTION 0
-#endif
-#ifndef VSM_PROJECTION_FILTER_MODE
-#define VSM_PROJECTION_FILTER_MODE -1
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_ONE_PASS_PROJECTION
 // Common filter settings stay in push constants. Only face-specific values

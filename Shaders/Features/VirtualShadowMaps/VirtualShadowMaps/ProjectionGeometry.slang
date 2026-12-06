@@ -1,11 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-#ifndef VSM_SHARED_PHYSICAL_POOL
-#define VSM_SHARED_PHYSICAL_POOL 0
-#endif
-#ifndef VSM_PROJECTION_PAGE_SHIFT
-#define VSM_PROJECTION_PAGE_SHIFT -1
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_SHARED_PHYSICAL_POOL
 typealias VSMAtlas = Texture2DArray<float>;

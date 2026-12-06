@@ -2,9 +2,10 @@
 implementing SceneRTXDI;
 
 import Core;
+import SceneSurface;
 using Metallic;
+using Metallic.SceneSurface;
 
-static const uint kInvalidMaterialTextureIndex = 0xffffffffu;
 static const uint kVisualizationShaded = 0u;
 static const uint kVisualizationLightId = 1u;
 static const uint kVisualizationHistory = 2u;
@@ -22,7 +23,6 @@ static const uint kBehaviorEnvironmentImportance = 1u << 7u;
 static const uint kBehaviorVisualizationShift = 8u;
 static const uint kBehaviorVisualizationMask = 3u;
 static const uint kBehaviorReGIR = 1u << 10u;
-static const float kPi = 3.14159265358979323846;
 
 struct SceneRTXDIPush
 {
@@ -117,14 +117,6 @@ float randomFloat(inout uint state)
 float luminance(float3 color)
 {
     return Metallic.WorkingColor::luminance(color);
-}
-
-float3 srgbToLinear(float3 color)
-{
-    return float3(
-        color.r <= 0.04045 ? color.r / 12.92 : pow((color.r + 0.055) / 1.055, 2.4),
-        color.g <= 0.04045 ? color.g / 12.92 : pow((color.g + 0.055) / 1.055, 2.4),
-        color.b <= 0.04045 ? color.b / 12.92 : pow((color.b + 0.055) / 1.055, 2.4));
 }
 
 float3 hashColor(uint value)

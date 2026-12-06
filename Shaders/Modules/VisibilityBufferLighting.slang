@@ -213,12 +213,30 @@ public struct RasterLightVisibility : IClusteredLightVisibility
 };
 
 [ForceInline]
-internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, inout HitInfo hit, float2 samplePixel,
-    ScenePathTracePush push, inout uint seed, int fixedMetalness, bool opaquePrimary,
-    inout DeferredLumenReceiver receiver, bool useRectLights)
+internal float3 evaluateDeferredDiffuse(
+    DeferredWeight diffuseWeight, DeferredColor baseColor, DeferredColor specularWeight,
+    float occlusion, float3 normal, ScenePathTracePush push,
+    bool replaceDiffuse, bool useEnvironmentDiffuse, inout DeferredLumenReceiver receiver)
 {
-    let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
-        propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView()), hit.t), ray.direction, false),
+    DeferredColor diffuseColor = baseColor * diffuseWeight * (DeferredColor(1.0) - specularWeight);
+    if (replaceDiffuse) {
+        receiver.diffuse = lumenReceiverDiffuse(float3(diffuseColor), occlusion);
+#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
+        receiver.diffuseAlbedo = float3(diffuseColor);
+#endif
+    }
+    return useEnvironmentDiffuse ? (environmentDiffuseIrradiance(normal, push) / kPi * float3(diffuseColor)) : float3(0.0);
+}
+
+[ForceInline]
+public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, HitInfo hit, RayCone cone,
+    float2 samplePixel, ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver, int fixedMetalness,
+    bool opaquePrimary, bool useRectLights)
+{
+    // Aerial perspective and shadow-debug overrides are applied in the dedicated
+    // VisibilityBufferAerialComposite pass so material shading variants do not
+    // inline atmospheric raymarch fallbacks.
+    let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit, cone, ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     program.program.applyEvaluatedFrame(hit);
     seed = program.program.evaluatedSeed();
@@ -280,23 +298,12 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
 #if MATERIAL_CLASS == 1
         // Dielectric: conductorFraction is 0, surfaceTransmission is 0 (opaque).
 #if METALLIC_DEFERRED_RUNTIME_PRECISION && METALLIC_WORKING_SPACE_ACESCG
-        bool useFP16Precision = kDeferredUseFP16Precision;
-        DeferredWeight diffuseWeight = deferredPrecisionRoundTrip(DeferredWeight(saturate(summary.diffuseWeight)), useFP16Precision);
+        DeferredWeight diffuseWeight = deferredPrecisionRoundTrip(DeferredWeight(saturate(summary.diffuseWeight)), kDeferredUseFP16Precision);
 #else
         DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight));
 #endif
-        DeferredColor diffuseColor = DeferredColor(summary.baseColor) * diffuseWeight *
-            (DeferredColor(1.0) - specularWeight);
-        float3 diffuse = float3(0.0);
-        if (replaceDiffuse) {
-            receiver.diffuse = lumenReceiverDiffuse(float3(diffuseColor), summary.occlusion);
-#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-            receiver.diffuseAlbedo = float3(diffuseColor);
-#endif
-        }
-        if (useEnvironmentDiffuse) {
-            diffuse = environmentDiffuseIrradiance(normal, push) / kPi * float3(diffuseColor);
-        }
+        float3 diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
+            summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
 #elif MATERIAL_CLASS == 2
         // Conductor: zero diffuse contribution.
         float3 diffuse = float3(0.0);
@@ -313,17 +320,8 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
             DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight)) *
                 (DeferredWeight(1.0) - conductorFraction) * (isOpaque ? DeferredWeight(1.0) : (DeferredWeight(1.0) - surfaceTransmission));
 #endif
-            DeferredColor diffuseColor = DeferredColor(summary.baseColor) * diffuseWeight *
-                (DeferredColor(1.0) - specularWeight);
-            if (replaceDiffuse) {
-                receiver.diffuse = lumenReceiverDiffuse(float3(diffuseColor), summary.occlusion);
-#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-                receiver.diffuseAlbedo = float3(diffuseColor);
-#endif
-            }
-            if (useEnvironmentDiffuse) {
-                diffuse = environmentDiffuseIrradiance(normal, push) / kPi * float3(diffuseColor);
-            }
+            diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
+                summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
         }
 #endif
 
@@ -373,18 +371,6 @@ internal float3 shadeSceneVisibilitySurfaceRadiance<TProgram : ISceneSurfaceMate
     return radiance;
 }
 
-[ForceInline]
-public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, HitInfo hit, float2 samplePixel,
-    ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver, int fixedMetalness,
-    bool opaquePrimary, bool useRectLights)
-{
-    // Aerial perspective and shadow-debug overrides are applied in the dedicated
-    // VisibilityBufferAerialComposite pass so material shading variants do not
-    // inline atmospheric raymarch fallbacks.
-    return shadeSceneVisibilitySurfaceRadiance(program, ray, hit, samplePixel, push, seed,
-        fixedMetalness, opaquePrimary, receiver, useRectLights);
-}
-
 
 public struct DeferredOpenPBRContext : IOpenPBRContext
 {
@@ -396,14 +382,7 @@ public struct DeferredOpenPBRContext : IOpenPBRContext
     public static const bool kEnableDispersion = false;
     public static const bool kEnableThinFilm = false;
     public static const bool kEnableSampling = false;
-    public static bool enableSheenAndCoat()
-    {
-#if METALLIC_CUSTOM_MATERIALS
-        return true;
-#else
-        return false;
-#endif
-    }
+    public static bool enableSheenAndCoat() { return kEnableSheenAndCoat; }
     public static bool enableDispersion() { return false; }
     public static bool enableTranslucency() { return !(MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3); }
     public static bool enableMetallic() { return MATERIAL_CLASS != 1; }
@@ -453,11 +432,11 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex, specializedProgram);
     if (family == 1u) {
         var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
-        return shadeSceneVisibilitySurface(program, ray, hit, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
+        return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
     }
     if (family == 2u) {
         var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
-        return shadeSceneVisibilitySurface(program, ray, hit, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
+        return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
     }
 #endif
     Material<OpenPBRMaterialProgram<DeferredOpenPBRMaterialSource>> program = {};
@@ -477,6 +456,6 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     // The GPUScene fallback has no authored receiver material. Retain its
     // sentinel before material evaluation translates the byte offset back to an ID.
     program.program.rasterSourceMaterial = hit.materialIndex;
-    return shadeSceneVisibilitySurface(program, ray, hit, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, true);
+    return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, true);
 }
 } // namespace Metallic.VisibilityLighting

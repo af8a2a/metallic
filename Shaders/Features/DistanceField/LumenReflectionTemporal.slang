@@ -47,15 +47,6 @@ float3 reflectionYCoCgToRGB(float3 ycocg)
     return float3(y + co - cg, y + cg, y - co - cg);
 }
 
-float getReflectionMaxFramesAccumulated(float roughness)
-{
-#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
-    return kReflectionTemporalMaxFrames;
-#else
-    return lerp(2.0f, kReflectionTemporalMaxFrames, saturate(roughness / 0.05f));
-#endif
-}
-
 struct ReflectionNeighborhood
 {
     float3 center, extent;

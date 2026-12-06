@@ -1,13 +1,12 @@
 #language slang 2026
 module StreamCLASAllocator;
 
+import StreamGapAllocator;
+using Metallic.GPUDriven;
+
 // Only allocatorMain phase 2 mutates the gap topology. Work is page-granular:
 // CLAS size reduction and move-address generation run independently in parallel.
-struct Gap
-{
-    uint offset, size, previous, next;
-    uint binPrevious, binNext, free, unusedNext;
-};
+typealias Gap = StreamGap;
 struct Operation
 {
     uint page, kind, count, addressOffset;
@@ -48,61 +47,30 @@ uint sizeBin(uint size) { return uint(firstbithigh(size)); }
 
 void removeFree(Parameters p, uint id)
 {
-    Gap gap = p.gaps[id];
-    uint bin = sizeBin(gap.size);
-    if (gap.binPrevious != kInvalid) p.gaps[gap.binPrevious].binNext = gap.binNext;
-    else p.state[bin] = gap.binNext;
-    if (gap.binNext != kInvalid) p.gaps[gap.binNext].binPrevious = gap.binPrevious;
-    p.gaps[id].free = 0;
+    streamGapRemoveFree(p.state, p.gaps, sizeBin(p.gaps[id].size), id);
 }
 
 void insertFree(Parameters p, uint id)
 {
-    uint bin = sizeBin(p.gaps[id].size);
-    uint head = p.state[bin];
-    p.gaps[id].binPrevious = kInvalid;
-    p.gaps[id].binNext = head;
-    p.gaps[id].free = 1;
-    if (head != kInvalid) p.gaps[head].binPrevious = id;
-    p.state[bin] = id;
+    streamGapInsertFree(p.state, p.gaps, sizeBin(p.gaps[id].size), id);
 }
 
 uint newNode(Parameters p)
 {
-    uint id = p.state[kFreeNode];
-    if (id != kInvalid) p.state[kFreeNode] = p.gaps[id].unusedNext;
-    else { id = p.state[kNextNode]; p.state[kNextNode] = id + 1u; }
-    return id;
-}
-
-void releaseNode(Parameters p, uint id)
-{
-    p.gaps[id].unusedNext = p.state[kFreeNode];
-    p.state[kFreeNode] = id;
+    return streamGapNewNode(p.state, p.gaps, kNextNode, kFreeNode);
 }
 
 void releaseAllocation(Parameters p, uint id)
 {
     uint previous = p.gaps[id].previous;
-    if (previous != kInvalid && p.gaps[previous].free != 0u)
-    {
+    if (previous != kInvalid && p.gaps[previous].free != 0u) {
         removeFree(p, previous);
-        p.gaps[previous].size += p.gaps[id].size;
-        p.gaps[previous].next = p.gaps[id].next;
-        if (p.gaps[id].next != kInvalid) p.gaps[p.gaps[id].next].previous = previous;
-        else p.state[kTail] = previous;
-        releaseNode(p, id);
-        id = previous;
+        id = streamGapMergeLeft(p.state, p.gaps, kFreeNode, kTail, id, previous);
     }
     uint next = p.gaps[id].next;
-    if (next != kInvalid && p.gaps[next].free != 0u)
-    {
+    if (next != kInvalid && p.gaps[next].free != 0u) {
         removeFree(p, next);
-        p.gaps[id].size += p.gaps[next].size;
-        p.gaps[id].next = p.gaps[next].next;
-        if (p.gaps[next].next != kInvalid) p.gaps[p.gaps[next].next].previous = id;
-        else p.state[kTail] = id;
-        releaseNode(p, next);
+        streamGapMergeRight(p.state, p.gaps, kFreeNode, kTail, id, next);
     }
     insertFree(p, id);
 }
@@ -112,14 +80,11 @@ void extendArena(Parameters p)
     uint oldUnits = p.state[kCommitted];
     if (oldUnits == p.committedUnits) return;
     uint tail = p.state[kTail];
-    if (tail != kInvalid && p.gaps[tail].free != 0u)
-    {
+    if (tail != kInvalid && p.gaps[tail].free != 0u) {
         removeFree(p, tail);
         p.gaps[tail].size += p.committedUnits - oldUnits;
         insertFree(p, tail);
-    }
-    else
-    {
+    } else {
         uint id = newNode(p);
         Gap gap = { oldUnits, p.committedUnits - oldUnits, tail, kInvalid,
                     kInvalid, kInvalid, 0u, kInvalid };
@@ -134,8 +99,7 @@ void extendArena(Parameters p)
 uint allocate(Parameters p, uint units)
 {
     uint found = kInvalid;
-    for (uint bin = sizeBin(units); bin < 32u; ++bin)
-    {
+    for (uint bin = sizeBin(units); bin < 32u; ++bin) {
         uint id = p.state[bin];
         // Only the first size class can contain undersized gaps. Higher bins
         // guarantee a fit, so no arena-sized per-cluster scan is necessary.
@@ -145,17 +109,8 @@ uint allocate(Parameters p, uint units)
     if (found == kInvalid) return found;
     Gap gap = p.gaps[found];
     removeFree(p, found);
-    if (gap.size > units)
-    {
-        uint remainder = newNode(p);
-        Gap rest = { gap.offset + units, gap.size - units, found, gap.next,
-                     kInvalid, kInvalid, 0u, kInvalid };
-        p.gaps[remainder] = rest;
-        if (gap.next != kInvalid) p.gaps[gap.next].previous = remainder;
-        else p.state[kTail] = remainder;
-        p.gaps[found].next = remainder;
-        p.gaps[found].size = units;
-        insertFree(p, remainder);
+    if (gap.size > units) {
+        insertFree(p, streamGapSplitAfterTake(p.state, p.gaps, kNextNode, kFreeNode, kTail, found, gap, units));
     }
     return found;
 }

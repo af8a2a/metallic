@@ -1,8 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-#ifndef VSM_SHARED_PHYSICAL_POOL
-#define VSM_SHARED_PHYSICAL_POOL 0
-#endif
+#include "PermutationDefaults.slang"
 
 // Implementation units preprocess independently; retain this unit's permutation defaults.
 #ifndef VSM_DIRECTIONAL_PROJECTION

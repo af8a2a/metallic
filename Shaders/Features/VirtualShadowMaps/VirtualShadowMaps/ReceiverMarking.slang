@@ -1,30 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_RECEIVER_MASK
-#define VSM_RECEIVER_MASK 0
-#endif
-#ifndef VSM_RECEIVER_COVERAGE_DIAGNOSTICS
-#define VSM_RECEIVER_COVERAGE_DIAGNOSTICS 0
-#endif
-#ifndef VSM_LOCAL_MARK
-#define VSM_LOCAL_MARK 0
-#endif
-#ifndef VSM_DIRECTIONAL_MARK
-#define VSM_DIRECTIONAL_MARK 0
-#endif
-#ifndef VSM_VIEW_MARK
-#define VSM_VIEW_MARK 0
-#endif
-#ifndef VSM_LIGHT_GRID_PROJECTION
-#define VSM_LIGHT_GRID_PROJECTION 0
-#endif
-#ifndef VSM_MARK_PAGE_SHIFT
-#define VSM_MARK_PAGE_SHIFT -1
-#endif
-#ifndef VSM_MARK_CACHE_LEVELS
-#define VSM_MARK_CACHE_LEVELS 12
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_RECEIVER_COVERAGE_DIAGNOSTICS
 // Diagnostic-only observation of the directional cached Mark domain/address.

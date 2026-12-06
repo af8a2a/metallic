@@ -1,25 +1,21 @@
 #language slang 2026
 module SceneMaterialVisualize;
+import Core;
+import Material;
 import MaterialTextureDecode;
 import AlphaCoverage;
-import Material;
 import OpenPBRMaterialParameters;
-using Metallic.Material;
-
-import Core;
+import ScenePathTypes;
+import SceneSurface;
+import StreamTextureSampling;
+import StreamRayGeometry;
 using Metallic;
-
+using Metallic.Material;
+using Metallic.SceneSurface;
+using Metallic.StreamGeometry;
 
 #define gScene resolveAccelerationStructure(getResourceParameters<SceneResourceParameters>().scene)
 
-#define gOutput resolveUniform(getResourceParameters<SceneResourceParameters>().output)
-
-#define gMaterials resolveBuffer<StructuredBuffer<SceneMaterialData>>(getResourceParameters<SceneResourceParameters>().materials)
-
-#define gMaterialTextures(index) resolveNonUniform(ResourceHandle<Texture2D<float4>>(getResourceParameters<SceneResourceParameters>().materialTextures.load(index)))
-
-
-static const uint kInvalidMaterialTextureIndex = 0xffffffffu;
 static const uint kModeMaterial = 0u;
 static const uint kModeBaseColor = 1u;
 static const uint kModeNormal = 2u;
@@ -43,8 +39,6 @@ struct SceneMaterialVisualizationPush
     float bitangentFlip;
 };
 
-import ScenePathTypes;
-
 float3 packNrdNormalRoughnessForDisplay(float3 normal, float roughness)
 {
     float3 n = safeNormalize(normal, float3(0.0, 1.0, 0.0));
@@ -61,116 +55,84 @@ float3 packNrdNormalRoughnessForDisplay(float3 normal, float roughness)
     return saturate(packed);
 }
 
-float3 srgbToLinear(float3 color)
-{
-    return float3(
-        color.r <= 0.04045 ? color.r / 12.92 : pow((color.r + 0.055) / 1.055, 2.4),
-        color.g <= 0.04045 ? color.g / 12.92 : pow((color.g + 0.055) / 1.055, 2.4),
-        color.b <= 0.04045 ? color.b / 12.92 : pow((color.b + 0.055) / 1.055, 2.4));
-}
-
-bool hasMaterialTexture(MaterialTextureInfo textureInfo, SceneMaterialVisualizationPush push)
+bool hasMaterialTexture(MaterialTextureInfo textureInfo, uint materialTextureCount)
 {
     return textureInfo.textureIndex != kInvalidMaterialTextureIndex &&
-        textureInfo.textureIndex < push.materialTextureCount;
-}
-
-import StreamTextureSampling;
-
-StructuredBuffer<TextureSamplingMetadata> sceneStreamTextureMetadata()
-{
-    return resolveBuffer<StructuredBuffer<TextureSamplingMetadata>>(getResourceParameterField<SceneResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneTextureSamplingMetadataOffset));
-}
-RWStructuredBuffer<uint> sceneStreamTextureDemandMip()
-{
-    return resolveBuffer<RWStructuredBuffer<uint>>(getResourceParameterField<SceneResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneTextureDemandMipOffset));
-}
-RWStructuredBuffer<uint> sceneStreamTextureDemandHits()
-{
-    return resolveBuffer<RWStructuredBuffer<uint>>(getResourceParameterField<SceneResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneTextureDemandHitsOffset));
+        textureInfo.textureIndex < materialTextureCount;
 }
 
 float4 loadMaterialTexture(
     MaterialTextureInfo textureInfo,
     float2 uv,
     float4 fallback,
-    SceneMaterialVisualizationPush push)
+    uint materialTextureCount)
 {
-    if (!hasMaterialTexture(textureInfo, push)) {
+    if (!hasMaterialTexture(textureInfo, materialTextureCount)) {
         return fallback;
     }
 
-    uint width = 1u;
-    uint height = 1u;
+    uint width = 1u, height = 1u, mipCount = 0u;
     uint textureIndex = textureInfo.textureIndex;
-    requestStreamTextureMip0(sceneStreamTextureMetadata(), sceneStreamTextureDemandMip(), sceneStreamTextureDemandHits(), textureIndex);
-    uint mip = uint(ceil(streamTextureSamplingFloor(sceneStreamTextureMetadata(), textureIndex)));
-    uint mipCount;
-    gMaterialTextures(textureIndex).GetDimensions(mip, width, height, mipCount);
+    requestStreamTextureMip0(sceneTextureSamplingMetadata(), sceneTextureDemandMip(), sceneTextureDemandHits(), textureIndex);
+    uint mip = uint(ceil(streamTextureSamplingFloor(sceneTextureSamplingMetadata(), textureIndex)));
+    sceneMaterialTexture(textureIndex).GetDimensions(mip, width, height, mipCount);
     if (width == 0u || height == 0u) {
         return fallback;
     }
 
     float2 wrappedUv = frac(transformMaterialUv(textureInfo, uv));
     uint2 texel = min(uint2(wrappedUv * float2(width, height)), uint2(width - 1u, height - 1u));
-    return decodeMaterialTextureSample(gMaterialTextures(textureIndex).Load(int3(texel, mip)), textureInfo.transform0.w);
+    return decodeMaterialTextureSample(sceneMaterialTexture(textureIndex).Load(int3(texel, mip)), textureInfo.transform0.w);
 }
 
-
-
-bool alphaMaskAcceptsHit(HitInfo hit, SceneMaterialVisualizationPush push)
+bool alphaMaskAcceptsCandidate(uint instanceIndex, uint clusterId, uint primitiveIndex, float2 bary, uint materialTextureCount)
 {
-    OpenPBRMaterialParameters material = sceneOpenPBRParameters(gMaterials[hit.materialIndex]);
+    uint materialIndex;
+    if (!streamRayMaterialIndex(instanceIndex, materialIndex)) {
+        return false;
+    }
+    OpenPBRMaterialParameters material = loadSceneOpenPBRMaterial(materialIndex);
     bool blend = abs(material.textureParams.w - 2.0) < 0.25;
     if (!blend && abs(material.textureParams.w - 1.0) > 0.25) {
         return true;
     }
 
     CoverageContext context;
-    context.uv = hit.texcoord;
-    context.baseAlpha = material.baseColor.a; context.cutoff = material.params.z; context.alphaMode = material.textureParams.w;
+    context.uv = streamRayTexcoord(clusterId, primitiveIndex, bary);
+    context.baseAlpha = material.baseColor.a;
+    context.cutoff = material.params.z;
+    context.alphaMode = material.textureParams.w;
     CoverageProgram program;
     // Initialize the resource before branching: a buffer-valued phi with an
     // undefined legacy arm requires VariablePointersStorageBuffer in SPIR-V.
-    program.inputs = resolveUniform(getResourceParameters<SceneResourceParameters>().materialValues);
+    program.inputs = sceneMaterialValues();
     bool custom = material.attenuationColor.w > 0.5;
-    bool needsAlpha = true;
-    if (custom) {
-        needsAlpha = program.usesBaseAlpha(coverageInstanceRef(hit.materialIndex));
+    bool needsAlpha = !custom || program.usesBaseAlpha(coverageInstanceRef(materialIndex));
+    if (needsAlpha && hasMaterialTexture(material.baseColorTexture, materialTextureCount)) {
+        uint texIndex = material.baseColorTexture.textureIndex;
+        requestStreamTextureMip0(sceneTextureSamplingMetadata(), sceneTextureDemandMip(), sceneTextureDemandHits(), texIndex);
+        uint mip = uint(ceil(streamTextureSamplingFloor(sceneTextureSamplingMetadata(), texIndex)));
+        context.baseAlpha *= sampleAlphaCoverage(sceneMaterialTexture(texIndex), transformMaterialUv(material.baseColorTexture, context.uv), mip);
     }
-    if (needsAlpha) {
-        if (hasMaterialTexture(material.baseColorTexture, push)) {
-            requestStreamTextureMip0(sceneStreamTextureMetadata(), sceneStreamTextureDemandMip(), sceneStreamTextureDemandHits(), material.baseColorTexture.textureIndex);
-            context.baseAlpha *= sampleAlphaCoverage(gMaterialTextures(material.baseColorTexture.textureIndex), transformMaterialUv(material.baseColorTexture, context.uv), uint(ceil(streamTextureSamplingFloor(sceneStreamTextureMetadata(), material.baseColorTexture.textureIndex))));
-        }
-    }
-    if (custom) { return program.evaluateCoverage(context, coverageInstanceRef(hit.materialIndex)).accepted; }
-    return coverageFromOpacity(context, context.baseAlpha).accepted;
+    return custom
+        ? program.evaluateCoverage(context, coverageInstanceRef(materialIndex)).accepted
+        : coverageFromOpacity(context, context.baseAlpha).accepted;
 }
-
-float3 transformObjectNormalToWorld(float3 normal, float3x4 worldToObject)
-{
-    return mul(normal, worldToObject).xyz;
-}
-
-import StreamRayGeometry;
-using Metallic.StreamGeometry;
 
 bool traceClosest(Ray ray, ViewConstants view, SceneMaterialVisualizationPush push, out HitInfo hit)
 {
-    hit = (HitInfo)0;
+    hit = HitInfo();
     RayDesc desc;
-    desc.Origin = ray.origin; desc.Direction = ray.direction;
+    desc.Origin = ray.origin;
+    desc.Direction = ray.direction;
     desc.TMin = max(view.current.clipOrtho.x, 0.0001);
     desc.TMax = max(view.current.clipOrtho.y, desc.TMin + 0.0001);
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, desc);
     while (query.Proceed()) {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) { continue; }
-        HitInfo candidate;
-        if (streamRaySurface(query.CandidateInstanceID(), uint(query.CandidateClusterID()),
-                query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), ray,
-                query.CandidateTriangleRayT(), push.bitangentFlip, candidate) && alphaMaskAcceptsHit(candidate, push)) {
+        if (alphaMaskAcceptsCandidate(query.CandidateInstanceID(), uint(query.CandidateClusterID()),
+                query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), push.materialTextureCount)) {
             query.CommitNonOpaqueTriangleHit();
         }
     }
@@ -180,103 +142,54 @@ bool traceClosest(Ray ray, ViewConstants view, SceneMaterialVisualizationPush pu
             query.CommittedRayT(), push.bitangentFlip, hit);
 }
 
-
-float3 applyNormalMap(
-    float3 normal,
-    float3 geometryNormal,
-    float4 tangent,
-    float3 bitangent,
-    float4 normalSample,
-    float normalScale)
-{
-    normal = safeNormalize(normal, geometryNormal);
-    float3 referenceAxis = abs(normal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
-    float3 fallbackTangent = safeNormalize(cross(referenceAxis, normal), float3(1.0, 0.0, 0.0));
-    float3 tangentDirection = tangent.xyz - normal * dot(normal, tangent.xyz);
-    tangentDirection = safeNormalize(tangentDirection, fallbackTangent);
-    float tangentSign = tangent.w >= 0.0 ? 1.0 : -1.0;
-    float3 bitangentFallback = cross(normal, tangentDirection) * tangentSign;
-    float3 bitangentDirection = safeNormalize(bitangent - normal * dot(normal, bitangent), bitangentFallback);
-
-    float3 tangentNormal = float3(normalSample.xy * 2.0 - 1.0, normalSample.z * 2.0 - 1.0);
-    tangentNormal.xy *= max(normalScale, 0.0);
-    tangentNormal = safeNormalize(tangentNormal, float3(0.0, 0.0, 1.0));
-    return safeNormalize(
-        tangentDirection * tangentNormal.x +
-        bitangentDirection * tangentNormal.y +
-        normal * tangentNormal.z,
-        normal);
-}
-
 float3 visualizeHit(HitInfo hit, SceneMaterialVisualizationPush push)
 {
-    OpenPBRMaterialParameters material = sceneOpenPBRParameters(gMaterials[hit.materialIndex]);
-    float4 baseColorSample = loadMaterialTexture(
-        material.baseColorTexture,
-        hit.texcoord,
-        float4(1.0, 1.0, 1.0, 1.0),
-        push);
-    float4 metallicRoughnessSample = loadMaterialTexture(
-        material.metallicRoughnessTexture,
-        hit.texcoord,
-        float4(1.0, 1.0, 1.0, 1.0),
-        push);
-    float4 normalSample = loadMaterialTexture(
-        material.normalTexture,
-        hit.texcoord,
-        float4(0.5, 0.5, 1.0, 1.0),
-        push);
-    float4 occlusionSample = loadMaterialTexture(
-        material.occlusionTexture,
-        hit.texcoord,
-        float4(1.0, 1.0, 1.0, 1.0),
-        push);
-
-    if (push.mode == kModeBaseColor) {
+    OpenPBRMaterialParameters material = loadSceneOpenPBRMaterial(hit.materialIndex);
+    switch (push.mode) {
+    case kModeBaseColor: {
+        float4 baseColorSample = loadMaterialTexture(material.baseColorTexture, hit.texcoord, float4(1.0), push.materialTextureCount);
         return saturate(Metallic.WorkingColor::toLinearRec709(materialTextureModulate(material.baseColor.rgb, baseColorSample.rgb, material.baseColorTexture.transform0.w)));
     }
-    if (push.mode == kModeNormal) {
-        float3 normal = applyNormalMap(hit.normal, hit.geometryNormal, hit.tangent, hit.bitangent, normalSample, material.textureParams.x);
-        return saturate(normal * 0.5 + 0.5);
+    case kModeNormal: {
+        float4 normalSample = loadMaterialTexture(material.normalTexture, hit.texcoord, float4(0.5, 0.5, 1.0, 1.0), push.materialTextureCount);
+        return saturate(applyNormalMap(hit.normal, hit.geometryNormal, hit.tangent, hit.bitangent, normalSample, material.textureParams.x) * 0.5 + 0.5);
     }
-    if (push.mode == kModeGeometryNormal) {
+    case kModeGeometryNormal:
         return saturate(hit.geometryNormal * 0.5 + 0.5);
-    }
-    if (push.mode == kModeVertexNormal) {
+    case kModeVertexNormal:
         return saturate(hit.normal * 0.5 + 0.5);
-    }
-    if (push.mode == kModeNormalTexture) {
-        return saturate(normalSample.rgb);
-    }
-    if (push.mode == kModeTangent) {
+    case kModeNormalTexture:
+        return saturate(loadMaterialTexture(material.normalTexture, hit.texcoord, float4(0.5, 0.5, 1.0, 1.0), push.materialTextureCount).rgb);
+    case kModeTangent:
         return saturate(safeNormalize(hit.tangent.xyz, float3(1.0, 0.0, 0.0)) * 0.5 + 0.5);
-    }
-    if (push.mode == kModeBitangent) {
+    case kModeBitangent:
         return saturate(safeNormalize(hit.bitangent, float3(0.0, 1.0, 0.0)) * 0.5 + 0.5);
-    }
-    if (push.mode == kModeNRDNormalRoughness) {
+    case kModeNRDNormalRoughness: {
+        float4 normalSample = loadMaterialTexture(material.normalTexture, hit.texcoord, float4(0.5, 0.5, 1.0, 1.0), push.materialTextureCount);
+        float4 mrSample = loadMaterialTexture(material.metallicRoughnessTexture, hit.texcoord, float4(1.0), push.materialTextureCount);
         float3 normal = applyNormalMap(hit.normal, hit.geometryNormal, hit.tangent, hit.bitangent, normalSample, material.textureParams.x);
-        float roughness = saturate(material.params.y * metallicRoughnessSample.g);
-        return packNrdNormalRoughnessForDisplay(normal, roughness);
+        return packNrdNormalRoughnessForDisplay(normal, saturate(material.params.y * mrSample.g));
     }
-    if (push.mode == kModeNormalDeviation) {
+    case kModeNormalDeviation: {
         float normalDot = abs(dot(safeNormalize(hit.normal, hit.geometryNormal), safeNormalize(hit.geometryNormal, hit.normal)));
         float deviation = saturate(acos(clamp(normalDot, -1.0, 1.0)) / 0.7853981633974483);
         return lerp(float3(0.02, 0.14, 0.03), float3(1.0, 0.08, 0.02), deviation);
     }
-    if (push.mode == kModeRoughness) {
-        float roughness = saturate(material.params.y * metallicRoughnessSample.g);
-        return float3(roughness, roughness, roughness);
+    case kModeRoughness: {
+        float4 mrSample = loadMaterialTexture(material.metallicRoughnessTexture, hit.texcoord, float4(1.0), push.materialTextureCount);
+        return float3(saturate(material.params.y * mrSample.g));
     }
-    if (push.mode == kModeMetallic) {
-        float metallic = saturate(material.params.x * metallicRoughnessSample.b);
-        return float3(metallic, metallic, metallic);
+    case kModeMetallic: {
+        float4 mrSample = loadMaterialTexture(material.metallicRoughnessTexture, hit.texcoord, float4(1.0), push.materialTextureCount);
+        return float3(saturate(material.params.x * mrSample.b));
     }
-    if (push.mode == kModeAo) {
-        float ao = lerp(1.0, saturate(occlusionSample.r), saturate(material.textureParams.y));
-        return float3(ao, ao, ao);
+    case kModeAo: {
+        float4 aoSample = loadMaterialTexture(material.occlusionTexture, hit.texcoord, float4(1.0), push.materialTextureCount);
+        return float3(lerp(1.0, saturate(aoSample.r), saturate(material.textureParams.y)));
     }
-    return debugHashColor(hit.materialIndex + 1u);
+    default:
+        return debugHashColor(hit.materialIndex + 1u);
+    }
 }
 
 [shader("compute")]
@@ -296,10 +209,9 @@ void sceneMaterialVisualizeMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     ray.direction = rayDirectionFromPixel(pixelCenter, view);
 
     HitInfo hit;
-    float3 color = float3(0.010, 0.012, 0.016);
-    if (traceClosest(ray, view, push, hit)) {
-        color = visualizeHit(hit, push);
-    }
+    float3 color = traceClosest(ray, view, push, hit)
+        ? visualizeHit(hit, push)
+        : float3(0.010, 0.012, 0.016);
 
-    gOutput[pixel] = float4(color, 1.0);
+    sceneOutput()[pixel] = float4(color, 1.0);
 }

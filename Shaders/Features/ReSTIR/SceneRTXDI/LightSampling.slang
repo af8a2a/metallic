@@ -3,23 +3,13 @@ implementing SceneRTXDI;
 
 import Core;
 import Lighting;
+import SceneSurface;
 using Metallic;
 using Metallic.Lighting;
+using Metallic.SceneSurface;
 
 #define gEnvironmentMap resolveUniform(getResourceParameters<SceneResourceParameters>().environmentMap)
 #define gEnvironmentPdf resolveUniform(getResourceParameters<SceneResourceParameters>().environmentPdf)
-
-float loadImportanceWeight(Texture2D<float> pdfTexture, uint2 position, uint mipLevel)
-{
-    uint width = 0u;
-    uint height = 0u;
-    uint mipCount = 0u;
-    pdfTexture.GetDimensions(mipLevel, width, height, mipCount);
-    if (position.x >= width || position.y >= height) {
-        return 0.0;
-    }
-    return max(pdfTexture.Load(int3(position, mipLevel)), 0.0);
-}
 
 bool sampleImportanceMipmap(
     Texture2D<float> pdfTexture,
@@ -29,9 +19,7 @@ bool sampleImportanceMipmap(
 {
     position = uint2(0u, 0u);
     pdf = 1.0;
-    uint width = 0u;
-    uint height = 0u;
-    uint mipCount = 0u;
+    uint width = 0u, height = 0u, mipCount = 0u;
     pdfTexture.GetDimensions(0u, width, height, mipCount);
     uint2 pdfTextureSize = uint2(width, height);
     if (pdfTextureSize.x == 0u || pdfTextureSize.y == 0u || mipCount == 0u) {
@@ -39,35 +27,28 @@ bool sampleImportanceMipmap(
         return false;
     }
     if (mipCount == 1u) {
-        return loadImportanceWeight(pdfTexture, position, 0u) > 0.0;
+        return loadEnvironmentImportanceWeight(pdfTexture, position, 0u, pdfTextureSize) > 0.0;
     }
 
     for (int mipLevel = int(mipCount) - 2; mipLevel >= 0; --mipLevel) {
         position *= 2u;
+        uint mipWidth = 0u, mipHeight = 0u, unusedMipCount = 0u;
+        pdfTexture.GetDimensions(uint(mipLevel), mipWidth, mipHeight, unusedMipCount);
+        uint2 mipDims = uint2(mipWidth, mipHeight);
         float4 weights = float4(
-            loadImportanceWeight(pdfTexture, position + uint2(0u, 0u), uint(mipLevel)),
-            loadImportanceWeight(pdfTexture, position + uint2(0u, 1u), uint(mipLevel)),
-            loadImportanceWeight(pdfTexture, position + uint2(1u, 0u), uint(mipLevel)),
-            loadImportanceWeight(pdfTexture, position + uint2(1u, 1u), uint(mipLevel)));
+            loadEnvironmentImportanceWeight(pdfTexture, position + uint2(0u, 0u), uint(mipLevel), mipDims),
+            loadEnvironmentImportanceWeight(pdfTexture, position + uint2(0u, 1u), uint(mipLevel), mipDims),
+            loadEnvironmentImportanceWeight(pdfTexture, position + uint2(1u, 0u), uint(mipLevel), mipDims),
+            loadEnvironmentImportanceWeight(pdfTexture, position + uint2(1u, 1u), uint(mipLevel), mipDims));
         float weightSum = weights.x + weights.y + weights.z + weights.w;
         if (weightSum <= 0.0) {
             pdf = 0.0;
             return false;
         }
-        weights /= weightSum;
-        float randomValue = randomFloat(seed);
-        if (randomValue < weights.x) {
-            pdf *= weights.x;
-        } else if (randomValue < weights.x + weights.y) {
-            position += uint2(0u, 1u);
-            pdf *= weights.y;
-        } else if (randomValue < weights.x + weights.y + weights.z) {
-            position += uint2(1u, 0u);
-            pdf *= weights.z;
-        } else {
-            position += uint2(1u, 1u);
-            pdf *= weights.w;
-        }
+        float chosenWeight = 0.0;
+        uint child = selectEnvironmentImportanceChild(weights / weightSum, randomFloat(seed), chosenWeight);
+        position += uint2(child >> 1u, child & 1u);
+        pdf *= chosenWeight;
     }
     return pdf > 0.0 && all(position < pdfTextureSize);
 }

@@ -132,23 +132,35 @@ float quantizeMipDistanceR8(float value)
     return floor(saturate(value) * 255.0f + 0.5f) / 255.0f;
 }
 
+bool resolveMipDispatchCoord(GlobalDistanceFieldMipParams params, uint3 packedCoord,
+    out uint clipmapIndex, out int3 mipCoord)
+{
+    uint mipSize = params.coarseResolution;
+    clipmapIndex = 0u;
+    mipCoord = int3(0);
+    if (!all(packedCoord.xy < mipSize) || packedCoord.z >= mipSize * params.clipmapCount) {
+        return false;
+    }
+    clipmapIndex = packedCoord.z / mipSize;
+    if ((params.updateMask & (1u << clipmapIndex)) == 0u) {
+        return false;
+    }
+    mipCoord = int3(packedCoord.xy, int(packedCoord.z - clipmapIndex * mipSize));
+    return true;
+}
+
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void globalDistanceFieldSeedMipMain(uint3 packedCoord : SV_DispatchThreadID)
 {
     GlobalDistanceFieldMipParams params = getParameters<GlobalDistanceFieldMipParams>();
+    uint clipmapIndex;
+    int3 mipCoord;
+    if (!resolveMipDispatchCoord(params, packedCoord, clipmapIndex, mipCoord)) { return; }
     uint mipSize = params.coarseResolution;
-    if (all(packedCoord.xy < mipSize) && packedCoord.z < mipSize * params.clipmapCount) {
-        uint clipmapIndex = packedCoord.z / mipSize;
-        if ((params.updateMask & (1u << clipmapIndex)) == 0u) {
-            return;
-        }
-        int3 mipCoord = int3(packedCoord.xy, packedCoord.z % mipSize);
-        FinePageDistanceSource source = {resolveUniform(params.pageTable), resolveUniform(params.pageAtlas),
-            resolveUniform(params.sampler), params.logicalResolution, 1.0f / float(mipSize), clipmapIndex};
-        RWTexture3D<unorm float> outputMip = resolveUniform(params.outputMip);
-        outputMip[packedCoord] = quantizeMipDistanceR8(propagateMipDistance(source, mipCoord, int(mipSize) - 1));
-    }
+    FinePageDistanceSource source = {resolveUniform(params.pageTable), resolveUniform(params.pageAtlas),
+        resolveUniform(params.sampler), params.logicalResolution, 1.0f / float(mipSize), clipmapIndex};
+    resolveUniform(params.outputMip)[packedCoord] = quantizeMipDistanceR8(propagateMipDistance(source, mipCoord, int(mipSize) - 1));
 }
 
 [shader("compute")]
@@ -156,16 +168,10 @@ void globalDistanceFieldSeedMipMain(uint3 packedCoord : SV_DispatchThreadID)
 void globalDistanceFieldPropagateMipMain(uint3 packedCoord : SV_DispatchThreadID)
 {
     GlobalDistanceFieldMipParams params = getParameters<GlobalDistanceFieldMipParams>();
+    uint clipmapIndex;
+    int3 mipCoord;
+    if (!resolveMipDispatchCoord(params, packedCoord, clipmapIndex, mipCoord)) { return; }
     uint mipSize = params.coarseResolution;
-    if (all(packedCoord.xy < mipSize) && packedCoord.z < mipSize * params.clipmapCount) {
-        uint clipmapIndex = packedCoord.z / mipSize;
-        if ((params.updateMask & (1u << clipmapIndex)) == 0u) {
-            return;
-        }
-        int clipmapOffsetZ = int(clipmapIndex * mipSize);
-        int3 mipCoord = int3(packedCoord.xy, int(packedCoord.z) - clipmapOffsetZ);
-        PreviousMipDistanceSource source = {resolveUniform(params.previousMip), clipmapOffsetZ};
-        RWTexture3D<unorm float> outputMip = resolveUniform(params.outputMip);
-        outputMip[packedCoord] = quantizeMipDistanceR8(propagateMipDistance(source, mipCoord, int(mipSize) - 1));
-    }
+    PreviousMipDistanceSource source = {resolveUniform(params.previousMip), int(clipmapIndex * mipSize)};
+    resolveUniform(params.outputMip)[packedCoord] = quantizeMipDistanceR8(propagateMipDistance(source, mipCoord, int(mipSize) - 1));
 }

@@ -120,23 +120,31 @@ internal ByteAddressBuffer wavefrontROBuffer(uint fieldOffset)
     return resolveBuffer<ByteAddressBuffer>(handle);
 }
 
-public void appendWavefrontHitToQueue(uint queueFieldOffset, bool active, uint2 pixel, StreamRawHit rawHit, uint rayIndex)
+internal bool reserveWavefrontQueueSlot(RWByteAddressBuffer buffer, bool active, out uint slot)
 {
+    slot = 0u;
     uint waveCount = WaveActiveCountBits(active);
-    if (waveCount == 0u) { return; }
+    if (waveCount == 0u) { return false; }
 
-    RWByteAddressBuffer buffer = wavefrontRWBuffer(queueFieldOffset);
     uint baseIndex = 0u;
     if (WaveIsFirstLane()) {
         buffer.InterlockedAdd(12u, waveCount, baseIndex);
-        uint newTotal = baseIndex + waveCount;
-        uint groups = (newTotal + (kOpenPBRWavefrontGroupSize - 1u)) / kOpenPBRWavefrontGroupSize;
+        uint groups = (baseIndex + waveCount + (kOpenPBRWavefrontGroupSize - 1u)) / kOpenPBRWavefrontGroupSize;
         buffer.InterlockedMax(0u, groups);
     }
     baseIndex = WaveReadLaneFirst(baseIndex);
-    if (!active) { return; }
+    if (!active) { return false; }
 
-    uint slot = baseIndex + WavePrefixCountBits(active);
+    slot = baseIndex + WavePrefixCountBits(active);
+    return true;
+}
+
+public void appendWavefrontHitToQueue(uint queueFieldOffset, bool active, uint2 pixel, StreamRawHit rawHit, uint rayIndex)
+{
+    RWByteAddressBuffer buffer = wavefrontRWBuffer(queueFieldOffset);
+    uint slot;
+    if (!reserveWavefrontQueueSlot(buffer, active, slot)) { return; }
+
     uint offset = kOpenPBRWavefrontQueueHeaderBytes + slot * kOpenPBRWavefrontHitStride;
     buffer.Store4(offset, uint4(packWavefrontPixel(pixel), rawHit.instanceId, rawHit.clusterId, rawHit.primitiveId));
     buffer.Store4(offset + 16u, uint4(asuint(rawHit.barycentrics.x), asuint(rawHit.barycentrics.y), asuint(rawHit.t), rayIndex));
@@ -144,21 +152,10 @@ public void appendWavefrontHitToQueue(uint queueFieldOffset, bool active, uint2 
 
 public void appendWavefrontRayOut(bool active, uint2 pixel, Ray ray, uint flags)
 {
-    uint waveCount = WaveActiveCountBits(active);
-    if (waveCount == 0u) { return; }
-
     RWByteAddressBuffer buffer = wavefrontRWBuffer(kSceneWavefrontRayQueueOutOffset);
-    uint baseIndex = 0u;
-    if (WaveIsFirstLane()) {
-        buffer.InterlockedAdd(12u, waveCount, baseIndex);
-        uint newTotal = baseIndex + waveCount;
-        uint groups = (newTotal + (kOpenPBRWavefrontGroupSize - 1u)) / kOpenPBRWavefrontGroupSize;
-        buffer.InterlockedMax(0u, groups);
-    }
-    baseIndex = WaveReadLaneFirst(baseIndex);
-    if (!active) { return; }
+    uint slot;
+    if (!reserveWavefrontQueueSlot(buffer, active, slot)) { return; }
 
-    uint slot = baseIndex + WavePrefixCountBits(active);
     uint offset = kOpenPBRWavefrontQueueHeaderBytes + slot * kOpenPBRWavefrontRayStride;
     buffer.Store4(offset, uint4(asuint(ray.origin.x), asuint(ray.origin.y), asuint(ray.origin.z), packWavefrontPixel(pixel)));
     buffer.Store4(offset + 16u, uint4(asuint(ray.direction.x), asuint(ray.direction.y), asuint(ray.direction.z), flags));
@@ -249,6 +246,34 @@ public void storeWavefrontSpecularHitDistance(uint2 pixel, uint width, float spe
     buffer.Store(offset, asuint(specularHitDistance));
 }
 
+public WavefrontPathState beginWavefrontShadeState(bool primaryHit, uint2 pixel, uint rayFlags,
+    float3 primaryEndpointDefault, bool primarySurfaceDefault, ScenePathTracePush push,
+    out bool previousScatterDelta, out bool primarySurface, out bool captureSpecularHitDistance)
+{
+    WavefrontPathState state;
+    if (primaryHit) {
+        ViewConstants view = sceneView();
+        state.rayCone = primaryRayConeFromPixel(float2(pixel) + float2(0.5, 0.5) + view.jitter.xy, view);
+        state.radiance = float3(0.0);
+        state.throughput = float3(1.0);
+        state.seed = hash(pixel.x + pixel.y * push.width + (push.sampleFrame + 1u) * 0x9e3779b9u);
+        state.previousBsdfPdf = 0.0;
+        state.primaryEndpoint = primaryEndpointDefault;
+        state.specularHitDistance = 0.0;
+        state.flags = rayFlags;
+        state.interiorStackSlot = kWavefrontInvalidStackSlot;
+        previousScatterDelta = true;
+        primarySurface = primarySurfaceDefault;
+        captureSpecularHitDistance = false;
+    } else {
+        state = loadWavefrontPathState(pixel, push.width);
+        previousScatterDelta = wavefrontPrevDelta(rayFlags);
+        primarySurface = wavefrontPrimarySurface(rayFlags);
+        captureSpecularHitDistance = wavefrontCaptureSpecHit(rayFlags);
+    }
+    return state;
+}
+
 #if METALLIC_PT_WAVEFRONT_COMPLEX
 public OpenPBRInteriorStack loadWavefrontInteriorStack(uint slot, uint count)
 {
@@ -258,19 +283,15 @@ public OpenPBRInteriorStack loadWavefrontInteriorStack(uint slot, uint count)
     uint capacity = buffer.Load(4u);
     if (slot >= capacity) { return stack; }
     uint offset = kOpenPBRWavefrontInteriorStackHeaderBytes + slot * kOpenPBRWavefrontInteriorStackStride;
-    uint4 q0 = buffer.Load4(offset);
-    uint4 q1 = buffer.Load4(offset + 16u);
-    uint4 q2 = buffer.Load4(offset + 32u);
-    uint4 q3 = buffer.Load4(offset + 48u);
     stack.count = min(count, kOpenPBRInteriorStackCapacity);
-    stack.entries[0].materialIndex = q0.x; stack.entries[0].ior = asfloat(q0.y);
-    stack.entries[1].materialIndex = q0.z; stack.entries[1].ior = asfloat(q0.w);
-    stack.entries[2].materialIndex = q1.x; stack.entries[2].ior = asfloat(q1.y);
-    stack.entries[3].materialIndex = q1.z; stack.entries[3].ior = asfloat(q1.w);
-    stack.entries[4].materialIndex = q2.x; stack.entries[4].ior = asfloat(q2.y);
-    stack.entries[5].materialIndex = q2.z; stack.entries[5].ior = asfloat(q2.w);
-    stack.entries[6].materialIndex = q3.x; stack.entries[6].ior = asfloat(q3.y);
-    stack.entries[7].materialIndex = q3.z; stack.entries[7].ior = asfloat(q3.w);
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i) {
+        uint4 q = buffer.Load4(offset + i * 16u);
+        stack.entries[2u * i + 0u].materialIndex = q.x;
+        stack.entries[2u * i + 0u].ior = asfloat(q.y);
+        stack.entries[2u * i + 1u].materialIndex = q.z;
+        stack.entries[2u * i + 1u].ior = asfloat(q.w);
+    }
     return stack;
 }
 
@@ -287,14 +308,12 @@ public void storeWavefrontInteriorStack(inout uint slot, OpenPBRInteriorStack st
     }
     if (slot >= capacity) { return; }
     uint offset = kOpenPBRWavefrontInteriorStackHeaderBytes + slot * kOpenPBRWavefrontInteriorStackStride;
-    buffer.Store4(offset, uint4(stack.entries[0].materialIndex, asuint(stack.entries[0].ior),
-        stack.entries[1].materialIndex, asuint(stack.entries[1].ior)));
-    buffer.Store4(offset + 16u, uint4(stack.entries[2].materialIndex, asuint(stack.entries[2].ior),
-        stack.entries[3].materialIndex, asuint(stack.entries[3].ior)));
-    buffer.Store4(offset + 32u, uint4(stack.entries[4].materialIndex, asuint(stack.entries[4].ior),
-        stack.entries[5].materialIndex, asuint(stack.entries[5].ior)));
-    buffer.Store4(offset + 48u, uint4(stack.entries[6].materialIndex, asuint(stack.entries[6].ior),
-        stack.entries[7].materialIndex, asuint(stack.entries[7].ior)));
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i) {
+        buffer.Store4(offset + i * 16u, uint4(
+            stack.entries[2u * i + 0u].materialIndex, asuint(stack.entries[2u * i + 0u].ior),
+            stack.entries[2u * i + 1u].materialIndex, asuint(stack.entries[2u * i + 1u].ior)));
+    }
 }
 #endif
 

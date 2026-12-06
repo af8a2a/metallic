@@ -1,24 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
-#endif
-#ifndef VSM_DIRECTIONAL_BUILD
-#define VSM_DIRECTIONAL_BUILD 0
-#endif
-#ifndef VSM_COMPACT_BUILD
-#define VSM_COMPACT_BUILD 0
-#endif
-#ifndef VSM_INSTANCE_BUILD
-#define VSM_INSTANCE_BUILD 0
-#endif
-#ifndef VSM_DIRTY_PAGE_HIERARCHY
-#define VSM_DIRTY_PAGE_HIERARCHY 0
-#endif
-#ifndef VSM_BATCHED_BUILD_RASTER
-#define VSM_BATCHED_BUILD_RASTER 0
-#endif
+#include "PermutationDefaults.slang"
 
 
 groupshared float3 g_vsmClusterMinimum, g_vsmClusterMaximum;

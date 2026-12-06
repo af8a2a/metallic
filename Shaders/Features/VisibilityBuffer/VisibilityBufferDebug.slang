@@ -31,19 +31,6 @@ using Metallic.GPUDriven;
 using Metallic.VisibilityView;
 using Metallic.VisibilitySurface;
 
-#ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
-#define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
-#endif
-#ifndef METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-#define METALLIC_DEFERRED_LUMEN_AO_ALBEDO 0
-#endif
-#ifndef METALLIC_DEFERRED_LUMEN_SPECULAR
-#define METALLIC_DEFERRED_LUMEN_SPECULAR 0
-#endif
-#ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-#define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
-#endif
-
 #define gDebugVisibilityDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset))
 #define gDebugUpscalerMotion resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float2>>>(kSceneUpscalerMotionOffset))
 #define gDebugUpscalerDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerDepthOffset))
@@ -94,16 +81,14 @@ public struct DebugOpenPBRMaterialSource : IOpenPBRMaterialSource
 };
 
 float3 evaluateDebugProgram<TProgram : ISceneSurfaceMaterialProgram>(inout Material<TProgram> program, Ray ray, HitInfo hit,
-    float2 rayPixel, ScenePathTracePush push, ViewConstants view)
+    RayCone cone, ScenePathTracePush push)
 {
-    let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit,
-        propagateRayCone(primaryRayConeFromPixel(rayPixel, view), hit.t), ray.direction, false),
+    let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit, cone, ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
     float3 authoredNormal = hit.normal;
     program.program.applyEvaluatedFrame(hit);
-    float4 normalSample = program.program.sampledNormal();
-    SceneSurfaceSummary summary = program.program.surfaceSummary();
-    return openPbrPrimaryDebugColor(push, hit, authoredNormal, normalSample, summary, ray.direction);
+    return openPbrPrimaryDebugColor(push, hit, authoredNormal, program.program.sampledNormal(),
+        program.program.surfaceSummary(), ray.direction);
 }
 
 [shader("compute")]
@@ -141,11 +126,11 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
         uint family = sceneSurfaceMaterialFamily(hit.materialIndex, 0u);
         if (family == 1u) {
             var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
-            color = evaluateDebugProgram(program, ray, hit, rayPixel, push, view);
+            color = evaluateDebugProgram(program, ray, hit, cone, push);
             evaluatedCustom = true;
         } else if (family == 2u) {
             var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
-            color = evaluateDebugProgram(program, ray, hit, rayPixel, push, view);
+            color = evaluateDebugProgram(program, ray, hit, cone, push);
             evaluatedCustom = true;
         }
 #endif
@@ -168,25 +153,10 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
             program.program.terrainVTProjection.stepY = basis.upHalfFov * pixelScale.y;
 #endif
             program.program.rasterSourceMaterial = hit.materialIndex;
-            color = evaluateDebugProgram(program, ray, hit, rayPixel, push, view);
+            color = evaluateDebugProgram(program, ray, hit, cone, push);
         }
     }
 
-#if METALLIC_DEFERRED_LUMEN_RECEIVERS
-    let resources = getSceneResourceParameters();
-    resolveUniform(resources.positionCurrent)[pixel] = 0.0f;
-    resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
-    resolveUniform(resources.baseColorMetalness)[pixel] = 0.0f;
-#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-    resolveUniform(resources.noisyDiffuse)[pixel] = 0.0f;
-#endif
-#if METALLIC_DEFERRED_LUMEN_SPECULAR
-    resolveUniform(resources.noisySpecular)[pixel] = 0.0f;
-#endif
-#if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-    resolveUniform(resources.positionPrevious)[pixel] = 0.0f;
-#endif
-#endif
-
+    clearDeferredLumenReceivers(pixel);
     sceneOutput()[pixel] = float4(max(color, float3(0.0)), 1.0);
 }

@@ -1,14 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-#ifndef VSM_BATCHED_BUILD_RASTER
-#define VSM_BATCHED_BUILD_RASTER 0
-#endif
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
-#endif
-#ifndef VSM_CLUSTER_HYBRID_RASTER
-#define VSM_CLUSTER_HYBRID_RASTER 0
-#endif
+#include "PermutationDefaults.slang"
 
 // Packed tickets stay immutable. Hybrid HW entries carry a second word for
 static const uint kVSMMainDraw = 0u, kVSMDeferredRetest = 1u, kVSMRecoveredDraw = 2u;

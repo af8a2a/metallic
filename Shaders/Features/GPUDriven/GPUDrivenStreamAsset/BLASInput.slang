@@ -16,38 +16,19 @@ void gpuDrivenStreamAssetBuildBlasInputMain(
 {
     // The runtime dispatches BLAS/TLAS work only after cluster RT has created
     // the representation buffers and persistent GPU allocator.
-    StructuredBuffer<GPUDrivenStreamAssetParams> initialParams =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
-    GPUDrivenStreamAssetParams rtParams = initialParams[0];
+    GPUDrivenStreamAssetParams params =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer))[0];
     if (push.activeBuildPhase >= 20u) {
-        buildStreamRTRepresentations(dispatchThreadID.x, dispatchThreadID.y, push, rtParams);
+        buildStreamRTRepresentations(dispatchThreadID.x, dispatchThreadID.y, push, params);
         return;
     }
-    uint ownerCount = rtParams.rtRepresentationCount;
-    StructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeaderHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(rtParams.rtRepresentationHeaderBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetCLASPageEntry> clasPageTableHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetCLASPageEntry>>(push.clasPageTableBuffer));
-    StructuredBuffer<uint2> clasAddressHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(push.clasAddressBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetBLASHeader> blasHeaderHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetBLASHeader>>(push.blasHeaderBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetInstanceBLAS> instanceBlasHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetInstanceBLAS>>(rtParams.rtRepresentationBuffer));
-    RWStructuredBuffer<uint2> blasClusterReferenceHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint2>>(push.blasClusterReferenceBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
-
-    StructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader = activeHeaderHandle;
-    StructuredBuffer<GPUDrivenStreamAssetCLASPageEntry> clasPageTable = clasPageTableHandle;
-    StructuredBuffer<uint2> clasAddresses = clasAddressHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetBLASHeader> blasHeader = blasHeaderHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetInstanceBLAS> instanceBlas = instanceBlasHandle;
-    RWStructuredBuffer<uint2> blasClusterReferences = blasClusterReferenceHandle;
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer = paramsHandle;
-
-    GPUDrivenStreamAssetParams params = paramsBuffer[0];
+    uint ownerCount = params.rtRepresentationCount;
+    let activeHeader = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(params.rtRepresentationHeaderBuffer));
+    let clasPageTable = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetCLASPageEntry>>(push.clasPageTableBuffer));
+    let clasAddresses = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(push.clasAddressBuffer));
+    let blasHeader = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetBLASHeader>>(push.blasHeaderBuffer));
+    let instanceBlas = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetInstanceBLAS>>(params.rtRepresentationBuffer));
+    let blasClusterReferences = resolveUniform(ResourceHandle<RWStructuredBuffer<uint2>>(push.blasClusterReferenceBuffer));
     uint itemIndex = dispatchThreadID.x;
 
     uint activeCount = min(activeHeader[0].activeGroupCount, activeHeader[0].activeGroupCapacity);
@@ -78,9 +59,7 @@ void gpuDrivenStreamAssetBuildBlasInputMain(
         return;
     }
 
-    RWStructuredBuffer<uint4> cacheHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.blasHeaderBuffer));
-    RWStructuredBuffer<uint4> cache = cacheHandle;
+    let cache = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.blasHeaderBuffer));
     if (push.activeBuildPhase == 4u || push.activeBuildPhase == 11u) {
         if (push.activeBuildPhase == 11u && itemIndex < ownerCount) {
             GPUDrivenStreamAssetInstanceBLAS info = instanceBlas[itemIndex];
@@ -187,9 +166,7 @@ void gpuDrivenStreamAssetBuildBlasInputMain(
 
     // Two-level deterministic exclusive scan. Scratch uint4s follow the cut
     // cache in the header buffer; no physical ranges survive a changed cut.
-    RWStructuredBuffer<uint4> scanHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.blasHeaderBuffer));
-    RWStructuredBuffer<uint4> scan = scanHandle;
+    let scan = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.blasHeaderBuffer));
     uint scratchBase = kStreamBLASHeaderWords / 4u + params.rtRepresentationGroupCapacity;
     if (push.activeBuildPhase == 6u) {
         uint lane = itemIndex & 63u;

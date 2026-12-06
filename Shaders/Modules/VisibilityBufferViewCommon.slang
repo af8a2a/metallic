@@ -10,9 +10,41 @@ using Metallic.ScenePath;
 #ifndef METALLIC_DEFERRED_FAST_PATH
 #define METALLIC_DEFERRED_FAST_PATH 0
 #endif
+#ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
+#define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_AO_ALBEDO
+#define METALLIC_DEFERRED_LUMEN_AO_ALBEDO 0
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_SPECULAR
+#define METALLIC_DEFERRED_LUMEN_SPECULAR 0
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
+#define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
+#endif
 
 namespace Metallic.VisibilityView
 {
+
+[ForceInline]
+public void clearDeferredLumenReceivers(uint2 pixel)
+{
+#if METALLIC_DEFERRED_LUMEN_RECEIVERS
+    let resources = getSceneResourceParameters();
+    resolveUniform(resources.positionCurrent)[pixel] = 0.0f;
+    resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
+    resolveUniform(resources.baseColorMetalness)[pixel] = 0.0f;
+#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
+    resolveUniform(resources.noisyDiffuse)[pixel] = 0.0f;
+#endif
+#if METALLIC_DEFERRED_LUMEN_SPECULAR
+    resolveUniform(resources.noisySpecular)[pixel] = 0.0f;
+#endif
+#if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
+    resolveUniform(resources.positionPrevious)[pixel] = 0.0f;
+#endif
+#endif
+}
 
 public struct CameraRayBasis
 {

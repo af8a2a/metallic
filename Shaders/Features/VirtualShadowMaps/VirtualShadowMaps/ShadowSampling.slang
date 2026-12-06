@@ -1,9 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_DIRECTIONAL_PROJECTION
-#define VSM_DIRECTIONAL_PROJECTION 0
-#endif
+#include "PermutationDefaults.slang"
 
 uint vsmSampleHash(uint value)
 {

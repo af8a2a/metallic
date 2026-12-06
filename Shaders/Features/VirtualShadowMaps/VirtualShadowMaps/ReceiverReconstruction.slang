@@ -1,9 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_REFINED_RECEIVER
-#define VSM_REFINED_RECEIVER 0
-#endif
+#include "PermutationDefaults.slang"
 
 struct VSMReceiverBasis
 {

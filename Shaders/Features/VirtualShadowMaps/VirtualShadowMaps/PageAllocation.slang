@@ -1,21 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
-#endif
-#ifndef VSM_RECEIVER_MASK
-#define VSM_RECEIVER_MASK 0
-#endif
-#ifndef VSM_CLUSTER_PAGE_BITSET
-#define VSM_CLUSTER_PAGE_BITSET 0
-#endif
-#ifndef VSM_SHARED_PHYSICAL_POOL
-#define VSM_SHARED_PHYSICAL_POOL 0
-#endif
-#ifndef VSM_COMPACT_SHADOW_VIEWS
-#define VSM_COMPACT_SHADOW_VIEWS 0
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_COMPACT_SHADOW_VIEWS
 void vsmPublishFineViewBits(ShadowPush push, uint viewBits)

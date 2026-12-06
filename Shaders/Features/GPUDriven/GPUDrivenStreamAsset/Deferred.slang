@@ -96,32 +96,25 @@ void gpuDrivenStreamAssetDeferredMain(
     uint3 dispatchThreadID : SV_DispatchThreadID,
     uniform GPUDrivenStreamAssetPush push)
 {
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindingsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer = paramsHandle;
-    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindingsBuffer = rasterBindingsHandle;
-    GPUDrivenStreamAssetParams params = paramsBuffer[0];
-    GPUDrivenStreamAssetRasterBindings rasterBindings = rasterBindingsBuffer[0];
+    GPUDrivenStreamAssetParams params =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer))[0];
+    GPUDrivenStreamAssetRasterBindings rasterBindings =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer))[0];
     uint width = max(rasterBindings.width, 1u);
     uint height = max(rasterBindings.height, 1u);
     if (dispatchThreadID.x >= width || dispatchThreadID.y >= height) {
         return;
     }
 
-    Texture2D<uint> visibilityHandle =
-        resolveUniform(ResourceHandle<Texture2D<uint>>(rasterBindings.visibilityImage));
-    RWStructuredBuffer<uint> outputHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(rasterBindings.deferredColorBuffer));
-    Texture2D<uint> visibility = visibilityHandle;
-    RWStructuredBuffer<uint> output = outputHandle;
+    let visibility = resolveUniform(ResourceHandle<Texture2D<uint>>(rasterBindings.visibilityImage));
+    let output = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(rasterBindings.deferredColorBuffer));
     uint outputIndex = dispatchThreadID.y * width + dispatchThreadID.x;
+    uint clearColor = packStreamColor(params.clearColor.xyz);
     uint packedVisibility = visibility.Load(int3(dispatchThreadID.xy, 0));
     uint recordIndex = 0u;
     uint triangleIndex = 0u;
     if (!unpackVisibilityId(packedVisibility, recordIndex, triangleIndex)) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
     uint visibleRecordCapacity = rasterBindings.visibleRecordCapacity != 0u
@@ -132,37 +125,26 @@ void gpuDrivenStreamAssetDeferredMain(
             visibleRecordCapacity) ||
         recordIndex < rasterBindings.visibleRecordBase ||
         recordIndex - rasterBindings.visibleRecordBase >= visibleRecordCapacity) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
 
-    StructuredBuffer<CompactStreamVisibleRecord> visibleClusterHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<CompactStreamVisibleRecord>>(rasterBindings.visibleClusterBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroupHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
-    StructuredBuffer<uint> pageHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTableHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
-    StructuredBuffer<CompactStreamVisibleRecord> visibleClusters = visibleClusterHandle;
-    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups = activeGroupHandle;
-    StructuredBuffer<uint> pageWords = pageHandle;
-    StructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable = pageTableHandle;
+    let visibleClusters = resolveUniform(ResourceHandle<StructuredBuffer<CompactStreamVisibleRecord>>(rasterBindings.visibleClusterBuffer));
+    let activeGroups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    let pageWords = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    let pageTable = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
 
     uint localRecordIndex = recordIndex - rasterBindings.visibleRecordBase;
     VisibleClusterRecord record = unpackStreamVisibleRecord(visibleClusters[localRecordIndex]);
     if (visibleClusterSource(record) != kVisibleClusterSourceStreamPage) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
-    GPUDrivenStreamAssetActiveHeader activeHeader;
-    StructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeaderHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeaders = activeHeaderHandle;
-    activeHeader = activeHeaders[0];
+    GPUDrivenStreamAssetActiveHeader activeHeader =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer))[0];
     uint activeGroupCount = min(activeHeader.activeGroupCount, activeHeader.activeGroupCapacity);
     if (record.dataIndex >= activeGroupCount) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
     GPUDrivenStreamAssetActiveGroup group = activeGroups[record.dataIndex];
@@ -170,7 +152,7 @@ void gpuDrivenStreamAssetDeferredMain(
     if (record.instanceIndex == kInvalidClusterIndex ||
         record.instanceIndex != group.gpuSceneInstanceIndex ||
         group.pageIndex >= params.scenePageCount) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
     GPUDrivenStreamAssetPageTableEntry pageEntry = pageTable[group.pageIndex];
@@ -179,7 +161,7 @@ void gpuDrivenStreamAssetDeferredMain(
         pageDeviceOffset == kInvalidStreamDeviceOffset ||
         params.pageBufferBytes < kPayloadHeaderBytes ||
         pageDeviceOffset > params.pageBufferBytes - kPayloadHeaderBytes) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
 
@@ -192,7 +174,7 @@ void gpuDrivenStreamAssetDeferredMain(
         payloadBytes > params.pageBufferBytes ||
         pageDeviceOffset > params.pageBufferBytes - payloadBytes ||
         record.clusterIndex >= clusterCount) {
-        output[outputIndex] = packStreamColor(params.clearColor.xyz);
+        output[outputIndex] = clearColor;
         return;
     }
 

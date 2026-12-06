@@ -158,33 +158,14 @@ void gpuDrivenStreamAssetTraversalMain(uint3 dispatchThreadID : SV_DispatchThrea
     uint rowBase = dispatchThreadID.y * (65535u * 64u);
     if (dispatchThreadID.x > 0xffffffffu - rowBase) { return; }
     uint threadIndex = dispatchThreadID.x + rowBase;
-    StructuredBuffer<GPUDrivenStreamAssetInstance> instanceHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetInstance>>(push.instanceBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitiveHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPrimitive>>(push.primitiveBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetLODLevel> lodLevelHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetLODLevel>>(push.lodLevelBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetGroup> groupHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetGroup>>(push.groupBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetNode> nodeHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetNode>>(push.nodeBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTableHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
-    RWStructuredBuffer<uint> requestHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.requestBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
-
-    StructuredBuffer<GPUDrivenStreamAssetInstance> instances = instanceHandle;
-    StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitives = primitiveHandle;
-    StructuredBuffer<GPUDrivenStreamAssetLODLevel> lodLevels = lodLevelHandle;
-    StructuredBuffer<GPUDrivenStreamAssetGroup> groups = groupHandle;
-    StructuredBuffer<GPUDrivenStreamAssetNode> nodes = nodeHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable = pageTableHandle;
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer = paramsHandle;
-    RWStructuredBuffer<uint> requests = requestHandle;
-
-    GPUDrivenStreamAssetParams params = paramsBuffer[0];
+    let instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetInstance>>(push.instanceBuffer));
+    let primitives = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPrimitive>>(push.primitiveBuffer));
+    let groups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetGroup>>(push.groupBuffer));
+    let nodes = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetNode>>(push.nodeBuffer));
+    let pageTable = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
+    let requests = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.requestBuffer));
+    GPUDrivenStreamAssetParams params =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer))[0];
     if (push.traversalPhase == kTraversalPhaseClearPriority) {
         uint table = requests[kStreamRequestPriorityTableOffsetWord];
         if (table != 0u && threadIndex < params.scenePageCount) { requests[table + threadIndex] = 0u; }
@@ -206,9 +187,7 @@ void gpuDrivenStreamAssetTraversalMain(uint3 dispatchThreadID : SV_DispatchThrea
         if (residentPageIndex >= push.activeBuildPhase || !streamGpuUnloadRequestsEnabled(params)) {
             return;
         }
-        StructuredBuffer<uint> residentPageHandle =
-            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.residentPageBuffer));
-        StructuredBuffer<uint> residentPages = residentPageHandle;
+        let residentPages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.residentPageBuffer));
         uint pageIndex = residentPages[residentPageIndex];
         if (pageIndex >= params.scenePageCount) {
             reportInvalidTraversal(requests, params);
@@ -260,8 +239,7 @@ void gpuDrivenStreamAssetTraversalMain(uint3 dispatchThreadID : SV_DispatchThrea
         return;
     }
     if (instance.primitiveIndex >= params.scenePrimitiveCount) {
-        InterlockedAdd(requests[kStreamRequestInvalidPageCounterWord], 1u);
-        InterlockedMax(requests[kStreamRequestLastInvalidPageFrameWord], params.frameIndex);
+        reportInvalidTraversal(requests, params);
         return;
     }
 
@@ -270,11 +248,9 @@ void gpuDrivenStreamAssetTraversalMain(uint3 dispatchThreadID : SV_DispatchThrea
         localGroupIndex >= primitive.groupCount ||
         primitive.groupOffset >= params.sceneGroupCount ||
         primitive.groupCount > params.sceneGroupCount - primitive.groupOffset) {
-        if (localGroupIndex >= primitive.groupCount) {
-            return;
+        if (localGroupIndex < primitive.groupCount) {
+            reportInvalidTraversal(requests, params);
         }
-        InterlockedAdd(requests[kStreamRequestInvalidPageCounterWord], 1u);
-        InterlockedMax(requests[kStreamRequestLastInvalidPageFrameWord], params.frameIndex);
         return;
     }
 
@@ -282,8 +258,7 @@ void gpuDrivenStreamAssetTraversalMain(uint3 dispatchThreadID : SV_DispatchThrea
     GPUDrivenStreamAssetGroup group = groups[groupIndex];
     if (group.primitiveIndex != instance.primitiveIndex ||
         group.pageIndex >= params.scenePageCount) {
-        InterlockedAdd(requests[kStreamRequestInvalidPageCounterWord], 1u);
-        InterlockedMax(requests[kStreamRequestLastInvalidPageFrameWord], params.frameIndex);
+        reportInvalidTraversal(requests, params);
         return;
     }
     if (!groupNeedsTraversal(params, instance, primitive, group)) {

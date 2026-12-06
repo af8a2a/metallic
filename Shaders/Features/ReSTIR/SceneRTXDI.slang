@@ -13,9 +13,11 @@ __include "SceneRTXDI/Reservoir.slang";
 import Core;
 import Lighting;
 import ScenePathTypes;
+import SceneSurface;
 import NRDEncoding;
 using Metallic;
 using Metallic.Lighting;
+using Metallic.SceneSurface;
 using Metallic.Interop.NRDEncoding;
 
 #define gOutput resolveUniform(getResourceParameters<SceneResourceParameters>().output)

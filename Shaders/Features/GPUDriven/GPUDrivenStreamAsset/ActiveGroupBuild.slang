@@ -8,6 +8,18 @@ import GPUDriven;
 using Metallic.GPUDriven;
 
 // Active-group lifecycle and phase dispatch.
+void publishActiveDrawIndirect(RWStructuredBuffer<GPUDrivenStreamAssetDrawIndirect> drawIndirect, uint groupCountX)
+{
+    GPUDrivenStreamAssetDrawIndirect draw = { groupCountX, 1u, 1u };
+    drawIndirect[0] = draw;
+    // Separate tessellation arguments: eight 16-triangle tasks per
+    // cluster instead of two ordinary 64-triangle mesh workgroups.
+    uint tessGroups = (groupCountX / kMeshletTriangleChunkCount) * 8u;
+    draw.groupCountX = min(tessGroups, 65535u);
+    draw.groupCountY = max(1u, (tessGroups + 65534u) / 65535u);
+    drawIndirect[1] = draw;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThreadID, uniform GPUDrivenStreamAssetPush push)
@@ -17,58 +29,24 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
     // flattened index. Those lanes must not clear or build the first entries.
     if (dispatchThreadID.x > 0xffffffffu - rowBase) { return; }
     uint threadIndex = dispatchThreadID.x + rowBase;
-    StructuredBuffer<uint> pageHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroupHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeaderHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetInstance> instanceHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetInstance>>(push.instanceBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitiveHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPrimitive>>(push.primitiveBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetLODLevel> lodLevelHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetLODLevel>>(push.lodLevelBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetGroup> groupHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetGroup>>(push.groupBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetNode> nodeHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetNode>>(push.nodeBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetDrawIndirect> drawIndirectHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetDrawIndirect>>(push.drawIndirectBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetTraversalHeader> traversalHeaderHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetTraversalHeader>>(push.traversalHeaderBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem> traversalWorkHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem>>(push.traversalWorkBuffer));
-    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTableHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
-    RWStructuredBuffer<uint> requestHandle =
-        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.requestBuffer));
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsHandle =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
-
-    StructuredBuffer<uint> pageWords = pageHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups = activeGroupHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader = activeHeaderHandle;
-    StructuredBuffer<GPUDrivenStreamAssetInstance> instances = instanceHandle;
-    StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitives = primitiveHandle;
-    StructuredBuffer<GPUDrivenStreamAssetLODLevel> lodLevels = lodLevelHandle;
-    StructuredBuffer<GPUDrivenStreamAssetGroup> groups = groupHandle;
-    StructuredBuffer<GPUDrivenStreamAssetNode> nodes = nodeHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetDrawIndirect> drawIndirect = drawIndirectHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetTraversalHeader> traversalHeader = traversalHeaderHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem> traversalWork = traversalWorkHandle;
-    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable = pageTableHandle;
-    RWStructuredBuffer<uint> requests = requestHandle;
-    StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer = paramsHandle;
+    let pageWords = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    let activeGroups = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    let activeHeader = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer));
+    let instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetInstance>>(push.instanceBuffer));
+    let primitives = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPrimitive>>(push.primitiveBuffer));
+    let groups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetGroup>>(push.groupBuffer));
+    let nodes = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetNode>>(push.nodeBuffer));
+    let drawIndirect = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetDrawIndirect>>(push.drawIndirectBuffer));
+    let traversalHeader = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetTraversalHeader>>(push.traversalHeaderBuffer));
+    let traversalWork = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem>>(push.traversalWorkBuffer));
+    let pageTable = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
+    let requests = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.requestBuffer));
+    let paramsBuffer = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
 
     GPUDrivenStreamAssetParams params = paramsBuffer[0];
     if (push.activeBuildPhase >= kActiveBuildPhaseFrontier && push.activeBuildPhase <= kActiveBuildPhaseInitializeLODState) {
-        StructuredBuffer<uint> topologyHandle =
-            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(params.lodTopologyBuffer));
-        RWStructuredBuffer<uint> stateHandle =
-            resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.lodStateBuffer));
-        StructuredBuffer<uint> topology = topologyHandle;
-        RWStructuredBuffer<uint> state = stateHandle;
+        let topology = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(params.lodTopologyBuffer));
+        let state = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.lodStateBuffer));
         if (push.activeBuildPhase == kActiveBuildPhaseInitializeLODState) {
             uint wordCount, stride;
             state.GetDimensions(wordCount, stride);
@@ -80,17 +58,8 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
                 // mutates activeHeader, so publish drawIndirect directly without a Finalize dispatch.
                 GPUDrivenStreamAssetActiveHeader header = activeHeader[0];
                 uint activeCount = min(header.activeGroupCount, header.activeGroupCapacity);
-                GPUDrivenStreamAssetDrawIndirect draw;
-                draw.groupCountX = min(
-                    activeCount * header.maxActiveGroupClusters * kMeshletTriangleChunkCount,
-                    params.drawTaskCount);
-                draw.groupCountY = 1u;
-                draw.groupCountZ = 1u;
-                drawIndirect[0] = draw;
-                uint tessGroups = (draw.groupCountX / kMeshletTriangleChunkCount) * 8u;
-                draw.groupCountX = min(tessGroups, 65535u);
-                draw.groupCountY = max(1u, (tessGroups + 65534u) / 65535u);
-                drawIndirect[1] = draw;
+                publishActiveDrawIndirect(drawIndirect,
+                    min(activeCount * header.maxActiveGroupClusters * kMeshletTriangleChunkCount, params.drawTaskCount));
             }
         } else if (threadIndex < params.sceneInstanceCount) {
             if (push.activeBuildPhase == kActiveBuildPhaseFrontier) {
@@ -113,38 +82,11 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
             stats[threadIndex] = 0u;
         }
         if (threadIndex == 0u) {
-            GPUDrivenStreamAssetActiveHeader header;
-            header.activeGroupCount = 0u;
-            header.activeGroupCapacity = params.activeGroupCount;
-            header.maxActiveGroupClusters = params.maxActiveGroupClusters;
-            header.overflowCount = 0u;
-            header.frameIndex = params.frameIndex;
-            header.padding0 = 0u;
-            header.padding1 = 0u;
-            header.padding2 = 0u;
+            GPUDrivenStreamAssetActiveHeader header = { 0u, params.activeGroupCount, params.maxActiveGroupClusters, 0u, params.frameIndex, 0u, 0u, 0u };
             activeHeader[0] = header;
             if (params.sceneNodeCount != 0u) {
-                GPUDrivenStreamAssetDrawIndirect draw;
-                draw.groupCountX = 0u;
-                draw.groupCountY = 1u;
-                draw.groupCountZ = 1u;
-                drawIndirect[0] = draw;
-                // Separate tessellation arguments: eight 16-triangle tasks per
-                // cluster instead of two ordinary 64-triangle mesh workgroups.
-                uint tessGroups = (draw.groupCountX / kMeshletTriangleChunkCount) * 8u;
-                draw.groupCountX = min(tessGroups, 65535u);
-                draw.groupCountY = max(1u, (tessGroups + 65534u) / 65535u);
-                drawIndirect[1] = draw;
-
-                GPUDrivenStreamAssetTraversalHeader traversal;
-                traversal.readCounter = 0u;
-                traversal.writeCounter = 0u;
-                traversal.taskCounter = 0u;
-                traversal.overflowCount = 0u;
-                traversal.frameIndex = params.frameIndex;
-                traversal.padding0 = 0u;
-                traversal.padding1 = 0u;
-                traversal.padding2 = 0u;
+                publishActiveDrawIndirect(drawIndirect, 0u);
+                GPUDrivenStreamAssetTraversalHeader traversal = { 0u, 0u, 0u, 0u, params.frameIndex, 0u, 0u, 0u };
                 traversalHeader[0] = traversal;
             }
         }
@@ -159,19 +101,8 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
                 activeHeader[0] = header;
             }
             uint activeCount = min(header.activeGroupCount, header.activeGroupCapacity);
-            GPUDrivenStreamAssetDrawIndirect draw;
-            draw.groupCountX = min(
-                activeCount * header.maxActiveGroupClusters * kMeshletTriangleChunkCount,
-                params.drawTaskCount);
-            draw.groupCountY = 1u;
-            draw.groupCountZ = 1u;
-            drawIndirect[0] = draw;
-            // Separate tessellation arguments: eight 16-triangle tasks per
-            // cluster instead of two ordinary 64-triangle mesh workgroups.
-            uint tessGroups = (draw.groupCountX / kMeshletTriangleChunkCount) * 8u;
-            draw.groupCountX = min(tessGroups, 65535u);
-            draw.groupCountY = max(1u, (tessGroups + 65534u) / 65535u);
-            drawIndirect[1] = draw;
+            publishActiveDrawIndirect(drawIndirect,
+                min(activeCount * header.maxActiveGroupClusters * kMeshletTriangleChunkCount, params.drawTaskCount));
         }
         return;
     }

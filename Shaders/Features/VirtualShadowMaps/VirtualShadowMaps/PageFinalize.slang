@@ -1,30 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
-#endif
-#ifndef VSM_RECEIVER_MASK
-#define VSM_RECEIVER_MASK 0
-#endif
-#ifndef VSM_PAGE_WINDOW_RASTER
-#define VSM_PAGE_WINDOW_RASTER 0
-#endif
-#ifndef VSM_CLUSTER_PAGE_RASTER
-#define VSM_CLUSTER_PAGE_RASTER 0
-#endif
-#ifndef VSM_PACKED_RASTER_WORK
-#define VSM_PACKED_RASTER_WORK 0
-#endif
-#ifndef VSM_CLUSTER_HYBRID_RASTER
-#define VSM_CLUSTER_HYBRID_RASTER 0
-#endif
-#ifndef VSM_BATCHED_BUILD_RASTER
-#define VSM_BATCHED_BUILD_RASTER 0
-#endif
-#ifndef VSM_PACKED_COARSE_RASTER
-#define VSM_PACKED_COARSE_RASTER 0
-#endif
+#include "PermutationDefaults.slang"
 
 #if VSM_BATCHED_BUILD_RASTER
 void vsmQueueBatchedClearPage(uint physicalPage, uint staticLayer, ShadowPush push)

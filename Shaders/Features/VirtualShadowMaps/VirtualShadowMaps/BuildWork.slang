@@ -1,38 +1,143 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-// Implementation units preprocess independently; retain this unit's permutation defaults.
-#ifndef VSM_WORKLOAD_DIAGNOSTICS
-#define VSM_WORKLOAD_DIAGNOSTICS 0
+#include "PermutationDefaults.slang"
+
+#if VSM_WORKLOAD_DIAGNOSTICS
+struct VSMBuildDiagnostics
+{
+    uint wordTests;
+    uint pageHits;
+    bool layeredBuild;
+    bool dynamicTriangle;
+    bool staticFineRequired;
+    bool compositeFineHit;
+};
+
+VSMBuildDiagnostics vsmBeginBuildDiagnostics(ShadowPush push, uint triangleIndex, bool active)
+{
+    VSMBuildDiagnostics d;
+    d.wordTests = 0u;
+    d.pageHits = 0u;
+    d.layeredBuild = (push.cacheMode & 16u) != 0u;
+    d.dynamicTriangle = false;
+    d.staticFineRequired = false;
+    d.compositeFineHit = false;
+    if (active && d.layeredBuild) {
+        // The dynamic layer descriptor has the same slot indices as full Build.
+        uint mask = loadVirtualShadowMapDynamicMaskWord(vsmCacheMetadata(push, 34u), triangleIndex >> 5u);
+        d.dynamicTriangle = ((mask >> (triangleIndex & 31u)) & 1u) != 0u;
+        vsmBuildDiagnosticAdd(push, d.dynamicTriangle ? kVSMBuildDiagnosticLayeredDynamicDecodedTriangles :
+            kVSMBuildDiagnosticLayeredStaticDecodedTriangles, 1u);
+    }
+    return d;
+}
+
+void vsmRecordBuildDiagnosticPage(inout VSMBuildDiagnostics d, uint pageFlags, bool mergeTriangle)
+{
+    if (d.layeredBuild && !d.dynamicTriangle) {
+        // Incremental static merge consumes only the transition mask.
+        d.staticFineRequired = d.staticFineRequired || ((pageFlags & 8u) != 0u &&
+            ((pageFlags & kVSMPageMergeStatic) == 0u || mergeTriangle));
+        d.compositeFineHit = d.compositeFineHit || (pageFlags & 2u) != 0u;
+    }
+}
+
+void vsmEndBuildDiagnostics(ShadowPush push, VSMBuildDiagnostics d, bool active)
+{
+    if (!active) { return; }
+    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticTriangleBitsetWordTests, d.wordTests);
+    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticTriangleBitsetPageHits, d.pageHits);
+    if (d.layeredBuild && !d.dynamicTriangle) {
+        vsmBuildDiagnosticAdd(push, d.staticFineRequired ? kVSMBuildDiagnosticStaticRequiredFineTriangles :
+            (d.compositeFineHit ? kVSMBuildDiagnosticStaticCompositeOnlyTriangles :
+                kVSMBuildDiagnosticStaticNoFinePageTriangles), 1u);
+    }
+}
 #endif
-#ifndef VSM_RECEIVER_MASK
-#define VSM_RECEIVER_MASK 0
+
+[ForceInline]
+bool vsmProjectTrianglePageRange(float3 triPos0, float3 triPos1, float3 triPos2,
+    ShadowProjection projection, uint pageSize, out int axis, out int2 first, out int2 last
+#if VSM_RECEIVER_MASK
+    , out uint2 firstTexel, out uint2 lastTexel
 #endif
-#ifndef VSM_DIRECTIONAL_BUILD
-#define VSM_DIRECTIONAL_BUILD 0
+)
+{
+    axis = int(projection.page.y);
+    first = int2(0); last = int2(0);
+#if VSM_RECEIVER_MASK
+    firstTexel = uint2(0u); lastTexel = uint2(0u);
 #endif
-#ifndef VSM_COMPACT_BUILD
-#define VSM_COMPACT_BUILD 0
+    float3 lo, hi;
+#if !VSM_DIRECTIONAL_BUILD
+    if (projection.metric.w > 0.5) {
+        ShadowClipVertex polygon[9];
+        polygon[0].position = vsmProjectClip(triPos0, projection); polygon[0].uv = float2(0.0);
+        polygon[1].position = vsmProjectClip(triPos1, projection); polygon[1].uv = float2(0.0);
+        polygon[2].position = vsmProjectClip(triPos2, projection); polygon[2].uv = float2(0.0);
+        // Projecting only the original vertices misses triangles crossing
+        // near/w=0. Clip the complete face before any perspective division.
+        uint count = vsmClipProjection(polygon, float4(-1.0, -1.0, 1.0, 1.0), true);
+        if (count < 3u) { return false; }
+        lo = hi = polygon[0].position.xyz / polygon[0].position.w;
+        for (uint vertex = 1u; vertex < count; ++vertex) {
+            float3 projected = polygon[vertex].position.xyz / polygon[vertex].position.w;
+            lo = min(lo, projected); hi = max(hi, projected);
+        }
+    } else
 #endif
-#ifndef VSM_PAGE_WINDOW_RASTER
-#define VSM_PAGE_WINDOW_RASTER 0
+    {
+        float3 a = vsmProjectPosition(triPos0, projection);
+        float3 b = vsmProjectPosition(triPos1, projection);
+        float3 c = vsmProjectPosition(triPos2, projection);
+        lo = min(a, min(b, c)); hi = max(a, max(b, c));
+    }
+    if (hi.z < 0.0 || lo.z > 1.0 || any(hi.xy < -1.0) || any(lo.xy > 1.0)) { return false; }
+    // Clip the projected bounds before integer conversion; off-clipmap
+    // world coordinates need not fit the page-index integer range.
+    first = min(int2(floor(saturate(lo.xy * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+    last = min(int2(floor(saturate(hi.xy * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+#if VSM_RECEIVER_MASK
+    // Build uses clipmap translation; Raster forms canonical page translation.
+    // Bound the operand magnitudes of both paths before converting their
+    // rounding allowance to texels. The 256-epsilon allowance follows Mark's
+    // conservative footprint policy; one extra texel covers integer boundaries.
+    float resolution = float(uint(axis) * pageSize);
+    float3 positionMagnitude = max(abs(triPos0), max(abs(triPos1), abs(triPos2)));
+    float2 clipMagnitude = float2(dot(abs(projection.rowX.xyz), positionMagnitude),
+        dot(abs(projection.rowY.xyz), positionMagnitude)) + abs(float2(projection.rowX.w, projection.rowY.w)) + 1.0;
+    float2 pageTranslationMagnitude = (abs(projection.originNear.xy) + float(axis) + 1.0) * (2.0 / float(axis));
+    float2 texelPadding = 1.0 + (clipMagnitude + pageTranslationMagnitude) *
+        (256.0 * 5.960464477539063e-8) * (0.5 * resolution);
+    firstTexel = uint2(clamp(saturate(lo.xy * 0.5 + 0.5) * resolution - texelPadding, 0.0, resolution - 1.0));
+    lastTexel = uint2(clamp(saturate(hi.xy * 0.5 + 0.5) * resolution + texelPadding, 0.0, resolution - 1.0));
 #endif
-#ifndef VSM_CLUSTER_PAGE_RASTER
-#define VSM_CLUSTER_PAGE_RASTER 0
+    return true;
+}
+
+#if VSM_RECEIVER_MASK
+[ForceInline]
+bool vsmReceiverMaskAcceptsPage(uint pageFlags, uint page, uint levelPageOffset, int axis,
+    uint2 firstTexel, uint2 lastTexel, StructuredBuffer<uint> bitset, ShadowPush push)
+{
+    // Both layers share this work list. Static-dirty pages must
+    // remain complete for reuse by future receiver footprints.
+    if ((pageFlags & 8u) != 0u) { return true; }
+#if VSM_WORKLOAD_DIAGNOSTICS
+    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticReceiverMaskPageTests, 1u);
 #endif
-#ifndef VSM_PACKED_RASTER_WORK
-#define VSM_PACKED_RASTER_WORK 0
+    uint localPage = page - levelPageOffset;
+    uint2 mask = vsmReceiverTexelMask(firstTexel, lastTexel,
+        uint2(localPage % uint(axis), localPage / uint(axis)), push.pageSize);
+    uint offset = vsmReceiverMaskOffset(push) + page * 2u;
+    if (((mask.x & bitset[offset]) | (mask.y & bitset[offset + 1u])) == 0u) {
+#if VSM_WORKLOAD_DIAGNOSTICS
+        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticReceiverMaskPageRejects, 1u);
 #endif
-#ifndef VSM_DIRECT_BUILD_GROUP_LOD
-#define VSM_DIRECT_BUILD_GROUP_LOD 0
-#endif
-#ifndef VSM_INSTANCE_BUILD
-#define VSM_INSTANCE_BUILD 0
-#endif
-#ifndef VSM_BATCHED_BUILD_RASTER
-#define VSM_BATCHED_BUILD_RASTER 0
-#endif
-#ifndef VSM_PACKED_COARSE_RASTER
-#define VSM_PACKED_COARSE_RASTER 0
+        return false;
+    }
+    return true;
+}
 #endif
 
 #if VSM_PACKED_COARSE_RASTER
@@ -419,17 +524,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     StructuredBuffer<uint> bitset = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.owners));
     uint bitsetOffset = vsmClusterPageBitsetOffset(push);
 #if VSM_WORKLOAD_DIAGNOSTICS
-    uint wordTests = 0u, pageHits = 0u;
-    bool layeredBuild = (push.cacheMode & 16u) != 0u;
-    bool dynamicTriangle = false;
-    bool staticFineRequired = false, compositeFineHit = false;
-    if (laneActive && layeredBuild) {
-        // The dynamic layer descriptor has the same slot indices as full Build.
-        uint mask = loadVirtualShadowMapDynamicMaskWord(vsmCacheMetadata(push, 34u), triangleIndex >> 5u);
-        dynamicTriangle = ((mask >> (triangleIndex & 31u)) & 1u) != 0u;
-        vsmBuildDiagnosticAdd(push, dynamicTriangle ? kVSMBuildDiagnosticLayeredDynamicDecodedTriangles :
-            kVSMBuildDiagnosticLayeredStaticDecodedTriangles, 1u);
-    }
+    VSMBuildDiagnostics diag = vsmBeginBuildDiagnostics(push, triangleIndex, laneActive);
 #endif
     if (lane == 0u) {
         g_vsmClusterUsedCount[0] = 0u;
@@ -456,46 +551,16 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #else
         if (laneActive && vsmLODSelected(push, triangleIndex, level)) {
 #endif
-            bool levelValid = true;
-            float3 lo, hi;
-#if !VSM_DIRECTIONAL_BUILD
-            if (projection.metric.w > 0.5) {
-                ShadowClipVertex polygon[9];
-                polygon[0].position = vsmProjectClip(triPos0, projection); polygon[0].uv = float2(0.0);
-                polygon[1].position = vsmProjectClip(triPos1, projection); polygon[1].uv = float2(0.0);
-                polygon[2].position = vsmProjectClip(triPos2, projection); polygon[2].uv = float2(0.0);
-                uint count = vsmClipProjection(polygon, float4(-1.0, -1.0, 1.0, 1.0), true);
-                if (count < 3u) { levelValid = false; }
-                else {
-                    lo = hi = polygon[0].position.xyz / polygon[0].position.w;
-                    for (uint vertex = 1u; vertex < count; ++vertex) {
-                        float3 projected = polygon[vertex].position.xyz / polygon[vertex].position.w;
-                        lo = min(lo, projected); hi = max(hi, projected);
-                    }
-                }
-            } else
-#endif
-            {
-                float3 a = vsmProjectPosition(triPos0, projection);
-                float3 b = vsmProjectPosition(triPos1, projection);
-                float3 c = vsmProjectPosition(triPos2, projection);
-                lo = min(a, min(b, c)); hi = max(a, max(b, c));
-            }
-            if (levelValid && !(hi.z < 0.0 || lo.z > 1.0 || any(hi.xy < -1.0) || any(lo.xy > 1.0))) {
-                int axis = int(projection.page.y);
-                int2 first = min(int2(floor(saturate(lo.xy * 0.5 + 0.5) * float(axis))), int2(axis - 1));
-                int2 last = min(int2(floor(saturate(hi.xy * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+            int axis; int2 first, last;
 #if VSM_RECEIVER_MASK
-                float resolution = float(uint(axis) * push.pageSize);
-                float3 positionMagnitude = max(abs(triPos0), max(abs(triPos1), abs(triPos2)));
-                float2 clipMagnitude = float2(dot(abs(projection.rowX.xyz), positionMagnitude),
-                    dot(abs(projection.rowY.xyz), positionMagnitude)) + abs(float2(projection.rowX.w, projection.rowY.w)) + 1.0;
-                float2 pageTranslationMagnitude = (abs(projection.originNear.xy) + float(axis) + 1.0) * (2.0 / float(axis));
-                float2 texelPadding = 1.0 + (clipMagnitude + pageTranslationMagnitude) *
-                    (256.0 * 5.960464477539063e-8) * (0.5 * resolution);
-                uint2 firstTexel = uint2(clamp(saturate(lo.xy * 0.5 + 0.5) * resolution - texelPadding, 0.0, resolution - 1.0));
-                uint2 lastTexel = uint2(clamp(saturate(hi.xy * 0.5 + 0.5) * resolution + texelPadding, 0.0, resolution - 1.0));
+            uint2 firstTexel, lastTexel;
 #endif
+            if (vsmProjectTrianglePageRange(triPos0, triPos1, triPos2, projection, push.pageSize,
+                    axis, first, last
+#if VSM_RECEIVER_MASK
+                    , firstTexel, lastTexel
+#endif
+                )) {
                 uint cachedWord = 0xffffffffu, rawWord = 0u;
                 for (int y = first.y; y <= last.y; ++y) {
                     uint firstPage = projection.page.x + uint(y * axis + first.x);
@@ -506,7 +571,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
                             rawWord = bitset[bitsetOffset + word];
                             cachedWord = word;
 #if VSM_WORKLOAD_DIAGNOSTICS
-                            ++wordTests;
+                            ++diag.wordTests;
 #endif
                         }
                         uint bits = rawWord;
@@ -515,36 +580,19 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
                         while (bits != 0u) {
                             uint page = (word << 5u) + uint(firstbitlow(bits));
                             bits &= bits - 1u;
-                            if (!mergeTriangle && (pages[page].w & (2u | kVSMPageMergeStatic)) == kVSMPageMergeStatic) {
+                            uint pageFlags = pages[page].w;
+                            if (!mergeTriangle && (pageFlags & (2u | kVSMPageMergeStatic)) == kVSMPageMergeStatic) {
                                 continue;
                             }
 #if VSM_WORKLOAD_DIAGNOSTICS
-                            ++pageHits;
+                            ++diag.pageHits;
 #endif
 #if VSM_RECEIVER_MASK
-                            if ((pages[page].w & 8u) == 0u) {
-#if VSM_WORKLOAD_DIAGNOSTICS
-                                vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticReceiverMaskPageTests, 1u);
-#endif
-                                uint localPage = page - projection.page.x;
-                                uint2 mask = vsmReceiverTexelMask(firstTexel, lastTexel,
-                                    uint2(localPage % uint(axis), localPage / uint(axis)), push.pageSize);
-                                uint offset = vsmReceiverMaskOffset(push) + page * 2u;
-                                if (((mask.x & bitset[offset]) | (mask.y & bitset[offset + 1u])) == 0u) {
-#if VSM_WORKLOAD_DIAGNOSTICS
-                                    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticReceiverMaskPageRejects, 1u);
-#endif
-                                    continue;
-                                }
-                            }
+                            if (!vsmReceiverMaskAcceptsPage(pageFlags, page, projection.page.x, axis,
+                                    firstTexel, lastTexel, bitset, push)) { continue; }
 #endif
 #if VSM_WORKLOAD_DIAGNOSTICS
-                            if (layeredBuild && !dynamicTriangle) {
-                                uint flags = pages[page].w;
-                                staticFineRequired = staticFineRequired || ((flags & 8u) != 0u &&
-                                    ((flags & kVSMPageMergeStatic) == 0u || mergeTriangle));
-                                compositeFineHit = compositeFineHit || (flags & 2u) != 0u;
-                            }
+                            vsmRecordBuildDiagnosticPage(diag, pageFlags, mergeTriangle);
 #endif
                             if (!vsmTryInsertClusterPage(page, lane, parity)) {
                                 vsmEmitSingleClusterPage(page, lane, firstTriangle, push);
@@ -561,15 +609,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
         }
     }
 #if VSM_WORKLOAD_DIAGNOSTICS
-    if (laneActive) {
-        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticTriangleBitsetWordTests, wordTests);
-        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticTriangleBitsetPageHits, pageHits);
-        if (layeredBuild && !dynamicTriangle) {
-            vsmBuildDiagnosticAdd(push, staticFineRequired ? kVSMBuildDiagnosticStaticRequiredFineTriangles :
-                (compositeFineHit ? kVSMBuildDiagnosticStaticCompositeOnlyTriangles :
-                    kVSMBuildDiagnosticStaticNoFinePageTriangles), 1u);
-        }
-    }
+    vsmEndBuildDiagnostics(push, diag, laneActive);
 #endif
 #else
     bool mergeTriangle = true;
@@ -594,17 +634,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     StructuredBuffer<uint> bitset = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.owners));
     uint bitsetOffset = vsmClusterPageBitsetOffset(push);
 #if VSM_WORKLOAD_DIAGNOSTICS
-    uint wordTests = 0u, pageHits = 0u;
-    bool layeredBuild = (push.cacheMode & 16u) != 0u;
-    bool dynamicTriangle = false;
-    bool staticFineRequired = false, compositeFineHit = false;
-    if (layeredBuild) {
-        // The dynamic layer descriptor has the same slot indices as full Build.
-        uint mask = loadVirtualShadowMapDynamicMaskWord(vsmCacheMetadata(push, 34u), triangleIndex >> 5u);
-        dynamicTriangle = ((mask >> (triangleIndex & 31u)) & 1u) != 0u;
-        vsmBuildDiagnosticAdd(push, dynamicTriangle ? kVSMBuildDiagnosticLayeredDynamicDecodedTriangles :
-            kVSMBuildDiagnosticLayeredStaticDecodedTriangles, 1u);
-    }
+    VSMBuildDiagnostics diag = vsmBeginBuildDiagnostics(push, triangleIndex, true);
 #endif
 #if VSM_PAGE_WINDOW_RASTER
     uint geometrySlot = 0xffffffffu;
@@ -612,51 +642,16 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     for (uint level = 0u; level < push.clipmapCount; ++level) {
         if ((levelMask & (1u << level)) == 0u || !vsmLODSelected(push, triangleIndex, level)) { continue; }
         ShadowProjection projection = projections[level];
-        float3 lo, hi;
-#if !VSM_DIRECTIONAL_BUILD
-        if (projection.metric.w > 0.5) {
-            ShadowClipVertex polygon[9];
-            polygon[0].position = vsmProjectClip(triPos0, projection); polygon[0].uv = float2(0.0);
-            polygon[1].position = vsmProjectClip(triPos1, projection); polygon[1].uv = float2(0.0);
-            polygon[2].position = vsmProjectClip(triPos2, projection); polygon[2].uv = float2(0.0);
-            // Projecting only the original vertices misses triangles crossing
-            // near/w=0. Clip the complete face before any perspective division.
-            uint count = vsmClipProjection(polygon, float4(-1.0, -1.0, 1.0, 1.0), true);
-            if (count < 3u) { continue; }
-            lo = hi = polygon[0].position.xyz / polygon[0].position.w;
-            for (uint vertex = 1u; vertex < count; ++vertex) {
-                float3 projected = polygon[vertex].position.xyz / polygon[vertex].position.w;
-                lo = min(lo, projected); hi = max(hi, projected);
-            }
-        } else
-#endif
-        {
-            float3 a = vsmProjectPosition(triPos0, projection);
-            float3 b = vsmProjectPosition(triPos1, projection);
-            float3 c = vsmProjectPosition(triPos2, projection);
-            lo = min(a, min(b, c)); hi = max(a, max(b, c));
-        }
-        if (hi.z < 0.0 || lo.z > 1.0 || any(hi.xy < -1.0) || any(lo.xy > 1.0)) { continue; }
-        int axis = int(projection.page.y);
-        // Clip the projected bounds before integer conversion; off-clipmap
-        // world coordinates need not fit the page-index integer range.
-        int2 first = min(int2(floor(saturate(lo.xy * 0.5 + 0.5) * float(axis))), int2(axis - 1));
-        int2 last = min(int2(floor(saturate(hi.xy * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+        int axis; int2 first, last;
 #if VSM_RECEIVER_MASK
-        // Build uses clipmap translation; Raster forms canonical page translation.
-        // Bound the operand magnitudes of both paths before converting their
-        // rounding allowance to texels. The 256-epsilon allowance follows Mark's
-        // conservative footprint policy; one extra texel covers integer boundaries.
-        float resolution = float(uint(axis) * push.pageSize);
-        float3 positionMagnitude = max(abs(triPos0), max(abs(triPos1), abs(triPos2)));
-        float2 clipMagnitude = float2(dot(abs(projection.rowX.xyz), positionMagnitude),
-            dot(abs(projection.rowY.xyz), positionMagnitude)) + abs(float2(projection.rowX.w, projection.rowY.w)) + 1.0;
-        float2 pageTranslationMagnitude = (abs(projection.originNear.xy) + float(axis) + 1.0) * (2.0 / float(axis));
-        float2 texelPadding = 1.0 + (clipMagnitude + pageTranslationMagnitude) *
-            (256.0 * 5.960464477539063e-8) * (0.5 * resolution);
-        uint2 firstTexel = uint2(clamp(saturate(lo.xy * 0.5 + 0.5) * resolution - texelPadding, 0.0, resolution - 1.0));
-        uint2 lastTexel = uint2(clamp(saturate(hi.xy * 0.5 + 0.5) * resolution + texelPadding, 0.0, resolution - 1.0));
+        uint2 firstTexel, lastTexel;
 #endif
+        if (!vsmProjectTrianglePageRange(triPos0, triPos1, triPos2, projection, push.pageSize,
+                axis, first, last
+#if VSM_RECEIVER_MASK
+                , firstTexel, lastTexel
+#endif
+            )) { continue; }
         uint cachedWord = 0xffffffffu, rawWord = 0u;
         for (int y = first.y; y <= last.y; ++y) {
             uint firstPage = projection.page.x + uint(y * axis + first.x);
@@ -669,7 +664,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
                     rawWord = bitset[bitsetOffset + word];
                     cachedWord = word;
 #if VSM_WORKLOAD_DIAGNOSTICS
-                    ++wordTests;
+                    ++diag.wordTests;
 #endif
                 }
                 uint bits = rawWord;
@@ -688,42 +683,22 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
                 while (bits != 0u) {
                     uint page = (word << 5u) + uint(firstbitlow(bits));
                     bits &= bits - 1u;
+                    uint pageFlags = pages[page].w;
                     // Admit/Assign set exactly resident, admitted, dirty fine
                     // pages. Physical pins admitted owners through this build.
                     // Increasing set bits preserve this triangle's row order.
-                    if (!mergeTriangle && (pages[page].w & (2u | kVSMPageMergeStatic)) == kVSMPageMergeStatic) {
+                    if (!mergeTriangle && (pageFlags & (2u | kVSMPageMergeStatic)) == kVSMPageMergeStatic) {
                         continue;
                     }
 #if VSM_WORKLOAD_DIAGNOSTICS
-                    ++pageHits;
+                    ++diag.pageHits;
 #endif
 #if VSM_RECEIVER_MASK
-                    // Both layers share this work list. Static-dirty pages must
-                    // remain complete for reuse by future receiver footprints.
-                    if ((pages[page].w & 8u) == 0u) {
-#if VSM_WORKLOAD_DIAGNOSTICS
-                        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticReceiverMaskPageTests, 1u);
-#endif
-                        uint localPage = page - projection.page.x;
-                        uint2 mask = vsmReceiverTexelMask(firstTexel, lastTexel,
-                            uint2(localPage % uint(axis), localPage / uint(axis)), push.pageSize);
-                        uint offset = vsmReceiverMaskOffset(push) + page * 2u;
-                        if (((mask.x & bitset[offset]) | (mask.y & bitset[offset + 1u])) == 0u) {
-#if VSM_WORKLOAD_DIAGNOSTICS
-                            vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticReceiverMaskPageRejects, 1u);
-#endif
-                            continue;
-                        }
-                    }
+                    if (!vsmReceiverMaskAcceptsPage(pageFlags, page, projection.page.x, axis,
+                            firstTexel, lastTexel, bitset, push)) { continue; }
 #endif
 #if VSM_WORKLOAD_DIAGNOSTICS
-                    if (layeredBuild && !dynamicTriangle) {
-                        uint flags = pages[page].w;
-                        // Incremental static merge consumes only the transition mask.
-                        staticFineRequired = staticFineRequired || ((flags & 8u) != 0u &&
-                            ((flags & kVSMPageMergeStatic) == 0u || mergeTriangle));
-                        compositeFineHit = compositeFineHit || (flags & 2u) != 0u;
-                    }
+                    vsmRecordBuildDiagnosticPage(diag, pageFlags, mergeTriangle);
 #endif
 #if VSM_PAGE_WINDOW_RASTER
                     accepted |= 1u << (page - basePage);
@@ -768,13 +743,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     }
 #endif
 #if VSM_WORKLOAD_DIAGNOSTICS
-    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticTriangleBitsetWordTests, wordTests);
-    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticTriangleBitsetPageHits, pageHits);
-    if (layeredBuild && !dynamicTriangle) {
-        vsmBuildDiagnosticAdd(push, staticFineRequired ? kVSMBuildDiagnosticStaticRequiredFineTriangles :
-            (compositeFineHit ? kVSMBuildDiagnosticStaticCompositeOnlyTriangles :
-                kVSMBuildDiagnosticStaticNoFinePageTriangles), 1u);
-    }
+    vsmEndBuildDiagnostics(push, diag, true);
 #endif
 #endif
 }

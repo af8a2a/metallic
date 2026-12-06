@@ -1,8 +1,6 @@
 // Shared VSM stage implementation unit included by VirtualShadowMaps stage modules.
 
-#ifndef VSM_COMPACT_SHADOW_VIEWS
-#define VSM_COMPACT_SHADOW_VIEWS 0
-#endif
+#include "PermutationDefaults.slang"
 
 uint vsmBatchJobCount(ShadowBatchJob job)
 {

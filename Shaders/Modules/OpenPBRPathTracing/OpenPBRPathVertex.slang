@@ -78,6 +78,48 @@ public bool openPbrCacheQueryActive()
 // Explicit control results preserve termination, alpha retry and debug-return behavior.
 public enum OpenPBRPathControl { Stop, Next, Return };
 
+[ForceInline]
+public float3 openPbrEnvironmentShadowTransmittance(
+    HitInfo hit, float3 lightDirection, OpenPBRInteriorStack shadowInteriorStack, ScenePathTracePush push)
+{
+    float3 shadowOrigin = offsetRay(hit.position, openPbrRayOffsetNormal(lightDirection, hit.geometryNormal));
+    if (openPbrDebugFlag(push, kOpenPBRDebugDisableShadows)) {
+        return float3(1.0);
+    }
+    if (openPbrDebugFlag(push, kOpenPBRDebugUseOpaqueShadows)) {
+        return traceShadow(shadowOrigin, lightDirection, 10000.0, push) ? float3(0.0) : float3(1.0);
+    }
+    return openPbrShadowTransmittance(shadowOrigin, lightDirection, 10000.0, shadowInteriorStack, push);
+}
+
+[ForceInline]
+public float3 openPbrComputeMissRadiance(
+    Ray ray, uint depth, float previousBsdfPdf, bool previousScatterDelta,
+    float3 primaryOrigin, ScenePathTracePush push)
+{
+    float misWeight = depth == 0u
+        ? 1.0
+        : environmentBsdfMisWeight(push, previousBsdfPdf, ray.direction, previousScatterDelta);
+    float3 missRadiance = environmentRadiance(ray.direction, push, depth == 0u, primaryOrigin) * misWeight;
+    if (depth > 0u && previousScatterDelta && push.environmentMode != kEnvironmentModeDisabled) {
+        missRadiance += physicalDeltaMissDisks(getSceneEnvironmentResources(),
+            ray.direction, ray.origin) * max(push.environmentIntensity, 0.0);
+    }
+    return missRadiance;
+}
+
+[ForceInline]
+public bool openPbrRussianRouletteContinue(uint depth, inout float3 throughput, inout uint seed, out float invContinueProbability)
+{
+    invContinueProbability = 1.0;
+    if (depth < 2u) { return true; }
+    float continueProbability = min(luminanceMax(throughput) + 0.05, 0.92);
+    if (rand(seed) > continueProbability) { return false; }
+    invContinueProbability = 1.0 / max(continueProbability, 0.001);
+    throughput *= invContinueProbability;
+    return true;
+}
+
 public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
     HitInfo hit, ScenePathTracePush push,
     inout Ray ray, inout RayCone rayCone, inout uint seed, uint depth,
@@ -236,27 +278,8 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
                     hit,
                     material);
             }
-            float3 shadowOrigin = offsetRay(
-                hit.position,
-                openPbrRayOffsetNormal(lightSample.direction, hit.geometryNormal));
-            if (openPbrDebugFlag(push, kOpenPBRDebugDisableShadows)) {
-                shadowTransmittance = float3(1.0, 1.0, 1.0);
-            } else if (openPbrDebugFlag(push, kOpenPBRDebugUseOpaqueShadows)) {
-                shadowTransmittance = traceShadow(
-                    shadowOrigin,
-                    lightSample.direction,
-                    10000.0,
-                    push)
-                    ? float3(0.0, 0.0, 0.0)
-                    : float3(1.0, 1.0, 1.0);
-            } else {
-                shadowTransmittance = openPbrShadowTransmittance(
-                    shadowOrigin,
-                    lightSample.direction,
-                    10000.0,
-                    shadowInteriorStack,
-                    push);
-            }
+            shadowTransmittance = openPbrEnvironmentShadowTransmittance(
+                hit, lightSample.direction, shadowInteriorStack, push);
         }
 #if METALLIC_PT_PATH_DIAGNOSTICS
         Metallic.PathDiagnostics.vertex(diagnosticRow, depth, 15u, float4(shadowTransmittance, 1.0));
@@ -323,16 +346,15 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
 #if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
     openPbrCacheScatter(cache, scatterComponents, cacheRegistered);
 #endif
-    if (depth >= 2u) {
-        float continueProbability = min(luminanceMax(throughput) + 0.05, 0.92);
-        if (rand(seed) > continueProbability) {
-            return OpenPBRPathControl.Stop;
-        }
-        throughput /= max(continueProbability, 0.001);
-#if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
-        openPbrCacheSetThroughput(cache, 1.0 / max(continueProbability, 0.001));
-#endif
+    float rrScale;
+    if (!openPbrRussianRouletteContinue(depth, throughput, seed, rrScale)) {
+        return OpenPBRPathControl.Stop;
     }
+#if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
+    if (depth >= 2u) {
+        openPbrCacheSetThroughput(cache, rrScale);
+    }
+#endif
     return OpenPBRPathControl.Next;
 }
 
@@ -384,15 +406,8 @@ public OpenPBRPathControl shadeSlabSurfacePathVertex<TProgram : ISceneSurfaceMat
         float density = prepared.pdf(lightSample.direction);
         float3 weight = prepared.evalProjected(lightSample.direction);
         if (density > 0.0 && luminanceMax(weight) > 0.0) {
-            float3 origin = offsetRay(hit.position, openPbrRayOffsetNormal(lightSample.direction, hit.geometryNormal));
-            if (openPbrDebugFlag(push, kOpenPBRDebugDisableShadows)) {
-                shadowTransmittance = float3(1);
-            } else if (openPbrDebugFlag(push, kOpenPBRDebugUseOpaqueShadows)) {
-                shadowTransmittance = traceShadow(origin, lightSample.direction, 10000.0, push) ? float3(0) : float3(1);
-            } else {
-                shadowTransmittance = openPbrShadowTransmittance(origin, lightSample.direction,
-                    10000.0, interiorStack, push);
-            }
+            shadowTransmittance = openPbrEnvironmentShadowTransmittance(
+                hit, lightSample.direction, interiorStack, push);
         }
         float misWeight = environmentLightMisWeight(push, lightSample.pdfSolidAngle, density);
         localRadiance += weight * shadowTransmittance * lightSample.radiance *
@@ -423,14 +438,11 @@ public OpenPBRPathControl shadeSlabSurfacePathVertex<TProgram : ISceneSurfaceMat
 #if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
     openPbrCacheSetThroughput(cache, max(scatter.weight, float3(0)));
 #endif
-    if (depth >= 2u) {
-        float continueProbability = min(luminanceMax(throughput) + 0.05, 0.92);
-        if (rand(seed) > continueProbability) { return OpenPBRPathControl.Stop; }
-        throughput /= max(continueProbability, 0.001);
+    float rrScale;
+    if (!openPbrRussianRouletteContinue(depth, throughput, seed, rrScale)) { return OpenPBRPathControl.Stop; }
 #if (SHARC_UPDATE || SHARC_QUERY) && SHARC_UPDATE
-        openPbrCacheSetThroughput(cache, 1.0 / max(continueProbability, 0.001));
+    if (depth >= 2u) { openPbrCacheSetThroughput(cache, rrScale); }
 #endif
-    }
     return OpenPBRPathControl.Next;
 }
 #endif
@@ -462,14 +474,8 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
             specularHitDistance = 65504.0;
             captureSpecularHitDistance = false;
         }
-        float misWeight = depth == 0u
-            ? 1.0
-            : environmentBsdfMisWeight(push, previousBsdfPdf, ray.direction, previousScatterDelta);
-        float3 missRadiance = environmentRadiance(ray.direction, push, depth == 0u, primaryOrigin) * misWeight;
-        if (depth > 0u && previousScatterDelta && push.environmentMode != kEnvironmentModeDisabled) {
-            missRadiance += physicalDeltaMissDisks(getSceneEnvironmentResources(),
-                ray.direction, ray.origin) * max(push.environmentIntensity, 0.0);
-        }
+        float3 missRadiance = openPbrComputeMissRadiance(
+            ray, depth, previousBsdfPdf, previousScatterDelta, primaryOrigin, push);
         radiance += throughput * missRadiance;
 #if (SHARC_UPDATE || SHARC_QUERY)
         openPbrCacheAddLighting(cache, missRadiance);

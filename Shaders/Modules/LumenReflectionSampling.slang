@@ -12,6 +12,15 @@ public static const float3 kInvalidReflectionLighting = float3(65024.0f, 65024.0
 public static const float kDenoiserOneOverTonemapRange = 1.0f / 10.0f;
 public static const float kReflectionTemporalMaxFrames = 12.0f;
 
+public float getReflectionMaxFramesAccumulated(float roughness)
+{
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+    return kReflectionTemporalMaxFrames;
+#else
+    return lerp(2.0f, kReflectionTemporalMaxFrames, saturate(roughness / 0.05f));
+#endif
+}
+
 public bool isReflectionLightingValid(float3 lighting)
 {
     return !all(lighting == kInvalidReflectionLighting);
