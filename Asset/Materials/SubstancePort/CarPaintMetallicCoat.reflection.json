@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 2,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 1,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Base Flake Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 0.65,
+      "min": 0.08,
+      "name": "Flake Roughness",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 0.25,
+      "min": 0.01,
+      "name": "Coat Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Coat Absorption",
+      "slot": 3,
+      "type": "vector"
+    },
+    {
+      "max": 96.0,
+      "min": 12.0,
+      "name": "Flake Scale",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 11628927563891356295,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 20
+}

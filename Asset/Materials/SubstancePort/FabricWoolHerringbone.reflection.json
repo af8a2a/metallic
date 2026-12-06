@@ -1,0 +1,55 @@
+{
+  "closureFamily": 0,
+  "closureRecords": 1,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 0,
+  "operatorCount": 0,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Warp Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Weft Color",
+      "slot": 1,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.4,
+      "name": "Fabric Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Fuzz Weight",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 160.0,
+      "min": 16.0,
+      "name": "Weave Scale",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 112,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 3000509744444604528,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 29
+}

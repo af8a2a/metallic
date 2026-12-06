@@ -455,5 +455,65 @@ TEST(MaterialGraph, ExtendedMathNoise2DOpenPBRInputsAndSourceGraphPersistence)
         EXPECT_EQ(compiled.signature, sdk.signature);
     }
 }
+
+TEST(MaterialGraph, SubstancePortLibraryCompilesResolvesAndLoadsShowcase)
+{
+    const auto projectRoot = std::filesystem::path(PROJECT_SOURCE_DIR);
+    const auto libraryRoot = projectRoot / "Asset/Materials/SubstancePort";
+    const auto indexPath = libraryRoot / "LibraryIndex.json";
+    ASSERT_TRUE(std::filesystem::exists(indexPath)) << indexPath.string();
+
+    Json indexDoc;
+    {
+        std::ifstream file(indexPath);
+        ASSERT_TRUE(file.good());
+        file >> indexDoc;
+    }
+    ASSERT_TRUE(indexDoc.contains("materials") && indexDoc["materials"].is_array());
+    ASSERT_EQ(indexDoc["materials"].size(), 12u);
+
+    MaterialAssetLibrary library(libraryRoot);
+    size_t reducedTreeCount = 0;
+    for (const auto& entry : indexDoc["materials"]) {
+        const std::string name = entry.at("name").get<std::string>();
+        const auto graphPath = libraryRoot / (name + ".materialgraph");
+        ASSERT_TRUE(std::filesystem::exists(graphPath)) << name;
+
+        Json graphDoc;
+        {
+            std::ifstream file(graphPath);
+            ASSERT_TRUE(file.good()) << name;
+            file >> graphDoc;
+        }
+
+        CompiledMaterialFrontend compiled;
+        std::string error;
+        ASSERT_TRUE(compileMaterialGraph(graphDoc, compiled, error)) << name << ": " << error;
+        EXPECT_FALSE(compiled.definition.materialGraphSource.empty()) << name;
+        if (compiled.reflection.value("reduced", false)) {
+            ++reducedTreeCount;
+        }
+
+        ResolvedMaterialInstance resolved;
+        ASSERT_TRUE(library.resolve("asset://" + name + ".material", resolved, error)) << name << ": " << error;
+        EXPECT_EQ(resolved.definition.surfaceProgram, compiled.definition.surfaceProgram) << name;
+        EXPECT_FALSE(resolved.definition.materialGraphSource.empty()) << name;
+        EXPECT_GE(resolved.definition.valueParameterMetadata.size(), 4u) << name;
+    }
+    EXPECT_GE(reducedTreeCount, 1u);
+
+    const auto showcasePath = projectRoot / "Asset/LookDev/SubstanceShowcase/SubstanceShowcase.metallic_scene.json";
+    ASSERT_TRUE(std::filesystem::exists(showcasePath)) << showcasePath.string();
+    scene::SceneDocument document;
+    ASSERT_TRUE(document.loadDeferredMeshlets(showcasePath, {}));
+    EXPECT_TRUE(document.valid());
+    EXPECT_TRUE(document.documentWarning().empty()) << document.documentWarning();
+    ASSERT_EQ(document.materials().size(), 12u);
+    for (const auto& mat : document.materials()) {
+        EXPECT_FALSE(mat.valueProgram.empty()) << mat.name;
+        EXPECT_FALSE(mat.materialGraphSource.empty()) << mat.name;
+        EXPECT_GE(mat.valueParameterMetadata.size(), 4u) << mat.name;
+    }
+}
 } // namespace
 } // namespace metallic::tests

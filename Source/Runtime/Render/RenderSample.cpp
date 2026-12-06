@@ -508,6 +508,23 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class LookDevSubstanceLibrarySample final : public RenderSample {
+public:
+    std::string_view id() const override { return "lookdev-substance-library"; }
+    std::string_view name() const override { return "LookDev / Substance PBR Library (12 Materials)"; }
+    std::string_view category() const override { return "LookDev"; }
+    std::string_view description() const override
+    {
+        return "Twelve representative PBR materials ported from Adobe Substance 3D Painter starter archetypes "
+            "onto Metallic physical Slab MaterialGraphs (SingleSlab, DualSlab Mix/Layer, and 3-Slab trees), "
+            "compared across VBuffer deferred lighting and progressive path tracing under calibrated WhiteStudio02 lighting.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/SubstanceShowcase/SubstanceShowcase.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/lookdev_vbuffer.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"Reference", "VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 class LookDevABeautifulGameSample final : public RenderSample {
 public:
     std::string_view id() const override { return "lookdev-abeautiful-game"; }
@@ -1652,6 +1669,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const OpenPBRLookDevSample openPbrLookDev;
     static const LookDevShadingCompareSample lookDevShadingCompare;
     static const LookDevVisibilityBufferSample lookDevVisibilityBuffer;
+    static const LookDevSubstanceLibrarySample lookDevSubstanceLibrary;
     static const LookDevABeautifulGameSample lookDevABeautifulGame;
     static const PhysicalAtmosphereLookDevSample physicalAtmosphereLookDev;
     static const DynamicWorldLookDevSample dynamicWorldLookDev;
@@ -1691,6 +1709,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &openPbrLookDev,
         &lookDevShadingCompare,
         &lookDevVisibilityBuffer,
+        &lookDevSubstanceLibrary,
         &lookDevABeautifulGame,
         &physicalAtmosphereLookDev,
         &dynamicWorldLookDev,

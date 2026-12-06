@@ -1,0 +1,55 @@
+{
+  "closureFamily": 0,
+  "closureRecords": 1,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 0,
+  "operatorCount": 0,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Marble Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Vein Color",
+      "slot": 1,
+      "type": "color"
+    },
+    {
+      "max": 0.4,
+      "min": 0.01,
+      "name": "Polish Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 32.0,
+      "min": 2.0,
+      "name": "Vein Density",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 16.0,
+      "min": 1.0,
+      "name": "Vein Sharpness",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 112,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 5958568878324650117,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 34
+}

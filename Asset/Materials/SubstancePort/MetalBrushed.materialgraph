@@ -1,0 +1,326 @@
+{
+  "type": "Metallic.MaterialGraph",
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Parameter",
+      "position": [
+        20,
+        0
+      ],
+      "inputs": {},
+      "slot": 0,
+      "name": "Metal Color",
+      "paramType": "color",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [
+        0.82,
+        0.84,
+        0.86,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "kind": "Parameter",
+      "position": [
+        20,
+        120
+      ],
+      "inputs": {},
+      "slot": 1,
+      "name": "Metal Roughness",
+      "paramType": "scalar",
+      "min": 0.04,
+      "max": 0.9,
+      "default": [
+        0.24,
+        0.24,
+        0.24,
+        0.24
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "Parameter",
+      "position": [
+        20,
+        220
+      ],
+      "inputs": {},
+      "slot": 2,
+      "name": "Anisotropy",
+      "paramType": "scalar",
+      "min": -1.0,
+      "max": 1.0,
+      "default": [
+        0.72,
+        0.72,
+        0.72,
+        0.72
+      ]
+    },
+    {
+      "id": 4,
+      "kind": "Parameter",
+      "position": [
+        20,
+        320
+      ],
+      "inputs": {},
+      "slot": 3,
+      "name": "Brushing Variation",
+      "paramType": "scalar",
+      "min": 0.0,
+      "max": 0.5,
+      "default": [
+        0.14,
+        0.14,
+        0.14,
+        0.14
+      ]
+    },
+    {
+      "id": 5,
+      "kind": "Parameter",
+      "position": [
+        20,
+        420
+      ],
+      "inputs": {},
+      "slot": 4,
+      "name": "Hairline Density",
+      "paramType": "scalar",
+      "min": 8.0,
+      "max": 128.0,
+      "default": [
+        64.0,
+        64.0,
+        64.0,
+        64.0
+      ]
+    },
+    {
+      "id": 6,
+      "kind": "UV",
+      "position": [
+        20,
+        520
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 7,
+      "kind": "Math",
+      "position": [
+        220,
+        460
+      ],
+      "operation": "vec3",
+      "inputs": {
+        "a": 6.0,
+        "b": {
+          "node": 5
+        },
+        "t": 1.0
+      }
+    },
+    {
+      "id": 8,
+      "kind": "Noise2D",
+      "position": [
+        400,
+        460
+      ],
+      "inputs": {
+        "uv": {
+          "node": 6
+        },
+        "scale": {
+          "node": 7
+        }
+      }
+    },
+    {
+      "id": 9,
+      "kind": "Math",
+      "position": [
+        540,
+        380
+      ],
+      "operation": "subtract",
+      "inputs": {
+        "a": {
+          "node": 8
+        },
+        "b": 0.5,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 10,
+      "kind": "Math",
+      "position": [
+        680,
+        340
+      ],
+      "operation": "multiply",
+      "inputs": {
+        "a": {
+          "node": 9
+        },
+        "b": {
+          "node": 4
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 11,
+      "kind": "Math",
+      "position": [
+        820,
+        280
+      ],
+      "operation": "add",
+      "inputs": {
+        "a": {
+          "node": 2
+        },
+        "b": {
+          "node": 10
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 12,
+      "kind": "Math",
+      "position": [
+        960,
+        260
+      ],
+      "operation": "clamp",
+      "inputs": {
+        "a": {
+          "node": 11
+        },
+        "b": 0.04,
+        "t": 0.95
+      }
+    },
+    {
+      "id": 13,
+      "kind": "Math",
+      "position": [
+        560,
+        120
+      ],
+      "operation": "lerp",
+      "inputs": {
+        "a": [
+          0.88,
+          0.88,
+          0.88,
+          1.0
+        ],
+        "b": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "t": {
+          "node": 8
+        }
+      }
+    },
+    {
+      "id": 14,
+      "kind": "Math",
+      "position": [
+        740,
+        80
+      ],
+      "operation": "multiply",
+      "inputs": {
+        "a": {
+          "node": 1
+        },
+        "b": {
+          "node": 13
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 15,
+      "kind": "Slab",
+      "position": [
+        1120,
+        140
+      ],
+      "inputs": {
+        "diffuseAlbedo": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "f0": {
+          "node": 14
+        },
+        "f90": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "roughness": {
+          "node": 12
+        },
+        "anisotropy": {
+          "node": 3
+        },
+        "opticalDepth": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "fuzzWeight": 0.0,
+        "fuzzColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "fuzzRoughness": 0.5,
+        "normalTS": [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": 16,
+      "kind": "Output",
+      "position": [
+        1380,
+        140
+      ],
+      "inputs": {
+        "surface": {
+          "node": 15
+        },
+        "emissive": 0.0,
+        "coverage": 1.0
+      }
+    }
+  ],
+  "output": 16
+}

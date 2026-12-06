@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 3,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 2,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Paint Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Exposed Steel Color",
+      "slot": 1,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Wear Amount",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 0.9,
+      "min": 0.15,
+      "name": "Paint Roughness",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 32.0,
+      "min": 2.0,
+      "name": "Chip Scale",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": true,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 11704777072028567058,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 36
+}

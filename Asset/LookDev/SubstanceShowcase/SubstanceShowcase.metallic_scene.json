@@ -1,0 +1,146 @@
+{
+    "version": 3,
+    "source": "SubstanceShowcase.gltf",
+    "sceneIndex": 0,
+    "nodes": [],
+    "materials": [
+        {
+            "sourceId": "main",
+            "materialIndex": 0,
+            "sourceName": "MetalBrushed",
+            "materialAsset": {
+                "uri": "asset://MetalBrushed.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 1,
+            "sourceName": "MetalGoldPolished",
+            "materialAsset": {
+                "uri": "asset://MetalGoldPolished.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 2,
+            "sourceName": "MetalRustLayered",
+            "materialAsset": {
+                "uri": "asset://MetalRustLayered.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 3,
+            "sourceName": "CarPaintMetallicCoat",
+            "materialAsset": {
+                "uri": "asset://CarPaintMetallicCoat.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 4,
+            "sourceName": "CarbonFiberClearcoat",
+            "materialAsset": {
+                "uri": "asset://CarbonFiberClearcoat.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 5,
+            "sourceName": "FabricWoolHerringbone",
+            "materialAsset": {
+                "uri": "asset://FabricWoolHerringbone.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 6,
+            "sourceName": "LeatherSuede",
+            "materialAsset": {
+                "uri": "asset://LeatherSuede.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 7,
+            "sourceName": "LeatherGrain",
+            "materialAsset": {
+                "uri": "asset://LeatherGrain.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 8,
+            "sourceName": "MarbleVeined",
+            "materialAsset": {
+                "uri": "asset://MarbleVeined.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 9,
+            "sourceName": "WoodPlainVarnished",
+            "materialAsset": {
+                "uri": "asset://WoodPlainVarnished.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 10,
+            "sourceName": "ClayTerracotta",
+            "materialAsset": {
+                "uri": "asset://ClayTerracotta.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 11,
+            "sourceName": "PaintedMetalWorn",
+            "materialAsset": {
+                "uri": "asset://PaintedMetalWorn.material",
+                "root": "../../Materials/SubstancePort"
+            },
+            "properties": {}
+        }
+    ],
+    "world": {
+        "environment": {
+            "enabled": true,
+            "path": "../WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709",
+            "intensity": 0.924192,
+            "rotationDegrees": 270.0,
+            "visible": true
+        },
+        "lighting": {
+            "exposureEV100": 0.0,
+            "autoExposure": {
+                "enabled": false,
+                "compensation": 0.0
+            },
+            "lights": []
+        }
+    }
+}

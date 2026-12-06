@@ -1,0 +1,743 @@
+{
+  "version": 1,
+  "sourceReference": "Adobe Substance 3D Painter 12.1.4 starter_assets",
+  "materials": [
+    {
+      "name": "MetalBrushed",
+      "description": "Metal / Brushed Aluminum (ref: metal_brushed.sbsar)",
+      "graph": "MetalBrushed.materialgraph",
+      "definition": "MetalBrushed.materialdef",
+      "instance": "MetalBrushed.material",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Metal Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.9,
+            "min": 0.04,
+            "name": "Metal Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": -1.0,
+            "name": "Anisotropy",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.5,
+            "min": 0.0,
+            "name": "Brushing Variation",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 128.0,
+            "min": 8.0,
+            "name": "Hairline Density",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 16513740340973679796,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 22
+      }
+    },
+    {
+      "name": "MetalGoldPolished",
+      "description": "Metal / Polished Gold Scratched (ref: metal_polished.sbsar)",
+      "graph": "MetalGoldPolished.materialgraph",
+      "definition": "MetalGoldPolished.materialdef",
+      "instance": "MetalGoldPolished.material",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 15,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Metal F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.6,
+            "min": 0.02,
+            "name": "Metal Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.8,
+            "min": 0.05,
+            "name": "Scratch Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 64.0,
+            "min": 4.0,
+            "name": "Scratch Density",
+            "slot": 3,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 2475990608132419044,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 21
+      }
+    },
+    {
+      "name": "MetalRustLayered",
+      "description": "Metal / Steel & Rust DualSlab (ref: metal_rust.sbsar)",
+      "graph": "MetalRustLayered.materialgraph",
+      "definition": "MetalRustLayered.materialdef",
+      "instance": "MetalRustLayered.material",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Steel Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Rust Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Rust Spread",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.2,
+            "name": "Rust Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 24.0,
+            "min": 2.0,
+            "name": "Pattern Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 3921873796669905414,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 40
+      }
+    },
+    {
+      "name": "CarPaintMetallicCoat",
+      "description": "Paint / Candy Red Metallic Clearcoat (ref: Aluminium Anodized Red.spsm)",
+      "graph": "CarPaintMetallicCoat.materialgraph",
+      "definition": "CarPaintMetallicCoat.materialdef",
+      "instance": "CarPaintMetallicCoat.material",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Base Flake Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.65,
+            "min": 0.08,
+            "name": "Flake Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.25,
+            "min": 0.01,
+            "name": "Coat Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Coat Absorption",
+            "slot": 3,
+            "type": "vector"
+          },
+          {
+            "max": 96.0,
+            "min": 12.0,
+            "name": "Flake Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 11628927563891356295,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 20
+      }
+    },
+    {
+      "name": "CarbonFiberClearcoat",
+      "description": "Composite / Carbon Fiber Twill Clearcoat (ref: carbon_fiber.sbsar)",
+      "graph": "CarbonFiberClearcoat.materialgraph",
+      "definition": "CarbonFiberClearcoat.materialdef",
+      "instance": "CarbonFiberClearcoat.material",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Carbon Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 128.0,
+            "min": 12.0,
+            "name": "Weave Scale",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.6,
+            "min": 0.05,
+            "name": "Carbon Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.3,
+            "min": 0.01,
+            "name": "Coat Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.95,
+            "min": 0.0,
+            "name": "Fiber Anisotropy",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 2185526514452332222,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 36
+      }
+    },
+    {
+      "name": "FabricWoolHerringbone",
+      "description": "Fabric / Wool Herringbone Charlie Fuzz (ref: fabric_wool_herringbone.sbsar)",
+      "graph": "FabricWoolHerringbone.materialgraph",
+      "definition": "FabricWoolHerringbone.materialdef",
+      "instance": "FabricWoolHerringbone.material",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Warp Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Weft Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.4,
+            "name": "Fabric Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Fuzz Weight",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 160.0,
+            "min": 16.0,
+            "name": "Weave Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 3000509744444604528,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 29
+      }
+    },
+    {
+      "name": "LeatherSuede",
+      "description": "Leather / Burgundy Suede Sheen (ref: leather_suede.sbsar)",
+      "graph": "LeatherSuede.materialgraph",
+      "definition": "LeatherSuede.materialdef",
+      "instance": "LeatherSuede.material",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Leather Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Sheen Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.4,
+            "name": "Leather Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Shimmering Sheen",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 64.0,
+            "min": 4.0,
+            "name": "Grain Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 12661850828233249404,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 24
+      }
+    },
+    {
+      "name": "LeatherGrain",
+      "description": "Leather / Hand-Tipped Saddle Grain (ref: leather_grain.sbsar)",
+      "graph": "LeatherGrain.materialgraph",
+      "definition": "LeatherGrain.materialdef",
+      "instance": "LeatherGrain.material",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Leather Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Crevice Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 0.95,
+            "min": 0.2,
+            "name": "Base Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.65,
+            "min": 0.08,
+            "name": "Wax Polish Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 80.0,
+            "min": 8.0,
+            "name": "Grain Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 16795001352590596380,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 31
+      }
+    },
+    {
+      "name": "MarbleVeined",
+      "description": "Stone / Polished Veined Carrara Marble (ref: marble_veined.sbsar)",
+      "graph": "MarbleVeined.materialgraph",
+      "definition": "MarbleVeined.materialdef",
+      "instance": "MarbleVeined.material",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Marble Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Vein Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 0.4,
+            "min": 0.01,
+            "name": "Polish Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 32.0,
+            "min": 2.0,
+            "name": "Vein Density",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 16.0,
+            "min": 1.0,
+            "name": "Vein Sharpness",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 5958568878324650117,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 34
+      }
+    },
+    {
+      "name": "WoodPlainVarnished",
+      "description": "Wood / Satin Varnished Walnut (ref: wood_plain.sbsar)",
+      "graph": "WoodPlainVarnished.materialgraph",
+      "definition": "WoodPlainVarnished.materialdef",
+      "instance": "WoodPlainVarnished.material",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Wood Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Grain Dark Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 0.85,
+            "min": 0.15,
+            "name": "Wood Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.45,
+            "min": 0.02,
+            "name": "Varnish Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 64.0,
+            "min": 6.0,
+            "name": "Grain Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 14557527793164806268,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 31
+      }
+    },
+    {
+      "name": "ClayTerracotta",
+      "description": "Ceramic / Mottled Clay Terracotta (ref: clay_terracotta.sbsar)",
+      "graph": "ClayTerracotta.materialgraph",
+      "definition": "ClayTerracotta.materialdef",
+      "instance": "ClayTerracotta.material",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Terracotta Color 1",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Terracotta Color 2",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Color 2 Spread",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.25,
+            "name": "Clay Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 32.0,
+            "min": 2.0,
+            "name": "Mottle Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 4181531312090071203,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 37
+      }
+    },
+    {
+      "name": "PaintedMetalWorn",
+      "description": "3-Slab / Chipped Coated Paint Over Steel (ref: paint_cracked.sbsar)",
+      "graph": "PaintedMetalWorn.materialgraph",
+      "definition": "PaintedMetalWorn.materialdef",
+      "instance": "PaintedMetalWorn.material",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 3,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 2,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Paint Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Exposed Steel Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Wear Amount",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.9,
+            "min": 0.15,
+            "name": "Paint Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 32.0,
+            "min": 2.0,
+            "name": "Chip Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": true,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 11704777072028567058,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 36
+      }
+    }
+  ]
+}

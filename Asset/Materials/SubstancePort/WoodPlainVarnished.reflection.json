@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 2,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 1,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Wood Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Grain Dark Color",
+      "slot": 1,
+      "type": "color"
+    },
+    {
+      "max": 0.85,
+      "min": 0.15,
+      "name": "Wood Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 0.45,
+      "min": 0.02,
+      "name": "Varnish Roughness",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 64.0,
+      "min": 6.0,
+      "name": "Grain Scale",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 14557527793164806268,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 31
+}

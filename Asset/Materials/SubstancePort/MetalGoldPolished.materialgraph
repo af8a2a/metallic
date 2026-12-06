@@ -1,0 +1,278 @@
+{
+  "type": "Metallic.MaterialGraph",
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Parameter",
+      "position": [
+        20,
+        0
+      ],
+      "inputs": {},
+      "slot": 0,
+      "name": "Metal F0",
+      "paramType": "color",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [
+        0.98,
+        0.77,
+        0.34,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "kind": "Parameter",
+      "position": [
+        20,
+        120
+      ],
+      "inputs": {},
+      "slot": 1,
+      "name": "Metal Roughness",
+      "paramType": "scalar",
+      "min": 0.02,
+      "max": 0.6,
+      "default": [
+        0.12,
+        0.12,
+        0.12,
+        0.12
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "Parameter",
+      "position": [
+        20,
+        220
+      ],
+      "inputs": {},
+      "slot": 2,
+      "name": "Scratch Roughness",
+      "paramType": "scalar",
+      "min": 0.05,
+      "max": 0.8,
+      "default": [
+        0.3,
+        0.3,
+        0.3,
+        0.3
+      ]
+    },
+    {
+      "id": 4,
+      "kind": "Parameter",
+      "position": [
+        20,
+        320
+      ],
+      "inputs": {},
+      "slot": 3,
+      "name": "Scratch Density",
+      "paramType": "scalar",
+      "min": 4.0,
+      "max": 64.0,
+      "default": [
+        28.0,
+        28.0,
+        28.0,
+        28.0
+      ]
+    },
+    {
+      "id": 5,
+      "kind": "UV",
+      "position": [
+        20,
+        420
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 6,
+      "kind": "Math",
+      "position": [
+        220,
+        380
+      ],
+      "operation": "vec3",
+      "inputs": {
+        "a": {
+          "node": 4
+        },
+        "b": 5.0,
+        "t": 1.0
+      }
+    },
+    {
+      "id": 7,
+      "kind": "Noise2D",
+      "position": [
+        380,
+        380
+      ],
+      "inputs": {
+        "uv": {
+          "node": 5
+        },
+        "scale": {
+          "node": 6
+        }
+      }
+    },
+    {
+      "id": 8,
+      "kind": "Math",
+      "position": [
+        220,
+        480
+      ],
+      "operation": "vec3",
+      "inputs": {
+        "a": 5.0,
+        "b": {
+          "node": 4
+        },
+        "t": 1.0
+      }
+    },
+    {
+      "id": 9,
+      "kind": "Noise2D",
+      "position": [
+        380,
+        480
+      ],
+      "inputs": {
+        "uv": {
+          "node": 5
+        },
+        "scale": {
+          "node": 8
+        }
+      }
+    },
+    {
+      "id": 10,
+      "kind": "Math",
+      "position": [
+        540,
+        420
+      ],
+      "operation": "max",
+      "inputs": {
+        "a": {
+          "node": 7
+        },
+        "b": {
+          "node": 9
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 11,
+      "kind": "Math",
+      "position": [
+        700,
+        420
+      ],
+      "operation": "smoothstep",
+      "inputs": {
+        "a": 0.78,
+        "b": 0.94,
+        "t": {
+          "node": 10
+        }
+      }
+    },
+    {
+      "id": 12,
+      "kind": "Math",
+      "position": [
+        880,
+        220
+      ],
+      "operation": "lerp",
+      "inputs": {
+        "a": {
+          "node": 2
+        },
+        "b": {
+          "node": 3
+        },
+        "t": {
+          "node": 11
+        }
+      }
+    },
+    {
+      "id": 13,
+      "kind": "Slab",
+      "position": [
+        1080,
+        140
+      ],
+      "inputs": {
+        "diffuseAlbedo": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "f0": {
+          "node": 1
+        },
+        "f90": [
+          1.0,
+          0.94,
+          0.82,
+          0.0
+        ],
+        "roughness": {
+          "node": 12
+        },
+        "anisotropy": 0.15,
+        "opticalDepth": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "fuzzWeight": 0.0,
+        "fuzzColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "fuzzRoughness": 0.5,
+        "normalTS": [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": 14,
+      "kind": "Output",
+      "position": [
+        1340,
+        140
+      ],
+      "inputs": {
+        "surface": {
+          "node": 13
+        },
+        "emissive": 0.0,
+        "coverage": 1.0
+      }
+    }
+  ],
+  "output": 14
+}

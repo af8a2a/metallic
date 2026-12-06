@@ -1,0 +1,476 @@
+{
+  "type": "Metallic.MaterialGraph",
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Parameter",
+      "position": [
+        20,
+        0
+      ],
+      "inputs": {},
+      "slot": 0,
+      "name": "Marble Color",
+      "paramType": "color",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [
+        0.63828,
+        0.62092,
+        0.58702,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "kind": "Parameter",
+      "position": [
+        20,
+        100
+      ],
+      "inputs": {},
+      "slot": 1,
+      "name": "Vein Color",
+      "paramType": "color",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [
+        0.10654,
+        0.10048,
+        0.08898,
+        1.0
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "Parameter",
+      "position": [
+        20,
+        200
+      ],
+      "inputs": {},
+      "slot": 2,
+      "name": "Polish Roughness",
+      "paramType": "scalar",
+      "min": 0.01,
+      "max": 0.4,
+      "default": [
+        0.055,
+        0.055,
+        0.055,
+        0.055
+      ]
+    },
+    {
+      "id": 4,
+      "kind": "Parameter",
+      "position": [
+        20,
+        300
+      ],
+      "inputs": {},
+      "slot": 3,
+      "name": "Vein Density",
+      "paramType": "scalar",
+      "min": 2.0,
+      "max": 32.0,
+      "default": [
+        10.0,
+        10.0,
+        10.0,
+        10.0
+      ]
+    },
+    {
+      "id": 5,
+      "kind": "Parameter",
+      "position": [
+        20,
+        400
+      ],
+      "inputs": {},
+      "slot": 4,
+      "name": "Vein Sharpness",
+      "paramType": "scalar",
+      "min": 1.0,
+      "max": 16.0,
+      "default": [
+        6.0,
+        6.0,
+        6.0,
+        6.0
+      ]
+    },
+    {
+      "id": 6,
+      "kind": "UV",
+      "position": [
+        20,
+        500
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 7,
+      "kind": "Swizzle",
+      "position": [
+        160,
+        440
+      ],
+      "components": "xxxx",
+      "inputs": {
+        "value": {
+          "node": 6
+        }
+      }
+    },
+    {
+      "id": 8,
+      "kind": "Swizzle",
+      "position": [
+        160,
+        540
+      ],
+      "components": "yyyy",
+      "inputs": {
+        "value": {
+          "node": 6
+        }
+      }
+    },
+    {
+      "id": 9,
+      "kind": "Math",
+      "position": [
+        280,
+        440
+      ],
+      "operation": "multiply",
+      "inputs": {
+        "a": {
+          "node": 7
+        },
+        "b": 3.14159265,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 10,
+      "kind": "Math",
+      "position": [
+        400,
+        440
+      ],
+      "operation": "sin",
+      "inputs": {
+        "a": {
+          "node": 9
+        },
+        "b": 0.0,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 11,
+      "kind": "Math",
+      "position": [
+        520,
+        520
+      ],
+      "operation": "vec3",
+      "inputs": {
+        "a": {
+          "node": 10
+        },
+        "b": {
+          "node": 8
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 12,
+      "kind": "Noise2D",
+      "position": [
+        660,
+        540
+      ],
+      "inputs": {
+        "uv": {
+          "node": 11
+        },
+        "scale": 4.5
+      }
+    },
+    {
+      "id": 13,
+      "kind": "Noise2D",
+      "position": [
+        660,
+        620
+      ],
+      "inputs": {
+        "uv": {
+          "node": 11
+        },
+        "scale": 13.0
+      }
+    },
+    {
+      "id": 14,
+      "kind": "Math",
+      "position": [
+        820,
+        540
+      ],
+      "operation": "multiply",
+      "inputs": {
+        "a": {
+          "node": 12
+        },
+        "b": 5.5,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 15,
+      "kind": "Math",
+      "position": [
+        820,
+        620
+      ],
+      "operation": "multiply",
+      "inputs": {
+        "a": {
+          "node": 13
+        },
+        "b": 1.8,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 16,
+      "kind": "Math",
+      "position": [
+        960,
+        560
+      ],
+      "operation": "add",
+      "inputs": {
+        "a": {
+          "node": 14
+        },
+        "b": {
+          "node": 15
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 17,
+      "kind": "Math",
+      "position": [
+        820,
+        440
+      ],
+      "operation": "multiply",
+      "inputs": {
+        "a": {
+          "node": 10
+        },
+        "b": {
+          "node": 4
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 18,
+      "kind": "Math",
+      "position": [
+        1100,
+        480
+      ],
+      "operation": "add",
+      "inputs": {
+        "a": {
+          "node": 17
+        },
+        "b": {
+          "node": 16
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 19,
+      "kind": "Math",
+      "position": [
+        1220,
+        480
+      ],
+      "operation": "sin",
+      "inputs": {
+        "a": {
+          "node": 18
+        },
+        "b": 0.0,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 20,
+      "kind": "Math",
+      "position": [
+        1340,
+        480
+      ],
+      "operation": "abs",
+      "inputs": {
+        "a": {
+          "node": 19
+        },
+        "b": 0.0,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 21,
+      "kind": "Math",
+      "position": [
+        1460,
+        480
+      ],
+      "operation": "oneMinus",
+      "inputs": {
+        "a": {
+          "node": 20
+        },
+        "b": 0.0,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 22,
+      "kind": "Math",
+      "position": [
+        1580,
+        480
+      ],
+      "operation": "pow",
+      "inputs": {
+        "a": {
+          "node": 21
+        },
+        "b": {
+          "node": 5
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 23,
+      "kind": "Math",
+      "position": [
+        1420,
+        100
+      ],
+      "operation": "lerp",
+      "inputs": {
+        "a": {
+          "node": 1
+        },
+        "b": {
+          "node": 2
+        },
+        "t": {
+          "node": 22
+        }
+      }
+    },
+    {
+      "id": 24,
+      "kind": "Math",
+      "position": [
+        1420,
+        260
+      ],
+      "operation": "lerp",
+      "inputs": {
+        "a": {
+          "node": 3
+        },
+        "b": 0.24,
+        "t": {
+          "node": 22
+        }
+      }
+    },
+    {
+      "id": 25,
+      "kind": "Slab",
+      "position": [
+        1600,
+        160
+      ],
+      "inputs": {
+        "diffuseAlbedo": {
+          "node": 23
+        },
+        "f0": [
+          0.046,
+          0.046,
+          0.046,
+          0.0
+        ],
+        "f90": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "roughness": {
+          "node": 24
+        },
+        "anisotropy": 0.0,
+        "opticalDepth": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "fuzzWeight": 0.0,
+        "fuzzColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "fuzzRoughness": 0.5,
+        "normalTS": [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": 26,
+      "kind": "Output",
+      "position": [
+        1840,
+        160
+      ],
+      "inputs": {
+        "surface": {
+          "node": 25
+        },
+        "emissive": 0.0,
+        "coverage": 1.0
+      }
+    }
+  ],
+  "output": 26
+}

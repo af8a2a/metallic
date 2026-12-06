@@ -1,0 +1,55 @@
+{
+  "closureFamily": 0,
+  "closureRecords": 1,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 0,
+  "operatorCount": 0,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Metal Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 0.9,
+      "min": 0.04,
+      "name": "Metal Roughness",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": -1.0,
+      "name": "Anisotropy",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 0.5,
+      "min": 0.0,
+      "name": "Brushing Variation",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 128.0,
+      "min": 8.0,
+      "name": "Hairline Density",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 112,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 16513740340973679796,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 22
+}

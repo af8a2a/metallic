@@ -11,7 +11,7 @@
 #include <string_view>
 
 #ifndef METALLIC_LOOKDEV_DEFAULT_SAMPLE
-#define METALLIC_LOOKDEV_DEFAULT_SAMPLE "openpbr-lookdev"
+#define METALLIC_LOOKDEV_DEFAULT_SAMPLE "lookdev-substance-library"
 #endif
 
 namespace {
@@ -28,7 +28,7 @@ void printUsage()
         "  --list-samples              List available sample IDs and exit\n"
         "  --scene <path>              Override the selected sample's scene\n"
         "  --hdri <path>               Override the environment HDRI (.exr or .hdr)\n"
-        "  --render-path <mode>        comparison | pathtrace | deferred (defaults sample to lookdev-vbuffer)\n"
+        "  --render-path <mode>        comparison | pathtrace | deferred\n"
         "  --smoke-test                Render one frame and exit\n"
         "  --debug-control             Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization",
@@ -109,7 +109,14 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    if (explicitRenderPath && !explicitSample) { sampleId = "lookdev-vbuffer"; }
+    if (explicitRenderPath && !explicitSample) {
+        metallic::render::RenderSampleLoadResult defaultSample;
+        std::string defaultMessage;
+        if (!metallic::render::loadBuiltInRenderSample(sampleId, defaultSample, defaultMessage) ||
+            !metallic::render::supportsLookDevRenderPaths(defaultSample.graph)) {
+            sampleId = "lookdev-vbuffer";
+        }
+    }
     const auto samples = metallic::render::listBuiltInRenderSamples();
     if (listSamples) {
         for (const auto& sample : samples) {
