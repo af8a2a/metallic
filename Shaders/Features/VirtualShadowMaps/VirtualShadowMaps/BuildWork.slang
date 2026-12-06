@@ -66,15 +66,9 @@ bool vsmProjectLocalTriangleNDC(float3 triPos0, float3 triPos1, float3 triPos2,
     float4 c0 = vsmProjectClip(triPos0, projection);
     float4 c1 = vsmProjectClip(triPos1, projection);
     float4 c2 = vsmProjectClip(triPos2, projection);
-    uint o0 = (c0.x < -c0.w ? 1u : 0u) | (c0.x > c0.w ? 2u : 0u) |
-              (c0.y < -c0.w ? 4u : 0u) | (c0.y > c0.w ? 8u : 0u) |
-              (c0.z < 0.0 ? 16u : 0u)  | (c0.z > c0.w ? 32u : 0u);
-    uint o1 = (c1.x < -c1.w ? 1u : 0u) | (c1.x > c1.w ? 2u : 0u) |
-              (c1.y < -c1.w ? 4u : 0u) | (c1.y > c1.w ? 8u : 0u) |
-              (c1.z < 0.0 ? 16u : 0u)  | (c1.z > c1.w ? 32u : 0u);
-    uint o2 = (c2.x < -c2.w ? 1u : 0u) | (c2.x > c2.w ? 2u : 0u) |
-              (c2.y < -c2.w ? 4u : 0u) | (c2.y > c2.w ? 8u : 0u) |
-              (c2.z < 0.0 ? 16u : 0u)  | (c2.z > c2.w ? 32u : 0u);
+    uint o0 = vsmClipOutcode(c0);
+    uint o1 = vsmClipOutcode(c1);
+    uint o2 = vsmClipOutcode(c2);
     if ((o0 & o1 & o2) != 0u) { return false; }
     if ((o0 | o1 | o2) == 0u && min(c0.w, min(c1.w, c2.w)) > 0.0) {
         float2 p0 = c0.xy / c0.w;
@@ -216,7 +210,10 @@ void vsmBuildCoarseWorkMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
 #endif
 
 #if VSM_CLUSTER_PAGE_RASTER
-static const uint kVSMClusterPageTableSize = 512u;
+// 128-entry LDS hash keeps shared memory to 2 KB per 64-thread workgroup (4x
+// higher SM occupancy and 4x fewer init stores vs 512). Any rare overflow falls
+// back cleanly to vsmEmitSingleClusterPage.
+static const uint kVSMClusterPageTableSize = 128u;
 static const uint kVSMClusterPageTableMask = kVSMClusterPageTableSize - 1u;
 static const uint kVSMClusterPageTablePasses = kVSMClusterPageTableSize / 64u;
 groupshared Atomic<uint> g_vsmClusterPageKey[kVSMClusterPageTableSize];
@@ -226,6 +223,7 @@ groupshared uint g_vsmClusterUsedSlots[kVSMClusterPageTableSize];
 groupshared uint g_vsmClusterUsedCount[2];
 groupshared uint g_vsmClusterTotalTris[2];
 groupshared uint g_vsmClusterTotalTickets[2];
+groupshared uint g_vsmClusterWarpActive[4];
 #if !VSM_PACKED_RASTER_WORK
 groupshared uint g_vsmClusterBaseTri;
 #endif
@@ -503,40 +501,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #endif
 #endif
 #if !VSM_COMPACT_BUILD
-    if (lane == 0u) {
-#if VSM_WORKLOAD_DIAGNOSTICS
-        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterGroups, 1u);
-#endif
-        g_vsmClusterLevelMask = 0u;
-        float3 minimum, maximum;
-        g_vsmClusterValid = vsmLoadClusterBounds(push.geometry, firstTriangle,
-            minimum, maximum) ? 1u : 0u;
-        g_vsmClusterMinimum = minimum;
-        g_vsmClusterMaximum = maximum;
-#if VSM_WORKLOAD_DIAGNOSTICS
-        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterBoundsValidGroups, g_vsmClusterValid);
-#endif
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint clusterLevel = vsmFineViewForLane(push, lane);
-#if VSM_WORKLOAD_DIAGNOSTICS
-    // Keep the predicate's diagnostic side effects inside the lane/valid guard.
-    if (clusterLevel < push.clipmapCount && g_vsmClusterValid != 0u && vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
-        if (vsmClusterNeedsLevel(g_vsmClusterMinimum, g_vsmClusterMaximum, projections[clusterLevel], pages, push)) {
-            InterlockedOr(g_vsmClusterLevelMask, 1u << clusterLevel);
-        }
-    }
-#else
-    if (clusterLevel < push.clipmapCount && g_vsmClusterValid != 0u && vsmLODSelectedRange(push, firstTriangle, clusterLevel) &&
-        vsmClusterNeedsLevel(g_vsmClusterMinimum, g_vsmClusterMaximum, projections[clusterLevel], pages, push)) {
-        InterlockedOr(g_vsmClusterLevelMask, 1u << clusterLevel);
-    }
-#endif
-    GroupMemoryBarrierWithGroupSync();
-    uint levelMask = g_vsmClusterLevelMask;
-#if VSM_WORKLOAD_DIAGNOSTICS
-    if (lane == 0u && levelMask != 0u) { vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterSurvivingGroups, 1u); }
-#endif
+    uint levelMask = vsmCullCluster(firstTriangle, lane, push, projections, pages);
     if (levelMask == 0u) { return; }
 #if !VSM_CLUSTER_PAGE_RASTER
     if (!selected || triangleIndex >= push.triangleCount) { return; }
@@ -581,21 +546,29 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
             laneActive = false;
         }
     }
-#endif
-    if (lane == 0u) {
-        g_vsmClusterValid = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (WaveActiveAnyTrue(laneActive) && WaveIsFirstLane()) {
-        InterlockedOr(g_vsmClusterValid, 1u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (g_vsmClusterValid == 0u) {
+    if (localLight) {
+        // Early out before clearing LDS when perspective frustum clipping rejects
+        // all 64 triangles in this cluster. Uses a single barrier with zero atomics.
+        uint waveAny = uint(WaveActiveAnyTrue(laneActive));
+        uint laneCount = WaveGetLaneCount();
+        bool anyActive = waveAny != 0u;
+        if (laneCount < 64u) {
+            uint warpIndex = lane / laneCount;
+            if (WaveIsFirstLane()) { g_vsmClusterWarpActive[warpIndex] = waveAny; }
+            GroupMemoryBarrierWithGroupSync();
+            uint warpCount = 64u / laneCount;
+            uint mask = 0u;
+            for (uint w = 0u; w < warpCount; ++w) { mask |= g_vsmClusterWarpActive[w]; }
+            anyActive = mask != 0u;
+        }
+        if (!anyActive) {
 #if VSM_WORKLOAD_DIAGNOSTICS
-        vsmEndBuildDiagnostics(push, diag, false);
+            vsmEndBuildDiagnostics(push, diag, false);
 #endif
-        return;
+            return;
+        }
     }
+#endif
     if (lane == 0u) {
         g_vsmClusterUsedCount[0] = 0u;
         g_vsmClusterUsedCount[1] = 0u;
@@ -604,6 +577,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
         g_vsmClusterTotalTickets[0] = 0u;
         g_vsmClusterTotalTickets[1] = 0u;
     }
+    [unroll]
     for (uint pass = 0u; pass < kVSMClusterPageTablePasses; ++pass) {
         uint s = lane + pass * 64u;
         g_vsmClusterPageKey[s].store(0xffffffffu, MemoryOrder.Relaxed);
@@ -611,6 +585,30 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
         g_vsmClusterPageMaskHi[s] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
+#if !VSM_RECEIVER_MASK
+    // Directional clipmaps share rowZ and scale rowX.xyz/rowY.xyz by 2^-delta
+    // from the first active level. Project once per triangle instead of per level.
+    uint firstDirLevel = uint(firstbitlow(levelMask));
+    float2 dirBaseLoXY = float2(0.0), dirBaseHiXY = float2(0.0);
+    float2 dirBaseRowW = float2(0.0);
+    bool dirHoisted = false;
+    if (push.lightType == 0u && laneActive) {
+        ShadowProjection baseProj = projections[firstDirLevel];
+        float3 a = vsmProjectClip(triPos0, baseProj).xyz;
+        float3 b = vsmProjectClip(triPos1, baseProj).xyz;
+        float3 c = vsmProjectClip(triPos2, baseProj).xyz;
+        float loZ = min(a.z, min(b.z, c.z));
+        float hiZ = max(a.z, max(b.z, c.z));
+        if (hiZ < 0.0 || loZ > 1.0) {
+            laneActive = false;
+        } else {
+            dirBaseRowW = float2(baseProj.rowX.w, baseProj.rowY.w);
+            dirBaseLoXY = min(a.xy, min(b.xy, c.xy)) - dirBaseRowW;
+            dirBaseHiXY = max(a.xy, max(b.xy, c.xy)) - dirBaseRowW;
+            dirHoisted = true;
+        }
+    }
+#endif
     uint parity = 0u;
     for (uint level = 0u; level < push.clipmapCount; ++level) {
         if ((levelMask & (1u << level)) == 0u) { continue; }
@@ -638,6 +636,22 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
                 first = min(int2(floor(saturate(localLoXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
                 last = min(int2(floor(saturate(localHiXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
                 inRange = true;
+            } else
+#endif
+#if !VSM_RECEIVER_MASK
+            if (dirHoisted) {
+                float scale = asfloat((127u - (level - firstDirLevel)) << 23u);
+                float2 rowW = float2(projection.rowX.w, projection.rowY.w);
+                float2 loXY = fma(dirBaseLoXY, float2(scale), rowW);
+                float2 hiXY = fma(dirBaseHiXY, float2(scale), rowW);
+                axis = int(projection.page.y);
+                if (any(hiXY < -1.0) || any(loXY > 1.0)) {
+                    inRange = false;
+                } else {
+                    first = min(int2(floor(saturate(loXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+                    last = min(int2(floor(saturate(hiXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+                    inRange = true;
+                }
             } else
 #endif
             {

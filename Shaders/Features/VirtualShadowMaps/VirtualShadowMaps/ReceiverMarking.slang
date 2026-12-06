@@ -2,6 +2,20 @@
 
 #include "PermutationDefaults.slang"
 
+#ifndef VSM_VIEW_MARK_CELESTIAL
+#define VSM_VIEW_MARK_CELESTIAL 1
+#endif
+#ifndef VSM_VIEW_MARK_LOCAL_FILTERED
+#define VSM_VIEW_MARK_LOCAL_FILTERED 1
+#endif
+// Local-only hard view marking skips tiles with zero local lights before touching
+// LDS mark caches or neighbor depth loads.
+#if VSM_VIEW_MARK && !VSM_VIEW_MARK_CELESTIAL && !VSM_VIEW_MARK_LOCAL_FILTERED && VSM_LIGHT_GRID_PROJECTION && !VSM_RECEIVER_MASK
+#define VSM_MARK_LOCAL_HARD_ONLY 1
+#else
+#define VSM_MARK_LOCAL_HARD_ONLY 0
+#endif
+
 #if VSM_RECEIVER_COVERAGE_DIAGNOSTICS
 // Diagnostic-only observation of the directional cached Mark domain/address.
 // This does not request a page or update the per-receiver cache.
@@ -129,7 +143,7 @@ float2 vsmDirectionalFootprintFastRange(VSMDirectionalAxisBase baseAxis, float r
 
 void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProjection> projections,
     RWStructuredBuffer<uint4> pages, ShadowPush push, uint firstLevel,
-    float3 toLight, float3 right, float3 up, float sinAngularRadius, inout uint3 workCounts)
+    float3 toLight, float3 right, float3 up, float sinAngularRadius, inout uint3 workCounts, uint markTag = 0u)
 {
     ++workCounts.x;
     // The receiver-selected texel sets dither for every sampled clipmap.
@@ -169,10 +183,15 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
 #endif
 #endif
 
-    for (uint level = firstLevel; level < push.clipmapCount; ++level) {
-        ++workCounts.y;
+    uint pagesPerLevel = virtualPages * virtualPages;
+    uint minLevel = WaveActiveMin(firstLevel);
+    for (uint level = minLevel; level < push.clipmapCount; ++level) {
+        // Keep the wave in lockstep on the same clipmap level so projection loads
+        // are scalarized and wave page deduplication / rect peeling coalesce maximally.
         float rowXw = projections[level].rowX.w;
         float rowYw = projections[level].rowY.w;
+        if (level < firstLevel) { continue; }
+        ++workCounts.y;
         float scale = asfloat(uint(127 - int(level - firstLevel)) << 23u);
         float2 xRange = vsmDirectionalFootprintFastRange(baseAxisX, rowXw, scale);
         float2 yRange = vsmDirectionalFootprintFastRange(baseAxisY, rowYw, scale);
@@ -198,7 +217,7 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
             lastPage = lastTexel / push.pageSize;
 #endif
         }
-        uint2 pageBase = projections[level].page.xy;
+        uint2 pageBase = uint2(level * pagesPerLevel, virtualPages);
         if (all(firstPage == lastPage)) {
             uint page = pageBase.x + firstPage.y * pageBase.y + firstPage.x;
 #if VSM_RECEIVER_MASK
@@ -214,7 +233,7 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
                 vsmPublishMarkPage(pages, page, workCounts);
             }
 #else
-            vsmMarkPage(pages, page, workCounts);
+            vsmMarkPage(pages, page, workCounts, markTag);
 #endif
         } else {
 #if !VSM_RECEIVER_MASK && !VSM_WORKLOAD_DIAGNOSTICS
@@ -238,18 +257,14 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
                 uint area = width * (p1.y - p0.y + 1u);
                 for (uint idx = activeLane; idx < area; idx += activeCount) {
                     uint page = leaderPageBase.x + (p0.y + idx / width) * leaderPageBase.y + (p0.x + idx % width);
-                    uint slot = (page * 2654435761u) >> (32u - kVSMMarkHashBits);
-                    if (gVsmMarkedPages[slot].load(MemoryOrder.Relaxed) != page &&
-                        gVsmMarkedPages[slot].exchange(page, MemoryOrder.Relaxed) != page) {
-                        vsmPublishMarkPage(pages, page, workCounts);
-                    }
+                    vsmMarkPageCached(pages, page, markTag, workCounts);
                 }
             }
             if (pendingRect) {
                 for (uint y = firstPage.y; y <= lastPage.y; ++y) {
                     uint rowBasePage = pageBase.x + y * pageBase.y;
                     for (uint x = firstPage.x; x <= lastPage.x; ++x) {
-                        vsmMarkPage(pages, rowBasePage + x, workCounts);
+                        vsmMarkPage(pages, rowBasePage + x, workCounts, markTag);
                     }
                 }
             }
@@ -281,7 +296,7 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
                         vsmPublishMarkPage(pages, page, workCounts);
                     }
 #else
-                    vsmMarkPage(pages, page, workCounts);
+                    vsmMarkPage(pages, page, workCounts, markTag);
 #endif
                 }
             }
@@ -292,7 +307,7 @@ void vsmMarkDirectionalFootprint(float3 position, StructuredBuffer<ShadowProject
 
 void vsmMarkDirectionalPCFFootprint(float3 position, float3 normal, float3 toLight, float ndotl,
     StructuredBuffer<ShadowProjection> projections, RWStructuredBuffer<uint4> pages,
-    ShadowPush push, uint firstLevel, inout uint3 workCounts)
+    ShadowPush push, uint firstLevel, inout uint3 workCounts, uint markTag = 0u)
 {
     ++workCounts.x;
     if (firstLevel >= push.clipmapCount) { return; }
@@ -347,13 +362,13 @@ void vsmMarkDirectionalPCFFootprint(float3 position, float3 normal, float3 toLig
 #endif
             if (all(firstPage == lastPage)) {
                 ++workCounts.y;
-                vsmMarkPage(pages, levelBase + firstPage.y * virtualPages + firstPage.x, workCounts);
+                vsmMarkPage(pages, levelBase + firstPage.y * virtualPages + firstPage.x, workCounts, markTag);
             } else {
                 workCounts.y += (lastPage.x - firstPage.x + 1u) * (lastPage.y - firstPage.y + 1u);
                 for (uint y = firstPage.y; y <= lastPage.y; ++y) {
                     uint rowBase = levelBase + y * virtualPages;
                     for (uint x = firstPage.x; x <= lastPage.x; ++x) {
-                        vsmMarkPage(pages, rowBase + x, workCounts);
+                        vsmMarkPage(pages, rowBase + x, workCounts, markTag);
                     }
                 }
             }
@@ -378,7 +393,15 @@ struct VSMMarkReceiver
     VSMReceiverFootprint footprint;
 };
 
-VSMMarkReceiver vsmLoadMarkReceiver(uint2 pixel, ShadowPush push)
+VSMMarkReceiver vsmLoadMarkReceiverFromTile(uint2 pixel)
+{
+    VSMMarkReceiver receiver = {};
+    receiver.basis = gVsmTileBasis;
+    receiver.valid = vsmReceiverFromTile(pixel, receiver.basis, receiver.position, receiver.linearDepth);
+    return receiver;
+}
+
+VSMMarkReceiver vsmLoadMarkReceiverDirect(uint2 pixel, ShadowPush push)
 {
     VSMMarkReceiver receiver = {};
     ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
@@ -389,7 +412,7 @@ VSMMarkReceiver vsmLoadMarkReceiver(uint2 pixel, ShadowPush push)
 }
 
 void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
-    out uint3 workCounts, out uint receiverDispatch, bool pointFaceSelected = false)
+    out uint3 workCounts, out uint receiverDispatch, bool pointFaceSelected = false, uint markTag = 0u)
 {
     workCounts = uint3(0u);
     receiverDispatch = 0u;
@@ -408,17 +431,32 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
     float linearDepth = receiver.linearDepth;
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
     bool nearPlane;
+#if VSM_MARK_LOCAL_HARD_ONLY
+    if (!vsmReceiverDomain(position, projections[0], push, nearPlane, pointFaceSelected)) { return; }
+#else
     if (push.lightType == 2u && push.filterMode != 0u) {
         float3 delta = abs(position - projections[0].originNear.xyz);
         if ((push.lightRange > 0.0 && length(delta) >= push.lightRange) ||
             max(delta.x, max(delta.y, delta.z)) <= projections[0].originNear.w) { return; }
     } else if (!vsmReceiverDomain(position, projections[0], push, nearPlane, pointFaceSelected)) { return; }
+#endif
     receiverDispatch = 1u;
     RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
     // Resolution belongs to the receiver, independently of the filter kernel.
-    if (!receiver.hasNormal && (vsmUsesReceiverFootprint(push) || push.filterMode == 1u || push.lightType == 0u)) {
+#if VSM_MARK_LOCAL_HARD_ONLY
+    if (!receiver.hasNormal && vsmUsesReceiverFootprint(push)) {
         Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
         receiver.normal = vsmReceiverNormal(int2(id.xy), basis, depth, position, linearDepth);
+        receiver.footprint = vsmReceiverFootprint(position, receiver.normal, linearDepth, basis, push);
+        receiver.hasNormal = true;
+    }
+    uint receiverLevel = vsmReceiverLevel(position, projections, push,
+        vsmProjectedReceiverFootprint(position, receiver.footprint, projections[0], push));
+    vsmMarkPosition(position, projections, pages, push, receiverLevel, workCounts, pointFaceSelected, markTag);
+    return;
+#else
+    if (!receiver.hasNormal && (vsmUsesReceiverFootprint(push) || push.filterMode == 1u || push.lightType == 0u)) {
+        receiver.normal = vsmReceiverNormalFromTile(id.xy, basis, position, linearDepth);
         receiver.footprint = vsmReceiverFootprint(position, receiver.normal, linearDepth, basis, push);
         receiver.hasNormal = true;
     }
@@ -436,14 +474,14 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
     uint receiverLevel = vsmReceiverLevel(position, projections, push,
         vsmProjectedReceiverFootprint(position, receiver.footprint, projections[0], push));
     if (push.filterMode == 0u) {
-        vsmMarkPosition(position, projections, pages, push, receiverLevel, workCounts, pointFaceSelected);
+        vsmMarkPosition(position, projections, pages, push, receiverLevel, workCounts, pointFaceSelected, markTag);
         return;
     }
     if (push.filterMode == 1u) {
 #if VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK
         if (VSM_DIRECTIONAL_MARK || push.lightType == 0u) {
             vsmMarkDirectionalPCFFootprint(position, normal, toLight, ndotl,
-                projections, pages, push, receiverLevel, workCounts);
+                projections, pages, push, receiverLevel, workCounts, markTag);
             return;
         }
 #endif
@@ -451,7 +489,7 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
                 vsmMarkPosition(vsmPCFPosition(position, normal, projections[receiverLevel], push, int2(x, y)),
-                    projections, pages, push, receiverLevel, workCounts);
+                    projections, pages, push, receiverLevel, workCounts, false, markTag);
             }
         }
 #endif
@@ -479,7 +517,7 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
             float3 right = normalize(cross(abs(toLight.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0), toLight));
             float3 up = cross(toLight, right);
             vsmMarkDirectionalFootprint(position, projections, pages, trace, receiverLevel,
-                toLight, right, up, sinAngularRadius, workCounts);
+                toLight, right, up, sinAngularRadius, workCounts, markTag);
             return;
         }
 #endif
@@ -537,16 +575,16 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
                 float time = vsmRaySampleTime(step, push, id.xy, invSamplesPerRay);
                 float3 point = vsmRayPosition(position, endpoint, time, projections[0], push);
 #endif
-                vsmMarkPosition(point + dither, projections, pages, push, receiverLevel, lastPages, workCounts);
+                vsmMarkPosition(point + dither, projections, pages, push, receiverLevel, lastPages, workCounts, markTag);
             }
         }
 #endif
     }
+#endif
 }
 
-void vsmClearMarkCache(uint lane)
+void vsmClearMarkCacheEntries(uint lane)
 {
-    // All 8x8 lanes initialize and synchronize before receiver/tail rejection.
     for (uint entry = lane; entry < kVSMMarkHashCapacity; entry += 64u) {
         gVsmMarkedPages[entry].store(0xffffffffu, MemoryOrder.Relaxed);
 #if (VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK) && VSM_RECEIVER_MASK
@@ -554,6 +592,12 @@ void vsmClearMarkCache(uint lane)
         gVsmReceiverMasks[entry].y.store(0u, MemoryOrder.Relaxed);
 #endif
     }
+}
+
+void vsmClearMarkCache(uint lane)
+{
+    // All 8x8 lanes initialize and synchronize before receiver/tail rejection.
+    vsmClearMarkCacheEntries(lane);
     GroupMemoryBarrierWithGroupSync();
 }
 
@@ -584,11 +628,13 @@ void vsmPublishMarkJob(uint lane, ShadowPush push, uint3 counts, uint receiverDi
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void vsmMarkMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uniform ShadowPush push)
+void vsmMarkMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush push)
 {
     if (push.enabled == 0u) { return; }
-    vsmClearMarkCache(lane);
-    VSMMarkReceiver receiver = vsmLoadMarkReceiver(id.xy, push);
+    vsmClearMarkCacheEntries(lane);
+    vsmStageDepthTile(group.xy, lane, push.view, push.depth);
+    GroupMemoryBarrierWithGroupSync();
+    VSMMarkReceiver receiver = vsmLoadMarkReceiverFromTile(id.xy);
     uint3 counts;
     uint receiverDispatch;
     vsmMarkReceiver(id, push, receiver, counts, receiverDispatch);
@@ -596,88 +642,156 @@ void vsmMarkMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, unif
 }
 
 #if VSM_VIEW_MARK
-#ifndef VSM_VIEW_MARK_LOCAL_FILTERED
-#define VSM_VIEW_MARK_LOCAL_FILTERED 1
-#endif
-groupshared uint gVsmMarkPointFaceMask;
+groupshared uint gVsmMarkPointFaceMaskWarps[2][4];
 
-void vsmMarkViewFace(uint3 id, uint lane, ShadowPush push, bool member, inout VSMMarkReceiver receiver,
+uint vsmReduceGroupBitOr(uint lane, uint value, inout uint parity)
+{
+    uint waveVal = WaveActiveBitOr(value);
+    uint laneCount = WaveGetLaneCount();
+    if (laneCount >= 64u) { return waveVal; }
+    uint warpIndex = lane / laneCount;
+    uint slot = parity;
+    parity ^= 1u;
+    if (WaveIsFirstLane()) { gVsmMarkPointFaceMaskWarps[slot][warpIndex] = waveVal; }
+    GroupMemoryBarrierWithGroupSync();
+    uint warpCount = 64u / laneCount;
+    uint total = 0u;
+    for (uint w = 0u; w < warpCount; ++w) { total |= gVsmMarkPointFaceMaskWarps[slot][w]; }
+    return total;
+}
+
+void vsmMarkViewFace(uint3 id, uint lane, ShadowPush push, uint jobSlot, bool member, inout VSMMarkReceiver receiver,
     bool pointFaceSelected)
 {
     if (push.enabled == 0u || push.clipmapCount == 0u) { return; }
+    // When receiver subtile masks are disabled and page indices fit in 22 bits,
+    // tag cache keys with the face slot so the workgroup clears LDS once instead
+    // of twice-barriering and clearing 256 entries per face.
+#if !VSM_RECEIVER_MASK
+    const bool tagged = push.totalPages < (1u << 22u) && jobSlot < 1022u;
+    const uint markTag = tagged ? ((jobSlot + 1u) << 22u) : 0u;
+    if (!tagged) { vsmClearMarkCache(lane); }
+#else
+    const bool tagged = false;
+    const uint markTag = 0u;
     vsmClearMarkCache(lane);
+#endif
     uint3 counts = uint3(0u);
     uint receiverDispatch = 0u;
-    if (member) { vsmMarkReceiver(id, push, receiver, counts, receiverDispatch, pointFaceSelected); }
+    if (member) { vsmMarkReceiver(id, push, receiver, counts, receiverDispatch, pointFaceSelected, markTag); }
     vsmPublishMarkJob(lane, push, counts, receiverDispatch);
-    // All lanes finish publishing this face before the next face reuses the hash.
-    GroupMemoryBarrierWithGroupSync();
+    if (!tagged) {
+        // All lanes finish publishing this face before the next face reuses the hash.
+        GroupMemoryBarrierWithGroupSync();
+    }
 }
 
 void vsmMarkViewRange(uint3 id, uint lane, StructuredBuffer<ShadowPush> jobs, uint first, uint count,
-    bool member, inout VSMMarkReceiver receiver)
+    bool member, inout VSMMarkReceiver receiver, inout uint pointMaskParity)
 {
     uint pointFace = 0xffffffffu, pointGroupEnd = 0u;
     uint pointFaceMask = 0u;
     for (uint index = 0u; index < count; ++index) {
-        ShadowPush job = jobs[first + index];
+        uint jobSlot = first + index;
+        ShadowPush job = jobs[jobSlot];
         if ((job.projectionFlags & kVSMPointGroupFirst) != 0u) {
             pointGroupEnd = index + 6u;
             if (member && receiver.valid) { pointFace = vsmPointReceiverFace(receiver.position, job.projections); }
             else { pointFace = 0xffffffffu; }
-            if (lane == 0u) { gVsmMarkPointFaceMask = 0u; }
-            GroupMemoryBarrierWithGroupSync();
-            uint waveFaceMask = WaveActiveBitOr(pointFace < 6u ? (1u << pointFace) : 0u);
-            if (WaveIsFirstLane() && waveFaceMask != 0u) { InterlockedOr(gVsmMarkPointFaceMask, waveFaceMask); }
-            GroupMemoryBarrierWithGroupSync();
-            pointFaceMask = gVsmMarkPointFaceMask;
+            pointFaceMask = vsmReduceGroupBitOr(lane, pointFace < 6u ? (1u << pointFace) : 0u, pointMaskParity);
         }
         bool pointGroup = index < pointGroupEnd;
         if (pointGroup && (pointFaceMask & (1u << job.projectionFace)) == 0u) { continue; }
         // Every lane enters the same face job and its shared-cache barriers.
-        vsmMarkViewFace(id, lane, job, member && (!pointGroup || pointFace == job.projectionFace), receiver, pointGroup);
+        vsmMarkViewFace(id, lane, job, jobSlot, member && (!pointGroup || pointFace == job.projectionFace), receiver, pointGroup);
     }
 }
 
 #if VSM_LIGHT_GRID_PROJECTION
-groupshared uint gVsmMarkTileMask[2];
+groupshared uint2 gVsmMarkTileMaskWarps[4];
 #endif
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void vsmMarkViewMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uniform ShadowPush common)
+void vsmMarkViewMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush common)
 {
-    VSMMarkReceiver receiver = vsmLoadMarkReceiver(id.xy, common);
+#if VSM_MARK_LOCAL_HARD_ONLY
+    VSMMarkReceiver receiver = vsmLoadMarkReceiverDirect(id.xy, common);
     StructuredBuffer<ShadowPush> jobs = resolveUniform(ResourceHandle<StructuredBuffer<ShadowPush>>(common.geometry));
-#if VSM_LIGHT_GRID_PROJECTION
     StructuredBuffer<VirtualShadowMapProjectionGrid> contexts =
         resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapProjectionGrid>>(common.arguments));
     uint candidateCount, fallback;
-    uint2 localMask = vsmGridLocalLightMask(id.xy, receiver.linearDepth, receiver.valid, contexts[0], candidateCount, fallback);
+    uint2 localMask = vsmGridLocalLightMask(id.xy, receiver.linearDepth, receiver.valid, contexts, candidateCount, fallback);
     uint2 laneMask = uint2(localMask.x << 2u, (localMask.y << 2u) | (localMask.x >> 30u));
-    if (receiver.valid) {
-        laneMask.x |= uint(contexts[0].jobs[0].count != 0u) | (uint(contexts[0].jobs[1].count != 0u) << 1u);
-    }
-    if (lane < 2u) { gVsmMarkTileMask[lane] = 0u; }
-    GroupMemoryBarrierWithGroupSync();
     uint2 waveMask = uint2(WaveActiveBitOr(laneMask.x), WaveActiveBitOr(laneMask.y));
-    if (WaveIsFirstLane()) {
-        InterlockedOr(gVsmMarkTileMask[0], waveMask.x);
-        InterlockedOr(gVsmMarkTileMask[1], waveMask.y);
+    uint2 tileMask = waveMask;
+    uint laneCount = WaveGetLaneCount();
+    if (laneCount < 64u) {
+        uint warpIndex = lane / laneCount;
+        if (WaveIsFirstLane()) { gVsmMarkTileMaskWarps[warpIndex] = waveMask; }
+        GroupMemoryBarrierWithGroupSync();
+        uint warpCount = 64u / laneCount;
+        tileMask = uint2(0u);
+        for (uint w = 0u; w < warpCount; ++w) { tileMask |= gVsmMarkTileMaskWarps[w]; }
     }
-    GroupMemoryBarrierWithGroupSync();
+    // Skip LDS mark-cache clearing and all face loops on tiles with zero local lights.
+    if ((tileMask.x | tileMask.y) == 0u) { return; }
+    vsmClearMarkCache(lane);
+    uint pointMaskParity = 0u;
     for (uint word = 0u; word < 2u; ++word) {
-        uint pending = gVsmMarkTileMask[word];
+        uint pending = tileMask[word];
         while (pending != 0u) {
             uint bit = uint(firstbitlow(pending));
             pending &= pending - 1u;
             bool member = (laneMask[word] & (1u << bit)) != 0u;
             VirtualShadowMapProjectionJobRange range = contexts[0].jobs[word * 32u + bit];
-            vsmMarkViewRange(id, lane, jobs, range.first, range.count, member, receiver);
+            vsmMarkViewRange(id, lane, jobs, range.first, range.count, member, receiver, pointMaskParity);
         }
     }
 #else
-    vsmMarkViewRange(id, lane, jobs, 0u, common.triangleCount, receiver.valid, receiver);
+#if !VSM_RECEIVER_MASK
+    vsmClearMarkCacheEntries(lane);
+#endif
+    vsmStageDepthTile(group.xy, lane, common.view, common.depth);
+    GroupMemoryBarrierWithGroupSync();
+    VSMMarkReceiver receiver = vsmLoadMarkReceiverFromTile(id.xy);
+    StructuredBuffer<ShadowPush> jobs = resolveUniform(ResourceHandle<StructuredBuffer<ShadowPush>>(common.geometry));
+    uint pointMaskParity = 0u;
+#if VSM_LIGHT_GRID_PROJECTION
+    StructuredBuffer<VirtualShadowMapProjectionGrid> contexts =
+        resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapProjectionGrid>>(common.arguments));
+    uint candidateCount, fallback;
+    uint2 localMask = vsmGridLocalLightMask(id.xy, receiver.linearDepth, receiver.valid, contexts, candidateCount, fallback);
+    uint2 laneMask = uint2(localMask.x << 2u, (localMask.y << 2u) | (localMask.x >> 30u));
+#if VSM_VIEW_MARK_CELESTIAL
+    if (receiver.valid) {
+        laneMask.x |= uint(contexts[0].jobs[0].count != 0u) | (uint(contexts[0].jobs[1].count != 0u) << 1u);
+    }
+#endif
+    uint2 waveMask = uint2(WaveActiveBitOr(laneMask.x), WaveActiveBitOr(laneMask.y));
+    uint2 tileMask = waveMask;
+    uint laneCount = WaveGetLaneCount();
+    if (laneCount < 64u) {
+        uint warpIndex = lane / laneCount;
+        if (WaveIsFirstLane()) { gVsmMarkTileMaskWarps[warpIndex] = waveMask; }
+        GroupMemoryBarrierWithGroupSync();
+        uint warpCount = 64u / laneCount;
+        tileMask = uint2(0u);
+        for (uint w = 0u; w < warpCount; ++w) { tileMask |= gVsmMarkTileMaskWarps[w]; }
+    }
+    for (uint word = 0u; word < 2u; ++word) {
+        uint pending = tileMask[word];
+        while (pending != 0u) {
+            uint bit = uint(firstbitlow(pending));
+            pending &= pending - 1u;
+            bool member = (laneMask[word] & (1u << bit)) != 0u;
+            VirtualShadowMapProjectionJobRange range = contexts[0].jobs[word * 32u + bit];
+            vsmMarkViewRange(id, lane, jobs, range.first, range.count, member, receiver, pointMaskParity);
+        }
+    }
+#else
+    vsmMarkViewRange(id, lane, jobs, 0u, common.triangleCount, receiver.valid, receiver, pointMaskParity);
+#endif
 #endif
 }
 #endif

@@ -278,16 +278,60 @@ uint vsmReceiverLevel(float3 position, StructuredBuffer<ShadowProjection> projec
     uint wholeLevels = uint(bias);
     float scale = exp2(bias - float(wholeLevels));
     float targetTexelSize = footprint * 0.5 * scale;
-    for (uint level = 0u; level < lastLevel - wholeLevels; ++level) {
-        ShadowProjection projection = vsmGetCachedProjection(projections, level, useGroupCache);
-        if (vsmWorldTexelSize(position, projection, push.pageSize, push.lightType) < targetTexelSize) { continue; }
-        if (push.lightType == 0u && bias > 0.0) {
+    uint maxLevel = lastLevel - wholeLevels;
+    if (maxLevel == 0u) { return lastLevel; }
+    ShadowProjection proj0 = vsmGetCachedProjection(projections, 0u, useGroupCache);
+    if (push.lightType == 0u) {
+        // Directional clipmaps double world texel size each level (metric.y = texel0 * 2^level).
+        float texel0 = proj0.metric.y;
+        uint startLevel = 0u;
+        if (targetTexelSize > texel0 && texel0 > 0.0) {
+            float ratio = targetTexelSize / texel0;
+            startLevel = isfinite(ratio) ? min(uint(floor(log2(ratio))), maxLevel) : maxLevel;
+            if (startLevel > 0u && texel0 * asfloat((127u + startLevel - 1u) << 23u) >= targetTexelSize) {
+                --startLevel;
+            }
+            if (startLevel < maxLevel && texel0 * asfloat((127u + startLevel) << 23u) < targetTexelSize) {
+                ++startLevel;
+            }
+        }
+        if (bias <= 0.0) { return startLevel + wholeLevels; }
+        for (uint level = startLevel; level < maxLevel; ++level) {
+            ShadowProjection projection = vsmGetCachedProjection(projections, level, useGroupCache);
             // Bias the first covering clipmap even when footprint matching is disabled.
             // Its snapped projection and one-texel inset match page marking and lookup.
             float3 projected = vsmProjectPosition(position, projection);
             projected.xy *= scale;
             if (!vsmContains(projected, projection, push.pageSize, true)) { continue; }
+            return level + wholeLevels;
         }
+        return lastLevel;
+    }
+    // Local mip levels share originNear, rowW, and metric.x with level 0, with
+    // axis = max(1u, proj0.page.y >> level). Solve directly without loading higher levels.
+    float3 delta = abs(position - proj0.originNear.xyz);
+    float axial = push.lightType == 2u ? max(delta.x, max(delta.y, delta.z)) :
+        dot(proj0.rowW, float4(position, 1.0));
+    float numerator = 2.0 * max(axial, proj0.originNear.w) * proj0.metric.x;
+    uint axis0 = proj0.page.y;
+    if ((axis0 & (axis0 - 1u)) == 0u) {
+        float texel0 = numerator / float(axis0 * push.pageSize);
+        uint level = 0u;
+        if (targetTexelSize > texel0 && texel0 > 0.0) {
+            float ratio = targetTexelSize / texel0;
+            level = isfinite(ratio) ? min(uint(floor(log2(ratio))), maxLevel) : maxLevel;
+            if (level > 0u && (numerator / float(max(1u, axis0 >> (level - 1u)) * push.pageSize)) >= targetTexelSize) {
+                --level;
+            }
+            if (level < maxLevel && (numerator / float(max(1u, axis0 >> level) * push.pageSize)) < targetTexelSize) {
+                ++level;
+            }
+        }
+        return level + wholeLevels;
+    }
+    for (uint level = 0u; level < maxLevel; ++level) {
+        float texelSize = numerator / float(max(1u, axis0 >> level) * push.pageSize);
+        if (texelSize < targetTexelSize) { continue; }
         return level + wholeLevels;
     }
     return lastLevel;

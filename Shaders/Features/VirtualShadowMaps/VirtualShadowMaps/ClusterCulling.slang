@@ -63,7 +63,8 @@ void vsmBuildPageHierarchyMain(uint3 id : SV_DispatchThreadID,
 }
 
 #if VSM_DIRTY_PAGE_HIERARCHY
-public bool vsmHierarchyOverlaps(int2 first, int2 last, ShadowProjection projection, ShadowPush push)
+public bool vsmHierarchyOverlaps(int2 first, int2 last, ShadowProjection projection, ShadowPush push,
+    bool recordDiagnostics = true)
 {
     StructuredBuffer<uint> owners = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.owners));
     uint base = vsmPageHierarchyOffset(push) + projection.page.z * vsmPageHierarchyLevelWords(push);
@@ -71,13 +72,15 @@ public bool vsmHierarchyOverlaps(int2 first, int2 last, ShadowProjection project
     uint2 high = uint2(owners[base + 2u], owners[base + 3u]);
     bool empty = any(low > high) || any(uint2(last) < low) || any(uint2(first) > high);
 #if VSM_WORKLOAD_DIAGNOSTICS
-    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterLevelTests, 1u);
-    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterHierarchyLevelTests, 1u);
-    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterHierarchyBoundsRejects, empty ? 1u : 0u);
+    if (recordDiagnostics) {
+        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterLevelTests, 1u);
+        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterHierarchyLevelTests, 1u);
+        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterHierarchyBoundsRejects, empty ? 1u : 0u);
+    }
 #endif
     if (empty) {
 #if VSM_WORKLOAD_DIAGNOSTICS
-        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterEmptyLevels, 1u);
+        if (recordDiagnostics) { vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterEmptyLevels, 1u); }
 #endif
         return false;
     }
@@ -105,8 +108,10 @@ public bool vsmHierarchyOverlaps(int2 first, int2 last, ShadowProjection project
         }
     }
 #if VSM_WORKLOAD_DIAGNOSTICS
-    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterHierarchyNodeTests, nodeTests);
-    vsmBuildDiagnosticAdd(push, flags != 0u ? kVSMBuildDiagnosticClusterPageHits : kVSMBuildDiagnosticClusterEmptyLevels, 1u);
+    if (recordDiagnostics) {
+        vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterHierarchyNodeTests, nodeTests);
+        vsmBuildDiagnosticAdd(push, flags != 0u ? kVSMBuildDiagnosticClusterPageHits : kVSMBuildDiagnosticClusterEmptyLevels, 1u);
+    }
 #endif
     return flags != 0u;
 }
@@ -221,14 +226,7 @@ bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection proje
                 (corner & 2u) != 0u ? maximum.y : minimum.y,
                 (corner & 4u) != 0u ? maximum.z : minimum.z);
             float4 clip = vsmProjectClip(position, projection);
-            uint cornerOut =
-                (clip.x < -clip.w ? 1u : 0u) |
-                (clip.x >  clip.w ? 2u : 0u) |
-                (clip.y < -clip.w ? 4u : 0u) |
-                (clip.y >  clip.w ? 8u : 0u) |
-                (clip.z <  0.0    ? 16u : 0u) |
-                (clip.z >  clip.w ? 32u : 0u);
-            outsideMask &= cornerOut;
+            outsideMask &= vsmClipOutcode(clip);
             bool behind = clip.w <= projection.originNear.w;
             anyBehindNear = anyBehindNear || behind;
             allBehindNear = allBehindNear && behind;
@@ -263,14 +261,8 @@ bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection proje
     } else
 #endif
     {
-        float3 lo = float3(1e30), hi = -lo;
-        for (uint corner = 0u; corner < 8u; ++corner) {
-            float3 position = float3((corner & 1u) != 0u ? maximum.x : minimum.x,
-                (corner & 2u) != 0u ? maximum.y : minimum.y,
-                (corner & 4u) != 0u ? maximum.z : minimum.z);
-            float3 projected = vsmProjectClip(position, projection).xyz;
-            lo = min(lo, projected); hi = max(hi, projected);
-        }
+        float3 lo, hi;
+        vsmOrthoAABBBounds(minimum, maximum, projection, lo, hi);
         // Expand independently of the world-space bound to cover projected float
         // rounding and floor-to-page boundaries.
         float guard = 2.0 / float(axis);
@@ -333,10 +325,78 @@ bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection proje
 #endif
 }
 
-#if VSM_COMPACT_BUILD
 uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
     StructuredBuffer<ShadowProjection> projections, StructuredBuffer<uint4> pages)
 {
+    uint clusterLevel = vsmFineViewForLane(push, lane);
+#if !VSM_WORKLOAD_DIAGNOSTICS
+    // Single-barrier Warp-0 fast path: load bounds in lane 0, broadcast across
+    // Warp 0 via WaveReadLaneFirst, evaluate levels in parallel, and reduce with
+    // WaveActiveBitOr (1 barrier total, zero LDS bounds traffic, zero atomics).
+    uint laneCount = WaveGetLaneCount();
+    if (laneCount >= 8u && push.clipmapCount <= laneCount) {
+        if (lane < laneCount) {
+            float3 minimum = float3(0.0), maximum = float3(0.0);
+            bool valid = false;
+            if (lane == 0u) {
+                valid = vsmLoadClusterBounds(push.geometry, firstTriangle, minimum, maximum);
+            }
+            valid = WaveReadLaneFirst(valid);
+            uint waveMask = 0u;
+            if (valid) {
+                minimum = WaveReadLaneFirst(minimum);
+                maximum = WaveReadLaneFirst(maximum);
+                bool levelHit = false;
+#if !VSM_DIRECTIONAL_BUILD && VSM_DIRTY_PAGE_HIERARCHY && !VSM_STATIC_PAGE_HZB
+                if (push.lightType != 0u) {
+                    ShadowProjection proj0 = projections[0];
+                    uint corner = lane & 7u;
+                    float3 pos = float3((corner & 1u) != 0u ? maximum.x : minimum.x,
+                        (corner & 2u) != 0u ? maximum.y : minimum.y,
+                        (corner & 4u) != 0u ? maximum.z : minimum.z);
+                    float4 clip = vsmProjectClip(pos, proj0);
+                    uint outsideMask = WaveActiveBitAnd(vsmClipOutcode(clip));
+                    bool behind = clip.w <= proj0.originNear.w;
+                    bool allBehindNear = WaveActiveAllTrue(behind);
+                    bool anyBehindNear = WaveActiveAnyTrue(behind);
+                    float2 projected = behind ? float2(0.0) : (clip.xy / clip.w);
+                    float2 lo = WaveActiveMin(behind ? float2(1e30) : projected);
+                    float2 hi = WaveActiveMax(behind ? float2(-1e30) : projected);
+                    if (outsideMask == 0u && !allBehindNear && clusterLevel < push.clipmapCount &&
+                        vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
+                        ShadowProjection projection = projections[clusterLevel];
+                        int axis = int(projection.page.y);
+                        int2 first, last;
+                        bool inBounds = true;
+                        if (anyBehindNear) {
+                            first = int2(0);
+                            last = int2(axis - 1);
+                        } else {
+                            float guard = 2.0 / float(axis);
+                            if (any(hi < -1.0 - guard) || any(lo > 1.0 + guard)) {
+                                inBounds = false;
+                            } else {
+                                first = clamp(int2(floor(saturate(lo * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
+                                last = clamp(int2(floor(saturate(hi * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
+                            }
+                        }
+                        if (inBounds) {
+                            levelHit = vsmHierarchyOverlaps(first, last, projection, push);
+                        }
+                    }
+                } else
+#endif
+                if (clusterLevel < push.clipmapCount && vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
+                    levelHit = vsmClusterNeedsLevel(minimum, maximum, projections[clusterLevel], pages, push);
+                }
+                waveMask = WaveActiveBitOr(levelHit ? (1u << clusterLevel) : 0u);
+            }
+            if (lane == 0u) { g_vsmClusterLevelMask = waveMask; }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        return g_vsmClusterLevelMask;
+    }
+#endif
     if (lane == 0u) {
 #if VSM_WORKLOAD_DIAGNOSTICS
         vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticClusterGroups, 1u);
@@ -352,16 +412,16 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
 #endif
     }
     GroupMemoryBarrierWithGroupSync();
-    uint clusterLevel = vsmFineViewForLane(push, lane);
+    if (g_vsmClusterValid == 0u) { return 0u; }
 #if VSM_WORKLOAD_DIAGNOSTICS
     // Keep the predicate's diagnostic side effects inside the lane/valid guard.
-    if (clusterLevel < push.clipmapCount && g_vsmClusterValid != 0u && vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
+    if (clusterLevel < push.clipmapCount && vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
         if (vsmClusterNeedsLevel(g_vsmClusterMinimum, g_vsmClusterMaximum, projections[clusterLevel], pages, push)) {
             InterlockedOr(g_vsmClusterLevelMask, 1u << clusterLevel);
         }
     }
 #else
-    if (clusterLevel < push.clipmapCount && g_vsmClusterValid != 0u && vsmLODSelectedRange(push, firstTriangle, clusterLevel) &&
+    if (clusterLevel < push.clipmapCount && vsmLODSelectedRange(push, firstTriangle, clusterLevel) &&
         vsmClusterNeedsLevel(g_vsmClusterMinimum, g_vsmClusterMaximum, projections[clusterLevel], pages, push)) {
         InterlockedOr(g_vsmClusterLevelMask, 1u << clusterLevel);
     }
@@ -373,7 +433,6 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
 #endif
     return levelMask;
 }
-#endif
 
 #if VSM_COMPACT_BUILD
 #if VSM_INSTANCE_BUILD
@@ -393,7 +452,9 @@ bool vsmInstanceNeedsLevel(VSMInstanceRange instance, ShadowProjection projectio
     uint2 high = uint2(owners[base + 2u], owners[base + 3u]);
     if (any(low > high)) { return false; }
     if (any(instance.minimum > instance.maximum)) { return true; }
-    float axis = float(projection.page.y);
+    int axis = int(projection.page.y);
+    float guard = 2.0 / float(axis);
+    int2 first, last;
     if (projection.metric.w > 0.5) {
         float2 lo = float2(1e30), hi = -lo;
         uint outsideMask = 63u;
@@ -404,14 +465,7 @@ bool vsmInstanceNeedsLevel(VSMInstanceRange instance, ShadowProjection projectio
                 (corner & 2u) != 0u ? instance.maximum.y : instance.minimum.y,
                 (corner & 4u) != 0u ? instance.maximum.z : instance.minimum.z);
             float4 clip = vsmProjectClip(position, projection);
-            uint cornerOut =
-                (clip.x < -clip.w ? 1u : 0u) |
-                (clip.x >  clip.w ? 2u : 0u) |
-                (clip.y < -clip.w ? 4u : 0u) |
-                (clip.y >  clip.w ? 8u : 0u) |
-                (clip.z <  0.0    ? 16u : 0u) |
-                (clip.z >  clip.w ? 32u : 0u);
-            outsideMask &= cornerOut;
+            outsideMask &= vsmClipOutcode(clip);
             bool behind = clip.w <= projection.originNear.w;
             anyBehindNear = anyBehindNear || behind;
             allBehindNear = allBehindNear && behind;
@@ -422,21 +476,18 @@ bool vsmInstanceNeedsLevel(VSMInstanceRange instance, ShadowProjection projectio
         }
         if (outsideMask != 0u || allBehindNear) { return false; }
         if (anyBehindNear) { return true; }
-        return all((hi * 0.5 + 0.5) * axis >= float2(low) - 1.0) &&
-            all((lo * 0.5 + 0.5) * axis <= float2(high) + 2.0);
+        if (any(hi < -1.0 - guard) || any(lo > 1.0 + guard)) { return false; }
+        first = clamp(int2(floor(saturate(lo * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
+        last = clamp(int2(floor(saturate(hi * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
+    } else {
+        // Use the same projection order and one-page rounding guard as cluster culling.
+        float3 lo, hi;
+        vsmOrthoAABBBounds(instance.minimum, instance.maximum, projection, lo, hi);
+        if (hi.z < -1e-4 || lo.z > 1.0 + 1e-4 || any(hi.xy < -1.0 - guard) || any(lo.xy > 1.0 + guard)) { return false; }
+        first = clamp(int2(floor(saturate(lo.xy * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
+        last = clamp(int2(floor(saturate(hi.xy * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
     }
-    // Use the same projection order and one-page rounding guard as cluster culling.
-    float3 lo = float3(1e30), hi = -lo;
-    for (uint corner = 0u; corner < 8u; ++corner) {
-        float3 position = float3((corner & 1u) ? instance.maximum.x : instance.minimum.x,
-            (corner & 2u) ? instance.maximum.y : instance.minimum.y,
-            (corner & 4u) ? instance.maximum.z : instance.minimum.z);
-        float3 xyz = vsmProjectClip(position, projection).xyz;
-        lo = min(lo, xyz); hi = max(hi, xyz);
-    }
-    if (hi.z < 0.0 || lo.z > 1.0) { return false; }
-    return all((hi.xy * 0.5 + 0.5) * axis >= float2(low) - 1.0) &&
-        all((lo.xy * 0.5 + 0.5) * axis <= float2(high) + 2.0);
+    return vsmHierarchyOverlaps(first, last, projection, push, false);
 }
 
 groupshared uint g_vsmInstanceTicketBase;
@@ -509,14 +560,25 @@ void vsmCompactMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         StructuredBuffer<VSMInstanceRange> instances = resolveUniform(ResourceHandle<StructuredBuffer<VSMInstanceRange>>(
             vsmCacheMetadata(push, kVSMCacheInstanceTable)));
         VSMInstanceRange instance = instances[input];
-        if (lane == 0u) { g_vsmClusterLevelMask = 0u; }
-        GroupMemoryBarrierWithGroupSync();
         StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
         uint level = vsmFineViewForLane(push, lane);
-        if (instance.count != 0u && level < push.clipmapCount && vsmInstanceNeedsLevel(instance, projections[level], push)) {
-            InterlockedOr(g_vsmClusterLevelMask, 1u << level);
+        uint laneCount = WaveGetLaneCount();
+        if (push.clipmapCount <= laneCount) {
+            if (lane < laneCount) {
+                bool hit = instance.count != 0u && level < push.clipmapCount &&
+                    vsmInstanceNeedsLevel(instance, projections[level], push);
+                uint mask = WaveActiveBitOr(hit ? (1u << level) : 0u);
+                if (lane == 0u) { g_vsmClusterLevelMask = mask; }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        } else {
+            if (lane == 0u) { g_vsmClusterLevelMask = 0u; }
+            GroupMemoryBarrierWithGroupSync();
+            if (instance.count != 0u && level < push.clipmapCount && vsmInstanceNeedsLevel(instance, projections[level], push)) {
+                InterlockedOr(g_vsmClusterLevelMask, 1u << level);
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
 #if VSM_WORKLOAD_DIAGNOSTICS
         if (lane == 0u) {
             vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticInstanceTests, 1u);

@@ -112,22 +112,38 @@ bool vsmLocalPageSlotActive(uint index, ShadowPush push)
 {
     if (push.lightType == 0u || index + 1u >= push.totalPages) { return true; }
     uint vpa = push.virtualPagesPerAxis;
-    uint stride = vpa * vpa;
-    uint level = index / stride;
-    uint local = index % stride;
+    uint level, local;
+    if ((vpa & (vpa - 1u)) == 0u && vpa != 0u) {
+        uint shift = uint(firstbitlow(vpa)) * 2u;
+        level = index >> shift;
+        local = index & ((1u << shift) - 1u);
+    } else {
+        uint stride = vpa * vpa;
+        level = index / stride;
+        local = index % stride;
+    }
     uint axis = max(1u, vpa >> level);
     return local < axis * axis;
 }
 
-bool vsmLocalBlockDead(uint blockStart, ShadowPush push)
+bool vsmLocalBlockDead(uint blockStart, ShadowPush push, uint blockSize = 256u)
 {
-    if (push.lightType == 0u || blockStart + 256u >= push.totalPages) { return false; }
+    if (push.lightType == 0u || blockStart + blockSize >= push.totalPages) { return false; }
     uint vpa = push.virtualPagesPerAxis;
-    uint stride = vpa * vpa;
-    uint level0 = blockStart / stride;
-    uint level1 = (blockStart + 255u) / stride;
-    if (level0 != level1) { return false; }
-    uint local0 = blockStart - level0 * stride;
+    uint level0, level1, local0;
+    if ((vpa & (vpa - 1u)) == 0u && vpa != 0u) {
+        uint shift = uint(firstbitlow(vpa)) * 2u;
+        level0 = blockStart >> shift;
+        level1 = (blockStart + blockSize - 1u) >> shift;
+        if (level0 != level1) { return false; }
+        local0 = blockStart & ((1u << shift) - 1u);
+    } else {
+        uint stride = vpa * vpa;
+        level0 = blockStart / stride;
+        level1 = (blockStart + blockSize - 1u) / stride;
+        if (level0 != level1) { return false; }
+        local0 = blockStart - level0 * stride;
+    }
     uint axis = max(1u, vpa >> level0);
     return local0 >= axis * axis;
 }

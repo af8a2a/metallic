@@ -519,7 +519,7 @@ struct VirtualShadowMapPhysicalPool::Impl
     struct MarkPermutation
     {
         int pageShift;
-        bool lightGrid, receiverMask, gpuWork, localFiltered;
+        bool lightGrid, receiverMask, gpuWork, localFiltered, celestial;
         bool operator==(const MarkPermutation&) const = default;
     };
     struct MarkPipeline
@@ -550,7 +550,8 @@ struct VirtualShadowMapPhysicalPool::Impl
     std::vector<BufferBarrierDesc> barriers, activeViewBarriers;
     Result<> recordViewMark(CommandBuffer& commands, ResourceRegistry& registry, ShadowPush common, uint32_t jobTable,
         std::span<const VirtualShadowMapFaceRequest> faces, const VirtualShadowMapSettings& settings,
-        const ClusterLightGridSnapshot* grid, const ViewConstants& view, bool localFiltered, std::string& log, CPUProfileRecorder* profiler);
+        const ClusterLightGridSnapshot* grid, const ViewConstants& view, bool localFiltered, bool includeCelestial,
+        std::string& log, CPUProfileRecorder* profiler);
 };
 
 struct VirtualShadowMaps::Programs
@@ -602,6 +603,9 @@ struct VirtualShadowMaps::Programs
     int onePassDirFilterMode = -2;
     std::array<std::unique_ptr<ShaderModule>, 2> onePassShaders;
     std::array<std::unique_ptr<ComputePipeline>, 2> onePassComputes;
+    int onePassDirComputeFilterMode = -2;
+    std::unique_ptr<ShaderModule> onePassDirShader;
+    std::unique_ptr<ComputePipeline> onePassDirCompute;
     std::unique_ptr<GraphicsPipeline> raster;
     std::unique_ptr<GraphicsPipeline> packedRaster;
     std::unique_ptr<ShaderModule> coarseWorkShader, coarseRasterShader, packedCoarseFinalizeShader;
@@ -993,7 +997,7 @@ Result<std::optional<VirtualShadowMapPressureSample>> VirtualShadowMapPressureFe
 Result<> VirtualShadowMapPhysicalPool::Impl::recordViewMark(CommandBuffer& commands, ResourceRegistry& registry,
     ShadowPush common, uint32_t jobTable, std::span<const VirtualShadowMapFaceRequest> faces,
     const VirtualShadowMapSettings& settings, const ClusterLightGridSnapshot* grid, const ViewConstants& view,
-    bool localFiltered, std::string& log, CPUProfileRecorder* profiler)
+    bool localFiltered, bool includeCelestial, std::string& log, CPUProfileRecorder* profiler)
 {
     CPUProfileScope scope(profiler, "Record VSM view mark");
     VirtualShadowMapProjectionGrid gridData{};
@@ -1009,12 +1013,15 @@ Result<> VirtualShadowMapPhysicalPool::Impl::recordViewMark(CommandBuffer& comma
         }
         uint32_t end = first + 1;
         while (end < faces.size() && faces[end].sourceSlot == slot) { ++end; }
-        setGridJobs(gridData, slot, first, end - first);
+        if (includeCelestial || slot >= 2u) {
+            setGridJobs(gridData, slot, first, end - first);
+        }
         first = end;
     }
+    const bool celestial = includeCelestial || grid == nullptr;
     const MarkPermutation permutation{std::countr_zero(settings.pageSize), grid != nullptr,
         settings.cacheEnabled && settings.cacheLayering && settings.filter == VirtualShadowMapFilter::SMRT, settings.collectGPUWork,
-        localFiltered};
+        localFiltered, celestial};
     if (!viewMark || viewMark->permutation != permutation) {
         const auto shift = std::to_string(permutation.pageShift);
         const std::array macros{SlangMacroDefine{"VSM_VIEW_MARK", "1"}, SlangMacroDefine{"VSM_LOCAL_MARK", "1"},
@@ -1023,6 +1030,7 @@ Result<> VirtualShadowMapPhysicalPool::Impl::recordViewMark(CommandBuffer& comma
             SlangMacroDefine{"VSM_WORKLOAD_DIAGNOSTICS", permutation.gpuWork ? "1" : "0"},
             SlangMacroDefine{"VSM_LIGHT_GRID_PROJECTION", permutation.lightGrid ? "1" : "0"},
             SlangMacroDefine{"VSM_VIEW_MARK_LOCAL_FILTERED", permutation.localFiltered ? "1" : "0"},
+            SlangMacroDefine{"VSM_VIEW_MARK_CELESTIAL", permutation.celestial ? "1" : "0"},
             SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", "1"}};
         auto& shaders = ShaderRegistry::instance();
         auto shader = shaders.getShader({.moduleName = "Features/VirtualShadowMaps/VsmMark",
@@ -1503,31 +1511,51 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
             if (state->resources->coarseRasterQueue) { append(state->resources->coarseRasterQueue.get()); }
         }
     };
+    auto publishSubset = [&](bool includeMetadata, bool includeHistory, bool includePages, bool includeStats,
+        bool includeOwners, bool includeActiveViews = false, bool includeCoarseQueue = false,
+        bool includeDirectBuildIndirect = false) -> Result<> {
+        pool.barriers.clear();
+        const SyncScope before{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite};
+        const SyncScope after{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
+        auto append = [&](Buffer* buffer) {
+            pool.barriers.push_back({.buffer = buffer, .before = before, .after = after});
+        };
+        if (includeMetadata) { append(recording->metadata.get()); }
+        if (includeHistory) { append(recording->history.get()); }
+        for (const auto& state : states) {
+            if (includePages) { append(state->resources->buffers[1].get()); }
+            if (includeStats) { append(state->resources->buffers[4].get()); }
+            if (includeOwners) { append(state->resources->buffers[9].get()); }
+            if (includeActiveViews) { append(state->resources->cacheDiagnostics.get()); }
+            if (includeCoarseQueue && state->resources->coarseRasterQueue) { append(state->resources->coarseRasterQueue.get()); }
+        }
+        if (includeDirectBuildIndirect) {
+            pool.barriers.push_back({.buffer = recording->metadata.get(),
+                .before = before,
+                .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+                .range = {uint64_t(vsmSharedPoolDirectBuildArgumentQuad(push.faceCount, capacity, false)) * 16u, 32u}});
+        }
+        return pool.barriers.empty() ? Result<>{} : commands.synchronize({.buffers = pool.barriers});
+    };
     if (!batchReset) {
         preparePublishBarriers(pool.barriers, false, false);
         commands.hostWriteBarrier();
         if (auto r = commands.synchronize({.buffers = pool.barriers}); !r) { return std::unexpected(r.error()); }
     }
-    preparePublishBarriers(pool.barriers, false, true);
-    if (settings.compactShadowViews) { preparePublishBarriers(pool.activeViewBarriers, true, true); }
     uint32_t maxAllocationBlocks = 0u;
     for (const auto& state : states) {
         maxAllocationBlocks = std::max(maxAllocationBlocks, (state->push.totalPages + 255u) / 256u);
     }
-    auto publish = [&](bool activeViews = false) -> Result<> {
-        return commands.synchronize({.buffers = activeViews ? pool.activeViewBarriers : pool.barriers});
-    };
-    auto global = [&](size_t pipeline, uint32_t groupsX = 1u, uint32_t groupsY = 1u, bool activeViews = false) -> Result<> {
+    auto dispatchGlobal = [&](size_t pipeline, uint32_t groupsX = 1u, uint32_t groupsY = 1u) -> Result<> {
         if (auto r = commands.bindExecution(pool.pipelines[pipeline]->execution(), &push, sizeof(push)); !r) { return r; }
-        if (auto r = commands.dispatch(groupsX, groupsY); !r) { return r; }
-        return publish(activeViews);
+        return commands.dispatch(groupsX, groupsY);
     };
-    auto perFace = [&](size_t pipeline, bool singleGroup = false, bool activeViews = false) -> Result<> {
+    auto dispatchPerFace = [&](size_t pipeline, bool singleGroup = false) -> Result<> {
         for (const auto& state : states) {
             if (auto r = commands.bindExecution(state->programs->compute[pipeline]->execution(), &state->push, sizeof(ShadowPush)); !r) { return r; }
             if (auto r = commands.dispatch(singleGroup ? 1u : (state->push.totalPages + 255u) / 256u); !r) { return r; }
         }
-        return publish(activeViews);
+        return {};
     };
     if (settings.unifiedMark) {
         CPUProfileScope markCPU(profiler, "Record VSM marking commands");
@@ -1536,41 +1564,90 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
             const bool localFiltered = std::ranges::any_of(states, [](const auto& state) {
                 return state->push.lightType != 0u && state->push.filterMode != 0u;
             });
-            if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
-                markGrid, view, localFiltered, log, profiler); !r) { return std::unexpected(r.error()); }
-            if (auto r = publish(); !r) { return std::unexpected(r.error()); }
+            bool splitCelestialMark = !settings.collectGPUWork && markGrid != nullptr && !localFiltered &&
+                device.capabilities().computeSubgroupBallotArithmetic && !layered;
+            if (splitCelestialMark) {
+                std::array<bool, 64> seenSlot{};
+                bool anyCelestial = false;
+                for (uint32_t first = 0; first < faces.size();) {
+                    const uint32_t slot = faces[first].sourceSlot;
+                    if (slot >= seenSlot.size() || seenSlot[slot]) { splitCelestialMark = false; break; }
+                    seenSlot[slot] = true;
+                    uint32_t end = first + 1u;
+                    while (end < faces.size() && faces[end].sourceSlot == slot) { ++end; }
+                    if (slot < 2u) {
+                        for (uint32_t i = first; i < end; ++i) {
+                            if (states[i]->push.lightType != 0u) { splitCelestialMark = false; break; }
+                            if (states[i]->push.clipmapCount != 0u && states[i]->push.enabled != 0u) { anyCelestial = true; }
+                        }
+                    }
+                    first = end;
+                }
+                splitCelestialMark &= anyCelestial;
+            }
+            if (splitCelestialMark) {
+                const bool anyLocalMark = std::ranges::any_of(states, [&](const auto& state) {
+                    const size_t i = size_t(&state - states.data());
+                    return faces[i].sourceSlot >= 2u && state->push.clipmapCount != 0u && state->push.enabled != 0u;
+                });
+                // Dispatch local-only hard view mark first (uploads grid + hostWriteBarrier),
+                // then immediately dispatch dedicated directional vsmMarkMain with zero barrier
+                // between them so both overlap concurrently on disjoint per-face page buffers.
+                if (anyLocalMark) {
+                    if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
+                        markGrid, view, localFiltered, false, log, profiler); !r) { return std::unexpected(r.error()); }
+                }
+                const uint32_t groupsX = (uint32_t(view.current.viewport[1]) + 7u) / 8u;
+                const uint32_t groupsY = (uint32_t(view.current.viewport[2]) + 7u) / 8u;
+                for (size_t i = 0; i < states.size(); ++i) {
+                    const auto& state = states[i];
+                    if (faces[i].sourceSlot >= 2u || state->push.clipmapCount == 0u || state->push.enabled == 0u) { continue; }
+                    if (auto r = commands.bindExecution(state->programs->compute[1]->execution(), &state->push, sizeof(ShadowPush)); !r) {
+                        return std::unexpected(r.error());
+                    }
+                    if (auto r = commands.dispatch(groupsX, groupsY); !r) { return std::unexpected(r.error()); }
+                }
+            } else {
+                if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
+                    markGrid, view, localFiltered, true, log, profiler); !r) { return std::unexpected(r.error()); }
+            }
+            if (auto r = publishSubset(false, false, true, settings.collectGPUWork, layered); !r) { return std::unexpected(r.error()); }
         }
         markCPU.end();
         markGpu.next("VSM allocator count");
-        if (auto r = global(5, maxAllocationBlocks, push.faceCount); !r) { return std::unexpected(r.error()); }
+        if (auto r = dispatchGlobal(5, maxAllocationBlocks, push.faceCount); !r) { return std::unexpected(r.error()); }
+        if (auto r = publishSubset(false, false, false, false, true); !r) { return std::unexpected(r.error()); }
         markGpu.next("VSM allocator allocate");
-        if (auto r = global(4, push.faceCount); !r) { return std::unexpected(r.error()); }
+        if (auto r = dispatchGlobal(4, push.faceCount); !r) { return std::unexpected(r.error()); }
+        if (auto r = publishSubset(false, false, false, true, false); !r) { return std::unexpected(r.error()); }
     }
     auto allocationGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM shared physical pool") : RenderGraphExecutionContext::ProfileScope{};
-    if (auto r = global(0); !r) { return std::unexpected(r.error()); }
+    if (auto r = dispatchGlobal(0); !r) { return std::unexpected(r.error()); }
+    if (auto r = publishSubset(true, false, false, false, true); !r) { return std::unexpected(r.error()); }
     if (useBatchedAdmit) {
-        if (auto r = global(settings.compactShadowViews ? 8u : 6u, maxAllocationBlocks, push.faceCount, settings.compactShadowViews); !r) {
+        if (auto r = dispatchGlobal(settings.compactShadowViews ? 8u : 6u, maxAllocationBlocks, push.faceCount); !r) {
             return std::unexpected(r.error());
         }
     } else {
-        if (auto r = perFace(7, false, settings.compactShadowViews); !r) { return std::unexpected(r.error()); }
+        if (auto r = dispatchPerFace(7); !r) { return std::unexpected(r.error()); }
     }
-    if (auto r = global(1); !r) { return std::unexpected(r.error()); }
+    if (auto r = publishSubset(true, false, true, true, true); !r) { return std::unexpected(r.error()); }
+    if (auto r = dispatchGlobal(1); !r) { return std::unexpected(r.error()); }
+    if (auto r = publishSubset(true, false, false, false, true, false, false, settings.skipCleanDirectBuild); !r) {
+        return std::unexpected(r.error());
+    }
     CPUProfileScope assignmentCPU(profiler, "Publish VSM page assignments");
-    const size_t assignmentBarriers = pool.barriers.size();
-    if (settings.skipCleanDirectBuild) {
-        pool.barriers.push_back({.buffer = recording->metadata.get(),
-            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
-            .range = {uint64_t(vsmSharedPoolDirectBuildArgumentQuad(push.faceCount, capacity, false)) * 16u, 32u}});
-    }
-    assignmentCPU.work("gatedDirectBuildBarriers", pool.barriers.size() - assignmentBarriers);
+    assignmentCPU.work("gatedDirectBuildBarriers", settings.skipCleanDirectBuild ? 1u : 0u);
     if (useBatchedAssign) {
-        if (auto r = global(settings.compactShadowViews ? 9u : 7u, maxAllocationBlocks, push.faceCount, settings.compactShadowViews); !r) {
+        if (auto r = dispatchGlobal(settings.compactShadowViews ? 9u : 7u, maxAllocationBlocks, push.faceCount); !r) {
             return std::unexpected(r.error());
         }
     } else {
-        if (auto r = perFace(9, false, settings.compactShadowViews); !r) { return std::unexpected(r.error()); }
+        if (auto r = dispatchPerFace(9); !r) { return std::unexpected(r.error()); }
+    }
+    const bool anyCoarseQueue = std::ranges::any_of(states, [](const auto& s) { return bool(s->resources->coarseRasterQueue); });
+    if (auto r = publishSubset(true, true, true, true, true, settings.compactShadowViews || anyCoarseQueue, true); !r) {
+        return std::unexpected(r.error());
     }
     assignmentCPU.end();
     allocationGpu.end();
@@ -1895,8 +1972,22 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
         }
         return commands.synchronize({.buffers = {&ready, 1}});
     };
-    auto compute = [&](const ShadowBatchStage& stage) -> Result<> {
-        const bool collectBuildRows = &stage == &initialBuild && settings.collectGPUWork;
+    auto prepareStage = [&](const ShadowBatchStage& stage, bool collectBuildRows, bool skipCleanDirect) -> Result<> {
+        if (skipCleanDirect) { return {}; }
+        for (const auto& bin : stage.bins()) {
+            if (!bin.indirect && !bin.compactRows) { continue; }
+            uint32_t argument = bin.argumentWord;
+            for (uint32_t row = 0; row < bin.jobs.size(); row += kDrawBatchSize) {
+                const uint32_t rows = std::min(kDrawBatchSize, uint32_t(bin.jobs.size()) - row);
+                for (uint32_t base = 0; base < bin.upperBound; base += kDrawBatchSize) {
+                    if (auto r = prepare(bin, base, argument, false, row, rows, collectBuildRows, &barriers); !r) { return r; }
+                    argument += 3u + (bin.compactRows ? rows : 0u);
+                }
+            }
+        }
+        return {};
+    };
+    auto dispatchStage = [&](const ShadowBatchStage& stage, bool skipCleanDirect) -> Result<> {
         for (const auto& bin : stage.bins()) {
             ++computeBins;
             uint32_t argument = bin.argumentWord;
@@ -1905,7 +1996,7 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                 for (uint32_t base = 0; base < bin.upperBound; base += kDrawBatchSize) {
                     auto push = first.push;
                     push.physicalPool = jobLease->shaderIndex(); push.poolFace = bin.firstJob + row; push.workBase = base;
-                    if (settings.skipCleanDirectBuild && &stage == &initialBuild) {
+                    if (skipCleanDirect) {
                         const bool last = bin.upperBound - base <= kDrawBatchSize;
                         const uint32_t quad = vsmSharedPoolDirectBuildArgumentQuad(frame.faceCount, storage.capacity, last);
                         auto args = frame.metadata->slice({uint64_t(quad) * 16u, 12u});
@@ -1913,7 +2004,6 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                         if (auto r = commands.bindExecution(bin.execution, &push, sizeof(push)); !r) { return r; }
                         if (auto r = commands.dispatchIndirect(*args); !r) { return r; }
                     } else if (bin.indirect || bin.compactRows) {
-                        if (auto r = prepare(bin, base, argument, false, row, rows, collectBuildRows); !r) { return r; }
                         if (bin.compactRows) {
                             push.rasterCoarse |= kVSMBatchCompactRows;
                             push.arguments = argumentHandle;
@@ -1933,6 +2023,16 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             }
         }
         return {};
+    };
+    auto compute = [&](const ShadowBatchStage& stage) -> Result<> {
+        const bool collectBuildRows = &stage == &initialBuild && settings.collectGPUWork;
+        const bool skipCleanDirect = settings.skipCleanDirectBuild && &stage == &initialBuild;
+        barriers.clear();
+        if (auto r = prepareStage(stage, collectBuildRows, skipCleanDirect); !r) { return r; }
+        if (!barriers.empty()) {
+            if (auto r = commands.synchronize({.buffers = barriers}); !r) { return r; }
+        }
+        return dispatchStage(stage, skipCleanDirect);
     };
     auto buildRasterHZB = [&](const ShadowBatchStage& stage) -> Result<> {
         BufferBarrierDesc pyramid{.buffer = storage.rasterHZB.get(),
@@ -1974,35 +2074,68 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
         if (auto r = buffersReady({9, 4, 7}, false, false, PipelineStageBits::ComputeShader,
                 AccessBits::ShaderRead | AccessBits::ShaderWrite, false, computeWrite); !r) { return r; }
         buildGpu.next("VSM build indirect");
-        if (auto r = compute(indirectBuild); !r) { return r; }
-    }
-    if (!coarseWork.empty()) {
+        // coarseWork reads only cacheDiagnostics (published before VSM build) and writes
+        // coarseRasterQueue; batch its prepare/dispatch with indirectBuild so they overlap
+        // without extra intermediate barriers.
+        if (!coarseWork.empty()) {
+            barriers.clear();
+            if (auto r = prepareStage(indirectBuild, false, false); !r) { return r; }
+            if (auto r = prepareStage(coarseWork, false, false); !r) { return r; }
+            if (!barriers.empty()) {
+                if (auto r = commands.synchronize({.buffers = barriers}); !r) { return r; }
+            }
+            if (auto r = dispatchStage(indirectBuild, false); !r) { return r; }
+            if (auto r = dispatchStage(coarseWork, false); !r) { return r; }
+        } else {
+            if (auto r = compute(indirectBuild); !r) { return r; }
+        }
+    } else if (!coarseWork.empty()) {
         buildGpu.next("VSM build coarse work");
-        if (auto r = buffersReady({}, true, false, PipelineStageBits::ComputeShader,
-                AccessBits::ShaderRead | AccessBits::ShaderWrite, true, computeWrite); !r) { return r; }
         if (auto r = compute(coarseWork); !r) { return r; }
-        if (auto r = buffersReady({}, false, false, PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
-                AccessBits::ShaderRead, true, computeWrite); !r) { return r; }
     }
     buildGpu.next("VSM build finalize sync");
-    if (auto r = buffersReady({3, 4}, false, true, PipelineStageBits::ComputeShader,
-            AccessBits::ShaderRead | AccessBits::ShaderWrite, false, computeWrite); !r) { return r; }
+    if (auto r = buffersReady({3, 4}, false, true,
+            !coarseWork.empty() ? (PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization) : PipelineStageBits::ComputeShader,
+            AccessBits::ShaderRead | AccessBits::ShaderWrite, !coarseWork.empty(), computeWrite); !r) { return r; }
     buildGpu.next("VSM build finalize");
     if (auto r = compute(finalize); !r) { return r; }
-    if (auto r = buffersReady({1}, false, true, PipelineStageBits::ComputeShader,
+    const bool overlapRasterPrepare = !layered && !hybrid && classify[0].empty() && historyHZB[0].empty() && !rasterFeedback;
+    if (auto r = buffersReady(overlapRasterPrepare ? std::initializer_list<size_t>{1, 7} : std::initializer_list<size_t>{1},
+            false, true, PipelineStageBits::ComputeShader,
             AccessBits::ShaderRead | AccessBits::ShaderWrite, false, computeWrite); !r) { return r; }
     {
         auto scope = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM propagate mappings") : RenderGraphExecutionContext::ProfileScope{};
         if (auto r = compute(propagate); !r) { return r; }
+        barriers.clear();
+        if (overlapRasterPrepare) {
+            // Mesh draw arguments were finalized before propagate; prepare them in
+            // parallel with propagate and publish everything in one barrier before rendering.
+            for (const auto& bin : raster[0].bins()) {
+                if (auto r = prepare(bin, 0, bin.argumentWord, true, 0, uint32_t(bin.jobs.size()), false, &barriers); !r) { return r; }
+            }
+        }
     }
-    if (auto r = buffersReady({3, 1, 9, 4, 7}, true, true,
-        PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
-        AccessBits::ShaderRead | AccessBits::ShaderWrite, false, computeWrite); !r) { return r; }
-    const BufferBarrierDesc ownershipReady{.buffer = frame.metadata.get(),
-        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+    for (const auto& state : states) {
+        for (size_t index : {3u, 1u, 9u, 4u, 7u}) {
+            barriers.push_back({.buffer = state->resources->buffers[index].get(), .before = computeWrite,
+                .after = {PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
+                    AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+        }
+        barriers.push_back({.buffer = state->resources->cacheDiagnostics.get(), .before = computeWrite,
+            .after = {PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+        if (state->resources->staticHZBJobs) {
+            barriers.push_back({.buffer = state->resources->staticHZBJobs.get(), .before = computeWrite,
+                .after = {PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader,
+                    AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+        }
+    }
+    barriers.push_back({.buffer = frame.metadata.get(), .before = computeWrite,
         .after = {PipelineStageBits::PreRasterization | PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect,
-            AccessBits::ShaderRead | AccessBits::IndirectRead}};
-    if (auto r = commands.synchronize({.buffers = {&ownershipReady, 1}}); !r) { return r; }
+            AccessBits::ShaderRead | AccessBits::IndirectRead}});
+    if (!overlapRasterPrepare) {
+        if (auto r = commands.synchronize({.buffers = barriers}); !r) { return r; }
+    }
     buildGpu.end(); gpu.end();
     phase.next("Record VSM batch raster commands");
     const uint32_t clearBatches = vsmSharedPoolClearBatches(storage.capacity);
@@ -2058,14 +2191,17 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             rasterGpu.next("VSM raster prepare");
         }
         const auto draw = [&](const ShadowBatchStage& stage, bool mainPass) -> Result<> {
-            barriers.clear();
-            for (const auto& bin : stage.bins()) {
-                if (auto r = prepare(bin, 0, bin.argumentWord, true, 0, uint32_t(bin.jobs.size()), false, &barriers); !r) { return r; }
+            const bool prePrepared = overlapRasterPrepare && mainPass && layer == 0u;
+            if (!prePrepared) {
+                barriers.clear();
+                for (const auto& bin : stage.bins()) {
+                    if (auto r = prepare(bin, 0, bin.argumentWord, true, 0, uint32_t(bin.jobs.size()), false, &barriers); !r) { return r; }
+                }
             }
             auto& atlas = staticPass ? *storage.staticAtlas : *storage.atlas;
             const TextureBarrierDesc begin{.texture = atlas.texture.get(), .oldLayout = TextureLayout::ShaderRead,
                 .newLayout = TextureLayout::DepthStencilAttachment,
-                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .before = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
                 .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead | AccessBits::DepthStencilWrite},
                 .range = {0, 1, 0, storage.layers}};
             if (auto r = commands.synchronize({.textures = {&begin, 1}, .buffers = barriers}); !r) { return r; }
@@ -2251,18 +2387,20 @@ Result<> VirtualShadowMapPhysicalPool::publishAllocations(CommandBuffer& command
     const BufferBarrierDesc before[]{
         {.buffer = frame->metadata.get(), .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
             .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}},
-        {.buffer = &lights, .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+        {.buffer = &lights, .before = {PipelineStageBits::Transfer | PipelineStageBits::ComputeShader, AccessBits::TransferWrite | AccessBits::ShaderWrite},
             .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}},
-        {.buffer = &budgetDiagnostics, .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+        {.buffer = &budgetDiagnostics, .before = {PipelineStageBits::Transfer | PipelineStageBits::ComputeShader, AccessBits::TransferWrite | AccessBits::ShaderWrite},
             .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}}};
     if (auto r = commands.synchronize({.buffers = before}); !r) { return r; }
     if (auto r = commands.bindExecution(impl_->pipelines[2]->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatch(1); !r) { return r; }
     const BufferBarrierDesc after[]{
         {.buffer = &lights, .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead}},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader | PipelineStageBits::Transfer,
+                AccessBits::ShaderRead | AccessBits::TransferRead}},
         {.buffer = &budgetDiagnostics, .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead}}};
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader | PipelineStageBits::Transfer,
+                AccessBits::ShaderRead | AccessBits::TransferRead}}};
     return commands.synchronize({.buffers = after});
 }
 
@@ -4727,7 +4865,12 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     const int pageShift = std::has_single_bit(first.push.pageSize) ? int(std::countr_zero(first.push.pageSize)) : -1;
     bool anyLocalFiltered = false;
     int dirFilterMode = -2;
+    uint32_t celestialDirectionalCount = 0u, localGroupCount = 0u;
     for (const auto& group : groups) {
+        bool isCelestialDir = group.faceCount == 1u && group.lightIndex < 2u &&
+            group.faces[0]->state_->push.lightType == 0u;
+        if (isCelestialDir) { ++celestialDirectionalCount; }
+        else { ++localGroupCount; }
         for (uint32_t face = 0; face < group.faceCount; ++face) {
             const auto& p = group.faces[face]->state_->push;
             if (p.lightType == 0u) {
@@ -4739,18 +4882,53 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
         }
     }
     if (dirFilterMode == -2) { dirFilterMode = 0; }
+    // When celestial directional lights use SMRT/PCF and local lights are Hard,
+    // split them into two overlapped dispatches (dedicated directional vsmProjectMain
+    // + local-only vsmProjectOnePassMain) with zero barrier between them. Each kernel
+    // keeps its register footprint minimal and writes disjoint shadow layers/stats.
+    const bool splitCelestialLocal = !programs.collectGPUWork && lightGrid && !anyLocalFiltered &&
+        dirFilterMode > 0 && celestialDirectionalCount > 0u && localGroupCount > 0u;
+    const int effectiveOnePassDirMode = splitCelestialLocal ? -3 : dirFilterMode;
     if (programs.onePassPageShift != pageShift || programs.onePassLocalFiltered != anyLocalFiltered ||
-        programs.onePassDirFilterMode != dirFilterMode) {
+        programs.onePassDirFilterMode != effectiveOnePassDirMode) {
         programs.onePassPageShift = pageShift;
         programs.onePassLocalFiltered = anyLocalFiltered;
-        programs.onePassDirFilterMode = dirFilterMode;
+        programs.onePassDirFilterMode = effectiveOnePassDirMode;
         programs.onePassShaders = {};
         programs.onePassComputes = {};
+        programs.onePassDirComputeFilterMode = -2;
+        programs.onePassDirShader.reset();
+        programs.onePassDirCompute.reset();
+    }
+    if (splitCelestialLocal && (!programs.onePassDirCompute || programs.onePassDirComputeFilterMode != dirFilterMode)) {
+        const std::string pageShiftDefine = std::to_string(pageShift);
+        const std::string dirFilterModeDefine = std::to_string(dirFilterMode);
+        const std::array dirMacros{SlangMacroDefine{"VSM_DIRECTIONAL_PROJECTION", "1"},
+            SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", programs.sharedPhysicalPool ? "1" : "0"},
+            SlangMacroDefine{"VSM_PROJECTION_PAGE_SHIFT", pageShiftDefine.c_str()},
+            SlangMacroDefine{"VSM_PROJECTION_FILTER_MODE", dirFilterModeDefine.c_str()},
+            SlangMacroDefine{"VSM_ADAPTIVE_RAY_COUNT", programs.adaptiveRayCount ? "1" : "0"},
+            SlangMacroDefine{"VSM_WORKLOAD_DIAGNOSTICS", "0"},
+            SlangMacroDefine{"VSM_OPTIMIZE_PROJECTION_STATISTICS", "1"},
+            SlangMacroDefine{"VSM_REFINED_RECEIVER", programs.refinedReceiver ? "1" : "0"}};
+        auto shader = ShaderRegistry::instance().getShader({.moduleName = "Features/VirtualShadowMaps/VsmProject",
+            .entryPointName = "vsmProjectMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+            .macroDefines = dirMacros}, log);
+        if (!shader) { return std::unexpected(shader.error()); }
+        auto module = ShaderRegistry::instance().getShaderModule(device,
+            {.spirv = shader->spirv, .debugName = "vsmProjectDirectionalSplitMain"});
+        if (!module) { return std::unexpected(module.error()); }
+        auto pipeline = ShaderRegistry::instance().getComputePipeline(device,
+            {.computeShader = {module->get()}, .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
+        if (!pipeline) { return std::unexpected(pipeline.error()); }
+        programs.onePassDirComputeFilterMode = dirFilterMode;
+        programs.onePassDirShader = std::move(*module);
+        programs.onePassDirCompute = std::move(*pipeline);
     }
     CPUProfileScope phase(profiler, "Prepare VSM one-pass pipeline");
     if (!programs.onePassComputes[variant]) {
         const std::string pageShiftDefine = std::to_string(pageShift);
-        const std::string dirFilterModeDefine = std::to_string(dirFilterMode);
+        const std::string dirFilterModeDefine = std::to_string(effectiveOnePassDirMode);
         const std::array macros{SlangMacroDefine{"VSM_ONE_PASS_PROJECTION", "1"},
             SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", programs.sharedPhysicalPool ? "1" : "0"},
             SlangMacroDefine{"VSM_LIGHT_GRID_PROJECTION", lightGrid ? "1" : "0"},
@@ -4784,6 +4962,7 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     phase.next("Upload VSM projection jobs");
     std::vector<ShadowProjectionJob> jobs;
     jobs.reserve(faceCount);
+    std::vector<const ShadowPush*> splitDirectionalPushes;
     const bool gridContext = lightGrid || (grid && grid->diagnostics);
     VirtualShadowMapProjectionGrid gridData{};
     gridData.parameters = gridData.cells = gridData.lightIndices = gridData.candidates = UINT32_MAX;
@@ -4795,6 +4974,10 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     // each job; all other projection inputs keep their push-constant storage.
     for (const auto& group : groups) {
         const auto& base = *group.faces[0]->state_;
+        if (splitCelestialLocal && group.faceCount == 1u && group.lightIndex < 2u && base.push.lightType == 0u) {
+            splitDirectionalPushes.push_back(&base.push);
+            continue;
+        }
         bool selectPointFace = group.faceCount == 6 && base.pointLightFaceSelection;
         for (uint32_t face = 0; selectPointFace && face < group.faceCount; ++face) {
             const auto& state = *group.faces[face]->state_;
@@ -4848,7 +5031,7 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     first.leases.push_back(*lease);
     // These fields are unused by the original projection helpers.
     push.geometry = lease->shaderIndex();
-    push.triangleCount = faceCount;
+    push.triangleCount = uint32_t(jobs.size());
     push.arguments = UINT32_MAX;
     if (gridContext) {
         if (lightGrid) {
@@ -4919,9 +5102,17 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     auto projectionGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM projection prepare") : RenderGraphExecutionContext::ProfileScope{};
     if (auto r = commands.synchronize({.textures = outputBegin, .buffers = statisticsBegin}); !r) { return r; }
     projectionGpu.next("VSM projection dispatch");
+    const uint32_t groupsX = (outputDesc.width + 7u) / 8u;
+    const uint32_t groupsY = (outputDesc.height + 7u) / 8u;
     commands.beginDebugLabel({.name = "VSM: one-pass receiver projection"});
-    if (auto r = commands.bindExecution(programs.onePassComputes[variant]->execution(), &push, sizeof(push)); !r) { return r; }
-    if (auto r = commands.dispatch((outputDesc.width + 7u) / 8u, (outputDesc.height + 7u) / 8u); !r) { return r; }
+    for (const ShadowPush* dirPush : splitDirectionalPushes) {
+        if (auto r = commands.bindExecution(programs.onePassDirCompute->execution(), dirPush, sizeof(ShadowPush)); !r) { return r; }
+        if (auto r = commands.dispatch(groupsX, groupsY); !r) { return r; }
+    }
+    if (!jobs.empty()) {
+        if (auto r = commands.bindExecution(programs.onePassComputes[variant]->execution(), &push, sizeof(push)); !r) { return r; }
+        if (auto r = commands.dispatch(groupsX, groupsY); !r) { return r; }
+    }
     commands.endDebugLabel();
     projectionGpu.next("VSM projection publish");
     if (auto r = commands.synchronize({.textures = outputEnd, .buffers = statisticsEnd}); !r) { return r; }

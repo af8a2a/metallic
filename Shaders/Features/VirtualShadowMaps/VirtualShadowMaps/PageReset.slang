@@ -31,7 +31,7 @@ void vsmResetBody(uint3 id, ShadowPush push)
         }
     }
 #endif
-    if (id.x < push.totalPages) {
+    if (id.x < push.totalPages && vsmLocalPageSlotActive(id.x, push)) {
         bool coarse = id.x == push.totalPages - 1u;
 #if VSM_RECEIVER_MASK
         uint2 validReceiverMask = uint2(0u);
@@ -44,7 +44,7 @@ void vsmResetBody(uint3 id, ShadowPush push)
             coarse ? push.clipmapCount : id.x / (push.virtualPagesPerAxis * push.virtualPagesPerAxis),
             2u | ((push.cacheMode & 16u) != 0u ? 8u : 0u));
         uint mappingFlags = 0u;
-        if ((push.cacheMode & 1u) != 0u && vsmLocalPageSlotActive(id.x, push)) {
+        if ((push.cacheMode & 1u) != 0u) {
             // Fine levels occupy fixed VPA^2 strides; local mips only use the
             // packed axis^2 prefix. The remaining slots must stay unmapped.
             StructuredBuffer<uint4> changes = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.reuse));

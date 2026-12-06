@@ -9,25 +9,9 @@
 struct VSMDirectionalRayBase
 {
     float3 comparisonOrigin;
-    float sourceExtent;
-    float2 sourceTranslation;
     uint receiverLevel;
-    uint receiverPageOffset;
     uint receiverMappingOffset;
-    uint coarseLevel;
     float invDepthScale;
-    float halfReceiverResolution;
-    float receiverMarginMax;
-    bool allowClipmaps;
-#if VSM_PROJECTION_PAGE_SHIFT < 0
-    uint pageSizeShift;
-    uint pageSizeMask;
-#endif
-    uint physicalPagesXShift;
-    uint physicalPagesXMask;
-    uint virtualPagesPerAxisShift;
-    bool powerOfTwoLayout;
-    bool powerOfTwoPhysical;
 };
 
 struct VSMDirectionalRay
@@ -45,21 +29,10 @@ struct VSMDirectionalRayState
     property float3 comparisonOrigin { get { return base.comparisonOrigin; } }
     property float3 lookupOrigin { get { return ray.lookupOrigin; } }
     property float3 step { get { return ray.step; } }
-    property float2 sourceTranslation { get { return base.sourceTranslation; } }
     property uint receiverLevel { get { return base.receiverLevel; } }
-    property uint receiverPageOffset { get { return base.receiverPageOffset; } }
-    property uint coarseLevel { get { return base.coarseLevel; } }
     property float receiverDepth { get { return base.comparisonOrigin.z; } }
     property float invDepthScale { get { return base.invDepthScale; } }
-    property float receiverResolution { get { return 2.0 * base.halfReceiverResolution; } }
-    property float receiverMargin { get { return 1.0 - base.receiverMarginMax; } }
-    property float halfReceiverResolution { get { return base.halfReceiverResolution; } }
-    property float receiverMarginMax { get { return base.receiverMarginMax; } }
-    property bool allowClipmaps { get { return base.allowClipmaps; } }
     property uint receiverMappingOffset { get { return base.receiverMappingOffset; } }
-    property uint virtualPagesPerAxisShift { get { return base.virtualPagesPerAxisShift; } }
-    property bool powerOfTwoLayout { get { return base.powerOfTwoLayout; } }
-    property bool powerOfTwoPhysical { get { return base.powerOfTwoPhysical; } }
 };
 
 VSMDirectionalRayBase vsmCreateDirectionalRayBase(float3 position,
@@ -67,32 +40,10 @@ VSMDirectionalRayBase vsmCreateDirectionalRayBase(float3 position,
 {
     VSMDirectionalRayBase rayBase;
     rayBase.comparisonOrigin = vsmProjectPosition(position, first);
-    rayBase.sourceExtent = first.metric.x;
-    rayBase.sourceTranslation = float2(first.rowX.w, first.rowY.w);
     rayBase.receiverLevel = receiverLevel;
-    rayBase.coarseLevel = push.clipmapCount;
-    rayBase.receiverPageOffset = first.page.x;
     uint tableSize = push.clipmapCount * push.virtualPagesPerAxis * push.virtualPagesPerAxis + 1u;
     rayBase.receiverMappingOffset = tableSize + first.page.x;
     rayBase.invDepthScale = 1.0 / length(first.rowZ.xyz);
-    float receiverResolution = float(push.virtualPagesPerAxis * push.pageSize);
-    rayBase.halfReceiverResolution = 0.5 * receiverResolution;
-    rayBase.receiverMarginMax = 1.0 - (1.0 / receiverResolution);
-    rayBase.allowClipmaps = allowClipmaps;
-    bool isPow2PhysicalX = (push.physicalPagesX & (push.physicalPagesX - 1u)) == 0u && push.physicalPagesX != 0u;
-    bool isPow2VirtualPages = (push.virtualPagesPerAxis & (push.virtualPagesPerAxis - 1u)) == 0u && push.virtualPagesPerAxis != 0u;
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-    rayBase.powerOfTwoLayout = isPow2VirtualPages;
-#else
-    bool isPow2PageSize = (push.pageSize & (push.pageSize - 1u)) == 0u && push.pageSize != 0u;
-    rayBase.powerOfTwoLayout = isPow2PageSize && isPow2VirtualPages;
-    rayBase.pageSizeShift = isPow2PageSize ? uint(firstbitlow(push.pageSize)) : 0u;
-    rayBase.pageSizeMask = isPow2PageSize ? (push.pageSize - 1u) : 0u;
-#endif
-    rayBase.powerOfTwoPhysical = isPow2PhysicalX;
-    rayBase.physicalPagesXShift = isPow2PhysicalX ? uint(firstbitlow(push.physicalPagesX)) : 0u;
-    rayBase.physicalPagesXMask = isPow2PhysicalX ? (push.physicalPagesX - 1u) : 0u;
-    rayBase.virtualPagesPerAxisShift = isPow2VirtualPages ? uint(firstbitlow(push.virtualPagesPerAxis)) : 0u;
     return rayBase;
 }
 
@@ -126,28 +77,25 @@ VSMDirectionalRayState vsmCreateDirectionalRayState(float3 position, float3 endp
     return vsmCreateDirectionalRayState(position, endpoint, dither, projections, pages, push, receiverLevel, useGroupCache);
 }
 
-float3 vsmDirectionalRayPosition(VSMDirectionalRay ray, VSMDirectionalRayBase rayBase, float time, uint level,
-    float2 levelTranslation, float targetExtent, bool lookup)
+float3 vsmDirectionalRayPosition(VSMDirectionalRay ray, VSMDirectionalRayBase rayBase,
+    float2 sourceTranslation, float sourceExtent, float time, uint level,
+    uint coarseLevel, float2 levelTranslation, float targetExtent, bool lookup)
 {
     float3 position = (lookup ? ray.lookupOrigin : rayBase.comparisonOrigin) + time * ray.step;
-    float scale = (level == rayBase.coarseLevel) ?
-        (rayBase.sourceExtent / targetExtent) :
+    float scale = (level == coarseLevel) ?
+        (sourceExtent / targetExtent) :
         asfloat(uint(127 - (int(level) - int(rayBase.receiverLevel))) << 23u);
-    float2 translation = levelTranslation - rayBase.sourceTranslation * scale;
+    float2 translation = levelTranslation - sourceTranslation * scale;
     position.xy = position.xy * scale + translation;
     return position;
 }
 
-float3 vsmDirectionalRayPosition(VSMDirectionalRay ray, VSMDirectionalRayBase rayBase, float time, uint level,
-    ShadowProjection projection, bool lookup)
+float3 vsmDirectionalRayPosition(VSMDirectionalRay ray, VSMDirectionalRayBase rayBase,
+    ShadowProjection receiverProj, float time, uint level,
+    uint coarseLevel, ShadowProjection projection, bool lookup)
 {
-    return vsmDirectionalRayPosition(ray, rayBase, time, level, float2(projection.rowX.w, projection.rowY.w), projection.metric.x, lookup);
-}
-
-float3 vsmDirectionalRayPosition(VSMDirectionalRayState ray, float time, uint level,
-    ShadowProjection projection, bool lookup)
-{
-    return vsmDirectionalRayPosition(ray.ray, ray.base, time, level, projection, lookup);
+    return vsmDirectionalRayPosition(ray, rayBase, float2(receiverProj.rowX.w, receiverProj.rowY.w), receiverProj.metric.x,
+        time, level, coarseLevel, float2(projection.rowX.w, projection.rowY.w), projection.metric.x, lookup);
 }
 
 bool vsmDirectionalRayMapping(float2 sourceTranslation, uint sourcePage, inout float3 projected,
@@ -173,33 +121,29 @@ bool vsmDirectionalRayMapping(float2 sourceTranslation, uint sourcePage, inout f
 struct VSMDirectionalRayCache
 {
     uint lastPage;
-    uint2 lastPageOrigin;
-    uint lastAtlasLayer;
-    bool lastPageHit;
+    uint lastPhysicalPacked;
 };
 
 [ForceInline]
-uint2 vsmDirectionalAtlasTexel(uint2 physical, uint2 virtualTexel, VSMDirectionalRayBase rayBase, ShadowPush push)
+uint2 vsmDirectionalAtlasTexel(uint2 physical, uint2 virtualTexel, ShadowPush push)
 {
 #if VSM_PROJECTION_PAGE_SHIFT >= 0
     return vsmAtlasTexel(physical, vsmPageLocalTexel(virtualTexel, push.pageSize), push.pageSize);
 #else
-    return rayBase.powerOfTwoLayout
-        ? ((physical << rayBase.pageSizeShift) | (virtualTexel & rayBase.pageSizeMask))
-        : vsmAtlasTexelFromVirtual(physical, virtualTexel, push.pageSize);
+    return vsmAtlasTexelFromVirtual(physical, virtualTexel, push.pageSize);
 #endif
 }
 
 ShadowLookup vsmSampleDirectionalAtlasPage(
     uint2 physical, uint level, float3 projected, uint2 virtualTexel,
-    VSMDirectionalRayBase rayBase, VSMAtlas atlas, ShadowPush push)
+    VSMAtlas atlas, ShadowPush push)
 {
     ShadowLookup result;
     result.projectionsHandle = push.projections;
     result.level = level;
     result.projected = projected;
     result.virtualTexel = virtualTexel;
-    result.storedDepth = vsmAtlasLoad(atlas, vsmDirectionalAtlasTexel(physical, virtualTexel, rayBase, push), push);
+    result.storedDepth = vsmAtlasLoad(atlas, vsmDirectionalAtlasTexel(physical, virtualTexel, push), push);
     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
     result.valid = true;
     return result;
@@ -207,12 +151,10 @@ ShadowLookup vsmSampleDirectionalAtlasPage(
 
 ShadowLookup vsmSamplePhysicalPage(
     uint physicalPage, uint level, float3 projected, uint2 virtualTexel,
-    VSMDirectionalRayBase rayBase, VSMAtlas atlas, ShadowPush push)
+    VSMAtlas atlas, ShadowPush push)
 {
-    uint2 physical = rayBase.powerOfTwoPhysical ?
-        uint2(physicalPage & rayBase.physicalPagesXMask, physicalPage >> rayBase.physicalPagesXShift) :
-        vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
-    return vsmSampleDirectionalAtlasPage(physical, level, projected, virtualTexel, rayBase, atlas, push);
+    uint2 physical = vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
+    return vsmSampleDirectionalAtlasPage(physical, level, projected, virtualTexel, atlas, push);
 }
 
 [noinline]
@@ -232,9 +174,11 @@ ShadowLookup vsmDirectionalRayLookupSlow(
 
     if (p.z < 0.0 || p.z > 1.0) {
         cache.lastPage = 0xffffffffu;
-        cache.lastPageHit = false;
         return result;
     }
+
+    ShadowProjection receiverProj = vsmGetCachedProjection(projections, rayBase.receiverLevel, useGroupCache);
+    float2 sourceTranslation = float2(receiverProj.rowX.w, receiverProj.rowY.w);
 
     bool mappedToCoarse = false;
     if (inBounds) {
@@ -243,35 +187,37 @@ ShadowLookup vsmDirectionalRayLookupSlow(
             vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
             uint4 entry = pages[page];
             if (entry.x != 0xffffffffu && (entry.y & 2u) != 0u && (entry.w & 1u) != 0u) {
-                return vsmSamplePhysicalPage(entry.x, rayBase.receiverLevel, p, texel, rayBase, atlas, push);
+                return vsmSamplePhysicalPage(entry.x, rayBase.receiverLevel, p, texel, atlas, push);
             }
         } else if (vsmMappingLevel(mapping.y) == push.clipmapCount) {
             mappedToCoarse = true;
         } else {
-            vsmMapDirectionalAncestor(mapping, rayBase.sourceTranslation, p, texel, projections, push, rayBase.receiverLevel, useGroupCache);
+            vsmMapDirectionalAncestor(mapping, sourceTranslation, p, texel, projections, push, rayBase.receiverLevel, useGroupCache);
             return vsmSampleDirectionalAtlasPage(vsmMappingPhysicalCoord(mapping.y), vsmMappingLevel(mapping.y),
-                p, texel, rayBase, atlas, push);
+                p, texel, atlas, push);
         }
     } else {
         cache.lastPage = 0xffffffffu;
-        cache.lastPageHit = false;
     }
 
     if (!mappedToCoarse) {
         float2 basePXY = p.xy;
-        bool isPow2 = rayBase.powerOfTwoLayout;
+        bool pow2Vpa = (push.virtualPagesPerAxis & (push.virtualPagesPerAxis - 1u)) == 0u && push.virtualPagesPerAxis != 0u;
+        uint vpaShift = pow2Vpa ? uint(firstbitlow(push.virtualPagesPerAxis)) : 0u;
 #if VSM_PROJECTION_PAGE_SHIFT >= 0
+        bool isPow2 = pow2Vpa;
         uint pageSizeShift = uint(VSM_PROJECTION_PAGE_SHIFT);
 #else
-        uint pageSizeShift = rayBase.pageSizeShift;
+        bool pow2Page = (push.pageSize & (push.pageSize - 1u)) == 0u && push.pageSize != 0u;
+        bool isPow2 = pow2Vpa && pow2Page;
+        uint pageSizeShift = pow2Page ? uint(firstbitlow(push.pageSize)) : 0u;
 #endif
-        uint vpaShift = rayBase.virtualPagesPerAxisShift;
         for (uint level = rayBase.receiverLevel + 1u; level < push.clipmapCount; ++level) {
             ShadowProjection projection = projections[level];
             float2 levelTranslation = float2(projection.rowX.w, projection.rowY.w);
             uint levelPageOffset = projection.page.x;
             float scale = asfloat(uint(127 - (int(level) - int(rayBase.receiverLevel))) << 23u);
-            float2 translation = levelTranslation - rayBase.sourceTranslation * scale;
+            float2 translation = levelTranslation - sourceTranslation * scale;
             float3 fallbackP = float3(basePXY * scale + translation, p.z);
             float margin = 1.0 / float(push.virtualPagesPerAxis * push.pageSize);
             if (!(all(fallbackP.xy >= -1.0 + margin) && all(fallbackP.xy < 1.0 - margin) &&
@@ -290,17 +236,17 @@ ShadowLookup vsmDirectionalRayLookupSlow(
             if (vsmDirectionalRayMapping(levelTranslation, fallbackPage, fallbackP, fallbackTexel,
                     projections, pages, push, level, mappedPhysical, mappedLevel, useGroupCache)) {
                 if (mappedLevel == push.clipmapCount) { break; }
-                return vsmSampleDirectionalAtlasPage(mappedPhysical, mappedLevel, fallbackP, fallbackTexel, rayBase, atlas, push);
+                return vsmSampleDirectionalAtlasPage(mappedPhysical, mappedLevel, fallbackP, fallbackTexel, atlas, push);
             }
             vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
             uint4 entry = pages[fallbackPage];
             if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
-            return vsmSamplePhysicalPage(entry.x, level, fallbackP, fallbackTexel, rayBase, atlas, push);
+            return vsmSamplePhysicalPage(entry.x, level, fallbackP, fallbackTexel, atlas, push);
         }
     }
 
     ShadowProjection coarse = vsmGetCachedProjection(projections, push.clipmapCount, useGroupCache);
-    result.projected = vsmDirectionalRayPosition(ray, rayBase, time, push.clipmapCount, coarse, true);
+    result.projected = vsmDirectionalRayPosition(ray, rayBase, receiverProj, time, push.clipmapCount, push.clipmapCount, coarse, true);
     if (!vsmContains(result.projected, coarse, push.pageSize, false)) { return result; }
     vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
     uint4 coarseEntry = pages[coarse.page.x];
@@ -312,7 +258,7 @@ ShadowLookup vsmDirectionalRayLookupSlow(
     uint2 coarsePhysicalCoord = vsmPhysicalPageCoord(coarseEntry.x, push.physicalPagesX);
     uint2 coarseTexel = vsmVirtualTexel(result.projected, coarse, push.pageSize);
     ++counts.y;
-    return vsmSampleDirectionalAtlasPage(coarsePhysicalCoord, push.clipmapCount, result.projected, coarseTexel, rayBase, atlas, push);
+    return vsmSampleDirectionalAtlasPage(coarsePhysicalCoord, push.clipmapCount, result.projected, coarseTexel, atlas, push);
 }
 
 ShadowLookup vsmDirectionalRayLookup(float time, float3 stepOffset, VSMDirectionalRay ray, VSMDirectionalRayBase rayBase,
@@ -323,7 +269,6 @@ ShadowLookup vsmDirectionalRayLookup(float time, float3 stepOffset, VSMDirection
     float3 p = ray.lookupOrigin + stepOffset;
     if (p.z < 0.0 || p.z > 1.0) {
         cache.lastPage = 0xffffffffu;
-        cache.lastPageHit = false;
         ShadowLookup invalidResult;
         invalidResult.projectionsHandle = push.projections;
         invalidResult.level = push.clipmapCount;
@@ -333,48 +278,40 @@ ShadowLookup vsmDirectionalRayLookup(float time, float3 stepOffset, VSMDirection
         invalidResult.valid = false;
         return invalidResult;
     }
-    if (rayBase.allowClipmaps) {
-        if (all(abs(p.xy) < rayBase.receiverMarginMax)) {
-            uint2 texel = uint2(fma(p.xy, float2(rayBase.halfReceiverResolution), float2(rayBase.halfReceiverResolution)));
+    StructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.statistics));
+    bool allowClipmaps = statistics[5] == 0u;
+    float receiverRes = float(push.virtualPagesPerAxis * push.pageSize);
+    float halfRes = 0.5 * receiverRes;
+    float marginMax = 1.0 - (1.0 / receiverRes);
+    if (allowClipmaps) {
+        if (all(abs(p.xy) < marginMax)) {
+            uint2 texel = uint2(fma(p.xy, float2(halfRes), float2(halfRes)));
+            bool pow2Vpa = (push.virtualPagesPerAxis & (push.virtualPagesPerAxis - 1u)) == 0u && push.virtualPagesPerAxis != 0u;
+            uint vpaShift = pow2Vpa ? uint(firstbitlow(push.virtualPagesPerAxis)) : 0u;
 #if VSM_PROJECTION_PAGE_SHIFT >= 0
-            // The page size is known even when the physical atlas width is not a power of two.
             uint2 pageCoord = texel >> VSM_PROJECTION_PAGE_SHIFT;
             uint2 localTexel = vsmPageLocalTexel(texel, push.pageSize);
-            uint pageOffset = (pageCoord.y << rayBase.virtualPagesPerAxisShift) | pageCoord.x;
+            uint pageOffset = pow2Vpa ? ((pageCoord.y << vpaShift) | pageCoord.x) :
+                (pageCoord.y * push.virtualPagesPerAxis + pageCoord.x);
 #else
-            bool isPow2 = rayBase.powerOfTwoLayout;
-            uint2 pageCoord;
-            uint2 localTexel;
-            uint pageOffset;
-            uint pageSizeShift = rayBase.pageSizeShift;
-            uint pageSizeMask = rayBase.pageSizeMask;
-            uint vpaShift = rayBase.virtualPagesPerAxisShift;
-            if (isPow2) {
-                pageCoord = texel >> pageSizeShift;
-                localTexel = texel & pageSizeMask;
-                pageOffset = (pageCoord.y << vpaShift) | pageCoord.x;
-            } else {
-                pageCoord = texel / push.pageSize;
-                localTexel = texel % push.pageSize;
-                pageOffset = pageCoord.y * push.virtualPagesPerAxis + pageCoord.x;
-            }
+            uint2 pageCoord = texel / push.pageSize;
+            uint2 localTexel = texel % push.pageSize;
+            uint pageOffset = pageCoord.y * push.virtualPagesPerAxis + pageCoord.x;
 #endif
-            uint page = rayBase.receiverPageOffset + pageOffset;
+            uint page = projections[rayBase.receiverLevel].page.x + pageOffset;
             vsmWorkAdd(push, kVSMWorkProjectionMappingLoads, 1u);
-            if (!(page == cache.lastPage && cache.lastPageHit)) {
+            if (page != cache.lastPage) {
                 uint4 mapping = pages[rayBase.receiverMappingOffset + pageOffset];
                 if (mapping.w == 1u) {
                     uint2 physical = vsmMappingPhysicalCoord(mapping.y);
-                    vsmAtlasPageBase(physical, push, cache.lastPageOrigin, cache.lastAtlasLayer);
+                    cache.lastPhysicalPacked = vsmPackAtlasPage(physical, push);
                     cache.lastPage = page;
-                    cache.lastPageHit = true;
                 } else {
-                    cache.lastPage = page;
-                    cache.lastPageHit = false;
+                    cache.lastPage = 0xffffffffu;
                     return vsmDirectionalRayLookupSlow(p, texel, page, mapping, true, time, ray, rayBase, projections, pages, atlas, push, counts, cache, useGroupCache);
                 }
             }
-            float storedDepth = vsmAtlasLoadPage(atlas, cache.lastPageOrigin, cache.lastAtlasLayer, localTexel);
+            float storedDepth = vsmLoadPackedAtlasPage(atlas, cache.lastPhysicalPacked, localTexel, push);
             vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
             ShadowLookup result;
             result.projectionsHandle = push.projections;
@@ -403,9 +340,7 @@ ShadowLookup vsmDirectionalRayLookup(float time, VSMDirectionalRay ray, VSMDirec
 {
     VSMDirectionalRayCache localCache;
     localCache.lastPage = 0xffffffffu;
-    localCache.lastPageOrigin = uint2(0u);
-    localCache.lastAtlasLayer = 0u;
-    localCache.lastPageHit = false;
+    localCache.lastPhysicalPacked = 0u;
     return vsmDirectionalRayLookup(time, ray, rayBase, projections, pages, atlas, push, counts, localCache, useGroupCache);
 }
 
@@ -451,20 +386,21 @@ void vsmDirectionalSampleCompareAndReference(
     ShadowLookup sample, float time, float3 stepOffset, VSMDirectionalRay dirRay,
     VSMDirectionalRayBase rayBase, StructuredBuffer<ShadowProjection> projections,
     ShadowPush push, float receiverInvResolution, float coarseInvResolution,
-    float2 receiverScaledSlope, float2 normalSlope, float biasZ, bool useGroupCache,
+    float2 normalSlope, float biasZ, bool useGroupCache,
     out float compare, out float reference)
 {
+    ShadowProjection receiverProj = vsmGetCachedProjection(projections, rayBase.receiverLevel, useGroupCache);
     if (sample.level == rayBase.receiverLevel) {
         float2 sampleNDC = fma(float2(sample.virtualTexel), float2(receiverInvResolution), float2(0.5 * receiverInvResolution - 1.0));
         float2 offset = sampleNDC - (rayBase.comparisonOrigin.xy + stepOffset.xy);
-        float correction = -dot(receiverScaledSlope, offset);
+        float correction = -dot(normalSlope * receiverProj.metric.x, offset);
         float relDepth = stepOffset.z + correction + biasZ;
         compare = rayBase.comparisonOrigin.z + relDepth;
         reference = relDepth * rayBase.invDepthScale;
     } else {
         ShadowProjection projection = projections[sample.level];
         float extent = projection.metric.x;
-        float3 projected = vsmDirectionalRayPosition(dirRay, rayBase, time, sample.level, projection, false);
+        float3 projected = vsmDirectionalRayPosition(dirRay, rayBase, receiverProj, time, sample.level, push.clipmapCount, projection, false);
         float invResolution = (sample.level == push.clipmapCount) ? coarseInvResolution : receiverInvResolution;
         compare = vsmDirectionalComparisonDepth(projected, sample.virtualTexel,
             extent, invResolution, normalSlope, biasZ);

@@ -159,6 +159,95 @@ float3 vsmReceiverNormal(int2 pixel, ViewConstants view, Texture2D<float> depth,
     return vsmReceiverNormal(pixel, vsmMakeReceiverBasis(view), depth, position, linearDepth);
 }
 
+// 10x10 workgroup depth tile cache for 8x8 Mark and Projection compute dispatches.
+// Cuts depth texture loads by 3.2x (100 vs 320 per tile) and builds VSMReceiverBasis
+// once per workgroup while preserving bit-exact position and normal reconstruction.
+groupshared VSMReceiverBasis gVsmTileBasis;
+groupshared float gVsmTileDepth[100];
+
+void vsmStageDepthTile(uint2 groupXY, uint lane, uint viewHandle, uint depthHandle)
+{
+    ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(viewHandle))[0];
+    if (lane == 0u) {
+        gVsmTileBasis = vsmMakeReceiverBasis(view);
+    }
+    int2 viewportSize = int2(view.current.viewport.yz);
+    float emptyDepth = view.current.clipOrtho.w > 0.5 ? 0.0 : 1.0;
+    Texture2D<float> depthTex = resolveUniform(ResourceHandle<Texture2D<float>>(depthHandle));
+    int2 tileOrigin = int2(groupXY * 8u) - int2(1, 1);
+    for (uint i = lane; i < 100u; i += 64u) {
+        uint ky = (i * 205u) >> 11u;
+        uint kx = i - ky * 10u;
+        int2 pixel = tileOrigin + int2(kx, ky);
+        float value = emptyDepth;
+        if (all(pixel >= 0) && all(pixel < viewportSize)) {
+            value = depthTex.Load(int3(pixel, 0));
+        }
+        gVsmTileDepth[i] = value;
+    }
+}
+
+[ForceInline]
+uint vsmDepthTileCenterIndex(uint2 pixel)
+{
+    uint2 local = pixel & 7u;
+    return (local.y + 1u) * 10u + (local.x + 1u);
+}
+
+bool vsmReceiverFromTile(uint2 pixel, VSMReceiverBasis basis, out float3 position, out float linearDepth)
+{
+    position = float3(0.0);
+    linearDepth = 0.0;
+    if (any(pixel >= uint2(basis.viewportSize))) { return false; }
+    float value = gVsmTileDepth[vsmDepthTileCenterIndex(pixel)];
+    if (value == (basis.reversed ? 0.0 : 1.0)) { return false; }
+    linearDepth = vsmLinearDepth(value, basis);
+    position = vsmReceiverPosition(int2(pixel), linearDepth, basis);
+    return true;
+}
+
+float3 vsmReceiverNormalFromTile(uint2 pixel, VSMReceiverBasis basis, float3 position, float linearDepth)
+{
+    float emptyDepth = basis.reversed ? 0.0 : 1.0;
+    uint center = vsmDepthTileCenterIndex(pixel);
+    float valL = gVsmTileDepth[center - 1u];
+    float valR = gVsmTileDepth[center + 1u];
+    float valT = gVsmTileDepth[center - 10u];
+    float valB = gVsmTileDepth[center + 10u];
+
+    bool hasLeft = valL != emptyDepth;
+    bool hasRight = valR != emptyDepth;
+    bool hasTop = valT != emptyDepth;
+    bool hasBottom = valB != emptyDepth;
+
+    float zl = hasLeft ? vsmLinearDepth(valL, basis) : 0.0;
+    float zr = hasRight ? vsmLinearDepth(valR, basis) : 0.0;
+    float zt = hasTop ? vsmLinearDepth(valT, basis) : 0.0;
+    float zb = hasBottom ? vsmLinearDepth(valB, basis) : 0.0;
+
+    bool useLeft = hasLeft && (!hasRight || abs(zl - linearDepth) < abs(zr - linearDepth));
+    bool useTop = hasTop && (!hasBottom || abs(zt - linearDepth) < abs(zb - linearDepth));
+
+    int2 p = int2(pixel);
+    float3 dx = float3(0.0);
+    if (useLeft) {
+        dx = position - vsmReceiverPosition(p - int2(1, 0), zl, basis);
+    } else if (hasRight) {
+        dx = vsmReceiverPosition(p + int2(1, 0), zr, basis) - position;
+    }
+
+    float3 dy = float3(0.0);
+    if (useTop) {
+        dy = position - vsmReceiverPosition(p - int2(0, 1), zt, basis);
+    } else if (hasBottom) {
+        dy = vsmReceiverPosition(p + int2(0, 1), zb, basis) - position;
+    }
+
+    float3 normal = cross(dy, dx);
+    float lengthSquared = dot(normal, normal);
+    return lengthSquared > 1e-20 ? normal * rsqrt(lengthSquared) : float3(0.0);
+}
+
 // Screen depth limits the uncertain segment near a simplified shadow receiver.
 // As in UE's screen-ray bias, this changes only the comparison depth, never the
 // receiver's page/clipmap choice. Point samples are a bounded heuristic, not a

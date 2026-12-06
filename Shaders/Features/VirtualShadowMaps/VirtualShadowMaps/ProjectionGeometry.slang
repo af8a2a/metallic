@@ -52,6 +52,32 @@ float vsmAtlasLoadPage(VSMAtlas atlas, uint2 pageOrigin, uint atlasLayer, uint2 
 #endif
 }
 
+// Compact 32-bit physical page + layer encoding (12-bit pageX, 12-bit pageY, 8-bit layer)
+// to minimize VGPR footprint in directional SMRT ray caches.
+[ForceInline]
+uint vsmPackAtlasPage(uint2 physical, ShadowPush push)
+{
+#if VSM_SHARED_PHYSICAL_POOL
+    uint atlasLayer = physical.y < push.physicalPagesY ? 0u : physical.y / push.physicalPagesY;
+    uint pageY = physical.y < push.physicalPagesY ? physical.y : physical.y % push.physicalPagesY;
+    return (physical.x & 0xfffu) | ((pageY & 0xfffu) << 12u) | (atlasLayer << 24u);
+#else
+    return (physical.x & 0xfffu) | ((physical.y & 0xfffu) << 12u);
+#endif
+}
+
+[ForceInline]
+float vsmLoadPackedAtlasPage(VSMAtlas atlas, uint packed, uint2 localTexel, ShadowPush push)
+{
+    uint2 page = uint2(packed & 0xfffu, (packed >> 12u) & 0xfffu);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+    uint2 pageOrigin = page << VSM_PROJECTION_PAGE_SHIFT;
+#else
+    uint2 pageOrigin = page * push.pageSize;
+#endif
+    return vsmAtlasLoadPage(atlas, pageOrigin, packed >> 24u, localTexel);
+}
+
 uint vsmAtlasLayer(uint physicalPage, ShadowPush push)
 {
 #if VSM_SHARED_PHYSICAL_POOL
@@ -82,6 +108,34 @@ uint vsmAtlasLayer(uint physicalPage, ShadowPush push)
 float4 vsmProjectClip(float3 position, ShadowProjection projection)
 {
     return virtualShadowMapProjectClip(position, projection);
+}
+
+// Six-plane homogeneous clip-space outcode matching the reversed-Z [0, w] depth range.
+[ForceInline]
+uint vsmClipOutcode(float4 clip)
+{
+    return (clip.x < -clip.w ? 1u : 0u) | (clip.x > clip.w ? 2u : 0u) |
+           (clip.y < -clip.w ? 4u : 0u) | (clip.y > clip.w ? 8u : 0u) |
+           (clip.z <  0.0    ? 16u : 0u) | (clip.z > clip.w ? 32u : 0u);
+}
+
+// Exact projected bounds of an axis-aligned box under an orthographic shadow projection
+// using per-axis support corners (identical to the extrema over all 8 AABB corners).
+[ForceInline]
+void vsmOrthoAABBBounds(float3 minimum, float3 maximum, ShadowProjection projection, out float3 lo, out float3 hi)
+{
+    float3 xMinCorner = select(projection.rowX.xyz >= 0.0, minimum, maximum);
+    float3 xMaxCorner = select(projection.rowX.xyz >= 0.0, maximum, minimum);
+    float3 yMinCorner = select(projection.rowY.xyz >= 0.0, minimum, maximum);
+    float3 yMaxCorner = select(projection.rowY.xyz >= 0.0, maximum, minimum);
+    float3 zMinCorner = select(projection.rowZ.xyz >= 0.0, minimum, maximum);
+    float3 zMaxCorner = select(projection.rowZ.xyz >= 0.0, maximum, minimum);
+    lo = float3(dot(projection.rowX, float4(xMinCorner, 1.0)),
+                dot(projection.rowY, float4(yMinCorner, 1.0)),
+                dot(projection.rowZ, float4(zMinCorner, 1.0)));
+    hi = float3(dot(projection.rowX, float4(xMaxCorner, 1.0)),
+                dot(projection.rowY, float4(yMaxCorner, 1.0)),
+                dot(projection.rowZ, float4(zMaxCorner, 1.0)));
 }
 
 // Match the ordered scalar arithmetic of projectedBounds used by cache

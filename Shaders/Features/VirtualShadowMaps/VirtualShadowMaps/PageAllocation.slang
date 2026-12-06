@@ -45,11 +45,9 @@ uint3 vsmAllocationPrefix(uint3 value, uint lane)
     return warpPrefix + gVsmWarpTotals[warpIndex];
 }
 
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void vsmCountMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
-    uniform ShadowPush push)
+void vsmCountBody(uint3 id, uint3 group, uint lane, ShadowPush push)
 {
+    if (group.x * 256u >= push.totalPages) { return; }
     RWStructuredBuffer<uint> scratch = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
     if (vsmLocalBlockDead(group.x * 256u, push)) {
         if (lane == 0u) { scratch[push.physicalPageCount + push.totalPages + group.x] = 0u; }
@@ -72,16 +70,20 @@ void vsmCountMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
     if (lane == 255u) {
         uint3 total = prefix + counts;
         scratch[push.physicalPageCount + push.totalPages + group.x] = total.x;
-        InterlockedAdd(statistics[18], total.y);
-        InterlockedAdd(statistics[19], total.z);
+        if (total.y != 0u) { InterlockedAdd(statistics[18], total.y); }
+        if (total.z != 0u) { InterlockedAdd(statistics[19], total.z); }
     }
 }
 
-// The established allocation entry now prefixes per-block demand counts;
-// its one group replaces the old serial traversal of the full virtual table.
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void vsmAllocateMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
+void vsmCountMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
+    uniform ShadowPush push)
+{
+    vsmCountBody(id, group, lane, push);
+}
+
+void vsmAllocateBody(uint lane, ShadowPush push)
 {
     RWStructuredBuffer<uint> scratch = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
     RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
@@ -108,11 +110,18 @@ void vsmAllocateMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
     }
 }
 
+// The established allocation entry now prefixes per-block demand counts;
+// its one group replaces the old serial traversal of the full virtual table.
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
-    uniform ShadowPush push)
+void vsmAllocateMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
 {
+    vsmAllocateBody(lane, push);
+}
+
+void vsmAdmitBody(uint3 id, uint3 group, uint lane, ShadowPush push)
+{
+    if (group.x * 256u >= push.totalPages) { return; }
     RWStructuredBuffer<uint> owners = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
     uint rankOffset = push.physicalPageCount;
     uint blockOffset = rankOffset + push.totalPages;
@@ -203,12 +212,20 @@ void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
     if (lane == 255u) {
         uint3 total = prefix + counts;
         owners[blockOffset + group.x] = total.x;
-        InterlockedAdd(statistics[16], total.y);
-        InterlockedAdd(statistics[17], total.z);
+        if (total.y != 0u) { InterlockedAdd(statistics[16], total.y); }
+        if (total.z != 0u) { InterlockedAdd(statistics[17], total.z); }
 #if VSM_SHARED_PHYSICAL_POOL
         if (total.x != 0u) { InterlockedAdd(statistics[20], total.x); }
 #endif
     }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
+    uniform ShadowPush push)
+{
+    vsmAdmitBody(id, group, lane, push);
 }
 
 uint2 vsmPhysicalHistory(ShadowPush push, uint previousBase, uint index)
@@ -307,9 +324,7 @@ void vsmPhysicalMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
     }
 }
 
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void vsmAssignMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uniform ShadowPush push)
+void vsmAssignBody(uint3 id, uint3 group, ShadowPush push)
 {
     if (id.x >= push.totalPages || !vsmLocalPageSlotActive(id.x, push)) { return; }
     RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
@@ -396,4 +411,11 @@ void vsmAssignMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uni
 #endif
     }
 #endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void vsmAssignMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uniform ShadowPush push)
+{
+    vsmAssignBody(id, group, push);
 }

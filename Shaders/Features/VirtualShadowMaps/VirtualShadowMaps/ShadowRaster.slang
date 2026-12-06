@@ -86,8 +86,19 @@ void vsmClearMeshMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
 #else
     uint physicalPage = clearPush.workBase + group.x;
 #endif
+#if VSM_BATCHED_BUILD_RASTER && !VSM_WORKLOAD_DIAGNOSTICS
+    // vsmFinalizeMain only enqueues resident, admitted, dirty pages into the
+    // batched clear list. In non-layered mode every entry is guaranteed valid,
+    // avoiding four dependent global lookups per cleared page.
+    ShadowPush push = clearPush;
+    bool clear = true;
+    if ((clearPush.cacheMode & 16u) != 0u) {
+        clear = vsmRasterClearsPage(physicalPage, clearPush, push);
+    }
+#else
     ShadowPush push;
     bool clear = vsmRasterClearsPage(physicalPage, clearPush, push);
+#endif
     SetMeshOutputCounts(clear ? 4u : 0u, clear ? 2u : 0u);
     if (!clear) { return; }
     if (lane == 0u) {

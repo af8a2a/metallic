@@ -2,6 +2,20 @@
 
 #include "PermutationDefaults.slang"
 
+#ifndef VSM_ONE_PASS_DIR_FILTER_MODE
+#define VSM_ONE_PASS_DIR_FILTER_MODE -1
+#endif
+#ifndef VSM_ONE_PASS_LOCAL_FILTERED
+#define VSM_ONE_PASS_LOCAL_FILTERED 1
+#endif
+// Local-only hard one-pass projection skips tiles with zero active local lights,
+// so staging a 10x10 LDS depth tile and syncing every tile is net negative there.
+#if VSM_ONE_PASS_PROJECTION && VSM_LIGHT_GRID_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && !VSM_ONE_PASS_LOCAL_FILTERED
+#define VSM_PROJECTION_USES_DEPTH_TILE 0
+#else
+#define VSM_PROJECTION_USES_DEPTH_TILE 1
+#endif
+
 #if VSM_ONE_PASS_PROJECTION
 // Common filter settings stay in push constants. Only face-specific values
 // come from this table; its layout matches ShadowProjectionJob in C++.
@@ -31,7 +45,22 @@ struct VSMProjectionReceiver
 #endif
 };
 
-bool vsmLoadProjectionReceiver(uint2 pixel, ShadowPush push, out VSMProjectionReceiver receiver)
+#if VSM_PROJECTION_USES_DEPTH_TILE
+bool vsmLoadProjectionReceiverFromTile(uint2 pixel, ShadowPush push, out VSMProjectionReceiver receiver)
+{
+    receiver = {};
+    VSMReceiverBasis basis = gVsmTileBasis;
+    if (any(pixel >= uint2(basis.viewportSize))) { return false; }
+    receiver.valid = vsmReceiverFromTile(pixel, basis, receiver.position, receiver.linearDepth);
+#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && !VSM_ONE_PASS_LOCAL_FILTERED)
+    receiver.searchLength = 0.0;
+#else
+    receiver.searchLength = vsmSearchLength(receiver.position, receiver.linearDepth, basis, push);
+#endif
+    return true;
+}
+#else
+bool vsmLoadProjectionReceiverDirect(uint2 pixel, ShadowPush push, out VSMProjectionReceiver receiver)
 {
     receiver = {};
     ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
@@ -39,15 +68,17 @@ bool vsmLoadProjectionReceiver(uint2 pixel, ShadowPush push, out VSMProjectionRe
     if (any(pixel >= uint2(basis.viewportSize))) { return false; }
     Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
     receiver.valid = vsmReceiver(int2(pixel), basis, depth, receiver.position, receiver.linearDepth);
-#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1
     receiver.searchLength = 0.0;
-#else
-    receiver.searchLength = vsmSearchLength(receiver.position, receiver.linearDepth, basis, push);
-#endif
     return true;
 }
+#endif
 
-bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver,
+// Compile-time specialized receiver projection core shared by single-face
+// vsmProjectMain and one-pass celestial/local jobs. Slang constant-folds
+// kDirectionalOnly and kLocalHardOnly so specialized one-pass variants emit
+// zero dead perspective or SMRT/PCF branches while maintaining a single source of truth.
+bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bool>(
+    uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver,
     out float visibility, out float4 debugValue, out uint3 filterCounts
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
     , out uint projectionCounts
@@ -65,11 +96,8 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
     float3 position = receiver.position;
     float linearDepth = receiver.linearDepth;
-#if VSM_DIRECTIONAL_PROJECTION
-    const bool sharedPointLayer = false;
-#else
-    bool sharedPointLayer = (push.projectionFlags & kVSMSharedPointLayer) != 0u && push.lightType == 2u;
-#endif
+    bool sharedPointLayer = kDirectionalOnly ? false :
+        ((push.projectionFlags & kVSMSharedPointLayer) != 0u && push.lightType == 2u);
     if (!receiver.valid) {
 #if VSM_ONE_PASS_PROJECTION
         projectionCounts |= 1u << 0u;
@@ -79,7 +107,7 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
 #else
         InterlockedAdd(statistics[8], 1u);
 #endif
-        return !sharedPointLayer || push.projectionFace == 0u;
+        return kDirectionalOnly || !sharedPointLayer || push.projectionFace == 0u;
     }
 #if VSM_ONE_PASS_PROJECTION
     projectionCounts |= 1u << 1u;
@@ -91,34 +119,39 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
 #endif
     // The original per-face counters include every admitted receiver. Keep
     // those counts and the neutral stores on separate output layers.
-    bool pointFaceSelected = pointFace != 0xffffffffu;
-    if (pointFaceSelected && pointFace != push.projectionFace) { return !sharedPointLayer; }
+    bool pointFaceSelected = !kDirectionalOnly && pointFace != 0xffffffffu;
+    if (!kDirectionalOnly && pointFaceSelected && pointFace != push.projectionFace) { return !sharedPointLayer; }
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
     ShadowProjection proj0 = vsmGetCachedProjection(projections, 0u, useGroupCache);
-#if !VSM_DIRECTIONAL_PROJECTION
-    if (!pointFaceSelected && sharedPointLayer &&
+    if (!kDirectionalOnly && !pointFaceSelected && sharedPointLayer &&
         virtualShadowMapPointFace(position - proj0.originNear.xyz) != push.projectionFace) { return false; }
-#endif
     if (push.enabled == 0u) { return true; }
-    bool nearPlane;
-    if (!vsmReceiverDomain(position, proj0, push, nearPlane, pointFaceSelected)) {
-        if (nearPlane) {
+    if (!kDirectionalOnly) {
+        bool nearPlane;
+        if (!vsmReceiverDomain(position, proj0, push, nearPlane, pointFaceSelected)) {
+            if (nearPlane) {
 #if VSM_ONE_PASS_PROJECTION
-            projectionCounts |= 1u << 2u;
+                projectionCounts |= 1u << 2u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
-            if (push.filterMode != 0u) { projectionCounts |= 1u << 2u; }
-            else InterlockedAdd(statistics[29], 1u);
+                if (push.filterMode != 0u) { projectionCounts |= 1u << 2u; }
+                else InterlockedAdd(statistics[29], 1u);
 #else
-            InterlockedAdd(statistics[29], 1u);
+                InterlockedAdd(statistics[29], 1u);
 #endif
+            }
+            return true;
         }
-        return true;
     }
     vsmWorkAdd(push, kVSMWorkProjectionReceivers, 1u);
     if (!receiver.hasNormal) {
+#if VSM_PROJECTION_USES_DEPTH_TILE
+        VSMReceiverBasis basis = gVsmTileBasis;
+        receiver.normal = vsmReceiverNormalFromTile(id.xy, basis, position, linearDepth);
+#else
         ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
         VSMReceiverBasis basis = vsmMakeReceiverBasis(view);
         receiver.normal = vsmReceiverNormal(int2(id.xy), basis, depth, position, linearDepth);
+#endif
         receiver.footprint = vsmReceiverFootprint(position, receiver.normal, linearDepth, basis, push);
         receiver.hasNormal = true;
     }
@@ -128,7 +161,7 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     float3 normal = receiver.normal;
     float3 toLight = float3(0.0);
     float ndotl = 0.0;
-    if (push.lightType == 0u) {
+    if (kDirectionalOnly || (!kLocalHardOnly && push.lightType == 0u)) {
         toLight = normalize(proj0.rowZ.xyz);
         float sinAlpha = max(sin(push.angularRadius), 0.1);
         ndotl = dot(normal, toLight);
@@ -152,44 +185,89 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     bool ownReceiverMapping = false;
 #endif
     if (allowClipmaps) {
-        for (uint level = receiverLevel; level < push.clipmapCount; ++level) {
-            ShadowProjection projection = vsmGetCachedProjection(projections, level, useGroupCache);
-            float3 p = vsmProjectPosition(position, projection);
-            if (!vsmContains(p, projection, push.pageSize, true)) { continue; }
-            if (firstLevel == 0xffffffffu) { firstLevel = level; }
-            uint2 texel = vsmVirtualTexel(p, projection, push.pageSize);
-            uint page = vsmVirtualPage(texel, projection, push.pageSize);
-            uint mappedPhysical, mappedLevel;
+        if (kLocalHardOnly) {
+            // Local mip levels share identical projection rows (rowX..rowW);
+            // project once and test inclusive bounds before searching levels.
+            float3 localP = vsmProjectPosition(position, proj0);
+            if (all(localP.xy >= -1.0) && all(localP.xy <= 1.0) && localP.z >= 0.0 && localP.z <= 1.0) {
+                firstLevel = receiverLevel;
+                for (uint level = receiverLevel; level < push.clipmapCount; ++level) {
+                    ShadowProjection projection = vsmGetCachedProjection(projections, level, useGroupCache);
+                    float3 p = localP;
+                    uint2 texel = virtualShadowMapLocalTexel(p.xy, projection.page.y * push.pageSize);
+                    uint page = vsmVirtualPage(texel, projection, push.pageSize);
+                    uint mappedPhysical, mappedLevel;
 #if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
-            bool isOwnMapping;
-            if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
-                    page, p, texel, projections, pages, push, level,
-                    mappedPhysical, mappedLevel, isOwnMapping, useGroupCache)) {
-                if (push.lightType == 0u && level == receiverLevel && isOwnMapping) { ownReceiverMapping = true; }
+                    bool isOwnMapping;
+                    if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
+                            page, p, texel, projections, pages, push, level,
+                            mappedPhysical, mappedLevel, isOwnMapping, useGroupCache)) {
 #else
-            if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
-                    page, p, texel, projections, pages, push, level,
-                    mappedPhysical, mappedLevel, useGroupCache)) {
+                    if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
+                            page, p, texel, projections, pages, push, level,
+                            mappedPhysical, mappedLevel, useGroupCache)) {
 #endif
-                if (mappedLevel == push.clipmapCount) { break; }
-                physicalPage = mappedPhysical; selectedLevel = mappedLevel;
+                        if (mappedLevel == push.clipmapCount) { break; }
+                        physicalPage = mappedPhysical; selectedLevel = mappedLevel;
+                        projected = p; virtualTexel = texel;
+                        break;
+                    }
+                    vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
+                    uint4 entry = pages[page];
+                    if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
+                    physicalPage = entry.x; selectedLevel = level;
+                    projected = p; virtualTexel = texel;
+                    break;
+                }
+            }
+        } else {
+            for (uint level = receiverLevel; level < push.clipmapCount; ++level) {
+                ShadowProjection projection = vsmGetCachedProjection(projections, level, useGroupCache);
+                float3 p = kDirectionalOnly ? vsmProjectClip(position, projection).xyz : vsmProjectPosition(position, projection);
+                if (kDirectionalOnly) {
+                    float margin = 1.0 / float(projection.page.y * push.pageSize);
+                    if (!(all(p.xy >= -1.0 + margin) && all(p.xy < 1.0 - margin) && p.z >= 0.0 && p.z <= 1.0)) { continue; }
+                } else if (!vsmContains(p, projection, push.pageSize, true)) { continue; }
+                if (firstLevel == 0xffffffffu) { firstLevel = level; }
+                uint2 texel = kDirectionalOnly ?
+                    uint2(floor((p.xy * 0.5 + 0.5) * float(projection.page.y * push.pageSize))) :
+                    vsmVirtualTexel(p, projection, push.pageSize);
+                uint page = vsmVirtualPage(texel, projection, push.pageSize);
+                uint mappedPhysical, mappedLevel;
+#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
+                bool isOwnMapping;
+                if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
+                        page, p, texel, projections, pages, push, level,
+                        mappedPhysical, mappedLevel, isOwnMapping, useGroupCache)) {
+                    if ((kDirectionalOnly || push.lightType == 0u) && level == receiverLevel && isOwnMapping) {
+                        ownReceiverMapping = true;
+                    }
+#else
+                if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
+                        page, p, texel, projections, pages, push, level,
+                        mappedPhysical, mappedLevel, useGroupCache)) {
+#endif
+                    if (mappedLevel == push.clipmapCount) { break; }
+                    physicalPage = mappedPhysical; selectedLevel = mappedLevel;
+                    projected = p; virtualTexel = texel;
+                    break;
+                }
+                vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
+                uint4 entry = pages[page];
+                if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
+                physicalPage = entry.x; selectedLevel = level;
                 projected = p; virtualTexel = texel;
                 break;
             }
-            vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
-            uint4 entry = pages[page];
-            if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
-            physicalPage = entry.x;
-            selectedLevel = level;
-            projected = p;
-            virtualTexel = texel;
-            break;
         }
     }
     if (physicalPage == 0xffffffffu) {
         ShadowProjection coarse = vsmGetCachedProjection(projections, push.clipmapCount, useGroupCache);
-        projected = vsmProjectPosition(position, coarse);
-        if (!vsmContains(projected, coarse, push.pageSize, false)) {
+        projected = kDirectionalOnly ? vsmProjectClip(position, coarse).xyz : vsmProjectPosition(position, coarse);
+        bool inCoarse = kDirectionalOnly ?
+            (all(projected.xy >= -1.0) && all(projected.xy < 1.0) && projected.z >= 0.0 && projected.z <= 1.0) :
+            vsmContains(projected, coarse, push.pageSize, false);
+        if (!inCoarse) {
             visibility = 0.0;
             debugValue = float4(1.0, 0.0, 1.0, 1.0);
 #if VSM_ONE_PASS_PROJECTION
@@ -203,7 +281,9 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
             return true;
         }
         physicalPage = pages[coarse.page.x].x;
-        virtualTexel = vsmVirtualTexel(projected, coarse, push.pageSize);
+        virtualTexel = kDirectionalOnly ?
+            uint2(floor((projected.xy * 0.5 + 0.5) * float(coarse.page.y * push.pageSize))) :
+            vsmVirtualTexel(projected, coarse, push.pageSize);
 #if VSM_ONE_PASS_PROJECTION
         projectionCounts |= 1u << 4u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
@@ -226,49 +306,52 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
         }
         debugValue = float4(float(selectedLevel + 1u) / float(push.clipmapCount), 0.5, 0.0, 1.0);
     }
+    if (!kLocalHardOnly) {
 #if VSM_PROJECTION_FILTER_MODE != 0
-    if (VSM_PROJECTION_FILTER_MODE > 0 || push.filterMode != 0u) {
-        ShadowPush trace = push;
-        trace.rayLength = receiver.searchLength;
+        bool runFilter = kDirectionalOnly ?
+            (VSM_ONE_PASS_DIR_FILTER_MODE > 0 || (VSM_ONE_PASS_DIR_FILTER_MODE < 0 && (VSM_PROJECTION_FILTER_MODE > 0 || push.filterMode != 0u))) :
+            (VSM_PROJECTION_FILTER_MODE > 0 || push.filterMode != 0u);
+        if (runFilter) {
+            ShadowPush trace = push;
+            trace.rayLength = receiver.searchLength;
 #if VSM_DIRECTIONAL_PROJECTION
-        visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
-            receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
-            projected, virtualTexel, physicalPage,
-            projections, trace, filterCounts, useGroupCache);
-#elif VSM_ONE_PASS_PROJECTION
-#ifndef VSM_ONE_PASS_LOCAL_FILTERED
-#define VSM_ONE_PASS_LOCAL_FILTERED 1
-#endif
-#if VSM_ONE_PASS_LOCAL_FILTERED
-        if (push.lightType == 0u) {
             visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
                 receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
                 projected, virtualTexel, physicalPage,
                 projections, trace, filterCounts, useGroupCache);
-        } else {
+#elif VSM_ONE_PASS_PROJECTION
+#ifndef VSM_ONE_PASS_LOCAL_FILTERED
+#define VSM_ONE_PASS_LOCAL_FILTERED 1
+#endif
+// Local-only hard one-pass projection skips tiles with zero active local lights,
+// so staging a 10x10 LDS depth tile and syncing every tile is net negative there.
+#if VSM_ONE_PASS_PROJECTION && VSM_LIGHT_GRID_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && !VSM_ONE_PASS_LOCAL_FILTERED
+#define VSM_PROJECTION_USES_DEPTH_TILE 0
+#else
+#define VSM_PROJECTION_USES_DEPTH_TILE 1
+#endif
+            if (kDirectionalOnly || (VSM_ONE_PASS_LOCAL_FILTERED == 0) || push.lightType == 0u) {
+                visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
+                    receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
+                    projected, virtualTexel, physicalPage,
+                    projections, trace, filterCounts, useGroupCache);
+            } else {
+                visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
+            }
+#else
             visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
+#endif
+            return true;
         }
-#else
-        visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
-            receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
-            projected, virtualTexel, physicalPage,
-            projections, trace, filterCounts, useGroupCache);
 #endif
-#else
-        visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
-#endif
-        return true;
     }
-#endif
 #if VSM_PROJECTION_FILTER_MODE <= 0
+    if (kDirectionalOnly && VSM_ONE_PASS_DIR_FILTER_MODE > 0) { return true; }
     ShadowProjection projection = vsmGetCachedProjection(projections, selectedLevel, useGroupCache);
     float compareDepth;
-#if !VSM_DIRECTIONAL_PROJECTION
-    if (projection.metric.w > 0.5) {
+    if (kLocalHardOnly || (!kDirectionalOnly && projection.metric.w > 0.5)) {
         compareDepth = vsmPerspectiveReceiverDepth(position, normal, virtualTexel, projection, push.pageSize);
-    } else
-#endif
-    {
+    } else {
         float3 axisDepth = normalize(projection.rowZ.xyz);
         float denominator = dot(normal, axisDepth);
         float correction = 0.0;
@@ -286,7 +369,7 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
     float storedDepth = vsmAtlasLoad(atlas, texel, push);
     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
-    if (push.lodScreenRayLength > 0.0 && storedDepth != 0.0 && storedDepth > compareDepth) {
+    if (!kLocalHardOnly && push.lodScreenRayLength > 0.0 && storedDepth != 0.0 && storedDepth > compareDepth) {
         float depthScale = length(projection.rowZ.xyz);
         float bias = projection.metric.z / depthScale;
         float blockerDistance = (storedDepth - compareDepth) / depthScale + bias;
@@ -304,11 +387,31 @@ bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
     // plane extrapolated past the scene must not turn empty depth into a blocker.
     visibility = storedDepth == 0.0 || compareDepth >= storedDepth ? 1.0 : 0.0;
     return true;
+#else
+    return true;
 #endif
 }
 
+bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver,
+    out float visibility, out float4 debugValue, out uint3 filterCounts
+#if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
+    , out uint projectionCounts
+#endif
+    , bool useGroupCache = false, uint pointFace = 0xffffffffu
+)
+{
+    return vsmProjectReceiverCore<VSM_DIRECTIONAL_PROJECTION != 0, false>(
+        id, push, receiver, visibility, debugValue, filterCounts
+#if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
+        , projectionCounts
+#endif
+        , useGroupCache, pointFace
+    );
+}
+
 // Ownership and filtering finish before either output is stored.
-void vsmProjectAndStore(uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver, out uint3 filterCounts
+void vsmProjectAndStoreCore<let kDirectionalOnly : bool, let kLocalHardOnly : bool>(
+    uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver, out uint3 filterCounts
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
     , out uint projectionCounts
 #endif
@@ -317,7 +420,7 @@ void vsmProjectAndStore(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
 {
     float visibility;
     float4 debugValue;
-    if (!vsmProjectReceiver(id, push, receiver, visibility, debugValue, filterCounts
+    if (!vsmProjectReceiverCore<kDirectionalOnly, kLocalHardOnly>(id, push, receiver, visibility, debugValue, filterCounts
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
         , projectionCounts
 #endif
@@ -329,6 +432,21 @@ void vsmProjectAndStore(uint3 id, ShadowPush push, inout VSMProjectionReceiver r
         RWTexture2D<float4> debug = resolveUniform(ResourceHandle<RWTexture2D<float4>>(push.debug));
         debug[id.xy] = debugValue;
     }
+}
+
+void vsmProjectAndStore(uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver, out uint3 filterCounts
+#if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
+    , out uint projectionCounts
+#endif
+    , bool useGroupCache = false, uint pointFace = 0xffffffffu
+)
+{
+    vsmProjectAndStoreCore<VSM_DIRECTIONAL_PROJECTION != 0, false>(id, push, receiver, filterCounts
+#if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
+        , projectionCounts
+#endif
+        , useGroupCache, pointFace
+    );
 }
 
 uint2 vsmMortonPixel(uint2 dispatchPixel)
@@ -381,11 +499,13 @@ void vsmRecordProjectionStatistics(uint3 counts
 #if !VSM_ONE_PASS_PROJECTION
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void vsmProjectMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uniform ShadowPush push)
+void vsmProjectMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush push)
 {
+    vsmStageDepthTile(group.xy, lane, push.view, push.depth);
+    GroupMemoryBarrierWithGroupSync();
     id.xy = vsmMortonPixel(id.xy);
     VSMProjectionReceiver receiver;
-    if (!vsmLoadProjectionReceiver(id.xy, push, receiver)) { return; }
+    if (!vsmLoadProjectionReceiverFromTile(id.xy, push, receiver)) { return; }
     uint3 counts = uint3(0u);
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS
     uint projectionCounts = 0u;
@@ -417,188 +537,8 @@ void vsmProjectionGridAdd(uint diagnostics, uint counter, uint laneValue)
 #endif
 }
 
-// Specialized celestial (directional) one-pass helper: eliminates all local
-// perspective/point-face logic and (for filtered directional) hard shadow fallback.
-void vsmProjectOnePassCelestialJob(uint3 id, ShadowPush common, ShadowProjectionJob job, inout VSMProjectionReceiver receiver)
-{
-    ShadowPush push = common;
-    push.pages = job.pages; push.statistics = job.statistics;
-    push.projections = job.projections; push.atlas = job.atlas;
-    push.filterMode = job.filterMode; push.shadow = job.shadow;
-    push.debug = job.debug; push.physicalPagesX = job.physicalPagesX;
-    push.clipmapCount = job.clipmapCount; push.enabled = job.enabled;
-    push.lightType = 0u; push.projectionFace = 0u;
-    push.pointFaces = job.pointFaces; push.projectionFlags = job.projectionFlags;
-    push.lodScreenRayLength = job.lodScreenRayLength;
-    push.receiverGeometry = job.receiverGeometry;
-    push.receiverLOD = job.receiverLOD;
-    push.samplePhase = job.samplePhase; push.lightRange = job.lightRange;
-    push.sourceRadius = job.sourceRadius; push.angularRadius = job.angularRadius;
-
-    uint3 filterCounts = uint3(0u);
-    uint projectionCounts = 0u;
-    float visibility = 1.0;
-    float4 debugValue = float4(0.0, 0.0, 0.0, 1.0);
-    bool doStore = true;
-
-    if (!receiver.valid) {
-        projectionCounts |= 1u << 0u;
-    } else {
-        projectionCounts |= 1u << 1u;
-        if (push.enabled != 0u) {
-            vsmWorkAdd(push, kVSMWorkProjectionReceivers, 1u);
-            float3 position = receiver.position;
-            float linearDepth = receiver.linearDepth;
-            Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
-            if (!receiver.hasNormal) {
-                ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
-                VSMReceiverBasis basis = vsmMakeReceiverBasis(view);
-                receiver.normal = vsmReceiverNormal(int2(id.xy), basis, depth, position, linearDepth);
-                receiver.footprint = vsmReceiverFootprint(position, receiver.normal, linearDepth, basis, push);
-                receiver.hasNormal = true;
-            }
-#if VSM_WORKLOAD_DIAGNOSTICS
-            ++receiver.normalUses;
-#endif
-            float3 normal = receiver.normal;
-            StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
-            ShadowProjection proj0 = projections[0];
-            float3 toLight = normalize(proj0.rowZ.xyz);
-            float sinAlpha = max(sin(push.angularRadius), 0.1);
-            float ndotl = dot(normal, toLight);
-            if (ndotl < -sinAlpha) {
-                visibility = 0.0;
-            } else {
-                StructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.statistics));
-                StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
-                uint receiverLevel = vsmReceiverLevel(position, projections, push,
-                    vsmProjectedReceiverFootprint(position, receiver.footprint, proj0, push), false);
-                uint selectedLevel = push.clipmapCount;
-                uint firstLevel = 0xffffffffu;
-                uint physicalPage = 0xffffffffu;
-                uint2 virtualTexel = uint2(0u);
-                float3 projected = float3(0.0);
-                bool allowClipmaps = statistics[5] == 0u;
-                bool ownReceiverMapping = false;
-                if (allowClipmaps) {
-                    for (uint level = receiverLevel; level < push.clipmapCount; ++level) {
-                        ShadowProjection projection = projections[level];
-                        float3 p = vsmProjectClip(position, projection).xyz;
-                        float margin = 1.0 / float(projection.page.y * push.pageSize);
-                        if (!(all(p.xy >= -1.0 + margin) && all(p.xy < 1.0 - margin) && p.z >= 0.0 && p.z <= 1.0)) { continue; }
-                        if (firstLevel == 0xffffffffu) { firstLevel = level; }
-                        uint2 texel = uint2(floor((p.xy * 0.5 + 0.5) * float(projection.page.y * push.pageSize)));
-                        uint page = vsmVirtualPage(texel, projection, push.pageSize);
-                        uint mappedPhysical, mappedLevel;
-                        bool isOwnMapping;
-                        if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
-                                page, p, texel, projections, pages, push, level,
-                                mappedPhysical, mappedLevel, isOwnMapping, false)) {
-                            if (level == receiverLevel && isOwnMapping) { ownReceiverMapping = true; }
-                            if (mappedLevel == push.clipmapCount) { break; }
-                            physicalPage = mappedPhysical; selectedLevel = mappedLevel;
-                            projected = p; virtualTexel = texel;
-                            break;
-                        }
-                        vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
-                        uint4 entry = pages[page];
-                        if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
-                        physicalPage = entry.x; selectedLevel = level;
-                        projected = p; virtualTexel = texel;
-                        break;
-                    }
-                }
-                bool outOfBounds = false;
-                if (physicalPage == 0xffffffffu) {
-                    ShadowProjection coarse = projections[push.clipmapCount];
-                    projected = vsmProjectClip(position, coarse).xyz;
-                    if (!(all(projected.xy >= -1.0) && all(projected.xy < 1.0) && projected.z >= 0.0 && projected.z <= 1.0)) {
-                        visibility = 0.0;
-                        debugValue = float4(1.0, 0.0, 1.0, 1.0);
-                        projectionCounts |= 1u << 3u;
-                        outOfBounds = true;
-                    } else {
-                        physicalPage = pages[coarse.page.x].x;
-                        virtualTexel = uint2(floor((projected.xy * 0.5 + 0.5) * float(coarse.page.y * push.pageSize)));
-                        projectionCounts |= 1u << 4u;
-                        debugValue = float4(0.0, 0.0, 1.0, 1.0);
-                    }
-                } else {
-                    if (selectedLevel > firstLevel) { projectionCounts |= 1u << 5u; }
-                    debugValue = float4(float(selectedLevel + 1u) / float(push.clipmapCount), 0.5, 0.0, 1.0);
-                }
-                if (!outOfBounds) {
-#if VSM_ONE_PASS_DIR_FILTER_MODE > 0
-                    ShadowPush trace = push;
-                    trace.rayLength = receiver.searchLength;
-                    visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
-                        receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
-                        projected, virtualTexel, physicalPage,
-                        projections, trace, filterCounts, false);
-#else
-                    if (VSM_ONE_PASS_DIR_FILTER_MODE < 0 && push.filterMode != 0u) {
-                        ShadowPush trace = push;
-                        trace.rayLength = receiver.searchLength;
-                        visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
-                            receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
-                            projected, virtualTexel, physicalPage,
-                            projections, trace, filterCounts, false);
-                    } else {
-                        ShadowProjection projection = projections[selectedLevel];
-                        float3 axisDepth = normalize(projection.rowZ.xyz);
-                        float denominator = dot(normal, axisDepth);
-                        float correction = 0.0;
-                        if (abs(denominator) > 1e-5) {
-                            float2 sampleNDC = (float2(virtualTexel) + 0.5) *
-                                (2.0 / float(projection.page.y * push.pageSize)) - 1.0;
-                            float2 offset = (sampleNDC - projected.xy) * projection.metric.x;
-                            float3 deltaXYWorld = normalize(projection.rowX.xyz) * offset.x + normalize(projection.rowY.xyz) * offset.y;
-                            correction = -dot(normal, deltaXYWorld) * length(projection.rowZ.xyz) / denominator;
-                        }
-                        float compareDepth = projected.z + correction + projection.metric.z;
-                        uint2 physical = vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
-                        uint2 texel = vsmAtlasTexel(physical, vsmPageLocalTexel(virtualTexel, push.pageSize), push.pageSize);
-                        VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
-                        float storedDepth = vsmAtlasLoad(atlas, texel, push);
-                        vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
-                        if (push.lodScreenRayLength > 0.0 && storedDepth != 0.0 && storedDepth > compareDepth) {
-                            float depthScale = length(projection.rowZ.xyz);
-                            float bias = projection.metric.z / depthScale;
-                            float blockerDistance = (storedDepth - compareDepth) / depthScale + bias;
-                            ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
-                            float offset = vsmLODScreenRayOffset(position, normal, linearDepth, axisDepth,
-                                view, depth, push.lodScreenRayLength, blockerDistance, bias);
-#if VSM_REFINED_RECEIVER
-                            if (compareDepth + offset * depthScale >= storedDepth &&
-                                !vsmAllowLODReceiverCorrection(id.xy, position, linearDepth, axisDepth,
-                                    view, push.receiverGeometry, push.lodScreenRayLength)) { offset = 0.0; }
-#endif
-                            compareDepth += offset * depthScale;
-                        }
-                        visibility = storedDepth == 0.0 || compareDepth >= storedDepth ? 1.0 : 0.0;
-                    }
-#endif
-                }
-            }
-        }
-    }
-    if (doStore) {
-        RWTexture2D<float> shadow = resolveUniform(ResourceHandle<RWTexture2D<float>>(push.shadow));
-        shadow[id.xy] = visibility;
-        if (push.debug != 0xffffffffu) {
-            RWTexture2D<float4> debug = resolveUniform(ResourceHandle<RWTexture2D<float4>>(push.debug));
-            debug[id.xy] = debugValue;
-        }
-    }
-    vsmRecordProjectionStatistics(filterCounts, projectionCounts, push);
-}
-
-void vsmProjectOnePassLocalJob(uint3 id, ShadowPush common, ShadowProjectionJob job, inout VSMProjectionReceiver receiver,
-    uint pointFace
-#if VSM_LIGHT_GRID_PROJECTION
-    , bool member
-#endif
-)
+[ForceInline]
+ShadowPush vsmPushFromProjectionJob(ShadowPush common, ShadowProjectionJob job)
 {
     ShadowPush push = common;
     push.pages = job.pages; push.statistics = job.statistics;
@@ -613,131 +553,37 @@ void vsmProjectOnePassLocalJob(uint3 id, ShadowPush common, ShadowProjectionJob 
     push.receiverLOD = job.receiverLOD;
     push.samplePhase = job.samplePhase; push.lightRange = job.lightRange;
     push.sourceRadius = job.sourceRadius; push.angularRadius = job.angularRadius;
+    return push;
+}
+
+void vsmProjectOnePassCelestialJob(uint3 id, ShadowPush common, ShadowProjectionJob job, inout VSMProjectionReceiver receiver)
+{
+    ShadowPush push = vsmPushFromProjectionJob(common, job);
+    push.lightType = 0u;
+    push.projectionFace = 0u;
+    uint3 filterCounts = uint3(0u);
+    uint projectionCounts = 0u;
+    vsmProjectAndStoreCore<true, false>(id, push, receiver, filterCounts, projectionCounts);
+    vsmRecordProjectionStatistics(filterCounts, projectionCounts, push);
+}
+
+void vsmProjectOnePassLocalJob(uint3 id, ShadowPush common, ShadowProjectionJob job, inout VSMProjectionReceiver receiver,
+    uint pointFace
+#if VSM_LIGHT_GRID_PROJECTION
+    , bool member
+#endif
+)
+{
+    ShadowPush push = vsmPushFromProjectionJob(common, job);
     uint3 counts = uint3(0u);
     uint projectionCounts = 0u;
 #if VSM_LIGHT_GRID_PROJECTION
     if (member) {
 #endif
-#if !VSM_ONE_PASS_LOCAL_FILTERED
-    // Local lights are all Hard: inline local hard projection with zero SMRT/PCF code.
-    float visibility = 1.0;
-    float4 debugValue = float4(0.0, 0.0, 0.0, 1.0);
-    bool sharedPointLayer = (push.projectionFlags & kVSMSharedPointLayer) != 0u && push.lightType == 2u;
-    bool doStore = true;
-    if (!receiver.valid) {
-        projectionCounts |= 1u << 0u;
-        doStore = !sharedPointLayer || push.projectionFace == 0u;
-    } else {
-        projectionCounts |= 1u << 1u;
-        bool pointFaceSelected = pointFace != 0xffffffffu;
-        if (pointFaceSelected && pointFace != push.projectionFace) {
-            doStore = !sharedPointLayer;
-        } else {
-            StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
-            ShadowProjection proj0 = projections[0];
-            float3 position = receiver.position;
-            if (!pointFaceSelected && sharedPointLayer &&
-                virtualShadowMapPointFace(position - proj0.originNear.xyz) != push.projectionFace) {
-                doStore = false;
-            } else if (push.enabled != 0u) {
-                bool nearPlane;
-                if (!vsmReceiverDomain(position, proj0, push, nearPlane, pointFaceSelected)) {
-                    if (nearPlane) { projectionCounts |= 1u << 2u; }
-                } else {
-                    vsmWorkAdd(push, kVSMWorkProjectionReceivers, 1u);
-                    Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
-                    if (!receiver.hasNormal) {
-                        ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
-                        VSMReceiverBasis basis = vsmMakeReceiverBasis(view);
-                        receiver.normal = vsmReceiverNormal(int2(id.xy), basis, depth, position, receiver.linearDepth);
-                        receiver.footprint = vsmReceiverFootprint(position, receiver.normal, receiver.linearDepth, basis, push);
-                        receiver.hasNormal = true;
-                    }
-#if VSM_WORKLOAD_DIAGNOSTICS
-                    ++receiver.normalUses;
-#endif
-                    StructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.statistics));
-                    StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
-                    uint receiverLevel = vsmReceiverLevel(position, projections, push,
-                        vsmProjectedReceiverFootprint(position, receiver.footprint, proj0, push), false);
-                    uint selectedLevel = push.clipmapCount;
-                    uint firstLevel = 0xffffffffu;
-                    uint physicalPage = 0xffffffffu;
-                    uint2 virtualTexel = uint2(0u);
-                    float3 projected = float3(0.0);
-                    if (statistics[5] == 0u) {
-                        // Local mip levels share identical projection rows (rowX..rowW);
-                        // project once and test inclusive bounds before searching levels.
-                        float3 localP = vsmProjectPosition(position, proj0);
-                        if (all(localP.xy >= -1.0) && all(localP.xy <= 1.0) && localP.z >= 0.0 && localP.z <= 1.0) {
-                            firstLevel = receiverLevel;
-                            for (uint level = receiverLevel; level < push.clipmapCount; ++level) {
-                                ShadowProjection projection = projections[level];
-                                float3 p = localP;
-                                uint2 texel = virtualShadowMapLocalTexel(p.xy, projection.page.y * push.pageSize);
-                                uint page = vsmVirtualPage(texel, projection, push.pageSize);
-                                uint mappedPhysical, mappedLevel;
-                                bool isOwnMapping;
-                                if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
-                                        page, p, texel, projections, pages, push, level,
-                                        mappedPhysical, mappedLevel, isOwnMapping, false)) {
-                                    if (mappedLevel == push.clipmapCount) { break; }
-                                    physicalPage = mappedPhysical; selectedLevel = mappedLevel;
-                                    projected = p; virtualTexel = texel;
-                                    break;
-                                }
-                                vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
-                                uint4 entry = pages[page];
-                                if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
-                                physicalPage = entry.x; selectedLevel = level;
-                                projected = p; virtualTexel = texel;
-                                break;
-                            }
-                        }
-                    }
-                    bool outOfBounds = false;
-                    if (physicalPage == 0xffffffffu) {
-                        ShadowProjection coarse = projections[push.clipmapCount];
-                        projected = vsmProjectPosition(position, coarse);
-                        if (!vsmContains(projected, coarse, push.pageSize, false)) {
-                            visibility = 0.0;
-                            debugValue = float4(1.0, 0.0, 1.0, 1.0);
-                            projectionCounts |= 1u << 3u;
-                            outOfBounds = true;
-                        } else {
-                            physicalPage = pages[coarse.page.x].x;
-                            virtualTexel = vsmVirtualTexel(projected, coarse, push.pageSize);
-                            projectionCounts |= 1u << 4u;
-                            debugValue = float4(0.0, 0.0, 1.0, 1.0);
-                        }
-                    } else {
-                        if (selectedLevel > firstLevel) { projectionCounts |= 1u << 5u; }
-                        debugValue = float4(float(selectedLevel + 1u) / float(push.clipmapCount), 0.5, 0.0, 1.0);
-                    }
-                    if (!outOfBounds) {
-                        ShadowProjection projection = projections[selectedLevel];
-                        float compareDepth = vsmPerspectiveReceiverDepth(position, receiver.normal, virtualTexel, projection, push.pageSize);
-                        uint2 physical = vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
-                        uint2 texel = vsmAtlasTexel(physical, vsmPageLocalTexel(virtualTexel, push.pageSize), push.pageSize);
-                        VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
-                        float storedDepth = vsmAtlasLoad(atlas, texel, push);
-                        vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
-                        visibility = storedDepth == 0.0 || compareDepth >= storedDepth ? 1.0 : 0.0;
-                    }
-                }
-            }
-        }
-    }
-    if (doStore) {
-        RWTexture2D<float> shadow = resolveUniform(ResourceHandle<RWTexture2D<float>>(push.shadow));
-        shadow[id.xy] = visibility;
-        if (push.debug != 0xffffffffu) {
-            RWTexture2D<float4> debug = resolveUniform(ResourceHandle<RWTexture2D<float4>>(push.debug));
-            debug[id.xy] = debugValue;
-        }
-    }
+#if VSM_ONE_PASS_LOCAL_FILTERED
+    vsmProjectAndStoreCore<false, false>(id, push, receiver, counts, projectionCounts, false, pointFace);
 #else
-    vsmProjectAndStore(id, push, receiver, counts, projectionCounts, false, pointFace);
+    vsmProjectAndStoreCore<false, true>(id, push, receiver, counts, projectionCounts, false, pointFace);
 #endif
 #if VSM_LIGHT_GRID_PROJECTION
     }
@@ -807,39 +653,56 @@ void vsmProjectOnePassRange(uint3 id, ShadowPush common, StructuredBuffer<Shadow
 }
 
 #if VSM_LIGHT_GRID_PROJECTION
-uint2 vsmProjectionLocalMask(uint2 pixel, VSMProjectionReceiver receiver, VirtualShadowMapProjectionGrid context)
+uint2 vsmProjectionLocalMask(uint2 pixel, VSMProjectionReceiver receiver,
+    StructuredBuffer<VirtualShadowMapProjectionGrid> contexts)
 {
     uint candidatesCount, fallback;
-    uint2 mask = vsmGridLocalLightMask(pixel, receiver.linearDepth, receiver.valid, context, candidatesCount, fallback);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridReceiverLookups, receiver.valid ? 1u : 0u);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridFallbacks, fallback);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridLocalCandidates, candidatesCount);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridLocalMemberships, countbits(mask.x) + countbits(mask.y));
+    uint2 mask = vsmGridLocalLightMask(pixel, receiver.linearDepth, receiver.valid, contexts, candidatesCount, fallback);
+#if VSM_WORKLOAD_DIAGNOSTICS
+    uint diagnostics = contexts[0].diagnostics;
+    vsmProjectionGridAdd(diagnostics, kVSMGridReceiverLookups, receiver.valid ? 1u : 0u);
+    vsmProjectionGridAdd(diagnostics, kVSMGridFallbacks, fallback);
+    vsmProjectionGridAdd(diagnostics, kVSMGridLocalCandidates, candidatesCount);
+    vsmProjectionGridAdd(diagnostics, kVSMGridLocalMemberships, countbits(mask.x) + countbits(mask.y));
+#endif
     return mask;
 }
 #endif
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void vsmProjectOnePassMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush common)
+void vsmProjectOnePassMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush common)
 {
+#if VSM_PROJECTION_USES_DEPTH_TILE
+    vsmStageDepthTile(group.xy, lane, common.view, common.depth);
+    GroupMemoryBarrierWithGroupSync();
     id.xy = vsmMortonPixel(id.xy);
     VSMProjectionReceiver receiver;
-    if (!vsmLoadProjectionReceiver(id.xy, common, receiver)) { return; }
+    if (!vsmLoadProjectionReceiverFromTile(id.xy, common, receiver)) { return; }
+#else
+    id.xy = vsmMortonPixel(id.xy);
+    VSMProjectionReceiver receiver;
+    if (!vsmLoadProjectionReceiverDirect(id.xy, common, receiver)) { return; }
+#endif
     StructuredBuffer<ShadowProjectionJob> jobs = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjectionJob>>(common.geometry));
 #if VSM_LIGHT_GRID_PROJECTION
     StructuredBuffer<VirtualShadowMapProjectionGrid> contexts = resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapProjectionGrid>>(common.arguments));
-    VirtualShadowMapProjectionGrid context = contexts[0];
+#if VSM_ONE_PASS_DIR_FILTER_MODE != -3
     // Evaluate celestial directional slots first so light-grid state is not live
-    // across directional SMRT tracing, and local lights never pull in SMRT code.
+    // across directional SMRT tracing, and read directly from contexts[0] to avoid
+    // copying the 544-byte grid struct onto per-thread local memory.
     for (uint celestial = 0u; celestial < 2u; ++celestial) {
-        VirtualShadowMapProjectionJobRange cRange = context.jobs[celestial];
+        VirtualShadowMapProjectionJobRange cRange = contexts[0].jobs[celestial];
         for (uint cIdx = 0u; cIdx < cRange.count; ++cIdx) {
             vsmProjectOnePassCelestialJob(id, common, jobs[cRange.first + cIdx], receiver);
         }
     }
-    uint2 localMask = vsmProjectionLocalMask(id.xy, receiver, context);
+#endif
+    uint2 localMask = vsmProjectionLocalMask(id.xy, receiver, contexts);
     uint2 waveMask = uint2(WaveActiveBitOr(localMask.x), WaveActiveBitOr(localMask.y));
+#if !VSM_WORKLOAD_DIAGNOSTICS && VSM_ONE_PASS_DIR_FILTER_MODE == -3
+    if ((waveMask.x | waveMask.y) == 0u) { return; }
+#endif
     // Keep every active lane on the same job: descriptor indices and integer
     // reductions remain uniform even when receivers occupy different Z cells.
     uint waveJobs = 0u, laneJobs = 0u;
@@ -850,31 +713,38 @@ void vsmProjectOnePassMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush co
             pending &= pending - 1u;
             uint slot = 2u + word * 32u + bit;
             bool member = (localMask[word] & (1u << bit)) != 0u;
-            VirtualShadowMapProjectionJobRange range = context.jobs[slot];
+            VirtualShadowMapProjectionJobRange range = contexts[0].jobs[slot];
             waveJobs += range.count;
             laneJobs += member ? range.count : 0u;
             vsmProjectOnePassRange(id, common, jobs, range.first, range.count, receiver, member, true);
         }
     }
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridWaveLocalJobs, WaveIsFirstLane() ? waveJobs : 0u);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridSkippedWaveLocalJobs, WaveIsFirstLane() ? context.localJobCount - waveJobs : 0u);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridProjectedLaneJobs, laneJobs);
-    vsmProjectionGridAdd(context.diagnostics, kVSMGridPossibleLaneJobs, context.localJobCount);
+#if VSM_WORKLOAD_DIAGNOSTICS
+    uint diagnostics = contexts[0].diagnostics;
+    uint localJobCount = contexts[0].localJobCount;
+    vsmProjectionGridAdd(diagnostics, kVSMGridWaveLocalJobs, WaveIsFirstLane() ? waveJobs : 0u);
+    vsmProjectionGridAdd(diagnostics, kVSMGridSkippedWaveLocalJobs, WaveIsFirstLane() ? localJobCount - waveJobs : 0u);
+    vsmProjectionGridAdd(diagnostics, kVSMGridProjectedLaneJobs, laneJobs);
+    vsmProjectionGridAdd(diagnostics, kVSMGridPossibleLaneJobs, localJobCount);
+#endif
 #else
     // Without a grid, every in-bounds lane visits the complete job table.
     vsmProjectOnePassRange(id, common, jobs, 0u, common.triangleCount, receiver, true);
 #endif
 #if VSM_WORKLOAD_DIAGNOSTICS
     if (common.arguments != 0xffffffffu) {
+        StructuredBuffer<VirtualShadowMapProjectionGrid> diagContexts =
+            resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapProjectionGrid>>(common.arguments));
+        uint diagnostics = diagContexts[0].diagnostics;
 #if !VSM_LIGHT_GRID_PROJECTION
-        VirtualShadowMapProjectionGrid context = resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapProjectionGrid>>(common.arguments))[0];
-        vsmProjectionGridAdd(context.diagnostics, kVSMGridWaveLocalJobs, WaveIsFirstLane() ? context.localJobCount : 0u);
-        vsmProjectionGridAdd(context.diagnostics, kVSMGridProjectedLaneJobs, context.localJobCount);
-        vsmProjectionGridAdd(context.diagnostics, kVSMGridPossibleLaneJobs, context.localJobCount);
+        uint localJobCount = diagContexts[0].localJobCount;
+        vsmProjectionGridAdd(diagnostics, kVSMGridWaveLocalJobs, WaveIsFirstLane() ? localJobCount : 0u);
+        vsmProjectionGridAdd(diagnostics, kVSMGridProjectedLaneJobs, localJobCount);
+        vsmProjectionGridAdd(diagnostics, kVSMGridPossibleLaneJobs, localJobCount);
 #endif
-        vsmProjectionGridAdd(context.diagnostics, kVSMGridReceiverCenterLoads, 1u);
-        vsmProjectionGridAdd(context.diagnostics, kVSMGridReceiverNormalBuilds, uint(receiver.hasNormal));
-        vsmProjectionGridAdd(context.diagnostics, kVSMGridReceiverNormalUses, receiver.normalUses);
+        vsmProjectionGridAdd(diagnostics, kVSMGridReceiverCenterLoads, 1u);
+        vsmProjectionGridAdd(diagnostics, kVSMGridReceiverNormalBuilds, uint(receiver.hasNormal));
+        vsmProjectionGridAdd(diagnostics, kVSMGridReceiverNormalUses, receiver.normalUses);
     }
 #endif
 }

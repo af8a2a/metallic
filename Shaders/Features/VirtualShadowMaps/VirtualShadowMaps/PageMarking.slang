@@ -37,26 +37,34 @@ void vsmPublishMarkPage(RWStructuredBuffer<uint4> pages, uint page, inout uint3 
     ++workCounts.z;
 }
 
-void vsmMarkPage(RWStructuredBuffer<uint4> pages, uint page, inout uint3 workCounts)
+[ForceInline]
+void vsmMarkPageCached(RWStructuredBuffer<uint4> pages, uint page, uint markTag, inout uint3 workCounts)
+{
+    uint key = markTag | page;
+    uint slot = (key * 2654435761u) >> (32u - kVSMMarkHashBits);
+    if (gVsmMarkedPages[slot].load(MemoryOrder.Relaxed) == key) { return; }
+    uint previous = gVsmMarkedPages[slot].exchange(key, MemoryOrder.Relaxed);
+    if (previous == key) { return; }
+    vsmPublishMarkPage(pages, page, workCounts);
+}
+
+void vsmMarkPage(RWStructuredBuffer<uint4> pages, uint page, inout uint3 workCounts, uint markTag = 0u)
 {
     if (WaveActiveAllEqual(page) && !WaveIsFirstLane()) { return; }
 #if (VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK) && VSM_RECEIVER_MASK
     uint slot;
     if (vsmClaimMarkSlot(page, slot)) { return; }
+    vsmPublishMarkPage(pages, page, workCounts);
 #else
     // A cache hit reuses an inserting lane's eventual OR. Hash collisions only
     // cause repeated requests; allocation observes this dispatch after all ORs.
-    uint slot = (page * 2654435761u) >> (32u - kVSMMarkHashBits);
-    if (gVsmMarkedPages[slot].load(MemoryOrder.Relaxed) == page) { return; }
-    uint previous = gVsmMarkedPages[slot].exchange(page, MemoryOrder.Relaxed);
-    if (previous == page) { return; }
+    vsmMarkPageCached(pages, page, markTag, workCounts);
 #endif
-    vsmPublishMarkPage(pages, page, workCounts);
 }
 
 void vsmMarkPosition(float3 position, StructuredBuffer<ShadowProjection> projections,
     RWStructuredBuffer<uint4> pages, ShadowPush push, uint firstLevel, inout uint3 workCounts,
-    bool pointFaceSelected = false)
+    bool pointFaceSelected = false, uint markTag = 0u)
 {
     ++workCounts.x;
     // Hard and the nine-tap PCF kernel keep the short direct path. Cache setup
@@ -93,7 +101,7 @@ void vsmMarkPosition(float3 position, StructuredBuffer<ShadowProjection> project
 #endif
         if (!vsmContains(projected, projection, push.pageSize, true)) { continue; }
         uint page = vsmVirtualPage(vsmVirtualTexel(projected, projection, push.pageSize), projection, push.pageSize);
-        vsmMarkPage(pages, page, workCounts);
+        vsmMarkPage(pages, page, workCounts, markTag);
     }
 }
 
@@ -101,7 +109,8 @@ void vsmMarkPosition(float3 position, StructuredBuffer<ShadowProjection> project
 // Directional SMRT uses vsmMarkDirectionalFootprint; only local/generic rays
 // retain the per-receiver last-page cache.
 void vsmMarkPosition(float3 position, StructuredBuffer<ShadowProjection> projections,
-    RWStructuredBuffer<uint4> pages, ShadowPush push, uint firstLevel, inout uint lastPages[VSM_MARK_CACHE_LEVELS], inout uint3 workCounts)
+    RWStructuredBuffer<uint4> pages, ShadowPush push, uint firstLevel, inout uint lastPages[VSM_MARK_CACHE_LEVELS],
+    inout uint3 workCounts, uint markTag = 0u)
 {
     ++workCounts.x;
     if (push.lightType == 2u && virtualShadowMapPointFace(position - projections[0].originNear.xyz) != push.projectionFace) { return; }
@@ -133,7 +142,7 @@ void vsmMarkPosition(float3 position, StructuredBuffer<ShadowProjection> project
         uint page = vsmVirtualPage(vsmVirtualTexel(projected, projection, push.pageSize), projection, push.pageSize);
         if (lastPages[level] == page) { continue; }
         lastPages[level] = page;
-        vsmMarkPage(pages, page, workCounts);
+        vsmMarkPage(pages, page, workCounts, markTag);
     }
 }
 #endif

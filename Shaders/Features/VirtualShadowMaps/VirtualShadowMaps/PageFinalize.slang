@@ -19,7 +19,7 @@ void vsmQueueBatchedClearPage(uint physicalPage, uint staticLayer, ShadowPush pu
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void vsmFinalizeMain(uint3 id : SV_DispatchThreadID,
+void vsmFinalizeMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #if VSM_BATCHED_BUILD_RASTER
     uniform ShadowPush batchPush)
 #else
@@ -27,11 +27,17 @@ void vsmFinalizeMain(uint3 id : SV_DispatchThreadID,
 #endif
 {
 #if VSM_BATCHED_BUILD_RASTER
-    uint3 group = uint3(id.x / 64u, id.y, 0u);
     ShadowPush push;
     if (!vsmBatchComputePush(group, batchPush, push)) { return; }
     id = uint3(group.x * 64u + id.x % 64u, 0u, 0u);
 #endif
+    uint blockStart = group.x * 64u;
+    uint reservedHead = push.batchCount + push.coarseBatchCount;
+#if VSM_CLUSTER_HZB
+    uint hzbClusterCount = push.triangleCount / 64u + uint((push.triangleCount & 63u) != 0u);
+    reservedHead = max(reservedHead, (hzbClusterCount + 65534u) / 65535u);
+#endif
+    if (blockStart > 0u && blockStart >= reservedHead && vsmLocalBlockDead(blockStart, push, 64u)) { return; }
     RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
     RWStructuredBuffer<uint> arguments = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.arguments));
     RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
@@ -287,7 +293,8 @@ uint4 vsmComputePropagatedMapping(uint index, ShadowPush push, RWStructuredBuffe
 
 void vsmBuildPropagatedMapping(uint3 id, ShadowPush push)
 {
-    if (id.x >= push.totalPages) { return; }
+    if (vsmLocalBlockDead(id.x & ~63u, push, 64u)) { return; }
+    if (id.x >= push.totalPages || !vsmLocalPageSlotActive(id.x, push)) { return; }
     RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
     pages[push.totalPages + id.x] = vsmComputePropagatedMapping(id.x, push, pages);
 }

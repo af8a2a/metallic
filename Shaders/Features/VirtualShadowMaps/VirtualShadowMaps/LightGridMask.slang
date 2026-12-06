@@ -4,16 +4,24 @@
 
 #if VSM_LIGHT_GRID_PROJECTION
 uint2 vsmGridLocalLightMask(uint2 pixel, float linearDepth, bool valid,
-    VirtualShadowMapProjectionGrid context, out uint candidatesCount, out uint fallback)
+    StructuredBuffer<VirtualShadowMapProjectionGrid> contexts, out uint candidatesCount, out uint fallback)
 {
     uint2 mask = uint2(0u);
     candidatesCount = 0u;
     fallback = 0u;
     if (!valid) { return mask; }
-    ClusterLightGridParams grid = resolveUniform(ResourceHandle<StructuredBuffer<ClusterLightGridParams>>(context.parameters))[0];
-    StructuredBuffer<ClusterLightGridCell> cells = resolveUniform(ResourceHandle<StructuredBuffer<ClusterLightGridCell>>(context.cells));
-    StructuredBuffer<uint> indices = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.lightIndices));
-    StructuredBuffer<uint> candidates = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(context.candidates));
+    // Read only the 6 uniform header words directly from the buffer instead of
+    // copying the 544-byte VirtualShadowMapProjectionGrid (including jobs[64])
+    // onto each thread's local stack / register file.
+    uint paramsHandle = contexts[0].parameters;
+    uint cellsHandle = contexts[0].cells;
+    uint indicesHandle = contexts[0].lightIndices;
+    uint candidatesHandle = contexts[0].candidates;
+    uint2 admitted = uint2(contexts[0].admittedLow, contexts[0].admittedHigh);
+    ClusterLightGridParams grid = resolveUniform(ResourceHandle<StructuredBuffer<ClusterLightGridParams>>(paramsHandle))[0];
+    StructuredBuffer<ClusterLightGridCell> cells = resolveUniform(ResourceHandle<StructuredBuffer<ClusterLightGridCell>>(cellsHandle));
+    StructuredBuffer<uint> indices = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(indicesHandle));
+    StructuredBuffer<uint> candidates = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(candidatesHandle));
     ClusterLightGridLookup lookup = clusterLightGridLookup(grid, cells, pixel, linearDepth);
     fallback = lookup.fallback;
     uint count = lookup.count + clusterLightGridGlobalLightCount(grid);
@@ -25,6 +33,6 @@ uint2 vsmGridLocalLightMask(uint2 pixel, float linearDepth, bool valid,
         ++candidatesCount;
         mask[source >> 5u] |= 1u << (source & 31u);
     }
-    return mask & uint2(context.admittedLow, context.admittedHigh);
+    return mask & admitted;
 }
 #endif

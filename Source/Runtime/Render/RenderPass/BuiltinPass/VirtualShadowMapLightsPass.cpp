@@ -1049,7 +1049,8 @@ public:
                 const uint32_t layer = entry.baseLayer + face;
                 if (layer < outputLayerCount) {
                     writtenLayers[layer] = 1;
-                    if (!onePassProjection && !sharedPointLayer) { coveredLayers[layer] = 1; }
+                    const bool directionalFullCoverage = lights[group.lightIndex].light.type == VirtualShadowMapLightType::Directional;
+                    if ((!onePassProjection || directionalFullCoverage) && !sharedPointLayer) { coveredLayers[layer] = 1; }
                 }
             }
         }
@@ -1079,9 +1080,16 @@ public:
         if (!debugClearRanges.empty()) {
             initializeUses.push_back({"debug", RenderGraphResourceAccess::TextureTransferWrite});
         }
-        const std::array allocationUses{
+        std::vector<RenderGraphStageUse> allocationUses{
             RenderGraphStageUse{"lights", RenderGraphResourceAccess::BufferStorageReadWrite},
             RenderGraphStageUse{"budgetDiagnostics", RenderGraphResourceAccess::BufferStorageReadWrite}};
+        allocationUses.reserve(2 + publications.size());
+        for (const auto& publication : publications) {
+            allocationUses.push_back({publication.name, RenderGraphResourceAccess::BufferStorageRead});
+        }
+        // Keep the shadow critical path (Initialize -> Project -> Stabilize) free of
+        // unrelated bookkeeping stages; Publish shared and Publish faces run afterward
+        // with disjoint resources so they overlap with Stabilize.
         const std::array stages{RenderGraphStage{"Initialize VSM light publication", initializeUses,
             [&](CommandBuffer& cmd) -> Result<> {
                 CPUProfileScope stageCPU(cpu, "Initialize publication commands");
@@ -1098,14 +1106,6 @@ public:
                 nextClear.submission = std::move(transaction);
                 pendingClear_ = nextClear;
                 return context.streamer()->copyStreamedData(cmd, *batch);
-            }}, RenderGraphStage{"Publish shared VSM allocations", allocationUses,
-            [&](CommandBuffer& cmd) -> Result<> {
-                if (publicationFaces.empty()) { return {}; }
-                CPUProfileScope stageCPU(cpu, "Publish current GPU page grants");
-                std::string log;
-                auto result = physicalPool_.publishAllocations(cmd, *table.buffer(), *budgetDiagnostics.buffer(), publicationFaces, log);
-                if (!result) { spdlog::error("VirtualShadowMapLightsPass allocation publication: {}", log); }
-                return result;
             }}, RenderGraphStage{"Project VSM lights", projectionUses,
             [&](CommandBuffer& cmd) -> Result<> {
                 CPUProfileScope stageCPU(cpu, "Project all faces");
@@ -1113,9 +1113,10 @@ public:
                 auto result = VirtualShadowMaps::projectShared(cmd, projections, log, cpu, projectionGpuProfiler, &projectionGrid);
                 if (!result) { spdlog::error("VirtualShadowMapLightsPass projection: {}", log); }
                 return result;
-            }}, RenderGraphStage{"Publish VSM faces", publishUses,
+            }}, RenderGraphStage{"Stabilize SMRT shadows", temporalUses,
             [&](CommandBuffer& cmd) -> Result<> {
-                CPUProfileScope stageCPU(cpu, "Memory statistics and publication commands");
+                const uint64_t revision = context.historyResources() ? context.historyResources()->geometryReprojectionInvalidationRevision() : 0;
+                std::string log;
                 for (const auto& [identity, faces] : caches_) {
                     for (const auto& face : faces) {
                         if (!face) { continue; }
@@ -1139,29 +1140,6 @@ public:
                 if (debugOutput_) {
                     memoryData[3] += uint64_t(context.width()) * context.height() * debug.desc().layerCount * 4;
                 }
-                for (const auto& publication : coveragePublications) {
-                    if (auto copied = cmd.copyBuffer(publication.source, publication.destination); !copied) { return copied; }
-                }
-                if (gpuLODStatistics) {
-                    if (auto copied = cmd.copyBuffer(sourceLODStatistics, destinationLODStatistics); !copied) { return copied; }
-                }
-                for (const auto& publication : publications) {
-                    auto copied = cmd.copyBuffer(publication.sourceStats, publication.destinationStats);
-                    if (!copied) { return copied; }
-                    copied = cmd.copyBuffer(publication.sourceCacheDiagnostics, publication.destinationCacheDiagnostics);
-                    if (!copied) { return copied; }
-                    if (collectGPUWork_) {
-                        copied = cmd.copyBuffer(publication.sourceWorkload, publication.destinationWorkload);
-                        if (!copied) { return copied; }
-                        copied = cmd.copyBuffer(publication.sourceBuildDiagnostics, publication.destinationBuildDiagnostics);
-                        if (!copied) { return copied; }
-                    }
-                }
-                return {};
-            }}, RenderGraphStage{"Stabilize SMRT shadows", temporalUses,
-            [&](CommandBuffer& cmd) -> Result<> {
-                const uint64_t revision = context.historyResources() ? context.historyResources()->geometryReprojectionInvalidationRevision() : 0;
-                std::string log;
                 for (uint32_t index : order) {
                     const auto& item = lights[index];
                     if (!temporalIdentities.contains(item.stableId)) { continue; }
@@ -1197,6 +1175,36 @@ public:
                     .placementAlignment = 16, .dstBuffer = memory.buffer(), .copyBatch = *memoryBatch});
                 if (!memoryUpload.valid()) { return makeError(Error::OutOfMemory); }
                 return context.streamer()->copyStreamedData(cmd, *memoryBatch);
+            }}, RenderGraphStage{"Publish shared VSM allocations", allocationUses,
+            [&](CommandBuffer& cmd) -> Result<> {
+                if (publicationFaces.empty()) { return {}; }
+                CPUProfileScope stageCPU(cpu, "Publish current GPU page grants");
+                std::string log;
+                auto result = physicalPool_.publishAllocations(cmd, *table.buffer(), *budgetDiagnostics.buffer(), publicationFaces, log);
+                if (!result) { spdlog::error("VirtualShadowMapLightsPass allocation publication: {}", log); }
+                return result;
+            }}, RenderGraphStage{"Publish VSM faces", publishUses,
+            [&](CommandBuffer& cmd) -> Result<> {
+                CPUProfileScope stageCPU(cpu, "Memory statistics and publication commands");
+                for (const auto& publication : coveragePublications) {
+                    if (auto copied = cmd.copyBuffer(publication.source, publication.destination); !copied) { return copied; }
+                }
+                if (gpuLODStatistics) {
+                    if (auto copied = cmd.copyBuffer(sourceLODStatistics, destinationLODStatistics); !copied) { return copied; }
+                }
+                for (const auto& publication : publications) {
+                    auto copied = cmd.copyBuffer(publication.sourceStats, publication.destinationStats);
+                    if (!copied) { return copied; }
+                    copied = cmd.copyBuffer(publication.sourceCacheDiagnostics, publication.destinationCacheDiagnostics);
+                    if (!copied) { return copied; }
+                    if (collectGPUWork_) {
+                        copied = cmd.copyBuffer(publication.sourceWorkload, publication.destinationWorkload);
+                        if (!copied) { return copied; }
+                        copied = cmd.copyBuffer(publication.sourceBuildDiagnostics, publication.destinationBuildDiagnostics);
+                        if (!copied) { return copied; }
+                    }
+                }
+                return {};
             }}};
         cpuPhase.next("Execute publication stages");
         auto result = context.executeStages(stages, bufferImports);
