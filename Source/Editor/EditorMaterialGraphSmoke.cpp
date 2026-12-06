@@ -217,6 +217,111 @@ bool EditorApplication::runMaterialGraphSmokeTest()
             !expect(scene_.materials()[0].valueParameterMetadata.size() == 2u, "Named parameter metadata preserved") ||
             !renderSettled("slab_04_p1_custom_tex.ppm")) { return false; }
     }
+    // P2 GPU verification: 3-Slab tree Layer(Clearcoat, Mix(AnisoGold, Velvet, custom0.r)) + per-program cache reuse.
+    {
+        auto p2Graph = material::defaultMaterialGraph(true);
+        auto& gold = p2Graph["nodes"][1];
+        gold["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.0, 0.0, 0.0, 0.0});
+        gold["inputs"]["f0"] = nlohmann::json::array({1.0, 0.77, 0.34, 0.0});
+        gold["inputs"]["f90"] = nlohmann::json::array({1.0, 0.94, 0.82, 0.0});
+        gold["inputs"]["roughness"] = 0.24;
+        gold["inputs"]["anisotropy"] = 0.65;
+        auto velvet = material::makeMaterialGraphNode("Slab", 4);
+        velvet["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.14, 0.02, 0.09, 0.0});
+        velvet["inputs"]["f0"] = nlohmann::json::array({0.02, 0.02, 0.02, 0.0});
+        velvet["inputs"]["roughness"] = 0.78;
+        velvet["inputs"]["fuzzWeight"] = 0.9;
+        velvet["inputs"]["fuzzColor"] = nlohmann::json::array({0.9, 0.38, 0.65, 0.0});
+        velvet["inputs"]["fuzzRoughness"] = 0.45;
+        auto coat = material::makeMaterialGraphNode("Slab", 5);
+        coat["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.0, 0.0, 0.0, 0.0});
+        coat["inputs"]["f0"] = nlohmann::json::array({0.04, 0.04, 0.04, 0.0});
+        coat["inputs"]["f90"] = nlohmann::json::array({1.0, 1.0, 1.0, 0.0});
+        coat["inputs"]["roughness"] = 0.05;
+        coat["inputs"]["opticalDepth"] = nlohmann::json::array({0.08, 0.03, 0.01, 0.0});
+        auto maskTex = material::makeMaterialGraphNode("Texture", 6);
+        maskTex["texture"] = "custom0";
+        maskTex["footprint"] = "RayCone";
+        auto maskRed = material::makeMaterialGraphNode("Swizzle", 7);
+        maskRed["components"] = "xxxx";
+        maskRed["inputs"]["value"] = {{"node", 6}};
+        auto mixNode = material::makeMaterialGraphNode("Mix", 8);
+        mixNode["inputs"]["a"] = {{"node", 2}};
+        mixNode["inputs"]["b"] = {{"node", 4}};
+        mixNode["inputs"]["weight"] = {{"node", 7}};
+        auto layerNode = material::makeMaterialGraphNode("Layer", 9);
+        layerNode["inputs"]["a"] = {{"node", 5}};
+        layerNode["inputs"]["b"] = {{"node", 8}};
+        p2Graph["nodes"].push_back(velvet);
+        p2Graph["nodes"].push_back(coat);
+        p2Graph["nodes"].push_back(maskTex);
+        p2Graph["nodes"].push_back(maskRed);
+        p2Graph["nodes"].push_back(mixNode);
+        p2Graph["nodes"].push_back(layerNode);
+        p2Graph["nodes"][2]["inputs"]["surface"] = {{"node", 9}};
+        materialGraphEditor_.replaceGraph(p2Graph);
+        if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str()) ||
+            !expect(materialGraphEditor_.compiled().reflection["closureRecords"] == 3, "3-Slab reflection count") ||
+            !expect(materialGraphEditor_.compiled().reflection["reduced"] == true, "3-Slab marked reduced") ||
+            !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Apply 3-Slab Clearcoat over Gold/Velvet Mix") ||
+            !renderSettled("slab_05_p2_3slab_tree.ppm")) { return false; }
+        // Verify per-program programKey invariance & Deferred closureProgramCache_ reuse by restoring the first Slab graph.
+        auto firstSlab = material::defaultMaterialGraph(true);
+        firstSlab["nodes"][0]["default"] = {.7, .15, .05, 0.};
+        materialGraphEditor_.replaceGraph(firstSlab);
+        if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str()) ||
+            !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Restore first Slab graph for cache hit check") ||
+            !renderFrame() || !expect(viewportPreviewValid_, "Cached Slab graph renders cleanly")) { return false; }
+    }
+    // P3 GPU verification: procedural Noise2D + Smoothstep copper-patina Mix + bidirectional source graph round-trip.
+    {
+        auto p3Graph = material::defaultMaterialGraph(true);
+        auto& copper = p3Graph["nodes"][1];
+        copper["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.0, 0.0, 0.0, 0.0});
+        copper["inputs"]["f0"] = nlohmann::json::array({0.95, 0.64, 0.54, 0.0});
+        copper["inputs"]["f90"] = nlohmann::json::array({1.0, 0.88, 0.82, 0.0});
+        copper["inputs"]["roughness"] = 0.22;
+        copper["inputs"]["anisotropy"] = 0.45;
+        auto patina = material::makeMaterialGraphNode("Slab", 4);
+        patina["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.14, 0.48, 0.40, 0.0});
+        patina["inputs"]["f0"] = nlohmann::json::array({0.03, 0.03, 0.03, 0.0});
+        patina["inputs"]["roughness"] = 0.82;
+        patina["inputs"]["fuzzWeight"] = 0.35;
+        patina["inputs"]["fuzzColor"] = nlohmann::json::array({0.45, 0.72, 0.64, 0.0});
+        patina["inputs"]["fuzzRoughness"] = 0.6;
+        auto noiseScale = material::makeMaterialGraphNode("Parameter", 5);
+        noiseScale["slot"] = 4;
+        noiseScale["name"] = "Patina Scale";
+        noiseScale["paramType"] = "scalar";
+        noiseScale["min"] = 1.0;
+        noiseScale["max"] = 32.0;
+        noiseScale["default"] = nlohmann::json::array({12.0, 12.0, 12.0, 12.0});
+        auto noise = material::makeMaterialGraphNode("Noise2D", 6);
+        noise["inputs"]["scale"] = {{"node", 5}};
+        auto smooth = material::makeMaterialGraphNode("Math", 7);
+        smooth["operation"] = "smoothstep";
+        smooth["inputs"]["a"] = 0.35;
+        smooth["inputs"]["b"] = 0.65;
+        smooth["inputs"]["t"] = {{"node", 6}};
+        auto mixNode = material::makeMaterialGraphNode("Mix", 8);
+        mixNode["inputs"]["a"] = {{"node", 2}};
+        mixNode["inputs"]["b"] = {{"node", 4}};
+        mixNode["inputs"]["weight"] = {{"node", 7}};
+        p3Graph["nodes"].push_back(patina);
+        p3Graph["nodes"].push_back(noiseScale);
+        p3Graph["nodes"].push_back(noise);
+        p3Graph["nodes"].push_back(smooth);
+        p3Graph["nodes"].push_back(mixNode);
+        p3Graph["nodes"][2]["inputs"]["surface"] = {{"node", 8}};
+        materialGraphEditor_.replaceGraph(p3Graph);
+        if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str()) ||
+            !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Apply P3 procedural Noise2D patina graph") ||
+            !expect(!scene_.materials()[0].materialGraphSource.empty(), "Applied material stores source graph") ||
+            !expect(materialGraphEditor_.loadFromJson(nlohmann::json::parse(scene_.materials()[0].materialGraphSource), "Material 0"),
+                "Bidirectional restore from scene materialGraphSource") ||
+            !expect(materialGraphEditor_.graph() == p3Graph, "Restored graph matches authored source") ||
+            !renderSettled("slab_06_p3_procedural_patina.ppm")) { return false; }
+    }
     graph["nodes"][2]["inputs"]["surface"]={{"node",1}};
     materialGraphEditor_.replaceGraph(graph);
     if (!expect(!materialGraphEditor_.compile(),"Invalid graph fails without replacing live scene") ||

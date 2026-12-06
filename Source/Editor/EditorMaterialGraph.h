@@ -12,10 +12,11 @@ class EditorMaterialGraph
 {
 public:
     bool open = false;
-    bool draw(const char* targetName);
+    bool draw(const char* targetName, std::string_view targetGraphSource = {});
     void shutdown();
     bool compile();
     bool load(const std::filesystem::path& path);
+    bool loadFromJson(const nlohmann::json& graph, std::string_view label = "selected material");
     bool save(const std::filesystem::path& path);
     bool exportAssets(const std::filesystem::path& definitionPath);
     void replaceGraph(nlohmann::json graph);

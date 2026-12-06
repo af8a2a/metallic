@@ -67,6 +67,23 @@ public:
                 check(extended.usage().parameterMask == (1u << 15) && extended.usage().textureMask == (1u << 13),
                     "Extended parameter slot 15 or custom7 texture mask failed");
             }
+            {
+                // P3 math, vector, packing, and procedural Noise2D constant folding & Coverage support.
+                const auto subFold = MaterialValueIR::parse(R"({"version":1,"roughness":{"op":"sub","args":[0.8,0.3]}})");
+                check(subFold.nodes().size() == 1 && std::abs(subFold.nodes()[0].constant[0] - 0.5f) < 1e-5f, "sub constant folding failed");
+                const auto divFold = MaterialValueIR::parse(R"({"version":1,"roughness":{"op":"div","args":[1.0,4.0]}})");
+                check(divFold.nodes().size() == 1 && std::abs(divFold.nodes()[0].constant[0] - 0.25f) < 1e-5f, "div constant folding failed");
+                const auto smoothFold = MaterialValueIR::parse(R"({"version":1,"roughness":{"op":"smoothstep","args":[0.0,1.0,0.5]}})");
+                check(smoothFold.nodes().size() == 1 && std::abs(smoothFold.nodes()[0].constant[0] - 0.5f) < 1e-5f, "smoothstep constant folding failed");
+                const auto crossFold = MaterialValueIR::parse(R"({"version":1,"baseColor":{"op":"cross","args":[[1,0,0,0],[0,1,0,0]]}})");
+                check(crossFold.nodes().size() == 1 && std::abs(crossFold.nodes()[0].constant[2] - 1.0f) < 1e-5f, "cross constant folding failed");
+                const auto packFold = MaterialValueIR::parse(R"({"version":1,"baseColor":{"op":"append","args":[{"op":"vec3","args":[0.1,0.2,0.3]},0.9]}})");
+                check(packFold.nodes().size() == 1 && std::abs(packFold.nodes()[0].constant[1] - 0.2f) < 1e-5f &&
+                    std::abs(packFold.nodes()[0].constant[3] - 0.9f) < 1e-5f, "vec3/append constant folding failed");
+                const auto noiseCov = MaterialValueIR::parse(
+                    R"({"version":1,"coverage":{"op":"smoothstep","args":[0.3,0.7,{"op":"noise2D","args":[{"op":"uv"},6.0]}]}})");
+                check(!compileMaterialCoverageSlice(noiseCov.slice(true)).instructions.empty(), "Noise2D/smoothstep Coverage lowering failed");
+            }
             for (const char* invalid : {
                 R"({"version":2,"nodes":{"a":{"ref":"b"},"b":{"ref":"a"}},"outputs":{"baseColor":{"ref":"a"}}})",
                 R"({"version":2,"nodes":{},"outputs":{"baseColor":{"ref":"missing"}}})",
@@ -123,11 +140,33 @@ public:
             check(physicalSet && physicalSet->manifests()[0].closureFamily == MaterialClosureFamily::DualSlabClosure &&
                 physicalSet->manifests()[0].closureComplexity.normalBasisCount == 2,
                 "Physical dual-slab program generation failed");
+            // Bounded 3-Slab nested Mix succeeds; 5-Slab tree exceeds maxClosures=4 and is rejected.
             graph["closure"]["a"] = graph["closure"];
+            const auto threeSlab = MaterialValueIR::lower(graph);
+            check(threeSlab.closure().has_value() && threeSlab.closure()->complexity().closureRecordCount == 3,
+                "Bounded 3-Slab closure failed");
+            graph["closure"]["b"] = graph["closure"];
             bool rejected = false;
             try { MaterialValueIR::lower(graph); } catch (const std::exception&) { rejected = true; }
-            check(rejected, "Nested Closure exceeded realtime budget silently");
-            return RHITestResult::pass("Value to Closure topology, dynamic inputs, coverage slicing, family manifest and budget rejection");
+            check(rejected, "Over-budget 5+ Slab closure exceeded realtime budget silently");
+            // Per-program programKey invariance: editing Material B must not alter Material A's standalone key.
+            scene::RenderMaterial matA, matB, matBEdited;
+            matA.valueProgram = R"({"version":3,"nodes":{},"outputs":{},"closure":{"op":"slab","diffuseAlbedo":{"op":"parameter","index":0},"f0":0.04,"roughness":0.2}})";
+            matB.valueProgram = R"({"version":3,"nodes":{},"outputs":{},"closure":{"op":"slab","diffuseAlbedo":[0.8,0.2,0.1,0],"f0":0.04,"roughness":0.4}})";
+            matBEdited.valueProgram = R"({"version":3,"nodes":{},"outputs":{},"closure":{"op":"slab","diffuseAlbedo":[0.1,0.8,0.2,0],"f0":0.9,"roughness":0.1}})";
+            const std::array<scene::RenderMaterial, 2> pair1{matA, matB};
+            const std::array<scene::RenderMaterial, 2> pair2{matBEdited, matA};
+            const auto set1 = MaterialValueProgramSet::create(pair1, log);
+            const auto set2 = MaterialValueProgramSet::create(pair2, log);
+            check(set1 && set2 && set1->openPBRValueProgramCount() == 0 && set1->openPBRValueKey() == 0,
+                "Slab-only scene reported nonzero OpenPBR.Value key");
+            const uint32_t idA1 = set1->instances()[0].programId;
+            const uint32_t idA2 = set2->instances()[1].programId;
+            check(idA1 >= 1 && idA2 >= 1 &&
+                set1->manifests()[idA1 - 1].programKey == set2->manifests()[idA2 - 1].programKey &&
+                set1->programSource(idA1) == set2->programSource(idA2),
+                "Per-program programKey changed when another material or programId changed");
+            return RHITestResult::pass("Value to Closure topology, bounded N-Slab, per-program keys, dynamic inputs, coverage slicing and budget rejection");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
 };

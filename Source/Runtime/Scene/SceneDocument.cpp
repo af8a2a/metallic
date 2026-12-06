@@ -323,6 +323,9 @@ nlohmann::json serializeMaterialProperties(const RenderMaterial& properties)
     }
     if (!properties.valueProgram.empty()) {
         value["valueProgram"] = properties.valueProgram;
+        if (!properties.materialGraphSource.empty()) {
+            value["materialGraphSource"] = properties.materialGraphSource;
+        }
         value["valueParameters"] = properties.valueParameters;
         if (!properties.valueParameterMetadata.empty()) {
             nlohmann::json metadata = nlohmann::json::array();
@@ -362,6 +365,10 @@ bool parseMaterialProperties(const nlohmann::json& value, RenderMaterial& proper
     if (value.contains("valueProgram")) {
         if (!value["valueProgram"].is_string()) { reason = "valueProgram must be a JSON source string"; return false; }
         properties.valueProgram = value["valueProgram"].get<std::string>();
+    }
+    if (value.contains("materialGraphSource")) {
+        if (!value["materialGraphSource"].is_string()) { reason = "materialGraphSource must be a JSON source string"; return false; }
+        properties.materialGraphSource = value["materialGraphSource"].get<std::string>();
     }
     if (value.contains("valueParameters")) {
         const auto& parameters = value["valueParameters"];
@@ -1894,7 +1901,7 @@ bool SceneDocument::reloadMaterialAsset(int32_t materialIndex, std::string& erro
     const auto previous = serializeMaterialProperties(old.resolved);
     for (const auto& [name, value] : previous.items()) {
         // Legacy Value programs remain scene-owned; Slab definitions own their code/default inputs.
-        if (!old.ownsValueProgram && (name == "valueProgram" || name == "valueParameters" || name == "valueParameterMetadata")) { continue; }
+        if (!old.ownsValueProgram && (name == "valueProgram" || name == "materialGraphSource" || name == "valueParameters" || name == "valueParameterMetadata")) { continue; }
         if (name == "featurePolicies" && overrides.contains(name)) {
             for (const auto& [feature, policy] : value.items()) {
                 if (overrides[name].contains(feature) && overrides[name][feature] == policy) { overrides[name].erase(feature); }
@@ -3101,7 +3108,7 @@ bool SceneDocument::save(std::string& message)
             auto& saved = materialOverrides.back();
             const auto baseline = serializeMaterialProperties(binding->second.resolved);
             for (const auto& [name, value] : baseline.items()) {
-                if (!binding->second.ownsValueProgram && (name == "valueProgram" || name == "valueParameters" || name == "valueParameterMetadata")) { continue; }
+                if (!binding->second.ownsValueProgram && (name == "valueProgram" || name == "materialGraphSource" || name == "valueParameters" || name == "valueParameterMetadata")) { continue; }
                 if (name == "featurePolicies" && saved["properties"].contains(name)) {
                     auto& policies = saved["properties"][name];
                     for (const auto& [feature, policy] : value.items()) {

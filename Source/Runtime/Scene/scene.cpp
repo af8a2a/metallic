@@ -5186,7 +5186,8 @@ bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rh
         std::all_of(material::detail::kFiberScalars.begin(), material::detail::kFiberScalars.end(),
             [&](const auto& field) { return lhs.*field.member == rhs.*field.member; });
     return sameFiber && lhs.featurePolicies == rhs.featurePolicies &&
-        lhs.valueProgram == rhs.valueProgram && lhs.valueParameters == rhs.valueParameters &&
+        lhs.valueProgram == rhs.valueProgram && lhs.materialGraphSource == rhs.materialGraphSource &&
+        lhs.valueParameters == rhs.valueParameters &&
         lhs.valueParameterMetadata == rhs.valueParameterMetadata &&
         lhs.baseColorFactor.x == rhs.baseColorFactor.x && lhs.baseColorFactor.y == rhs.baseColorFactor.y &&
         lhs.baseColorFactor.z == rhs.baseColorFactor.z && lhs.baseColorFactor.w == rhs.baseColorFactor.w &&
@@ -5233,6 +5234,7 @@ bool validMaterialProperties(const RenderMaterial& properties)
         return true;
     };
     return material::validFeaturePolicies(properties.featurePolicies) && properties.valueProgram.size() <= 16384 &&
+        properties.materialGraphSource.size() <= 262144 &&
         std::all_of(properties.valueParameters.begin(), properties.valueParameters.end(),
             [](float v) { return std::isfinite(v) && std::abs(v) <= 1e6f; }) &&
         validParameterMetadata(properties.valueParameterMetadata) &&
@@ -5270,6 +5272,7 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
     current.rtxcrHair = properties.rtxcrHair;
     for (const auto& field : material::detail::kFiberScalars) { current.*field.member = properties.*field.member; }
     current.valueProgram = properties.valueProgram;
+    current.materialGraphSource = properties.materialGraphSource;
     current.featurePolicies = properties.featurePolicies;
     current.valueParameters = properties.valueParameters;
     current.valueParameterMetadata = properties.valueParameterMetadata;
@@ -5408,6 +5411,7 @@ bool Scene::applyMaterialInstance(int32_t materialIndex, const material::Resolve
     auto candidate = materials_[materialIndex];
     if (replaceOwnedValueProgram) {
         candidate.valueProgram.clear();
+        candidate.materialGraphSource.clear();
         candidate.valueParameters = {};
         candidate.valueParameterMetadata.clear();
     }

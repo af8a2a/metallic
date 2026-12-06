@@ -24,6 +24,33 @@ float scalar(const Json& value)
     require(std::isfinite(result) && std::abs(result) <= 1e6f, "Value IR constant outside finite +/-1e6 range");
     return result == 0 ? 0 : result;
 }
+float hash2D(int32_t x, int32_t y)
+{
+    uint32_t h = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(y) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    return static_cast<float>(h & 0x00ffffffu) * (1.0f / 16777216.0f);
+}
+float valueNoise2D(float ux, float uy, float sx, float sy)
+{
+    const float px = ux * sx;
+    const float py = uy * sy;
+    const float ix = std::floor(px);
+    const float iy = std::floor(py);
+    const float fx = px - ix;
+    const float fy = py - iy;
+    const float u = fx * fx * (3.0f - 2.0f * fx);
+    const float v = fy * fy * (3.0f - 2.0f * fy);
+    const int32_t cx = static_cast<int32_t>(ix);
+    const int32_t cy = static_cast<int32_t>(iy);
+    const float a = hash2D(cx, cy);
+    const float b = hash2D(cx + 1, cy);
+    const float c = hash2D(cx, cy + 1);
+    const float d = hash2D(cx + 1, cy + 1);
+    const float ab = a + (b - a) * u;
+    const float cd = c + (d - c) * u;
+    return ab + (cd - ab) * v;
+}
 } // namespace
 
 struct MaterialValueIRBuilder
@@ -35,6 +62,7 @@ struct MaterialValueIRBuilder
     uint32_t visited = 0;
 
     std::vector<uint32_t> normalBasisRoots;
+    std::vector<std::map<std::string, uint32_t>> closureNodeOutputs;
 
     uint32_t closureExpression(const Json& value, std::vector<MaterialClosureNode>& nodes, uint32_t depth = 0)
     {
@@ -58,11 +86,46 @@ struct MaterialValueIRBuilder
             require(value.contains("a") && value.contains("b") &&
                 value.size() == (op == "mix" ? 4 : 3) && (op != "mix" || value.contains("weight")),
                 "Mix/Layer requires ordered a/b operands and Mix weight");
-            node.op = op == "mix" ? MaterialClosureOp::Mix : MaterialClosureOp::Layer;
-            node.operands = {closureExpression(value["a"], nodes, depth + 1), closureExpression(value["b"], nodes, depth + 1)};
+            if (op == "mix") {
+                const uint32_t weightNode = expression(value["weight"]);
+                const auto& wn = ir.nodes_[weightNode];
+                if (wn.op == MaterialValueOp::Constant) {
+                    const float w = std::clamp(wn.constant[0], 0.0f, 1.0f);
+                    if (w == 0.0f) { return closureExpression(value["a"], nodes, depth + 1); }
+                    if (w == 1.0f) { return closureExpression(value["b"], nodes, depth + 1); }
+                    node.weight = w;
+                }
+                node.op = MaterialClosureOp::Mix;
+                node.operands = {closureExpression(value["a"], nodes, depth + 1), closureExpression(value["b"], nodes, depth + 1)};
+                const auto id = static_cast<uint32_t>(nodes.size());
+                nodes.push_back(node);
+                closureNodeOutputs.push_back({{"Weight", weightNode}});
+                return id;
+            }
+            node.op = MaterialClosureOp::Layer;
+            const uint32_t aId = closureExpression(value["a"], nodes, depth + 1);
+            const uint32_t bId = closureExpression(value["b"], nodes, depth + 1);
+            // Statically prune a provably empty transparent top slab (all constant zero, no explicit normal).
+            if (nodes[aId].op == MaterialClosureOp::Slab && nodes[aId].normalBasis == 0) {
+                const auto& aOuts = closureNodeOutputs[aId];
+                const auto isConstZeroRgb = [&](const char* field) {
+                    const auto& vn = ir.nodes_[aOuts.at(field)];
+                    return vn.op == MaterialValueOp::Constant &&
+                        vn.constant[0] <= 0.0f && vn.constant[1] <= 0.0f && vn.constant[2] <= 0.0f;
+                };
+                const auto isConstZeroScalar = [&](const char* field) {
+                    const auto& vn = ir.nodes_[aOuts.at(field)];
+                    return vn.op == MaterialValueOp::Constant && vn.constant[0] <= 0.0f;
+                };
+                if (isConstZeroRgb("DiffuseAlbedo") && isConstZeroRgb("F0") && isConstZeroRgb("F90") &&
+                    isConstZeroRgb("OpticalDepth") && isConstZeroScalar("FuzzWeight")) {
+                    return bId;
+                }
+            }
+            node.operands = {aId, bId};
         }
         const auto id = static_cast<uint32_t>(nodes.size());
-        const auto prefix = "closure" + std::to_string(id);
+        std::map<std::string, uint32_t> nodeOutputs;
         if (node.op == MaterialClosureOp::Slab) {
             const Json& diffuseExpr = value.contains("diffuseAlbedo") ? value["diffuseAlbedo"] : value["reflectance"];
             const bool hasF0 = value.contains("f0");
@@ -85,15 +148,15 @@ struct MaterialValueIRBuilder
             const uint32_t fuzzColorNode = expression(fuzzColorExpr);
             const uint32_t fuzzRoughNode = expression(fuzzRoughnessExpr);
 
-            ir.outputs_[prefix + "DiffuseAlbedo"] = diffuseNode;
-            ir.outputs_[prefix + "F0"] = f0Node;
-            ir.outputs_[prefix + "F90"] = f90Node;
-            ir.outputs_[prefix + "Roughness"] = roughNode;
-            ir.outputs_[prefix + "Anisotropy"] = anisoNode;
-            ir.outputs_[prefix + "OpticalDepth"] = depthNode;
-            ir.outputs_[prefix + "FuzzWeight"] = fuzzWeightNode;
-            ir.outputs_[prefix + "FuzzColor"] = fuzzColorNode;
-            ir.outputs_[prefix + "FuzzRoughness"] = fuzzRoughNode;
+            nodeOutputs["DiffuseAlbedo"] = diffuseNode;
+            nodeOutputs["F0"] = f0Node;
+            nodeOutputs["F90"] = f90Node;
+            nodeOutputs["Roughness"] = roughNode;
+            nodeOutputs["Anisotropy"] = anisoNode;
+            nodeOutputs["OpticalDepth"] = depthNode;
+            nodeOutputs["FuzzWeight"] = fuzzWeightNode;
+            nodeOutputs["FuzzColor"] = fuzzColorNode;
+            nodeOutputs["FuzzRoughness"] = fuzzRoughNode;
 
             // Populate symbolic Slab record defaults for Closure IR complexity analysis.
             const auto sampleColor = [&](uint32_t valueNode, float dynamicFallback) -> std::array<float, 3> {
@@ -105,6 +168,15 @@ struct MaterialValueIRBuilder
                 }
                 return {dynamicFallback, dynamicFallback, dynamicFallback};
             };
+            const auto sampleDepth = [&](uint32_t valueNode) -> std::array<float, 3> {
+                const auto& vn = ir.nodes_[valueNode];
+                if (vn.op == MaterialValueOp::Constant) {
+                    return {std::clamp(vn.constant[0], 0.0f, 1e6f),
+                            std::clamp(vn.constant[1], 0.0f, 1e6f),
+                            std::clamp(vn.constant[2], 0.0f, 1e6f)};
+                }
+                return {0.0f, 0.0f, 0.0f};
+            };
             const auto sampleScalar = [&](uint32_t valueNode, float low, float high, float dynamicFallback) -> float {
                 const auto& vn = ir.nodes_[valueNode];
                 return vn.op == MaterialValueOp::Constant ? std::clamp(vn.constant[0], low, high) : dynamicFallback;
@@ -112,11 +184,12 @@ struct MaterialValueIRBuilder
             const auto diff = sampleColor(diffuseNode, 0.5f);
             const auto f0 = sampleColor(f0Node, 0.04f);
             const auto f90 = sampleColor(f90Node, 1.0f);
+            const auto depthVal = sampleDepth(depthNode);
             const auto fuzzC = sampleColor(fuzzColorNode, 1.0f);
             node.slab.diffuseRoughness = {diff[0], diff[1], diff[2], sampleScalar(roughNode, 0.0f, 1.0f, 0.5f)};
             node.slab.f0Anisotropy = {f0[0], f0[1], f0[2], sampleScalar(anisoNode, -1.0f, 1.0f, 0.0f)};
             node.slab.f90FuzzWeight = {f90[0], f90[1], f90[2], sampleScalar(fuzzWeightNode, 0.0f, 1.0f, 0.5f)};
-            node.slab.opticalDepthFuzzRoughness = {0.0f, 0.0f, 0.0f, sampleScalar(fuzzRoughNode, 0.0f, 1.0f, 0.5f)};
+            node.slab.opticalDepthFuzzRoughness = {depthVal[0], depthVal[1], depthVal[2], sampleScalar(fuzzRoughNode, 0.0f, 1.0f, 0.5f)};
             node.slab.fuzzColor = {fuzzC[0], fuzzC[1], fuzzC[2], 0.0f};
 
             if (value.contains("normalTS")) {
@@ -126,7 +199,7 @@ struct MaterialValueIRBuilder
                     std::abs(nn.constant[0]) < 1e-6f && std::abs(nn.constant[1]) < 1e-6f &&
                     std::abs(nn.constant[2] - 1.0f) < 1e-6f;
                 if (!isDefaultNormal) {
-                    ir.outputs_[prefix + "NormalTS"] = normalNode;
+                    nodeOutputs["NormalTS"] = normalNode;
                     auto found = std::find(normalBasisRoots.begin(), normalBasisRoots.end(), normalNode);
                     if (found == normalBasisRoots.end()) {
                         normalBasisRoots.push_back(normalNode);
@@ -138,10 +211,9 @@ struct MaterialValueIRBuilder
                     }
                 }
             }
-        } else if (node.op == MaterialClosureOp::Mix) {
-            ir.outputs_[prefix + "Weight"] = expression(value["weight"]);
         }
         nodes.push_back(node);
+        closureNodeOutputs.push_back(std::move(nodeOutputs));
         return id;
     }
 
@@ -161,14 +233,35 @@ struct MaterialValueIRBuilder
             for (uint32_t i = 0; i < 4; ++i) {
                 switch (node.op) {
                 case MaterialValueOp::Add: value[i] = a[i] + b[i]; break;
+                case MaterialValueOp::Subtract: value[i] = a[i] - b[i]; break;
                 case MaterialValueOp::Multiply: value[i] = a[i] * b[i]; break;
+                case MaterialValueOp::Divide: {
+                    const float denom = std::abs(b[i]) > 1e-6f ? b[i] : (b[i] < 0.0f ? -1e-6f : 1e-6f);
+                    value[i] = a[i] / denom;
+                    break;
+                }
+                case MaterialValueOp::Pow: value[i] = std::pow(std::max(a[i], 0.0f), std::clamp(b[i], -32.0f, 32.0f)); break;
+                case MaterialValueOp::Min: value[i] = std::min(a[i], b[i]); break;
+                case MaterialValueOp::Max: value[i] = std::max(a[i], b[i]); break;
+                case MaterialValueOp::Step: value[i] = b[i] >= a[i] ? 1.0f : 0.0f; break;
                 case MaterialValueOp::Dot: value[i] = dot; break;
                 case MaterialValueOp::Lerp: value[i] = a[i] + (b[i] - a[i]) * std::clamp(c[i], 0.f, 1.f); break;
                 case MaterialValueOp::Sin: value[i] = std::sin(a[i]); break;
+                case MaterialValueOp::Cos: value[i] = std::cos(a[i]); break;
+                case MaterialValueOp::Sqrt: value[i] = std::sqrt(std::max(a[i], 0.0f)); break;
+                case MaterialValueOp::Exp: value[i] = std::exp(std::clamp(a[i], -32.0f, 14.0f)); break;
+                case MaterialValueOp::Floor: value[i] = std::floor(a[i]); break;
+                case MaterialValueOp::OneMinus: value[i] = 1.0f - a[i]; break;
                 case MaterialValueOp::Fract: value[i] = a[i] - std::floor(a[i]); break;
                 case MaterialValueOp::Abs: value[i] = std::abs(a[i]); break;
                 case MaterialValueOp::Saturate: value[i] = std::clamp(a[i], 0.f, 1.f); break;
                 case MaterialValueOp::Clamp: value[i] = std::min(std::max(a[i], b[i]), c[i]); break;
+                case MaterialValueOp::Smoothstep: {
+                    const float span = b[i] - a[i];
+                    const float t = std::abs(span) > 1e-6f ? std::clamp((c[i] - a[i]) / span, 0.0f, 1.0f) : (c[i] >= a[i] ? 1.0f : 0.0f);
+                    value[i] = t * t * (3.0f - 2.0f * t);
+                    break;
+                }
                 case MaterialValueOp::Select: value[i] = a[0] > 0 ? b[i] : c[i]; break;
                 case MaterialValueOp::Swizzle: value[i] = a[(node.index >> (2 * i)) & 3]; break;
                 default: break;
@@ -180,9 +273,42 @@ struct MaterialValueIRBuilder
                 if (length > 1e-10f) { for (uint32_t i = 0; i < 3; ++i) { value[i] /= length; } }
                 else { value = {0, 0, 1, 0}; }
             }
+            if (node.op == MaterialValueOp::Cross) {
+                value = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0], 0.0f};
+            }
+            if (node.op == MaterialValueOp::Reflect) {
+                const float nLen = std::sqrt(b[0]*b[0] + b[1]*b[1] + b[2]*b[2]);
+                const std::array<float, 3> n = nLen > 1e-10f
+                    ? std::array<float, 3>{b[0] / nLen, b[1] / nLen, b[2] / nLen}
+                    : std::array<float, 3>{0.0f, 0.0f, 1.0f};
+                const float dn = a[0]*n[0] + a[1]*n[1] + a[2]*n[2];
+                value = {a[0] - 2.0f * dn * n[0], a[1] - 2.0f * dn * n[1], a[2] - 2.0f * dn * n[2], 0.0f};
+            }
+            if (node.op == MaterialValueOp::Length) {
+                const float len = std::sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+                value = {len, len, len, len};
+            }
+            if (node.op == MaterialValueOp::Distance) {
+                const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+                const float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
+                value = {dist, dist, dist, dist};
+            }
+            if (node.op == MaterialValueOp::ValueNoise2D) {
+                const float n = valueNoise2D(a[0], a[1], b[0], b[1]);
+                value = {n, n, n, n};
+            }
+            if (node.op == MaterialValueOp::MakeVec3) {
+                value = {a[0], b[0], c[0], 0.0f};
+            }
+            if (node.op == MaterialValueOp::Append) {
+                value = {a[0], a[1], a[2], b[0]};
+            }
             if (node.op == MaterialValueOp::UVTransform) { value = {a[0]*b[0] + a[1]*b[1] + b[2], a[0]*c[0] + a[1]*c[1] + c[2], 0, 0}; }
             node = {};
-            for (uint32_t i = 0; i < 4; ++i) { node.constant[i] = std::clamp(value[i], -1e6f, 1e6f); if (node.constant[i] == 0) { node.constant[i] = 0; } }
+            for (uint32_t i = 0; i < 4; ++i) {
+                node.constant[i] = std::isfinite(value[i]) ? std::clamp(value[i], -1e6f, 1e6f) : 0.0f;
+                if (node.constant[i] == 0) { node.constant[i] = 0; }
+            }
         }
         const auto key = encode(node).dump();
         if (const auto found = common.find(key); found != common.end()) { return found->second; }
@@ -231,10 +357,21 @@ struct MaterialValueIRBuilder
             require(value.size() == 1, "Value IR input takes no arguments"); node.op = found->second; return insert(node);
         }
         static const std::map<std::string, std::pair<MaterialValueOp, uint32_t>> operations{
-            {"add", {MaterialValueOp::Add, 2}}, {"mul", {MaterialValueOp::Multiply, 2}}, {"dot", {MaterialValueOp::Dot, 2}},
-            {"mix", {MaterialValueOp::Lerp, 3}}, {"sin", {MaterialValueOp::Sin, 1}}, {"fract", {MaterialValueOp::Fract, 1}},
-            {"abs", {MaterialValueOp::Abs, 1}}, {"saturate", {MaterialValueOp::Saturate, 1}}, {"clamp", {MaterialValueOp::Clamp, 3}},
-            {"normalize", {MaterialValueOp::Normalize, 1}}, {"normalMap", {MaterialValueOp::NormalMap, 1}},
+            {"add", {MaterialValueOp::Add, 2}}, {"sub", {MaterialValueOp::Subtract, 2}},
+            {"mul", {MaterialValueOp::Multiply, 2}}, {"div", {MaterialValueOp::Divide, 2}},
+            {"pow", {MaterialValueOp::Pow, 2}}, {"min", {MaterialValueOp::Min, 2}},
+            {"max", {MaterialValueOp::Max, 2}}, {"step", {MaterialValueOp::Step, 2}},
+            {"dot", {MaterialValueOp::Dot, 2}}, {"mix", {MaterialValueOp::Lerp, 3}},
+            {"sin", {MaterialValueOp::Sin, 1}}, {"cos", {MaterialValueOp::Cos, 1}},
+            {"sqrt", {MaterialValueOp::Sqrt, 1}}, {"exp", {MaterialValueOp::Exp, 1}},
+            {"floor", {MaterialValueOp::Floor, 1}}, {"oneMinus", {MaterialValueOp::OneMinus, 1}},
+            {"fract", {MaterialValueOp::Fract, 1}}, {"abs", {MaterialValueOp::Abs, 1}},
+            {"saturate", {MaterialValueOp::Saturate, 1}}, {"clamp", {MaterialValueOp::Clamp, 3}},
+            {"smoothstep", {MaterialValueOp::Smoothstep, 3}}, {"normalize", {MaterialValueOp::Normalize, 1}},
+            {"normalMap", {MaterialValueOp::NormalMap, 1}}, {"cross", {MaterialValueOp::Cross, 2}},
+            {"reflect", {MaterialValueOp::Reflect, 2}}, {"length", {MaterialValueOp::Length, 1}},
+            {"distance", {MaterialValueOp::Distance, 2}}, {"noise2D", {MaterialValueOp::ValueNoise2D, 2}},
+            {"vec3", {MaterialValueOp::MakeVec3, 3}}, {"append", {MaterialValueOp::Append, 2}},
             {"uvTransform", {MaterialValueOp::UVTransform, 3}}, {"swizzle", {MaterialValueOp::Swizzle, 1}},
             {"select", {MaterialValueOp::Select, 3}}, {"textureSample", {MaterialValueOp::TextureSample, 2}},
             {"textureSampleLinear", {MaterialValueOp::TextureSampleLinear, 2}}};
@@ -305,8 +442,42 @@ MaterialValueIR MaterialValueIR::lower(const Json& root)
         if (closures) {
             require(root.contains("closure"), "v3 material requires a closure");
             std::vector<MaterialClosureNode> nodes;
-            const auto id = builder.closureExpression(root["closure"], nodes);
-            builder.ir.closure_ = MaterialClosureIR::create(nodes, id);
+            const auto rootId = builder.closureExpression(root["closure"], nodes);
+            // Compact live closure nodes in canonical child-first order so closure<id><Field>
+            // Value outputs stay 1:1 aligned with MaterialClosureIR::nodes() even after pruning.
+            std::vector<std::pair<uint32_t, bool>> pending{{rootId, false}};
+            std::vector<uint32_t> order;
+            std::vector<bool> visited(nodes.size(), false);
+            while (!pending.empty()) {
+                const auto [cid, expanded] = pending.back(); pending.pop_back();
+                if (visited[cid]) { continue; }
+                if (!expanded && nodes[cid].op != MaterialClosureOp::Slab) {
+                    pending.emplace_back(cid, true);
+                    pending.emplace_back(nodes[cid].operands[1], false);
+                    pending.emplace_back(nodes[cid].operands[0], false);
+                } else {
+                    visited[cid] = true;
+                    order.push_back(cid);
+                }
+            }
+            std::vector<uint32_t> remap(nodes.size(), ~0u);
+            std::vector<MaterialClosureNode> canonicalNodes;
+            canonicalNodes.reserve(order.size());
+            for (uint32_t oldId : order) {
+                auto cnode = nodes[oldId];
+                if (cnode.op != MaterialClosureOp::Slab) {
+                    cnode.operands[0] = remap[cnode.operands[0]];
+                    cnode.operands[1] = remap[cnode.operands[1]];
+                }
+                const auto newId = static_cast<uint32_t>(canonicalNodes.size());
+                remap[oldId] = newId;
+                const auto prefix = "closure" + std::to_string(newId);
+                for (const auto& [field, valueNode] : builder.closureNodeOutputs[oldId]) {
+                    builder.ir.outputs_[prefix + field] = valueNode;
+                }
+                canonicalNodes.push_back(cnode);
+            }
+            builder.ir.closure_ = MaterialClosureIR::create(canonicalNodes, static_cast<uint32_t>(canonicalNodes.size() - 1));
             (void)lowerMaterialClosure(*builder.ir.closure_);
         }
     } else { outputs.erase("version"); }

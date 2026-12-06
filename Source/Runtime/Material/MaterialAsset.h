@@ -41,6 +41,7 @@ struct MaterialDefinition
     uint32_t definitionVersion = 1;
     std::string implementation = "OpenPBRComposite.Surface";
     std::string surfaceProgram; // Validated Value/Closure IR authoring source, never generated Slang.
+    std::string materialGraphSource; // Optional source Metallic.MaterialGraph JSON for bidirectional editing.
     nlohmann::json valueParameters = nlohmann::json::object(); // Sparse float4 slots 0..15.
     nlohmann::json valueParameterMetadata = nlohmann::json::array(); // Optional slot UI metadata (name, type, min, max).
     MaterialSchema schema;

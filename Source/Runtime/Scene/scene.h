@@ -277,6 +277,7 @@ struct RenderMaterial {
     material::MaterialFeaturePolicies featurePolicies;
     // M2 controlled JSON source; empty means the existing model inputs.
     std::string valueProgram;
+    std::string materialGraphSource; // Optional authoring Metallic.MaterialGraph JSON for bidirectional editing.
     std::array<float, kMaterialValueParameterFloats> valueParameters{};
     std::vector<RenderMaterialValueParameterDesc> valueParameterMetadata;
     std::shared_ptr<const RenderTerrainLayerBindings> terrainLayers;

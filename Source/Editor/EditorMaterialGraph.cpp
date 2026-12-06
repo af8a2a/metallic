@@ -59,6 +59,7 @@ bool EditorApplication::applyMaterialGraph(int32_t materialIndex, const material
     const auto before = scene_.materials()[materialIndex];
     auto after = before;
     after.valueProgram = compiled.definition.surfaceProgram;
+    after.materialGraphSource = compiled.definition.materialGraphSource;
     for (const auto& feature : compiled.definition.schema.features) {
         if (feature.name == "alphaMode") { after.alphaMode = feature.defaultValue == "mask" ? "MASK" : "OPAQUE"; }
     }
@@ -98,7 +99,10 @@ void EditorApplication::drawMaterialGraphEditor()
 {
     const auto selected = selectedMaterialIndices();
     const char* name = selected.size() == 1 ? scene_.materials()[selected.front()].name.c_str() : nullptr;
-    if (materialGraphEditor_.draw(name)) {
+    const std::string_view targetGraphSource = selected.size() == 1
+        ? std::string_view(scene_.materials()[selected.front()].materialGraphSource)
+        : std::string_view{};
+    if (materialGraphEditor_.draw(name, targetGraphSource)) {
         applyMaterialGraph(selected.front(),materialGraphEditor_.compiled());
         materialGraphEditor_.setStatus(sceneStatus_);
     }
@@ -128,15 +132,15 @@ bool EditorMaterialGraph::compile()
     return valid;
 }
 
-bool EditorMaterialGraph::load(const std::filesystem::path& path)
+bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view label)
 {
     try {
-        std::ifstream file(path, std::ios::binary);
-        if (!file || std::filesystem::file_size(path) > 262144) { throw std::runtime_error("Cannot read graph (256 KiB limit)"); }
-        auto graph = Json::parse(file);
+        auto graph = inputGraph;
         // Allow incomplete links during authoring, but validate the editor's structural data.
-        if (graph.at("type") != "Metallic.MaterialGraph" || graph.at("version") != 1 ||
-            !graph.at("nodes").is_array() || graph["nodes"].size() > 128 || !graph.at("output").is_number_integer()) { throw std::runtime_error("Invalid graph document"); }
+        if (!graph.is_object() || graph.at("type") != "Metallic.MaterialGraph" || graph.at("version") != 1 ||
+            !graph.at("nodes").is_array() || graph["nodes"].size() > 128 || !graph.at("output").is_number_integer()) {
+            throw std::runtime_error("Invalid graph document");
+        }
         const auto validateValue = [](const Json& value) {
             const auto number = [](const Json& v) { return v.is_number() && std::isfinite(v.get<float>()) && std::abs(v.get<float>()) <= 1e6f; };
             if (number(value)) { return; }
@@ -177,6 +181,8 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
                         } else {
                             node["inputs"][input] = prototype["inputs"][input];
                         }
+                    } else if (node["kind"] == "OpenPBR") {
+                        node["inputs"][input] = prototype["inputs"][input];
                     } else {
                         throw std::runtime_error("Missing input " + input);
                     }
@@ -192,7 +198,16 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
             if (node["kind"] == "Parameter") { validateValue(node["default"]); }
         }
         undo_.push_back(graph_); redo_.clear(); replaceGraph(std::move(graph)); dirty_ = false;
-        status_ = "Loaded " + path.string(); return true;
+        status_ = "Loaded " + std::string(label); return true;
+    } catch (const std::exception& error) { status_ = error.what(); return false; }
+}
+
+bool EditorMaterialGraph::load(const std::filesystem::path& path)
+{
+    try {
+        std::ifstream file(path, std::ios::binary);
+        if (!file || std::filesystem::file_size(path) > 262144) { throw std::runtime_error("Cannot read graph (256 KiB limit)"); }
+        return loadFromJson(Json::parse(file), path.string());
     } catch (const std::exception& error) { status_ = error.what(); return false; }
 }
 
@@ -266,7 +281,12 @@ void EditorMaterialGraph::properties()
         combo("Footprint", n["footprint"], {"RayCone","ExplicitLOD"});
     }
     if (kind == "Swizzle") { combo("Components", n["components"], {"xxxx","yyyy","zzzz","wwww","xyzw","xyzx","xyxy"}); }
-    if (kind == "Math") { combo("Operation", n["operation"], {"add","multiply","dot","lerp","clamp","select","sin","fract","abs","saturate","normalize"}); }
+    if (kind == "Math") {
+        combo("Operation", n["operation"], {
+            "add","subtract","multiply","divide","pow","min","max","step","dot","cross","reflect",
+            "distance","append","lerp","clamp","smoothstep","select","vec3",
+            "sin","cos","sqrt","exp","floor","oneMinus","fract","abs","saturate","normalize","length"});
+    }
     for (const auto& input : descriptor(n).inputs) {
         ImGui::PushID(input.c_str());
         auto& value = n["inputs"][input];
@@ -294,18 +314,52 @@ void EditorMaterialGraph::canvas()
     ImNodes::SetCurrentContext(context_);
     ImNodes::BeginNodeEditor();
     constexpr int kPinStride = 64;
+    const unsigned int valuePinColor = IM_COL32(72, 185, 225, 255);
+    const unsigned int valuePinHover = IM_COL32(120, 215, 250, 255);
+    const unsigned int surfacePinColor = IM_COL32(235, 165, 55, 255);
+    const unsigned int surfacePinHover = IM_COL32(255, 200, 100, 255);
+    const auto isSurfaceInput = [](const std::string& kind, const std::string& input) {
+        return (kind == "Output" && input == "surface") ||
+            ((kind == "Mix" || kind == "Layer") && (input == "a" || input == "b"));
+    };
     for (const auto& node : graph_["nodes"]) {
         const int id = node["id"];
         if (restorePositions_) { ImNodes::SetNodeGridSpacePos(id, {node["position"][0].get<float>(),node["position"][1].get<float>()}); }
         const auto& desc = descriptor(node);
         ImNodes::BeginNode(id);
-        ImNodes::BeginNodeTitleBar(); ImGui::Text("%s #%d%s",desc.kind.c_str(), id, graph_["output"] == id ? " [root]" : ""); ImNodes::EndNodeTitleBar();
+        ImNodes::BeginNodeTitleBar();
+        if (desc.kind == "Parameter") {
+            const std::string paramName = node.value("name", std::string{});
+            if (!paramName.empty()) {
+                ImGui::Text("Parameter [%d] %s", node.value("slot", 0), paramName.c_str());
+            } else {
+                ImGui::Text("Parameter [%d] #%d", node.value("slot", 0), id);
+            }
+        } else if (desc.kind == "Math") {
+            ImGui::Text("Math (%s) #%d", node.value("operation", std::string("?")).c_str(), id);
+        } else if (desc.kind == "Texture") {
+            ImGui::Text("Texture (%s) #%d", node.value("texture", std::string("?")).c_str(), id);
+        } else if (desc.kind == "Swizzle") {
+            ImGui::Text("Swizzle (.%s) #%d", node.value("components", std::string("xxxx")).c_str(), id);
+        } else {
+            ImGui::Text("%s #%d%s", desc.kind.c_str(), id, graph_["output"] == id ? " [root]" : "");
+        }
+        ImNodes::EndNodeTitleBar();
         for (size_t i = 0; i < desc.inputs.size(); ++i) {
+            const bool surfPin = isSurfaceInput(desc.kind, desc.inputs[i]);
+            ImNodes::PushColorStyle(ImNodesCol_Pin, surfPin ? surfacePinColor : valuePinColor);
+            ImNodes::PushColorStyle(ImNodesCol_PinHovered, surfPin ? surfacePinHover : valuePinHover);
             ImNodes::BeginInputAttribute(id * kPinStride + static_cast<int>(i) + 1);
             ImGui::TextUnformatted(desc.inputs[i].c_str()); ImNodes::EndInputAttribute();
+            ImNodes::PopColorStyle();
+            ImNodes::PopColorStyle();
         }
         if (desc.kind != "Output") {
+            ImNodes::PushColorStyle(ImNodesCol_Pin, desc.surface ? surfacePinColor : valuePinColor);
+            ImNodes::PushColorStyle(ImNodesCol_PinHovered, desc.surface ? surfacePinHover : valuePinHover);
             ImNodes::BeginOutputAttribute(id * kPinStride); ImGui::TextUnformatted(desc.surface ? "Surface" : "Value (float4)"); ImNodes::EndOutputAttribute();
+            ImNodes::PopColorStyle();
+            ImNodes::PopColorStyle();
         }
         ImNodes::EndNode();
     }
@@ -323,6 +377,29 @@ void EditorMaterialGraph::canvas()
     }
     ImNodes::MiniMap(.15f);
     ImNodes::EndNodeEditor();
+    if (ImGui::BeginPopupContextWindow("GraphCanvasContext", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
+        ImGui::TextDisabled("Add node");
+        ImGui::Separator();
+        const ImVec2 mousePos = ImGui::GetMousePosOnOpeningCurrentPopup();
+        const ImVec2 canvasOrigin = ImGui::GetWindowPos();
+        const ImVec2 panning = ImNodes::EditorContextGetPanning();
+        const float spawnX = mousePos.x - canvasOrigin.x - panning.x;
+        const float spawnY = mousePos.y - canvasOrigin.y - panning.y;
+        for (const auto& kind : material::materialGraphNodes()) {
+            if (graph_["nodes"].size() < 128 && ImGui::MenuItem(kind.kind.c_str())) {
+                int id = 1;
+                for (const auto& n : graph_["nodes"]) { id = std::max(id, n["id"].get<int>() + 1); }
+                if (id <= 100000) {
+                    auto created = material::makeMaterialGraphNode(kind.kind, id);
+                    created["position"] = {spawnX, spawnY};
+                    graph_["nodes"].push_back(std::move(created));
+                    selected_ = id;
+                    restorePositions_ = true;
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
     int start = 0, end = 0;
     if (ImNodes::IsLinkCreated(&start, &end)) {
         if (start % kPinStride != 0) { std::swap(start,end); }
@@ -343,7 +420,7 @@ void EditorMaterialGraph::canvas()
     ImNodes::SetCurrentContext(previous);
 }
 
-bool EditorMaterialGraph::draw(const char* targetName)
+bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGraphSource)
 {
     if (!open) { return false; }
     ImGui::SetNextWindowSize({1120,700}, ImGuiCond_FirstUseEver);
@@ -353,6 +430,14 @@ bool EditorMaterialGraph::draw(const char* targetName)
     if (ImGui::Button("Save graph")) { save(path_.data()); }
     ImGui::SameLine();
     if (ImGui::Button("Load graph")) { if (dirty_) { ImGui::OpenPopup("Replace unsaved graph?"); } else { load(path_.data()); } }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(targetGraphSource.empty());
+    if (ImGui::Button("Load from material")) {
+        try {
+            loadFromJson(Json::parse(targetGraphSource), targetName ? targetName : "selected material");
+        } catch (const std::exception& err) { status_ = err.what(); }
+    }
+    ImGui::EndDisabled();
     if (ImGui::BeginPopupModal("Replace unsaved graph?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted("The current graph has unsaved changes.");
         if (ImGui::Button("Load and replace")) { load(path_.data()); ImGui::CloseCurrentPopup(); }

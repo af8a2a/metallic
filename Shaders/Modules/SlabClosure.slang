@@ -56,6 +56,96 @@ public struct SlabMaterialInputs
     public float4 control;        // x: 0=single, 1=mix, 2=layer; y: mix weight; z: normalBasisMask
 };
 
+// Intermediate branch state used when folding bounded N-Slab subtrees (3..4 Slabs) into DualSlabClosure.
+public struct SlabBranchState
+{
+    public SlabRecord slab;
+    public float4 normalTS;
+};
+
+internal float4 slabNormalizeTS(float3 n)
+{
+    return float4(dot(n, n) > 1e-20 ? normalize(n) : float3(0, 0, 1), 1.0);
+}
+
+public SlabBranchState slabReduceMix(SlabBranchState a, SlabBranchState b, float weight)
+{
+    float w = saturate(weight);
+    float invW = 1.0 - w;
+    SlabBranchState outState = (SlabBranchState)0;
+    float rA = a.slab.diffuseRoughness.w;
+    float rB = b.slab.diffuseRoughness.w;
+    outState.slab.diffuseRoughness = float4(
+        saturate(lerp(a.slab.diffuseRoughness.rgb, b.slab.diffuseRoughness.rgb, w)),
+        saturate(sqrt(max(rA * rA * invW + rB * rB * w, 0.0))));
+    outState.slab.f0Anisotropy = float4(
+        saturate(lerp(a.slab.f0Anisotropy.rgb, b.slab.f0Anisotropy.rgb, w)),
+        clamp(lerp(a.slab.f0Anisotropy.w, b.slab.f0Anisotropy.w, w), -1.0, 1.0));
+    float fwA = invW * a.slab.f90FuzzWeight.w;
+    float fwB = w * b.slab.f90FuzzWeight.w;
+    float fwSum = fwA + fwB;
+    float fShare = fwSum > 1e-5 ? fwB / fwSum : w;
+    outState.slab.f90FuzzWeight = float4(
+        saturate(lerp(a.slab.f90FuzzWeight.rgb, b.slab.f90FuzzWeight.rgb, w)),
+        saturate(fwSum));
+    outState.slab.opticalDepthFuzzRoughness = float4(
+        clamp(lerp(a.slab.opticalDepthFuzzRoughness.rgb, b.slab.opticalDepthFuzzRoughness.rgb, w), 0.0, 1e6),
+        saturate(lerp(a.slab.opticalDepthFuzzRoughness.w, b.slab.opticalDepthFuzzRoughness.w, fShare)));
+    outState.slab.fuzzColor = float4(
+        saturate(lerp(a.slab.fuzzColor.rgb, b.slab.fuzzColor.rgb, fShare)), 0.0);
+    if (a.normalTS.w > 0.5 || b.normalTS.w > 0.5) {
+        float3 na = a.normalTS.w > 0.5 ? a.normalTS.xyz : float3(0, 0, 1);
+        float3 nb = b.normalTS.w > 0.5 ? b.normalTS.xyz : float3(0, 0, 1);
+        outState.normalTS = slabNormalizeTS(lerp(na, nb, w));
+    } else {
+        outState.normalTS = float4(0, 0, 1, 0);
+    }
+    return outState;
+}
+
+public SlabBranchState slabReduceLayer(SlabBranchState top, SlabBranchState bottom)
+{
+    SlabBranchState outState = (SlabBranchState)0;
+    float3 T = exp(-clamp(top.slab.opticalDepthFuzzRoughness.rgb, 0.0, 1e6));
+    float3 twoWayT = T * T;
+    float3 tTop = saturate(1.0 - top.slab.f0Anisotropy.rgb);
+    float3 att2 = tTop * tTop * twoWayT;
+    float topSpec = slabLuminance(top.slab.f0Anisotropy.rgb);
+    float botSpec = slabLuminance(att2 * bottom.slab.f0Anisotropy.rgb);
+    float specSum = topSpec + botSpec;
+    float botShare = specSum > 1e-5 ? botSpec / specSum : 0.5;
+    float rTop = top.slab.diffuseRoughness.w;
+    float rBot = bottom.slab.diffuseRoughness.w;
+    outState.slab.diffuseRoughness = float4(
+        saturate(top.slab.diffuseRoughness.rgb + tTop * twoWayT * bottom.slab.diffuseRoughness.rgb),
+        saturate(sqrt(max(rTop * rTop * (1.0 - botShare) + rBot * rBot * botShare, 0.0))));
+    outState.slab.f0Anisotropy = float4(
+        saturate(top.slab.f0Anisotropy.rgb + att2 * bottom.slab.f0Anisotropy.rgb),
+        clamp(lerp(top.slab.f0Anisotropy.w, bottom.slab.f0Anisotropy.w, botShare), -1.0, 1.0));
+    float fwTop = top.slab.f90FuzzWeight.w;
+    float fwBotAtt = (1.0 - fwTop) * bottom.slab.f90FuzzWeight.w;
+    float fwSum = saturate(fwTop + fwBotAtt);
+    float fShare = fwSum > 1e-5 ? fwBotAtt / fwSum : 0.0;
+    outState.slab.f90FuzzWeight = float4(
+        saturate(max(top.slab.f90FuzzWeight.rgb, tTop * twoWayT * bottom.slab.f90FuzzWeight.rgb)),
+        fwSum);
+    outState.slab.opticalDepthFuzzRoughness = float4(
+        clamp(top.slab.opticalDepthFuzzRoughness.rgb + bottom.slab.opticalDepthFuzzRoughness.rgb, 0.0, 1e6),
+        saturate(lerp(top.slab.opticalDepthFuzzRoughness.w, bottom.slab.opticalDepthFuzzRoughness.w, fShare)));
+    outState.slab.fuzzColor = float4(
+        saturate(lerp(top.slab.fuzzColor.rgb, bottom.slab.fuzzColor.rgb, fShare)), 0.0);
+    if (top.normalTS.w > 0.5 && bottom.normalTS.w > 0.5) {
+        outState.normalTS = slabNormalizeTS(lerp(top.normalTS.xyz, bottom.normalTS.xyz, botShare));
+    } else if (top.normalTS.w > 0.5) {
+        outState.normalTS = top.normalTS;
+    } else if (bottom.normalTS.w > 0.5) {
+        outState.normalTS = bottom.normalTS;
+    } else {
+        outState.normalTS = float4(0, 0, 1, 0);
+    }
+    return outState;
+}
+
 public interface ISlabMaterialSource
 {
     public SlabMaterialInputs evaluateInputs(SurfaceMaterialContext context, MaterialInstanceRef instance);

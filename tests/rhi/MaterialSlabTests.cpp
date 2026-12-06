@@ -83,11 +83,18 @@ public:
             const auto larger = MaterialClosureIR::create(nodes, 3);
             check(larger.complexity().closureRecordCount == 3 && larger.complexity().layerDepth == 2,
                 "IR inherited backend limits or counted DAG sharing as one scattering occurrence");
-            rejects([&] { lowerMaterialClosure(larger); }, "maxClosures");
+            const auto reduced3 = lowerMaterialClosure(larger);
+            check(reduced3.family == MaterialClosureFamily::DualSlabClosure && reduced3.complexity.reduced &&
+                reduced3.complexity.payloadBytes == 224, "Bounded 3-Slab depth-2 tree failed to lower via reduction");
+            auto tightProfile = RealtimeBackendProfile{};
+            tightProfile.maxClosures = 2;
+            rejects([&] { lowerMaterialClosure(larger, tightProfile); }, "maxClosures");
+            nodes.push_back(combine(MaterialClosureOp::Layer, 0, 3));
+            const auto depth3 = MaterialClosureIR::create(nodes, 4);
+            rejects([&] { lowerMaterialClosure(depth3); }, "maxLayerDepth");
+            nodes.pop_back();
             auto profile = RealtimeBackendProfile{};
-            profile.maxClosures = 4; profile.maxOperators = 3; profile.maxLayerDepth = 3;
-            rejects([&] { lowerMaterialClosure(larger, profile); }, "no executable family");
-            profile = {}; profile.maxOperators = 0;
+            profile.maxOperators = 0;
             rejects([&] { lowerMaterialClosure(ir, profile); }, "maxOperators");
             profile = {}; profile.maxPayloadBytes = 112;
             rejects([&] { lowerMaterialClosure(ir, profile); }, "maxPayloadBytes");

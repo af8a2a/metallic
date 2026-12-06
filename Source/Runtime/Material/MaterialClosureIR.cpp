@@ -36,6 +36,95 @@ uint32_t slabLobeCount(const MaterialSlabRecord& slab)
     const uint32_t lobes = uint32_t(hasDiffuse) + uint32_t(hasSpecular) + uint32_t(hasFuzz);
     return std::max(lobes, 1u);
 }
+
+float slabLuminance(float r, float g, float b)
+{
+    return std::max(r, 0.0f) * 0.2126f + std::max(g, 0.0f) * 0.7152f + std::max(b, 0.0f) * 0.0722f;
+}
+
+struct ReducedSlabBranch
+{
+    MaterialSlabRecord slab;
+    bool hasExplicitNormal = false;
+};
+
+ReducedSlabBranch reduceMixBranch(const ReducedSlabBranch& a, const ReducedSlabBranch& b, float weight)
+{
+    const float w = std::clamp(weight, 0.0f, 1.0f);
+    const float invW = 1.0f - w;
+    ReducedSlabBranch out;
+    for (size_t c = 0; c < 3; ++c) {
+        out.slab.diffuseRoughness[c] = std::clamp(a.slab.diffuseRoughness[c] * invW + b.slab.diffuseRoughness[c] * w, 0.0f, 1.0f);
+        out.slab.f0Anisotropy[c] = std::clamp(a.slab.f0Anisotropy[c] * invW + b.slab.f0Anisotropy[c] * w, 0.0f, 1.0f);
+        out.slab.f90FuzzWeight[c] = std::clamp(a.slab.f90FuzzWeight[c] * invW + b.slab.f90FuzzWeight[c] * w, 0.0f, 1.0f);
+        out.slab.opticalDepthFuzzRoughness[c] = std::clamp(
+            a.slab.opticalDepthFuzzRoughness[c] * invW + b.slab.opticalDepthFuzzRoughness[c] * w, 0.0f, 1e6f);
+    }
+    const float rA = a.slab.diffuseRoughness[3];
+    const float rB = b.slab.diffuseRoughness[3];
+    out.slab.diffuseRoughness[3] = std::clamp(std::sqrt(std::max(rA * rA * invW + rB * rB * w, 0.0f)), 0.0f, 1.0f);
+    out.slab.f0Anisotropy[3] = std::clamp(a.slab.f0Anisotropy[3] * invW + b.slab.f0Anisotropy[3] * w, -1.0f, 1.0f);
+    const float fwA = invW * a.slab.f90FuzzWeight[3];
+    const float fwB = w * b.slab.f90FuzzWeight[3];
+    const float fwSum = fwA + fwB;
+    out.slab.f90FuzzWeight[3] = std::clamp(fwSum, 0.0f, 1.0f);
+    const float fShare = fwSum > 1e-5f ? fwB / fwSum : w;
+    for (size_t c = 0; c < 3; ++c) {
+        out.slab.fuzzColor[c] = std::clamp(a.slab.fuzzColor[c] * (1.0f - fShare) + b.slab.fuzzColor[c] * fShare, 0.0f, 1.0f);
+    }
+    out.slab.opticalDepthFuzzRoughness[3] = std::clamp(
+        a.slab.opticalDepthFuzzRoughness[3] * (1.0f - fShare) + b.slab.opticalDepthFuzzRoughness[3] * fShare, 0.0f, 1.0f);
+    out.hasExplicitNormal = a.hasExplicitNormal || b.hasExplicitNormal;
+    return out;
+}
+
+ReducedSlabBranch reduceLayerBranch(const ReducedSlabBranch& top, const ReducedSlabBranch& bottom)
+{
+    ReducedSlabBranch out;
+    std::array<float, 3> att2{};
+    for (size_t c = 0; c < 3; ++c) {
+        const float T = std::exp(-std::clamp(top.slab.opticalDepthFuzzRoughness[c], 0.0f, 1e6f));
+        const float tTop = std::clamp(1.0f - top.slab.f0Anisotropy[c], 0.0f, 1.0f);
+        const float twoWayT = T * T;
+        att2[c] = tTop * tTop * twoWayT;
+        out.slab.diffuseRoughness[c] = std::clamp(top.slab.diffuseRoughness[c] + tTop * twoWayT * bottom.slab.diffuseRoughness[c], 0.0f, 1.0f);
+        out.slab.f0Anisotropy[c] = std::clamp(top.slab.f0Anisotropy[c] + att2[c] * bottom.slab.f0Anisotropy[c], 0.0f, 1.0f);
+        out.slab.f90FuzzWeight[c] = std::clamp(std::max(top.slab.f90FuzzWeight[c], tTop * twoWayT * bottom.slab.f90FuzzWeight[c]), 0.0f, 1.0f);
+        out.slab.opticalDepthFuzzRoughness[c] = std::clamp(
+            top.slab.opticalDepthFuzzRoughness[c] + bottom.slab.opticalDepthFuzzRoughness[c], 0.0f, 1e6f);
+    }
+    const float topSpec = slabLuminance(top.slab.f0Anisotropy[0], top.slab.f0Anisotropy[1], top.slab.f0Anisotropy[2]);
+    const float botSpec = slabLuminance(att2[0] * bottom.slab.f0Anisotropy[0], att2[1] * bottom.slab.f0Anisotropy[1], att2[2] * bottom.slab.f0Anisotropy[2]);
+    const float specSum = topSpec + botSpec;
+    const float botShare = specSum > 1e-5f ? botSpec / specSum : 0.5f;
+    const float rTop = top.slab.diffuseRoughness[3];
+    const float rBot = bottom.slab.diffuseRoughness[3];
+    out.slab.diffuseRoughness[3] = std::clamp(std::sqrt(std::max(rTop * rTop * (1.0f - botShare) + rBot * rBot * botShare, 0.0f)), 0.0f, 1.0f);
+    out.slab.f0Anisotropy[3] = std::clamp(top.slab.f0Anisotropy[3] * (1.0f - botShare) + bottom.slab.f0Anisotropy[3] * botShare, -1.0f, 1.0f);
+    const float fwTop = top.slab.f90FuzzWeight[3];
+    const float fwBotAtt = (1.0f - fwTop) * bottom.slab.f90FuzzWeight[3];
+    const float fwSum = std::clamp(fwTop + fwBotAtt, 0.0f, 1.0f);
+    out.slab.f90FuzzWeight[3] = fwSum;
+    const float fShare = fwSum > 1e-5f ? fwBotAtt / fwSum : 0.0f;
+    for (size_t c = 0; c < 3; ++c) {
+        out.slab.fuzzColor[c] = std::clamp(top.slab.fuzzColor[c] * (1.0f - fShare) + bottom.slab.fuzzColor[c] * fShare, 0.0f, 1.0f);
+    }
+    out.slab.opticalDepthFuzzRoughness[3] = std::clamp(
+        top.slab.opticalDepthFuzzRoughness[3] * (1.0f - fShare) + bottom.slab.opticalDepthFuzzRoughness[3] * fShare, 0.0f, 1.0f);
+    out.hasExplicitNormal = top.hasExplicitNormal || bottom.hasExplicitNormal;
+    return out;
+}
+
+ReducedSlabBranch evaluateReducedBranch(std::span<const MaterialClosureNode> nodes, uint32_t nodeId)
+{
+    const auto& node = nodes[nodeId];
+    if (node.op == MaterialClosureOp::Slab) {
+        return {node.slab, node.normalBasis != 0};
+    }
+    const auto a = evaluateReducedBranch(nodes, node.operands[0]);
+    const auto b = evaluateReducedBranch(nodes, node.operands[1]);
+    return node.op == MaterialClosureOp::Mix ? reduceMixBranch(a, b, node.weight) : reduceLayerBranch(a, b);
+}
 } // namespace
 
 MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode> nodes, uint32_t root)
@@ -151,15 +240,16 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     } else {
         const auto& a = nodes[root.operands[0]];
         const auto& b = nodes[root.operands[1]];
-        require(a.op == MaterialClosureOp::Slab && b.op == MaterialClosureOp::Slab,
-            "Slab backend has no executable family for nested operators, even with a larger profile");
         require(metric.normalBasisCount <= 2,
             "DualSlabClosure supports at most two normal bases");
+        const auto firstBranch = evaluateReducedBranch(nodes, root.operands[0]);
+        const auto secondBranch = evaluateReducedBranch(nodes, root.operands[1]);
         result.family = MaterialClosureFamily::DualSlabClosure;
-        result.packet.first = a.slab;
-        result.packet.second = b.slab;
-        const float normalMask = float((a.normalBasis != 0 ? 1u : 0u) | (b.normalBasis != 0 ? 2u : 0u));
+        result.packet.first = firstBranch.slab;
+        result.packet.second = secondBranch.slab;
+        const float normalMask = float((firstBranch.hasExplicitNormal ? 1u : 0u) | (secondBranch.hasExplicitNormal ? 2u : 0u));
         result.packet.control = {static_cast<float>(root.op), root.weight, normalMask, 0.0f};
+        metric.reduced = (a.op != MaterialClosureOp::Slab) || (b.op != MaterialClosureOp::Slab);
         metric.payloadBytes = 224; // 2x SlabRecord (160) + 2x float4 normal (32) + float4 tangent (16) + float4 control (16).
     }
     require(metric.payloadBytes <= profile.maxPayloadBytes, "RealtimeBackendProfile: maxPayloadBytes exceeded");

@@ -46,6 +46,7 @@ struct MaterialValueManifest
     uint32_t expressionNodes = 0;
     uint32_t textureMask = 0, footprintMask = 0, featureMask = 0;
     uint64_t irHash = 0;
+    uint64_t programKey = 0; // Standalone per-program dispatch hash; invariant to scene programId/other materials.
     MaterialClosureFamily closureFamily = MaterialClosureFamily::OpenPBRCompositeClosure;
     MaterialClosureComplexity closureComplexity;
     // Surface slice only; Coverage has independent resource requirements/code.
@@ -61,27 +62,35 @@ public:
         std::span<const uint32_t> textureIndexMap = {},
         std::span<const uint32_t> textureFormatFlags = {});
     uint32_t programCount() const { return programCount_; }
+    uint32_t openPBRValueProgramCount() const { return openPBRValueProgramCount_; }
     uint32_t coverageProgramCount() const { return coverageProgramCount_; }
     std::span<const std::byte> inputBytes() const { return inputBytes_; }
     uint64_t key() const { return key_; }
+    uint64_t openPBRValueKey() const { return openPBRValueKey_; }
     const std::string& source() const { return source_; }
     uint64_t coverageKey() const { return coverageKey_; }
     const std::string& coverageSource() const { return coverageSource_; }
     std::span<const MaterialValueInstance> instances() const { return instances_; }
     std::span<const MaterialValueManifest> manifests() const { return manifests_; }
+    const std::string& programSource(uint32_t programId) const { return programSources_.at(programId - 1); }
     // Materialize only validated generated code. Detect key collisions/corruption.
     bool writeInclude(const std::filesystem::path& root, std::filesystem::path& directory,
         std::string& diagnostics) const;
+    bool writeProgramInclude(const std::filesystem::path& root, uint32_t programId,
+        std::filesystem::path& directory, std::string& diagnostics) const;
     bool writeCoverageInclude(const std::filesystem::path& root, std::filesystem::path& directory,
         std::string& diagnostics) const;
 private:
     uint32_t programCount_ = 0;
+    uint32_t openPBRValueProgramCount_ = 0;
     uint32_t coverageProgramCount_ = 0;
     std::vector<std::byte> inputBytes_;
     uint64_t key_ = 0;
+    uint64_t openPBRValueKey_ = 0;
     std::string source_;
     uint64_t coverageKey_ = 0;
     std::string coverageSource_;
+    std::vector<std::string> programSources_;
     std::vector<MaterialValueInstance> instances_;
     std::vector<MaterialValueManifest> manifests_;
 };

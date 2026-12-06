@@ -179,8 +179,17 @@ private:
                 {"roughness",value(2)},{"anisotropy",0.0},{"opticalDepth",Json::array({0.,0.,0.,0.})},
                 {"fuzzWeight",0.0},{"fuzzColor",Json::array({1.,1.,1.,0.})},{"fuzzRoughness",0.5}},true};
         }
-        if (name == "withEdgeColor" || name == "withAnisotropy" || name == "withOpticalDepth") {
+        if (name == "withEdgeColor" || name == "withAnisotropy" || name == "withOpticalDepth" || name == "withCoatIOR") {
             count(2); auto result = material(0);
+            if (name == "withAnisotropy" && result.contains("openPBR")) {
+                result["openPBR"]["specularAnisotropy"] = value(1);
+                return {result, true};
+            }
+            if (name == "withCoatIOR") {
+                check(result.contains("openPBR"), "withCoatIOR requires an OpenPBR material");
+                result["openPBR"]["coatIOR"] = value(1);
+                return {result, true};
+            }
             check(result.value("op", "") == "slab", name + " requires a Slab closure");
             if (name == "withEdgeColor") { result["f90"] = value(1); }
             else if (name == "withAnisotropy") { result["anisotropy"] = value(1); }
@@ -189,7 +198,13 @@ private:
         }
         if (name == "withFuzz") {
             count(4); auto result = material(0);
-            check(result.value("op", "") == "slab", "withFuzz requires a Slab closure");
+            if (result.contains("openPBR")) {
+                result["openPBR"]["fuzzWeight"] = value(1);
+                result["openPBR"]["fuzzColor"] = value(2);
+                result["openPBR"]["fuzzRoughness"] = value(3);
+                return {result, true};
+            }
+            check(result.value("op", "") == "slab", "withFuzz requires a Slab or OpenPBR material");
             result["fuzzWeight"] = value(1);
             result["fuzzColor"] = value(2);
             result["fuzzRoughness"] = value(3);
@@ -215,12 +230,23 @@ private:
             }
             return {result,true};
         }
-        const std::map<std::string,size_t> arities{{"add",2},{"multiply",2},{"dot",2},{"lerp",3},{"clamp",3},{"select",3},
-            {"sin",1},{"fract",1},{"abs",1},{"saturate",1},{"normalize",1},{"normalMap",1}};
-        check(arities.contains(name),"Unsupported SDK function/capability: " + name);
-        count(arities.at(name)); Json values=Json::array();
-        for (size_t i=0; i<args.size(); ++i) { values.push_back(value(i)); }
-        return {Json{{"op",name == "multiply" ? "mul" : name == "lerp" ? "mix" : name},{"args",values}}};
+        static const std::map<std::string, std::pair<const char*, size_t>> sdkOps{
+            {"add", {"add", 2}}, {"sub", {"sub", 2}}, {"subtract", {"sub", 2}},
+            {"multiply", {"mul", 2}}, {"div", {"div", 2}}, {"divide", {"div", 2}},
+            {"pow", {"pow", 2}}, {"min", {"min", 2}}, {"max", {"max", 2}}, {"step", {"step", 2}},
+            {"dot", {"dot", 2}}, {"cross", {"cross", 2}}, {"reflect", {"reflect", 2}},
+            {"distance", {"distance", 2}}, {"noise2D", {"noise2D", 2}}, {"append", {"append", 2}},
+            {"lerp", {"mix", 3}}, {"clamp", {"clamp", 3}}, {"smoothstep", {"smoothstep", 3}},
+            {"select", {"select", 3}}, {"vec3", {"vec3", 3}},
+            {"sin", {"sin", 1}}, {"cos", {"cos", 1}}, {"sqrt", {"sqrt", 1}}, {"exp", {"exp", 1}},
+            {"floor", {"floor", 1}}, {"oneMinus", {"oneMinus", 1}}, {"fract", {"fract", 1}},
+            {"abs", {"abs", 1}}, {"saturate", {"saturate", 1}}, {"normalize", {"normalize", 1}},
+            {"normalMap", {"normalMap", 1}}, {"length", {"length", 1}}};
+        const auto foundOp = sdkOps.find(name);
+        check(foundOp != sdkOps.end(), "Unsupported SDK function/capability: " + name);
+        count(foundOp->second.second); Json values = Json::array();
+        for (size_t i = 0; i < args.size(); ++i) { values.push_back(value(i)); }
+        return {Json{{"op", foundOp->second.first}, {"args", values}}};
     }
 };
 } // namespace

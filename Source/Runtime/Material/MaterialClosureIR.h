@@ -46,14 +46,15 @@ struct MaterialClosureComplexity
     uint32_t layerDepth = 0;
     uint32_t payloadBytes = 0; // Exact resolved family payload after lowering; 0 before lowering.
     uint32_t operatorCount = 0;
+    bool reduced = false; // True when a 3..4-Slab tree reduces non-leaf subtrees into DualSlabClosure.
 };
 
 struct RealtimeBackendProfile
 {
-    uint32_t maxClosures = 2;
-    uint32_t maxOperators = 1;
+    uint32_t maxClosures = 4;
+    uint32_t maxOperators = 3;
     uint32_t maxNormalBases = 2;
-    uint32_t maxLayerDepth = 1;
+    uint32_t maxLayerDepth = 2;
     uint32_t maxPayloadBytes = 224;
 };
 

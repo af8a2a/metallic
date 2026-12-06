@@ -167,7 +167,13 @@ TEST(MaterialGraph, SlabMixLayerShareBackendBudgetsAndSDK)
         EXPECT_EQ(graph.signature, sdk.signature);
     }
     CompiledMaterialFrontend result; std::string error;
-    EXPECT_FALSE(compileSlangMaterial("Material evaluate() { return layer(slab(1,0),layer(slab(1,0),slab(1,0))); }",Json::object(),result,error));
+    // 3-Slab depth-2 layer succeeds; depth-3 (4-deep layer) and 5-Slab trees are rejected.
+    EXPECT_TRUE(compileSlangMaterial("Material evaluate() { return layer(slab(1,0),layer(slab(1,0),slab(1,0))); }",Json::object(),result,error)) << error;
+    EXPECT_EQ(result.reflection["closureRecords"], 3);
+    EXPECT_EQ(result.reflection["layerDepth"], 2);
+    EXPECT_EQ(result.reflection["reduced"], true);
+    EXPECT_FALSE(compileSlangMaterial("Material evaluate() { return layer(slab(1,0),layer(slab(1,0),layer(slab(1,0),slab(1,0)))); }",Json::object(),result,error));
+    EXPECT_FALSE(compileSlangMaterial("Material evaluate() { return mix(mix(slab(.1,0),slab(.2,0),.5),mix(slab(.3,0),mix(slab(.4,0),slab(.5,0),.5),.5),.5); }",Json::object(),result,error));
 }
 
 TEST(MaterialGraph, SDKRejectsSideEffectsUnknownSyntaxAndBudgets)
@@ -299,6 +305,155 @@ TEST(MaterialGraph, ExtendedParameterSlotsMetadataAndCustomTextures)
         "  return physicalSlab(albedo, float4(.04,.04,.04,0), parameter(15));"
         "}", compiled.definition.valueParameters, sdk, error)) << error;
     EXPECT_EQ(compiled.signature, sdk.signature);
+}
+
+TEST(MaterialGraph, BoundedNSlabTreesAndStaticPruning)
+{
+    std::string error;
+    // 3-Slab: Layer(Clearcoat, Mix(Gold, Velvet, parameter(2))) matches between Graph and Slang SDK.
+    {
+        auto graph = defaultMaterialGraph(true);
+        auto& gold = graph["nodes"][1];
+        gold["inputs"]["diffuseAlbedo"] = Json::array({0.0, 0.0, 0.0, 0.0});
+        gold["inputs"]["f0"] = Json::array({1.0, 0.77, 0.34, 0.0});
+        gold["inputs"]["roughness"] = 0.25;
+        auto velvet = makeMaterialGraphNode("Slab", 4);
+        velvet["inputs"]["diffuseAlbedo"] = Json::array({0.2, 0.03, 0.08, 0.0});
+        velvet["inputs"]["f0"] = Json::array({0.02, 0.02, 0.02, 0.0});
+        velvet["inputs"]["roughness"] = 0.8;
+        velvet["inputs"]["fuzzWeight"] = 0.85;
+        velvet["inputs"]["fuzzColor"] = Json::array({0.9, 0.4, 0.6, 0.0});
+        velvet["inputs"]["fuzzRoughness"] = 0.45;
+        auto coat = makeMaterialGraphNode("Slab", 5);
+        coat["inputs"]["diffuseAlbedo"] = Json::array({0.0, 0.0, 0.0, 0.0});
+        coat["inputs"]["f0"] = Json::array({0.04, 0.04, 0.04, 0.0});
+        coat["inputs"]["roughness"] = 0.05;
+        coat["inputs"]["opticalDepth"] = Json::array({0.1, 0.04, 0.02, 0.0});
+        auto weightParam = makeMaterialGraphNode("Parameter", 6);
+        weightParam["slot"] = 2;
+        weightParam["default"] = Json::array({0.5, 0.5, 0.5, 0.5});
+        auto mixNode = makeMaterialGraphNode("Mix", 7);
+        mixNode["inputs"]["a"] = {{"node", 2}};
+        mixNode["inputs"]["b"] = {{"node", 4}};
+        mixNode["inputs"]["weight"] = {{"node", 6}};
+        auto layerNode = makeMaterialGraphNode("Layer", 8);
+        layerNode["inputs"]["a"] = {{"node", 5}};
+        layerNode["inputs"]["b"] = {{"node", 7}};
+        graph["nodes"].push_back(velvet);
+        graph["nodes"].push_back(coat);
+        graph["nodes"].push_back(weightParam);
+        graph["nodes"].push_back(mixNode);
+        graph["nodes"].push_back(layerNode);
+        graph["nodes"][2]["inputs"]["surface"] = {{"node", 8}};
+        CompiledMaterialFrontend compiled, sdk;
+        ASSERT_TRUE(compileMaterialGraph(graph, compiled, error)) << error;
+        EXPECT_EQ(compiled.reflection["closureRecords"], 3);
+        EXPECT_EQ(compiled.reflection["operatorCount"], 2);
+        EXPECT_EQ(compiled.reflection["layerDepth"], 1);
+        EXPECT_EQ(compiled.reflection["reduced"], true);
+        EXPECT_EQ(compiled.reflection["payloadBytes"], 224);
+        ASSERT_TRUE(compileSlangMaterial(
+            "Material evaluate() {"
+            "  let gold = physicalSlab(0, float4(1,.77,.34,0), .25);"
+            "  let velvet = withFuzz(physicalSlab(float4(.2,.03,.08,0), float4(.02,.02,.02,0), .8), .85, float4(.9,.4,.6,0), .45);"
+            "  let coat = withOpticalDepth(physicalSlab(0, float4(.04,.04,.04,0), .05), float4(.1,.04,.02,0));"
+            "  return layer(coat, mix(gold, velvet, parameter(2)));"
+            "}", compiled.definition.valueParameters, sdk, error)) << error;
+        EXPECT_EQ(compiled.signature, sdk.signature);
+    }
+    // 4-Slab: Mix(Layer(CoatA, MetalA), Layer(CoatB, DiffuseB), weight).
+    {
+        CompiledMaterialFrontend fourSlab;
+        ASSERT_TRUE(compileSlangMaterial(
+            "Material evaluate() {"
+            "  let a = layer(physicalSlab(0, float4(.04,.04,.04,0), .05), physicalSlab(0, float4(1,.77,.34,0), .25));"
+            "  let b = layer(physicalSlab(0, float4(.04,.04,.04,0), .1), physicalSlab(float4(.6,.2,.1,0), float4(.02,.02,.02,0), .7));"
+            "  return mix(a, b, parameter(0));"
+            "}", Json::object(), fourSlab, error)) << error;
+        EXPECT_EQ(fourSlab.reflection["closureRecords"], 4);
+        EXPECT_EQ(fourSlab.reflection["operatorCount"], 3);
+        EXPECT_EQ(fourSlab.reflection["layerDepth"], 1);
+        EXPECT_EQ(fourSlab.reflection["reduced"], true);
+        EXPECT_EQ(fourSlab.reflection["payloadBytes"], 224);
+    }
+    // Static pruning: constant weight 0/1 and empty zero top-layer collapse to SingleSlabClosure.
+    {
+        CompiledMaterialFrontend directA, directB, pruned0, pruned1, prunedEmptyLayer;
+        ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return slab(float4(.2,.4,.6,0), 0); }", Json::object(), directA, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return slab(float4(.8,.1,.2,0), 0); }", Json::object(), directB, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return mix(slab(float4(.2,.4,.6,0), 0), slab(float4(.8,.1,.2,0), 0), 0); }", Json::object(), pruned0, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return mix(slab(float4(.2,.4,.6,0), 0), slab(float4(.8,.1,.2,0), 0), 1); }", Json::object(), pruned1, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return layer(slab(0, 0), slab(float4(.8,.1,.2,0), 0)); }", Json::object(), prunedEmptyLayer, error)) << error;
+        EXPECT_EQ(pruned0.signature, directA.signature);
+        EXPECT_EQ(pruned0.reflection["closureRecords"], 1);
+        EXPECT_EQ(pruned0.reflection["payloadBytes"], 112);
+        EXPECT_EQ(pruned1.signature, directB.signature);
+        EXPECT_EQ(prunedEmptyLayer.signature, directB.signature);
+    }
+}
+
+TEST(MaterialGraph, ExtendedMathNoise2DOpenPBRInputsAndSourceGraphPersistence)
+{
+    std::string error;
+    // All newly added Math ops compile cleanly.
+    for (const auto* op : {"subtract", "divide", "pow", "min", "max", "step", "cos", "sqrt", "exp",
+            "floor", "oneMinus", "smoothstep", "cross", "reflect", "length", "distance", "vec3", "append"}) {
+        auto graph = defaultMaterialGraph();
+        auto math = makeMaterialGraphNode("Math", 4);
+        math["operation"] = op;
+        math["inputs"]["a"] = {{"node", 1}};
+        math["inputs"]["b"] = 0.5;
+        math["inputs"]["t"] = 0.75;
+        graph["nodes"].push_back(math);
+        graph["nodes"][1]["inputs"]["baseColor"] = {{"node", 4}};
+        CompiledMaterialFrontend compiled;
+        EXPECT_TRUE(compileMaterialGraph(graph, compiled, error)) << op << ": " << error;
+    }
+    // Procedural Noise2D + Smoothstep matches between Graph and Slang SDK, and works in Coverage.
+    {
+        auto graph = defaultMaterialGraph(true);
+        auto noise = makeMaterialGraphNode("Noise2D", 4);
+        noise["inputs"]["scale"] = 8.0;
+        auto smooth = makeMaterialGraphNode("Math", 5);
+        smooth["operation"] = "smoothstep";
+        smooth["inputs"]["a"] = 0.3;
+        smooth["inputs"]["b"] = 0.7;
+        smooth["inputs"]["t"] = {{"node", 4}};
+        graph["nodes"].push_back(noise);
+        graph["nodes"].push_back(smooth);
+        graph["nodes"][1]["inputs"]["diffuseAlbedo"] = {{"node", 5}};
+        graph["nodes"][2]["inputs"]["coverage"] = {{"node", 5}};
+        CompiledMaterialFrontend compiled, sdk;
+        ASSERT_TRUE(compileMaterialGraph(graph, compiled, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial(
+            "Material evaluate() {"
+            "  let m = smoothstep(.3, .7, noise2D(uv(), 8));"
+            "  return surface(physicalSlab(m, float4(.04,.04,.04,0), .35), 0, m);"
+            "}", compiled.definition.valueParameters, sdk, error)) << error;
+        EXPECT_EQ(compiled.signature, sdk.signature);
+        EXPECT_FALSE(compiled.definition.materialGraphSource.empty());
+        // Source graph persists across MaterialDefinition serialize/deserialize round-trip.
+        MaterialDefinition decoded;
+        ASSERT_TRUE(deserializeMaterialDefinition(serializeMaterialDefinition(compiled.definition), decoded, error)) << error;
+        EXPECT_EQ(Json::parse(decoded.materialGraphSource), graph);
+    }
+    // Extended OpenPBR node inputs (coatIOR, fuzz, anisotropy) match Slang SDK modifiers.
+    {
+        auto graph = defaultMaterialGraph(false);
+        graph["nodes"][1]["inputs"]["coatIOR"] = 1.8;
+        graph["nodes"][1]["inputs"]["fuzzWeight"] = 0.4;
+        graph["nodes"][1]["inputs"]["fuzzColor"] = Json::array({0.9, 0.6, 0.4, 0.0});
+        graph["nodes"][1]["inputs"]["fuzzRoughness"] = 0.35;
+        graph["nodes"][1]["inputs"]["specularAnisotropy"] = 0.5;
+        CompiledMaterialFrontend compiled, sdk;
+        ASSERT_TRUE(compileMaterialGraph(graph, compiled, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial(
+            "Material evaluate() {"
+            "  let base = openPBR(parameter(0), 0, .35);"
+            "  return withCoatIOR(withFuzz(withAnisotropy(base, .5), .4, float4(.9,.6,.4,0), .35), 1.8);"
+            "}", compiled.definition.valueParameters, sdk, error)) << error;
+        EXPECT_EQ(compiled.signature, sdk.signature);
+    }
 }
 } // namespace
 } // namespace metallic::tests

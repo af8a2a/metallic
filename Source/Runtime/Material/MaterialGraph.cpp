@@ -19,7 +19,7 @@ const MaterialGraphNodeDesc& descriptor(std::string_view kind)
     throw std::runtime_error("Unknown MaterialGraph node: " + std::string(kind));
 }
 bool finish(const Json& irSource, const Json& defaults, const Json& parameterMetadata,
-    CompiledMaterialFrontend& output, std::string& error)
+    const std::string& materialGraphSource, CompiledMaterialFrontend& output, std::string& error)
 {
     try {
         auto source = irSource;
@@ -37,11 +37,12 @@ bool finish(const Json& irSource, const Json& defaults, const Json& parameterMet
         candidate.definition = defaultOpenPBRDefinition();
         candidate.definition.implementation = ir.closure() ? "Slab.Surface" : "OpenPBR.Value";
         candidate.definition.surfaceProgram = source.dump();
+        candidate.definition.materialGraphSource = materialGraphSource;
         candidate.definition.valueParameters = defaults;
         candidate.definition.valueParameterMetadata = parameterMetadata;
         const auto coverageIR = ir.slice(true), surfaceIR = ir.slice(false);
         for (const auto& node : coverageIR.nodes()) {
-            require(node.op <= render::MaterialValueOp::Select, "Coverage supports arithmetic/UV/parameters/BaseAlpha; general texture and geometry operations require Surface");
+            require(render::isCoverageSupportedOp(node.op), "Coverage supports arithmetic/UV/parameters/BaseAlpha/Noise2D; general texture and geometry operations require Surface");
         }
         for (const auto& node : surfaceIR.nodes()) {
             require(node.op != render::MaterialValueOp::Alpha, "BaseAlpha is a Coverage-only input");
@@ -74,6 +75,9 @@ bool finish(const Json& irSource, const Json& defaults, const Json& parameterMet
             const auto lowered = render::lowerMaterialClosure(*ir.closure());
             candidate.reflection["closureFamily"] = static_cast<uint32_t>(lowered.family);
             candidate.reflection["closureRecords"] = lowered.complexity.closureRecordCount;
+            candidate.reflection["operatorCount"] = lowered.complexity.operatorCount;
+            candidate.reflection["layerDepth"] = lowered.complexity.layerDepth;
+            candidate.reflection["reduced"] = lowered.complexity.reduced;
             candidate.reflection["payloadBytes"] = lowered.complexity.payloadBytes;
         } else { candidate.reflection["closureFamily"] = "OpenPBRComposite"; }
         output = std::move(candidate);
@@ -87,8 +91,9 @@ const std::vector<MaterialGraphNodeDesc>& materialGraphNodes()
 {
     static const std::vector<MaterialGraphNodeDesc> nodes{
         {"Constant", {}}, {"Parameter", {}}, {"UV", {}}, {"Position", {}}, {"GeometryNormal", {}}, {"BaseAlpha", {}},
-        {"Texture", {"uv", "lod"}}, {"Math", {"a", "b", "t"}}, {"Swizzle", {"value"}}, {"NormalMap", {"value"}},
-        {"OpenPBR", {"baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness"}, true},
+        {"Texture", {"uv", "lod"}}, {"Noise2D", {"uv", "scale"}}, {"Math", {"a", "b", "t"}}, {"Swizzle", {"value"}}, {"NormalMap", {"value"}},
+        {"OpenPBR", {"baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness",
+            "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent"}, true},
         {"Slab", {"diffuseAlbedo", "f0", "f90", "roughness", "anisotropy", "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"}, true},
         {"Mix", {"a", "b", "weight"}, true},
         {"Layer", {"a", "b"}, true}, {"Output", {"surface", "emissive", "coverage"}, true}};
@@ -110,6 +115,7 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
         node["default"] = Json::array({.18, .18, .18, 1.});
     }
     if (kind == "Texture") { node["texture"] = "baseColor"; node["footprint"] = "RayCone"; node["inputs"]["uv"] = Json{{"op", "uv"}}; }
+    if (kind == "Noise2D") { node["inputs"]["uv"] = Json{{"op", "uv"}}; node["inputs"]["scale"] = 4.0; }
     if (kind == "Math") { node["operation"] = "multiply"; node["inputs"]["b"] = 1.; }
     if (kind == "NormalMap") { node["inputs"]["value"] = Json::array({.5,.5,1.,0.}); }
     if (kind == "Swizzle") { node["components"] = "xxxx"; }
@@ -118,6 +124,12 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
         node["inputs"]["roughness"] = .35;
         node["inputs"]["normalTS"] = Json::array({0.,0.,1.,0.});
         node["inputs"]["coatRoughness"] = .03;
+        node["inputs"]["coatIOR"] = 1.5;
+        node["inputs"]["fuzzWeight"] = 0.0;
+        node["inputs"]["fuzzColor"] = Json::array({1.,1.,1.,0.});
+        node["inputs"]["fuzzRoughness"] = .5;
+        node["inputs"]["specularAnisotropy"] = 0.0;
+        node["inputs"]["anisotropyTangent"] = Json::array({1.,0.5,0.,0.});
     }
     if (kind == "Slab") {
         node["inputs"]["diffuseAlbedo"] = Json::array({.5, .5, .5, 0.});
@@ -220,20 +232,43 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 const auto footprint = node.value("footprint", "RayCone");
                 require(footprint == "RayCone" || footprint == "ExplicitLOD", "Graph texture requires RayCone or ExplicitLOD");
                 value = {{"op","textureSampleLinear"},{"texture",node.at("texture")},{"footprint",footprint},{"args",Json::array({get("uv"),get("lod")})}};
+            } else if (kind == "Noise2D") {
+                value = {{"op","noise2D"},{"args",Json::array({get("uv"),get("scale")})}};
             } else if (kind == "NormalMap") { value = {{"op","normalMap"},{"args",Json::array({get("value")})}}; }
             else if (kind == "Swizzle") { value = {{"op","swizzle"},{"components",node.at("components")},{"args",Json::array({get("value")})}}; }
             else if (kind == "Math") {
                 const auto op = node.at("operation").get<std::string>();
-                static const std::map<std::string, int> arities{{"add",2},{"multiply",2},{"dot",2},{"lerp",3},{"clamp",3},{"select",3},
-                    {"sin",1},{"fract",1},{"abs",1},{"saturate",1},{"normalize",1}};
-                require(arities.contains(op), "Unsupported Math operation " + op);
+                static const std::map<std::string, std::pair<const char*, int>> mathOps{
+                    {"add", {"add", 2}}, {"subtract", {"sub", 2}}, {"multiply", {"mul", 2}}, {"divide", {"div", 2}},
+                    {"pow", {"pow", 2}}, {"min", {"min", 2}}, {"max", {"max", 2}}, {"step", {"step", 2}},
+                    {"dot", {"dot", 2}}, {"cross", {"cross", 2}}, {"reflect", {"reflect", 2}}, {"distance", {"distance", 2}},
+                    {"append", {"append", 2}},
+                    {"lerp", {"mix", 3}}, {"clamp", {"clamp", 3}}, {"smoothstep", {"smoothstep", 3}},
+                    {"select", {"select", 3}}, {"vec3", {"vec3", 3}},
+                    {"sin", {"sin", 1}}, {"cos", {"cos", 1}}, {"sqrt", {"sqrt", 1}}, {"exp", {"exp", 1}},
+                    {"floor", {"floor", 1}}, {"oneMinus", {"oneMinus", 1}}, {"fract", {"fract", 1}},
+                    {"abs", {"abs", 1}}, {"saturate", {"saturate", 1}}, {"normalize", {"normalize", 1}},
+                    {"length", {"length", 1}}};
+                const auto foundOp = mathOps.find(op);
+                require(foundOp != mathOps.end(), "Unsupported Math operation " + op);
                 Json args = Json::array({get("a")});
-                if (arities.at(op) > 1) { args.push_back(get("b")); }
-                if (arities.at(op) > 2) { args.push_back(get("t")); }
-                value = {{"op",op == "multiply" ? "mul" : op == "lerp" ? "mix" : op},{"args",args}};
+                if (foundOp->second.second > 1) { args.push_back(get("b")); }
+                if (foundOp->second.second > 2) { args.push_back(get("t")); }
+                value = {{"op", foundOp->second.first}, {"args", args}};
             } else if (kind == "OpenPBR") {
                 value = {{"openPBR",Json::object()}};
-                for (const auto& key : descriptor(kind).inputs) { value["openPBR"][key] = get(key.c_str()); }
+                static const std::array<const char*, 6> coreKeys{
+                    "baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness"};
+                for (const char* key : coreKeys) { value["openPBR"][key] = get(key); }
+                const auto& nodeInputs = node.at("inputs");
+                const auto protoInputs = makeMaterialGraphNode("OpenPBR", 0).at("inputs");
+                static const std::array<const char*, 6> optionalKeys{
+                    "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent"};
+                for (const char* key : optionalKeys) {
+                    if (nodeInputs.contains(key) && nodeInputs.at(key) != protoInputs.at(key)) {
+                        value["openPBR"][key] = input(nodeInputs.at(key), false);
+                    }
+                }
             } else if (kind == "Slab") {
                 const auto& nodeInputs = node.at("inputs");
                 if (nodeInputs.contains("reflectance") && !nodeInputs.contains("diffuseAlbedo")) {
@@ -290,7 +325,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
         for (const auto& [slot, meta] : parameterMetadataBySlot) {
             parameterMetadata.push_back(meta);
         }
-        if (!finish(ir, defaults, parameterMetadata, output, error)) { throw std::runtime_error(error); }
+        if (!finish(ir, defaults, parameterMetadata, graph.dump(), output, error)) { throw std::runtime_error(error); }
         return true;
     } catch (const std::exception& exception) { error = "MaterialGraph: " + std::string(exception.what()); return false; }
 }
@@ -298,6 +333,6 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
 // Implemented by the SDK expression parser; both frontends finish in the same IR validator.
 bool compileMaterialFrontendIR(const Json& ir, const Json& defaults, CompiledMaterialFrontend& output, std::string& error)
 {
-    return finish(ir, defaults, Json::array(), output, error);
+    return finish(ir, defaults, Json::array(), std::string{}, output, error);
 }
 } // namespace metallic::material

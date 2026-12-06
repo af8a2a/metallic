@@ -20,8 +20,15 @@ enum class MaterialValueOp : uint32_t
     Constant, Parameter, UV, Alpha, Add, Multiply, Dot, Lerp, Sin, Fract, Abs, Saturate,
     Clamp, Normalize, NormalMap, UVTransform, Swizzle, Select,
     Position, GeometryNormal, BaseColor, Metallic, Roughness, Emissive, TextureSample,
-    TextureSampleLinear // Linear Rec.709 for Color slots; raw values for Data slots.
+    TextureSampleLinear, // Linear Rec.709 for Color slots; raw values for Data slots.
+    // P3 extended pure math, vector, packing, and procedural ops (Coverage + Surface compatible).
+    Subtract, Divide, Pow, Min, Max, Step, Cos, Sqrt, Exp, Floor, OneMinus, Smoothstep,
+    Cross, Reflect, Length, Distance, ValueNoise2D, MakeVec3, Append
 };
+inline constexpr bool isCoverageSupportedOp(MaterialValueOp op)
+{
+    return op <= MaterialValueOp::Select || op >= MaterialValueOp::Subtract;
+}
 enum class MaterialTextureFootprint : uint32_t { ExplicitLOD, SampleGrad, RayCone };
 enum class MaterialValueTexture : uint32_t
 {

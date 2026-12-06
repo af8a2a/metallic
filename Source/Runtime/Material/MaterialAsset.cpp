@@ -385,7 +385,7 @@ bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& ou
 {
     return attempt(error, [&] {
         const auto document = parse(text);
-        keys(document, {"type", "version", "definitionVersion", "implementation", "defaults", "surfaceProgram"});
+        keys(document, {"type", "version", "definitionVersion", "implementation", "defaults", "surfaceProgram", "materialGraph"});
         require(document.at("type") == "Metallic.MaterialDefinition" && document.at("version").is_number_integer() && document.at("version") == 1,
             "Unsupported material definition format");
         const bool fiber = document.at("implementation") == "RTXCRChiang.DOTS";
@@ -404,7 +404,18 @@ bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& ou
             candidate.surfaceProgram = document["surfaceProgram"].dump();
             require(render::MaterialValueIR::parse(candidate.surfaceProgram).closure().has_value() == (candidate.implementation == "Slab.Surface"),
                 "Definition implementation does not match Closure IR");
-        } else { require(!document.contains("surfaceProgram"), "This definition does not own a Surface program"); }
+            if (document.contains("materialGraph")) {
+                require(document["materialGraph"].is_object() &&
+                    document["materialGraph"].value("type", "") == "Metallic.MaterialGraph" &&
+                    document["materialGraph"].value("version", 0) == 1,
+                    "Invalid materialGraph authoring payload");
+                candidate.materialGraphSource = document["materialGraph"].dump();
+                require(candidate.materialGraphSource.size() <= 262144, "materialGraph exceeds 256 KiB limit");
+            }
+        } else {
+            require(!document.contains("surfaceProgram") && !document.contains("materialGraph"),
+                "This definition does not own a Surface program");
+        }
         require(document.at("definitionVersion").is_number_integer(), "Invalid definition version");
         const auto version = document.at("definitionVersion").get<int64_t>();
         require(version > 0 && version <= UINT32_MAX, "Invalid definition version");
@@ -450,6 +461,7 @@ std::string serializeMaterialDefinition(const MaterialDefinition& definition)
         {"definitionVersion", definition.definitionVersion}, {"implementation", definition.implementation},
         {"defaults", std::move(defaultValues)}};
     if (!definition.surfaceProgram.empty()) { document["surfaceProgram"] = Json::parse(definition.surfaceProgram); }
+    if (!definition.materialGraphSource.empty()) { document["materialGraph"] = Json::parse(definition.materialGraphSource); }
     MaterialDefinition checked;
     std::string error;
     if (!deserializeMaterialDefinition(document.dump(), checked, error)) { throw std::runtime_error(error); }
@@ -643,12 +655,14 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
         candidate.terrainLayers.reset();
         if (terrain) {
             candidate.valueProgram.clear();
+            candidate.materialGraphSource.clear();
             candidate.valueParameters = {};
             candidate.valueParameterMetadata.clear();
         }
         if (slab || value) {
             require(render::MaterialValueIR::parse(instance.definition.surfaceProgram).closure().has_value() == slab, "Definition Closure IR mismatch");
             candidate.valueProgram = instance.definition.surfaceProgram;
+            candidate.materialGraphSource = instance.definition.materialGraphSource;
             candidate.valueParameters = {};
             validateValueParameters(instance.valueParameters);
             for (const auto& [slot, values] : instance.valueParameters.items()) {

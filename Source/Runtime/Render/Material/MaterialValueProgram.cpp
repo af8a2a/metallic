@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -50,16 +51,35 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         case MaterialValueOp::Roughness: value = "float4(material.params.y)"; break;
         case MaterialValueOp::Emissive: value = "float4(Metallic.WorkingColor::toLinearRec709(material.emissive.rgb),material.emissive.a)"; break;
         case MaterialValueOp::Add: value = a + "+" + b; break;
+        case MaterialValueOp::Subtract: value = a + "-" + b; break;
         case MaterialValueOp::Multiply: value = a + "*" + b; break;
+        case MaterialValueOp::Divide: value = "materialValueSafeDiv(" + a + "," + b + ")"; break;
+        case MaterialValueOp::Pow: value = "pow(max(" + a + ",0.0),clamp(" + b + ",-32.0,32.0))"; break;
+        case MaterialValueOp::Min: value = "min(" + a + "," + b + ")"; break;
+        case MaterialValueOp::Max: value = "max(" + a + "," + b + ")"; break;
+        case MaterialValueOp::Step: value = "step(" + a + "," + b + ")"; break;
         case MaterialValueOp::Dot: value = "float4(dot(" + a + "," + b + "))"; break;
         case MaterialValueOp::Lerp: value = "lerp(" + a + "," + b + ",saturate(" + c + "))"; break;
         case MaterialValueOp::Sin: value = "sin(" + a + ")"; break;
+        case MaterialValueOp::Cos: value = "cos(" + a + ")"; break;
+        case MaterialValueOp::Sqrt: value = "sqrt(max(" + a + ",0.0))"; break;
+        case MaterialValueOp::Exp: value = "exp(clamp(" + a + ",-32.0,14.0))"; break;
+        case MaterialValueOp::Floor: value = "floor(" + a + ")"; break;
+        case MaterialValueOp::OneMinus: value = "(1.0-" + a + ")"; break;
         case MaterialValueOp::Fract: value = "frac(" + a + ")"; break;
         case MaterialValueOp::Abs: value = "abs(" + a + ")"; break;
         case MaterialValueOp::Saturate: value = "saturate(" + a + ")"; break;
         case MaterialValueOp::Clamp: value = "min(max(" + a + "," + b + ")," + c + ")"; break;
+        case MaterialValueOp::Smoothstep: value = "materialValueSmoothstep(" + a + "," + b + "," + c + ")"; break;
         case MaterialValueOp::Normalize: value = "materialValueNormalize(" + a + ")"; break;
         case MaterialValueOp::NormalMap: value = "materialValueNormalize(" + a + "*2.0-1.0)"; break;
+        case MaterialValueOp::Cross: value = "float4(cross(" + a + ".xyz," + b + ".xyz),0.0)"; break;
+        case MaterialValueOp::Reflect: value = "float4(reflect(" + a + ".xyz,materialValueNormalize(" + b + ").xyz),0.0)"; break;
+        case MaterialValueOp::Length: value = "float4(length(" + a + ".xyz))"; break;
+        case MaterialValueOp::Distance: value = "float4(distance(" + a + ".xyz," + b + ".xyz))"; break;
+        case MaterialValueOp::ValueNoise2D: value = "materialValueNoise2D(" + a + "," + b + ")"; break;
+        case MaterialValueOp::MakeVec3: value = "float4(" + a + ".x," + b + ".x," + c + ".x,0.0)"; break;
+        case MaterialValueOp::Append: value = "float4(" + a + ".xyz," + b + ".x)"; break;
         case MaterialValueOp::UVTransform: value = "float4(dot("+a+".xy,"+b+".xy)+"+b+".z,dot("+a+".xy,"+c+".xy)+"+c+".z,0,0)"; break;
         case MaterialValueOp::Swizzle:
             value = a + ".";
@@ -123,33 +143,69 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         const auto value = [&](uint32_t nodeId, const char* field) {
             return "v" + std::to_string(ir.outputs().at("closure" + std::to_string(nodeId) + field));
         };
-        const auto slab = [&](uint32_t nodeId, const char* field, const char* normalField) {
+        const auto slabAssign = [&](uint32_t nodeId, const std::string& slabTarget, const std::string& normalTarget) {
             std::string code;
-            code += std::string("    result.inputs.") + field + ".diffuseRoughness = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+            code += "    " + slabTarget + ".diffuseRoughness = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
                 value(nodeId, "DiffuseAlbedo") + ".rgb)), saturate(" + value(nodeId, "Roughness") + ".x));\n";
-            code += std::string("    result.inputs.") + field + ".f0Anisotropy = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+            code += "    " + slabTarget + ".f0Anisotropy = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
                 value(nodeId, "F0") + ".rgb)), clamp(" + value(nodeId, "Anisotropy") + ".x, -1.0, 1.0));\n";
-            code += std::string("    result.inputs.") + field + ".f90FuzzWeight = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+            code += "    " + slabTarget + ".f90FuzzWeight = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
                 value(nodeId, "F90") + ".rgb)), saturate(" + value(nodeId, "FuzzWeight") + ".x));\n";
-            code += std::string("    result.inputs.") + field + ".opticalDepthFuzzRoughness = float4(clamp(" +
+            code += "    " + slabTarget + ".opticalDepthFuzzRoughness = float4(clamp(" +
                 value(nodeId, "OpticalDepth") + ".rgb, 0.0, 1e6), saturate(" + value(nodeId, "FuzzRoughness") + ".x));\n";
-            code += std::string("    result.inputs.") + field + ".fuzzColor = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+            code += "    " + slabTarget + ".fuzzColor = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
                 value(nodeId, "FuzzColor") + ".rgb)), 0.0);\n";
             const std::string normalKey = "closure" + std::to_string(nodeId) + "NormalTS";
             if (const auto found = ir.outputs().find(normalKey); found != ir.outputs().end()) {
-                code += std::string("    result.inputs.") + normalField + " = float4(materialValueNormalize(v" +
+                code += "    " + normalTarget + " = float4(materialValueNormalize(v" +
                     std::to_string(found->second) + ").xyz, 1.0);\n";
             } else {
-                code += std::string("    result.inputs.") + normalField + " = float4(0.0, 0.0, 1.0, 0.0);\n";
+                code += "    " + normalTarget + " = float4(0.0, 0.0, 1.0, 0.0);\n";
             }
             return code;
         };
-        const uint32_t firstId = closure.op == MaterialClosureOp::Slab ? root : closure.operands[0];
-        statements += slab(firstId, "first", "firstNormalTS");
-        if (closure.op != MaterialClosureOp::Slab) {
-            statements += slab(closure.operands[1], "second", "secondNormalTS");
-        } else {
+        std::vector<bool> emittedBranch(nodes.size(), false);
+        std::function<std::string(uint32_t)> emitBranch = [&](uint32_t nodeId) -> std::string {
+            const std::string var = "cb" + std::to_string(nodeId);
+            if (emittedBranch[nodeId]) { return var; }
+            emittedBranch[nodeId] = true;
+            const auto& cnode = nodes[nodeId];
+            if (cnode.op == MaterialClosureOp::Slab) {
+                statements += "    Metallic.Material.SlabBranchState " + var + " = (Metallic.Material.SlabBranchState)0;\n";
+                statements += slabAssign(nodeId, var + ".slab", var + ".normalTS");
+            } else {
+                const auto left = emitBranch(cnode.operands[0]);
+                const auto right = emitBranch(cnode.operands[1]);
+                if (cnode.op == MaterialClosureOp::Mix) {
+                    statements += "    Metallic.Material.SlabBranchState " + var + " = Metallic.Material.slabReduceMix(" +
+                        left + ", " + right + ", saturate(" + value(nodeId, "Weight") + ".x));\n";
+                } else {
+                    statements += "    Metallic.Material.SlabBranchState " + var + " = Metallic.Material.slabReduceLayer(" +
+                        left + ", " + right + ");\n";
+                }
+            }
+            return var;
+        };
+        if (closure.op == MaterialClosureOp::Slab) {
+            statements += slabAssign(root, "result.inputs.first", "result.inputs.firstNormalTS");
             statements += "    result.inputs.secondNormalTS = float4(0.0, 0.0, 1.0, 0.0);\n";
+        } else {
+            const uint32_t leftId = closure.operands[0];
+            const uint32_t rightId = closure.operands[1];
+            if (nodes[leftId].op == MaterialClosureOp::Slab) {
+                statements += slabAssign(leftId, "result.inputs.first", "result.inputs.firstNormalTS");
+            } else {
+                const auto leftVar = emitBranch(leftId);
+                statements += "    result.inputs.first = " + leftVar + ".slab;\n";
+                statements += "    result.inputs.firstNormalTS = " + leftVar + ".normalTS;\n";
+            }
+            if (nodes[rightId].op == MaterialClosureOp::Slab) {
+                statements += slabAssign(rightId, "result.inputs.second", "result.inputs.secondNormalTS");
+            } else {
+                const auto rightVar = emitBranch(rightId);
+                statements += "    result.inputs.second = " + rightVar + ".slab;\n";
+                statements += "    result.inputs.secondNormalTS = " + rightVar + ".normalTS;\n";
+            }
         }
         statements += "    result.inputs.control = float4(" + std::to_string(static_cast<uint32_t>(closure.op)) + "," +
             (closure.op == MaterialClosureOp::Mix ? "saturate(" + value(root, "Weight") + ".x)" : "0") + "," +
@@ -161,6 +217,61 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
     return "OpenPBRMaterialParameters materialValue" + std::to_string(id) +
         "(MaterialValueInstance instance, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
         "    OpenPBRMaterialParameters result = material;\n" + statements + "    return result;\n}\n";
+}
+
+uint64_t fnv1a64(std::string_view text)
+{
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char c : text) { hash = (hash ^ c) * 1099511628211ull; }
+    return hash;
+}
+
+std::string dispatchPreamble(bool usesTextures)
+{
+    std::string text = "#language slang 2026\nimplementing SceneSurface;\n// Material Value IR; generated Surface slice, shared 336-byte instance ABI.\n"
+        "import SlabClosure;\n"
+        "import OpenPBRMaterialParameters;\n"
+        "import Core;\nimport Material;\nimport WorkingColor;\n"
+        "namespace Metallic.SceneSurface\n{\nusing Metallic;\nusing Metallic.Material;\n"
+        "public struct SlabMaterialEvaluation { public Metallic.Material.SlabMaterialInputs inputs; public float3 emission; };\n"
+        "public struct MaterialValueTextureContext { public float normalizedRayLod; public uint textureCount; };\n"
+        "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; };\n"
+        "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); return v; }\n"
+        "public struct MaterialValueInstance { public uint programId; public uint coverageOffset; public uint coverageCount; public uint coverageFlags; public float4 parameters[16]; public uint customTextureIndices[8]; public uint customTextureFlags[8]; };\n"
+        "float4 materialValueNormalize(float4 v) { return float4(dot(v.xyz,v.xyz)>1e-20?normalize(v.xyz):float3(0,0,1),0); }\n"
+        "float4 materialValueSafeDiv(float4 a, float4 b) { float4 d = float4(abs(b.x)>1e-6?b.x:(b.x<0?-1e-6:1e-6),abs(b.y)>1e-6?b.y:(b.y<0?-1e-6:1e-6),abs(b.z)>1e-6?b.z:(b.z<0?-1e-6:1e-6),abs(b.w)>1e-6?b.w:(b.w<0?-1e-6:1e-6)); return a/d; }\n"
+        "float4 materialValueSmoothstep(float4 e0, float4 e1, float4 x) { float4 s = e1 - e0; float4 t = saturate(float4(abs(s.x)>1e-6?(x.x-e0.x)/s.x:(x.x>=e0.x?1.0:0.0),abs(s.y)>1e-6?(x.y-e0.y)/s.y:(x.y>=e0.y?1.0:0.0),abs(s.z)>1e-6?(x.z-e0.z)/s.z:(x.z>=e0.z?1.0:0.0),abs(s.w)>1e-6?(x.w-e0.w)/s.w:(x.w>=e0.w?1.0:0.0))); return t*t*(3.0-2.0*t); }\n"
+        "float materialValueHash2D(int2 p) { uint h = uint(p.x)*374761393u + uint(p.y)*668265263u; h = (h^(h>>13u))*1274126177u; h ^= (h>>16u); return float(h&0x00ffffffu)*(1.0/16777216.0); }\n"
+        "float4 materialValueNoise2D(float4 uv, float4 sc) { float2 p = uv.xy*sc.xy; float2 i = floor(p); float2 f = p - i; float2 u = f*f*(3.0-2.0*f); int2 c = int2(i); return float4(lerp(lerp(materialValueHash2D(c),materialValueHash2D(c+int2(1,0)),u.x),lerp(materialValueHash2D(c+int2(0,1)),materialValueHash2D(c+int2(1,1)),u.x),u.y)); }\n";
+    if (usesTextures) {
+        text += "internal float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv, uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor);\n";
+    }
+    return text;
+}
+
+std::string emitStandaloneProgramDispatch(const MaterialValueIR& ir, const MaterialValueManifest& manifest)
+{
+    MaterialValueManifest canonicalManifest{};
+    std::string text = dispatchPreamble(ir.usage().textureMask != 0);
+    text += emitProgram(ir, 1u, canonicalManifest);
+    if (ir.closure()) {
+        const char* familyLiteral = manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure ? "1u" : "2u";
+        text += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface) { return material; }\n"
+            "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { return material; }\n"
+            "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u) { return " + std::string(familyLiteral) + "; }\n"
+            "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u)\n{\n"
+            "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
+            "    return materialSlab1(instance, position, geometryNormal, uv, material, textureContext);\n}\n";
+    } else {
+        text += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
+            "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
+            "    return materialValue1(instance, position, geometryNormal, uv, material, textureContext, surface);\n}\n"
+            "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs(); return evaluateMaterialValue(materialIndex,position,geometryNormal,uv,material,textureContext,surface); }\n"
+            "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u) { return 0u; }\n"
+            "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u) { return (SlabMaterialEvaluation)0; }\n";
+    }
+    text += "} // namespace Metallic.SceneSurface\n";
+    return text;
 }
 } // namespace
 
@@ -210,24 +321,24 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
             require(coveragePrograms.size() <= kMaxMaterialValuePrograms, "Scene exceeds 64 Coverage programs");
             sources.push_back(source);
         }
-        result->source_ = "#language slang 2026\nimplementing SceneSurface;\n// Material Value IR; generated Surface slice, shared 336-byte instance ABI.\n"
-            "import SlabClosure;\n"
-            "import OpenPBRMaterialParameters;\n"
-            "import Core;\nimport Material;\nimport WorkingColor;\n"
-            "namespace Metallic.SceneSurface\n{\nusing Metallic;\nusing Metallic.Material;\n"
-            "public struct SlabMaterialEvaluation { public Metallic.Material.SlabMaterialInputs inputs; public float3 emission; };\n"
-            "public struct MaterialValueTextureContext { public float normalizedRayLod; public uint textureCount; };\n"
-            "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; };\n"
-            "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); return v; }\n"
-            "public struct MaterialValueInstance { public uint programId; public uint coverageOffset; public uint coverageCount; public uint coverageFlags; public float4 parameters[16]; public uint customTextureIndices[8]; public uint customTextureFlags[8]; };\n"
-            "float4 materialValueNormalize(float4 v) { return float4(dot(v.xyz,v.xyz)>1e-20?normalize(v.xyz):float3(0,0,1),0); }\n";
         const bool usesTextures = std::any_of(surfaceIR.begin(), surfaceIR.end(), [](const auto& item) { return item.second.usage().textureMask != 0; });
-        if (usesTextures) { result->source_ += "internal float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv, uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor);\n"; }
+        result->source_ = dispatchPreamble(usesTextures);
+        std::string openPBRValueHashInput;
         for (auto& [source, id] : programs) {
             id = ++result->programCount_;
             result->manifests_.emplace_back();
-            result->source_ += emitProgram(surfaceIR.at(source), id, result->manifests_.back());
+            const auto& ir = surfaceIR.at(source);
+            const std::string emitted = emitProgram(ir, id, result->manifests_.back());
+            result->source_ += emitted;
+            std::string standalone = emitStandaloneProgramDispatch(ir, result->manifests_.back());
+            result->manifests_.back().programKey = fnv1a64(standalone);
+            result->programSources_.push_back(std::move(standalone));
+            if (!ir.closure()) {
+                ++result->openPBRValueProgramCount_;
+                openPBRValueHashInput += std::to_string(id) + ":" + std::to_string(result->manifests_.back().programKey) + ";";
+            }
         }
+        result->openPBRValueKey_ = result->openPBRValueProgramCount_ == 0 ? 0ull : fnv1a64(openPBRValueHashInput);
         result->source_ += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
             "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
             "    switch (instance.programId) {\n";
@@ -336,6 +447,35 @@ bool MaterialValueProgramSet::writeInclude(const std::filesystem::path& root,
             file.write(source_.data(), static_cast<std::streamsize>(source_.size()));
             file.close();
             require(bool(file), "Cannot write generated program include");
+        }
+        return true;
+    } catch (const std::exception& error) {
+        diagnostics = error.what();
+        return false;
+    }
+}
+
+bool MaterialValueProgramSet::writeProgramInclude(const std::filesystem::path& root, uint32_t programId,
+    std::filesystem::path& directory, std::string& diagnostics) const
+{
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
+    try {
+        require(programId >= 1u && programId <= manifests_.size(), "Invalid material program ID");
+        const auto& manifest = manifests_[programId - 1];
+        const auto& standalone = programSources_[programId - 1];
+        directory = root / ("prog_" + std::to_string(manifest.programKey));
+        std::filesystem::create_directories(directory);
+        const auto path = directory / "MaterialValueDispatch.slang";
+        if (std::filesystem::exists(path)) {
+            std::ifstream file(path, std::ios::binary);
+            const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            require(existing == standalone, "Generated per-program cache collision or corruption");
+        } else {
+            std::ofstream file(path, std::ios::binary);
+            file.write(standalone.data(), static_cast<std::streamsize>(standalone.size()));
+            file.close();
+            require(bool(file), "Cannot write generated per-program include");
         }
         return true;
     } catch (const std::exception& error) {

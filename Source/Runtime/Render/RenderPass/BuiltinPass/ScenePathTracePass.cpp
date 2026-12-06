@@ -1077,8 +1077,16 @@ public:
         sceneResources_ = *context.preparedScene->snapshot->pathTraceResources;
         if (!validateMaterialTarget(log)) { return makeError(Error::Unsupported); }
         const auto valuePrograms = sceneResources_.materialBinding()->values();
+        const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
+        const bool programBinning = classified && boolProperty(properties(), "programBinning", true);
+        const bool baseUsesCustomMaterials = programBinning
+            ? (valuePrograms->openPBRValueProgramCount() > 0)
+            : hasValuePrograms();
+        const uint64_t baseValueKey = programBinning
+            ? valuePrograms->openPBRValueKey()
+            : (hasValuePrograms() ? valuePrograms->key() : 0ull);
         std::filesystem::path valueDirectory;
-        if (hasValuePrograms() && !valuePrograms->writeInclude(
+        if (baseUsesCustomMaterials && !valuePrograms->writeInclude(
                 PROJECT_SOURCE_DIR "/.cache/materials", valueDirectory, log)) {
             return makeError(Error::Failure);
         }
@@ -1135,7 +1143,8 @@ public:
         }
         const std::string shaderKey = std::string(moduleName) + "." + entryPointName +
             "|pathDiagnostics=" + (pathDiagnosticsEnabled() ? properties().at("diagnosticPixels").dump() : "off") +
-            "|valuePrograms=" + std::to_string(hasValuePrograms() ? valuePrograms->key() : 0) +
+            "|valuePrograms=" + std::to_string(baseValueKey) +
+            "|programBinning=" + (programBinning ? "1" : "0") +
             "|coveragePrograms=" + std::to_string(materialCoverageShaderKey(valuePrograms.get())) +
             "|textureCount=" + std::to_string(sceneResources_.materialTextureCount()) +
             "|cache=" + std::to_string(cacheMode_) +
@@ -1175,11 +1184,10 @@ public:
             sharcResourcesRevision_ = 0;
         }
 
-        const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
         // Skip optional fast-path specialization variants during interactive shader
         // hot-reload: execute() falls back cleanly to classifiedPrograms_ with
         // identical shading while cutting VisibilityBufferDeferred reload work nearly in half.
-        const bool compileFastPath = classified && !hasValuePrograms() && !pathDiagnosticsEnabled() && !context.shaderReload;
+        const bool compileFastPath = classified && !baseUsesCustomMaterials && !pathDiagnosticsEnabled() && !context.shaderReload;
         const bool compileTerrainFastPath = compileFastPath;
         if (context.shaderReload) {
             for (auto& program : fastPathClassifiedPrograms_) { program.clear(); }
@@ -1191,11 +1199,13 @@ public:
             log += "Deferred material classification requires native wave32; disable materialBinning on this device\n";
             return makeError(Error::Unsupported);
         }
-        const bool closureProgramsReady = !classified || std::all_of(valuePrograms->manifests().begin(), valuePrograms->manifests().end(),
-            [&](const MaterialValueManifest& manifest) {
-                return manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure ||
-                    (manifest.programId < closurePrograms_.size() && closurePrograms_[manifest.programId].valid());
-            });
+        const bool closureProgramsReady = !classified ||
+            (compiledClosureValueKey_ == valuePrograms->key() &&
+                std::all_of(valuePrograms->manifests().begin(), valuePrograms->manifests().end(),
+                    [&](const MaterialValueManifest& manifest) {
+                        return manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure ||
+                            (manifest.programId < closurePrograms_.size() && closurePrograms_[manifest.programId].valid());
+                    }));
         const size_t wavefrontCacheSlot = cacheMode_ == kScenePathTraceCacheModeSharc ? 1u : 0u;
         const bool wavefrontReady = !wavefrontPathTrace ||
             (wavefrontPrimaryProgram_.valid() && wavefrontIntersectProgram_.valid() &&
@@ -1224,7 +1234,7 @@ public:
         }
 
         SceneShaderOptions shaderOptions{
-            .customMaterials = hasValuePrograms(),
+            .customMaterials = baseUsesCustomMaterials,
             .hasRTXCR = METALLIC_HAS_RTXCR != 0,
             .deferredFloat16 = boolProperty(properties(), "halfPrecision", true),
             .deferredStochasticFiltering = visibilityDeferred_ && boolProperty(properties(), "stochasticTextureFiltering", false),
@@ -1467,6 +1477,7 @@ public:
                 rayProgram_, rayEncoder_, log);
             if (!result) { return result; }
             compiledShaderKey_ = shaderKey;
+        compiledClosureValueKey_ = valuePrograms->key();
             compiledSingleSampleGuides_ = singleSampleGuides;
             compiledInlineComputeRoot_ = false;
             compiledTrustedSceneParameters_ = false;
@@ -1488,9 +1499,30 @@ public:
             return bindings;
         }();
 
-        if (classified && closurePrograms_.empty()) {
+        uint32_t closureCacheHits = 0;
+        uint32_t closureCacheMisses = 0;
+        if (classified && (closurePrograms_.empty() || compiledClosureValueKey_ != valuePrograms->key())) {
+            if (!closurePrograms_.empty()) {
+                const ComputeKernel* oldBegin = closurePrograms_.data();
+                const ComputeKernel* oldEnd = oldBegin + closurePrograms_.size();
+                std::erase_if(materialExecutableKeys_, [&](const auto& entry) {
+                    return entry.first >= oldBegin && entry.first < oldEnd;
+                });
+            }
+            materialProgramBinGeneration_ = 0;
             // Resize once before retaining element addresses in executable keys.
-            closurePrograms_.resize(valuePrograms->programCount() + 1);
+            closurePrograms_.assign(valuePrograms->programCount() + 1, ComputeKernel{});
+            if (programBinning) {
+                for (const auto& manifest : valuePrograms->manifests()) {
+                    if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
+                    if (const auto cached = closureProgramCache_.find(manifest.programKey);
+                        cached != closureProgramCache_.end() && cached->second.kernel.valid()) {
+                        closurePrograms_[manifest.programId] = cached->second.kernel;
+                        materialExecutableKeys_.push_back({&closurePrograms_[manifest.programId], cached->second.artifact->programKey});
+                        ++closureCacheHits;
+                    }
+                }
+            }
         }
 
         struct PendingPermutationJob {
@@ -1501,6 +1533,8 @@ public:
             MaterialProgramId definition = MaterialProgramId::OpenPBRComposite;
             std::string overrideModule;
             std::string overrideEntry;
+            std::string overrideMaterialInclude;
+            uint64_t closureProgramKey = 0;
             bool standaloneDeferredStage = false;
             bool isBaseJob = false;
             std::optional<OpenPBRWavefrontStage> wavefrontStage;
@@ -1601,14 +1635,28 @@ public:
                 if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
                 auto& program = closurePrograms_[manifest.programId];
                 if (program.valid()) { continue; }
-                pendingJobs.push_back(PendingPermutationJob{
+                ++closureCacheMisses;
+                PendingPermutationJob closureJob{
                     .permutation = PathTracePermutation::Base,
-                    .extraDefines = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", std::to_string(manifest.programId)}},
+                    .extraDefines = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", programBinning ? "1" : std::to_string(manifest.programId)}},
                     .bindings = &baseBindings,
                     .target = &program,
                     .definition = manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure
                         ? MaterialProgramId::SingleSlab : MaterialProgramId::DualSlab,
-                });
+                };
+                if (programBinning) {
+                    std::filesystem::path programDir;
+                    if (!valuePrograms->writeProgramInclude(PROJECT_SOURCE_DIR "/.cache/materials", manifest.programId, programDir, log)) {
+                        return makeError(Error::Failure);
+                    }
+                    closureJob.overrideMaterialInclude = programDir.string();
+                    closureJob.closureProgramKey = manifest.programKey;
+                }
+                pendingJobs.push_back(std::move(closureJob));
+            }
+            if (programBinning && (closureCacheHits > 0 || closureCacheMisses > 0)) {
+                spdlog::info("[MaterialClosureCache] hits={} misses={} cached={}",
+                    closureCacheHits, closureCacheMisses, closureProgramCache_.size());
             }
         }
         const std::vector<ComputeResourceBindingDesc> sharcBindings = [cacheBindings]() {
@@ -1736,11 +1784,16 @@ public:
                         request.defines.emplace_back(define.name, define.value);
                     }
                 } else {
+                    SceneShaderOptions jobShaderOptions = shaderOptions;
+                    if (!job.overrideMaterialInclude.empty()) {
+                        jobShaderOptions.customMaterials = true;
+                        jobShaderOptions.materialInclude = job.overrideMaterialInclude;
+                    }
                     const bool useSplitRequest = splitPrimaryGuides && job.permutation != PathTracePermutation::SharcUpdate;
                     request = useSplitRequest
-                        ? makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, false)
-                        : makeSceneShaderRequest(shaderProgram, shaderOptions, defines);
-                    specializationConstants = sceneShaderSpecializationConstants(shaderProgram, shaderOptions, defines);
+                        ? makeOpenPBRPrimarySplitShaderRequest(jobShaderOptions, defines, false)
+                        : makeSceneShaderRequest(shaderProgram, jobShaderOptions, defines);
+                    specializationConstants = sceneShaderSpecializationConstants(shaderProgram, jobShaderOptions, defines);
                 }
                 const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
                 applyPathTraceShaderPolicy(request, sourcePolicy);
@@ -1814,6 +1867,9 @@ public:
                     return job.result;
                 }
                 const auto programKey = job.artifact->programKey;
+                if (job.closureProgramKey != 0) {
+                    closureProgramCache_[job.closureProgramKey] = {*job.target, job.artifact};
+                }
                 materialExecutableKeys_.push_back({job.target, programKey});
                 materialArtifacts_.push_back(std::move(job.artifact));
                 if (job.isBaseJob && aliasClassifiedTransmissionFromBase) {
@@ -1912,6 +1968,7 @@ public:
         }
 
         compiledShaderKey_ = shaderKey;
+        compiledClosureValueKey_ = valuePrograms->key();
         compiledSingleSampleGuides_ = singleSampleGuides;
         compiledInlineComputeRoot_ = inlineComputeRoot;
         compiledTrustedSceneParameters_ = trustedSceneParameters;
@@ -4307,6 +4364,8 @@ private:
         compiledBaseBindings_.clear();
         lastDeferredFastPathMode_ = 0u;
         closurePrograms_.clear();
+        closureProgramCache_.clear();
+        compiledClosureValueKey_ = 0;
         for (ComputeKernel& program : programs_) {
             program.clear();
         }
@@ -5178,7 +5237,13 @@ private:
     SceneShaderOptions compiledShaderOptions_;
     std::vector<ComputeResourceBindingDesc> compiledBaseBindings_;
     uint32_t lastDeferredFastPathMode_ = 0u;
+    struct CachedClosureProgram {
+        ComputeKernel kernel;
+        std::shared_ptr<const MaterialExecutableArtifact> artifact;
+    };
     std::vector<ComputeKernel> closurePrograms_;
+    std::unordered_map<uint64_t, CachedClosureProgram> closureProgramCache_;
+    uint64_t compiledClosureValueKey_ = 0;
     bool compiledMaterialBinning_ = true;
     bool compiledProgramBinning_ = true;
     bool compiledSingleSampleGuides_ = false;
