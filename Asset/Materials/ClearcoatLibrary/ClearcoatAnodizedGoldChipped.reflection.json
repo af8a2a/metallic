@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 3,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 2,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Anodized Copper-Gold F0",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Exposed Aluminum F0",
+      "slot": 1,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Coat Peel Amount",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 0.25,
+      "min": 0.005,
+      "name": "Lacquer Roughness",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 20.0,
+      "min": 2.0,
+      "name": "Peel Pattern Scale",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": true,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 10438867005918911469,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 32
+}

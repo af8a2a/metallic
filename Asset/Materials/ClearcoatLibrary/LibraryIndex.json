@@ -1,0 +1,502 @@
+{
+  "library": "Metallic Clearcoat & Lacquer LookDev Library (8 Clearcoat Archetypes)",
+  "count": 8,
+  "materials": [
+    {
+      "name": "ClearcoatCandyRedFlake",
+      "description": "Automotive / Candy Red Metallic Flake + Orange Peel (ref: pbr-car-paint.glsl)",
+      "material": "asset://ClearcoatCandyRedFlake.material",
+      "definition": "asset://ClearcoatCandyRedFlake.materialdef",
+      "graph": "ClearcoatCandyRedFlake.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Metallic Flake F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Coat Optical Depth",
+            "slot": 1,
+            "type": "vector"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Coat Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.6,
+            "min": 0.06,
+            "name": "Flake Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.15,
+            "min": 0.0,
+            "name": "Orange Peel Strength",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 18388422417196347019,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 37
+      }
+    },
+    {
+      "name": "ClearcoatEmeraldPearl",
+      "description": "Automotive / Iridescent Emerald-Gold Pearl Clearcoat (ref: pbr-car-paint.glsl)",
+      "material": "asset://ClearcoatEmeraldPearl.material",
+      "definition": "asset://ClearcoatEmeraldPearl.materialdef",
+      "graph": "ClearcoatEmeraldPearl.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Emerald Base F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Gold Pearl Flop F90",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Emerald Coat Depth",
+            "slot": 2,
+            "type": "vector"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Coat Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.6,
+            "min": 0.08,
+            "name": "Pearl Roughness",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 1762700322056286675,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 22
+      }
+    },
+    {
+      "name": "ClearcoatMidnightSapphireSwirl",
+      "description": "Automotive / Midnight Sapphire + Swirl-Scratched Coat (ref: pbr-coated.glsl)",
+      "material": "asset://ClearcoatMidnightSapphireSwirl.material",
+      "definition": "asset://ClearcoatMidnightSapphireSwirl.materialdef",
+      "graph": "ClearcoatMidnightSapphireSwirl.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Sapphire Metallic F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Clean Coat Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.65,
+            "min": 0.05,
+            "name": "Swirl Scratch Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Swirl Density",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.6,
+            "min": 0.08,
+            "name": "Base Metallic Roughness",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 13486308226468710930,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 37
+      }
+    },
+    {
+      "name": "ClearcoatMatteSatinStealth",
+      "description": "Automotive / Frosted Satin Titanium Stealth Coat (ref: pbr-coated.glsl)",
+      "material": "asset://ClearcoatMatteSatinStealth.material",
+      "definition": "asset://ClearcoatMatteSatinStealth.materialdef",
+      "graph": "ClearcoatMatteSatinStealth.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Gunmetal Titanium F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.55,
+            "min": 0.08,
+            "name": "Satin Coat Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.7,
+            "min": 0.1,
+            "name": "Metallic Base Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.9,
+            "min": -0.9,
+            "name": "Base Brushing Anisotropy",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.25,
+            "min": 0.0,
+            "name": "Micro-Frost Normal",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 1483400362119199524,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 29
+      }
+    },
+    {
+      "name": "ClearcoatCarbonTwillGloss",
+      "description": "Composite / Glass Epoxy over 2x2 Twill Carbon Fiber (Dual Normal Basis)",
+      "material": "asset://ClearcoatCarbonTwillGloss.material",
+      "definition": "asset://ClearcoatCarbonTwillGloss.materialdef",
+      "graph": "ClearcoatCarbonTwillGloss.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Carbon Fiber F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 320.0,
+            "min": 40.0,
+            "name": "Twill Weave Scale",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Epoxy Coat Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.55,
+            "min": 0.06,
+            "name": "Fiber Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.96,
+            "min": 0.0,
+            "name": "Fiber Anisotropy",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 18087292488474252203,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 42
+      }
+    },
+    {
+      "name": "ClearcoatPianoWoodBurl",
+      "description": "Trim / High-IOR Amber Piano Lacquer over Walnut Burl (IOR 1.65)",
+      "material": "asset://ClearcoatPianoWoodBurl.material",
+      "definition": "asset://ClearcoatPianoWoodBurl.materialdef",
+      "graph": "ClearcoatPianoWoodBurl.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Burl Light Wood",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Burl Dark Grain",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Amber Lacquer Depth",
+            "slot": 2,
+            "type": "vector"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Lacquer Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 40.0,
+            "min": 4.0,
+            "name": "Burl Swirl Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 11226794616503010857,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 36
+      }
+    },
+    {
+      "name": "ClearcoatCeramicCeladonGlaze",
+      "description": "Ceramic / High-IOR Jade Celadon Crackle Porcelain Glaze (IOR 1.72)",
+      "material": "asset://ClearcoatCeramicCeladonGlaze.material",
+      "definition": "asset://ClearcoatCeramicCeladonGlaze.materialdef",
+      "graph": "ClearcoatCeramicCeladonGlaze.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Porcelain Body Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Jade Glaze Depth",
+            "slot": 1,
+            "type": "vector"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Glaze Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 32.0,
+            "min": 4.0,
+            "name": "Crackle Craze Scale",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.3,
+            "min": 0.0,
+            "name": "Glaze Ripple Strength",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 6526389990942871006,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 38
+      }
+    },
+    {
+      "name": "ClearcoatAnodizedGoldChipped",
+      "description": "3-Slab / Clearcoated Anodized Copper-Gold vs Exposed Aluminum",
+      "material": "asset://ClearcoatAnodizedGoldChipped.material",
+      "definition": "asset://ClearcoatAnodizedGoldChipped.materialdef",
+      "graph": "ClearcoatAnodizedGoldChipped.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 3,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 2,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Anodized Copper-Gold F0",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Exposed Aluminum F0",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Coat Peel Amount",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.25,
+            "min": 0.005,
+            "name": "Lacquer Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 20.0,
+            "min": 2.0,
+            "name": "Peel Pattern Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": true,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 10438867005918911469,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 32
+      }
+    }
+  ]
+}

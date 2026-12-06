@@ -542,6 +542,23 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class LookDevClearcoatLibrarySample final : public RenderSample {
+public:
+    std::string_view id() const override { return "lookdev-clearcoat-library"; }
+    std::string_view name() const override { return "LookDev / Clearcoat & Lacquer Showcase (8 Coats)"; }
+    std::string_view category() const override { return "LookDev"; }
+    std::string_view description() const override
+    {
+        return "Eight automotive and luxury clearcoat materials on sculpted Speedforms showcasing DualSlab Layer, "
+            "Beer-Lambert optical-depth tinting, dual independent normal bases (orange-peel/swirl/frost coat over "
+            "metallic flake/carbon twill/walnut burl/celadon glaze), high-IOR lacquer, and 3-Slab chipped anodized coat.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/ClearcoatShowcase/ClearcoatShowcase.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/lookdev_vbuffer.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"Reference", "VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 class LookDevABeautifulGameSample final : public RenderSample {
 public:
     std::string_view id() const override { return "lookdev-abeautiful-game"; }
@@ -1688,6 +1705,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const LookDevVisibilityBufferSample lookDevVisibilityBuffer;
     static const LookDevSubstanceLibrarySample lookDevSubstanceLibrary;
     static const LookDevClothLibrarySample lookDevClothLibrary;
+    static const LookDevClearcoatLibrarySample lookDevClearcoatLibrary;
     static const LookDevABeautifulGameSample lookDevABeautifulGame;
     static const PhysicalAtmosphereLookDevSample physicalAtmosphereLookDev;
     static const DynamicWorldLookDevSample dynamicWorldLookDev;
@@ -1729,6 +1747,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &lookDevVisibilityBuffer,
         &lookDevSubstanceLibrary,
         &lookDevClothLibrary,
+        &lookDevClearcoatLibrary,
         &lookDevABeautifulGame,
         &physicalAtmosphereLookDev,
         &dynamicWorldLookDev,

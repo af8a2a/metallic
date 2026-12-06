@@ -1,0 +1,658 @@
+{
+    "defaults": {
+        "featurePolicies": {
+            "metalness": "Auto",
+            "transmission": "Auto"
+        },
+        "features": {
+            "alphaMode": "opaque",
+            "doubleSided": false,
+            "unlit": false
+        },
+        "parameters": {
+            "alphaCutoff": 0.5,
+            "attenuationColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "attenuationDistance": 0.0,
+            "baseColor": [
+                1,
+                1,
+                1
+            ],
+            "diffuseTransmission": 0.0,
+            "diffuseTransmissionColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "displacementCenter": 0.5,
+            "displacementMagnitude": 0.0,
+            "emission": [
+                0.0,
+                0.0,
+                0.0
+            ],
+            "ior": 1.5,
+            "metalness": 1.0,
+            "normalScale": 1.0,
+            "occlusionStrength": 1.0,
+            "opacity": 1.0,
+            "roughness": 1.0,
+            "specularColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "specularWeight": 1.0,
+            "thickness": 0.0,
+            "transmission": 0.0
+        },
+        "resources": {
+            "baseColorTexture": null,
+            "customTexture0": null,
+            "customTexture1": null,
+            "customTexture2": null,
+            "customTexture3": null,
+            "customTexture4": null,
+            "customTexture5": null,
+            "customTexture6": null,
+            "customTexture7": null,
+            "diffuseTransmissionColorTexture": null,
+            "diffuseTransmissionTexture": null,
+            "displacementTexture": null,
+            "emissiveTexture": null,
+            "metallicRoughnessTexture": null,
+            "normalTexture": null,
+            "occlusionTexture": null,
+            "specularColorTexture": null,
+            "specularTexture": null,
+            "thicknessTexture": null,
+            "transmissionTexture": null
+        },
+        "valueParameterMetadata": [
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Emerald Base F0",
+                "slot": 0,
+                "type": "color"
+            },
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Gold Pearl Flop F90",
+                "slot": 1,
+                "type": "color"
+            },
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Emerald Coat Depth",
+                "slot": 2,
+                "type": "vector"
+            },
+            {
+                "max": 0.25,
+                "min": 0.005,
+                "name": "Coat Roughness",
+                "slot": 3,
+                "type": "scalar"
+            },
+            {
+                "max": 0.6,
+                "min": 0.08,
+                "name": "Pearl Roughness",
+                "slot": 4,
+                "type": "scalar"
+            }
+        ],
+        "valueParameters": {
+            "0": [
+                0.16,
+                0.68,
+                0.38,
+                1.0
+            ],
+            "1": [
+                0.96,
+                0.86,
+                0.32,
+                1.0
+            ],
+            "2": [
+                0.32,
+                0.04,
+                0.14,
+                0.0
+            ],
+            "3": [
+                0.018,
+                0.018,
+                0.018,
+                0.018
+            ],
+            "4": [
+                0.28,
+                0.28,
+                0.28,
+                0.28
+            ]
+        }
+    },
+    "definitionVersion": 1,
+    "implementation": "Slab.Surface",
+    "materialGraph": {
+        "nodes": [
+            {
+                "default": [
+                    0.16,
+                    0.68,
+                    0.38,
+                    1.0
+                ],
+                "id": 1,
+                "inputs": {},
+                "kind": "Parameter",
+                "name": "Emerald Base F0",
+                "paramType": "color",
+                "position": [
+                    20,
+                    0
+                ],
+                "slot": 0
+            },
+            {
+                "default": [
+                    0.96,
+                    0.86,
+                    0.32,
+                    1.0
+                ],
+                "id": 2,
+                "inputs": {},
+                "kind": "Parameter",
+                "name": "Gold Pearl Flop F90",
+                "paramType": "color",
+                "position": [
+                    20,
+                    100
+                ],
+                "slot": 1
+            },
+            {
+                "default": [
+                    0.32,
+                    0.04,
+                    0.14,
+                    0.0
+                ],
+                "id": 3,
+                "inputs": {},
+                "kind": "Parameter",
+                "name": "Emerald Coat Depth",
+                "paramType": "vector",
+                "position": [
+                    20,
+                    200
+                ],
+                "slot": 2
+            },
+            {
+                "default": [
+                    0.018,
+                    0.018,
+                    0.018,
+                    0.018
+                ],
+                "id": 4,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 0.25,
+                "min": 0.005,
+                "name": "Coat Roughness",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    300
+                ],
+                "slot": 3
+            },
+            {
+                "default": [
+                    0.28,
+                    0.28,
+                    0.28,
+                    0.28
+                ],
+                "id": 5,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 0.6,
+                "min": 0.08,
+                "name": "Pearl Roughness",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    400
+                ],
+                "slot": 4
+            },
+            {
+                "id": 6,
+                "inputs": {},
+                "kind": "UV",
+                "position": [
+                    20,
+                    520
+                ]
+            },
+            {
+                "id": 7,
+                "inputs": {
+                    "scale": 145.0,
+                    "uv": {
+                        "node": 6
+                    }
+                },
+                "kind": "Noise2D",
+                "position": [
+                    220,
+                    500
+                ]
+            },
+            {
+                "id": 8,
+                "inputs": {
+                    "scale": 159.0,
+                    "uv": {
+                        "node": 6
+                    }
+                },
+                "kind": "Noise2D",
+                "position": [
+                    220,
+                    580
+                ]
+            },
+            {
+                "id": 9,
+                "inputs": {
+                    "a": {
+                        "node": 7
+                    },
+                    "b": 0.5,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "subtract",
+                "position": [
+                    380,
+                    500
+                ]
+            },
+            {
+                "id": 10,
+                "inputs": {
+                    "a": {
+                        "node": 9
+                    },
+                    "b": 0.2,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    540,
+                    500
+                ]
+            },
+            {
+                "id": 11,
+                "inputs": {
+                    "a": {
+                        "node": 8
+                    },
+                    "b": 0.5,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "subtract",
+                "position": [
+                    380,
+                    580
+                ]
+            },
+            {
+                "id": 12,
+                "inputs": {
+                    "a": {
+                        "node": 11
+                    },
+                    "b": 0.2,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    540,
+                    580
+                ]
+            },
+            {
+                "id": 13,
+                "inputs": {
+                    "a": {
+                        "node": 10
+                    },
+                    "b": {
+                        "node": 12
+                    },
+                    "t": 1.0
+                },
+                "kind": "Math",
+                "operation": "vec3",
+                "position": [
+                    720,
+                    540
+                ]
+            },
+            {
+                "id": 14,
+                "inputs": {
+                    "anisotropy": 0.0,
+                    "diffuseAlbedo": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0
+                    ],
+                    "f0": [
+                        0.048,
+                        0.048,
+                        0.048,
+                        0.0
+                    ],
+                    "f90": [
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.0
+                    ],
+                    "fuzzColor": [
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.0
+                    ],
+                    "fuzzRoughness": 0.5,
+                    "fuzzWeight": 0.0,
+                    "opticalDepth": {
+                        "node": 3
+                    },
+                    "roughness": {
+                        "node": 4
+                    }
+                },
+                "kind": "Slab",
+                "position": [
+                    980,
+                    60
+                ]
+            },
+            {
+                "id": 15,
+                "inputs": {
+                    "anisotropy": 0.0,
+                    "diffuseAlbedo": [
+                        0.006,
+                        0.08,
+                        0.045,
+                        0.0
+                    ],
+                    "f0": {
+                        "node": 1
+                    },
+                    "f90": {
+                        "node": 2
+                    },
+                    "fuzzColor": [
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.0
+                    ],
+                    "fuzzRoughness": 0.5,
+                    "fuzzWeight": 0.0,
+                    "normalTS": {
+                        "node": 13
+                    },
+                    "opticalDepth": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0
+                    ],
+                    "roughness": {
+                        "node": 5
+                    }
+                },
+                "kind": "Slab",
+                "position": [
+                    980,
+                    340
+                ]
+            },
+            {
+                "id": 16,
+                "inputs": {
+                    "a": {
+                        "node": 14
+                    },
+                    "b": {
+                        "node": 15
+                    }
+                },
+                "kind": "Layer",
+                "position": [
+                    1260,
+                    180
+                ]
+            },
+            {
+                "id": 17,
+                "inputs": {
+                    "coverage": 1.0,
+                    "emissive": 0.0,
+                    "surface": {
+                        "node": 16
+                    }
+                },
+                "kind": "Output",
+                "position": [
+                    1520,
+                    180
+                ]
+            }
+        ],
+        "output": 17,
+        "type": "Metallic.MaterialGraph",
+        "version": 1
+    },
+    "surfaceProgram": {
+        "closure": {
+            "a": {
+                "anisotropy": 0.0,
+                "diffuseAlbedo": [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "f0": [
+                    0.048,
+                    0.048,
+                    0.048,
+                    0.0
+                ],
+                "f90": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.0
+                ],
+                "fuzzColor": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.0
+                ],
+                "fuzzRoughness": 0.5,
+                "fuzzWeight": 0.0,
+                "op": "slab",
+                "opticalDepth": {
+                    "ref": "n3"
+                },
+                "roughness": {
+                    "ref": "n4"
+                }
+            },
+            "b": {
+                "anisotropy": 0.0,
+                "diffuseAlbedo": [
+                    0.006,
+                    0.08,
+                    0.045,
+                    0.0
+                ],
+                "f0": {
+                    "ref": "n1"
+                },
+                "f90": {
+                    "ref": "n2"
+                },
+                "fuzzColor": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.0
+                ],
+                "fuzzRoughness": 0.5,
+                "fuzzWeight": 0.0,
+                "normalTS": {
+                    "ref": "n13"
+                },
+                "op": "slab",
+                "opticalDepth": [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "roughness": {
+                    "ref": "n5"
+                }
+            },
+            "op": "layer"
+        },
+        "nodes": {
+            "n1": {
+                "index": 0,
+                "op": "parameter"
+            },
+            "n10": {
+                "args": [
+                    {
+                        "ref": "n9"
+                    },
+                    0.2
+                ],
+                "op": "mul"
+            },
+            "n11": {
+                "args": [
+                    {
+                        "ref": "n8"
+                    },
+                    0.5
+                ],
+                "op": "sub"
+            },
+            "n12": {
+                "args": [
+                    {
+                        "ref": "n11"
+                    },
+                    0.2
+                ],
+                "op": "mul"
+            },
+            "n13": {
+                "args": [
+                    {
+                        "ref": "n10"
+                    },
+                    {
+                        "ref": "n12"
+                    },
+                    1.0
+                ],
+                "op": "vec3"
+            },
+            "n2": {
+                "index": 1,
+                "op": "parameter"
+            },
+            "n3": {
+                "index": 2,
+                "op": "parameter"
+            },
+            "n4": {
+                "index": 3,
+                "op": "parameter"
+            },
+            "n5": {
+                "index": 4,
+                "op": "parameter"
+            },
+            "n6": {
+                "op": "uv"
+            },
+            "n7": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    },
+                    145.0
+                ],
+                "op": "noise2D"
+            },
+            "n8": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    },
+                    159.0
+                ],
+                "op": "noise2D"
+            },
+            "n9": {
+                "args": [
+                    {
+                        "ref": "n7"
+                    },
+                    0.5
+                ],
+                "op": "sub"
+            }
+        },
+        "outputs": {
+            "emissive": 0.0
+        },
+        "version": 3
+    },
+    "type": "Metallic.MaterialDefinition",
+    "version": 1
+}

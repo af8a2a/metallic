@@ -1,0 +1,106 @@
+{
+    "version": 3,
+    "source": "ClearcoatShowcase.gltf",
+    "sceneIndex": 0,
+    "nodes": [],
+    "materials": [
+        {
+            "sourceId": "main",
+            "materialIndex": 0,
+            "sourceName": "ClearcoatCandyRedFlake",
+            "materialAsset": {
+                "uri": "asset://ClearcoatCandyRedFlake.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 1,
+            "sourceName": "ClearcoatEmeraldPearl",
+            "materialAsset": {
+                "uri": "asset://ClearcoatEmeraldPearl.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 2,
+            "sourceName": "ClearcoatMidnightSapphireSwirl",
+            "materialAsset": {
+                "uri": "asset://ClearcoatMidnightSapphireSwirl.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 3,
+            "sourceName": "ClearcoatMatteSatinStealth",
+            "materialAsset": {
+                "uri": "asset://ClearcoatMatteSatinStealth.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 4,
+            "sourceName": "ClearcoatCarbonTwillGloss",
+            "materialAsset": {
+                "uri": "asset://ClearcoatCarbonTwillGloss.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 5,
+            "sourceName": "ClearcoatPianoWoodBurl",
+            "materialAsset": {
+                "uri": "asset://ClearcoatPianoWoodBurl.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 6,
+            "sourceName": "ClearcoatCeramicCeladonGlaze",
+            "materialAsset": {
+                "uri": "asset://ClearcoatCeramicCeladonGlaze.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 7,
+            "sourceName": "ClearcoatAnodizedGoldChipped",
+            "materialAsset": {
+                "uri": "asset://ClearcoatAnodizedGoldChipped.material",
+                "root": "../../Materials/ClearcoatLibrary"
+            },
+            "properties": {}
+        }
+    ],
+    "world": {
+        "environment": {
+            "enabled": true,
+            "path": "../WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709",
+            "intensity": 0.924192,
+            "rotationDegrees": 260.0,
+            "visible": true
+        },
+        "lighting": {
+            "exposureEV100": 0.0,
+            "autoExposure": {
+                "enabled": false,
+                "compensation": 0.0
+            },
+            "lights": []
+        }
+    }
+}

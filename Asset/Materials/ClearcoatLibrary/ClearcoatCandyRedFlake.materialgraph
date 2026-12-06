@@ -1,0 +1,509 @@
+{
+  "type": "Metallic.MaterialGraph",
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Parameter",
+      "slot": 0,
+      "name": "Metallic Flake F0",
+      "paramType": "color",
+      "default": [
+        0.92,
+        0.22,
+        0.16,
+        1.0
+      ],
+      "position": [
+        20,
+        0
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 2,
+      "kind": "Parameter",
+      "slot": 1,
+      "name": "Coat Optical Depth",
+      "paramType": "vector",
+      "default": [
+        0.03,
+        0.34,
+        0.4,
+        0.0
+      ],
+      "position": [
+        20,
+        100
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 3,
+      "kind": "Parameter",
+      "slot": 2,
+      "name": "Coat Roughness",
+      "paramType": "scalar",
+      "min": 0.005,
+      "max": 0.25,
+      "default": [
+        0.02,
+        0.02,
+        0.02,
+        0.02
+      ],
+      "position": [
+        20,
+        200
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 4,
+      "kind": "Parameter",
+      "slot": 3,
+      "name": "Flake Roughness",
+      "paramType": "scalar",
+      "min": 0.06,
+      "max": 0.6,
+      "default": [
+        0.24,
+        0.24,
+        0.24,
+        0.24
+      ],
+      "position": [
+        20,
+        300
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 5,
+      "kind": "Parameter",
+      "slot": 4,
+      "name": "Orange Peel Strength",
+      "paramType": "scalar",
+      "min": 0.0,
+      "max": 0.15,
+      "default": [
+        0.025,
+        0.025,
+        0.025,
+        0.025
+      ],
+      "position": [
+        20,
+        400
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 6,
+      "kind": "UV",
+      "position": [
+        20,
+        520
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 7,
+      "kind": "Noise2D",
+      "position": [
+        220,
+        460
+      ],
+      "inputs": {
+        "uv": {
+          "node": 6
+        },
+        "scale": 26.0
+      }
+    },
+    {
+      "id": 8,
+      "kind": "Noise2D",
+      "position": [
+        220,
+        540
+      ],
+      "inputs": {
+        "uv": {
+          "node": 6
+        },
+        "scale": 31.0
+      }
+    },
+    {
+      "id": 9,
+      "kind": "Math",
+      "operation": "subtract",
+      "position": [
+        380,
+        460
+      ],
+      "inputs": {
+        "a": {
+          "node": 7
+        },
+        "b": 0.5,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 10,
+      "kind": "Math",
+      "operation": "multiply",
+      "position": [
+        540,
+        460
+      ],
+      "inputs": {
+        "a": {
+          "node": 9
+        },
+        "b": {
+          "node": 5
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 11,
+      "kind": "Math",
+      "operation": "subtract",
+      "position": [
+        380,
+        540
+      ],
+      "inputs": {
+        "a": {
+          "node": 8
+        },
+        "b": 0.5,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 12,
+      "kind": "Math",
+      "operation": "multiply",
+      "position": [
+        540,
+        540
+      ],
+      "inputs": {
+        "a": {
+          "node": 11
+        },
+        "b": {
+          "node": 5
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 13,
+      "kind": "Math",
+      "operation": "vec3",
+      "position": [
+        720,
+        500
+      ],
+      "inputs": {
+        "a": {
+          "node": 10
+        },
+        "b": {
+          "node": 12
+        },
+        "t": 1.0
+      }
+    },
+    {
+      "id": 14,
+      "kind": "Noise2D",
+      "position": [
+        220,
+        640
+      ],
+      "inputs": {
+        "uv": {
+          "node": 6
+        },
+        "scale": 160.0
+      }
+    },
+    {
+      "id": 15,
+      "kind": "Noise2D",
+      "position": [
+        220,
+        720
+      ],
+      "inputs": {
+        "uv": {
+          "node": 6
+        },
+        "scale": 173.0
+      }
+    },
+    {
+      "id": 16,
+      "kind": "Math",
+      "operation": "subtract",
+      "position": [
+        380,
+        640
+      ],
+      "inputs": {
+        "a": {
+          "node": 14
+        },
+        "b": 0.5,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 17,
+      "kind": "Math",
+      "operation": "multiply",
+      "position": [
+        540,
+        640
+      ],
+      "inputs": {
+        "a": {
+          "node": 16
+        },
+        "b": 0.24,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 18,
+      "kind": "Math",
+      "operation": "subtract",
+      "position": [
+        380,
+        720
+      ],
+      "inputs": {
+        "a": {
+          "node": 15
+        },
+        "b": 0.5,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 19,
+      "kind": "Math",
+      "operation": "multiply",
+      "position": [
+        540,
+        720
+      ],
+      "inputs": {
+        "a": {
+          "node": 18
+        },
+        "b": 0.24,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 20,
+      "kind": "Math",
+      "operation": "vec3",
+      "position": [
+        720,
+        680
+      ],
+      "inputs": {
+        "a": {
+          "node": 17
+        },
+        "b": {
+          "node": 19
+        },
+        "t": 1.0
+      }
+    },
+    {
+      "id": 21,
+      "kind": "Math",
+      "operation": "lerp",
+      "position": [
+        540,
+        220
+      ],
+      "inputs": {
+        "a": 0.84,
+        "b": 1.12,
+        "t": {
+          "node": 14
+        }
+      }
+    },
+    {
+      "id": 22,
+      "kind": "Math",
+      "operation": "multiply",
+      "position": [
+        720,
+        120
+      ],
+      "inputs": {
+        "a": {
+          "node": 1
+        },
+        "b": {
+          "node": 21
+        },
+        "t": 0.0
+      }
+    },
+    {
+      "id": 23,
+      "kind": "Math",
+      "operation": "saturate",
+      "position": [
+        880,
+        120
+      ],
+      "inputs": {
+        "a": {
+          "node": 22
+        },
+        "b": 0.0,
+        "t": 0.0
+      }
+    },
+    {
+      "id": 24,
+      "kind": "Slab",
+      "position": [
+        1060,
+        60
+      ],
+      "inputs": {
+        "diffuseAlbedo": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "f0": [
+          0.046,
+          0.046,
+          0.046,
+          0.0
+        ],
+        "f90": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "roughness": {
+          "node": 3
+        },
+        "anisotropy": 0.0,
+        "opticalDepth": {
+          "node": 2
+        },
+        "fuzzWeight": 0.0,
+        "fuzzColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "fuzzRoughness": 0.5,
+        "normalTS": {
+          "node": 13
+        }
+      }
+    },
+    {
+      "id": 25,
+      "kind": "Slab",
+      "position": [
+        1060,
+        340
+      ],
+      "inputs": {
+        "diffuseAlbedo": [
+          0.14,
+          0.005,
+          0.005,
+          0.0
+        ],
+        "f0": {
+          "node": 23
+        },
+        "f90": [
+          1.0,
+          0.45,
+          0.35,
+          0.0
+        ],
+        "roughness": {
+          "node": 4
+        },
+        "anisotropy": 0.0,
+        "opticalDepth": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "fuzzWeight": 0.0,
+        "fuzzColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "fuzzRoughness": 0.5,
+        "normalTS": {
+          "node": 20
+        }
+      }
+    },
+    {
+      "id": 26,
+      "kind": "Layer",
+      "position": [
+        1340,
+        180
+      ],
+      "inputs": {
+        "a": {
+          "node": 24
+        },
+        "b": {
+          "node": 25
+        }
+      }
+    },
+    {
+      "id": 27,
+      "kind": "Output",
+      "position": [
+        1600,
+        180
+      ],
+      "inputs": {
+        "surface": {
+          "node": 26
+        },
+        "emissive": 0.0,
+        "coverage": 1.0
+      }
+    }
+  ],
+  "output": 27
+}

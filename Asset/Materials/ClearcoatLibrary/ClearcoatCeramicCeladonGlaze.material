@@ -1,0 +1,12 @@
+{
+    "definition": "asset://ClearcoatCeramicCeladonGlaze.materialdef",
+    "definitionVersion": 1,
+    "featurePolicies": {},
+    "features": {},
+    "parameters": {},
+    "parent": null,
+    "resources": {},
+    "type": "Metallic.MaterialInstance",
+    "valueParameters": {},
+    "version": 1
+}

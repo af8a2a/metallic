@@ -1,0 +1,695 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "Metallic Tools/BuildClearcoatShowcase.py",
+    "copyright": "Metallic Procedural Automotive Speedform Geometry & ClearcoatLibrary Materials"
+  },
+  "extensionsUsed": [
+    "KHR_materials_ior"
+  ],
+  "buffers": [
+    {
+      "byteLength": 414208,
+      "uri": "ClearcoatSpeedform.bin"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 66360,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 66360,
+      "byteLength": 66360,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 132720,
+      "byteLength": 88480,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 221200,
+      "byteLength": 44240,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 265440,
+      "byteLength": 130176,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 395616,
+      "byteLength": 4380,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 399996,
+      "byteLength": 4380,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 404376,
+      "byteLength": 2920,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 407296,
+      "byteLength": 6912,
+      "target": 34963
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 5530,
+      "type": "VEC3",
+      "min": [
+        -0.83569,
+        0.085,
+        -0.670062
+      ],
+      "max": [
+        0.834564,
+        0.773251,
+        0.655935
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 5530,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 5530,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5126,
+      "count": 5530,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5125,
+      "count": 32544,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 365,
+      "type": "VEC3",
+      "min": [
+        -0.933258,
+        0.0,
+        -0.736263
+      ],
+      "max": [
+        0.933258,
+        0.088,
+        0.736263
+      ]
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 365,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5126,
+      "count": 365,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5125,
+      "count": 1728,
+      "type": "SCALAR"
+    }
+  ],
+  "materials": [
+    {
+      "name": "ClearcoatCandyRedFlake",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatEmeraldPearl",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatMidnightSapphireSwirl",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatMatteSatinStealth",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatCarbonTwillGloss",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatPianoWoodBurl",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatCeramicCeladonGlaze",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "ClearcoatAnodizedGoldChipped",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.2
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "StudioPlinthMatte",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.06,
+          0.062,
+          0.068,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.78
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.48
+        }
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Speedform_ClearcoatCandyRedFlake",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 0,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatEmeraldPearl",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 1,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatMidnightSapphireSwirl",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 2,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatMatteSatinStealth",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 3,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatCarbonTwillGloss",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 4,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatPianoWoodBurl",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 5,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatCeramicCeladonGlaze",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 6,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "Speedform_ClearcoatAnodizedGoldChipped",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 7,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "01_ClearcoatCandyRedFlake",
+      "mesh": 0,
+      "translation": [
+        -3.525,
+        1.65,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "02_ClearcoatEmeraldPearl",
+      "mesh": 1,
+      "translation": [
+        -1.175,
+        1.65,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "03_ClearcoatMidnightSapphireSwirl",
+      "mesh": 2,
+      "translation": [
+        1.175,
+        1.65,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "04_ClearcoatMatteSatinStealth",
+      "mesh": 3,
+      "translation": [
+        3.525,
+        1.65,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "05_ClearcoatCarbonTwillGloss",
+      "mesh": 4,
+      "translation": [
+        -3.525,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "06_ClearcoatPianoWoodBurl",
+      "mesh": 5,
+      "translation": [
+        -1.175,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "07_ClearcoatCeramicCeladonGlaze",
+      "mesh": 6,
+      "translation": [
+        1.175,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "08_ClearcoatAnodizedGoldChipped",
+      "mesh": 7,
+      "translation": [
+        3.525,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.121869,
+        0.0,
+        0.0,
+        0.992546
+      ]
+    },
+    {
+      "name": "Clearcoat Showcase Camera",
+      "camera": 0,
+      "translation": [
+        0.0,
+        2.95,
+        9.6
+      ],
+      "rotation": [
+        -0.095846,
+        0.0,
+        0.0,
+        0.995396
+      ]
+    }
+  ],
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    }
+  ],
+  "scene": 0,
+  "cameras": [
+    {
+      "name": "Clearcoat Showcase Camera",
+      "type": "perspective",
+      "perspective": {
+        "yfov": 0.54,
+        "znear": 0.05,
+        "zfar": 100.0
+      }
+    }
+  ]
+}

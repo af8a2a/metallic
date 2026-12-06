@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 2,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 1,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Carbon Fiber F0",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 320.0,
+      "min": 40.0,
+      "name": "Twill Weave Scale",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 0.25,
+      "min": 0.005,
+      "name": "Epoxy Coat Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 0.55,
+      "min": 0.06,
+      "name": "Fiber Roughness",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 0.96,
+      "min": 0.0,
+      "name": "Fiber Anisotropy",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 18087292488474252203,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 42
+}

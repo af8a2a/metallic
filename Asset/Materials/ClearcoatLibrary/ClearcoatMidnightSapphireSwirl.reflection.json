@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 2,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 1,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Sapphire Metallic F0",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 0.25,
+      "min": 0.005,
+      "name": "Clean Coat Roughness",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 0.65,
+      "min": 0.05,
+      "name": "Swirl Scratch Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Swirl Density",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 0.6,
+      "min": 0.08,
+      "name": "Base Metallic Roughness",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 13486308226468710930,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 37
+}
