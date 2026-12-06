@@ -108,6 +108,30 @@ uint vsmClusterPageBitsetOffset(ShadowPush push)
     return push.physicalPageCount * 2u + push.totalPages + (push.totalPages + 255u) / 256u;
 }
 
+bool vsmLocalPageSlotActive(uint index, ShadowPush push)
+{
+    if (push.lightType == 0u || index + 1u >= push.totalPages) { return true; }
+    uint vpa = push.virtualPagesPerAxis;
+    uint stride = vpa * vpa;
+    uint level = index / stride;
+    uint local = index % stride;
+    uint axis = max(1u, vpa >> level);
+    return local < axis * axis;
+}
+
+bool vsmLocalBlockDead(uint blockStart, ShadowPush push)
+{
+    if (push.lightType == 0u || blockStart + 256u >= push.totalPages) { return false; }
+    uint vpa = push.virtualPagesPerAxis;
+    uint stride = vpa * vpa;
+    uint level0 = blockStart / stride;
+    uint level1 = (blockStart + 255u) / stride;
+    if (level0 != level1) { return false; }
+    uint local0 = blockStart - level0 * stride;
+    uint axis = max(1u, vpa >> level0);
+    return local0 >= axis * axis;
+}
+
 public uint vsmReceiverMaskOffset(ShadowPush push)
 {
     return vsmClusterPageBitsetOffset(push) + (push.totalPages + 31u) / 32u;

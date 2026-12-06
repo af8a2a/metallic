@@ -27,7 +27,13 @@ bool vsmClaimMarkSlot(uint page, out uint slot)
 
 void vsmPublishMarkPage(RWStructuredBuffer<uint4> pages, uint page, inout uint3 workCounts)
 {
+#if VSM_WORKLOAD_DIAGNOSTICS
     InterlockedOr(pages[page].y, 1u);
+#else
+    if ((pages[page].y & 1u) == 0u) {
+        InterlockedOr(pages[page].y, 1u);
+    }
+#endif
     ++workCounts.z;
 }
 

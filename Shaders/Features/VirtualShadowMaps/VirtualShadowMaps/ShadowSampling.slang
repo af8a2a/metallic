@@ -310,7 +310,7 @@ float3 vsmPCFPosition(float3 position, float3 normal, ShadowProjection projectio
     return position + offset;
 }
 
-#if VSM_DIRECTIONAL_PROJECTION
+#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
 float vsmDirectionalComparisonDepth(float3 normal, float3 projected, uint2 texel,
     float extent, float invResolution, float3 normX, float3 normY,
     float invDenom, float biasZ)

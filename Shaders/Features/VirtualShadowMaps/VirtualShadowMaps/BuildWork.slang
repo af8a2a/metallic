@@ -55,6 +55,53 @@ void vsmEndBuildDiagnostics(ShadowPush push, VSMBuildDiagnostics d, bool active)
 }
 #endif
 
+#if !VSM_DIRECTIONAL_BUILD
+// Local light mip levels share identical projection rows (rowX/rowY/rowZ/rowW).
+// Clip once per triangle and reuse the NDC bounds across all active mip levels.
+[ForceInline]
+bool vsmProjectLocalTriangleNDC(float3 triPos0, float3 triPos1, float3 triPos2,
+    ShadowProjection projection, out float2 loXY, out float2 hiXY)
+{
+    loXY = float2(0.0); hiXY = float2(0.0);
+    float4 c0 = vsmProjectClip(triPos0, projection);
+    float4 c1 = vsmProjectClip(triPos1, projection);
+    float4 c2 = vsmProjectClip(triPos2, projection);
+    uint o0 = (c0.x < -c0.w ? 1u : 0u) | (c0.x > c0.w ? 2u : 0u) |
+              (c0.y < -c0.w ? 4u : 0u) | (c0.y > c0.w ? 8u : 0u) |
+              (c0.z < 0.0 ? 16u : 0u)  | (c0.z > c0.w ? 32u : 0u);
+    uint o1 = (c1.x < -c1.w ? 1u : 0u) | (c1.x > c1.w ? 2u : 0u) |
+              (c1.y < -c1.w ? 4u : 0u) | (c1.y > c1.w ? 8u : 0u) |
+              (c1.z < 0.0 ? 16u : 0u)  | (c1.z > c1.w ? 32u : 0u);
+    uint o2 = (c2.x < -c2.w ? 1u : 0u) | (c2.x > c2.w ? 2u : 0u) |
+              (c2.y < -c2.w ? 4u : 0u) | (c2.y > c2.w ? 8u : 0u) |
+              (c2.z < 0.0 ? 16u : 0u)  | (c2.z > c2.w ? 32u : 0u);
+    if ((o0 & o1 & o2) != 0u) { return false; }
+    if ((o0 | o1 | o2) == 0u && min(c0.w, min(c1.w, c2.w)) > 0.0) {
+        float2 p0 = c0.xy / c0.w;
+        float2 p1 = c1.xy / c1.w;
+        float2 p2 = c2.xy / c2.w;
+        loXY = min(p0, min(p1, p2));
+        hiXY = max(p0, max(p1, p2));
+        return true;
+    }
+    ShadowClipVertex polygon[9];
+    polygon[0].position = c0; polygon[0].uv = float2(0.0);
+    polygon[1].position = c1; polygon[1].uv = float2(0.0);
+    polygon[2].position = c2; polygon[2].uv = float2(0.0);
+    uint count = vsmClipProjection(polygon, float4(-1.0, -1.0, 1.0, 1.0), true);
+    if (count < 3u) { return false; }
+    float3 lo = polygon[0].position.xyz / polygon[0].position.w;
+    float3 hi = lo;
+    for (uint vertex = 1u; vertex < count; ++vertex) {
+        float3 projected = polygon[vertex].position.xyz / polygon[vertex].position.w;
+        lo = min(lo, projected); hi = max(hi, projected);
+    }
+    if (hi.z < 0.0 || lo.z > 1.0 || any(hi.xy < -1.0) || any(lo.xy > 1.0)) { return false; }
+    loXY = lo.xy; hiXY = hi.xy;
+    return true;
+}
+#endif
+
 [ForceInline]
 bool vsmProjectTrianglePageRange(float3 triPos0, float3 triPos1, float3 triPos2,
     ShadowProjection projection, uint pageSize, out int axis, out int2 first, out int2 last
@@ -526,6 +573,29 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #if VSM_WORKLOAD_DIAGNOSTICS
     VSMBuildDiagnostics diag = vsmBeginBuildDiagnostics(push, triangleIndex, laneActive);
 #endif
+#if !VSM_DIRECTIONAL_BUILD && !VSM_RECEIVER_MASK
+    bool localLight = push.lightType != 0u;
+    float2 localLoXY = float2(0.0), localHiXY = float2(0.0);
+    if (laneActive && localLight) {
+        if (!vsmProjectLocalTriangleNDC(triPos0, triPos1, triPos2, projections[0], localLoXY, localHiXY)) {
+            laneActive = false;
+        }
+    }
+#endif
+    if (lane == 0u) {
+        g_vsmClusterValid = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveActiveAnyTrue(laneActive) && WaveIsFirstLane()) {
+        InterlockedOr(g_vsmClusterValid, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (g_vsmClusterValid == 0u) {
+#if VSM_WORKLOAD_DIAGNOSTICS
+        vsmEndBuildDiagnostics(push, diag, false);
+#endif
+        return;
+    }
     if (lane == 0u) {
         g_vsmClusterUsedCount[0] = 0u;
         g_vsmClusterUsedCount[1] = 0u;
@@ -545,6 +615,12 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     for (uint level = 0u; level < push.clipmapCount; ++level) {
         if ((levelMask & (1u << level)) == 0u) { continue; }
         ShadowProjection projection = projections[level];
+#if VSM_DIRTY_PAGE_HIERARCHY
+        uint hBase = vsmPageHierarchyOffset(push) + level * vsmPageHierarchyLevelWords(push);
+        uint2 dirtyLow = uint2(bitset[hBase], bitset[hBase + 1u]);
+        uint2 dirtyHigh = uint2(bitset[hBase + 2u], bitset[hBase + 3u]);
+        if (any(dirtyLow > dirtyHigh)) { continue; }
+#endif
 #if VSM_DIRECT_BUILD_GROUP_LOD
         // The 64 aligned slots share one streamed LOD selection, already tested in levelMask.
         if (laneActive) {
@@ -555,12 +631,31 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #if VSM_RECEIVER_MASK
             uint2 firstTexel, lastTexel;
 #endif
-            if (vsmProjectTrianglePageRange(triPos0, triPos1, triPos2, projection, push.pageSize,
+            bool inRange;
+#if !VSM_DIRECTIONAL_BUILD && !VSM_RECEIVER_MASK
+            if (localLight) {
+                axis = int(projection.page.y);
+                first = min(int2(floor(saturate(localLoXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+                last = min(int2(floor(saturate(localHiXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+                inRange = true;
+            } else
+#endif
+            {
+                inRange = vsmProjectTrianglePageRange(triPos0, triPos1, triPos2, projection, push.pageSize,
                     axis, first, last
 #if VSM_RECEIVER_MASK
                     , firstTexel, lastTexel
 #endif
-                )) {
+                );
+            }
+#if VSM_DIRTY_PAGE_HIERARCHY
+            if (inRange) {
+                first = max(first, int2(dirtyLow));
+                last = min(last, int2(dirtyHigh));
+                if (any(first > last)) { inRange = false; }
+            }
+#endif
+            if (inRange) {
                 uint cachedWord = 0xffffffffu, rawWord = 0u;
                 for (int y = first.y; y <= last.y; ++y) {
                     uint firstPage = projection.page.x + uint(y * axis + first.x);
@@ -580,10 +675,16 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
                         while (bits != 0u) {
                             uint page = (word << 5u) + uint(firstbitlow(bits));
                             bits &= bits - 1u;
+#if VSM_RECEIVER_MASK || VSM_WORKLOAD_DIAGNOSTICS
                             uint pageFlags = pages[page].w;
                             if (!mergeTriangle && (pageFlags & (2u | kVSMPageMergeStatic)) == kVSMPageMergeStatic) {
                                 continue;
                             }
+#else
+                            if (mergeFrame && !mergeTriangle && (pages[page].w & (2u | kVSMPageMergeStatic)) == kVSMPageMergeStatic) {
+                                continue;
+                            }
+#endif
 #if VSM_WORKLOAD_DIAGNOSTICS
                             ++diag.pageHits;
 #endif
@@ -639,12 +740,29 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #if VSM_PAGE_WINDOW_RASTER
     uint geometrySlot = 0xffffffffu;
 #endif
+#if !VSM_DIRECTIONAL_BUILD && !VSM_RECEIVER_MASK
+    bool localLight = push.lightType != 0u;
+    float2 localLoXY = float2(0.0), localHiXY = float2(0.0);
+    if (localLight && !vsmProjectLocalTriangleNDC(triPos0, triPos1, triPos2, projections[0], localLoXY, localHiXY)) {
+#if VSM_WORKLOAD_DIAGNOSTICS
+        vsmEndBuildDiagnostics(push, diag, true);
+#endif
+        return;
+    }
+#endif
     for (uint level = 0u; level < push.clipmapCount; ++level) {
         if ((levelMask & (1u << level)) == 0u || !vsmLODSelected(push, triangleIndex, level)) { continue; }
         ShadowProjection projection = projections[level];
         int axis; int2 first, last;
 #if VSM_RECEIVER_MASK
         uint2 firstTexel, lastTexel;
+#endif
+#if !VSM_DIRECTIONAL_BUILD && !VSM_RECEIVER_MASK
+        if (localLight) {
+            axis = int(projection.page.y);
+            first = min(int2(floor(saturate(localLoXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+            last = min(int2(floor(saturate(localHiXY * 0.5 + 0.5) * float(axis))), int2(axis - 1));
+        } else
 #endif
         if (!vsmProjectTrianglePageRange(triPos0, triPos1, triPos2, projection, push.pageSize,
                 axis, first, last

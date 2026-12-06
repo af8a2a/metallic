@@ -86,7 +86,8 @@ void vsmFinalizeMain(uint3 id : SV_DispatchThreadID,
         jobs[offset + 2u] = 1u;
     }
 #endif
-    if (id.x < push.totalPages) {
+    uint validFinePage = 0u;
+    if (id.x < push.totalPages && vsmLocalPageSlotActive(id.x, push)) {
         uint4 entry = pages[id.x];
         if (push.enabled != 0u && (entry.y & 2u) != 0u && (entry.w & 10u) != 0u) {
             if (id.x == coarsePage || statistics[5] == 0u) { entry.w |= 1u; }
@@ -166,8 +167,12 @@ void vsmFinalizeMain(uint3 id : SV_DispatchThreadID,
         if ((push.cacheMode & 16u) != 0u && id.x != coarsePage && entry.x != 0xffffffffu &&
             (entry.y & 2u) != 0u && (entry.w & 12u) == 4u) { vsmCacheAdd(push, kVSMCacheStaticReusedFinePages, 1u); }
         if (id.x != coarsePage && entry.x != 0xffffffffu && (entry.w & 1u) != 0u) {
-            InterlockedAdd(statistics[24], 1u);
+            validFinePage = 1u;
         }
+    }
+    uint validFineTotal = WaveActiveSum(validFinePage);
+    if (validFineTotal != 0u && WaveIsFirstLane()) {
+        InterlockedAdd(statistics[24], validFineTotal);
     }
     if (id.x < push.batchCount + push.coarseBatchCount) {
         bool coarse = id.x >= push.batchCount;
@@ -216,6 +221,10 @@ uint4 vsmComputePropagatedMapping(uint index, ShadowPush push, RWStructuredBuffe
     uint stride = pow2Axis ? (1u << (2u * axisShift)) : (axis * axis);
     uint level = pow2Axis ? (index >> (2u * axisShift)) : (index / stride);
     uint local = pow2Axis ? (index & (stride - 1u)) : (index % stride);
+    if (push.lightType != 0u) {
+        uint localAxis = max(1u, axis >> level);
+        if (local >= localAxis * localAxis) { return unmapped; }
+    }
     uint4 entry = pages[index];
     if (entry.x != 0xffffffffu && (entry.y & 2u) != 0u && (entry.w & 1u) != 0u) {
         uint address = push.lightType == 0u ?

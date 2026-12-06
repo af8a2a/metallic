@@ -12,6 +12,9 @@ float vsmAtlasLoad(VSMAtlas atlas, uint2 logicalTexel, ShadowPush push)
 {
 #if VSM_SHARED_PHYSICAL_POOL
     uint layerHeight = push.physicalPagesY * push.pageSize;
+    if (logicalTexel.y < layerHeight) {
+        return atlas.Load(int4(logicalTexel.x, logicalTexel.y, 0, 0));
+    }
     return atlas.Load(int4(logicalTexel.x, logicalTexel.y % layerHeight, logicalTexel.y / layerHeight, 0));
 #else
     return atlas.Load(int3(logicalTexel, 0));
@@ -21,8 +24,14 @@ float vsmAtlasLoad(VSMAtlas atlas, uint2 logicalTexel, ShadowPush push)
 void vsmAtlasPageBase(uint2 physical, ShadowPush push, out uint2 pageOrigin, out uint atlasLayer)
 {
 #if VSM_SHARED_PHYSICAL_POOL
-    atlasLayer = physical.y / push.physicalPagesY;
-    uint2 page = uint2(physical.x, physical.y % push.physicalPagesY);
+    uint2 page;
+    if (physical.y < push.physicalPagesY) {
+        atlasLayer = 0u;
+        page = physical;
+    } else {
+        atlasLayer = physical.y / push.physicalPagesY;
+        page = uint2(physical.x, physical.y % push.physicalPagesY);
+    }
 #else
     atlasLayer = 0u;
     uint2 page = physical;
@@ -46,7 +55,8 @@ float vsmAtlasLoadPage(VSMAtlas atlas, uint2 pageOrigin, uint atlasLayer, uint2 
 uint vsmAtlasLayer(uint physicalPage, ShadowPush push)
 {
 #if VSM_SHARED_PHYSICAL_POOL
-    return physicalPage / (push.physicalPagesX * push.physicalPagesY);
+    uint layerPages = push.physicalPagesX * push.physicalPagesY;
+    return physicalPage < layerPages ? 0u : physicalPage / layerPages;
 #else
     return 0u;
 #endif
@@ -302,7 +312,7 @@ float2 vsmAtlasPosition(float2 pagePosition, uint physicalPage, ShadowPush push)
 {
     uint2 page = vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
 #if VSM_SHARED_PHYSICAL_POOL
-    page.y %= push.physicalPagesY;
+    if (page.y >= push.physicalPagesY) { page.y %= push.physicalPagesY; }
 #endif
     return (float2(page) + pagePosition) * (2.0 / float2(push.physicalPagesX, push.physicalPagesY)) - 1.0;
 }

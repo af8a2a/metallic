@@ -381,7 +381,8 @@ private:
         std::string& log, bool deferProjection, const VirtualShadowMapProjectionTarget* output,
         CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler,
         const VirtualShadowMapReceiverResources* receiver, VirtualShadowMapPhysicalPool* physicalPool, uint32_t poolFace,
-        CasterChangeContext* casterChangeContext, VirtualShadowMapRasterFeedback* rasterFeedback, bool trackWorldSnapshot);
+        CasterChangeContext* casterChangeContext, VirtualShadowMapRasterFeedback* rasterFeedback, bool trackWorldSnapshot,
+        bool deferReset = false);
     Result<> preparePointFaces(CommandBuffer& commands, std::span<const VirtualShadowMapResult> pointFaces, std::string& log);
     Result<> projectPrepared(CommandBuffer& commands, CPUProfileRecorder* profiler, RenderGraphExecutionContext* gpuProfiler);
     static Result<> projectOnePassPrepared(CommandBuffer& commands, std::span<const VirtualShadowMapProjectionGroup> groups,

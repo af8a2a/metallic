@@ -2,7 +2,7 @@
 
 #include "PermutationDefaults.slang"
 
-#if VSM_DIRECTIONAL_PROJECTION
+#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
 // makeProjections owns this contract: fine XY axes are dyadic, every level
 // (including coarse) shares rowZ, and the separate coarse XY encloses the scene.
 // Keep both origins: lookup has texel dither; receiver-plane comparison does not.
@@ -72,7 +72,8 @@ VSMDirectionalRayBase vsmCreateDirectionalRayBase(float3 position,
     rayBase.receiverLevel = receiverLevel;
     rayBase.coarseLevel = push.clipmapCount;
     rayBase.receiverPageOffset = first.page.x;
-    rayBase.receiverMappingOffset = push.totalPages + first.page.x;
+    uint tableSize = push.clipmapCount * push.virtualPagesPerAxis * push.virtualPagesPerAxis + 1u;
+    rayBase.receiverMappingOffset = tableSize + first.page.x;
     rayBase.invDepthScale = 1.0 / length(first.rowZ.xyz);
     float receiverResolution = float(push.virtualPagesPerAxis * push.pageSize);
     rayBase.halfReceiverResolution = 0.5 * receiverResolution;
@@ -153,7 +154,8 @@ bool vsmDirectionalRayMapping(float2 sourceTranslation, uint sourcePage, inout f
     inout uint2 texel, StructuredBuffer<ShadowProjection> projections, StructuredBuffer<uint4> pages,
     ShadowPush push, uint level, out uint2 physical, out uint targetLevel, bool useGroupCache = false)
 {
-    uint4 mapping = pages[push.totalPages + sourcePage];
+    uint tableSize = push.clipmapCount * push.virtualPagesPerAxis * push.virtualPagesPerAxis + 1u;
+    uint4 mapping = pages[tableSize + sourcePage];
     vsmWorkAdd(push, kVSMWorkProjectionMappingLoads, 1u);
     physical = vsmMappingPhysicalCoord(mapping.y);
     targetLevel = vsmMappingLevel(mapping.y);
@@ -171,7 +173,8 @@ bool vsmDirectionalRayMapping(float2 sourceTranslation, uint sourcePage, inout f
 struct VSMDirectionalRayCache
 {
     uint lastPage;
-    uint2 lastPhysicalCoord;
+    uint2 lastPageOrigin;
+    uint lastAtlasLayer;
     bool lastPageHit;
 };
 
@@ -358,14 +361,11 @@ ShadowLookup vsmDirectionalRayLookup(float time, float3 stepOffset, VSMDirection
 #endif
             uint page = rayBase.receiverPageOffset + pageOffset;
             vsmWorkAdd(push, kVSMWorkProjectionMappingLoads, 1u);
-            uint2 physical;
-            if (page == cache.lastPage && cache.lastPageHit) {
-                physical = cache.lastPhysicalCoord;
-            } else {
+            if (!(page == cache.lastPage && cache.lastPageHit)) {
                 uint4 mapping = pages[rayBase.receiverMappingOffset + pageOffset];
                 if (mapping.w == 1u) {
-                    physical = vsmMappingPhysicalCoord(mapping.y);
-                    cache.lastPhysicalCoord = physical;
+                    uint2 physical = vsmMappingPhysicalCoord(mapping.y);
+                    vsmAtlasPageBase(physical, push, cache.lastPageOrigin, cache.lastAtlasLayer);
                     cache.lastPage = page;
                     cache.lastPageHit = true;
                 } else {
@@ -374,17 +374,7 @@ ShadowLookup vsmDirectionalRayLookup(float time, float3 stepOffset, VSMDirection
                     return vsmDirectionalRayLookupSlow(p, texel, page, mapping, true, time, ray, rayBase, projections, pages, atlas, push, counts, cache, useGroupCache);
                 }
             }
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-            uint2 atlasTexel = vsmAtlasTexel(physical, localTexel, push.pageSize);
-#else
-            uint2 atlasTexel;
-            if (isPow2) {
-                atlasTexel = (physical << pageSizeShift) | localTexel;
-            } else {
-                atlasTexel = physical * push.pageSize + localTexel;
-            }
-#endif
-            float storedDepth = vsmAtlasLoad(atlas, atlasTexel, push);
+            float storedDepth = vsmAtlasLoadPage(atlas, cache.lastPageOrigin, cache.lastAtlasLayer, localTexel);
             vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
             ShadowLookup result;
             result.projectionsHandle = push.projections;
@@ -413,7 +403,8 @@ ShadowLookup vsmDirectionalRayLookup(float time, VSMDirectionalRay ray, VSMDirec
 {
     VSMDirectionalRayCache localCache;
     localCache.lastPage = 0xffffffffu;
-    localCache.lastPhysicalCoord = uint2(0u);
+    localCache.lastPageOrigin = uint2(0u);
+    localCache.lastAtlasLayer = 0u;
     localCache.lastPageHit = false;
     return vsmDirectionalRayLookup(time, ray, rayBase, projections, pages, atlas, push, counts, localCache, useGroupCache);
 }

@@ -208,39 +208,81 @@ void vsmCullDynamicClustersHZBMain(uint3 group : SV_GroupID, uint lane : SV_Grou
 bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection projection,
     StructuredBuffer<uint4> pages, ShadowPush push)
 {
-    float2 lo = float2(1e30), hi = -lo;
-    for (uint corner = 0u; corner < 8u; ++corner) {
-        float3 position = float3((corner & 1u) != 0u ? maximum.x : minimum.x,
-            (corner & 2u) != 0u ? maximum.y : minimum.y,
-            (corner & 4u) != 0u ? maximum.z : minimum.z);
-        float4 clip = vsmProjectClip(position, projection);
+    int axis = int(projection.page.y);
+    int2 first, last;
 #if !VSM_DIRECTIONAL_BUILD
-        // A box crossing the perspective near plane cannot be bounded by
-        // dividing its corners. Retain this level for the exact triangle clip.
-        if (projection.metric.w > 0.5 && clip.w <= projection.originNear.w) {
+    if (projection.metric.w > 0.5) {
+        float2 lo = float2(1e30), hi = -lo;
+        uint outsideMask = 63u;
+        bool anyBehindNear = false;
+        bool allBehindNear = true;
+        for (uint corner = 0u; corner < 8u; ++corner) {
+            float3 position = float3((corner & 1u) != 0u ? maximum.x : minimum.x,
+                (corner & 2u) != 0u ? maximum.y : minimum.y,
+                (corner & 4u) != 0u ? maximum.z : minimum.z);
+            float4 clip = vsmProjectClip(position, projection);
+            uint cornerOut =
+                (clip.x < -clip.w ? 1u : 0u) |
+                (clip.x >  clip.w ? 2u : 0u) |
+                (clip.y < -clip.w ? 4u : 0u) |
+                (clip.y >  clip.w ? 8u : 0u) |
+                (clip.z <  0.0    ? 16u : 0u) |
+                (clip.z >  clip.w ? 32u : 0u);
+            outsideMask &= cornerOut;
+            bool behind = clip.w <= projection.originNear.w;
+            anyBehindNear = anyBehindNear || behind;
+            allBehindNear = allBehindNear && behind;
+            if (!behind) {
+                float2 projected = clip.xy / clip.w;
+                lo = min(lo, projected); hi = max(hi, projected);
+            }
+        }
+        if (outsideMask != 0u || allBehindNear) {
+#if VSM_WORKLOAD_DIAGNOSTICS
+            vsmRecordClusterLevel(push, 0u, kVSMBuildDiagnosticClusterOutsideLevels);
+#endif
+            return false;
+        }
+        if (anyBehindNear) {
 #if VSM_WORKLOAD_DIAGNOSTICS
             vsmRecordClusterLevel(push, 0u, kVSMBuildDiagnosticClusterNearPlaneKeeps);
 #endif
-            return true;
-        }
-        float2 projected = projection.metric.w > 0.5 ? clip.xy / clip.w : clip.xy;
-#else
-        float2 projected = clip.xy;
-#endif
-        lo = min(lo, projected); hi = max(hi, projected);
-    }
-    int axis = int(projection.page.y);
-    // Expand independently of the world-space bound to cover projected float
-    // rounding and floor-to-page boundaries. Do not cull on projected depth.
-    float guard = 2.0 / float(axis);
-    if (any(hi < -1.0 - guard) || any(lo > 1.0 + guard)) {
+            first = int2(0);
+            last = int2(axis - 1);
+        } else {
+            float guard = 2.0 / float(axis);
+            if (any(hi < -1.0 - guard) || any(lo > 1.0 + guard)) {
 #if VSM_WORKLOAD_DIAGNOSTICS
-        vsmRecordClusterLevel(push, 0u, kVSMBuildDiagnosticClusterOutsideLevels);
+                vsmRecordClusterLevel(push, 0u, kVSMBuildDiagnosticClusterOutsideLevels);
 #endif
-        return false;
+                return false;
+            }
+            first = clamp(int2(floor(saturate(lo * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
+            last = clamp(int2(floor(saturate(hi * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
+        }
+    } else
+#endif
+    {
+        float3 lo = float3(1e30), hi = -lo;
+        for (uint corner = 0u; corner < 8u; ++corner) {
+            float3 position = float3((corner & 1u) != 0u ? maximum.x : minimum.x,
+                (corner & 2u) != 0u ? maximum.y : minimum.y,
+                (corner & 4u) != 0u ? maximum.z : minimum.z);
+            float3 projected = vsmProjectClip(position, projection).xyz;
+            lo = min(lo, projected); hi = max(hi, projected);
+        }
+        // Expand independently of the world-space bound to cover projected float
+        // rounding and floor-to-page boundaries.
+        float guard = 2.0 / float(axis);
+        if (hi.z < -1e-4 || lo.z > 1.0 + 1e-4 || any(hi.xy < -1.0 - guard) || any(lo.xy > 1.0 + guard)) {
+#if VSM_WORKLOAD_DIAGNOSTICS
+            vsmRecordClusterLevel(push, 0u, kVSMBuildDiagnosticClusterOutsideLevels);
+#endif
+            return false;
+        }
+        first = clamp(int2(floor(saturate(lo.xy * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
+        last = clamp(int2(floor(saturate(hi.xy * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
     }
-    int2 first = clamp(int2(floor(saturate(lo * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
-    int2 last = clamp(int2(floor(saturate(hi * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
 #if VSM_DIRTY_PAGE_HIERARCHY
 #if VSM_STATIC_PAGE_HZB
     if (!vsmHierarchyOverlaps(first, last, projection, push)) { return false; }
@@ -351,19 +393,50 @@ bool vsmInstanceNeedsLevel(VSMInstanceRange instance, ShadowProjection projectio
     uint2 high = uint2(owners[base + 2u], owners[base + 3u]);
     if (any(low > high)) { return false; }
     if (any(instance.minimum > instance.maximum)) { return true; }
-    // The instance path is compiled only for orthographic directional lights.
+    float axis = float(projection.page.y);
+    if (projection.metric.w > 0.5) {
+        float2 lo = float2(1e30), hi = -lo;
+        uint outsideMask = 63u;
+        bool anyBehindNear = false;
+        bool allBehindNear = true;
+        for (uint corner = 0u; corner < 8u; ++corner) {
+            float3 position = float3((corner & 1u) != 0u ? instance.maximum.x : instance.minimum.x,
+                (corner & 2u) != 0u ? instance.maximum.y : instance.minimum.y,
+                (corner & 4u) != 0u ? instance.maximum.z : instance.minimum.z);
+            float4 clip = vsmProjectClip(position, projection);
+            uint cornerOut =
+                (clip.x < -clip.w ? 1u : 0u) |
+                (clip.x >  clip.w ? 2u : 0u) |
+                (clip.y < -clip.w ? 4u : 0u) |
+                (clip.y >  clip.w ? 8u : 0u) |
+                (clip.z <  0.0    ? 16u : 0u) |
+                (clip.z >  clip.w ? 32u : 0u);
+            outsideMask &= cornerOut;
+            bool behind = clip.w <= projection.originNear.w;
+            anyBehindNear = anyBehindNear || behind;
+            allBehindNear = allBehindNear && behind;
+            if (!behind) {
+                float2 projected = clip.xy / clip.w;
+                lo = min(lo, projected); hi = max(hi, projected);
+            }
+        }
+        if (outsideMask != 0u || allBehindNear) { return false; }
+        if (anyBehindNear) { return true; }
+        return all((hi * 0.5 + 0.5) * axis >= float2(low) - 1.0) &&
+            all((lo * 0.5 + 0.5) * axis <= float2(high) + 2.0);
+    }
     // Use the same projection order and one-page rounding guard as cluster culling.
-    float2 lo = float2(1e30), hi = -lo;
+    float3 lo = float3(1e30), hi = -lo;
     for (uint corner = 0u; corner < 8u; ++corner) {
         float3 position = float3((corner & 1u) ? instance.maximum.x : instance.minimum.x,
             (corner & 2u) ? instance.maximum.y : instance.minimum.y,
             (corner & 4u) ? instance.maximum.z : instance.minimum.z);
-        float2 xy = vsmProjectClip(position, projection).xy;
-        lo = min(lo, xy); hi = max(hi, xy);
+        float3 xyz = vsmProjectClip(position, projection).xyz;
+        lo = min(lo, xyz); hi = max(hi, xyz);
     }
-    float axis = float(projection.page.y);
-    return all((hi * 0.5 + 0.5) * axis >= float2(low) - 1.0) &&
-        all((lo * 0.5 + 0.5) * axis <= float2(high) + 2.0);
+    if (hi.z < 0.0 || lo.z > 1.0) { return false; }
+    return all((hi.xy * 0.5 + 0.5) * axis >= float2(low) - 1.0) &&
+        all((lo.xy * 0.5 + 0.5) * axis <= float2(high) + 2.0);
 }
 
 groupshared uint g_vsmInstanceTicketBase;

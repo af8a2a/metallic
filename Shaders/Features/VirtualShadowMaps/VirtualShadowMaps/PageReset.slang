@@ -2,9 +2,7 @@
 
 #include "PermutationDefaults.slang"
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
+void vsmResetBody(uint3 id, ShadowPush push)
 {
     vsmLODPublishChangedCasters(id.x, push);
 #if VSM_CLUSTER_PAGE_RASTER || VSM_PAGE_WINDOW_RASTER
@@ -46,7 +44,7 @@ void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
             coarse ? push.clipmapCount : id.x / (push.virtualPagesPerAxis * push.virtualPagesPerAxis),
             2u | ((push.cacheMode & 16u) != 0u ? 8u : 0u));
         uint mappingFlags = 0u;
-        if ((push.cacheMode & 1u) != 0u) {
+        if ((push.cacheMode & 1u) != 0u && vsmLocalPageSlotActive(id.x, push)) {
             // Fine levels occupy fixed VPA^2 strides; local mips only use the
             // packed axis^2 prefix. The remaining slots must stay unmapped.
             StructuredBuffer<uint4> changes = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.reuse));
@@ -55,15 +53,13 @@ void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
             uint oldIndex = coarse ? id.x : 0xffffffffu;
             if (!coarse) {
                 uint stride = push.virtualPagesPerAxis * push.virtualPagesPerAxis;
-                uint level = id.x / stride, local = id.x % stride;
+                uint level = entry.z, local = id.x - level * stride;
                 uint axis = push.lightType == 0u ? push.virtualPagesPerAxis : max(1u, push.virtualPagesPerAxis >> level);
                 change = changes[level];
-                if (local < axis * axis) {
-                    page = uint2(local % axis, local / axis);
-                    int2 oldPage = int2(page) + asint(change.xy);
-                    if (all(uint2(oldPage) < uint2(axis))) {
-                        oldIndex = level * stride + uint(oldPage.y) * axis + uint(oldPage.x);
-                    }
+                page = uint2(local % axis, local / axis);
+                int2 oldPage = int2(page) + asint(change.xy);
+                if (all(uint2(oldPage) < uint2(axis))) {
+                    oldIndex = level * stride + uint(oldPage.y) * axis + uint(oldPage.x);
                 }
             }
             if (oldIndex != 0xffffffffu) {
@@ -180,7 +176,9 @@ void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
         RWByteAddressBuffer validCoverage = resolveUniform(ResourceHandle<RWByteAddressBuffer>(push.pages));
         validCoverage.Store2(vsmValidReceiverMaskByteOffset(push, id.x), validReceiverMask);
 #endif
-        owners[push.physicalPageCount + id.x] = mappingFlags;
+        if ((push.cacheMode & 1u) != 0u && entry.x != 0xffffffffu) {
+            owners[push.physicalPageCount + id.x] = mappingFlags;
+        }
     }
     // Each counter has exactly one writer, including the diagnostic constants.
     if (id.x < 32u) {
@@ -216,5 +214,12 @@ void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
 #endif
         arguments[id.x] = id.x % 3u == 0u ? 0u : 1u;
     }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void vsmResetMain(uint3 id : SV_DispatchThreadID, uniform ShadowPush push)
+{
+    vsmResetBody(id, push);
 }
 

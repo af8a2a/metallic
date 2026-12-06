@@ -50,11 +50,15 @@ uint3 vsmAllocationPrefix(uint3 value, uint lane)
 void vsmCountMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     uniform ShadowPush push)
 {
-    StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
     RWStructuredBuffer<uint> scratch = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
+    if (vsmLocalBlockDead(group.x * 256u, push)) {
+        if (lane == 0u) { scratch[push.physicalPageCount + push.totalPages + group.x] = 0u; }
+        return;
+    }
+    StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
     RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
     uint3 counts = uint3(0u);
-    if (id.x < push.totalPages) {
+    if (id.x < push.totalPages && vsmLocalPageSlotActive(id.x, push)) {
         uint4 entry = pages[id.x];
         counts.x = id.x + 1u < push.totalPages && (entry.y & 1u) != 0u ? 1u : 0u;
         if ((push.cacheMode & 1u) != 0u && entry.x != 0xffffffffu) {
@@ -64,7 +68,7 @@ void vsmCountMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
         }
     }
     uint3 prefix = vsmAllocationPrefix(counts, lane);
-    if (id.x < push.totalPages) { scratch[push.physicalPageCount + id.x] = prefix.x; }
+    if (id.x < push.totalPages && counts.x != 0u) { scratch[push.physicalPageCount + id.x] = prefix.x; }
     if (lane == 255u) {
         uint3 total = prefix + counts;
         scratch[push.physicalPageCount + push.totalPages + group.x] = total.x;
@@ -109,15 +113,19 @@ void vsmAllocateMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
 void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     uniform ShadowPush push)
 {
-    RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
     RWStructuredBuffer<uint> owners = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
+    uint rankOffset = push.physicalPageCount;
+    uint blockOffset = rankOffset + push.totalPages;
+    if (vsmLocalBlockDead(group.x * 256u, push)) {
+        if (lane == 0u) { owners[blockOffset + group.x] = 0u; }
+        return;
+    }
+    RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
     RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
     uint3 counts = uint3(0u);
 #if VSM_COMPACT_SHADOW_VIEWS
     uint fineViewBit = 0u;
 #endif
-    uint rankOffset = push.physicalPageCount;
-    uint blockOffset = rankOffset + push.totalPages;
 #if VSM_SHARED_PHYSICAL_POOL
     RWStructuredBuffer<uint4> physicalPool = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.physicalPool));
     uint admittedFine = physicalPool[1u + push.poolFace].x;
@@ -130,7 +138,7 @@ void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
 #else
     uint admittedFine = push.physicalPageCount - 1u;
 #endif
-    if (id.x < push.totalPages) {
+    if (id.x < push.totalPages && vsmLocalPageSlotActive(id.x, push)) {
         uint4 entry = pages[id.x];
         bool fine = id.x + 1u < push.totalPages;
         if (fine && (entry.y & 1u) != 0u) {
@@ -159,8 +167,8 @@ void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
 #endif
             }
             else { entry.x = 0xffffffffu; entry.w = 2u | ((push.cacheMode & 16u) != 0u ? 8u : 0u); }
+            pages[id.x] = entry;
         }
-        pages[id.x] = entry;
         if (entry.x != 0xffffffffu) {
             owners[entry.x] = id.x + 1u;
 #if VSM_SHARED_PHYSICAL_POOL
@@ -189,12 +197,17 @@ void vsmAdmitMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
     vsmPublishFineViewBits(push, fineViewBit);
 #endif
     uint3 prefix = vsmAllocationPrefix(counts, lane);
-    if (id.x < push.totalPages) { owners[rankOffset + id.x] = counts.x != 0u ? prefix.x : 0xffffffffu; }
+    if (id.x < push.totalPages && gVsmAllocationTotal.x != 0u) {
+        owners[rankOffset + id.x] = counts.x != 0u ? prefix.x : 0xffffffffu;
+    }
     if (lane == 255u) {
         uint3 total = prefix + counts;
         owners[blockOffset + group.x] = total.x;
         InterlockedAdd(statistics[16], total.y);
         InterlockedAdd(statistics[17], total.z);
+#if VSM_SHARED_PHYSICAL_POOL
+        if (total.x != 0u) { InterlockedAdd(statistics[20], total.x); }
+#endif
     }
 }
 
@@ -251,7 +264,7 @@ void vsmPhysicalMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
     uint candidateCount = totals.y + totals.z;
     for (uint block = firstBlock; block < endBlock; ++block) {
         uint count = owners[blockOffset + block];
-        owners[blockOffset + block] = prefix.x;
+        owners[blockOffset + block] = count != 0u ? prefix.x : 0xffffffffu;
         prefix.x += count;
     }
     // Stable partition in the previous frame's LRU order: free, unrequested,
@@ -298,24 +311,27 @@ void vsmPhysicalMain(uint lane : SV_GroupIndex, uniform ShadowPush push)
 [numthreads(256, 1, 1)]
 void vsmAssignMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uniform ShadowPush push)
 {
-    if (id.x >= push.totalPages) { return; }
+    if (id.x >= push.totalPages || !vsmLocalPageSlotActive(id.x, push)) { return; }
     RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
     RWStructuredBuffer<uint> owners = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
     uint blockCount = (push.totalPages + 255u) / 256u;
     uint blockOffset = push.physicalPageCount + push.totalPages;
 #if VSM_SHARED_PHYSICAL_POOL
     RWStructuredBuffer<uint4> physicalPool = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.physicalPool));
-    uint4 header = physicalPool[0];
     uint4 face = physicalPool[1u + push.poolFace];
+    if (face.y == 0u && face.w == 0u) { return; }
+    uint4 header = physicalPool[0];
     bool coarse = id.x + 1u == push.totalPages;
     uint rank;
     if (coarse) {
         if (face.w == 0u) { return; }
         rank = face.z + face.y;
     } else {
+        uint blockBase = owners[blockOffset + group.x];
+        if (blockBase == 0xffffffffu) { return; }
         uint localRank = owners[push.physicalPageCount + id.x];
         if (localRank == 0xffffffffu) { return; }
-        rank = face.z + owners[blockOffset + group.x] + localRank;
+        rank = face.z + blockBase + localRank;
     }
     uint ownerBase = 1u + header.x;
     uint physical = physicalPool[ownerBase + push.physicalPageCount + rank].x;
@@ -346,9 +362,11 @@ void vsmAssignMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uni
     }
     physicalPool[ownerBase + physical] = uint4(push.poolFace + 1u, id.x + 1u, 1u, header.w);
 #else
+    uint blockBase = owners[blockOffset + group.x];
+    if (blockBase == 0xffffffffu) { return; }
     uint localRank = owners[push.physicalPageCount + id.x];
     if (localRank == 0xffffffffu) { return; }
-    uint rank = owners[blockOffset + group.x] + localRank;
+    uint rank = blockBase + localRank;
     uint physical = owners[blockOffset + blockCount + rank];
     uint evicted = owners[physical];
     if (evicted != 0u) {

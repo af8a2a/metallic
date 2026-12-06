@@ -12,6 +12,8 @@
         {"id": 2, "name": "Shadows", "type": "VirtualShadowMapLightsPass", "position": {"x": 370, "y": -140},
             "properties": {
                 "enabled": true, "benchmarkGPUProfile": false, "benchmarkBuildSubstages": false,
+                "unifiedMark": true, "compactShadowViews": true, "packedRasterWork": true,
+                "packedCoarseRaster": true, "benchmarkDirtyPageHierarchy": true, "benchmarkInstanceBuild": true,
                 "pageSize": 128, "virtualPagesPerAxis": 128, "clipmapCount": 6,
                 "maxWorkItems": 1048576, "firstClipmapExtent": 1.0, "shadowBias": 0.002,
                 "cacheEnabled": true, "cacheLayering": false, "lightCapacity": 5,

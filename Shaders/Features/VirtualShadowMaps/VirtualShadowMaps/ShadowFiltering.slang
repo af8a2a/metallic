@@ -23,8 +23,11 @@ float vsmRayDepth(float depth, ShadowProjection projection, uint2 virtualTexel, 
 #endif
 }
 
-#if VSM_DIRECTIONAL_PROJECTION
-#if VSM_PROJECTION_FILTER_MODE != 2
+#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
+#ifndef VSM_ONE_PASS_DIR_FILTER_MODE
+#define VSM_ONE_PASS_DIR_FILTER_MODE -1
+#endif
+#if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 2
 float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, float ndotl,
     uint receiverLevel, bool allowClipmaps, bool ownReceiverMapping,
     float3 centerProjected, uint2 receiverVirtualTexel, uint receiverPhysicalPage,
@@ -114,7 +117,12 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
         for (int x = -1; x <= 1; ++x) {
             float3 offset = rightStep * float(x) + upStep * float(y);
             float3 tap = position + (offset - toLightInvDenom * (normalStep.x * float(x) + normalStep.y * float(y)));
+#if VSM_LOCAL_SMRT_STATE_REUSE && !VSM_DIRECTIONAL_PROJECTION
+            VSMLocalSMRTLookupState unusedState = {};
+            ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts, false, unusedState);
+#else
             ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts);
+#endif
             if (!sample.valid || sample.storedDepth == 0.0) {
                 sum += 1.0;
             } else {
@@ -136,12 +144,12 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
     StructuredBuffer<ShadowProjection> projections, ShadowPush push, inout uint3 filterCounts, bool useGroupCache = false)
 {
     ShadowProjection receiverProj = vsmGetCachedProjection(projections, receiverLevel, useGroupCache);
-#if VSM_PROJECTION_FILTER_MODE == 1
+#if VSM_PROJECTION_FILTER_MODE == 1 || VSM_ONE_PASS_DIR_FILTER_MODE == 1
     return vsmFilterDirectionalPCF(position, normal, toLight, ndotl, receiverLevel,
         allowClipmaps, seedReceiverPage, centerProjected, receiverVirtualTexel, receiverPhysicalPage,
         projections, receiverProj, push, filterCounts, useGroupCache);
 #else
-#if VSM_PROJECTION_FILTER_MODE != 2
+#if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 2
     if (push.filterMode == 1u) {
         return vsmFilterDirectionalPCF(position, normal, toLight, ndotl, receiverLevel,
             allowClipmaps, seedReceiverPage, centerProjected, receiverVirtualTexel, receiverPhysicalPage,
@@ -158,20 +166,22 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
     // A ray keeps its receiver's resolution. An angular footprint shrinks to
     // zero at contact and would request entire fine clipmaps, starving the
     // receiver pages and forcing nearly all samples onto the coarse map.
-    ShadowProjection proj0 = vsmGetCachedProjection(projections, 0u, useGroupCache);
-    float3 toLight = normalize(proj0.rowZ.xyz);
     float receiverTexelSize = receiverProj.metric.y;
     float3 right = normalize(cross(abs(toLight.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0), toLight));
     float3 up = cross(toLight, right);
     float tanAngularRadius = tan(push.angularRadius);
     float receiverExtent = receiverProj.metric.x;
-    float3 normX = normalize(proj0.rowX.xyz);
-    float3 normY = normalize(proj0.rowY.xyz);
-    float biasZ = proj0.metric.z;
+    // Directional projections store rowX.xyz = right / extent, rowY.xyz = up / extent,
+    // and share rowZ and metric.z across all clipmap levels.
+    float3 projRowX = receiverProj.rowX.xyz;
+    float3 projRowY = receiverProj.rowY.xyz;
+    float3 projRowZ = receiverProj.rowZ.xyz;
+    float3 normX = projRowX * receiverExtent;
+    float3 normY = projRowY * receiverExtent;
+    float biasZ = receiverProj.metric.z;
     float receiverInvResolution = 2.0 / float(push.virtualPagesPerAxis * push.pageSize);
     float coarseInvResolution = 2.0 / float(push.pageSize);
-    float denominator = dot(normal, toLight);
-    float invDenom = abs(denominator) > 1e-5 ? length(proj0.rowZ.xyz) / denominator : 0.0;
+    float invDenom = abs(ndotl) > 1e-5 ? dot(projRowZ, toLight) / ndotl : 0.0;
     float2 normalSlope = float2(dot(normal, normX), dot(normal, normY)) * invDenom;
     float2 receiverScaledSlope = normalSlope * receiverExtent;
     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
@@ -180,30 +190,33 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
     VSMDirectionalRayCache rayCache;
     if (seedReceiverPage) {
         rayCache.lastPage = vsmVirtualPage(receiverVirtualTexel, receiverProj, push.pageSize);
-        rayCache.lastPhysicalCoord = rayBase.powerOfTwoPhysical ?
+        uint2 receiverPhysical = rayBase.powerOfTwoPhysical ?
             uint2(receiverPhysicalPage & rayBase.physicalPagesXMask, receiverPhysicalPage >> rayBase.physicalPagesXShift) :
             vsmPhysicalPageCoord(receiverPhysicalPage, push.physicalPagesX);
+        vsmAtlasPageBase(receiverPhysical, push, rayCache.lastPageOrigin, rayCache.lastAtlasLayer);
         rayCache.lastPageHit = true;
     } else {
         rayCache.lastPage = 0xffffffffu;
-        rayCache.lastPhysicalCoord = uint2(0u);
+        rayCache.lastPageOrigin = uint2(0u);
+        rayCache.lastAtlasLayer = 0u;
         rayCache.lastPageHit = false;
     }
+    float2 diskScramble = float2(vsmSampleRandom(pixel, 0u, push.samplePhase),
+        vsmSampleRandom(pixel, 1u, push.samplePhase));
     float2 texelSlope = -receiverScaledSlope * receiverInvResolution;
     float2 baseOffset = float2(0.5 * receiverInvResolution - 1.0) - rayBase.comparisonOrigin.xy;
     float baseSlopeCorrection = -dot(receiverScaledSlope, baseOffset) + biasZ;
     for (uint ray = 0u; ray < push.rayCount; ++ray) {
         vsmWorkAdd(push, kVSMWorkProjectionRays, 1u);
-        float2 disk = vsmDiskSample(ray, invRayCount, pixel, push.samplePhase);
+        float2 disk = vsmDiskSample(ray, invRayCount, diskScramble);
         float3 rayOffset = right * disk.x + up * disk.y;
-        float3 endpoint = vsmRayEndpointDirectional(position, toLight, rayOffset, tanAngularRadius, push.rayLength);
+        float3 direction = normalize(toLight + rayOffset * tanAngularRadius) * push.rayLength;
         float2 ditherOffset = float2(vsmSampleRandom(pixel, 3u + 2u * ray, push.samplePhase),
             vsmSampleRandom(pixel, 4u + 2u * ray, push.samplePhase)) - 0.5;
         float3 dither = (right * ditherOffset.x + up * ditherOffset.y) * receiverTexelSize;
         VSMDirectionalRay dirRay;
-        float3 direction = endpoint - position;
-        dirRay.lookupOrigin = vsmProjectPosition(position + dither, receiverProj);
-        dirRay.step = float3(dot(receiverProj.rowX.xyz, direction), dot(receiverProj.rowY.xyz, direction), dot(receiverProj.rowZ.xyz, direction));
+        dirRay.lookupOrigin = rayBase.comparisonOrigin + float3(dot(projRowX, dither), dot(projRowY, dither), dot(projRowZ, dither));
+        dirRay.step = float3(dot(projRowX, direction), dot(projRowY, direction), dot(projRowZ, direction));
         float raySlopeZ = dirRay.step.z + dot(receiverScaledSlope, dirRay.step.xy);
         float maxSlope = 0.05;
         float historyDepth = 0.0, historyTime = 0.0, historySlope = 0.0, previousReference = 0.0;
@@ -264,13 +277,12 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
                 float ancestorExtent = 0.0;
 
                 if (page == rayCache.lastPage && rayCache.lastPageHit) {
-                    physical = rayCache.lastPhysicalCoord;
                     isFastFine = true;
                 } else {
                     uint4 mapping = pages[rayBase.receiverMappingOffset + pageOffset];
                     if (mapping.w == 1u) {
                         physical = vsmMappingPhysicalCoord(mapping.y);
-                        rayCache.lastPhysicalCoord = physical;
+                        vsmAtlasPageBase(physical, push, rayCache.lastPageOrigin, rayCache.lastAtlasLayer);
                         rayCache.lastPage = page;
                         rayCache.lastPageHit = true;
                         isFastFine = true;
@@ -299,17 +311,7 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
                 }
 
                 if (isFastFine) {
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-                    uint2 atlasTexel = vsmAtlasTexel(physical, localTexel, push.pageSize);
-#else
-                    uint2 atlasTexel;
-                    if (isPow2) {
-                        atlasTexel = (physical << pageSizeShift) | localTexel;
-                    } else {
-                        atlasTexel = physical * push.pageSize + localTexel;
-                    }
-#endif
-                    storedDepth = vsmAtlasLoad(atlas, atlasTexel, push);
+                    storedDepth = vsmAtlasLoadPage(atlas, rayCache.lastPageOrigin, rayCache.lastAtlasLayer, localTexel);
                     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
 
                     float relDepth = fma(time, raySlopeZ, dot(texelSlope, float2(texel)) + baseSlopeCorrection);
@@ -317,17 +319,11 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
                     reference = relDepth * rayBase.invDepthScale;
                     sampleValid = true;
                 } else if (isFastAncestor) {
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-                    uint2 atlasTexel = vsmAtlasTexel(physical, vsmPageLocalTexel(ancestorTexel, push.pageSize), push.pageSize);
-#else
-                    uint2 atlasTexel;
-                    if (isPow2) {
-                        atlasTexel = (physical << pageSizeShift) | (ancestorTexel & pageSizeMask);
-                    } else {
-                        atlasTexel = vsmAtlasTexelFromVirtual(physical, ancestorTexel, push.pageSize);
-                    }
-#endif
-                    storedDepth = vsmAtlasLoad(atlas, atlasTexel, push);
+                    uint2 ancestorPageOrigin;
+                    uint ancestorAtlasLayer;
+                    vsmAtlasPageBase(physical, push, ancestorPageOrigin, ancestorAtlasLayer);
+                    uint2 ancestorLocal = vsmPageLocalTexel(ancestorTexel, push.pageSize);
+                    storedDepth = vsmAtlasLoadPage(atlas, ancestorPageOrigin, ancestorAtlasLayer, ancestorLocal);
                     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
 
                     float scale = asfloat((127u - (ancestorLevel - rayBase.receiverLevel)) << 23u);
@@ -406,7 +402,9 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
 #endif
 #endif
 }
+#endif
 
+#if VSM_DIRECTIONAL_PROJECTION
 float vsmFilterVisibility(float3 position, float3 normal, uint receiverLevel, uint2 pixel,
     StructuredBuffer<ShadowProjection> projections, ShadowPush push, inout uint3 filterCounts, bool useGroupCache = false)
 {
