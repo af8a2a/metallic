@@ -20,11 +20,16 @@ void rasterStreamClusterGroup(uint3 group, uint lane, GPUDrivenStreamAssetPush p
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamSoftwareValid == 0u) { return; }
+    uint width = bins[kHybridBinWidthWord];
+    uint height = bins[kHybridBinHeightWord];
+    uint subpixelBits = bins[kHybridBinSubpixelBitsWord];
+    uint pixelBuffer = bins[kHybridBinPixelBufferWord];
     for (uint vertexIndex = lane; vertexIndex < g_StreamSoftware.vertexCount; vertexIndex += groupSize) {
-        HybridScreenVertex vertex = hybridPrepareVertex(streamSoftwareClip(vertexIndex, push), float2(bins[6], bins[7]), bins[10]);
+        HybridScreenVertex vertex = hybridPrepareVertex(streamSoftwareClip(vertexIndex, push), float2(width, height), subpixelBits);
         g_StreamRasterWords[vertexIndex] = uint4(uint2(vertex.position), asuint(vertex.depth), 0u);
     }
     GroupMemoryBarrierWithGroupSync();
+    bool doubleSided = (g_StreamSoftware.instanceFlags & kInstanceDoubleSided) != 0u;
     for (uint triangle = lane; triangle < g_StreamSoftware.triangleCount; triangle += groupSize) {
         uint3 tri = streamSoftwareTriangle(triangle, push);
         HybridScreenVertex a, b, c;
@@ -32,8 +37,8 @@ void rasterStreamClusterGroup(uint3 group, uint lane, GPUDrivenStreamAssetPush p
         b.position = asint(g_StreamRasterWords[tri.y].xy); b.depth = asfloat(g_StreamRasterWords[tri.y].z);
         c.position = asint(g_StreamRasterWords[tri.z].xy); c.depth = asfloat(g_StreamRasterWords[tri.z].z);
         hybridRasterPreparedTriangle(a, b, c,
-            packVisibilityId(g_StreamSoftware.recordIndex, triangle), (g_StreamSoftware.instanceFlags & 2u) != 0u,
-            bins[6], bins[7], bins[10], bins[11], false);
+            packVisibilityId(g_StreamSoftware.recordIndex, triangle), doubleSided,
+            width, height, subpixelBits, pixelBuffer, false);
     }
 }
 

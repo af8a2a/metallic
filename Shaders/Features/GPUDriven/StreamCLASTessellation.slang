@@ -57,12 +57,12 @@ float3 localPoint(GPUDrivenStreamAssetInstance instance, float3 point)
 TessView tessView(GPUDrivenStreamAssetParams params)
 {
     TessView view;
-    view.eye = params.renderEye.xyz;
-    view.forward = normalize(params.renderCenter.xyz - params.renderEye.xyz);
-    view.orthographic = params.renderUpProjection.w > 0.5;
-    view.pixelScale = params.renderViewport.z / (view.orthographic ? params.renderClipOrtho.z :
-        2.0 * tan(params.renderViewport.w * 0.5));
-    view.nearPlane = params.renderClipOrtho.x;
+    view.eye = params.render.eye.xyz;
+    view.forward = normalize(params.render.center.xyz - params.render.eye.xyz);
+    view.orthographic = params.render.upProjection.w > 0.5;
+    view.pixelScale = params.render.viewport.z / (view.orthographic ? params.render.clipOrtho.z :
+        2.0 * tan(params.render.viewport.w * 0.5));
+    view.nearPlane = params.render.clipOrtho.x;
     return view;
 }
 
@@ -122,7 +122,7 @@ void walkInstance(StreamCLASTessellationParameters p, uint instanceIndex, bool e
         }
         uint2 entry = pageTable[pageIndex];
         if ((entry.x & 7u) != 2u && (entry.x & 7u) != 3u) { state.status = 3u; break; }
-        uint page = (entry.x & 0xfffffff8u) / 4u;
+        uint page = (entry.x & kStreamPageTableDeviceOffsetMask) / 4u;
         hashWord(hash, pageIndex); hashWord(hash, mask);
         for (uint cluster = 0u; cluster < clusterCount; ++cluster) {
             if ((mask & (1u << cluster)) == 0u) { continue; }
@@ -131,9 +131,10 @@ void walkInstance(StreamCLASTessellationParameters p, uint instanceIndex, bool e
             for (uint triangle = 0u; triangle < triangles; ++triangle) {
                 float3 source[3], normals[3]; float2 uv[3]; float4 tangents[3];
                 StreamTriangleDecodeContext context;
+                uint requiredAttrs = kStreamPayloadAttrNormal | kStreamPayloadAttrTexcoord0;
                 if (!decodeStreamTriangleAtPage(pageIndex, cluster, triangle, pages, pageTable,
                     params.pageBufferBytes / 4u, source[0], source[1], source[2], context) ||
-                    (decodeStreamAttributes(pages, context, normals, uv, tangents) & 6u) != 6u) {
+                    (decodeStreamAttributes(pages, context, normals, uv, tangents) & requiredAttrs) != requiredAttrs) {
                     state.status = 3u; break;
                 }
                 for (uint i = 0u; i < 3u; ++i) { source[i] = worldPoint(instance, source[i]); }

@@ -168,13 +168,28 @@ void WorkControlShaderTrace::configure(DebugValue graph)
         {"upperX","i32"},{"upperY","i32"},{"determinant","f32"},{"evaluatedStages","u32"}}}) {
         decisions.push_back({{"name",name},{"type",type}});
     }
+    constexpr uint32_t kHybridTriangleReasonSetupAccepted = 0u;
+    constexpr uint32_t kHybridTriangleReasonZeroArea = 1u;
+    constexpr uint32_t kHybridTriangleReasonBackface = 2u;
+    constexpr uint32_t kHybridTriangleReasonEmptyBounds = 3u;
+    constexpr uint32_t kHybridTriangleReasonDegenerateDepthPlane = 4u;
+    constexpr uint32_t kHybridTriangleStageArea = 1u << 0u;
+    constexpr uint32_t kHybridTriangleStageBounds = 1u << 1u;
+    constexpr uint32_t kHybridTriangleStagePlane = 1u << 2u;
     for (const char* phase : {"early","late"}) {
         sites_.push_back(debug::shaderTraceSite({{"name","stream.triangle-decision"},{"id",3},{"phase",phase},
             {"adapter","work-control-v1"},{"pass","VBuffer"},{"module","Features/GPUDriven/GPUDrivenStreamWorkRaster"},
             {"entry","streamClusterRasterWorkControlMain"},{"sourceHashes",hashes},{"fields",decisions},
-            {"decisionReasons",{{"0","SetupAccepted"},{"1","DegenerateArea"},{"2","Backface"},
-                {"3","EmptyBounds"},{"4","DegenerateDepthPlane"}}},
-            {"evaluatedStages",{{"area",1},{"bounds",2},{"plane",4}}},
+            {"decisionReasons",{
+                {std::to_string(kHybridTriangleReasonSetupAccepted),"SetupAccepted"},
+                {std::to_string(kHybridTriangleReasonZeroArea),"DegenerateArea"},
+                {std::to_string(kHybridTriangleReasonBackface),"Backface"},
+                {std::to_string(kHybridTriangleReasonEmptyBounds),"EmptyBounds"},
+                {std::to_string(kHybridTriangleReasonDegenerateDepthPlane),"DegenerateDepthPlane"}}},
+            {"evaluatedStages",{
+                {"area",kHybridTriangleStageArea},
+                {"bounds",kHybridTriangleStageBounds},
+                {"plane",kHybridTriangleStagePlane}}},
             {"invocation",{{"group",{0,0,0}},{"localIndex",0}}}}));
     }
     core_.configureShaderTrace({{"configured",true},{"smokeVerified",true},{"fixtureOnly",false},

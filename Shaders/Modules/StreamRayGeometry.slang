@@ -183,7 +183,7 @@ public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, 
     float3 fallback = Metallic::safeNormalize(cross(axis, hit.normal), float3(1, 0, 0));
     float3 tangent = triangleTangent;
     float sign;
-    if ((attributes & 16u) != 0u) {
+    if ((attributes & kStreamPayloadAttrTangent) != 0u) {
         float4 authored = tangents[0] * weights.x + tangents[1] * weights.y + tangents[2] * weights.z;
         tangent = streamRayVector(instance, authored.xyz);
         sign = (authored.w < 0.0 ? -1.0 : 1.0) *

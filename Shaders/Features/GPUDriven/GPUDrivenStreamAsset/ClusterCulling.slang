@@ -14,12 +14,13 @@ uint streamPhaseCandidateMask(GPUDrivenStreamAssetActiveGroup group, uint index,
     RWStructuredBuffer<uint> bins, StructuredBuffer<uint> visibility, bool early)
 {
     uint state = visibility[group.gpuSceneInstanceIndex];
+    uint capacity = bins[kHybridBinCapacityWord];
     if (early) {
-        bins[hybridRetryBase(bins[5]) + index] = 0u;
-        return state == 1u ? group.clusterSelectionMask : 0u;
+        bins[hybridRetryBase(capacity) + index] = 0u;
+        return state == kStreamInstanceVisEarlyVisible ? group.clusterSelectionMask : 0u;
     }
-    if (state == 3u) { return group.clusterSelectionMask; }
-    return state == 1u ? group.clusterSelectionMask & bins[hybridRetryBase(bins[5]) + index] : 0u;
+    if (state == kStreamInstanceVisLateVisible) { return group.clusterSelectionMask; }
+    return state == kStreamInstanceVisEarlyVisible ? group.clusterSelectionMask & bins[hybridRetryBase(capacity) + index] : 0u;
 }
 
 uint streamCandidateInclusiveScan(uint value, uint lane)
@@ -61,8 +62,8 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             GPUDrivenStreamAssetActiveHeader header = headers[0];
             // The stream producer guarantees activeGroupCapacity <= capacity.
             uint count = min(header.activeGroupCount, header.activeGroupCapacity);
-            bins[13] = header.maxActiveGroupClusters;
-            bins[15] = count;
+            bins[kHybridBinMaxGroupClustersWord] = header.maxActiveGroupClusters;
+            bins[kHybridBinActiveGroupCountWord] = count;
             uint blocks = (count + 127u) / 128u;
             args[6] = min(blocks, kHybridDispatchWidth);
             args[7] = max(1u, (blocks + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
@@ -71,8 +72,8 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         return;
     }
 
-    uint capacity = bins[5];
-    uint count = bins[15];
+    uint capacity = bins[kHybridBinCapacityWord];
+    uint count = bins[kHybridBinActiveGroupCountWord];
     uint blocks = (count + 127u) / 128u;
     uint blockBase = hybridBlockBase(capacity);
     if (push.activeBuildPhase == 2u) {
@@ -92,10 +93,10 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             // Never partially render a cut. Keep the phase masks and route the
             // entire stage to HW when the independent candidate budget is exceeded.
             uint candidates = totalCandidates <= capacity ? totalCandidates : 0u;
-            bins[12] = candidates;
-            bins[14] = totalCandidates > capacity ? totalCandidates - capacity : 0u;
-            if (push.traversalPhase != 0u && bins[9] != 0u && totalCandidates > capacity) {
-                bins[9] = 0u;
+            bins[kHybridBinCandidateCountWord] = candidates;
+            bins[kHybridBinOverflowWord] = totalCandidates > capacity ? totalCandidates - capacity : 0u;
+            if (push.traversalPhase != 0u && bins[kHybridBinSkipEmptyLateWord] != 0u && totalCandidates > capacity) {
+                bins[kHybridBinSkipEmptyLateWord] = 0u;
             }
             args[0] = min(candidates, kHybridDispatchWidth);
             args[1] = max(1u, (candidates + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
@@ -122,8 +123,8 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         count = min(header.activeGroupCount, header.activeGroupCapacity);
         blocks = (count + 127u) / 128u;
         if (block == 0u && lane == 0u) {
-            bins[13] = header.maxActiveGroupClusters;
-            bins[15] = count;
+            bins[kHybridBinMaxGroupClustersWord] = header.maxActiveGroupClusters;
+            bins[kHybridBinActiveGroupCountWord] = count;
         }
     }
     if (block >= blocks) { return; }
@@ -141,14 +142,15 @@ void streamClusterPrepareMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             bins[hybridRankBase(capacity) + index] = offset;
         }
         if (lane == 127u) { bins[blockBase + block] = inclusive; }
-    } else if (push.activeBuildPhase == 3u && index < count && bins[14] == 0u) {
+    } else if (push.activeBuildPhase == 3u && index < count && bins[kHybridBinOverflowWord] == 0u) {
         uint mask = bins[kHybridBinHeaderWords + index];
         uint offset = bins[blockBase + block] + bins[hybridRankBase(capacity) + index];
+        uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
         while (mask != 0u) {
             uint cluster = firstbitlow(mask);
             if (offset < capacity) {
                 uint slot = hybridCandidateBase(capacity) + offset * 2u;
-                bins[slot] = index * bins[13] + cluster;
+                bins[slot] = index * maxGroupClusters + cluster;
                 bins[slot + 1u] = 0xffffffffu;
             }
             ++offset;
@@ -174,32 +176,35 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
             args[0] = min(count, kHybridDispatchWidth);
             args[1] = max(1u, (count + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
             args[2] = 1u;
-            if (push.traversalPhase != 0u && bins[9] != 0u) {
+            if (push.traversalPhase != 0u && bins[kHybridBinSkipEmptyLateWord] != 0u) {
                 // Exact, fast SW and fast HW exhaust the normal cull outputs.
                 // Overflow still draws from the masks even with no survivors in the lists.
-                bool empty = (count | bins[1] | bins[2] | bins[14]) == 0u;
-                bins[9] = empty ? 1u : 0u;
+                bool empty = (count | bins[1] | bins[2] | bins[kHybridBinOverflowWord]) == 0u;
+                bins[kHybridBinSkipEmptyLateWord] = empty ? 1u : 0u;
                 if (empty) { args[3] = 0u; } // histogram and scatter
             }
         }
         return;
     }
     uint candidate = hybridFlatGroup(group) * 128u + lane;
+    uint capacity = bins[kHybridBinCapacityWord];
     StreamRasterCluster cluster = (StreamRasterCluster)0;
     StreamClusterCullInfo cullInfo = (StreamClusterCullInfo)0;
     bool visible = false;
-    if (candidate < bins[12]) {
-        uint record = bins[hybridCandidateBase(bins[5]) + candidate * 2u];
+    if (candidate < bins[kHybridBinCandidateCountWord]) {
+        uint record = bins[hybridCandidateBase(capacity) + candidate * 2u];
         bool retryLate;
         visible = loadStreamRasterClusterForCull(record, true, true, push, cluster, cullInfo, retryLate) && cluster.triangleCount != 0u;
         if (push.traversalPhase == 0u && retryLate) {
-            InterlockedOr(bins[hybridRetryBase(bins[5]) + record / bins[13]], 1u << (record % bins[13]));
+            uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
+            InterlockedOr(bins[hybridRetryBase(capacity) + record / maxGroupClusters], 1u << (record % maxGroupClusters));
         }
     }
     // Zero is an internal full-HW comparison mode, never a relaxed SW limit.
     // Publish exactly the same survivors/records without a geometry-classify dispatch.
-    if (asfloat(bins[8]) == 0.0) {
-        if (visible) { hybridClassifyCluster(bins, 0u, bins[hybridCandidateBase(bins[5]) + candidate * 2u], candidate); }
+    float maxPixels = asfloat(bins[kHybridBinMaxPixelsWord]);
+    if (maxPixels == 0.0) {
+        if (visible) { hybridClassifyCluster(bins, kHybridHardwareBin, bins[hybridCandidateBase(capacity) + candidate * 2u], candidate); }
         return;
     }
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
@@ -208,13 +213,14 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
         resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rasterBindings[0].viewConstantsBuffer));
     // Coverage/tessellation is a semantic HW requirement, independent of
     // the optional sphere fast path and its malformed-sphere fallback.
-    bool fastHardware = visible && cullInfo.forceHardware &&
-        (divertHardware || (cullInfo.classificationFlags & 1u) == 0u);
-    bool fastSoftware = visible && (cullInfo.classificationFlags & 1u) == 0u && !cullInfo.forceHardware &&
-        streamSphereFitsSoftware(cullInfo, views[0], float2(bins[6], bins[7]), asfloat(bins[8]));
+    bool metadataFastPath = (cullInfo.classificationFlags & kStreamClassificationDisableMetadata) == 0u;
+    bool fastHardware = visible && cullInfo.forceHardware && (divertHardware || metadataFastPath);
+    bool fastSoftware = visible && metadataFastPath && !cullInfo.forceHardware &&
+        streamSphereFitsSoftware(cullInfo, views[0],
+            float2(bins[kHybridBinWidthWord], bins[kHybridBinHeightWord]), maxPixels);
     if (fastHardware || fastSoftware) {
-        hybridClassifyCluster(bins, fastHardware ? 0u : kHybridSoftwareBin,
-            bins[hybridCandidateBase(bins[5]) + candidate * 2u], candidate);
+        hybridClassifyCluster(bins, fastHardware ? kHybridHardwareBin : kHybridSoftwareBin,
+            bins[hybridCandidateBase(capacity) + candidate * 2u], candidate);
     }
     // These counters are diagnostic until stable binning replaces all five.
     uint swCount = WaveActiveCountBits(fastSoftware), hwCount = WaveActiveCountBits(fastHardware);

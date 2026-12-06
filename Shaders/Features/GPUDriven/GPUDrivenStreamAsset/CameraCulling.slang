@@ -201,14 +201,14 @@ bool streamDemandBoundsVisible(float3 low, float3 high, GPUDrivenStreamAssetInst
 bool streamRefinementDemandVisible(GPUDrivenStreamAssetGroup group, GPUDrivenStreamAssetInstance instance,
     GPUDrivenStreamAssetParams params)
 {
-    if (!streamGpuLodSelectionEnabled(params) || (group.flags & 1u) != 0u) { return true; }
+    if (!streamGpuLodSelectionEnabled(params) || (group.flags & kStreamGroupFlagTerminal) != 0u) { return true; }
     return streamDemandBoundsVisible(float3(group.demandMinX, group.demandMinY, group.demandMinZ),
         float3(group.demandMaxX, group.demandMaxY, group.demandMaxZ), instance, params);
 }
 
 bool streamRayLodEnabled(GPUDrivenStreamAssetParams params)
 {
-    return (params.rtLodFlags & 1u) != 0u;
+    return (params.rtLodFlags & kStreamRTLodFlagEnabled) != 0u;
 }
 
 uint streamRayLodHistoryBase(uint base, uint groupCount)
@@ -237,7 +237,7 @@ float streamLodMetric(float4 sphere, float error, GPUDrivenStreamAssetInstance i
     }
     float projected = meshletLodRayProjectedError(sphere, error, instance.world0, instance.world1,
         instance.world2, instance.world3, eye, forward, projection, padding);
-    if (visible && (params.rtLodFlags & 2u) != 0u) {
+    if (visible && (params.rtLodFlags & kStreamRTLodFlagPreserveRaster) != 0u) {
         projected = max(projected, meshletLodProjectedError(sphere, error, instance.world0, instance.world1,
             instance.world2, instance.world3, eye, forward, projection, padding));
     }
@@ -269,7 +269,7 @@ bool streamLodGroupDemand(GPUDrivenStreamAssetGroup group, GPUDrivenStreamAssetI
     float4 eye, float4 forward, float4 projection, uint manualLevel, GPUDrivenStreamAssetParams params,
     RWStructuredBuffer<uint> state, uint base, uint groupCount, uint localGroup, bool updateHistory = true)
 {
-    if ((group.flags & 1u) != 0u) { return true; }
+    if ((group.flags & kStreamGroupFlagTerminal) != 0u) { return true; }
     if (manualLevel != 0xffffffffu) { return group.lodLevel >= manualLevel; }
     bool rayEnabled = streamRayLodEnabled(params);
     uint history = streamRayLodHistoryBase(base, groupCount);
@@ -400,12 +400,15 @@ bool streamClusterVisibleInOcclusionPhase(float3 center, float radius, uint inst
 {
     retryLate = false;
     bool early = push.traversalPhase == 0u;
-    if ((bindings.cullingFlags & (1u << 4u)) == 0u) {
-        return instanceState == (early ? 1u : 3u);
+    if ((bindings.cullingFlags & kCullMeshletHZB) == 0u) {
+        return instanceState == (early ? kStreamInstanceVisEarlyVisible : kStreamInstanceVisLateVisible);
     }
-    if (early ? instanceState != 1u : (instanceState != 1u && instanceState != 3u)) { return false; }
+    if (early ? instanceState != kStreamInstanceVisEarlyVisible
+              : (instanceState != kStreamInstanceVisEarlyVisible && instanceState != kStreamInstanceVisLateVisible)) {
+        return false;
+    }
     uint currentHzb = params.frameIndex & 1u;
-    bool deferred = instanceState == 3u || (bindings.hzbValid != 0u &&
+    bool deferred = instanceState == kStreamInstanceVisLateVisible || (bindings.hzbValid != 0u &&
         streamSphereOccluded(center, radius, previousStreamCamera(params), bindings, push, currentHzb ^ 1u));
     if (early) { retryLate = deferred; return !deferred; }
     return deferred && !streamSphereOccluded(center, radius, currentStreamCamera(params), bindings, push, currentHzb);
@@ -476,21 +479,21 @@ void gpuDrivenStreamAssetInstanceCullMain(
     if (gpuSceneInstanceIndex == kInvalidClusterIndex) {
         return;
     }
-    if (rasterPhase != 0u && visibility[gpuSceneInstanceIndex] != 2u) {
+    if (rasterPhase != 0u && visibility[gpuSceneInstanceIndex] != kStreamInstanceVisEarlyOccluded) {
         return;
     }
 
     float3 center = instance.boundsCenterRadius.xyz;
     float radius = max(instance.boundsCenterRadius.w, 0.000001) + bindings.displacementBound;
     ViewCameraConstants currentCamera = currentStreamCamera(params);
-    if ((bindings.cullingFlags & (1u << 0u)) != 0u &&
+    if ((bindings.cullingFlags & kCullInstanceFrustum) != 0u &&
         !streamSphereInsideFrustum(center, radius, currentCamera)) {
         visibility[gpuSceneInstanceIndex] = 0u;
         return;
     }
 
     bool occluded = false;
-    if ((bindings.cullingFlags & (1u << 1u)) != 0u &&
+    if ((bindings.cullingFlags & kCullInstanceHZB) != 0u &&
         (rasterPhase != 0u || bindings.hzbValid != 0u)) {
         uint currentHzb = params.frameIndex & 1u;
         uint hzbIndex = rasterPhase == 0u ? (currentHzb ^ 1u) : currentHzb;
@@ -505,9 +508,9 @@ void gpuDrivenStreamAssetInstanceCullMain(
             push,
             hzbIndex);
     }
-    uint visibleState = rasterPhase == 0u ? 1u : 3u;
+    uint visibleState = rasterPhase == 0u ? kStreamInstanceVisEarlyVisible : kStreamInstanceVisLateVisible;
     visibility[gpuSceneInstanceIndex] = occluded
-        ? (rasterPhase == 0u ? 2u : 0u)
+        ? (rasterPhase == 0u ? kStreamInstanceVisEarlyOccluded : 0u)
         : visibleState;
     if (!occluded) {
         RWStructuredBuffer<uint> visibleIdsHandle =

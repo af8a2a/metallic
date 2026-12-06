@@ -50,7 +50,7 @@ void streamTessellationTask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     bool overflowHardware = false;
     if (prebinned) {
         StructuredBuffer<uint> bins = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.hybridClusterBuffer));
-        overflowHardware = bins[14] != 0u;
+        overflowHardware = bins[kHybridBinOverflowWord] != 0u;
         valid = hybridStreamHardwareRecord(bins, candidate, record);
     }
     if (lane == 0u) {
@@ -77,7 +77,9 @@ void streamTessellationTask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
         GPUDrivenStreamAssetActiveGroup activeGroup = activeGroups[c.groupIndex];
         uint material = instances[activeGroup.gpuSceneInstanceIndex].identity.y;
-        bool attributes = (pages[c.pageWord + 14u] & 6u) == 6u && streamNormalStride(pages[c.pageWord + 21u]) != 0u && pages[c.pageWord + 22u] == 1u;
+        bool attributes = (pages[c.pageWord + 14u] & (kStreamPayloadAttrNormal | kStreamPayloadAttrTexcoord0)) ==
+            (kStreamPayloadAttrNormal | kStreamPayloadAttrTexcoord0) &&
+            streamNormalStride(pages[c.pageWord + 21u]) != 0u && pages[c.pageWord + 22u] == 1u;
         bool enabled = attributes && tessMaterial(data, material).enabled != 0u;
         uint triangleCount = c.triangleCount;
         uint vertexCount = c.vertexCount;
@@ -140,7 +142,7 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
             vertices[v].uv = float2(0); vertices[v].bary = float2(-1);
             vertices[v].streamInstance = activeGroup.gpuSceneInstanceIndex;
             vertices[v].uv = streamClusterUv(c, v, push);
-            vertices[v].world = float3(0); vertices[v].doubleSided = (c.instanceFlags & 2u) != 0u;
+            vertices[v].world = float3(0); vertices[v].doubleSided = (c.instanceFlags & kInstanceDoubleSided) != 0u;
             vertices[v].originalVisibilityId = 0u;
             vertices[v].debugPatchSeed = tessDebugHash(activeGroup.pageIndex ^ 0x9e3779b9u) ^ tessDebugHash(c.clusterIndex + 1u);
         }
@@ -202,7 +204,7 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         vertices[lane].streamInstance = activeGroup.gpuSceneInstanceIndex;
         vertices[lane].position = clip; vertices[lane].uv = uv;
         vertices[lane].bary = bary.yz;
-        vertices[lane].world = p; vertices[lane].doubleSided = (c.instanceFlags & 2u) != 0u;
+        vertices[lane].world = p; vertices[lane].doubleSided = (c.instanceFlags & kInstanceDoubleSided) != 0u;
         vertices[lane].originalVisibilityId = packVisibilityId(c.recordIndex, originalTriangle);
         vertices[lane].debugPatchSeed = tessDebugPatchSeed(
             tessDebugHash(activeGroup.pageIndex ^ 0x9e3779b9u) ^ tessDebugHash(c.clusterIndex + 1u), originalTriangle, patch);

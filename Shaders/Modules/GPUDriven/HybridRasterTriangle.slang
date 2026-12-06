@@ -87,9 +87,19 @@ public HybridScreenVertex hybridPrepareVertex(float4 clip, float2 viewport, uint
     return result;
 }
 
-// The mask distinguishes unevaluated fields from meaningful zero values.
-// reason: 0=setup accepted (not pixel coverage), 1=zero area, 2=backface,
-// 3=empty pixel bounds, 4=degenerate depth plane. stages: 1=area, 2=bounds, 4=plane.
+// HybridTriangleDecision::reason values (0 = setup accepted; non-zero = early rejection).
+public static const uint kHybridTriangleReasonSetupAccepted = 0u;
+public static const uint kHybridTriangleReasonZeroArea = 1u;
+public static const uint kHybridTriangleReasonBackface = 2u;
+public static const uint kHybridTriangleReasonEmptyBounds = 3u;
+public static const uint kHybridTriangleReasonDegenerateDepthPlane = 4u;
+
+// HybridTriangleDecision::evaluatedStages bitmask.
+// Distinguishes unevaluated fields from meaningful zero values.
+public static const uint kHybridTriangleStageArea = 1u << 0u;
+public static const uint kHybridTriangleStageBounds = 1u << 1u;
+public static const uint kHybridTriangleStagePlane = 1u << 2u;
+
 public struct HybridTriangleDecision
 {
     public int signedArea;
@@ -110,9 +120,9 @@ public void hybridRasterPreparedTriangleDecision(HybridScreenVertex a, HybridScr
     int2 p0 = a.position, p1 = b.position, p2 = c.position;
     int area = hybridEdge(p0, p1, p2);
     decision.signedArea = area;
-    decision.evaluatedStages = 1;
+    decision.evaluatedStages = kHybridTriangleStageArea;
     if (area == 0 || (!doubleSided && area > 0)) {
-        decision.reason = area == 0 ? 1u : 2u;
+        decision.reason = area == 0 ? kHybridTriangleReasonZeroArea : kHybridTriangleReasonBackface;
         return;
     }
     if (area < 0) {
@@ -123,8 +133,8 @@ public void hybridRasterPreparedTriangleDecision(HybridScreenVertex a, HybridScr
     int2 lower = max(int2(0), int2(ceil(float2(min(p0, min(p1, p2))) / scale - 0.5)));
     int2 upper = min(int2(width, height) - 1, int2(floor(float2(max(p0, max(p1, p2))) / scale - 0.5)));
     decision.lower = lower; decision.upper = upper;
-    decision.evaluatedStages |= 2;
-    if (any(lower > upper)) { decision.reason = 3; return; }
+    decision.evaluatedStages |= kHybridTriangleStageBounds;
+    if (any(lower > upper)) { decision.reason = kHybridTriangleReasonEmptyBounds; return; }
     int3 bias = int3(hybridEdgeBias(p1,p2), hybridEdgeBias(p2,p0), hybridEdgeBias(p0,p1));
     int2 point = lower * scale + scale / 2;
     int3 rowEdges = int3(hybridEdge(p1,p2,point), hybridEdge(p2,p0,point), hybridEdge(p0,p1,point)) + bias;
@@ -134,8 +144,8 @@ public void hybridRasterPreparedTriangleDecision(HybridScreenVertex a, HybridScr
     float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
     float determinant = e1.x * e2.y - e1.y * e2.x;
     decision.determinant = determinant;
-    decision.evaluatedStages |= 4;
-    if (abs(determinant) < 1e-12) { decision.reason = 4; return; }
+    decision.evaluatedStages |= kHybridTriangleStagePlane;
+    if (abs(determinant) < 1e-12) { decision.reason = kHybridTriangleReasonDegenerateDepthPlane; return; }
     float3 z = float3(a.depth,b.depth,c.depth);
     float2 gradient = float2(0.0, 0.0);
     if (incrementalDepth) {

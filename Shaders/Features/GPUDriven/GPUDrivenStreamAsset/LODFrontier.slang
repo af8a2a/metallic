@@ -116,7 +116,7 @@ void observeStreamLodGroup(RWStructuredBuffer<uint> state, StructuredBuffer<uint
     bool catchup = eligible && continuous && active && previousDemand &&
         state[address + 1u] == params.frameIndex;
     bool threshold = false;
-    if (eligible && continuous && active && !previousDemand && (group.flags & 1u) == 0u && !streamRayLodEnabled(params)) {
+    if (eligible && continuous && active && !previousDemand && (group.flags & kStreamGroupFlagTerminal) == 0u && !streamRayLodEnabled(params)) {
         // A missing observation is not evidence of a threshold crossing: the
         // demand BVH may have pruned an offscreen group. Re-evaluate the actual
         // preceding camera and threshold and require its refinement to be visible.
@@ -143,7 +143,7 @@ void observeStreamLodGroup(RWStructuredBuffer<uint> state, StructuredBuffer<uint
         (demanded ? kLODObservedDemand : 0u) | (previousSelected ? kLODPreviouslySelected : 0u) |
         (threshold ? kLODThresholdCandidate : 0u) | (catchup ? kLODCatchupCandidate : 0u);
     if (ownBlocked || dependencyBlocked) { state[address + 1u] = params.frameIndex + 1u; }
-    if ((group.flags & 1u) == 0u && params.demandStatsBuffer != 0xffffffffu && eligible) {
+    if ((group.flags & kStreamGroupFlagTerminal) == 0u && params.demandStatsBuffer != 0xffffffffu && eligible) {
         RWStructuredBuffer<uint> stats = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.demandStatsBuffer));
         if (demanded) { InterlockedAdd(stats[19], 1u); }
         if (ownBlocked) { InterlockedAdd(stats[20], 1u); }
@@ -218,7 +218,7 @@ void buildStreamLodBvhFrontier(uint instanceIndex,
             uint localGroup = firstGroup + remaining - 1u;
             GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + localGroup];
             ++testedGroups;
-            bool terminal = (group.flags & 1u) != 0u;
+            bool terminal = (group.flags & kStreamGroupFlagTerminal) != 0u;
             bool parentsActive = true;
             for (uint parent = 0u; parent < group.parentCount; ++parent) {
                 uint parentId = topology[group.parentOffset + parent];
@@ -306,7 +306,7 @@ void buildStreamLodFrontier(
     if (streamGpuLodSelectionEnabled(params) && !streamRayLodEnabled(params) && push.rasterBindingsBuffer != 0xffffffffu) {
         StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindings =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
-        if ((bindings[0].cullingFlags & 1u) != 0u &&
+        if ((bindings[0].cullingFlags & kCullInstanceFrustum) != 0u &&
             !streamSphereInsideFrustum(instance.boundsCenterRadius.xyz,
                 max(instance.boundsCenterRadius.w, 0.000001) + bindings[0].displacementBound, currentStreamCamera(params))) {
             instance.visible = 0u;
@@ -338,7 +338,7 @@ void buildStreamLodFrontier(
     for (uint remaining = primitive.groupCount; remaining != 0u; --remaining) {
         uint localGroup = remaining - 1u;
         GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + localGroup];
-        bool terminal = (group.flags & 1u) != 0u;
+        bool terminal = (group.flags & kStreamGroupFlagTerminal) != 0u;
         bool parentsActive = true;
         for (uint parent = 0u; parent < group.parentCount; ++parent) {
             uint parentId = topology[group.parentOffset + parent];

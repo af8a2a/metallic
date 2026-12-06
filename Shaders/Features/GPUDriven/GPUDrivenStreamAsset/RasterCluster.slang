@@ -389,7 +389,7 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     float worldScale = conservativeTransformScale(group.world0.xyz, group.world1.xyz, group.world2.xyz);
     float worldSphereRadius = localSphereRadius * worldScale + rasterBindings.displacementBound;
     ViewCameraConstants rasterCamera = currentStreamCamera(params);
-    if (testVisibility && (rasterBindings.cullingFlags & (1u << 2u)) != 0u &&
+    if (testVisibility && (rasterBindings.cullingFlags & kCullMeshletFrustum) != 0u &&
         !streamSphereInsideFrustum(
             worldSphereCenter,
             worldSphereRadius,
@@ -399,8 +399,8 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
 
     bool reflected = dot(cross(group.world0.xyz, group.world1.xyz), group.world2.xyz) < 0.0;
     float coneCutoff = asfloat(pageWords[clusterWord + 19u]);
-    if (testVisibility && rasterBindings.displacementBound == 0.0 && (instanceFlags & 2u) == 0u &&
-        (rasterBindings.cullingFlags & (1u << 3u)) != 0u && coneCutoff < 0.9999) {
+    if (testVisibility && rasterBindings.displacementBound == 0.0 && (instanceFlags & kInstanceDoubleSided) == 0u &&
+        (rasterBindings.cullingFlags & kCullMeshletNormalCone) != 0u && coneCutoff < 0.9999) {
         float3 localConeApex = float3(
             asfloat(pageWords[clusterWord + 16u]),
             asfloat(pageWords[clusterWord + 17u]),
@@ -441,7 +441,8 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     RWStructuredBuffer<CompactStreamVisibleRecord> visibleClusters =
         resolveUniform(ResourceHandle<RWStructuredBuffer<CompactStreamVisibleRecord>>(rasterBindings.visibleClusterBuffer));
     if (publishRecord) {
-        uint flags = ((instanceFlags & 2u) != 0u ? 1u : 0u) | ((instanceFlags & 4u) != 0u ? 2u : 0u);
+        uint flags = ((instanceFlags & kInstanceDoubleSided) != 0u ? kCompactStreamRecordDoubleSided : 0u) |
+            ((instanceFlags & kInstanceAlphaMasked) != 0u ? kCompactStreamRecordAlphaMasked : 0u);
         visibleClusters[localRecordIndex] = packStreamVisibleRecord(activeGroupIndex, clusterIndex, flags);
     }
 
@@ -461,8 +462,8 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     float affineSlack = max(max(affineMagnitude.x, affineMagnitude.y), affineMagnitude.z) * 0.000002;
     cullInfo.worldSphere = float4(worldSphereCenter, worldSphereRadius + affineSlack);
     cullInfo.classificationFlags = rasterBindings.classificationFlags |
-        ((!isfinite(rawSphereRadius) || rawSphereRadius < 0.0) ? 1u : 0u);
-    cullInfo.forceHardware = (instanceFlags & 12u) != 0u || rasterBindings.tessellationBuffer != 0xffffffffu;
+        ((!isfinite(rawSphereRadius) || rawSphereRadius < 0.0) ? kStreamClassificationDisableMetadata : 0u);
+    cullInfo.forceHardware = (instanceFlags & kInstanceAlphaCoverage) != 0u || rasterBindings.tessellationBuffer != 0xffffffffu;
     return true;
 }
 
@@ -535,7 +536,7 @@ float2 streamClusterUv(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetP
 {
     StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
     uint bytes = pages[c.pageWord + 12u], offset = pages[c.pageWord + 17u];
-    if ((pages[c.pageWord + 14u] & 4u) == 0u || pages[c.pageWord + 22u] != 1u ||
+    if ((pages[c.pageWord + 14u] & kStreamPayloadAttrTexcoord0) == 0u || pages[c.pageWord + 22u] != 1u ||
         (offset & 3u) != 0u || offset > bytes || c.vertexOffset + vertex >= (bytes - offset) / 8u) { return float2(0); }
     uint uv = c.pageWord + offset / 4u + (c.vertexOffset + vertex) * 2u;
     return asfloat(uint2(pages[uv], pages[uv + 1u]));
@@ -550,12 +551,12 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, GPUDrivenStreamAssetPush 
     if (bindings.gpuSceneInstanceBuffer == 0xffffffffu || bindings.materialBuffer == 0xffffffffu) { return true; }
     StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
     GPUDrivenPreviewInstance instance = instances[instanceIndex];
-    if ((instance.identity.w & 12u) == 0u) { return true; }
+    if ((instance.identity.w & kInstanceAlphaCoverage) == 0u) { return true; }
     StructuredBuffer<GPUDrivenPreviewMaterial> materials = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewMaterial>>(bindings.materialBuffer));
     GPUDrivenPreviewMaterial material = materials[instance.identity.y];
     CoverageContext context;
     context.uv = uv; context.baseAlpha = 1.0;
-    context.alphaMode = (instance.identity.w & 4u) != 0u ? 1.0 : 2.0;
+    context.alphaMode = (instance.identity.w & kInstanceAlphaMasked) != 0u ? 1.0 : 2.0;
     context.cutoff = material.params.z;
     MaterialInstanceRef reference = coverageInstanceRef(material.identity.z == 0xffffffffu ? 0u : material.identity.z);
     bool needsAlpha = true;
@@ -587,7 +588,9 @@ void publishStreamHardwareRetry(uint record, bool retryLate, GPUDrivenStreamAsse
     if (push.traversalPhase == 0u && retryLate) {
         RWStructuredBuffer<uint> bins =
             resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.hybridClusterBuffer));
-        InterlockedOr(bins[hybridRetryBase(bins[5]) + record / bins[13]], 1u << (record % bins[13]));
+        uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
+        InterlockedOr(bins[hybridRetryBase(bins[kHybridBinCapacityWord]) + record / maxGroupClusters],
+            1u << (record % maxGroupClusters));
     }
 }
 

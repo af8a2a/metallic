@@ -40,8 +40,11 @@ void streamWorkloadMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uni
         if (lane == 0) { InterlockedAdd(counters[15], uint64_t(1)); }
         return;
     }
+    uint width = bins[kHybridBinWidthWord];
+    uint height = bins[kHybridBinHeightWord];
+    uint subpixelBits = bins[kHybridBinSubpixelBitsWord];
     if (lane < g_StreamSoftware.vertexCount) {
-        HybridScreenVertex vertex = hybridPrepareVertex(streamSoftwareClip(lane, push), float2(bins[6], bins[7]), bins[10]);
+        HybridScreenVertex vertex = hybridPrepareVertex(streamSoftwareClip(lane, push), float2(width, height), subpixelBits);
         g_StreamRasterWords[lane] = uint4(uint2(vertex.position), asuint(vertex.depth), 0);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -50,8 +53,8 @@ void streamWorkloadMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uni
     if (active) {
         uint3 tri = streamSoftwareTriangle(lane, push);
         work = workloadTriangle(asint(g_StreamRasterWords[tri.x].xy), asint(g_StreamRasterWords[tri.y].xy),
-            asint(g_StreamRasterWords[tri.z].xy), (g_StreamSoftware.instanceFlags & 2u) != 0,
-            bins[6], bins[7], bins[10]);
+            asint(g_StreamRasterWords[tri.z].xy), (g_StreamSoftware.instanceFlags & kInstanceDoubleSided) != 0u,
+            width, height, subpixelBits);
     }
     uint64_t sums[14];
     sums[0] = lane == 0 ? 1 : 0; // valid clusters

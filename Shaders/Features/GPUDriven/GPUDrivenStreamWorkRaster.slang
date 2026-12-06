@@ -48,20 +48,25 @@ void rasterStreamClusterWorkBins(uint3 group, uint lane, GPUDrivenStreamAssetPus
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamSoftwareValid == 0u) { return; }
+    uint width = bins[kHybridBinWidthWord];
+    uint height = bins[kHybridBinHeightWord];
+    uint subpixelBits = bins[kHybridBinSubpixelBitsWord];
+    uint pixelBuffer = bins[kHybridBinPixelBufferWord];
     if (lane < g_StreamSoftware.vertexCount) {
-        HybridScreenVertex vertex = hybridPrepareVertex(streamSoftwareClip(lane, push), float2(bins[6], bins[7]), bins[10]);
+        HybridScreenVertex vertex = hybridPrepareVertex(streamSoftwareClip(lane, push), float2(width, height), subpixelBits);
         // Reuse the existing raw-word scratch. Do not store snapped signed
         // coordinates as float bits: NaN canonicalization can change them.
         g_StreamRasterWords[lane] = uint4(uint2(vertex.position), asuint(vertex.depth), 0u);
     }
     GroupMemoryBarrierWithGroupSync();
+    bool doubleSided = (g_StreamSoftware.instanceFlags & kInstanceDoubleSided) != 0u;
     uint triangle = lane;
     if (reorder) {
         uint bucket = 3u;
         if (lane < g_StreamSoftware.triangleCount) {
             uint3 tri = streamSoftwareTriangle(lane, push);
             bucket = streamRasterWorkBucket(asint(g_StreamRasterWords[tri.x].xy), asint(g_StreamRasterWords[tri.y].xy),
-                asint(g_StreamRasterWords[tri.z].xy), (g_StreamSoftware.instanceFlags & 2u) != 0u, bins[6], bins[7], bins[10]);
+                asint(g_StreamRasterWords[tri.z].xy), doubleSided, width, height, subpixelBits);
         }
         uint work = streamRasterReorderWork(bucket, lane);
         if ((work >> 7u) == 3u) { return; }
@@ -96,8 +101,8 @@ void rasterStreamClusterWorkBins(uint3 group, uint lane, GPUDrivenStreamAssetPus
 #if METALLIC_WORK_CONTROL_TRACE && TRACE_SITE_ID == 3
         HybridTriangleDecision decision;
         hybridRasterPreparedTriangleDecision(a, b, c,
-            packVisibilityId(g_StreamSoftware.recordIndex, triangle), (g_StreamSoftware.instanceFlags & 2u) != 0u,
-            bins[6], bins[7], bins[10], bins[11], false, decision);
+            packVisibilityId(g_StreamSoftware.recordIndex, triangle), doubleSided,
+            width, height, subpixelBits, pixelBuffer, false, decision);
         if (!reorder && workControlTraceSelected(group, lane)) {
             ++traceCounts.x;
             if (!TRACE_PREDICATE_ENABLED || triangle == TRACE_TRIANGLE_ID) {
@@ -117,8 +122,8 @@ void rasterStreamClusterWorkBins(uint3 group, uint lane, GPUDrivenStreamAssetPus
         }
 #else
         hybridRasterPreparedTriangle(a, b, c,
-            packVisibilityId(g_StreamSoftware.recordIndex, triangle), (g_StreamSoftware.instanceFlags & 2u) != 0u,
-            bins[6], bins[7], bins[10], bins[11], false);
+            packVisibilityId(g_StreamSoftware.recordIndex, triangle), doubleSided,
+            width, height, subpixelBits, pixelBuffer, false);
 #endif
     }
 }

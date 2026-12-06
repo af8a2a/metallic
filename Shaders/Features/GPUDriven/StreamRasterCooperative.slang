@@ -90,7 +90,7 @@ void rasterStreamClusterCooperative(uint3 group, uint lane, GPUDrivenStreamAsset
     if (lane < g_StreamSoftware.triangleCount) {
         uint3 tri = streamSoftwareTriangle(lane, push);
         hybridRasterTriangle(g_StreamSoftwareClip[tri.x], g_StreamSoftwareClip[tri.y], g_StreamSoftwareClip[tri.z],
-            packVisibilityId(g_StreamSoftware.recordIndex, lane), (g_StreamSoftware.instanceFlags & 2u) != 0u,
-            bins[6], bins[7], bins[10], bins[11]);
+            packVisibilityId(g_StreamSoftware.recordIndex, lane), (g_StreamSoftware.instanceFlags & kInstanceDoubleSided) != 0u,
+            bins[kHybridBinWidthWord], bins[kHybridBinHeightWord], bins[kHybridBinSubpixelBitsWord], bins[kHybridBinPixelBufferWord]);
     }
 }

@@ -134,7 +134,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
             if (count == 0u) { continue; }
             if (lane >= count) { continue; }
             GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + topology[offset + 8u] + count - 1u - lane];
-            if ((group.flags & 1u) != 0u || group.pageIndex >= params.scenePageCount ||
+            if ((group.flags & kStreamGroupFlagTerminal) != 0u || group.pageIndex >= params.scenePageCount ||
                 streamPageAvailable(streamPageState(pageTable[group.pageIndex]))) { continue; }
             uint historyBase = topology[params.lodInstanceOffsetsOffset + instanceIndex];
             if (!streamLodGroupDemand(group, instance, eye, direction, projection, 0xffffffffu,
@@ -245,7 +245,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
             if (mask != 0u) {
                 uint localGroup = state[sparse + 4u + count - 1u - index];
                 selectStreamLodTelemetry(state, base, primitive.groupCount, localGroup, mask,
-                    (source.flags & 1u) != 0u, fallback, params);
+                    (source.flags & kStreamGroupFlagTerminal) != 0u, fallback, params);
                 GPUDrivenStreamAssetActiveGroup group;
                 group.pageDeviceOffsetBytes = streamPageDeviceOffset(pageTable[source.pageIndex]);
                 group.pageIndex = source.pageIndex;
@@ -292,7 +292,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
     if (streamGpuLodSelectionEnabled(params) && !streamRayLodEnabled(params) && push.rasterBindingsBuffer != 0xffffffffu) {
         StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindings =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
-        if ((bindings[0].cullingFlags & 1u) != 0u && !streamSphereInsideFrustum(instance.boundsCenterRadius.xyz,
+        if ((bindings[0].cullingFlags & kCullInstanceFrustum) != 0u && !streamSphereInsideFrustum(instance.boundsCenterRadius.xyz,
                 max(instance.boundsCenterRadius.w, 0.000001) + bindings[0].displacementBound, currentStreamCamera(params))) { instance.visible = 0u; }
     }
     if (push.activeBuildPhase != kActiveBuildPhaseClear && streamLodTransitionTelemetryEnabled(params)) {
@@ -389,7 +389,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
             bool active = false;
             if (tileLane < tileCount) {
                 GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + localGroup];
-                bool terminal = (group.flags & 1u) != 0u;
+                bool terminal = (group.flags & kStreamGroupFlagTerminal) != 0u;
                 bool parentsActive = true;
                 for (uint parent = 0u; parent < group.parentCount; ++parent) {
                     uint id = topology[group.parentOffset + parent];

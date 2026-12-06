@@ -26,12 +26,16 @@ public void rasterStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush
     }
     GroupMemoryBarrierWithGroupSync();
     if (g_StreamBinVisible == 0u) { return; }
+    uint width = bins[kHybridBinWidthWord];
+    uint height = bins[kHybridBinHeightWord];
+    uint subpixelBits = bins[kHybridBinSubpixelBitsWord];
+    uint pixelBuffer = bins[kHybridBinPixelBufferWord];
     if (lane < g_StreamRasterCluster.vertexCount) {
         float4 clip = streamClusterClip(g_StreamRasterCluster, lane, push);
         if (prepared) {
-            HybridScreenVertex vertex = hybridPrepareVertex(clip, float2(bins[6],bins[7]), bins[10]);
+            HybridScreenVertex vertex = hybridPrepareVertex(clip, float2(width, height), subpixelBits);
             // Reuse the clip scratch: one shared allocation in both A/B paths.
-            g_StreamRasterWords[lane] = uint4(uint2(vertex.position),asuint(vertex.depth),0u);
+            g_StreamRasterWords[lane] = uint4(uint2(vertex.position), asuint(vertex.depth), 0u);
         }
         else { g_StreamRasterWords[lane] = asuint(clip); }
     }
@@ -39,17 +43,17 @@ public void rasterStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush
     if (lane < g_StreamRasterCluster.triangleCount) {
         uint3 tri = streamClusterTriangle(g_StreamRasterCluster, lane, push);
         uint id = packVisibilityId(g_StreamRasterCluster.recordIndex, lane);
-        bool doubleSided = (g_StreamRasterCluster.instanceFlags & 2u) != 0u;
+        bool doubleSided = (g_StreamRasterCluster.instanceFlags & kInstanceDoubleSided) != 0u;
         if (prepared) {
             HybridScreenVertex a, b, c;
             a.position = asint(g_StreamRasterWords[tri.x].xy); a.depth = asfloat(g_StreamRasterWords[tri.x].z);
             b.position = asint(g_StreamRasterWords[tri.y].xy); b.depth = asfloat(g_StreamRasterWords[tri.y].z);
             c.position = asint(g_StreamRasterWords[tri.z].xy); c.depth = asfloat(g_StreamRasterWords[tri.z].z);
             hybridRasterPreparedTriangle(a, b, c,
-                id, doubleSided, bins[6], bins[7], bins[10], bins[11], incrementalDepth);
+                id, doubleSided, width, height, subpixelBits, pixelBuffer, incrementalDepth);
         } else {
             hybridRasterTriangle(asfloat(g_StreamRasterWords[tri.x]), asfloat(g_StreamRasterWords[tri.y]), asfloat(g_StreamRasterWords[tri.z]),
-                id, doubleSided, bins[6], bins[7], bins[10], bins[11]);
+                id, doubleSided, width, height, subpixelBits, pixelBuffer);
         }
     }
 }

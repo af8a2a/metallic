@@ -221,10 +221,10 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
         uint missing = 0u;
         for (uint local = lane; local < primitive.groupCount; local += 64u) {
             GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + local];
-            if (group.lodLevel < firstCacheLevel && (group.flags & 1u) == 0u) { continue; }
+            if (group.lodLevel < firstCacheLevel && (group.flags & kStreamGroupFlagTerminal) == 0u) { continue; }
             if (groupPageDrawable(pageTable, params, group)) { continue; }
             for (uint level = firstCacheLevel; level + 1u < primitive.lodLevelCount; ++level) {
-                if (group.lodLevel >= level || (group.flags & 1u) != 0u) {
+                if (group.lodLevel >= level || (group.flags & kStreamGroupFlagTerminal) != 0u) {
                     missing |= 1u << (level - firstCacheLevel);
                 }
             }
@@ -321,7 +321,7 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
                     uint missing = 0u;
                     for (uint local = lane; local < primitive.groupCount; local += 64u) {
                         GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + local];
-                        if ((group.lodLevel >= cachedLevel || (group.flags & 1u) != 0u) &&
+                        if ((group.lodLevel >= cachedLevel || (group.flags & kStreamGroupFlagTerminal) != 0u) &&
                             !groupPageDrawable(pageTable, params, group)) { missing = 1u; }
                     }
                     InterlockedOr(g_RTCacheMissing, missing);
@@ -374,7 +374,7 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
                         for (uint child = lane; child < level.pageCount; child += 64u) {
                             uint local = first + child;
                             GPUDrivenStreamAssetGroup group = groups[primitive.groupOffset + local];
-                            bool terminal = (group.flags & 1u) != 0u;
+                            bool terminal = (group.flags & kStreamGroupFlagTerminal) != 0u;
                             bool active = mode == 0u || terminal || group.lodLevel >= state[base + 2u];
                             active = active && groupPageDrawable(pageTable, params, group);
                             if (terminal && !active) { InterlockedOr(g_RTCacheMissing, 1u); }

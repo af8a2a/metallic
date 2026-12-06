@@ -3,6 +3,15 @@ implementing GPUDriven;
 
 namespace Metallic.GPUDriven
 {
+public static const uint kStreamPayloadAttrPosition = 1u << 0u;
+public static const uint kStreamPayloadAttrNormal = 1u << 1u;
+public static const uint kStreamPayloadAttrTexcoord0 = 1u << 2u;
+public static const uint kStreamPayloadAttrTangent = 1u << 4u;
+public static const uint kStreamPageTableStateMask = 0x7u;
+public static const uint kStreamPageTableDeviceOffsetMask = 0xfffffff8u;
+public static const uint kStreamPageTableStateResident = 2u;
+public static const uint kStreamPageTableStateLockedFallback = 3u;
+
 // Large descriptor-heap buffers can report zero from GetDimensions(). Use the
 // producer's bounded pool capacity, just as the raster decoder does. Offset is
 // asserted against MeshletStreamGPUParams::pageBufferBytes on the CPU.
@@ -89,8 +98,9 @@ public bool decodeStreamTriangleAtPage(uint pageIndex, uint clusterIndex, uint t
     pageTable.GetDimensions(count, stride);
     if (pageIndex >= count) { return false; }
     uint entry = pageTable[pageIndex].x;
-    if ((entry & 7u) != 2u && (entry & 7u) != 3u) { return false; }
-    uint page = (entry & 0xfffffff8u) / 4u;
+    uint entryState = entry & kStreamPageTableStateMask;
+    if (entryState != kStreamPageTableStateResident && entryState != kStreamPageTableStateLockedFallback) { return false; }
+    uint page = (entry & kStreamPageTableDeviceOffsetMask) / 4u;
     count = pageWordCount;
     if (page > count || count - page < 28u) { return false; }
     uint bytes = pages[page + 12];
@@ -98,7 +108,7 @@ public bool decodeStreamTriangleAtPage(uint pageIndex, uint clusterIndex, uint t
     uint positionFormat = pages[page + 20];
     uint positionStrideWords = positionFormat == 4u ? 3u : 4u;
     if (bytes < 112u || bytes / 4u > count - page || (positionFormat != 2u && positionFormat != 4u) ||
-        (flags & 1u) == 0u || clusterIndex >= pages[page + 2]) { return false; }
+        (flags & kStreamPayloadAttrPosition) == 0u || clusterIndex >= pages[page + 2]) { return false; }
     uint clusters = pages[page + 9], positions = pages[page + 10], triangles = pages[page + 11];
     if (((clusters | positions) & 3u) != 0u || clusters > bytes || clusterIndex >= (bytes - clusters) / 96u) { return false; }
     uint cluster = page + clusters / 4u + clusterIndex * 24u;
@@ -150,8 +160,9 @@ public bool decodeStreamCommittedTriangleAtPage(uint pageIndex, uint clusterInde
     a = b = c = float3(0);
     context = (StreamTriangleDecodeContext)0;
     uint entry = pageTable[pageIndex].x;
-    if ((entry & 7u) != 2u && (entry & 7u) != 3u) { return false; }
-    uint page = (entry & 0xfffffff8u) / 4u;
+    uint entryState = entry & kStreamPageTableStateMask;
+    if (entryState != kStreamPageTableStateResident && entryState != kStreamPageTableStateLockedFallback) { return false; }
+    uint page = (entry & kStreamPageTableDeviceOffsetMask) / 4u;
     uint bytes = pages[page + 12u], flags = pages[page + 14u];
     uint positionFormat = pages[page + 20u];
     uint positionStrideWords = positionFormat == 4u ? 3u : 4u;
@@ -222,7 +233,7 @@ bool streamHasTexcoords(StructuredBuffer<uint> pages, uint page, uint cluster, o
     uint bytes = pages[page + 12u];
     uvOffset = pages[page + 17u];
     uint required = pages[cluster] + pages[cluster + 1u];
-    return (pages[page + 14u] & 4u) != 0u && pages[page + 22u] == 1u && uvOffset % 4u == 0u &&
+    return (pages[page + 14u] & kStreamPayloadAttrTexcoord0) != 0u && pages[page + 22u] == 1u && uvOffset % 4u == 0u &&
         uvOffset <= bytes && required <= (bytes - uvOffset) / 8u;
 }
 
@@ -230,7 +241,7 @@ public bool streamHasTexcoords(StructuredBuffer<uint> pages, uint page, uint byt
     uint required, out uint uvOffset)
 {
     uvOffset = pages[page + 17u];
-    return (flags & 4u) != 0u && pages[page + 22u] == 1u && uvOffset % 4u == 0u &&
+    return (flags & kStreamPayloadAttrTexcoord0) != 0u && pages[page + 22u] == 1u && uvOffset % 4u == 0u &&
         uvOffset <= bytes && required <= (bytes - uvOffset) / 8u;
 }
 
@@ -246,7 +257,7 @@ public void decodeStreamTexcoordsAtPage(uint pageIndex, uint clusterIndex, uint 
     StructuredBuffer<uint> pages, StructuredBuffer<uint2> pageTable, out float2 uvs[3])
 {
     for (uint i = 0; i < 3; ++i) { uvs[i] = float2(0); }
-    uint page = (pageTable[pageIndex].x & 0xfffffff8u) / 4u;
+    uint page = (pageTable[pageIndex].x & kStreamPageTableDeviceOffsetMask) / 4u;
     uint cluster = page + pages[page + 9u] / 4u + clusterIndex * 24u;
     uint uvOffset;
     if (!streamHasTexcoords(pages, page, cluster, uvOffset)) { return; }
@@ -274,14 +285,14 @@ public uint decodeStreamAttributes(StructuredBuffer<uint> pages, StreamTriangleD
         uvs[1] = streamLoadTexcoord(pages, page, uvOffset, context.vertices.y);
         uvs[2] = streamLoadTexcoord(pages, page, uvOffset, context.vertices.z);
     }
-    uint attributes = hasUv ? 4u : 0u;
+    uint attributes = hasUv ? kStreamPayloadAttrTexcoord0 : 0u;
     // Shadow transport needs only UVs. Keep shading-stream metadata and loads
     // inside this specialization so they disappear from the shadow shader.
     if (decodeShading) {
         uint normalOffset = pages[page + 16u];
         uint normalFormat = pages[page + 21u], normalStride = streamNormalStride(normalFormat);
         uint normalShift = normalFormat == 2u ? 4u : 2u;
-        bool hasNormal = (flags & 2u) != 0u && normalStride != 0u && normalOffset % 4u == 0u &&
+        bool hasNormal = (flags & kStreamPayloadAttrNormal) != 0u && normalStride != 0u && normalOffset % 4u == 0u &&
             normalOffset <= bytes && required <= ((bytes - normalOffset) >> normalShift);
         if (hasNormal) {
             uint base = page + normalOffset / 4u;
@@ -298,12 +309,12 @@ public uint decodeStreamAttributes(StructuredBuffer<uint> pages, StreamTriangleD
                 normals[1] = streamPagePosition(pages, base + context.vertices.y * 4u);
                 normals[2] = streamPagePosition(pages, base + context.vertices.z * 4u);
             }
-            attributes |= 2u;
+            attributes |= kStreamPayloadAttrNormal;
         }
         uint tangentOffset = pages[page + 24u];
         uint tangentFormat = pages[page + 25u], tangentStride = streamTangentStride(tangentFormat);
         uint tangentShift = tangentFormat == 2u ? 4u : 2u;
-        bool hasTangent = (flags & 16u) != 0u && tangentStride != 0u && tangentOffset % 4u == 0u &&
+        bool hasTangent = (flags & kStreamPayloadAttrTangent) != 0u && tangentStride != 0u && tangentOffset % 4u == 0u &&
             tangentOffset <= bytes && required <= ((bytes - tangentOffset) >> tangentShift);
         if (hasTangent) {
             uint base = page + tangentOffset / 4u;
@@ -319,7 +330,7 @@ public uint decodeStreamAttributes(StructuredBuffer<uint> pages, StreamTriangleD
                 tangents[1] = streamLoadTangent(pages, page, tangentOffset, context.vertices.y, 2u);
                 tangents[2] = streamLoadTangent(pages, page, tangentOffset, context.vertices.z, 2u);
             }
-            attributes |= 16u;
+            attributes |= kStreamPayloadAttrTangent;
         }
     }
     return attributes;
@@ -330,7 +341,7 @@ public uint decodeStreamAttributesAtPage(uint pageIndex, uint clusterIndex, uint
     StructuredBuffer<uint2> pageTable, out float3 normals[3], out float2 uvs[3], out float4 tangents[3])
 {
     StreamTriangleDecodeContext context;
-    context.page = (pageTable[pageIndex].x & 0xfffffff8u) / 4u;
+    context.page = (pageTable[pageIndex].x & kStreamPageTableDeviceOffsetMask) / 4u;
     context.bytes = pages[context.page + 12u];
     context.flags = pages[context.page + 14u];
     uint cluster = context.page + pages[context.page + 9u] / 4u + clusterIndex * 24u;

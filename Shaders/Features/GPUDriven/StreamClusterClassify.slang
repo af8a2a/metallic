@@ -37,7 +37,8 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
     if (work >= bins[0]) { return; }
     uint item = hybridStreamClassifyBase(work);
     uint candidate = bins[item];
-    uint record = bins[hybridCandidateBase(bins[5]) + candidate * 2u];
+    uint record = bins[hybridCandidateBase(bins[kHybridBinCapacityWord]) + candidate * 2u];
+    uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> raster =
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     // P1 cull guarantees every queued item is eligible for exact classification.
@@ -47,15 +48,15 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         if (raster[0].gpuSceneInstanceBuffer != 0xffffffffu) {
             StructuredBuffer<GPUDrivenStreamAssetActiveGroup> groups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
             StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(raster[0].gpuSceneInstanceBuffer));
-            needsCoverage = (instances[groups[record / bins[13]].gpuSceneInstanceIndex].identity.w & 12u) != 0u;
+            needsCoverage = (instances[groups[record / maxGroupClusters].gpuSceneInstanceIndex].identity.w & kInstanceAlphaCoverage) != 0u;
         }
         if (raster[0].tessellationBuffer != 0xffffffffu || needsCoverage) {
-            if (lane == 0u) { hybridClassifyCluster(bins, 0u, record, candidate); }
+            if (lane == 0u) { hybridClassifyCluster(bins, kHybridHardwareBin, record, candidate); }
             return;
         }
     }
     if (lane == 0u) {
-        g_StreamClassify.groupIndex = record / bins[13];
+        g_StreamClassify.groupIndex = record / maxGroupClusters;
         g_StreamClassify.positionWord = bins[item + 1u];
         g_StreamClassify.triangleBaseByte = bins[item + 3u];
         g_StreamClassify.packedCounts = bins[item + 2u];
@@ -63,7 +64,7 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         g_StreamBinHardware = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
-    float2 viewport = float2(bins[6], bins[7]);
+    float2 viewport = float2(bins[kHybridBinWidthWord], bins[kHybridBinHeightWord]);
     uint packedCounts = g_StreamClassify.packedCounts;
     uint vertexCount = packedCounts & 0xffffu;
     uint triangleCount = (packedCounts >> 16u) & 0x7fffu;
@@ -92,7 +93,7 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         g_StreamRasterClip[v] = float4(screen, valid ? 1.0 : 0.0, 0.0);
     }
     GroupMemoryBarrierWithGroupSync();
-    float maxPixels = asfloat(bins[8]);
+    float maxPixels = asfloat(bins[kHybridBinMaxPixelsWord]);
     uint triangleBaseByte = g_StreamClassify.triangleBaseByte;
     bool hardware = false;
     if (WaveGetLaneCount() >= 32u) {
@@ -111,7 +112,7 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
                 break;
             }
         }
-        if (lane == 0u) { hybridClassifyCluster(bins, hardware ? 0u : kHybridSoftwareBin, record, candidate); }
+        if (lane == 0u) { hybridClassifyCluster(bins, hardware ? kHybridHardwareBin : kHybridSoftwareBin, record, candidate); }
     } else {
         for (uint t = lane; t < triangleCount && !hardware; t += 32u) {
             uint3 tri = streamClassifyTriangle(triangleBaseByte, vertexCount, t, pages);
@@ -124,7 +125,7 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         bool waveHardware = WaveActiveAnyTrue(hardware);
         if (WaveIsFirstLane() && waveHardware) { InterlockedOr(g_StreamBinHardware, 1u); }
         GroupMemoryBarrierWithGroupSync();
-        if (lane == 0u) { hybridClassifyCluster(bins, g_StreamBinHardware != 0u ? 0u : kHybridSoftwareBin, record, candidate); }
+        if (lane == 0u) { hybridClassifyCluster(bins, g_StreamBinHardware != 0u ? kHybridHardwareBin : kHybridSoftwareBin, record, candidate); }
     }
 }
 

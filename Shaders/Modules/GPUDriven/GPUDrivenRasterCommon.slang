@@ -13,6 +13,8 @@ public static const uint kVisibleClusterDrawBucketMask = 0x0fu;
 public static const uint kVisibleClusterSourceShift = 28u;
 public static const uint kVisibleClusterSourceMask = 0x3u << kVisibleClusterSourceShift;
 public static const uint kVisibleClusterSourceStreamPage = 1u;
+public static const uint kCompactStreamRecordDoubleSided = 1u << 0u;
+public static const uint kCompactStreamRecordAlphaMasked = 1u << 1u;
 
 public struct FullscreenVertexOutput
 {

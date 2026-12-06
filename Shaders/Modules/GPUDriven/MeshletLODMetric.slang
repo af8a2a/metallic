@@ -3,6 +3,8 @@ implementing GPUDriven;
 
 namespace Metallic.GPUDriven
 {
+public static const uint kMeshletLODGroupTerminal = 1u << 0u;
+
 // Used by streamed selection. Camera encoding is independent of
 // either geometry payload: eye.w = near, forward.w = orthographic, and projection
 // stores render height, tan(half FOV), ortho height, and the biased render-pixel
@@ -32,7 +34,7 @@ public bool meshletLodGroupNeedsFine(float4 sphere, float groupError, uint level
     float4 world0, float4 world1, float4 world2, float4 world3,
     float4 eye, float4 forward, float4 projection, uint manualLevel)
 {
-    if ((flags & 1u) != 0u) { return true; }
+    if ((flags & kMeshletLODGroupTerminal) != 0u) { return true; }
     return manualLevel != 0xffffffffu ? level >= manualLevel :
         meshletLodProjectedError(sphere, groupError, world0, world1, world2, world3,
             eye, forward, projection) > projection.w;

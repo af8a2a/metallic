@@ -107,18 +107,18 @@ void hybridClusterResetMain(uniform HybridPush push)
     bins[2] = 0u;
     bins[3] = 0u;
     bins[4] = 0u;
-    bins[5] = push.clusterCapacity;
-    bins[6] = push.width;
-    bins[7] = push.height;
-    bins[8] = asuint(push.maxPixels);
-    bins[9] = push.skipEmptyLateRaster;
-    bins[10] = push.subpixelBits;
-    bins[11] = push.producerPixelBuffer;
-    bins[12] = push.inputClusterCount;
-    bins[14] = 0u;
-    if ((push.streamMode & 1u) == 0u) {
-        bins[13] = 0u;
-        bins[15] = 0u;
+    bins[kHybridBinCapacityWord] = push.clusterCapacity;
+    bins[kHybridBinWidthWord] = push.width;
+    bins[kHybridBinHeightWord] = push.height;
+    bins[kHybridBinMaxPixelsWord] = asuint(push.maxPixels);
+    bins[kHybridBinSkipEmptyLateWord] = push.skipEmptyLateRaster;
+    bins[kHybridBinSubpixelBitsWord] = push.subpixelBits;
+    bins[kHybridBinPixelBufferWord] = push.producerPixelBuffer;
+    bins[kHybridBinCandidateCountWord] = push.inputClusterCount;
+    bins[kHybridBinOverflowWord] = 0u;
+    if ((push.streamMode & kHybridStreamModeEnabled) == 0u) {
+        bins[kHybridBinMaxGroupClustersWord] = 0u;
+        bins[kHybridBinActiveGroupCountWord] = 0u;
     }
 }
 
@@ -135,7 +135,7 @@ void hybridClusterHistogramMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     uint block = hybridFlatGroup(group);
     uint item = block * kHybridBinBlockSize + lane;
     uint tag = 0xffffffffu;
-    if (item < bins[12]) { tag = bins[hybridCandidateBase(push.clusterCapacity) + item * 2u + 1u]; }
+    if (item < bins[kHybridBinCandidateCountWord]) { tag = bins[hybridCandidateBase(push.clusterCapacity) + item * 2u + 1u]; }
     uint laneCount = WaveGetLaneCount();
     uint waveIndex = lane / laneCount;
     uint numWaves = 128u / laneCount;
@@ -155,7 +155,7 @@ void hybridClusterHistogramMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         bins[hybridRankBase(push.clusterCapacity) + item] = rank;
     }
     uint blockCapacity = (push.clusterCapacity + 127u) / 128u;
-    if (lane < kHybridBinCount && block < (bins[12] + 127u) / 128u) {
+    if (lane < kHybridBinCount && block < (bins[kHybridBinCandidateCountWord] + 127u) / 128u) {
         uint total = 0u;
         for (uint w = 0u; w < numWaves; ++w) { total += g_WaveBinCounts[w][lane]; }
         bins[hybridBlockBase(push.clusterCapacity) + lane * blockCapacity + block] = total;
@@ -164,7 +164,7 @@ void hybridClusterHistogramMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
 
 uint prefixClusterBinBlocks(RWStructuredBuffer<uint> bins, uint bin, uint lane, uint capacity)
 {
-    uint blocks = (bins[12] + 127u) / 128u;
+    uint blocks = (bins[kHybridBinCandidateCountWord] + 127u) / 128u;
     uint blocksPerLane = (blocks + 127u) / 128u;
     uint first = min(lane * blocksPerLane, blocks);
     uint end = min(first + blocksPerLane, blocks);
@@ -198,18 +198,20 @@ void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterArgumentsBuffer));
     uint bin = group.x;
     uint count = 0u;
-    if (push.skipEmptyLateRaster == 0u || bins[9] == 0u) {
+    if (push.skipEmptyLateRaster == 0u || bins[kHybridBinSkipEmptyLateWord] == 0u) {
         count = prefixClusterBinBlocks(bins, bin, lane, push.clusterCapacity);
     }
     if (lane == 127u) {
-        if ((push.streamMode & 1u) != 0u && bins[14] != 0u) {
+        if ((push.streamMode & kHybridStreamModeEnabled) != 0u && bins[kHybridBinOverflowWord] != 0u) {
             // Group masks remain intact: scatter/cull/classify have zero work.
-            count = bin == 0u ? bins[15] * bins[13] : 0u;
+            count = bin == kHybridHardwareBin
+                ? bins[kHybridBinActiveGroupCountWord] * bins[kHybridBinMaxGroupClustersWord]
+                : 0u;
         }
         bins[bin] = count;
         uint groups = bin == kHybridSoftwareBin ? count :
-            (push.streamMode & 2u) != 0u ? count * 8u :
-            (push.streamMode & 1u) != 0u ? count : (count + 31u) / 32u;
+            (push.streamMode & kHybridStreamModeTessellation) != 0u ? count * 8u :
+            (push.streamMode & kHybridStreamModeEnabled) != 0u ? count : (count + 31u) / 32u;
         args[bin * 3u] = min(groups, kHybridDispatchWidth);
         args[bin * 3u + 1u] = max(1u, (groups + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
         args[bin * 3u + 2u] = 1u;
@@ -224,7 +226,7 @@ void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
             args[resolveArgs + 2u] = 0u;
             args[resolveArgs + 3u] = 0u;
             uint hzbArgs = resolveArgs + 4u;
-            bool runLateHzb = bins[9] == 0u;
+            bool runLateHzb = bins[kHybridBinSkipEmptyLateWord] == 0u;
             args[hzbArgs] = runLateHzb ? (push.width + 63u) / 64u : 0u;
             args[hzbArgs + 1u] = runLateHzb ? (push.height + 63u) / 64u : 1u;
             args[hzbArgs + 2u] = 1u;
@@ -240,7 +242,7 @@ void hybridClusterScatterMain(uint3 group : SV_GroupID, uint lane : SV_GroupInde
     uint item = block * kHybridBinBlockSize + lane;
     RWStructuredBuffer<uint> bins =
         resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.clusterBuffer));
-    if (item >= bins[12]) { return; }
+    if (item >= bins[kHybridBinCandidateCountWord]) { return; }
     uint candidate = hybridCandidateBase(push.clusterCapacity) + item * 2u;
     uint bin = bins[candidate + 1u];
     if (bin >= kHybridBinCount) { return; }
@@ -249,6 +251,6 @@ void hybridClusterScatterMain(uint3 group : SV_GroupID, uint lane : SV_GroupInde
     if (index < push.clusterCapacity) {
         bins[kHybridBinHeaderWords + bin * push.clusterCapacity + index] = bins[candidate];
     } else {
-        InterlockedAdd(bins[14], 1u);
+        InterlockedAdd(bins[kHybridBinOverflowWord], 1u);
     }
 }

@@ -133,7 +133,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     // Keep the authored geometric normal stable until normal map evaluation.
     float3 tangent = float3(1.0, 0.0, 0.0);
     float tangentSign = 1.0;
-    bool hasAuthoredTangent = (attributes & 16u) != 0u && !hasDomain;
+    bool hasAuthoredTangent = (attributes & kStreamPayloadAttrTangent) != 0u && !hasDomain;
     bool needFallbackTangent = true;
     if (hasAuthoredTangent) {
         float4 authored = tangents[0] * bary.x + tangents[1] * bary.y + tangents[2] * bary.z;

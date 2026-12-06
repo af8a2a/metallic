@@ -33,7 +33,7 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         StructuredBuffer<uint> bins =
             resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.hybridClusterBuffer));
         uint item = record;
-        overflowHardware = bins[14] != 0u;
+        overflowHardware = bins[kHybridBinOverflowWord] != 0u;
         if (!hybridStreamHardwareRecord(bins, item, record)) { SetMeshOutputCounts(0, 0); return; }
     }
     if (lane == 0u) {
@@ -68,8 +68,10 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
     uint positionStride = c.positionStrideWords;
-    bool queueTriangles = !prebinned && push.hybridQueueBuffer != 0xffffffffu && (c.instanceFlags & 12u) == 0u;
-    uint vertexFlags = ((c.instanceFlags & 2u) != 0u ? 1u : 0u) | ((c.instanceFlags & 12u) != 0u ? 2u : 0u);
+    bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
+    bool queueTriangles = !prebinned && push.hybridQueueBuffer != 0xffffffffu && !hasAlphaCoverage;
+    uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
+        (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u);
     for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
         uint word = c.positionWord + vertex * positionStride;
         float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
@@ -77,7 +79,7 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         float4 clip = streamProjectWorldToClip(world, view);
         vertices[vertex].position = clip;
         vertices[vertex].doubleSided = vertexFlags;
-        vertices[vertex].texcoord = (c.instanceFlags & 12u) != 0u ? streamClusterUv(c, vertex, push) : float2(0);
+        vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0);
         vertices[vertex].instanceIndex = instanceIndex;
         if (queueTriangles) { g_StreamMeshClip[vertex] = clip; }
     }
@@ -93,7 +95,7 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         bool queued = false;
         if (queueTriangles) {
             queued = hybridEnqueueTriangle(g_StreamMeshClip[indices.x], g_StreamMeshClip[indices.y],
-                g_StreamMeshClip[indices.z], id, (c.instanceFlags & 2u) != 0u,
+                g_StreamMeshClip[indices.z], id, (c.instanceFlags & kInstanceDoubleSided) != 0u,
                 push.hybridQueueBuffer);
         }
         triangles[i] = queued ? uint3(0u) : indices;
@@ -106,8 +108,8 @@ uint gpuDrivenStreamAssetFragmentMain(GPUDrivenStreamAssetVertexOutput input, ui
     bool frontFace : SV_IsFrontFace,
     uniform GPUDrivenStreamAssetPush push) : SV_Target0
 {
-    if (!frontFace && (input.doubleSided & 1u) == 0u) { discard; }
-    if ((input.doubleSided & 2u) != 0u && !streamAlphaAccepts(input.instanceIndex, input.texcoord, push)) { discard; }
+    if (!frontFace && (input.doubleSided & kStreamVertexFlagDoubleSided) == 0u) { discard; }
+    if ((input.doubleSided & kStreamVertexFlagAlphaCoverage) != 0u && !streamAlphaAccepts(input.instanceIndex, input.texcoord, push)) { discard; }
     return visibilityId;
 }
 

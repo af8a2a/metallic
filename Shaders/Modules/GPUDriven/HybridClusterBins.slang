@@ -4,9 +4,27 @@ implementing GPUDriven;
 namespace Metallic.GPUDriven
 {
 public static const uint kHybridBinCount = 5u;
+public static const uint kHybridHardwareBin = 0u;
 public static const uint kHybridSoftwareBin = 4u;
 public static const uint kHybridBinHeaderWords = 16u;
 public static const uint kHybridDispatchWidth = 65535u;
+
+// Hybrid bin header word indices (words 0..4 hold the five bin counters).
+public static const uint kHybridBinCapacityWord = 5u;
+public static const uint kHybridBinWidthWord = 6u;
+public static const uint kHybridBinHeightWord = 7u;
+public static const uint kHybridBinMaxPixelsWord = 8u;
+public static const uint kHybridBinSkipEmptyLateWord = 9u;
+public static const uint kHybridBinSubpixelBitsWord = 10u;
+public static const uint kHybridBinPixelBufferWord = 11u;
+public static const uint kHybridBinCandidateCountWord = 12u;
+public static const uint kHybridBinMaxGroupClustersWord = 13u;
+public static const uint kHybridBinOverflowWord = 14u;
+public static const uint kHybridBinActiveGroupCountWord = 15u;
+
+// HybridPush::streamMode bitmask.
+public static const uint kHybridStreamModeEnabled = 1u << 0u;
+public static const uint kHybridStreamModeTessellation = 1u << 1u;
 
 // Header: five counters, capacity, width, height, maxPixels, empty late bin flag,
 // subpixelBits, producer pixel descriptor, candidate count, max group clusters,
@@ -22,8 +40,9 @@ public uint hybridFlatGroup(uint3 group)
 public bool hybridBinRecord(StructuredBuffer<uint> bins, uint bin, uint item, out uint record)
 {
     record = 0u;
-    if (item >= min(bins[bin], bins[5])) { return false; }
-    record = bins[kHybridBinHeaderWords + bin * bins[5] + item];
+    uint capacity = bins[kHybridBinCapacityWord];
+    if (item >= min(bins[bin], capacity)) { return false; }
+    record = bins[kHybridBinHeaderWords + bin * capacity + item];
     return true;
 }
 
@@ -31,10 +50,11 @@ public bool hybridBinRecord(StructuredBuffer<uint> bins, uint bin, uint item, ou
 // a truncated list. HW scans the original record namespace; stable IDs survive.
 public bool hybridStreamHardwareRecord(StructuredBuffer<uint> bins, uint item, out uint record)
 {
-    if (bins[14] == 0u) { return hybridBinRecord(bins, 0u, item, record); }
+    if (bins[kHybridBinOverflowWord] == 0u) { return hybridBinRecord(bins, kHybridHardwareBin, item, record); }
     record = item;
-    if (item >= bins[15] * bins[13]) { return false; }
-    return (bins[kHybridBinHeaderWords + item / bins[13]] & (1u << (item % bins[13]))) != 0u;
+    uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
+    if (item >= bins[kHybridBinActiveGroupCountWord] * maxGroupClusters) { return false; }
+    return (bins[kHybridBinHeaderWords + item / maxGroupClusters] & (1u << (item % maxGroupClusters))) != 0u;
 }
 
 public static const uint kHybridBinBlockSize = 128u;
@@ -57,8 +77,8 @@ public uint hybridRetryBase(uint capacity) { return hybridBlockBase(capacity) + 
 // equal-depth hardware primitives in the original submission order.
 public void hybridClassifyCluster(RWStructuredBuffer<uint> bins, uint bin, uint record, uint candidate)
 {
-    if (candidate >= bins[12]) { return; }
-    uint offset = hybridCandidateBase(bins[5]) + candidate * 2u;
+    if (candidate >= bins[kHybridBinCandidateCountWord]) { return; }
+    uint offset = hybridCandidateBase(bins[kHybridBinCapacityWord]) + candidate * 2u;
     bins[offset] = record;
     bins[offset + 1u] = bin;
 }
