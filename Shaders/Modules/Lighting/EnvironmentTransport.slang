@@ -39,6 +39,7 @@ public float3 physicalCelestialIrradiance(GPUAtmosphereParameters atmosphere, Te
     return Metallic.Atmosphere::solarIrradiance(atmosphere, transmittance, positionKm, slot, cloudT);
 }
 
+#if METALLIC_DEFERRED_FAST_PATH
 public float3 physicalCelestialIrradianceSampled(StructuredBuffer<GPUAtmosphereParameters> atmosBuffer,
     Texture2D<float4> transmittance, SamplerState linearClamp,
     ResourceHandle<Texture2D<float4>> cloudShadow, uint slot, float3 worldPosition)
@@ -54,7 +55,6 @@ public float3 physicalCelestialIrradianceSampled(StructuredBuffer<GPUAtmosphereP
     bool cloudsActive = cloudOptics.w > 0.5 && cloudLayer.z > 0.0 && cloudLayer.w > 0.0 && cloudOptics.x > 0.0;
     float cloudT = 1.0;
     if (cloudsActive) {
-        bool hitCloudMap = false;
         if (cloudShadow.index != 0xffffffffu) {
             float shadowMask = atmosBuffer[0].cloudShadowBudget.z;
             if ((uint(shadowMask) & (1u << slot)) != 0u) {
@@ -69,30 +69,67 @@ public float3 physicalCelestialIrradianceSampled(StructuredBuffer<GPUAtmosphereP
                     float4 column = Metallic.Clouds::sampleShadowColumn(cloudSampler, resolveUniform(cloudShadow), receiver.xy, slot);
                     if (column.w <= 0.0f) {
                         cloudT = Metallic.Clouds::receiverTransmittance(column.xyz, receiver.z);
-                        hitCloudMap = true;
                     }
                 }
             }
         }
-#if !METALLIC_DEFERRED_FAST_PATH
-        if (!hitCloudMap) {
-            GPUAtmosphereParameters full = atmosBuffer[0];
-            cloudT = Metallic.Clouds::transmittance(full, positionKm, direction);
-        }
-#endif
     }
 
     bool aboveAtmosphere = false;
     float3 trans = Metallic.Atmosphere::transmittanceToSourceSampled(
         observerPlanetBottom.w, observerWorldTop.w, transmittance, linearClamp, positionKm, direction, aboveAtmosphere);
-#if !METALLIC_DEFERRED_FAST_PATH
-    if (aboveAtmosphere) {
-        GPUAtmosphereParameters full = atmosBuffer[0];
-        trans = Metallic.Atmosphere::integrateTransmittance(full, positionKm, direction);
-    }
-#endif
     return Metallic.Atmosphere::spectralToWorking(source.xyz * source.w * trans) * cloudT;
 }
+#else
+public float3 physicalCelestialIrradianceSampled(GPUAtmosphereParameters atmosphere,
+    Texture2D<float4> transmittance, SamplerState linearClamp,
+    ResourceHandle<Texture2D<float4>> cloudShadow, uint slot, float3 worldPosition)
+{
+    float4 observerPlanetBottom = atmosphere.observerPlanetBottom;
+    float4 observerWorldTop = atmosphere.observerWorldTop;
+    float3 positionKm = observerPlanetBottom.xyz + (worldPosition - observerWorldTop.xyz) * 0.001;
+    float3 direction = slot == 0u ? atmosphere.sunDirectionRadius.xyz : atmosphere.moonDirectionRadius.xyz;
+    float4 source = slot == 0u ? atmosphere.sunIrradianceEnabled : atmosphere.moonIrradianceEnabled;
+
+    float4 cloudOptics = atmosphere.cloudOptics;
+    float4 cloudLayer = atmosphere.cloudLayer;
+    bool cloudsActive = cloudOptics.w > 0.5 && cloudLayer.z > 0.0 && cloudLayer.w > 0.0 && cloudOptics.x > 0.0;
+    float cloudT = 1.0;
+    if (cloudsActive) {
+        bool hitCloudMap = false;
+        if (cloudShadow.index != 0xffffffffu) {
+            float shadowMask = atmosphere.cloudShadowBudget.z;
+            if ((uint(shadowMask) & (1u << slot)) != 0u) {
+                float4 centre = atmosphere.cloudShadowCentre;
+                float3 anchor = slot == 0u ? centre.xyz : atmosphere.cloudShadowMoonAnchor.xyz;
+                float nearExt = atmosphere.cloudShadowNearExtensionKm[slot];
+                let projection = Metallic.Clouds::CloudShadowProjection::forLight(anchor, direction, centre.w, nearExt);
+                float3 receiver = projection.project(positionKm);
+                float farKm = projection.farDepthKm();
+                if (!any(receiver.xy < 0.0f) && !any(receiver.xy > 1.0f) && receiver.z >= 0.0f && receiver.z <= farKm) {
+                    SamplerHandle cloudSampler = SamplerHandle(atmosphere.cloudShapeResources.w);
+                    float4 column = Metallic.Clouds::sampleShadowColumn(cloudSampler, resolveUniform(cloudShadow), receiver.xy, slot);
+                    if (column.w <= 0.0f) {
+                        cloudT = Metallic.Clouds::receiverTransmittance(column.xyz, receiver.z);
+                        hitCloudMap = true;
+                    }
+                }
+            }
+        }
+        if (!hitCloudMap) {
+            cloudT = Metallic.Clouds::transmittance(atmosphere, positionKm, direction);
+        }
+    }
+
+    bool aboveAtmosphere = false;
+    float3 trans = Metallic.Atmosphere::transmittanceToSourceSampled(
+        observerPlanetBottom.w, observerWorldTop.w, transmittance, linearClamp, positionKm, direction, aboveAtmosphere);
+    if (aboveAtmosphere) {
+        trans = Metallic.Atmosphere::integrateTransmittance(atmosphere, positionKm, direction);
+    }
+    return Metallic.Atmosphere::spectralToWorking(source.xyz * source.w * trans) * cloudT;
+}
+#endif
 
 public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCelestialLight> lights,
     uint slot, float3 worldPosition, SamplerState linearClamp)
@@ -104,6 +141,7 @@ public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCe
 #else
     let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
 #endif
+#if METALLIC_DEFERRED_FAST_PATH
     if (resources.transmittance.index != 0xffffffffu && resources.atmosphereParameters.index != 0xffffffffu) {
         let atmosBuffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
         uint count, stride;
@@ -113,6 +151,16 @@ public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCe
                 linearClamp, resources.cloudShadow, slot, worldPosition);
         }
     }
+#else
+    // Load atmosphere parameters once inside loadPhysicalAtmosphere so the
+    // optional buffer handle does not stay live across downstream branches
+    // (avoids speculative uniform-load hoisting on absent sentinel 0xffffffffu).
+    GPUAtmosphereParameters atmosphere;
+    if (resources.transmittance.index != 0xffffffffu && loadPhysicalAtmosphere(resources, atmosphere)) {
+        result.illuminance = physicalCelestialIrradianceSampled(atmosphere, resolveUniform(resources.transmittance),
+            linearClamp, resources.cloudShadow, slot, worldPosition);
+    }
+#endif
     return result;
 }
 
