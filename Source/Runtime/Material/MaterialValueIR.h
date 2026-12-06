@@ -23,7 +23,15 @@ enum class MaterialValueOp : uint32_t
     TextureSampleLinear // Linear Rec.709 for Color slots; raw values for Data slots.
 };
 enum class MaterialTextureFootprint : uint32_t { ExplicitLOD, SampleGrad, RayCone };
-enum class MaterialValueTexture : uint32_t { BaseColor, MetallicRoughness, Normal, Occlusion, Emissive, Specular };
+enum class MaterialValueTexture : uint32_t
+{
+    BaseColor, MetallicRoughness, Normal, Occlusion, Emissive, Specular,
+    Custom0, Custom1, Custom2, Custom3, Custom4, Custom5, Custom6, Custom7
+};
+inline constexpr uint32_t kMaterialValueParameterSlotCount = 16;
+inline constexpr uint32_t kMaterialValueTextureSlotCount = 14;
+inline constexpr uint32_t kMaterialValueStandardTextureSlotCount = 6;
+inline constexpr uint32_t kMaterialValueCustomTextureSlotCount = 8;
 enum MaterialValueFeature : uint32_t
 {
     ValueParameters = 1, ValueGeometry = 2, ValueTextures = 4, ValueNormalMapping = 8,

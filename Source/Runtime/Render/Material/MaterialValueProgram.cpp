@@ -68,7 +68,7 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         case MaterialValueOp::Select: value = "(" + a + ".x>0.0?" + b + ":" + c + ")"; break;
         case MaterialValueOp::TextureSample:
         case MaterialValueOp::TextureSampleLinear:
-            value = "sampleMaterialValueTexture(materialValueParameters(material)," + std::to_string(node.index) + "u," + a + ".xy," +
+            value = "sampleMaterialValueTexture(instance,materialValueParameters(material)," + std::to_string(node.index) + "u," + a + ".xy," +
                 std::to_string(static_cast<uint32_t>(node.footprint)) + "u," + b + "," +
                 (node.operandCount == 3 ? c : "float4(0)") + ",textureContext," +
                 (node.op == MaterialValueOp::TextureSampleLinear ? "true" : "false") + ")"; break;
@@ -165,7 +165,9 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
 } // namespace
 
 std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
-    std::span<const scene::RenderMaterial> materials, std::string& diagnostics)
+    std::span<const scene::RenderMaterial> materials, std::string& diagnostics,
+    std::span<const uint32_t> textureIndexMap,
+    std::span<const uint32_t> textureFormatFlags)
 {
     diagnostics.clear();
     try {
@@ -208,7 +210,7 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
             require(coveragePrograms.size() <= kMaxMaterialValuePrograms, "Scene exceeds 64 Coverage programs");
             sources.push_back(source);
         }
-        result->source_ = "#language slang 2026\nimplementing SceneSurface;\n// Material Value IR; generated Surface slice, shared 80-byte instance ABI.\n"
+        result->source_ = "#language slang 2026\nimplementing SceneSurface;\n// Material Value IR; generated Surface slice, shared 336-byte instance ABI.\n"
             "import SlabClosure;\n"
             "import OpenPBRMaterialParameters;\n"
             "import Core;\nimport Material;\nimport WorkingColor;\n"
@@ -217,10 +219,10 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
             "public struct MaterialValueTextureContext { public float normalizedRayLod; public uint textureCount; };\n"
             "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; };\n"
             "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); return v; }\n"
-            "public struct MaterialValueInstance { public uint programId; public uint coverageOffset; public uint coverageCount; public uint coverageFlags; public float4 parameters[4]; };\n"
+            "public struct MaterialValueInstance { public uint programId; public uint coverageOffset; public uint coverageCount; public uint coverageFlags; public float4 parameters[16]; public uint customTextureIndices[8]; public uint customTextureFlags[8]; };\n"
             "float4 materialValueNormalize(float4 v) { return float4(dot(v.xyz,v.xyz)>1e-20?normalize(v.xyz):float3(0,0,1),0); }\n";
         const bool usesTextures = std::any_of(surfaceIR.begin(), surfaceIR.end(), [](const auto& item) { return item.second.usage().textureMask != 0; });
-        if (usesTextures) { result->source_ += "internal float4 sampleMaterialValueTexture(MaterialValueParameters material, uint slot, float2 uv, uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor);\n"; }
+        if (usesTextures) { result->source_ += "internal float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv, uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor);\n"; }
         for (auto& [source, id] : programs) {
             id = ++result->programCount_;
             result->manifests_.emplace_back();
@@ -261,6 +263,24 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
             MaterialValueInstance instance;
             instance.programId = sources[i].empty() ? 0 : programs.at(sources[i]);
             instance.parameters = materials[i].valueParameters;
+            for (size_t slot = 0; slot < scene::kMaterialCustomTextureSlots; ++slot) {
+                const auto& customTex = materials[i].customTextures[slot];
+                uint32_t gpuIdx = UINT32_MAX;
+                if (customTex.textureIndex >= 0) {
+                    const auto rawIdx = static_cast<size_t>(customTex.textureIndex);
+                    if (!textureIndexMap.empty()) {
+                        gpuIdx = rawIdx < textureIndexMap.size() ? textureIndexMap[rawIdx] : UINT32_MAX;
+                    } else {
+                        gpuIdx = static_cast<uint32_t>(customTex.textureIndex);
+                    }
+                }
+                instance.customTextureIndices[slot] = gpuIdx;
+                uint32_t flags = textureColorFlags(customTex.colorMetadata);
+                if (gpuIdx < textureFormatFlags.size()) {
+                    flags |= textureFormatFlags[gpuIdx];
+                }
+                instance.customTextureFlags[slot] = flags;
+            }
             result->instances_.push_back(instance);
         }
         if (materials.empty()) { result->instances_.emplace_back(); }

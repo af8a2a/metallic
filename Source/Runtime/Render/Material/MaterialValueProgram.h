@@ -21,13 +21,19 @@ inline constexpr size_t kMaxMaterialValueSourceBytes = 16384;
 struct alignas(16) MaterialValueInstance
 {
     uint32_t programId = 0;
-    uint32_t coverageOffset = 0; // Coverage program ID; historical field name preserves the 80-byte ABI.
+    uint32_t coverageOffset = 0; // Coverage program ID; historical field name preserves the header ABI.
     uint32_t coverageCount = 0; // Live IR node count; zero means no custom Coverage.
     uint32_t coverageFlags = 0; // bit 0: requires base-color texture alpha.
-    std::array<float, 16> parameters{};
+    std::array<float, 64> parameters{}; // 16 x float4 parameter slots (0..15).
+    std::array<uint32_t, 8> customTextureIndices{
+        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    std::array<uint32_t, 8> customTextureFlags{};
 };
-static_assert(sizeof(MaterialValueInstance) == 80);
+static_assert(sizeof(MaterialValueInstance) == 336);
 static_assert(offsetof(MaterialValueInstance, parameters) == 16);
+static_assert(offsetof(MaterialValueInstance, customTextureIndices) == 272);
+static_assert(offsetof(MaterialValueInstance, customTextureFlags) == 304);
 
 struct MaterialValueManifest
 {
@@ -51,7 +57,9 @@ class MaterialValueProgramSet final
 {
 public:
     static std::shared_ptr<const MaterialValueProgramSet> create(
-        std::span<const scene::RenderMaterial> materials, std::string& diagnostics);
+        std::span<const scene::RenderMaterial> materials, std::string& diagnostics,
+        std::span<const uint32_t> textureIndexMap = {},
+        std::span<const uint32_t> textureFormatFlags = {});
     uint32_t programCount() const { return programCount_; }
     uint32_t coverageProgramCount() const { return coverageProgramCount_; }
     std::span<const std::byte> inputBytes() const { return inputBytes_; }

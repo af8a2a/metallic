@@ -1,9 +1,11 @@
 #include "Editor/EditorApplication.h"
+#include "Runtime/Material/MaterialValueIR.h"
 
 #include "imgui.h"
 #include "ImGuizmo.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
 
 namespace metallic {
@@ -119,10 +121,50 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
     ImGui::TextDisabled("Authored colors: linear Rec.709 (converted on upload)");
     if (!edited.valueProgram.empty() && ImGui::CollapsingHeader("Material program parameters", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::TextWrapped("Graph outputs override their corresponding legacy factors. Edit instance slots below; texture nodes read assigned resources.");
-        for (int slot = 0; slot < 4; ++slot) {
-            const auto label = "Parameter " + std::to_string(slot);
-            changed = ImGui::DragFloat4(label.c_str(), edited.valueParameters.data() + slot * 4, .005f) || changed;
+        uint32_t activeParameterMask = 0;
+        try {
+            activeParameterMask = render::MaterialValueIR::parse(edited.valueProgram).usage().parameterMask;
+        } catch (...) {}
+        std::array<const scene::RenderMaterialValueParameterDesc*, scene::kMaterialValueParameterSlots> metaBySlot{};
+        for (const auto& entry : edited.valueParameterMetadata) {
+            if (entry.slot < scene::kMaterialValueParameterSlots) { metaBySlot[entry.slot] = &entry; }
+        }
+        bool anyNamedOrActive = false;
+        for (uint32_t slot = 0; slot < scene::kMaterialValueParameterSlots; ++slot) {
+            const auto* meta = metaBySlot[slot];
+            if (meta == nullptr && (activeParameterMask & (1u << slot)) == 0) { continue; }
+            anyNamedOrActive = true;
+            ImGui::PushID(static_cast<int>(slot));
+            const std::string label = (meta != nullptr && !meta->name.empty())
+                ? (meta->name + " [" + std::to_string(slot) + "]")
+                : ("Parameter " + std::to_string(slot));
+            float* slotData = edited.valueParameters.data() + slot * 4;
+            if (meta != nullptr && meta->type == "color") {
+                changed = ImGui::ColorEdit3(label.c_str(), slotData, ImGuiColorEditFlags_Float) || changed;
+            } else if (meta != nullptr && meta->type == "scalar") {
+                float scalarValue = slotData[0];
+                if (ImGui::DragFloat(label.c_str(), &scalarValue, 0.01f, meta->minimum, meta->maximum, "%.3f", ImGuiSliderFlags_AlwaysClamp)) {
+                    slotData[0] = slotData[1] = slotData[2] = slotData[3] = scalarValue;
+                    changed = true;
+                }
+            } else {
+                changed = ImGui::DragFloat4(label.c_str(), slotData, 0.005f) || changed;
+            }
             trackEdit();
+            ImGui::PopID();
+        }
+        if (!anyNamedOrActive) {
+            ImGui::TextDisabled("No active parameter slots in this program.");
+        }
+        if (ImGui::TreeNode("All parameter slots (0..15)")) {
+            for (uint32_t slot = 0; slot < scene::kMaterialValueParameterSlots; ++slot) {
+                ImGui::PushID(static_cast<int>(slot) + 100);
+                const auto label = "Slot " + std::to_string(slot);
+                changed = ImGui::DragFloat4(label.c_str(), edited.valueParameters.data() + slot * 4, 0.005f) || changed;
+                trackEdit();
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
         }
     }
     float base[4]{edited.baseColorFactor.x, edited.baseColorFactor.y, edited.baseColorFactor.z, edited.baseColorFactor.w};
@@ -184,7 +226,7 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
     ImGui::PopItemFlag();
     ImGui::EndDisabled();
 
-    if (changed && !scene::materialPropertiesEqual(properties, edited)) {
+    if (changed && (!scene::materialPropertiesEqual(properties, edited) || properties.customTextures != edited.customTextures)) {
         beginEdit();
         if (applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{materialIndex, edited})) {
             sceneStatus_ = "Updated material: " + properties.name;
@@ -213,6 +255,13 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
         texture("Thickness", properties.thicknessTexture);
         texture("Diffuse transmission", properties.diffuseTransmissionTexture);
         texture("Diffuse tint", properties.diffuseTransmissionColorTexture);
+        if (ImGui::TreeNode("Custom textures (0..7)")) {
+            for (size_t i = 0; i < properties.customTextures.size(); ++i) {
+                const auto label = "Custom " + std::to_string(i);
+                texture(label.c_str(), properties.customTextures[i]);
+            }
+            ImGui::TreePop();
+        }
     }
     if (ImGui::CollapsingHeader("Feature diagnostics")) {
         const auto show = [&](const char* target, material::FeatureCompileTarget compileTarget) {

@@ -1273,6 +1273,10 @@ public:
                 .descriptorCount = sceneResources_.materialTextureCount(),
             },
             ComputeResourceBindingDesc{
+                .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler),
+                .kind = ComputeResourceBindingKind::Sampler,
+            },
+            ComputeResourceBindingDesc{
                 .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environmentMap),
                 .kind = ComputeResourceBindingKind::SampledImage,
             },
@@ -1334,7 +1338,6 @@ public:
                 baseBindings.push_back({.binding = binding, .kind = ComputeResourceBindingKind::StorageBuffer});
             }
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, streamPageCount), .kind = ComputeResourceBindingKind::StorageBuffer});
-            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .kind = ComputeResourceBindingKind::Sampler});
             for (const auto member : kDecalBuffers) {
                 baseBindings.push_back({.binding = member, .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
             }
@@ -2541,6 +2544,7 @@ public:
         }
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .buffer = sceneResources_.materialBinding()->valueBuffer()
             ? sceneResources_.materialBinding()->valueBuffer() : sceneResources_.materialBuffer()});
+        bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .sampler = &materialSampler_});
         if (pathDiagnosticsEnabled()) {
             auto diagnostic = context.outputTexture("pathDiagnostics");
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePathDiagnosticResourceParameters, pathDiagnostics),
@@ -2680,7 +2684,6 @@ public:
                 });
             }
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, streamPageCount), .buffer = deferredStream->paramsBuffer});
-            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .sampler = &materialSampler_});
             {
                 CPUProfileScope decalProfile(profiler, "Prepare decal tiles");
                 result = prepareDecals(*lightScene, viewConstants, push.width, push.height, boolProperty(context.properties(), "decalFullScan", false), profiler);

@@ -66,7 +66,7 @@ TEST(MaterialGraph, RejectsInvalidPinsCyclesAndDefaultsTransactionally)
     auto source=defaultMaterialGraph(); source["nodes"][1]["inputs"]["baseColor"]={{"node",2}}; reject(source);
     source=defaultMaterialGraph(); source["nodes"][2]["inputs"]["surface"]={{"node",1}}; reject(source);
     source=defaultMaterialGraph(); source["nodes"][1]["inputs"]["baseColor"]={{"node",99}}; reject(source);
-    source=defaultMaterialGraph(); source["nodes"][0]["slot"]=4; reject(source);
+    source=defaultMaterialGraph(); source["nodes"][0]["slot"]=16; reject(source);
     source=defaultMaterialGraph(); source["nodes"][0]["default"]={1,2}; reject(source);
     source=defaultMaterialGraph(); source["nodes"][0]["id"]=2; reject(source);
     source=defaultMaterialGraph(); source["version"]=2; reject(source);
@@ -174,7 +174,8 @@ TEST(MaterialGraph, SDKRejectsSideEffectsUnknownSyntaxAndBudgets)
 {
     CompiledMaterialFrontend result; std::string error;
     for (const char* source : {"Material evaluate() { return textureStore(0,1); }", "Material evaluate() { while (1) {} return slab(1,0); }",
-        "import Evil; Material evaluate() { return slab(1,0); }", "Material evaluate() { return openPBR(parameter(4),0,1); }",
+        "import Evil; Material evaluate() { return slab(1,0); }", "Material evaluate() { return openPBR(parameter(16),0,1); }",
+        "Material evaluate() { return openPBR(sampleCustom(8,uv(),0),0,1); }",
         "Material evaluate() { return slab(1e999,0); }", "Material evaluate() { return mix(openPBR(1,0,1),slab(1,0),.5); }",
         "Material evaluate() { return slab(1,0); } garbage", "Material evaluate() { let a=slab(1,0); return a+a; }"}) {
         EXPECT_FALSE(compileSlangMaterial(source,Json::object(),result,error)) << source; EXPECT_FALSE(error.empty());
@@ -245,6 +246,59 @@ TEST(MaterialGraph, DefinitionInstanceSceneSaveReloadClosesAuthoringLoop)
     EXPECT_TRUE(reloaded.documentWarning().empty()) << reloaded.documentWarning();
     EXPECT_EQ(reloaded.materials()[0].valueProgram,compiled.definition.surfaceProgram);
     EXPECT_EQ(reloaded.materials()[0].valueParameters,document.materials()[0].valueParameters);
+}
+
+TEST(MaterialGraph, ExtendedParameterSlotsMetadataAndCustomTextures)
+{
+    auto graph = defaultMaterialGraph(true);
+    graph["nodes"][0]["slot"] = 8;
+    graph["nodes"][0]["name"] = "Base Tint";
+    graph["nodes"][0]["paramType"] = "color";
+    graph["nodes"][0]["default"] = Json::array({0.9, 0.4, 0.2, 1.0});
+    auto roughParam = makeMaterialGraphNode("Parameter", 4);
+    roughParam["slot"] = 15;
+    roughParam["name"] = "Micro Roughness";
+    roughParam["paramType"] = "scalar";
+    roughParam["min"] = 0.05;
+    roughParam["max"] = 0.95;
+    roughParam["default"] = Json::array({0.25, 0.25, 0.25, 0.25});
+    auto customTex = makeMaterialGraphNode("Texture", 5);
+    customTex["texture"] = "custom3";
+    auto mulNode = makeMaterialGraphNode("Math", 6);
+    mulNode["operation"] = "multiply";
+    mulNode["inputs"]["a"] = {{"node", 1}};
+    mulNode["inputs"]["b"] = {{"node", 5}};
+    graph["nodes"].push_back(roughParam);
+    graph["nodes"].push_back(customTex);
+    graph["nodes"].push_back(mulNode);
+    graph["nodes"][1]["inputs"]["diffuseAlbedo"] = {{"node", 6}};
+    graph["nodes"][1]["inputs"]["roughness"] = {{"node", 4}};
+    CompiledMaterialFrontend compiled, renamed, sdk;
+    std::string error;
+    ASSERT_TRUE(compileMaterialGraph(graph, compiled, error)) << error;
+    EXPECT_EQ(compiled.reflection["parameterBytes"], 256);
+    EXPECT_EQ(compiled.reflection["parameterMask"], (1u << 8) | (1u << 15));
+    EXPECT_EQ(compiled.reflection["textureMask"], 1u << 9); // 6 standard + custom3
+    ASSERT_EQ(compiled.reflection["resources"].size(), 1u);
+    EXPECT_EQ(compiled.reflection["resources"][0], "custom3");
+    ASSERT_EQ(compiled.definition.valueParameterMetadata.size(), 2u);
+    EXPECT_EQ(compiled.definition.valueParameterMetadata[0]["slot"], 8);
+    EXPECT_EQ(compiled.definition.valueParameterMetadata[0]["name"], "Base Tint");
+    EXPECT_EQ(compiled.definition.valueParameterMetadata[0]["type"], "color");
+    EXPECT_EQ(compiled.definition.valueParameterMetadata[1]["slot"], 15);
+    EXPECT_EQ(compiled.definition.valueParameterMetadata[1]["type"], "scalar");
+    // Parameter names/types/ranges must not alter canonical IR signature.
+    graph["nodes"][0]["name"] = "Renamed Tint";
+    graph["nodes"][3]["min"] = 0.1;
+    ASSERT_TRUE(compileMaterialGraph(graph, renamed, error)) << error;
+    EXPECT_EQ(compiled.signature, renamed.signature);
+    // Slang SDK sampleCustom(3, uv(), 0) + parameter(8) + parameter(15) matches Graph canonical IR.
+    ASSERT_TRUE(compileSlangMaterial(
+        "Material evaluate() {"
+        "  let albedo = multiply(parameter(8), sampleCustom(3, uv(), 0));"
+        "  return physicalSlab(albedo, float4(.04,.04,.04,0), parameter(15));"
+        "}", compiled.definition.valueParameters, sdk, error)) << error;
+    EXPECT_EQ(compiled.signature, sdk.signature);
 }
 } // namespace
 } // namespace metallic::tests

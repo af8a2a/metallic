@@ -150,6 +150,73 @@ bool EditorApplication::runMaterialGraphSmokeTest()
             !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Apply Velvet-Ceramic DualSlab Mix graph") ||
             !renderSettled("slab_03_velvet_mix.ppm")) { return false; }
     }
+    // P1 GPU verification: high parameter slots (8 & 12) + custom0 bindless texture + hardware SampleLevel.
+    {
+        auto p1Graph = material::defaultMaterialGraph(true);
+        p1Graph["nodes"][0]["slot"] = 8;
+        p1Graph["nodes"][0]["name"] = "Checker Tint";
+        p1Graph["nodes"][0]["paramType"] = "color";
+        p1Graph["nodes"][0]["default"] = nlohmann::json::array({1.0, 0.72, 0.32, 1.0});
+        auto roughParam = material::makeMaterialGraphNode("Parameter", 4);
+        roughParam["slot"] = 12;
+        roughParam["name"] = "Surface Roughness";
+        roughParam["paramType"] = "scalar";
+        roughParam["min"] = 0.05;
+        roughParam["max"] = 0.95;
+        roughParam["default"] = nlohmann::json::array({0.22, 0.22, 0.22, 0.22});
+        auto customTex = material::makeMaterialGraphNode("Texture", 5);
+        customTex["texture"] = "custom0";
+        customTex["footprint"] = "RayCone";
+        auto mulNode = material::makeMaterialGraphNode("Math", 6);
+        mulNode["operation"] = "multiply";
+        mulNode["inputs"]["a"] = {{"node", 1}};
+        mulNode["inputs"]["b"] = {{"node", 5}};
+        p1Graph["nodes"].push_back(roughParam);
+        p1Graph["nodes"].push_back(customTex);
+        p1Graph["nodes"].push_back(mulNode);
+        p1Graph["nodes"][1]["inputs"]["diffuseAlbedo"] = {{"node", 6}};
+        p1Graph["nodes"][1]["inputs"]["roughness"] = {{"node", 4}};
+        materialGraphEditor_.replaceGraph(p1Graph);
+        if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str())) { return false; }
+        // Write a 64x64 uncompressed 24-bit TGA checkerboard to exercise asset:// customTexture0 + hardware sampler.
+        {
+            constexpr uint16_t kSize = 64;
+            std::vector<uint8_t> tga(18 + kSize * kSize * 3, 0);
+            tga[2] = 2; // uncompressed true-color
+            tga[12] = static_cast<uint8_t>(kSize & 0xFF);
+            tga[13] = static_cast<uint8_t>((kSize >> 8) & 0xFF);
+            tga[14] = static_cast<uint8_t>(kSize & 0xFF);
+            tga[15] = static_cast<uint8_t>((kSize >> 8) & 0xFF);
+            tga[16] = 24;
+            for (uint32_t y = 0; y < kSize; ++y) {
+                for (uint32_t x = 0; x < kSize; ++x) {
+                    const bool tile = (((x / 8u) + (y / 8u)) & 1u) != 0u;
+                    const size_t offset = 18u + (y * kSize + x) * 3u;
+                    // TGA stores BGR order: bright white vs deep cyan-blue tile.
+                    tga[offset + 0] = tile ? 245u : 220u; // B
+                    tga[offset + 1] = tile ? 245u : 120u; // G
+                    tga[offset + 2] = tile ? 245u : 35u;  // R
+                }
+            }
+            std::ofstream file(root / "CustomChecker.tga", std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char*>(tga.data()), static_cast<std::streamsize>(tga.size()));
+        }
+        const auto p1DefPath = root / "P1Custom.materialdef";
+        {
+            std::ofstream defFile(p1DefPath, std::ios::binary | std::ios::trunc);
+            defFile << material::serializeMaterialDefinition(materialGraphEditor_.compiled().definition);
+        }
+        material::MaterialInstance p1Inst;
+        p1Inst.definition = "asset://P1Custom.materialdef";
+        p1Inst.resources["customTexture0"] = {{"uri", "asset://CustomChecker.tga"}, {"colorSpace", "srgb"}};
+        material::MaterialAssetLibrary p1Lib(root);
+        if (!expect(p1Lib.save("asset://P1Custom.material", p1Inst, error), error.c_str()) ||
+            !expect(scene_.setMaterialAsset(0, "asset://P1Custom.material", root, error), error.c_str())) { return false; }
+        notifySceneMaterialsChanged(false);
+        if (!expect(scene_.materials()[0].customTextures[0].textureIndex >= 0, "customTexture0 bound in scene") ||
+            !expect(scene_.materials()[0].valueParameterMetadata.size() == 2u, "Named parameter metadata preserved") ||
+            !renderSettled("slab_04_p1_custom_tex.ppm")) { return false; }
+    }
     graph["nodes"][2]["inputs"]["surface"]={{"node",1}};
     materialGraphEditor_.replaceGraph(graph);
     if (!expect(!materialGraphEditor_.compile(),"Invalid graph fails without replacing live scene") ||

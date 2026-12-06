@@ -233,13 +233,57 @@ void apply(const MaterialInstance& instance, ResolvedMaterialInstance& result)
     if (!overlayFeaturePolicies(instance.featurePolicies, result.featurePolicies, error)) { throw std::runtime_error(error); }
 }
 
+uint32_t parseValueParameterSlot(const std::string& slot)
+{
+    require(!slot.empty() && slot.size() <= 2, "Value parameter requires slot 0..15");
+    if (slot.size() == 2 && slot[0] == '0') {
+        throw std::runtime_error("Value parameter slot must not have leading zeros");
+    }
+    uint32_t index = 0;
+    for (char c : slot) {
+        require(c >= '0' && c <= '9', "Value parameter requires slot 0..15");
+        index = index * 10u + static_cast<uint32_t>(c - '0');
+    }
+    require(index < scene::kMaterialValueParameterSlots, "Value parameter requires slot 0..15");
+    return index;
+}
+
 void validateValueParameters(const Json& parameters)
 {
     require(parameters.is_object(), "valueParameters must be a sparse object of float4 slots");
     for (const auto& [slot, value] : parameters.items()) {
-        require(slot.size() == 1 && slot[0] >= '0' && slot[0] <= '3' && value.is_array() && value.size() == 4,
-            "Value parameter requires slot 0..3 and four components");
+        (void)parseValueParameterSlot(slot);
+        require(value.is_array() && value.size() == 4, "Value parameter requires slot 0..15 and four components");
         for (const auto& component : value) { number(component, -1e6, 1e6); }
+    }
+}
+
+void validateValueParameterMetadata(const Json& metadata)
+{
+    require(metadata.is_array(), "valueParameterMetadata must be an array");
+    uint32_t seenSlots = 0;
+    for (const auto& entry : metadata) {
+        require(entry.is_object(), "valueParameterMetadata entry must be an object");
+        keys(entry, {"slot", "name", "type", "min", "max"});
+        require(entry.contains("slot") && entry["slot"].is_number_integer(), "valueParameterMetadata requires integer slot");
+        const auto slot = entry["slot"].get<int64_t>();
+        require(slot >= 0 && slot < static_cast<int64_t>(scene::kMaterialValueParameterSlots), "valueParameterMetadata slot must be 0..15");
+        const uint32_t bit = 1u << static_cast<uint32_t>(slot);
+        require((seenSlots & bit) == 0, "Duplicate valueParameterMetadata slot");
+        seenSlots |= bit;
+        if (entry.contains("name")) {
+            require(entry["name"].is_string() && entry["name"].get<std::string>().size() <= 64, "Invalid valueParameterMetadata name");
+        }
+        if (entry.contains("type")) {
+            require(entry["type"].is_string(), "Invalid valueParameterMetadata type");
+            const auto type = entry["type"].get<std::string>();
+            require(type == "scalar" || type == "color" || type == "vector", "Unsupported valueParameterMetadata type");
+        }
+        double minVal = 0.0;
+        double maxVal = 1.0;
+        if (entry.contains("min")) { number(entry["min"], -1e6, 1e6); minVal = entry["min"].get<double>(); }
+        if (entry.contains("max")) { number(entry["max"], -1e6, 1e6); maxVal = entry["max"].get<double>(); }
+        require(minVal <= maxVal, "valueParameterMetadata min must be <= max");
     }
 }
 
@@ -314,6 +358,9 @@ MaterialDefinition defaultOpenPBRDefinition()
         result.schema.parameters.push_back({field.name, MaterialValueType::Color, {color.x, color.y, color.z}, 0, field.maximum});
     }
     for (const auto& [name, member] : detail::kTextures) { result.schema.resources.push_back({name, MaterialValueType::Texture, nullptr}); }
+    for (const char* customName : detail::kCustomTextureNames) {
+        result.schema.resources.push_back({customName, MaterialValueType::Texture, nullptr});
+    }
     result.schema.features = {
         {"alphaMode", MaterialValueType::Enumeration, "opaque", 0, 1, {"opaque", "mask", "blend"}},
         {"doubleSided", MaterialValueType::Boolean, false},
@@ -363,16 +410,20 @@ bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& ou
         require(version > 0 && version <= UINT32_MAX, "Invalid definition version");
         candidate.definitionVersion = static_cast<uint32_t>(version);
         const auto values = document.value("defaults", Json::object());
-        keys(values, {"parameters", "resources", "features", "featurePolicies", "valueParameters"});
+        keys(values, {"parameters", "resources", "features", "featurePolicies", "valueParameters", "valueParameterMetadata"});
         candidate.valueParameters = values.value("valueParameters", Json::object());
         validateValueParameters(candidate.valueParameters);
+        candidate.valueParameterMetadata = values.value("valueParameterMetadata", Json::array());
+        validateValueParameterMetadata(candidate.valueParameterMetadata);
         std::string policyError;
         if (!overlayFeaturePolicies(values.value("featurePolicies", Json::object()), candidate.featurePolicies, policyError)) {
             throw std::runtime_error(policyError);
         }
-        require(!fiber || (candidate.valueParameters.empty() && candidate.featurePolicies == MaterialFeaturePolicies{}),
+        require(!fiber || (candidate.valueParameters.empty() && candidate.valueParameterMetadata.empty() &&
+            candidate.featurePolicies == MaterialFeaturePolicies{}),
             "Fiber does not support Surface Value IR or Surface feature policies");
-        require(candidate.implementation != kTerrainImplementation || candidate.valueParameters.empty(),
+        require(candidate.implementation != kTerrainImplementation ||
+            (candidate.valueParameters.empty() && candidate.valueParameterMetadata.empty()),
             "Terrain layer materials do not use Value parameter slots");
         const auto update = [&](auto& schema, const char* group) {
             auto resolved = defaults(schema);
@@ -389,11 +440,15 @@ bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& ou
 std::string serializeMaterialDefinition(const MaterialDefinition& definition)
 {
     require(validFeaturePolicies(definition.featurePolicies), "Invalid definition feature policies");
+    Json defaultValues{{"parameters", defaults(definition.schema.parameters)}, {"resources", defaults(definition.schema.resources)},
+        {"features", defaults(definition.schema.features)}, {"featurePolicies", serializeFeaturePolicies(definition.featurePolicies)},
+        {"valueParameters", definition.valueParameters}};
+    if (!definition.valueParameterMetadata.empty()) {
+        defaultValues["valueParameterMetadata"] = definition.valueParameterMetadata;
+    }
     Json document{{"type", "Metallic.MaterialDefinition"}, {"version", definition.version},
         {"definitionVersion", definition.definitionVersion}, {"implementation", definition.implementation},
-        {"defaults", {{"parameters", defaults(definition.schema.parameters)}, {"resources", defaults(definition.schema.resources)},
-            {"features", defaults(definition.schema.features)}, {"featurePolicies", serializeFeaturePolicies(definition.featurePolicies)},
-            {"valueParameters", definition.valueParameters}}}};
+        {"defaults", std::move(defaultValues)}};
     if (!definition.surfaceProgram.empty()) { document["surfaceProgram"] = Json::parse(definition.surfaceProgram); }
     MaterialDefinition checked;
     std::string error;
@@ -589,6 +644,7 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
         if (terrain) {
             candidate.valueProgram.clear();
             candidate.valueParameters = {};
+            candidate.valueParameterMetadata.clear();
         }
         if (slab || value) {
             require(render::MaterialValueIR::parse(instance.definition.surfaceProgram).closure().has_value() == slab, "Definition Closure IR mismatch");
@@ -596,7 +652,19 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
             candidate.valueParameters = {};
             validateValueParameters(instance.valueParameters);
             for (const auto& [slot, values] : instance.valueParameters.items()) {
-                for (uint32_t c = 0; c < 4; ++c) { candidate.valueParameters[(slot[0] - '0') * 4 + c] = values[c].get<float>(); }
+                const uint32_t slotIndex = parseValueParameterSlot(slot);
+                for (uint32_t c = 0; c < 4; ++c) { candidate.valueParameters[slotIndex * 4u + c] = values[c].get<float>(); }
+            }
+            candidate.valueParameterMetadata.clear();
+            validateValueParameterMetadata(instance.definition.valueParameterMetadata);
+            for (const auto& entry : instance.definition.valueParameterMetadata) {
+                candidate.valueParameterMetadata.push_back(scene::RenderMaterialValueParameterDesc{
+                    .slot = static_cast<uint32_t>(entry.at("slot").get<int64_t>()),
+                    .name = entry.value("name", std::string{}),
+                    .type = entry.value("type", std::string("vector")),
+                    .minimum = entry.value("min", 0.0f),
+                    .maximum = entry.value("max", 1.0f),
+                });
             }
         }
         candidate.featurePolicies = instance.featurePolicies;
@@ -662,6 +730,15 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
         for (const auto& [name, member] : detail::kTextures) {
             candidate.*member = lowerTexture(texture(instance.resources.at(name)), resolver, (textureDefaults.*member).colorMetadata);
         }
+        for (size_t i = 0; i < detail::kCustomTextureNames.size(); ++i) {
+            const auto& entry = instance.resources.contains(detail::kCustomTextureNames[i])
+                ? instance.resources.at(detail::kCustomTextureNames[i])
+                : Json(nullptr);
+            const auto validated = texture(entry);
+            const render::TextureColorMetadata defaultMeta =
+                (validated.is_object() && validated.contains("colorSpace")) ? render::ksRGBColorTexture : render::TextureColorMetadata{};
+            candidate.customTextures[i] = lowerTexture(validated, resolver, defaultMeta);
+        }
         require(scene::validMaterialProperties(candidate), "Resolved material is invalid");
         output = std::move(candidate);
     });
@@ -703,7 +780,7 @@ bool createMaterialInstance(const scene::RenderMaterial& source, std::string def
         candidate.definition = std::move(definitionUri);
         candidate.definitionVersion = definition.definitionVersion;
         if (!definition.surfaceProgram.empty()) {
-            for (uint32_t slot = 0; slot < 4; ++slot) {
+            for (uint32_t slot = 0; slot < scene::kMaterialValueParameterSlots; ++slot) {
                 const auto key = std::to_string(slot);
                 Json values = Json::array();
                 for (uint32_t c = 0; c < 4; ++c) { values.push_back(source.valueParameters[slot * 4 + c]); }
@@ -730,6 +807,9 @@ bool createMaterialInstance(const scene::RenderMaterial& source, std::string def
         };
         for (const auto& [name, member] : detail::kTextures) {
             resources[name] = encodeTexture(name, source.*member);
+        }
+        for (size_t i = 0; i < detail::kCustomTextureNames.size(); ++i) {
+            resources[detail::kCustomTextureNames[i]] = encodeTexture(detail::kCustomTextureNames[i], source.customTextures[i]);
         }
         if (source.terrainLayers) {
             const auto& bindings = *source.terrainLayers;

@@ -53,7 +53,7 @@ public float loadMaterialAlphaCoverage(MaterialTextureInfo textureInfo, float2 u
 // Generated Value IR retains its callback signature; resource-independent
 // filtering lives in the module. Reject missing textures before resolving a handle.
 #if METALLIC_CUSTOM_MATERIALS
-internal float4 sampleMaterialValueTexture(MaterialValueParameters material, uint slot, float2 uv,
+internal float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv,
     uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor)
 {
     MaterialTextureInfo info = material.baseColorTexture;
@@ -62,10 +62,17 @@ internal float4 sampleMaterialValueTexture(MaterialValueParameters material, uin
     else if (slot == 3u) { info = material.occlusionTexture; }
     else if (slot == 4u) { info = material.emissiveTexture; }
     else if (slot == 5u) { info = material.specularTexture; }
+    else if (slot >= 6u && slot < 14u) {
+        const uint customSlot = slot - 6u;
+        info = (MaterialTextureInfo)0;
+        info.textureIndex = instance.customTextureIndices[customSlot];
+        info.transform0 = float4(1.0, 0.0, 0.0, float(instance.customTextureFlags[customSlot]));
+        info.transform1 = float4(0.0, 1.0, 0.0, 0.0);
+    }
     float4 fallback = linearColor && slot == 2u ? float4(0.5, 0.5, 1.0, 1.0) : float4(1.0);
     if (info.textureIndex >= context.textureCount) { return fallback; }
-    return sampleMaterialValueTextureResource(sceneMaterialTexture(info.textureIndex), sceneTextureSamplingMetadata(),
-        info, uv, policy, dxLod, dy, context.normalizedRayLod, linearColor);
+    return sampleMaterialValueTextureResource(sceneMaterialTexture(info.textureIndex), sceneMaterialSampler(),
+        sceneTextureSamplingMetadata(), info, uv, policy, dxLod, dy, context.normalizedRayLod, linearColor);
 }
 #endif
 

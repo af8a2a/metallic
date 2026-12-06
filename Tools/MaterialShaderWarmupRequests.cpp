@@ -105,7 +105,11 @@ std::vector<render::ShaderRequest> materialShaderWarmupRequests(
                     candidate.valueProgram = properties.value("valueProgram", candidate.valueProgram);
                     candidate.alphaMode = properties.value("alphaMode", candidate.alphaMode);
                     if (properties.contains("valueParameters")) {
-                        candidate.valueParameters = properties.at("valueParameters").get<std::array<float, 16>>();
+                        const auto& params = properties.at("valueParameters");
+                        candidate.valueParameters = {};
+                        for (size_t i = 0; i < std::min(params.size(), candidate.valueParameters.size()); ++i) {
+                            candidate.valueParameters[i] = params[i].get<float>();
+                        }
                     }
                     materials.push_back(std::move(candidate));
                 }

@@ -67,6 +67,16 @@ bool EditorApplication::applyMaterialGraph(int32_t materialIndex, const material
         const auto offset = std::stoul(slot) * 4;
         for (size_t i = 0; i < 4; ++i) { after.valueParameters.at(offset+i) = value[i].get<float>(); }
     }
+    after.valueParameterMetadata.clear();
+    for (const auto& entry : compiled.definition.valueParameterMetadata) {
+        after.valueParameterMetadata.push_back(scene::RenderMaterialValueParameterDesc{
+            .slot = static_cast<uint32_t>(entry.at("slot").get<int64_t>()),
+            .name = entry.value("name", std::string{}),
+            .type = entry.value("type", std::string("vector")),
+            .minimum = entry.value("min", 0.0f),
+            .maximum = entry.value("max", 1.0f),
+        });
+    }
     std::string diagnostics;
     std::vector<scene::RenderMaterial> candidates(scene_.materials().begin(),scene_.materials().end());
     candidates[materialIndex]=after;
@@ -145,7 +155,15 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
             }
             // Every property used by the inspector must have the prototype's shape.
             for (const auto& [key,value] : prototype.items()) {
-                if (!node.contains(key) || (value.is_string() && !node[key].is_string())) { throw std::runtime_error("Missing node property " + key); }
+                if (!node.contains(key)) {
+                    if (node["kind"] == "Parameter" && (key == "name" || key == "paramType" || key == "min" || key == "max")) {
+                        node[key] = value;
+                    } else {
+                        throw std::runtime_error("Missing node property " + key);
+                    }
+                } else if (value.is_string() && !node[key].is_string()) {
+                    throw std::runtime_error("Invalid node property " + key);
+                }
             }
             for (const auto& input : descriptor(prototype).inputs) {
                 if (!node["inputs"].contains(input)) {
@@ -169,7 +187,7 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
                     throw std::runtime_error("Invalid link ID");
                 }
             }
-            if (node["kind"] == "Parameter" && (!node["slot"].is_number_integer() || node["slot"] < 0 || node["slot"] > 3)) { throw std::runtime_error("Invalid parameter slot"); }
+            if (node["kind"] == "Parameter" && (!node["slot"].is_number_integer() || node["slot"] < 0 || node["slot"] >= static_cast<int>(scene::kMaterialValueParameterSlots))) { throw std::runtime_error("Invalid parameter slot"); }
             if (node["kind"] == "Constant") { validateValue(node["value"]); }
             if (node["kind"] == "Parameter") { validateValue(node["default"]); }
         }
@@ -211,12 +229,40 @@ void EditorMaterialGraph::properties()
     if (kind == "Constant") { editValue("Value", n["value"]); }
     if (kind == "Parameter") {
         int slot = n["slot"].get<int>();
-        if (ImGui::SliderInt("Slot", &slot, 0, 3)) { n["slot"] = slot; }
-        editValue("Default", n["default"]);
-        ImGui::TextWrapped("float4 instance input. Defaults do not change program identity.");
+        if (ImGui::SliderInt("Slot", &slot, 0, static_cast<int>(scene::kMaterialValueParameterSlots) - 1)) { n["slot"] = slot; }
+        std::array<char, 65> nameBuf{};
+        const std::string currentName = n.value("name", std::string{});
+        std::copy_n(currentName.begin(), std::min(currentName.size(), nameBuf.size() - 1), nameBuf.begin());
+        if (ImGui::InputText("Name", nameBuf.data(), nameBuf.size())) { n["name"] = std::string(nameBuf.data()); }
+        if (!n.contains("paramType") || !n["paramType"].is_string()) { n["paramType"] = "vector"; }
+        combo("Type", n["paramType"], {"vector", "color", "scalar"});
+        const std::string paramType = n["paramType"].get<std::string>();
+        if (paramType == "scalar") {
+            float minVal = n.value("min", 0.0f);
+            float maxVal = n.value("max", 1.0f);
+            if (ImGui::DragFloat("Min", &minVal, 0.01f)) { n["min"] = std::min(minVal, maxVal); }
+            if (ImGui::DragFloat("Max", &maxVal, 0.01f)) { n["max"] = std::max(minVal, maxVal); }
+            float scalarVal = n["default"].is_array() ? n["default"][0].get<float>() : n["default"].get<float>();
+            if (ImGui::DragFloat("Default", &scalarVal, 0.01f, n.value("min", 0.0f), n.value("max", 1.0f), "%.3f")) {
+                n["default"] = Json::array({scalarVal, scalarVal, scalarVal, scalarVal});
+            }
+        } else if (paramType == "color") {
+            float colorVal[3]{
+                n["default"].is_array() ? n["default"][0].get<float>() : n["default"].get<float>(),
+                n["default"].is_array() ? n["default"][1].get<float>() : n["default"].get<float>(),
+                n["default"].is_array() ? n["default"][2].get<float>() : n["default"].get<float>()};
+            if (ImGui::ColorEdit3("Default", colorVal, ImGuiColorEditFlags_Float)) {
+                const float alpha = n["default"].is_array() ? n["default"][3].get<float>() : 1.0f;
+                n["default"] = Json::array({colorVal[0], colorVal[1], colorVal[2], alpha});
+            }
+        } else {
+            editValue("Default", n["default"]);
+        }
+        ImGui::TextWrapped("float4 instance input (slots 0..15). Metadata and defaults do not change program identity.");
     }
     if (kind == "Texture") {
-        combo("Resource", n["texture"], {"baseColor","metallicRoughness","normal","occlusion","emissive","specular"});
+        combo("Resource", n["texture"], {"baseColor","metallicRoughness","normal","occlusion","emissive","specular",
+            "custom0","custom1","custom2","custom3","custom4","custom5","custom6","custom7"});
         combo("Footprint", n["footprint"], {"RayCone","ExplicitLOD"});
     }
     if (kind == "Swizzle") { combo("Components", n["components"], {"xxxx","yyyy","zzzz","wwww","xyzw","xyzx","xyxy"}); }

@@ -5187,6 +5187,7 @@ bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rh
             [&](const auto& field) { return lhs.*field.member == rhs.*field.member; });
     return sameFiber && lhs.featurePolicies == rhs.featurePolicies &&
         lhs.valueProgram == rhs.valueProgram && lhs.valueParameters == rhs.valueParameters &&
+        lhs.valueParameterMetadata == rhs.valueParameterMetadata &&
         lhs.baseColorFactor.x == rhs.baseColorFactor.x && lhs.baseColorFactor.y == rhs.baseColorFactor.y &&
         lhs.baseColorFactor.z == rhs.baseColorFactor.z && lhs.baseColorFactor.w == rhs.baseColorFactor.w &&
         lhs.metallicFactor == rhs.metallicFactor && lhs.roughnessFactor == rhs.roughnessFactor &&
@@ -5219,9 +5220,22 @@ bool validMaterialProperties(const RenderMaterial& properties)
             const auto value = properties.*field.member;
             return std::isfinite(value) && value >= field.minimum && value <= field.maximum;
         }))) { return false; }
+    const auto validParameterMetadata = [](const std::vector<RenderMaterialValueParameterDesc>& metadata) {
+        uint32_t seenSlots = 0;
+        for (const auto& entry : metadata) {
+            if (entry.slot >= kMaterialValueParameterSlots || entry.name.size() > 64) { return false; }
+            if (entry.type != "scalar" && entry.type != "color" && entry.type != "vector") { return false; }
+            if (!std::isfinite(entry.minimum) || !std::isfinite(entry.maximum) || entry.minimum > entry.maximum) { return false; }
+            const uint32_t bit = 1u << entry.slot;
+            if ((seenSlots & bit) != 0) { return false; }
+            seenSlots |= bit;
+        }
+        return true;
+    };
     return material::validFeaturePolicies(properties.featurePolicies) && properties.valueProgram.size() <= 16384 &&
         std::all_of(properties.valueParameters.begin(), properties.valueParameters.end(),
             [](float v) { return std::isfinite(v) && std::abs(v) <= 1e6f; }) &&
+        validParameterMetadata(properties.valueParameterMetadata) &&
         unit(properties.baseColorFactor.x) && unit(properties.baseColorFactor.y) &&
         unit(properties.baseColorFactor.z) && unit(properties.baseColorFactor.w) &&
         unit(properties.metallicFactor) && unit(properties.roughnessFactor) &&
@@ -5241,13 +5255,25 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
 {
     if (!valid() || materialIndex < 0 || static_cast<size_t>(materialIndex) >= materials_.size() ||
         !validMaterialProperties(properties)) { return false; }
+    for (const auto& customTex : properties.customTextures) {
+        if (customTex.textureIndex != kInvalidSceneIndex && !validIndex(customTex.textureIndex, textures_.size())) {
+            return false;
+        }
+    }
     RenderMaterial& current = materials_[static_cast<size_t>(materialIndex)];
-    if (materialPropertiesEqual(current, properties)) { return false; }
+    const bool sameCustomTextures = current.customTextures == properties.customTextures;
+    if (materialPropertiesEqual(current, properties) && sameCustomTextures) { return false; }
+    bool changedCustomTextureBindings = false;
+    for (size_t i = 0; i < current.customTextures.size(); ++i) {
+        changedCustomTextureBindings |= current.customTextures[i].textureIndex != properties.customTextures[i].textureIndex;
+    }
     current.rtxcrHair = properties.rtxcrHair;
     for (const auto& field : material::detail::kFiberScalars) { current.*field.member = properties.*field.member; }
     current.valueProgram = properties.valueProgram;
     current.featurePolicies = properties.featurePolicies;
     current.valueParameters = properties.valueParameters;
+    current.valueParameterMetadata = properties.valueParameterMetadata;
+    current.customTextures = properties.customTextures;
     current.baseColorFactor = properties.baseColorFactor;
     current.metallicFactor = properties.metallicFactor;
     current.roughnessFactor = properties.roughnessFactor;
@@ -5272,6 +5298,7 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
     current.diffuseTransmissionColor = properties.diffuseTransmissionColor;
     ++materialRevision_;
     if (materialRevision_ == 0) { ++materialRevision_; }
+    if (changedCustomTextureBindings) { resourceIdentity_ = nextSceneResourceIdentity(); }
     return true;
 }
 
@@ -5379,13 +5406,20 @@ bool Scene::applyMaterialInstance(int32_t materialIndex, const material::Resolve
         return false;
     }
     auto candidate = materials_[materialIndex];
-    if (replaceOwnedValueProgram) { candidate.valueProgram.clear(); candidate.valueParameters = {}; }
+    if (replaceOwnedValueProgram) {
+        candidate.valueProgram.clear();
+        candidate.valueParameters = {};
+        candidate.valueParameterMetadata.clear();
+    }
     PendingSceneTextures pending;
     const auto resolver = [&](std::string_view uri) -> int32_t {
         if (uri.starts_with("imported://")) {
             const auto slot = uri.substr(11);
             for (const auto& [name, member] : material::detail::kTextures) {
                 if (slot == name) { return (imported.*member).textureIndex; }
+            }
+            for (size_t i = 0; i < material::detail::kCustomTextureNames.size(); ++i) {
+                if (slot == material::detail::kCustomTextureNames[i]) { return imported.customTextures[i].textureIndex; }
             }
             return kInvalidSceneIndex;
         }
@@ -5401,6 +5435,15 @@ bool Scene::applyMaterialInstance(int32_t materialIndex, const material::Resolve
         const auto& b = candidate.*member;
         if (!validTextureIndex(b.textureIndex)) {
             error = "Material texture does not belong to this scene";
+            return false;
+        }
+        changedTextures |= a.textureIndex != b.textureIndex;
+    }
+    for (size_t i = 0; i < candidate.customTextures.size(); ++i) {
+        const auto& a = materials_[materialIndex].customTextures[i];
+        const auto& b = candidate.customTextures[i];
+        if (!validTextureIndex(b.textureIndex)) {
+            error = "Material custom texture does not belong to this scene";
             return false;
         }
         changedTextures |= a.textureIndex != b.textureIndex;
@@ -5435,6 +5478,7 @@ bool Scene::applyMaterialInstance(int32_t materialIndex, const material::Resolve
         const auto& b = candidate.*member;
         changed |= a.textureIndex != b.textureIndex || a.texCoord != b.texCoord || a.uvTransform != b.uvTransform || a.colorMetadata != b.colorMetadata;
     }
+    changed |= materials_[materialIndex].customTextures != candidate.customTextures;
     if (changed) {
         materials_[materialIndex] = std::move(candidate);
         ++materialRevision_;

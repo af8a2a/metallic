@@ -421,9 +421,11 @@ Result<> uploadStorageBuffer(
 
 Result<> buildMaterialValues(Device& device, const scene::Scene& scene,
     std::shared_ptr<const MaterialValueProgramSet>& values, std::unique_ptr<Buffer>& buffer,
-    std::string& log, MaterialBufferAllocator allocator = nullptr)
+    std::string& log, MaterialBufferAllocator allocator = nullptr,
+    std::span<const uint32_t> textureIndexMap = {},
+    std::span<const uint32_t> textureFormatFlags = {})
 {
-    values = MaterialValueProgramSet::create(scene.materials(), log);
+    values = MaterialValueProgramSet::create(scene.materials(), log, textureIndexMap, textureFormatFlags);
     if (!values) { return makeError(Error::InvalidArgument); }
     if (values->programCount() == 0 && values->coverageProgramCount() == 0) { return {}; }
     return uploadStorageBuffer(device, values->inputBytes().data(), values->inputBytes().size_bytes(),
@@ -975,6 +977,18 @@ void stampTextureFormats(std::vector<ScenePathTraceGPUMaterial>& materials,
     }
 }
 
+std::vector<uint32_t> buildTextureFormatFlags(const std::vector<ScenePathTraceMaterialTexture>& textures)
+{
+    std::vector<uint32_t> flags(textures.size(), 0u);
+    for (size_t i = 0; i < textures.size(); ++i) {
+        uint32_t value = 0u;
+        if (compressedBlockBytes(textures[i].format) != 0) { value |= 1u; }
+        if (textures[i].format == Format::BC5Unorm) { value |= 2u; }
+        flags[i] = value;
+    }
+    return flags;
+}
+
 uint32_t materialTextureIndex(
     int32_t textureIndex,
     const std::vector<uint32_t>& textureIndexMap)
@@ -1241,6 +1255,7 @@ std::vector<bool> referencedMaterialTextures(const scene::Scene& loadedScene)
         mark(material.specularTexture);
         mark(material.specularColorTexture);
         mark(material.displacementTexture);
+        for (const auto& customTexture : material.customTextures) { mark(customTexture); }
         if (const auto& bindings = material.terrainLayers) {
             for (const auto& map : bindings->weightMaps) { mark(map); }
             for (const auto& layer : bindings->layers) {
@@ -1257,7 +1272,7 @@ std::vector<bool> referencedMaterialTextures(const scene::Scene& loadedScene)
     return referenced;
 }
 
-constexpr size_t kStandardMaterialLayoutEntries = 23;
+constexpr size_t kStandardMaterialLayoutEntries = 23 + scene::kMaterialCustomTextureSlots;
 using MaterialResourceLayout = std::array<int32_t, kStandardMaterialLayoutEntries + kMaxTerrainWeightMaps + 3 * kMaxTerrainMaterialLayers>;
 
 std::vector<MaterialResourceLayout> materialResourceLayout(const scene::Scene& loadedScene)
@@ -1291,6 +1306,14 @@ std::vector<MaterialResourceLayout> materialResourceLayout(const scene::Scene& l
             std::bit_cast<int32_t>(material.baseColorTexture.uvTransform[5]),
             material.alphaMode == "MASK" && !material.valueProgram.empty() ? 1 : 0,
             material.displacementTexture.textureIndex,
+            material.customTextures[0].textureIndex,
+            material.customTextures[1].textureIndex,
+            material.customTextures[2].textureIndex,
+            material.customTextures[3].textureIndex,
+            material.customTextures[4].textureIndex,
+            material.customTextures[5].textureIndex,
+            material.customTextures[6].textureIndex,
+            material.customTextures[7].textureIndex,
         });
         auto& slots = layout.back();
         auto textureEntry = slots.begin() + kStandardMaterialLayoutEntries;
@@ -3027,9 +3050,11 @@ Result<> ScenePathTraceResources::beginPrepareAsync(
     impl_->asyncSourceVisibilityRevision = boundScene->visibilityRevision();
     impl_->asyncSourceMaterialRevision = boundScene->materialRevision();
     impl_->sourceMaterialResourceLayout = materialResourceLayout(*boundScene);
-    Result<> result = buildMaterialValues(device, *boundScene, impl_->pendingMaterialValues, impl_->pendingValueBuffer, log);
-    if (!result) { impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed; return result; }
-    result = impl_->beginMaterialTextureBuild(device, *boundScene, log);
+    if (!MaterialValueProgramSet::create(boundScene->materials(), log)) {
+        impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+        return makeError(Error::InvalidArgument);
+    }
+    Result<> result = impl_->beginMaterialTextureBuild(device, *boundScene, log);
     if (!result) {
         impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
         return result;
@@ -3146,6 +3171,16 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
             if (!result) {
                 impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
                 return result.transform([&] { return std::move(complete); });
+            }
+            {
+                const auto formatFlags = buildTextureFormatFlags(impl_->materialTextures);
+                result = buildMaterialValues(*impl_->device, *impl_->asyncScene,
+                    impl_->pendingMaterialValues, impl_->pendingValueBuffer, log, nullptr,
+                    impl_->textureIndexMap, formatFlags);
+                if (!result) {
+                    impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                    return result.transform([&] { return std::move(complete); });
+                }
             }
             impl_->asyncBufferStep = 0;
             impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Buffers;
@@ -3355,8 +3390,9 @@ Result<> ScenePathTraceResources::syncRuntimeScene(
     if (impl_->sourceMaterialRevision != boundScene->materialRevision()) {
         std::shared_ptr<const MaterialValueProgramSet> candidateValues;
         std::unique_ptr<Buffer> candidateValueBuffer;
+        const auto formatFlags = buildTextureFormatFlags(impl_->materialTextures);
         auto valueResult = buildMaterialValues(*impl_->device, *boundScene, candidateValues,
-            candidateValueBuffer, log, materialAllocator);
+            candidateValueBuffer, log, materialAllocator, impl_->textureIndexMap, formatFlags);
         if (!valueResult) { return valueResult; }
         std::vector<ScenePathTraceGPUMaterial> materials = buildGpuMaterials(
             *boundScene,

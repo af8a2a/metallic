@@ -866,7 +866,43 @@ TEST_F(MaterialAssets, SlabDefinitionOwnsValueClosureProgramAndInheritedInputs)
     ASSERT_TRUE(library.save("asset://Legacy.material", instance(), error)) << error;
     ASSERT_TRUE(reloaded.setMaterialAsset(0, "asset://Legacy.material", root, error)) << error;
     EXPECT_TRUE(reloaded.materials()[0].valueProgram.empty());
-    EXPECT_EQ(reloaded.materials()[0].valueParameters, (std::array<float, 16>{}));
+    EXPECT_EQ(reloaded.materials()[0].valueParameters, (std::array<float, scene::kMaterialValueParameterFloats>{}));
+}
+
+TEST_F(MaterialAssets, ExtendedParameterSlotsAndCustomTexturesRoundTrip)
+{
+    auto definition = defaultOpenPBRDefinition();
+    definition.implementation = "Slab.Surface";
+    definition.surfaceProgram = R"({"version":3,"nodes":{"p":{"op":"parameter","index":12},"t":{"op":"textureSampleLinear","texture":"custom2","footprint":"RayCone","args":[{"op":"uv"},0]}},"outputs":{},"closure":{"op":"slab","diffuseAlbedo":{"op":"mul","args":[{"ref":"p"},{"ref":"t"}]}}})";
+    definition.valueParameters = {{"12", {0.5, 0.25, 0.75, 1.0}}};
+    definition.valueParameterMetadata = Json::array({
+        {{"slot", 12}, {"name", "Tint"}, {"type", "color"}, {"min", 0.0}, {"max", 1.0}},
+    });
+    write("Custom.materialdef", serializeMaterialDefinition(definition));
+    write("Mask.png", "CPU custom texture fixture");
+    MaterialAssetLibrary library(root);
+    MaterialInstance mat;
+    mat.definition = "asset://Custom.materialdef";
+    mat.valueParameters = {{"12", {0.8, 0.3, 0.1, 1.0}}, {"15", {0.4, 0.4, 0.4, 0.4}}};
+    mat.resources["customTexture2"] = {{"uri", "asset://Mask.png"}, {"colorSpace", "srgb"}};
+    ASSERT_TRUE(library.save("asset://Custom.material", mat, error)) << error;
+    scene::SceneDocument document;
+    loadScene(document);
+    const auto baseTexCount = document.textures().size();
+    ASSERT_TRUE(document.setMaterialAsset(0, "asset://Custom.material", root, error)) << error;
+    EXPECT_EQ(document.textures().size(), baseTexCount + 1);
+    EXPECT_GE(document.materials()[0].customTextures[2].textureIndex, 0);
+    EXPECT_EQ(document.materials()[0].customTextures[2].colorMetadata.semantic, render::TextureSemantic::Color);
+    EXPECT_FLOAT_EQ(document.materials()[0].valueParameters[12 * 4 + 0], 0.8f);
+    EXPECT_FLOAT_EQ(document.materials()[0].valueParameters[15 * 4 + 0], 0.4f);
+    ASSERT_EQ(document.materials()[0].valueParameterMetadata.size(), 1u);
+    EXPECT_EQ(document.materials()[0].valueParameterMetadata[0].name, "Tint");
+    ASSERT_TRUE(document.save(error)) << error;
+    scene::SceneDocument reloaded;
+    ASSERT_TRUE(reloaded.load(document.documentPath())) << reloaded.documentWarning();
+    EXPECT_EQ(reloaded.materials()[0].valueParameters, document.materials()[0].valueParameters);
+    EXPECT_EQ(reloaded.materials()[0].valueParameterMetadata, document.materials()[0].valueParameterMetadata);
+    EXPECT_EQ(reloaded.materials()[0].customTextures[2].textureIndex, document.materials()[0].customTextures[2].textureIndex);
 }
 
 TEST_F(MaterialAssets, TexturePublicationAndMissingResourceAreTransactional)

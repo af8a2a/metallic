@@ -18,7 +18,8 @@ const MaterialGraphNodeDesc& descriptor(std::string_view kind)
     for (const auto& desc : materialGraphNodes()) { if (desc.kind == kind) { return desc; } }
     throw std::runtime_error("Unknown MaterialGraph node: " + std::string(kind));
 }
-bool finish(const Json& irSource, const Json& defaults, CompiledMaterialFrontend& output, std::string& error)
+bool finish(const Json& irSource, const Json& defaults, const Json& parameterMetadata,
+    CompiledMaterialFrontend& output, std::string& error)
 {
     try {
         auto source = irSource;
@@ -37,6 +38,7 @@ bool finish(const Json& irSource, const Json& defaults, CompiledMaterialFrontend
         candidate.definition.implementation = ir.closure() ? "Slab.Surface" : "OpenPBR.Value";
         candidate.definition.surfaceProgram = source.dump();
         candidate.definition.valueParameters = defaults;
+        candidate.definition.valueParameterMetadata = parameterMetadata;
         const auto coverageIR = ir.slice(true), surfaceIR = ir.slice(false);
         for (const auto& node : coverageIR.nodes()) {
             require(node.op <= render::MaterialValueOp::Select, "Coverage supports arithmetic/UV/parameters/BaseAlpha; general texture and geometry operations require Surface");
@@ -57,10 +59,14 @@ bool finish(const Json& irSource, const Json& defaults, CompiledMaterialFrontend
         candidate.reflection = {{"signature", ir.hash()}, {"valueNodes", ir.nodes().size()},
             {"parameterMask", usage.parameterMask}, {"textureMask", usage.textureMask},
             {"footprintMask", usage.footprintMask}, {"features", usage.features},
-            {"parameterBytes", 64}, {"sideEffects", false}, {"sourceColorSpace", "lin_rec709"}};
+            {"parameterBytes", render::kMaterialValueParameterSlotCount * 16},
+            {"parameters", parameterMetadata},
+            {"sideEffects", false}, {"sourceColorSpace", "lin_rec709"}};
         Json resources = Json::array();
-        constexpr const char* slots[] = {"baseColor", "metallicRoughness", "normal", "occlusion", "emissive", "specular"};
-        for (uint32_t i = 0; i < 6; ++i) {
+        constexpr const char* slots[render::kMaterialValueTextureSlotCount] = {
+            "baseColor", "metallicRoughness", "normal", "occlusion", "emissive", "specular",
+            "custom0", "custom1", "custom2", "custom3", "custom4", "custom5", "custom6", "custom7"};
+        for (uint32_t i = 0; i < render::kMaterialValueTextureSlotCount; ++i) {
             if ((usage.textureMask & (1u << i)) != 0) { resources.push_back(slots[i]); }
         }
         candidate.reflection["resources"] = std::move(resources);
@@ -95,7 +101,14 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
     Json node{{"id", id}, {"kind", kind}, {"position", {0, 0}}, {"inputs", Json::object()}};
     for (const auto& input : desc.inputs) { node["inputs"][input] = 0.0; }
     if (kind == "Constant") { node["value"] = Json::array({.18, .18, .18, 1.}); }
-    if (kind == "Parameter") { node["slot"] = 0; node["default"] = Json::array({.18, .18, .18, 1.}); }
+    if (kind == "Parameter") {
+        node["slot"] = 0;
+        node["name"] = "";
+        node["paramType"] = "vector";
+        node["min"] = 0.0;
+        node["max"] = 1.0;
+        node["default"] = Json::array({.18, .18, .18, 1.});
+    }
     if (kind == "Texture") { node["texture"] = "baseColor"; node["footprint"] = "RayCone"; node["inputs"]["uv"] = Json{{"op", "uv"}}; }
     if (kind == "Math") { node["operation"] = "multiply"; node["inputs"]["b"] = 1.; }
     if (kind == "NormalMap") { node["inputs"]["value"] = Json::array({.5,.5,1.,0.}); }
@@ -141,6 +154,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
         require(graph.at("nodes").is_array() && graph["nodes"].size() <= 128, "MaterialGraph allows at most 128 nodes");
         std::map<uint32_t, Json> nodes;
         Json defaults = Json::object(), definitions = Json::object();
+        std::map<uint32_t, Json> parameterMetadataBySlot;
         for (const auto& node : graph["nodes"]) {
             require(node.at("id").is_number_integer(), "Graph node ID must be an integer");
             const auto id = node["id"].get<int64_t>();
@@ -182,10 +196,23 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             else if (kind == "Parameter") {
                 require(node.at("slot").is_number_integer(), "Parameter slot must be an integer");
                 const auto slot = node["slot"].get<int64_t>();
-                require(slot >= 0 && slot < 4, "Parameter slot must be 0..3");
+                require(slot >= 0 && slot < static_cast<int64_t>(render::kMaterialValueParameterSlotCount), "Parameter slot must be 0..15");
                 const auto key = std::to_string(slot);
                 require(!defaults.contains(key) || defaults[key] == node.at("default"), "Conflicting defaults for shared parameter slot");
                 defaults[key] = node.at("default");
+                if (node.contains("name") || node.contains("paramType") || node.contains("min") || node.contains("max")) {
+                    const std::string paramName = node.contains("name") ? node["name"].get<std::string>() : std::string{};
+                    const std::string paramType = node.contains("paramType") ? node["paramType"].get<std::string>() : std::string("vector");
+                    const double paramMin = node.contains("min") ? node["min"].get<double>() : 0.0;
+                    const double paramMax = node.contains("max") ? node["max"].get<double>() : 1.0;
+                    require(paramType == "scalar" || paramType == "color" || paramType == "vector", "Unsupported parameter type");
+                    require(std::isfinite(paramMin) && std::isfinite(paramMax) && paramMin <= paramMax, "Invalid parameter min/max range");
+                    Json meta{{"slot", slot}, {"name", paramName}, {"type", paramType}, {"min", paramMin}, {"max", paramMax}};
+                    const auto slotKey = static_cast<uint32_t>(slot);
+                    require(!parameterMetadataBySlot.contains(slotKey) || parameterMetadataBySlot[slotKey] == meta,
+                        "Conflicting metadata for shared parameter slot");
+                    parameterMetadataBySlot[slotKey] = std::move(meta);
+                }
                 value = {{"op", "parameter"}, {"index", slot}};
             } else if (kind == "UV" || kind == "Position" || kind == "GeometryNormal" || kind == "BaseAlpha") {
                 value = {{"op", kind == "UV" ? "uv" : kind == "Position" ? "position" : kind == "BaseAlpha" ? "alpha" : "geometryNormal"}};
@@ -259,7 +286,11 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             ir["outputs"]["surfaceEmission"] = ir["outputs"]["emissive"];
             ir["outputs"].erase("emissive");
         } else { ir["closure"] = surface; }
-        if (!finish(ir, defaults, output, error)) { throw std::runtime_error(error); }
+        Json parameterMetadata = Json::array();
+        for (const auto& [slot, meta] : parameterMetadataBySlot) {
+            parameterMetadata.push_back(meta);
+        }
+        if (!finish(ir, defaults, parameterMetadata, output, error)) { throw std::runtime_error(error); }
         return true;
     } catch (const std::exception& exception) { error = "MaterialGraph: " + std::string(exception.what()); return false; }
 }
@@ -267,6 +298,6 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
 // Implemented by the SDK expression parser; both frontends finish in the same IR validator.
 bool compileMaterialFrontendIR(const Json& ir, const Json& defaults, CompiledMaterialFrontend& output, std::string& error)
 {
-    return finish(ir, defaults, output, error);
+    return finish(ir, defaults, Json::array(), output, error);
 }
 } // namespace metallic::material

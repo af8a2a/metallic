@@ -219,7 +219,7 @@ struct MaterialValueIRBuilder
         if (op == "parameter") {
             require(value.size() == 2 && value.contains("index") && value["index"].is_number_integer(), "Invalid parameter index");
             const auto index = value["index"].get<int64_t>();
-            require(index >= 0 && index < 4, "Parameter slot must be 0..3");
+            require(index >= 0 && index < kMaterialValueParameterSlotCount, "Parameter slot must be 0..15");
             node.op = MaterialValueOp::Parameter; node.index = static_cast<uint32_t>(index);
             return insert(node);
         }
@@ -255,7 +255,9 @@ struct MaterialValueIRBuilder
         if (node.op == MaterialValueOp::TextureSample || node.op == MaterialValueOp::TextureSampleLinear) {
             require(value.contains("texture") && value["texture"].is_string() && value.contains("footprint") && value["footprint"].is_string(),
                 "TextureSample requires a texture slot and explicit footprint");
-            const std::array<std::string_view, 6> slots{"baseColor", "metallicRoughness", "normal", "occlusion", "emissive", "specular"};
+            const std::array<std::string_view, kMaterialValueTextureSlotCount> slots{
+                "baseColor", "metallicRoughness", "normal", "occlusion", "emissive", "specular",
+                "custom0", "custom1", "custom2", "custom3", "custom4", "custom5", "custom6", "custom7"};
             const auto slot = std::find(slots.begin(), slots.end(), value["texture"].get<std::string>());
             require(slot != slots.end(), "Unknown Value IR texture slot"); node.index = uint32_t(slot - slots.begin());
             const auto policy = value["footprint"].get<std::string>();

@@ -140,7 +140,7 @@ private:
         const auto material = [&](size_t index) -> Json { check(args.at(index).material,"Expected Material argument"); return args[index].value; };
         if (name == "parameter") {
             count(1); const auto index = value(0); check(index.is_number() && index == std::floor(index.get<double>()),"Parameter index must be literal");
-            check(index.get<double>() >= 0 && index.get<double>() < 4,"Parameter index must be 0..3");
+            check(index.get<double>() >= 0 && index.get<double>() < 16,"Parameter index must be 0..15");
             return {Json{{"op","parameter"},{"index",index.get<int>()}}};
         }
         if (name == "float4") {
@@ -158,6 +158,14 @@ private:
             {"sampleNormal","normal"},{"sampleOcclusion","occlusion"},{"sampleEmissive","emissive"},{"sampleSpecular","specular"}};
         if (textures.contains(name)) {
             count(2); return {Json{{"op","textureSampleLinear"},{"texture",textures.at(name)},{"footprint","RayCone"},{"args",Json::array({value(0),value(1)})}}};
+        }
+        if (name == "sampleCustom") {
+            count(3);
+            const auto slot = value(0);
+            check(slot.is_number() && slot == std::floor(slot.get<double>()), "Custom texture slot must be literal");
+            check(slot.get<double>() >= 0 && slot.get<double>() < 8, "Custom texture slot must be 0..7");
+            return {Json{{"op","textureSampleLinear"},{"texture","custom" + std::to_string(slot.get<int>())},
+                {"footprint","RayCone"},{"args",Json::array({value(1),value(2)})}}};
         }
         if (name == "openPBR") {
             count(3);

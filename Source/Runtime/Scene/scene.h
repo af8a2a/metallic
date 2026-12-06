@@ -260,11 +260,25 @@ struct RenderNode {
     float3 localOffset = float3(0.0f, 0.0f, 0.0f); // Translation of localTransform.
 };
 
+inline constexpr uint32_t kMaterialValueParameterSlots = 16;
+inline constexpr uint32_t kMaterialValueParameterFloats = kMaterialValueParameterSlots * 4;
+inline constexpr uint32_t kMaterialCustomTextureSlots = 8;
+
+struct RenderMaterialValueParameterDesc {
+    uint32_t slot = 0;
+    std::string name;
+    std::string type = "vector"; // "scalar", "color", "vector"
+    float minimum = 0.0f;
+    float maximum = 1.0f;
+    bool operator==(const RenderMaterialValueParameterDesc&) const = default;
+};
+
 struct RenderMaterial {
     material::MaterialFeaturePolicies featurePolicies;
     // M2 controlled JSON source; empty means the existing model inputs.
     std::string valueProgram;
-    std::array<float, 16> valueParameters{};
+    std::array<float, kMaterialValueParameterFloats> valueParameters{};
+    std::vector<RenderMaterialValueParameterDesc> valueParameterMetadata;
     std::shared_ptr<const RenderTerrainLayerBindings> terrainLayers;
     std::string name;
     float4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};
@@ -312,6 +326,7 @@ struct RenderMaterial {
     RenderTextureInfo diffuseTransmissionColorTexture{.colorMetadata = render::ksRGBColorTexture};
     RenderTextureInfo specularTexture;
     RenderTextureInfo specularColorTexture{.colorMetadata = render::ksRGBColorTexture};
+    std::array<RenderTextureInfo, kMaterialCustomTextureSlots> customTextures{};
 };
 
 bool buildMeshletsForPrimitive(RenderPrimitive& primitive);

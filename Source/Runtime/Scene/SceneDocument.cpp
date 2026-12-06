@@ -324,6 +324,19 @@ nlohmann::json serializeMaterialProperties(const RenderMaterial& properties)
     if (!properties.valueProgram.empty()) {
         value["valueProgram"] = properties.valueProgram;
         value["valueParameters"] = properties.valueParameters;
+        if (!properties.valueParameterMetadata.empty()) {
+            nlohmann::json metadata = nlohmann::json::array();
+            for (const auto& entry : properties.valueParameterMetadata) {
+                metadata.push_back({
+                    {"slot", entry.slot},
+                    {"name", entry.name},
+                    {"type", entry.type},
+                    {"min", entry.minimum},
+                    {"max", entry.maximum},
+                });
+            }
+            value["valueParameterMetadata"] = std::move(metadata);
+        }
     }
     for (const auto& [name, member] : kMaterialColorFields) {
         const float3& color = properties.*member;
@@ -352,11 +365,50 @@ bool parseMaterialProperties(const nlohmann::json& value, RenderMaterial& proper
     }
     if (value.contains("valueParameters")) {
         const auto& parameters = value["valueParameters"];
-        if (!parameters.is_array() || parameters.size() != 16 ||
+        if (!parameters.is_array() ||
+            (parameters.size() != 16 && parameters.size() != kMaterialValueParameterFloats) ||
             !std::all_of(parameters.begin(), parameters.end(), [](const auto& v) { return v.is_number(); })) {
-            reason = "valueParameters must contain sixteen numbers"; return false;
+            reason = "valueParameters must contain 16 or 64 numbers"; return false;
         }
-        properties.valueParameters = parameters.get<std::array<float, 16>>();
+        properties.valueParameters = {};
+        for (size_t i = 0; i < parameters.size(); ++i) {
+            properties.valueParameters[i] = parameters[i].get<float>();
+        }
+    }
+    if (value.contains("valueParameterMetadata")) {
+        const auto& metadata = value["valueParameterMetadata"];
+        if (!metadata.is_array()) { reason = "valueParameterMetadata must be an array"; return false; }
+        std::vector<RenderMaterialValueParameterDesc> parsed;
+        parsed.reserve(metadata.size());
+        for (const auto& entry : metadata) {
+            if (!entry.is_object() || !entry.contains("slot") || !entry["slot"].is_number_unsigned()) {
+                reason = "valueParameterMetadata entries require unsigned slot"; return false;
+            }
+            const auto slot = entry["slot"].get<uint64_t>();
+            if (slot >= kMaterialValueParameterSlots) {
+                reason = "valueParameterMetadata slot out of range"; return false;
+            }
+            RenderMaterialValueParameterDesc desc;
+            desc.slot = static_cast<uint32_t>(slot);
+            if (entry.contains("name")) {
+                if (!entry["name"].is_string()) { reason = "valueParameterMetadata name must be a string"; return false; }
+                desc.name = entry["name"].get<std::string>();
+            }
+            if (entry.contains("type")) {
+                if (!entry["type"].is_string()) { reason = "valueParameterMetadata type must be a string"; return false; }
+                desc.type = entry["type"].get<std::string>();
+            }
+            if (entry.contains("min")) {
+                if (!entry["min"].is_number()) { reason = "valueParameterMetadata min must be numeric"; return false; }
+                desc.minimum = entry["min"].get<float>();
+            }
+            if (entry.contains("max")) {
+                if (!entry["max"].is_number()) { reason = "valueParameterMetadata max must be numeric"; return false; }
+                desc.maximum = entry["max"].get<float>();
+            }
+            parsed.push_back(std::move(desc));
+        }
+        properties.valueParameterMetadata = std::move(parsed);
     }
     for (const auto& [name, member] : kMaterialScalarFields) {
         double number = properties.*member;
@@ -1842,7 +1894,7 @@ bool SceneDocument::reloadMaterialAsset(int32_t materialIndex, std::string& erro
     const auto previous = serializeMaterialProperties(old.resolved);
     for (const auto& [name, value] : previous.items()) {
         // Legacy Value programs remain scene-owned; Slab definitions own their code/default inputs.
-        if (!old.ownsValueProgram && (name == "valueProgram" || name == "valueParameters")) { continue; }
+        if (!old.ownsValueProgram && (name == "valueProgram" || name == "valueParameters" || name == "valueParameterMetadata")) { continue; }
         if (name == "featurePolicies" && overrides.contains(name)) {
             for (const auto& [feature, policy] : value.items()) {
                 if (overrides[name].contains(feature) && overrides[name][feature] == policy) { overrides[name].erase(feature); }
@@ -3049,7 +3101,7 @@ bool SceneDocument::save(std::string& message)
             auto& saved = materialOverrides.back();
             const auto baseline = serializeMaterialProperties(binding->second.resolved);
             for (const auto& [name, value] : baseline.items()) {
-                if (!binding->second.ownsValueProgram && (name == "valueProgram" || name == "valueParameters")) { continue; }
+                if (!binding->second.ownsValueProgram && (name == "valueProgram" || name == "valueParameters" || name == "valueParameterMetadata")) { continue; }
                 if (name == "featurePolicies" && saved["properties"].contains(name)) {
                     auto& policies = saved["properties"][name];
                     for (const auto& [feature, policy] : value.items()) {

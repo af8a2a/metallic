@@ -460,7 +460,11 @@ public:
                             material.valueProgram = override.at("valueProgram").is_null() ? std::string{} : override.at("valueProgram").dump();
                         }
                         if (override.contains("valueParameters")) {
-                            material.valueParameters = override.at("valueParameters").get<std::array<float, 16>>();
+                            const auto& params = override.at("valueParameters");
+                            material.valueParameters = {};
+                            for (size_t i = 0; i < std::min(params.size(), material.valueParameters.size()); ++i) {
+                                material.valueParameters[i] = params[i].get<float>();
+                            }
                         }
                         if (!document.setMaterialProperties(index, material)) {
                             return fail("Baseline material override failed");

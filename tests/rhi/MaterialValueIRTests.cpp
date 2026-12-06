@@ -61,6 +61,12 @@ public:
                 check(texture.usage().textureMask == 4 && texture.usage().footprintMask != 0, "Explicit resource/footprint manifest missing");
                 if (std::string_view(policy) == "RayCone") { check((texture.usage().features & ValueRayCone) != 0, "Ray-cone feature missing"); }
             }
+            {
+                const auto extended = MaterialValueIR::parse(
+                    R"({"version":1,"baseColor":{"op":"mul","args":[{"op":"parameter","index":15},{"op":"textureSampleLinear","texture":"custom7","footprint":"RayCone","args":[{"op":"uv"},0]}]}})");
+                check(extended.usage().parameterMask == (1u << 15) && extended.usage().textureMask == (1u << 13),
+                    "Extended parameter slot 15 or custom7 texture mask failed");
+            }
             for (const char* invalid : {
                 R"({"version":2,"nodes":{"a":{"ref":"b"},"b":{"ref":"a"}},"outputs":{"baseColor":{"ref":"a"}}})",
                 R"({"version":2,"nodes":{},"outputs":{"baseColor":{"ref":"missing"}}})",
@@ -235,16 +241,21 @@ public:
             const ComputeResourceBindingDesc bindings[] = {
                 {METALLIC_RESOURCE_MEMBER(SceneResourceParameters, probeOutput)},
                 {METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialTextures), ComputeResourceBindingKind::SampledImage, 1},
+                {METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), ComputeResourceBindingKind::Sampler},
                 {METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues)},
                 {METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata)}};
             ComputeProgram program;
             const auto initialized = program.initialize(*device, {.spirv = shader->spirv, .bindings = bindings, .requiresRayQuery = false,
                 .resourceParameterSize = sizeof(SceneResourceParameters)}, log);
             check(bool(initialized), log.c_str());
+            const SamplerDesc materialSampler{
+                .minFilter = SamplerFilter::Linear, .magFilter = SamplerFilter::Linear, .mipFilter = SamplerFilter::Linear,
+                .addressU = SamplerAddressMode::Repeat, .addressV = SamplerAddressMode::Repeat, .addressW = SamplerAddressMode::Repeat};
             TextureView* views[] = {view.get()};
             const ComputeDispatchBinding dispatch[] = {
                 {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, probeOutput), .buffer = output.get()},
                 {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialTextures), .textureViews = views},
+                {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .sampler = &materialSampler},
                 {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .buffer = input.get()},
                 {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, textureSamplingMetadata), .buffer = feedback.get()}};
             check(bool(program.dispatch({.commandBuffer = gpu.commands.get(), .bindings = dispatch, .groupCountX = uint32_t(materials.size())})), "IR dispatch failed");

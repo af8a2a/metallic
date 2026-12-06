@@ -49,7 +49,7 @@ public interface ICoverageEvaluator
 public MaterialInstanceRef coverageInstanceRef(uint materialIndex)
 {
     MaterialInstanceRef result;
-    result.parameterOffset = materialIndex * 80u;
+    result.parameterOffset = materialIndex * 336u;
     result.resourceOffset = result.parameterOffset;
     return result;
 }

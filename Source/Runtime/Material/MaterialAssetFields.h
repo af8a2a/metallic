@@ -64,5 +64,9 @@ inline constexpr std::array kTextures{
     std::pair{"specularTexture", &RenderMaterial::specularTexture},
     std::pair{"specularColorTexture", &RenderMaterial::specularColorTexture},
 };
+inline constexpr std::array<const char*, scene::kMaterialCustomTextureSlots> kCustomTextureNames{
+    "customTexture0", "customTexture1", "customTexture2", "customTexture3",
+    "customTexture4", "customTexture5", "customTexture6", "customTexture7",
+};
 
 } // namespace metallic::material::detail
