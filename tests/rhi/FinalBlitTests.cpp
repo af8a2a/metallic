@@ -551,6 +551,7 @@ public:
             {"sponza_gi_compare.metallic_graph.json", {"Slider.color", true}},
             {"sponza_volumetric_fog.metallic_graph.json", "FogComposite.color"},
             {"sponza_technology_showcase.metallic_graph.json", {"DLSSSR.color", false, true}},
+            {"sponza_technology_showcase_advanced.metallic_graph.json", {"DLSSSR.color", false, true}},
             {"mesh_distance_field_debug.metallic_graph.json", {"MeshDistanceField.color", true}},
             {"global_distance_field.metallic_graph.json", {"GlobalDistanceFieldDebug.color", true}},
             {"global_distance_field_pages.metallic_graph.json", {"GlobalDistanceFieldPagesDebug.color", true}},
@@ -593,6 +594,12 @@ public:
         for (const render::RenderSampleDesc& desc : render::listBuiltInRenderSamples()) {
             render::RenderSampleLoadResult sample;
             if (!render::loadBuiltInRenderSample(desc.id, sample, log)) {
+                if (desc.id == "sponza-technology-showcase-advanced" &&
+                    desc.previewOutput == "FinalBlit.color" &&
+                    log.find("Missing manually downloaded Intel SuperSponza") != std::string::npos &&
+                    log.find("https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html") != std::string::npos) {
+                    continue;
+                }
                 return RHITestResult::fail(desc.id + ": " + log);
             }
             const auto expected = expectedSources.find(std::filesystem::path(desc.graphPath).filename().string());

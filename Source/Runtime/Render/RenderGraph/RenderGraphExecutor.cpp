@@ -5459,7 +5459,8 @@ Result<> RenderGraphExecutor::beginSceneResourcePreparation(
         const auto producer = std::find_if(graph->nodes().begin(), graph->nodes().end(), [&](const auto& node) {
             return (node.type == "ScenePathTracePass" || node.type == "SceneRealtimePass" ||
                 node.type == "SceneDeferredPass" || node.type == "SceneRTXDIPass" ||
-                node.type == "SceneMaterialVisualizationPass") &&
+                node.type == "SceneMaterialVisualizationPass" ||
+                node.type == "VisibilityBufferPass" || node.type == "VisibilityBufferDeferredPass") &&
                 (activeGraph.activePasses.empty() || activeGraph.activePasses.contains(node.name));
         });
         if (producer != graph->nodes().end()) {

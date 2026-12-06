@@ -637,7 +637,7 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         return makeError(Error::InvalidArgument);
     }
 
-    if (!scene.textures().empty()) {
+    if (!fields_.empty() && !scene.textures().empty()) {
         if (context.preparedScene && context.preparedScene->snapshot &&
             context.preparedScene->snapshot->pathTraceResources &&
             context.preparedScene->snapshot->pathTraceResources->valid()) {
@@ -645,6 +645,8 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         } else if (auto r = materialResources_.prepare(*device_, *context.graphicsQueue, properties(), &scene, log); !r) {
             return r;
         }
+    } else {
+        materialResources_ = {};
     }
     auto vertex = captureShader(*device_, "surfaceCacheCaptureVertexMain", log);
     if (!vertex) { return makeError(vertex.error()); }

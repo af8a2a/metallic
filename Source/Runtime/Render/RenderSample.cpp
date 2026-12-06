@@ -300,6 +300,50 @@ private:
     bool requiresStreamline_;
 };
 
+class SponzaTechnologyShowcaseAdvancedSample final : public RenderSample {
+public:
+    std::string_view id() const override { return "sponza-technology-showcase-advanced"; }
+    std::string_view name() const override { return "Sponza / Technology Showcase - Advanced"; }
+    std::string_view category() const override { return "GI Playground"; }
+    std::string_view description() const override
+    {
+        return "Intel SuperSponza main atrium with the extra Curtains add-on, volumetric clouds and fog, VSM, "
+            "projected decals, rectangular lights and IES spotlights. Requires manual asset download from "
+            "Intel GPU Research Samples into Asset/SuperSponza/.";
+    }
+    std::string scenePath() const override { return "Asset/Sponza/SponzaTechnologyShowcaseAdvanced.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/sponza_technology_showcase_advanced.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+    bool requiresStreamline() const override { return true; }
+    bool configureGraph(RenderGraph&, std::string& outMessage) const override
+    {
+        constexpr std::array<std::string_view, 2> kRequiredAssets{
+            "Asset/SuperSponza/NewSponza_Main_glTF_003.gltf",
+            "Asset/SuperSponza/pkg_a_curtains/NewSponza_Curtains_glTF.gltf",
+        };
+        std::vector<std::string_view> missing;
+        for (std::string_view asset : kRequiredAssets) {
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(projectPath(asset), error)) {
+                missing.push_back(asset);
+            }
+        }
+        if (!missing.empty()) {
+            outMessage = "Missing manually downloaded Intel SuperSponza asset(s): ";
+            for (size_t i = 0; i < missing.size(); ++i) {
+                if (i != 0) { outMessage += ", "; }
+                outMessage += missing[i];
+            }
+            outMessage += ". Download Intel Sponza Main Scene and Curtains add-on from "
+                "https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html "
+                "and extract them into Asset/SuperSponza/.";
+            return false;
+        }
+        return true;
+    }
+};
+
 class LumenLargeSceneSample final : public MeshDistanceFieldSample {
 public:
     std::string_view id() const override { return "lumen-large-scene"; }
@@ -1692,6 +1736,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         "Volumetric clouds cast shadows across the Sponza atrium, with projected decals, fog, rectangular lights and IES spotlights.",
         "Asset/Sponza/SponzaTechnologyShowcase.metallic_scene.json",
         "Pipelines/Samples/sponza_technology_showcase.metallic_graph.json", true};
+    static const SponzaTechnologyShowcaseAdvancedSample sponzaTechnologyShowcaseAdvanced;
     static const GIPlaygroundSample sponzaGIPathTracing{"sponza-gi-path-tracing", "Sponza with GI / Path Tracing",
         "Progressive OpenPBR path tracing of the sunlit Sponza atrium.",
         sponzaGIScene, "Pipelines/Samples/sponza_gi_path_tracing.metallic_graph.json"};
@@ -1744,6 +1789,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &sponzaGIAtmosphere,
         &sponzaVolumetricFog,
         &sponzaTechnologyShowcase,
+        &sponzaTechnologyShowcaseAdvanced,
         &sponzaGIPathTracing,
         &sponzaGICompare,
         &realtimeLighting,
