@@ -75,4 +75,27 @@ TEST(StrandAssets, GroomAndStableOrdering)
         EXPECT_LT(asset.strands[i - 1].id, asset.strands[i].id);
     }
 }
+
+TEST(StrandAssets, BinaryGroomSidecarLoadsHighDensityStrandsTransactionally)
+{
+    const auto groomPath =
+        std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Strands/RealtimeGroom.strands.json";
+    ASSERT_TRUE(std::filesystem::exists(groomPath)) << groomPath.string();
+
+    scene::StrandAsset asset;
+    std::string error;
+    ASSERT_TRUE(scene::loadStrandAsset(groomPath, asset, error)) << error;
+    EXPECT_EQ(asset.strands.size(), 12288u);
+    EXPECT_EQ(asset.segmentCount, 184320u);
+    EXPECT_GT(asset.segmentCount, 4096u);
+    for (size_t i = 1; i < asset.strands.size(); ++i) {
+        EXPECT_LT(asset.strands[i - 1].id, asset.strands[i].id);
+    }
+
+    // Loading a nonexistent path must fail transactionally without overwriting the loaded asset.
+    EXPECT_FALSE(scene::loadStrandAsset(
+        std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Strands/DoesNotExist.strands.json", asset, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(asset.segmentCount, 184320u);
+}
 } // namespace metallic::tests

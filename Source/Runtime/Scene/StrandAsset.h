@@ -6,6 +6,10 @@
 #include <vector>
 
 namespace metallic::scene {
+inline constexpr uint32_t kMaxStrandSegments = 262144u;
+inline constexpr uint32_t kStrandBinaryMagic = 0x4D52474Du; // "MGRM"
+inline constexpr uint32_t kStrandBinaryVersion = 1u;
+
 struct StrandPoint
 {
     std::array<float, 3> position{}, previousPosition{};
@@ -25,6 +29,7 @@ struct StrandAsset
     std::vector<NativeStrand> strands;
     uint32_t segmentCount = 0;
 };
-// Transactional load. Stable authored IDs survive file ordering, deformation and LOD.
+// Transactional load supporting both inline JSON strands and compact binary groom sidecars ("binaryData").
+// Stable authored IDs survive file ordering, deformation, and LOD.
 bool loadStrandAsset(const std::filesystem::path& path, StrandAsset& output, std::string& error);
 } // namespace metallic::scene

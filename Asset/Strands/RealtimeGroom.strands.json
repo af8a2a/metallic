@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "materialRoot": "..",
+  "materials": [
+    "asset://Materials/Examples/ChestnutFiber.material"
+  ],
+  "binaryData": "RealtimeGroom.strands.bin"
+}

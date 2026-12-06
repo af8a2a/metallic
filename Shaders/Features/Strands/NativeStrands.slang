@@ -7,182 +7,703 @@ import FiberMaterial;
 import FiberLighting;
 import RTXCRFiber;
 import RTXCRHair;
+import RTXCRMaterialAdapter;
+import RTXCRMaterialParameters;
 using Metallic;
 using Metallic.Material;
 using Metallic.Lighting;
 #include "../../../Source/Runtime/Render/Core/StrandParameters.h"
 import ParameterRoot;
 
-float3 safeNormalize(float3 v, float3 fallback) { return dot(v,v)>1e-16 ? normalize(v) : fallback; }
-import RTXCRMaterialAdapter;
-import RTXCRMaterialParameters;
+float3 safeNormalize(float3 v, float3 fallback) { return dot(v, v) > 1e-16 ? normalize(v) : fallback; }
+
+uint floatToOrderedUint(float v)
+{
+    uint bits = asuint(v);
+    uint mask = ((bits >> 31u) != 0u) ? 0xffffffffu : 0x80000000u;
+    return bits ^ mask;
+}
+
+float orderedUintToFloat(uint u)
+{
+    uint mask = ((u >> 31u) != 0u) ? 0x80000000u : 0xffffffffu;
+    return asfloat(u ^ mask);
+}
+
+void bufferAtomicAdd(RWBufferSpan<uint> span, uint index, uint value, out uint prev)
+{
+    prev = 0u;
+    if (span.contains(index)) {
+        resolveUniform(span.resource).InterlockedAdd(span.byteOffset + index * 4u, value, prev);
+    }
+}
+
+void bufferAtomicMin(RWBufferSpan<uint> span, uint index, uint value)
+{
+    if (span.contains(index)) {
+        uint prev;
+        resolveUniform(span.resource).InterlockedMin(span.byteOffset + index * 4u, value, prev);
+    }
+}
+
+void bufferAtomicAddUInt4Lane(RWBufferSpan<uint4> span, uint index, uint lane, uint value)
+{
+    if (span.contains(index) && lane < 4u) {
+        uint prev;
+        resolveUniform(span.resource).InterlockedAdd(span.byteOffset + index * 16u + lane * 4u, value, prev);
+    }
+}
 
 float3 strandPosition(float3 p, float u, float phase, float amplitude)
 {
-    return p + float3(sin(phase)*amplitude*u*u,0,0);
+    return p + float3(sin(phase) * amplitude * u * u, 0, 0);
 }
+
 float3 strandProject(float3 p, StrandCamera c, uint2 extent)
 {
-    float3 d = p-c.eyeNear.xyz;
-    float z = dot(d,c.forwardFar.xyz);
-    float scale = c.rightTan.w>0 ? max(z,c.eyeNear.w)*c.rightTan.w : -c.rightTan.w;
-    float2 ndc = float2(dot(d,c.rightTan.xyz)/c.upAspect.w,-dot(d,c.upAspect.xyz)) / scale;
-    return float3((ndc*0.5+0.5)*float2(extent),z);
+    float3 d = p - c.eyeNear.xyz;
+    float z = dot(d, c.forwardFar.xyz);
+    float scale = c.rightTan.w > 0 ? max(z, c.eyeNear.w) * c.rightTan.w : -c.rightTan.w;
+    float2 ndc = float2(dot(d, c.rightTan.xyz) / c.upAspect.w, -dot(d, c.upAspect.xyz)) / scale;
+    return float3((ndc * 0.5 + 0.5) * float2(extent), z);
 }
+
+float segmentDistanceSq2D(float2 p, float2 a, float2 b)
+{
+    float2 ab = b - a;
+    float t = saturate(dot(p - a, ab) / max(dot(ab, ab), 1e-12));
+    float2 d = p - (a + ab * t);
+    return dot(d, d);
+}
+
+// Clip a segment to camera near/far planes and project its screen-space capsule bounds.
+bool strandProjectSegment(
+    StrandSegment s, StrandFrame f,
+    out float2 pa, out float2 pb, out float maxPixelRadius, out float opacity)
+{
+    pa = 0; pb = 0; maxPixelRadius = 0; opacity = 0;
+    opacity = s.shape.y * smoothstep(s.shape.z, s.shape.z + 0.03125, f.density);
+    if (opacity <= 0.0) { return false; }
+    float3 a = strandPosition(s.a.xyz, s.normalU.w, f.phase, f.amplitude);
+    float3 b = strandPosition(s.b.xyz, s.shape.x, f.phase, f.amplitude);
+    float za = dot(a - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz);
+    float zb = dot(b - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz);
+    float lo = 0.0, hi = 1.0, dz = zb - za;
+    if (abs(dz) < 1e-12) {
+        if (za < f.camera.eyeNear.w || za > f.camera.forwardFar.w) { return false; }
+    } else {
+        float t0 = (f.camera.eyeNear.w - za) / dz;
+        float t1 = (f.camera.forwardFar.w - za) / dz;
+        lo = max(0.0, min(t0, t1));
+        hi = min(1.0, max(t0, t1));
+        if (lo > hi) { return false; }
+    }
+    float3 p0 = strandProject(lerp(a, b, lo), f.camera, uint2(f.width, f.height));
+    float3 p1 = strandProject(lerp(a, b, hi), f.camera, uint2(f.width, f.height));
+    pa = p0.xy;
+    pb = p1.xy;
+    float scale0 = f.camera.rightTan.w > 0 ? max(p0.z, f.camera.eyeNear.w) * f.camera.rightTan.w : -f.camera.rightTan.w;
+    float scale1 = f.camera.rightTan.w > 0 ? max(p1.z, f.camera.eyeNear.w) * f.camera.rightTan.w : -f.camera.rightTan.w;
+    float r0 = lerp(s.a.w, s.b.w, lo) * float(f.height) * 0.5 / max(scale0, 1e-8);
+    float r1 = lerp(s.a.w, s.b.w, hi) * float(f.height) * 0.5 / max(scale1, 1e-8);
+    maxPixelRadius = max(r0, r1);
+    float pad = maxPixelRadius + 1.0;
+    float2 bmin = min(pa, pb) - pad;
+    float2 bmax = max(pa, pb) + pad;
+    if (bmax.x < 0.0 || bmax.y < 0.0 || bmin.x >= float(f.width) || bmin.y >= float(f.height)) {
+        return false;
+    }
+    return true;
+}
+
+// Project a world position into light-space Deep Opacity Map coordinates (uv in [0,1], z in [-halfZ, +halfZ]).
+float3 projectToDom(float3 pWS, StrandFrame f)
+{
+    float3 rel = pWS - f.lightOriginSlab.xyz;
+    float x = dot(rel, f.lightRightHalfX.xyz) / max(f.lightRightHalfX.w, 1e-6);
+    float y = dot(rel, f.lightUpHalfY.xyz) / max(f.lightUpHalfY.w, 1e-6);
+    float z = dot(rel, f.lightFwdHalfZ.xyz);
+    return float3(x * 0.5 + 0.5, y * 0.5 + 0.5, z);
+}
+
 // Analytic capsule footprint; original coordinates survive near/far clipping.
 bool strandRaster(StrandSegment s, StrandFrame f, float2 pixel, out StrandVisibilityRecord hit, out float2 hRange)
 {
     hit = (StrandVisibilityRecord)0; hRange = 0;
-    float opacity = s.shape.y*smoothstep(s.shape.z,s.shape.z+0.03125,f.density);
+    float opacity = s.shape.y * smoothstep(s.shape.z, s.shape.z + 0.03125, f.density);
     if (opacity <= 0) { return false; }
-    float3 a = strandPosition(s.a.xyz,s.normalU.w,f.phase,f.amplitude);
-    float3 b = strandPosition(s.b.xyz,s.shape.x,f.phase,f.amplitude);
-    float za = dot(a-f.camera.eyeNear.xyz,f.camera.forwardFar.xyz), zb = dot(b-f.camera.eyeNear.xyz,f.camera.forwardFar.xyz);
-    float lo = 0, hi = 1, dz = zb-za;
-    if (abs(dz)<1e-12) {
-        if (za<f.camera.eyeNear.w || za>f.camera.forwardFar.w) { return false; }
+    float3 a = strandPosition(s.a.xyz, s.normalU.w, f.phase, f.amplitude);
+    float3 b = strandPosition(s.b.xyz, s.shape.x, f.phase, f.amplitude);
+    float za = dot(a - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz);
+    float zb = dot(b - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz);
+    float lo = 0, hi = 1, dz = zb - za;
+    if (abs(dz) < 1e-12) {
+        if (za < f.camera.eyeNear.w || za > f.camera.forwardFar.w) { return false; }
     } else {
-        float t0 = (f.camera.eyeNear.w-za)/dz, t1 = (f.camera.forwardFar.w-za)/dz;
-        lo = max(0.0,min(t0,t1)); hi = min(1.0,max(t0,t1));
-        if (lo>hi) { return false; }
+        float t0 = (f.camera.eyeNear.w - za) / dz;
+        float t1 = (f.camera.forwardFar.w - za) / dz;
+        lo = max(0.0, min(t0, t1)); hi = min(1.0, max(t0, t1));
+        if (lo > hi) { return false; }
     }
-    float3 pa = strandProject(lerp(a,b,lo),f.camera,uint2(f.width,f.height));
-    float3 pb = strandProject(lerp(a,b,hi),f.camera,uint2(f.width,f.height));
-    float2 axis = pb.xy-pa.xy;
-    float t = saturate(dot(pixel-pa.xy,axis)/max(dot(axis,axis),1e-12));
-    float perspectiveT = f.camera.rightTan.w>0 ? (t/pb.z)/max((1-t)/pa.z+t/pb.z,1e-12) : t;
-    hit.u = lerp(lo,hi,perspectiveT); hit.depth = lerp(za,zb,hit.u);
-    float scale = f.camera.rightTan.w>0 ? hit.depth*f.camera.rightTan.w : -f.camera.rightTan.w;
-    float radius = lerp(s.a.w,s.b.w,hit.u)*float(f.height)*0.5/scale;
-    float2 offset = pixel-lerp(pa.xy,pb.xy,t);
-    hit.coverage = min(saturate(radius+0.5-length(offset)),min(2*radius,1.0))*opacity;
+    float3 pa = strandProject(lerp(a, b, lo), f.camera, uint2(f.width, f.height));
+    float3 pb = strandProject(lerp(a, b, hi), f.camera, uint2(f.width, f.height));
+    float2 axis = pb.xy - pa.xy;
+    float t = saturate(dot(pixel - pa.xy, axis) / max(dot(axis, axis), 1e-12));
+    float perspectiveT = f.camera.rightTan.w > 0 ? (t / pb.z) / max((1 - t) / pa.z + t / pb.z, 1e-12) : t;
+    hit.u = lerp(lo, hi, perspectiveT);
+    hit.depth = lerp(za, zb, hit.u);
+    float scale = f.camera.rightTan.w > 0 ? hit.depth * f.camera.rightTan.w : -f.camera.rightTan.w;
+    float radius = lerp(s.a.w, s.b.w, hit.u) * float(f.height) * 0.5 / scale;
+    float2 offset = pixel - lerp(pa.xy, pb.xy, t);
+    hit.coverage = min(saturate(radius + 0.5 - length(offset)), min(2 * radius, 1.0)) * opacity;
     // Integrate the covered cross-section, rather than sampling h=+/-1 for
     // partially covered edge pixels. The same one-pixel box defines coverage.
-    float center = -dot(offset,safeNormalize(float3(-axis.y,axis.x,0),float3(1,0,0)).xy);
-    hRange = clamp((center+float2(-0.5,0.5))/max(radius,1e-8),-1.0,1.0);
-    return hit.coverage>0;
+    float center = -dot(offset, safeNormalize(float3(-axis.y, axis.x, 0), float3(1, 0, 0)).xy);
+    hRange = clamp((center + float2(-0.5, 0.5)) / max(radius, 1e-8), -1.0, 1.0);
+    return hit.coverage > 0;
 }
+
 bool strandBefore(StrandVisibilityRecord a, StrandVisibilityRecord b, StrandParameters p)
 {
-    if (a.depth != b.depth) { return a.depth<b.depth; }
+    if (a.depth != b.depth) { return a.depth < b.depth; }
     uint4 ia = p.segments.load(a.segment).identity, ib = p.segments.load(b.segment).identity;
-    return ia.x != ib.x ? ia.x<ib.x : ia.y<ib.y;
+    return ia.x != ib.x ? ia.x < ib.x : ia.y < ib.y;
 }
+
 void strandInsert(StrandVisibilityRecord hit, StrandParameters p, uint capacity,
     inout StrandVisibilityRecord layers[8], inout uint count, inout uint total)
 {
     ++total;
-    if (count<capacity) { layers[count++] = hit; }
-    else if (strandBefore(hit,layers[count-1],p)) { layers[count-1] = hit; }
-    for (uint j = count-1; j>0 && strandBefore(layers[j],layers[j-1],p); --j) {
-        StrandVisibilityRecord tmp = layers[j]; layers[j] = layers[j-1]; layers[j-1] = tmp;
+    if (count < capacity) { layers[count++] = hit; }
+    else if (strandBefore(hit, layers[count - 1], p)) { layers[count - 1] = hit; }
+    for (uint j = count - 1; j > 0 && strandBefore(layers[j], layers[j - 1], p); --j) {
+        StrandVisibilityRecord tmp = layers[j]; layers[j] = layers[j - 1]; layers[j - 1] = tmp;
     }
 }
+
+// ============================================================================
+// Pass 1: Clear per-tile binning metadata & Deep Opacity Map buffers
+// ============================================================================
 [shader("compute")]
-[numthreads(8,8,1)]
+[numthreads(256, 1, 1)]
+void strandClearMain(uint3 tid : SV_DispatchThreadID)
+{
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    uint idx = tid.x;
+    uint tileTotal = f.tileGridX * f.tileGridY;
+    uint metaWords = tileTotal * 3u + 1u;
+    if (idx < metaWords) {
+        p.tileMeta.store(idx, 0u);
+    }
+    if (f.hasDom != 0u) {
+        uint domPixels = f.domResolution * f.domResolution;
+        if (idx < domPixels) {
+            p.domDepth.store(idx, 0xffffffffu);
+            p.domOpacity.store(idx, uint4(0u));
+        }
+    }
+}
+
+// ============================================================================
+// Pass 2: Bin count per 16x16 screen tile + DOM front-depth rasterization
+// ============================================================================
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void strandBinCountMain(uint3 tid : SV_DispatchThreadID)
+{
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    uint segIdx = tid.x;
+    if (segIdx >= f.segmentCount) { return; }
+
+    StrandSegment s = p.segments.load(segIdx);
+    float2 pa, pb;
+    float maxRadius, opacity;
+    if (strandProjectSegment(s, f, pa, pb, maxRadius, opacity)) {
+        float pad = maxRadius + 0.75;
+        float2 bmin = clamp(min(pa, pb) - pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
+        float2 bmax = clamp(max(pa, pb) + pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
+        uint2 tMin = uint2(bmin) / kStrandTileSize;
+        uint2 tMax = min(uint2(bmax) / kStrandTileSize, uint2(f.tileGridX - 1u, f.tileGridY - 1u));
+        float tileHalfDiag = float(kStrandTileSize) * 0.70710678 + pad;
+        float rejectSq = tileHalfDiag * tileHalfDiag;
+        for (uint ty = tMin.y; ty <= tMax.y; ++ty) {
+            for (uint tx = tMin.x; tx <= tMax.x; ++tx) {
+                float2 tileCenter = (float2(tx, ty) + 0.5) * float(kStrandTileSize);
+                if (segmentDistanceSq2D(tileCenter, pa, pb) <= rejectSq) {
+                    uint prev;
+                    bufferAtomicAdd(p.tileMeta, ty * f.tileGridX + tx, 1u, prev);
+                }
+            }
+        }
+    }
+
+    // Light-space Deep Opacity Map Pass 1: atomic min front hair depth
+    if (f.hasDom != 0u) {
+        float domOpacityVal = s.shape.y * smoothstep(s.shape.z, s.shape.z + 0.03125, f.density);
+        if (domOpacityVal > 0.0) {
+            float3 a = strandPosition(s.a.xyz, s.normalU.w, f.phase, f.amplitude);
+            float3 b = strandPosition(s.b.xyz, s.shape.x, f.phase, f.amplitude);
+            float3 da = projectToDom(a, f);
+            float3 db = projectToDom(b, f);
+            float2 ga = da.xy * float(f.domResolution);
+            float2 gb = db.xy * float(f.domResolution);
+            float segPixLen = length(gb - ga);
+            uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
+            for (uint k = 0u; k < steps; ++k) {
+                float frac = steps > 1u ? float(k) / float(steps - 1u) : 0.5;
+                float2 gp = lerp(ga, gb, frac);
+                if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < float(f.domResolution) && gp.y < float(f.domResolution)) {
+                    uint2 cell = uint2(gp);
+                    float z = lerp(da.z, db.z, frac);
+                    bufferAtomicMin(p.domDepth, cell.y * f.domResolution + cell.x, floatToOrderedUint(z));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pass 3: Exclusive prefix sum over screen tiles -> tileOffsets & tileCursors
+// ============================================================================
+groupshared uint gsScan[256];
+groupshared uint gsRunningTotal;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void strandBinPrefixMain(uint3 gtid : SV_GroupThreadID)
+{
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    uint lane = gtid.x;
+    uint tileTotal = f.tileGridX * f.tileGridY;
+    if (lane == 0u) { gsRunningTotal = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint chunks = (tileTotal + 255u) / 256u;
+    for (uint chunk = 0u; chunk < chunks; ++chunk) {
+        uint tileIdx = chunk * 256u + lane;
+        uint val = tileIdx < tileTotal ? p.tileMeta.load(tileIdx) : 0u;
+        gsScan[lane] = val;
+        GroupMemoryBarrierWithGroupSync();
+
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint addend = lane >= offset ? gsScan[lane - offset] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            gsScan[lane] += addend;
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        uint excl = (lane > 0u ? gsScan[lane - 1u] : 0u) + gsRunningTotal;
+        if (tileIdx < tileTotal) {
+            p.tileMeta.store(tileTotal + tileIdx, excl);
+            p.tileMeta.store(2u * tileTotal + tileIdx, excl);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 255u) {
+            gsRunningTotal += gsScan[255u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0u) {
+        p.tileMeta.store(3u * tileTotal, gsRunningTotal);
+    }
+}
+
+// ============================================================================
+// Pass 4: Scatter segment indices into tiles + DOM 4-layer opacity accumulation
+// ============================================================================
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void strandBinScatterMain(uint3 tid : SV_DispatchThreadID)
+{
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    uint segIdx = tid.x;
+    if (segIdx >= f.segmentCount) { return; }
+
+    StrandSegment s = p.segments.load(segIdx);
+    uint tileTotal = f.tileGridX * f.tileGridY;
+    float2 pa, pb;
+    float maxRadius, opacity;
+    if (strandProjectSegment(s, f, pa, pb, maxRadius, opacity)) {
+        float pad = maxRadius + 0.75;
+        float2 bmin = clamp(min(pa, pb) - pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
+        float2 bmax = clamp(max(pa, pb) + pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
+        uint2 tMin = uint2(bmin) / kStrandTileSize;
+        uint2 tMax = min(uint2(bmax) / kStrandTileSize, uint2(f.tileGridX - 1u, f.tileGridY - 1u));
+        float tileHalfDiag = float(kStrandTileSize) * 0.70710678 + pad;
+        float rejectSq = tileHalfDiag * tileHalfDiag;
+        for (uint ty = tMin.y; ty <= tMax.y; ++ty) {
+            for (uint tx = tMin.x; tx <= tMax.x; ++tx) {
+                float2 tileCenter = (float2(tx, ty) + 0.5) * float(kStrandTileSize);
+                if (segmentDistanceSq2D(tileCenter, pa, pb) <= rejectSq) {
+                    uint tileIdx = ty * f.tileGridX + tx;
+                    uint slot;
+                    bufferAtomicAdd(p.tileMeta, 2u * tileTotal + tileIdx, 1u, slot);
+                    if (slot < f.maxTileEntries) {
+                        p.tileSegments.store(slot, segIdx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Light-space Deep Opacity Map Pass 2: accumulate 4-stratum hair optical density
+    if (f.hasDom != 0u) {
+        float domOpacityVal = s.shape.y * smoothstep(s.shape.z, s.shape.z + 0.03125, f.density);
+        if (domOpacityVal > 0.0) {
+            float3 a = strandPosition(s.a.xyz, s.normalU.w, f.phase, f.amplitude);
+            float3 b = strandPosition(s.b.xyz, s.shape.x, f.phase, f.amplitude);
+            float3 da = projectToDom(a, f);
+            float3 db = projectToDom(b, f);
+            float2 ga = da.xy * float(f.domResolution);
+            float2 gb = db.xy * float(f.domResolution);
+            float segPixLen = length(gb - ga);
+            uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
+            float texelWorldSize = (2.0 * max(f.lightRightHalfX.w, f.lightUpHalfY.w)) / max(float(f.domResolution), 1.0);
+            float dzSlab = max(f.lightOriginSlab.w, 1e-4);
+            for (uint k = 0u; k < steps; ++k) {
+                float frac = steps > 1u ? float(k) / float(steps - 1u) : 0.5;
+                float2 gp = lerp(ga, gb, frac);
+                if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < float(f.domResolution) && gp.y < float(f.domResolution)) {
+                    uint2 cell = uint2(gp);
+                    uint cellIdx = cell.y * f.domResolution + cell.x;
+                    uint frontBits = p.domDepth.load(cellIdx);
+                    if (frontBits == 0xffffffffu) { continue; }
+                    float zFront = orderedUintToFloat(frontBits);
+                    float z = lerp(da.z, db.z, frac);
+                    float dz = max(z - zFront, 0.0);
+                    float radiusWS = lerp(s.a.w, s.b.w, frac);
+                    // Effective texel coverage of this hair strand inside the DOM cell
+                    float coverage = saturate((2.0 * radiusWS) / max(texelWorldSize, 1e-6)) * domOpacityVal;
+                    uint fixedWeight = max(1u, uint(round(coverage * 1024.0)));
+                    uint layer = 3u;
+                    if (dz < dzSlab) { layer = 0u; }
+                    else if (dz < 2.0 * dzSlab) { layer = 1u; }
+                    else if (dz < 4.0 * dzSlab) { layer = 2u; }
+                    bufferAtomicAddUInt4Lane(p.domOpacity, cellIdx, layer, fixedWeight);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pass 5: Per-tile canonical sort of segment indices (preserves exact joint union!)
+// ============================================================================
+groupshared uint gsTileSegs[kStrandTileSortCap];
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void strandTileSortMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    uint tileTotal = f.tileGridX * f.tileGridY;
+    uint tileIdx = gid.x;
+    if (tileIdx >= tileTotal) { return; }
+
+    uint count = p.tileMeta.load(tileIdx);
+    uint start = p.tileMeta.load(tileTotal + tileIdx);
+    if (count <= 1u || start >= f.maxTileEntries) { return; }
+    uint avail = min(count, f.maxTileEntries - start);
+    uint sortN = min(avail, kStrandTileSortCap);
+
+    // Next power of two >= sortN (capped at kStrandTileSortCap = 2048)
+    uint pow2 = 1u;
+    while (pow2 < sortN) { pow2 <<= 1u; }
+
+    uint lane = gtid.x;
+    for (uint i = lane; i < pow2; i += 256u) {
+        gsTileSegs[i] = i < sortN ? p.tileSegments.load(start + i) : 0xffffffffu;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Parallel bitonic sort in groupshared memory
+    for (uint k = 2u; k <= pow2; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = lane; i < pow2; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    uint a = gsTileSegs[i];
+                    uint b = gsTileSegs[ixj];
+                    bool ascending = (i & k) == 0u;
+                    if ((ascending && a > b) || (!ascending && a < b)) {
+                        gsTileSegs[i] = b;
+                        gsTileSegs[ixj] = a;
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    for (uint i = lane; i < sortN; i += 256u) {
+        p.tileSegments.store(start + i, gsTileSegs[i]);
+    }
+}
+
+// ============================================================================
+// Pass 6: Per-pixel tiled visibility + exact joint union + bounded K-buffer
+// ============================================================================
+[shader("compute")]
+[numthreads(8, 8, 1)]
 void strandVisibilityMain(uint3 tid : SV_DispatchThreadID)
 {
-    StrandParameters p = getParameters<StrandParameters>(); StrandFrame f = p.frame.load(0);
-    if (tid.x>=f.width || tid.y>=f.height) { return; }
-    StrandVisibilityRecord layers[8]; uint count = 0, total = 0;
-    for (uint i=0;i<8;++i) { layers[i]=(StrandVisibilityRecord)0; }
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    if (tid.x >= f.width || tid.y >= f.height) { return; }
+
+    StrandVisibilityRecord layers[8];
+    uint count = 0u, total = 0u;
+    for (uint i = 0u; i < 8u; ++i) { layers[i] = (StrandVisibilityRecord)0; }
+
     float opaque = f.camera.forwardFar.w;
-    if (p.hasOpaqueDepth != 0) { opaque = resolveUniform(p.opaqueDepth).Load(int3(tid.xy,0)).x; }
+    if (p.hasOpaqueDepth != 0u) {
+        opaque = resolveUniform(p.opaqueDepth).Load(int3(tid.xy, 0)).x;
+    }
+
+    uint tileTotal = f.tileGridX * f.tileGridY;
+    uint2 tileCoord = tid.xy / kStrandTileSize;
+    uint tileIdx = tileCoord.y * f.tileGridX + tileCoord.x;
+    uint tileCount = p.tileMeta.load(tileIdx);
+    uint tileStart = p.tileMeta.load(tileTotal + tileIdx);
+    uint iterCount = tileStart < f.maxTileEntries ? min(tileCount, f.maxTileEntries - tileStart) : 0u;
+
     StrandVisibilityRecord pending = (StrandVisibilityRecord)0;
     bool hasPending = false;
     uint2 lastIdentity = uint2(0xffffffffu);
-    float lastDepth = 0;
-    for (uint i = 0; i<f.segmentCount; ++i) {
-        StrandSegment s = p.segments.load(i); StrandVisibilityRecord hit; float2 hRange;
-        if (!strandRaster(s,f,float2(tid.xy)+0.5,hit,hRange) || hit.depth>=opaque) { continue; }
-        hit.segment = i;
-        // Assets are sorted by strand ID and segment index. Form joint unions
-        // BEFORE bounded insertion, so candidate/overflow counts do not depend on K.
-        bool joined = hasPending && s.identity.x == lastIdentity.x && s.identity.y == lastIdentity.y+1 &&
-            abs(hit.depth-lastDepth)<=2.0*max(s.a.w,s.b.w);
+    float lastDepth = 0.0;
+    float2 pixelCenter = float2(tid.xy) + 0.5;
+
+    for (uint k = 0u; k < iterCount; ++k) {
+        uint segIdx = p.tileSegments.load(tileStart + k);
+        StrandSegment s = p.segments.load(segIdx);
+        StrandVisibilityRecord hit;
+        float2 hRange;
+        if (!strandRaster(s, f, pixelCenter, hit, hRange) || hit.depth >= opaque) { continue; }
+        hit.segment = segIdx;
+        // Tile segment list is canonically sorted by (strandId, segmentIndex). Form joint unions
+        // BEFORE bounded insertion so candidate/overflow counts never depend on K.
+        bool joined = hasPending && s.identity.x == lastIdentity.x && s.identity.y == lastIdentity.y + 1u &&
+            abs(hit.depth - lastDepth) <= 2.0 * max(s.a.w, s.b.w);
         if (joined) {
-            if (hit.coverage>pending.coverage) { pending = hit; }
+            if (hit.coverage > pending.coverage) { pending = hit; }
         } else {
-            if (hasPending) { strandInsert(pending,p,f.capacity,layers,count,total); }
-            pending = hit; hasPending = true;
+            if (hasPending) { strandInsert(pending, p, f.capacity, layers, count, total); }
+            pending = hit;
+            hasPending = true;
         }
-        lastIdentity = s.identity.xy; lastDepth = hit.depth;
+        lastIdentity = s.identity.xy;
+        lastDepth = hit.depth;
     }
-    if (hasPending) { strandInsert(pending,p,f.capacity,layers,count,total); }
-    uint offset = (tid.y*f.width+tid.x)*f.capacity;
-    for (uint i = 0; i<f.capacity; ++i) { p.records.store(offset+i,i<count ? layers[i] : (StrandVisibilityRecord)0); }
-    resolveUniform(p.counts)[tid.xy] = uint4(count,total>count ? total-count : 0,total,f.historyValid);
+    if (hasPending) { strandInsert(pending, p, f.capacity, layers, count, total); }
+
+    uint offset = (tid.y * f.width + tid.x) * f.capacity;
+    for (uint i = 0u; i < f.capacity; ++i) {
+        p.records.store(offset + i, i < count ? layers[i] : (StrandVisibilityRecord)0);
+    }
+    resolveUniform(p.counts)[tid.xy] = uint4(count, total > count ? total - count : 0u, total, f.historyValid);
 }
-float strandShadow(StrandParameters p, StrandFrame f, float3 origin, float3 direction, uint self)
+
+// ============================================================================
+// Shadow evaluation: O(1) Deep Opacity Map (DOM) with 4-tap PCF + analytic fallback
+// ============================================================================
+float sampleDomOpticalDepthCell(StrandParameters p, StrandFrame f, int2 cell, float z)
 {
-    if (p.shadows == 0) { return 1; }
-    float transmission = 1; uint last = 0xffffffffu;
-    for (uint i = 0; i<f.segmentCount; ++i) {
+    int res = int(f.domResolution);
+    if (cell.x < 0 || cell.y < 0 || cell.x >= res || cell.y >= res) { return 0.0; }
+    uint idx = uint(cell.y * res + cell.x);
+    uint frontBits = p.domDepth.load(idx);
+    if (frontBits == 0xffffffffu) { return 0.0; }
+    float zFront = orderedUintToFloat(frontBits);
+    float dz = z - zFront;
+    float dzSlab = max(f.lightOriginSlab.w, 1e-4);
+    // Tiny self-shadow bias prevents the frontmost hair from shadowing itself
+    if (dz <= dzSlab * 0.08) { return 0.0; }
+
+    float4 layers = float4(p.domOpacity.load(idx)) * (1.0 / 1024.0);
+    // Piece-wise linear cumulative optical depth across the 4 DOM strata:
+    // [0, dzSlab], [dzSlab, 2*dzSlab], [2*dzSlab, 4*dzSlab], [4*dzSlab, 8*dzSlab]
+    if (dz < dzSlab) {
+        return layers.x * saturate(dz / dzSlab);
+    }
+    if (dz < 2.0 * dzSlab) {
+        return layers.x + layers.y * saturate((dz - dzSlab) / dzSlab);
+    }
+    if (dz < 4.0 * dzSlab) {
+        return layers.x + layers.y + layers.z * saturate((dz - 2.0 * dzSlab) / (2.0 * dzSlab));
+    }
+    return layers.x + layers.y + layers.z + layers.w * saturate((dz - 4.0 * dzSlab) / (4.0 * dzSlab));
+}
+
+float sampleDomOpticalDepth(StrandParameters p, StrandFrame f, float3 positionWS)
+{
+    float3 domCoord = projectToDom(positionWS, f);
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 0.0; }
+    float2 gf = domCoord.xy * float(f.domResolution) - 0.5;
+    int2 c0 = int2(floor(gf));
+    float2 w = frac(gf);
+    float t00 = sampleDomOpticalDepthCell(p, f, c0 + int2(0, 0), domCoord.z);
+    float t10 = sampleDomOpticalDepthCell(p, f, c0 + int2(1, 0), domCoord.z);
+    float t01 = sampleDomOpticalDepthCell(p, f, c0 + int2(0, 1), domCoord.z);
+    float t11 = sampleDomOpticalDepthCell(p, f, c0 + int2(1, 1), domCoord.z);
+    return lerp(lerp(t00, t10, w.x), lerp(t01, t11, w.x), w.y);
+}
+
+float strandAnalyticShadow(StrandParameters p, StrandFrame f, float3 origin, float3 direction, uint self)
+{
+    float transmission = 1.0;
+    uint last = 0xffffffffu;
+    for (uint i = 0u; i < f.segmentCount; ++i) {
         StrandSegment s = p.segments.load(i);
         if (s.identity.x == self || s.identity.x == last) { continue; }
-        float3 a = strandPosition(s.a.xyz,s.normalU.w,f.phase,f.amplitude), b = strandPosition(s.b.xyz,s.shape.x,f.phase,f.amplitude);
-        float3 axis = b-a, w = origin-a;
-        float ab = dot(direction,axis), bb = dot(axis,axis), aw = dot(direction,w), bw = dot(axis,w);
-        float u = saturate((bw-ab*aw)/max(bb-ab*ab,1e-12));
-        float t = dot(a+u*axis-origin,direction);
-        if (t<=1e-5) { continue; }
-        if (length(origin+t*direction-(a+u*axis))<lerp(s.a.w,s.b.w,u)) {
-            transmission *= 1-s.shape.y*smoothstep(s.shape.z,s.shape.z+0.03125,f.density); last = s.identity.x;
+        float3 a = strandPosition(s.a.xyz, s.normalU.w, f.phase, f.amplitude);
+        float3 b = strandPosition(s.b.xyz, s.shape.x, f.phase, f.amplitude);
+        float3 axis = b - a, w = origin - a;
+        float ab = dot(direction, axis), bb = dot(axis, axis), aw = dot(direction, w), bw = dot(axis, w);
+        float u = saturate((bw - ab * aw) / max(bb - ab * ab, 1e-12));
+        float t = dot(a + u * axis - origin, direction);
+        if (t <= 1e-5) { continue; }
+        if (length(origin + t * direction - (a + u * axis)) < lerp(s.a.w, s.b.w, u)) {
+            transmission *= 1.0 - s.shape.y * smoothstep(s.shape.z, s.shape.z + 0.03125, f.density);
+            last = s.identity.x;
         }
     }
     return transmission;
 }
+
+// ============================================================================
+// Pass 7: Chiang 2016 BCSDF + DOM Deep Shadow + Unreal Dual-Scattering Lighting
+// ============================================================================
 [shader("compute")]
-[numthreads(8,8,1)]
+[numthreads(8, 8, 1)]
 void strandLightingMain(uint3 tid : SV_DispatchThreadID)
 {
-    StrandParameters p = getParameters<StrandParameters>(); StrandFrame f = p.frame.load(0);
-    if (tid.x>=f.width || tid.y>=f.height) { return; }
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    if (tid.x >= f.width || tid.y >= f.height) { return; }
+
     uint4 counts = resolveUniform(p.counts)[tid.xy];
-    float3 result = 0; float transmission = 1;
+    float3 result = 0;
+    float transmission = 1.0;
     float4 motion = 0;
-    uint4 identity = uint4(0xffffffffu,0xffffffffu,0,0);
-    for (uint layer = 0; layer<counts.x; ++layer) {
-        StrandVisibilityRecord r = p.records.load((tid.y*f.width+tid.x)*f.capacity+layer);
-        StrandSegment s = p.segments.load(r.segment); float u = lerp(s.normalU.w,s.shape.x,r.u);
-        float3 a = strandPosition(s.a.xyz,s.normalU.w,f.phase,f.amplitude), b = strandPosition(s.b.xyz,s.shape.x,f.phase,f.amplitude);
+    uint4 identity = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
+
+    float3 keyDir = safeNormalize(p.light.xyz, float3(0, 0, 1));
+    float3 rimDir = safeNormalize(p.rimLight.xyz, float3(-0.6, 0.5, -0.8));
+    float multiScatterStrength = saturate(p.groomShading.x);
+    float rootAO = saturate(p.groomShading.y);
+    float strandVarAmp = saturate(p.groomShading.z);
+    float shadowDensity = max(p.groomShading.w, 0.01);
+
+    // Shadow path: Auto uses exact analytic ray-cylinder for small fixtures (<= 64 segs),
+    // and O(1) Deep Opacity Map for real-time Grooms (> 64 segs).
+    bool useDom = (p.hasDomInputs != 0u) && (f.hasDom != 0u) &&
+        (p.shadowMode == 1u || (p.shadowMode == 0u && f.segmentCount > 64u));
+
+    for (uint layer = 0u; layer < counts.x; ++layer) {
+        StrandVisibilityRecord r = p.records.load((tid.y * f.width + tid.x) * f.capacity + layer);
+        StrandSegment s = p.segments.load(r.segment);
+        float u = lerp(s.normalU.w, s.shape.x, r.u);
+        float3 a = strandPosition(s.a.xyz, s.normalU.w, f.phase, f.amplitude);
+        float3 b = strandPosition(s.b.xyz, s.shape.x, f.phase, f.amplitude);
+
         FiberMaterialContext context = (FiberMaterialContext)0;
-        context.positionWS = lerp(a,b,r.u); context.tangentWS = safeNormalize(b-a,float3(0,1,0));
-        context.normalWS = safeNormalize(s.normalU.xyz-context.tangentWS*dot(s.normalU.xyz,context.tangentWS),
-            safeNormalize(cross(context.tangentWS,float3(1,0,0)),float3(0,0,1)));
-        context.bitangentWS = cross(context.normalWS,context.tangentWS);
-        context.radius = lerp(s.a.w,s.b.w,r.u); context.strandParameter = u;
-        StrandVisibilityRecord unused; float2 hRange; strandRaster(s,f,float2(tid.xy)+0.5,unused,hRange);
+        context.positionWS = lerp(a, b, r.u);
+        context.tangentWS = safeNormalize(b - a, float3(0, 1, 0));
+        context.normalWS = safeNormalize(
+            s.normalU.xyz - context.tangentWS * dot(s.normalU.xyz, context.tangentWS),
+            safeNormalize(cross(context.tangentWS, float3(1, 0, 0)), float3(0, 0, 1)));
+        context.bitangentWS = cross(context.normalWS, context.tangentWS);
+        context.radius = lerp(s.a.w, s.b.w, r.u);
+        context.strandParameter = u;
+        StrandVisibilityRecord unused;
+        float2 hRange;
+        strandRaster(s, f, float2(tid.xy) + 0.5, unused, hRange);
         context.flags = kFiberHasRadius | kFiberHasStrandParameter | kFiberHasMaterialCoordinates | kFiberHasCrossSectionOffset;
-        float3 wo = safeNormalize(f.camera.eyeNear.xyz-context.positionWS,context.normalWS);
-        float3 light = safeNormalize(p.light.xyz,float3(0,0,1));
-        float shadow = strandShadow(p,f,context.positionWS,light,s.identity.x);
-        float3 radiance = 0;
-        // Deterministic four-point midpoint quadrature over the visible width.
-        for (uint sample = 0; sample<4; ++sample) {
-            float h = lerp(hRange.x,hRange.y,(float(sample)+0.5)*0.25);
-            context.crossSectionOffset = h; context.materialCoordinates = float2(u,h*0.5+0.5);
-            let material = evaluateSceneFiberMaterial(sceneFiberParameters(p.materials.load(s.identity.z)),context,1e-16);
-            let prepared = material.closure.prepare(wo,TransportMode.Radiance);
-            radiance += 0.25*(material.emission + evaluateFiberDirect(prepared,light,float3(p.light.w))*shadow +
-                evaluateFiberDirect(prepared,normalize(float3(-1,1,1)),float3(0.3)));
+
+        float3 wo = safeNormalize(f.camera.eyeNear.xyz - context.positionWS, context.normalWS);
+
+        // Fetch fiber parameters and apply optional per-strand melanin/roughness micro-variation
+        RTXCRHairMaterialParameters fiberParams = sceneFiberParameters(p.materials.load(s.identity.z));
+        if (strandVarAmp > 0.0) {
+            float strandRand = s.shape.z; // deterministic per-strand hash in [0, 0.97)
+            float delta = (strandRand - 0.5) * 2.0 * strandVarAmp;
+            fiberParams.melanin.x = saturate(fiberParams.melanin.x + delta * 0.14);
+            fiberParams.roughnessIOR.x = clamp(fiberParams.roughnessIOR.x + delta * 0.06, 0.05, 0.95);
         }
-        result += transmission*r.coverage*radiance; transmission *= 1-r.coverage;
-        if (layer == 0) {
+
+        // Compute shadow transmittance & Unreal Dual-Scattering chromatic multiple scattering
+        float directShadow = 1.0;
+        float opticalDepthHair = 0.0;
+        if (p.shadows != 0u) {
+            if (useDom) {
+                opticalDepthHair = sampleDomOpticalDepth(p, f, context.positionWS);
+                directShadow = exp(-opticalDepthHair * shadowDensity);
+            } else {
+                directShadow = strandAnalyticShadow(p, f, context.positionWS, keyDir, s.identity.x);
+                opticalDepthHair = -log(max(directShadow, 1e-4)) / max(shadowDensity, 1e-4);
+            }
+        }
+
+        // Chromatic hair scatter albedo from Chiang absorption sigma_a (strictly in [0.02, 0.95])
+        Metallic.RTXCR.HairMaterialData hairData = makeRTXCRHairMaterial(fiberParams);
+        float3 sigmaA = Metallic.RTXCR.computeAbsorptionCoefficient(hairData);
+        float3 scatterAlbedo = clamp(exp(-sigmaA * 0.45), float3(0.02), float3(0.95));
+        // Energy-conserving Dual-Scattering transmittance:
+        // At opticalDepthHair == 0 -> 1.0; for opticalDepthHair > 0 -> strictly <= 1.0 (never adds energy!)
+        float3 dualScatterTrans = pow(scatterAlbedo, sqrt(max(opticalDepthHair * shadowDensity, 0.0)));
+        float3 keyTransmittance = lerp(float3(directShadow), min(dualScatterTrans, float3(1.0)), multiScatterStrength);
+        // Root-to-tip ambient occlusion (roots nested near scalp receive deeper natural occlusion)
+        float rootOcclusion = lerp(1.0 - rootAO, 1.0, smoothstep(0.0, 0.35, u));
+
+        float3 radiance = 0;
+        // Deterministic four-point midpoint quadrature over the visible strand cross-section width.
+        for (uint sample = 0u; sample < 4u; ++sample) {
+            float h = lerp(hRange.x, hRange.y, (float(sample) + 0.5) * 0.25);
+            context.crossSectionOffset = h;
+            context.materialCoordinates = float2(u, h * 0.5 + 0.5);
+            let material = evaluateSceneFiberMaterial(fiberParams, context, 1e-16);
+            let prepared = material.closure.prepare(wo, TransportMode.Radiance);
+            float3 keyEval = evaluateFiberDirect(prepared, keyDir, float3(p.light.w)) * keyTransmittance;
+            float3 fillEval = evaluateFiberDirect(prepared, normalize(float3(-1, 1, 1)), p.ambientTop.rgb * p.ambientTop.w) * rootOcclusion;
+            float3 rimEval = p.rimLight.w > 0.0
+                ? evaluateFiberDirect(prepared, rimDir, float3(p.rimLight.w)) * lerp(float3(1.0), dualScatterTrans, 0.45)
+                : float3(0.0);
+            radiance += 0.25 * (material.emission + keyEval + fillEval + rimEval);
+        }
+
+        // Soft studio hemisphere multi-scatter bounce inside hair volume (only when ambientBottom is non-zero)
+        if (any(p.ambientBottom.rgb > float3(0.0))) {
+            float hemi = saturate(context.normalWS.y * 0.5 + 0.5);
+            float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * scatterAlbedo * scatterAlbedo * rootOcclusion * 0.25;
+            radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
+        }
+
+        result += transmission * r.coverage * radiance;
+        transmission *= 1.0 - r.coverage;
+
+        if (layer == 0u) {
             float3 previous = lerp(
-                strandPosition(s.previousA.xyz,s.normalU.w,f.previousPhase,f.previousAmplitude),
-                strandPosition(s.previousB.xyz,s.shape.x,f.previousPhase,f.previousAmplitude),r.u);
-            if (f.historyValid == 0) { previous = context.positionWS; }
-            float3 oldPixel = strandProject(previous,f.previousCamera,uint2(f.width,f.height));
-            float3 pixel = strandProject(context.positionWS,f.camera,uint2(f.width,f.height));
-            motion = float4(oldPixel.xy-pixel.xy,u,r.depth);
-            identity = uint4(s.identity.xy,asuint(u),asuint(r.coverage));
+                strandPosition(s.previousA.xyz, s.normalU.w, f.previousPhase, f.previousAmplitude),
+                strandPosition(s.previousB.xyz, s.shape.x, f.previousPhase, f.previousAmplitude), r.u);
+            if (f.historyValid == 0u) { previous = context.positionWS; }
+            float3 oldPixel = strandProject(previous, f.previousCamera, uint2(f.width, f.height));
+            float3 pixel = strandProject(context.positionWS, f.camera, uint2(f.width, f.height));
+            motion = float4(oldPixel.xy - pixel.xy, u, r.depth);
+            identity = uint4(s.identity.xy, asuint(u), asuint(r.coverage));
         }
     }
-    float3 background = p.hasOpaqueColor != 0 ? resolveUniform(p.opaqueColor).Load(int3(tid.xy,0)).rgb : p.background.rgb;
-    result += transmission*background;
-    if (counts.y != 0 && p.overflowPolicy == 0) { result = float3(1,0,1); }
-    resolveUniform(p.color)[tid.xy] = float4(max(result,0),1-transmission);
+
+    float3 background = p.hasOpaqueColor != 0u
+        ? resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb
+        : p.background.rgb;
+    result += transmission * background;
+    if (counts.y != 0u && p.overflowPolicy == 0u) { result = float3(1, 0, 1); }
+    resolveUniform(p.color)[tid.xy] = float4(max(result, 0), 1.0 - transmission);
     resolveUniform(p.motion)[tid.xy] = motion;
     resolveUniform(p.identity)[tid.xy] = identity;
 }

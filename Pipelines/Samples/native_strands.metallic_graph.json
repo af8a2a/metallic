@@ -80,6 +80,16 @@
       "dst": "Fiber.counts"
     },
     {
+      "id": 8,
+      "src": "Strands.domDepth",
+      "dst": "Fiber.domDepth"
+    },
+    {
+      "id": 9,
+      "src": "Strands.domOpacity",
+      "dst": "Fiber.domOpacity"
+    },
+    {
       "id": 6,
       "src": "Fiber.color",
       "dst": "FinalBlit.source"

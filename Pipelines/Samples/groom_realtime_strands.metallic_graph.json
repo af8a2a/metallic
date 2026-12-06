@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "name": "Strands",
+      "type": "StrandVisibilityPass",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "properties": {
+        "path": "Asset/Strands/RealtimeGroom.strands.json",
+        "capacity": 8,
+        "lightDirection": [0.45, 0.65, 0.85],
+        "camera": {
+          "eye": [0.0, 0.14, 2.25],
+          "center": [0.0, 0.04, 0.0],
+          "up": [0.0, 1.0, 0.0],
+          "fovDegrees": 42
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Fiber",
+      "type": "StrandLightingPass",
+      "position": {
+        "x": 350,
+        "y": 0
+      },
+      "properties": {
+        "overflowPolicy": "nearest",
+        "shadows": true,
+        "shadowMode": "deepOpacityMap",
+        "lightDirection": [0.45, 0.65, 0.85],
+        "lightIntensity": 1.85,
+        "rimDirection": [-0.55, 0.45, -0.75],
+        "rimIntensity": 1.15,
+        "multiScatter": 0.65,
+        "shadowDensity": 1.85,
+        "rootAO": 0.60,
+        "strandVariation": 0.40,
+        "ambientTop": [0.92, 0.95, 1.0],
+        "ambientIntensity": 0.22,
+        "ambientBottom": [0.14, 0.11, 0.09],
+        "background": [0.032, 0.035, 0.042]
+      }
+    },
+    {
+      "id": 3,
+      "name": "FinalBlit",
+      "type": "FinalBlitPass",
+      "position": {
+        "x": 700,
+        "y": 0
+      },
+      "properties": {}
+    },
+    {
+      "id": 4,
+      "name": "ColorGrading",
+      "type": "ColorGradingLUTPass",
+      "position": {
+        "x": 350,
+        "y": 300
+      },
+      "properties": {
+        "toneCurve": "aces2"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": 1,
+      "src": "Strands.segments",
+      "dst": "Fiber.segments"
+    },
+    {
+      "id": 2,
+      "src": "Strands.materials",
+      "dst": "Fiber.materials"
+    },
+    {
+      "id": 3,
+      "src": "Strands.frame",
+      "dst": "Fiber.frame"
+    },
+    {
+      "id": 4,
+      "src": "Strands.records",
+      "dst": "Fiber.records"
+    },
+    {
+      "id": 5,
+      "src": "Strands.counts",
+      "dst": "Fiber.counts"
+    },
+    {
+      "id": 8,
+      "src": "Strands.domDepth",
+      "dst": "Fiber.domDepth"
+    },
+    {
+      "id": 9,
+      "src": "Strands.domOpacity",
+      "dst": "Fiber.domOpacity"
+    },
+    {
+      "id": 6,
+      "src": "Fiber.color",
+      "dst": "FinalBlit.source"
+    },
+    {
+      "id": 7,
+      "src": "ColorGrading.lut",
+      "dst": "FinalBlit.lut"
+    }
+  ],
+  "outputs": []
+}

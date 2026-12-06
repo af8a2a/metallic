@@ -1620,6 +1620,24 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class GroomRealtimeStrandSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-realtime-strands"; }
+    std::string_view name() const override { return "Strands / Unreal Groom Real-Time Hair (12K Strands)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Real-time strand-based hair rendering (12,288 strands / 184,320 segments) using GPU 16x16 tiled "
+            "visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, and Dual-Scattering Chiang BCSDF.";
+    }
+    std::string scenePath() const override { return {}; }
+    bool loadSceneInEditor() const override { return false; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 std::vector<LocalLookDevSample> loadLocalLookDevSamples(const char* path, const char* category, const char* prefix)
 {
     std::vector<LocalLookDevSample> result;
@@ -1697,6 +1715,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const VirtualShadowMapLightsSample virtualShadowMapLights;
     static const VirtualShadowMapQualitySample virtualShadowMapQuality;
     static const NativeStrandSample nativeStrands;
+    static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GPUDrivenTessellationSample gpuDrivenTessellation;
     static const LightGridDebugSample lightGridDebug;
     static const HDRCalibrationSample hdrCalibration;
@@ -1739,6 +1758,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &virtualShadowMapLights,
         &virtualShadowMapQuality,
         &nativeStrands,
+        &groomRealtimeStrands,
         &gpuDrivenTessellation,
         &lightGridDebug,
         &hdrCalibration,

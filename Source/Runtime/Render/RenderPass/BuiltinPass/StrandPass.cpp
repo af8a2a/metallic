@@ -6,10 +6,13 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Scene/StrandAsset.h"
+#include <fstream>
+#include <limits>
 
 namespace metallic::render::builtin_pass {
 namespace {
-constexpr uint32_t kMaxSegments = 4096, kMaxMaterials = 64;
+constexpr uint32_t kMaxMaterials = 64u;
+constexpr uint32_t kDefaultSegmentCapacity = 4096u;
 
 float strandNumber(const RenderGraphProperties& p, const char* key, float fallback, float lo, float hi)
 {
@@ -25,6 +28,52 @@ void store3(float* dest, float3 value)
     dest[0] = value.x;
     dest[1] = value.y;
     dest[2] = value.z;
+}
+std::filesystem::path resolveStrandPath(const RenderGraphProperties& p)
+{
+    auto path = std::filesystem::path(
+        p.value("path", std::string(PROJECT_SOURCE_DIR "/Asset/Strands/NativeGroom.strands.json")));
+    if (path.is_relative()) {
+        path = std::filesystem::path(PROJECT_SOURCE_DIR) / path;
+    }
+    return path;
+}
+uint32_t peekStrandSegmentCapacity(const RenderGraphProperties& p)
+{
+    uint32_t requested = uint32_t(std::clamp(p.value("maxSegments", int(kDefaultSegmentCapacity)),
+                                             int(kDefaultSegmentCapacity), int(scene::kMaxStrandSegments)));
+    try {
+        const auto path = resolveStrandPath(p);
+        std::ifstream stream(path);
+        if (!stream.good()) {
+            return requested;
+        }
+        const auto json = nlohmann::json::parse(stream);
+        if (json.contains("binaryData") && json.at("binaryData").is_string()) {
+            const auto binPath = path.parent_path() / json.at("binaryData").get<std::string>();
+            std::ifstream bin(binPath, std::ios::binary);
+            uint32_t header[4]{};
+            bin.read(reinterpret_cast<char*>(header), sizeof(header));
+            if (bin.good() && header[0] == scene::kStrandBinaryMagic && header[1] == scene::kStrandBinaryVersion &&
+                header[3] > header[2]) {
+                const uint32_t segs = std::min(header[3] - header[2], scene::kMaxStrandSegments);
+                requested = std::max(requested, segs);
+            }
+        }
+    }
+    catch (...) {
+    }
+    return std::clamp(requested, kDefaultSegmentCapacity, scene::kMaxStrandSegments);
+}
+uint32_t tileGridDim(uint32_t pixels)
+{
+    return std::max(1u, (pixels + kStrandTileSize - 1u) / kStrandTileSize);
+}
+uint32_t tileEntryBudget(uint32_t width, uint32_t height, uint32_t segmentCap)
+{
+    const uint64_t tiles = uint64_t(tileGridDim(width)) * tileGridDim(height);
+    const uint64_t scaled = segmentCap > kDefaultSegmentCapacity ? tiles * 512ull : tiles * 128ull;
+    return uint32_t(std::clamp<uint64_t>(scaled, 65536ull, kStrandMaxTileEntries));
 }
 StrandCamera strandCamera(const RenderGraphProperties& p, uint32_t width, uint32_t height)
 {
@@ -50,8 +99,22 @@ StrandCamera strandCamera(const RenderGraphProperties& p, uint32_t width, uint32
     result.upAspect[3] = float(width) / float(height);
     return result;
 }
+void readFloat3(const RenderGraphProperties& p, const char* key, float3 fallback, float* out3)
+{
+    if (p.contains(key) && p.at(key).is_array() && p.at(key).size() >= 3) {
+        for (size_t i = 0; i < 3; ++i) {
+            const float v = p.at(key)[i].get<float>();
+            out3[i] = std::isfinite(v) ? v : (i == 0 ? fallback.x : (i == 1 ? fallback.y : fallback.z));
+        }
+        return;
+    }
+    store3(out3, fallback);
+}
 bool upload(Buffer* buffer, const void* data, size_t size)
 {
+    if (size == 0) {
+        return true;
+    }
     void* mapped = buffer->map();
     if (!mapped) {
         return false;
@@ -60,6 +123,13 @@ bool upload(Buffer* buffer, const void* data, size_t size)
     buffer->flush({0, size});
     buffer->unmap();
     return true;
+}
+Result<> computeBarrier(CommandBuffer& commands)
+{
+    const MemoryBarrierDesc memory{
+        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+    return commands.synchronize({.memory = {&memory, 1}});
 }
 
 class StrandPass final : public ComputePass
@@ -70,8 +140,15 @@ public:
     {
         RenderPassReflection r;
         if (!lighting_) {
+            const uint32_t segCap = peekStrandSegmentCapacity(properties());
+            const uint32_t tileX = tileGridDim(context.width);
+            const uint32_t tileY = tileGridDim(context.height);
+            const uint64_t tileMetaWords = uint64_t(tileX) * tileY * 3ull + 1ull;
+            const uint32_t tileEntries = tileEntryBudget(context.width, context.height, segCap);
+            const uint64_t domPixels = uint64_t(kStrandDomResolution) * kStrandDomResolution;
+
             auto& segments = r.addBufferOutput("segments")
-                                 .buffer(kMaxSegments * sizeof(StrandSegment), sizeof(StrandSegment))
+                                 .buffer(uint64_t(segCap) * sizeof(StrandSegment), sizeof(StrandSegment))
                                  .shaderRead();
             segments.memoryLocation = MemoryLocation::HostUpload;
             auto& materials = r.addBufferOutput("materials")
@@ -86,6 +163,22 @@ public:
                         sizeof(StrandVisibilityRecord))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("tileMeta")
+                .buffer(tileMetaWords * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("tileSegments")
+                .buffer(uint64_t(tileEntries) * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("domDepth")
+                .buffer(domPixels * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("domOpacity")
+                .buffer(domPixels * 16ull, 16u)
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
             auto& counts =
                 r.addTextureOutput("counts", "retained, overflow, candidate count, history valid").storageWrite();
             counts.format = Format::RGBA32Uint;
@@ -97,6 +190,8 @@ public:
             for (const char* name : {"segments", "materials", "frame", "records"}) {
                 r.addBufferInput(name).storageRead();
             }
+            r.addBufferInput("domDepth").storageRead().setOptional();
+            r.addBufferInput("domOpacity").storageRead().setOptional();
             r.addTextureInput("counts").storageRead().format = Format::RGBA32Uint;
             r.addTextureInput("opaqueColor", "Scene-linear opaque background").sampledRead().setOptional();
             for (const char* name : {"color", "motion"}) {
@@ -117,7 +212,16 @@ public:
             return {runtimeEnumSetting("overflowPolicy", "Overflow Policy", "diagnostic",
                                        {{"Magenta + counts", "diagnostic"}, {"Nearest layers + counts", "nearest"}}),
                     runtimeBoolSetting("shadows", "Strand Shadows", true, true),
-                    runtimeFloatSetting("lightIntensity", "Light Intensity", 3, 0, 30)};
+                    runtimeEnumSetting("shadowMode", "Shadow Mode", "auto",
+                                       {{"Auto (DOM > 64 segs)", "auto"},
+                                        {"Deep Opacity Map (DOM)", "deepOpacityMap"},
+                                        {"Analytic Ray-Cylinder", "analytic"}}),
+                    runtimeFloatSetting("lightIntensity", "Key Light Intensity", 3.0f, 0.0f, 30.0f),
+                    runtimeFloatSetting("rimIntensity", "Rim Backlight Intensity", 0.0f, 0.0f, 20.0f),
+                    runtimeFloatSetting("multiScatter", "Dual-Scattering Multi-Scatter", 0.55f, 0.0f, 1.0f),
+                    runtimeFloatSetting("shadowDensity", "DOM Shadow Density", 1.25f, 0.1f, 6.0f),
+                    runtimeFloatSetting("rootAO", "Root-to-Tip AO", 0.0f, 0.0f, 0.9f),
+                    runtimeFloatSetting("strandVariation", "Per-Strand Variation", 0.0f, 0.0f, 1.0f)};
         }
         auto cap = runtimeIntSetting("capacity", "Layers per Pixel", 4, 1, 8, true);
         cap.rebuildGraph = true;
@@ -137,11 +241,7 @@ public:
                 return makeError(Error::InvalidArgument);
             }
             scene::StrandAsset asset;
-            auto path = std::filesystem::path(
-                properties().value("path", std::string(PROJECT_SOURCE_DIR "/Asset/Strands/NativeGroom.strands.json")));
-            if (path.is_relative()) {
-                path = std::filesystem::path(PROJECT_SOURCE_DIR) / path;
-            }
+            const auto path = resolveStrandPath(properties());
             if (!scene::loadStrandAsset(path, asset, log)) {
                 return makeError(Error::InvalidArgument);
             }
@@ -158,13 +258,20 @@ public:
                 }
                 SceneMaterialData p;
                 p.textureParams[2] = float(MaterialProgramId::RTXCRChiang);
-                p.rtxcrHairBaseColor[3] = 1;
+                p.rtxcrHairBaseColor[0] = semantic.rtxcrHairBaseColor.x;
+                p.rtxcrHairBaseColor[1] = semantic.rtxcrHairBaseColor.y;
+                p.rtxcrHairBaseColor[2] = semantic.rtxcrHairBaseColor.z;
+                p.rtxcrHairBaseColor[3] = 1.0f;
                 p.rtxcrHairParams0[0] = semantic.rtxcrHairLongitudinalRoughness;
                 p.rtxcrHairParams0[1] = semantic.rtxcrHairAzimuthalRoughness;
                 p.rtxcrHairParams0[2] = semantic.rtxcrHairIor;
                 p.rtxcrHairParams0[3] = semantic.rtxcrHairCuticleAngleDegrees;
                 p.rtxcrHairParams1[0] = semantic.rtxcrHairMelanin;
                 p.rtxcrHairParams1[1] = semantic.rtxcrHairMelaninRedness;
+                p.rtxcrHairParams1[2] = semantic.rtxcrHairDiffuseReflectionWeight;
+                p.rtxcrHairDiffuseTint[0] = semantic.rtxcrHairDiffuseReflectionTint.x;
+                p.rtxcrHairDiffuseTint[1] = semantic.rtxcrHairDiffuseReflectionTint.y;
+                p.rtxcrHairDiffuseTint[2] = semantic.rtxcrHairDiffuseReflectionTint.z;
                 payloads.push_back(p);
                 authored.push_back(semantic);
             }
@@ -173,16 +280,35 @@ public:
                 return makeError(Error::InvalidArgument);
             }
             std::vector<StrandSegment> segments;
+            segments.reserve(asset.segmentCount);
+            float3 boundsMin(std::numeric_limits<float>::max());
+            float3 boundsMax(std::numeric_limits<float>::lowest());
+            float maxRadius = 0.001f;
             for (const auto& strand : asset.strands) {
                 std::vector<float> lengths(strand.points.size(), 0);
-                for (size_t i = 1; i < strand.points.size(); ++i) {
-                    float distance = 0;
-                    for (size_t c = 0; c < 3; ++c) {
-                        const float d = strand.points[i].position[c] - strand.points[i - 1].position[c];
-                        distance += d * d;
+                for (size_t i = 0; i < strand.points.size(); ++i) {
+                    const auto& pt = strand.points[i];
+                    boundsMin.x = std::min(boundsMin.x, pt.position[0]);
+                    boundsMin.y = std::min(boundsMin.y, pt.position[1]);
+                    boundsMin.z = std::min(boundsMin.z, pt.position[2]);
+                    boundsMax.x = std::max(boundsMax.x, pt.position[0]);
+                    boundsMax.y = std::max(boundsMax.y, pt.position[1]);
+                    boundsMax.z = std::max(boundsMax.z, pt.position[2]);
+                    maxRadius = std::max(maxRadius, pt.radius);
+                    if (i > 0) {
+                        float distance = 0;
+                        for (size_t c = 0; c < 3; ++c) {
+                            const float d = pt.position[c] - strand.points[i - 1].position[c];
+                            distance += d * d;
+                        }
+                        lengths[i] = lengths[i - 1] + std::sqrt(distance);
                     }
-                    lengths[i] = lengths[i - 1] + std::sqrt(distance);
                 }
+                const float invTotalLen = lengths.back() > 1e-12f ? 1.0f / lengths.back() : 1.0f;
+                uint32_t hash = strand.id * 747796405u + 2891336453u;
+                hash = ((hash >> ((hash >> 28) + 4)) ^ hash) * 277803737u;
+                hash = (hash >> 22) ^ hash;
+                const float lodRank = float(hash & 0xffffffu) / float(0x1000000u) * 0.96875f;
                 for (uint32_t i = 0; i + 1 < strand.points.size(); ++i) {
                     StrandSegment s;
                     for (size_t c = 0; c < 3; ++c) {
@@ -194,13 +320,10 @@ public:
                     }
                     s.a[3] = strand.points[i].radius;
                     s.b[3] = strand.points[i + 1].radius;
-                    s.normalU[3] = lengths[i] / lengths.back();
-                    s.shape[0] = lengths[i + 1] / lengths.back();
+                    s.normalU[3] = lengths[i] * invTotalLen;
+                    s.shape[0] = lengths[i + 1] * invTotalLen;
                     s.shape[1] = strand.opacity;
-                    uint32_t hash = strand.id * 747796405u + 2891336453u;
-                    hash = ((hash >> ((hash >> 28) + 4)) ^ hash) * 277803737u;
-                    hash = (hash >> 22) ^ hash;
-                    s.shape[2] = float(hash & 0xffffffu) / float(0x1000000u) * 0.96875f;
+                    s.shape[2] = lodRank;
                     s.identity[0] = strand.id;
                     s.identity[1] = i;
                     s.identity[2] = strand.material;
@@ -210,7 +333,12 @@ public:
             if (segments.size() != segments_.size() ||
                 std::memcmp(segments.data(), segments_.data(), segments.size() * sizeof(StrandSegment)) != 0) {
                 history_->valid = false;
+                uploadedSegmentsBuffer_ = nullptr;
             }
+            uploadedMaterialsBuffer_ = nullptr;
+            boundsMin_ = boundsMin;
+            boundsMax_ = boundsMax;
+            maxRadius_ = maxRadius;
             segments_ = std::move(segments);
             generation_ = std::move(generation);
         }
@@ -222,14 +350,24 @@ public:
         if (!device_) {
             return makeError(Error::InvalidArgument);
         }
-        return ShaderRegistry::instance().getComputeKernel(
-            *device_,
-            {.moduleName = "Features/Strands/NativeStrands",
-             .entryPointName = lighting_ ? "strandLightingMain" : "strandVisibilityMain",
-             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-            {.parameters = parameterAbi<StrandParameters>(kStrandABI),
-             .debugName = lighting_ ? "StrandLighting" : "StrandVisibility"},
-            program_, log);
+        const auto compileKernel = [&](const char* entry, const char* debugName, ComputeKernel& out) -> Result<> {
+            return ShaderRegistry::instance().getComputeKernel(
+                *device_,
+                {.moduleName = "Features/Strands/NativeStrands",
+                 .entryPointName = entry,
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<StrandParameters>(kStrandABI), .debugName = debugName},
+                out, log);
+        };
+        if (lighting_) {
+            return compileKernel("strandLightingMain", "StrandLighting", program_);
+        }
+        if (auto r = compileKernel("strandClearMain", "StrandClear", clearProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixMain", "StrandBinPrefix", binPrefixProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinScatterMain", "StrandBinScatter", binScatterProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandTileSortMain", "StrandTileSort", tileSortProgram_); !r) { return r; }
+        return compileKernel("strandVisibilityMain", "StrandVisibility", program_);
     }
     Result<> execute(RenderGraphExecutionContext& context) override
     {
@@ -241,10 +379,39 @@ public:
         if (!segments.valid() || !materials.valid() || !frame.valid() || !records.valid()) {
             return makeError(Error::InvalidArgument);
         }
+
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(registry.error());
+        }
+        auto& commands = context.commandBuffer();
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+
+        StrandParameters p{};
+        p.segments = writer.bufferSpan<StrandSegment>(segments.buffer());
+        p.materials = writer.bufferSpan<SceneMaterialData>(materials.buffer());
+        p.frame = writer.bufferSpan<StrandFrame>(frame.buffer());
+        p.records = writer.bufferSpan<StrandVisibilityRecord>(records.buffer());
+        p.counts = writer.storageImageHandle(
+            (lighting_ ? context.inputTexture("counts") : context.outputTexture("counts")).view());
+
         if (!lighting_) {
             if (!generation_ || segments_.empty()) {
                 return makeError(Error::InvalidArgument);
             }
+            auto tileMeta = context.outputBuffer("tileMeta");
+            auto tileSegments = context.outputBuffer("tileSegments");
+            auto domDepth = context.outputBuffer("domDepth");
+            auto domOpacity = context.outputBuffer("domOpacity");
+            if (!tileMeta.valid() || !tileSegments.valid() || !domDepth.valid() || !domOpacity.valid()) {
+                return makeError(Error::InvalidArgument);
+            }
+
+            const uint32_t tileX = tileGridDim(context.width());
+            const uint32_t tileY = tileGridDim(context.height());
+            const uint32_t tileTotal = tileX * tileY;
+            const uint32_t maxTileEntries = uint32_t(tileSegments.desc().size / sizeof(uint32_t));
+
             StrandFrame f{};
             f.camera = strandCamera(context.properties(), context.width(), context.height());
             f.phase = strandNumber(context.properties(), "phase", 0, -10000, 10000);
@@ -261,12 +428,61 @@ public:
             f.amplitude = strandNumber(context.properties(), "amplitude", 0.15f, 0, 1);
             f.previousAmplitude = valid ? history_->amplitude : f.amplitude;
             f.historyValid = valid ? 1u : 0u;
+            f.tileGridX = tileX;
+            f.tileGridY = tileY;
+            f.maxTileEntries = maxTileEntries;
+            f.domResolution = kStrandDomResolution;
+            f.hasDom = 1u;
+
+            // Fit light-space orthographic Deep Opacity Map frustum tightly around Groom AABB
+            float keyDirRaw[3]{0.4f, 0.5f, 1.0f};
+            readFloat3(context.properties(), "lightDirection", {0.4f, 0.5f, 1.0f}, keyDirRaw);
+            const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
+            const float3 toLight = unit({keyDirRaw[0], keyDirRaw[1], keyDirRaw[2]}, {0.0f, 0.0f, 1.0f});
+            const float3 lightFwd = -toLight;
+            const float3 refUp = std::abs(lightFwd.y) < 0.95f ? float3{0.0f, 1.0f, 0.0f} : float3{1.0f, 0.0f, 0.0f};
+            const float3 lightRight = unit(cross(refUp, lightFwd), {1.0f, 0.0f, 0.0f});
+            const float3 lightUp = unit(cross(lightFwd, lightRight), {0.0f, 1.0f, 0.0f});
+
+            const float pad = f.amplitude + maxRadius_ * 4.0f + 0.04f;
+            const float3 bMin = boundsMin_ - float3(pad);
+            const float3 bMax = boundsMax_ + float3(pad);
+            const float3 center = (bMin + bMax) * 0.5f;
+            const float3 ext = (bMax - bMin) * 0.5f;
+            const float halfX = std::max(0.05f, std::abs(lightRight.x) * ext.x + std::abs(lightRight.y) * ext.y + std::abs(lightRight.z) * ext.z);
+            const float halfY = std::max(0.05f, std::abs(lightUp.x) * ext.x + std::abs(lightUp.y) * ext.y + std::abs(lightUp.z) * ext.z);
+            const float halfZ = std::max(0.05f, std::abs(lightFwd.x) * ext.x + std::abs(lightFwd.y) * ext.y + std::abs(lightFwd.z) * ext.z);
+            const float halfSquare = std::max(halfX, halfY);
+            store3(f.lightOriginSlab, center);
+            f.lightOriginSlab[3] = std::max((2.0f * halfZ) / 6.0f, 0.005f);
+            store3(f.lightRightHalfX, lightRight);
+            f.lightRightHalfX[3] = halfSquare;
+            store3(f.lightUpHalfY, lightUp);
+            f.lightUpHalfY[3] = halfSquare;
+            store3(f.lightFwdHalfZ, lightFwd);
+            f.lightFwdHalfZ[3] = halfZ;
+
             if (records.desc().size != uint64_t(f.width) * f.height * f.capacity * sizeof(StrandVisibilityRecord) ||
-                !upload(segments.buffer(), segments_.data(), segments_.size() * sizeof(StrandSegment)) ||
-                !upload(materials.buffer(), generation_->parameters().data(), generation_->parameters().size_bytes()) ||
-                !upload(frame.buffer(), &f, sizeof(f))) {
+                segments.desc().size < segments_.size() * sizeof(StrandSegment)) {
                 return makeError(Error::InvalidArgument);
             }
+            if (uploadedSegmentsBuffer_ != segments.buffer()) {
+                if (!upload(segments.buffer(), segments_.data(), segments_.size() * sizeof(StrandSegment))) {
+                    return makeError(Error::InvalidArgument);
+                }
+                uploadedSegmentsBuffer_ = segments.buffer();
+            }
+            if (uploadedMaterialsBuffer_ != materials.buffer()) {
+                if (!upload(materials.buffer(), generation_->parameters().data(),
+                            generation_->parameters().size_bytes())) {
+                    return makeError(Error::InvalidArgument);
+                }
+                uploadedMaterialsBuffer_ = materials.buffer();
+            }
+            if (!upload(frame.buffer(), &f, sizeof(f))) {
+                return makeError(Error::InvalidArgument);
+            }
+
             auto transaction = context.commandBuffer().addSubmissionTransaction(
                 std::make_shared<SubmissionTransaction>([] {}, [history = history_] { history->valid = false; }));
             if (!transaction) {
@@ -278,50 +494,79 @@ public:
             history_->width = f.width;
             history_->height = f.height;
             history_->valid = true;
-        }
-        auto registry = ResourceRegistry::forDevice(*device_);
-        if (!registry) {
-            return makeError(registry.error());
-        }
-        auto& commands = context.commandBuffer();
-        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
-        StrandParameters p{};
-        p.segments = writer.bufferSpan<StrandSegment>(segments.buffer());
-        p.materials = writer.bufferSpan<SceneMaterialData>(materials.buffer());
-        p.frame = writer.bufferSpan<StrandFrame>(frame.buffer());
-        p.records = writer.bufferSpan<StrandVisibilityRecord>(records.buffer());
-        p.counts = writer.storageImageHandle(
-            (lighting_ ? context.inputTexture("counts") : context.outputTexture("counts")).view());
-        if (lighting_) {
-            p.color = writer.storageImageHandle(context.outputTexture("color").view());
-            p.motion = writer.storageImageHandle(context.outputTexture("motion").view());
-            p.identity = writer.storageImageHandle(context.outputTexture("identity").view());
-            auto opaque = context.inputTexture("opaqueColor");
-            if (opaque.valid()) {
-                p.opaqueColor = writer.sampledImageHandle(opaque.view());
-                p.hasOpaqueColor = 1;
-            }
-            p.overflowPolicy =
-                context.properties().value("overflowPolicy", std::string("diagnostic")) == "nearest" ? 1u : 0u;
-            p.shadows = context.properties().value("shadows", true) ? 1u : 0u;
-            p.light[0] = 0.4f;
-            p.light[1] = 0.5f;
-            p.light[2] = 1;
-            p.light[3] = strandNumber(context.properties(), "lightIntensity", 3, 0, 30);
-            p.background[0] = p.background[1] = p.background[2] = 0.025f;
-        }
-        else {
+
+            p.tileMeta = writer.bufferSpan<uint32_t>(tileMeta.buffer());
+            p.tileSegments = writer.bufferSpan<uint32_t>(tileSegments.buffer());
+            p.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
+            p.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
             auto depth = context.inputTexture("opaqueDepth");
             if (depth.valid()) {
                 p.opaqueDepth = writer.sampledImageHandle(depth.view());
-                p.hasOpaqueDepth = 1;
+                p.hasOpaqueDepth = 1u;
             }
+
+            auto encoded = writer.encode(p, kStrandABI);
+            if (!encoded) {
+                return makeError(encoded.error());
+            }
+
+            const uint32_t clearCount = std::max(tileTotal * 3u + 1u, kStrandDomResolution * kStrandDomResolution);
+            const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
+            if (auto r = clearProgram_.dispatch(commands, *encoded, (clearCount + 255u) / 256u, 1u); !r) { return r; }
+            if (auto r = computeBarrier(commands); !r) { return r; }
+            if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
+            if (auto r = computeBarrier(commands); !r) { return r; }
+            if (auto r = binPrefixProgram_.dispatch(commands, *encoded, 1u, 1u); !r) { return r; }
+            if (auto r = computeBarrier(commands); !r) { return r; }
+            if (auto r = binScatterProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
+            if (auto r = computeBarrier(commands); !r) { return r; }
+            if (auto r = tileSortProgram_.dispatch(commands, *encoded, tileTotal, 1u); !r) { return r; }
+            if (auto r = computeBarrier(commands); !r) { return r; }
+            return program_.dispatch(commands, *encoded, (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);
         }
+
+        // StrandLightingPass
+        p.color = writer.storageImageHandle(context.outputTexture("color").view());
+        p.motion = writer.storageImageHandle(context.outputTexture("motion").view());
+        p.identity = writer.storageImageHandle(context.outputTexture("identity").view());
+        auto domDepth = context.inputBuffer("domDepth");
+        auto domOpacity = context.inputBuffer("domOpacity");
+        if (domDepth.valid() && domOpacity.valid()) {
+            p.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
+            p.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+            p.hasDomInputs = 1u;
+        }
+        auto opaque = context.inputTexture("opaqueColor");
+        if (opaque.valid()) {
+            p.opaqueColor = writer.sampledImageHandle(opaque.view());
+            p.hasOpaqueColor = 1u;
+        }
+        p.overflowPolicy =
+            context.properties().value("overflowPolicy", std::string("diagnostic")) == "nearest" ? 1u : 0u;
+        p.shadows = context.properties().value("shadows", true) ? 1u : 0u;
+        const std::string shadowModeStr = context.properties().value("shadowMode", std::string("auto"));
+        p.shadowMode = shadowModeStr == "deepOpacityMap" ? 1u : (shadowModeStr == "analytic" ? 2u : 0u);
+
+        readFloat3(context.properties(), "lightDirection", {0.4f, 0.5f, 1.0f}, p.light);
+        p.light[3] = strandNumber(context.properties(), "lightIntensity", 3.0f, 0.0f, 30.0f);
+        readFloat3(context.properties(), "rimDirection", {-0.55f, 0.45f, -0.70f}, p.rimLight);
+        p.rimLight[3] = strandNumber(context.properties(), "rimIntensity", 0.0f, 0.0f, 20.0f);
+        readFloat3(context.properties(), "background", {0.025f, 0.025f, 0.025f}, p.background);
+
+        p.groomShading[0] = strandNumber(context.properties(), "multiScatter", 0.55f, 0.0f, 1.0f);
+        p.groomShading[1] = strandNumber(context.properties(), "rootAO", 0.0f, 0.0f, 0.9f);
+        p.groomShading[2] = strandNumber(context.properties(), "strandVariation", 0.0f, 0.0f, 1.0f);
+        p.groomShading[3] = strandNumber(context.properties(), "shadowDensity", 1.25f, 0.1f, 6.0f);
+
+        readFloat3(context.properties(), "ambientTop", {1.0f, 1.0f, 1.0f}, p.ambientTop);
+        p.ambientTop[3] = strandNumber(context.properties(), "ambientIntensity", 0.30f, 0.0f, 5.0f);
+        readFloat3(context.properties(), "ambientBottom", {0.0f, 0.0f, 0.0f}, p.ambientBottom);
+
         auto encoded = writer.encode(p, kStrandABI);
         if (!encoded) {
             return makeError(encoded.error());
         }
-        return program_.dispatch(commands, *encoded, (context.width() + 7) / 8, (context.height() + 7) / 8);
+        return program_.dispatch(commands, *encoded, (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);
     }
 
 private:
@@ -335,8 +580,18 @@ private:
     bool lighting_;
     std::shared_ptr<History> history_ = std::make_shared<History>();
     Device* device_ = nullptr;
+    ComputeKernel clearProgram_;
+    ComputeKernel binCountProgram_;
+    ComputeKernel binPrefixProgram_;
+    ComputeKernel binScatterProgram_;
+    ComputeKernel tileSortProgram_;
     ComputeKernel program_;
     std::vector<StrandSegment> segments_;
+    float3 boundsMin_{0.0f, 0.0f, 0.0f};
+    float3 boundsMax_{0.0f, 0.0f, 0.0f};
+    float maxRadius_ = 0.001f;
+    Buffer* uploadedSegmentsBuffer_ = nullptr;
+    Buffer* uploadedMaterialsBuffer_ = nullptr;
     std::shared_ptr<const MaterialGeneration> generation_;
 };
 } // namespace
