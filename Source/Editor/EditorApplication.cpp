@@ -9171,10 +9171,6 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
 
     samplePipelineCache_.reset();
-    if (prewarmSamplePipelines_ && !sample.desc.id.empty()) {
-        samplePipelineCache_ = render::SamplePipelineCache::open(*device_, sample.desc.id,
-            sample.graph, sample.desc.scenePath);
-    }
     renderGraph_ = std::move(sample.graph);
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
@@ -9190,8 +9186,17 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     activePreviewOutput_ = sample.desc.previewOutput;
     copyToBuffer(activePreviewOutput_, previewOutputBuffer_, sizeof(previewOutputBuffer_));
     renderGraphStatus_ = "Loaded Sample: " + sample.desc.name;
+    // Schedule async CPU scene loading before sample PSO warmup so disk/glTF
+    // parsing overlaps with shader/PSO warmup instead of waiting behind it.
     if (sample.desc.loadSceneInEditor) {
         loadScene(true);
+    }
+    if (prewarmSamplePipelines_ && !sample.desc.id.empty()) {
+        const auto& cacheGraph = lookDevComparisonGraph_ ? *lookDevComparisonGraph_ : renderGraph_;
+        samplePipelineCache_ = render::SamplePipelineCache::open(*device_, sample.desc.id,
+            cacheGraph, sample.desc.scenePath);
+    }
+    if (sample.desc.loadSceneInEditor) {
         return;
     }
 
@@ -9610,7 +9615,10 @@ void EditorApplication::pollSceneLoad()
     if (pendingSceneResourcePreparation_) {
         bool resourcesComplete = false;
         std::string log;
-        const render::Result<> result = graphExecutor_->pumpSceneResourcePreparation(*readySceneLoad_, 2.0, pendingSceneResourceProgress_, log).transform([&](auto value) { resourcesComplete = std::move(value); });
+        // During initial startup (before any scene is live), spend a larger slice
+        // per frame on GPU texture upload preparation instead of throttling to 2 ms/frame.
+        const double pumpBudgetMs = scene_.valid() ? 2.0 : 50.0;
+        const render::Result<> result = graphExecutor_->pumpSceneResourcePreparation(*readySceneLoad_, pumpBudgetMs, pendingSceneResourceProgress_, log).transform([&](auto value) { resourcesComplete = std::move(value); });
         if (!result) {
             pendingSceneResourcePreparation_ = false;
             graphExecutor_->cancelSceneResourcePreparation();

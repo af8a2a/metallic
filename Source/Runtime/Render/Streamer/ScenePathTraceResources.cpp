@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <bit>
 #include <chrono>
@@ -453,6 +455,25 @@ std::vector<uint8_t> buildNextRgba8Mip(
     const uint32_t targetHeight = std::max(sourceHeight / 2u, 1u);
     std::vector<uint8_t> target(static_cast<size_t>(rgba8ByteSize(targetWidth, targetHeight)));
 
+    if (sourceWidth >= 2u && sourceHeight >= 2u && (sourceWidth & 1u) == 0u && (sourceHeight & 1u) == 0u) {
+        const size_t sourceRowStride = static_cast<size_t>(sourceWidth) * 4u;
+        for (uint32_t y = 0; y < targetHeight; ++y) {
+            const uint8_t* row0 = sourcePixels + static_cast<size_t>(y * 2u) * sourceRowStride;
+            const uint8_t* row1 = row0 + sourceRowStride;
+            uint8_t* dst = target.data() + static_cast<size_t>(y) * targetWidth * 4u;
+            for (uint32_t x = 0; x < targetWidth; ++x) {
+                const uint8_t* p0 = row0 + static_cast<size_t>(x) * 8u;
+                const uint8_t* p1 = row1 + static_cast<size_t>(x) * 8u;
+                uint8_t* out = dst + static_cast<size_t>(x) * 4u;
+                out[0] = static_cast<uint8_t>((uint32_t(p0[0]) + p0[4] + p1[0] + p1[4] + 2u) >> 2u);
+                out[1] = static_cast<uint8_t>((uint32_t(p0[1]) + p0[5] + p1[1] + p1[5] + 2u) >> 2u);
+                out[2] = static_cast<uint8_t>((uint32_t(p0[2]) + p0[6] + p1[2] + p1[6] + 2u) >> 2u);
+                out[3] = static_cast<uint8_t>((uint32_t(p0[3]) + p0[7] + p1[3] + p1[7] + 2u) >> 2u);
+            }
+        }
+        return target;
+    }
+
     for (uint32_t y = 0; y < targetHeight; ++y) {
         for (uint32_t x = 0; x < targetWidth; ++x) {
             uint32_t sums[4] = {};
@@ -598,6 +619,156 @@ bool decodeSceneTexture(
     stbi_image_free(pixels);
     return true;
 }
+
+class CpuMaterialTexturePrefetch {
+public:
+    struct Request {
+        std::string label;
+        std::filesystem::path filePath;
+        const std::vector<uint8_t>* encodedData = nullptr;
+    };
+    struct ResultItem {
+        bool ready = false;
+        bool ok = false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::string label;
+        std::vector<scene::RenderImage::Mip> mips;
+        std::string warning;
+    };
+
+    CpuMaterialTexturePrefetch(std::vector<Request> requests, uint32_t requestedWorkers)
+        : requests_(std::move(requests)),
+          results_(requests_.size()),
+          maxInFlight_(std::max<size_t>(1u, std::min<size_t>(requests_.size(), std::clamp<size_t>(requestedWorkers, 1u, 8u) * 2u)))
+    {
+        if (requests_.empty()) { return; }
+        const size_t workerCount = std::min<size_t>(requests_.size(), std::clamp<size_t>(requestedWorkers, 1u, 8u));
+        workers_.reserve(workerCount);
+        for (size_t i = 0; i < workerCount; ++i) {
+            workers_.emplace_back([this] { workerLoop(); });
+        }
+    }
+
+    ~CpuMaterialTexturePrefetch()
+    {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        workers_.clear();
+    }
+
+    const ResultItem* front()
+    {
+        std::lock_guard lock(mutex_);
+        if (head_ >= results_.size() || !results_[head_].ready) { return nullptr; }
+        return &results_[head_];
+    }
+
+    void wait()
+    {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return head_ >= results_.size() || results_[head_].ready || stop_; });
+    }
+
+    void waitFor(std::chrono::duration<double, std::milli> timeout)
+    {
+        std::unique_lock lock(mutex_);
+        cv_.wait_for(lock, timeout, [&] { return head_ >= results_.size() || results_[head_].ready || stop_; });
+    }
+
+    void pop()
+    {
+        {
+            std::lock_guard lock(mutex_);
+            if (head_ < results_.size()) {
+                results_[head_].mips.clear();
+                results_[head_].mips.shrink_to_fit();
+                ++head_;
+            }
+        }
+        cv_.notify_all();
+    }
+
+private:
+    void workerLoop()
+    {
+        for (;;) {
+            size_t slot = 0;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [&] {
+                    return stop_ || nextDispatch_ >= requests_.size() || (nextDispatch_ - head_) < maxInFlight_;
+                });
+                if (stop_ || nextDispatch_ >= requests_.size()) { return; }
+                slot = nextDispatch_++;
+            }
+
+            const auto& req = requests_[slot];
+            ResultItem item;
+            item.label = req.label;
+            int width = 0, height = 0, channelCount = 0;
+            stbi_uc* pixels = nullptr;
+            if (req.encodedData && !req.encodedData->empty()) {
+                if (req.encodedData->size() <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+                    pixels = stbi_load_from_memory(req.encodedData->data(),
+                        static_cast<int>(req.encodedData->size()), &width, &height, &channelCount, 4);
+                } else {
+                    item.warning = "embedded glTF image is too large to decode";
+                }
+            } else if (!req.filePath.empty()) {
+                pixels = stbi_load(req.filePath.string().c_str(), &width, &height, &channelCount, 4);
+            }
+
+            if (pixels && width > 0 && height > 0) {
+                const uint64_t byteSize = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ull;
+                if (byteSize <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                    auto chain = buildMaterialMipChain(pixels, static_cast<uint32_t>(width), static_cast<uint32_t>(height), req.label);
+                    item.mips.reserve(chain.size());
+                    for (auto& mip : chain) {
+                        item.mips.push_back(scene::RenderImage::Mip{
+                            .width = mip.width,
+                            .height = mip.height,
+                            .pixels = std::move(mip.pixels),
+                        });
+                    }
+                    item.width = static_cast<uint32_t>(width);
+                    item.height = static_cast<uint32_t>(height);
+                    item.ok = true;
+                } else {
+                    item.warning = "decoded material texture is too large";
+                }
+            } else if (item.warning.empty()) {
+                item.warning = "failed to decode material texture";
+                if (!req.label.empty()) {
+                    item.warning += " '";
+                    item.warning += req.label;
+                    item.warning += "'";
+                }
+            }
+            if (pixels) { stbi_image_free(pixels); }
+            item.ready = true;
+
+            {
+                std::lock_guard lock(mutex_);
+                results_[slot] = std::move(item);
+            }
+            cv_.notify_all();
+        }
+    }
+
+    std::vector<Request> requests_;
+    std::vector<ResultItem> results_;
+    size_t maxInFlight_ = 1;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t head_ = 0;
+    size_t nextDispatch_ = 0;
+    bool stop_ = false;
+    std::vector<std::jthread> workers_;
+};
 
 Result<> createMaterialTexture(
     Device& device,
@@ -2269,11 +2440,17 @@ struct ScenePathTraceResources::Impl {
                 result = submitTextureUploads(device,*graphicsQueue,log); continue;
             }
             result = buildMaterialTextureStep(device,loadedScene,complete,log);
-            if (result && textureDecodePending) { ktxPrefetch->wait(); }
+            if (result && textureDecodePending) {
+                if (decodeWaitCpu && cpuTexturePrefetch) { cpuTexturePrefetch->wait(); }
+                else if (ktxPrefetch) { ktxPrefetch->wait(); }
+            }
             if (result && uploadBatchLimitReached()) { result = submitTextureUploads(device,*graphicsQueue,log); }
         }
         outTextureIndexMap = textureIndexMap;
-        if (!result) { ktxPrefetch.reset(); }
+        if (!result) {
+            ktxPrefetch.reset();
+            cpuTexturePrefetch.reset();
+        }
         return result;
     }
 
@@ -2302,17 +2479,44 @@ struct ScenePathTraceResources::Impl {
 
         std::vector<Ktx2PrefetchRequest> requests;
         prefetchedImages.assign(ktxImages.size(), false);
+        std::vector<CpuMaterialTexturePrefetch::Request> cpuRequests;
+        prefetchedCpuImages.assign(loadedScene.images().size(), false);
         // Admission follows logical texture order, so a later ready result can
         // never hold all credits ahead of an unscheduled earlier texture.
         for (size_t t = 0; t < loadedScene.textures().size(); ++t) {
             if (!asyncReferencedTextures[t]) { continue; }
             const auto image = loadedScene.textures()[t].imageIndex;
-            if (image < 0 || size_t(image) >= ktxImages.size() || !ktxImages[image] || prefetchedImages[image]) { continue; }
-            if (Ktx2TexturePrefetch::requiredBytes(*ktxImages[image], ktxFirstMips[image]) > kTexturePrefetchBytes) { continue; }
-            prefetchedImages[image] = true;
-            requests.push_back({*ktxImages[image], ktxFirstMips[image]});
+            if (image < 0 || size_t(image) >= loadedScene.images().size()) { continue; }
+            if (size_t(image) < ktxImages.size() && ktxImages[image]) {
+                if (prefetchedImages[image]) { continue; }
+                if (Ktx2TexturePrefetch::requiredBytes(*ktxImages[image], ktxFirstMips[image]) > kTexturePrefetchBytes) { continue; }
+                prefetchedImages[image] = true;
+                requests.push_back({*ktxImages[image], ktxFirstMips[image]});
+            } else if (!prefetchedCpuImages[image]) {
+                const auto& img = loadedScene.images()[size_t(image)];
+                if (!img.decodedMips.empty() || img.decodeAttempted) { continue; }
+                const bool hasEncoded = !img.encodedData.empty();
+                const bool hasFileUri = !img.uri.empty() && img.uri.rfind("data:", 0) != 0;
+                if (!hasEncoded && !hasFileUri) { continue; }
+                CpuMaterialTexturePrefetch::Request req;
+                req.label = loadedScene.textures()[t].name.empty() ? img.name : loadedScene.textures()[t].name;
+                if (hasEncoded) {
+                    req.encodedData = &img.encodedData;
+                } else {
+                    req.filePath = img.uri;
+                    if (req.filePath.is_relative()) {
+                        req.filePath = loadedScene.filename().parent_path() / req.filePath;
+                    }
+                }
+                prefetchedCpuImages[image] = true;
+                cpuRequests.push_back(std::move(req));
+            }
         }
         ktxPrefetch = std::make_unique<Ktx2TexturePrefetch>(std::move(requests), textureLoadWorkers, kTexturePrefetchBytes);
+        const uint32_t cpuDecodeWorkers = std::clamp<uint32_t>(std::max<uint32_t>(textureLoadWorkers, std::thread::hardware_concurrency()), 1u, 8u);
+        cpuTexturePrefetch = cpuRequests.empty()
+            ? nullptr
+            : std::make_unique<CpuMaterialTexturePrefetch>(std::move(cpuRequests), cpuDecodeWorkers);
 
         const uint8_t fallbackPixels[4] = {255, 255, 255, 255};
         ScenePathTraceMaterialTexture fallbackTexture;
@@ -2344,6 +2548,7 @@ struct ScenePathTraceResources::Impl {
     {
         complete = false;
         textureDecodePending = false;
+        decodeWaitCpu = false;
         if (asyncTextureCursor < loadedScene.textures().size()) {
             const uint32_t textureIndex = static_cast<uint32_t>(asyncTextureCursor++);
             const scene::RenderTexture& logicalTexture = loadedScene.textures()[textureIndex];
@@ -2419,17 +2624,44 @@ struct ScenePathTraceResources::Impl {
                 std::sort(slowest.begin(), slowest.end(), [](const auto& a, const auto& b) { return a.totalMs > b.totalMs; });
                 if (slowest.size() > 5) { slowest.resize(5); }
             } else {
-                DecodedMaterialTexture decodedTexture;
-                if (!decodeSceneTexture(loadedScene,textureIndex,decodedTexture,log) ||
-                    (decodedTexture.pixels.empty() && decodedTexture.preparedMips == nullptr)) { return {}; }
-                result = createMaterialTexture(device,stagingArena,decodedTexture.pixels.data(),
-                    decodedTexture.width,decodedTexture.height,decodedTexture.label,materialTexture,log,decodedTexture.preparedMips);
+                if (imageIndex < prefetchedCpuImages.size() && prefetchedCpuImages[imageIndex] && cpuTexturePrefetch) {
+                    const auto* prefetchedCpu = cpuTexturePrefetch->front();
+                    if (!prefetchedCpu) {
+                        --asyncTextureCursor;
+                        textureDecodePending = true;
+                        decodeWaitCpu = true;
+                        if (!decodeWaitBegin) { decodeWaitBegin = SceneResourceLogClock::now(); }
+                        return {};
+                    }
+                    if (decodeWaitBegin) {
+                        uploadStats.decodeWaitMs += sceneResourceElapsedMilliseconds(*decodeWaitBegin);
+                        decodeWaitBegin.reset();
+                    }
+                    if (!prefetchedCpu->warning.empty()) {
+                        appendScenePathTraceWarning(log, prefetchedCpu->warning);
+                    }
+                    if (!prefetchedCpu->ok || prefetchedCpu->mips.empty()) {
+                        cpuTexturePrefetch->pop();
+                        return {};
+                    }
+                    result = createMaterialTexture(device, stagingArena, nullptr,
+                        prefetchedCpu->width, prefetchedCpu->height, prefetchedCpu->label,
+                        materialTexture, log, &prefetchedCpu->mips);
+                    cpuTexturePrefetch->pop();
+                } else {
+                    DecodedMaterialTexture decodedTexture;
+                    if (!decodeSceneTexture(loadedScene,textureIndex,decodedTexture,log) ||
+                        (decodedTexture.pixels.empty() && decodedTexture.preparedMips == nullptr)) { return {}; }
+                    result = createMaterialTexture(device,stagingArena,decodedTexture.pixels.data(),
+                        decodedTexture.width,decodedTexture.height,decodedTexture.label,materialTexture,log,decodedTexture.preparedMips);
+                }
             }
-            if (!result) { ktxPrefetch.reset(); return result; }
+            if (!result) { ktxPrefetch.reset(); cpuTexturePrefetch.reset(); return result; }
             if (materialTexture.texture->allocationSize() > textureBudgetBytes -
                 std::min(textureStats.residentAllocationBytes,textureBudgetBytes)) {
                 log = "Material texture allocation exceeds budget";
                 ktxPrefetch.reset();
+                cpuTexturePrefetch.reset();
                 return makeError(Error::OutOfMemory);
             }
             trackTexture(materialTexture);
@@ -2460,6 +2692,7 @@ struct ScenePathTraceResources::Impl {
         }
         materialTextureCount = static_cast<uint32_t>(materialTextures.size());
         ktxPrefetch.reset();
+        cpuTexturePrefetch.reset();
         initializeTextureStreaming();
         complete = true;
         return {};
@@ -2590,8 +2823,11 @@ struct ScenePathTraceResources::Impl {
     void clear()
     {
         ktxPrefetch.reset();
+        cpuTexturePrefetch.reset();
         prefetchedImages.clear();
+        prefetchedCpuImages.clear();
         textureDecodePending = false;
+        decodeWaitCpu = false;
         decodeWaitBegin.reset();
         resetGpuBuffers();
         ktxImages.clear();
@@ -2696,8 +2932,11 @@ struct ScenePathTraceResources::Impl {
     static constexpr uint64_t kTexturePrefetchBytes = 64ull * 1024 * 1024;
     uint32_t textureLoadWorkers = 4;
     std::unique_ptr<Ktx2TexturePrefetch> ktxPrefetch;
+    std::unique_ptr<CpuMaterialTexturePrefetch> cpuTexturePrefetch;
     std::vector<bool> prefetchedImages;
+    std::vector<bool> prefetchedCpuImages;
     bool textureDecodePending = false;
+    bool decodeWaitCpu = false;
     std::optional<SceneResourceLogClock::time_point> decodeWaitBegin;
     std::vector<uint8_t> decodedKtxScratch;
     SceneResourceLogClock::time_point textureLoadBegin{}, lastUploadProgress{};
@@ -2874,7 +3113,16 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                 return result.transform([&] { return std::move(complete); });
             }
             progress.phase = scene::SceneLoadPhase::GPUUpload;
-            if (impl_->textureDecodePending) { return complete; }
+            if (impl_->textureDecodePending) {
+                if (budget >= 10.0 && impl_->decodeWaitCpu && impl_->cpuTexturePrefetch) {
+                    const double remaining = budget - sceneResourceElapsedMilliseconds(begin);
+                    if (remaining > 1.0) {
+                        impl_->cpuTexturePrefetch->waitFor(std::chrono::duration<double, std::milli>(remaining));
+                        continue;
+                    }
+                }
+                return complete;
+            }
             progress.completedUnits = impl_->asyncTextureCursor;
             progress.totalUnits = impl_->asyncScene->textures().size();
             progress.fraction = 0.65f + 0.10f * static_cast<float>(impl_->asyncTextureCursor) /
@@ -2974,6 +3222,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                 log);
             if (!result) {
                 impl_->ktxPrefetch.reset();
+                impl_->cpuTexturePrefetch.reset();
                 impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
                 return result.transform([&] { return std::move(complete); });
             }
@@ -2997,11 +3246,21 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
             impl_->finalWaitBegin = SceneResourceLogClock::now();
             progress.phase = scene::SceneLoadPhase::AccelerationStructures;
             progress.fraction = 0.94f;
+            if (budget >= 10.0) { continue; }
             return complete;
         case Impl::AsyncPrepareStage::WaitForGPU:
             progress.phase = scene::SceneLoadPhase::AccelerationStructures;
             progress.fraction = 0.97f;
-            if (!impl_->textureUploadsReady()) { return complete; }
+            if (!impl_->textureUploadsReady()) {
+                if (budget >= 10.0) {
+                    const double remaining = budget - sceneResourceElapsedMilliseconds(begin);
+                    if (remaining > 1.0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        continue;
+                    }
+                }
+                return complete;
+            }
             impl_->retireCompletedTextureUploads();
             // All copy/acquire work has completed; keep no large idle staging
             // pages attached to the prepared scene during normal rendering.

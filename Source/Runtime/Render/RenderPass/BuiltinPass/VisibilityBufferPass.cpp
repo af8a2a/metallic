@@ -21,9 +21,11 @@
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <map>
@@ -1400,84 +1402,139 @@ private:
 
     Result<> createPipelines(Device& device, std::string& log)
     {
-        struct ShaderRequest {
+        struct ShaderJob {
             const char* moduleName = kMeshletStreamShaderModuleName;
             const char* entryPoint = nullptr;
             bool meshShadingShader = false;
             std::unique_ptr<ShaderModule>* shader = nullptr;
-        };
-        const std::array<ShaderRequest, 6> requests{
-            ShaderRequest{kGPUDrivenCullingShaderModuleName, kGPUDrivenPreviewResetEntryPoint, false, &resetShader_},
-            ShaderRequest{kGPUDrivenCullingShaderModuleName, kGPUDrivenPreviewInstanceCullEntryPoint, false, &instanceCullShader_},
-            ShaderRequest{kGPUDrivenCullingShaderModuleName, kGPUDrivenPreviewHZBEntryPoint, false, &hzbShader_},
-            ShaderRequest{kHZBSPDModule, kHZBSPDEntryPoint, false, &hzbSpdShader_},
-            ShaderRequest{kVisibilityBufferCompositeShaderModuleName, kVisibilityBufferCompositeVertexEntryPoint, false, &compositeVertexShader_},
-            ShaderRequest{kVisibilityBufferCompositeShaderModuleName, kVisibilityBufferCompositeFragmentEntryPoint, false, &compositeFragmentShader_},
+            const SlangMacroDefine* macroDefine = nullptr;
+            bool logStage = true;
+            Result<> result;
+            std::string diagnostics;
+            std::string debugName;
+            std::unique_ptr<ShaderModule> compiledModule;
+            double elapsedMs = 0.0;
         };
         const SlangMacroDefine amplificationDefine{
             "GPU_DRIVEN_AMPLIFICATION_WAVE_OPS",
             amplificationWaveOps_ ? "1" : "0",
         };
         const SlangMacroDefine spdLdsDefine{kHZBSPDWaveOpsDefine, "0"};
-        for (const ShaderRequest& request : requests) {
-            std::array<SlangMacroDefine, 1> macroDefines;
-            uint32_t macroDefineCount = 0;
-            if (request.shader == &hzbSpdShader_) {
-                macroDefines[macroDefineCount++] = spdLdsDefine;
-            }
-            const auto shaderCompileBegin = GPUDrivenCompileClock::now();
-            Result<> result = createShader(
-                device,
-                request.moduleName,
-                request.entryPoint,
-                request.meshShadingShader,
-                *request.shader,
-                log,
-                macroDefines.data(),
-                macroDefineCount);
-            if (!result) {
-                return result;
-            }
-            logGPUDrivenCompileStage(
-                std::string("Slang ") + request.entryPoint,
-                shaderCompileBegin);
-        }
+        const SlangMacroDefine spdWaveDefine{kHZBSPDWaveOpsDefine, "1"};
+
+        std::vector<ShaderJob> shaderJobs;
+        shaderJobs.reserve(12);
+        shaderJobs.push_back({kGPUDrivenCullingShaderModuleName, kGPUDrivenPreviewResetEntryPoint, false, &resetShader_});
+        shaderJobs.push_back({kGPUDrivenCullingShaderModuleName, kGPUDrivenPreviewInstanceCullEntryPoint, false, &instanceCullShader_});
+        shaderJobs.push_back({kGPUDrivenCullingShaderModuleName, kGPUDrivenPreviewHZBEntryPoint, false, &hzbShader_});
+        shaderJobs.push_back({kHZBSPDModule, kHZBSPDEntryPoint, false, &hzbSpdShader_, &spdLdsDefine});
+        shaderJobs.push_back({kVisibilityBufferCompositeShaderModuleName, kVisibilityBufferCompositeVertexEntryPoint, false, &compositeVertexShader_});
+        shaderJobs.push_back({kVisibilityBufferCompositeShaderModuleName, kVisibilityBufferCompositeFragmentEntryPoint, false, &compositeFragmentShader_});
         if (streamEnabled_) {
             if (tessellationEnabled()) {
-                Result<> taskResult = createShader(device, kMeshletStreamShaderModuleName, "streamTessellationTask", true, streamTaskShader_, log, &amplificationDefine, 1u);
-                if (!taskResult) { return taskResult; }
-            } else { streamTaskShader_.reset(); }
-            const std::array<ShaderRequest, 4> streamRequests{
-                ShaderRequest{kMeshletStreamShaderModuleName, tessellationEnabled() ? "streamTessellationMesh" : kMeshletStreamMeshEntryPoint, true, &streamMeshShader_},
-                ShaderRequest{kMeshletStreamShaderModuleName, tessellationEnabled() ? "streamTessellationFragment" : kMeshletStreamFragmentEntryPoint, false, &streamFragmentShader_},
-                ShaderRequest{kMeshletStreamShaderModuleName, kMeshletStreamCullResetEntryPoint, false, &streamCullResetShader_},
-                ShaderRequest{kMeshletStreamShaderModuleName, kMeshletStreamInstanceCullEntryPoint, false, &streamInstanceCullShader_},
-            };
-            for (const ShaderRequest& request : streamRequests) {
-                const auto shaderCompileBegin = GPUDrivenCompileClock::now();
-                Result<> streamResult = createShader(
-                    device,
-                    request.moduleName,
-                    request.entryPoint,
-                    request.meshShadingShader,
-                    *request.shader,
-                    log);
-                if (!streamResult) {
-                    return streamResult;
-                }
-                logGPUDrivenCompileStage(
-                    std::string("Slang ") + request.entryPoint,
-                    shaderCompileBegin);
+                shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamTessellationTask", true, &streamTaskShader_, &amplificationDefine, false});
+            } else {
+                streamTaskShader_.reset();
             }
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, tessellationEnabled() ? "streamTessellationMesh" : kMeshletStreamMeshEntryPoint, true, &streamMeshShader_});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, tessellationEnabled() ? "streamTessellationFragment" : kMeshletStreamFragmentEntryPoint, false, &streamFragmentShader_});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamCullResetEntryPoint, false, &streamCullResetShader_});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamInstanceCullEntryPoint, false, &streamInstanceCullShader_});
         }
-
         hzbSpdWaveShader_.reset();
         hzbSpdWavePipeline_.reset();
         if (supportsHzbSpdWaveOps(device.capabilities())) {
-            const SlangMacroDefine waveDefine{kHZBSPDWaveOpsDefine, "1"};
-            const Result<> result = createShader(device, kHZBSPDModule, kHZBSPDEntryPoint,
-                false, hzbSpdWaveShader_, log, &waveDefine, 1u);
-            if (!result) { return result; }
+            shaderJobs.push_back({kHZBSPDModule, kHZBSPDEntryPoint, false, &hzbSpdWaveShader_, &spdWaveDefine, false});
+        }
+
+        auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
+        const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
+        const auto runShaderJob = [&](ShaderJob& job) {
+            ScopedPreparedHotReloadShaders preparedScope(inheritedPreparedShaders);
+            ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
+            const auto shaderCompileBegin = GPUDrivenCompileClock::now();
+            ShaderCompileResult compileResult;
+            const char* capabilities[] = {
+                "spvMeshShadingEXT",
+                "spvGroupNonUniformBallot",
+            };
+            std::vector<SlangMacroDefine> defines;
+            if (job.macroDefine) { defines.push_back(*job.macroDefine); }
+            std::vector<const char*> searchPaths;
+            if (coverageShaderOptions_.customCoverage && std::string_view(job.moduleName) == kMeshletStreamShaderModuleName) {
+                defines.push_back({"METALLIC_CUSTOM_COVERAGE", "1"});
+                searchPaths.push_back(coverageShaderOptions_.coverageInclude.c_str());
+            }
+            job.result = ShaderRegistry::instance().getShader(SlangShaderDesc{
+                .moduleName = job.moduleName,
+                .entryPointName = job.entryPoint,
+                .searchPath = kTriangleShaderSearchPath,
+                .additionalSearchPaths = searchPaths,
+                .capabilities = {job.meshShadingShader ? capabilities : nullptr, job.meshShadingShader
+                        ? static_cast<uint32_t>(std::size(capabilities))
+                        : 0u},
+                .macroDefines = defines,
+            }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+            if (!job.result) {
+                job.diagnostics += "compileSlangShaderToSpirv(";
+                job.diagnostics += job.moduleName;
+                job.diagnostics += ".";
+                job.diagnostics += job.entryPoint;
+                job.diagnostics += ") returned ";
+                job.diagnostics += resultToString(job.result);
+                if (!compileResult.diagnostics.empty()) {
+                    job.diagnostics += ": ";
+                    job.diagnostics += compileResult.diagnostics;
+                }
+                job.diagnostics += '\n';
+                return;
+            }
+            job.debugName = std::string(job.moduleName) + "." + job.entryPoint;
+            job.result = ShaderRegistry::instance().getShaderModule(device, ShaderModuleDesc{
+                .spirv = compileResult.spirv,
+                .debugName = job.debugName.c_str(),
+            }).transform([&](auto rhiValue) {
+                job.compiledModule = std::move(rhiValue);
+            });
+            if (!job.result) {
+                job.diagnostics += resultMessage(
+                    std::string("createShaderModule(VisibilityBufferPass ") + job.entryPoint + ")",
+                    job.result);
+                job.diagnostics += '\n';
+                return;
+            }
+            job.elapsedMs = std::chrono::duration<double, std::milli>(GPUDrivenCompileClock::now() - shaderCompileBegin).count();
+        };
+
+        const size_t hardwareThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t shaderWorkers = std::min<size_t>(shaderJobs.size(), std::clamp<size_t>(hardwareThreads, 1, 8));
+        if (shaderWorkers > 1) {
+            std::atomic<size_t> nextJob{0};
+            std::vector<std::jthread> workers;
+            workers.reserve(shaderWorkers);
+            for (size_t worker = 0; worker < shaderWorkers; ++worker) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t slot = nextJob.fetch_add(1, std::memory_order_relaxed);
+                        if (slot >= shaderJobs.size()) { return; }
+                        runShaderJob(shaderJobs[slot]);
+                    }
+                });
+            }
+        } else {
+            for (auto& job : shaderJobs) {
+                runShaderJob(job);
+            }
+        }
+        for (auto& job : shaderJobs) {
+            if (!job.diagnostics.empty()) { log += job.diagnostics; }
+            if (!job.result) { return job.result; }
+            shaderHashes_[job.debugName] = std::to_string(job.compiledModule->inputSpirvHash());
+            *job.shader = std::move(job.compiledModule);
+            if (job.logStage) {
+                spdlog::info("[VisibilityBufferPass] Compile stage 'Slang {}' completed in {:.2f} ms",
+                    job.entryPoint, job.elapsedMs);
+            }
         }
 
         auto createCompute = [&](ShaderModule& shader, std::unique_ptr<ComputePipeline>& pipeline, const char* label) {

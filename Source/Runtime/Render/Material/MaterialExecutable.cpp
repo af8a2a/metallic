@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -30,8 +31,16 @@ struct ProgramCacheEntry
     MaterialProgramKey key;
     std::weak_ptr<const MaterialExecutableArtifact> artifact;
 };
+struct ProgramInFlightKey
+{
+    const void* device;
+    MaterialProgramKey key;
+    bool operator==(const ProgramInFlightKey&) const = default;
+};
 std::mutex programCacheMutex;
+std::condition_variable programCacheCv;
 std::vector<ProgramCacheEntry> programCache;
+std::vector<ProgramInFlightKey> programBuildsInFlight;
 uint64_t cacheHits = 0, pipelineBuilds = 0, nextProgramGeneration = 1;
 struct ProgramHash
 {
@@ -211,37 +220,77 @@ Result<> compileMaterialExecutable(Device& device, const SlangShaderDesc& source
     candidate->key = combined.value;
 
     // Weak ownership prevents cached Vulkan objects from outliving their Device.
-    // Serialize lookup/build/publication so parallel identical requests create
-    // exactly one pipeline. Failed candidates never replace a published handle.
-    std::lock_guard lock(programCacheMutex);
-    std::erase_if(programCache, [](const auto& entry) { return entry.artifact.expired(); });
-    for (const auto& entry : programCache) {
-        if (entry.device != device.identity() || entry.key != candidate->programKey) { continue; }
-        const auto cached = entry.artifact.lock();
-        // Check full code/layout as well, so a hash collision cannot alias code.
-        if (!cached || cached->shader.spirv != candidate->shader.spirv || cached->resources != candidate->resources ||
-            cached->specializationConstants != candidate->specializationConstants ||
-            cached->constantsSize != candidate->constantsSize ||
-            cached->resourceParameterSize != candidate->resourceParameterSize || cached->requiresRayQuery != candidate->requiresRayQuery ||
-            cached->rootTransport != candidate->rootTransport) {
-            continue;
+    // Serialize identical (device, programKey) builds via per-key in-flight tracking
+    // while allowing distinct shader permutations to compile pipelines concurrently.
+    // Failed candidates never replace a published handle.
+    const ProgramInFlightKey inFlightKey{device.identity(), candidate->programKey};
+    auto findCached = [&]() -> std::shared_ptr<const MaterialExecutableArtifact> {
+        std::erase_if(programCache, [](const auto& entry) { return entry.artifact.expired(); });
+        for (const auto& entry : programCache) {
+            if (entry.device != device.identity() || entry.key != candidate->programKey) { continue; }
+            const auto cached = entry.artifact.lock();
+            // Check full code/layout as well, so a hash collision cannot alias code.
+            if (!cached || cached->shader.spirv != candidate->shader.spirv || cached->resources != candidate->resources ||
+                cached->specializationConstants != candidate->specializationConstants ||
+                cached->constantsSize != candidate->constantsSize ||
+                cached->resourceParameterSize != candidate->resourceParameterSize || cached->requiresRayQuery != candidate->requiresRayQuery ||
+                cached->rootTransport != candidate->rootTransport) {
+                continue;
+            }
+            return cached;
         }
-        program = cached->executable;
-        artifact = cached;
-        ++cacheHits;
-        return {};
+        return nullptr;
+    };
+
+    {
+        std::unique_lock lock(programCacheMutex);
+        for (;;) {
+            if (auto cached = findCached()) {
+                program = cached->executable;
+                artifact = std::move(cached);
+                ++cacheHits;
+                return {};
+            }
+            if (std::find(programBuildsInFlight.begin(), programBuildsInFlight.end(), inFlightKey) == programBuildsInFlight.end()) {
+                programBuildsInFlight.push_back(inFlightKey);
+                break;
+            }
+            programCacheCv.wait(lock);
+        }
     }
+
+    struct InFlightBuildGuard {
+        ProgramInFlightKey key;
+        bool active = true;
+        ~InFlightBuildGuard()
+        {
+            if (!active) { return; }
+            {
+                std::lock_guard lock(programCacheMutex);
+                std::erase(programBuildsInFlight, key);
+            }
+            programCacheCv.notify_all();
+        }
+    } inFlightGuard{inFlightKey};
+
     auto description = layout;
     description.spirv = candidate->shader.spirv;
     description.bindings = candidate->resources;
     description.specializationConstants = candidate->specializationConstants;
     auto result = initializeResourceKernel(device, description, candidate->executable, candidate->encoder, log);
     if (!result) { return result; }
-    candidate->generation = nextProgramGeneration++;
-    ++pipelineBuilds;
-    program = candidate->executable;
-    artifact = candidate;
-    programCache.push_back({device.identity(), candidate->programKey, candidate});
+
+    {
+        std::lock_guard lock(programCacheMutex);
+        candidate->generation = nextProgramGeneration++;
+        ++pipelineBuilds;
+        program = candidate->executable;
+        artifact = candidate;
+        programCache.push_back({device.identity(), candidate->programKey, candidate});
+        std::erase(programBuildsInFlight, inFlightKey);
+        inFlightGuard.active = false;
+    }
+    programCacheCv.notify_all();
     return {};
 }
 

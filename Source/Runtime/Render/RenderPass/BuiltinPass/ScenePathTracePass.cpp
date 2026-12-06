@@ -1476,81 +1476,6 @@ public:
             compiledInvocationReorder_ = invocationReorder;
             return {};
         }
-        auto compilePermutation =
-            [&](PathTracePermutation permutation,
-                std::span<const SlangMacroDefine> extraDefines,
-                const std::vector<ComputeResourceBindingDesc>& permutationBindings,
-                ComputeKernel& outProgram, MaterialProgramId definition = MaterialProgramId::OpenPBRComposite) -> Result<> {
-            // Compile the one-ray continuation without retaining the generic
-            // multi-sample integrator in its live program. Training is unchanged.
-            std::vector<SlangMacroDefine> defines(extraDefines.begin(), extraDefines.end());
-            if (exportLumenReceivers) { defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"}); }
-            if (retainEnvironmentDiffuse) { defines.push_back({"METALLIC_DEFERRED_RETAIN_ENVIRONMENT_DIFFUSE", "1"}); }
-            if (exportLumenPreviousPosition) { defines.push_back({"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"}); }
-            if (exportLumenSpecular) { defines.push_back({"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"}); }
-            if (exportLumenDiffuseAlbedo) { defines.push_back({"METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"}); }
-            std::array<std::pair<std::string, std::string>, 17> diagnosticDefines;
-            if (pathDiagnosticsEnabled()) {
-                const auto& pixels = properties().at("diagnosticPixels");
-                defines.push_back({"METALLIC_PT_PATH_DIAGNOSTICS", "1"});
-                diagnosticDefines[0] = {"METALLIC_PT_DIAGNOSTIC_COUNT", std::to_string(pixels.size())};
-                for (size_t i = 0; i < 8u; ++i) {
-                    diagnosticDefines[1 + i * 2] = {"METALLIC_PT_DIAGNOSTIC_X" + std::to_string(i), std::to_string(i < pixels.size() ? pixels[i][0].get<uint32_t>() : 0u)};
-                    diagnosticDefines[2 + i * 2] = {"METALLIC_PT_DIAGNOSTIC_Y" + std::to_string(i), std::to_string(i < pixels.size() ? pixels[i][1].get<uint32_t>() : 0u)};
-                }
-                for (const auto& [name, value] : diagnosticDefines) {
-                    defines.push_back({name.c_str(), value.c_str()});
-                }
-            }
-            if (singleSampleGuides && permutation != PathTracePermutation::SharcUpdate) {
-                defines.push_back({"METALLIC_PT_SINGLE_SAMPLE", "1"});
-            }
-            const bool useSplitRequest = splitPrimaryGuides && permutation != PathTracePermutation::SharcUpdate;
-            auto request = useSplitRequest
-                ? makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, false)
-                : makeSceneShaderRequest(shaderProgram, shaderOptions, defines);
-            // Select transport and the fixed packet contract after the factory
-            // has selected the existing source and specialization constants.
-            const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
-            applyPathTraceShaderPolicy(request, sourcePolicy);
-            const ShaderRequestView source(request);
-            std::shared_ptr<const MaterialExecutableArtifact> artifact;
-            const std::string debugName = std::string("ScenePathTracePass.") + toString(permutation);
-            std::string diagnostics;
-            auto compiled = compileMaterialExecutable(*context.device,
-                source.desc(),
-                {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = permutationBindings,
-                    .debugName = debugName.c_str(),
-                    .requiresRayQuery = !visibilityDeferred_,
-                    .resourceParameterSize = pathDiagnosticsEnabled() ? sizeof(ScenePathDiagnosticResourceParameters) :
-                        splitPrimaryGuides ? sizeof(ScenePrimarySplitResourceParameters) :
-                        realtime_ ? sizeof(SceneRealtimeResourceParameters) : sizeof(SceneResourceParameters),
-                    .specializationConstants = sceneShaderSpecializationConstants(shaderProgram, shaderOptions, defines),
-                    .rootTransport = sourcePolicy.rootTransport()},
-                outProgram, artifact, diagnostics,
-                {.definitionHash = useOpenPBR ? findMaterialProgram(definition)->key.definitionHash : 0,
-                    .qualityProfile = visibilityDeferred_ && shaderOptions.deferredFloat16 ? 1u : 0u});
-            if (!diagnostics.empty()) { log += diagnostics + '\n'; }
-            if (!compiled) {
-                if (splitPrimaryGuides || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers) {
-                    clearPrograms();
-                    compiledShaderKey_.clear();
-                    return compiled;
-                }
-                // Reload creates replacement passes. Reject the entire transaction
-                // so a failure can never replace a previously successful graph.
-                if (context.shaderReload || outProgram.valid() || permutation != PathTracePermutation::Base) { return compiled; }
-                log += "Initial material compilation failed; displaying the error material.\n";
-                std::string errorLog;
-                auto fallback = initializeMaterialErrorProgram(*context.device, errorProgram_, errorEncoder_, errorLog);
-                if (!fallback) { log += errorLog; return fallback; }
-                return {};
-            }
-            materialExecutableKeys_.push_back({&outProgram, artifact->programKey});
-            materialArtifacts_.push_back(std::move(artifact));
-            return {};
-        };
-
         const std::vector<ComputeResourceBindingDesc> cacheBindings = [baseBindings]() {
             std::vector<ComputeResourceBindingDesc> bindings = baseBindings;
             bindings.push_back(ComputeResourceBindingDesc{
@@ -1560,43 +1485,6 @@ public:
             return bindings;
         }();
 
-        if (!wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
-            const SlangMacroDefine transmissionClass[] = {{"MATERIAL_CLASS", "4"}};
-            result = compilePermutation(
-                PathTracePermutation::Base,
-                classified ? std::span<const SlangMacroDefine>(transmissionClass) : std::span<const SlangMacroDefine>{},
-                baseBindings,
-                programs_[static_cast<size_t>(PathTracePermutation::Base)]);
-            if (!result) {
-                return result;
-            }
-        }
-
-        if (errorProgram_.valid()) { return {}; }
-        if (splitPrimaryGuides && !primaryGuidesProgram_.valid()) {
-            const SlangMacroDefine defines[] = {{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
-            auto request = makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, true);
-            const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
-            applyPathTraceShaderPolicy(request, sourcePolicy);
-            const ShaderRequestView source(request);
-            std::shared_ptr<const MaterialExecutableArtifact> artifact;
-            std::string diagnostics;
-            result = compileMaterialExecutable(*context.device, source.desc(),
-                {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = baseBindings,
-                    .debugName = "ScenePathTracePass.PrimaryGuides",
-                    .resourceParameterSize = sizeof(ScenePrimarySplitResourceParameters),
-                    .rootTransport = sourcePolicy.rootTransport()},
-                primaryGuidesProgram_, artifact, diagnostics,
-                {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
-            if (!diagnostics.empty()) { log += diagnostics + '\n'; }
-            if (!result) {
-                clearPrograms();
-                compiledShaderKey_.clear();
-                return result;
-            }
-            materialExecutableKeys_.push_back({&primaryGuidesProgram_, artifact->programKey});
-            materialArtifacts_.push_back(std::move(artifact));
-        }
         if (classified && closurePrograms_.empty()) {
             // Resize once before retaining element addresses in executable keys.
             closurePrograms_.resize(valuePrograms->programCount() + 1);
@@ -1611,15 +1499,31 @@ public:
             std::string overrideModule;
             std::string overrideEntry;
             bool standaloneDeferredStage = false;
+            bool isBaseJob = false;
             std::optional<OpenPBRWavefrontStage> wavefrontStage;
             Result<> result;
             std::string diagnostics;
             std::shared_ptr<const MaterialExecutableArtifact> artifact;
         };
         std::vector<PendingPermutationJob> pendingJobs;
+        const bool queueBaseJob = !wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid();
+        if (queueBaseJob) {
+            PendingPermutationJob baseJob{
+                .permutation = PathTracePermutation::Base,
+                .bindings = &baseBindings,
+                .target = &programs_[static_cast<size_t>(PathTracePermutation::Base)],
+                .isBaseJob = true,
+            };
+            if (classified) {
+                baseJob.extraDefines.emplace_back("MATERIAL_CLASS", "4");
+            }
+            pendingJobs.push_back(std::move(baseJob));
+        }
+        const bool aliasClassifiedTransmissionFromBase = queueBaseJob && classified && !classifiedPrograms_[4].valid();
         if (classified) {
             for (uint32_t type = 0; type < classifiedPrograms_.size(); ++type) {
                 if (classifiedPrograms_[type].valid()) { continue; }
+                if (type == 4 && aliasClassifiedTransmissionFromBase) { continue; }
                 if (type == 0) {
                     pendingJobs.push_back(PendingPermutationJob{
                         .permutation = PathTracePermutation::Base,
@@ -1894,12 +1798,53 @@ public:
                     if (splitPrimaryGuides || wavefrontPathTrace || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers) {
                         clearPrograms();
                         compiledShaderKey_.clear();
+                        return job.result;
+                    }
+                    if (job.isBaseJob && !context.shaderReload) {
+                        clearPrograms();
+                        log += "Initial material compilation failed; displaying the error material.\n";
+                        std::string errorLog;
+                        auto fallback = initializeMaterialErrorProgram(*context.device, errorProgram_, errorEncoder_, errorLog);
+                        if (!fallback) { log += errorLog; return fallback; }
+                        return {};
                     }
                     return job.result;
                 }
-                materialExecutableKeys_.push_back({job.target, job.artifact->programKey});
+                const auto programKey = job.artifact->programKey;
+                materialExecutableKeys_.push_back({job.target, programKey});
                 materialArtifacts_.push_back(std::move(job.artifact));
+                if (job.isBaseJob && aliasClassifiedTransmissionFromBase) {
+                    classifiedPrograms_[4] = *job.target;
+                    materialExecutableKeys_.push_back({&classifiedPrograms_[4], programKey});
+                    materialArtifacts_.push_back(materialArtifacts_.back());
+                }
             }
+        }
+
+        if (errorProgram_.valid()) { return {}; }
+        if (splitPrimaryGuides && !primaryGuidesProgram_.valid()) {
+            const SlangMacroDefine defines[] = {{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
+            auto request = makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, true);
+            const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
+            applyPathTraceShaderPolicy(request, sourcePolicy);
+            const ShaderRequestView source(request);
+            std::shared_ptr<const MaterialExecutableArtifact> artifact;
+            std::string diagnostics;
+            result = compileMaterialExecutable(*context.device, source.desc(),
+                {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = baseBindings,
+                    .debugName = "ScenePathTracePass.PrimaryGuides",
+                    .resourceParameterSize = sizeof(ScenePrimarySplitResourceParameters),
+                    .rootTransport = sourcePolicy.rootTransport()},
+                primaryGuidesProgram_, artifact, diagnostics,
+                {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
+            if (!diagnostics.empty()) { log += diagnostics + '\n'; }
+            if (!result) {
+                clearPrograms();
+                compiledShaderKey_.clear();
+                return result;
+            }
+            materialExecutableKeys_.push_back({&primaryGuidesProgram_, artifact->programKey});
+            materialArtifacts_.push_back(std::move(artifact));
         }
 
         if (cacheMode_ == kScenePathTraceCacheModeSharc) {

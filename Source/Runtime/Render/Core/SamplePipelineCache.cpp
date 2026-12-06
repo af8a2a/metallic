@@ -256,10 +256,14 @@ void SamplePipelineCache::Recording::warmup()
         return shader.spirv.empty() || currentShaders.contains(hashWords(shader.spirv));
     };
 
-    std::vector<PipelineWarmupJob> jobs;
+    struct CandidateRecipe {
+        std::string name;
+        std::optional<PipelineWarmupJob> job;
+    };
+    std::vector<CandidateRecipe> candidates;
     std::vector<std::string> deferredNames;
     std::unordered_set<std::string> seenManifestNames;
-    jobs.reserve(std::min<size_t>(manifest.at("pipelines").size(), kResidentPipelineLimit));
+    candidates.reserve(std::min<size_t>(manifest.at("pipelines").size(), kResidentPipelineLimit));
     for (const auto& entry : manifest.at("pipelines")) {
         const auto name = entry.get<std::string>();
         const std::filesystem::path filename(name);
@@ -268,53 +272,74 @@ void SamplePipelineCache::Recording::warmup()
             continue;
         }
         if (!seenManifestNames.insert(name).second || pipelineKeys.contains(name)) { continue; }
-        if (jobs.size() == kResidentPipelineLimit) {
+        if (candidates.size() == kResidentPipelineLimit) {
             deferredNames.push_back(name);
             continue;
         }
-        std::string recipeLog;
-        auto recipe = readPipelineRecipe(directory / filename, recipeLog);
-        if (!recipe || name != recipeName(recipe->type, recipe->expectedPsoHash)) {
-            ++skippedPipelines;
-            continue;
+        candidates.push_back(CandidateRecipe{.name = name});
+    }
+
+    if (!candidates.empty()) {
+        const auto parseCandidate = [&](CandidateRecipe& candidate) {
+            std::string recipeLog;
+            auto recipe = readPipelineRecipe(directory / candidate.name, recipeLog);
+            if (!recipe || candidate.name != recipeName(recipe->type, recipe->expectedPsoHash)) { return; }
+            if (recipe->type == PipelineRecipeType::Compute) {
+                if (recipe->computeShader.spirv.empty() || !stageMatchesCurrent(recipe->computeShader)) { return; }
+                auto module = registry.getShaderModule(*device, {
+                    .spirv = recipe->computeShader.spirv,
+                    .debugName = recipe->computeShader.sourceEntryPoint.c_str(),
+                });
+                if (!module) { return; }
+                const auto desc = recipe->computeDesc(module->get());
+                if (detail::computePipelineStateHash(desc) != recipe->expectedPsoHash) { return; }
+                uint64_t estimateNs = 0;
+                if (auto est = registry.estimateComputePipelineWarmup(*device, desc)) {
+                    estimateNs = est->historicalTimeNanoseconds;
+                }
+                candidate.job = PipelineWarmupJob{
+                    .name = candidate.name,
+                    .recipe = std::move(*recipe),
+                    .computeModule = std::move(*module),
+                    .estimatedDurationNs = estimateNs,
+                };
+            } else if (recipe->type == PipelineRecipeType::Graphics) {
+                if (!stageMatchesCurrent(recipe->vertexShader) ||
+                    !stageMatchesCurrent(recipe->taskShader) ||
+                    !stageMatchesCurrent(recipe->meshShader) ||
+                    !stageMatchesCurrent(recipe->fragmentShader)) {
+                    return;
+                }
+                candidate.job = PipelineWarmupJob{
+                    .name = candidate.name,
+                    .recipe = std::move(*recipe),
+                };
+            }
+        };
+        const size_t parseThreads = std::min(workerBudget, candidates.size());
+        if (parseThreads > 1) {
+            std::atomic<size_t> nextCandidate{0};
+            std::vector<std::jthread> workers;
+            workers.reserve(parseThreads);
+            for (size_t w = 0; w < parseThreads; ++w) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t idx = nextCandidate.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= candidates.size()) { return; }
+                        parseCandidate(candidates[idx]);
+                    }
+                });
+            }
+        } else {
+            for (auto& candidate : candidates) { parseCandidate(candidate); }
         }
-        if (recipe->type == PipelineRecipeType::Compute) {
-            if (recipe->computeShader.spirv.empty() || !stageMatchesCurrent(recipe->computeShader)) {
-                ++skippedPipelines;
-                continue;
-            }
-            auto module = registry.getShaderModule(*device, {
-                .spirv = recipe->computeShader.spirv,
-                .debugName = recipe->computeShader.sourceEntryPoint.c_str(),
-            });
-            if (!module) { ++skippedPipelines; continue; }
-            const auto desc = recipe->computeDesc(module->get());
-            if (detail::computePipelineStateHash(desc) != recipe->expectedPsoHash) {
-                ++skippedPipelines;
-                continue;
-            }
-            uint64_t estimateNs = 0;
-            if (auto est = registry.estimateComputePipelineWarmup(*device, desc)) {
-                estimateNs = est->historicalTimeNanoseconds;
-            }
-            jobs.push_back(PipelineWarmupJob{
-                .name = name,
-                .recipe = std::move(*recipe),
-                .computeModule = std::move(*module),
-                .estimatedDurationNs = estimateNs,
-            });
-        } else if (recipe->type == PipelineRecipeType::Graphics) {
-            if (!stageMatchesCurrent(recipe->vertexShader) ||
-                !stageMatchesCurrent(recipe->taskShader) ||
-                !stageMatchesCurrent(recipe->meshShader) ||
-                !stageMatchesCurrent(recipe->fragmentShader)) {
-                ++skippedPipelines;
-                continue;
-            }
-            jobs.push_back(PipelineWarmupJob{
-                .name = name,
-                .recipe = std::move(*recipe),
-            });
+    }
+
+    std::vector<PipelineWarmupJob> jobs;
+    jobs.reserve(candidates.size());
+    for (auto& candidate : candidates) {
+        if (candidate.job) {
+            jobs.push_back(std::move(*candidate.job));
         } else {
             ++skippedPipelines;
         }

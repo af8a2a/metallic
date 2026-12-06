@@ -369,6 +369,11 @@ public:
         static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
         return required;
     }
+    SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext& context) const override
+    {
+        if (context.runtimeScene && context.runtimeScene->textures().empty()) { return {}; }
+        return {.features = SceneResourceFeatureBits::Materials | SceneResourceFeatureBits::MaterialTextures};
+    }
     RenderGraphSceneDependency sceneDependency() const override
     {
         if (hardwarePunctualShadows()) {
@@ -633,7 +638,13 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
     }
 
     if (!scene.textures().empty()) {
-        if (auto r = materialResources_.prepare(*device_, *context.graphicsQueue, properties(), &scene, log); !r) { return r; }
+        if (context.preparedScene && context.preparedScene->snapshot &&
+            context.preparedScene->snapshot->pathTraceResources &&
+            context.preparedScene->snapshot->pathTraceResources->valid()) {
+            materialResources_ = *context.preparedScene->snapshot->pathTraceResources;
+        } else if (auto r = materialResources_.prepare(*device_, *context.graphicsQueue, properties(), &scene, log); !r) {
+            return r;
+        }
     }
     auto vertex = captureShader(*device_, "surfaceCacheCaptureVertexMain", log);
     if (!vertex) { return makeError(vertex.error()); }

@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <spdlog/spdlog.h>
@@ -3270,6 +3271,25 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         const std::string markCacheLevelsDefine = std::to_string(markCacheLevels);
         const std::string markPageShiftDefine = std::to_string(markPageShift);
         const std::string projectionFilterModeDefine = std::to_string(push.filterMode);
+        auto cacheSaveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(device);
+        enum class VsmShaderKind : uint8_t { Standard, PackedCoarseFinalize, CoarseWork, CoarseRaster };
+        struct VsmShaderJob {
+            VsmShaderKind kind = VsmShaderKind::Standard;
+            size_t index = 0;
+            const char* moduleName = nullptr;
+            const char* entryPoint = nullptr;
+            const char* debugName = nullptr;
+            bool depthFragmentEntry = false;
+            bool meshEntry = false;
+            std::vector<SlangMacroDefine> macros;
+            std::unique_ptr<ShaderModule>* targetModule = nullptr;
+            Result<ShaderCompileResult> compiled = makeError(Error::Failure);
+            std::unique_ptr<ShaderModule> module;
+            std::string diagnostics;
+        };
+        std::vector<VsmShaderJob> shaderJobs;
+        shaderJobs.reserve(programs->shaders.size() + 3u);
+        std::array<bool, 30> activeEntries{};
         for (size_t index = 0; index < programs->shaders.size(); ++index) {
             if (index == 14 && !compactBuild) { continue; }
             if (index == 16 && !dirtyPageHierarchy) { continue; }
@@ -3281,6 +3301,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (index == 23 && !classifyFine) { continue; }
             if (index >= 24 && !twoPassHZB) { continue; }
             if (index >= 26 && !hierarchyHZB) { continue; }
+            activeEntries[index] = true;
             const bool buildEntry = index == 3 || index == 14;
             const bool compactEntry = index == 0 || buildEntry || index >= 26;
             const bool depthFragmentEntry = index == 7;
@@ -3367,102 +3388,34 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (buildEntry) { entryMacros.push_back({"VSM_DIRECTIONAL_BUILD", directional ? "1" : "0"}); }
             if (instanceBuild && compactEntry) { entryMacros.push_back({"VSM_INSTANCE_BUILD", "1"}); }
             if (compactEntry) { entryMacros.push_back({"VSM_COMPACT_BUILD", compactBuild ? "1" : "0"}); }
-            SlangShaderDesc shaderDesc{.moduleName = virtualShadowMapStageModule(entries[index]),
-                .entryPointName = entries[index], .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                .additionalSearchPaths = depthFragmentEntry ? std::span<const char* const>(coveragePaths) : std::span<const char* const>{},
-                .capabilities = meshEntry ? std::span<const char* const>(meshCapabilities) : std::span<const char* const>{},
-                .macroDefines = entryMacros};
-            auto shader = ShaderRegistry::instance().getShader(shaderDesc, log);
-            if (!shader) { return std::unexpected(shader.error()); }
-            auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entries[index]});
-            if (!module) { return std::unexpected(module.error()); }
-            programs->shaders[index] = std::move(*module);
-            if (index == 16) {
-                const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMHierarchyShader] entry={} spirvSHA256={} receiverMask={}", entries[index], debug::debugSha256(bytes), receiverMask);
-            }
-            if (receiverMask && (index == 0 || index == 4 || index == 11 || index == 13)) {
-                const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMReceiverMaskShader] entry={} persistentCoverage=true propagatedMapping={} spirvSHA256={}",
-                    entries[index], true, debug::debugSha256(bytes));
-            }
-            if (index == 5 || index == 15) {
-                const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMMappingShader] entry={} propagatedMapping={} spirvSHA256={}",
-                    entries[index], true, debug::debugSha256(bytes));
-            }
-            if (index == 1 || index == 3 || index == 5 || index == 6 || index == 7 || index == 14) {
-                const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMShader] entry={} spirvSHA256={} optimizeMark={} clusterCull={} clusterPageBitset={} work={} markSamples={} lightType={} trianglePageBitset={} projectionStatistics={} directionalBuild={} compactBuild={} directionalMark={} refinedReceiver={} markCacheLevels={} markRayPages={} directionalProjection={} markPageShift={} projectionPageShift={} adaptiveRayCount={} dirtyPageHierarchy={} receiverMask={} aggregateReceiverMask={} directBuildGroupLOD={} streamCandidateCache={}", entries[index],
-                    debug::debugSha256(bytes), true,
-                    true, true, settings.collectGPUWork, !directional, uint32_t(light.type), true, groupProjectionStatistics, buildEntry && directional, compactEntry && compactBuild, index == 1 && directional, index == 5 && refinedReceiver, index == 1 ? markCacheLevels : 12u, index == 1 && directional, index == 5 && directional, index == 1 ? markPageShift : -1, index == 5 ? markPageShift : -1, index == 5 && adaptiveRayCount, dirtyPageHierarchy && compactEntry, receiverMask, index == 1 && receiverMask, index == 3 && directBuildGroupLOD, streamCandidateCache && (index == 3 || index == 6 || index == 14));
-            }
-            if (index == 20) {
-                const auto bytes = std::as_bytes(std::span(shader->spirv));
-                spdlog::info("[VSMPackedRasterShader] entry={} spirvSHA256={} packedHardwareClip={} streamCandidateCache={}", entries[index],
-                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), packedHardwareClip && packedRasterWork, streamCandidateCache);
-            }
-            if (index == 21) {
-                const auto bytes = std::as_bytes(std::span(shader->spirv));
-                spdlog::info("[VSMLODShader] entry={} spirvSHA256={} singleScanStreamLOD={} parallelStreamLOD={}", entries[index],
-                    debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), singleScanStreamLOD, parallelStreamLOD);
-            }
-            if (index < 6 || (index >= 10 && index < 20)) {
-                auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->shaders[index].get()},
-                    .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
-                if (!pipeline) { return std::unexpected(pipeline.error()); }
-                programs->compute[index < 6 ? index : index - 4] = std::move(*pipeline);
-            }
             if (index == 4 && supportsPackedCoarseRaster) {
-                entryMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
-                shaderDesc.macroDefines = entryMacros;
-                auto packedShader = ShaderRegistry::instance().getShader(shaderDesc, log);
-                if (!packedShader) { return std::unexpected(packedShader.error()); }
-                auto packedModule = ShaderRegistry::instance().getShaderModule(device,
-                    {.spirv = packedShader->spirv, .debugName = entries[index]});
-                if (!packedModule) { return std::unexpected(packedModule.error()); }
-                programs->packedCoarseFinalizeShader = std::move(*packedModule);
-                auto packedPipeline = ShaderRegistry::instance().getComputePipeline(device,
-                    {.computeShader = {programs->packedCoarseFinalizeShader.get()},
-                     .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
-                if (!packedPipeline) { return std::unexpected(packedPipeline.error()); }
-                programs->packedCoarseFinalize = std::move(*packedPipeline);
+                auto packedMacros = entryMacros;
+                packedMacros.push_back({"VSM_PACKED_COARSE_RASTER", "1"});
+                shaderJobs.push_back(VsmShaderJob{
+                    .kind = VsmShaderKind::PackedCoarseFinalize,
+                    .index = index,
+                    .moduleName = virtualShadowMapStageModule(entries[index]),
+                    .entryPoint = entries[index],
+                    .debugName = entries[index],
+                    .depthFragmentEntry = false,
+                    .meshEntry = false,
+                    .macros = std::move(packedMacros),
+                    .targetModule = &programs->packedCoarseFinalizeShader,
+                });
             }
-            if (index >= 21) {
-                auto pipeline = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->shaders[index].get()},
-                    .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
-                if (!pipeline) { return std::unexpected(pipeline.error()); }
-                const std::array destinations{&programs->selectLOD, &programs->hybridClear, &programs->hybridRaster,
-                    &programs->buildRasterHZB, &programs->retestRasterHZB,
-                    &programs->prepareHierarchyHZB, &programs->resetHierarchyPost, &programs->retestHierarchyHZB,
-                    &programs->finalizeHierarchyPost};
-                *destinations[index - 21] = std::move(*pipeline);
-            }
-        }
-        GraphicsPipelineDesc rasterDesc{.meshShader = {programs->shaders[6].get()},
-            .fragmentShader = {programs->shaders[7].get()}, .depthStencilFormat = Format::D32Sfloat,
-            .rasterization = {.cullMode = CullMode::None},
-            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual}, .usesBindlessHeap = true};
-        if (auto r = ShaderRegistry::instance().getGraphicsPipeline(device, rasterDesc)) { programs->raster = std::move(*r); }
-        else { return std::unexpected(r.error()); }
-        if (groupedFineRaster) {
-            rasterDesc.meshShader = {programs->shaders[20].get()};
-            auto packed = ShaderRegistry::instance().getGraphicsPipeline(device, rasterDesc);
-            if (!packed) { return std::unexpected(packed.error()); }
-            programs->packedRaster = std::move(*packed);
+            shaderJobs.push_back(VsmShaderJob{
+                .kind = VsmShaderKind::Standard,
+                .index = index,
+                .moduleName = virtualShadowMapStageModule(entries[index]),
+                .entryPoint = entries[index],
+                .debugName = entries[index],
+                .depthFragmentEntry = depthFragmentEntry,
+                .meshEntry = meshEntry,
+                .macros = std::move(entryMacros),
+                .targetModule = &programs->shaders[index],
+            });
         }
         if (supportsPackedCoarseRaster) {
-            const auto compileCoarse = [&](const char* module, const char* entry, const char* name, bool meshStage,
-                                           std::span<const SlangMacroDefine> macroSpan) -> Result<std::unique_ptr<ShaderModule>> {
-                auto shader = ShaderRegistry::instance().getShader({.moduleName = module,
-                    .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                    .capabilities = meshStage ? std::span<const char* const>(meshCapabilities) : std::span<const char* const>{},
-                    .macroDefines = macroSpan}, log);
-                if (!shader) { return std::unexpected(shader.error()); }
-                const auto bytes = std::span(reinterpret_cast<const uint8_t*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
-                spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={} coarseRasterTicketLOD={} packedHardwareClip={} streamCandidateCache={}", entry, debug::debugSha256(bytes), coarseTicketLOD, packedHardwareClip, streamCandidateCache);
-                return ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = name});
-            };
             std::vector<SlangMacroDefine> coarseWorkMacros{
                 {"VSM_SHARED_PHYSICAL_POOL", sharedPoolVal},
                 {"VSM_GPU_LOD", gpuLodVal},
@@ -3472,13 +3425,15 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 {"VSM_PACKED_COARSE_RASTER", "1"},
             };
             if (streamCandidateCache) { coarseWorkMacros.push_back({"VSM_STREAM_CANDIDATE_CACHE", "1"}); }
-            auto workShader = compileCoarse("Features/VirtualShadowMaps/VsmBuild", "vsmBuildCoarseWorkMain", "VSMBuildCoarseWork", false, coarseWorkMacros);
-            if (!workShader) { return std::unexpected(workShader.error()); }
-            programs->coarseWorkShader = std::move(*workShader);
-            auto work = ShaderRegistry::instance().getComputePipeline(device, {.computeShader = {programs->coarseWorkShader.get()},
-                .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
-            if (!work) { return std::unexpected(work.error()); }
-            programs->buildCoarseWork = std::move(*work);
+            shaderJobs.push_back(VsmShaderJob{
+                .kind = VsmShaderKind::CoarseWork,
+                .moduleName = "Features/VirtualShadowMaps/VsmBuild",
+                .entryPoint = "vsmBuildCoarseWorkMain",
+                .debugName = "VSMBuildCoarseWork",
+                .meshEntry = false,
+                .macros = std::move(coarseWorkMacros),
+                .targetModule = &programs->coarseWorkShader,
+            });
             std::vector<SlangMacroDefine> coarseRasterMacros{
                 {"VSM_SHARED_PHYSICAL_POOL", sharedPoolVal},
                 {"VSM_GPU_LOD", gpuLodVal},
@@ -3490,20 +3445,201 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             coarseRasterMacros.push_back({"VSM_COARSE_INTERIOR_CLIP", coarseInteriorClip ? "1" : "0"});
             if (coarseTicketLOD) { coarseRasterMacros.push_back({"VSM_COARSE_TICKET_LOD", "1"}); }
             if (packedHardwareClip) { coarseRasterMacros.push_back({"VSM_PACKED_HARDWARE_CLIP", "1"}); }
-            auto rasterShader = compileCoarse("Features/VirtualShadowMaps/VsmRaster", "vsmRasterPackedMeshMain", "VSMPackedCoarseRaster", true, coarseRasterMacros);
-            if (!rasterShader) { return std::unexpected(rasterShader.error()); }
-            programs->coarseRasterShader = std::move(*rasterShader);
-            rasterDesc.meshShader = {programs->coarseRasterShader.get()};
-            auto packed = ShaderRegistry::instance().getGraphicsPipeline(device, rasterDesc);
-            if (!packed) { return std::unexpected(packed.error()); }
-            programs->packedCoarseRaster = std::move(*packed);
+            shaderJobs.push_back(VsmShaderJob{
+                .kind = VsmShaderKind::CoarseRaster,
+                .moduleName = "Features/VirtualShadowMaps/VsmRaster",
+                .entryPoint = "vsmRasterPackedMeshMain",
+                .debugName = "VSMPackedCoarseRaster",
+                .meshEntry = true,
+                .macros = std::move(coarseRasterMacros),
+                .targetModule = &programs->coarseRasterShader,
+            });
         }
-        auto clear = ShaderRegistry::instance().getGraphicsPipeline(device, {.meshShader = {programs->shaders[8].get()},
-            .fragmentShader = {programs->shaders[9].get()},
-            .depthStencilFormat = Format::D32Sfloat, .rasterization = {.cullMode = CullMode::None},
-            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always}, .usesBindlessHeap = true});
-        if (!clear) { return std::unexpected(clear.error()); }
-        programs->clear = std::move(*clear);
+
+        const size_t hardwareThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t maxWorkers = std::clamp<size_t>(hardwareThreads, 1, 8);
+        auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
+        const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
+        {
+            const auto runShaderJob = [&](VsmShaderJob& job) {
+                ScopedPreparedHotReloadShaders preparedScope(inheritedPreparedShaders);
+                ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
+                SlangShaderDesc shaderDesc{
+                    .moduleName = job.moduleName,
+                    .entryPointName = job.entryPoint,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .additionalSearchPaths = job.depthFragmentEntry ? std::span<const char* const>(coveragePaths) : std::span<const char* const>{},
+                    .capabilities = job.meshEntry ? std::span<const char* const>(meshCapabilities) : std::span<const char* const>{},
+                    .macroDefines = job.macros,
+                };
+                job.compiled = ShaderRegistry::instance().getShader(shaderDesc, job.diagnostics);
+                if (!job.compiled) { return; }
+                auto module = ShaderRegistry::instance().getShaderModule(device, {.spirv = job.compiled->spirv, .debugName = job.debugName});
+                if (!module) {
+                    job.compiled = makeError(module.error());
+                    return;
+                }
+                job.module = std::move(*module);
+            };
+            const size_t shaderWorkers = std::min(maxWorkers, shaderJobs.size());
+            if (shaderWorkers > 1) {
+                std::atomic<size_t> nextJob{0};
+                std::vector<std::jthread> workers;
+                workers.reserve(shaderWorkers);
+                for (size_t worker = 0; worker < shaderWorkers; ++worker) {
+                    workers.emplace_back([&] {
+                        for (;;) {
+                            const size_t slot = nextJob.fetch_add(1, std::memory_order_relaxed);
+                            if (slot >= shaderJobs.size()) { return; }
+                            runShaderJob(shaderJobs[slot]);
+                        }
+                    });
+                }
+            } else {
+                for (auto& job : shaderJobs) { runShaderJob(job); }
+            }
+        }
+        for (auto& job : shaderJobs) {
+            if (!job.diagnostics.empty()) { log += job.diagnostics; }
+            if (!job.compiled) { return std::unexpected(job.compiled.error()); }
+            *job.targetModule = std::move(job.module);
+            const auto& spirv = job.compiled->spirv;
+            if (job.kind == VsmShaderKind::Standard) {
+                const size_t index = job.index;
+                const bool buildEntry = index == 3 || index == 14;
+                const bool compactEntry = index == 0 || buildEntry || index >= 26;
+                if (index == 16) {
+                    const auto bytes = std::span(reinterpret_cast<const uint8_t*>(spirv.data()), spirv.size() * sizeof(uint32_t));
+                    spdlog::info("[VSMHierarchyShader] entry={} spirvSHA256={} receiverMask={}", entries[index], debug::debugSha256(bytes), receiverMask);
+                }
+                if (receiverMask && (index == 0 || index == 4 || index == 11 || index == 13)) {
+                    const auto bytes = std::span(reinterpret_cast<const uint8_t*>(spirv.data()), spirv.size() * sizeof(uint32_t));
+                    spdlog::info("[VSMReceiverMaskShader] entry={} persistentCoverage=true propagatedMapping={} spirvSHA256={}",
+                        entries[index], true, debug::debugSha256(bytes));
+                }
+                if (index == 5 || index == 15) {
+                    const auto bytes = std::span(reinterpret_cast<const uint8_t*>(spirv.data()), spirv.size() * sizeof(uint32_t));
+                    spdlog::info("[VSMMappingShader] entry={} propagatedMapping={} spirvSHA256={}",
+                        entries[index], true, debug::debugSha256(bytes));
+                }
+                if (index == 1 || index == 3 || index == 5 || index == 6 || index == 7 || index == 14) {
+                    const auto bytes = std::span(reinterpret_cast<const uint8_t*>(spirv.data()), spirv.size() * sizeof(uint32_t));
+                    spdlog::info("[VSMShader] entry={} spirvSHA256={} optimizeMark={} clusterCull={} clusterPageBitset={} work={} markSamples={} lightType={} trianglePageBitset={} projectionStatistics={} directionalBuild={} compactBuild={} directionalMark={} refinedReceiver={} markCacheLevels={} markRayPages={} directionalProjection={} markPageShift={} projectionPageShift={} adaptiveRayCount={} dirtyPageHierarchy={} receiverMask={} aggregateReceiverMask={} directBuildGroupLOD={} streamCandidateCache={}", entries[index],
+                        debug::debugSha256(bytes), true,
+                        true, true, settings.collectGPUWork, !directional, uint32_t(light.type), true, groupProjectionStatistics, buildEntry && directional, compactEntry && compactBuild, index == 1 && directional, index == 5 && refinedReceiver, index == 1 ? markCacheLevels : 12u, index == 1 && directional, index == 5 && directional, index == 1 ? markPageShift : -1, index == 5 ? markPageShift : -1, index == 5 && adaptiveRayCount, dirtyPageHierarchy && compactEntry, receiverMask, index == 1 && receiverMask, index == 3 && directBuildGroupLOD, streamCandidateCache && (index == 3 || index == 6 || index == 14));
+                }
+                if (index == 20) {
+                    const auto bytes = std::as_bytes(std::span(spirv));
+                    spdlog::info("[VSMPackedRasterShader] entry={} spirvSHA256={} packedHardwareClip={} streamCandidateCache={}", entries[index],
+                        debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), packedHardwareClip && packedRasterWork, streamCandidateCache);
+                }
+                if (index == 21) {
+                    const auto bytes = std::as_bytes(std::span(spirv));
+                    spdlog::info("[VSMLODShader] entry={} spirvSHA256={} singleScanStreamLOD={} parallelStreamLOD={}", entries[index],
+                        debug::debugSha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}), singleScanStreamLOD, parallelStreamLOD);
+                }
+            } else if (job.kind == VsmShaderKind::CoarseWork || job.kind == VsmShaderKind::CoarseRaster) {
+                const auto bytes = std::span(reinterpret_cast<const uint8_t*>(spirv.data()), spirv.size() * sizeof(uint32_t));
+                spdlog::info("[VSMCoarseRasterShader] entry={} spirvSHA256={} coarseRasterTicketLOD={} packedHardwareClip={} streamCandidateCache={}", job.entryPoint, debug::debugSha256(bytes), coarseTicketLOD, packedHardwareClip, streamCandidateCache);
+            }
+        }
+
+        struct VsmPipelineJob {
+            bool isGraphics = false;
+            ComputePipelineDesc computeDesc{};
+            GraphicsPipelineDesc graphicsDesc{};
+            std::unique_ptr<ComputePipeline>* computeTarget = nullptr;
+            std::unique_ptr<GraphicsPipeline>* graphicsTarget = nullptr;
+            Result<std::unique_ptr<ComputePipeline>> computeResult = makeError(Error::Failure);
+            Result<std::unique_ptr<GraphicsPipeline>> graphicsResult = makeError(Error::Failure);
+        };
+        std::vector<VsmPipelineJob> pipelineJobs;
+        pipelineJobs.reserve(32);
+
+        // Schedule the heaviest cold-PSO shaders first (LPT) so build/raster/projection
+        // compile concurrently right from the start of the parallel wave.
+        const auto addComputeJob = [&](ShaderModule* shader, std::unique_ptr<ComputePipeline>* target) {
+            pipelineJobs.push_back(VsmPipelineJob{
+                .isGraphics = false,
+                .computeDesc = {.computeShader = {shader}, .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)},
+                .computeTarget = target,
+            });
+        };
+        if (activeEntries[3]) { addComputeJob(programs->shaders[3].get(), &programs->compute[3]); }
+        GraphicsPipelineDesc rasterDesc{.meshShader = {programs->shaders[6].get()},
+            .fragmentShader = {programs->shaders[7].get()}, .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual}, .usesBindlessHeap = true};
+        pipelineJobs.push_back(VsmPipelineJob{.isGraphics = true, .graphicsDesc = rasterDesc, .graphicsTarget = &programs->raster});
+        if (groupedFineRaster) {
+            auto packedDesc = rasterDesc;
+            packedDesc.meshShader = {programs->shaders[20].get()};
+            pipelineJobs.push_back(VsmPipelineJob{.isGraphics = true, .graphicsDesc = packedDesc, .graphicsTarget = &programs->packedRaster});
+        }
+        if (supportsPackedCoarseRaster) {
+            auto coarseDesc = rasterDesc;
+            coarseDesc.meshShader = {programs->coarseRasterShader.get()};
+            pipelineJobs.push_back(VsmPipelineJob{.isGraphics = true, .graphicsDesc = coarseDesc, .graphicsTarget = &programs->packedCoarseRaster});
+            addComputeJob(programs->coarseWorkShader.get(), &programs->buildCoarseWork);
+            addComputeJob(programs->packedCoarseFinalizeShader.get(), &programs->packedCoarseFinalize);
+        }
+        if (activeEntries[5]) { addComputeJob(programs->shaders[5].get(), &programs->compute[5]); }
+        for (size_t index = 0; index < programs->shaders.size(); ++index) {
+            if (!activeEntries[index] || index == 3 || index == 5) { continue; }
+            if (index < 6 || (index >= 10 && index < 20)) {
+                addComputeJob(programs->shaders[index].get(), &programs->compute[index < 6 ? index : index - 4]);
+            } else if (index >= 21) {
+                const std::array destinations{&programs->selectLOD, &programs->hybridClear, &programs->hybridRaster,
+                    &programs->buildRasterHZB, &programs->retestRasterHZB,
+                    &programs->prepareHierarchyHZB, &programs->resetHierarchyPost, &programs->retestHierarchyHZB,
+                    &programs->finalizeHierarchyPost};
+                addComputeJob(programs->shaders[index].get(), destinations[index - 21]);
+            }
+        }
+        pipelineJobs.push_back(VsmPipelineJob{
+            .isGraphics = true,
+            .graphicsDesc = {.meshShader = {programs->shaders[8].get()},
+                .fragmentShader = {programs->shaders[9].get()},
+                .depthStencilFormat = Format::D32Sfloat, .rasterization = {.cullMode = CullMode::None},
+                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always}, .usesBindlessHeap = true},
+            .graphicsTarget = &programs->clear,
+        });
+
+        {
+            const auto runPipelineJob = [&](VsmPipelineJob& job) {
+                if (job.isGraphics) {
+                    job.graphicsResult = ShaderRegistry::instance().getGraphicsPipeline(device, job.graphicsDesc);
+                } else {
+                    job.computeResult = ShaderRegistry::instance().getComputePipeline(device, job.computeDesc);
+                }
+            };
+            const size_t pipelineWorkers = std::min(maxWorkers, pipelineJobs.size());
+            if (pipelineWorkers > 1) {
+                std::atomic<size_t> nextJob{0};
+                std::vector<std::jthread> workers;
+                workers.reserve(pipelineWorkers);
+                for (size_t worker = 0; worker < pipelineWorkers; ++worker) {
+                    workers.emplace_back([&] {
+                        for (;;) {
+                            const size_t slot = nextJob.fetch_add(1, std::memory_order_relaxed);
+                            if (slot >= pipelineJobs.size()) { return; }
+                            runPipelineJob(pipelineJobs[slot]);
+                        }
+                    });
+                }
+            } else {
+                for (auto& job : pipelineJobs) { runPipelineJob(job); }
+            }
+        }
+        for (auto& job : pipelineJobs) {
+            if (job.isGraphics) {
+                if (!job.graphicsResult) { return std::unexpected(job.graphicsResult.error()); }
+                *job.graphicsTarget = std::move(*job.graphicsResult);
+            } else {
+                if (!job.computeResult) { return std::unexpected(job.computeResult.error()); }
+                *job.computeTarget = std::move(*job.computeResult);
+            }
+        }
         cachedPrograms = std::move(programs);
     }
     // Every submitted frame keeps its exact pipelines alive across a Coverage
