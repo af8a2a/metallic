@@ -44,6 +44,15 @@ public:
         lighting.autoExposure.enabled = false;
         lighting.exposureEV100 = 0;
         preview.setLighting(lighting);
+        auto directWorld = scene.worldEnvironment();
+        directWorld.sun.enabled = true;
+        directWorld.sun.direction = {-0.711269f, -0.479014f, -0.514434f};
+        directWorld.sun.color = {1.0f, 0.894474f, 0.567234f};
+        directWorld.sun.illuminance = 2.52776f;
+        directWorld.sun.angularRadius = 0.00465f;
+        if (!preview.setWorldEnvironment(directWorld)) {
+            return RHITestResult::fail("Could not enable direct sun light for raster/ray comparison");
+        }
         const uint32_t slider = sample.graph.findNode("Slider")->id;
         // These checks compare attributes against the original ray-traced mesh.
         // Keep both paths on identical geometry; adaptive cuts are tested separately.
@@ -469,6 +478,15 @@ public:
         lighting.autoExposure.enabled = false;
         lighting.exposureEV100 = 0;
         preview.setLighting(lighting);
+        auto directWorld = scene.worldEnvironment();
+        directWorld.sun.enabled = true;
+        directWorld.sun.direction = {-0.711269f, -0.479014f, -0.514434f};
+        directWorld.sun.color = {1.0f, 0.894474f, 0.567234f};
+        directWorld.sun.illuminance = 2.52776f;
+        directWorld.sun.angularRadius = 0.00465f;
+        if (!preview.setWorldEnvironment(directWorld)) {
+            return RHITestResult::fail("Could not enable direct sun light for raster/ray comparison");
+        }
         const uint32_t reference = sample.graph.findNode("Reference")->id;
         const uint32_t deferred = sample.graph.findNode("Deferred")->id;
         const uint32_t slider = sample.graph.findNode("Slider")->id;

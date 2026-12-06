@@ -69,7 +69,7 @@ public:
         for (const auto& sample : samples) {
             scene::SceneDocument document;
             if (!document.load(sample.scenePath) || !document.documentWarning().empty() ||
-                document.environment().path.filename() != "WhiteStudio02.hdr" ||
+                document.environment().path.filename() != "white_studio_02_4k.exr" ||
                 !document.environment().hasExplicitSourceColorSpace() ||
                 document.lighting().autoExposure.enabled ||
                 std::abs(document.lighting().exposureEV100 - expectedEv100) > 1e-3f ||

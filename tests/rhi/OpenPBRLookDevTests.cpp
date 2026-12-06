@@ -37,10 +37,12 @@ public:
             return RHITestResult::fail("LookDev must use the OpenPBR BSDF");
         }
         if (lighting.autoExposure.enabled || lighting.exposureEV100 != 0.0f ||
-            lighting.lights.size() != 1 || !document.environment().enabled ||
+            !document.environment().enabled ||
+            !document.environment().hasExplicitSourceColorSpace() ||
+            document.environment().path.filename() != "white_studio_02_4k.exr" ||
             !std::filesystem::is_regular_file(document.environment().path) ||
             document.cameras().empty() || document.cameras()[0].fallback) {
-            return RHITestResult::fail("LookDev must load a fixed camera, manual exposure, HDRI and split sun");
+            return RHITestResult::fail("LookDev must load a fixed camera, manual exposure, and calibrated White Studio 02 HDRI");
         }
 
         render::RenderGraphPreviewRenderer preview;
@@ -87,8 +89,12 @@ public:
         darkEnvironment.intensity = 0.0f;
         auto darkLighting = lighting;
         darkLighting.lights.clear();
+        auto darkWorld = document.worldEnvironment();
+        darkWorld.sun.enabled = false;
+        darkWorld.moon.enabled = false;
         preview.setEnvironment(darkEnvironment);
         preview.setLighting(darkLighting);
+        preview.setWorldEnvironment(darkWorld);
         sample.graph.setNodeRuntimeProperty(sample.graph.findNode("PathTrace")->id, "accumulate", false);
         if (!preview.render(sample.graph, 32, 32, sample.desc.previewOutput)) {
             return RHITestResult::fail(preview.lastLog());

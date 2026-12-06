@@ -8,7 +8,7 @@
             "type": "VisibilityBufferPass",
             "position": {"x": 80, "y": 240},
             "properties": {
-                "path": "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json",
+                "path": "Asset/LookDev/OpenPbrDefault/OpenPbrVSMSun.metallic_scene.json",
                 "visualization": "none",
                 "enableClusterRtx": false,
                 "initialLoad": true,
@@ -39,7 +39,7 @@
             "type": "VisibilityBufferDeferredPass",
             "position": {"x": 760, "y": 240},
             "properties": {
-                "path": "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json",
+                "path": "Asset/LookDev/OpenPbrDefault/OpenPbrVSMSun.metallic_scene.json",
                 "materialBinning": true,
                 "outputLinear": true
             }

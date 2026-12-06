@@ -1,0 +1,39 @@
+{
+    "version": 3,
+    "source": "OpenPbrDefault.gltf",
+    "sceneIndex": 0,
+    "nodes": [],
+    "world": {
+        "environment": {
+            "enabled": true,
+            "path": "../WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709",
+            "intensity": 0.924192,
+            "rotationDegrees": 270.0,
+            "visible": true,
+            "sun": {
+                "enabled": true,
+                "direction": [
+                    -0.711269,
+                    -0.479014,
+                    -0.514434
+                ],
+                "color": [
+                    1.0,
+                    0.894474,
+                    0.567234
+                ],
+                "illuminance": 2.52776,
+                "angularRadius": 0.00465
+            }
+        },
+        "lighting": {
+            "exposureEV100": 0.0,
+            "autoExposure": {
+                "enabled": false,
+                "compensation": 0.0
+            },
+            "lights": []
+        }
+    }
+}

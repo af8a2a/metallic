@@ -6,25 +6,11 @@
     "world": {
         "environment": {
             "enabled": true,
-            "path": "san_giuseppe_bridge_split.hdr",
-            "intensity": 1.0,
-            "rotationDegrees": 0.0,
-            "visible": true,
-            "sun": {
-                "enabled": true,
-                "direction": [
-                    -0.711269,
-                    -0.479014,
-                    -0.514434
-                ],
-                "color": [
-                    1.0,
-                    0.894474,
-                    0.567234
-                ],
-                "illuminance": 2.52776,
-                "angularRadius": 0.00465
-            }
+            "path": "../WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709",
+            "intensity": 0.924192,
+            "rotationDegrees": 270.0,
+            "visible": true
         },
         "lighting": {
             "exposureEV100": 0.0,

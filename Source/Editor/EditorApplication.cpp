@@ -9857,8 +9857,8 @@ void EditorApplication::ensureDiscoveredEnvironmentPaths()
     environmentPathsDiscovered_ = true;
     const std::filesystem::path projectRoot(PROJECT_SOURCE_DIR);
     const std::array<std::filesystem::path, 4> roots{
-        projectRoot / "build/MaterialValidation/WhiteStudio02",
         projectRoot / "Asset/LookDev",
+        projectRoot / "build/MaterialValidation/WhiteStudio02",
         projectRoot / "Asset/ABeautifulGame",
         projectRoot / "External/RTXCR-Assets/EnvironmentMaps",
     };
@@ -9872,6 +9872,10 @@ void EditorApplication::ensureDiscoveredEnvironmentPaths()
             if (!it->is_regular_file(ec)) { continue; }
             const auto candidate = it->path();
             if (!isEnvironmentFilePath(candidate)) { continue; }
+            std::string lowerName = candidate.filename().string();
+            std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (lowerName.find("colorchart") != std::string::npos) { continue; }
             rememberEnvironmentPath(candidate);
             if (discoveredEnvironmentPaths_.size() >= 32) { return; }
         }

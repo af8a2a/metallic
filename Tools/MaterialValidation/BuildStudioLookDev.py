@@ -578,9 +578,12 @@ def build_macbeth_board(mesh, center, width, height, depth=0.02, name_prefix='Ma
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--hdri', type=Path, required=True, help='Path to white_studio_02_4k.exr')
-    chart_group = parser.add_mutually_exclusive_group(required=True)
-    chart_group.add_argument('--chart', type=Path, help='Path to cropped ColorChecker reference EXR')
+    parser.add_argument('--hdri', type=Path,
+                        default=REPO / 'Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr',
+                        help='Path to white_studio_02_4k.exr (default: Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr)')
+    chart_group = parser.add_mutually_exclusive_group(required=False)
+    chart_group.add_argument('--chart', type=Path,
+                             help='Path to cropped ColorChecker reference EXR (default: Asset/LookDev/WhiteStudio02/white_studio_02_colorchart_ref.exr)')
     chart_group.add_argument('--chart-zip', type=Path, help='Path to Poly Haven ColorChecker ZIP archive')
     parser.add_argument('--output', type=Path, default=REPO / 'build/MaterialValidation/WhiteStudio02')
     parser.add_argument('--ev100', type=float, default=9.0,
@@ -589,6 +592,8 @@ def main():
                         help='HDRI Y rotation in degrees placing cyclorama at -Z and softboxes in front (default: 270)')
     parser.add_argument('--force', action='store_true', help='Overwrite an existing output directory')
     args = parser.parse_args()
+    if args.chart is None and args.chart_zip is None:
+        args.chart = REPO / 'Asset/LookDev/WhiteStudio02/white_studio_02_colorchart_ref.exr'
 
     out = args.output.resolve()
     if (out / 'Catalog.json').exists():
@@ -601,7 +606,13 @@ def main():
 
     hdri_path = args.hdri.resolve()
     env_exr, hdri_comments = rgb_exr(hdri_path)
-    decoded_env, conversion = radiance(out / 'WhiteStudio02.hdr', env_exr)
+    conversion = {
+        'mode': 'native-exr',
+        'maximumAbsoluteError': 0.0,
+        'relativeRMSError': 0.0,
+        'sourceMax': float(env_exr.max()),
+        'decodedMax': float(env_exr.max()),
+    }
 
     if args.chart is not None:
         chart_source_path = args.chart.resolve()
@@ -621,8 +632,8 @@ def main():
         is_full_photo = True
         chart_sha256 = hashlib.sha256(chart_source_path.read_bytes()).hexdigest()
 
-    # Integrate irradiance directly from the decoded RGBE map so Metallic's GPU lighting matches exactly.
-    e_up_raw, e_front_raw = hdri_irradiance(decoded_env, args.rotation)
+    # Integrate irradiance directly from the native EXR map matching Metallic's runtime OpenEXR decoder.
+    e_up_raw, e_front_raw = hdri_irradiance(env_exr, args.rotation)
     e_up_raw_luma = float(e_up_raw @ REC709_LUMA)
     e_front_raw_luma = float(e_front_raw @ REC709_LUMA)
 
@@ -706,7 +717,7 @@ def main():
     template = json.loads((REPO / 'Pipelines/Samples/lookdev_vbuffer.metallic_graph.json').read_text(encoding='utf-8'))
     environment = {
         'enabled': True,
-        'path': str(out / 'WhiteStudio02.hdr'),
+        'path': hdri_path.as_posix(),
         'colorSpace': 'lin_rec709',
         'intensity': float(hdri_intensity),
         'rotationDegrees': float(args.rotation),
@@ -976,7 +987,7 @@ def main():
         'environmentConversion': conversion,
         'sceneCount': len(catalog),
         'notes': [
-            'HDRI intensity is calibrated from decoded RGBE frontal irradiance (+Z at rotation 270 deg) so diffuse reflectance rho exposes to rho at manual EV100 = 9.0.',
+            'HDRI intensity is calibrated directly from native EXR frontal irradiance (+Z at rotation 270 deg) so diffuse reflectance rho exposes to rho at manual EV100 = 9.0.',
             'Upper hemisphere illuminance (~1855 lux) matches the studio camera shoot (f/8, 1/8 s, ISO 100) and white_studio_02_4k.exr metadata.',
             'No arbitrary RGB tint matrix is baked into the HDRI; frontal irradiance R/G and B/G are measured within ~0.8% of D65.',
             'ColorChecker reference swatches use exact float medians via emissiveFactor * 2^EV100; preview card uses sRGB PNG8.',

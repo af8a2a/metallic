@@ -659,7 +659,7 @@ bool EditorApplication::runSceneSwitchSmokeTest()
         const char* exrOverride = std::getenv("METALLIC_SMOKE_TEST_HDRI_EXR");
         const std::filesystem::path exrPath = (exrOverride && *exrOverride)
             ? std::filesystem::path(exrOverride)
-            : std::filesystem::path("build/MaterialValidation/WhiteStudio02/WhiteStudio02.hdr");
+            : std::filesystem::path("Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr");
 
         // Ensure initial scene & environment are ready before swapping.
         if (!waitForEnv(0, true, false, 8, "initial")) { return false; }
@@ -758,7 +758,7 @@ bool EditorApplication::runSceneSwitchSmokeTest()
                 spdlog::error("[Smoke {} Switch] Failed {}: {}", label, id, scene_.documentWarning());
                 return false;
             }
-            if (studioSwitch && (renderWorld_.environment().path.filename() != "WhiteStudio02.hdr" ||
+            if (studioSwitch && (renderWorld_.environment().path.filename() != "white_studio_02_4k.exr" ||
                 !renderWorld_.environment().hasExplicitSourceColorSpace() ||
                 renderWorld_.lighting().autoExposure.enabled ||
                 renderWorld_.environment().intensity < 100.0f)) { return false; }

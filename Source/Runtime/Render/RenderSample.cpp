@@ -376,7 +376,7 @@ public:
     }
     std::string scenePath() const override
     {
-        return "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json";
+        return "Asset/LookDev/OpenPbrDefault/OpenPbrVSMSun.metallic_scene.json";
     }
     std::string graphPath() const override { return "Pipelines/Samples/virtual_shadow_map_p1.metallic_graph.json"; }
     std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Shadows", "Deferred"}; }
@@ -461,7 +461,7 @@ public:
     std::string_view category() const override { return "LookDev"; }
     std::string_view description() const override
     {
-        return "MaterialX reference shaderball, split HDRI and sun, fixed exposure and sRGB display. "
+        return "MaterialX reference shaderball under calibrated White Studio 02 HDRI, fixed exposure and sRGB display. "
             "Progressive OpenPBR path tracing; see Documentation/OpenPbrLookDev.md.";
     }
     std::string scenePath() const override
