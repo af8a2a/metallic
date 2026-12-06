@@ -67,6 +67,9 @@ struct SceneLoadOptions {
     // Preferred cooked cache. A valid cache permits metadata-only import; a
     // missing cache imports CPU geometry for cooking by the scene streamer.
     std::filesystem::path streamAssetPath;
+    // Decode non-KTX2 images into decodedMips even when using cooked stream
+    // geometry, allowing startup CPU decode/mip generation to overlap RHI init.
+    bool predecodeStreamImages = false;
 };
 
 using SceneLoadProgressCallback = std::function<bool(const SceneLoadProgress&)>;

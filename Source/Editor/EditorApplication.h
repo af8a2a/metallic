@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -237,6 +238,8 @@ private:
     void drawRenderGraphNode(const render::RenderGraphNode& node);
     void setupDefaultDockLayout();
     void loadBuiltInSample(const char* sampleId);
+    bool prepareBuiltInSample(const char* sampleId, render::RenderSampleLoadResult& outSample);
+    void applyBuiltInSample(render::RenderSampleLoadResult&& sample, bool sceneAlreadyScheduled, bool sampleCacheAlreadyOpened);
     void initializeLookDevRenderPath();
     void setLookDevRenderPath(render::LookDevRenderPath path);
     void resetDefaultRenderGraph();
@@ -260,7 +263,7 @@ private:
     void markRenderGraphOutput(std::string outputName);
     void setActivePreviewOutput(std::string outputName);
     bool bindViewportPreviewOutput(std::string_view outputName);
-    bool initializeRhi();
+    bool initializeRhi(const std::function<void()>& onDeviceCreated = {});
     bool createOrResizeSwapchain(uint32_t width, uint32_t height);
     void destroySwapchainResources();
     bool initializeImGuiBackends();

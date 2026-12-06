@@ -10375,8 +10375,16 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
         vulkan::toolingHooks().initializeDiagnostics(desc.applicationName);
     }
 
+    using CreateClock = std::chrono::steady_clock;
+    const auto elapsedMs = [](CreateClock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(CreateClock::now() - t0).count();
+    };
+    const auto tCreateStart = CreateClock::now();
+    double tStreamlinePreMs = 0.0, tInstanceMs = 0.0, tVkDeviceMs = 0.0, tPostVkDeviceMs = 0.0, tStreamlinePostMs = 0.0, tWarmupMs = 0.0;
+
     PFN_vkGetInstanceProcAddr streamlineVkGetInstanceProcAddr = nullptr;
     if (desc.enableStreamline && vulkan::streamlineSdkAvailable()) {
+        const auto tSlPre = CreateClock::now();
         const char* const vulkanLibraryName = vulkan::streamlineVulkanLibraryName();
         streamlineVkGetInstanceProcAddr =
             loadVulkanLoaderProcAddr(vulkanLibraryName, deviceImpl->vulkanLoaderHandle);
@@ -10400,7 +10408,9 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
                 vulkanLibraryName,
                 SDL_GetError());
         }
+        tStreamlinePreMs = elapsedMs(tSlPre);
     }
+    const auto tInstanceStart = CreateClock::now();
 
     if (streamlineVkGetInstanceProcAddr == nullptr) {
         if (!acquireSdlVulkanLibrary()) {
@@ -10938,12 +10948,16 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
         .ppEnabledExtensionNames = deviceExtensions.data(),
     };
 
+    tInstanceMs = elapsedMs(tInstanceStart);
+    const auto tVkDeviceStart = CreateClock::now();
     vkResult = vkCreateDevice(deviceImpl->physicalDevice, &deviceInfo, nullptr, &deviceImpl->device);
     if (vkResult != VK_SUCCESS) {
         return std::unexpected(resultFromVk(vkResult).error());
     }
 
     volkLoadDeviceTable(&deviceImpl->functions, deviceImpl->device);
+    tVkDeviceMs = elapsedMs(tVkDeviceStart);
+    const auto tPostVkDeviceStart = CreateClock::now();
     if (vulkanOptions.shaderPrintf) { vulkanOptions.shaderPrintf->deviceConfigured = true; }
 
     const auto& selectedProperties = deviceImpl->physicalProperties.core;
@@ -11143,7 +11157,9 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
         }
     }
 
+    tPostVkDeviceMs = elapsedMs(tPostVkDeviceStart);
     if (deviceImpl->streamlineInitialized && selectedFeatures.streamline) {
+        const auto tSlPost = CreateClock::now();
         std::string streamlineLog;
         Result<> streamlineResult = setStreamlineVulkanDevice(
             vulkan::NativeDevice{
@@ -11181,6 +11197,7 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
                 "NVIDIA Streamline Vulkan setup failed: {}",
                 streamlineLog.empty() ? resultToString(streamlineResult) : streamlineLog);
         }
+        tStreamlinePostMs = elapsedMs(tSlPost);
     } else if (deviceImpl->streamlineInitialized && desc.enableStreamline) {
         spdlog::warn("NVIDIA Streamline initialized, but the selected Vulkan device is missing required extensions.");
     }
@@ -11199,7 +11216,12 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
     // ABI/features are known. Do not hold loader initialization across shader
     // compilation or driver pipeline creation.
     initializationLock.unlock();
+    const auto tWarmupStart = CreateClock::now();
     auto warmed = warmupNativeShadersForStartup(*device);
+    tWarmupMs = elapsedMs(tWarmupStart);
+    spdlog::info(
+        "[Startup][RHI] createDevice breakdown totalMs={:.2f} streamlinePreMs={:.2f} instanceAndPhysMs={:.2f} vkCreateDeviceMs={:.2f} vmaAndHeapMs={:.2f} streamlinePostMs={:.2f} nativeWarmupMs={:.2f}",
+        elapsedMs(tCreateStart), tStreamlinePreMs, tInstanceMs, tVkDeviceMs, tPostVkDeviceMs, tStreamlinePostMs, tWarmupMs);
     if (!warmed) { return makeError(warmed.error()); }
     return device;
 }

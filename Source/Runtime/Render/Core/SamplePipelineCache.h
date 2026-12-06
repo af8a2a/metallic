@@ -15,8 +15,11 @@ class RenderGraph;
 // with a recorder they already obtained while the editor closes the session.
 class SamplePipelineCache {
 public:
+    struct Prefetch;
+    [[nodiscard]] static std::shared_ptr<Prefetch> prefetch(std::string_view sampleId);
     [[nodiscard]] static std::unique_ptr<SamplePipelineCache> open(Device& device,
-        std::string_view sampleId, const RenderGraph& graph, std::string_view scenePath);
+        std::string_view sampleId, const RenderGraph& graph, std::string_view scenePath,
+        std::shared_ptr<Prefetch> prefetched = {});
     ~SamplePipelineCache();
     SamplePipelineCache(const SamplePipelineCache&) = delete;
     SamplePipelineCache& operator=(const SamplePipelineCache&) = delete;

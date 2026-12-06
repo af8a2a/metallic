@@ -2832,33 +2832,128 @@ bool EditorApplication::initialize()
         }
     }
 
-    // The future joins on every exit path, including SDL/device failures.
-    // Only producer/source I/O runs here; shader requests still resolve their
-    // actual runtime policies and validate the epoch after device creation.
-    std::future<void> sourcePreparation;
-    try {
-        sourcePreparation = std::async(std::launch::async, [] {
-            StartupLogScope scope("Shader cache source preparation");
-            const std::array<std::filesystem::path, 1> searchPaths{PROJECT_SOURCE_DIR "/Shaders"};
-            std::string log;
-            const auto prepared = render::prepareSlangSourceEpoch(searchPaths, log);
-            if (!prepared) {
-                spdlog::warn("[Startup] Shader source preparation unavailable; runtime requests will acquire sources: {}", log);
-                return;
+    // Every startup future is joined before initialize() exits on any path
+    // (including early failure returns), so no worker ever outlives this scope.
+    std::future<void> streamlinePreInit;
+    std::future<void> nvmlInit;
+    std::future<std::shared_ptr<render::SamplePipelineCache::Prefetch>> sourceAndSamplePrefetch;
+    std::future<std::unique_ptr<render::SamplePipelineCache>> samplePsoWarmup;
+    struct StartupFuturesGuard {
+        std::future<void>& streamline;
+        std::future<void>& nvml;
+        std::future<std::shared_ptr<render::SamplePipelineCache::Prefetch>>& prefetch;
+        std::future<std::unique_ptr<render::SamplePipelineCache>>& psoWarmup;
+        ~StartupFuturesGuard()
+        {
+            if (psoWarmup.valid()) { try { (void)psoWarmup.get(); } catch (...) {} }
+            if (prefetch.valid()) { try { (void)prefetch.get(); } catch (...) {} }
+            if (nvml.valid()) { try { nvml.get(); } catch (...) {} }
+            if (streamline.valid()) { try { streamline.get(); } catch (...) {} }
+        }
+    } startupFuturesGuard{streamlinePreInit, nvmlInit, sourceAndSamplePrefetch, samplePsoWarmup};
+
+    // Start Streamline pre-device initialization immediately (before SDL_Init
+    // and window creation) so slInit overlaps with SDL initialization.
+    if (!waitForGraphicsDebugger_ && render::vulkan::streamlineSdkAvailable()) {
+        bool startupSampleRequiresStreamline = false;
+        if (!startupSampleId_.empty()) {
+            (void)render::queryBuiltInRenderSampleStreamlineRequirement(
+                startupSampleId_,
+                startupSampleRequiresStreamline);
+        }
+        const bool enableStreamline = !smokeTest_ || startupSampleRequiresStreamline ||
+            environmentFlagEnabled("METALLIC_SMOKE_TEST_REFLEX");
+        if (enableStreamline) {
+            try {
+                streamlinePreInit = std::async(std::launch::async, [] {
+                    StartupLogScope scope("Streamline pre-device initialization (overlapped)");
+                    std::string streamlineLog;
+                    const auto res = render::vulkan::initializeStreamlinePreDevice(streamlineLog);
+                    if (!res) {
+                        spdlog::warn("[Startup] Overlapped Streamline pre-init skipped: {}",
+                            streamlineLog.empty() ? render::resultToString(res) : streamlineLog);
+                    }
+                });
+            } catch (const std::exception& error) {
+                spdlog::warn("[Startup] Cannot start overlapped Streamline pre-init: {}", error.what());
             }
-            spdlog::info(
-                "[Startup] Shader source prepared totalMs={:.3f} producerAcquireMs={:.3f} epochAcquireMs={:.3f} epochCaptureMs={:.3f} epochReused={}",
-                double(prepared->totalTimeNanoseconds) / 1e6, double(prepared->producerAcquireTimeNanoseconds) / 1e6,
-                double(prepared->sourceEpochAcquireTimeNanoseconds) / 1e6, double(prepared->sourceEpochCaptureTimeNanoseconds) / 1e6,
-                prepared->sourceEpochReused);
+        }
+    }
+
+    // Prepare the Slang source epoch, then speculatively prefetch the startup
+    // sample's shader warmup and recipe JSON files during RHI createDevice.
+    const std::string prefetchSampleId = prewarmSamplePipelines_ ? startupSampleId_ : std::string{};
+    try {
+        sourceAndSamplePrefetch = std::async(std::launch::async, [prefetchSampleId]() -> std::shared_ptr<render::SamplePipelineCache::Prefetch> {
+            {
+                StartupLogScope scope("Shader cache source preparation");
+                const std::array<std::filesystem::path, 1> searchPaths{PROJECT_SOURCE_DIR "/Shaders"};
+                std::string log;
+                const auto prepared = render::prepareSlangSourceEpoch(searchPaths, log);
+                if (!prepared) {
+                    spdlog::warn("[Startup] Shader source preparation unavailable; runtime requests will acquire sources: {}", log);
+                } else {
+                    spdlog::info(
+                        "[Startup] Shader source prepared totalMs={:.3f} producerAcquireMs={:.3f} epochAcquireMs={:.3f} epochCaptureMs={:.3f} epochReused={}",
+                        double(prepared->totalTimeNanoseconds) / 1e6, double(prepared->producerAcquireTimeNanoseconds) / 1e6,
+                        double(prepared->sourceEpochAcquireTimeNanoseconds) / 1e6, double(prepared->sourceEpochCaptureTimeNanoseconds) / 1e6,
+                        prepared->sourceEpochReused);
+                }
+            }
+            if (!prefetchSampleId.empty()) {
+                StartupLogScope scope("Sample PSO CPU prefetch");
+                return render::SamplePipelineCache::prefetch(prefetchSampleId);
+            }
+            return {};
         });
     } catch (const std::exception& error) {
         spdlog::warn("[Startup] Cannot start shader source preparation: {}", error.what());
     }
 
+    // Preload the startup sample descriptor and kick off async scene loading
+    // (including parallel PNG decode + mip generation) before RHI createDevice.
+    std::optional<render::RenderSampleLoadResult> preloadedStartupSample;
+    bool preloadedSceneScheduled = false;
+    if (!startupSampleId_.empty() && (!gpuDrivenScenesOnly_ || render::isGPUDrivenSceneSample(startupSampleId_))) {
+        render::RenderSampleLoadResult candidate;
+        if (prepareBuiltInSample(startupSampleId_.c_str(), candidate)) {
+            if (candidate.desc.loadSceneInEditor && !candidate.desc.scenePath.empty()) {
+                const std::filesystem::path scenePath = resolveSceneAssetPath(candidate.desc.scenePath.c_str());
+                if (!scenePath.empty()) {
+                    ++sceneLoadGeneration_;
+                    pendingSceneLoadPath_ = scenePath;
+                    auto options = editor::streamSceneLoadOptions(candidate.graph, scenePath, PROJECT_SOURCE_DIR);
+                    options.predecodeStreamImages = true;
+                    pendingSceneStreamAssetPath_ = options.streamAssetPath;
+                    pendingSceneLoad_ = sceneLoader_.request(scenePath, options);
+                    if (pendingSceneLoad_.valid()) {
+                        preloadedSceneScheduled = true;
+                        sceneStatus_ = "Loading scene: " + scenePath.string();
+                        spdlog::info(
+                            "[Startup] Scheduled overlapped editor scene load generation={} path='{}'",
+                            sceneLoadGeneration_,
+                            scenePath.string());
+                    }
+                }
+            }
+            preloadedStartupSample = std::move(candidate);
+        }
+    }
+
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         spdlog::error("SDL_Init failed: {}", SDL_GetError());
         return false;
+    }
+
+    // NVML only needs SDL_LoadObject (available once SDL_Init succeeds); run it
+    // concurrently while RHI createDevice runs.
+    try {
+        nvmlInit = std::async(std::launch::async, [this] {
+            StartupLogScope scope("NVML monitor initialization");
+            nvmlMonitor_.initialize();
+        });
+    } catch (const std::exception& error) {
+        spdlog::warn("[Startup] Cannot start async NVML monitor initialization: {}", error.what());
     }
 
 #ifdef SDL_HINT_IME_SHOW_UI
@@ -2894,8 +2989,38 @@ bool EditorApplication::initialize()
             window_);
     }
 
-    if (!initializeRhi()) {
+    std::shared_ptr<render::SamplePipelineCache::Prefetch> prefetchedSampleCache;
+    auto startSamplePsoWarmup = [&] {
+        if (sourceAndSamplePrefetch.valid()) {
+            StartupLogScope scope("Wait for shader cache source preparation");
+            try {
+                prefetchedSampleCache = sourceAndSamplePrefetch.get();
+            } catch (const std::exception& error) {
+                spdlog::warn("[Startup] Shader source preparation failed: {}", error.what());
+            }
+        }
+        if (prewarmSamplePipelines_ && preloadedStartupSample && !preloadedStartupSample->desc.id.empty()) {
+            try {
+                samplePsoWarmup = std::async(std::launch::async,
+                    [device = device_.get(),
+                     id = preloadedStartupSample->desc.id,
+                     graph = preloadedStartupSample->graph,
+                     scenePath = preloadedStartupSample->desc.scenePath,
+                     prefetched = prefetchedSampleCache]() {
+                        return render::SamplePipelineCache::open(*device, id, graph, scenePath, prefetched);
+                    });
+            } catch (const std::exception& error) {
+                spdlog::warn("[Startup] Cannot start overlapped Sample PSO warmup: {}", error.what());
+            }
+        }
+    };
+
+    if (!initializeRhi(startSamplePsoWarmup)) {
         return false;
+    }
+
+    if (streamlinePreInit.valid()) {
+        try { streamlinePreInit.get(); } catch (...) {}
     }
 
     {
@@ -2935,10 +3060,10 @@ bool EditorApplication::initialize()
         applyNvproImNodesStyle();
     }
 
-    if (sourcePreparation.valid()) {
+    if (sourceAndSamplePrefetch.valid()) {
         StartupLogScope scope("Wait for shader cache source preparation");
         try {
-            sourcePreparation.get();
+            prefetchedSampleCache = sourceAndSamplePrefetch.get();
         } catch (const std::exception& error) {
             spdlog::warn("[Startup] Shader source preparation failed: {}", error.what());
         }
@@ -2947,7 +3072,10 @@ bool EditorApplication::initialize()
         return false;
     }
 
-    {
+    if (nvmlInit.valid()) {
+        StartupLogScope scope("Wait for NVML monitor initialization");
+        try { nvmlInit.get(); } catch (...) {}
+    } else {
         StartupLogScope scope("NVML monitor initialization");
         nvmlMonitor_.initialize();
     }
@@ -2959,17 +3087,43 @@ bool EditorApplication::initialize()
         graphExecutor_->bindRenderView(&viewportView_);
         graphExecutor_->setDebugObserver(debugRuntime_.get());
         graphExecutor_->bindRuntimeScene(&scene_);
-        if (!startupSampleId_.empty()) {
-            loadBuiltInSample(startupSampleId_.c_str());
-        } else {
-            constexpr auto localStartupGraph = ".metallic-local/startup.metallic_graph.json";
-            std::error_code error;
-            if (startupScenePath_.empty() && std::filesystem::is_regular_file(resolveGraphAssetPath(localStartupGraph), error)) {
-                copyToBuffer(localStartupGraph, graphFilePath_, sizeof(graphFilePath_));
-                loadRenderGraph();
+        const bool sampleCacheAsyncActive = samplePsoWarmup.valid();
+        if (preloadedStartupSample) {
+            applyBuiltInSample(std::move(*preloadedStartupSample), preloadedSceneScheduled, sampleCacheAsyncActive);
+            if (preloadedSceneScheduled) {
+                // Overlap SceneResources GPU staging/upload with the tail of
+                // SamplePipelineCache PSO creation instead of serializing them.
+                pollSceneLoad();
+                if (sampleCacheAsyncActive) {
+                    const auto uploadOverlapBegin = std::chrono::steady_clock::now();
+                    while (pendingSceneResourcePreparation_ &&
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadOverlapBegin).count() < 500.0) {
+                        pollSceneLoad();
+                    }
+                }
             }
-            if (renderGraph_.nodes().empty()) {
-                resetDefaultRenderGraph();
+        }
+        if (samplePsoWarmup.valid()) {
+            StartupLogScope waitScope("Wait for overlapped Sample PSO warmup");
+            try {
+                samplePipelineCache_ = samplePsoWarmup.get();
+            } catch (const std::exception& error) {
+                spdlog::warn("[Startup] Overlapped Sample PSO warmup failed: {}", error.what());
+            }
+        }
+        if (!preloadedStartupSample) {
+            if (!startupSampleId_.empty()) {
+                loadBuiltInSample(startupSampleId_.c_str());
+            } else {
+                constexpr auto localStartupGraph = ".metallic-local/startup.metallic_graph.json";
+                std::error_code error;
+                if (startupScenePath_.empty() && std::filesystem::is_regular_file(resolveGraphAssetPath(localStartupGraph), error)) {
+                    copyToBuffer(localStartupGraph, graphFilePath_, sizeof(graphFilePath_));
+                    loadRenderGraph();
+                }
+                if (renderGraph_.nodes().empty()) {
+                    resetDefaultRenderGraph();
+                }
             }
         }
     }
@@ -2977,7 +3131,7 @@ bool EditorApplication::initialize()
     return true;
 }
 
-bool EditorApplication::initializeRhi()
+bool EditorApplication::initializeRhi(const std::function<void()>& onDeviceCreated)
 {
     StartupLogScope initializeScope("RHI initialization");
 
@@ -3043,6 +3197,10 @@ bool EditorApplication::initializeRhi()
     if (graphicsQueue_ == nullptr) {
         spdlog::error("RHI graphics queue is not available");
         return false;
+    }
+
+    if (onDeviceCreated) {
+        onDeviceCreated();
     }
 
     if (nsightGraphicsCaptureRequested_ && nsightMode_ == render::profiling::NsightCaptureMode::GPUTrace) {
@@ -9083,33 +9241,19 @@ bool EditorApplication::renderVulkanFrame(bool renderMainViewport)
     return true;
 }
 
-void EditorApplication::loadBuiltInSample(const char* sampleId)
+bool EditorApplication::prepareBuiltInSample(const char* sampleId, render::RenderSampleLoadResult& sample)
 {
-    if (gpuDrivenScenesOnly_ && (!sampleId || !render::isGPUDrivenSceneSample(sampleId))) {
-        renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah and ZorahFull.";
-        return;
-    }
-    if (scene_.dirty()) {
-        requestPendingSceneAction(
-            PendingSceneAction::LoadSample,
-            {},
-            sampleId != nullptr ? sampleId : render::kDefaultEditorSampleId);
-        return;
-    }
-    StartupLogScope scope(std::string("Load built-in sample '") + (sampleId != nullptr ? sampleId : "") + "'");
-
-    render::RenderSampleLoadResult sample;
     std::string message;
     if (!render::loadBuiltInRenderSample(sampleId, sample, message)) {
         renderGraphStatus_ = message;
         spdlog::warn("[Startup] Built-in sample load failed: {}", message);
-        return;
+        return false;
     }
     if (!sample.desc.id.starts_with("painter-") && !sample.desc.id.starts_with("studio-white-") && !startupScenePath_.empty() &&
         !render::setRenderSampleScenePath(sample, startupScenePath_, message)) {
         renderGraphStatus_ = message;
         spdlog::warn("[Startup] Built-in sample scene override failed: {}", message);
-        return;
+        return false;
     }
     if (!startupStreamAssetPath_.empty() &&
         (!gpuDrivenScenesOnly_ || sample.desc.id == startupSampleId_)) {
@@ -9126,17 +9270,23 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
             if (!sample.graph.setNodeProperties(node->id, std::move(properties))) {
                 renderGraphStatus_ = "Failed to apply StreamAsset path override to: " + target;
                 spdlog::warn("[Startup] {}", renderGraphStatus_);
-                return;
+                return false;
             }
             applied = true;
         }
         if (!applied) {
             renderGraphStatus_ = "StreamAsset path override requires a streaming raster producer";
             spdlog::warn("[Startup] {}", renderGraphStatus_);
-            return;
+            return false;
         }
         sample.graph.clearDirty();
     }
+    return true;
+}
+
+void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& sample,
+    bool sceneAlreadyScheduled, bool sampleCacheAlreadyOpened)
+{
     spdlog::info(
         "[Startup] Loaded sample '{}' graph='{}' scene='{}' previewOutput='{}'",
         sample.desc.name,
@@ -9170,7 +9320,9 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     }
     preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
 
-    samplePipelineCache_.reset();
+    if (!sampleCacheAlreadyOpened) {
+        samplePipelineCache_.reset();
+    }
     renderGraph_ = std::move(sample.graph);
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
@@ -9189,9 +9341,13 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     // Schedule async CPU scene loading before sample PSO warmup so disk/glTF
     // parsing overlaps with shader/PSO warmup instead of waiting behind it.
     if (sample.desc.loadSceneInEditor) {
-        loadScene(true);
+        if (!sceneAlreadyScheduled) {
+            loadScene(true);
+        } else if (preserveSampleEnvironmentForNextSceneLoad_) {
+            preserveSampleEnvironmentForNextSceneLoad_ = false;
+        }
     }
-    if (prewarmSamplePipelines_ && !sample.desc.id.empty()) {
+    if (!sampleCacheAlreadyOpened && prewarmSamplePipelines_ && !sample.desc.id.empty()) {
         const auto& cacheGraph = lookDevComparisonGraph_ ? *lookDevComparisonGraph_ : renderGraph_;
         samplePipelineCache_ = render::SamplePipelineCache::open(*device_, sample.desc.id,
             cacheGraph, sample.desc.scenePath);
@@ -9210,6 +9366,28 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
     spdlog::info(
         "[Startup] Skipped editor scene and static RTAS loading for sample '{}'",
         sample.desc.name);
+}
+
+void EditorApplication::loadBuiltInSample(const char* sampleId)
+{
+    if (gpuDrivenScenesOnly_ && (!sampleId || !render::isGPUDrivenSceneSample(sampleId))) {
+        renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah and ZorahFull.";
+        return;
+    }
+    if (scene_.dirty()) {
+        requestPendingSceneAction(
+            PendingSceneAction::LoadSample,
+            {},
+            sampleId != nullptr ? sampleId : render::kDefaultEditorSampleId);
+        return;
+    }
+    StartupLogScope scope(std::string("Load built-in sample '") + (sampleId != nullptr ? sampleId : "") + "'");
+
+    render::RenderSampleLoadResult sample;
+    if (!prepareBuiltInSample(sampleId, sample)) {
+        return;
+    }
+    applyBuiltInSample(std::move(sample), false, false);
 }
 
 void EditorApplication::initializeLookDevRenderPath()

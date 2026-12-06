@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -121,6 +122,24 @@ std::vector<uint8_t> buildNextMip(
     const uint32_t width = std::max(sourceWidth / 2u, 1u);
     const uint32_t height = std::max(sourceHeight / 2u, 1u);
     std::vector<uint8_t> pixels(static_cast<size_t>(rgba8ByteSize(width, height)));
+    if (sourceWidth >= 2u && sourceHeight >= 2u && (sourceWidth & 1u) == 0u && (sourceHeight & 1u) == 0u) {
+        const size_t sourceRowStride = static_cast<size_t>(sourceWidth) * 4u;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* row0 = source + static_cast<size_t>(y * 2u) * sourceRowStride;
+            const uint8_t* row1 = row0 + sourceRowStride;
+            uint8_t* dst = pixels.data() + static_cast<size_t>(y) * width * 4u;
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint8_t* p0 = row0 + static_cast<size_t>(x) * 8u;
+                const uint8_t* p1 = row1 + static_cast<size_t>(x) * 8u;
+                uint8_t* out = dst + static_cast<size_t>(x) * 4u;
+                out[0] = static_cast<uint8_t>((uint32_t(p0[0]) + p0[4] + p1[0] + p1[4] + 2u) >> 2u);
+                out[1] = static_cast<uint8_t>((uint32_t(p0[1]) + p0[5] + p1[1] + p1[5] + 2u) >> 2u);
+                out[2] = static_cast<uint8_t>((uint32_t(p0[2]) + p0[6] + p1[2] + p1[6] + 2u) >> 2u);
+                out[3] = static_cast<uint8_t>((uint32_t(p0[3]) + p0[7] + p1[3] + p1[7] + 2u) >> 2u);
+            }
+        }
+        return pixels;
+    }
     for (uint32_t y = 0; y < height; ++y) {
         for (uint32_t x = 0; x < width; ++x) {
             uint32_t sums[4]{};
@@ -247,6 +266,17 @@ void appendMipChain(
         mip.pixels = buildNextMip(source.pixels.data(), source.width, source.height);
         result.mips.push_back(std::move(mip));
     }
+}
+
+bool isKtx2ImageSource(const RenderImage& image)
+{
+    if (image.mimeType == "image/ktx2") { return true; }
+    if (image.uri.size() >= 5) {
+        std::string tail = image.uri.substr(image.uri.size() - 5);
+        for (char& ch : tail) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
+        if (tail == ".ktx2") { return true; }
+    }
+    return false;
 }
 
 DecodedImageResult decodeImageBase(const SceneDocument& scene, size_t imageIndex)
@@ -813,7 +843,12 @@ SceneLoadHandle SceneLoader::request(
                     : state->progress.error);
             }
 
-            if (candidate->hasStreamGeometry()) {
+            const bool predecodeStream = candidate->hasStreamGeometry() &&
+                options.predecodeStreamImages &&
+                !candidate->images().empty() &&
+                std::any_of(candidate->images().begin(), candidate->images().end(),
+                    [](const RenderImage& img) { return !isKtx2ImageSource(img); });
+            if (candidate->hasStreamGeometry() && !predecodeStream) {
                 std::lock_guard lock(state->mutex);
                 if (!isTerminal(state->progress.status) && !state->cancelRequested.load(std::memory_order_acquire)) {
                     state->result = std::make_unique<SceneDocument>(std::move(*candidate));
@@ -891,6 +926,9 @@ SceneLoadHandle SceneLoader::request(
             decodeTasks.reserve(candidate->images().size());
             mipTasks.reserve(candidate->images().size());
             for (size_t imageIndex = 0; imageIndex < candidate->images().size(); ++imageIndex) {
+                if (predecodeStream && isKtx2ImageSource(candidate->images()[imageIndex])) {
+                    continue;
+                }
                 const uint64_t estimatedBytes = estimatedImageWorkingBytes(*candidate, candidate->images()[imageIndex]);
                 auto decoded = std::make_shared<DecodedImageResult>();
                 const auto decodeTask = decodeGraph.addTask(
@@ -931,14 +969,15 @@ SceneLoadHandle SceneLoader::request(
                 }
                 // Separate dependency lanes bound each stage without occupying
                 // a worker while waiting for a slot in the other stage.
-                if (imageIndex >= decodeConcurrency) {
-                    if (auto dependency = decodeGraph.addDependency(decodeTasks[imageIndex - decodeConcurrency], decodeTask);
+                const size_t scheduledIndex = decodeTasks.size();
+                if (scheduledIndex >= decodeConcurrency) {
+                    if (auto dependency = decodeGraph.addDependency(decodeTasks[scheduledIndex - decodeConcurrency], decodeTask);
                         !dependency) {
                         return std::unexpected(dependency.error().message);
                     }
                 }
-                if (imageIndex >= mipConcurrency) {
-                    if (auto dependency = decodeGraph.addDependency(mipTasks[imageIndex - mipConcurrency], mipTask);
+                if (scheduledIndex >= mipConcurrency) {
+                    if (auto dependency = decodeGraph.addDependency(mipTasks[scheduledIndex - mipConcurrency], mipTask);
                         !dependency) {
                         return std::unexpected(dependency.error().message);
                     }
