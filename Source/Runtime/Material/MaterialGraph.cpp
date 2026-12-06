@@ -83,7 +83,8 @@ const std::vector<MaterialGraphNodeDesc>& materialGraphNodes()
         {"Constant", {}}, {"Parameter", {}}, {"UV", {}}, {"Position", {}}, {"GeometryNormal", {}}, {"BaseAlpha", {}},
         {"Texture", {"uv", "lod"}}, {"Math", {"a", "b", "t"}}, {"Swizzle", {"value"}}, {"NormalMap", {"value"}},
         {"OpenPBR", {"baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness"}, true},
-        {"Slab", {"reflectance", "opticalDepth"}, true}, {"Mix", {"a", "b", "weight"}, true},
+        {"Slab", {"diffuseAlbedo", "f0", "f90", "roughness", "anisotropy", "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"}, true},
+        {"Mix", {"a", "b", "weight"}, true},
         {"Layer", {"a", "b"}, true}, {"Output", {"surface", "emissive", "coverage"}, true}};
     return nodes;
 }
@@ -105,7 +106,18 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
         node["inputs"]["normalTS"] = Json::array({0.,0.,1.,0.});
         node["inputs"]["coatRoughness"] = .03;
     }
-    if (kind == "Slab") { node["inputs"]["reflectance"] = Json::array({.5,.5,.5,0.}); }
+    if (kind == "Slab") {
+        node["inputs"]["diffuseAlbedo"] = Json::array({.5, .5, .5, 0.});
+        node["inputs"]["f0"] = Json::array({.04, .04, .04, 0.});
+        node["inputs"]["f90"] = Json::array({1., 1., 1., 0.});
+        node["inputs"]["roughness"] = .35;
+        node["inputs"]["anisotropy"] = 0.;
+        node["inputs"]["opticalDepth"] = Json::array({0., 0., 0., 0.});
+        node["inputs"]["fuzzWeight"] = 0.;
+        node["inputs"]["fuzzColor"] = Json::array({1., 1., 1., 0.});
+        node["inputs"]["fuzzRoughness"] = .5;
+        node["inputs"]["normalTS"] = Json::array({0., 0., 1., 0.});
+    }
     if (kind == "Output") { node["inputs"]["coverage"] = 1.; }
     return node;
 }
@@ -116,7 +128,7 @@ Json defaultMaterialGraph(bool slab)
     auto surface = makeMaterialGraphNode(slab ? "Slab" : "OpenPBR", 2);
     auto output = makeMaterialGraphNode("Output", 3);
     parameter["position"] = {20, 70}; surface["position"] = {280, 60}; output["position"] = {560, 80};
-    surface["inputs"][slab ? "reflectance" : "baseColor"] = {{"node", 1}};
+    surface["inputs"][slab ? "diffuseAlbedo" : "baseColor"] = {{"node", 1}};
     output["inputs"]["surface"] = {{"node", 2}};
     return {{"type", "Metallic.MaterialGraph"}, {"version", 1}, {"nodes", Json::array({parameter, surface, output})}, {"output", 3}};
 }
@@ -136,7 +148,8 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             const auto& desc = descriptor(node.at("kind").get<std::string>());
             require(node.at("inputs").is_object(), "Node inputs must be an object");
             for (const auto& [key, value] : node["inputs"].items()) {
-                require(std::find(desc.inputs.begin(), desc.inputs.end(), key) != desc.inputs.end(),
+                const bool legacyReflectance = desc.kind == "Slab" && key == "reflectance";
+                require(legacyReflectance || std::find(desc.inputs.begin(), desc.inputs.end(), key) != desc.inputs.end(),
                     "Node " + std::to_string(id) + ": unknown input " + key);
             }
             nodes.emplace(static_cast<uint32_t>(id), node);
@@ -195,7 +208,29 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 value = {{"openPBR",Json::object()}};
                 for (const auto& key : descriptor(kind).inputs) { value["openPBR"][key] = get(key.c_str()); }
             } else if (kind == "Slab") {
-                value = {{"op","slab"},{"reflectance",get("reflectance")},{"opticalDepth",get("opticalDepth")}};
+                const auto& nodeInputs = node.at("inputs");
+                if (nodeInputs.contains("reflectance") && !nodeInputs.contains("diffuseAlbedo")) {
+                    value = {{"op", "slab"},
+                             {"reflectance", input(nodeInputs.at("reflectance"), false)},
+                             {"opticalDepth", nodeInputs.contains("opticalDepth") ? input(nodeInputs.at("opticalDepth"), false) : Json(0.0)}};
+                } else {
+                    const auto opt = [&](const char* name, Json fallback) -> Json {
+                        return nodeInputs.contains(name) ? input(nodeInputs.at(name), false) : std::move(fallback);
+                    };
+                    value = {{"op", "slab"},
+                             {"diffuseAlbedo", get("diffuseAlbedo")},
+                             {"f0", opt("f0", Json::array({.04, .04, .04, 0.}))},
+                             {"f90", opt("f90", Json::array({1., 1., 1., 0.}))},
+                             {"roughness", opt("roughness", Json(.35))},
+                             {"anisotropy", opt("anisotropy", Json(0.))},
+                             {"opticalDepth", opt("opticalDepth", Json::array({0., 0., 0., 0.}))},
+                             {"fuzzWeight", opt("fuzzWeight", Json(0.))},
+                             {"fuzzColor", opt("fuzzColor", Json::array({1., 1., 1., 0.}))},
+                             {"fuzzRoughness", opt("fuzzRoughness", Json(.5))}};
+                    if (nodeInputs.contains("normalTS")) {
+                        value["normalTS"] = input(nodeInputs.at("normalTS"), false);
+                    }
+                }
             } else if (kind == "Mix" || kind == "Layer") {
                 const auto a = get("a", true), b = get("b", true);
                 require(!a.contains("openPBR") && !b.contains("openPBR"), "Mix/Layer accepts Slab closures, not OpenPBR composites");

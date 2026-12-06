@@ -96,10 +96,27 @@ public:
             std::string log;
             auto set = MaterialValueProgramSet::create({&material, 1}, log);
             check(set && set->manifests()[0].closureFamily == MaterialClosureFamily::DualSlabClosure &&
-                set->manifests()[0].closureComplexity.payloadBytes == 96, "Production manifest lost family/budget");
+                set->manifests()[0].closureComplexity.payloadBytes == 224, "Production manifest lost family/budget");
             material.valueParameters[4] = 0.8f;
             auto updated = MaterialValueProgramSet::create({&material, 1}, log);
             check(updated && updated->key() == set->key(), "Dynamic Slab input changed program identity");
+            // Physical Slab with specular, fuzz, anisotropy, and two distinct normal bases.
+            const Json coat{{"op", "slab"}, {"diffuseAlbedo", 0}, {"f0", 0.04}, {"f90", 1.0}, {"roughness", 0.05},
+                {"opticalDepth", Json::array({0.1, 0.05, 0.02, 0})}};
+            const Json base{{"op", "slab"}, {"diffuseAlbedo", {{"op", "parameter"}, {"index", 0}}}, {"f0", Json::array({1.0, 0.77, 0.34, 0})},
+                {"roughness", 0.3}, {"anisotropy", 0.7}, {"fuzzWeight", 0.2}, {"fuzzColor", Json::array({0.9, 0.8, 0.7, 0})},
+                {"fuzzRoughness", 0.4}, {"normalTS", {{"op", "normalMap"}, {"args", {{{"op", "parameter"}, {"index", 2}}}}}}};
+            const Json layeredPhysical{{"version", 3}, {"nodes", Json::object()}, {"outputs", Json::object()},
+                {"closure", {{"op", "layer"}, {"a", coat}, {"b", base}}}};
+            const auto physicalIR = MaterialValueIR::lower(layeredPhysical);
+            check(physicalIR.closure().has_value() && physicalIR.closure()->complexity().normalBasisCount == 2 &&
+                physicalIR.closure()->complexity().scatteringLobeCount >= 3,
+                "Physical dual-slab normal basis or lobe accounting failed");
+            scene::RenderMaterial physicalMat; physicalMat.valueProgram = layeredPhysical.dump();
+            const auto physicalSet = MaterialValueProgramSet::create({&physicalMat, 1}, log);
+            check(physicalSet && physicalSet->manifests()[0].closureFamily == MaterialClosureFamily::DualSlabClosure &&
+                physicalSet->manifests()[0].closureComplexity.normalBasisCount == 2,
+                "Physical dual-slab program generation failed");
             graph["closure"]["a"] = graph["closure"];
             bool rejected = false;
             try { MaterialValueIR::lower(graph); } catch (const std::exception&) { rejected = true; }

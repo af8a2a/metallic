@@ -98,9 +98,9 @@ public:
             std::vector<std::optional<MaterialClosureFamily>> families{std::nullopt};
             for (uint32_t p = 0; p < 8; ++p) {
                 std::array<MaterialClosureNode, 3> nodes;
-                nodes[0].slab.reflectance = {0.1f + 0.04f * p, 0.22f, 0.35f, 0};
-                nodes[0].slab.opticalDepth = {0.1f, 0.2f, 0.3f, 0};
-                nodes[1].slab.reflectance = {0.7f, 0.4f, 0.15f, 0};
+                nodes[0].slab.diffuseRoughness = {0.1f + 0.04f * p, 0.22f, 0.35f, 1.0f};
+                nodes[0].slab.opticalDepthFuzzRoughness = {0.1f, 0.2f, 0.3f, 0.5f};
+                nodes[1].slab.diffuseRoughness = {0.7f, 0.4f, 0.15f, 1.0f};
                 nodes[2].op = p % 2 ? MaterialClosureOp::Layer : MaterialClosureOp::Mix;
                 nodes[2].operands = {0, 1}; nodes[2].weight = 0.35f;
                 auto lowered = lowerMaterialClosure(MaterialClosureIR::create(nodes, 2));
@@ -161,7 +161,7 @@ public:
                 auto tasks = make(count * tiles * 8ull, MemoryLocation::Device, storage);
                 auto control = make(64 * 4, MemoryLocation::Device, storage | BufferUsageBits::Indirect | BufferUsageBits::TransferSource);
                 auto ids = make(pixels * 4ull, MemoryLocation::Device, storage);
-                auto payload = make(pixels * 96ull, MemoryLocation::Device, storage);
+                auto payload = make(pixels * 224ull, MemoryLocation::Device, storage);
                 auto familyTasks = make(tiles * 8ull, MemoryLocation::Device, storage);
                 auto output = make(std::max(pixels, 512u) * 16ull, MemoryLocation::Device, storage | BufferUsageBits::TransferSource);
                 auto visits = make(pixels * 8ull, MemoryLocation::Device, storage | BufferUsageBits::TransferSource);
@@ -265,14 +265,14 @@ public:
                                 const double pattern = 0.65 + 0.25 * std::sin(u * (7 + program) + v * 3);
                                 for (size_t channel = 0; channel < 3; ++channel) {
                                     const auto& packet = packets[program];
-                                    const double a = packet.first.reflectance[channel] * pattern, b = packet.second.reflectance[channel];
+                                    const double a = packet.first.diffuseRoughness[channel] * pattern, b = packet.second.diffuseRoughness[channel];
                                     double expected = 0;
                                     for (uint32_t l = 0; l < 16; ++l) {
                                         const double phi = l * 0.392699081699;
                                         const double mu = nx * 0.6 * std::cos(phi) + ny * 0.6 * std::sin(phi) + nz * 0.8;
                                         if (mu <= 0) { continue; }
                                         const double reflectance = program % 2 ? a + (1-a) * (1-a) * b *
-                                            std::exp(-packet.first.opticalDepth[channel] * (1/mu + 1/nz)) :
+                                            std::exp(-packet.first.opticalDepthFuzzRoughness[channel] * (1/mu + 1/nz)) :
                                             (1-packet.control[1]) * a + packet.control[1] * b;
                                         expected += reflectance * mu * 0.125 / 3.141592653589793;
                                     }

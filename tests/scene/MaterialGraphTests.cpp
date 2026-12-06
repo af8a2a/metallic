@@ -101,18 +101,70 @@ TEST(MaterialGraph, SlabMixLayerShareBackendBudgetsAndSDK)
 {
     for (const auto* operation : {"Mix","Layer"}) {
         auto source=defaultMaterialGraph(true);
-        auto second=makeMaterialGraphNode("Slab",4); second["inputs"]["reflectance"]=.5;
+        auto second=makeMaterialGraphNode("Slab",4); second["inputs"]["diffuseAlbedo"]=.5;
         auto composite=makeMaterialGraphNode(operation,5);
         composite["inputs"]["a"]={{"node",2}}; composite["inputs"]["b"]={{"node",4}};
         source["nodes"].push_back(second); source["nodes"].push_back(composite);
         source["nodes"][2]["inputs"]["surface"]={{"node",5}};
         CompiledMaterialFrontend graph,text; std::string error;
         ASSERT_TRUE(compileMaterialGraph(source,graph,error)) << error;
-        const std::string expr = std::string(operation)=="Mix" ? "mix(slab(parameter(0),0),slab(.5,0),0)" : "layer(slab(parameter(0),0),slab(.5,0))";
+        const std::string slabA = "physicalSlab(parameter(0),float4(.04,.04,.04,0),.35)";
+        const std::string slabB = "physicalSlab(.5,float4(.04,.04,.04,0),.35)";
+        const std::string expr = std::string(operation)=="Mix"
+            ? "mix(" + slabA + "," + slabB + ",0)"
+            : "layer(" + slabA + "," + slabB + ")";
         ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return " + expr + "; }",graph.definition.valueParameters,text,error)) << error;
         EXPECT_EQ(graph.signature,text.signature); EXPECT_EQ(graph.definition.implementation,"Slab.Surface");
         source["nodes"][4]["inputs"]["b"]={{"node",5}};
         EXPECT_FALSE(compileMaterialGraph(source,text,error));
+    }
+    // Physical Slab modifiers + dual normal bases match between Graph and SDK.
+    {
+        auto source = defaultMaterialGraph(true);
+        auto normalTex = makeMaterialGraphNode("Texture", 4); normalTex["texture"] = "normal";
+        auto normalMap = makeMaterialGraphNode("NormalMap", 5); normalMap["inputs"]["value"] = {{"node", 4}};
+        auto coat = makeMaterialGraphNode("Slab", 6);
+        coat["inputs"]["diffuseAlbedo"] = 0.0;
+        coat["inputs"]["f0"] = Json::array({0.04, 0.04, 0.04, 0.0});
+        coat["inputs"]["roughness"] = 0.05;
+        coat["inputs"]["opticalDepth"] = Json::array({0.2, 0.1, 0.05, 0.0});
+        auto& base = source["nodes"][1];
+        base["inputs"]["f0"] = Json::array({1.0, 0.77, 0.34, 0.0});
+        base["inputs"]["f90"] = Json::array({0.95, 0.9, 0.85, 0.0});
+        base["inputs"]["roughness"] = 0.3;
+        base["inputs"]["anisotropy"] = 0.65;
+        base["inputs"]["fuzzWeight"] = 0.25;
+        base["inputs"]["fuzzColor"] = Json::array({0.8, 0.7, 0.6, 0.0});
+        base["inputs"]["fuzzRoughness"] = 0.45;
+        base["inputs"]["normalTS"] = {{"node", 5}};
+        auto layer = makeMaterialGraphNode("Layer", 7);
+        layer["inputs"]["a"] = {{"node", 6}};
+        layer["inputs"]["b"] = {{"node", 2}};
+        source["nodes"].push_back(normalTex);
+        source["nodes"].push_back(normalMap);
+        source["nodes"].push_back(coat);
+        source["nodes"].push_back(layer);
+        source["nodes"][2]["inputs"]["surface"] = {{"node", 7}};
+        CompiledMaterialFrontend graph, sdk; std::string error;
+        ASSERT_TRUE(compileMaterialGraph(source, graph, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial(
+            "Material evaluate() {"
+            "  let top = withOpticalDepth(physicalSlab(0, float4(.04,.04,.04,0), .05), float4(.2,.1,.05,0));"
+            "  let base = withNormal(withFuzz(withAnisotropy(withEdgeColor(physicalSlab(parameter(0), float4(1,.77,.34,0), .3), float4(.95,.9,.85,0)), .65), .25, float4(.8,.7,.6,0), .45), normalMap(sampleNormal(uv(), 0)));"
+            "  return layer(top, base);"
+            "}", graph.definition.valueParameters, sdk, error)) << error;
+        EXPECT_EQ(graph.signature, sdk.signature);
+        EXPECT_EQ(graph.reflection["payloadBytes"], 224);
+    }
+    // Legacy diffuse-only slab(reflectance, opticalDepth) SDK and graph compatibility.
+    {
+        auto legacy = defaultMaterialGraph(true);
+        legacy["nodes"][1]["inputs"] = Json{{"reflectance", {{"node", 1}}}, {"opticalDepth", 0.0}};
+        CompiledMaterialFrontend graph, sdk; std::string error;
+        ASSERT_TRUE(compileMaterialGraph(legacy, graph, error)) << error;
+        ASSERT_TRUE(compileSlangMaterial("Material evaluate() { return slab(parameter(0), 0); }",
+            graph.definition.valueParameters, sdk, error)) << error;
+        EXPECT_EQ(graph.signature, sdk.signature);
     }
     CompiledMaterialFrontend result; std::string error;
     EXPECT_FALSE(compileSlangMaterial("Material evaluate() { return layer(slab(1,0),layer(slab(1,0),slab(1,0))); }",Json::object(),result,error));

@@ -134,7 +134,7 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
             throw std::runtime_error("Expected a finite scalar or float4 literal");
         };
         std::vector<int> ids;
-        for (const auto& node : graph["nodes"]) {
+        for (auto& node : graph["nodes"]) {
             const int id = node.at("id").get<int>();
             if (id <= 0 || id > 100000 || std::find(ids.begin(),ids.end(),id) != ids.end()) { throw std::runtime_error("Invalid node ID"); }
             ids.push_back(id);
@@ -148,7 +148,21 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
                 if (!node.contains(key) || (value.is_string() && !node[key].is_string())) { throw std::runtime_error("Missing node property " + key); }
             }
             for (const auto& input : descriptor(prototype).inputs) {
-                if (!node["inputs"].contains(input)) { throw std::runtime_error("Missing input " + input); }
+                if (!node["inputs"].contains(input)) {
+                    if (node["kind"] == "Slab") {
+                        if (input == "diffuseAlbedo" && node["inputs"].contains("reflectance")) {
+                            node["inputs"]["diffuseAlbedo"] = node["inputs"]["reflectance"];
+                            node["inputs"].erase("reflectance");
+                            node["inputs"]["f0"] = Json::array({0., 0., 0., 0.});
+                            node["inputs"]["f90"] = Json::array({0., 0., 0., 0.});
+                            node["inputs"]["roughness"] = 1.0;
+                        } else {
+                            node["inputs"][input] = prototype["inputs"][input];
+                        }
+                    } else {
+                        throw std::runtime_error("Missing input " + input);
+                    }
+                }
                 const auto& value=node["inputs"][input];
                 if (!value.is_object()) { validateValue(value); }
                 else if (value.contains("node") && (!value["node"].is_number_integer() || value["node"] < 1 || value["node"] > 100000)) {
@@ -233,6 +247,7 @@ void EditorMaterialGraph::canvas()
     if (!context_) { context_ = ImNodes::CreateContext(); }
     ImNodes::SetCurrentContext(context_);
     ImNodes::BeginNodeEditor();
+    constexpr int kPinStride = 64;
     for (const auto& node : graph_["nodes"]) {
         const int id = node["id"];
         if (restorePositions_) { ImNodes::SetNodeGridSpacePos(id, {node["position"][0].get<float>(),node["position"][1].get<float>()}); }
@@ -240,11 +255,11 @@ void EditorMaterialGraph::canvas()
         ImNodes::BeginNode(id);
         ImNodes::BeginNodeTitleBar(); ImGui::Text("%s #%d%s",desc.kind.c_str(), id, graph_["output"] == id ? " [root]" : ""); ImNodes::EndNodeTitleBar();
         for (size_t i = 0; i < desc.inputs.size(); ++i) {
-            ImNodes::BeginInputAttribute(id * 16 + static_cast<int>(i) + 1);
+            ImNodes::BeginInputAttribute(id * kPinStride + static_cast<int>(i) + 1);
             ImGui::TextUnformatted(desc.inputs[i].c_str()); ImNodes::EndInputAttribute();
         }
         if (desc.kind != "Output") {
-            ImNodes::BeginOutputAttribute(id * 16); ImGui::TextUnformatted(desc.surface ? "Surface" : "Value (float4)"); ImNodes::EndOutputAttribute();
+            ImNodes::BeginOutputAttribute(id * kPinStride); ImGui::TextUnformatted(desc.surface ? "Surface" : "Value (float4)"); ImNodes::EndOutputAttribute();
         }
         ImNodes::EndNode();
     }
@@ -255,8 +270,8 @@ void EditorMaterialGraph::canvas()
             if (value.is_object() && value.contains("node") && value["node"].is_number_integer()) {
                 const int source = value["node"];
                 const bool exists = std::any_of(graph_["nodes"].begin(),graph_["nodes"].end(),[&](const auto& n) { return n["id"] == source && n["kind"] != "Output"; });
-                const int pin = node["id"].get<int>() * 16 + static_cast<int>(i) + 1;
-                if (exists) { ImNodes::Link(pin, source * 16, pin); }
+                const int pin = node["id"].get<int>() * kPinStride + static_cast<int>(i) + 1;
+                if (exists) { ImNodes::Link(pin, source * kPinStride, pin); }
             }
         }
     }
@@ -264,11 +279,11 @@ void EditorMaterialGraph::canvas()
     ImNodes::EndNodeEditor();
     int start = 0, end = 0;
     if (ImNodes::IsLinkCreated(&start, &end)) {
-        if (start % 16 != 0) { std::swap(start,end); }
+        if (start % kPinStride != 0) { std::swap(start,end); }
         for (auto& node : graph_["nodes"]) {
             const auto& inputs = descriptor(node).inputs;
-            if (node["id"] == end / 16 && end % 16 > 0 && size_t(end % 16) <= inputs.size() && start % 16 == 0) {
-                node["inputs"][inputs[end % 16 - 1]] = {{"node",start / 16}};
+            if (node["id"] == end / kPinStride && end % kPinStride > 0 && size_t(end % kPinStride) <= inputs.size() && start % kPinStride == 0) {
+                node["inputs"][inputs[end % kPinStride - 1]] = {{"node",start / kPinStride}};
             }
         }
     }

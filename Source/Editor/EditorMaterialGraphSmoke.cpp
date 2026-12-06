@@ -67,11 +67,89 @@ bool EditorApplication::runMaterialGraphSmokeTest()
     if (!expect(reloaded.load(scene_.documentPath()),"Reload applied graph scene") ||
         !expect(reloaded.materials()[0].valueProgram==after.valueProgram,"Saved scene preserves graph") ||
         !expect(reloaded.materials()[0].valueParameters==after.valueParameters,"Saved scene preserves instance slots")) { return false; }
-    graph=material::defaultMaterialGraph(true); graph["nodes"][0]["default"]={.7,.15,.05,0.};
+    const char* captureDir = std::getenv("METALLIC_SMOKE_TEST_OUTPUT_DIR");
+    const auto renderSettled = [&](const char* captureName) -> bool {
+        const uint32_t frames = (captureDir && *captureDir) ? 48u : 2u;
+        for (uint32_t i = 0; i < frames; ++i) {
+            if (!renderFrame()) { return false; }
+        }
+        if (!expect(viewportPreviewValid_, "Slab graph comparison renders")) { return false; }
+        if (captureDir && *captureDir && captureName != nullptr) {
+            std::filesystem::create_directories(captureDir);
+            if (!exportSmokeMainViewport(std::filesystem::path(captureDir) / captureName)) { return false; }
+        }
+        return true;
+    };
+    if (captureDir && *captureDir) {
+        materialGraphEditor_.open = false;
+        setEnvironmentPath("Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr");
+        auto env = renderWorld_.environment();
+        env.intensity = 0.924192f;
+        env.rotationDegrees = 270.0f;
+        renderWorld_.setEnvironment(env);
+        auto lighting = renderWorld_.lighting();
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        renderWorld_.setLighting(lighting);
+    }
+    graph = material::defaultMaterialGraph(true); graph["nodes"][0]["default"] = {.7, .15, .05, 0.};
     materialGraphEditor_.replaceGraph(graph);
-    if (!expect(materialGraphEditor_.compile(),materialGraphEditor_.status().c_str()) ||
-        !expect(applyMaterialGraph(0,materialGraphEditor_.compiled()),"Apply Slab graph") ||
-        !renderFrame() || !expect(viewportPreviewValid_,"Slab graph comparison renders")) { return false; }
+    if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str()) ||
+        !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Apply physical dielectric Slab graph") ||
+        !renderSettled("slab_01_dielectric.ppm")) { return false; }
+    // Dual-Slab Clearcoat Layer over anisotropic gold with an independent bottom normal basis.
+    if (captureDir && *captureDir) {
+        auto layered = material::defaultMaterialGraph(true);
+        auto coat = material::makeMaterialGraphNode("Slab", 4);
+        coat["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.0, 0.0, 0.0, 0.0});
+        coat["inputs"]["f0"] = nlohmann::json::array({0.04, 0.04, 0.04, 0.0});
+        coat["inputs"]["f90"] = nlohmann::json::array({1.0, 1.0, 1.0, 0.0});
+        coat["inputs"]["roughness"] = 0.06;
+        coat["inputs"]["opticalDepth"] = nlohmann::json::array({0.12, 0.04, 0.01, 0.0});
+        auto& gold = layered["nodes"][1];
+        gold["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.0, 0.0, 0.0, 0.0});
+        gold["inputs"]["f0"] = nlohmann::json::array({1.0, 0.77, 0.34, 0.0});
+        gold["inputs"]["f90"] = nlohmann::json::array({1.0, 0.94, 0.82, 0.0});
+        gold["inputs"]["roughness"] = 0.32;
+        gold["inputs"]["anisotropy"] = 0.72;
+        gold["inputs"]["normalTS"] = nlohmann::json::array({0.25, -0.15, 0.9565, 0.0});
+        auto layerNode = material::makeMaterialGraphNode("Layer", 5);
+        layerNode["inputs"]["a"] = {{"node", 4}};
+        layerNode["inputs"]["b"] = {{"node", 2}};
+        layered["nodes"].push_back(coat);
+        layered["nodes"].push_back(layerNode);
+        layered["nodes"][2]["inputs"]["surface"] = {{"node", 5}};
+        materialGraphEditor_.replaceGraph(layered);
+        if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str()) ||
+            !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Apply Clearcoat-Gold DualSlab Layer graph") ||
+            !renderSettled("slab_02_clearcoat_gold.ppm")) { return false; }
+    }
+    // Dual-Slab Horizontal Mix: Charlie velvet fuzz + glossy ceramic.
+    if (captureDir && *captureDir) {
+        auto mixed = material::defaultMaterialGraph(true);
+        auto& velvet = mixed["nodes"][1];
+        velvet["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.14, 0.02, 0.07, 0.0});
+        velvet["inputs"]["f0"] = nlohmann::json::array({0.02, 0.02, 0.02, 0.0});
+        velvet["inputs"]["roughness"] = 0.75;
+        velvet["inputs"]["fuzzWeight"] = 0.9;
+        velvet["inputs"]["fuzzColor"] = nlohmann::json::array({0.85, 0.35, 0.6, 0.0});
+        velvet["inputs"]["fuzzRoughness"] = 0.45;
+        auto ceramic = material::makeMaterialGraphNode("Slab", 4);
+        ceramic["inputs"]["diffuseAlbedo"] = nlohmann::json::array({0.85, 0.85, 0.82, 0.0});
+        ceramic["inputs"]["f0"] = nlohmann::json::array({0.05, 0.05, 0.05, 0.0});
+        ceramic["inputs"]["roughness"] = 0.12;
+        auto mixNode = material::makeMaterialGraphNode("Mix", 5);
+        mixNode["inputs"]["a"] = {{"node", 2}};
+        mixNode["inputs"]["b"] = {{"node", 4}};
+        mixNode["inputs"]["weight"] = 0.35;
+        mixed["nodes"].push_back(ceramic);
+        mixed["nodes"].push_back(mixNode);
+        mixed["nodes"][2]["inputs"]["surface"] = {{"node", 5}};
+        materialGraphEditor_.replaceGraph(mixed);
+        if (!expect(materialGraphEditor_.compile(), materialGraphEditor_.status().c_str()) ||
+            !expect(applyMaterialGraph(0, materialGraphEditor_.compiled()), "Apply Velvet-Ceramic DualSlab Mix graph") ||
+            !renderSettled("slab_03_velvet_mix.ppm")) { return false; }
+    }
     graph["nodes"][2]["inputs"]["surface"]={{"node",1}};
     materialGraphEditor_.replaceGraph(graph);
     if (!expect(!materialGraphEditor_.compile(),"Invalid graph fails without replacing live scene") ||

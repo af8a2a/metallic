@@ -32,10 +32,10 @@ struct SurfaceSource : ISlabMaterialSource
         SlabMaterialInputs result = (SlabMaterialInputs)0;
         // Two programs share DualSlab family but have distinct value expressions.
         float value = 0.25+0.1*sin(context.texCoord0.x*(program+1)+context.positionWS.x);
-        result.first.reflectance = float4(value,0.2,0.1,0);
-        result.first.opticalDepth = float4(0.15+abs(context.isotropicLod0)*0.02,0.3,0.5,0);
-        result.second.reflectance = float4(0.6,0.3,0.2,0)*(1+float(instance.parameterOffset)*0.0001);
-        result.control = float4(2,0,0,0);
+        result.first.diffuseRoughness = float4(value, 0.2, 0.1, 1.0);
+        result.first.opticalDepthFuzzRoughness = float4(0.15 + abs(context.isotropicLod0) * 0.02, 0.3, 0.5, 0.5);
+        result.second.diffuseRoughness = float4(float3(0.6, 0.3, 0.2) * (1.0 + float(instance.parameterOffset) * 0.0001), 1.0);
+        result.control = float4(2, 0, 0, 0);
         return result;
     }
 };

@@ -25,11 +25,19 @@ struct PacketSource : ISlabMaterialSource
     {
         uint offset = instance.parameterOffset / 16u;
         SlabMaterialInputs result;
-        result.first.reflectance = gParams.packets.load(offset);
-        result.first.opticalDepth = gParams.packets.load(offset + 1u);
-        result.second.reflectance = gParams.packets.load(offset + 2u);
-        result.second.opticalDepth = gParams.packets.load(offset + 3u);
-        result.control = gParams.packets.load(offset + 4u);
+        result.first.diffuseRoughness = gParams.packets.load(offset);
+        result.first.f0Anisotropy = gParams.packets.load(offset + 1u);
+        result.first.f90FuzzWeight = gParams.packets.load(offset + 2u);
+        result.first.opticalDepthFuzzRoughness = gParams.packets.load(offset + 3u);
+        result.first.fuzzColor = gParams.packets.load(offset + 4u);
+        result.second.diffuseRoughness = gParams.packets.load(offset + 5u);
+        result.second.f0Anisotropy = gParams.packets.load(offset + 6u);
+        result.second.f90FuzzWeight = gParams.packets.load(offset + 7u);
+        result.second.opticalDepthFuzzRoughness = gParams.packets.load(offset + 8u);
+        result.second.fuzzColor = gParams.packets.load(offset + 9u);
+        result.firstNormalTS = gParams.packets.load(offset + 10u);
+        result.secondNormalTS = gParams.packets.load(offset + 11u);
+        result.control = gParams.packets.load(offset + 12u);
         return result;
     }
 };
@@ -37,13 +45,14 @@ SurfaceMaterialContext makeContext(float3 n)
 {
     SurfaceMaterialContext context = (SurfaceMaterialContext)0;
     context.shadingNormalWS = context.geometryNormalWS = n;
+    context.tangentWS = float4(1, 0, 0, 1);
     context.setFrontFace(true);
     return context;
 }
 MaterialInstanceRef instanceRef()
 {
     MaterialInstanceRef instance = (MaterialInstanceRef)0;
-    instance.parameterOffset = gParams.caseIndex * 80u;
+    instance.parameterOffset = gParams.caseIndex * 208u;
     return instance;
 }
 void contract<T : ISurfaceMaterialProgram>(inout T program, uint lane)

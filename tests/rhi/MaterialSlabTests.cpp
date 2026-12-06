@@ -33,8 +33,19 @@ template<typename F> void rejects(F action, const char* diagnostic)
 MaterialClosureNode slab(float r, float g, float b, float tau = 0)
 {
     MaterialClosureNode node;
-    node.slab.reflectance = {r, g, b, 0};
-    node.slab.opticalDepth = {tau, tau * 0.5f, tau * 0.25f, 0};
+    node.slab.diffuseRoughness = {r, g, b, 1.0f};
+    node.slab.opticalDepthFuzzRoughness = {tau, tau * 0.5f, tau * 0.25f, 0.5f};
+    return node;
+}
+MaterialClosureNode physicalSlabNode(Float4 diffRough, Float4 f0Aniso, Float4 f90FuzzW, Float4 tauFuzzR, Float4 fuzzCol, uint32_t normalBasis = 0)
+{
+    MaterialClosureNode node;
+    node.slab.diffuseRoughness = diffRough;
+    node.slab.f0Anisotropy = f0Aniso;
+    node.slab.f90FuzzWeight = f90FuzzW;
+    node.slab.opticalDepthFuzzRoughness = tauFuzzR;
+    node.slab.fuzzColor = fuzzCol;
+    node.normalBasis = normalBasis;
     return node;
 }
 MaterialClosureNode combine(MaterialClosureOp op, uint32_t a, uint32_t b, float weight = 0.5f)
@@ -58,11 +69,11 @@ public:
             check(MaterialClosureIR::create(reordered, 2).hash() == ir.hash(), "Authoring order changed canonical hash");
             const auto dual = lowerMaterialClosure(ir);
             const auto single = lowerMaterialClosure(MaterialClosureIR::create(nodes, 0));
-            check(single.family == MaterialClosureFamily::SingleSlabClosure && single.complexity.payloadBytes == 48,
+            check(single.family == MaterialClosureFamily::SingleSlabClosure && single.complexity.payloadBytes == 112,
                 "Single family/payload mismatch");
             check(dual.family == MaterialClosureFamily::DualSlabClosure && dual.complexity.closureRecordCount == 2 &&
                 dual.complexity.scatteringLobeCount == 2 && dual.complexity.normalBasisCount == 1 &&
-                dual.complexity.layerDepth == 0 && dual.complexity.operatorCount == 1 && dual.complexity.payloadBytes == 96,
+                dual.complexity.layerDepth == 0 && dual.complexity.operatorCount == 1 && dual.complexity.payloadBytes == 224,
                 "Independent complexity metrics mismatch");
             nodes[2].op = MaterialClosureOp::Layer;
             const auto layer = lowerMaterialClosure(MaterialClosureIR::create(nodes, 2));
@@ -78,26 +89,36 @@ public:
             rejects([&] { lowerMaterialClosure(larger, profile); }, "no executable family");
             profile = {}; profile.maxOperators = 0;
             rejects([&] { lowerMaterialClosure(ir, profile); }, "maxOperators");
-            profile = {}; profile.maxPayloadBytes = 48;
+            profile = {}; profile.maxPayloadBytes = 112;
             rejects([&] { lowerMaterialClosure(ir, profile); }, "maxPayloadBytes");
             profile = {}; profile.maxLayerDepth = 0;
             rejects([&] { lowerMaterialClosure(MaterialClosureIR::create(nodes, 2), profile); }, "maxLayerDepth");
             nodes[1].normalBasis = 1;
-            rejects([&] { lowerMaterialClosure(MaterialClosureIR::create(nodes, 2)); }, "maxNormalBases");
-            profile = {}; profile.maxNormalBases = 2;
-            rejects([&] { lowerMaterialClosure(MaterialClosureIR::create(nodes, 2), profile); }, "shared context");
+            const auto dualNormal = lowerMaterialClosure(MaterialClosureIR::create(nodes, 2));
+            check(dualNormal.complexity.normalBasisCount == 2 && dualNormal.packet.control[2] == 2.0f,
+                "Dual normal basis lowering failed");
+            profile = {}; profile.maxNormalBases = 1;
+            rejects([&] { lowerMaterialClosure(MaterialClosureIR::create(nodes, 2), profile); }, "maxNormalBases");
             nodes[1].normalBasis = 0; nodes.resize(3); nodes[2].op = MaterialClosureOp::Mix;
             nodes.push_back(slab(-1, -1, -1));
             check(MaterialClosureIR::create(nodes, 2).canonical() == ir.canonical(), "Unreachable data changed canonical IR");
-            nodes[0].slab.reflectance[0] = std::numeric_limits<float>::quiet_NaN();
+            nodes[0].slab.diffuseRoughness[0] = std::numeric_limits<float>::quiet_NaN();
             rejects([&] { MaterialClosureIR::create(nodes, 2); }, "reflectance");
             nodes[0] = slab(0.2f, 0.3f, 0.4f, -1);
             rejects([&] { MaterialClosureIR::create(nodes, 2); }, "optical depth");
+            nodes[0] = slab(0.2f, 0.3f, 0.4f); nodes[0].slab.f0Anisotropy[3] = 1.5f;
+            rejects([&] { MaterialClosureIR::create(nodes, 2); }, "anisotropy");
             nodes[0] = slab(0.2f, 0.3f, 0.4f); nodes[2].weight = 1.1f;
             rejects([&] { MaterialClosureIR::create(nodes, 2); }, "Mix weight");
             nodes[2].weight = 0.5f; nodes[2].operands[0] = 2;
             rejects([&] { MaterialClosureIR::create(nodes, 2); }, "precede");
             rejects([&] { MaterialClosureIR::create({}, 0); }, "size/root");
+            // Verify physical slab lobe accounting (diffuse + specular + fuzz = 3 lobes).
+            const auto phys = physicalSlabNode({0.5f, 0.2f, 0.1f, 0.35f}, {0.04f, 0.04f, 0.04f, 0.5f},
+                {1.0f, 1.0f, 1.0f, 0.4f}, {0.0f, 0.0f, 0.0f, 0.45f}, {0.9f, 0.8f, 0.7f, 0.0f});
+            const std::array physNodes{phys};
+            check(MaterialClosureIR::create(physNodes, 0).complexity().scatteringLobeCount == 3,
+                "Physical slab lobe count mismatch");
             return RHITestResult::pass("Closure DAG validation, reachability, metrics, profile budgets and canonical family lowering");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
@@ -140,6 +161,22 @@ public:
                 for (float depth : {0.0f, 0.25f, 100.0f}) {
                     addCase(slab(reflectance, reflectance, reflectance, depth), slab(1, 1, 1), MaterialClosureOp::Layer, 0);
                 }
+            }
+            const size_t legacyCaseCount = cases.size();
+            // Physical Slab cases: glossy dielectric, white conductor furnace, anisotropic gold, velvet fuzz, and clearcoat dual-normal layer.
+            addCase(physicalSlabNode({0.6f, 0.1f, 0.1f, 0.25f}, {0.04f, 0.04f, 0.04f, 0.0f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}),
+                bottom, MaterialClosureOp::Slab, 0);
+            addCase(physicalSlabNode({0, 0, 0, 0.5f}, {1, 1, 1, 0.0f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}),
+                bottom, MaterialClosureOp::Slab, 0);
+            addCase(physicalSlabNode({0, 0, 0, 0.35f}, {1.0f, 0.77f, 0.34f, 0.75f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}),
+                bottom, MaterialClosureOp::Slab, 0);
+            addCase(physicalSlabNode({0.15f, 0.03f, 0.08f, 0.6f}, {0.04f, 0.04f, 0.04f, 0.0f}, {1, 1, 1, 0.8f}, {0, 0, 0, 0.45f}, {0.8f, 0.4f, 0.6f, 0}),
+                bottom, MaterialClosureOp::Slab, 0);
+            {
+                const auto coat = physicalSlabNode({0, 0, 0, 0.05f}, {0.04f, 0.04f, 0.04f, 0.0f}, {1, 1, 1, 0}, {0.15f, 0.08f, 0.02f, 0.5f}, {1, 1, 1, 0}, 0);
+                const auto brushedGold = physicalSlabNode({0, 0, 0, 0.35f}, {1.0f, 0.77f, 0.34f, 0.7f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}, 1);
+                addCase(coat, brushedGold, MaterialClosureOp::Layer, 0);
+                cases.back().packet.secondNormalTS = {0.25f, -0.15f, 0.956556f, 1.0f};
             }
             std::vector<MaterialClosurePacket> packets;
             for (const auto& value : cases) { packets.push_back(value.packet); }
@@ -203,6 +240,7 @@ public:
             for (uint32_t caseIndex = 0; caseIndex < cases.size(); ++caseIndex) {
                 const auto& value = cases[caseIndex];
                 const auto& packet = value.packet;
+                const bool isLegacyDiffuse = caseIndex < legacyCaseCount;
                 for (float muOut : {1.0f, 0.5f, 0.01f}) {
                     const auto data = dispatch(caseIndex, muOut, false);
                     std::array<double, 3> sampled{}, integrated{};
@@ -213,36 +251,60 @@ public:
                         const double mu = (caseIndex & 1u) ? wi[1] * 0.6 + wi[2] * 0.8 : wi[2];
                         const double quadratureMu = (lane + 0.5) / 4096.0;
                         meanCosine += mu;
-                        check(mu > 0 && near(wi[0] * wi[0] + wi[1] * wi[1] + wi[2] * wi[2], 1), "Invalid sampled direction");
-                        check(near(wi[3], mu / pi) && near(wi[3], data[base + 2][3]) && near(wi[3], data[base + 7][3]), "PDF mismatch");
-                        check(data[base + 1][3] == 5 && data[base + 4][3] == 1 && data[base + 8][3] > 0, "Flags/eta/endpoint mismatch");
+                        check(near(wi[0] * wi[0] + wi[1] * wi[1] + wi[2] * wi[2], 1), "Invalid sampled direction");
+                        check(near(wi[3], data[base + 2][3]) && near(wi[3], data[base + 7][3]), "PDF mismatch");
+                        check(data[base + 4][3] == 1 && data[base + 8][3] >= 0, "Eta/endpoint mismatch");
                         check(data[base + 5][3] == value.complexity.payloadBytes, "CPU metrics differ from Slang sizeof(Closure)");
-                        for (float component : data[base + 6]) { check(component == 0, "Backface/outside support is nonzero"); }
-                        pdfIntegral += data[base + 3][3] * 2 * pi / 4096;
-                        for (size_t c = 0; c < 3; ++c) {
-                            const double a = packet.first.reflectance[c], b = packet.second.reflectance[c];
-                            const auto expected = [&](double cosine) {
-                                if (packet.control[0] == 0) { return a / pi; }
-                                if (packet.control[0] == 1) { return ((1 - packet.control[1]) * a + packet.control[1] * b) / pi; }
-                                return (a + (1-a) * (1-a) * b * std::exp(-packet.first.opticalDepth[c] * (1/cosine + 1/muOut))) / pi;
-                            };
-                            check(near(data[base + 1][c], expected(mu)) && near(data[base + 2][c], expected(mu)), "Sample/eval differs from CPU scattering oracle");
-                            check(near(data[base + 3][c], expected(quadratureMu)), "Uniform eval differs from CPU scattering oracle");
-                            check(near(data[base + 3][c], data[base + 4][c]) && near(data[base + 3][c], data[base + 5][c]), "Reciprocity/transport mismatch");
-                            const double weight = data[base + 1][c] * mu / wi[3];
-                            check(near(weight, data[base + 7][c]) && weight >= 0 && weight <= 1.00001, "Weight/energy mismatch");
-                            sampled[c] += weight / 4096;
-                            integrated[c] += data[base + 3][c] * quadratureMu * 2 * pi / 4096;
+                        if (isLegacyDiffuse) {
+                            check(mu > 0 && near(wi[3], mu / pi), "Legacy diffuse PDF mismatch");
+                            check(data[base + 1][3] == 5 && data[base + 8][3] > 0, "Legacy flags/endpoint mismatch");
+                            for (float component : data[base + 6]) { check(component == 0, "Backface/outside support is nonzero"); }
+                            pdfIntegral += data[base + 3][3] * 2 * pi / 4096;
+                            for (size_t c = 0; c < 3; ++c) {
+                                const double a = packet.first.diffuseRoughness[c], b = packet.second.diffuseRoughness[c];
+                                const auto expected = [&](double cosine) {
+                                    if (packet.control[0] == 0) { return a / pi; }
+                                    if (packet.control[0] == 1) { return ((1 - packet.control[1]) * a + packet.control[1] * b) / pi; }
+                                    return (a + (1 - a) * (1 - a) * b * std::exp(-packet.first.opticalDepthFuzzRoughness[c] * (1 / cosine + 1 / muOut))) / pi;
+                                };
+                                check(near(data[base + 1][c], expected(mu)) && near(data[base + 2][c], expected(mu)), "Sample/eval differs from CPU scattering oracle");
+                                check(near(data[base + 3][c], expected(quadratureMu)), "Uniform eval differs from CPU scattering oracle");
+                                check(near(data[base + 3][c], data[base + 4][c]) && near(data[base + 3][c], data[base + 5][c]), "Reciprocity/transport mismatch");
+                                const double weight = data[base + 1][c] * mu / wi[3];
+                                check(near(weight, data[base + 7][c]) && weight >= 0 && weight <= 1.00001, "Weight/energy mismatch");
+                                sampled[c] += weight / 4096;
+                                integrated[c] += data[base + 3][c] * quadratureMu * 2 * pi / 4096;
+                            }
+                        } else {
+                            // Physical Slab contract: sample/eval match, Helmholtz reciprocity, transport symmetry, bounded furnace energy.
+                            for (size_t c = 0; c < 3; ++c) {
+                                const double tol = 1e-4 + 1e-3 * std::abs(data[base + 3][c]);
+                                check(std::abs(data[base + 1][c] - data[base + 2][c]) <= 1e-4 + 1e-3 * std::abs(data[base + 1][c]),
+                                    "Physical sample/eval f mismatch");
+                                check(std::abs(data[base + 3][c] - data[base + 4][c]) <= tol, "Physical Slab reciprocity mismatch");
+                                check(std::abs(data[base + 3][c] - data[base + 5][c]) <= tol, "Physical Slab transport mismatch");
+                                check(data[base + 7][c] >= 0.0 && std::isfinite(data[base + 7][c]), "Negative or nonfinite physical weight");
+                                sampled[c] += data[base + 7][c] / 4096.0;
+                            }
                         }
                     }
-                    check(near(pdfIntegral, 1) && std::abs(meanCosine / 4096 - 2.0/3.0) < 0.0001, "Sampling/PDF normalization failed");
-                    report << "case=" << caseIndex << " op=" << packet.control[0] << " muO=" << muOut;
-                    for (size_t c = 0; c < 3; ++c) {
-                        check(integrated[c] >= 0 && integrated[c] <= 1.00001 && std::abs(sampled[c] - integrated[c]) < 0.0002,
-                            "White furnace energy or independent quadrature mismatch");
-                        report << " " << sampled[c] << "/" << integrated[c];
+                    if (isLegacyDiffuse) {
+                        check(near(pdfIntegral, 1) && std::abs(meanCosine / 4096 - 2.0 / 3.0) < 0.0001, "Sampling/PDF normalization failed");
+                        report << "case=" << caseIndex << " op=" << packet.control[0] << " muO=" << muOut;
+                        for (size_t c = 0; c < 3; ++c) {
+                            check(integrated[c] >= 0 && integrated[c] <= 1.00001 && std::abs(sampled[c] - integrated[c]) < 0.0002,
+                                "White furnace energy or independent quadrature mismatch");
+                            report << " " << sampled[c] << "/" << integrated[c];
+                        }
+                        report << '\n';
+                    } else {
+                        report << "physicalCase=" << caseIndex << " op=" << packet.control[0] << " muO=" << muOut;
+                        for (size_t c = 0; c < 3; ++c) {
+                            check(sampled[c] >= 0.0 && sampled[c] <= 1.03, "Physical Slab white-furnace energy exceeded bound");
+                            report << " " << sampled[c];
+                        }
+                        report << '\n';
                     }
-                    report << '\n';
                 }
             }
             const std::array labels{"SingleSlab", "DualSlabMix", "DualSlabLayer"};

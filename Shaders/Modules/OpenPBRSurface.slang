@@ -863,17 +863,25 @@ public uint sceneSurfaceMaterialFamily(uint materialIndex, uint specializedProgr
 public interface ISceneSlabModel
 {
     public associatedtype Closure : ISurfaceClosure;
-    public Closure resolve(SlabMaterialInputs inputs, float3 normalWS);
+    public Closure resolve(SlabMaterialInputs inputs, EvaluatedSurfaceFrame frame);
 };
+
+internal float3 resolveSceneSlabNormal(float4 normalTS, EvaluatedSurfaceFrame frame)
+{
+    if (normalTS.w <= 0.5) { return frame.normal; }
+    float3 n = frame.tangent.xyz * normalTS.x + frame.bitangent * normalTS.y + frame.normal * normalTS.z;
+    return dot(n, n) > 1e-12 ? normalize(n) : frame.normal;
+}
 
 public struct SceneSingleSlabModel : ISceneSlabModel
 {
     public typealias Closure = SingleSlabClosure;
-    public Closure resolve(SlabMaterialInputs inputs, float3 normalWS)
+    public Closure resolve(SlabMaterialInputs inputs, EvaluatedSurfaceFrame frame)
     {
         Closure closure;
         closure.slab = inputs.first;
-        closure.normal = float4(normalWS, 0);
+        closure.normal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0);
+        closure.tangent = frame.tangent;
         return closure;
     }
 };
@@ -881,13 +889,15 @@ public struct SceneSingleSlabModel : ISceneSlabModel
 public struct SceneDualSlabModel : ISceneSlabModel
 {
     public typealias Closure = DualSlabClosure;
-    public Closure resolve(SlabMaterialInputs inputs, float3 normalWS)
+    public Closure resolve(SlabMaterialInputs inputs, EvaluatedSurfaceFrame frame)
     {
         Closure closure;
         closure.first = inputs.first;
         closure.second = inputs.second;
+        closure.firstNormal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0);
+        closure.secondNormal = float4(resolveSceneSlabNormal(inputs.secondNormalTS, frame), 0);
+        closure.tangent = frame.tangent;
         closure.control = inputs.control;
-        closure.normal = float4(normalWS, 0);
         return closure;
     }
 };
@@ -942,7 +952,10 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
         let values = evaluateMaterialSlab(materialIndex, context.positionWS, context.geometryNormalWS, context.texCoord0,
             sceneMaterialValueParameters(transport), valueContext, specializedProgramId);
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
-        result.closure = model.resolve(values.inputs, frame.normal);
+        result.closure = model.resolve(values.inputs, frame);
+        if (values.inputs.firstNormalTS.w > 0.5) {
+            frame.normal = resolveSceneSlabNormal(values.inputs.firstNormalTS, frame);
+        }
         result.emission = values.emission;
         summary = summarizeSlabSurface(values.inputs);
         return result;

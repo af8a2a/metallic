@@ -99,18 +99,37 @@ public SceneSurfaceSummary summarizeOpenPBRSurface<TContext : IOpenPBRContext>(O
 public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
 {
     SceneSurfaceSummary summary = (SceneSurfaceSummary)0;
-    summary.baseColor = inputs.first.reflectance.rgb;
+    float3 diffA = inputs.first.diffuseRoughness.rgb;
+    float3 f0A = inputs.first.f0Anisotropy.rgb;
+    float roughA = inputs.first.diffuseRoughness.w;
+    float3 diff = diffA;
+    float3 spec = f0A;
+    float rough = roughA;
     if (inputs.control.x == 1.0) {
-        summary.baseColor = lerp(inputs.first.reflectance.rgb, inputs.second.reflectance.rgb, inputs.control.y);
+        float w = saturate(inputs.control.y);
+        diff = lerp(diffA, inputs.second.diffuseRoughness.rgb, w);
+        spec = lerp(f0A, inputs.second.f0Anisotropy.rgb, w);
+        rough = lerp(roughA, inputs.second.diffuseRoughness.w, w);
     } else if (inputs.control.x == 2.0) {
-        float3 transmission = 1.0 - inputs.first.reflectance.rgb;
-        summary.baseColor += transmission * transmission * inputs.second.reflectance.rgb *
-            exp(-2.0 * inputs.first.opticalDepth.rgb);
+        float3 topReflect = saturate(f0A + diffA * (1.0 - f0A));
+        float3 transmission = 1.0 - topReflect;
+        float3 atten = transmission * transmission * exp(-2.0 * inputs.first.opticalDepthFuzzRoughness.rgb);
+        diff = diffA + atten * inputs.second.diffuseRoughness.rgb;
+        spec = saturate(f0A + atten * inputs.second.f0Anisotropy.rgb);
+        rough = any(f0A > float3(0)) ? roughA : inputs.second.diffuseRoughness.w;
     }
-    summary.diffuseColor = summary.baseColor;
-    summary.albedo = summary.baseColor;
-    summary.roughness = 1.0;
-    summary.ior = 1.0;
+    summary.diffuseColor = saturate(diff);
+    summary.specularReflectance = saturate(spec);
+    summary.guideSpecularReflectance = summary.specularReflectance;
+    summary.dielectricReflectance = summary.specularReflectance;
+    summary.baseColor = saturate(max(summary.diffuseColor, summary.specularReflectance));
+    summary.albedo = summary.diffuseColor;
+    float diffLuma = dot(summary.diffuseColor, float3(0.2126, 0.7152, 0.0722));
+    float specLuma = dot(summary.specularReflectance, float3(0.2126, 0.7152, 0.0722));
+    summary.conductorFraction = (diffLuma < 0.01 && specLuma > 0.1) ? 1.0 : 0.0;
+    summary.diffuseWeight = diffLuma > 0.0 ? 1.0 : 0.0;
+    summary.roughness = saturate(rough);
+    summary.ior = specLuma > 0.0 ? 1.5 : 1.0;
     summary.occlusion = 1.0;
     summary.numericalEnvironment = true;
     return summary;

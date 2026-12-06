@@ -34,6 +34,8 @@ struct MaterialValueIRBuilder
     std::set<std::string> active;
     uint32_t visited = 0;
 
+    std::vector<uint32_t> normalBasisRoots;
+
     uint32_t closureExpression(const Json& value, std::vector<MaterialClosureNode>& nodes, uint32_t depth = 0)
     {
         require(depth <= 24 && nodes.size() < 256, "Closure expression exceeds safety budget");
@@ -41,8 +43,16 @@ struct MaterialValueIRBuilder
         const auto op = value["op"].get<std::string>();
         MaterialClosureNode node;
         if (op == "slab") {
-            require(value.contains("reflectance") && value.size() == (value.contains("opticalDepth") ? 3 : 2),
-                "Slab requires reflectance and optional opticalDepth");
+            const bool hasDiffuse = value.contains("diffuseAlbedo");
+            const bool hasLegacyReflectance = value.contains("reflectance");
+            require(hasDiffuse != hasLegacyReflectance,
+                "Slab requires either diffuseAlbedo or legacy reflectance");
+            static const std::set<std::string> allowedKeys{
+                "op", "diffuseAlbedo", "reflectance", "f0", "f90", "roughness", "anisotropy",
+                "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"};
+            for (const auto& [k, _] : value.items()) {
+                require(allowedKeys.contains(k), "Unsupported Slab parameter");
+            }
         } else {
             require(op == "mix" || op == "layer", "Unsupported closure operator");
             require(value.contains("a") && value.contains("b") &&
@@ -54,8 +64,80 @@ struct MaterialValueIRBuilder
         const auto id = static_cast<uint32_t>(nodes.size());
         const auto prefix = "closure" + std::to_string(id);
         if (node.op == MaterialClosureOp::Slab) {
-            ir.outputs_[prefix + "Reflectance"] = expression(value["reflectance"]);
-            ir.outputs_[prefix + "OpticalDepth"] = expression(value.value("opticalDepth", Json(0)));
+            const Json& diffuseExpr = value.contains("diffuseAlbedo") ? value["diffuseAlbedo"] : value["reflectance"];
+            const bool hasF0 = value.contains("f0");
+            const Json f0Expr = hasF0 ? value["f0"] : Json(0.0);
+            const Json f90Expr = value.contains("f90") ? value["f90"] : Json(hasF0 ? 1.0 : 0.0);
+            const Json roughnessExpr = value.contains("roughness") ? value["roughness"] : Json(1.0);
+            const Json anisotropyExpr = value.contains("anisotropy") ? value["anisotropy"] : Json(0.0);
+            const Json opticalDepthExpr = value.contains("opticalDepth") ? value["opticalDepth"] : Json(0.0);
+            const Json fuzzWeightExpr = value.contains("fuzzWeight") ? value["fuzzWeight"] : Json(0.0);
+            const Json fuzzColorExpr = value.contains("fuzzColor") ? value["fuzzColor"] : Json(1.0);
+            const Json fuzzRoughnessExpr = value.contains("fuzzRoughness") ? value["fuzzRoughness"] : Json(0.5);
+
+            const uint32_t diffuseNode = expression(diffuseExpr);
+            const uint32_t f0Node = expression(f0Expr);
+            const uint32_t f90Node = expression(f90Expr);
+            const uint32_t roughNode = expression(roughnessExpr);
+            const uint32_t anisoNode = expression(anisotropyExpr);
+            const uint32_t depthNode = expression(opticalDepthExpr);
+            const uint32_t fuzzWeightNode = expression(fuzzWeightExpr);
+            const uint32_t fuzzColorNode = expression(fuzzColorExpr);
+            const uint32_t fuzzRoughNode = expression(fuzzRoughnessExpr);
+
+            ir.outputs_[prefix + "DiffuseAlbedo"] = diffuseNode;
+            ir.outputs_[prefix + "F0"] = f0Node;
+            ir.outputs_[prefix + "F90"] = f90Node;
+            ir.outputs_[prefix + "Roughness"] = roughNode;
+            ir.outputs_[prefix + "Anisotropy"] = anisoNode;
+            ir.outputs_[prefix + "OpticalDepth"] = depthNode;
+            ir.outputs_[prefix + "FuzzWeight"] = fuzzWeightNode;
+            ir.outputs_[prefix + "FuzzColor"] = fuzzColorNode;
+            ir.outputs_[prefix + "FuzzRoughness"] = fuzzRoughNode;
+
+            // Populate symbolic Slab record defaults for Closure IR complexity analysis.
+            const auto sampleColor = [&](uint32_t valueNode, float dynamicFallback) -> std::array<float, 3> {
+                const auto& vn = ir.nodes_[valueNode];
+                if (vn.op == MaterialValueOp::Constant) {
+                    return {std::clamp(vn.constant[0], 0.0f, 1.0f),
+                            std::clamp(vn.constant[1], 0.0f, 1.0f),
+                            std::clamp(vn.constant[2], 0.0f, 1.0f)};
+                }
+                return {dynamicFallback, dynamicFallback, dynamicFallback};
+            };
+            const auto sampleScalar = [&](uint32_t valueNode, float low, float high, float dynamicFallback) -> float {
+                const auto& vn = ir.nodes_[valueNode];
+                return vn.op == MaterialValueOp::Constant ? std::clamp(vn.constant[0], low, high) : dynamicFallback;
+            };
+            const auto diff = sampleColor(diffuseNode, 0.5f);
+            const auto f0 = sampleColor(f0Node, 0.04f);
+            const auto f90 = sampleColor(f90Node, 1.0f);
+            const auto fuzzC = sampleColor(fuzzColorNode, 1.0f);
+            node.slab.diffuseRoughness = {diff[0], diff[1], diff[2], sampleScalar(roughNode, 0.0f, 1.0f, 0.5f)};
+            node.slab.f0Anisotropy = {f0[0], f0[1], f0[2], sampleScalar(anisoNode, -1.0f, 1.0f, 0.0f)};
+            node.slab.f90FuzzWeight = {f90[0], f90[1], f90[2], sampleScalar(fuzzWeightNode, 0.0f, 1.0f, 0.5f)};
+            node.slab.opticalDepthFuzzRoughness = {0.0f, 0.0f, 0.0f, sampleScalar(fuzzRoughNode, 0.0f, 1.0f, 0.5f)};
+            node.slab.fuzzColor = {fuzzC[0], fuzzC[1], fuzzC[2], 0.0f};
+
+            if (value.contains("normalTS")) {
+                const uint32_t normalNode = expression(value["normalTS"]);
+                const auto& nn = ir.nodes_[normalNode];
+                const bool isDefaultNormal = nn.op == MaterialValueOp::Constant &&
+                    std::abs(nn.constant[0]) < 1e-6f && std::abs(nn.constant[1]) < 1e-6f &&
+                    std::abs(nn.constant[2] - 1.0f) < 1e-6f;
+                if (!isDefaultNormal) {
+                    ir.outputs_[prefix + "NormalTS"] = normalNode;
+                    auto found = std::find(normalBasisRoots.begin(), normalBasisRoots.end(), normalNode);
+                    if (found == normalBasisRoots.end()) {
+                        normalBasisRoots.push_back(normalNode);
+                        // Basis 0 is the shared default context normal; explicit distinct normalTS starts at basis 1
+                        // when another slab uses default normal, or basis index within distinct bases.
+                        node.normalBasis = static_cast<uint32_t>(normalBasisRoots.size());
+                    } else {
+                        node.normalBasis = static_cast<uint32_t>(found - normalBasisRoots.begin()) + 1u;
+                    }
+                }
+            }
         } else if (node.op == MaterialClosureOp::Mix) {
             ir.outputs_[prefix + "Weight"] = expression(value["weight"]);
         }

@@ -123,14 +123,37 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         const auto value = [&](uint32_t nodeId, const char* field) {
             return "v" + std::to_string(ir.outputs().at("closure" + std::to_string(nodeId) + field));
         };
-        const auto slab = [&](uint32_t nodeId, const char* field) {
-            return std::string("    result.inputs.") + field + ".reflectance = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" + value(nodeId, "Reflectance") + ".rgb)),0);\n" +
-                "    result.inputs." + field + ".opticalDepth = float4(clamp(" + value(nodeId, "OpticalDepth") + ".rgb,0,1e6),0);\n";
+        const auto slab = [&](uint32_t nodeId, const char* field, const char* normalField) {
+            std::string code;
+            code += std::string("    result.inputs.") + field + ".diffuseRoughness = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                value(nodeId, "DiffuseAlbedo") + ".rgb)), saturate(" + value(nodeId, "Roughness") + ".x));\n";
+            code += std::string("    result.inputs.") + field + ".f0Anisotropy = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                value(nodeId, "F0") + ".rgb)), clamp(" + value(nodeId, "Anisotropy") + ".x, -1.0, 1.0));\n";
+            code += std::string("    result.inputs.") + field + ".f90FuzzWeight = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                value(nodeId, "F90") + ".rgb)), saturate(" + value(nodeId, "FuzzWeight") + ".x));\n";
+            code += std::string("    result.inputs.") + field + ".opticalDepthFuzzRoughness = float4(clamp(" +
+                value(nodeId, "OpticalDepth") + ".rgb, 0.0, 1e6), saturate(" + value(nodeId, "FuzzRoughness") + ".x));\n";
+            code += std::string("    result.inputs.") + field + ".fuzzColor = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                value(nodeId, "FuzzColor") + ".rgb)), 0.0);\n";
+            const std::string normalKey = "closure" + std::to_string(nodeId) + "NormalTS";
+            if (const auto found = ir.outputs().find(normalKey); found != ir.outputs().end()) {
+                code += std::string("    result.inputs.") + normalField + " = float4(materialValueNormalize(v" +
+                    std::to_string(found->second) + ").xyz, 1.0);\n";
+            } else {
+                code += std::string("    result.inputs.") + normalField + " = float4(0.0, 0.0, 1.0, 0.0);\n";
+            }
+            return code;
         };
-        statements += slab(closure.op == MaterialClosureOp::Slab ? root : closure.operands[0], "first");
-        if (closure.op != MaterialClosureOp::Slab) { statements += slab(closure.operands[1], "second"); }
+        const uint32_t firstId = closure.op == MaterialClosureOp::Slab ? root : closure.operands[0];
+        statements += slab(firstId, "first", "firstNormalTS");
+        if (closure.op != MaterialClosureOp::Slab) {
+            statements += slab(closure.operands[1], "second", "secondNormalTS");
+        } else {
+            statements += "    result.inputs.secondNormalTS = float4(0.0, 0.0, 1.0, 0.0);\n";
+        }
         statements += "    result.inputs.control = float4(" + std::to_string(static_cast<uint32_t>(closure.op)) + "," +
-            (closure.op == MaterialClosureOp::Mix ? "saturate(" + value(root, "Weight") + ".x)" : "0") + ",0,0);\n";
+            (closure.op == MaterialClosureOp::Mix ? "saturate(" + value(root, "Weight") + ".x)" : "0") + "," +
+            std::to_string(lowered.packet.control[2]) + ",0);\n";
         return "SlabMaterialEvaluation materialSlab" + std::to_string(id) +
             "(MaterialValueInstance instance, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext)\n{\n"
             "    SlabMaterialEvaluation result = (SlabMaterialEvaluation)0;\n" + statements + "    return result;\n}\n";

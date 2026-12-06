@@ -6,19 +6,56 @@ import MaterialProgram;
 namespace Metallic.Material
 {
 internal static const float kSlabPi = 3.14159265358979323846;
+internal static const float kSlabMinAlpha = 0.002;
 
+// 9x9 GGX height-correlated split-sum (A, B), indexed by (sqrt(roughness), sqrt(sqrt(mu))).
+internal static const float2 kSlabGgxAb[81] = {
+    float2(0.04653f,0.94309f), float2(0.04458f,0.93078f), float2(0.03283f,0.87915f), float2(0.09813f,0.89589f), float2(0.27665f,0.72282f), float2(0.56317f,0.43672f), float2(0.85070f,0.14926f), float2(0.98785f,0.01214f), float2(1.00000f,0.00000f),
+    float2(0.04653f,0.94309f), float2(0.04458f,0.93078f), float2(0.03283f,0.87915f), float2(0.09813f,0.89589f), float2(0.27665f,0.72282f), float2(0.56317f,0.43672f), float2(0.85070f,0.14926f), float2(0.98785f,0.01214f), float2(1.00000f,0.00000f),
+    float2(0.07963f,0.91501f), float2(0.07802f,0.90907f), float2(0.05727f,0.83479f), float2(0.10450f,0.87232f), float2(0.27849f,0.71934f), float2(0.56356f,0.43610f), float2(0.85068f,0.14923f), float2(0.98780f,0.01216f), float2(0.99997f,0.00000f),
+    float2(0.25406f,0.74487f), float2(0.25332f,0.74406f), float2(0.23662f,0.72469f), float2(0.21107f,0.68066f), float2(0.31135f,0.63690f), float2(0.57020f,0.41954f), float2(0.84958f,0.14801f), float2(0.98670f,0.01247f), float2(0.99960f,0.00000f),
+    float2(0.48959f,0.51003f), float2(0.48928f,0.50980f), float2(0.48184f,0.50436f), float2(0.45827f,0.48156f), float2(0.45705f,0.43163f), float2(0.59818f,0.32691f), float2(0.83812f,0.13595f), float2(0.97729f,0.01374f), float2(0.99568f,0.00000f),
+    float2(0.70448f,0.29526f), float2(0.70426f,0.29513f), float2(0.69988f,0.29211f), float2(0.68604f,0.27952f), float2(0.66671f,0.24745f), float2(0.68552f,0.18674f), float2(0.80142f,0.09378f), float2(0.92954f,0.01439f), float2(0.97084f,0.00001f),
+    float2(0.84677f,0.15289f), float2(0.84645f,0.15279f), float2(0.84064f,0.15062f), float2(0.82385f,0.14228f), float2(0.79537f,0.12283f), float2(0.76589f,0.08948f), float2(0.76368f,0.04647f), float2(0.80801f,0.01029f), float2(0.86350f,0.00004f),
+    float2(0.91987f,0.07957f), float2(0.91928f,0.07948f), float2(0.90895f,0.07757f), float2(0.87925f,0.07129f), float2(0.82696f,0.05854f), float2(0.75811f,0.03981f), float2(0.68626f,0.01955f), float2(0.62921f,0.00486f), float2(0.60437f,0.00005f),
+    float2(0.95156f,0.04752f), float2(0.95057f,0.04740f), float2(0.93299f,0.04532f), float2(0.88252f,0.03951f), float2(0.79323f,0.02969f), float2(0.67352f,0.01795f), float2(0.54114f,0.00778f), float2(0.41465f,0.00184f), float2(0.30682f,0.00003f)
+};
+internal static const float2 kSlabGgxAvgAb[9] = {
+    float2(0.94597f,0.05399f), float2(0.94597f,0.05399f), float2(0.94599f,0.05389f), float2(0.94600f,0.05205f), float2(0.94186f,0.04458f), float2(0.91307f,0.03060f), float2(0.82061f,0.01639f), float2(0.63598f,0.00731f), float2(0.40783f,0.00304f)
+};
+// 9x9 Estevez-Kulla Charlie microfiber sheen directional albedo E_fuzz(mu, roughness).
+internal static const float kSlabCharlieE[81] = {
+    0.00000f, 0.00000f, 0.00000f, 0.00015f, 0.00424f, 0.02250f, 0.00819f, 0.00020f, 0.00000f,
+    0.00000f, 0.00000f, 0.00000f, 0.00015f, 0.00424f, 0.02250f, 0.00819f, 0.00020f, 0.00000f,
+    0.00000f, 0.00000f, 0.00000f, 0.00015f, 0.00424f, 0.02250f, 0.00819f, 0.00020f, 0.00000f,
+    0.00000f, 0.00000f, 0.00000f, 0.00015f, 0.00424f, 0.02250f, 0.00819f, 0.00020f, 0.00000f,
+    0.00000f, 0.00000f, 0.00000f, 0.00019f, 0.00596f, 0.04830f, 0.04576f, 0.00852f, 0.00001f,
+    0.00000f, 0.00000f, 0.00000f, 0.00027f, 0.00856f, 0.07537f, 0.09919f, 0.03904f, 0.00207f,
+    0.00000f, 0.00000f, 0.00001f, 0.00048f, 0.01393f, 0.11360f, 0.16063f, 0.08779f, 0.01777f,
+    0.00000f, 0.00000f, 0.00001f, 0.00094f, 0.02400f, 0.16774f, 0.22595f, 0.14237f, 0.05201f,
+    0.00000f, 0.00000f, 0.00002f, 0.00134f, 0.03174f, 0.20231f, 0.26414f, 0.17993f, 0.08845f
+};
+
+// Matches MaterialSlabRecord (80 bytes, 5 x float4).
 public struct SlabRecord
 {
-    public float4 reflectance;
-    public float4 opticalDepth;
+    public float4 diffuseRoughness;         // xyz: diffuseAlbedo [0,1], w: roughness [0,1]
+    public float4 f0Anisotropy;             // xyz: f0 [0,1], w: anisotropy [-1,1]
+    public float4 f90FuzzWeight;            // xyz: f90 [0,1], w: fuzzWeight [0,1]
+    public float4 opticalDepthFuzzRoughness; // xyz: opticalDepth [0,1e6], w: fuzzRoughness [0,1]
+    public float4 fuzzColor;                // xyz: fuzzColor [0,1], w: reserved (0)
 };
-// Matches MaterialClosurePacket. Only MaterialProgram's source loads resources.
+
+// Matches MaterialClosurePacket (208 bytes, 13 x float4). Only MaterialProgram's source loads resources.
 public struct SlabMaterialInputs
 {
     public SlabRecord first;
     public SlabRecord second;
-    public float4 control;
+    public float4 firstNormalTS;  // xyz: tangent-space normal, w: 1 if explicit
+    public float4 secondNormalTS; // xyz: tangent-space normal, w: 1 if explicit
+    public float4 control;        // x: 0=single, 1=mix, 2=layer; y: mix weight; z: normalBasisMask
 };
+
 public interface ISlabMaterialSource
 {
     public SlabMaterialInputs evaluateInputs(SurfaceMaterialContext context, MaterialInstanceRef instance);
@@ -32,53 +69,441 @@ internal float4 resolveSlabNormal(SurfaceMaterialContext context)
     return float4(normalize(normal), 0);
 }
 
-public struct SlabPreparedClosure : IPreparedSurfaceClosure
+internal float4 resolveSlabTangent(SurfaceMaterialContext context, float3 normalWS)
+{
+    float3 tangent = context.tangentWS.xyz;
+    tangent -= normalWS * dot(tangent, normalWS);
+    if (dot(tangent, tangent) < 1e-12) {
+        float3 axis = abs(normalWS.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
+        tangent = cross(axis, normalWS);
+    }
+    return float4(normalize(tangent), context.tangentWS.w >= 0.0 ? 1.0 : -1.0);
+}
+
+internal float3 applySlabNormalTS(float4 normalTS, float3 baseNormalWS, float4 tangentWS)
+{
+    if (normalTS.w <= 0.5) { return baseNormalWS; }
+    float3 t = tangentWS.xyz - baseNormalWS * dot(tangentWS.xyz, baseNormalWS);
+    if (dot(t, t) < 1e-12) {
+        float3 axis = abs(baseNormalWS.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
+        t = cross(axis, baseNormalWS);
+    }
+    t = normalize(t);
+    float3 b = cross(baseNormalWS, t) * (tangentWS.w < 0.0 ? -1.0 : 1.0);
+    float3 n = t * normalTS.x + b * normalTS.y + baseNormalWS * normalTS.z;
+    if (dot(n, n) < 1e-12) { return baseNormalWS; }
+    return normalize(n);
+}
+
+internal float slabLuminance(float3 c)
+{
+    return dot(max(c, float3(0)), float3(0.2126, 0.7152, 0.0722));
+}
+
+internal float2 slabLookupGgxAb(float roughness, float mu)
+{
+    float fu = sqrt(saturate(roughness)) * 8.0;
+    float fv = sqrt(sqrt(saturate(mu))) * 8.0;
+    uint iu0 = min(uint(floor(fu)), 7u);
+    uint iv0 = min(uint(floor(fv)), 7u);
+    float tu = saturate(fu - float(iu0));
+    float tv = saturate(fv - float(iv0));
+    float2 c00 = kSlabGgxAb[iu0 * 9u + iv0];
+    float2 c01 = kSlabGgxAb[iu0 * 9u + iv0 + 1u];
+    float2 c10 = kSlabGgxAb[(iu0 + 1u) * 9u + iv0];
+    float2 c11 = kSlabGgxAb[(iu0 + 1u) * 9u + iv0 + 1u];
+    return lerp(lerp(c00, c01, tv), lerp(c10, c11, tv), tu);
+}
+
+internal float2 slabLookupGgxAvgAb(float roughness)
+{
+    float fu = sqrt(saturate(roughness)) * 8.0;
+    uint iu0 = min(uint(floor(fu)), 7u);
+    float tu = saturate(fu - float(iu0));
+    return lerp(kSlabGgxAvgAb[iu0], kSlabGgxAvgAb[iu0 + 1u], tu);
+}
+
+internal float slabLookupCharlieE(float roughness, float mu)
+{
+    float fu = sqrt(saturate(roughness)) * 8.0;
+    float fv = sqrt(sqrt(saturate(mu))) * 8.0;
+    uint iu0 = min(uint(floor(fu)), 7u);
+    uint iv0 = min(uint(floor(fv)), 7u);
+    float tu = saturate(fu - float(iu0));
+    float tv = saturate(fv - float(iv0));
+    float c00 = kSlabCharlieE[iu0 * 9u + iv0];
+    float c01 = kSlabCharlieE[iu0 * 9u + iv0 + 1u];
+    float c10 = kSlabCharlieE[(iu0 + 1u) * 9u + iv0];
+    float c11 = kSlabCharlieE[(iu0 + 1u) * 9u + iv0 + 1u];
+    return lerp(lerp(c00, c01, tv), lerp(c10, c11, tv), tu);
+}
+
+internal float slabCharlieL(float x, float r)
+{
+    float rInv = (1.0 - r) * (1.0 - r);
+    float a = lerp(21.5473, 25.3245, rInv);
+    float b = lerp(3.82987, 3.32435, rInv);
+    float c = lerp(0.19823, 0.16801, rInv);
+    float d = lerp(-1.97760, -1.27393, rInv);
+    float e = lerp(-4.32054, -4.85967, rInv);
+    return a / (1.0 + b * pow(max(x, 1e-6), c)) + d * x + e;
+}
+
+internal float slabCharlieLambda(float mu, float alpha)
+{
+    float x = clamp(mu, 1e-5, 1.0);
+    float l = x < 0.5
+        ? exp(slabCharlieL(x, alpha))
+        : exp(2.0 * slabCharlieL(0.5, alpha) - slabCharlieL(1.0 - x, alpha));
+    float p = 1.0 + 2.0 * pow(1.0 - x, 8.0);
+    return pow(l, p);
+}
+
+internal float slabGgxLambda(float3 w, float ax, float ay)
+{
+    float wz2 = max(w.z * w.z, 1e-12);
+    float tan2 = (ax * ax * w.x * w.x + ay * ay * w.y * w.y) / wz2;
+    return 0.5 * (-1.0 + sqrt(1.0 + tan2));
+}
+
+internal float slabGgxD(float3 h, float ax, float ay)
+{
+    float hx = h.x / ax;
+    float hy = h.y / ay;
+    float denom = hx * hx + hy * hy + h.z * h.z;
+    return rcp(max(kSlabPi * ax * ay * denom * denom, 1e-20));
+}
+
+// Heitz 2018 anisotropic GGX VNDF sampling in local space.
+internal float3 slabSampleGgxVndf(float3 woLocal, float ax, float ay, float2 u)
+{
+    float3 vh = normalize(float3(ax * woLocal.x, ay * woLocal.y, max(woLocal.z, 1e-6)));
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    float3 t1 = lensq > 1e-12 ? float3(-vh.y, vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
+    float3 t2 = cross(vh, t1);
+    float r = sqrt(clamp(u.x, 0.0, 0.99999994));
+    float phi = 2.0 * kSlabPi * u.y;
+    float p1 = r * cos(phi);
+    float p2 = r * sin(phi);
+    float s = 0.5 * (1.0 + vh.z);
+    p2 = (1.0 - s) * sqrt(max(1.0 - p1 * p1, 0.0)) + s * p2;
+    float3 nh = p1 * t1 + p2 * t2 + sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0)) * vh;
+    return normalize(float3(ax * nh.x, ay * nh.y, max(nh.z, 0.0)));
+}
+
+internal float3 slabSampleCosineHemisphere(float2 u)
+{
+    float r2 = clamp(u.x, 0.0, 0.99999994);
+    float phi = 2.0 * kSlabPi * u.y;
+    float r = sqrt(r2);
+    return float3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r2, 0.0)));
+}
+
+public struct PreparedSingleSlab
 {
     public float3 normalWS;
-    public float3 top;
-    public float3 bottom;
+    public float3 tangentWS;
+    public float3 bitangentWS;
+    public float3 woLocal;
+    public float3 diffuse;
+    public float3 f0;
+    public float3 f90;
+    public float3 fMs;
+    public float3 tSubO;
+    public float3 tAvg;
+    public float3 fuzzColor;
+    public float3 eTotalO;
+    public float roughness;
+    public float ax;
+    public float ay;
+    public float lambdaO;
+    public float eSsO;
+    public float eAvg;
+    public float fuzzWeight;
+    public float fuzzRoughness;
+    public float fuzzAlpha;
+    public float fuzzLambdaO;
+    public float tFuzzO;
+    public float pSpec;
+    public bool hasSpec;
+    public bool hasDiff;
+    public bool hasFuzz;
+    public bool valid;
+
+    public float3 toLocal(float3 w)
+    {
+        return float3(dot(tangentWS, w), dot(bitangentWS, w), dot(normalWS, w));
+    }
+
+    public float3 toWorld(float3 w)
+    {
+        return tangentWS * w.x + bitangentWS * w.y + normalWS * w.z;
+    }
+
+    public float3 specularDirectionalAlbedo(float mu)
+    {
+        if (!hasSpec) { return float3(0); }
+        float2 ab = slabLookupGgxAb(roughness, mu);
+        float eSs = clamp(ab.x + ab.y, 0.0, 1.0);
+        return saturate(f0 * ab.x + f90 * ab.y + fMs * (1.0 - eSs));
+    }
+
+    public float3 directionalAlbedo(float mu)
+    {
+        float3 eSpec = specularDirectionalAlbedo(mu);
+        float3 eSlab = eSpec + diffuse * saturate(1.0 - eSpec);
+        if (!hasFuzz) { return saturate(eSlab); }
+        float eFuzz = slabLookupCharlieE(fuzzRoughness, mu);
+        float tFuzz = saturate(1.0 - fuzzWeight * eFuzz);
+        return saturate(fuzzWeight * fuzzColor * eFuzz + tFuzz * eSlab);
+    }
+
+    public float3 evalBrdf(float3 wiWS, out float pdf, out uint flags)
+    {
+        pdf = 0.0;
+        flags = 0u;
+        if (!valid) { return float3(0); }
+        float3 wiLocal = toLocal(wiWS);
+        float muI = wiLocal.z;
+        float muO = woLocal.z;
+        if (muI <= 0.0 || muO <= 0.0) { return float3(0); }
+
+        float3 fSlab = float3(0);
+        float pdfSpec = 0.0;
+        float pdfDiff = muI / kSlabPi;
+
+        if (hasSpec) {
+            float3 hSum = wiLocal + woLocal;
+            float hLen2 = dot(hSum, hSum);
+            if (hLen2 > 1e-12) {
+                float3 h = hSum * rsqrt(hLen2);
+                if (h.z > 0.0) {
+                    float u = saturate(dot(woLocal, h));
+                    float oneMinusU = 1.0 - u;
+                    float fc = oneMinusU * oneMinusU;
+                    fc = fc * fc * oneMinusU;
+                    float3 fresnel = f0 + (f90 - f0) * fc;
+                    float d = slabGgxD(h, ax, ay);
+                    float lambdaI = slabGgxLambda(wiLocal, ax, ay);
+                    float g2 = rcp(1.0 + lambdaI + lambdaO);
+                    fSlab += fresnel * (d * g2 / max(4.0 * muI * muO, 1e-12));
+                    float g1O = rcp(1.0 + lambdaO);
+                    pdfSpec = d * g1O / max(4.0 * muO, 1e-12);
+                }
+            }
+            float2 abI = slabLookupGgxAb(roughness, muI);
+            float eSsI = clamp(abI.x + abI.y, 0.0, 1.0);
+            if (eAvg < 0.9999) {
+                fSlab += fMs * ((1.0 - eSsI) * (1.0 - eSsO) / max(kSlabPi * (1.0 - eAvg), 1e-4));
+            }
+            if (hasDiff) {
+                float3 eSpecI = saturate(f0 * abI.x + f90 * abI.y + fMs * (1.0 - eSsI));
+                float3 tSubI = saturate(1.0 - eSpecI);
+                fSlab += (diffuse / kSlabPi) * (tSubI * tSubO / max(tAvg, float3(1e-4)));
+            }
+            flags |= kBSDFReflection | kBSDFGlossy;
+            if (hasDiff) { flags |= kBSDFDiffuse; }
+        } else if (hasDiff) {
+            fSlab = diffuse / kSlabPi;
+            flags |= kBSDFReflection | kBSDFDiffuse;
+        }
+
+        if (hasFuzz) {
+            float3 hSum = wiLocal + woLocal;
+            float hLen2 = dot(hSum, hSum);
+            float3 fFuzz = float3(0);
+            if (hLen2 > 1e-12) {
+                float3 h = hSum * rsqrt(hLen2);
+                float sin2H = max(1.0 - h.z * h.z, 1e-6);
+                float invR = rcp(fuzzAlpha);
+                float dCharlie = (2.0 + invR) * pow(sin2H, 0.5 * invR) / (2.0 * kSlabPi);
+                float lambdaI = slabCharlieLambda(muI, fuzzAlpha);
+                float gCharlie = rcp(1.0 + lambdaI + fuzzLambdaO);
+                fFuzz = fuzzColor * (fuzzWeight * dCharlie * gCharlie / max(4.0 * muI * muO, 1e-12));
+            }
+            float eFuzzI = slabLookupCharlieE(fuzzRoughness, muI);
+            float tFuzzI = saturate(1.0 - fuzzWeight * eFuzzI);
+            fSlab = fFuzz + (tFuzzI * tFuzzO) * fSlab;
+            flags |= kBSDFReflection | kBSDFDiffuse;
+        }
+
+        if (flags == 0u) { flags = kBSDFReflection | kBSDFDiffuse; }
+        pdf = lerp(pdfDiff, pdfSpec, pSpec);
+        return fSlab;
+    }
+
+    public float3 sampleDirection(float3 random)
+    {
+        if (hasSpec && (pSpec >= 1.0 || random.z < pSpec)) {
+            float3 h = slabSampleGgxVndf(woLocal, ax, ay, random.xy);
+            float3 wiLocal = reflect(-woLocal, h);
+            if (wiLocal.z > 0.0) { return normalize(toWorld(wiLocal)); }
+            // Rare numerical grazing fallback to cosine hemisphere.
+        }
+        return normalize(toWorld(slabSampleCosineHemisphere(random.xy)));
+    }
+};
+
+internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, float4 tangentWS, float3 woWS)
+{
+    PreparedSingleSlab p = (PreparedSingleSlab)0;
+    float3 n = dot(normalWS, normalWS) > 1e-12 ? normalize(normalWS) : float3(0, 0, 1);
+    float3 t = tangentWS.xyz - n * dot(tangentWS.xyz, n);
+    if (dot(t, t) < 1e-12) {
+        float3 axis = abs(n.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
+        t = cross(axis, n);
+    }
+    t = normalize(t);
+    float3 b = cross(n, t) * (tangentWS.w < 0.0 ? -1.0 : 1.0);
+
+    p.normalWS = n;
+    p.tangentWS = t;
+    p.bitangentWS = b;
+    p.woLocal = float3(dot(t, woWS), dot(b, woWS), dot(n, woWS));
+    if (p.woLocal.z <= 0.0) { return p; }
+    p.valid = true;
+
+    p.diffuse = saturate(slab.diffuseRoughness.xyz);
+    p.roughness = saturate(slab.diffuseRoughness.w);
+    p.f0 = saturate(slab.f0Anisotropy.xyz);
+    p.f90 = saturate(slab.f90FuzzWeight.xyz);
+    p.fuzzWeight = saturate(slab.f90FuzzWeight.w);
+    p.fuzzRoughness = saturate(slab.opticalDepthFuzzRoughness.w);
+    p.fuzzColor = saturate(slab.fuzzColor.xyz);
+
+    p.hasDiff = any(p.diffuse > float3(0));
+    p.hasSpec = any(p.f0 > float3(0)) || any(p.f90 > float3(0));
+    p.hasFuzz = p.fuzzWeight > 0.0 && any(p.fuzzColor > float3(0));
+
+    float alpha = max(p.roughness * p.roughness, kSlabMinAlpha);
+    float aniso = clamp(slab.f0Anisotropy.w, -0.99, 0.99);
+    float aspect = sqrt(1.0 - 0.9 * abs(aniso));
+    if (aniso >= 0.0) {
+        p.ax = max(alpha / aspect, kSlabMinAlpha);
+        p.ay = max(alpha * aspect, kSlabMinAlpha);
+    } else {
+        p.ax = max(alpha * aspect, kSlabMinAlpha);
+        p.ay = max(alpha / aspect, kSlabMinAlpha);
+    }
+
+    float3 eSpecO = float3(0);
+    if (p.hasSpec) {
+        p.lambdaO = slabGgxLambda(p.woLocal, p.ax, p.ay);
+        float2 abO = slabLookupGgxAb(p.roughness, p.woLocal.z);
+        float2 abAvg = slabLookupGgxAvgAb(p.roughness);
+        p.eSsO = clamp(abO.x + abO.y, 0.0, 1.0);
+        p.eAvg = clamp(abAvg.x + abAvg.y, 0.0, 1.0);
+        float3 fAvg = (20.0 / 21.0) * p.f0 + (1.0 / 21.0) * p.f90;
+        p.fMs = (fAvg * fAvg * p.eAvg) / max(float3(1.0) - fAvg * (1.0 - p.eAvg), float3(1e-4));
+        eSpecO = saturate(p.f0 * abO.x + p.f90 * abO.y + p.fMs * (1.0 - p.eSsO));
+        float3 eSpecAvg = saturate(p.f0 * abAvg.x + p.f90 * abAvg.y + p.fMs * (1.0 - p.eAvg));
+        p.tSubO = saturate(1.0 - eSpecO);
+        p.tAvg = saturate(1.0 - eSpecAvg);
+    } else {
+        p.tSubO = float3(1.0);
+        p.tAvg = float3(1.0);
+    }
+
+    float3 eSlabO = eSpecO + p.diffuse * p.tSubO;
+    if (p.hasFuzz) {
+        p.fuzzAlpha = max(p.fuzzRoughness * p.fuzzRoughness, 0.02);
+        p.fuzzLambdaO = slabCharlieLambda(p.woLocal.z, p.fuzzAlpha);
+        float eFuzzO = slabLookupCharlieE(p.fuzzRoughness, p.woLocal.z);
+        p.tFuzzO = saturate(1.0 - p.fuzzWeight * eFuzzO);
+        p.eTotalO = saturate(p.fuzzWeight * p.fuzzColor * eFuzzO + p.tFuzzO * eSlabO);
+    } else {
+        p.tFuzzO = 1.0;
+        p.eTotalO = saturate(eSlabO);
+    }
+
+    if (!p.hasSpec) {
+        p.pSpec = 0.0;
+    } else if (!p.hasDiff && !p.hasFuzz) {
+        p.pSpec = 1.0;
+    } else {
+        float wSpec = slabLuminance(eSpecO);
+        float wDiff = slabLuminance(p.diffuse * p.tSubO) + (p.hasFuzz ? p.fuzzWeight * slabLuminance(p.fuzzColor) * (1.0 - p.tFuzzO) : 0.0);
+        p.pSpec = clamp(wSpec / max(wSpec + wDiff, 1e-6), 0.1, 0.9);
+    }
+    return p;
+}
+
+public struct SlabPreparedClosure : IPreparedSurfaceClosure
+{
+    public PreparedSingleSlab top;
+    public PreparedSingleSlab bottom;
     public float3 opticalDepth;
-    public float cosineOut;
+    public float3 primaryNormalWS;
     public uint operation;
     public float weight;
+    public float pFirst;
 
-    public float3 shadingNormal() { return normalWS; }
+    public float3 shadingNormal() { return primaryNormalWS; }
+
     public BSDFEval eval(float3 wiWS)
     {
         BSDFEval result = (BSDFEval)0;
-        float cosineIn = dot(normalWS, wiWS);
-        if (cosineOut <= 0.0 || cosineIn <= 0.0) { return result; }
-        float3 reflectance = top;
-        if (operation == 1u) {
-            // Mix scattering functions, not authored material parameters.
-            reflectance = (1.0 - weight) * top + weight * bottom;
-        } else if (operation == 2u) {
-            // Single traversal in/out through a diffuse top interface. The
-            // missing multiple reflections/refraction are intentionally omitted.
-            // This symmetric attenuation preserves reciprocity and bounds energy:
-            // r + (1-r)^2*b*exp(-tau*(1/mu_i+1/mu_o)) <= 1.
-            float3 transmission = 1.0 - top;
-            float pathLength = rcp(max(cosineIn, 1e-6)) + rcp(max(cosineOut, 1e-6));
-            reflectance = top + transmission * transmission * bottom * exp(-opticalDepth * pathLength);
+        if (operation == 0u) {
+            if (!top.valid) { return result; }
+            float pdf;
+            uint flags;
+            result.f = top.evalBrdf(wiWS, pdf, flags);
+            result.pdf = pdf;
+            result.flags = flags;
+            return result;
         }
-        result.f = reflectance / kSlabPi;
-        // Both components share a basis and cosine proposal, so their complete
-        // mixture PDF is exactly cos/pi (also a valid proposal for Layer).
-        result.pdf = cosineIn / kSlabPi;
-        result.flags = kBSDFReflection | kBSDFDiffuse;
+
+        float pdfA = 0.0, pdfB = 0.0;
+        uint flagsA = 0u, flagsB = 0u;
+        float3 fA = top.evalBrdf(wiWS, pdfA, flagsA);
+        float3 fB = bottom.evalBrdf(wiWS, pdfB, flagsB);
+        if (pdfA <= 0.0 && pdfB <= 0.0) { return result; }
+
+        if (operation == 1u) {
+            // Horizontal Mix of scattering functions (supports distinct normals).
+            result.f = (1.0 - weight) * fA + weight * fB;
+        } else if (operation == 2u) {
+            // Vertical Layer: top BSDF + symmetric transmission through top directional albedo and medium optical depth.
+            float muITop = dot(top.normalWS, wiWS);
+            float muOTop = top.woLocal.z;
+            if (muITop > 0.0 && muOTop > 0.0) {
+                float3 tTopI = saturate(1.0 - top.directionalAlbedo(muITop));
+                float3 tTopO = saturate(1.0 - top.eTotalO);
+                float pathLength = rcp(max(muITop, 1e-6)) + rcp(max(muOTop, 1e-6));
+                float3 medium = exp(-opticalDepth * pathLength);
+                result.f = fA + (tTopI * tTopO * medium) * fB;
+            } else {
+                result.f = fA;
+            }
+        }
+        result.pdf = pFirst * pdfA + (1.0 - pFirst) * pdfB;
+        result.flags = flagsA | flagsB;
+        if (result.flags == 0u) { result.flags = kBSDFReflection | kBSDFDiffuse; }
         return result;
     }
+
     public BSDFSample sample(float3 random)
     {
         BSDFSample result = (BSDFSample)0;
-        if (cosineOut <= 0.0) { return result; }
-        float r2 = clamp(random.x, 0.0, 0.99999994);
-        float phi = 2.0 * kSlabPi * random.y;
-        float3 axis = abs(normalWS.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
-        float3 tangent = normalize(cross(axis, normalWS));
-        result.wiWS = tangent * (sqrt(r2) * cos(phi)) + cross(normalWS, tangent) * (sqrt(r2) * sin(phi)) +
-            normalWS * sqrt(1.0 - r2);
-        let value = eval(result.wiWS);
+        bool anyValid = top.valid || (operation != 0u && bottom.valid);
+        if (!anyValid) { return result; }
+
+        float3 wiWS;
+        if (operation == 0u || !bottom.valid) {
+            wiWS = top.sampleDirection(random);
+        } else if (!top.valid) {
+            wiWS = bottom.sampleDirection(random);
+        } else if (random.z < pFirst) {
+            float remappedZ = pFirst > 1e-6 ? saturate(random.z / pFirst) : 0.5;
+            wiWS = top.sampleDirection(float3(random.x, random.y, remappedZ));
+        } else {
+            float denom = max(1.0 - pFirst, 1e-6);
+            float remappedZ = saturate((random.z - pFirst) / denom);
+            wiWS = bottom.sampleDirection(float3(random.x, random.y, remappedZ));
+        }
+
+        let value = eval(wiWS);
+        result.wiWS = wiWS;
         result.f = value.f;
         result.pdf = value.pdf;
         result.flags = value.flags;
@@ -87,37 +512,71 @@ public struct SlabPreparedClosure : IPreparedSurfaceClosure
     }
 };
 
+// 112 bytes: SlabRecord (80) + normal (16) + tangent (16).
 public struct SingleSlabClosure : ISurfaceClosure
 {
     public typealias Prepared = SlabPreparedClosure;
     public SlabRecord slab;
     public float4 normal;
+    public float4 tangent;
+
     public Prepared prepare(float3 woWS, TransportMode mode)
     {
         Prepared result = (Prepared)0;
-        result.normalWS = normal.xyz;
-        result.top = slab.reflectance.xyz;
-        result.cosineOut = dot(normal.xyz, woWS);
+        result.top = prepareSingleSlab(slab, normal.xyz, tangent, woWS);
+        result.primaryNormalWS = result.top.normalWS;
+        result.operation = 0u;
+        result.pFirst = 1.0;
         return result;
     }
 };
+
+// 224 bytes: 2x SlabRecord (160) + firstNormal (16) + secondNormal (16) + tangent (16) + control (16).
 public struct DualSlabClosure : ISurfaceClosure
 {
     public typealias Prepared = SlabPreparedClosure;
     public SlabRecord first;
     public SlabRecord second;
-    public float4 normal;
+    public float4 firstNormal;
+    public float4 secondNormal;
+    public float4 tangent;
     public float4 control;
+
     public Prepared prepare(float3 woWS, TransportMode mode)
     {
         Prepared result = (Prepared)0;
-        result.normalWS = normal.xyz;
-        result.top = first.reflectance.xyz;
-        result.bottom = second.reflectance.xyz;
-        result.opticalDepth = first.opticalDepth.xyz;
-        result.cosineOut = dot(normal.xyz, woWS);
+        result.top = prepareSingleSlab(first, firstNormal.xyz, tangent, woWS);
+        result.bottom = prepareSingleSlab(second, secondNormal.xyz, tangent, woWS);
+        result.opticalDepth = max(first.opticalDepthFuzzRoughness.xyz, float3(0));
         result.operation = uint(control.x);
-        result.weight = control.y;
+        result.weight = saturate(control.y);
+
+        if (result.operation == 1u) {
+            float3 blendNormal = (1.0 - result.weight) * result.top.normalWS + result.weight * result.bottom.normalWS;
+            result.primaryNormalWS = dot(blendNormal, blendNormal) > 1e-12 ? normalize(blendNormal) : result.top.normalWS;
+            if (!result.top.valid) { result.pFirst = 0.0; }
+            else if (!result.bottom.valid) { result.pFirst = 1.0; }
+            else { result.pFirst = 1.0 - result.weight; }
+        } else if (result.operation == 2u) {
+            result.primaryNormalWS = result.top.normalWS;
+            if (!result.top.valid) {
+                result.pFirst = 0.0;
+            } else if (!result.bottom.valid) {
+                result.pFirst = 1.0;
+            } else {
+                float wTop = slabLuminance(result.top.eTotalO);
+                float3 tTop = saturate(1.0 - result.top.eTotalO);
+                float3 approxMed = exp(-result.opticalDepth * (2.0 / max(result.top.woLocal.z, 0.1)));
+                float wBot = slabLuminance(tTop * approxMed * result.bottom.eTotalO);
+                if (wTop <= 1e-6 && wBot <= 1e-6) { result.pFirst = 0.5; }
+                else if (wTop <= 1e-6) { result.pFirst = 0.0; }
+                else if (wBot <= 1e-6) { result.pFirst = 1.0; }
+                else { result.pFirst = clamp(wTop / (wTop + wBot), 0.1, 0.9); }
+            }
+        } else {
+            result.primaryNormalWS = result.top.normalWS;
+            result.pFirst = 1.0;
+        }
         return result;
     }
 };
@@ -130,11 +589,15 @@ public struct SingleSlabMaterialProgram<TSource : ISlabMaterialSource> : ISurfac
     {
         let inputs = source.evaluateInputs(context, instance);
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
+        let baseNormal = resolveSlabNormal(context);
+        let tangent = resolveSlabTangent(context, baseNormal.xyz);
         result.closure.slab = inputs.first;
-        result.closure.normal = resolveSlabNormal(context);
+        result.closure.normal = float4(applySlabNormalTS(inputs.firstNormalTS, baseNormal.xyz, tangent), 0);
+        result.closure.tangent = tangent;
         return result;
     }
 };
+
 public struct DualSlabMaterialProgram<TSource : ISlabMaterialSource> : ISurfaceMaterialProgram
 {
     public typealias Closure = DualSlabClosure;
@@ -143,10 +606,14 @@ public struct DualSlabMaterialProgram<TSource : ISlabMaterialSource> : ISurfaceM
     {
         let inputs = source.evaluateInputs(context, instance);
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
+        let baseNormal = resolveSlabNormal(context);
+        let tangent = resolveSlabTangent(context, baseNormal.xyz);
         result.closure.first = inputs.first;
         result.closure.second = inputs.second;
+        result.closure.firstNormal = float4(applySlabNormalTS(inputs.firstNormalTS, baseNormal.xyz, tangent), 0);
+        result.closure.secondNormal = float4(applySlabNormalTS(inputs.secondNormalTS, baseNormal.xyz, tangent), 0);
+        result.closure.tangent = tangent;
         result.closure.control = inputs.control;
-        result.closure.normal = resolveSlabNormal(context);
         return result;
     }
 };

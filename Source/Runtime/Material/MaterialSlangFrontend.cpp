@@ -165,6 +165,28 @@ private:
                 {"normalTS",Json::array({0.,0.,1.,0.})},{"coatWeight",0.0},{"coatRoughness",.03}}}},true};
         }
         if (name == "slab") { count(2); return {Json{{"op","slab"},{"reflectance",value(0)},{"opticalDepth",value(1)}},true}; }
+        if (name == "physicalSlab") {
+            count(3);
+            return {Json{{"op","slab"},{"diffuseAlbedo",value(0)},{"f0",value(1)},{"f90",Json::array({1.,1.,1.,0.})},
+                {"roughness",value(2)},{"anisotropy",0.0},{"opticalDepth",Json::array({0.,0.,0.,0.})},
+                {"fuzzWeight",0.0},{"fuzzColor",Json::array({1.,1.,1.,0.})},{"fuzzRoughness",0.5}},true};
+        }
+        if (name == "withEdgeColor" || name == "withAnisotropy" || name == "withOpticalDepth") {
+            count(2); auto result = material(0);
+            check(result.value("op", "") == "slab", name + " requires a Slab closure");
+            if (name == "withEdgeColor") { result["f90"] = value(1); }
+            else if (name == "withAnisotropy") { result["anisotropy"] = value(1); }
+            else { result["opticalDepth"] = value(1); }
+            return {result, true};
+        }
+        if (name == "withFuzz") {
+            count(4); auto result = material(0);
+            check(result.value("op", "") == "slab", "withFuzz requires a Slab closure");
+            result["fuzzWeight"] = value(1);
+            result["fuzzColor"] = value(2);
+            result["fuzzRoughness"] = value(3);
+            return {result, true};
+        }
         if (name == "mix" || name == "layer") {
             count(name == "mix" ? 3 : 2);
             const auto a=material(0), b=material(1);
@@ -176,8 +198,10 @@ private:
         if (name == "withNormal" || name == "withCoat" || name == "surface") {
             count(name == "withNormal" ? 2 : 3); auto result=material(0);
             if (name == "surface") { result["outputs"]={{"emissive",value(1)},{"coverage",value(2)}}; }
-            else {
-                check(result.contains("openPBR"),"Normal/coat modifiers require OpenPBR");
+            else if (name == "withNormal" && result.value("op", "") == "slab") {
+                result["normalTS"] = value(1);
+            } else {
+                check(result.contains("openPBR"),"Normal/coat modifiers require OpenPBR or Slab");
                 if (name == "withNormal") { result["openPBR"]["normalTS"]=value(1); }
                 else { result["openPBR"]["coatWeight"]=value(1); result["openPBR"]["coatRoughness"]=value(2); }
             }

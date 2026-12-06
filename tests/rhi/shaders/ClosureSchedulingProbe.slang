@@ -92,16 +92,24 @@ struct Source : ISlabMaterialSource
 {
     SlabMaterialInputs evaluateInputs(SurfaceMaterialContext context, MaterialInstanceRef instance)
     {
-        uint base = CLOSURE_PROGRAM * 5u;
+        uint base = CLOSURE_PROGRAM * 13u;
         SlabMaterialInputs inputs;
-        inputs.first.reflectance = g.packets.load(base);
-        inputs.first.opticalDepth = g.packets.load(base + 1u);
-        inputs.second.reflectance = g.packets.load(base + 2u);
-        inputs.second.opticalDepth = g.packets.load(base + 3u);
-        inputs.control = g.packets.load(base + 4u);
+        inputs.first.diffuseRoughness = g.packets.load(base);
+        inputs.first.f0Anisotropy = g.packets.load(base + 1u);
+        inputs.first.f90FuzzWeight = g.packets.load(base + 2u);
+        inputs.first.opticalDepthFuzzRoughness = g.packets.load(base + 3u);
+        inputs.first.fuzzColor = g.packets.load(base + 4u);
+        inputs.second.diffuseRoughness = g.packets.load(base + 5u);
+        inputs.second.f0Anisotropy = g.packets.load(base + 6u);
+        inputs.second.f90FuzzWeight = g.packets.load(base + 7u);
+        inputs.second.opticalDepthFuzzRoughness = g.packets.load(base + 8u);
+        inputs.second.fuzzColor = g.packets.load(base + 9u);
+        inputs.firstNormalTS = g.packets.load(base + 10u);
+        inputs.secondNormalTS = g.packets.load(base + 11u);
+        inputs.control = g.packets.load(base + 12u);
         // Distinct compile-time Material Programs, with spatially varying values.
         float pattern = 0.65 + 0.25 * sin(context.texCoord0.x * (7.0 + CLOSURE_PROGRAM) + context.texCoord0.y * 3.0);
-        inputs.first.reflectance.xyz *= pattern;
+        inputs.first.diffuseRoughness.xyz *= pattern;
         return inputs;
     }
 };
@@ -112,30 +120,46 @@ float3 lighting(DualSlabClosure closure)
     for (uint light = 0; light < 16u; ++light) {
         float phi = float(light) * 0.392699081699;
         float3 wi = float3(0.6 * cos(phi), 0.6 * sin(phi), 0.8);
-        result += evaluateSurfaceDirect(prepared, wi, float3(0.125), max(dot(closure.normal.xyz, wi), 0));
+        result += evaluateSurfaceDirect(prepared, wi, float3(0.125), max(dot(closure.firstNormal.xyz, wi), 0));
     }
     return result;
 }
 void storeClosure(uint pixel, DualSlabClosure closure)
 {
-    uint base = pixel * 6u;
-    g.payload.store(base, closure.first.reflectance);
-    g.payload.store(base + 1u, closure.first.opticalDepth);
-    g.payload.store(base + 2u, closure.second.reflectance);
-    g.payload.store(base + 3u, closure.second.opticalDepth);
-    g.payload.store(base + 4u, closure.normal);
-    g.payload.store(base + 5u, closure.control);
+    uint base = pixel * 14u;
+    g.payload.store(base, closure.first.diffuseRoughness);
+    g.payload.store(base + 1u, closure.first.f0Anisotropy);
+    g.payload.store(base + 2u, closure.first.f90FuzzWeight);
+    g.payload.store(base + 3u, closure.first.opticalDepthFuzzRoughness);
+    g.payload.store(base + 4u, closure.first.fuzzColor);
+    g.payload.store(base + 5u, closure.second.diffuseRoughness);
+    g.payload.store(base + 6u, closure.second.f0Anisotropy);
+    g.payload.store(base + 7u, closure.second.f90FuzzWeight);
+    g.payload.store(base + 8u, closure.second.opticalDepthFuzzRoughness);
+    g.payload.store(base + 9u, closure.second.fuzzColor);
+    g.payload.store(base + 10u, closure.firstNormal);
+    g.payload.store(base + 11u, closure.secondNormal);
+    g.payload.store(base + 12u, closure.tangent);
+    g.payload.store(base + 13u, closure.control);
 }
 DualSlabClosure loadClosure(uint pixel)
 {
-    uint base = pixel * 6u;
+    uint base = pixel * 14u;
     DualSlabClosure closure;
-    closure.first.reflectance = g.payload.load(base);
-    closure.first.opticalDepth = g.payload.load(base + 1u);
-    closure.second.reflectance = g.payload.load(base + 2u);
-    closure.second.opticalDepth = g.payload.load(base + 3u);
-    closure.normal = g.payload.load(base + 4u);
-    closure.control = g.payload.load(base + 5u);
+    closure.first.diffuseRoughness = g.payload.load(base);
+    closure.first.f0Anisotropy = g.payload.load(base + 1u);
+    closure.first.f90FuzzWeight = g.payload.load(base + 2u);
+    closure.first.opticalDepthFuzzRoughness = g.payload.load(base + 3u);
+    closure.first.fuzzColor = g.payload.load(base + 4u);
+    closure.second.diffuseRoughness = g.payload.load(base + 5u);
+    closure.second.f0Anisotropy = g.payload.load(base + 6u);
+    closure.second.f90FuzzWeight = g.payload.load(base + 7u);
+    closure.second.opticalDepthFuzzRoughness = g.payload.load(base + 8u);
+    closure.second.fuzzColor = g.payload.load(base + 9u);
+    closure.firstNormal = g.payload.load(base + 10u);
+    closure.secondNormal = g.payload.load(base + 11u);
+    closure.tangent = g.payload.load(base + 12u);
+    closure.control = g.payload.load(base + 13u);
     return closure;
 }
 bool programPixel(uint group, uint lane, out uint pixel)
