@@ -56,44 +56,39 @@ public float3 transformStreamNormal(
 
 float4 projectPosition(float3 worldPosition, GPUDrivenStreamAssetParams params)
 {
-    if (params.renderViewport.y > 0.0) {
-        params.eye = params.renderEye;
-        params.center = params.renderCenter;
-        params.upProjection = params.renderUpProjection;
-        params.viewport = params.renderViewport;
-        params.clipOrtho = params.renderClipOrtho;
-    }
-    float3 forward = safeNormalize(params.center.xyz - params.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(params.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    bool hasRenderCamera = params.render.viewport.y > 0.0;
+    ViewCameraConstants cam = hasRenderCamera ? params.render : params.culling;
+    float3 forward = safeNormalize(cam.center.xyz - cam.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(cam.upProjection.xyz, float3(0.0, 1.0, 0.0));
     float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
     float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
 
-    float3 cameraVector = worldPosition - params.eye.xyz;
+    float3 cameraVector = worldPosition - cam.eye.xyz;
     float3 viewPosition = float3(
         dot(cameraVector, right),
         dot(cameraVector, up),
         dot(cameraVector, forward));
 
-    float zNear = max(params.clipOrtho.x, 0.0001);
-    float zFar = max(params.clipOrtho.y, zNear + 0.0001);
+    float zNear = max(cam.clipOrtho.x, 0.0001);
+    float zFar = max(cam.clipOrtho.y, zNear + 0.0001);
     float ndcZ = conservativeProjectDepth(viewPosition.z, zNear, zFar,
-        params.upProjection.w > 0.5);
-    float aspect = max(params.viewport.x, 0.001);
+        cam.upProjection.w > 0.5);
+    float aspect = max(cam.viewport.x, 0.001);
 
-    if (params.upProjection.w > 0.5) {
-        float halfHeight = max(params.clipOrtho.z * 0.5, 0.0001);
+    if (cam.upProjection.w > 0.5) {
+        float halfHeight = max(cam.clipOrtho.z * 0.5, 0.0001);
         float4 clip = float4(
             viewPosition.x / (halfHeight * aspect),
             viewPosition.y / halfHeight,
             ndcZ,
             1.0);
-        if (params.renderViewport.y > 0.0) {
-            clip.xy -= 2.0 * float2(params.renderEye.w, -params.renderCenter.w) / params.renderViewport.yz * clip.w;
+        if (hasRenderCamera) {
+            clip.xy -= 2.0 * float2(params.render.eye.w, -params.render.center.w) / params.render.viewport.yz * clip.w;
         }
         return clip;
     }
 
-    float fovRadians = clamp(params.viewport.w, 0.017453292, 3.12413936);
+    float fovRadians = clamp(cam.viewport.w, 0.017453292, 3.12413936);
     float yScale = 1.0 / tan(fovRadians * 0.5);
     float w = viewPosition.z;
     float4 clip = float4(
@@ -101,32 +96,20 @@ float4 projectPosition(float3 worldPosition, GPUDrivenStreamAssetParams params)
         viewPosition.y * yScale,
         ndcZ * w,
         w);
-    if (params.renderViewport.y > 0.0) {
-        clip.xy -= 2.0 * float2(params.renderEye.w, -params.renderCenter.w) / params.renderViewport.yz * clip.w;
+    if (hasRenderCamera) {
+        clip.xy -= 2.0 * float2(params.render.eye.w, -params.render.center.w) / params.render.viewport.yz * clip.w;
     }
     return clip;
 }
 
 ViewCameraConstants currentStreamCamera(GPUDrivenStreamAssetParams params)
 {
-    ViewCameraConstants camera;
-    camera.eye = params.eye;
-    camera.center = params.center;
-    camera.upProjection = params.upProjection;
-    camera.viewport = params.viewport;
-    camera.clipOrtho = params.clipOrtho;
-    return camera;
+    return params.culling;
 }
 
 ViewCameraConstants previousStreamCamera(GPUDrivenStreamAssetParams params)
 {
-    ViewCameraConstants camera;
-    camera.eye = params.previousEye;
-    camera.center = params.previousCenter;
-    camera.upProjection = params.previousUpProjection;
-    camera.viewport = params.previousViewport;
-    camera.clipOrtho = params.previousClipOrtho;
-    return camera;
+    return params.previous;
 }
 
 float3 streamWorldToView(float3 worldPosition, ViewCameraConstants camera)
@@ -185,26 +168,26 @@ bool streamDemandBoundsVisible(float3 low, float3 high, GPUDrivenStreamAssetInst
     if (any(low > high) || !all(isfinite(low)) || !all(isfinite(high))) { return true; }
     float3 center = low * 0.5 + high * 0.5, extent = high * 0.5 - low * 0.5;
     float3 a = instance.world0.xyz, b = instance.world1.xyz, c = instance.world2.xyz;
-    float3 delta = a * center.x + b * center.y + c * center.z + instance.world3.xyz - params.eye.xyz;
-    float3 forward = safeNormalize(params.center.xyz - params.eye.xyz, float3(0,0,-1));
-    float3 right = safeNormalize(cross(forward, params.upProjection.xyz), float3(1,0,0));
+    float3 delta = a * center.x + b * center.y + c * center.z + instance.world3.xyz - params.culling.eye.xyz;
+    float3 forward = safeNormalize(params.culling.center.xyz - params.culling.eye.xyz, float3(0,0,-1));
+    float3 right = safeNormalize(cross(forward, params.culling.upProjection.xyz), float3(1,0,0));
     float3 up = cross(right, forward);
     float3 magnitude = abs(a) * (abs(center.x) + extent.x) + abs(b) * (abs(center.y) + extent.y) +
-        abs(c) * (abs(center.z) + extent.z) + abs(instance.world3.xyz) + abs(params.eye.xyz);
+        abs(c) * (abs(center.z) + extent.z) + abs(instance.world3.xyz) + abs(params.culling.eye.xyz);
     if (!all(isfinite(delta)) || !isfinite(dot(magnitude, float3(1, 1, 1)))) { return true; }
     float padding = dot(magnitude, float3(1,1,1)) * (32.0 * 1.1920928955078125e-7);
     float z = dot(delta, forward);
     float rz = dot(abs(float3(dot(a, forward), dot(b, forward), dot(c, forward))), extent) + padding;
-    if (z + rz < params.clipOrtho.x || z - rz > params.clipOrtho.y) { return false; }
+    if (z + rz < params.culling.clipOrtho.x || z - rz > params.culling.clipOrtho.y) { return false; }
     // One pixel guard plus transform roundoff. Demand must be conservative at
     // viewport edges even while temporal jitter moves the raster samples.
-    float guard = 1.0 + 2.0 / max(min(params.viewport.y, params.viewport.z), 1.0);
-    float ty = tan(params.viewport.w * 0.5) * guard, tx = ty * params.viewport.x;
-    if (params.upProjection.w != 0.0) {
-        float halfHeight = params.clipOrtho.z * 0.5 * guard;
+    float guard = 1.0 + 2.0 / max(min(params.culling.viewport.y, params.culling.viewport.z), 1.0);
+    float ty = tan(params.culling.viewport.w * 0.5) * guard, tx = ty * params.culling.viewport.x;
+    if (params.culling.upProjection.w != 0.0) {
+        float halfHeight = params.culling.clipOrtho.z * 0.5 * guard;
         float rx = dot(abs(float3(dot(a, right), dot(b, right), dot(c, right))), extent) + padding;
         float ry = dot(abs(float3(dot(a, up), dot(b, up), dot(c, up))), extent) + padding;
-        return abs(dot(delta, right)) <= halfHeight * params.viewport.x + rx && abs(dot(delta, up)) <= halfHeight + ry;
+        return abs(dot(delta, right)) <= halfHeight * params.culling.viewport.x + rx && abs(dot(delta, up)) <= halfHeight + ry;
     }
     float3 planes[4] = {forward * tx + right, forward * tx - right, forward * ty + up, forward * ty - up};
     for (uint i = 0u; i < 4u; ++i) {
@@ -218,7 +201,7 @@ bool streamDemandBoundsVisible(float3 low, float3 high, GPUDrivenStreamAssetInst
 bool streamRefinementDemandVisible(GPUDrivenStreamAssetGroup group, GPUDrivenStreamAssetInstance instance,
     GPUDrivenStreamAssetParams params)
 {
-    if (params.enableGpuLodSelection == 0u || (group.flags & 1u) != 0u) { return true; }
+    if (!streamGpuLodSelectionEnabled(params) || (group.flags & 1u) != 0u) { return true; }
     return streamDemandBoundsVisible(float3(group.demandMinX, group.demandMinY, group.demandMinZ),
         float3(group.demandMaxX, group.demandMaxY, group.demandMaxZ), instance, params);
 }
@@ -238,7 +221,7 @@ void prepareStreamRayLodHistory(RWStructuredBuffer<uint> state, uint base, uint 
 {
     if (!streamRayLodEnabled(params)) { return; }
     uint history = streamRayLodHistoryBase(base, groupCount);
-    bool eligible = visible && params.enableGpuLodSelection != 0u;
+    bool eligible = visible && streamGpuLodSelectionEnabled(params);
     state[history] = eligible && state[history + 2u] == params.rtLodPolicyRevision ? state[history + 1u] : 0u;
     state[history + 1u] = params.rtLodFrameToken;
     state[history + 2u] = params.rtLodPolicyRevision;
@@ -326,8 +309,8 @@ float streamGroupScreenBenefit(GPUDrivenStreamAssetGroup group, GPUDrivenStreamA
     float pixelsPerUnit = direction.w != 0.0 ? projection.x / max(projection.z, 1e-6) :
         projection.x / max(2.0 * projection.y, 1e-6) /
             max(dot(center - eye.xyz, direction.xyz) - radius, max(eye.w, 1e-6));
-    float pixelRadius = min(radius * pixelsPerUnit, max(params.viewport.y, params.viewport.z));
-    float area = min(3.14159265 * pixelRadius * pixelRadius, params.viewport.y * params.viewport.z);
+    float pixelRadius = min(radius * pixelsPerUnit, max(params.culling.viewport.y, params.culling.viewport.z));
+    float area = min(3.14159265 * pixelRadius * pixelRadius, params.culling.viewport.y * params.culling.viewport.z);
     float error = meshletLodProjectedError(sphere, group.maxQuadricError, instance.world0, instance.world1,
         instance.world2, instance.world3, eye, direction, projection);
     float excess = clamp(error / max(projection.w, 1e-6) - 1.0, 1.0, 64.0);

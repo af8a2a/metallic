@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceState.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 
@@ -354,19 +355,27 @@ inline constexpr uint32_t kMeshletStreamRTPriorityControlWords = 7;
 static_assert(sizeof(MeshletStreamGPURTRepresentationImportance) ==
     kMeshletStreamRTImportanceWords * sizeof(uint32_t));
 
+inline constexpr uint32_t kMeshletStreamParamEnableGpuLodSelection = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamParamEnableGpuUnloadRequests = 1u << 1u;
+inline constexpr uint32_t kMeshletStreamParamEnableLodTransitionTelemetry = 1u << 2u;
+inline constexpr uint32_t kMeshletStreamParamEnableTerminalMaskDiagnostics = 1u << 3u;
+inline constexpr uint32_t kMeshletStreamParamSplitFrontier = 1u << 4u;
+
 struct alignas(16) MeshletStreamGPUParams {
-    float eye[4] = {};
-    float center[4] = {};
-    float upProjection[4] = {};
-    float viewport[4] = {};
-    float clipOrtho[4] = {};
+    ViewCameraConstants culling;
     float clearColor[4] = {};
     uint32_t debugColorMode = kMeshletStreamDebugPage;
     uint32_t pageBufferBytes = 0;
-    uint32_t drawTaskCount = 0;
+    uint32_t flags = kMeshletStreamParamEnableGpuLodSelection | kMeshletStreamParamEnableGpuUnloadRequests;
     uint32_t frameIndex = 0;
-    uint32_t maxGpuPageRequests = 0;
-    uint32_t maxGpuPageUnloadRequests = 0;
+    ViewCameraConstants previous;
+    // render.eye[3] / render.center[3] carry pixel jitterX / jitterY when render.viewport[1] > 0.
+    ViewCameraConstants render;
+    float prefetchParams[4] = {}; // Frustum expansion, LOD error scale, enabled, forecast pose valid.
+    float prefetchEye[4] = {};
+    float prefetchCenter[4] = {};
+    float prefetchUp[4] = {};
+    uint32_t drawTaskCount = 0;
     uint32_t activeGroupCount = 0;
     uint32_t maxActiveGroupClusters = 0;
     uint32_t sceneInstanceCount = 0;
@@ -374,51 +383,27 @@ struct alignas(16) MeshletStreamGPUParams {
     uint32_t sceneLodLevelCount = 0;
     uint32_t scenePageCount = 0;
     uint32_t selectedLodLevel = kMeshletStreamNoDebugLODOverride;
-    uint32_t enableGpuLodSelection = 1;
-    uint32_t enableGpuUnloadRequests = 1;
     uint32_t sceneGroupCount = 0;
     uint32_t maxPrimitiveGroupCount = 0;
     uint32_t sceneNodeCount = 0;
     uint32_t traversalWorkerCount = 0;
     uint32_t traversalWorkCapacity = 0;
-    uint32_t blasClusterReferenceAddressLow = 0;
-    uint32_t blasClusterReferenceAddressHigh = 0;
     uint32_t blasClusterReferenceCapacity = 0;
-    uint32_t blasBuildCapacity = 0;
-    float previousEye[4] = {};
-    float previousCenter[4] = {};
-    float previousUpProjection[4] = {};
-    float previousViewport[4] = {};
-    float previousClipOrtho[4] = {};
     float lodPixelError = 1.5f; // Resolved internal render-pixel threshold (GPU ABI).
     uint32_t lodTopologyBuffer = UINT32_MAX;
     uint32_t lodStateBuffer = UINT32_MAX;
     uint32_t lodInstanceOffsetsOffset = 0;
-    float renderEye[4] = {};
-    float renderCenter[4] = {};
-    float renderUpProjection[4] = {};
-    float renderViewport[4] = {};
-    float renderClipOrtho[4] = {};
-    float prefetchParams[4] = {}; // Frustum expansion, LOD error scale, enabled, forecast pose valid.
-    float prefetchEye[4] = {};
-    float prefetchCenter[4] = {};
-    float prefetchUp[4] = {};
     uint32_t demandBuffer = UINT32_MAX;
     uint32_t demandTaskOffset = 0; // Tile root indices in LOD topology, grouped by instance.
-    uint32_t demandTaskCount = 0;
-    uint32_t splitFrontier = 0;
     uint32_t demandInstanceOffsetsOffset = 0; // Group/tile bit bases and task start/count per instance.
     uint32_t demandStatsBuffer = UINT32_MAX;
     uint32_t maxBlasClustersPerBuild = 0;
-    uint32_t blasStorageBytes = 0;
     uint32_t blasStorageAddressLow = 0;
     uint32_t blasStorageAddressHigh = 0;
     uint32_t gpuSceneInstanceBufferIndexPlusOne = 0;
-    uint32_t enableLodTransitionTelemetry = 0;
     float previousLodPixelError = 1.5f;
     // RT selection may replace an ancestor only after the finer CLAS is published.
     uint32_t rayClasPageTableBuffer = UINT32_MAX;
-    uint32_t enableTerminalMaskDiagnostics = 0; // Untimed eligibility counters only.
     float rtOffscreenErrorScale = 2.0f;
     float rtLodHysteresis = 0.2f;
     // Bits 0/1: RT policy and visible raster quality.
@@ -432,7 +417,6 @@ struct alignas(16) MeshletStreamGPUParams {
     uint32_t rtRepresentationMetadataBuffer = UINT32_MAX;
     uint32_t rtRepresentationCount = 0;
     uint32_t rtRepresentationGroupCapacity = 0;
-    uint32_t enableBlasRepresentations = 0;
     uint32_t rtRepresentationCacheBuffer = UINT32_MAX;
 };
 
@@ -578,14 +562,16 @@ static_assert(offsetof(MeshletStreamGPUBLASHeader, semanticChangeCount) ==
 static_assert(sizeof(MeshletStreamGPUInstanceBLAS) == 64);
 static_assert(sizeof(MeshletStreamGPUBLASBuildInfo) == 16);
 static_assert(sizeof(StreamPageTableEntry) == 8);
-static_assert(sizeof(MeshletStreamGPUParams) == 560);
+static_assert(sizeof(MeshletStreamGPUParams) == 512);
 static_assert(sizeof(MeshletStreamGPURTRepresentationGroup) == 16);
 static_assert(sizeof(MeshletStreamGPURTRepresentationLODMetadata) == 32);
 // VisibilityStreamDecode.slang reads the pool capacity from the immutable frame params.
 static_assert(offsetof(MeshletStreamGPUParams, pageBufferBytes) == 100);
-static_assert(offsetof(MeshletStreamGPUParams, prefetchEye) == 384);
-static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 472);
-static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 544);
+static_assert(offsetof(MeshletStreamGPUParams, previous) == 112);
+static_assert(offsetof(MeshletStreamGPUParams, render) == 192);
+static_assert(offsetof(MeshletStreamGPUParams, prefetchEye) == 288);
+static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 436);
+static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 496);
 static_assert(sizeof(MeshletStreamGPURasterBindings) == 112);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 

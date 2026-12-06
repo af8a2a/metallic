@@ -128,10 +128,7 @@ public:
                 params.rtRepresentationBuffer = handles[Representations].shaderIndex;
                 params.lodTopologyBuffer = handles[State].shaderIndex;
                 params.lodStateBuffer = handles[State].shaderIndex;
-                params.enableBlasRepresentations = 1;
                 params.blasClusterReferenceCapacity = evictCache ? kPrimitives * 2 : UINT32_MAX;
-                params.blasStorageBytes = UINT32_MAX;
-                params.blasBuildCapacity = UINT32_MAX;
                 upload(Params, &params, sizeof(params));
                 std::vector<uint32_t> previous;
                 for (uint32_t frame = 0; frame < 16; ++frame) {

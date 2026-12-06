@@ -452,18 +452,18 @@ public:
 
                     const auto cpuView = [&] {
                         MeshletLODView result;
-                        std::copy_n(params.eye, 3, result.eye.begin());
-                        result.eye[3] = params.clipOrtho[0];
+                        std::copy_n(params.culling.eye, 3, result.eye.begin());
+                        result.eye[3] = params.culling.clipOrtho[0];
                         float distanceSquared = 0;
                         for (uint32_t axis = 0; axis < 3; ++axis) {
-                            result.forward[axis] = params.center[axis] - params.eye[axis];
+                            result.forward[axis] = params.culling.center[axis] - params.culling.eye[axis];
                             distanceSquared += result.forward[axis] * result.forward[axis];
                         }
                         const float distance = std::sqrt(distanceSquared);
                         for (uint32_t axis = 0; axis < 3; ++axis) { result.forward[axis] /= distance; }
-                        result.forward[3] = params.upProjection[3];
-                        result.projection = {params.viewport[2], std::tan(params.viewport[3] * .5f),
-                            params.clipOrtho[2], params.lodPixelError};
+                        result.forward[3] = params.culling.upProjection[3];
+                        result.projection = {params.culling.viewport[2], std::tan(params.culling.viewport[3] * .5f),
+                            params.culling.clipOrtho[2], params.lodPixelError};
                         return result;
                     };
                     const auto wantedGroups = [&] {
@@ -478,7 +478,8 @@ public:
                     uint32_t verifiedPolicyFrames = 0;
                     std::string policyStage = "hysteresis roundtrip";
                     const auto verifyPolicy = [&] {
-                        const bool continuous = params.enableGpuLodSelection != 0 &&
+                        const bool continuous =
+                            (params.flags & kMeshletStreamParamEnableGpuLodSelection) != 0u &&
                             previousParams.rtLodPolicyRevision == params.rtLodPolicyRevision;
                         const uint32_t expectedPrevious = continuous ? previousLodState[historyOffset + 1u] : 0u;
                         require(lodState[historyOffset] == expectedPrevious &&
@@ -493,8 +494,8 @@ public:
                             const bool wasWanted = continuous && expectedPrevious != 0 &&
                                 previousLodState[address] == expectedPrevious && previousLodState[address + 1u] != 0;
                             const bool visible = meshletLodBoundsVisible(refinementBounds[group], metricInstance, metricView,
-                                {params.upProjection[0], params.upProjection[1], params.upProjection[2]},
-                                params.viewport[0], params.clipOrtho[1]);
+                                {params.culling.upProjection[0], params.culling.upProjection[1], params.culling.upProjection[2]},
+                                params.culling.viewport[0], params.culling.clipOrtho[1]);
                             float error = meshletLodRayPixelError(metrics[group], metricInstance, metricView);
                             if (visible && (params.rtLodFlags & 2u) != 0) {
                                 error = std::max(error, meshletLodPixelError(metrics[group], metricInstance, metricView));

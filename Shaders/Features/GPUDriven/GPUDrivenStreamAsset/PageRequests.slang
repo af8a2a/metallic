@@ -86,15 +86,15 @@ uint selectTraversalLod(
     if (primitive.lodLevelCount == 0u) {
         return 0u;
     }
-    if (params.enableGpuLodSelection == 0u && params.selectedLodLevel != kNoDebugLODOverride) {
+    if (!streamGpuLodSelectionEnabled(params) && params.selectedLodLevel != kNoDebugLODOverride) {
         return min(params.selectedLodLevel, primitive.lodLevelCount - 1u);
     }
 
     float3 center = instance.boundsCenterRadius.xyz;
     float radius = max(instance.boundsCenterRadius.w, 0.001);
-    float distanceToCamera = max(length(center - params.eye.xyz) - radius, 0.001);
-    float fovRadians = clamp(params.viewport.w, 0.017453292, 3.12413936);
-    float pixelScale = max(params.viewport.z, 1.0) / max(2.0 * tan(fovRadians * 0.5), 0.001);
+    float distanceToCamera = max(length(center - params.culling.eye.xyz) - radius, 0.001);
+    float fovRadians = clamp(params.culling.viewport.w, 0.017453292, 3.12413936);
+    float pixelScale = max(params.culling.viewport.z, 1.0) / max(2.0 * tan(fovRadians * 0.5), 0.001);
     const float targetPixelError = 1.5;
 
     for (uint reverse = 0u; reverse < primitive.lodLevelCount; ++reverse) {
@@ -133,9 +133,9 @@ float groupPixelError(
         instance.world3.xyz;
     float uniformScale = instanceUniformScale(instance);
     float worldRadius = max(group.boundsRadius * uniformScale, 0.000001);
-    float distanceToCamera = max(length(worldCenter - params.eye.xyz) - worldRadius, 0.001);
-    float fovRadians = clamp(params.viewport.w, 0.017453292, 3.12413936);
-    float pixelScale = max(params.viewport.z, 1.0) / max(2.0 * tan(fovRadians * 0.5), 0.001);
+    float distanceToCamera = max(length(worldCenter - params.culling.eye.xyz) - worldRadius, 0.001);
+    float fovRadians = clamp(params.culling.viewport.w, 0.017453292, 3.12413936);
+    float pixelScale = max(params.culling.viewport.z, 1.0) / max(2.0 * tan(fovRadians * 0.5), 0.001);
     return group.maxQuadricError * uniformScale * pixelScale / distanceToCamera;
 }
 
@@ -145,7 +145,7 @@ bool groupNeedsTraversal(
     GPUDrivenStreamAssetPrimitive primitive,
     GPUDrivenStreamAssetGroup group)
 {
-    if (params.enableGpuLodSelection == 0u && params.selectedLodLevel != kNoDebugLODOverride) {
+    if (!streamGpuLodSelectionEnabled(params) && params.selectedLodLevel != kNoDebugLODOverride) {
         uint selectedLod = primitive.lodLevelCount == 0u
             ? 0u
             : min(params.selectedLodLevel, primitive.lodLevelCount - 1u);
@@ -168,9 +168,9 @@ float nodePixelError(
         instance.world3.xyz;
     float uniformScale = instanceUniformScale(instance);
     float worldRadius = max(node.boundsCenterRadius.w * uniformScale, 0.000001);
-    float distanceToCamera = max(length(worldCenter - params.eye.xyz) - worldRadius, 0.001);
-    float fovRadians = clamp(params.viewport.w, 0.017453292, 3.12413936);
-    float pixelScale = max(params.viewport.z, 1.0) / max(2.0 * tan(fovRadians * 0.5), 0.001);
+    float distanceToCamera = max(length(worldCenter - params.culling.eye.xyz) - worldRadius, 0.001);
+    float fovRadians = clamp(params.culling.viewport.w, 0.017453292, 3.12413936);
+    float pixelScale = max(params.culling.viewport.z, 1.0) / max(2.0 * tan(fovRadians * 0.5), 0.001);
     return node.maxQuadricError * uniformScale * pixelScale / distanceToCamera;
 }
 
@@ -183,7 +183,7 @@ bool nodeNeedsTraversal(
     if (node.lodLevel == kInvalidClusterIndex) {
         return true;
     }
-    if (params.enableGpuLodSelection == 0u && params.selectedLodLevel != kNoDebugLODOverride) {
+    if (!streamGpuLodSelectionEnabled(params) && params.selectedLodLevel != kNoDebugLODOverride) {
         uint selectedLod = primitive.lodLevelCount == 0u
             ? 0u
             : min(params.selectedLodLevel, primitive.lodLevelCount - 1u);

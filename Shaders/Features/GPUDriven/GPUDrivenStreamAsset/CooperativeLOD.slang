@@ -100,24 +100,24 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
     // Run after all demand requests so speculation cannot consume their slots.
     if (push.activeBuildPhase == kActiveBuildPhasePrefetch) {
         uint limit = requests[kStreamRequestPrefetchLimitWord];
-        if (params.enableGpuLodSelection == 0u || params.prefetchParams.z == 0.0 ||
+        if (!streamGpuLodSelectionEnabled(params) || params.prefetchParams.z == 0.0 ||
             instance.visible == 0u || primitive.lodTileOffset == 0xffffffffu || limit == 0u) { return; }
         GPUDrivenStreamAssetParams forecast = params;
         if (params.prefetchParams.w != 0.0) {
-            forecast.eye.xyz = params.prefetchEye.xyz;
-            forecast.center.xyz = params.prefetchCenter.xyz;
-            forecast.upProjection.xyz = params.prefetchUp.xyz;
+            forecast.culling.eye.xyz = params.prefetchEye.xyz;
+            forecast.culling.center.xyz = params.prefetchCenter.xyz;
+            forecast.culling.upProjection.xyz = params.prefetchUp.xyz;
         }
-        forecast.viewport.w = 2.0 * atan(tan(params.viewport.w * 0.5) * params.prefetchParams.x);
-        forecast.clipOrtho.z *= params.prefetchParams.x;
+        forecast.culling.viewport.w = 2.0 * atan(tan(params.culling.viewport.w * 0.5) * params.prefetchParams.x);
+        forecast.culling.clipOrtho.z *= params.prefetchParams.x;
         forecast.lodPixelError *= params.prefetchParams.y;
         if (!streamRayLodEnabled(params) && !streamSphereInsideFrustum(instance.boundsCenterRadius.xyz,
-                max(instance.boundsCenterRadius.w, 0.000001), currentStreamCamera(forecast))) { return; }
-        float3 delta = forecast.center.xyz - forecast.eye.xyz;
+                max(instance.boundsCenterRadius.w, 0.000001), forecast.culling)) { return; }
+        float3 delta = forecast.culling.center.xyz - forecast.culling.eye.xyz;
         float3 forward = dot(delta, delta) > 1e-12 ? normalize(delta) : float3(0.0, 0.0, -1.0);
-        float4 eye = float4(forecast.eye.xyz, params.clipOrtho.x);
-        float4 direction = float4(forward, params.upProjection.w);
-        float4 projection = float4(params.viewport.z, tan(params.viewport.w * 0.5), params.clipOrtho.z, forecast.lodPixelError);
+        float4 eye = float4(forecast.culling.eye.xyz, params.culling.clipOrtho.x);
+        float4 direction = float4(forward, params.culling.upProjection.w);
+        float4 projection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5), params.culling.clipOrtho.z, forecast.lodPixelError);
         uint table = requests[kStreamRequestPriorityTableOffsetWord];
         uint tiles = topology[primitive.lodTileOffset];
         for (uint tile = 0u; tile < tiles;) {
@@ -186,7 +186,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         uint count = state[sparse];
         bool ready = state[header + 3u] != 0u;
         bool terminalOnly = ready && count == state[header + 2u];
-        bool diagnostic = params.enableTerminalMaskDiagnostics != 0u && params.demandStatsBuffer != 0xffffffffu;
+        bool diagnostic = streamTerminalMaskDiagnosticsEnabled(params) && params.demandStatsBuffer != 0xffffffffu;
         if (diagnostic && lane == 0u) {
             RWStructuredBuffer<uint> stats = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.demandStatsBuffer));
             if (ready) { InterlockedAdd(stats[29], 1u); }
@@ -267,7 +267,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         return;
     }
 
-    if (push.activeBuildPhase == kActiveBuildPhaseClear || params.splitFrontier == 0u) {
+    if (push.activeBuildPhase == kActiveBuildPhaseClear || !streamSplitFrontierEnabled(params)) {
         uint previousCount = state[sparse];
         GroupMemoryBarrierWithGroupSync();
         for (uint index = lane; index < previousCount; index += cooperativeWidth) {
@@ -289,13 +289,13 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         }
         AllMemoryBarrierWithGroupSync();
     }
-    if (params.enableGpuLodSelection != 0u && !streamRayLodEnabled(params) && push.rasterBindingsBuffer != 0xffffffffu) {
+    if (streamGpuLodSelectionEnabled(params) && !streamRayLodEnabled(params) && push.rasterBindingsBuffer != 0xffffffffu) {
         StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindings =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
         if ((bindings[0].cullingFlags & 1u) != 0u && !streamSphereInsideFrustum(instance.boundsCenterRadius.xyz,
                 max(instance.boundsCenterRadius.w, 0.000001) + bindings[0].displacementBound, currentStreamCamera(params))) { instance.visible = 0u; }
     }
-    if (push.activeBuildPhase != kActiveBuildPhaseClear && params.enableLodTransitionTelemetry != 0u) {
+    if (push.activeBuildPhase != kActiveBuildPhaseClear && streamLodTransitionTelemetryEnabled(params)) {
         if (lane == 0u) {
             g_CooperativeTelemetryContinuous = beginStreamLodTelemetry(state, base, primitive.groupCount,
                 instance.visible != 0u, params) ? 1u : 0u;
@@ -310,12 +310,12 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
                 resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem>>(push.traversalWorkBuffer));
             uint meta = params.demandInstanceOffsetsOffset + instanceIndex * 4u;
             uint first = topology[meta + 2u], count = topology[meta + 3u];
-            float3 delta = params.center.xyz - params.eye.xyz;
+            float3 delta = params.culling.center.xyz - params.culling.eye.xyz;
             float3 forward = dot(delta, delta) > 1e-12 ? normalize(delta) : float3(0.0, 0.0, -1.0);
-            float4 eye = float4(params.eye.xyz, params.clipOrtho.x);
-            float4 direction = float4(forward, params.upProjection.w);
-            float4 projection = float4(params.viewport.z, tan(params.viewport.w * 0.5), params.clipOrtho.z, params.lodPixelError);
-            uint manual = params.enableGpuLodSelection != 0u ? 0xffffffffu : params.selectedLodLevel;
+            float4 eye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+            float4 direction = float4(forward, params.culling.upProjection.w);
+            float4 projection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5), params.culling.clipOrtho.z, params.lodPixelError);
+            uint manual = streamGpuLodSelectionEnabled(params) ? 0xffffffffu : params.selectedLodLevel;
             for (uint batch = 0u; batch < count; batch += 64u) {
                 uint index = batch + lane, root = 0u;
                 bool wanted = false;
@@ -344,12 +344,12 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         }
         return;
     }
-    float3 delta = params.center.xyz - params.eye.xyz;
+    float3 delta = params.culling.center.xyz - params.culling.eye.xyz;
     float3 forward = dot(delta, delta) > 1e-12 ? normalize(delta) : float3(0.0, 0.0, -1.0);
-    float4 eye = float4(params.eye.xyz, params.clipOrtho.x);
-    float4 direction = float4(forward, params.upProjection.w);
-    float4 projection = float4(params.viewport.z, tan(params.viewport.w * 0.5), params.clipOrtho.z, params.lodPixelError);
-    uint manual = params.enableGpuLodSelection != 0u ? 0xffffffffu : params.selectedLodLevel;
+    float4 eye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+    float4 direction = float4(forward, params.culling.upProjection.w);
+    float4 projection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5), params.culling.clipOrtho.z, params.lodPixelError);
+    uint manual = streamGpuLodSelectionEnabled(params) ? 0xffffffffu : params.selectedLodLevel;
     uint count = 0u, tested = 0u, visited = 0u;
     uint previousLevel = 0xffffffffu;
     uint tiles = topology[primitive.lodTileOffset];
@@ -374,7 +374,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         // the mirror only needs LDS publication until the final mask barrier.
         uint level = topology[offset + 5u];
         if (previousLevel != 0xffffffffu && level != previousLevel) {
-            if (mirrorActive && params.enableLodTransitionTelemetry == 0u) {
+            if (mirrorActive && !streamLodTransitionTelemetryEnabled(params)) {
                 GroupMemoryBarrierWithGroupSync();
             } else {
                 AllMemoryBarrierWithGroupSync();
@@ -430,7 +430,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
                 active = parentsActive && demanded && drawable;
                 observeStreamLodGroup(state, topology, primitive, group, instance, base, localGroup,
                     demanded, drawable, active,
-                    params.enableLodTransitionTelemetry != 0u && g_CooperativeTelemetryContinuous != 0u, params);
+                    streamLodTransitionTelemetryEnabled(params) && g_CooperativeTelemetryContinuous != 0u, params);
                 if (active) {
                     state[base + localGroup * 2u] = 1u;
                     if (mirrorActive) {
@@ -457,7 +457,7 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
         tested += tileCount;
     }
     AllMemoryBarrierWithGroupSync();
-    if (params.splitFrontier == 0u) {
+    if (!streamSplitFrontierEnabled(params)) {
         streamCooperativeMasks(groups, topology, state, primitive, header, base, sparse,
             count, g_CooperativeMissingRoots == 0u, lane, cooperativeWidth);
     }

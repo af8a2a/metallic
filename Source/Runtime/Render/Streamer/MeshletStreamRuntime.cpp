@@ -3779,14 +3779,15 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         return result;
     }
     QuiescentCutState::Signature currentSignature{};
-    std::copy_n(previousFrameParams_.eye, 4u, currentSignature.eye.data());
-    std::copy_n(previousFrameParams_.center, 4u, currentSignature.center.data());
-    std::copy_n(previousFrameParams_.upProjection, 4u, currentSignature.upProjection.data());
-    std::copy_n(previousFrameParams_.viewport, 4u, currentSignature.viewport.data());
-    std::copy_n(previousFrameParams_.clipOrtho, 4u, currentSignature.clipOrtho.data());
+    std::copy_n(previousFrameParams_.culling.eye, 4u, currentSignature.eye.data());
+    std::copy_n(previousFrameParams_.culling.center, 4u, currentSignature.center.data());
+    std::copy_n(previousFrameParams_.culling.upProjection, 4u, currentSignature.upProjection.data());
+    std::copy_n(previousFrameParams_.culling.viewport, 4u, currentSignature.viewport.data());
+    std::copy_n(previousFrameParams_.culling.clipOrtho, 4u, currentSignature.clipOrtho.data());
     currentSignature.lodPixelError = previousFrameParams_.lodPixelError;
     currentSignature.displacementBound = lastRasterDisplacementBound_;
-    currentSignature.enableGpuLodSelection = previousFrameParams_.enableGpuLodSelection;
+    currentSignature.enableGpuLodSelection =
+        (previousFrameParams_.flags & kMeshletStreamParamEnableGpuLodSelection) != 0u ? 1u : 0u;
     currentSignature.selectedLodLevel = previousFrameParams_.selectedLodLevel;
     currentSignature.cullingFlags = lastRasterCullingFlags_;
     currentSignature.sceneTransformRevision = sceneTransformRevision_;
@@ -5204,36 +5205,36 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     const uint32_t height = std::max(frame.height, 1u);
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
 
-    params.eye[0] = finiteOr(frame.camera.eye.x, 0.0f);
-    params.eye[1] = finiteOr(frame.camera.eye.y, 0.0f);
-    params.eye[2] = finiteOr(frame.camera.eye.z, 0.0f);
-    params.eye[3] = 1.0f;
-    params.center[0] = finiteOr(frame.camera.center.x, 0.0f);
-    params.center[1] = finiteOr(frame.camera.center.y, 0.0f);
-    params.center[2] = finiteOr(frame.camera.center.z, 0.0f);
-    params.center[3] = 1.0f;
-    params.upProjection[0] = finiteOr(frame.camera.up.x, 0.0f);
-    params.upProjection[1] = finiteOr(frame.camera.up.y, 1.0f);
-    params.upProjection[2] = finiteOr(frame.camera.up.z, 0.0f);
-    params.upProjection[3] = frame.camera.orthographic ? 1.0f : 0.0f;
-    params.viewport[0] = aspect;
-    params.viewport[1] = static_cast<float>(width);
-    params.viewport[2] = static_cast<float>(height);
-    params.viewport[3] = finiteOr(frame.camera.fovDegrees, 60.0f) * 0.017453292519943295f;
-    params.clipOrtho[0] = finiteOr(frame.camera.znear, 0.1f);
-    params.clipOrtho[1] = finiteOr(frame.camera.zfar, 1000.0f);
-    params.clipOrtho[2] = std::max(finiteOr(frame.camera.orthoHeight, 10.0f), 0.0001f);
-    params.clipOrtho[3] = 1.0f;
+    params.culling.eye[0] = finiteOr(frame.camera.eye.x, 0.0f);
+    params.culling.eye[1] = finiteOr(frame.camera.eye.y, 0.0f);
+    params.culling.eye[2] = finiteOr(frame.camera.eye.z, 0.0f);
+    params.culling.eye[3] = 1.0f;
+    params.culling.center[0] = finiteOr(frame.camera.center.x, 0.0f);
+    params.culling.center[1] = finiteOr(frame.camera.center.y, 0.0f);
+    params.culling.center[2] = finiteOr(frame.camera.center.z, 0.0f);
+    params.culling.center[3] = 1.0f;
+    params.culling.upProjection[0] = finiteOr(frame.camera.up.x, 0.0f);
+    params.culling.upProjection[1] = finiteOr(frame.camera.up.y, 0.0f);
+    params.culling.upProjection[2] = finiteOr(frame.camera.up.z, 0.0f);
+    params.culling.upProjection[3] = frame.camera.orthographic ? 1.0f : 0.0f;
+    params.culling.viewport[0] = aspect;
+    params.culling.viewport[1] = static_cast<float>(width);
+    params.culling.viewport[2] = static_cast<float>(height);
+    params.culling.viewport[3] = finiteOr(frame.camera.fovDegrees, 60.0f) * 0.017453292519943295f;
+    params.culling.clipOrtho[0] = finiteOr(frame.camera.znear, 0.1f);
+    params.culling.clipOrtho[1] = finiteOr(frame.camera.zfar, 1000.0f);
+    params.culling.clipOrtho[2] = std::max(finiteOr(frame.camera.orthoHeight, 10.0f), 0.0001f);
+    params.culling.clipOrtho[3] = 1.0f;
     params.clearColor[0] = 0.015f;
     params.clearColor[1] = 0.018f;
     params.clearColor[2] = 0.024f;
     params.clearColor[3] = 1.0f;
     params.debugColorMode = frame.debugColorMode;
     params.pageBufferBytes = static_cast<uint32_t>(residency_.maxResidentBytes());
+    params.flags = kMeshletStreamParamEnableGpuUnloadRequests |
+        (frame.enableGpuLodSelection ? kMeshletStreamParamEnableGpuLodSelection : 0u);
     params.drawTaskCount = drawTaskCount();
     params.frameIndex = frameIndex_ == 0 ? 1u : frameIndex_;
-    params.maxGpuPageRequests = maxGpuPageRequests_;
-    params.maxGpuPageUnloadRequests = maxGpuPageUnloadRequests_;
     params.activeGroupCount = maxActiveGroups_;
     params.maxActiveGroupClusters = maxActiveGroupClusters_;
     params.sceneInstanceCount = asset_.instanceCount();
@@ -5243,7 +5244,6 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     params.selectedLodLevel = frame.enableGpuLodSelection
         ? kMeshletStreamNoDebugLODOverride
         : frame.selectedLodLevel;
-    params.enableGpuLodSelection = frame.enableGpuLodSelection ? 1u : 0u;
     params.rayClasPageTableBuffer = clusterRtxEnabled_ && clasPageTableHandle_.valid()
         ? clasPageTableHandle_.shaderIndex() : UINT32_MAX;
     const float displayPixelError = std::clamp(finiteOr(frame.lodPixelError, 1.5f), 0.05f, 16.0f) *
@@ -5257,7 +5257,7 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
          previousFrameParams_.rtOffscreenErrorScale != params.rtOffscreenErrorScale ||
          previousFrameParams_.rtLodHysteresis != params.rtLodHysteresis ||
          previousFrameParams_.rtLodFlags != params.rtLodFlags ||
-         previousFrameParams_.enableGpuLodSelection != params.enableGpuLodSelection ||
+         ((previousFrameParams_.flags ^ params.flags) & kMeshletStreamParamEnableGpuLodSelection) != 0u ||
          previousFrameParams_.selectedLodLevel != params.selectedLodLevel)) {
         ++rtLodPolicyRevision_;
         if (rtLodPolicyRevision_ == 0) { rtLodPolicyRevision_ = 1; lodHistoryState_->invalidate(); }
@@ -5274,25 +5274,20 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     params.demandBuffer = currentFrameDistributedDemand_ ? demandHandle_.shaderIndex() : UINT32_MAX;
     params.demandStatsBuffer = distributedPageDemand_ || lodTransitionTelemetry_ ? demandHandle_.shaderIndex() : UINT32_MAX;
     params.demandTaskOffset = demandTaskOffset_;
-    params.demandTaskCount = demandTaskCount_;
     params.demandInstanceOffsetsOffset = demandInstanceOffsetsOffset_;
-    params.splitFrontier = currentFrameDistributedDemand_ ? 1u : 0u;
-    params.enableTerminalMaskDiagnostics = currentFrameDistributedDemand_ && frame.terminalMaskDiagnostics ? 1u : 0u;
+    if (currentFrameDistributedDemand_) { params.flags |= kMeshletStreamParamSplitFrontier; }
+    if (currentFrameDistributedDemand_ && frame.terminalMaskDiagnostics) {
+        params.flags |= kMeshletStreamParamEnableTerminalMaskDiagnostics;
+    }
     currentFrameFrontierWave32_ = activeBuildPass_->supportsFrontier32();
     params.lodInstanceOffsetsOffset = lodInstanceOffsetsOffset_;
-    params.enableGpuUnloadRequests = 1u;
     params.sceneGroupCount = asset_.groupCount();
     params.maxPrimitiveGroupCount = maxPrimitiveGroupCount_;
     params.sceneNodeCount = asset_.nodeCount();
     params.traversalWorkerCount = traversalWorkerCount_;
     params.traversalWorkCapacity = traversalWorkCapacity_;
-    params.blasClusterReferenceAddressLow = static_cast<uint32_t>(blasClusterReferenceAddress_);
-    params.blasClusterReferenceAddressHigh = static_cast<uint32_t>(blasClusterReferenceAddress_ >> 32u);
     params.blasClusterReferenceCapacity = blasClusterReferenceCapacity_;
-    params.blasBuildCapacity = blasBuildCapacity_;
     params.maxBlasClustersPerBuild = maxBlasClustersPerBuild_;
-    params.blasStorageBytes = diagnosticBlasStorageBytes_ != 0u ? diagnosticBlasStorageBytes_ :
-        blasStorageBuffer_ ? static_cast<uint32_t>(blasStorageBuffer_->desc().size) : 0u;
     const uint64_t blasStorageAddress = blasStorageBuffer_ ? blasStorageBuffer_->deviceAddress() : 0u;
     params.blasStorageAddressLow = static_cast<uint32_t>(blasStorageAddress);
     params.blasStorageAddressHigh = static_cast<uint32_t>(blasStorageAddress >> 32u);
@@ -5304,41 +5299,33 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     params.rtRepresentationCacheBuffer = rtRepresentationCacheHandle_.shaderIndex();
     params.rtRepresentationCount = rtRepresentationCount_;
     params.rtRepresentationGroupCapacity = rtRepresentationGroupCapacity_;
-    params.enableBlasRepresentations = blasRepresentationsEnabled_ ? 1u : 0u;
     params.gpuSceneInstanceBufferIndexPlusOne = gpuSceneInstanceHandle_.valid() ? gpuSceneInstanceHandle_.shaderIndex() + 1u : 0u;
     const auto& renderCamera = frame.useSeparateRenderCamera ? frame.renderCamera : frame.camera;
-    params.renderEye[0] = finiteOr(renderCamera.eye.x, 0.0f);
-    params.renderEye[1] = finiteOr(renderCamera.eye.y, 0.0f);
-    params.renderEye[2] = finiteOr(renderCamera.eye.z, 0.0f);
-    params.renderEye[3] = finiteOr(frame.jitterX, 0.0f);
-    params.renderCenter[0] = finiteOr(renderCamera.center.x, 0.0f);
-    params.renderCenter[1] = finiteOr(renderCamera.center.y, 0.0f);
-    params.renderCenter[2] = finiteOr(renderCamera.center.z, 0.0f);
-    params.renderCenter[3] = finiteOr(frame.jitterY, 0.0f);
-    params.renderUpProjection[0] = finiteOr(renderCamera.up.x, 0.0f);
-    params.renderUpProjection[1] = finiteOr(renderCamera.up.y, 1.0f);
-    params.renderUpProjection[2] = finiteOr(renderCamera.up.z, 0.0f);
-    params.renderUpProjection[3] = renderCamera.orthographic ? 1.0f : 0.0f;
-    std::copy_n(params.viewport, 4, params.renderViewport);
-    params.renderViewport[3] = finiteOr(renderCamera.fovDegrees, 60.0f) * 0.017453292519943295f;
-    params.renderClipOrtho[0] = finiteOr(renderCamera.znear, 0.1f);
-    params.renderClipOrtho[1] = finiteOr(renderCamera.zfar, 1000.0f);
-    params.renderClipOrtho[2] = std::max(finiteOr(renderCamera.orthoHeight, 10.0f), 0.0001f);
-    params.renderClipOrtho[3] = 1.0f;
+    params.render.eye[0] = finiteOr(renderCamera.eye.x, 0.0f);
+    params.render.eye[1] = finiteOr(renderCamera.eye.y, 0.0f);
+    params.render.eye[2] = finiteOr(renderCamera.eye.z, 0.0f);
+    params.render.eye[3] = finiteOr(frame.jitterX, 0.0f);
+    params.render.center[0] = finiteOr(renderCamera.center.x, 0.0f);
+    params.render.center[1] = finiteOr(renderCamera.center.y, 0.0f);
+    params.render.center[2] = finiteOr(renderCamera.center.z, 0.0f);
+    params.render.center[3] = finiteOr(frame.jitterY, 0.0f);
+    params.render.upProjection[0] = finiteOr(renderCamera.up.x, 0.0f);
+    params.render.upProjection[1] = finiteOr(renderCamera.up.y, 1.0f);
+    params.render.upProjection[2] = finiteOr(renderCamera.up.z, 0.0f);
+    params.render.upProjection[3] = renderCamera.orthographic ? 1.0f : 0.0f;
+    std::copy_n(params.culling.viewport, 4, params.render.viewport);
+    params.render.viewport[3] = finiteOr(renderCamera.fovDegrees, 60.0f) * 0.017453292519943295f;
+    params.render.clipOrtho[0] = finiteOr(renderCamera.znear, 0.1f);
+    params.render.clipOrtho[1] = finiteOr(renderCamera.zfar, 1000.0f);
+    params.render.clipOrtho[2] = std::max(finiteOr(renderCamera.orthoHeight, 10.0f), 0.0001f);
+    params.render.clipOrtho[3] = 1.0f;
     const MeshletStreamGPUParams& previous = previousFrameParamsValid_
         ? previousFrameParams_
         : params;
-    std::copy_n(previous.eye, 4u, params.previousEye);
-    std::copy_n(previous.center, 4u, params.previousCenter);
-    std::copy_n(previous.upProjection, 4u, params.previousUpProjection);
-    std::copy_n(previous.viewport, 4u, params.previousViewport);
-    std::copy_n(previous.clipOrtho, 4u, params.previousClipOrtho);
+    params.previous = previous.culling;
     params.previousLodPixelError = previous.lodPixelError;
-    const bool moved = !previousFrameParamsValid_ || std::memcmp(params.eye, previous.eye, sizeof(params.eye)) != 0 ||
-        std::memcmp(params.center, previous.center, sizeof(params.center)) != 0 ||
-        std::memcmp(params.upProjection, previous.upProjection, sizeof(params.upProjection)) != 0 ||
-        std::memcmp(params.viewport, previous.viewport, sizeof(params.viewport)) != 0 ||
-        std::memcmp(params.clipOrtho, previous.clipOrtho, sizeof(params.clipOrtho)) != 0;
+    const bool moved = !previousFrameParamsValid_ ||
+        std::memcmp(&params.culling, &previous.culling, sizeof(params.culling)) != 0;
     const uint64_t now = meshletStreamTimeMicroseconds();
     const double deltaSeconds = previousPrefetchTime_ != 0 && now >= previousPrefetchTime_
         ? double(now - previousPrefetchTime_) * 1e-6 : 0;
@@ -5348,11 +5335,11 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     forecastConfig.maxTranslationDistance = sceneRadius * 0.02;
     forecastConfig.teleportDistance = sceneRadius * 0.1;
     const MeshletStreamPrefetchCamera forecastCamera{
-        .eye = {params.eye[0], params.eye[1], params.eye[2]},
-        .center = {params.center[0], params.center[1], params.center[2]},
-        .up = {params.upProjection[0], params.upProjection[1], params.upProjection[2]},
+        .eye = {params.culling.eye[0], params.culling.eye[1], params.culling.eye[2]},
+        .center = {params.culling.center[0], params.culling.center[1], params.culling.center[2]},
+        .up = {params.culling.upProjection[0], params.culling.upProjection[1], params.culling.upProjection[2]},
         .fovDegrees = finiteOr(frame.camera.fovDegrees, 60.f),
-        .orthoHeight = params.clipOrtho[2], .orthographic = frame.camera.orthographic};
+        .orthoHeight = params.culling.clipOrtho[2], .orthographic = frame.camera.orthographic};
     prefetchForecast_ = prefetchPredictor_.update(forecastCamera, deltaSeconds,
         residency_.recentDemandLatency(now), !frame.enableGpuLodSelection, forecastConfig);
     currentFramePrefetch_ = prefetchPages_ && frame.enableGpuLodSelection && residency_.availablePrefetchRequests() != 0 &&
@@ -5365,19 +5352,19 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     std::copy_n(prefetchForecast_.camera.eye.data(), 3u, params.prefetchEye);
     std::copy_n(prefetchForecast_.camera.center.data(), 3u, params.prefetchCenter);
     std::copy_n(prefetchForecast_.camera.up.data(), 3u, params.prefetchUp);
-    params.enableLodTransitionTelemetry = lodTransitionTelemetry_ && !frame.freezeRasterSnapshot ? 1u : 0u;
+    if (lodTransitionTelemetry_ && !frame.freezeRasterSnapshot) {
+        params.flags |= kMeshletStreamParamEnableLodTransitionTelemetry;
+    }
     Result<> result = updateHostBuffer(*paramsBuffer_, &params, sizeof(params));
     if (result && fallbackViewConstantsBuffer_ != nullptr) {
         ViewConstants fallbackView;
-        std::copy_n(params.renderEye, 3u, fallbackView.current.eye);
-        std::copy_n(params.renderCenter, 3u, fallbackView.current.center);
-        std::copy_n(params.renderUpProjection, 4u, fallbackView.current.upProjection);
-        std::copy_n(params.renderViewport, 4u, fallbackView.current.viewport);
-        std::copy_n(params.renderClipOrtho, 4u, fallbackView.current.clipOrtho);
-        fallbackView.jitter[0] = params.renderEye[3];
-        fallbackView.jitter[1] = params.renderCenter[3];
+        fallbackView.current = params.render;
+        fallbackView.current.eye[3] = 0.0f;
+        fallbackView.current.center[3] = 0.0f;
+        fallbackView.jitter[0] = params.render.eye[3];
+        fallbackView.jitter[1] = params.render.center[3];
         fallbackView.frame[0] = params.frameIndex;
-        fallbackView.frame[2] = (params.renderEye[3] != 0.0f || params.renderCenter[3] != 0.0f) ? 1u : 0u;
+        fallbackView.frame[2] = (params.render.eye[3] != 0.0f || params.render.center[3] != 0.0f) ? 1u : 0u;
         fallbackView.previous = fallbackView.current;
         populateViewConstantsBases(fallbackView);
         result = updateHostBuffer(*fallbackViewConstantsBuffer_, &fallbackView, sizeof(fallbackView));
@@ -6183,8 +6170,9 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.originalTopologyHash = originalTopologyHash_;
     result.primitiveMetadataHash = primitiveMetadataHash_;
     result.demandTaskCount = demandTaskCount_;
-    result.terminalOnlyMask = previousFrameParams_.splitFrontier != 0u;
-    result.terminalMaskDiagnostics = previousFrameParams_.enableTerminalMaskDiagnostics != 0u;
+    result.terminalOnlyMask = (previousFrameParams_.flags & kMeshletStreamParamSplitFrontier) != 0u;
+    result.terminalMaskDiagnostics =
+        (previousFrameParams_.flags & kMeshletStreamParamEnableTerminalMaskDiagnostics) != 0u;
     if (activeBuildPass_ && activeBuildPass_->ready()) {
         result.maskShaderHash = activeBuildPass_->frontierShaderHash(false);
         result.frontierShaderHash = activeBuildPass_->frontierShaderHash(currentFrameFrontierWave32_);

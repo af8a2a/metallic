@@ -45,12 +45,12 @@ void streamDistributedDemandMain(uint3 workgroup : SV_GroupID, uint lane : SV_Gr
     StructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem> tasks =
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetTraversalWorkItem>>(push.traversalWorkBuffer));
     uint taskCount = demand[16];
-    float3 delta = params.center.xyz - params.eye.xyz;
+    float3 delta = params.culling.center.xyz - params.culling.eye.xyz;
     float3 forward = dot(delta, delta) > 1e-12 ? normalize(delta) : float3(0.0, 0.0, -1.0);
-    float4 eye = float4(params.eye.xyz, params.clipOrtho.x);
-    float4 direction = float4(forward, params.upProjection.w);
-    float4 projection = float4(params.viewport.z, tan(params.viewport.w * 0.5), params.clipOrtho.z, params.lodPixelError);
-    uint manual = params.enableGpuLodSelection != 0u ? 0xffffffffu : params.selectedLodLevel;
+    float4 eye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+    float4 direction = float4(forward, params.culling.upProjection.w);
+    float4 projection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5), params.culling.clipOrtho.z, params.lodPixelError);
+    uint manual = streamGpuLodSelectionEnabled(params) ? 0xffffffffu : params.selectedLodLevel;
     uint processed = 0u, visitedTotal = 0u, testedTotal = 0u, maxVisited = 0u, maxTested = 0u, nonempty = 0u, slots = 0u;
     uint histogram[8];
     [unroll] for (uint bin = 0u; bin < 8u; ++bin) { histogram[bin] = 0u; }

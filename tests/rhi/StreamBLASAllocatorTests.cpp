@@ -422,8 +422,7 @@ struct IdleCacheAdmissionProbe {
         params.rtRepresentationHeaderBuffer = handles[Active].shaderIndex;
         params.rtRepresentationBuffer = handles[Representations].shaderIndex;
         params.lodTopologyBuffer = params.lodStateBuffer = handles[RTState].shaderIndex;
-        params.enableBlasRepresentations = 1;
-        params.blasClusterReferenceCapacity = params.blasStorageBytes = params.blasBuildCapacity = UINT32_MAX;
+        params.blasClusterReferenceCapacity = UINT32_MAX;
         MeshletStreamGPUPrimitive primitive{};
         primitive.lodLevelCount = 1;
         std::array<MeshletStreamGPUInstanceBLAS, 3> representations{};

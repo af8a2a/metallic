@@ -1222,17 +1222,17 @@ public:
             std::copy_n(instance.world3, 3, instance.boundsCenterRadius);
             instance.boundsCenterRadius[3] = 1000000.f; // Group bounds exercise the forecast frustum below.
             MeshletStreamGPUParams params;
-            std::copy_n(fixture.view.eye.data(), 3, params.eye);
-            for (uint32_t axis = 0; axis < 3; ++axis) { params.center[axis] = params.eye[axis] + fixture.view.forward[axis]; }
-            params.upProjection[1] = 1;
-            params.upProjection[3] = fixture.view.forward[3];
-            params.viewport[2] = fixture.view.projection[0];
-            params.viewport[0] = viewAspect;
-            params.viewport[1] = params.viewport[2] * viewAspect;
-            params.viewport[3] = 2 * std::atan(fixture.view.projection[1]);
-            params.clipOrtho[0] = fixture.view.eye[3];
-            params.clipOrtho[1] = 1000000.f;
-            params.clipOrtho[2] = fixture.view.projection[2];
+            std::copy_n(fixture.view.eye.data(), 3, params.culling.eye);
+            for (uint32_t axis = 0; axis < 3; ++axis) { params.culling.center[axis] = params.culling.eye[axis] + fixture.view.forward[axis]; }
+            params.culling.upProjection[1] = 1;
+            params.culling.upProjection[3] = fixture.view.forward[3];
+            params.culling.viewport[2] = fixture.view.projection[0];
+            params.culling.viewport[0] = viewAspect;
+            params.culling.viewport[1] = params.culling.viewport[2] * viewAspect;
+            params.culling.viewport[3] = 2 * std::atan(fixture.view.projection[1]);
+            params.culling.clipOrtho[0] = fixture.view.eye[3];
+            params.culling.clipOrtho[1] = 1000000.f;
+            params.culling.clipOrtho[2] = fixture.view.projection[2];
             params.lodPixelError = fixture.view.projection[3];
             params.lodTopologyBuffer = handles[Topology].shaderIndex;
             params.lodStateBuffer = handles[State].shaderIndex;
@@ -1242,8 +1242,9 @@ public:
             params.demandStatsBuffer = distributed || switching || telemetrySequence ? handles[Demand].shaderIndex : UINT32_MAX;
             params.demandTaskOffset = demandTaskOffset;
             params.demandInstanceOffsetsOffset = demandInstanceOffsets;
-            params.demandTaskCount = static_cast<uint32_t>(demandRoots.size());
-            params.splitFrontier = split;
+            params.flags = kMeshletStreamParamEnableGpuUnloadRequests |
+                (manual == UINT32_MAX ? kMeshletStreamParamEnableGpuLodSelection : 0u) |
+                (split ? kMeshletStreamParamSplitFrontier : 0u);
             params.scenePrimitiveCount = 1;
             params.sceneGroupCount = kGroupCount;
             params.scenePageCount = kGroupCount;
@@ -1253,12 +1254,11 @@ public:
             params.frameIndex = frame + 1;
             if (telemetrySequence && telemetryStep >= 18) { params.frameIndex = 0x04000000u + telemetryStep - 18u; }
             params.selectedLodLevel = manual;
-            params.enableGpuLodSelection = manual == UINT32_MAX;
             if (rtDemand) {
                 params.rtLodFlags = 3u; // RT demand with visible raster quality preserved.
-                if (terminalMaskRegression) {
+                if (terminalMaskRegression && rtStep < 46u) {
                     // Exercise ordinary noninstrumented coarse/fine frames too.
-                    params.enableTerminalMaskDiagnostics = rtStep < 46u ? 1u : 0u;
+                    params.flags |= kMeshletStreamParamEnableTerminalMaskDiagnostics;
                 }
                 params.rtOffscreenErrorScale = rtOffscreenScale;
                 params.rtLodHysteresis = rtHysteresis;
@@ -1275,20 +1275,17 @@ public:
                     if (rtStep == 31) { params.rtLodFrameToken = 5u; params.frameIndex = 7u; }
                 }
             }
-            params.enableLodTransitionTelemetry = telemetrySequence && telemetryStep != 16;
+            const bool telemetryEnabled = frontierLDSGroupCount != 0u
+                ? (rtStep >= 12u && rtStep != 18u)
+                : (telemetrySequence && telemetryStep != 16);
+            if (telemetryEnabled) { params.flags |= kMeshletStreamParamEnableLodTransitionTelemetry; }
             if (frontierLDSGroupCount != 0u) {
-                params.enableLodTransitionTelemetry = rtStep >= 12u && rtStep != 18u;
                 params.frameIndex = rtStep + 1u;
                 params.rtLodFrameToken = rtStep + 1u;
             }
-            std::copy_n(priorParams.eye, 4, params.previousEye);
-            std::copy_n(priorParams.center, 4, params.previousCenter);
-            std::copy_n(priorParams.upProjection, 4, params.previousUpProjection);
-            std::copy_n(priorParams.viewport, 4, params.previousViewport);
-            std::copy_n(priorParams.clipOrtho, 4, params.previousClipOrtho);
+            params.previous = priorParams.culling;
             params.previousLodPixelError = priorParams.lodPixelError;
             priorParams = params;
-            params.maxGpuPageRequests = kRequestCapacity;
             params.prefetchParams[0] = 1.125f;
             params.prefetchParams[1] = .85f;
             params.prefetchParams[2] = prefetch ? 1.f : 0.f;
@@ -1297,7 +1294,7 @@ public:
             if (switching && test % 2 != 0 && test != 1) {
                 params.prefetchParams[3] = 1.f;
                 for (uint32_t axis = 0; axis < 3; ++axis) {
-                    params.prefetchEye[axis] = params.eye[axis] + fixture.view.forward[axis] * (forecastExclusive ? 3.f : 2.f);
+                    params.prefetchEye[axis] = params.culling.eye[axis] + fixture.view.forward[axis] * (forecastExclusive ? 3.f : 2.f);
                 }
                 const float yaw = forecastExclusive ? 0.f : .15f;
                 const float x = fixture.view.forward[0], z = fixture.view.forward[2];
@@ -1492,7 +1489,7 @@ public:
                     const bool ownBlocked = expectedWanted[group] != 0u && fixture.drawable[group] == 0u;
                     const bool dependencyBlocked = expectedWanted[group] != 0u && fixture.drawable[group] != 0u && parentBlocked;
                     blocked[group] = ownBlocked || dependencyBlocked;
-                    if (params.enableLodTransitionTelemetry != 0u && manual == UINT32_MAX &&
+                    if ((params.flags & kMeshletStreamParamEnableLodTransitionTelemetry) != 0u && manual == UINT32_MAX &&
                             (fixture.groups[group].flags & kMeshletLODTerminalGroup) == 0u) {
                         ownBlockedCount += ownBlocked;
                         dependencyBlockedCount += dependencyBlocked;
@@ -1515,7 +1512,7 @@ public:
                     } else if (expected.activeGroups[group] != 0u) { onlyTerminals = false; }
                 }
                 const bool eligible = ready && onlyTerminals;
-                const bool diagnostic = params.enableTerminalMaskDiagnostics != 0u;
+                const bool diagnostic = (params.flags & kMeshletStreamParamEnableTerminalMaskDiagnostics) != 0u;
                 if (demandStats[29] != uint32_t(diagnostic && ready) || demandStats[30] != uint32_t(diagnostic && eligible) ||
                         demandStats[31] != (diagnostic && eligible ? terminalClusters : 0u)) {
                     readback->unmap();

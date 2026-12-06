@@ -148,16 +148,15 @@ struct ImportanceFixture {
         params.sceneInstanceCount = kInstanceCount; params.scenePrimitiveCount = kPrimitiveCount;
         params.sceneLodLevelCount = kLevelCount;
         params.rtRepresentationCount = kOwnerCount;
-        params.enableBlasRepresentations = 1;
         params.rtRepresentationStateBuffer = handles[State].shaderIndex;
         params.rtRepresentationCacheBuffer = handles[Cache].shaderIndex;
         params.rtRepresentationHeaderBuffer = handles[Active].shaderIndex;
         params.rtRepresentationMetadataBuffer = handles[Metadata].shaderIndex;
         params.lodTopologyBuffer = params.lodStateBuffer = handles[State].shaderIndex;
-        params.center[2] = -1.f; params.upProjection[1] = 1.f;
-        params.viewport[0] = 1.f; params.viewport[1] = params.viewport[2] = 512.f;
-        params.viewport[3] = 1.57079632679f;
-        params.clipOrtho[0] = .1f; params.clipOrtho[1] = 1000.f; params.clipOrtho[2] = 10.f;
+        params.culling.center[2] = -1.f; params.culling.upProjection[1] = 1.f;
+        params.culling.viewport[0] = 1.f; params.culling.viewport[1] = params.culling.viewport[2] = 512.f;
+        params.culling.viewport[3] = 1.57079632679f;
+        params.culling.clipOrtho[0] = .1f; params.culling.clipOrtho[1] = 1000.f; params.culling.clipOrtho[2] = 10.f;
         params.rtLodFlags = 3;
         push.paramsBuffer = handles[Params].shaderIndex;
         push.instanceBuffer = handles[Instances].shaderIndex;
@@ -208,7 +207,7 @@ struct ImportanceFixture {
     ImportanceOwners frame(const ImportanceInput& input)
     {
         params.frameIndex = ++frameNumber;
-        params.upProjection[3] = input.orthographic ? 1.f : 0.f;
+        params.culling.upProjection[3] = input.orthographic ? 1.f : 0.f;
         write(Params, params); write(Instances, input.instances);
         dispatch(20);
         auto state = readState();

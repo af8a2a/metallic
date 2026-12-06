@@ -118,9 +118,9 @@ public:
             group.clusterCount = 1; group.clusterSelectionMask = test.fault == 5 ? 0 : 1; group.gpuSceneInstanceIndex = 0;
             group.world0[0] = test.reflected ? -1.f : 1.f; group.world1[1] = group.world2[2] = group.world3[3] = 1;
             MeshletStreamGPUParams params;
-            params.center[2]=1; params.upProjection[1]=1; params.upProjection[3]=1;
-            params.viewport[0]=1; params.viewport[1]=params.viewport[2]=extent; params.viewport[3]=1.5707963f;
-            params.clipOrtho[0]=.01f; params.clipOrtho[1]=10; params.clipOrtho[2]=2; params.clipOrtho[3]=1.f;
+            params.culling.center[2]=1; params.culling.upProjection[1]=1; params.culling.upProjection[3]=1;
+            params.culling.viewport[0]=1; params.culling.viewport[1]=params.culling.viewport[2]=extent; params.culling.viewport[3]=1.5707963f;
+            params.culling.clipOrtho[0]=.01f; params.culling.clipOrtho[1]=10; params.culling.clipOrtho[2]=2; params.culling.clipOrtho[3]=1.f;
             params.pageBufferBytes=pageBytes; params.drawTaskCount=2; params.scenePageCount=1;
             StreamPageTableEntry table;
             table.deviceOffsetAndState=packStreamPageTableEntry(0,test.fault == 4 ? MeshletStreamPageResidencyState::Unloaded : MeshletStreamPageResidencyState::Resident);
@@ -128,11 +128,7 @@ public:
                 .gpuSceneInstanceBuffer=handles[Instances].shaderIndex,
                 .viewConstantsBuffer=handles[View].shaderIndex};
             ViewConstants view{};
-            std::memcpy(view.current.eye, params.eye, 16);
-            std::memcpy(view.current.center, params.center, 16);
-            std::memcpy(view.current.upProjection, params.upProjection, 16);
-            std::memcpy(view.current.viewport, params.viewport, 16);
-            std::memcpy(view.current.clipOrtho, params.clipOrtho, 16);
+            view.current = params.culling;
             view.previous = view.current;
             populateViewConstantsBases(view);
             GPUSceneGPUInstanceRecord instance;

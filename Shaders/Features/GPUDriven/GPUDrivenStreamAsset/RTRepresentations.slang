@@ -123,15 +123,15 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
         if (primitive.lodLevelCount == 0u) { return; }
         StructuredBuffer<float4> metadata = resolveUniform(
             ResourceHandle<StructuredBuffer<float4>>(params.rtRepresentationMetadataBuffer));
-        float3 forward = safeNormalize(params.center.xyz - params.eye.xyz, float3(0, 0, -1));
-        float4 eye = float4(params.eye.xyz, params.clipOrtho.x);
-        float4 direction = float4(forward, params.upProjection.w);
-        float4 projection = float4(params.viewport.z, tan(params.viewport.w * 0.5),
-            params.clipOrtho.z, params.lodPixelError);
+        float3 forward = safeNormalize(params.culling.center.xyz - params.culling.eye.xyz, float3(0, 0, -1));
+        float4 eye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+        float4 direction = float4(forward, params.culling.upProjection.w);
+        float4 projection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5),
+            params.culling.clipOrtho.z, params.lodPixelError);
         float threshold = params.lodPixelError * (streamRayLodEnabled(params)
             ? 1.0 - clamp(params.rtLodHysteresis, 0.0, 0.9) : 1.0);
         uint minimum = 0u;
-        if (params.enableGpuLodSelection == 0u && params.selectedLodLevel != kNoDebugLODOverride) {
+        if (!streamGpuLodSelectionEnabled(params) && params.selectedLodLevel != kNoDebugLODOverride) {
             minimum = min(params.selectedLodLevel, primitive.lodLevelCount - 1u);
         } else {
             // An enclosing sphere and maximum error bound every group's metric
@@ -142,7 +142,7 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
                 float4 sphere = metadata[metadataIndex];
                 float3 extent = abs(sphere.xyz) + sphere.www;
                 float3 magnitude = abs(instance.world0.xyz) * extent.x + abs(instance.world1.xyz) * extent.y +
-                    abs(instance.world2.xyz) * extent.z + abs(instance.world3.xyz) + abs(params.eye.xyz);
+                    abs(instance.world2.xyz) * extent.z + abs(instance.world3.xyz) + abs(params.culling.eye.xyz);
                 float padding = dot(magnitude, float3(1, 1, 1)) * (32.0 * 1.1920928955078125e-7);
                 float upper = streamLodMetric(sphere, metadata[metadataIndex + 1u].x,
                     instance, eye, direction, projection, params, true, padding);

@@ -81,10 +81,10 @@ uint streamLodHistoryBase(uint base, uint groupCount, GPUDrivenStreamAssetParams
 bool beginStreamLodTelemetry(RWStructuredBuffer<uint> state, uint base, uint groupCount,
     bool visible, GPUDrivenStreamAssetParams params)
 {
-    if (params.enableLodTransitionTelemetry == 0u) { return false; }
+    if (!streamLodTransitionTelemetryEnabled(params)) { return false; }
     uint address = streamLodHistoryBase(base, groupCount, params) + groupCount * 2u;
     uint previous = state[address];
-    bool eligible = visible && params.enableGpuLodSelection != 0u &&
+    bool eligible = visible && streamGpuLodSelectionEnabled(params) &&
         (params.frameIndex & kLODTelemetryFrameMask) != 0u && params.frameIndex != 0xffffffffu;
     bool continuous = eligible && previous == params.frameIndex;
     state[address] = eligible ? params.frameIndex + 1u : 0u;
@@ -96,12 +96,12 @@ void observeStreamLodGroup(RWStructuredBuffer<uint> state, StructuredBuffer<uint
     uint base, uint localGroup, bool demanded, bool drawable, bool active,
     bool continuous, GPUDrivenStreamAssetParams params)
 {
-    if (params.enableLodTransitionTelemetry == 0u) { return; }
+    if (!streamLodTransitionTelemetryEnabled(params)) { return; }
     uint history = streamLodHistoryBase(base, primitive.groupCount, params);
     uint address = history + localGroup * 2u;
     uint previous = state[address];
     uint tag = params.frameIndex & kLODTelemetryFrameMask;
-    bool eligible = params.enableGpuLodSelection != 0u && tag != 0u && params.frameIndex != 0xffffffffu;
+    bool eligible = streamGpuLodSelectionEnabled(params) && tag != 0u && params.frameIndex != 0xffffffffu;
     bool previousObserved = eligible && (previous >> 6u) == tag - 1u &&
         (previous & kLODObservationEligible) != 0u;
     bool previousDemand = previousObserved && (previous & kLODObservedDemand) != 0u;
@@ -121,21 +121,17 @@ void observeStreamLodGroup(RWStructuredBuffer<uint> state, StructuredBuffer<uint
         // demand BVH may have pruned an offscreen group. Re-evaluate the actual
         // preceding camera and threshold and require its refinement to be visible.
         GPUDrivenStreamAssetParams previousParams = params;
-        previousParams.eye = params.previousEye;
-        previousParams.center = params.previousCenter;
-        previousParams.upProjection = params.previousUpProjection;
-        previousParams.viewport = params.previousViewport;
-        previousParams.clipOrtho = params.previousClipOrtho;
+        previousParams.culling = params.previous;
         previousParams.lodPixelError = params.previousLodPixelError;
-        float3 previousForward = safeNormalize(previousParams.center.xyz - previousParams.eye.xyz, float3(0, 0, -1));
+        float3 previousForward = safeNormalize(previousParams.culling.center.xyz - previousParams.culling.eye.xyz, float3(0, 0, -1));
         bool previouslyFine = meshletLodGroupNeedsFine(
             float4(group.boundsCenterX, group.boundsCenterY, group.boundsCenterZ, group.boundsRadius),
             group.maxQuadricError, group.lodLevel, group.flags,
             instance.world0, instance.world1, instance.world2, instance.world3,
-            float4(previousParams.eye.xyz, previousParams.clipOrtho.x),
-            float4(previousForward, previousParams.upProjection.w),
-            float4(previousParams.viewport.z, tan(previousParams.viewport.w * 0.5),
-                previousParams.clipOrtho.z, previousParams.lodPixelError), 0xffffffffu);
+            float4(previousParams.culling.eye.xyz, previousParams.culling.clipOrtho.x),
+            float4(previousForward, previousParams.culling.upProjection.w),
+            float4(previousParams.culling.viewport.z, tan(previousParams.culling.viewport.w * 0.5),
+                previousParams.culling.clipOrtho.z, previousParams.lodPixelError), 0xffffffffu);
         float3 low = float3(group.demandMinX, group.demandMinY, group.demandMinZ);
         float3 high = float3(group.demandMaxX, group.demandMaxY, group.demandMaxZ);
         // Visibility's conservative invalid-bounds fallback is suitable for
@@ -159,7 +155,7 @@ void observeStreamLodGroup(RWStructuredBuffer<uint> state, StructuredBuffer<uint
 void selectStreamLodTelemetry(RWStructuredBuffer<uint> state, uint base, uint groupCount,
     uint localGroup, uint mask, bool terminal, bool fallback, GPUDrivenStreamAssetParams params)
 {
-    if (params.enableLodTransitionTelemetry == 0u || terminal || fallback || mask == 0u) { return; }
+    if (!streamLodTransitionTelemetryEnabled(params) || terminal || fallback || mask == 0u) { return; }
     uint address = streamLodHistoryBase(base, groupCount, params) + localGroup * 2u;
     uint observation = state[address];
     state[address] = observation | kLODObservedSelected;
@@ -198,13 +194,13 @@ void buildStreamLodBvhFrontier(uint instanceIndex,
     state[sparse + 3u] = 0u;
     if (instance.visible == 0u) { return; }
 
-    float3 delta = params.center.xyz - params.eye.xyz;
+    float3 delta = params.culling.center.xyz - params.culling.eye.xyz;
     float3 forward = dot(delta, delta) > 1e-12 ? normalize(delta) : float3(0.0, 0.0, -1.0);
-    float4 lodEye = float4(params.eye.xyz, params.clipOrtho.x);
-    float4 lodForward = float4(forward, params.upProjection.w);
-    float4 lodProjection = float4(params.viewport.z, tan(params.viewport.w * 0.5),
-        params.clipOrtho.z, params.lodPixelError);
-    uint manualLevel = params.enableGpuLodSelection != 0u ? 0xffffffffu : params.selectedLodLevel;
+    float4 lodEye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+    float4 lodForward = float4(forward, params.culling.upProjection.w);
+    float4 lodProjection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5),
+        params.culling.clipOrtho.z, params.lodPixelError);
+    uint manualLevel = streamGpuLodSelectionEnabled(params) ? 0xffffffffu : params.selectedLodLevel;
     uint activeCount = 0u, rootCount = 0u, visitedNodes = 0u, testedGroups = 0u;
     bool rootsReady = true;
     uint nodeIndex = 0u;
@@ -307,7 +303,7 @@ void buildStreamLodFrontier(
     // Frustum rejection is current-frame and independent of HZB history. Keep
     // the ordinary state clearing below, so a returning instance cannot reuse
     // stale parent reachability. Manual cut/debug and RT traversal stay intact.
-    if (params.enableGpuLodSelection != 0u && !streamRayLodEnabled(params) && push.rasterBindingsBuffer != 0xffffffffu) {
+    if (streamGpuLodSelectionEnabled(params) && !streamRayLodEnabled(params) && push.rasterBindingsBuffer != 0xffffffffu) {
         StructuredBuffer<GPUDrivenStreamAssetRasterBindings> bindings =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
         if ((bindings[0].cullingFlags & 1u) != 0u &&
@@ -330,13 +326,13 @@ void buildStreamLodFrontier(
     uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
     bool rootsReady = true;
     uint rootCount = 0u;
-    float3 delta = params.center.xyz - params.eye.xyz;
+    float3 delta = params.culling.center.xyz - params.culling.eye.xyz;
     float3 forward = dot(delta, delta) > 1e-12 ? normalize(delta) : float3(0.0, 0.0, -1.0);
-    float4 lodEye = float4(params.eye.xyz, params.clipOrtho.x);
-    float4 lodForward = float4(forward, params.upProjection.w);
-    float4 lodProjection = float4(params.viewport.z, tan(params.viewport.w * 0.5),
-        params.clipOrtho.z, params.lodPixelError);
-    uint manualLevel = params.enableGpuLodSelection != 0u ? 0xffffffffu : params.selectedLodLevel;
+    float4 lodEye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+    float4 lodForward = float4(forward, params.culling.upProjection.w);
+    float4 lodProjection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5),
+        params.culling.clipOrtho.z, params.lodPixelError);
+    uint manualLevel = streamGpuLodSelectionEnabled(params) ? 0xffffffffu : params.selectedLodLevel;
     // Asset validation guarantees refined < owner. The reverse order therefore
     // evaluates every parent before its descendants, without a work queue cap.
     for (uint remaining = primitive.groupCount; remaining != 0u; --remaining) {

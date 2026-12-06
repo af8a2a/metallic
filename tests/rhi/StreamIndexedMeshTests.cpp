@@ -154,14 +154,13 @@ public:
                 instances[i].identity[3] = doubleSided ? 2 : 0;
             }
             MeshletStreamGPUParams params;
-            params.center[2] = 1; params.upProjection[1] = 1; params.upProjection[3] = ortho ? 1.f : 0.f;
-            params.viewport[0] = float(width) / height; params.viewport[1] = width; params.viewport[2] = height; params.viewport[3] = 1.57079632679f;
-            params.clipOrtho[0] = .1f; params.clipOrtho[1] = 10; params.clipOrtho[2] = 2.4f; params.clipOrtho[3] = 1.f;
+            params.culling.center[2] = 1; params.culling.upProjection[1] = 1; params.culling.upProjection[3] = ortho ? 1.f : 0.f;
+            params.culling.viewport[0] = float(width) / height; params.culling.viewport[1] = width; params.culling.viewport[2] = height; params.culling.viewport[3] = 1.57079632679f;
+            params.culling.clipOrtho[0] = .1f; params.culling.clipOrtho[1] = 10; params.culling.clipOrtho[2] = 2.4f; params.culling.clipOrtho[3] = 1.f;
             params.pageBufferBytes = pageBytes; params.drawTaskCount = capacity * 2; params.scenePageCount = 1;
             if (test == 7) {
-                std::memcpy(params.renderCenter, params.center, 16); std::memcpy(params.renderUpProjection, params.upProjection, 16);
-                std::memcpy(params.renderViewport, params.viewport, 16); std::memcpy(params.renderClipOrtho, params.clipOrtho, 16);
-                params.renderEye[0] = .1f; params.renderEye[3] = .35f; params.renderCenter[3] = -.2f;
+                params.render = params.culling;
+                params.render.eye[0] = .1f; params.render.eye[3] = .35f; params.render.center[3] = -.2f;
             }
             const StreamPageTableEntry entry{.deviceOffsetAndState = packStreamPageTableEntry(0, MeshletStreamPageResidencyState::Resident)};
             MeshletStreamGPURasterBindings bindings{.visibleClusterBuffer = handles[Records].shaderIndex,
@@ -170,14 +169,12 @@ public:
                 .viewConstantsBuffer = handles[View].shaderIndex};
             ViewConstants view{};
             const bool useRender = test == 7;
-            std::memcpy(view.current.eye, useRender ? params.renderEye : params.eye, 12);
-            std::memcpy(view.current.center, useRender ? params.renderCenter : params.center, 12);
-            std::memcpy(view.current.upProjection, useRender ? params.renderUpProjection : params.upProjection, 16);
-            std::memcpy(view.current.viewport, useRender ? params.renderViewport : params.viewport, 16);
-            std::memcpy(view.current.clipOrtho, useRender ? params.renderClipOrtho : params.clipOrtho, 16);
+            view.current = useRender ? params.render : params.culling;
+            view.current.eye[3] = 0.f;
+            view.current.center[3] = 0.f;
             if (useRender) {
-                view.jitter[0] = params.renderEye[3];
-                view.jitter[1] = params.renderCenter[3];
+                view.jitter[0] = params.render.eye[3];
+                view.jitter[1] = params.render.center[3];
                 view.frame[2] = 1u;
             }
             view.previous = view.current;

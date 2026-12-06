@@ -369,20 +369,27 @@ public uint streamPageState(GPUDrivenStreamAssetPageTableEntry entry)
     return entry.deviceOffsetAndState & kStreamPageStateMask;
 }
 
+public static const uint kStreamParamEnableGpuLodSelection = 1u << 0u;
+public static const uint kStreamParamEnableGpuUnloadRequests = 1u << 1u;
+public static const uint kStreamParamEnableLodTransitionTelemetry = 1u << 2u;
+public static const uint kStreamParamEnableTerminalMaskDiagnostics = 1u << 3u;
+public static const uint kStreamParamSplitFrontier = 1u << 4u;
+
 public struct GPUDrivenStreamAssetParams
 {
-    public float4 eye;
-    public float4 center;
-    public float4 upProjection;
-    public float4 viewport;
-    public float4 clipOrtho;
+    public ViewCameraConstants culling;
     public float4 clearColor;
     public uint debugColorMode;
     public uint pageBufferBytes;
-    public uint drawTaskCount;
+    public uint flags;
     public uint frameIndex;
-    public uint maxGpuPageRequests;
-    public uint maxGpuPageUnloadRequests;
+    public ViewCameraConstants previous;
+    public ViewCameraConstants render;
+    public float4 prefetchParams;
+    public float4 prefetchEye;
+    public float4 prefetchCenter;
+    public float4 prefetchUp;
+    public uint drawTaskCount;
     public uint activeGroupCount;
     public uint maxActiveGroupClusters;
     public uint sceneInstanceCount;
@@ -390,50 +397,26 @@ public struct GPUDrivenStreamAssetParams
     public uint sceneLodLevelCount;
     public uint scenePageCount;
     public uint selectedLodLevel;
-    public uint enableGpuLodSelection;
-    public uint enableGpuUnloadRequests;
     public uint sceneGroupCount;
     public uint maxPrimitiveGroupCount;
     public uint sceneNodeCount;
     public uint traversalWorkerCount;
     public uint traversalWorkCapacity;
-    public uint blasClusterReferenceAddressLow;
-    public uint blasClusterReferenceAddressHigh;
     public uint blasClusterReferenceCapacity;
-    public uint blasBuildCapacity;
-    public float4 previousEye;
-    public float4 previousCenter;
-    public float4 previousUpProjection;
-    public float4 previousViewport;
-    public float4 previousClipOrtho;
     public float lodPixelError; // Display-pixel budget converted to internal render pixels by the CPU.
     public uint lodTopologyBuffer;
     public uint lodStateBuffer;
     public uint lodInstanceOffsetsOffset;
-    public float4 renderEye;
-    public float4 renderCenter;
-    public float4 renderUpProjection;
-    public float4 renderViewport;
-    public float4 renderClipOrtho;
-    public float4 prefetchParams;
-    public float4 prefetchEye;
-    public float4 prefetchCenter;
-    public float4 prefetchUp;
     public uint demandBuffer;
     public uint demandTaskOffset;
-    public uint demandTaskCount;
-    public uint splitFrontier;
     public uint demandInstanceOffsetsOffset;
     public uint demandStatsBuffer;
     public uint maxBlasClustersPerBuild;
-    public uint blasStorageBytes;
     public uint blasStorageAddressLow;
     public uint blasStorageAddressHigh;
     public uint gpuSceneInstanceBufferIndexPlusOne;
-    public uint enableLodTransitionTelemetry;
     public float previousLodPixelError;
     public uint rayClasPageTableBuffer;
-    public uint enableTerminalMaskDiagnostics;
     public float rtOffscreenErrorScale;
     public float rtLodHysteresis;
     public uint rtLodFlags;
@@ -446,9 +429,33 @@ public struct GPUDrivenStreamAssetParams
     public uint rtRepresentationMetadataBuffer;
     public uint rtRepresentationCount;
     public uint rtRepresentationGroupCapacity;
-    public uint enableBlasRepresentations;
     public uint rtRepresentationCacheBuffer;
 };
+
+public bool streamGpuLodSelectionEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamEnableGpuLodSelection) != 0u;
+}
+
+public bool streamGpuUnloadRequestsEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamEnableGpuUnloadRequests) != 0u;
+}
+
+public bool streamLodTransitionTelemetryEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamEnableLodTransitionTelemetry) != 0u;
+}
+
+public bool streamTerminalMaskDiagnosticsEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamEnableTerminalMaskDiagnostics) != 0u;
+}
+
+public bool streamSplitFrontierEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamSplitFrontier) != 0u;
+}
 
 public struct GPUDrivenStreamAssetVertexOutput
 {

@@ -682,10 +682,11 @@ public:
                     return RHITestResult::fail("Cannot read published stream parameters");
                 }
                 if (std::abs(params.lodPixelError - test.expected) > 1e-6f ||
-                    params.viewport[1] != float(std::max(frame.width, 1u)) ||
-                    params.viewport[2] != float(std::max(frame.height, 1u)) ||
-                    params.renderViewport[1] != params.viewport[1] || params.renderViewport[2] != params.viewport[2] ||
-                    params.upProjection[3] != (orthographic ? 1.f : 0.f)) {
+                    params.culling.viewport[1] != float(std::max(frame.width, 1u)) ||
+                    params.culling.viewport[2] != float(std::max(frame.height, 1u)) ||
+                    params.render.viewport[1] != params.culling.viewport[1] ||
+                    params.render.viewport[2] != params.culling.viewport[2] ||
+                    params.culling.upProjection[3] != (orthographic ? 1.f : 0.f)) {
                     return RHITestResult::fail("Published LOD threshold or raster viewport used the wrong pixel space");
                 }
             }

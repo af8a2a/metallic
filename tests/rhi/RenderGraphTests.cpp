@@ -4690,18 +4690,16 @@ public:
             node.boundsCenterRadius[3] = 1.0f;
         }
         render::MeshletStreamGPUParams params;
-        params.viewport[2] = 96.0f;
-        params.viewport[3] = 1.0471975512f;
+        params.culling.viewport[2] = 96.0f;
+        params.culling.viewport[3] = 1.0471975512f;
         params.frameIndex = kFrameIndex;
-        params.maxGpuPageRequests = kMaxLoadRequests;
-        params.maxGpuPageUnloadRequests = kMaxUnloadRequests;
         params.sceneInstanceCount = static_cast<uint32_t>(instances.size());
         params.scenePrimitiveCount = static_cast<uint32_t>(primitives.size());
         params.sceneLodLevelCount = static_cast<uint32_t>(lodLevels.size());
         params.scenePageCount = kScenePageCount;
         params.selectedLodLevel = render::kMeshletStreamNoDebugLODOverride;
-        params.enableGpuLodSelection = 1;
-        params.enableGpuUnloadRequests = 1;
+        params.flags = render::kMeshletStreamParamEnableGpuLodSelection |
+            render::kMeshletStreamParamEnableGpuUnloadRequests;
         params.sceneGroupCount = static_cast<uint32_t>(groups.size());
         params.maxPrimitiveGroupCount = 3;
         params.sceneNodeCount = static_cast<uint32_t>(nodes.size());

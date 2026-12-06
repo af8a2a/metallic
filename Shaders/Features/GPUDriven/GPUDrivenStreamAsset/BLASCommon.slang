@@ -192,22 +192,22 @@ void streamAccumulateRTOwnerImportance(RWStructuredBuffer<uint> state, uint owne
     float error = metadata[metadataIndex + 1u].x;
     float3 extent = abs(sphere.xyz) + sphere.www;
     float3 magnitude = abs(instance.world0.xyz) * extent.x + abs(instance.world1.xyz) * extent.y +
-        abs(instance.world2.xyz) * extent.z + abs(instance.world3.xyz) + abs(params.eye.xyz);
+        abs(instance.world2.xyz) * extent.z + abs(instance.world3.xyz) + abs(params.culling.eye.xyz);
     float padding = dot(magnitude, float3(1, 1, 1)) * (32.0 * 1.1920928955078125e-7);
     float scale = conservativeTransformScale(instance.world0.xyz, instance.world1.xyz, instance.world2.xyz);
     float3 center = instance.world0.xyz * sphere.x + instance.world1.xyz * sphere.y +
         instance.world2.xyz * sphere.z + instance.world3.xyz;
     float radius = sphere.w * scale + padding;
     bool finiteBounds = all(isfinite(center)) && isfinite(radius);
-    ViewCameraConstants camera = currentStreamCamera(params);
-    float guard = 1.0 + 2.0 / max(min(params.viewport.y, params.viewport.z), 1.0);
-    camera.viewport.w = 2.0 * atan(tan(params.viewport.w * 0.5) * guard);
+    ViewCameraConstants camera = params.culling;
+    float guard = 1.0 + 2.0 / max(min(params.culling.viewport.y, params.culling.viewport.z), 1.0);
+    camera.viewport.w = 2.0 * atan(tan(params.culling.viewport.w * 0.5) * guard);
     camera.clipOrtho.z *= guard;
     bool frustumVisible = !finiteBounds || streamSphereInsideFrustum(center, radius, camera);
-    float3 forward = safeNormalize(params.center.xyz - params.eye.xyz, float3(0, 0, -1));
-    float4 eye = float4(params.eye.xyz, params.clipOrtho.x);
-    float4 direction = float4(forward, params.upProjection.w);
-    float4 projection = float4(params.viewport.z, tan(params.viewport.w * 0.5), params.clipOrtho.z, 0.0);
+    float3 forward = safeNormalize(params.culling.center.xyz - params.culling.eye.xyz, float3(0, 0, -1));
+    float4 eye = float4(params.culling.eye.xyz, params.culling.clipOrtho.x);
+    float4 direction = float4(forward, params.culling.upProjection.w);
+    float4 projection = float4(params.culling.viewport.z, tan(params.culling.viewport.w * 0.5), params.culling.clipOrtho.z, 0.0);
     float maxFinite = asfloat(0x7f7fffffu);
     float projected = meshletLodRayProjectedError(sphere, error, instance.world0, instance.world1,
         instance.world2, instance.world3, eye, direction, projection, padding);
@@ -218,15 +218,15 @@ void streamAccumulateRTOwnerImportance(RWStructuredBuffer<uint> state, uint owne
         raster = isfinite(raster) ? (raster > 0.0 ? raster : 0.0) : maxFinite;
         projected = max(projected, raster);
     }
-    float distance = length(center - params.eye.xyz) - radius;
+    float distance = length(center - params.culling.eye.xyz) - radius;
     distance = finiteBounds && isfinite(distance) && distance > 0.0 ? distance : 0.0;
     float coverage = 0.0;
     if (frustumVisible) {
         float4 rect;
-        float2 size = params.viewport.yz;
-        bool bounded = conservativeSphereScreenRect(streamWorldToView(center, currentStreamCamera(params)),
-            radius, size, params.viewport.x, params.viewport.w,
-            params.upProjection.w != 0.0 ? params.clipOrtho.z : 0.0, params.clipOrtho.x, rect);
+        float2 size = params.culling.viewport.yz;
+        bool bounded = conservativeSphereScreenRect(streamWorldToView(center, params.culling),
+            radius, size, params.culling.viewport.x, params.culling.viewport.w,
+            params.culling.upProjection.w != 0.0 ? params.culling.clipOrtho.z : 0.0, params.culling.clipOrtho.x, rect);
         coverage = bounded ? saturate(((rect.z - rect.x + 1.0) * (rect.w - rect.y + 1.0)) /
             (size.x * size.y)) : 1.0;
     }

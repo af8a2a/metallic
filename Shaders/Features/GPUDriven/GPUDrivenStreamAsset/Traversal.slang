@@ -203,7 +203,7 @@ void gpuDrivenStreamAssetTraversalMain(uint3 dispatchThreadID : SV_DispatchThrea
     }
     if (push.traversalPhase == kTraversalPhaseUnload) {
         uint residentPageIndex = threadIndex;
-        if (residentPageIndex >= push.activeBuildPhase || params.enableGpuUnloadRequests == 0u) {
+        if (residentPageIndex >= push.activeBuildPhase || !streamGpuUnloadRequestsEnabled(params)) {
             return;
         }
         StructuredBuffer<uint> residentPageHandle =

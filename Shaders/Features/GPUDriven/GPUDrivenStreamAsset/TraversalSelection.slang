@@ -22,7 +22,7 @@ uint buildGroupClusterSelectionMask(
     }
 
     uint clusterCount = min(group.clusterCount, 32u);
-    if (params.enableGpuLodSelection == 0u && params.selectedLodLevel != kNoDebugLODOverride) {
+    if (!streamGpuLodSelectionEnabled(params) && params.selectedLodLevel != kNoDebugLODOverride) {
         return clusterCount == 32u ? 0xffffffffu : ((1u << clusterCount) - 1u);
     }
 
