@@ -1,0 +1,800 @@
+{
+    "defaults": {
+        "featurePolicies": {
+            "metalness": "Auto",
+            "transmission": "Auto"
+        },
+        "features": {
+            "alphaMode": "opaque",
+            "doubleSided": false,
+            "unlit": false
+        },
+        "parameters": {
+            "alphaCutoff": 0.5,
+            "attenuationColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "attenuationDistance": 0.0,
+            "baseColor": [
+                1,
+                1,
+                1
+            ],
+            "diffuseTransmission": 0.0,
+            "diffuseTransmissionColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "displacementCenter": 0.5,
+            "displacementMagnitude": 0.0,
+            "emission": [
+                0.0,
+                0.0,
+                0.0
+            ],
+            "ior": 1.5,
+            "metalness": 1.0,
+            "normalScale": 1.0,
+            "occlusionStrength": 1.0,
+            "opacity": 1.0,
+            "roughness": 1.0,
+            "specularColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "specularWeight": 1.0,
+            "thickness": 0.0,
+            "transmission": 0.0
+        },
+        "resources": {
+            "baseColorTexture": null,
+            "customTexture0": null,
+            "customTexture1": null,
+            "customTexture2": null,
+            "customTexture3": null,
+            "customTexture4": null,
+            "customTexture5": null,
+            "customTexture6": null,
+            "customTexture7": null,
+            "diffuseTransmissionColorTexture": null,
+            "diffuseTransmissionTexture": null,
+            "displacementTexture": null,
+            "emissiveTexture": null,
+            "metallicRoughnessTexture": null,
+            "normalTexture": null,
+            "occlusionTexture": null,
+            "specularColorTexture": null,
+            "specularTexture": null,
+            "thicknessTexture": null,
+            "transmissionTexture": null
+        },
+        "valueParameterMetadata": [
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Warp Indigo Color",
+                "slot": 0,
+                "type": "color"
+            },
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Weft Ecru Color",
+                "slot": 1,
+                "type": "color"
+            },
+            {
+                "max": 1.0,
+                "min": 0.4,
+                "name": "Fabric Roughness",
+                "slot": 2,
+                "type": "scalar"
+            },
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Cotton Fuzz",
+                "slot": 3,
+                "type": "scalar"
+            },
+            {
+                "max": 720.0,
+                "min": 64.0,
+                "name": "Twill Scale",
+                "slot": 4,
+                "type": "scalar"
+            }
+        ],
+        "valueParameters": {
+            "0": [
+                0.047,
+                0.0946,
+                0.233,
+                1.0
+            ],
+            "1": [
+                0.5382,
+                0.5071,
+                0.448,
+                1.0
+            ],
+            "2": [
+                0.8,
+                0.8,
+                0.8,
+                0.8
+            ],
+            "3": [
+                0.48,
+                0.48,
+                0.48,
+                0.48
+            ],
+            "4": [
+                460.0,
+                460.0,
+                460.0,
+                460.0
+            ]
+        }
+    },
+    "definitionVersion": 1,
+    "implementation": "Slab.Surface",
+    "materialGraph": {
+        "nodes": [
+            {
+                "default": [
+                    0.047,
+                    0.0946,
+                    0.233,
+                    1.0
+                ],
+                "id": 1,
+                "inputs": {},
+                "kind": "Parameter",
+                "name": "Warp Indigo Color",
+                "paramType": "color",
+                "position": [
+                    20,
+                    0
+                ],
+                "slot": 0
+            },
+            {
+                "default": [
+                    0.5382,
+                    0.5071,
+                    0.448,
+                    1.0
+                ],
+                "id": 2,
+                "inputs": {},
+                "kind": "Parameter",
+                "name": "Weft Ecru Color",
+                "paramType": "color",
+                "position": [
+                    20,
+                    100
+                ],
+                "slot": 1
+            },
+            {
+                "default": [
+                    0.8,
+                    0.8,
+                    0.8,
+                    0.8
+                ],
+                "id": 3,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 1.0,
+                "min": 0.4,
+                "name": "Fabric Roughness",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    200
+                ],
+                "slot": 2
+            },
+            {
+                "default": [
+                    0.48,
+                    0.48,
+                    0.48,
+                    0.48
+                ],
+                "id": 4,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Cotton Fuzz",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    300
+                ],
+                "slot": 3
+            },
+            {
+                "default": [
+                    460.0,
+                    460.0,
+                    460.0,
+                    460.0
+                ],
+                "id": 5,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 720.0,
+                "min": 64.0,
+                "name": "Twill Scale",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    400
+                ],
+                "slot": 4
+            },
+            {
+                "id": 6,
+                "inputs": {},
+                "kind": "UV",
+                "position": [
+                    20,
+                    520
+                ]
+            },
+            {
+                "components": "xxxx",
+                "id": 7,
+                "inputs": {
+                    "value": {
+                        "node": 6
+                    }
+                },
+                "kind": "Swizzle",
+                "position": [
+                    180,
+                    460
+                ]
+            },
+            {
+                "components": "yyyy",
+                "id": 8,
+                "inputs": {
+                    "value": {
+                        "node": 6
+                    }
+                },
+                "kind": "Swizzle",
+                "position": [
+                    180,
+                    560
+                ]
+            },
+            {
+                "id": 9,
+                "inputs": {
+                    "a": {
+                        "node": 7
+                    },
+                    "b": {
+                        "node": 8
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "add",
+                "position": [
+                    320,
+                    480
+                ]
+            },
+            {
+                "id": 10,
+                "inputs": {
+                    "a": {
+                        "node": 9
+                    },
+                    "b": {
+                        "node": 5
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    460,
+                    480
+                ]
+            },
+            {
+                "id": 11,
+                "inputs": {
+                    "a": {
+                        "node": 10
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "sin",
+                "position": [
+                    600,
+                    480
+                ]
+            },
+            {
+                "id": 12,
+                "inputs": {
+                    "a": {
+                        "node": 10
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "cos",
+                "position": [
+                    600,
+                    580
+                ]
+            },
+            {
+                "id": 13,
+                "inputs": {
+                    "scale": [
+                        18.0,
+                        6.0,
+                        1.0,
+                        1.0
+                    ],
+                    "uv": {
+                        "node": 6
+                    }
+                },
+                "kind": "Noise2D",
+                "position": [
+                    320,
+                    640
+                ]
+            },
+            {
+                "id": 14,
+                "inputs": {
+                    "a": 0.45,
+                    "b": 0.88,
+                    "t": {
+                        "node": 11
+                    }
+                },
+                "kind": "Math",
+                "operation": "smoothstep",
+                "position": [
+                    760,
+                    480
+                ]
+            },
+            {
+                "id": 15,
+                "inputs": {
+                    "a": {
+                        "node": 14
+                    },
+                    "b": 0.52,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    900,
+                    420
+                ]
+            },
+            {
+                "id": 16,
+                "inputs": {
+                    "a": {
+                        "node": 1
+                    },
+                    "b": {
+                        "node": 2
+                    },
+                    "t": {
+                        "node": 15
+                    }
+                },
+                "kind": "Math",
+                "operation": "lerp",
+                "position": [
+                    1040,
+                    80
+                ]
+            },
+            {
+                "id": 17,
+                "inputs": {
+                    "a": 0.78,
+                    "b": 1.14,
+                    "t": {
+                        "node": 13
+                    }
+                },
+                "kind": "Math",
+                "operation": "lerp",
+                "position": [
+                    520,
+                    640
+                ]
+            },
+            {
+                "id": 18,
+                "inputs": {
+                    "a": {
+                        "node": 16
+                    },
+                    "b": {
+                        "node": 17
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    1180,
+                    120
+                ]
+            },
+            {
+                "id": 19,
+                "inputs": {
+                    "a": {
+                        "node": 18
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "saturate",
+                "position": [
+                    1320,
+                    120
+                ]
+            },
+            {
+                "id": 20,
+                "inputs": {
+                    "a": {
+                        "node": 12
+                    },
+                    "b": 0.36,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    760,
+                    580
+                ]
+            },
+            {
+                "id": 21,
+                "inputs": {
+                    "a": {
+                        "node": 20
+                    },
+                    "b": {
+                        "node": 20
+                    },
+                    "t": 1.0
+                },
+                "kind": "Math",
+                "operation": "vec3",
+                "position": [
+                    940,
+                    580
+                ]
+            },
+            {
+                "id": 22,
+                "inputs": {
+                    "anisotropy": 0.0,
+                    "diffuseAlbedo": {
+                        "node": 19
+                    },
+                    "f0": [
+                        0.025,
+                        0.025,
+                        0.025,
+                        0.0
+                    ],
+                    "f90": [
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.0
+                    ],
+                    "fuzzColor": [
+                        0.58,
+                        0.62,
+                        0.7,
+                        0.0
+                    ],
+                    "fuzzRoughness": 0.66,
+                    "fuzzWeight": {
+                        "node": 4
+                    },
+                    "normalTS": {
+                        "node": 21
+                    },
+                    "opticalDepth": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0
+                    ],
+                    "roughness": {
+                        "node": 3
+                    }
+                },
+                "kind": "Slab",
+                "position": [
+                    1480,
+                    180
+                ]
+            },
+            {
+                "id": 23,
+                "inputs": {
+                    "coverage": 1.0,
+                    "emissive": 0.0,
+                    "surface": {
+                        "node": 22
+                    }
+                },
+                "kind": "Output",
+                "position": [
+                    1740,
+                    180
+                ]
+            }
+        ],
+        "output": 23,
+        "type": "Metallic.MaterialGraph",
+        "version": 1
+    },
+    "surfaceProgram": {
+        "closure": {
+            "anisotropy": 0.0,
+            "diffuseAlbedo": {
+                "ref": "n19"
+            },
+            "f0": [
+                0.025,
+                0.025,
+                0.025,
+                0.0
+            ],
+            "f90": [
+                1.0,
+                1.0,
+                1.0,
+                0.0
+            ],
+            "fuzzColor": [
+                0.58,
+                0.62,
+                0.7,
+                0.0
+            ],
+            "fuzzRoughness": 0.66,
+            "fuzzWeight": {
+                "ref": "n4"
+            },
+            "normalTS": {
+                "ref": "n21"
+            },
+            "op": "slab",
+            "opticalDepth": [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+            ],
+            "roughness": {
+                "ref": "n3"
+            }
+        },
+        "nodes": {
+            "n1": {
+                "index": 0,
+                "op": "parameter"
+            },
+            "n10": {
+                "args": [
+                    {
+                        "ref": "n9"
+                    },
+                    {
+                        "ref": "n5"
+                    }
+                ],
+                "op": "mul"
+            },
+            "n11": {
+                "args": [
+                    {
+                        "ref": "n10"
+                    }
+                ],
+                "op": "sin"
+            },
+            "n12": {
+                "args": [
+                    {
+                        "ref": "n10"
+                    }
+                ],
+                "op": "cos"
+            },
+            "n13": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    },
+                    [
+                        18.0,
+                        6.0,
+                        1.0,
+                        1.0
+                    ]
+                ],
+                "op": "noise2D"
+            },
+            "n14": {
+                "args": [
+                    0.45,
+                    0.88,
+                    {
+                        "ref": "n11"
+                    }
+                ],
+                "op": "smoothstep"
+            },
+            "n15": {
+                "args": [
+                    {
+                        "ref": "n14"
+                    },
+                    0.52
+                ],
+                "op": "mul"
+            },
+            "n16": {
+                "args": [
+                    {
+                        "ref": "n1"
+                    },
+                    {
+                        "ref": "n2"
+                    },
+                    {
+                        "ref": "n15"
+                    }
+                ],
+                "op": "mix"
+            },
+            "n17": {
+                "args": [
+                    0.78,
+                    1.14,
+                    {
+                        "ref": "n13"
+                    }
+                ],
+                "op": "mix"
+            },
+            "n18": {
+                "args": [
+                    {
+                        "ref": "n16"
+                    },
+                    {
+                        "ref": "n17"
+                    }
+                ],
+                "op": "mul"
+            },
+            "n19": {
+                "args": [
+                    {
+                        "ref": "n18"
+                    }
+                ],
+                "op": "saturate"
+            },
+            "n2": {
+                "index": 1,
+                "op": "parameter"
+            },
+            "n20": {
+                "args": [
+                    {
+                        "ref": "n12"
+                    },
+                    0.36
+                ],
+                "op": "mul"
+            },
+            "n21": {
+                "args": [
+                    {
+                        "ref": "n20"
+                    },
+                    {
+                        "ref": "n20"
+                    },
+                    1.0
+                ],
+                "op": "vec3"
+            },
+            "n3": {
+                "index": 2,
+                "op": "parameter"
+            },
+            "n4": {
+                "index": 3,
+                "op": "parameter"
+            },
+            "n5": {
+                "index": 4,
+                "op": "parameter"
+            },
+            "n6": {
+                "op": "uv"
+            },
+            "n7": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    }
+                ],
+                "components": "xxxx",
+                "op": "swizzle"
+            },
+            "n8": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    }
+                ],
+                "components": "yyyy",
+                "op": "swizzle"
+            },
+            "n9": {
+                "args": [
+                    {
+                        "ref": "n7"
+                    },
+                    {
+                        "ref": "n8"
+                    }
+                ],
+                "op": "add"
+            }
+        },
+        "outputs": {
+            "emissive": 0.0
+        },
+        "version": 3
+    },
+    "type": "Metallic.MaterialDefinition",
+    "version": 1
+}

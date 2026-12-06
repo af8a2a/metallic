@@ -145,7 +145,7 @@ void openPbrWavefrontShadeComplexMain(uint3 id : SV_DispatchThreadID)
 #if METALLIC_CUSTOM_MATERIALS
                         uint family = sceneSurfaceMaterialFamily(hit.materialIndex);
                         if (family == 1u) {
-                            var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, state.rayCone, ray.direction, state.seed, false, true);
+                            var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, state.rayCone, ray.direction, state.seed, true, true);
                             control = shadeSlabSurfacePathVertex(material, hit, push, ray, state.rayCone, state.seed, depth,
                                 state.radiance, state.throughput, state.previousBsdfPdf, previousScatterDelta,
                                 interiorStack, captureSpecularHitDistance
@@ -154,7 +154,7 @@ void openPbrWavefrontShadeComplexMain(uint3 id : SV_DispatchThreadID)
 #endif
                             );
                         } else if (family == 2u) {
-                            var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, state.rayCone, ray.direction, state.seed, false, true);
+                            var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, state.rayCone, ray.direction, state.seed, true, true);
                             control = shadeSlabSurfacePathVertex(material, hit, push, ray, state.rayCone, state.seed, depth,
                                 state.radiance, state.throughput, state.previousBsdfPdf, previousScatterDelta,
                                 interiorStack, captureSpecularHitDistance

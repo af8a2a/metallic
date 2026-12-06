@@ -1,0 +1,106 @@
+{
+    "version": 3,
+    "source": "ClothShowcase.gltf",
+    "sceneIndex": 0,
+    "nodes": [],
+    "materials": [
+        {
+            "sourceId": "main",
+            "materialIndex": 0,
+            "sourceName": "FabricVelvetRoyal",
+            "materialAsset": {
+                "uri": "asset://FabricVelvetRoyal.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 1,
+            "sourceName": "FabricSilkCharmeuse",
+            "materialAsset": {
+                "uri": "asset://FabricSilkCharmeuse.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 2,
+            "sourceName": "FabricDenimTwill",
+            "materialAsset": {
+                "uri": "asset://FabricDenimTwill.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 3,
+            "sourceName": "FabricLinenNatural",
+            "materialAsset": {
+                "uri": "asset://FabricLinenNatural.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 4,
+            "sourceName": "FabricWoolKnitJersey",
+            "materialAsset": {
+                "uri": "asset://FabricWoolKnitJersey.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 5,
+            "sourceName": "FabricLaceCutout",
+            "materialAsset": {
+                "uri": "asset://FabricLaceCutout.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 6,
+            "sourceName": "FabricTarpaulinCoated",
+            "materialAsset": {
+                "uri": "asset://FabricTarpaulinCoated.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 7,
+            "sourceName": "FabricBrocadeEmbroidered",
+            "materialAsset": {
+                "uri": "asset://FabricBrocadeEmbroidered.material",
+                "root": "../../Materials/ClothLibrary"
+            },
+            "properties": {}
+        }
+    ],
+    "world": {
+        "environment": {
+            "enabled": true,
+            "path": "../WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709",
+            "intensity": 0.924192,
+            "rotationDegrees": 295.0,
+            "visible": true
+        },
+        "lighting": {
+            "exposureEV100": 0.0,
+            "autoExposure": {
+                "enabled": false,
+                "compensation": 0.0
+            },
+            "lights": []
+        }
+    }
+}

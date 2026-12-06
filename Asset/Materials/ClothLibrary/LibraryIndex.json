@@ -1,0 +1,518 @@
+{
+  "library": "Metallic Cloth & Fabric LookDev Library (Adobe Substance 3D Painter Reference Port)",
+  "count": 8,
+  "materials": [
+    {
+      "name": "FabricVelvetRoyal",
+      "description": "Velvet / Royal Crimson Charlie Sheen (ref: pbr-velvet.glsl)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricVelvetRoyal.material",
+      "definition": "asset://FabricVelvetRoyal.materialdef",
+      "graph": "FabricVelvetRoyal.materialgraph",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Velvet Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Sheen Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Sheen Weight",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.9,
+            "min": 0.1,
+            "name": "Sheen Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 32.0,
+            "min": 2.0,
+            "name": "Crushed Nap Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 13749655892021154493,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 31
+      }
+    },
+    {
+      "name": "FabricSilkCharmeuse",
+      "description": "Silk / Dual-Tone Shot Charmeuse Satin (ref: fabric_nylon.sbsar)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricSilkCharmeuse.material",
+      "definition": "asset://FabricSilkCharmeuse.materialdef",
+      "graph": "FabricSilkCharmeuse.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Warp Silk Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Weft Shot Specular",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 0.55,
+            "min": 0.08,
+            "name": "Silk Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.96,
+            "min": 0.0,
+            "name": "Thread Anisotropy",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 800.0,
+            "min": 64.0,
+            "name": "Satin Weave Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 8274805685287679642,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 44
+      }
+    },
+    {
+      "name": "FabricDenimTwill",
+      "description": "Denim / 3x1 Indigo Twill + Cotton Fuzz (ref: fabric_denim.sbsar)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricDenimTwill.material",
+      "definition": "asset://FabricDenimTwill.materialdef",
+      "graph": "FabricDenimTwill.materialgraph",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Warp Indigo Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Weft Ecru Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.4,
+            "name": "Fabric Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Cotton Fuzz",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 720.0,
+            "min": 64.0,
+            "name": "Twill Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 12151133100604304079,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 34
+      }
+    },
+    {
+      "name": "FabricLinenNatural",
+      "description": "Linen / Natural Slub Basketweave (ref: fabric_linen.sbsar)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricLinenNatural.material",
+      "definition": "asset://FabricLinenNatural.materialdef",
+      "graph": "FabricLinenNatural.materialgraph",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Warp Linen Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Weft Flax Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.45,
+            "name": "Linen Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Flax Fuzz",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 800.0,
+            "min": 64.0,
+            "name": "Weave Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 7835127121056820401,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 47
+      }
+    },
+    {
+      "name": "FabricWoolKnitJersey",
+      "description": "Wool / Mustard V-Stitch Knit Jersey (ref: fabric_wool_jersey.sbsar)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricWoolKnitJersey.material",
+      "definition": "asset://FabricWoolKnitJersey.materialdef",
+      "graph": "FabricWoolKnitJersey.materialgraph",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Wool Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Stitch Cavity Color",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.5,
+            "name": "Wool Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Wool Fuzz Weight",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 96.0,
+            "min": 14.0,
+            "name": "Knit Stitch Scale",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 12744378224760135065,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 40
+      }
+    },
+    {
+      "name": "FabricLaceCutout",
+      "description": "Lace / Rose Filigree Alpha-Cutout (ref: fabric_lace.sbsar)",
+      "doubleSided": true,
+      "alphaCutout": true,
+      "material": "asset://FabricLaceCutout.material",
+      "definition": "asset://FabricLaceCutout.materialdef",
+      "graph": "FabricLaceCutout.materialgraph",
+      "reflection": {
+        "closureFamily": 0,
+        "closureRecords": 1,
+        "features": 19,
+        "footprintMask": 0,
+        "layerDepth": 0,
+        "operatorCount": 0,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Lace Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.95,
+            "min": 0.2,
+            "name": "Lace Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Silk Thread Sheen",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 48.0,
+            "min": 6.0,
+            "name": "Filigree Scale",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.8,
+            "min": 0.15,
+            "name": "Cutout Threshold",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 112,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 10211346993706618827,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 50
+      }
+    },
+    {
+      "name": "FabricTarpaulinCoated",
+      "description": "Coated / Cobalt PVC Dual-Normal Tarpaulin (ref: fabric_tarpaulin.sbsar)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricTarpaulinCoated.material",
+      "definition": "asset://FabricTarpaulinCoated.materialdef",
+      "graph": "FabricTarpaulinCoated.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 2,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 1,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Tarpaulin Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 0.45,
+            "min": 0.03,
+            "name": "PVC Coat Roughness",
+            "slot": 1,
+            "type": "scalar"
+          },
+          {
+            "max": 0.85,
+            "min": 0.15,
+            "name": "Base Weave Roughness",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 600.0,
+            "min": 64.0,
+            "name": "Woven Grid Scale",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 0.6,
+            "min": 0.0,
+            "name": "PVC Wrinkle Strength",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": false,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 6073150266938563041,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 43
+      }
+    },
+    {
+      "name": "FabricBrocadeEmbroidered",
+      "description": "3-Slab / Emerald & Gold Silk Brocade (ref: Fabric Dobby Aged.spsm)",
+      "doubleSided": true,
+      "alphaCutout": false,
+      "material": "asset://FabricBrocadeEmbroidered.material",
+      "definition": "asset://FabricBrocadeEmbroidered.materialdef",
+      "graph": "FabricBrocadeEmbroidered.materialgraph",
+      "reflection": {
+        "closureFamily": 1,
+        "closureRecords": 3,
+        "features": 3,
+        "footprintMask": 0,
+        "layerDepth": 1,
+        "operatorCount": 2,
+        "parameterBytes": 256,
+        "parameterMask": 31,
+        "parameters": [
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Emerald Silk Color",
+            "slot": 0,
+            "type": "color"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Gold Thread F0",
+            "slot": 1,
+            "type": "color"
+          },
+          {
+            "max": 24.0,
+            "min": 4.0,
+            "name": "Damask Pattern Scale",
+            "slot": 2,
+            "type": "scalar"
+          },
+          {
+            "max": 0.55,
+            "min": 0.08,
+            "name": "Gold Thread Roughness",
+            "slot": 3,
+            "type": "scalar"
+          },
+          {
+            "max": 1.0,
+            "min": 0.0,
+            "name": "Damask Sheen",
+            "slot": 4,
+            "type": "scalar"
+          }
+        ],
+        "payloadBytes": 224,
+        "reduced": true,
+        "resources": [],
+        "sideEffects": false,
+        "signature": 13757130718952116896,
+        "sourceColorSpace": "lin_rec709",
+        "textureMask": 0,
+        "valueNodes": 50
+      }
+    }
+  ]
+}

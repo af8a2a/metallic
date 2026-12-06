@@ -1,0 +1,55 @@
+{
+  "closureFamily": 0,
+  "closureRecords": 1,
+  "features": 19,
+  "footprintMask": 0,
+  "layerDepth": 0,
+  "operatorCount": 0,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Lace Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 0.95,
+      "min": 0.2,
+      "name": "Lace Roughness",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Silk Thread Sheen",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 48.0,
+      "min": 6.0,
+      "name": "Filigree Scale",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 0.8,
+      "min": 0.15,
+      "name": "Cutout Threshold",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 112,
+  "reduced": false,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 10211346993706618827,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 50
+}

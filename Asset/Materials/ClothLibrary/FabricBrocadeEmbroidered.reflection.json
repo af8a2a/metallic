@@ -1,0 +1,55 @@
+{
+  "closureFamily": 1,
+  "closureRecords": 3,
+  "features": 3,
+  "footprintMask": 0,
+  "layerDepth": 1,
+  "operatorCount": 2,
+  "parameterBytes": 256,
+  "parameterMask": 31,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Emerald Silk Color",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Gold Thread F0",
+      "slot": 1,
+      "type": "color"
+    },
+    {
+      "max": 24.0,
+      "min": 4.0,
+      "name": "Damask Pattern Scale",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 0.55,
+      "min": 0.08,
+      "name": "Gold Thread Roughness",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Damask Sheen",
+      "slot": 4,
+      "type": "scalar"
+    }
+  ],
+  "payloadBytes": 224,
+  "reduced": true,
+  "resources": [],
+  "sideEffects": false,
+  "signature": 13757130718952116896,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 50
+}

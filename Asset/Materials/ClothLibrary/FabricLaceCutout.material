@@ -1,0 +1,15 @@
+{
+  "definition": "asset://FabricLaceCutout.materialdef",
+  "definitionVersion": 1,
+  "featurePolicies": {},
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "mask"
+  },
+  "parameters": {},
+  "parent": null,
+  "resources": {},
+  "type": "Metallic.MaterialInstance",
+  "valueParameters": {},
+  "version": 1
+}

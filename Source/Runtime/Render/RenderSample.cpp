@@ -525,6 +525,23 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class LookDevClothLibrarySample final : public RenderSample {
+public:
+    std::string_view id() const override { return "lookdev-cloth-library"; }
+    std::string_view name() const override { return "LookDev / Cloth & Fabric Library (8 Fabrics)"; }
+    std::string_view category() const override { return "LookDev"; }
+    std::string_view description() const override
+    {
+        return "Eight high-order draped cloth materials ported from Adobe Substance 3D Painter fabric archetypes "
+            "(Velvet Charlie sheen, shot-silk anisotropy, twill denim, slub linen, wool knit jersey, alpha-cutout lace, "
+            "dual-normal coated tarpaulin, and 3-Slab gold silk brocade) across VBuffer deferred and path tracing.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/ClothShowcase/ClothShowcase.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/lookdev_vbuffer.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"Reference", "VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 class LookDevABeautifulGameSample final : public RenderSample {
 public:
     std::string_view id() const override { return "lookdev-abeautiful-game"; }
@@ -1670,6 +1687,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const LookDevShadingCompareSample lookDevShadingCompare;
     static const LookDevVisibilityBufferSample lookDevVisibilityBuffer;
     static const LookDevSubstanceLibrarySample lookDevSubstanceLibrary;
+    static const LookDevClothLibrarySample lookDevClothLibrary;
     static const LookDevABeautifulGameSample lookDevABeautifulGame;
     static const PhysicalAtmosphereLookDevSample physicalAtmosphereLookDev;
     static const DynamicWorldLookDevSample dynamicWorldLookDev;
@@ -1710,6 +1728,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &lookDevShadingCompare,
         &lookDevVisibilityBuffer,
         &lookDevSubstanceLibrary,
+        &lookDevClothLibrary,
         &lookDevABeautifulGame,
         &physicalAtmosphereLookDev,
         &dynamicWorldLookDev,

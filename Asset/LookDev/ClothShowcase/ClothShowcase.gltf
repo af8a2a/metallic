@@ -1,0 +1,649 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "Metallic Tools/BuildClothLookDevLibrary.py",
+    "copyright": "Metallic Procedural Draped Cloth LookDev Geometry & ClothLibrary Materials"
+  },
+  "extensionsUsed": [
+    "KHR_materials_ior"
+  ],
+  "buffers": [
+    {
+      "byteLength": 635376,
+      "uri": "ClothDrape.bin"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 95052,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 95052,
+      "byteLength": 95052,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 190104,
+      "byteLength": 126736,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 316840,
+      "byteLength": 63368,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 380208,
+      "byteLength": 185856,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 566064,
+      "byteLength": 15408,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 581472,
+      "byteLength": 15408,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 596880,
+      "byteLength": 10272,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 607152,
+      "byteLength": 28224,
+      "target": 34963
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 7921,
+      "type": "VEC3",
+      "min": [
+        -0.867229,
+        0.572897,
+        -0.867229
+      ],
+      "max": [
+        0.867229,
+        1.78,
+        0.867229
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 7921,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 7921,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5126,
+      "count": 7921,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5125,
+      "count": 46464,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 1284,
+      "type": "VEC3",
+      "min": [
+        -0.505,
+        0.0,
+        -0.505
+      ],
+      "max": [
+        0.505,
+        1.745,
+        0.505
+      ]
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 1284,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5126,
+      "count": 1284,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5125,
+      "count": 7056,
+      "type": "SCALAR"
+    }
+  ],
+  "materials": [
+    {
+      "name": "FabricVelvetRoyal",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "FabricSilkCharmeuse",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "FabricDenimTwill",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "FabricLinenNatural",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "FabricWoolKnitJersey",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "FabricLaceCutout",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      },
+      "alphaMode": "MASK",
+      "alphaCutoff": 0.5
+    },
+    {
+      "name": "FabricTarpaulinCoated",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "FabricBrocadeEmbroidered",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.7
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.5
+        }
+      }
+    },
+    {
+      "name": "StudioPedestalMatte",
+      "doubleSided": false,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.075,
+          0.078,
+          0.085,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.72
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.48
+        }
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "ClothDrape_FabricVelvetRoyal",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 0,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricSilkCharmeuse",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 1,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricDenimTwill",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 2,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricLinenNatural",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 3,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricWoolKnitJersey",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 4,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricLaceCutout",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 5,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricTarpaulinCoated",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 6,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "ClothDrape_FabricBrocadeEmbroidered",
+      "primitives": [
+        {
+          "mode": 4,
+          "material": 7,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TANGENT": 2,
+            "TEXCOORD_0": 3
+          }
+        },
+        {
+          "mode": 4,
+          "material": 8,
+          "indices": 8,
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 6,
+            "TEXCOORD_0": 7
+          }
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "01_FabricVelvetRoyal",
+      "mesh": 0,
+      "translation": [
+        -3.225,
+        2.35,
+        0.0
+      ]
+    },
+    {
+      "name": "02_FabricSilkCharmeuse",
+      "mesh": 1,
+      "translation": [
+        -1.075,
+        2.35,
+        0.0
+      ]
+    },
+    {
+      "name": "03_FabricDenimTwill",
+      "mesh": 2,
+      "translation": [
+        1.075,
+        2.35,
+        0.0
+      ]
+    },
+    {
+      "name": "04_FabricLinenNatural",
+      "mesh": 3,
+      "translation": [
+        3.225,
+        2.35,
+        0.0
+      ]
+    },
+    {
+      "name": "05_FabricWoolKnitJersey",
+      "mesh": 4,
+      "translation": [
+        -3.225,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "06_FabricLaceCutout",
+      "mesh": 5,
+      "translation": [
+        -1.075,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "07_FabricTarpaulinCoated",
+      "mesh": 6,
+      "translation": [
+        1.075,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "08_FabricBrocadeEmbroidered",
+      "mesh": 7,
+      "translation": [
+        3.225,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "Cloth Showcase Camera",
+      "camera": 0,
+      "translation": [
+        0.0,
+        3.35,
+        9.8
+      ],
+      "rotation": [
+        -0.069756,
+        0.0,
+        0.0,
+        0.997564
+      ]
+    }
+  ],
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    }
+  ],
+  "scene": 0,
+  "cameras": [
+    {
+      "name": "Cloth Showcase Camera",
+      "type": "perspective",
+      "perspective": {
+        "yfov": 0.56,
+        "znear": 0.05,
+        "zfar": 100.0
+      }
+    }
+  ]
+}

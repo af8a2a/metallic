@@ -1,0 +1,14 @@
+{
+  "definition": "asset://FabricSilkCharmeuse.materialdef",
+  "definitionVersion": 1,
+  "featurePolicies": {},
+  "features": {
+    "doubleSided": true
+  },
+  "parameters": {},
+  "parent": null,
+  "resources": {},
+  "type": "Metallic.MaterialInstance",
+  "valueParameters": {},
+  "version": 1
+}

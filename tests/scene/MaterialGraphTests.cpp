@@ -515,5 +515,80 @@ TEST(MaterialGraph, SubstancePortLibraryCompilesResolvesAndLoadsShowcase)
         EXPECT_GE(mat.valueParameterMetadata.size(), 4u) << mat.name;
     }
 }
+
+TEST(MaterialGraph, ClothLookDevLibraryCompilesResolvesAndLoadsShowcase)
+{
+    const auto projectRoot = std::filesystem::path(PROJECT_SOURCE_DIR);
+    const auto libraryRoot = projectRoot / "Asset/Materials/ClothLibrary";
+    const auto indexPath = libraryRoot / "LibraryIndex.json";
+    ASSERT_TRUE(std::filesystem::exists(indexPath)) << indexPath.string();
+
+    Json indexDoc;
+    {
+        std::ifstream file(indexPath);
+        ASSERT_TRUE(file.good());
+        file >> indexDoc;
+    }
+    ASSERT_TRUE(indexDoc.contains("materials") && indexDoc["materials"].is_array());
+    ASSERT_EQ(indexDoc["materials"].size(), 8u);
+
+    MaterialAssetLibrary library(libraryRoot);
+    size_t reducedTreeCount = 0;
+    size_t alphaCutoutCount = 0;
+    for (const auto& entry : indexDoc["materials"]) {
+        const std::string name = entry.at("name").get<std::string>();
+        const bool expectCutout = entry.value("alphaCutout", false);
+        const auto graphPath = libraryRoot / (name + ".materialgraph");
+        ASSERT_TRUE(std::filesystem::exists(graphPath)) << name;
+
+        Json graphDoc;
+        {
+            std::ifstream file(graphPath);
+            ASSERT_TRUE(file.good()) << name;
+            file >> graphDoc;
+        }
+
+        CompiledMaterialFrontend compiled;
+        std::string error;
+        ASSERT_TRUE(compileMaterialGraph(graphDoc, compiled, error)) << name << ": " << error;
+        EXPECT_FALSE(compiled.definition.materialGraphSource.empty()) << name;
+        if (compiled.reflection.value("reduced", false)) {
+            ++reducedTreeCount;
+        }
+
+        const auto ir = render::MaterialValueIR::parse(compiled.definition.surfaceProgram);
+        if (expectCutout) {
+            EXPECT_TRUE(ir.outputs().contains("coverage")) << name;
+            ++alphaCutoutCount;
+        }
+
+        ResolvedMaterialInstance resolved;
+        ASSERT_TRUE(library.resolve("asset://" + name + ".material", resolved, error)) << name << ": " << error;
+        EXPECT_EQ(resolved.definition.surfaceProgram, compiled.definition.surfaceProgram) << name;
+        EXPECT_FALSE(resolved.definition.materialGraphSource.empty()) << name;
+        EXPECT_GE(resolved.definition.valueParameterMetadata.size(), 5u) << name;
+        EXPECT_TRUE(resolved.features.value("doubleSided", false)) << name;
+        if (expectCutout) {
+            EXPECT_EQ(resolved.features.value("alphaMode", std::string{}), "mask") << name;
+        }
+    }
+    EXPECT_GE(reducedTreeCount, 1u);
+    EXPECT_GE(alphaCutoutCount, 1u);
+
+    const auto showcasePath = projectRoot / "Asset/LookDev/ClothShowcase/ClothShowcase.metallic_scene.json";
+    ASSERT_TRUE(std::filesystem::exists(showcasePath)) << showcasePath.string();
+    scene::SceneDocument document;
+    ASSERT_TRUE(document.loadDeferredMeshlets(showcasePath, {}));
+    EXPECT_TRUE(document.valid());
+    EXPECT_TRUE(document.documentWarning().empty()) << document.documentWarning();
+    ASSERT_EQ(document.materials().size(), 9u);
+    for (size_t i = 0; i < 8u; ++i) {
+        const auto& mat = document.materials()[i];
+        EXPECT_FALSE(mat.valueProgram.empty()) << mat.name;
+        EXPECT_FALSE(mat.materialGraphSource.empty()) << mat.name;
+        EXPECT_TRUE(mat.doubleSided) << mat.name;
+        EXPECT_GE(mat.valueParameterMetadata.size(), 5u) << mat.name;
+    }
+}
 } // namespace
 } // namespace metallic::tests

@@ -1,0 +1,1211 @@
+{
+    "defaults": {
+        "featurePolicies": {
+            "metalness": "Auto",
+            "transmission": "Auto"
+        },
+        "features": {
+            "alphaMode": "mask",
+            "doubleSided": false,
+            "unlit": false
+        },
+        "parameters": {
+            "alphaCutoff": 0.5,
+            "attenuationColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "attenuationDistance": 0.0,
+            "baseColor": [
+                1,
+                1,
+                1
+            ],
+            "diffuseTransmission": 0.0,
+            "diffuseTransmissionColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "displacementCenter": 0.5,
+            "displacementMagnitude": 0.0,
+            "emission": [
+                0.0,
+                0.0,
+                0.0
+            ],
+            "ior": 1.5,
+            "metalness": 1.0,
+            "normalScale": 1.0,
+            "occlusionStrength": 1.0,
+            "opacity": 1.0,
+            "roughness": 1.0,
+            "specularColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "specularWeight": 1.0,
+            "thickness": 0.0,
+            "transmission": 0.0
+        },
+        "resources": {
+            "baseColorTexture": null,
+            "customTexture0": null,
+            "customTexture1": null,
+            "customTexture2": null,
+            "customTexture3": null,
+            "customTexture4": null,
+            "customTexture5": null,
+            "customTexture6": null,
+            "customTexture7": null,
+            "diffuseTransmissionColorTexture": null,
+            "diffuseTransmissionTexture": null,
+            "displacementTexture": null,
+            "emissiveTexture": null,
+            "metallicRoughnessTexture": null,
+            "normalTexture": null,
+            "occlusionTexture": null,
+            "specularColorTexture": null,
+            "specularTexture": null,
+            "thicknessTexture": null,
+            "transmissionTexture": null
+        },
+        "valueParameterMetadata": [
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Lace Color",
+                "slot": 0,
+                "type": "color"
+            },
+            {
+                "max": 0.95,
+                "min": 0.2,
+                "name": "Lace Roughness",
+                "slot": 1,
+                "type": "scalar"
+            },
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Silk Thread Sheen",
+                "slot": 2,
+                "type": "scalar"
+            },
+            {
+                "max": 48.0,
+                "min": 6.0,
+                "name": "Filigree Scale",
+                "slot": 3,
+                "type": "scalar"
+            },
+            {
+                "max": 0.8,
+                "min": 0.15,
+                "name": "Cutout Threshold",
+                "slot": 4,
+                "type": "scalar"
+            }
+        ],
+        "valueParameters": {
+            "0": [
+                0.7388,
+                0.3711,
+                0.3711,
+                1.0
+            ],
+            "1": [
+                0.56,
+                0.56,
+                0.56,
+                0.56
+            ],
+            "2": [
+                0.45,
+                0.45,
+                0.45,
+                0.45
+            ],
+            "3": [
+                24.0,
+                24.0,
+                24.0,
+                24.0
+            ],
+            "4": [
+                0.46,
+                0.46,
+                0.46,
+                0.46
+            ]
+        }
+    },
+    "definitionVersion": 1,
+    "implementation": "Slab.Surface",
+    "materialGraph": {
+        "nodes": [
+            {
+                "default": [
+                    0.7388,
+                    0.3711,
+                    0.3711,
+                    1.0
+                ],
+                "id": 1,
+                "inputs": {},
+                "kind": "Parameter",
+                "name": "Lace Color",
+                "paramType": "color",
+                "position": [
+                    20,
+                    0
+                ],
+                "slot": 0
+            },
+            {
+                "default": [
+                    0.56,
+                    0.56,
+                    0.56,
+                    0.56
+                ],
+                "id": 2,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 0.95,
+                "min": 0.2,
+                "name": "Lace Roughness",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    100
+                ],
+                "slot": 1
+            },
+            {
+                "default": [
+                    0.45,
+                    0.45,
+                    0.45,
+                    0.45
+                ],
+                "id": 3,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Silk Thread Sheen",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    200
+                ],
+                "slot": 2
+            },
+            {
+                "default": [
+                    24.0,
+                    24.0,
+                    24.0,
+                    24.0
+                ],
+                "id": 4,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 48.0,
+                "min": 6.0,
+                "name": "Filigree Scale",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    300
+                ],
+                "slot": 3
+            },
+            {
+                "default": [
+                    0.46,
+                    0.46,
+                    0.46,
+                    0.46
+                ],
+                "id": 5,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 0.8,
+                "min": 0.15,
+                "name": "Cutout Threshold",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    400
+                ],
+                "slot": 4
+            },
+            {
+                "id": 6,
+                "inputs": {},
+                "kind": "UV",
+                "position": [
+                    20,
+                    520
+                ]
+            },
+            {
+                "components": "xxxx",
+                "id": 7,
+                "inputs": {
+                    "value": {
+                        "node": 6
+                    }
+                },
+                "kind": "Swizzle",
+                "position": [
+                    180,
+                    460
+                ]
+            },
+            {
+                "components": "yyyy",
+                "id": 8,
+                "inputs": {
+                    "value": {
+                        "node": 6
+                    }
+                },
+                "kind": "Swizzle",
+                "position": [
+                    180,
+                    560
+                ]
+            },
+            {
+                "id": 9,
+                "inputs": {
+                    "a": {
+                        "node": 7
+                    },
+                    "b": {
+                        "node": 4
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    320,
+                    440
+                ]
+            },
+            {
+                "id": 10,
+                "inputs": {
+                    "a": {
+                        "node": 8
+                    },
+                    "b": {
+                        "node": 4
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    320,
+                    560
+                ]
+            },
+            {
+                "id": 11,
+                "inputs": {
+                    "a": {
+                        "node": 9
+                    },
+                    "b": {
+                        "node": 10
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "add",
+                "position": [
+                    460,
+                    440
+                ]
+            },
+            {
+                "id": 12,
+                "inputs": {
+                    "a": {
+                        "node": 11
+                    },
+                    "b": 3.14159265,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    580,
+                    440
+                ]
+            },
+            {
+                "id": 13,
+                "inputs": {
+                    "a": {
+                        "node": 12
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "sin",
+                "position": [
+                    700,
+                    440
+                ]
+            },
+            {
+                "id": 14,
+                "inputs": {
+                    "a": {
+                        "node": 13
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "abs",
+                "position": [
+                    820,
+                    440
+                ]
+            },
+            {
+                "id": 15,
+                "inputs": {
+                    "a": {
+                        "node": 9
+                    },
+                    "b": {
+                        "node": 10
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "subtract",
+                "position": [
+                    460,
+                    560
+                ]
+            },
+            {
+                "id": 16,
+                "inputs": {
+                    "a": {
+                        "node": 15
+                    },
+                    "b": 3.14159265,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    580,
+                    560
+                ]
+            },
+            {
+                "id": 17,
+                "inputs": {
+                    "a": {
+                        "node": 16
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "sin",
+                "position": [
+                    700,
+                    560
+                ]
+            },
+            {
+                "id": 18,
+                "inputs": {
+                    "a": {
+                        "node": 17
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "abs",
+                "position": [
+                    820,
+                    560
+                ]
+            },
+            {
+                "id": 19,
+                "inputs": {
+                    "a": {
+                        "node": 9
+                    },
+                    "b": 6.283185,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    460,
+                    660
+                ]
+            },
+            {
+                "id": 20,
+                "inputs": {
+                    "a": {
+                        "node": 19
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "sin",
+                "position": [
+                    580,
+                    660
+                ]
+            },
+            {
+                "id": 21,
+                "inputs": {
+                    "a": {
+                        "node": 10
+                    },
+                    "b": 6.283185,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    460,
+                    740
+                ]
+            },
+            {
+                "id": 22,
+                "inputs": {
+                    "a": {
+                        "node": 21
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "sin",
+                "position": [
+                    580,
+                    740
+                ]
+            },
+            {
+                "id": 23,
+                "inputs": {
+                    "a": {
+                        "node": 20
+                    },
+                    "b": {
+                        "node": 22
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    700,
+                    700
+                ]
+            },
+            {
+                "id": 24,
+                "inputs": {
+                    "a": {
+                        "node": 23
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "abs",
+                "position": [
+                    820,
+                    700
+                ]
+            },
+            {
+                "id": 25,
+                "inputs": {
+                    "a": {
+                        "node": 14
+                    },
+                    "b": {
+                        "node": 18
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "min",
+                "position": [
+                    960,
+                    500
+                ]
+            },
+            {
+                "id": 26,
+                "inputs": {
+                    "a": {
+                        "node": 25
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "oneMinus",
+                "position": [
+                    1080,
+                    500
+                ]
+            },
+            {
+                "id": 27,
+                "inputs": {
+                    "a": {
+                        "node": 24
+                    },
+                    "b": 0.92,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    960,
+                    700
+                ]
+            },
+            {
+                "id": 28,
+                "inputs": {
+                    "a": {
+                        "node": 26
+                    },
+                    "b": {
+                        "node": 27
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "max",
+                "position": [
+                    1220,
+                    560
+                ]
+            },
+            {
+                "id": 29,
+                "inputs": {
+                    "a": {
+                        "node": 5
+                    },
+                    "b": {
+                        "node": 28
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "step",
+                "position": [
+                    1380,
+                    560
+                ]
+            },
+            {
+                "id": 30,
+                "inputs": {
+                    "a": {
+                        "node": 14
+                    },
+                    "b": {
+                        "node": 18
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "subtract",
+                "position": [
+                    960,
+                    360
+                ]
+            },
+            {
+                "id": 31,
+                "inputs": {
+                    "a": {
+                        "node": 30
+                    },
+                    "b": 0.45,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    1120,
+                    360
+                ]
+            },
+            {
+                "id": 32,
+                "inputs": {
+                    "a": {
+                        "node": 24
+                    },
+                    "b": 0.5,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "subtract",
+                "position": [
+                    960,
+                    620
+                ]
+            },
+            {
+                "id": 33,
+                "inputs": {
+                    "a": {
+                        "node": 32
+                    },
+                    "b": 0.35,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    1120,
+                    620
+                ]
+            },
+            {
+                "id": 34,
+                "inputs": {
+                    "a": {
+                        "node": 31
+                    },
+                    "b": {
+                        "node": 33
+                    },
+                    "t": 1.0
+                },
+                "kind": "Math",
+                "operation": "vec3",
+                "position": [
+                    1320,
+                    420
+                ]
+            },
+            {
+                "id": 35,
+                "inputs": {
+                    "a": 0.8,
+                    "b": 1.08,
+                    "t": {
+                        "node": 26
+                    }
+                },
+                "kind": "Math",
+                "operation": "lerp",
+                "position": [
+                    1220,
+                    120
+                ]
+            },
+            {
+                "id": 36,
+                "inputs": {
+                    "a": {
+                        "node": 1
+                    },
+                    "b": {
+                        "node": 35
+                    },
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "multiply",
+                "position": [
+                    1380,
+                    120
+                ]
+            },
+            {
+                "id": 37,
+                "inputs": {
+                    "a": {
+                        "node": 36
+                    },
+                    "b": 0.0,
+                    "t": 0.0
+                },
+                "kind": "Math",
+                "operation": "saturate",
+                "position": [
+                    1520,
+                    120
+                ]
+            },
+            {
+                "id": 38,
+                "inputs": {
+                    "anisotropy": 0.0,
+                    "diffuseAlbedo": {
+                        "node": 37
+                    },
+                    "f0": [
+                        0.036,
+                        0.036,
+                        0.036,
+                        0.0
+                    ],
+                    "f90": [
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.0
+                    ],
+                    "fuzzColor": [
+                        0.9114,
+                        0.6038,
+                        0.6038,
+                        0.0
+                    ],
+                    "fuzzRoughness": 0.45,
+                    "fuzzWeight": {
+                        "node": 3
+                    },
+                    "normalTS": {
+                        "node": 34
+                    },
+                    "opticalDepth": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0
+                    ],
+                    "roughness": {
+                        "node": 2
+                    }
+                },
+                "kind": "Slab",
+                "position": [
+                    1680,
+                    180
+                ]
+            },
+            {
+                "id": 39,
+                "inputs": {
+                    "coverage": {
+                        "node": 29
+                    },
+                    "emissive": 0.0,
+                    "surface": {
+                        "node": 38
+                    }
+                },
+                "kind": "Output",
+                "position": [
+                    1940,
+                    180
+                ]
+            }
+        ],
+        "output": 39,
+        "type": "Metallic.MaterialGraph",
+        "version": 1
+    },
+    "surfaceProgram": {
+        "closure": {
+            "anisotropy": 0.0,
+            "diffuseAlbedo": {
+                "ref": "n37"
+            },
+            "f0": [
+                0.036,
+                0.036,
+                0.036,
+                0.0
+            ],
+            "f90": [
+                1.0,
+                1.0,
+                1.0,
+                0.0
+            ],
+            "fuzzColor": [
+                0.9114,
+                0.6038,
+                0.6038,
+                0.0
+            ],
+            "fuzzRoughness": 0.45,
+            "fuzzWeight": {
+                "ref": "n3"
+            },
+            "normalTS": {
+                "ref": "n34"
+            },
+            "op": "slab",
+            "opticalDepth": [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+            ],
+            "roughness": {
+                "ref": "n2"
+            }
+        },
+        "nodes": {
+            "n1": {
+                "index": 0,
+                "op": "parameter"
+            },
+            "n10": {
+                "args": [
+                    {
+                        "ref": "n8"
+                    },
+                    {
+                        "ref": "n4"
+                    }
+                ],
+                "op": "mul"
+            },
+            "n11": {
+                "args": [
+                    {
+                        "ref": "n9"
+                    },
+                    {
+                        "ref": "n10"
+                    }
+                ],
+                "op": "add"
+            },
+            "n12": {
+                "args": [
+                    {
+                        "ref": "n11"
+                    },
+                    3.14159265
+                ],
+                "op": "mul"
+            },
+            "n13": {
+                "args": [
+                    {
+                        "ref": "n12"
+                    }
+                ],
+                "op": "sin"
+            },
+            "n14": {
+                "args": [
+                    {
+                        "ref": "n13"
+                    }
+                ],
+                "op": "abs"
+            },
+            "n15": {
+                "args": [
+                    {
+                        "ref": "n9"
+                    },
+                    {
+                        "ref": "n10"
+                    }
+                ],
+                "op": "sub"
+            },
+            "n16": {
+                "args": [
+                    {
+                        "ref": "n15"
+                    },
+                    3.14159265
+                ],
+                "op": "mul"
+            },
+            "n17": {
+                "args": [
+                    {
+                        "ref": "n16"
+                    }
+                ],
+                "op": "sin"
+            },
+            "n18": {
+                "args": [
+                    {
+                        "ref": "n17"
+                    }
+                ],
+                "op": "abs"
+            },
+            "n19": {
+                "args": [
+                    {
+                        "ref": "n9"
+                    },
+                    6.283185
+                ],
+                "op": "mul"
+            },
+            "n2": {
+                "index": 1,
+                "op": "parameter"
+            },
+            "n20": {
+                "args": [
+                    {
+                        "ref": "n19"
+                    }
+                ],
+                "op": "sin"
+            },
+            "n21": {
+                "args": [
+                    {
+                        "ref": "n10"
+                    },
+                    6.283185
+                ],
+                "op": "mul"
+            },
+            "n22": {
+                "args": [
+                    {
+                        "ref": "n21"
+                    }
+                ],
+                "op": "sin"
+            },
+            "n23": {
+                "args": [
+                    {
+                        "ref": "n20"
+                    },
+                    {
+                        "ref": "n22"
+                    }
+                ],
+                "op": "mul"
+            },
+            "n24": {
+                "args": [
+                    {
+                        "ref": "n23"
+                    }
+                ],
+                "op": "abs"
+            },
+            "n25": {
+                "args": [
+                    {
+                        "ref": "n14"
+                    },
+                    {
+                        "ref": "n18"
+                    }
+                ],
+                "op": "min"
+            },
+            "n26": {
+                "args": [
+                    {
+                        "ref": "n25"
+                    }
+                ],
+                "op": "oneMinus"
+            },
+            "n27": {
+                "args": [
+                    {
+                        "ref": "n24"
+                    },
+                    0.92
+                ],
+                "op": "mul"
+            },
+            "n28": {
+                "args": [
+                    {
+                        "ref": "n26"
+                    },
+                    {
+                        "ref": "n27"
+                    }
+                ],
+                "op": "max"
+            },
+            "n29": {
+                "args": [
+                    {
+                        "ref": "n5"
+                    },
+                    {
+                        "ref": "n28"
+                    }
+                ],
+                "op": "step"
+            },
+            "n3": {
+                "index": 2,
+                "op": "parameter"
+            },
+            "n30": {
+                "args": [
+                    {
+                        "ref": "n14"
+                    },
+                    {
+                        "ref": "n18"
+                    }
+                ],
+                "op": "sub"
+            },
+            "n31": {
+                "args": [
+                    {
+                        "ref": "n30"
+                    },
+                    0.45
+                ],
+                "op": "mul"
+            },
+            "n32": {
+                "args": [
+                    {
+                        "ref": "n24"
+                    },
+                    0.5
+                ],
+                "op": "sub"
+            },
+            "n33": {
+                "args": [
+                    {
+                        "ref": "n32"
+                    },
+                    0.35
+                ],
+                "op": "mul"
+            },
+            "n34": {
+                "args": [
+                    {
+                        "ref": "n31"
+                    },
+                    {
+                        "ref": "n33"
+                    },
+                    1.0
+                ],
+                "op": "vec3"
+            },
+            "n35": {
+                "args": [
+                    0.8,
+                    1.08,
+                    {
+                        "ref": "n26"
+                    }
+                ],
+                "op": "mix"
+            },
+            "n36": {
+                "args": [
+                    {
+                        "ref": "n1"
+                    },
+                    {
+                        "ref": "n35"
+                    }
+                ],
+                "op": "mul"
+            },
+            "n37": {
+                "args": [
+                    {
+                        "ref": "n36"
+                    }
+                ],
+                "op": "saturate"
+            },
+            "n4": {
+                "index": 3,
+                "op": "parameter"
+            },
+            "n5": {
+                "index": 4,
+                "op": "parameter"
+            },
+            "n6": {
+                "op": "uv"
+            },
+            "n7": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    }
+                ],
+                "components": "xxxx",
+                "op": "swizzle"
+            },
+            "n8": {
+                "args": [
+                    {
+                        "ref": "n6"
+                    }
+                ],
+                "components": "yyyy",
+                "op": "swizzle"
+            },
+            "n9": {
+                "args": [
+                    {
+                        "ref": "n7"
+                    },
+                    {
+                        "ref": "n4"
+                    }
+                ],
+                "op": "mul"
+            }
+        },
+        "outputs": {
+            "coverage": {
+                "ref": "n29"
+            },
+            "emissive": 0.0
+        },
+        "version": 3
+    },
+    "type": "Metallic.MaterialDefinition",
+    "version": 1
+}
