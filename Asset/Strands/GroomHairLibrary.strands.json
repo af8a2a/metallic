@@ -7,7 +7,8 @@
     "asset://Materials/HairLibrary/GoldenBlondeHair.material",
     "asset://Materials/HairLibrary/CopperAuburnRedHair.material",
     "asset://Materials/HairLibrary/SilverWhiteHair.material",
-    "asset://Materials/HairLibrary/WetDarkHair.material"
+    "asset://Materials/HairLibrary/WetDarkHair.material",
+    "asset://LookDev/GroomShowcase/Candidates/ChestnutLob/LashFiber.material"
   ],
   "binaryData": "GroomHairLibrary.strands.bin"
 }

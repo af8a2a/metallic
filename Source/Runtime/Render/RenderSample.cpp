@@ -1668,14 +1668,14 @@ class GroomRealtimeStrandSample final : public RenderSample
 {
 public:
     std::string_view id() const override { return "groom-realtime-strands"; }
-    std::string_view name() const override { return "Strands / Unreal Groom Real-Time Hair (12K Strands)"; }
+    std::string_view name() const override { return "Strands / Unreal Groom Real-Time Hair (Chestnut Lob)"; }
     std::string_view category() const override { return "Material LookDev"; }
     std::string_view description() const override
     {
-        return "Real-time strand-based hair rendering (12,288 strands / 184,320 segments) composited with a sculpted "
-            "opaque LookDev head bust (VBuffer Reversed-Z depth occlusion & Deferred OpenPBR shading), GPU 16x16 tiled "
-            "visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, UE5 split-lobe HDRI IBL, and shared "
-            "real-time studio scene lights (Rect softboxes & Spot accent).";
+        return "Real-time strand-based hair rendering (15,442 strands / 249,117 segments including eyelashes) "
+            "composited with the sculpted BisquePortrait bust (VBuffer Reversed-Z depth occlusion & Deferred OpenPBR "
+            "shading), GPU 16x16 tiled visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, UE5 "
+            "split-lobe HDRI IBL, and shared real-time studio scene lights (Rect softboxes & Spot accent).";
     }
     std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
     std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands.metallic_graph.json"; }

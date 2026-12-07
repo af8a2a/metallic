@@ -13,10 +13,10 @@
       "properties": {
         "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
         "camera": {
-          "eye": [0.0, 0.08, 2.35],
+          "eye": [0.0, 0.06, 2.15],
           "center": [0.0, 0.02, 0.0],
           "up": [0.0, 1.0, 0.0],
-          "fovDegrees": 40.0,
+          "fovDegrees": 38.0,
           "projection": "perspective",
           "znear": 0.05,
           "zfar": 100.0
@@ -49,16 +49,16 @@
         "y": 320
       },
       "properties": {
-        "path": "Asset/Strands/RealtimeGroom.strands.json",
+        "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
         "capacity": 8,
         "useSceneLights": true,
         "opaqueDepthMode": "auto",
         "lightDirection": [0.55, 0.55, 0.65],
         "camera": {
-          "eye": [0.0, 0.08, 2.35],
+          "eye": [0.0, 0.06, 2.15],
           "center": [0.0, 0.02, 0.0],
           "up": [0.0, 1.0, 0.0],
-          "fovDegrees": 40.0,
+          "fovDegrees": 38.0,
           "projection": "perspective",
           "znear": 0.05,
           "zfar": 100.0

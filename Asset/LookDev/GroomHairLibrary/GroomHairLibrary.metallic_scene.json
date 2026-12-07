@@ -1,6 +1,6 @@
 {
     "version": 3,
-    "source": "GroomHairLibrary.gltf",
+    "source": "GroomHairLibrary.glb",
     "sceneIndex": 0,
     "nodes": [],
     "materials": [],
@@ -47,7 +47,7 @@
                         0.88,
                         0.72
                     ],
-                    "intensity": 14.0,
+                    "intensity": 12.0,
                     "intensityUnit": "candela",
                     "range": 16.0,
                     "innerConeAngle": 0.55,
@@ -60,13 +60,13 @@
                     "name": "Studio Wide Key Softbox",
                     "position": [
                         2.4,
-                        2.6,
+                        2.5,
                         3.6
                     ],
                     "direction": [
-                        -0.48507,
-                        -0.48507,
-                        -0.72761
+                        -0.4898,
+                        -0.46939,
+                        -0.73469
                     ],
                     "color": [
                         1.0,

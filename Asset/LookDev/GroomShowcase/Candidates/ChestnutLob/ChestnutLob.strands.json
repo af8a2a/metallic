@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "materialRoot": "../../../..",
+  "materials": [
+    "asset://Materials/Examples/ChestnutFiber.material",
+    "asset://LookDev/GroomShowcase/Candidates/ChestnutLob/DeepChestnut.material",
+    "asset://LookDev/GroomShowcase/Candidates/ChestnutLob/WarmChestnut.material",
+    "asset://LookDev/GroomShowcase/Candidates/ChestnutLob/LashFiber.material"
+  ],
+  "binaryData": "ChestnutLob.mgrm"
+}
