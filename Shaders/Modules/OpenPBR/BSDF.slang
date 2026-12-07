@@ -40,14 +40,17 @@ public struct OpenPBRVolumeDerivedProps
 //   - emission  Surface emission in nits (cd/m^2), attenuated by coat and fuzz.
 //
 // The remaining fields are internal state consumed by openpbr_eval(), openpbr_sample(), and openpbr_pdf().
-#ifdef METALLIC_CUSTOM_MATERIALS
-#if !METALLIC_CUSTOM_MATERIALS
+#ifdef METALLIC_OPENPBR_CUSTOM_LAYERS
+#if !METALLIC_OPENPBR_CUSTOM_LAYERS
 #define OPENPBR_PRUNE_UNUSED_LAYERS 1
 #define OPENPBR_BASE_LOBE(p) (p).base_lobe
 #else
 #define OPENPBR_PRUNE_UNUSED_LAYERS 0
 #define OPENPBR_BASE_LOBE(p) (p).fuzz_lobe.coating_lobe.base_lobe
 #endif
+#elif defined(METALLIC_CUSTOM_MATERIALS) && !METALLIC_CUSTOM_MATERIALS
+#define OPENPBR_PRUNE_UNUSED_LAYERS 1
+#define OPENPBR_BASE_LOBE(p) (p).base_lobe
 #else
 #define OPENPBR_PRUNE_UNUSED_LAYERS 0
 #define OPENPBR_BASE_LOBE(p) (p).fuzz_lobe.coating_lobe.base_lobe

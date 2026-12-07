@@ -86,9 +86,11 @@ public float3 openPbrEnvironmentShadowTransmittance(
     if (openPbrDebugFlag(push, kOpenPBRDebugDisableShadows)) {
         return float3(1.0);
     }
+#if !(defined(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) && METALLIC_SCENE_STRICT_OPAQUE_SHADOWS && !METALLIC_PT_RAY_PIPELINE && !METALLIC_REALTIME_DEFERRED)
     if (openPbrDebugFlag(push, kOpenPBRDebugUseOpaqueShadows)) {
         return traceShadow(shadowOrigin, lightDirection, 10000.0, push) ? float3(0.0) : float3(1.0);
     }
+#endif
     return openPbrShadowTransmittance(shadowOrigin, lightDirection, 10000.0, shadowInteriorStack, push);
 }
 
@@ -337,9 +339,11 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
     if (!previousScatterDelta) {
         rayCone = expandRayConeAfterScatter(rayCone, previousBsdfPdf);
     }
+#if !METALLIC_PT_OPAQUE_ONLY
     if (bool(scatter.flags & kBSDFTransmission)) {
         openPbrUpdateInteriorStackAfterTransmission(interiorStack, hit, material);
     }
+#endif
     ray.origin = offsetRay(hit.position, openPbrRayOffsetNormal(sampledDirection, hit.geometryNormal));
     ray.direction = sampledDirection;
 
@@ -489,6 +493,7 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
     if (depth == 0u) { primaryEndpoint = hit.position; primarySurface = true; }
 
     rayCone = propagateRayCone(rayCone, hit.t);
+#if !METALLIC_PT_OPAQUE_ONLY
     if (!openPbrDebugFlag(push, kOpenPBRDebugDisableVolumeAttenuation)) {
         float3 volumeTransmittance = openPbrVolumeTransmittance(interiorStack, hit.t);
         throughput *= volumeTransmittance;
@@ -496,11 +501,15 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
         openPbrCacheSetThroughput(cache, volumeTransmittance);
 #endif
     }
+#endif
     if (luminanceMax(throughput) <= 0.000001) {
         return OpenPBRPathControl.Stop;
     }
 
+#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER || !METALLIC_PT_OPAQUE_ONLY
     SceneMaterialData transport = loadSceneMaterial(hit.materialIndex);
+#endif
+#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER
     if (materialDomain(transport) == kMaterialDomainFiber) {
         const float3 stableNormal = hit.normal;
         if (dot(hit.normal, ray.direction) > 0) { hit.normal = -hit.normal; }
@@ -517,6 +526,8 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
         if (!continued) { return OpenPBRPathControl.Stop; }
         return OpenPBRPathControl.Next;
     }
+#endif
+#if !METALLIC_PT_OPAQUE_ONLY
     if (transport.textureParams.w > 1.5 && push.debugView == kOpenPBRDebugViewFinal) {
         float alpha = evaluateSceneCoverage(hit.materialIndex, sceneMaterialCoverageParameters(transport), hit.texcoord, push).opacity;
         if (rand(seed) >= alpha) {
@@ -527,19 +538,10 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
             return OpenPBRPathControl.Next;
         }
     }
+#endif
 #if METALLIC_CUSTOM_MATERIALS
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex);
-    if (family == 1u) {
-        var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, rayCone, ray.direction, seed, true, true);
-        return shadeSlabSurfacePathVertex(material, hit, push, ray, rayCone, seed, depth,
-            radiance, throughput, previousBsdfPdf, previousScatterDelta,
-            interiorStack, captureSpecularHitDistance
-#if (SHARC_UPDATE || SHARC_QUERY)
-            , cache
-#endif
-        );
-    }
-    if (family == 2u) {
+    if (family != 0u) {
         var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, rayCone, ray.direction, seed, true, true);
         return shadeSlabSurfacePathVertex(material, hit, push, ray, rayCone, seed, depth,
             radiance, throughput, previousBsdfPdf, previousScatterDelta,

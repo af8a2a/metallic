@@ -153,12 +153,16 @@ public:
     Buffer* valueBuffer() const { return valueBuffer_.get(); }
     // Derived once from this exact immutable GPU publication, including custom programs.
     bool strictlyOpaqueShadows() const { return strictlyOpaqueShadows_; }
+    bool hasFiberMaterials() const { return hasFiberMaterials_; }
+    bool strictlyOpaqueSurface() const { return strictlyOpaqueSurface_; }
 private:
     std::shared_ptr<const MaterialGeneration> generation_;
     std::unique_ptr<Buffer> buffer_;
     std::shared_ptr<const MaterialValueProgramSet> values_;
     std::unique_ptr<Buffer> valueBuffer_;
     bool strictlyOpaqueShadows_ = false;
+    bool hasFiberMaterials_ = false;
+    bool strictlyOpaqueSurface_ = false;
 };
 
 } // namespace metallic::render

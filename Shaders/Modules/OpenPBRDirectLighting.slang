@@ -200,9 +200,6 @@ public float3 shadeOpenPBRDirectSurface(Ray ray, HitInfo hit, float2 samplePixel
 #if METALLIC_CUSTOM_MATERIALS
 #if defined(MATERIAL_PROGRAM_ID)
     uint specializedProgram = MATERIAL_PROGRAM_ID;
-#else
-    uint specializedProgram = 0u;
-#endif
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex, specializedProgram);
     if (family == 1u) {
         var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
@@ -212,6 +209,13 @@ public float3 shadeOpenPBRDirectSurface(Ray ray, HitInfo hit, float2 samplePixel
         var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, specializedProgram);
         return shadeSceneDirectSurface(program, ray, hit, samplePixel, push, seed, sampledEnvironment, false);
     }
+#else
+    uint family = sceneSurfaceMaterialFamily(hit.materialIndex, 0u);
+    if (family != 0u) {
+        var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, 0u);
+        return shadeSceneDirectSurface(program, ray, hit, samplePixel, push, seed, sampledEnvironment, false);
+    }
+#endif
 #endif
     var program = makeOpenPBRMaterialProgram(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false);
     program.program.fixedMetalness = fixedMetalness;

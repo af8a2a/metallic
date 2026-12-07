@@ -28,12 +28,14 @@ namespace Metallic.OpenPBR
 // ComprehensiveReflectionTransmissionCoefficient //
 ////////////////////////////////////////////////////
 
-#ifdef METALLIC_CUSTOM_MATERIALS
-#if !METALLIC_CUSTOM_MATERIALS
+#ifdef METALLIC_OPENPBR_CUSTOM_LAYERS
+#if !METALLIC_OPENPBR_CUSTOM_LAYERS
 #define OPENPBR_PRUNE_THIN_FILM 1
 #else
 #define OPENPBR_PRUNE_THIN_FILM 0
 #endif
+#elif defined(METALLIC_CUSTOM_MATERIALS) && !METALLIC_CUSTOM_MATERIALS
+#define OPENPBR_PRUNE_THIN_FILM 1
 #else
 #define OPENPBR_PRUNE_THIN_FILM 0
 #endif

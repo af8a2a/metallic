@@ -59,6 +59,7 @@ public float3 integrateDirectLighting<TPrepared : IPreparedSurfaceClosure, TLigh
 {
     float3 radiance = initialRadiance;
     uint count = lights.count();
+    [loop]
     for (uint index = 0u; index < count; ++index) {
         SurfaceLightSample light = lights.sample(index);
         if (light.integrated) {

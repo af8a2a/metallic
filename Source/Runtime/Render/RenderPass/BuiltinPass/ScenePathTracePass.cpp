@@ -939,6 +939,17 @@ public:
             (useOpenPBRBsdf(properties()) || useGltfExperimentBsdf(properties())) && exportDenoiserGuides(properties()) &&
             uintProperty(properties(), "samples", kDefaultPathTraceSamples, 1, kMaxPathTraceSamples) == 1;
         if (singleSampleGuides != compiledSingleSampleGuides_) { return compile(context, log); }
+        const bool currentPhysicalAtmosphere =
+            (context.runtimeScene == nullptr && context.world() == nullptr) ||
+            resolveWorldEnvironment(context.runtimeScene, context.world()).source ==
+                environment::EnvironmentSource::PhysicalAtmosphere;
+        if (currentPhysicalAtmosphere != compiledPhysicalAtmosphere_) { return compile(context, log); }
+        if (const auto binding = sceneResources_.materialBinding()) {
+            if (binding->hasFiberMaterials() != compiledSceneHasFiber_ ||
+                binding->strictlyOpaqueSurface() != compiledSceneStrictlyOpaque_) {
+                return compile(context, log);
+            }
+        }
         // Resource-only graph rebuilds reuse compiled passes. Deferred compile-time
         // settings must rebuild their matching shader and descriptor variants.
         if (visibilityDeferred_ && programs_[static_cast<size_t>(PathTracePermutation::Base)].valid() &&
@@ -1018,6 +1029,7 @@ public:
             return makeError(Error::Unsupported);
         }
         device_ = context.device;
+        graphicsQueue_ = context.graphicsQueue;
         aerialCacheInitializedAllocation_.reset();
         cameraAerialVolume_.reset();
         cameraAerialVolumeView_.reset();
@@ -1141,11 +1153,20 @@ public:
             log = "Deferred Lumen previous position, specular and diffuse albedo outputs require exportLumenReceivers";
             return makeError(Error::InvalidArgument);
         }
+        const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials();
+        const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface();
+        const bool physicalAtmosphere =
+            (context.runtimeScene == nullptr && context.world() == nullptr) ||
+            resolveWorldEnvironment(context.runtimeScene, context.world()).source ==
+                environment::EnvironmentSource::PhysicalAtmosphere;
         const std::string shaderKey = std::string(moduleName) + "." + entryPointName +
             "|pathDiagnostics=" + (pathDiagnosticsEnabled() ? properties().at("diagnosticPixels").dump() : "off") +
             "|valuePrograms=" + std::to_string(baseValueKey) +
             "|programBinning=" + (programBinning ? "1" : "0") +
             "|coveragePrograms=" + std::to_string(materialCoverageShaderKey(valuePrograms.get())) +
+            "|hasFiber=" + (sceneHasFiber ? "1" : "0") +
+            "|strictOpaque=" + (sceneStrictlyOpaque ? "1" : "0") +
+            "|physicalAtmosphere=" + (physicalAtmosphere ? "1" : "0") +
             "|textureCount=" + std::to_string(sceneResources_.materialTextureCount()) +
             "|cache=" + std::to_string(cacheMode_) +
             "|singleSampleGuides=" + (singleSampleGuides ? "1" : "0") +
@@ -1477,7 +1498,10 @@ public:
                 rayProgram_, rayEncoder_, log);
             if (!result) { return result; }
             compiledShaderKey_ = shaderKey;
-        compiledClosureValueKey_ = valuePrograms->key();
+            compiledClosureValueKey_ = valuePrograms->key();
+            compiledPhysicalAtmosphere_ = physicalAtmosphere;
+            compiledSceneHasFiber_ = sceneHasFiber;
+            compiledSceneStrictlyOpaque_ = sceneStrictlyOpaque;
             compiledSingleSampleGuides_ = singleSampleGuides;
             compiledInlineComputeRoot_ = false;
             compiledTrustedSceneParameters_ = false;
@@ -1638,7 +1662,12 @@ public:
                 ++closureCacheMisses;
                 PendingPermutationJob closureJob{
                     .permutation = PathTracePermutation::Base,
-                    .extraDefines = {{"MATERIAL_CLASS", "4"}, {"MATERIAL_PROGRAM_ID", programBinning ? "1" : std::to_string(manifest.programId)}},
+                    .extraDefines = {
+                        {"MATERIAL_CLASS", "4"},
+                        {"MATERIAL_PROGRAM_ID", programBinning ? "1" : std::to_string(manifest.programId)},
+                        {"MATERIAL_CLOSURE_FAMILY", manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure ? "1" : "2"},
+                        {"METALLIC_OPENPBR_CUSTOM_LAYERS", "0"},
+                    },
                     .bindings = &baseBindings,
                     .target = &program,
                     .definition = manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure
@@ -1742,7 +1771,9 @@ public:
                 ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
                 std::vector<SlangMacroDefine> defines;
                 defines.reserve(job.extraDefines.size() + 24);
+                bool hasOpenPBRCustomLayersDefine = false;
                 for (const auto& [name, value] : job.extraDefines) {
+                    if (name == "METALLIC_OPENPBR_CUSTOM_LAYERS") { hasOpenPBRCustomLayersDefine = true; }
                     defines.push_back({name.c_str(), value.c_str()});
                 }
                 if (exportLumenReceivers) { defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"}); }
@@ -1797,6 +1828,32 @@ public:
                 }
                 const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
                 applyPathTraceShaderPolicy(request, sourcePolicy);
+                if (!job.standaloneDeferredStage && specializationConstants.empty()) {
+                    const bool jobHasCustomMaterials = !job.overrideMaterialInclude.empty() || shaderOptions.customMaterials;
+                    const auto hasDefine = [&](std::string_view key) {
+                        return std::any_of(request.defines.begin(), request.defines.end(),
+                            [&](const auto& entry) { return entry.first == key; });
+                    };
+                    if (jobHasCustomMaterials && !hasOpenPBRCustomLayersDefine &&
+                        valuePrograms->openPBRValueProgramCount() == 0 &&
+                        !hasDefine("METALLIC_OPENPBR_CUSTOM_LAYERS")) {
+                        request.defines.emplace_back("METALLIC_OPENPBR_CUSTOM_LAYERS", "0");
+                    }
+                    if (!visibilityDeferred_ && !sceneHasFiber && !hasDefine("METALLIC_SCENE_HAS_FIBER")) {
+                        request.defines.emplace_back("METALLIC_SCENE_HAS_FIBER", "0");
+                    }
+                    if (!visibilityDeferred_ && useOpenPBR && !rayPipeline && sceneStrictlyOpaque) {
+                        if (!hasDefine("METALLIC_SCENE_STRICT_OPAQUE_SHADOWS")) {
+                            request.defines.emplace_back("METALLIC_SCENE_STRICT_OPAQUE_SHADOWS", "1");
+                        }
+                        if (!hasDefine("METALLIC_PT_OPAQUE_ONLY")) {
+                            request.defines.emplace_back("METALLIC_PT_OPAQUE_ONLY", "1");
+                        }
+                    }
+                    if (!physicalAtmosphere && !hasDefine("METALLIC_PHYSICAL_ATMOSPHERE")) {
+                        request.defines.emplace_back("METALLIC_PHYSICAL_ATMOSPHERE", "0");
+                    }
+                }
                 const ShaderRequestView source(request);
                 std::string debugName;
                 if (job.wavefrontStage.has_value()) {
@@ -1969,6 +2026,9 @@ public:
 
         compiledShaderKey_ = shaderKey;
         compiledClosureValueKey_ = valuePrograms->key();
+        compiledPhysicalAtmosphere_ = physicalAtmosphere;
+        compiledSceneHasFiber_ = sceneHasFiber;
+        compiledSceneStrictlyOpaque_ = sceneStrictlyOpaque;
         compiledSingleSampleGuides_ = singleSampleGuides;
         compiledInlineComputeRoot_ = inlineComputeRoot;
         compiledTrustedSceneParameters_ = trustedSceneParameters;
@@ -2162,6 +2222,27 @@ public:
             diagnosticStream = *stream;
         }
         if (!environment.valid()) { return {}; }
+        if (!compiledPhysicalAtmosphere_ &&
+            environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
+            device_ != nullptr && graphicsQueue_ != nullptr) {
+            if (auto idleResult = device_->waitIdle(); !idleResult) {
+                spdlog::error("[ScenePathTracePass] Wait idle before physical atmosphere recompile failed");
+                return idleResult;
+            }
+            RenderGraphCompileContext recompileContext{};
+            recompileContext.device = device_;
+            recompileContext.graphicsQueue = graphicsQueue_;
+            recompileContext.runtimeScene = lightScene;
+            recompileContext.renderWorld = context.world();
+            recompileContext.subsystemHost = context.subsystems();
+            recompileContext.width = context.width();
+            recompileContext.height = context.height();
+            std::string recompileLog;
+            if (auto recompileResult = compile(recompileContext, recompileLog); !recompileResult) {
+                spdlog::error("[ScenePathTracePass] Physical atmosphere recompile failed: {}", recompileLog);
+                return recompileResult;
+            }
+        }
         const auto& celestialRecords = environmentResources->celestialRecords;
         const CelestialLightingResources& celestial = environmentResources->celestial;
         if (celestial.buffer == nullptr) { return makeError(Error::InvalidArgument); }
@@ -5266,6 +5347,9 @@ private:
     bool compiledExportLumenPreviousPosition_ = false;
     bool compiledExportLumenSpecular_ = false;
     bool compiledExportLumenDiffuseAlbedo_ = false;
+    bool compiledPhysicalAtmosphere_ = true;
+    bool compiledSceneHasFiber_ = true;
+    bool compiledSceneStrictlyOpaque_ = false;
     Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
         uint32_t width, uint32_t height)
     {
@@ -5338,6 +5422,7 @@ private:
         .addressW = SamplerAddressMode::Repeat,
     };
     Device* device_ = nullptr;
+    Queue* graphicsQueue_ = nullptr;
     SamplerDesc openPBRLutSampler_{
         .minFilter = SamplerFilter::Linear,
         .magFilter = SamplerFilter::Linear,

@@ -115,6 +115,7 @@ internal float3 pathTraceOpenPBRCore(
     HitInfo suppliedPrimaryHit,
     bool capturePrimaryQuery,
     inout OpenPBRPrimaryQuery primaryQuery,
+    bool allowGuides,
     uint2 guidePixel
 #if METALLIC_PT_PATH_DIAGNOSTICS
     , uint diagnosticRow = 0xffffffffu
@@ -144,33 +145,38 @@ internal float3 pathTraceOpenPBRCore(
     for (uint depth = 0u; depth < maxDepth; ++depth) {
         HitInfo hit;
         bool found;
+        bool needsTrace = true;
+        bool recordPrimaryQuery = false;
         if (!primaryQueryConsumed) {
             // BLEND continuation can revisit depth zero from another origin.
             primaryQueryConsumed = true;
             if (hasSuppliedPrimary) {
                 hit = suppliedPrimaryHit;
                 found = suppliedPrimaryFound;
+                needsTrace = false;
             } else if (capturePrimaryQuery && primaryQuery.queried) {
                 hit = primaryQuery.hit;
                 found = primaryQuery.found;
+                needsTrace = false;
             } else {
-                found = traceClosest(ray, push, hit);
-                if (capturePrimaryQuery) {
-                    primaryQuery.hit = hit;
-                    primaryQuery.found = found;
-                    primaryQuery.queried = true;
-#if !SHARC_UPDATE
-                    // Keep reconstruction in the original loop. Consume only an
-                    // independent guide evaluation here, before any path closure.
-                    if (guidePixel.x < push.width && guidePixel.y < push.height) {
-                        evaluateAndWriteOpenPbrPrimaryGuides(guidePixel, ray, rayCone,
-                            push, found, hit);
-                    }
-#endif
-                }
+                recordPrimaryQuery = capturePrimaryQuery;
             }
-        } else {
+        }
+        if (needsTrace) {
             found = traceClosest(ray, push, hit);
+            if (recordPrimaryQuery) {
+                primaryQuery.hit = hit;
+                primaryQuery.found = found;
+                primaryQuery.queried = true;
+#if !SHARC_UPDATE
+                // Keep reconstruction in the original loop. Consume only an
+                // independent guide evaluation here, before any path closure.
+                if (allowGuides && guidePixel.x < push.width && guidePixel.y < push.height) {
+                    evaluateAndWriteOpenPbrPrimaryGuides(guidePixel, ray, rayCone,
+                        push, found, hit);
+                }
+#endif
+            }
         }
 #if METALLIC_PT_PATH_DIAGNOSTICS
         uint diagnosticDepth = depth;
@@ -219,6 +225,7 @@ internal float3 pathTraceOpenPBRCore(
 #endif
 }
 
+[ForceInline]
 public float3 pathTraceOpenPBRWithPrimaryQuery(
     Ray ray,
     RayCone rayCone,
@@ -226,7 +233,9 @@ public float3 pathTraceOpenPBRWithPrimaryQuery(
     inout uint seed,
     out float specularHitDistance,
     inout OpenPBRPrimaryQuery primaryQuery,
-    uint2 guidePixel = uint2(0xffffffffu)
+    uint2 guidePixel = uint2(0xffffffffu),
+    bool capturePrimaryQuery = true,
+    bool allowGuides = true
 #if METALLIC_PT_PATH_DIAGNOSTICS
     , uint diagnosticRow = 0xffffffffu
 #endif
@@ -234,7 +243,7 @@ public float3 pathTraceOpenPBRWithPrimaryQuery(
 {
     HitInfo unusedSupplied = {};
     return pathTraceOpenPBRCore(ray, rayCone, push, seed, specularHitDistance,
-        false, false, unusedSupplied, true, primaryQuery, guidePixel
+        false, false, unusedSupplied, capturePrimaryQuery, primaryQuery, allowGuides, guidePixel
 #if METALLIC_PT_PATH_DIAGNOSTICS
         , diagnosticRow
 #endif
@@ -244,11 +253,9 @@ public float3 pathTraceOpenPBRWithPrimaryQuery(
 public float3 pathTraceOpenPBRWithPrimaryHit(Ray ray, RayCone rayCone, ScenePathTracePush push,
     inout uint seed, out float specularHitDistance, bool hasPrimaryHit, HitInfo primaryHit)
 {
-    OpenPBRPrimaryQuery primaryQuery;
-    primaryQuery.hit = primaryHit;
-    primaryQuery.queried = hasPrimaryHit;
-    primaryQuery.found = hasPrimaryHit;
-    return pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed, specularHitDistance, primaryQuery);
+    OpenPBRPrimaryQuery unusedQuery = (OpenPBRPrimaryQuery)0;
+    return pathTraceOpenPBRCore(ray, rayCone, push, seed, specularHitDistance,
+        hasPrimaryHit, hasPrimaryHit, primaryHit, false, unusedQuery, false, uint2(0xffffffffu));
 }
 
 // Preserve the ray-primary reference API; the raster path supplies an authored
@@ -264,6 +271,7 @@ public float3 pathTraceOpenPBR(Ray ray, RayCone rayCone, ScenePathTracePush push
 #if !SHARC_UPDATE
 // Unified trace dispatch core serving both standard and guide-export policies,
 // whether specialized via kOpenPBRGuideExportEnabled or compile-time constant.
+[ForceInline]
 public void dispatchOpenPbrRayQueryPathTracePolicy(
     uint3 dispatchThreadId, ScenePathTracePush push, bool exportGuides)
 {
@@ -341,14 +349,14 @@ public void dispatchOpenPbrRayQueryPathTracePolicy(
             Metallic.PathDiagnostics.write(diagnosticRow, 2u, float4(ray.direction, asfloat(sampleFrame)));
             Metallic.PathDiagnostics.write(diagnosticRow, 4u, float4(diagnosticJitter, asfloat(uint2(samples, push.maxDepth))));
             float3 sampleRadiance = pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed,
-                sampleSpecularHitDistance, primaryQuery, guidePixel, diagnosticRow);
+                sampleSpecularHitDistance, primaryQuery, guidePixel, exportGuides, exportGuides, diagnosticRow);
             Metallic.PathDiagnostics.write(diagnosticRow, 3u, float4(sampleRadiance, asfloat(seed)));
             color += sampleRadiance;
         } else
 #endif
         {
             color += pathTraceOpenPBRWithPrimaryQuery(ray, rayCone, push, seed,
-                sampleSpecularHitDistance, primaryQuery, guidePixel);
+                sampleSpecularHitDistance, primaryQuery, guidePixel, exportGuides, exportGuides);
         }
         if (exportGuides && sampleIndex == 0u) {
             firstSampleSpecularHitDistance = sampleSpecularHitDistance;

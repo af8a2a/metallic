@@ -75,6 +75,7 @@ public OpenPBRDirectLighting openPbrPrepareDirectAndEnvComponents(
     OpenPBRDirectLighting result = (OpenPBRDirectLighting)0;
     uint count = lights.count();
     uint candidateMask = 0u;
+    [loop]
     for (uint index = 0u; index < kOpenPBRPathDirectLightCount; ++index) {
         if (index >= count) { break; }
         SurfaceLightSample light = lights.sample(index);
@@ -123,6 +124,7 @@ public OpenPBRDiffuseSpecular openPbrResolveDirectComponents(
 )
 {
     OpenPBRDiffuseSpecular result = openPBRMakeZeroDiffuseSpecular();
+    [loop]
     for (uint index = 0u; index < kOpenPBRPathDirectLightCount; ++index) {
         if ((lighting.activeMask & (1u << index)) == 0u) { continue; }
         SurfaceLightSample light = lighting.samples[index].light;

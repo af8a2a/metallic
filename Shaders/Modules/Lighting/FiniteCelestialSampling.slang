@@ -58,10 +58,17 @@ public PunctualLightSample samplePhysicalCelestialDisk(GPUAtmosphereParameters a
     return result;
 }
 
+#ifndef METALLIC_PHYSICAL_ATMOSPHERE
+#define METALLIC_PHYSICAL_ATMOSPHERE 1
+#endif
+
 public PunctualLightSample samplePathCelestialLightAtPosition(StructuredBuffer<GPUCelestialLight> lights,
     uint slot, float3 worldPosition, inout uint seed)
 {
     let result = sampleCelestialLight(lights, slot);
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return result;
+#else
     if (!any(result.illuminance > 0.0)) { return result; }
     let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
     GPUAtmosphereParameters atmosphere;
@@ -72,6 +79,7 @@ public PunctualLightSample samplePathCelestialLightAtPosition(StructuredBuffer<G
     float2 uniform = float2(punctualSamplingRandom(seed), punctualSamplingRandom(seed));
     return samplePhysicalCelestialDisk(atmosphere, resolveUniform(resources.transmittance), slot,
         Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, worldPosition), uniform);
+#endif
 }
 
 public float3 physicalDeltaMissDisks(GPUAtmosphereParameters atmosphere, Texture2D<float4> transmittance,
@@ -83,6 +91,9 @@ public float3 physicalDeltaMissDisks(GPUAtmosphereParameters atmosphere, Texture
 
 public float3 physicalDeltaMissDisks(EnvironmentResourceParameters resources, float3 direction, float3 worldOrigin)
 {
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return float3(0.0);
+#else
     GPUAtmosphereParameters atmosphere;
     if (resources.transmittance.index == 0xffffffffu || !loadPhysicalAtmosphere(resources, atmosphere)) {
         return float3(0.0);
@@ -92,5 +103,6 @@ public float3 physicalDeltaMissDisks(EnvironmentResourceParameters resources, fl
     // on this miss only, with weight one, and retain ordinary environment light.
     return physicalDeltaMissDisks(atmosphere, resolveUniform(resources.transmittance), direction,
         Metallic.Atmosphere::worldToAtmosphereKm(atmosphere, worldOrigin));
+#endif
 }
 } // namespace Metallic.Lighting

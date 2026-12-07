@@ -11,12 +11,18 @@ using Metallic;
 #ifndef METALLIC_DEFERRED_FAST_PATH
 #define METALLIC_DEFERRED_FAST_PATH 0
 #endif
+#ifndef METALLIC_PHYSICAL_ATMOSPHERE
+#define METALLIC_PHYSICAL_ATMOSPHERE 1
+#endif
 
 namespace Metallic.Lighting
 {
 public bool loadPhysicalAtmosphere(EnvironmentResourceParameters resources, out GPUAtmosphereParameters parameters)
 {
     parameters = {};
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return false;
+#else
     if (resources.atmosphereParameters.index == 0xffffffffu) { return false; }
     let buffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
     uint count, stride;
@@ -24,6 +30,7 @@ public bool loadPhysicalAtmosphere(EnvironmentResourceParameters resources, out 
     if (count == 0u) { return false; }
     parameters = buffer[0];
     return parameters.settings.y > 0.5;
+#endif
 }
 
 public float3 physicalCelestialIrradiance(GPUAtmosphereParameters atmosphere, Texture2D<float4> transmittance,
@@ -135,6 +142,9 @@ public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCe
     uint slot, float3 worldPosition, SamplerState linearClamp)
 {
     PunctualLightSample result = sampleCelestialLight(lights, slot);
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return result;
+#else
     if (!any(result.illuminance > 0.0)) { return result; }
 #if SHARC_UPDATE
     let resources = getSceneResourceParameters().environment;
@@ -162,12 +172,16 @@ public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCe
     }
 #endif
     return result;
+#endif
 }
 
 public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCelestialLight> lights,
     uint slot, float3 worldPosition)
 {
     PunctualLightSample result = sampleCelestialLight(lights, slot);
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return result;
+#else
     if (!any(result.illuminance > 0.0)) { return result; }
     GPUAtmosphereParameters atmosphere;
 #if SHARC_UPDATE
@@ -180,12 +194,16 @@ public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCe
             resources.cloudShadow, slot, worldPosition);
     }
     return result;
+#endif
 }
 
 public float3 physicalVisibleEnvironment<TShadow : Metallic.Atmosphere::IAtmosphereLightShadow>(
     EnvironmentResourceParameters resources, float3 direction, float3 primaryWorldOrigin, TShadow shadow,
     bool includeViewCloudMedium = true)
 {
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return float3(0.0);
+#else
     GPUAtmosphereParameters atmosphere;
     if (resources.skyView.index == 0xffffffffu || resources.transmittance.index == 0xffffffffu ||
         !loadPhysicalAtmosphere(resources, atmosphere)) { return float3(0.0); }
@@ -202,6 +220,7 @@ public float3 physicalVisibleEnvironment<TShadow : Metallic.Atmosphere::IAtmosph
     }
     return Metallic.Atmosphere::visibleSky(diskAtmosphere, resolveUniform(resources.skyView),
         resolveUniform(resources.transmittance), direction, true);
+#endif
 }
 
 public float3 physicalVisibleEnvironment(EnvironmentResourceParameters resources, float3 direction, float3 primaryWorldOrigin,
@@ -213,11 +232,15 @@ public float3 physicalVisibleEnvironment(EnvironmentResourceParameters resources
 
 public bool physicalEnvironmentEnabled(EnvironmentResourceParameters resources)
 {
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return false;
+#else
     if (resources.atmosphereParameters.index == 0xffffffffu) { return false; }
     let buffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
     uint count, stride;
     buffer.GetDimensions(count, stride);
     return count != 0u && buffer[0].settings.y > 0.5;
+#endif
 }
 
 public float physicalNrdInversePreExposure(EnvironmentResourceParameters resources)
@@ -249,7 +272,9 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
     Metallic.Atmosphere::AtmosphereSegment result;
     result.radiance = float3(0.0);
     result.transmittance = float3(1.0);
-#if METALLIC_DEFERRED_FAST_PATH
+#if !METALLIC_PHYSICAL_ATMOSPHERE
+    return result;
+#elif METALLIC_DEFERRED_FAST_PATH
     if (resources.atmosphereParameters.index == 0xffffffffu) { return result; }
     let atmosBuffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
     uint atmosCount, atmosStride;

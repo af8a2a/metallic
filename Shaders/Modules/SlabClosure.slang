@@ -636,9 +636,14 @@ public struct DualSlabClosure : ISurfaceClosure
     {
         Prepared result = (Prepared)0;
         result.top = prepareSingleSlab(first, firstNormal.xyz, tangent, woWS);
+        result.operation = uint(control.x);
+        if (result.operation == 0u) {
+            result.primaryNormalWS = result.top.normalWS;
+            result.pFirst = 1.0;
+            return result;
+        }
         result.bottom = prepareSingleSlab(second, secondNormal.xyz, tangent, woWS);
         result.opticalDepth = max(first.opticalDepthFuzzRoughness.xyz, float3(0));
-        result.operation = uint(control.x);
         result.weight = saturate(control.y);
 
         if (result.operation == 1u) {

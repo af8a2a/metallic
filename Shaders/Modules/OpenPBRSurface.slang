@@ -73,7 +73,7 @@ public float4 sampleOpenPBRLut3D(int lutId, float3 uvw)
 // Tests can supply a concrete context without importing this program's resources.
 public struct SceneOpenPBRContext : IOpenPBRContext
 {
-#if METALLIC_CUSTOM_MATERIALS
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
     public static const bool kEnableSheenAndCoat = true;
 #else
     public static const bool kEnableSheenAndCoat = false;
@@ -83,11 +83,7 @@ public struct SceneOpenPBRContext : IOpenPBRContext
     public static const bool kEnableSampling = true;
     public static bool enableSheenAndCoat()
     {
-#if METALLIC_CUSTOM_MATERIALS
-        return true;
-#else
-        return false;
-#endif
+        return kEnableSheenAndCoat;
     }
     public static bool enableDispersion() { return false; }
     public static bool enableTranslucency() { return true; }
@@ -1060,21 +1056,19 @@ public SceneSurfaceSummary evaluateSceneSurfaceSummary<TProgram : ISceneSurfaceM
 public SceneSurfaceSummary evaluateSceneSurfaceGuides(inout HitInfo hit, ScenePathTracePush push,
     RayCone rayCone, float3 rayDirection, inout uint seed)
 {
+#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER
     let transport = loadSceneMaterial(hit.materialIndex);
     if (materialDomain(transport) == kMaterialDomainFiber) {
         hit.normal = faceForwardShadingNormal(Metallic::safeNormalize(hit.normal, hit.geometryNormal),
             hit.geometryNormal, rayDirection);
         return summarizeFiberGuides(sceneFiberParameters(transport));
     }
+#endif
     let context = sceneSurfaceMaterialContextForRay(hit, rayCone, rayDirection, false);
     let instance = sceneMaterialInstanceRef(hit.materialIndex);
 #if METALLIC_CUSTOM_MATERIALS
     uint family = sceneSurfaceMaterialFamily(hit.materialIndex);
-    if (family == 1u) {
-        var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, rayCone, rayDirection, seed, true, false);
-        return evaluateSceneSurfaceSummary(material, context, instance, hit, seed);
-    }
-    if (family == 2u) {
+    if (family != 0u) {
         var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, rayCone, rayDirection, seed, true, false);
         return evaluateSceneSurfaceSummary(material, context, instance, hit, seed);
     }

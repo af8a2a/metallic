@@ -374,7 +374,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 
 public struct DeferredOpenPBRContext : IOpenPBRContext
 {
-#if METALLIC_CUSTOM_MATERIALS
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
     public static const bool kEnableSheenAndCoat = true;
 #else
     public static const bool kEnableSheenAndCoat = false;
@@ -423,6 +423,13 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     Metallic.TerrainVT::TerrainVTProjection terrainVTProjection, int fixedMetalness = -1, bool opaquePrimary = false)
 {
     RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView()), hit.t);
+#if METALLIC_CUSTOM_MATERIALS && defined(MATERIAL_CLOSURE_FAMILY) && MATERIAL_CLOSURE_FAMILY == 1
+    var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, MATERIAL_PROGRAM_ID);
+    return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
+#elif METALLIC_CUSTOM_MATERIALS && defined(MATERIAL_CLOSURE_FAMILY) && MATERIAL_CLOSURE_FAMILY == 2
+    var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, MATERIAL_PROGRAM_ID);
+    return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
+#else
 #if METALLIC_CUSTOM_MATERIALS
 #if defined(MATERIAL_PROGRAM_ID)
     uint specializedProgram = MATERIAL_PROGRAM_ID;
@@ -457,5 +464,6 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     // sentinel before material evaluation translates the byte offset back to an ID.
     program.program.rasterSourceMaterial = hit.materialIndex;
     return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, true);
+#endif
 }
 } // namespace Metallic.VisibilityLighting

@@ -134,6 +134,7 @@ void openPbrWavefrontShadeComplexMain(uint3 id : SV_DispatchThreadID)
                 if (luminanceMax(state.throughput) <= 0.000001) {
                     control = OpenPBRPathControl.Stop;
                 } else {
+#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER
                     SceneMaterialData transport = loadSceneMaterial(hit.materialIndex);
                     if (materialDomain(transport) == kMaterialDomainFiber) {
                         const float3 stableNormal = hit.normal;
@@ -141,19 +142,12 @@ void openPbrWavefrontShadeComplexMain(uint3 id : SV_DispatchThreadID)
                         bool continued = shadeSceneFiber(sceneFiberParameters(transport), hit, stableNormal, push, depth,
                             ray, state.rayCone, state.seed, state.throughput, state.radiance, state.previousBsdfPdf, previousScatterDelta);
                         control = continued ? OpenPBRPathControl.Next : OpenPBRPathControl.Stop;
-                    } else {
+                    } else
+#endif
+                    {
 #if METALLIC_CUSTOM_MATERIALS
                         uint family = sceneSurfaceMaterialFamily(hit.materialIndex);
-                        if (family == 1u) {
-                            var material = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, state.rayCone, ray.direction, state.seed, true, true);
-                            control = shadeSlabSurfacePathVertex(material, hit, push, ray, state.rayCone, state.seed, depth,
-                                state.radiance, state.throughput, state.previousBsdfPdf, previousScatterDelta,
-                                interiorStack, captureSpecularHitDistance
-#if SHARC_QUERY
-                                , cache
-#endif
-                            );
-                        } else if (family == 2u) {
+                        if (family != 0u) {
                             var material = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, state.rayCone, ray.direction, state.seed, true, true);
                             control = shadeSlabSurfacePathVertex(material, hit, push, ray, state.rayCone, state.seed, depth,
                                 state.radiance, state.throughput, state.previousBsdfPdf, previousScatterDelta,

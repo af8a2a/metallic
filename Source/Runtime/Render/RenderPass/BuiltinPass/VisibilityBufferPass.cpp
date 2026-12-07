@@ -1446,6 +1446,46 @@ private:
         if (supportsHzbSpdWaveOps(device.capabilities())) {
             shaderJobs.push_back({kHZBSPDModule, kHZBSPDEntryPoint, false, &hzbSpdWaveShader_, &spdWaveDefine, false});
         }
+        static constexpr std::array<const char*, 9> kStreamClusterRasterEntries = {
+            "streamClusterRasterMain", "streamClusterRasterLegacyMain", "streamClusterRasterPlaneMain",
+            "streamClusterRasterCooperativeMain", "streamClusterRasterWorkBinsMain", "streamClusterRasterWorkControlMain",
+            "streamClusterRasterGroup32Main", "streamClusterRasterGroup64Main", "streamClusterRasterGroup128Main",
+        };
+        static constexpr std::array<const char*, 2> kStreamWorkloadEntries = {
+            "streamWorkloadResetMain", "streamWorkloadMain",
+        };
+        std::array<bool, 9> enabledStreamRasterEntries{};
+        if (hybridRasterizer_) {
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterPrepareMain", false, &streamClusterPrepareShader_, nullptr, false});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterCullMain", false, &streamClusterCullShader_, nullptr, false});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterBinMain", false, &streamClusterBinShader_, nullptr, false});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterCullP0Main", false, &streamClusterCullP0Shader_, nullptr, false});
+            shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterBinP0Main", false, &streamClusterBinP0Shader_, nullptr, false});
+            const char* experiment = std::getenv("METALLIC_SW_GROUP_EXPERIMENT");
+            const bool experiments = experiment && std::strcmp(experiment, "1") == 0;
+            const bool supportsWave32 = supportsStreamRasterWave32(device);
+            for (size_t i = 0; i < streamClusterRasterShaders_.size(); ++i) {
+                if (i >= 6) {
+                    if (!supportsWave32) {
+                        if (experiments) {
+                            log = "SW group experiment requires fixed wave32";
+                            return makeError(Error::Unsupported);
+                        }
+                        continue; // Production falls back to the 128-thread path.
+                    }
+                    if (i != 6 && !experiments) { continue; }
+                }
+                enabledStreamRasterEntries[i] = true;
+                shaderJobs.push_back({
+                    i >= 6 ? "Features/GPUDriven/GPUDrivenStreamGroupRaster"
+                        : i >= 4 ? "Features/GPUDriven/GPUDrivenStreamWorkRaster"
+                        : kMeshletStreamShaderModuleName,
+                    kStreamClusterRasterEntries[i], false, &streamClusterRasterShaders_[i], nullptr, false});
+            }
+            for (size_t i = 0; i < kStreamWorkloadEntries.size(); ++i) {
+                shaderJobs.push_back({"Features/GPUDriven/GPUDrivenStreamWorkload", kStreamWorkloadEntries[i], false, &streamWorkloadShaders_[i], nullptr, false});
+            }
+        }
 
         auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
         const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
@@ -1590,44 +1630,22 @@ private:
             return {};
         };
         if (hybridRasterizer_) {
-            result = createShader(device, kMeshletStreamShaderModuleName,
-                "streamClusterPrepareMain", false, streamClusterPrepareShader_, log);
-            if (result) { result = createStreamCompute(*streamClusterPrepareShader_, streamClusterPreparePipeline_, "cluster candidates"); }
+            result = createStreamCompute(*streamClusterPrepareShader_, streamClusterPreparePipeline_, "cluster candidates");
             if (!result) { return result; }
-            result = createShader(device, kMeshletStreamShaderModuleName,
-                "streamClusterCullMain", false, streamClusterCullShader_, log);
-            if (result) { result = createStreamCompute(*streamClusterCullShader_, streamClusterCullPipeline_, "cluster cull"); }
+            result = createStreamCompute(*streamClusterCullShader_, streamClusterCullPipeline_, "cluster cull");
             if (!result) { return result; }
-            result = createShader(device, kMeshletStreamShaderModuleName,
-                "streamClusterBinMain", false, streamClusterBinShader_, log);
-            if (result) { result = createStreamCompute(*streamClusterBinShader_, streamClusterBinPipeline_, "cluster bin"); }
-            if (result) { result = createShader(device, kMeshletStreamShaderModuleName,
-                "streamClusterCullP0Main", false, streamClusterCullP0Shader_, log); }
-            if (result) { result = createStreamCompute(*streamClusterCullP0Shader_, streamClusterCullP0Pipeline_, "P0 cluster cull"); }
-            if (result) { result = createShader(device, kMeshletStreamShaderModuleName,
-                "streamClusterBinP0Main", false, streamClusterBinP0Shader_, log); }
-            if (result) { result = createStreamCompute(*streamClusterBinP0Shader_, streamClusterBinP0Pipeline_, "P0 cluster bin"); }
-            const char* rasterEntries[] = {"streamClusterRasterMain", "streamClusterRasterLegacyMain", "streamClusterRasterPlaneMain", "streamClusterRasterCooperativeMain", "streamClusterRasterWorkBinsMain", "streamClusterRasterWorkControlMain", "streamClusterRasterGroup32Main", "streamClusterRasterGroup64Main", "streamClusterRasterGroup128Main"};
-            for (size_t i=0; result && i<streamClusterRasterShaders_.size(); ++i) {
-                if (i >= 6) {
-                    const char* experiment = std::getenv("METALLIC_SW_GROUP_EXPERIMENT");
-                    const bool experiments = experiment && std::strcmp(experiment, "1") == 0;
-                    if (!supportsStreamRasterWave32(device)) {
-                        if (experiments) {
-                            log = "SW group experiment requires fixed wave32";
-                            return makeError(Error::Unsupported);
-                        }
-                        continue; // Production falls back to the 128-thread path.
-                    }
-                    if (i != 6 && !experiments) { continue; }
-                }
-                result = createShader(device, i >= 6 ? "Features/GPUDriven/GPUDrivenStreamGroupRaster" : i >= 4 ? "Features/GPUDriven/GPUDrivenStreamWorkRaster" : kMeshletStreamShaderModuleName, rasterEntries[i], false, streamClusterRasterShaders_[i], log);
-                if (result) { result = createStreamCompute(*streamClusterRasterShaders_[i], streamClusterRasterPipelines_[i], rasterEntries[i]); }
+            result = createStreamCompute(*streamClusterBinShader_, streamClusterBinPipeline_, "cluster bin");
+            if (!result) { return result; }
+            result = createStreamCompute(*streamClusterCullP0Shader_, streamClusterCullP0Pipeline_, "P0 cluster cull");
+            if (!result) { return result; }
+            result = createStreamCompute(*streamClusterBinP0Shader_, streamClusterBinP0Pipeline_, "P0 cluster bin");
+            if (!result) { return result; }
+            for (size_t i = 0; result && i < streamClusterRasterShaders_.size(); ++i) {
+                if (!enabledStreamRasterEntries[i]) { continue; }
+                result = createStreamCompute(*streamClusterRasterShaders_[i], streamClusterRasterPipelines_[i], kStreamClusterRasterEntries[i]);
             }
-            const char* workloadEntries[] = {"streamWorkloadResetMain", "streamWorkloadMain"};
-            for (size_t i = 0; result && i < 2; ++i) {
-                result = createShader(device, "Features/GPUDriven/GPUDrivenStreamWorkload", workloadEntries[i], false, streamWorkloadShaders_[i], log);
-                if (result) { result = createStreamCompute(*streamWorkloadShaders_[i], streamWorkloadPipelines_[i], workloadEntries[i]); }
+            for (size_t i = 0; result && i < kStreamWorkloadEntries.size(); ++i) {
+                result = createStreamCompute(*streamWorkloadShaders_[i], streamWorkloadPipelines_[i], kStreamWorkloadEntries[i]);
             }
             if (!result) { return result; }
         }

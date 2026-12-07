@@ -31,7 +31,7 @@ namespace {
 
 using Json = nlohmann::json;
 constexpr size_t kResidentPipelineLimit = 512;
-constexpr uint32_t kManifestVersion = 1;
+constexpr uint32_t kManifestVersion = 2;
 
 std::atomic<std::shared_ptr<SamplePipelineCache::Recording>> activeRecording;
 
@@ -144,6 +144,7 @@ struct SamplePipelineCache::Prefetch {
     std::filesystem::path directory;
     Json sourceRequests = Json::array();
     std::unordered_set<std::string> sourceIdentities;
+    std::unordered_set<std::string> observedSourceIdentities;
     std::unordered_set<std::string> currentShaders;
     std::vector<ParsedRecipe> recipes;
     std::vector<std::string> deferredNames;
@@ -160,6 +161,7 @@ public:
     std::mutex mutex;
     Json sourceRequests = Json::array();
     std::unordered_set<std::string> sourceIdentities;
+    std::unordered_set<std::string> observedSourceIdentities;
     std::vector<std::string> pipelineNames;
     std::unordered_set<std::string> pipelineKeys;
     std::vector<PipelineRecipe> pending;
@@ -688,6 +690,19 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
 void SamplePipelineCache::Recording::save()
 {
     std::lock_guard lock(mutex);
+    if (!observedSourceIdentities.empty() && sourceRequests.is_array()) {
+        Json activeRequests = Json::array();
+        for (const auto& entry : sourceRequests) {
+            const auto id = entry.value("identity", std::string{});
+            if (!id.empty() && observedSourceIdentities.contains(id)) {
+                activeRequests.push_back(entry);
+            }
+        }
+        if (activeRequests.size() != sourceRequests.size()) {
+            sourceRequests = std::move(activeRequests);
+            dirty = true;
+        }
+    }
     if (!dirty || sourceRequests.empty()) { return; }
     std::filesystem::create_directories(directory);
     for (const auto& recipe : pending) {
@@ -757,6 +772,7 @@ void SamplePipelineCache::recordShader(const SlangShaderDesc& desc)
     if (!identity) { return; }
     const auto key = debug::debugSha256(*identity);
     std::lock_guard lock(recording->mutex);
+    recording->observedSourceIdentities.insert(key);
     if (recording->sourceIdentities.insert(key).second) {
         recording->sourceRequests.push_back(shaderRequest(desc, key));
         recording->dirty = true;

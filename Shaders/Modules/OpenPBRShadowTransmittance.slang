@@ -151,6 +151,10 @@ public float3 openPbrRayOffsetNormal(float3 direction, float3 geometryNormal)
 
 public static const uint kOpenPBRShadowTransmissionMaxHits = 16u;
 
+#ifndef METALLIC_SCENE_STRICT_OPAQUE_SHADOWS
+#define METALLIC_SCENE_STRICT_OPAQUE_SHADOWS 0
+#endif
+
 public float3 openPbrShadowTransmittance(
     float3 origin,
     float3 direction,
@@ -165,10 +169,16 @@ public float3 openPbrShadowTransmittance(
     float3 transmittance = float3(1.0, 1.0, 1.0);
 
 #if !METALLIC_PT_RAY_PIPELINE && !METALLIC_REALTIME_DEFERRED
+#if METALLIC_SCENE_STRICT_OPAQUE_SHADOWS
+    return traceStrictOpaqueShadow(ray, 0.001, remainingDistance) ? float3(0.0) : float3(1.0);
+#else
     if ((push.deferredSettings & kScenePathTraceStrictOpaqueShadows) != 0u) {
         return traceStrictOpaqueShadow(ray, 0.001, remainingDistance) ? float3(0.0) : float3(1.0);
     }
 #endif
+#endif
+
+#if !(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS && !METALLIC_PT_RAY_PIPELINE && !METALLIC_REALTIME_DEFERRED)
 
     for (uint hitIndex = 0u; hitIndex < kOpenPBRShadowTransmissionMaxHits; ++hitIndex) {
         HitInfo shadowHit;
@@ -192,8 +202,10 @@ public float3 openPbrShadowTransmittance(
         }
         // Slab and Fiber have independent scattering contracts and do not
         // participate in this OpenPBR straight-through transmission policy.
-        if (materialDomain(shadowTransport) == kMaterialDomainFiber ||
-            sceneSurfaceMaterialFamily(shadowHit.materialIndex) != 0u) { return float3(0); }
+#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER
+        if (materialDomain(shadowTransport) == kMaterialDomainFiber) { return float3(0); }
+#endif
+        if (sceneSurfaceMaterialFamily(shadowHit.materialIndex) != 0u) { return float3(0); }
         let shadowMaterial = sceneOpenPBRParameters(shadowTransport);
         Mip0MaterialTextureSampler mip0Sampler = makeMip0MaterialTextureSampler(push);
         if (openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
@@ -237,6 +249,7 @@ public float3 openPbrShadowTransmittance(
     }
 
     return float3(0.0, 0.0, 0.0);
+#endif
 }
 
 } // namespace Metallic.OpenPBRPathTracing

@@ -24,7 +24,7 @@ public float3 pathTraceOpenPbrSingleSample(uint2 pixel, Ray ray, RayCone rayCone
     bool found = queryOpenPbrPrimaryStage(pixel, ray, rayCone, push, primaryHit);
     OpenPBRPrimaryQuery unusedQuery = {};
     return pathTraceOpenPBRCore(ray, rayCone, push, seed, specularHitDistance,
-        true, found, primaryHit, false, unusedQuery, uint2(0xffffffffu));
+        true, found, primaryHit, false, unusedQuery, false, uint2(0xffffffffu));
 }
 #else
 // Compacted 1D continuation pass: only surface-hit pixels enqueued by
@@ -50,7 +50,7 @@ public void dispatchOpenPbrPrimarySplitContinuation(uint activeIndex)
     float specularHitDistance = 0.0;
     OpenPBRPrimaryQuery unusedQuery = {};
     float3 color = pathTraceOpenPBRCore(ray, rayCone, push, seed, specularHitDistance,
-        true, found, primaryHit, false, unusedQuery, uint2(0xffffffffu));
+        true, found, primaryHit, false, unusedQuery, false, uint2(0xffffffffu));
     writeOpenPbrPathColor(pixel, color, push);
     writeGuideSpecularHitDistance(pixel, specularHitDistance);
 }

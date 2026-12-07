@@ -349,15 +349,47 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
         }
         result->source_ += "    default: return material;\n    }\n}\n";
         result->source_ += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs(); return evaluateMaterialValue(materialIndex,position,geometryNormal,uv,material,textureContext,surface); }\n";
-        result->source_ += "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u)\n{\n"
-            "    uint id = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex].programId;\n"
-            "    switch(specializedProgram != 0u ? specializedProgram : id) {\n";
+        uint64_t singleSlabMask = 0;
+        uint64_t dualSlabMask = 0;
         for (const auto& manifest : result->manifests_) {
-            if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
-            result->source_ += "    case " + std::to_string(manifest.programId) + ": return " +
-                (manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure ? "1u" : "2u") + ";\n";
+            if (manifest.programId == 0 || manifest.programId > kMaxMaterialValuePrograms) { continue; }
+            const uint64_t bit = 1ull << (manifest.programId - 1u);
+            if (manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure) { singleSlabMask |= bit; }
+            else if (manifest.closureFamily == MaterialClosureFamily::DualSlabClosure) { dualSlabMask |= bit; }
         }
-        result->source_ += "    default: return 0u; }\n}\n"
+        result->source_ += "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u)\n{\n";
+        if (singleSlabMask == 0 && dualSlabMask == 0) {
+            result->source_ += "    return 0u;\n}\n";
+        } else {
+            result->source_ +=
+                "    uint id = specializedProgram != 0u ? specializedProgram : resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex].programId;\n"
+                "    if (id == 0u || id > " + std::to_string(result->programCount_) + "u) { return 0u; }\n"
+                "    uint idx = id - 1u;\n"
+                "    uint bit = 1u << (idx & 31u);\n";
+            if (result->programCount_ <= 32u) {
+                if (singleSlabMask != 0) {
+                    result->source_ += "    if ((" + std::to_string(static_cast<uint32_t>(singleSlabMask)) + "u & bit) != 0u) { return 1u; }\n";
+                }
+                if (dualSlabMask != 0) {
+                    result->source_ += "    return (" + std::to_string(static_cast<uint32_t>(dualSlabMask)) + "u & bit) != 0u ? 2u : 0u;\n";
+                } else {
+                    result->source_ += "    return 0u;\n";
+                }
+            } else {
+                if (singleSlabMask != 0) {
+                    result->source_ += "    if (((idx < 32u ? " + std::to_string(static_cast<uint32_t>(singleSlabMask & 0xffffffffull)) +
+                        "u : " + std::to_string(static_cast<uint32_t>(singleSlabMask >> 32)) + "u) & bit) != 0u) { return 1u; }\n";
+                }
+                if (dualSlabMask != 0) {
+                    result->source_ += "    return (((idx < 32u ? " + std::to_string(static_cast<uint32_t>(dualSlabMask & 0xffffffffull)) +
+                        "u : " + std::to_string(static_cast<uint32_t>(dualSlabMask >> 32)) + "u) & bit) != 0u) ? 2u : 0u;\n";
+                } else {
+                    result->source_ += "    return 0u;\n";
+                }
+            }
+            result->source_ += "}\n";
+        }
+        result->source_ +=
             "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u)\n{\n"
             "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
             "    switch (specializedProgram != 0u ? specializedProgram : instance.programId) {\n";

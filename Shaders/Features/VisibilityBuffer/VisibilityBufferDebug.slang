@@ -37,7 +37,7 @@ using Metallic.VisibilitySurface;
 
 public struct DebugOpenPBRContext : IOpenPBRContext
 {
-#if METALLIC_CUSTOM_MATERIALS
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
     public static const bool kEnableSheenAndCoat = true;
 #else
     public static const bool kEnableSheenAndCoat = false;

@@ -140,6 +140,18 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
     triangle = payload.primitiveId;
     bary = payload.barycentrics;
     hitT = payload.t;
+#elif defined(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) && METALLIC_SCENE_STRICT_OPAQUE_SHADOWS
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_FORCE_OPAQUE, 0xff, desc);
+    while (query.Proceed()) {}
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { return false; }
+    // Coverage is already accepted; shadow callers need no committed surface.
+    if (occlusionOnly) { return true; }
+    instanceIndex = query.CommittedInstanceID();
+    clusterId = uint(query.CommittedClusterID());
+    triangle = query.CommittedPrimitiveIndex();
+    bary = query.CommittedTriangleBarycentrics();
+    hitT = query.CommittedRayT();
 #else
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_NONE, 0xff, desc);
