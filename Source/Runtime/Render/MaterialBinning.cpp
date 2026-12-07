@@ -8,9 +8,11 @@
 #include "Runtime/Render/MaterialBinningParams.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace metallic::render {
 
@@ -76,21 +78,6 @@ Result<MaterialBinningResult> MaterialBinning::record(
     const bool twoPass = sparse && binCount > 2u;
     const size_t classifyMode = !sparse ? 0u : twoPass ? 1u : (desc.trustVisibilityHits ? 3u : 2u);
     const char* capabilities[] = {"spvGroupNonUniformBallot", "spvGroupNonUniformArithmetic"};
-    auto ensureKernel = [&](ComputeKernel& kernel, const char* entryPoint, const char* debugName,
-                            std::span<const SlangMacroDefine> macroDefines) -> Result<void> {
-        if (kernel.valid()) { return {}; }
-        ShaderCompileResult shader;
-        auto result = ShaderRegistry::instance().getShader({
-            .moduleName = "Features/VisibilityBuffer/VisibilityMaterialBinning",
-            .entryPointName = entryPoint,
-            .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-            .capabilities = {capabilities, 2},
-            .macroDefines = macroDefines,
-        }, shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
-        if (!result) { log = shader.diagnostics; return result; }
-        return kernel.initialize(device, {.spirv = shader.spirv,
-            .parameters = parameterAbi<MaterialBinningParams>(kMaterialBinningABI), .debugName = debugName}, log);
-    };
     const SlangMacroDefine modeOneDefines[] = {{"METALLIC_MATERIAL_BINNING_MODE", "1"}};
     const SlangMacroDefine classifyModeDefines[][1] = {
         {{"METALLIC_MATERIAL_BINNING_MODE", "0"}},
@@ -104,23 +91,64 @@ Result<MaterialBinningResult> MaterialBinning::record(
         "materialBinningClassifySingleForegroundMain",
         "materialBinningClassifySingleForegroundTrustedMain",
     };
-    if (auto result = ensureKernel(resetProgram_, "materialBinningResetMain", "materialBinningResetMain", {}); !result) {
-        return makeError(result.error());
-    }
+    struct PendingKernel {
+        ComputeKernel* kernel = nullptr;
+        const char* entryPoint = nullptr;
+        const char* debugName = nullptr;
+        std::span<const SlangMacroDefine> macroDefines{};
+    };
+    std::vector<PendingKernel> pending;
+    pending.reserve(5);
+    auto queueKernel = [&](ComputeKernel& kernel, const char* entryPoint, const char* debugName,
+                           std::span<const SlangMacroDefine> macroDefines) {
+        if (!kernel.valid()) { pending.push_back({&kernel, entryPoint, debugName, macroDefines}); }
+    };
+    queueKernel(resetProgram_, "materialBinningResetMain", "materialBinningResetMain", {});
     if (twoPass) {
-        if (auto result = ensureKernel(countProgram_, "materialBinningCountMain", "materialBinningCountMain", modeOneDefines); !result) {
-            return makeError(result.error());
-        }
-        if (auto result = ensureKernel(allocateProgram_, "materialBinningAllocateMain", "materialBinningAllocateMain", {}); !result) {
-            return makeError(result.error());
-        }
+        queueKernel(countProgram_, "materialBinningCountMain", "materialBinningCountMain", modeOneDefines);
+        queueKernel(allocateProgram_, "materialBinningAllocateMain", "materialBinningAllocateMain", {});
     }
-    if (auto result = ensureKernel(classifyPrograms_[classifyMode], "materialBinningClassifyMain",
-        classifyDebugNames[classifyMode], classifyModeDefines[classifyMode]); !result) {
-        return makeError(result.error());
-    }
-    if (auto result = ensureKernel(argumentsProgram_, "materialBinningArgumentsMain", "materialBinningArgumentsMain", {}); !result) {
-        return makeError(result.error());
+    queueKernel(classifyPrograms_[classifyMode], "materialBinningClassifyMain",
+        classifyDebugNames[classifyMode], classifyModeDefines[classifyMode]);
+    queueKernel(argumentsProgram_, "materialBinningArgumentsMain", "materialBinningArgumentsMain", {});
+    if (!pending.empty()) {
+        std::vector<ShaderCompileResult> compiled(pending.size());
+        if (pending.size() > 1 && ScopedPreparedHotReloadShaders::current() == nullptr) {
+            std::vector<SlangShaderDesc> descs;
+            descs.reserve(pending.size());
+            for (const auto& item : pending) {
+                descs.push_back({
+                    .moduleName = "Features/VisibilityBuffer/VisibilityMaterialBinning",
+                    .entryPointName = item.entryPoint,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = {capabilities, 2},
+                    .macroDefines = item.macroDefines,
+                });
+            }
+            const size_t jobs = std::min<size_t>(pending.size(), std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 4));
+            auto batch = ShaderRegistry::instance().getWarmupShaders(descs, {.jobs = jobs, .shareSessions = true}, log);
+            if (!batch) { return makeError(batch.error()); }
+            for (size_t i = 0; i < pending.size(); ++i) { compiled[i] = std::move(batch->shaders[i]); }
+        } else {
+            for (size_t i = 0; i < pending.size(); ++i) {
+                auto result = ShaderRegistry::instance().getShader({
+                    .moduleName = "Features/VisibilityBuffer/VisibilityMaterialBinning",
+                    .entryPointName = pending[i].entryPoint,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = {capabilities, 2},
+                    .macroDefines = pending[i].macroDefines,
+                }, compiled[i].diagnostics).transform([&](auto value) { compiled[i] = std::move(value); });
+                if (!result) { log = compiled[i].diagnostics; return makeError(result.error()); }
+            }
+        }
+        auto saveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(device);
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (auto result = pending[i].kernel->initialize(device, {.spirv = compiled[i].spirv,
+                    .parameters = parameterAbi<MaterialBinningParams>(kMaterialBinningABI),
+                    .debugName = pending[i].debugName}, log); !result) {
+                return makeError(result.error());
+            }
+        }
     }
 
     std::shared_ptr<Allocation> allocation;

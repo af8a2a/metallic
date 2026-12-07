@@ -3,6 +3,7 @@
 #include "Runtime/Render/VisibilityHybridRasterizer.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include <algorithm>
 #include <cmath>
@@ -85,6 +86,8 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     }
     const char* clusterEntries[] = {"hybridClusterResetMain", "hybridClusterHistogramMain",
         "hybridClusterArgumentsMain", "hybridClusterScatterMain"};
+    const char* entries[] = {"hybridResetMain", "hybridArgumentsMain", "hybridRasterMain",
+        "hybridResolveVertexMain", "hybridResolveFragmentMain"};
     // Classification, stable bins, and active-group count/scatter dispatches.
     result = device.createBuffer({.size = 16 * sizeof(uint64_t), .structureStride = 8,
         .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { workloadBuffer_ = std::move(rhiValue); });
@@ -92,13 +95,39 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     result = device.createBuffer({.size = 60, .structureStride = 4,
         .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { candidateArguments_ = std::move(rhiValue); });
     if (!result) { return result; }
+    std::array<ShaderCompileResult, 9> compiledShaders;
+    if (ScopedPreparedHotReloadShaders::current() == nullptr) {
+        std::array<SlangShaderDesc, 9> descs{};
+        for (size_t i = 0; i < clusterShaders_.size(); ++i) {
+            descs[i] = {.moduleName = "Features/VisibilityBuffer/VisibilityHybridRaster",
+                .entryPointName = clusterEntries[i], .searchPath = PROJECT_SOURCE_DIR "/Shaders"};
+        }
+        for (size_t i = 0; i < shaders_.size(); ++i) {
+            descs[clusterShaders_.size() + i] = {.moduleName = "Features/VisibilityBuffer/VisibilityHybridRaster",
+                .entryPointName = entries[i], .searchPath = PROJECT_SOURCE_DIR "/Shaders"};
+        }
+        std::string batchLog;
+        auto batch = ShaderRegistry::instance().getWarmupShaders(descs, {.jobs = 1, .shareSessions = true}, batchLog);
+        if (!batch) { log += batchLog; return makeError(batch.error()); }
+        for (size_t i = 0; i < compiledShaders.size(); ++i) { compiledShaders[i] = std::move(batch->shaders[i]); }
+    } else {
+        for (size_t i = 0; i < clusterShaders_.size(); ++i) {
+            result = ShaderRegistry::instance().getShader({.moduleName = "Features/VisibilityBuffer/VisibilityHybridRaster",
+                .entryPointName = clusterEntries[i], .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, compiledShaders[i].diagnostics)
+                .transform([&](auto value) { compiledShaders[i] = std::move(value); });
+            if (!result) { log += compiledShaders[i].diagnostics; return result; }
+        }
+        for (size_t i = 0; i < shaders_.size(); ++i) {
+            const size_t slot = clusterShaders_.size() + i;
+            result = ShaderRegistry::instance().getShader({.moduleName = "Features/VisibilityBuffer/VisibilityHybridRaster",
+                .entryPointName = entries[i], .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, compiledShaders[slot].diagnostics)
+                .transform([&](auto value) { compiledShaders[slot] = std::move(value); });
+            if (!result) { log += compiledShaders[slot].diagnostics; return result; }
+        }
+    }
     for (size_t i = 0; i < clusterShaders_.size(); ++i) {
-        ShaderCompileResult shader;
-        result = ShaderRegistry::instance().getShader({.moduleName = "Features/VisibilityBuffer/VisibilityHybridRaster",
-            .entryPointName = clusterEntries[i], .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
-        if (!result) { log += shader.diagnostics; return result; }
         result = ShaderRegistry::instance().getShaderModule(device, {
-            .spirv = shader.spirv,
+            .spirv = compiledShaders[i].spirv,
             .debugName = clusterEntries[i],
         }).transform([&](auto rhiValue) { clusterShaders_[i] = std::move(rhiValue); });
         if (result) { result = ShaderRegistry::instance().getComputePipeline(device, {
@@ -108,15 +137,10 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
         }).transform([&](auto rhiValue) { clusterPipelines_[i] = std::move(rhiValue); }); }
         if (!result) { return result; }
     }
-    const char* entries[] = {"hybridResetMain", "hybridArgumentsMain", "hybridRasterMain",
-        "hybridResolveVertexMain", "hybridResolveFragmentMain"};
     for (size_t i = 0; i < shaders_.size(); ++i) {
-        ShaderCompileResult shader;
-        result = ShaderRegistry::instance().getShader({.moduleName = "Features/VisibilityBuffer/VisibilityHybridRaster",
-            .entryPointName = entries[i], .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
-        if (!result) { log += shader.diagnostics; return result; }
+        const size_t slot = clusterShaders_.size() + i;
         result = ShaderRegistry::instance().getShaderModule(device, {
-            .spirv = shader.spirv,
+            .spirv = compiledShaders[slot].spirv,
             .debugName = entries[i],
         }).transform([&](auto rhiValue) { shaders_[i] = std::move(rhiValue); });
         if (!result) { return result; }

@@ -18,6 +18,7 @@
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 
 #include <algorithm>
 #include <array>
@@ -1393,6 +1394,49 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
 
     const bool gpuDecompression = desc.enableGpuDecompression && desc.completionDrivenUploads &&
         device.capabilities().memoryDecompression;
+    auto saveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(device);
+    if (ScopedPreparedHotReloadShaders::current() == nullptr) {
+        std::vector<SlangShaderDesc> prewarmDescs;
+        prewarmDescs.reserve(16);
+        auto addStreamEntry = [&](const char* entry) {
+            prewarmDescs.push_back({
+                .moduleName = kMeshletStreamShaderModuleName,
+                .entryPointName = entry,
+                .searchPath = kMeshletStreamShaderSearchPath,
+            });
+        };
+        addStreamEntry(kMeshletStreamPageTableInitEntryPoint);
+        addStreamEntry(kMeshletStreamUpdateEntryPoint);
+        addStreamEntry(kMeshletStreamTraversalEntryPoint);
+        addStreamEntry(kMeshletStreamActiveBuildEntryPoint);
+        addStreamEntry(kMeshletStreamCooperativeBuildEntryPoint);
+        addStreamEntry(kMeshletStreamDemandEntryPoint);
+        const auto& caps = device.capabilities();
+        if (caps.computeSubgroupBallotArithmetic && caps.subgroupSize == 32u &&
+            caps.minSubgroupSize == 32u && caps.maxSubgroupSize == 32u) {
+            addStreamEntry(kMeshletStreamCooperativeBuild32EntryPoint);
+        }
+        if (desc.enableClusterRtx) {
+            addStreamEntry(kMeshletStreamBLASInputEntryPoint);
+            addStreamEntry(kMeshletStreamTLASInputEntryPoint);
+            for (const char* entry : {
+                    "allocatorInitMain", "allocatorReleaseMain", "allocatorAllocateMain",
+                    "allocatorCommitMain", "allocatorDiffMain", "allocatorPrepareMain", "allocatorFinishMain"}) {
+                prewarmDescs.push_back({
+                    .moduleName = "Features/GPUDriven/StreamBLASAllocator",
+                    .entryPointName = entry,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                });
+            }
+        }
+        std::string prewarmLog;
+        auto prewarmed = ShaderRegistry::instance().getWarmupShaders(
+            prewarmDescs, {.jobs = desc.enableClusterRtx ? 2u : 1u, .shareSessions = true}, prewarmLog);
+        if (!prewarmed) {
+            log += prewarmLog;
+            return makeError(prewarmed.error());
+        }
+    }
     BufferUsageBits pageBufferUsage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination;
     if (gpuDecompression) { pageBufferUsage = pageBufferUsage | BufferUsageBits::MemoryDecompression; }
     if (desc.enableClusterRtx || enableClas) {

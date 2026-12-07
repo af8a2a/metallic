@@ -597,23 +597,36 @@ public:
             return result;
         }
 
+        const bool willUseHybridRaster =
+            device_->capabilities().shaderBufferInt64Atomics &&
+            device_->capabilities().subPixelPrecisionBits >= 1 &&
+            device_->capabilities().subPixelPrecisionBits <= 8;
         GPUDrivenPreviewBindingBundle initialBindings;
-        result = createBindingBundle(
-            *cullingTargets_.depthView,
-            false,
-            initialBindings,
-            log);
+        Result<> bundleResult;
+        std::string bundleLog;
+        auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
+        const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
+        {
+            std::jthread bundleThread([&] {
+                ScopedPreparedHotReloadShaders preparedScope(inheritedPreparedShaders);
+                ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
+                bundleResult = createBindingBundle(
+                    *cullingTargets_.depthView,
+                    false,
+                    initialBindings,
+                    bundleLog);
+            });
+            result = createPipelines(*context.device, log, willUseHybridRaster);
+        }
+        if (!bundleLog.empty()) { log += bundleLog; }
+        if (!bundleResult) {
+            return bundleResult;
+        }
         if (!result) {
             return result;
         }
         installBindingBundle(std::move(initialBindings));
-        logGPUDrivenCompileStage("GPU resources and descriptors", compileStageBegin);
-        compileStageBegin = GPUDrivenCompileClock::now();
-        result = createPipelines(*context.device, log);
-        if (!result) {
-            return result;
-        }
-        logGPUDrivenCompileStage("shader and compute pipelines", compileStageBegin);
+        logGPUDrivenCompileStage("GPU resources, shaders and compute pipelines", compileStageBegin);
         compileStageBegin = GPUDrivenCompileClock::now();
         result = ShaderRegistry::instance().getGraphicsPipeline(*context.device, GraphicsPipelineDesc{
             .vertexShader = {compositeVertexShader_.get()},
@@ -1400,8 +1413,9 @@ private:
         return result;
     }
 
-    Result<> createPipelines(Device& device, std::string& log)
+    Result<> createPipelines(Device& device, std::string& log, std::optional<bool> hybridRasterOverride = std::nullopt)
     {
+        const bool useHybridRaster = hybridRasterOverride.value_or(hybridRasterizer_ != nullptr);
         struct ShaderJob {
             const char* moduleName = kMeshletStreamShaderModuleName;
             const char* entryPoint = nullptr;
@@ -1455,7 +1469,7 @@ private:
             "streamWorkloadResetMain", "streamWorkloadMain",
         };
         std::array<bool, 9> enabledStreamRasterEntries{};
-        if (hybridRasterizer_) {
+        if (useHybridRaster) {
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterPrepareMain", false, &streamClusterPrepareShader_, nullptr, false});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterCullMain", false, &streamClusterCullShader_, nullptr, false});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterBinMain", false, &streamClusterBinShader_, nullptr, false});
@@ -1548,7 +1562,60 @@ private:
 
         const size_t hardwareThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
         const size_t shaderWorkers = std::min<size_t>(shaderJobs.size(), std::clamp<size_t>(hardwareThreads, 1, 8));
-        if (shaderWorkers > 1) {
+        if (inheritedPreparedShaders == nullptr && shaderJobs.size() > 1) {
+            const auto batchBegin = GPUDrivenCompileClock::now();
+            static constexpr const char* kMeshCapabilities[] = {
+                "spvMeshShadingEXT",
+                "spvGroupNonUniformBallot",
+            };
+            std::vector<std::vector<SlangMacroDefine>> jobDefines(shaderJobs.size());
+            std::vector<std::vector<const char*>> jobSearchPaths(shaderJobs.size());
+            std::vector<SlangShaderDesc> descs;
+            descs.reserve(shaderJobs.size());
+            for (size_t i = 0; i < shaderJobs.size(); ++i) {
+                const auto& job = shaderJobs[i];
+                if (job.macroDefine) { jobDefines[i].push_back(*job.macroDefine); }
+                if (coverageShaderOptions_.customCoverage && std::string_view(job.moduleName) == kMeshletStreamShaderModuleName) {
+                    jobDefines[i].push_back({"METALLIC_CUSTOM_COVERAGE", "1"});
+                    jobSearchPaths[i].push_back(coverageShaderOptions_.coverageInclude.c_str());
+                }
+                descs.push_back(SlangShaderDesc{
+                    .moduleName = job.moduleName,
+                    .entryPointName = job.entryPoint,
+                    .searchPath = kTriangleShaderSearchPath,
+                    .additionalSearchPaths = jobSearchPaths[i],
+                    .capabilities = {job.meshShadingShader ? kMeshCapabilities : nullptr,
+                        job.meshShadingShader ? static_cast<uint32_t>(std::size(kMeshCapabilities)) : 0u},
+                    .macroDefines = jobDefines[i],
+                });
+            }
+            std::string batchLog;
+            auto batch = ShaderRegistry::instance().getWarmupShaders(
+                descs, {.jobs = shaderWorkers, .shareSessions = true}, batchLog);
+            if (!batch) {
+                log += batchLog;
+                return makeError(batch.error());
+            }
+            const double batchMs = std::chrono::duration<double, std::milli>(
+                GPUDrivenCompileClock::now() - batchBegin).count();
+            for (size_t i = 0; i < shaderJobs.size(); ++i) {
+                auto& job = shaderJobs[i];
+                job.debugName = std::string(job.moduleName) + "." + job.entryPoint;
+                job.result = ShaderRegistry::instance().getShaderModule(device, ShaderModuleDesc{
+                    .spirv = batch->shaders[i].spirv,
+                    .debugName = job.debugName.c_str(),
+                }).transform([&](auto rhiValue) {
+                    job.compiledModule = std::move(rhiValue);
+                });
+                if (!job.result) {
+                    job.diagnostics += resultMessage(
+                        std::string("createShaderModule(VisibilityBufferPass ") + job.entryPoint + ")",
+                        job.result);
+                    job.diagnostics += '\n';
+                }
+                job.elapsedMs = batchMs;
+            }
+        } else if (shaderWorkers > 1) {
             std::atomic<size_t> nextJob{0};
             std::vector<std::jthread> workers;
             workers.reserve(shaderWorkers);
@@ -1629,7 +1696,7 @@ private:
             }
             return {};
         };
-        if (hybridRasterizer_) {
+        if (useHybridRaster) {
             result = createStreamCompute(*streamClusterPrepareShader_, streamClusterPreparePipeline_, "cluster candidates");
             if (!result) { return result; }
             result = createStreamCompute(*streamClusterCullShader_, streamClusterCullPipeline_, "cluster cull");
