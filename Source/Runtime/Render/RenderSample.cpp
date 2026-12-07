@@ -1673,12 +1673,23 @@ public:
     std::string_view description() const override
     {
         return "Real-time strand-based hair rendering (12,288 strands / 184,320 segments) using GPU 16x16 tiled "
-            "visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, and Dual-Scattering Chiang BCSDF.";
+            "visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, UE5 split-lobe HDRI environment IBL "
+            "(R/TRT/TT + Multi-Scatter SH), and Dual-Scattering Chiang BCSDF under calibrated WhiteStudio02 lighting.";
     }
     std::string scenePath() const override { return {}; }
     bool loadSceneInEditor() const override { return false; }
     std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands.metallic_graph.json"; }
     std::vector<std::string> scenePathTargets() const override { return {}; }
+    std::optional<RenderSampleEnvironmentDesc> environment() const override
+    {
+        return RenderSampleEnvironmentDesc{
+            .enabled = true,
+            .path = "Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr",
+            .intensity = 0.924192f,
+            .rotationDegrees = 270.0f,
+            .visible = true,
+        };
+    }
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 

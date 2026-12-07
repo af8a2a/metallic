@@ -5,9 +5,11 @@
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Scene/StrandAsset.h"
 #include <fstream>
 #include <limits>
+#include <numbers>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -136,6 +138,22 @@ class StrandPass final : public ComputePass
 {
 public:
     explicit StrandPass(bool lighting) : lighting_(lighting) {}
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        if (!lighting_) {
+            return {};
+        }
+        static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
+        return required;
+    }
+    Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
+                                     RenderGraphResourceRequestBuilder& builder, std::string& log) override
+    {
+        if (!lighting_ || !properties().value("useEnvironmentLighting", false)) {
+            return {};
+        }
+        return declareLumenSky(context, builder, log);
+    }
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
     {
         RenderPassReflection r;
@@ -216,6 +234,12 @@ public:
                                        {{"Auto (DOM > 64 segs)", "auto"},
                                         {"Deep Opacity Map (DOM)", "deepOpacityMap"},
                                         {"Analytic Ray-Cylinder", "analytic"}}),
+                    runtimeBoolSetting("useEnvironmentLighting", "Use Scene HDRI IBL", false, true),
+                    runtimeBoolSetting("envBackground", "Show HDRI Sky Background", true, true),
+                    runtimeFloatSetting("envIntensity", "HDRI IBL Intensity", 1.0f, 0.0f, 10.0f),
+                    runtimeFloatSetting("envSpecularScale", "HDRI Specular (R/TRT) Scale", 1.0f, 0.0f, 5.0f),
+                    runtimeFloatSetting("envTransmissionScale", "HDRI Backlit (TT) Scale", 1.0f, 0.0f, 5.0f),
+                    runtimeFloatSetting("envMultiScatterScale", "HDRI Multi-Scatter SH Scale", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("lightIntensity", "Key Light Intensity", 3.0f, 0.0f, 30.0f),
                     runtimeFloatSetting("rimIntensity", "Rim Backlight Intensity", 0.0f, 0.0f, 20.0f),
                     runtimeFloatSetting("multiScatter", "Dual-Scattering Multi-Scatter", 0.55f, 0.0f, 1.0f),
@@ -561,6 +585,32 @@ public:
         readFloat3(context.properties(), "ambientTop", {1.0f, 1.0f, 1.0f}, p.ambientTop);
         p.ambientTop[3] = strandNumber(context.properties(), "ambientIntensity", 0.30f, 0.0f, 5.0f);
         readFloat3(context.properties(), "ambientBottom", {0.0f, 0.0f, 0.0f}, p.ambientBottom);
+
+        if (context.properties().value("useEnvironmentLighting", false)) {
+            if (const auto* envRes = context.resources<EnvironmentResourceSet>()) {
+                const auto& env = envRes->lighting;
+                if (env.settings.enabled) {
+                    const float envScale = strandNumber(context.properties(), "envIntensity", 1.0f, 0.0f, 10.0f);
+                    p.envParams[0] = env.settings.intensity * envScale;
+                    p.envParams[1] = env.settings.rotationDegrees * (std::numbers::pi_v<float> / 180.0f);
+                    p.envParams[2] = strandNumber(context.properties(), "envSpecularScale", 1.0f, 0.0f, 5.0f);
+                    p.envParams[3] = strandNumber(context.properties(), "envTransmissionScale", 1.0f, 0.0f, 5.0f);
+                    p.envScatterParams[0] = strandNumber(context.properties(), "envMultiScatterScale", 1.0f, 0.0f, 5.0f);
+                    if (env.sphericalHarmonicsBuffer && env.prefilteredSpecularBuffer) {
+                        p.envIrradianceSH = writer.bufferSpan<float[4]>(env.sphericalHarmonicsBuffer);
+                        p.envPrefiltered = writer.bufferSpan<float[4]>(env.prefilteredSpecularBuffer);
+                        p.hasEnvIBL = 1u;
+                    }
+                    if (env.mapAvailable && env.radianceView) {
+                        p.envRadiance = writer.sampledImageHandle(env.radianceView);
+                        p.envSampler = writer.samplerHandle({.addressU = SamplerAddressMode::Repeat});
+                        p.hasEnvRadiance = 1u;
+                        p.envBackground =
+                            (env.settings.visible && context.properties().value("envBackground", true)) ? 1u : 0u;
+                    }
+                }
+            }
+        }
 
         auto encoded = writer.encode(p, kStrandABI);
         if (!encoded) {

@@ -9498,6 +9498,11 @@ void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& samp
     renderWorld_.setLighting({});
     renderWorld_.setWorldEnvironment({});
     renderWorld_.notifySceneChanged();
+    if (!startupEnvironmentPath_.empty()) {
+        const std::filesystem::path startupHdri = std::move(startupEnvironmentPath_);
+        startupEnvironmentPath_.clear();
+        setEnvironmentPath(startupHdri);
+    }
     resetTransformHistory();
     sceneSelection_ = SceneSelection{};
     sceneStatus_ = "Sample uses no editor scene: " + sample.desc.name;

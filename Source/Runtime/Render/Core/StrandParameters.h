@@ -66,9 +66,11 @@ using StrandMaterials = GPUBufferSpan;
 using StrandFrames = GPUBufferSpan;
 using StrandUIntBuffer = GPUBufferSpan;
 using StrandUInt4Buffer = GPUBufferSpan;
+using StrandFloat4Buffer = GPUBufferSpan;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandCounts = StrandStorage;
 using StrandSampled = GPUResourceHandle<ResourceViewKind::SampledImage>;
+using StrandSampler = GPUSamplerHandle;
 #else
 import Material;
 typealias StrandData = BufferSpan<StrandSegment>;
@@ -77,9 +79,11 @@ typealias StrandMaterials = BufferSpan<SceneMaterialData>;
 typealias StrandFrames = BufferSpan<StrandFrame>;
 typealias StrandUIntBuffer = RWBufferSpan<uint>;
 typealias StrandUInt4Buffer = RWBufferSpan<uint4>;
+typealias StrandFloat4Buffer = BufferSpan<float4>;
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
 typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
 typealias StrandSampled = ResourceHandle<Texture2D<float4>>;
+typealias StrandSampler = SamplerHandle;
 #endif
 #ifdef __cplusplus
 struct alignas(16) StrandParameters
@@ -91,29 +95,35 @@ struct StrandParameters
     StrandRecords records;
     StrandMaterials materials;
     StrandFrames frame;
-    StrandUIntBuffer tileMeta;     // [0..T-1] counts, [T..2T-1] offsets, [2T..3T-1] cursors, [3T] total
-    StrandUIntBuffer tileSegments; // compacted per-tile segment indices
-    StrandUIntBuffer domDepth;     // domRes * domRes ordered-float atomic min front depth
-    StrandUInt4Buffer domOpacity;  // domRes * domRes 4-layer fixed-point (1/1024) optical depth
+    StrandUIntBuffer tileMeta;          // [0..T-1] counts, [T..2T-1] offsets, [2T..3T-1] cursors, [3T] total
+    StrandUIntBuffer tileSegments;      // compacted per-tile segment indices
+    StrandUIntBuffer domDepth;          // domRes * domRes ordered-float atomic min front depth
+    StrandUInt4Buffer domOpacity;       // domRes * domRes 4-layer fixed-point (1/1024) optical depth
+    StrandFloat4Buffer envIrradianceSH; // 9x float4 L2 cosine-convolved RGB irradiance SH
+    StrandFloat4Buffer envPrefiltered;  // 8x 256x128 GGX-prefiltered lat-long specular layers
     StrandCounts counts;
     StrandStorage color, motion;
     StrandCounts identity;
     StrandSampled opaqueColor, opaqueDepth;
+    StrandSampled envRadiance;          // full-res HDRI equirectangular radiance texture
+    StrandSampler envSampler;           // linear repeat-U / clamp-V sampler for HDRI
     StrandUInt hasOpaqueColor, hasOpaqueDepth, overflowPolicy, shadows;
-    StrandUInt hasDomInputs, shadowMode, padding0, padding1;
-    StrandUInt padding2, padding3;
-    STRAND_FLOAT4(light);        // xyz: direction toward key light, w: intensity
-    STRAND_FLOAT4(rimLight);     // xyz: direction toward rim/back light, w: intensity
-    STRAND_FLOAT4(background);   // rgb: clear color, w: unused
-    STRAND_FLOAT4(groomShading); // x: multiScatter [0,1], y: rootAO [0,1], z: strandVariation [0,1], w: shadowDensity
-    STRAND_FLOAT4(ambientTop);   // rgb: upper hemisphere fill, w: fill intensity
-    STRAND_FLOAT4(ambientBottom);// rgb: lower hemisphere bounce, w: unused
+    StrandUInt hasDomInputs, shadowMode, hasEnvIBL, hasEnvRadiance;
+    StrandUInt envBackground, padding0;
+    STRAND_FLOAT4(light);            // xyz: direction toward key light, w: intensity
+    STRAND_FLOAT4(rimLight);         // xyz: direction toward rim/back light, w: intensity
+    STRAND_FLOAT4(background);       // rgb: fallback clear color, w: unused
+    STRAND_FLOAT4(groomShading);     // x: multiScatter [0,1], y: rootAO [0,1], z: strandVariation [0,1], w: shadowDensity
+    STRAND_FLOAT4(ambientTop);       // rgb: upper hemisphere fill (when IBL disabled), w: fill intensity
+    STRAND_FLOAT4(ambientBottom);    // rgb: lower hemisphere bounce (when IBL disabled), w: unused
+    STRAND_FLOAT4(envParams);        // x: intensity, y: rotationRadians, z: specularScale, w: transmissionScale
+    STRAND_FLOAT4(envScatterParams); // x: multiScatterScale, yzw: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440002ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440003ull;
 static_assert(sizeof(StrandSegment) == 112 && sizeof(StrandVisibilityRecord) == 16);
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 256);
-static_assert(sizeof(StrandParameters) == 256 && offsetof(StrandParameters, light) == 160);
+static_assert(sizeof(StrandParameters) == 320 && offsetof(StrandParameters, light) == 192);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

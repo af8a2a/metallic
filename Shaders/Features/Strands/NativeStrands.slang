@@ -17,6 +17,164 @@ import ParameterRoot;
 
 float3 safeNormalize(float3 v, float3 fallback) { return dot(v, v) > 1e-16 ? normalize(v) : fallback; }
 
+static const float kStrandPi = 3.14159265359;
+static const uint kStrandEnvFilterWidth = 256u;
+static const uint kStrandEnvFilterHeight = 128u;
+static const uint kStrandEnvFilterLayers = 8u;
+
+float3 strandRotateEnvDir(float3 dir, float radians)
+{
+    float s = sin(radians);
+    float c = cos(radians);
+    return float3(c * dir.x - s * dir.z, dir.y, s * dir.x + c * dir.z);
+}
+
+float2 strandEnvDirToUv(float3 dir)
+{
+    return float2(atan2(dir.z, dir.x) / (2.0 * kStrandPi) + 0.5,
+        acos(clamp(dir.y, -1.0, 1.0)) / kStrandPi);
+}
+
+float3 sampleStrandEnvRadiance(StrandParameters p, float3 worldDir)
+{
+    if (p.hasEnvRadiance == 0u || p.envParams.x <= 0.0) { return float3(0.0); }
+    float3 localDir = strandRotateEnvDir(safeNormalize(worldDir, float3(0, 1, 0)), p.envParams.y);
+    float2 uv = strandEnvDirToUv(localDir);
+    return max(resolveUniform(p.envRadiance).SampleLevel(resolveUniform(p.envSampler), uv, 0.0).rgb, float3(0.0)) * p.envParams.x;
+}
+
+float3 sampleStrandEnvPrefilteredLayer(StrandParameters p, float3 localDir, uint layer)
+{
+    int2 size = int2(int(kStrandEnvFilterWidth), int(kStrandEnvFilterHeight));
+    float2 texel = strandEnvDirToUv(localDir) * float2(size) - 0.5;
+    int2 baseP = int2(floor(texel));
+    float2 f = frac(texel);
+    uint layerOffset = layer * kStrandEnvFilterWidth * kStrandEnvFilterHeight;
+    int x0 = ((baseP.x % size.x) + size.x) % size.x;
+    int x1 = (x0 + 1) % size.x;
+    int y0 = clamp(baseP.y, 0, size.y - 1);
+    int y1 = clamp(baseP.y + 1, 0, size.y - 1);
+    float3 c00 = p.envPrefiltered.load(layerOffset + uint(y0 * size.x + x0)).rgb;
+    float3 c10 = p.envPrefiltered.load(layerOffset + uint(y0 * size.x + x1)).rgb;
+    float3 c01 = p.envPrefiltered.load(layerOffset + uint(y1 * size.x + x0)).rgb;
+    float3 c11 = p.envPrefiltered.load(layerOffset + uint(y1 * size.x + x1)).rgb;
+    return max(lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y), float3(0.0));
+}
+
+float3 sampleStrandEnvSpecular(StrandParameters p, float3 worldDir, float roughness)
+{
+    if (p.hasEnvIBL == 0u || p.envParams.x <= 0.0) { return float3(0.0); }
+    float3 dir = safeNormalize(worldDir, float3(0, 1, 0));
+    float3 localDir = strandRotateEnvDir(dir, p.envParams.y);
+    float level = saturate(roughness) * float(kStrandEnvFilterLayers - 1u);
+    uint lo = uint(floor(level));
+    uint hi = min(lo + 1u, kStrandEnvFilterLayers - 1u);
+    float3 a = (lo == 0u && p.hasEnvRadiance != 0u)
+        ? sampleStrandEnvRadiance(p, dir)
+        : sampleStrandEnvPrefilteredLayer(p, localDir, lo) * p.envParams.x;
+    float3 b = sampleStrandEnvPrefilteredLayer(p, localDir, hi) * p.envParams.x;
+    return lerp(a, b, frac(level));
+}
+
+float3 evaluateStrandEnvIrradianceSH(StrandParameters p, float3 worldNormal)
+{
+    if (p.hasEnvIBL == 0u || p.envParams.x <= 0.0) { return float3(0.0); }
+    float3 localNormal = strandRotateEnvDir(safeNormalize(worldNormal, float3(0, 1, 0)), p.envParams.y);
+    SH::L2RGB sh;
+    [unroll] for (uint i = 0u; i < 9u; ++i) {
+        sh.c[i] = p.envIrradianceSH.load(i).rgb;
+    }
+    return max(SH::evaluate(sh, localNormal), float3(0.0)) * p.envParams.x;
+}
+
+float3 strandCameraRayDirection(StrandCamera c, uint2 pixel, uint2 extent)
+{
+    float2 ndc = ((float2(pixel) + 0.5) / max(float2(extent), float2(1.0))) * 2.0 - 1.0;
+    if (c.rightTan.w <= 0.0) {
+        return safeNormalize(c.forwardFar.xyz, float3(0, 0, -1));
+    }
+    float3 dir = c.forwardFar.xyz +
+        c.rightTan.xyz * (ndc.x * c.upAspect.w * c.rightTan.w) -
+        c.upAspect.xyz * (ndc.y * c.rightTan.w);
+    return safeNormalize(dir, c.forwardFar.xyz);
+}
+
+// UE5 Groom split-lobe environment IBL: R (primary specular) + TRT (internal glint) + TT (backlit transmission)
+// + Dual-Scattering Multi-Scatter SH diffuse irradiance, occluded by root AO and DOM thickness proxy.
+float3 evaluateStrandEnvironmentIBL(
+    StrandParameters p,
+    float3 tangentWS,
+    float3 normalWS,
+    float3 wo,
+    Metallic.RTXCR.HairMaterialData hairData,
+    float3 sigmaA,
+    float3 scatterAlbedo,
+    float opticalDepthHair,
+    float shadowDensity,
+    float multiScatterStrength,
+    float rootOcclusion)
+{
+    if (p.hasEnvIBL == 0u || p.envParams.x <= 0.0) { return float3(0.0); }
+
+    // 1. Construct UE5 pseudo-normal N_fake perpendicular to tangent T facing the camera
+    float3 nFake = safeNormalize(wo - tangentWS * dot(wo, tangentWS), normalWS);
+    float3 nEnv = safeNormalize(lerp(nFake, normalWS, 0.35), nFake);
+
+    // 2. Cuticle-shifted reflection/transmission directions (R shifted toward root, TRT toward tip, TT backlit -wo)
+    float alphaRad = hairData.cuticleAngleInDegrees * (kStrandPi / 180.0);
+    float3 nR = safeNormalize(nFake - tangentWS * sin(2.0 * alphaRad), nFake);
+    float3 nTRT = safeNormalize(nFake + tangentWS * sin(3.0 * alphaRad), nFake);
+    float3 dirR = reflect(-wo, nR);
+    float3 dirTRT = reflect(-wo, nTRT);
+    float3 dirTT = safeNormalize(-wo + tangentWS * sin(alphaRad), -wo);
+
+    // 3. Cylinder-averaged Fresnel and Chiang 2016 Beer-Lambert / multi-scatter reflectance
+    float f0 = (hairData.ior - 1.0) / max(hairData.ior + 1.0, 1e-4);
+    f0 = f0 * f0;
+    // Cylinder cross-section average Fresnel (h in [-1, 1]) is moderately higher than normal-incidence f0
+    float fCyl = lerp(f0, 0.16, 0.35);
+    // Single-chord (TT, L ~= 2r) and double-chord (TRT, L ~= 4r) internal cylinder absorption
+    float3 attTT = exp(-sigmaA * 2.0);
+    float3 attTRT = exp(-sigmaA * 4.0);
+    float betaM = clamp(hairData.longitudinalRoughness, 0.06, 0.95);
+    float betaN = clamp(hairData.azimuthalRoughness, 0.06, 0.95);
+    // Exact inverse of Chiang 2016 absorptionCoefficientFromColor (HairMaterial.slang:140):
+    // maps volumetric absorption sigmaA -> effective infinite-bounce multi-scatter hair diffuse albedo.
+    float chiangBetaPoly = 5.969 - 0.215 * betaN + 2.532 * betaN * betaN -
+        10.73 * pow(betaN, 3.0) + 5.574 * pow(betaN, 4.0) + 0.245 * pow(betaN, 5.0);
+    float3 multiScatterAlbedo = exp(-chiangBetaPoly * sqrt(max(sigmaA, float3(0.0))));
+
+    // 4. Environment self-occlusion combining root AO + soft DOM volume depth attenuation
+    float tauScaled = max(opticalDepthHair * shadowDensity, 0.0);
+    float envVisDirect = rootOcclusion * lerp(1.0, exp(-tauScaled * 0.55), 0.72);
+    float3 envVisScatter = rootOcclusion * lerp(float3(1.0), pow(scatterAlbedo, 0.70 * sqrt(tauScaled)), 0.72);
+
+    float specScale = p.envParams.z;
+    float transScale = p.envParams.w;
+    float scatterScale = p.envScatterParams.x;
+
+    // Lobe R: primary achromatic silky specular reflection
+    float3 envR = sampleStrandEnvSpecular(p, dirR, betaM);
+    float3 iblR = envR * (fCyl * 0.55 * envVisDirect * specScale);
+
+    // Lobe TRT: shifted chromatic internal reflection glint
+    float3 envTRT = sampleStrandEnvSpecular(p, dirTRT, clamp(betaM * 1.55 + 0.12, 0.18, 1.0));
+    float trtWeight = (1.0 - fCyl) * (1.0 - fCyl) * fCyl * 1.45;
+    float3 iblTRT = envTRT * (trtWeight * attTRT * envVisScatter * specScale);
+
+    // Lobe TT: backlit environment transmission halo
+    float3 envTT = sampleStrandEnvSpecular(p, dirTT, clamp(0.35 * betaM + 0.45 * betaN + 0.15, 0.25, 1.0));
+    float ttWeight = (1.0 - fCyl) * (1.0 - fCyl) * 0.16;
+    float3 iblTT = envTT * (ttWeight * attTT * envVisScatter * transScale);
+
+    // Dual-Scattering Multi-Scatter Diffuse SH (cosine-convolved irradiance / pi * Chiang multiScatterAlbedo)
+    float3 shIrradiance = evaluateStrandEnvIrradianceSH(p, nEnv);
+    float3 iblMultiScatter = (shIrradiance / kStrandPi) * multiScatterAlbedo *
+        envVisScatter * ((0.70 + 0.55 * multiScatterStrength) * scatterScale);
+
+    return iblR + iblTRT + iblTT + iblMultiScatter;
+}
+
 uint floatToOrderedUint(float v)
 {
     uint bits = asuint(v);
@@ -649,10 +807,10 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
             }
         }
 
-        // Chromatic hair scatter albedo from Chiang absorption sigma_a (strictly in [0.02, 0.95])
+        // Chromatic hair scatter albedo from Chiang absorption sigma_a (strictly in [0.03, 0.92])
         Metallic.RTXCR.HairMaterialData hairData = makeRTXCRHairMaterial(fiberParams);
         float3 sigmaA = Metallic.RTXCR.computeAbsorptionCoefficient(hairData);
-        float3 scatterAlbedo = clamp(exp(-sigmaA * 0.45), float3(0.02), float3(0.95));
+        float3 scatterAlbedo = clamp(exp(-sigmaA * 1.15), float3(0.03), float3(0.92));
         // Energy-conserving Dual-Scattering transmittance:
         // At opticalDepthHair == 0 -> 1.0; for opticalDepthHair > 0 -> strictly <= 1.0 (never adds energy!)
         float3 dualScatterTrans = pow(scatterAlbedo, sqrt(max(opticalDepthHair * shadowDensity, 0.0)));
@@ -676,8 +834,12 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
             radiance += 0.25 * (material.emission + keyEval + fillEval + rimEval);
         }
 
-        // Soft studio hemisphere multi-scatter bounce inside hair volume (only when ambientBottom is non-zero)
-        if (any(p.ambientBottom.rgb > float3(0.0))) {
+        // Soft studio hemisphere multi-scatter bounce inside hair volume (legacy fallback when HDRI IBL is disabled)
+        if (p.hasEnvIBL != 0u) {
+            radiance += evaluateStrandEnvironmentIBL(
+                p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, scatterAlbedo,
+                opticalDepthHair, shadowDensity, multiScatterStrength, rootOcclusion);
+        } else if (any(p.ambientBottom.rgb > float3(0.0))) {
             float hemi = saturate(context.normalWS.y * 0.5 + 0.5);
             float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * scatterAlbedo * scatterAlbedo * rootOcclusion * 0.25;
             radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
@@ -698,9 +860,12 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    float3 background = p.hasOpaqueColor != 0u
-        ? resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb
-        : p.background.rgb;
+    float3 background = p.background.rgb;
+    if (p.hasOpaqueColor != 0u) {
+        background = resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb;
+    } else if (p.envBackground != 0u && p.hasEnvRadiance != 0u) {
+        background = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, tid.xy, uint2(f.width, f.height)));
+    }
     result += transmission * background;
     if (counts.y != 0u && p.overflowPolicy == 0u) { result = float3(1, 0, 1); }
     resolveUniform(p.color)[tid.xy] = float4(max(result, 0), 1.0 - transmission);
