@@ -95,6 +95,16 @@ icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target MetallicRTXCRSample"
 
 [[actions]]
+name = "Run Groom Hair"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target MetallicGroomSample"
+
+[[actions]]
+name = "Groom Hair - 6 Archetype Library"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target LookDev -ProgramArguments @('--sample', 'groom-hair-library')\""
+
+[[actions]]
 name = "Metallic Smoke Test"
 icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target Metallic -ProgramArguments '--smoke-test'"

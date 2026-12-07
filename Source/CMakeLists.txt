@@ -713,6 +713,12 @@ add_executable(MetallicRTXCRSample
 )
 configure_metallic_editor_sample(MetallicRTXCRSample)
 
+add_executable(MetallicGroomSample
+    Samples/GroomSampleMain.cpp
+    ${METALLIC_EDITOR_SOURCES}
+)
+configure_metallic_editor_sample(MetallicGroomSample)
+
 # Manual diagnostics only; never a dependency of editor/sample/default builds.
 add_executable(MetallicShaderPrintfProbe EXCLUDE_FROM_ALL Tools/ShaderPrintfProbe.cpp)
 target_link_libraries(MetallicShaderPrintfProbe PRIVATE MetallicRuntimeRender)
