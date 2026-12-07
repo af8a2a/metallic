@@ -33,7 +33,7 @@
                     "zfar": 10000.0,
                     "znear": 0.0010000000474974513
                 },
-                "samples": 2,
+                "samples": 1,
                 "bsdf": "openpbr",
                 "cacheMode": "off",
                 "maxDepth": 12,

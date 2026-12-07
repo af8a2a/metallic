@@ -716,7 +716,7 @@ render::RenderGraphProperties defaultPropertiesForPass(const std::string& type)
             {"path", "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf"},
             {"bsdf", "openpbr"},
             {"maxDepth", 12},
-            {"samples", 2},
+            {"samples", 1},
             {"accumulate", true},
             {"camera", {
                 {"projection", "perspective"},
