@@ -52,6 +52,7 @@
         "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
         "capacity": 8,
         "useSceneLights": true,
+        "castOpaqueShadows": true,
         "opaqueDepthMode": "auto",
         "lightDirection": [0.55, 0.55, 0.65],
         "camera": {
@@ -91,6 +92,10 @@
         "rimIntensity": 0.0,
         "multiScatter": 0.65,
         "shadowDensity": 2.2,
+        "opaqueHeadShadow": 0.85,
+        "hairOnOpaqueShadow": 0.80,
+        "scalpContactAO": 0.55,
+        "opaqueShadowBias": 0.016,
         "rootAO": 0.62,
         "strandVariation": 0.40,
         "ambientTop": [1.0, 1.0, 1.0],
@@ -197,6 +202,16 @@
       "id": 13,
       "src": "Strands.domOpacity",
       "dst": "Fiber.domOpacity"
+    },
+    {
+      "id": 17,
+      "src": "Strands.opaqueDomDepth",
+      "dst": "Fiber.opaqueDomDepth"
+    },
+    {
+      "id": 18,
+      "src": "VBuffer.depth",
+      "dst": "Fiber.opaqueDepth"
     },
     {
       "id": 14,

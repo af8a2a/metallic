@@ -109,6 +109,8 @@ struct StrandParameters
     StrandUIntBuffer tileSegments;      // compacted per-tile segment indices
     StrandUIntBuffer domDepth;          // domRes * domRes ordered-float atomic min front depth
     StrandUInt4Buffer domOpacity;       // domRes * domRes 4-layer fixed-point (1/1024) optical depth
+    StrandUIntBuffer opaqueDomDepth;    // domRes * domRes ordered-float atomic min depth of opaque scene meshes
+    StrandFloat4Buffer opaqueTris;      // 3x float4 per opaque scene triangle (world space) for shadow rasterization
     StrandFloat4Buffer envIrradianceSH; // 9x float4 L2 cosine-convolved RGB irradiance SH
     StrandFloat4Buffer envPrefiltered;  // 8x 256x128 GGX-prefiltered lat-long specular layers
     StrandSceneLightBuffer sceneLights; // real-time scene lights (celestial/point/spot/rect)
@@ -121,22 +123,24 @@ struct StrandParameters
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
-    StrandUInt padding0, padding1, padding2;
-    STRAND_FLOAT4(light);            // xyz: direction toward key light, w: intensity
-    STRAND_FLOAT4(rimLight);         // xyz: direction toward rim/back light, w: intensity
-    STRAND_FLOAT4(background);       // rgb: fallback clear color, w: unused
-    STRAND_FLOAT4(groomShading);     // x: multiScatter [0,1], y: rootAO [0,1], z: strandVariation [0,1], w: shadowDensity
-    STRAND_FLOAT4(ambientTop);       // rgb: upper hemisphere fill (when IBL disabled), w: fill intensity
-    STRAND_FLOAT4(ambientBottom);    // rgb: lower hemisphere bounce (when IBL disabled), w: unused
-    STRAND_FLOAT4(envParams);        // x: intensity, y: rotationRadians, z: specularScale, w: transmissionScale
-    STRAND_FLOAT4(envScatterParams); // x: multiScatterScale, y: sceneLightScale, zw: reserved
+    StrandUInt hasOpaqueDom, opaqueTriCount, padding0, padding1;
+    StrandUInt padding2;
+    STRAND_FLOAT4(light);               // xyz: direction toward key light, w: intensity
+    STRAND_FLOAT4(rimLight);            // xyz: direction toward rim/back light, w: intensity
+    STRAND_FLOAT4(background);          // rgb: fallback clear color, w: unused
+    STRAND_FLOAT4(groomShading);        // x: multiScatter [0,1], y: rootAO [0,1], z: strandVariation [0,1], w: shadowDensity
+    STRAND_FLOAT4(ambientTop);          // rgb: upper hemisphere fill (when IBL disabled), w: fill intensity
+    STRAND_FLOAT4(ambientBottom);       // rgb: lower hemisphere bounce (when IBL disabled), w: unused
+    STRAND_FLOAT4(envParams);           // x: intensity, y: rotationRadians, z: specularScale, w: transmissionScale
+    STRAND_FLOAT4(envScatterParams);    // x: multiScatterScale, y: sceneLightScale, zw: reserved
+    STRAND_FLOAT4(contactShadowParams); // x: opaqueHeadShadow, y: hairOnOpaqueShadow, z: scalpContactAO, w: opaqueShadowBias
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440004ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440005ull;
 static_assert(sizeof(StrandSegment) == 112 && sizeof(StrandVisibilityRecord) == 16);
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 256);
 static_assert(sizeof(StrandSceneLight) == 80);
-static_assert(sizeof(StrandParameters) == 352 && offsetof(StrandParameters, light) == 224);
+static_assert(sizeof(StrandParameters) == 400 && offsetof(StrandParameters, light) == 256);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

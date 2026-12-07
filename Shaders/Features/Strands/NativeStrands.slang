@@ -339,6 +339,37 @@ void strandInsert(StrandVisibilityRecord hit, StrandParameters p, uint capacity,
     }
 }
 
+float resolveStrandOpaqueViewZ(StrandParameters p, StrandFrame f, uint2 pixel)
+{
+    float farZ = f.camera.forwardFar.w;
+    if (p.hasOpaqueDepth == 0u) { return farZ; }
+    float rawDepth = resolveUniform(p.opaqueDepth).Load(int3(pixel, 0)).x;
+    if (p.opaqueDepthMode == 0u) {
+        return rawDepth;
+    }
+    if (rawDepth <= 0.0) { return farZ; }
+    float nearZ = max(f.camera.eyeNear.w, 0.0001);
+    float clampedFar = max(farZ, nearZ + 0.0001);
+    return f.camera.rightTan.w <= 0.0
+        ? (clampedFar - rawDepth * (clampedFar - nearZ))
+        : (nearZ * clampedFar / max(nearZ + rawDepth * (clampedFar - nearZ), 1e-8));
+}
+
+float3 reconstructOpaqueWorldPosition(StrandCamera c, uint2 pixel, uint2 extent, float viewZ)
+{
+    float2 ndc = ((float2(pixel) + 0.5) / max(float2(extent), float2(1.0))) * 2.0 - 1.0;
+    if (c.rightTan.w <= 0.0) {
+        float halfH = -c.rightTan.w;
+        return c.eyeNear.xyz +
+            c.rightTan.xyz * (ndc.x * c.upAspect.w * halfH) -
+            c.upAspect.xyz * (ndc.y * halfH) +
+            c.forwardFar.xyz * viewZ;
+    }
+    float3 rayDir = strandCameraRayDirection(c, pixel, extent);
+    float cosForward = max(dot(rayDir, c.forwardFar.xyz), 1e-6);
+    return c.eyeNear.xyz + rayDir * (viewZ / cosForward);
+}
+
 // ============================================================================
 // Pass 1: Clear per-tile binning metadata & Deep Opacity Map buffers
 // ============================================================================
@@ -359,6 +390,59 @@ void strandClearMain(uint3 tid : SV_DispatchThreadID)
         if (idx < domPixels) {
             p.domDepth.store(idx, 0xffffffffu);
             p.domOpacity.store(idx, uint4(0u));
+            if (p.hasOpaqueDom != 0u) {
+                p.opaqueDomDepth.store(idx, 0xffffffffu);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pass 1b: Rasterize opaque scene mesh triangles into 512x512 light-space depth
+// ============================================================================
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void strandOpaqueShadowMain(uint3 tid : SV_DispatchThreadID)
+{
+    StrandParameters p = getParameters<StrandParameters>();
+    StrandFrame f = p.frame.load(0);
+    uint triIdx = tid.x;
+    if (f.hasDom == 0u || p.hasOpaqueDom == 0u || triIdx >= p.opaqueTriCount) { return; }
+
+    float3 v0 = p.opaqueTris.load(triIdx * 3u + 0u).xyz;
+    float3 v1 = p.opaqueTris.load(triIdx * 3u + 1u).xyz;
+    float3 v2 = p.opaqueTris.load(triIdx * 3u + 2u).xyz;
+
+    float3 d0 = projectToDom(v0, f);
+    float3 d1 = projectToDom(v1, f);
+    float3 d2 = projectToDom(v2, f);
+
+    float resF = float(f.domResolution);
+    float2 g0 = d0.xy * resF;
+    float2 g1 = d1.xy * resF;
+    float2 g2 = d2.xy * resF;
+
+    float area = (g1.x - g0.x) * (g2.y - g0.y) - (g1.y - g0.y) * (g2.x - g0.x);
+    if (abs(area) < 1e-6) { return; }
+    float invArea = 1.0 / area;
+
+    int resI = int(f.domResolution);
+    int2 bmin = clamp(int2(floor(min(g0, min(g1, g2)))), int2(0, 0), int2(resI - 1, resI - 1));
+    int2 bmax = clamp(int2(ceil(max(g0, max(g1, g2)))), int2(0, 0), int2(resI - 1, resI - 1));
+    if (bmin.x > bmax.x || bmin.y > bmax.y) { return; }
+    // Guard against degenerate giant floor/sky triangles stalling a single lane
+    if ((bmax.x - bmin.x) > 128 || (bmax.y - bmin.y) > 128) { return; }
+
+    for (int y = bmin.y; y <= bmax.y; ++y) {
+        for (int x = bmin.x; x <= bmax.x; ++x) {
+            float2 pt = float2(float(x) + 0.5, float(y) + 0.5);
+            float w0 = ((g1.x - pt.x) * (g2.y - pt.y) - (g1.y - pt.y) * (g2.x - pt.x)) * invArea;
+            float w1 = ((g2.x - pt.x) * (g0.y - pt.y) - (g2.y - pt.y) * (g0.x - pt.x)) * invArea;
+            float w2 = 1.0 - w0 - w1;
+            if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
+                float z = w0 * d0.z + w1 * d1.z + w2 * d2.z;
+                bufferAtomicMin(p.opaqueDomDepth, uint(y) * f.domResolution + uint(x), floatToOrderedUint(z));
+            }
         }
     }
 }
@@ -618,19 +702,7 @@ void strandVisibilityMain(uint3 tid : SV_DispatchThreadID)
     uint count = 0u, total = 0u;
     for (uint i = 0u; i < 8u; ++i) { layers[i] = (StrandVisibilityRecord)0; }
 
-    float opaque = f.camera.forwardFar.w;
-    if (p.hasOpaqueDepth != 0u) {
-        float rawDepth = resolveUniform(p.opaqueDepth).Load(int3(tid.xy, 0)).x;
-        if (p.opaqueDepthMode == 0u) {
-            opaque = rawDepth;
-        } else if (rawDepth > 0.0) {
-            float nearZ = max(f.camera.eyeNear.w, 0.0001);
-            float farZ = max(f.camera.forwardFar.w, nearZ + 0.0001);
-            opaque = f.camera.rightTan.w <= 0.0
-                ? (farZ - rawDepth * (farZ - nearZ))
-                : (nearZ * farZ / max(nearZ + rawDepth * (farZ - nearZ), 1e-8));
-        }
-    }
+    float opaque = resolveStrandOpaqueViewZ(p, f, tid.xy);
 
     uint tileTotal = f.tileGridX * f.tileGridY;
     uint2 tileCoord = tid.xy / kStrandTileSize;
@@ -718,6 +790,55 @@ float sampleDomOpticalDepth(StrandParameters p, StrandFrame f, float3 positionWS
     float t01 = sampleDomOpticalDepthCell(p, f, c0 + int2(0, 1), domCoord.z);
     float t11 = sampleDomOpticalDepthCell(p, f, c0 + int2(1, 1), domCoord.z);
     return lerp(lerp(t00, t10, w.x), lerp(t01, t11, w.x), w.y);
+}
+
+// Soft 3x3 PCF query of the 4-layer Hair DOM for Hair -> Opaque Head cast shadows (hairline & cheeks)
+float sampleDomOpticalDepthSoft(StrandParameters p, StrandFrame f, float3 positionWS)
+{
+    float3 domCoord = projectToDom(positionWS, f);
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 0.0; }
+    int2 center = int2(floor(domCoord.xy * float(f.domResolution)));
+    float sum = 0.0;
+    float weightSum = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            float kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+            sum += kw * sampleDomOpticalDepthCell(p, f, center + int2(dx, dy) * 2, domCoord.z);
+            weightSum += kw;
+        }
+    }
+    return sum / max(weightSum, 1.0);
+}
+
+// 9-tap 3x3 PCF shadow visibility from the opaque head/bust light-space depth map onto hair strands
+float sampleOpaqueDomShadow(StrandParameters p, StrandFrame f, float3 positionWS, float bias)
+{
+    if (p.hasOpaqueDom == 0u || f.hasDom == 0u) { return 1.0; }
+    float3 domCoord = projectToDom(positionWS, f);
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
+    int res = int(f.domResolution);
+    int2 center = int2(floor(domCoord.xy * float(res)));
+    float vis = 0.0;
+    float weightSum = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            int2 cell = center + int2(dx, dy);
+            float kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+            float tapVis = 1.0;
+            if (cell.x >= 0 && cell.y >= 0 && cell.x < res && cell.y < res) {
+                uint bits = p.opaqueDomDepth.load(uint(cell.y * res + cell.x));
+                if (bits != 0xffffffffu) {
+                    float zOpaque = orderedUintToFloat(bits);
+                    float dz = domCoord.z - zOpaque;
+                    // Smooth penumbra transition past bias so scalp-adjacent roots stay clean on the lit side
+                    tapVis = 1.0 - smoothstep(bias, bias + 0.028, dz);
+                }
+            }
+            vis += kw * tapVis;
+            weightSum += kw;
+        }
+    }
+    return vis / max(weightSum, 1.0);
 }
 
 float strandAnalyticShadow(StrandParameters p, StrandFrame f, float3 origin, float3 direction, uint self)
@@ -831,6 +952,14 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
     bool useDom = (p.hasDomInputs != 0u) && (f.hasDom != 0u) &&
         (p.shadowMode == 1u || (p.shadowMode == 0u && f.segmentCount > 64u));
 
+    float opaqueHeadShadowStrength = saturate(p.contactShadowParams.x);
+    float hairOnOpaqueShadowStrength = saturate(p.contactShadowParams.y);
+    float scalpContactAOStrength = saturate(p.contactShadowParams.z);
+    float opaqueShadowBias = max(p.contactShadowParams.w, 0.002);
+    float opaqueViewZ = resolveStrandOpaqueViewZ(p, f, tid.xy);
+    bool hasOpaqueGeometry = (p.hasOpaqueDepth != 0u) && (opaqueViewZ < f.camera.forwardFar.w * 0.985);
+    float3 domLightDir = safeNormalize(-f.lightFwdHalfZ.xyz, keyDir);
+
     for (uint layer = 0u; layer < counts.x; ++layer) {
         StrandVisibilityRecord r = p.records.load((tid.y * f.width + tid.x) * f.capacity + layer);
         StrandSegment s = p.segments.load(r.segment);
@@ -887,11 +1016,27 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
         // At opticalDepthHair == 0 -> 1.0; for opticalDepthHair > 0 -> strictly <= 1.0 (never adds energy!)
         float3 dualScatterTrans = pow(scatterAlbedo, sqrt(max(opticalDepthHair * shadowDensity, 0.0)));
         float3 keyTransmittance = lerp(float3(directShadow), min(dualScatterTrans, float3(1.0)), multiScatterStrength);
-        // Root-to-tip ambient occlusion (roots nested near scalp receive deeper natural occlusion)
+
+        // 1. Opaque Head -> Hair 3D Light-Space PCF Shadow (casts brow/cheek/jaw/neck shadow onto strands)
+        float opaqueHeadVis = 1.0;
+        if (p.shadows != 0u && p.hasOpaqueDom != 0u && opaqueHeadShadowStrength > 0.0) {
+            opaqueHeadVis = sampleOpaqueDomShadow(p, f, context.positionWS, opaqueShadowBias);
+            float3 headShadowTint = lerp(float3(0.08), scatterAlbedo * 0.35, multiScatterStrength);
+            keyTransmittance *= lerp(float3(1.0), lerp(headShadowTint, float3(1.0), opaqueHeadVis), opaqueHeadShadowStrength);
+        }
+
+        // 2. Root-to-tip AO + Scalp/Cheek Proximity Contact AO (grounds hairline, cheek locks & lashes onto skin)
         float rootOcclusion = lerp(1.0 - rootAO, 1.0, smoothstep(0.0, 0.35, u));
+        if (hasOpaqueGeometry && scalpContactAOStrength > 0.0) {
+            float distToSkin = max(opaqueViewZ - r.depth, 0.0);
+            float nearSkin = 1.0 - smoothstep(0.002, 0.055, distToSkin);
+            float hairlineWeight = 0.45 + 0.55 * (1.0 - smoothstep(0.0, 0.40, u));
+            rootOcclusion *= (1.0 - scalpContactAOStrength * nearSkin * hairlineWeight);
+        }
+        // Mildly attenuate directional IBL when strand sits in the deep shadow behind the opaque head/neck
+        float iblOcclusion = rootOcclusion * lerp(1.0, 0.58 + 0.42 * opaqueHeadVis, opaqueHeadShadowStrength);
 
         float3 radiance = 0;
-        float3 domLightDir = safeNormalize(-f.lightFwdHalfZ.xyz, keyDir);
         float sceneLightScale = p.envScatterParams.y;
         // Deterministic four-point midpoint quadrature over the visible strand cross-section width.
         for (uint sample = 0u; sample < 4u; ++sample) {
@@ -930,10 +1075,10 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
         if (p.hasEnvIBL != 0u) {
             radiance += evaluateStrandEnvironmentIBL(
                 p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, scatterAlbedo,
-                opticalDepthHair, shadowDensity, multiScatterStrength, rootOcclusion);
+                opticalDepthHair, shadowDensity, multiScatterStrength, iblOcclusion);
         } else if (any(p.ambientBottom.rgb > float3(0.0))) {
             float hemi = saturate(context.normalWS.y * 0.5 + 0.5);
-            float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * scatterAlbedo * scatterAlbedo * rootOcclusion * 0.25;
+            float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * scatterAlbedo * scatterAlbedo * iblOcclusion * 0.25;
             radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
         }
 
@@ -955,6 +1100,16 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
     float3 background = p.background.rgb;
     if (p.hasOpaqueColor != 0u) {
         background = resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb;
+        // 3. Hair -> Opaque Head Cast Shadow (soft 3x3 Hair DOM shadow grounding hairline, cheeks & neck!)
+        if (hasOpaqueGeometry && p.shadows != 0u && p.hasDomInputs != 0u && f.hasDom != 0u && hairOnOpaqueShadowStrength > 0.0) {
+            float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, tid.xy, uint2(f.width, f.height), opaqueViewZ);
+            float hairCastNudge = max(0.016, f.lightOriginSlab.w * 0.12);
+            float hairTau = sampleDomOpticalDepthSoft(p, f, opaquePosWS - domLightDir * hairCastNudge);
+            float hairTrans = exp(-hairTau * shadowDensity * 0.72);
+            // Preserve studio ambient floor with subtle warm bisque-subdermal bounce tint inside hair shadow
+            float3 shadowColor = lerp(float3(0.42, 0.36, 0.33), float3(1.0), hairTrans);
+            background *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
+        }
     } else if (p.envBackground != 0u && p.hasEnvRadiance != 0u) {
         background = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, tid.xy, uint2(f.width, f.height)));
     }

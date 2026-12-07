@@ -1439,7 +1439,15 @@ std::filesystem::path SceneDocument::sidecarPathForSource(
 
 SceneDocument::StreamGeometrySource SceneDocument::streamGeometrySource(const std::filesystem::path& path)
 {
-    if (!isSceneDocumentPath(path)) { return {.path = path}; }
+    const auto isExternalGltf = [](const std::filesystem::path& candidate) {
+        std::string ext = candidate.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return ext == ".gltf";
+    };
+    if (!isSceneDocumentPath(path)) {
+        return {.path = path, .requiresSourceTriangles = !isExternalGltf(path)};
+    }
     nlohmann::json document;
     int version = 0;
     std::string error;
@@ -1448,10 +1456,12 @@ SceneDocument::StreamGeometrySource SceneDocument::streamGeometrySource(const st
         !readSingleSceneSource(document, path, sourcePath, error)) {
         return {};
     }
-    // Baked distance fields and surface cards validate against the source triangles.
+    // Baked distance fields, surface cards, and non-.gltf containers (e.g. .glb) require full source load.
+    const auto normalizedSource = normalizedPath(sourcePath);
     const auto world = document.find("world");
-    return {.path = normalizedPath(sourcePath),
-        .requiresSourceTriangles = world != document.end() && world->contains("realtimeGI")};
+    return {.path = normalizedSource,
+        .requiresSourceTriangles = !isExternalGltf(normalizedSource) ||
+            (world != document.end() && world->contains("realtimeGI"))};
 }
 
 bool SceneDocument::load(const std::filesystem::path& path)

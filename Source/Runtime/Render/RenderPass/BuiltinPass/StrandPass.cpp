@@ -20,6 +20,69 @@ namespace {
 constexpr uint32_t kMaxMaterials = 64u;
 constexpr uint32_t kDefaultSegmentCapacity = 4096u;
 constexpr uint32_t kMaxStrandSceneLights = 32u;
+constexpr uint32_t kMaxOpaqueShadowTriangles = 300000u;
+
+uint32_t resolveOpaqueDepthMode(const RenderGraphProperties& p, Format format)
+{
+    const std::string depthMode = p.value("opaqueDepthMode", std::string("auto"));
+    if (depthMode == "reversedZ") {
+        return 1u;
+    }
+    if (depthMode == "linear") {
+        return 0u;
+    }
+    return format == Format::D32Sfloat ? 1u : 0u;
+}
+
+void collectOpaqueShadowTriangles(const scene::Scene& scene, float3 bMin, float3 bMax,
+                                  std::vector<std::array<float, 4>>& outVerts)
+{
+    outVerts.clear();
+    const auto& primitives = scene.renderPrimitives();
+    const float3 expand(0.65f);
+    const float3 qMin = bMin - expand;
+    const float3 qMax = bMax + expand;
+
+    for (const scene::RenderNode& node : scene.renderNodes()) {
+        if (!node.visible || node.renderPrimitiveIndex < 0 ||
+            static_cast<size_t>(node.renderPrimitiveIndex) >= primitives.size()) {
+            continue;
+        }
+        const scene::RenderPrimitive& prim = primitives[node.renderPrimitiveIndex];
+        if (prim.mode != 4 || prim.positions.empty()) {
+            continue;
+        }
+        const float4x4& m = node.worldMatrix;
+        const auto xform = [&](float3 p) -> float3 {
+            const float4 w = m * float4(p.x, p.y, p.z, 1.0f);
+            return {w.x, w.y, w.z};
+        };
+        const size_t triCount = !prim.indices.empty() ? prim.indices.size() / 3 : prim.positions.size() / 3;
+        for (size_t t = 0; t < triCount; ++t) {
+            if (outVerts.size() / 3 >= kMaxOpaqueShadowTriangles) {
+                return;
+            }
+            const uint32_t i0 = !prim.indices.empty() ? prim.indices[t * 3 + 0] : uint32_t(t * 3 + 0);
+            const uint32_t i1 = !prim.indices.empty() ? prim.indices[t * 3 + 1] : uint32_t(t * 3 + 1);
+            const uint32_t i2 = !prim.indices.empty() ? prim.indices[t * 3 + 2] : uint32_t(t * 3 + 2);
+            if (i0 >= prim.positions.size() || i1 >= prim.positions.size() || i2 >= prim.positions.size()) {
+                continue;
+            }
+            const float3 v0 = xform(prim.positions[i0]);
+            const float3 v1 = xform(prim.positions[i1]);
+            const float3 v2 = xform(prim.positions[i2]);
+            const float3 tMin{std::min({v0.x, v1.x, v2.x}), std::min({v0.y, v1.y, v2.y}), std::min({v0.z, v1.z, v2.z})};
+            const float3 tMax{std::max({v0.x, v1.x, v2.x}), std::max({v0.y, v1.y, v2.y}), std::max({v0.z, v1.z, v2.z})};
+            if (tMax.x < qMin.x || tMin.x > qMax.x || tMax.y < qMin.y || tMin.y > qMax.y ||
+                tMax.z < qMin.z || tMin.z > qMax.z) {
+                continue;
+            }
+            outVerts.push_back({v0.x, v0.y, v0.z, 0.0f});
+            outVerts.push_back({v1.x, v1.y, v1.z, 0.0f});
+            outVerts.push_back({v2.x, v2.y, v2.z, 0.0f});
+        }
+    }
+}
 
 float strandNumber(const RenderGraphProperties& p, const char* key, float fallback, float lo, float hi)
 {
@@ -361,6 +424,10 @@ public:
                 .buffer(domPixels * 16ull, 16u)
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("opaqueDomDepth")
+                .buffer(domPixels * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
             auto& counts =
                 r.addTextureOutput("counts", "retained, overflow, candidate count, history valid").storageWrite();
             counts.format = Format::RGBA32Uint;
@@ -374,8 +441,12 @@ public:
             }
             r.addBufferInput("domDepth").storageRead().setOptional();
             r.addBufferInput("domOpacity").storageRead().setOptional();
+            r.addBufferInput("opaqueDomDepth").storageRead().setOptional();
             r.addTextureInput("counts").storageRead().format = Format::RGBA32Uint;
             r.addTextureInput("opaqueColor", "Scene-linear opaque background").sampledRead().setOptional();
+            r.addTextureInput("opaqueDepth", "Optional opaque depth for Hair->Opaque contact shadow")
+                .sampledRead()
+                .setOptional();
             for (const char* name : {"color", "motion"}) {
                 auto& output =
                     r.addTextureOutput(name).storageWrite().transient(RenderGraphInitialization::FullOverwrite);
@@ -410,6 +481,10 @@ public:
                     runtimeFloatSetting("rimIntensity", "Rim Backlight Intensity", 0.0f, 0.0f, 20.0f),
                     runtimeFloatSetting("multiScatter", "Dual-Scattering Multi-Scatter", 0.55f, 0.0f, 1.0f),
                     runtimeFloatSetting("shadowDensity", "DOM Shadow Density", 1.25f, 0.1f, 6.0f),
+                    runtimeFloatSetting("opaqueHeadShadow", "Opaque Head->Hair Shadow", 0.0f, 0.0f, 1.0f),
+                    runtimeFloatSetting("hairOnOpaqueShadow", "Hair->Head Contact Shadow", 0.0f, 0.0f, 1.0f),
+                    runtimeFloatSetting("scalpContactAO", "Scalp & Cheek Contact AO", 0.0f, 0.0f, 1.0f),
+                    runtimeFloatSetting("opaqueShadowBias", "Opaque Shadow Bias (m)", 0.016f, 0.002f, 0.08f),
                     runtimeFloatSetting("rootAO", "Root-to-Tip AO", 0.0f, 0.0f, 0.9f),
                     runtimeFloatSetting("strandVariation", "Per-Strand Variation", 0.0f, 0.0f, 1.0f)};
         }
@@ -420,6 +495,7 @@ public:
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
             runtimeBoolSetting("useSceneLights", "Track Dominant Scene Light for DOM", false, true),
+            runtimeBoolSetting("castOpaqueShadows", "Rasterize Opaque Head Shadow Map", false, true),
             runtimeEnumSetting("opaqueDepthMode", "Opaque Depth Format", "auto",
                                {{"Auto (D32=Reversed-Z, Color=Linear)", "auto"},
                                 {"Linear View-Space Z", "linear"},
@@ -558,6 +634,7 @@ public:
             return compileKernel("strandLightingMain", "StrandLighting", program_);
         }
         if (auto r = compileKernel("strandClearMain", "StrandClear", clearProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandOpaqueShadowMain", "StrandOpaqueShadow", opaqueShadowProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinPrefixMain", "StrandBinPrefix", binPrefixProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinScatterMain", "StrandBinScatter", binScatterProgram_); !r) { return r; }
@@ -598,7 +675,9 @@ public:
             auto tileSegments = context.outputBuffer("tileSegments");
             auto domDepth = context.outputBuffer("domDepth");
             auto domOpacity = context.outputBuffer("domOpacity");
-            if (!tileMeta.valid() || !tileSegments.valid() || !domDepth.valid() || !domOpacity.valid()) {
+            auto opaqueDomDepth = context.outputBuffer("opaqueDomDepth");
+            if (!tileMeta.valid() || !tileSegments.valid() || !domDepth.valid() || !domOpacity.valid() ||
+                !opaqueDomDepth.valid()) {
                 return makeError(Error::InvalidArgument);
             }
 
@@ -704,20 +783,57 @@ public:
             p.tileSegments = writer.bufferSpan<uint32_t>(tileSegments.buffer());
             p.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
             p.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+            p.opaqueDomDepth = writer.bufferSpan<uint32_t>(opaqueDomDepth.buffer());
+            p.hasOpaqueDom = 1u;
+
+            if (context.properties().value("castOpaqueShadows", false) && context.world() != nullptr &&
+                context.world()->scene() != nullptr) {
+                const scene::Scene& scene = *context.world()->scene();
+                const uint64_t sceneId = scene.resourceIdentity();
+                const uint64_t xformRev = scene.geometryTransformRevision();
+                const uint64_t visRev = scene.visibilityRevision();
+                if (!opaqueTrisBuffer_ || opaqueTrisSceneId_ != sceneId || opaqueTrisXformRev_ != xformRev ||
+                    opaqueTrisVisRev_ != visRev) {
+                    std::vector<std::array<float, 4>> verts;
+                    collectOpaqueShadowTriangles(scene, bMin, bMax, verts);
+                    opaqueTriCount_ = uint32_t(verts.size() / 3);
+                    if (opaqueTriCount_ > 0u) {
+                        const uint64_t bytes = verts.size() * sizeof(std::array<float, 4>);
+                        auto created = device_->createBuffer(BufferDesc{
+                            .size = bytes,
+                            .usage = BufferUsageBits::Storage,
+                            .memoryLocation = MemoryLocation::HostUpload,
+                        });
+                        if (!created || !*created) {
+                            return makeError(created ? Error::Failure : created.error());
+                        }
+                        if (!upload(created->get(), verts.data(), static_cast<size_t>(bytes))) {
+                            return makeError(Error::Failure);
+                        }
+                        opaqueTrisBuffer_ = std::move(*created);
+                        commands.hostWriteBarrier();
+                    }
+                    else {
+                        opaqueTrisBuffer_.reset();
+                    }
+                    opaqueTrisSceneId_ = sceneId;
+                    opaqueTrisXformRev_ = xformRev;
+                    opaqueTrisVisRev_ = visRev;
+                }
+                if (opaqueTrisBuffer_ && opaqueTriCount_ > 0u) {
+                    if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                        frameCtx->retain(opaqueTrisBuffer_);
+                    }
+                    p.opaqueTris = writer.bufferSpan<float[4]>(opaqueTrisBuffer_.get());
+                    p.opaqueTriCount = opaqueTriCount_;
+                }
+            }
+
             auto depth = context.inputTexture("opaqueDepth");
             if (depth.valid()) {
                 p.opaqueDepth = writer.sampledImageHandle(depth.view());
                 p.hasOpaqueDepth = 1u;
-                const std::string depthMode = context.properties().value("opaqueDepthMode", std::string("auto"));
-                if (depthMode == "reversedZ") {
-                    p.opaqueDepthMode = 1u;
-                }
-                else if (depthMode == "linear") {
-                    p.opaqueDepthMode = 0u;
-                }
-                else {
-                    p.opaqueDepthMode = depth.desc().format == Format::D32Sfloat ? 1u : 0u;
-                }
+                p.opaqueDepthMode = resolveOpaqueDepthMode(context.properties(), depth.desc().format);
             }
 
             auto encoded = writer.encode(p, kStrandABI);
@@ -729,6 +845,10 @@ public:
             const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
             if (auto r = clearProgram_.dispatch(commands, *encoded, (clearCount + 255u) / 256u, 1u); !r) { return r; }
             if (auto r = computeBarrier(commands); !r) { return r; }
+            if (p.opaqueTriCount > 0u) {
+                const uint32_t triGroups = (p.opaqueTriCount + 63u) / 64u;
+                if (auto r = opaqueShadowProgram_.dispatch(commands, *encoded, triGroups, 1u); !r) { return r; }
+            }
             if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
             if (auto r = computeBarrier(commands); !r) { return r; }
             if (auto r = binPrefixProgram_.dispatch(commands, *encoded, 1u, 1u); !r) { return r; }
@@ -751,10 +871,21 @@ public:
             p.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
             p.hasDomInputs = 1u;
         }
+        auto opaqueDomDepth = context.inputBuffer("opaqueDomDepth");
+        if (opaqueDomDepth.valid()) {
+            p.opaqueDomDepth = writer.bufferSpan<uint32_t>(opaqueDomDepth.buffer());
+            p.hasOpaqueDom = 1u;
+        }
         auto opaque = context.inputTexture("opaqueColor");
         if (opaque.valid()) {
             p.opaqueColor = writer.sampledImageHandle(opaque.view());
             p.hasOpaqueColor = 1u;
+        }
+        auto lightingOpaqueDepth = context.inputTexture("opaqueDepth");
+        if (lightingOpaqueDepth.valid()) {
+            p.opaqueDepth = writer.sampledImageHandle(lightingOpaqueDepth.view());
+            p.hasOpaqueDepth = 1u;
+            p.opaqueDepthMode = resolveOpaqueDepthMode(context.properties(), lightingOpaqueDepth.desc().format);
         }
         p.overflowPolicy =
             context.properties().value("overflowPolicy", std::string("diagnostic")) == "nearest" ? 1u : 0u;
@@ -772,6 +903,10 @@ public:
         p.groomShading[1] = strandNumber(context.properties(), "rootAO", 0.0f, 0.0f, 0.9f);
         p.groomShading[2] = strandNumber(context.properties(), "strandVariation", 0.0f, 0.0f, 1.0f);
         p.groomShading[3] = strandNumber(context.properties(), "shadowDensity", 1.25f, 0.1f, 6.0f);
+        p.contactShadowParams[0] = strandNumber(context.properties(), "opaqueHeadShadow", 0.0f, 0.0f, 1.0f);
+        p.contactShadowParams[1] = strandNumber(context.properties(), "hairOnOpaqueShadow", 0.0f, 0.0f, 1.0f);
+        p.contactShadowParams[2] = strandNumber(context.properties(), "scalpContactAO", 0.0f, 0.0f, 1.0f);
+        p.contactShadowParams[3] = strandNumber(context.properties(), "opaqueShadowBias", 0.016f, 0.002f, 0.08f);
 
         readFloat3(context.properties(), "ambientTop", {1.0f, 1.0f, 1.0f}, p.ambientTop);
         p.ambientTop[3] = strandNumber(context.properties(), "ambientIntensity", 0.30f, 0.0f, 5.0f);
@@ -856,6 +991,7 @@ private:
     std::shared_ptr<History> history_ = std::make_shared<History>();
     Device* device_ = nullptr;
     ComputeKernel clearProgram_;
+    ComputeKernel opaqueShadowProgram_;
     ComputeKernel binCountProgram_;
     ComputeKernel binPrefixProgram_;
     ComputeKernel binScatterProgram_;
@@ -869,6 +1005,11 @@ private:
     Buffer* uploadedMaterialsBuffer_ = nullptr;
     std::shared_ptr<Buffer> sceneLightsBuffer_;
     std::vector<StrandSceneLight> uploadedSceneLights_;
+    std::shared_ptr<Buffer> opaqueTrisBuffer_;
+    uint32_t opaqueTriCount_ = 0;
+    uint64_t opaqueTrisSceneId_ = 0;
+    uint64_t opaqueTrisXformRev_ = 0;
+    uint64_t opaqueTrisVisRev_ = 0;
     std::shared_ptr<const MaterialGeneration> generation_;
 };
 } // namespace
