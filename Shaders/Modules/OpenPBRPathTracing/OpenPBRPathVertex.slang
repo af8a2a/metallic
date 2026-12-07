@@ -257,8 +257,12 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
     }
 
     // Only sampled light data and continuation results cross these traversals.
-    // Resolve shadows and accumulate direct sources in their original order.
-    OpenPBRDiffuseSpecular localComponents = openPbrResolveDirectComponents(directLighting, lights
+    // Resolve direct and environment shadows through one shared call site.
+    float3 lightWeight = sampledEnvironment ? openPBRGetSumOfDiffuseSpecular(lightComponents) : float3(0.0);
+    bool evaluateEnvShadow = sampledEnvironment && lightBsdfPdf > 0.0 && luminanceMax(lightWeight) > 0.0;
+    float3 shadowTransmittance = float3(0.0, 0.0, 0.0);
+    OpenPBRDiffuseSpecular localComponents = openPbrResolveDirectAndEnvComponents(
+        directLighting, lights, evaluateEnvShadow, lightSample.direction, shadowTransmittance
 #if METALLIC_PT_PATH_DIAGNOSTICS
         , diagnosticRow, depth
 #endif
@@ -267,22 +271,6 @@ public OpenPBRPathControl shadeOpenPBRSurfacePathVertex(
     Metallic.PathDiagnostics.vertex(diagnosticRow, depth, 13u, float4(openPBRGetSumOfDiffuseSpecular(localComponents), 0.0));
 #endif
     if (sampledEnvironment) {
-        float3 lightWeight = openPBRGetSumOfDiffuseSpecular(lightComponents);
-        float3 shadowTransmittance = float3(0.0, 0.0, 0.0);
-        if (lightBsdfPdf > 0.0 && luminanceMax(lightWeight) > 0.0) {
-            OpenPBRInteriorStack shadowInteriorStack = interiorStack;
-            bool lightCrossesSurface =
-                dot(viewDirection, hit.geometryNormal) *
-                dot(lightSample.direction, hit.geometryNormal) < 0.0;
-            if (lightCrossesSurface) {
-                openPbrUpdateInteriorStackAfterTransmission(
-                    shadowInteriorStack,
-                    hit,
-                    material);
-            }
-            shadowTransmittance = openPbrEnvironmentShadowTransmittance(
-                hit, lightSample.direction, shadowInteriorStack, push);
-        }
 #if METALLIC_PT_PATH_DIAGNOSTICS
         Metallic.PathDiagnostics.vertex(diagnosticRow, depth, 15u, float4(shadowTransmittance, 1.0));
         Metallic.PathDiagnostics.vertex(diagnosticRow, depth, 16u, float4(lightSample.direction, lightSample.pdfSolidAngle));
@@ -506,7 +494,7 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
         return OpenPBRPathControl.Stop;
     }
 
-#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER || !METALLIC_PT_OPAQUE_ONLY
+#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER || (!METALLIC_PT_OPAQUE_ONLY && !(defined(METALLIC_SCENE_NO_ALPHA_COVERAGE) && METALLIC_SCENE_NO_ALPHA_COVERAGE))
     SceneMaterialData transport = loadSceneMaterial(hit.materialIndex);
 #endif
 #if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER
@@ -527,7 +515,7 @@ public OpenPBRPathControl shadeOpenPBRPathVertex(
         return OpenPBRPathControl.Next;
     }
 #endif
-#if !METALLIC_PT_OPAQUE_ONLY
+#if !METALLIC_PT_OPAQUE_ONLY && !(defined(METALLIC_SCENE_NO_ALPHA_COVERAGE) && METALLIC_SCENE_NO_ALPHA_COVERAGE)
     if (transport.textureParams.w > 1.5 && push.debugView == kOpenPBRDebugViewFinal) {
         float alpha = evaluateSceneCoverage(hit.materialIndex, sceneMaterialCoverageParameters(transport), hit.texcoord, push).opacity;
         if (rand(seed) >= alpha) {

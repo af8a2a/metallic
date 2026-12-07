@@ -155,6 +155,7 @@ public:
     bool strictlyOpaqueShadows() const { return strictlyOpaqueShadows_; }
     bool hasFiberMaterials() const { return hasFiberMaterials_; }
     bool strictlyOpaqueSurface() const { return strictlyOpaqueSurface_; }
+    bool hasAlphaCoverage() const { return hasAlphaCoverage_; }
 private:
     std::shared_ptr<const MaterialGeneration> generation_;
     std::unique_ptr<Buffer> buffer_;
@@ -163,6 +164,7 @@ private:
     bool strictlyOpaqueShadows_ = false;
     bool hasFiberMaterials_ = false;
     bool strictlyOpaqueSurface_ = false;
+    bool hasAlphaCoverage_ = true;
 };
 
 } // namespace metallic::render

@@ -946,7 +946,8 @@ public:
         if (currentPhysicalAtmosphere != compiledPhysicalAtmosphere_) { return compile(context, log); }
         if (const auto binding = sceneResources_.materialBinding()) {
             if (binding->hasFiberMaterials() != compiledSceneHasFiber_ ||
-                binding->strictlyOpaqueSurface() != compiledSceneStrictlyOpaque_) {
+                binding->strictlyOpaqueSurface() != compiledSceneStrictlyOpaque_ ||
+                binding->hasAlphaCoverage() != compiledSceneHasAlphaCoverage_) {
                 return compile(context, log);
             }
         }
@@ -1155,6 +1156,7 @@ public:
         }
         const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials();
         const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface();
+        const bool sceneHasAlphaCoverage = sceneResources_.materialBinding()->hasAlphaCoverage();
         const bool physicalAtmosphere =
             (context.runtimeScene == nullptr && context.world() == nullptr) ||
             resolveWorldEnvironment(context.runtimeScene, context.world()).source ==
@@ -1166,6 +1168,7 @@ public:
             "|coveragePrograms=" + std::to_string(materialCoverageShaderKey(valuePrograms.get())) +
             "|hasFiber=" + (sceneHasFiber ? "1" : "0") +
             "|strictOpaque=" + (sceneStrictlyOpaque ? "1" : "0") +
+            "|alphaCoverage=" + (sceneHasAlphaCoverage ? "1" : "0") +
             "|physicalAtmosphere=" + (physicalAtmosphere ? "1" : "0") +
             "|textureCount=" + std::to_string(sceneResources_.materialTextureCount()) +
             "|cache=" + std::to_string(cacheMode_) +
@@ -1502,6 +1505,7 @@ public:
             compiledPhysicalAtmosphere_ = physicalAtmosphere;
             compiledSceneHasFiber_ = sceneHasFiber;
             compiledSceneStrictlyOpaque_ = sceneStrictlyOpaque;
+            compiledSceneHasAlphaCoverage_ = sceneHasAlphaCoverage;
             compiledSingleSampleGuides_ = singleSampleGuides;
             compiledInlineComputeRoot_ = false;
             compiledTrustedSceneParameters_ = false;
@@ -1828,7 +1832,23 @@ public:
                 }
                 const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
                 applyPathTraceShaderPolicy(request, sourcePolicy);
-                if (!job.standaloneDeferredStage && specializationConstants.empty()) {
+                if (!job.standaloneDeferredStage) {
+                    if (!visibilityDeferred_ &&
+                        shaderProgram == SceneShaderProgram::OpenPBRPathTrace &&
+                        job.permutation == PathTracePermutation::Base &&
+                        cacheMode_ == kScenePathTraceCacheModeOff &&
+                        !exportGuides &&
+                        !specializationConstants.empty()) {
+                        // When neither SHaRC nor DLSS-RR guides are active on this pass, drop
+                        // the four-way cache/guide specialization wrapper so Slang eliminates
+                        // dead guide and SHaRC IR before Vulkan PSO compilation.
+                        std::erase_if(request.defines, [](const auto& entry) {
+                            return entry.first == "SHARC_QUERY" ||
+                                entry.first == "METALLIC_PT_CACHE_QUERY_SPECIALIZATION" ||
+                                entry.first == "METALLIC_PT_GUIDE_SPECIALIZATION";
+                        });
+                        specializationConstants = {};
+                    }
                     const bool jobHasCustomMaterials = !job.overrideMaterialInclude.empty() || shaderOptions.customMaterials;
                     const auto hasDefine = [&](std::string_view key) {
                         return std::any_of(request.defines.begin(), request.defines.end(),
@@ -1841,6 +1861,10 @@ public:
                     }
                     if (!visibilityDeferred_ && !sceneHasFiber && !hasDefine("METALLIC_SCENE_HAS_FIBER")) {
                         request.defines.emplace_back("METALLIC_SCENE_HAS_FIBER", "0");
+                    }
+                    if (!visibilityDeferred_ && useOpenPBR && !rayPipeline && !sceneHasAlphaCoverage &&
+                        !hasDefine("METALLIC_SCENE_NO_ALPHA_COVERAGE")) {
+                        request.defines.emplace_back("METALLIC_SCENE_NO_ALPHA_COVERAGE", "1");
                     }
                     if (!visibilityDeferred_ && useOpenPBR && !rayPipeline && sceneStrictlyOpaque) {
                         if (!hasDefine("METALLIC_SCENE_STRICT_OPAQUE_SHADOWS")) {
@@ -2029,6 +2053,7 @@ public:
         compiledPhysicalAtmosphere_ = physicalAtmosphere;
         compiledSceneHasFiber_ = sceneHasFiber;
         compiledSceneStrictlyOpaque_ = sceneStrictlyOpaque;
+        compiledSceneHasAlphaCoverage_ = sceneHasAlphaCoverage;
         compiledSingleSampleGuides_ = singleSampleGuides;
         compiledInlineComputeRoot_ = inlineComputeRoot;
         compiledTrustedSceneParameters_ = trustedSceneParameters;
@@ -5350,6 +5375,7 @@ private:
     bool compiledPhysicalAtmosphere_ = true;
     bool compiledSceneHasFiber_ = true;
     bool compiledSceneStrictlyOpaque_ = false;
+    bool compiledSceneHasAlphaCoverage_ = true;
     Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
         uint32_t width, uint32_t height)
     {

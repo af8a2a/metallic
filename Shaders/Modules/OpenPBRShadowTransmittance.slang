@@ -192,6 +192,7 @@ public float3 openPbrShadowTransmittance(
             transmittance *= openPbrVolumeTransmittance(interiorStack, shadowHit.t);
         }
         let shadowTransport = loadSceneMaterial(shadowHit.materialIndex);
+#if !(defined(METALLIC_SCENE_NO_ALPHA_COVERAGE) && METALLIC_SCENE_NO_ALPHA_COVERAGE)
         if (shadowTransport.textureParams.w > 1.5) {
             float alpha = evaluateSceneCoverage(shadowHit.materialIndex, sceneMaterialCoverageParameters(shadowTransport), shadowHit.texcoord, push).opacity;
             transmittance *= 1.0 - alpha;
@@ -200,6 +201,7 @@ public float3 openPbrShadowTransmittance(
             if (remainingDistance <= 0.001 || luminanceMax(transmittance) <= 0.0001) { return transmittance; }
             continue;
         }
+#endif
         // Slab and Fiber have independent scattering contracts and do not
         // participate in this OpenPBR straight-through transmission policy.
 #if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER

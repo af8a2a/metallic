@@ -140,7 +140,7 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
     triangle = payload.primitiveId;
     bary = payload.barycentrics;
     hitT = payload.t;
-#elif defined(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) && METALLIC_SCENE_STRICT_OPAQUE_SHADOWS
+#elif (defined(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) && METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) || (defined(METALLIC_SCENE_NO_ALPHA_COVERAGE) && METALLIC_SCENE_NO_ALPHA_COVERAGE)
     RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
     query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_FORCE_OPAQUE, 0xff, desc);
     while (query.Proceed()) {}

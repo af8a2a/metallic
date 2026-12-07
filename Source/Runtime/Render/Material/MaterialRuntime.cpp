@@ -276,11 +276,15 @@ MaterialBindingGeneration::MaterialBindingGeneration(
         [](const SceneMaterialData& material) {
             return material.textureParams[2] == static_cast<float>(MaterialProgramId::RTXCRChiang);
         });
-    strictlyOpaqueSurface_ = (!values_ || values_->coverageProgramCount() == 0u) &&
+    hasAlphaCoverage_ = (values_ && values_->coverageProgramCount() != 0u) ||
+        std::any_of(generation_->parameters().begin(), generation_->parameters().end(),
+            [](const SceneMaterialData& material) {
+                return material.textureParams[3] != 0.0f;
+            });
+    strictlyOpaqueSurface_ = !hasAlphaCoverage_ &&
         std::all_of(generation_->parameters().begin(), generation_->parameters().end(),
             [](const SceneMaterialData& material) {
-                return material.textureParams[3] == 0.0f && material.glassParams[0] == 0.0f &&
-                    material.diffuseTransmission[3] == 0.0f;
+                return material.glassParams[0] == 0.0f && material.diffuseTransmission[3] == 0.0f;
             });
     // Conservative scene-wide proof: custom Surface/Coverage, alpha masking,
     // blending and transmission retain ordered shadow transport.

@@ -142,6 +142,79 @@ public OpenPBRDiffuseSpecular openPbrResolveDirectComponents(
     return result;
 }
 
+public OpenPBRDiffuseSpecular openPbrResolveDirectAndEnvComponents(
+    OpenPBRDirectLighting lighting,
+    PathSurfaceLights lights,
+    bool evaluateEnvironmentShadow,
+    float3 envLightDirection,
+    out float3 envShadowTransmittance
+#if METALLIC_PT_PATH_DIAGNOSTICS
+    , uint diagnosticRow = 0xffffffffu, uint diagnosticDepth = 0u
+#endif
+)
+{
+    OpenPBRDiffuseSpecular result = openPBRMakeZeroDiffuseSpecular();
+    envShadowTransmittance = float3(0.0, 0.0, 0.0);
+    // Resolve direct-light and environment shadows through ONE non-unrolled
+    // call site so Slang emits a single copy of openPbrShadowTransmittance.
+    [loop]
+    for (uint slot = 0u; slot <= kOpenPBRPathDirectLightCount; ++slot) {
+        bool isEnv = slot == kOpenPBRPathDirectLightCount;
+        if (!isEnv && (lighting.activeMask & (1u << slot)) == 0u) { continue; }
+        if (isEnv && !evaluateEnvironmentShadow) { continue; }
+
+        SurfaceLightSample light = (SurfaceLightSample)0;
+        float3 direction = envLightDirection;
+        float distance = 10000.0;
+        bool traceNeeded = true;
+        if (!isEnv) {
+            light = lighting.samples[slot].light;
+            direction = light.direction;
+            if ((light.source & kCelestialSourceBit) != 0u &&
+                !celestialLightCastsShadow(resolveBuffer<StructuredBuffer<GPUCelestialLight>>(
+                    getSceneEnvironmentResources().celestialLights),
+                    light.source & ~kCelestialSourceBit)) {
+                traceNeeded = false;
+            }
+        }
+        float3 origin = offsetRay(lights.hit.position, openPbrRayOffsetNormal(direction, lights.hit.geometryNormal));
+        if (!isEnv) {
+            distance = max(light.distance - length(origin - lights.hit.position), 0.0);
+        }
+
+        float3 visibility = float3(1.0);
+        if (traceNeeded && !openPbrDebugFlag(lights.push, kOpenPBRDebugDisableShadows)) {
+            OpenPBRInteriorStack shadowStack = lights.interiorStack;
+            if (lights.transmittingSurface &&
+                dot(lights.viewDirection, lights.hit.geometryNormal) * dot(direction, lights.hit.geometryNormal) < 0.0) {
+                if (lights.hit.frontFace) { openPbrInteriorStackPush(shadowStack, lights.hit.materialIndex, lights.surfaceIor); }
+                else { openPbrInteriorStackPopMaterial(shadowStack, lights.hit.materialIndex); }
+            }
+#if !(defined(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) && METALLIC_SCENE_STRICT_OPAQUE_SHADOWS && !METALLIC_PT_RAY_PIPELINE && !METALLIC_REALTIME_DEFERRED)
+            if (isEnv && openPbrDebugFlag(lights.push, kOpenPBRDebugUseOpaqueShadows)) {
+                visibility = traceShadow(origin, direction, distance, lights.push) ? float3(0.0) : float3(1.0);
+            } else
+#endif
+            {
+                visibility = openPbrShadowTransmittance(origin, direction, distance, shadowStack, lights.push);
+            }
+        }
+
+        if (!isEnv) {
+            float3 incident = light.illuminance * visibility * light.inverseSourcePdf;
+#if METALLIC_PT_PATH_DIAGNOSTICS
+            Metallic.PathDiagnostics.vertex(diagnosticRow, diagnosticDepth, 23u + 3u * slot, float4(light.direction, light.distance));
+            Metallic.PathDiagnostics.vertex(diagnosticRow, diagnosticDepth, 24u + 3u * slot, float4(visibility, asfloat(light.source)));
+            Metallic.PathDiagnostics.vertex(diagnosticRow, diagnosticDepth, 25u + 3u * slot, float4(openPBRGetSumOfDiffuseSpecular(openPBRScaleDiffuseSpecular(lighting.samples[slot].weight, incident)), light.inverseSourcePdf));
+#endif
+            result = openPBRAddDiffuseSpecular(result, openPBRScaleDiffuseSpecular(lighting.samples[slot].weight, incident));
+        } else {
+            envShadowTransmittance = visibility;
+        }
+    }
+    return result;
+}
+
 #if (SHARC_UPDATE || SHARC_QUERY)
 // Independent half-tables in the existing allocation: diffuse outgoing radiance
 // and directional specular outgoing radiance, both in scene-linear units.
