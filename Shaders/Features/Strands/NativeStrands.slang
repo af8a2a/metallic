@@ -620,7 +620,16 @@ void strandVisibilityMain(uint3 tid : SV_DispatchThreadID)
 
     float opaque = f.camera.forwardFar.w;
     if (p.hasOpaqueDepth != 0u) {
-        opaque = resolveUniform(p.opaqueDepth).Load(int3(tid.xy, 0)).x;
+        float rawDepth = resolveUniform(p.opaqueDepth).Load(int3(tid.xy, 0)).x;
+        if (p.opaqueDepthMode == 0u) {
+            opaque = rawDepth;
+        } else if (rawDepth > 0.0) {
+            float nearZ = max(f.camera.eyeNear.w, 0.0001);
+            float farZ = max(f.camera.forwardFar.w, nearZ + 0.0001);
+            opaque = f.camera.rightTan.w <= 0.0
+                ? (farZ - rawDepth * (farZ - nearZ))
+                : (nearZ * farZ / max(nearZ + rawDepth * (farZ - nearZ), 1e-8));
+        }
     }
 
     uint tileTotal = f.tileGridX * f.tileGridY;
@@ -733,6 +742,66 @@ float strandAnalyticShadow(StrandParameters p, StrandFrame f, float3 origin, flo
     return transmission;
 }
 
+bool sampleStrandSceneLight(StrandSceneLight light, float3 positionWS, out float3 lightDir, out float3 illuminance)
+{
+    lightDir = float3(0.0, 1.0, 0.0);
+    illuminance = float3(0.0);
+    float lightType = light.directionType.w;
+    if (lightType < 0.5) {
+        // Directional / celestial light
+        lightDir = safeNormalize(-light.directionType.xyz, float3(0.0, 1.0, 0.0));
+        illuminance = max(light.colorShadow.rgb, float3(0.0));
+        return any(illuminance > float3(0.0));
+    }
+    if (lightType < 2.5) {
+        // Point (1) or Spot (2) punctual light (candela -> lux via 1 / r^2)
+        float3 delta = light.positionRange.xyz - positionWS;
+        float distSq = dot(delta, delta);
+        float dist = sqrt(max(distSq, 1e-12));
+        lightDir = delta / dist;
+        float att = 1.0 / max(distSq, 1e-4);
+        if (light.positionRange.w > 0.0) {
+            float ratio = dist / light.positionRange.w;
+            att *= saturate(1.0 - ratio * ratio * ratio * ratio);
+        }
+        if (lightType > 1.5) {
+            float cosTheta = dot(-lightDir, light.directionType.xyz);
+            float cone = saturate((cosTheta - light.spotOrHalfWidth.y) / max(light.spotOrHalfWidth.x - light.spotOrHalfWidth.y, 1e-6));
+            att *= cone * cone;
+        }
+        illuminance = max(light.colorShadow.rgb, float3(0.0)) * att;
+        return any(illuminance > float3(1e-7));
+    }
+    // Rect softbox area light (3): closest representative point on oriented quad + projected solid-angle flux
+    float3 rectCenter = light.positionRange.xyz;
+    float3 rectNormal = safeNormalize(light.directionType.xyz, float3(0.0, -1.0, 0.0));
+    float3 halfW = light.spotOrHalfWidth.xyz;
+    float3 halfH = light.halfHeight.xyz;
+    float lenW = length(halfW);
+    float lenH = length(halfH);
+    float area = 4.0 * lenW * lenH;
+    if (area <= 1e-7) { return false; }
+    float3 uAxis = lenW > 1e-6 ? halfW / lenW : float3(1.0, 0.0, 0.0);
+    float3 vAxis = lenH > 1e-6 ? halfH / lenH : float3(0.0, 1.0, 0.0);
+    float3 toPos = positionWS - rectCenter;
+    float3 repPoint = rectCenter +
+        uAxis * clamp(dot(toPos, uAxis), -lenW, lenW) +
+        vAxis * clamp(dot(toPos, vAxis), -lenH, lenH);
+    float3 delta = repPoint - positionWS;
+    float distSq = dot(delta, delta);
+    float dist = sqrt(max(distSq, 1e-12));
+    lightDir = delta / dist;
+    float emitCos = saturate(dot(-lightDir, rectNormal));
+    if (emitCos <= 1e-5) { return false; }
+    float solidAngle = (area * emitCos) / max(distSq + area / kStrandPi, 1e-4);
+    if (light.positionRange.w > 0.0) {
+        float ratio = length(toPos) / light.positionRange.w;
+        solidAngle *= saturate(1.0 - ratio * ratio * ratio * ratio);
+    }
+    illuminance = max(light.colorShadow.rgb, float3(0.0)) * solidAngle;
+    return any(illuminance > float3(1e-7));
+}
+
 // ============================================================================
 // Pass 7: Chiang 2016 BCSDF + DOM Deep Shadow + Unreal Dual-Scattering Lighting
 // ============================================================================
@@ -786,12 +855,15 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
         float3 wo = safeNormalize(f.camera.eyeNear.xyz - context.positionWS, context.normalWS);
 
         // Fetch fiber parameters and apply optional per-strand melanin/roughness micro-variation
+        // Scale proportionally so near-zero melanin (Silver-White) and ultra-glossy (Wet) hair preserve their optical identity.
         RTXCRHairMaterialParameters fiberParams = sceneFiberParameters(p.materials.load(s.identity.z));
         if (strandVarAmp > 0.0) {
             float strandRand = s.shape.z; // deterministic per-strand hash in [0, 0.97)
             float delta = (strandRand - 0.5) * 2.0 * strandVarAmp;
-            fiberParams.melanin.x = saturate(fiberParams.melanin.x + delta * 0.14);
-            fiberParams.roughnessIOR.x = clamp(fiberParams.roughnessIOR.x + delta * 0.06, 0.05, 0.95);
+            float melaninSpan = 0.004 + 0.24 * fiberParams.melanin.x * (1.0 - 0.55 * fiberParams.melanin.x);
+            float roughSpan = 0.012 + 0.18 * fiberParams.roughnessIOR.x;
+            fiberParams.melanin.x = saturate(fiberParams.melanin.x + delta * melaninSpan);
+            fiberParams.roughnessIOR.x = clamp(fiberParams.roughnessIOR.x + delta * roughSpan, 0.04, 0.95);
         }
 
         // Compute shadow transmittance & Unreal Dual-Scattering chromatic multiple scattering
@@ -819,6 +891,8 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
         float rootOcclusion = lerp(1.0 - rootAO, 1.0, smoothstep(0.0, 0.35, u));
 
         float3 radiance = 0;
+        float3 domLightDir = safeNormalize(-f.lightFwdHalfZ.xyz, keyDir);
+        float sceneLightScale = p.envScatterParams.y;
         // Deterministic four-point midpoint quadrature over the visible strand cross-section width.
         for (uint sample = 0u; sample < 4u; ++sample) {
             float h = lerp(hRange.x, hRange.y, (float(sample) + 0.5) * 0.25);
@@ -826,12 +900,30 @@ void strandLightingMain(uint3 tid : SV_DispatchThreadID)
             context.materialCoordinates = float2(u, h * 0.5 + 0.5);
             let material = evaluateSceneFiberMaterial(fiberParams, context, 1e-16);
             let prepared = material.closure.prepare(wo, TransportMode.Radiance);
-            float3 keyEval = evaluateFiberDirect(prepared, keyDir, float3(p.light.w)) * keyTransmittance;
-            float3 fillEval = evaluateFiberDirect(prepared, normalize(float3(-1, 1, 1)), p.ambientTop.rgb * p.ambientTop.w) * rootOcclusion;
-            float3 rimEval = p.rimLight.w > 0.0
-                ? evaluateFiberDirect(prepared, rimDir, float3(p.rimLight.w)) * lerp(float3(1.0), dualScatterTrans, 0.45)
-                : float3(0.0);
-            radiance += 0.25 * (material.emission + keyEval + fillEval + rimEval);
+            float3 sampleDirect = material.emission;
+            if (p.light.w > 0.0) {
+                sampleDirect += evaluateFiberDirect(prepared, keyDir, float3(p.light.w)) * keyTransmittance;
+            }
+            if (p.ambientTop.w > 0.0) {
+                sampleDirect += evaluateFiberDirect(prepared, normalize(float3(-1, 1, 1)), p.ambientTop.rgb * p.ambientTop.w) * rootOcclusion;
+            }
+            if (p.rimLight.w > 0.0) {
+                sampleDirect += evaluateFiberDirect(prepared, rimDir, float3(p.rimLight.w)) * lerp(float3(1.0), dualScatterTrans, 0.45);
+            }
+            if (p.useSceneLights != 0u && p.sceneLightCount > 0u && sceneLightScale > 0.0) {
+                for (uint li = 0u; li < p.sceneLightCount; ++li) {
+                    StrandSceneLight sl = p.sceneLights.load(li);
+                    float3 slDir;
+                    float3 slIllum;
+                    if (sampleStrandSceneLight(sl, context.positionWS, slDir, slIllum)) {
+                        float align = saturate(dot(slDir, domLightDir));
+                        float domWeight = max(sl.colorShadow.w, align * align * align);
+                        float3 slTrans = lerp(lerp(float3(1.0), dualScatterTrans, 0.35), keyTransmittance, domWeight);
+                        sampleDirect += evaluateFiberDirect(prepared, slDir, slIllum * sceneLightScale) * slTrans;
+                    }
+                }
+            }
+            radiance += 0.25 * sampleDirect;
         }
 
         // Soft studio hemisphere multi-scatter bounce inside hair volume (legacy fallback when HDRI IBL is disabled)

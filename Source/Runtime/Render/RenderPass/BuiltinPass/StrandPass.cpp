@@ -1,11 +1,15 @@
 #include "Runtime/Material/MaterialAsset.h"
+#include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/StrandParameters.h"
+#include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
+#include "Runtime/Render/SceneLightResources.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/StrandAsset.h"
 #include <fstream>
 #include <limits>
@@ -15,6 +19,7 @@ namespace metallic::render::builtin_pass {
 namespace {
 constexpr uint32_t kMaxMaterials = 64u;
 constexpr uint32_t kDefaultSegmentCapacity = 4096u;
+constexpr uint32_t kMaxStrandSceneLights = 32u;
 
 float strandNumber(const RenderGraphProperties& p, const char* key, float fallback, float lo, float hi)
 {
@@ -100,6 +105,165 @@ StrandCamera strandCamera(const RenderGraphProperties& p, uint32_t width, uint32
     }
     result.upAspect[3] = float(width) / float(height);
     return result;
+}
+StrandCamera strandCameraFromView(const ViewCameraConstants& cam, uint32_t width, uint32_t height)
+{
+    const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
+    const float3 e{cam.eye[0], cam.eye[1], cam.eye[2]};
+    const float3 target{cam.center[0], cam.center[1], cam.center[2]};
+    const float3 up{cam.upProjection[0], cam.upProjection[1], cam.upProjection[2]};
+    const float3 forward = unit(target - e, {0, 0, -1});
+    const float3 right = unit(cross(forward, up), {1, 0, 0});
+    StrandCamera result{};
+    store3(result.eyeNear, e);
+    store3(result.rightTan, right);
+    store3(result.upAspect, unit(cross(right, forward), {0, 1, 0}));
+    store3(result.forwardFar, forward);
+    result.eyeNear[3] = std::max(cam.clipOrtho[0], 0.0001f);
+    result.forwardFar[3] = std::max(result.eyeNear[3] + 0.01f, cam.clipOrtho[1]);
+    const bool ortho = cam.upProjection[3] > 0.5f;
+    if (ortho) {
+        result.rightTan[3] = -0.5f * std::max(cam.clipOrtho[2], 0.0001f);
+    }
+    else {
+        const float fovRad = std::clamp(cam.viewport[3], 0.01f, 3.05f);
+        result.rightTan[3] = std::tan(fovRad * 0.5f);
+    }
+    result.upAspect[3] = height > 0 ? float(width) / float(height) : 1.0f;
+    return result;
+}
+void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter,
+                              std::vector<StrandSceneLight>& outLights,
+                              float3* outDominantToLight = nullptr)
+{
+    outLights.clear();
+    if (!world) {
+        return;
+    }
+    const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
+    float bestScore = -1.0f;
+    size_t bestIndex = std::numeric_limits<size_t>::max();
+    float3 bestToLight{0.4f, 0.5f, 1.0f};
+
+    // 1. Celestial directional lights (sun / moon)
+    const auto celestials = buildCelestialLightRecords(world->environmentSnapshot());
+    for (const GPUCelestialLight& c : celestials) {
+        if ((c.flags & kGPUCelestialLightEnabled) == 0u || outLights.size() >= kMaxStrandSceneLights) {
+            continue;
+        }
+        const float lum = color::luminance({c.irradiance[0], c.irradiance[1], c.irradiance[2]});
+        if (!std::isfinite(lum) || lum <= 0.0f) {
+            continue;
+        }
+        StrandSceneLight l{};
+        l.directionType[0] = c.direction[0];
+        l.directionType[1] = c.direction[1];
+        l.directionType[2] = c.direction[2];
+        l.directionType[3] = 0.0f; // directional
+        l.colorShadow[0] = c.irradiance[0];
+        l.colorShadow[1] = c.irradiance[1];
+        l.colorShadow[2] = c.irradiance[2];
+        l.colorShadow[3] = 0.35f;
+        const size_t idx = outLights.size();
+        outLights.push_back(l);
+        if (lum > bestScore) {
+            bestScore = lum;
+            bestIndex = idx;
+            bestToLight = unit({-c.direction[0], -c.direction[1], -c.direction[2]}, {0.0f, 1.0f, 0.0f});
+        }
+    }
+
+    // 2. Scene punctual lights (point & spot) and studio area rect lights
+    const scene::LightingSettings lighting = resolveSceneLighting(world->scene(), world);
+    const auto punctuals = buildPunctualLightRecords(world->scene(), lighting);
+    for (size_t i = 1; i < punctuals.size() && outLights.size() < kMaxStrandSceneLights; ++i) {
+        const GPUPunctualLight& pl = punctuals[i];
+        if (pl.directionType[3] < 0.5f) {
+            continue;
+        }
+        const float3 pos{pl.positionRange[0], pl.positionRange[1], pl.positionRange[2]};
+        const float3 dir{pl.directionType[0], pl.directionType[1], pl.directionType[2]};
+        const float3 rgb{pl.colorIntensity[0] * pl.colorIntensity[3],
+                         pl.colorIntensity[1] * pl.colorIntensity[3],
+                         pl.colorIntensity[2] * pl.colorIntensity[3]};
+        const float lum = color::luminance({rgb.x, rgb.y, rgb.z});
+        if (!std::isfinite(lum) || lum <= 0.0f) {
+            continue;
+        }
+        const float3 delta = pos - groomCenter;
+        const float distSq = std::max(dot(delta, delta), 0.16f);
+        const float3 toLight = unit(delta, {0.0f, 1.0f, 0.0f});
+        float score = lum / distSq;
+        if (pl.directionType[3] > 1.5f) {
+            const float cosTheta = dot(-toLight, dir);
+            const float cone = std::clamp((cosTheta - pl.spot[1]) / std::max(pl.spot[0] - pl.spot[1], 1e-5f), 0.0f, 1.0f);
+            score *= cone * cone;
+        }
+        StrandSceneLight l{};
+        std::memcpy(l.positionRange, pl.positionRange, sizeof(l.positionRange));
+        std::memcpy(l.directionType, pl.directionType, sizeof(l.directionType));
+        l.colorShadow[0] = rgb.x;
+        l.colorShadow[1] = rgb.y;
+        l.colorShadow[2] = rgb.z;
+        l.colorShadow[3] = 0.35f;
+        l.spotOrHalfWidth[0] = pl.spot[0];
+        l.spotOrHalfWidth[1] = pl.spot[1];
+        const size_t idx = outLights.size();
+        outLights.push_back(l);
+        if (score > bestScore) {
+            bestScore = score;
+            bestIndex = idx;
+            bestToLight = toLight;
+        }
+    }
+
+    if (auto rects = buildRectLightRecords(lighting.rectLights); rects) {
+        for (const GPURectLight& rl : *rects) {
+            if (outLights.size() >= kMaxStrandSceneLights) {
+                break;
+            }
+            const float3 pos{rl.positionRange[0], rl.positionRange[1], rl.positionRange[2]};
+            const float3 dir{rl.direction[0], rl.direction[1], rl.direction[2]};
+            const float3 hw{rl.halfWidth[0], rl.halfWidth[1], rl.halfWidth[2]};
+            const float3 hh{rl.halfHeight[0], rl.halfHeight[1], rl.halfHeight[2]};
+            const float area = (2.0f * std::sqrt(dot(hw, hw))) * (2.0f * std::sqrt(dot(hh, hh)));
+            const float lum = color::luminance({rl.radiance[0], rl.radiance[1], rl.radiance[2]});
+            if (!std::isfinite(lum) || lum <= 0.0f || area <= 0.0f) {
+                continue;
+            }
+            const float3 delta = pos - groomCenter;
+            const float distSq = std::max(dot(delta, delta), 0.16f);
+            const float3 toLight = unit(delta, {0.0f, 1.0f, 0.0f});
+            const float facing = std::max(dot(-toLight, dir), 0.05f);
+            const float score = lum * area * facing / (distSq + area / std::numbers::pi_v<float>);
+            StrandSceneLight l{};
+            std::memcpy(l.positionRange, rl.positionRange, sizeof(l.positionRange));
+            l.directionType[0] = dir.x;
+            l.directionType[1] = dir.y;
+            l.directionType[2] = dir.z;
+            l.directionType[3] = 3.0f; // rect area light
+            l.colorShadow[0] = rl.radiance[0];
+            l.colorShadow[1] = rl.radiance[1];
+            l.colorShadow[2] = rl.radiance[2];
+            l.colorShadow[3] = 0.35f;
+            std::memcpy(l.spotOrHalfWidth, rl.halfWidth, sizeof(l.spotOrHalfWidth));
+            std::memcpy(l.halfHeight, rl.halfHeight, sizeof(l.halfHeight));
+            const size_t idx = outLights.size();
+            outLights.push_back(l);
+            if (score > bestScore) {
+                bestScore = score;
+                bestIndex = idx;
+                bestToLight = toLight;
+            }
+        }
+    }
+
+    if (bestIndex < outLights.size()) {
+        outLights[bestIndex].colorShadow[3] = 1.0f;
+        if (outDominantToLight) {
+            *outDominantToLight = bestToLight;
+        }
+    }
 }
 void readFloat3(const RenderGraphProperties& p, const char* key, float3 fallback, float* out3)
 {
@@ -236,6 +400,8 @@ public:
                                         {"Analytic Ray-Cylinder", "analytic"}}),
                     runtimeBoolSetting("useEnvironmentLighting", "Use Scene HDRI IBL", false, true),
                     runtimeBoolSetting("envBackground", "Show HDRI Sky Background", true, true),
+                    runtimeBoolSetting("useSceneLights", "Use Real-Time Scene Lights", false, true),
+                    runtimeFloatSetting("sceneLightScale", "Scene Lights Scale", 1.0f, 0.0f, 10.0f),
                     runtimeFloatSetting("envIntensity", "HDRI IBL Intensity", 1.0f, 0.0f, 10.0f),
                     runtimeFloatSetting("envSpecularScale", "HDRI Specular (R/TRT) Scale", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("envTransmissionScale", "HDRI Backlit (TT) Scale", 1.0f, 0.0f, 5.0f),
@@ -252,7 +418,12 @@ public:
         std::vector<RenderGraphRuntimeSetting> settings{
             cap, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
-            runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1)};
+            runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
+            runtimeBoolSetting("useSceneLights", "Track Dominant Scene Light for DOM", false, true),
+            runtimeEnumSetting("opaqueDepthMode", "Opaque Depth Format", "auto",
+                               {{"Auto (D32=Reversed-Z, Color=Linear)", "auto"},
+                                {"Linear View-Space Z", "linear"},
+                                {"Hardware Reversed-Z NDC", "reversedZ"}})};
         appendCameraRuntimeSettings(settings, {0, 0, 2.4f}, {0, 0, 0}, 45, true);
         return settings;
     }
@@ -437,7 +608,9 @@ public:
             const uint32_t maxTileEntries = uint32_t(tileSegments.desc().size / sizeof(uint32_t));
 
             StrandFrame f{};
-            f.camera = strandCamera(context.properties(), context.width(), context.height());
+            f.camera = context.viewConstants() != nullptr
+                ? strandCameraFromView(context.viewConstants()->current, context.width(), context.height())
+                : strandCamera(context.properties(), context.width(), context.height());
             f.phase = strandNumber(context.properties(), "phase", 0, -10000, 10000);
             const bool valid = history_->valid && history_->width == context.width() &&
                                history_->height == context.height() &&
@@ -459,20 +632,28 @@ public:
             f.hasDom = 1u;
 
             // Fit light-space orthographic Deep Opacity Map frustum tightly around Groom AABB
-            float keyDirRaw[3]{0.4f, 0.5f, 1.0f};
-            readFloat3(context.properties(), "lightDirection", {0.4f, 0.5f, 1.0f}, keyDirRaw);
-            const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
-            const float3 toLight = unit({keyDirRaw[0], keyDirRaw[1], keyDirRaw[2]}, {0.0f, 0.0f, 1.0f});
-            const float3 lightFwd = -toLight;
-            const float3 refUp = std::abs(lightFwd.y) < 0.95f ? float3{0.0f, 1.0f, 0.0f} : float3{1.0f, 0.0f, 0.0f};
-            const float3 lightRight = unit(cross(refUp, lightFwd), {1.0f, 0.0f, 0.0f});
-            const float3 lightUp = unit(cross(lightFwd, lightRight), {0.0f, 1.0f, 0.0f});
-
             const float pad = f.amplitude + maxRadius_ * 4.0f + 0.04f;
             const float3 bMin = boundsMin_ - float3(pad);
             const float3 bMax = boundsMax_ + float3(pad);
             const float3 center = (bMin + bMax) * 0.5f;
             const float3 ext = (bMax - bMin) * 0.5f;
+
+            float keyDirRaw[3]{0.4f, 0.5f, 1.0f};
+            readFloat3(context.properties(), "lightDirection", {0.4f, 0.5f, 1.0f}, keyDirRaw);
+            const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
+            float3 toLight = unit({keyDirRaw[0], keyDirRaw[1], keyDirRaw[2]}, {0.0f, 0.0f, 1.0f});
+            if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
+                std::vector<StrandSceneLight> sceneLights;
+                float3 dominantToLight = toLight;
+                collectStrandSceneLights(context.world(), center, sceneLights, &dominantToLight);
+                if (!sceneLights.empty()) {
+                    toLight = dominantToLight;
+                }
+            }
+            const float3 lightFwd = -toLight;
+            const float3 refUp = std::abs(lightFwd.y) < 0.95f ? float3{0.0f, 1.0f, 0.0f} : float3{1.0f, 0.0f, 0.0f};
+            const float3 lightRight = unit(cross(refUp, lightFwd), {1.0f, 0.0f, 0.0f});
+            const float3 lightUp = unit(cross(lightFwd, lightRight), {0.0f, 1.0f, 0.0f});
             const float halfX = std::max(0.05f, std::abs(lightRight.x) * ext.x + std::abs(lightRight.y) * ext.y + std::abs(lightRight.z) * ext.z);
             const float halfY = std::max(0.05f, std::abs(lightUp.x) * ext.x + std::abs(lightUp.y) * ext.y + std::abs(lightUp.z) * ext.z);
             const float halfZ = std::max(0.05f, std::abs(lightFwd.x) * ext.x + std::abs(lightFwd.y) * ext.y + std::abs(lightFwd.z) * ext.z);
@@ -527,6 +708,16 @@ public:
             if (depth.valid()) {
                 p.opaqueDepth = writer.sampledImageHandle(depth.view());
                 p.hasOpaqueDepth = 1u;
+                const std::string depthMode = context.properties().value("opaqueDepthMode", std::string("auto"));
+                if (depthMode == "reversedZ") {
+                    p.opaqueDepthMode = 1u;
+                }
+                else if (depthMode == "linear") {
+                    p.opaqueDepthMode = 0u;
+                }
+                else {
+                    p.opaqueDepthMode = depth.desc().format == Format::D32Sfloat ? 1u : 0u;
+                }
             }
 
             auto encoded = writer.encode(p, kStrandABI);
@@ -586,6 +777,40 @@ public:
         p.ambientTop[3] = strandNumber(context.properties(), "ambientIntensity", 0.30f, 0.0f, 5.0f);
         readFloat3(context.properties(), "ambientBottom", {0.0f, 0.0f, 0.0f}, p.ambientBottom);
 
+        p.envScatterParams[1] = strandNumber(context.properties(), "sceneLightScale", 1.0f, 0.0f, 10.0f);
+        if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
+            std::vector<StrandSceneLight> sceneLights;
+            collectStrandSceneLights(context.world(), {0.0f, 0.24f, 0.0f}, sceneLights);
+            p.useSceneLights = 1u;
+            if (!sceneLights.empty()) {
+                const bool changed = sceneLights.size() != uploadedSceneLights_.size() || !sceneLightsBuffer_ ||
+                    std::memcmp(sceneLights.data(), uploadedSceneLights_.data(),
+                                sceneLights.size() * sizeof(StrandSceneLight)) != 0;
+                if (changed) {
+                    const uint64_t bytes = sceneLights.size() * sizeof(StrandSceneLight);
+                    auto created = device_->createBuffer(BufferDesc{
+                        .size = bytes,
+                        .usage = BufferUsageBits::Storage,
+                        .memoryLocation = MemoryLocation::HostUpload,
+                    });
+                    if (!created || !*created) {
+                        return makeError(created ? Error::Failure : created.error());
+                    }
+                    if (!upload(created->get(), sceneLights.data(), static_cast<size_t>(bytes))) {
+                        return makeError(Error::Failure);
+                    }
+                    sceneLightsBuffer_ = std::move(*created);
+                    uploadedSceneLights_ = std::move(sceneLights);
+                    commands.hostWriteBarrier();
+                }
+                if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                    frameCtx->retain(sceneLightsBuffer_);
+                }
+                p.sceneLights = writer.bufferSpan<StrandSceneLight>(sceneLightsBuffer_.get());
+                p.sceneLightCount = uint32_t(uploadedSceneLights_.size());
+            }
+        }
+
         if (context.properties().value("useEnvironmentLighting", false)) {
             if (const auto* envRes = context.resources<EnvironmentResourceSet>()) {
                 const auto& env = envRes->lighting;
@@ -642,6 +867,8 @@ private:
     float maxRadius_ = 0.001f;
     Buffer* uploadedSegmentsBuffer_ = nullptr;
     Buffer* uploadedMaterialsBuffer_ = nullptr;
+    std::shared_ptr<Buffer> sceneLightsBuffer_;
+    std::vector<StrandSceneLight> uploadedSceneLights_;
     std::shared_ptr<const MaterialGeneration> generation_;
 };
 } // namespace

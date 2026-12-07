@@ -1672,24 +1672,33 @@ public:
     std::string_view category() const override { return "Material LookDev"; }
     std::string_view description() const override
     {
-        return "Real-time strand-based hair rendering (12,288 strands / 184,320 segments) using GPU 16x16 tiled "
-            "visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, UE5 split-lobe HDRI environment IBL "
-            "(R/TRT/TT + Multi-Scatter SH), and Dual-Scattering Chiang BCSDF under calibrated WhiteStudio02 lighting.";
+        return "Real-time strand-based hair rendering (12,288 strands / 184,320 segments) composited with a sculpted "
+            "opaque LookDev head bust (VBuffer Reversed-Z depth occlusion & Deferred OpenPBR shading), GPU 16x16 tiled "
+            "visibility binning, 512x512 Deep Opacity Map (DOM) self-shadowing, UE5 split-lobe HDRI IBL, and shared "
+            "real-time studio scene lights (Rect softboxes & Spot accent).";
     }
-    std::string scenePath() const override { return {}; }
-    bool loadSceneInEditor() const override { return false; }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
     std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands.metallic_graph.json"; }
-    std::vector<std::string> scenePathTargets() const override { return {}; }
-    std::optional<RenderSampleEnvironmentDesc> environment() const override
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
+class GroomHairLibrarySample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-hair-library"; }
+    std::string_view name() const override { return "Strands / Groom Hair Library (6 Archetypes)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
     {
-        return RenderSampleEnvironmentDesc{
-            .enabled = true,
-            .path = "Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr",
-            .intensity = 0.924192f,
-            .rotationDegrees = 270.0f,
-            .visible = true,
-        };
+        return "3x2 LookDev Groom Hair Material Library comparing 6 physically distinct Chiang 2016 fiber presets "
+            "(Jet Black, Chestnut Brown, Golden Blonde, Copper Auburn Red, Silver White, and Wet Dark Hair) "
+            "across 23,040 strands (253,440 segments) draped over 6 sculpted opaque head busts with shared "
+            "WhiteStudio02 HDRI IBL, studio Rect/Spot lights, and Reversed-Z depth occlusion.";
     }
+    std::string scenePath() const override { return "Asset/LookDev/GroomHairLibrary/GroomHairLibrary.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_hair_library.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
@@ -1772,6 +1781,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const VirtualShadowMapQualitySample virtualShadowMapQuality;
     static const NativeStrandSample nativeStrands;
     static const GroomRealtimeStrandSample groomRealtimeStrands;
+    static const GroomHairLibrarySample groomHairLibrary;
     static const GPUDrivenTessellationSample gpuDrivenTessellation;
     static const LightGridDebugSample lightGridDebug;
     static const HDRCalibrationSample hdrCalibration;
@@ -1816,6 +1826,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &virtualShadowMapQuality,
         &nativeStrands,
         &groomRealtimeStrands,
+        &groomHairLibrary,
         &gpuDrivenTessellation,
         &lightGridDebug,
         &hdrCalibration,

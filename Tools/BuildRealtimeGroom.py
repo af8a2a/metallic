@@ -20,6 +20,11 @@ MAGIC = 0x4D52474D  # "MGRM"
 VERSION = 1
 
 
+def smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 1e-8)))
+    return t * t * (3.0 - 2.0 * t)
+
+
 def build_realtime_groom() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     rng = random.Random(20261206)
@@ -32,13 +37,18 @@ def build_realtime_groom() -> None:
     head_cy = 0.24
     head_rx, head_ry, head_rz = 0.34, 0.38, 0.36
 
-    # Generate guide clumps distributed across the upper scalp hemisphere with a natural center-part
+    # Generate guide clumps distributed across an anatomically accurate scalp cap:
+    # higher forehead hairline in front (+Z), sweeping down at temples (+/-X) and nape (-Z).
     clumps = []
     for ci in range(num_clumps):
-        # Golden-angle Fibonacci spiral over upper scalp cap (phi in [0.10, 1.32] rad from top crown)
         frac = (ci + 0.5) / num_clumps
-        phi = 0.12 + 1.18 * math.sqrt(frac)
         theta = ci * 2.399963229728653  # golden angle
+        st = math.sin(theta)  # +1 = front forehead (+Z), -1 = back nape (-Z)
+        # Anatomical hairline elevation angle phi_max(theta) from crown top (+Y)
+        front_factor = max(0.0, st)
+        back_factor = max(0.0, -st)
+        phi_max = 1.14 - 0.30 * (front_factor ** 1.4) + 0.32 * (back_factor ** 1.2)
+        phi = 0.04 + (phi_max - 0.04) * math.sqrt(frac)
 
         # Root point on scalp ellipsoid
         sin_p, cos_p = math.sin(phi), math.cos(phi)
@@ -46,16 +56,16 @@ def build_realtime_groom() -> None:
         ry = head_cy + head_ry * cos_p
         rz = head_rz * sin_p * math.sin(theta)
 
-        # Keep front face window subtly parted so cascading side locks frame the front cleanly
+        # Keep front face window naturally parted while keeping lush crown coverage over upper forehead
         side = 1.0 if rx >= 0.0 else -1.0
-        part_push = 0.055 * side * math.exp(-(rx / 0.14) ** 2) * max(0.0, math.sin(theta))
+        part_push = 0.036 * side * math.exp(-(rx / 0.14) ** 2) * (front_factor * smoothstep(0.28, 0.80, phi))
         rx += part_push
 
         # Guide wave & curl parameters per clump
         wave_freq = rng.uniform(2.2, 3.2)
         wave_phase = theta * 1.4 + phi * 2.1 + rng.uniform(-0.35, 0.35)
-        wave_amp = rng.uniform(0.042, 0.075)
-        length = rng.uniform(0.95, 1.22) - 0.12 * max(0.0, math.sin(theta))
+        wave_amp = rng.uniform(0.038, 0.068)
+        length = rng.uniform(0.95, 1.20) - 0.10 * front_factor
         clumps.append((rx, ry, rz, side, theta, phi, wave_freq, wave_phase, wave_amp, length))
 
     records_bytes = bytearray()
@@ -139,11 +149,38 @@ def build_realtime_groom() -> None:
                 dy_h = (gy - head_cy) / (head_ry + 0.025)
                 dz_h = gz / (head_rz + 0.025)
                 d_ell = math.sqrt(dx_h * dx_h + dy_h * dy_h + dz_h * dz_h)
-                if d_ell < 1.0 and gy > head_cy - 0.22:
+                if d_ell < 1.0 and gy > head_cy - 0.36:
                     push = 1.0 / max(d_ell, 1e-4)
                     gx = dx_h * push * (head_rx + 0.025)
                     gy = head_cy + dy_h * push * (head_ry + 0.025)
                     gz = dz_h * push * (head_rz + 0.025)
+
+                # Keep front face corridor clear below hairline so parted waves frame forehead & cheekbones cleanly
+                if gz > 0.12 and -0.22 < gy < 0.36:
+                    face_r = 0.215 if gy > 0.02 else 0.175
+                    if abs(gx) < face_r:
+                        gx = side * (face_r + (face_r - abs(gx)) * 0.20)
+
+                # Neck & shoulder drape collision so hair rests naturally over/behind the sculpted bust
+                if gy < -0.14:
+                    # Neck ellipsoid around (0, -0.30, -0.04)
+                    dnx = gx / 0.185
+                    dnz = (gz + 0.04) / 0.195
+                    d_neck = math.hypot(dnx, dnz)
+                    if gy > -0.44 and d_neck < 1.0:
+                        np = 1.0 / max(d_neck, 1e-4)
+                        gx = dnx * np * 0.185
+                        gz = -0.04 + dnz * np * 0.195
+                    # Shoulder/bust torso ellipsoid around (0, -0.60, -0.02)
+                    dsx = gx / 0.635
+                    dsy = (gy + 0.60) / 0.245
+                    dsz = (gz + 0.02) / 0.305
+                    d_sh = math.sqrt(dsx * dsx + dsy * dsy + dsz * dsz)
+                    if d_sh < 1.0:
+                        sp = 1.0 / max(d_sh, 1e-4)
+                        gx = dsx * sp * 0.635
+                        gy = -0.60 + dsy * sp * 0.245
+                        gz = -0.02 + dsz * sp * 0.305
 
                 # Clump attraction + subtle helical lock twist & frizz
                 clump_pull = 1.0 - 0.62 * math.sin(min(t * 1.15, 1.0) * math.pi * 0.80)

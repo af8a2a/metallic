@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "materialRoot": "..",
+  "materials": [
+    "asset://Materials/HairLibrary/JetBlackHair.material",
+    "asset://Materials/HairLibrary/ChestnutBrownHair.material",
+    "asset://Materials/HairLibrary/GoldenBlondeHair.material",
+    "asset://Materials/HairLibrary/CopperAuburnRedHair.material",
+    "asset://Materials/HairLibrary/SilverWhiteHair.material",
+    "asset://Materials/HairLibrary/WetDarkHair.material"
+  ],
+  "binaryData": "GroomHairLibrary.strands.bin"
+}

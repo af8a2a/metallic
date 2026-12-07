@@ -1,0 +1,14 @@
+{
+    "type": "Metallic.MaterialInstance",
+    "version": 1,
+    "definitionVersion": 1,
+    "definition": "asset://Materials/RTXCRChiang.materialdef",
+    "parameters": {
+        "melanin": 0.78,
+        "melaninRedness": 0.25,
+        "longitudinalRoughness": 0.07,
+        "azimuthalRoughness": 0.16,
+        "hairIor": 1.45,
+        "cuticleAngle": 0.8
+    }
+}

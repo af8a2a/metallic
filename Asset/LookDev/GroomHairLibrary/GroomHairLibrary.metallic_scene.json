@@ -1,0 +1,108 @@
+{
+    "version": 3,
+    "source": "GroomHairLibrary.gltf",
+    "sceneIndex": 0,
+    "nodes": [],
+    "materials": [],
+    "world": {
+        "environment": {
+            "enabled": true,
+            "path": "../WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709",
+            "intensity": 0.924192,
+            "rotationDegrees": 270.0,
+            "visible": true
+        },
+        "lighting": {
+            "exposureEV100": 0.0,
+            "autoExposure": {
+                "enabled": false,
+                "minEV100": -10.0,
+                "maxEV100": 20.0,
+                "compensation": 0.0,
+                "lowPercent": 70.0,
+                "highPercent": 90.0,
+                "histogramMinEV100": -10.0,
+                "histogramMaxEV100": 20.0,
+                "speedUp": 3.0,
+                "speedDown": 1.0,
+                "transitionDistance": 1.5
+            },
+            "lights": [
+                {
+                    "type": "spot",
+                    "name": "Warm Gallery Rim Spot",
+                    "position": [
+                        2.2,
+                        2.4,
+                        -3.2
+                    ],
+                    "direction": [
+                        -0.48745,
+                        -0.5096,
+                        0.70901
+                    ],
+                    "color": [
+                        1.0,
+                        0.88,
+                        0.72
+                    ],
+                    "intensity": 14.0,
+                    "intensityUnit": "candela",
+                    "range": 16.0,
+                    "innerConeAngle": 0.55,
+                    "outerConeAngle": 1.05,
+                    "enabled": true
+                }
+            ],
+            "rectLights": [
+                {
+                    "name": "Studio Wide Key Softbox",
+                    "position": [
+                        2.4,
+                        2.6,
+                        3.6
+                    ],
+                    "direction": [
+                        -0.48507,
+                        -0.48507,
+                        -0.72761
+                    ],
+                    "color": [
+                        1.0,
+                        0.97,
+                        0.93
+                    ],
+                    "width": 3.4,
+                    "height": 1.9,
+                    "luminance": 2.1,
+                    "range": 18.0,
+                    "enabled": true
+                },
+                {
+                    "name": "Studio Wide Cool Rim Softbox",
+                    "position": [
+                        -2.6,
+                        2.0,
+                        -3.4
+                    ],
+                    "direction": [
+                        0.55521,
+                        -0.40573,
+                        0.72604
+                    ],
+                    "color": [
+                        0.84,
+                        0.93,
+                        1.0
+                    ],
+                    "width": 3.2,
+                    "height": 1.7,
+                    "luminance": 1.9,
+                    "range": 18.0,
+                    "enabled": true
+                }
+            ]
+        }
+    }
+}

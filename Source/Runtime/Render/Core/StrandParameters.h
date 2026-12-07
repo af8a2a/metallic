@@ -59,6 +59,14 @@ struct StrandFrame
     STRAND_FLOAT4(lightUpHalfY);    // xyz: light-space up, w: half-extent Y
     STRAND_FLOAT4(lightFwdHalfZ);   // xyz: light-space forward (-L), w: half-extent Z
 };
+struct StrandSceneLight
+{
+    STRAND_FLOAT4(positionRange);   // xyz: world position, w: range (0 = unbounded)
+    STRAND_FLOAT4(directionType);   // xyz: emitted direction, w: 0=directional, 1=point, 2=spot, 3=rect
+    STRAND_FLOAT4(colorShadow);     // rgb: working-color illuminance/intensity/radiance, w: DOM shadow weight [0..1]
+    STRAND_FLOAT4(spotOrHalfWidth); // spot: (cosInner, cosOuter, 0, 0); rect: (halfWidth.xyz, 0)
+    STRAND_FLOAT4(halfHeight);      // rect: (halfHeight.xyz, 0)
+};
 #ifdef __cplusplus
 using StrandData = GPUBufferSpan;
 using StrandRecords = GPUBufferSpan;
@@ -67,6 +75,7 @@ using StrandFrames = GPUBufferSpan;
 using StrandUIntBuffer = GPUBufferSpan;
 using StrandUInt4Buffer = GPUBufferSpan;
 using StrandFloat4Buffer = GPUBufferSpan;
+using StrandSceneLightBuffer = GPUBufferSpan;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandCounts = StrandStorage;
 using StrandSampled = GPUResourceHandle<ResourceViewKind::SampledImage>;
@@ -80,6 +89,7 @@ typealias StrandFrames = BufferSpan<StrandFrame>;
 typealias StrandUIntBuffer = RWBufferSpan<uint>;
 typealias StrandUInt4Buffer = RWBufferSpan<uint4>;
 typealias StrandFloat4Buffer = BufferSpan<float4>;
+typealias StrandSceneLightBuffer = BufferSpan<StrandSceneLight>;
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
 typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
 typealias StrandSampled = ResourceHandle<Texture2D<float4>>;
@@ -101,15 +111,17 @@ struct StrandParameters
     StrandUInt4Buffer domOpacity;       // domRes * domRes 4-layer fixed-point (1/1024) optical depth
     StrandFloat4Buffer envIrradianceSH; // 9x float4 L2 cosine-convolved RGB irradiance SH
     StrandFloat4Buffer envPrefiltered;  // 8x 256x128 GGX-prefiltered lat-long specular layers
+    StrandSceneLightBuffer sceneLights; // real-time scene lights (celestial/point/spot/rect)
     StrandCounts counts;
     StrandStorage color, motion;
     StrandCounts identity;
     StrandSampled opaqueColor, opaqueDepth;
     StrandSampled envRadiance;          // full-res HDRI equirectangular radiance texture
     StrandSampler envSampler;           // linear repeat-U / clamp-V sampler for HDRI
-    StrandUInt hasOpaqueColor, hasOpaqueDepth, overflowPolicy, shadows;
-    StrandUInt hasDomInputs, shadowMode, hasEnvIBL, hasEnvRadiance;
-    StrandUInt envBackground, padding0;
+    StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
+    StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
+    StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
+    StrandUInt padding0, padding1, padding2;
     STRAND_FLOAT4(light);            // xyz: direction toward key light, w: intensity
     STRAND_FLOAT4(rimLight);         // xyz: direction toward rim/back light, w: intensity
     STRAND_FLOAT4(background);       // rgb: fallback clear color, w: unused
@@ -117,13 +129,14 @@ struct StrandParameters
     STRAND_FLOAT4(ambientTop);       // rgb: upper hemisphere fill (when IBL disabled), w: fill intensity
     STRAND_FLOAT4(ambientBottom);    // rgb: lower hemisphere bounce (when IBL disabled), w: unused
     STRAND_FLOAT4(envParams);        // x: intensity, y: rotationRadians, z: specularScale, w: transmissionScale
-    STRAND_FLOAT4(envScatterParams); // x: multiScatterScale, yzw: reserved
+    STRAND_FLOAT4(envScatterParams); // x: multiScatterScale, y: sceneLightScale, zw: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440003ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440004ull;
 static_assert(sizeof(StrandSegment) == 112 && sizeof(StrandVisibilityRecord) == 16);
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 256);
-static_assert(sizeof(StrandParameters) == 320 && offsetof(StrandParameters, light) == 192);
+static_assert(sizeof(StrandSceneLight) == 80);
+static_assert(sizeof(StrandParameters) == 352 && offsetof(StrandParameters, light) == 224);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

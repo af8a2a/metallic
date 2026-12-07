@@ -1,33 +1,77 @@
 {
   "version": 1,
+  "name": "Groom Real-Time Hair LookDev (Opaque Bust + Scene Lights + HDRI IBL)",
   "nodes": [
     {
       "id": 1,
-      "name": "Strands",
-      "type": "StrandVisibilityPass",
+      "name": "VBuffer",
+      "type": "VisibilityBufferPass",
       "position": {
         "x": 0,
         "y": 0
       },
       "properties": {
-        "path": "Asset/Strands/RealtimeGroom.strands.json",
-        "capacity": 8,
-        "lightDirection": [0.45, 0.65, 0.85],
+        "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
         "camera": {
-          "eye": [0.0, 0.14, 2.25],
-          "center": [0.0, 0.04, 0.0],
+          "eye": [0.0, 0.08, 2.35],
+          "center": [0.0, 0.02, 0.0],
           "up": [0.0, 1.0, 0.0],
-          "fovDegrees": 42
-        }
+          "fovDegrees": 40.0,
+          "projection": "perspective",
+          "znear": 0.05,
+          "zfar": 100.0
+        },
+        "visualization": "none",
+        "autoLod": false,
+        "lodLevel": 0
       }
     },
     {
       "id": 2,
+      "name": "Deferred",
+      "type": "VisibilityBufferDeferredPass",
+      "position": {
+        "x": 340,
+        "y": 0
+      },
+      "properties": {
+        "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
+        "bsdf": "openpbr",
+        "outputLinear": true
+      }
+    },
+    {
+      "id": 3,
+      "name": "Strands",
+      "type": "StrandVisibilityPass",
+      "position": {
+        "x": 340,
+        "y": 320
+      },
+      "properties": {
+        "path": "Asset/Strands/RealtimeGroom.strands.json",
+        "capacity": 8,
+        "useSceneLights": true,
+        "opaqueDepthMode": "auto",
+        "lightDirection": [0.55, 0.55, 0.65],
+        "camera": {
+          "eye": [0.0, 0.08, 2.35],
+          "center": [0.0, 0.02, 0.0],
+          "up": [0.0, 1.0, 0.0],
+          "fovDegrees": 40.0,
+          "projection": "perspective",
+          "znear": 0.05,
+          "zfar": 100.0
+        }
+      }
+    },
+    {
+      "id": 4,
       "name": "Fiber",
       "type": "StrandLightingPass",
       "position": {
-        "x": 350,
-        "y": 0
+        "x": 700,
+        "y": 160
       },
       "properties": {
         "overflowPolicy": "nearest",
@@ -35,17 +79,19 @@
         "shadowMode": "deepOpacityMap",
         "useEnvironmentLighting": true,
         "envBackground": true,
+        "useSceneLights": true,
+        "sceneLightScale": 1.0,
         "envIntensity": 1.0,
         "envSpecularScale": 1.0,
         "envTransmissionScale": 1.0,
         "envMultiScatterScale": 1.0,
-        "lightDirection": [0.45, 0.65, 0.85],
-        "lightIntensity": 0.55,
+        "lightDirection": [0.55, 0.55, 0.65],
+        "lightIntensity": 0.0,
         "rimDirection": [-0.55, 0.45, -0.75],
         "rimIntensity": 0.0,
         "multiScatter": 0.65,
         "shadowDensity": 2.2,
-        "rootAO": 0.65,
+        "rootAO": 0.62,
         "strandVariation": 0.40,
         "ambientTop": [1.0, 1.0, 1.0],
         "ambientIntensity": 0.0,
@@ -54,22 +100,32 @@
       }
     },
     {
-      "id": 3,
-      "name": "FinalBlit",
-      "type": "FinalBlitPass",
+      "id": 5,
+      "name": "AutoExposure",
+      "type": "AutoExposurePass",
       "position": {
-        "x": 700,
-        "y": 0
+        "x": 1040,
+        "y": 160
       },
       "properties": {}
     },
     {
-      "id": 4,
+      "id": 6,
+      "name": "FinalBlit",
+      "type": "FinalBlitPass",
+      "position": {
+        "x": 1380,
+        "y": 160
+      },
+      "properties": {}
+    },
+    {
+      "id": 7,
       "name": "ColorGrading",
       "type": "ColorGradingLUTPass",
       "position": {
-        "x": 350,
-        "y": 300
+        "x": 1040,
+        "y": 420
       },
       "properties": {
         "toneCurve": "aces2"
@@ -79,46 +135,81 @@
   "edges": [
     {
       "id": 1,
+      "src": "VBuffer.visibility",
+      "dst": "Deferred.visibility"
+    },
+    {
+      "id": 2,
+      "src": "VBuffer.depth",
+      "dst": "Deferred.depth"
+    },
+    {
+      "id": 3,
+      "src": "VBuffer.rasterInfo",
+      "dst": "Deferred.rasterInfo"
+    },
+    {
+      "id": 4,
+      "src": "VBuffer.domain",
+      "dst": "Deferred.domain"
+    },
+    {
+      "id": 5,
+      "src": "VBuffer.depth",
+      "dst": "Strands.opaqueDepth"
+    },
+    {
+      "id": 6,
+      "src": "Deferred.color",
+      "dst": "Fiber.opaqueColor"
+    },
+    {
+      "id": 7,
       "src": "Strands.segments",
       "dst": "Fiber.segments"
     },
     {
-      "id": 2,
+      "id": 8,
       "src": "Strands.materials",
       "dst": "Fiber.materials"
     },
     {
-      "id": 3,
+      "id": 9,
       "src": "Strands.frame",
       "dst": "Fiber.frame"
     },
     {
-      "id": 4,
+      "id": 10,
       "src": "Strands.records",
       "dst": "Fiber.records"
     },
     {
-      "id": 5,
+      "id": 11,
       "src": "Strands.counts",
       "dst": "Fiber.counts"
     },
     {
-      "id": 8,
+      "id": 12,
       "src": "Strands.domDepth",
       "dst": "Fiber.domDepth"
     },
     {
-      "id": 9,
+      "id": 13,
       "src": "Strands.domOpacity",
       "dst": "Fiber.domOpacity"
     },
     {
-      "id": 6,
+      "id": 14,
       "src": "Fiber.color",
+      "dst": "AutoExposure.source"
+    },
+    {
+      "id": 15,
+      "src": "AutoExposure.color",
       "dst": "FinalBlit.source"
     },
     {
-      "id": 7,
+      "id": 16,
       "src": "ColorGrading.lut",
       "dst": "FinalBlit.lut"
     }
