@@ -33,13 +33,16 @@ if(CASE STREQUAL "existing")
 elseif(CASE STREQUAL "partial")
     file(MAKE_DIRECTORY "${FIXTURE}/External/slang")
     file(WRITE "${FIXTURE}/External/slang/keep.txt" "preserve me")
-elseif(CASE STREQUAL "cached")
+elseif(CASE MATCHES "^cached(-empty)?$")
     if(NOT EXISTS "${ARCHIVE}")
         message(FATAL_ERROR "Pass ARCHIVE to run the real cached SDK installation test")
     endif()
     file(MAKE_DIRECTORY "${FIXTURE}/.cache/slang")
     file(CREATE_LINK "${ARCHIVE}"
         "${FIXTURE}/.cache/slang/slang-2026.18.2-windows-x86_64.zip" COPY_ON_ERROR)
+    if(CASE STREQUAL "cached-empty")
+        file(MAKE_DIRECTORY "${FIXTURE}/External/slang")
+    endif()
 endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -DCHILD=ON "-DCASE=${CASE}"
@@ -63,7 +66,7 @@ if(CASE MATCHES "^(disabled|unsupported|partial)$")
 elseif(NOT result STREQUAL "0")
     message(FATAL_ERROR "${CASE} failed: ${output}${error}")
 endif()
-if(CASE STREQUAL "cached")
+if(CASE MATCHES "^cached(-empty)?$")
     # Run again with an unusable installer to prove the SDK is reused.
     execute_process(COMMAND "${CMAKE_COMMAND}" -DCHILD=ON -DCASE=existing
         "-DFIXTURE=${FIXTURE}" "-DSOURCE_DIRECTORY=${SOURCE_DIRECTORY}"
