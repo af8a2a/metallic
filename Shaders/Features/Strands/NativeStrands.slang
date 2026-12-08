@@ -533,6 +533,63 @@ float3 reconstructOpaqueWorldPosition(StrandCamera c, uint2 pixel, uint2 extent,
     return c.eyeNear.xyz + rayDir * (viewZ / cosForward);
 }
 
+// Convert positive view-space Z to standard [0, 1] hardware depth (0 = near, 1 = far), matching DLSS-SR contract.
+float strandStandardDepth(StrandCamera c, float viewZ)
+{
+    float nearZ = max(c.eyeNear.w, 0.0001);
+    float farZ = max(c.forwardFar.w, nearZ + 0.0001);
+    float z = clamp(viewZ, nearZ, farZ);
+    if (c.rightTan.w <= 0.0) {
+        return saturate((z - nearZ) / (farZ - nearZ));
+    }
+    return saturate((farZ / (farZ - nearZ)) * (1.0 - nearZ / z));
+}
+
+// Unjittered current-to-previous UV motion vector (prevUv - currUv) for background/opaque pixels.
+float2 strandBackgroundMotionUv(StrandParameters p, StrandFrame f, uint2 px, float opaqueViewZ, bool hasOpaqueGeometry)
+{
+    if (p.hasOpaqueMotion != 0u) {
+        return resolveUniform(p.opaqueMotion).Load(int3(px, 0)).xy;
+    }
+    if (f.historyValid == 0u) {
+        return float2(0.0, 0.0);
+    }
+    uint2 extent = uint2(f.width, f.height);
+    float2 invExt = 1.0 / max(float2(extent), float2(1.0));
+    float2 samplePx = float2(px) + 0.5 + f.jitter.xy;
+    float2 ndc = (samplePx * invExt) * 2.0 - 1.0;
+    float3 worldPos;
+    if (hasOpaqueGeometry) {
+        if (f.camera.rightTan.w <= 0.0) {
+            float halfH = -f.camera.rightTan.w;
+            worldPos = f.camera.eyeNear.xyz +
+                f.camera.rightTan.xyz * (ndc.x * f.camera.upAspect.w * halfH) -
+                f.camera.upAspect.xyz * (ndc.y * halfH) +
+                f.camera.forwardFar.xyz * opaqueViewZ;
+        } else {
+            float3 rayDir = safeNormalize(
+                f.camera.forwardFar.xyz +
+                f.camera.rightTan.xyz * (ndc.x * f.camera.upAspect.w * f.camera.rightTan.w) -
+                f.camera.upAspect.xyz * (ndc.y * f.camera.rightTan.w),
+                f.camera.forwardFar.xyz);
+            float cosFwd = max(dot(rayDir, f.camera.forwardFar.xyz), 1e-6);
+            worldPos = f.camera.eyeNear.xyz + rayDir * (opaqueViewZ / cosFwd);
+        }
+    } else {
+        if (f.camera.rightTan.w <= 0.0) {
+            return float2(0.0, 0.0);
+        }
+        float3 rayDir = safeNormalize(
+            f.camera.forwardFar.xyz +
+            f.camera.rightTan.xyz * (ndc.x * f.camera.upAspect.w * f.camera.rightTan.w) -
+            f.camera.upAspect.xyz * (ndc.y * f.camera.rightTan.w),
+            f.camera.forwardFar.xyz);
+        worldPos = f.previousCamera.eyeNear.xyz + rayDir * max(f.camera.forwardFar.w, 100.0);
+    }
+    float3 prevProj = strandProject(worldPos, f.previousCamera, extent);
+    return (prevProj.xy - samplePx) * invExt;
+}
+
 // ============================================================================
 // Pass 1: Clear per-tile binning metadata & Deep Opacity Map buffers
 // ============================================================================
@@ -739,6 +796,9 @@ void strandBinCountMain(uint3 tid : SV_DispatchThreadID)
     float2 pa, pb;
     float maxRadius, minViewZ;
     if (strandProjectEndpoints(a, b, rA, rB, f, pa, pb, maxRadius, minViewZ)) {
+        // Shift projected endpoints by -jitter so tile binning matches jittered pixel centers (px + 0.5 + jitter).
+        pa -= f.jitter.xy;
+        pb -= f.jitter.xy;
         float pad = maxRadius + 0.52;
         float2 bmin = clamp(min(pa, pb) - pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
         float2 bmax = clamp(max(pa, pb) + pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
@@ -1327,8 +1387,8 @@ void strandVisibilityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 lastIdentity = uint2(0xffffffffu);
     float lastDepth = 0.0;
 
-    float2 pixelCenter = float2(px) + 0.5;
-    float2 blockMin = float2(tileCoord * kStrandTileSize) + 0.5;
+    float2 pixelCenter = float2(px) + 0.5 + f.jitter.xy;
+    float2 blockMin = float2(tileCoord * kStrandTileSize) + 0.5 + f.jitter.xy;
     float2 blockMax = blockMin + 7.0;
     float2 blockCenter = blockMin + 3.5;
 
@@ -2062,7 +2122,8 @@ void strandLightingShadowOnlyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
 
     float3 background = resolveUniform(p.opaqueColor).Load(int3(px, 0)).rgb;
     float opaqueViewZ = resolveStrandOpaqueViewZ(p, f, px);
-    if (opaqueViewZ < f.camera.forwardFar.w * 0.985) {
+    bool hasOpaqueGeometry = (p.hasOpaqueDepth != 0u) && (opaqueViewZ < f.camera.forwardFar.w * 0.985);
+    if (hasOpaqueGeometry) {
         float shadowDensity = max(p.groomShading.w, 0.01);
         float hairOnOpaqueShadowStrength = saturate(p.contactShadowParams.y);
         float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, px, uint2(f.width, f.height), opaqueViewZ);
@@ -2072,9 +2133,16 @@ void strandLightingShadowOnlyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
         background *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
     }
 
-    resolveUniform(p.color)[px] = float4(max(background, 0), 0.0);
+    float3 clampedBg = max(background, 0.0);
+    resolveUniform(p.color)[px] = float4(clampedBg, 0.0);
     resolveUniform(p.motion)[px] = float4(0.0);
     resolveUniform(p.identity)[px] = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
+    if (p.exportTemporalLayers != 0u) {
+        resolveUniform(p.baseColor)[px] = float4(clampedBg, 1.0);
+        resolveUniform(p.fringeColor)[px] = float4(0.0, 0.0, 0.0, 0.0);
+        resolveUniform(p.primaryDepth)[px] = hasOpaqueGeometry ? strandStandardDepth(f.camera, opaqueViewZ) : 1.0;
+        resolveUniform(p.motionVectors)[px] = strandBackgroundMotionUv(p, f, px, opaqueViewZ, hasOpaqueGeometry);
+    }
 }
 
 // ============================================================================
@@ -2097,9 +2165,18 @@ void strandLightingBackgroundMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
     } else if (p.envBackground != 0u && p.hasEnvRadiance != 0u) {
         background = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, px, uint2(f.width, f.height)));
     }
-    resolveUniform(p.color)[px] = float4(max(background, 0), 0.0);
+    float3 clampedBg = max(background, 0.0);
+    resolveUniform(p.color)[px] = float4(clampedBg, 0.0);
     resolveUniform(p.motion)[px] = float4(0.0);
     resolveUniform(p.identity)[px] = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
+    if (p.exportTemporalLayers != 0u) {
+        float opaqueViewZ = resolveStrandOpaqueViewZ(p, f, px);
+        bool hasOpaqueGeometry = (p.hasOpaqueDepth != 0u) && (opaqueViewZ < f.camera.forwardFar.w * 0.985);
+        resolveUniform(p.baseColor)[px] = float4(clampedBg, 1.0);
+        resolveUniform(p.fringeColor)[px] = float4(0.0, 0.0, 0.0, 0.0);
+        resolveUniform(p.primaryDepth)[px] = hasOpaqueGeometry ? strandStandardDepth(f.camera, opaqueViewZ) : 1.0;
+        resolveUniform(p.motionVectors)[px] = strandBackgroundMotionUv(p, f, px, opaqueViewZ, hasOpaqueGeometry);
+    }
 }
 
 // ============================================================================
@@ -2148,6 +2225,9 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float transmission = 1.0;
     float4 motion = 0;
     uint4 identity = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
+    float2 primaryMotionUv = float2(0.0, 0.0);
+    float primaryHairDepth = f.camera.forwardFar.w;
+    bool hasDominantLayer = false;
 
     float3 rimDir = safeNormalize(p.rimLight.xyz, float3(-0.6, 0.5, -0.8));
     static const float3 kAmbientFillDir = float3(-0.57735027, 0.57735027, 0.57735027);
@@ -2361,24 +2441,37 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
         }
 
+        float prevOpacity = 1.0 - transmission;
         result += transmission * rCoverage * radiance;
         transmission *= 1.0 - rCoverage;
+        float newOpacity = 1.0 - transmission;
 
-        if (layer == 0u) {
+        bool selectPrimaryGuide = (layer == 0u) || (!hasDominantLayer && prevOpacity < 0.25 && newOpacity >= 0.25);
+        if (selectPrimaryGuide) {
             float3 previous = lerp(
                 strandPosition(sc.previousA.xyz, s.params.x, f.previousPhase, f.previousAmplitude),
                 strandPosition(sc.previousB.xyz, s.params.y, f.previousPhase, f.previousAmplitude), rU);
             if (f.historyValid == 0u) { previous = context.positionWS; }
             float3 oldPixel = strandProject(previous, f.previousCamera, uint2(f.width, f.height));
             float3 pixel = strandProject(context.positionWS, f.camera, uint2(f.width, f.height));
-            motion = float4(oldPixel.xy - pixel.xy, u, r.depth);
-            identity = uint4(s.identity.xy, asuint(u), asuint(rCoverage));
+            float2 pixelDelta = oldPixel.xy - pixel.xy;
+            if (layer == 0u) {
+                motion = float4(pixelDelta, u, r.depth);
+                identity = uint4(s.identity.xy, asuint(u), asuint(rCoverage));
+            }
+            primaryMotionUv = pixelDelta / max(float2(f.width, f.height), float2(1.0));
+            primaryHairDepth = r.depth;
+            if (newOpacity >= 0.25) {
+                hasDominantLayer = true;
+            }
         }
     }
 
+    float3 hairAccum = result;
+    float3 background = float3(0.0);
     // Skip opaque background & 9-tap DOM shadow when dense hair layers have extinguished transmission.
     if (transmission > 0.001) {
-        float3 background = p.background.rgb;
+        background = p.background.rgb;
         if (p.hasOpaqueColor != 0u) {
             background = resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb;
             if (hasOpaqueGeometry && p.shadows != 0u && p.hasDomInputs != 0u && f.hasDom != 0u && hairOnOpaqueShadowStrength > 0.0) {
@@ -2397,4 +2490,272 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     resolveUniform(p.color)[tid.xy] = float4(max(result, 0), 1.0 - transmission);
     resolveUniform(p.motion)[tid.xy] = motion;
     resolveUniform(p.identity)[tid.xy] = identity;
+
+    if (p.exportTemporalLayers != 0u) {
+        float hairAlpha = saturate(1.0 - transmission);
+        float threshold = p.temporalLayerParams.x;
+        float band = max(p.temporalLayerParams.y, 0.0);
+        float wCore = 0.0;
+        if (counts.x > 0u) {
+            if (threshold <= 1e-4) {
+                wCore = 1.0;
+            } else if (band > 1e-4) {
+                wCore = smoothstep(max(threshold - band, 0.0), min(threshold + band, 1.0), hairAlpha);
+            } else {
+                wCore = hairAlpha >= threshold ? 1.0 : 0.0;
+            }
+        }
+        // Exact energy-conserving split: fringe.rgb + (1 - fringe.a) * baseRgb == hairAccum + (1 - hairAlpha) * background.
+        float3 baseRgb = max(wCore * hairAccum + (1.0 - wCore * hairAlpha) * background, 0.0);
+        float fringeFactor = (1.0 - wCore) / max(1.0 - wCore * hairAlpha, 1e-6);
+        float4 fringeOut = float4(max(hairAccum * fringeFactor, 0.0), saturate(hairAlpha * fringeFactor));
+        if (counts.y != 0u && p.overflowPolicy == 0u) {
+            baseRgb = float3(1.0, 0.0, 1.0);
+            fringeOut = float4(0.0);
+        }
+        bool useHairGuides = (counts.x > 0u) && (wCore >= 0.5);
+        float outStdDepth = useHairGuides
+            ? strandStandardDepth(f.camera, primaryHairDepth)
+            : (hasOpaqueGeometry ? strandStandardDepth(f.camera, opaqueViewZ) : 1.0);
+        float2 outMotionUv = useHairGuides
+            ? primaryMotionUv
+            : strandBackgroundMotionUv(p, f, tid.xy, opaqueViewZ, hasOpaqueGeometry);
+        resolveUniform(p.baseColor)[tid.xy] = float4(baseRgb, 1.0);
+        resolveUniform(p.fringeColor)[tid.xy] = fringeOut;
+        resolveUniform(p.primaryDepth)[tid.xy] = outStdDepth;
+        resolveUniform(p.motionVectors)[tid.xy] = outMotionUv;
+    }
+}
+
+// ============================================================================
+// Pass 8: Hair-Aware Temporal AA & Post-TAA / Post-DLSS Fringe Composite
+// ============================================================================
+float3 strandTonemap(float3 c)
+{
+    float l = max(max(c.r, c.g), c.b);
+    return c / (1.0 + max(l, 0.0));
+}
+
+float3 strandInverseTonemap(float3 c)
+{
+    float l = clamp(max(max(c.r, c.g), c.b), 0.0, 0.9999);
+    return c / (1.0 - l);
+}
+
+float3 strandRgbToYCoCg(float3 c)
+{
+    float y  =  0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
+    float co =  0.50 * c.r              - 0.50 * c.b;
+    float cg = -0.25 * c.r + 0.50 * c.g - 0.25 * c.b;
+    return float3(y, co, cg);
+}
+
+float3 strandYCoCgToRgb(float3 ycc)
+{
+    float t = ycc.x - ycc.z;
+    return max(float3(t + ycc.y, ycc.x + ycc.z, t - ycc.y), float3(0.0));
+}
+
+float3 strandClipHistoryAabb(float3 aabbMin, float3 aabbMax, float3 history, float3 center)
+{
+    float3 boxCenter = 0.5 * (aabbMax + aabbMin);
+    float3 boxExtent = max(0.5 * (aabbMax - aabbMin), float3(1e-5));
+    float3 vClip = history - boxCenter;
+    float3 vUnit = vClip / boxExtent;
+    float maxUnit = max(abs(vUnit.x), max(abs(vUnit.y), abs(vUnit.z)));
+    if (maxUnit > 1.0) {
+        return boxCenter + vClip / maxUnit;
+    }
+    return history;
+}
+
+float4 strandSampleHistoryCatmullRom4(
+    Texture2D<float4> historyTex, SamplerState linearSampler, float2 uv, float2 texSize, float2 invTexSize)
+{
+    float2 samplePos = uv * texSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5));
+    float2 tc0 = (texPos1 - 1.0) * invTexSize;
+    float2 tc3 = (texPos1 + 2.0) * invTexSize;
+    float2 tc12 = (texPos1 + offset12) * invTexSize;
+
+    float4 result = float4(0.0);
+    result += historyTex.SampleLevel(linearSampler, float2(tc12.x, tc0.y), 0.0) * (w12.x * w0.y);
+    result += historyTex.SampleLevel(linearSampler, float2(tc0.x, tc12.y), 0.0) * (w0.x * w12.y);
+    result += historyTex.SampleLevel(linearSampler, float2(tc12.x, tc12.y), 0.0) * (w12.x * w12.y);
+    result += historyTex.SampleLevel(linearSampler, float2(tc3.x, tc12.y), 0.0) * (w3.x * w12.y);
+    result += historyTex.SampleLevel(linearSampler, float2(tc12.x, tc3.y), 0.0) * (w12.x * w3.y);
+    float weightSum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    return max(result / max(weightSum, 1e-5), float4(0.0));
+}
+
+float3 strandSampleHistoryCatmullRom(
+    Texture2D<float4> historyTex, SamplerState linearSampler, float2 uv, float2 texSize, float2 invTexSize)
+{
+    return strandSampleHistoryCatmullRom4(historyTex, linearSampler, uv, texSize, invTexSize).rgb;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
+{
+    StrandTemporalResolveParams p = getParameters<StrandTemporalResolveParams>();
+    if (tid.x >= p.width || tid.y >= p.height) { return; }
+
+    int2 px = int2(tid.xy);
+    int2 maxPx = int2(int(p.width) - 1, int(p.height) - 1);
+    float2 texSize = float2(float(p.width), float(p.height));
+    float2 invTexSize = 1.0 / max(texSize, float2(1.0));
+    float2 uv = (float2(tid.xy) + 0.5) * invTexSize;
+
+    Texture2D<float4> baseTex = resolveUniform(p.baseColor);
+    float3 currBase = max(baseTex.Load(int3(px, 0)).rgb, float3(0.0));
+    float3 resolvedBase = currBase;
+
+    if (p.temporalAA != 0u) {
+        if (p.historyValid != 0u) {
+            // 1. 3x3 closest-depth velocity dilation (standard [0,1] depth: smallest value is closest foreground).
+            int2 bestPx = px;
+            if (p.hasDepth != 0u) {
+                Texture2D<float> depthTex = resolveUniform(p.depth);
+                float minDepth = 2.0;
+                [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                        int2 sp = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
+                        float d = depthTex.Load(int3(sp, 0));
+                        if (d < minDepth) {
+                            minDepth = d;
+                            bestPx = sp;
+                        }
+                    }
+                }
+            }
+
+            float2 vel = (p.hasMotion != 0u)
+                ? resolveUniform(p.motionVectors).Load(int3(bestPx, 0))
+                : float2(0.0, 0.0);
+            float2 prevUv = uv + vel;
+            if (prevUv.x >= 0.0 && prevUv.y >= 0.0 && prevUv.x <= 1.0 && prevUv.y <= 1.0) {
+                // 2. 3x3 Karis-tonemapped YCoCg neighborhood statistics (prevents bright hair highlight fireflies).
+                float3 m1 = float3(0.0);
+                float3 m2 = float3(0.0);
+                float3 nMin = float3(1e9);
+                float3 nMax = float3(-1e9);
+                float3 currTm = strandRgbToYCoCg(strandTonemap(currBase));
+                [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                        int2 sp = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
+                        float3 s = max(baseTex.Load(int3(sp, 0)).rgb, float3(0.0));
+                        float3 ycc = strandRgbToYCoCg(strandTonemap(s));
+                        m1 += ycc;
+                        m2 += ycc * ycc;
+                        nMin = min(nMin, ycc);
+                        nMax = max(nMax, ycc);
+                    }
+                }
+                float3 mean = m1 * (1.0 / 9.0);
+                float3 stddev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, float3(0.0)));
+
+                float pixelSpeed = length(vel * texSize);
+                float speedFactor = saturate(pixelSpeed * 0.25);
+                float gamma = lerp(max(p.params.y, 0.5), 0.75, speedFactor * saturate(p.params.z));
+                float3 clipMin = max(nMin, mean - gamma * stddev);
+                float3 clipMax = min(nMax, mean + gamma * stddev);
+
+                // 3. Sharp 5-tap Catmull-Rom history reprojection + variance AABB clipping.
+                Texture2D<float4> histTex = resolveUniform(p.historyColor);
+                float3 histRgb = strandSampleHistoryCatmullRom(
+                    histTex, resolveUniform(p.linearSampler), prevUv, texSize, invTexSize);
+                float3 histYcc = strandRgbToYCoCg(strandTonemap(histRgb));
+                float3 clippedYcc = strandClipHistoryAabb(clipMin, clipMax, histYcc, currTm);
+
+                float alpha = clamp(lerp(p.params.x, min(p.params.x * 2.5, 0.45), speedFactor), 0.02, 1.0);
+                float3 blendedYcc = lerp(clippedYcc, currTm, alpha);
+                resolvedBase = strandInverseTonemap(strandYCoCgToRgb(blendedYcc));
+            }
+        }
+        resolveUniform(p.outHistory)[tid.xy] = float4(max(resolvedBase, float3(0.0)), 1.0);
+    }
+
+    // 4. Post-TAA / Post-DLSS premultiplied flyaway fringe composite with wake-free alpha-clamped history.
+    // Keeping fringe strictly separate from baseColor guarantees zero background contamination / haloing,
+    // while 3x3-clamped fringe history smooths stationary sub-pixel jitter and clears vacated wakes immediately.
+    float3 finalRgb = resolvedBase;
+    if (p.hasFringe != 0u && p.params.w > 0.0) {
+        Texture2D<float4> fringeTex = resolveUniform(p.fringeColor);
+        float4 currFringe = (p.fringeUpscale != 0u)
+            ? fringeTex.SampleLevel(resolveUniform(p.linearSampler), uv, 0.0)
+            : fringeTex.Load(int3(px, 0));
+        currFringe = float4(max(currFringe.rgb, float3(0.0)), saturate(currFringe.a));
+        float4 resolvedFringe = currFringe;
+
+        if (p.temporalAA != 0u) {
+            if (p.historyValid != 0u && p.fringeUpscale == 0u) {
+                // Use the flyaway strand's OWN velocity when available (from Fiber.motion), falling back to bgVel.
+                float2 bgVel = (p.hasMotion != 0u)
+                    ? resolveUniform(p.motionVectors).Load(int3(px, 0))
+                    : float2(0.0, 0.0);
+                float2 fringeVel = bgVel;
+                if (p.hasStrandMotion != 0u && currFringe.a > 1e-4) {
+                    float2 hairPxDelta = resolveUniform(p.strandMotion).Load(int3(px, 0)).xy;
+                    fringeVel = hairPxDelta * invTexSize;
+                }
+                float2 prevFringeUv = uv + fringeVel;
+                if (prevFringeUv.x >= 0.0 && prevFringeUv.y >= 0.0 && prevFringeUv.x <= 1.0 && prevFringeUv.y <= 1.0) {
+                    float4 fMin = currFringe;
+                    float4 fMax = currFringe;
+                    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                            int2 sp = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
+                            float4 fs = fringeTex.Load(int3(sp, 0));
+                            fs = float4(max(fs.rgb, float3(0.0)), saturate(fs.a));
+                            fMin = min(fMin, fs);
+                            fMax = max(fMax, fs);
+                        }
+                    }
+                    // If a pixel has no fringe now AND its neighbor velocity shows moving hair vacated it,
+                    // clear immediately to avoid any trailing ghosting wake; otherwise clamp to 3x3 bounds.
+                    float relPixelSpeed = length((fringeVel - bgVel) * texSize);
+                    if (fMax.a > 1e-4) {
+                        float4 histFringe = strandSampleHistoryCatmullRom4(
+                            resolveUniform(p.historyFringe), resolveUniform(p.linearSampler), prevFringeUv, texSize, invTexSize);
+                        histFringe = clamp(float4(max(histFringe.rgb, float3(0.0)), saturate(histFringe.a)), fMin, fMax);
+                        float fringePixelSpeed = length(fringeVel * texSize);
+                        float speedFactorF = saturate(max(fringePixelSpeed, relPixelSpeed) * 0.35);
+                        float fringeBlend = (currFringe.a < 1e-3 && histFringe.a > 0.01)
+                            ? lerp(p.params.x, 0.85, saturate(fMax.a > 0.0 ? speedFactorF : 1.0))
+                            : clamp(lerp(p.params.x, 0.55, speedFactorF), 0.06, 0.70);
+                        // Also check neighbor hair motion on empty pixels (currFringe.a == 0) so vacated wakes clear instantly.
+                        if (currFringe.a < 1e-3 && p.hasStrandMotion != 0u) {
+                            float maxNeighborSpeed = 0.0;
+                            Texture2D<float4> smTex = resolveUniform(p.strandMotion);
+                            [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                                [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                                    int2 sp = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
+                                    maxNeighborSpeed = max(maxNeighborSpeed, length(smTex.Load(int3(sp, 0)).xy - bgVel * texSize));
+                                }
+                            }
+                            if (maxNeighborSpeed > 0.35) {
+                                fringeBlend = 1.0;
+                            }
+                        }
+                        resolvedFringe = lerp(histFringe, currFringe, fringeBlend);
+                    } else {
+                        resolvedFringe = float4(0.0);
+                    }
+                }
+            }
+            resolveUniform(p.outHistoryFringe)[tid.xy] = resolvedFringe;
+        }
+
+        float fAlpha = saturate(resolvedFringe.a * p.params.w);
+        finalRgb = max(resolvedFringe.rgb * p.params.w, float3(0.0)) + (1.0 - fAlpha) * resolvedBase;
+    }
+    resolveUniform(p.outColor)[tid.xy] = float4(max(finalRgb, float3(0.0)), 1.0);
 }

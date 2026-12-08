@@ -79,6 +79,7 @@ struct StrandFrame
     StrandDomView domViews[kStrandMaxDomViews];
     STRAND_FLOAT4(domViewWeights);  // normalized per-view shadow weights for Hair->Opaque cast shadows (sum = 1)
     STRAND_FLOAT4(lodParams);       // x: radiusScale (>=1), y: opacityScale, z: domScale, w: screenCoverage
+    STRAND_FLOAT4(jitter);          // xy: current Halton pixel jitter, zw: previous pixel jitter
 };
 struct StrandSceneLight
 {
@@ -103,7 +104,11 @@ using StrandFloat4Buffer = GPUBufferSpan;
 using StrandSceneLightBuffer = GPUBufferSpan;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandCounts = StrandStorage;
+using StrandDepthStorage = StrandStorage;
+using StrandMotionStorage = StrandStorage;
 using StrandSampled = GPUResourceHandle<ResourceViewKind::SampledImage>;
+using StrandSampledDepth = StrandSampled;
+using StrandSampledMotion = StrandSampled;
 using StrandSampler = GPUSamplerHandle;
 #else
 import Material;
@@ -121,9 +126,35 @@ typealias StrandFloat4Buffer = BufferSpan<float4>;
 typealias StrandSceneLightBuffer = BufferSpan<StrandSceneLight>;
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
 typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
+typealias StrandDepthStorage = ResourceHandle<RWTexture2D<float>>;
+typealias StrandMotionStorage = ResourceHandle<RWTexture2D<float2>>;
 typealias StrandSampled = ResourceHandle<Texture2D<float4>>;
+typealias StrandSampledDepth = ResourceHandle<Texture2D<float>>;
+typealias StrandSampledMotion = ResourceHandle<Texture2D<float2>>;
 typealias StrandSampler = SamplerHandle;
 #endif
+#ifdef __cplusplus
+struct alignas(16) StrandTemporalResolveParams
+#else
+struct StrandTemporalResolveParams
+#endif
+{
+    StrandSampled baseColor;
+    StrandSampled fringeColor;
+    StrandSampledDepth depth;
+    StrandSampledMotion motionVectors;
+    StrandSampled historyColor;
+    StrandSampled historyFringe;
+    StrandSampled strandMotion;
+    StrandSampler linearSampler;
+    StrandStorage outColor;
+    StrandStorage outHistory;
+    StrandStorage outHistoryFringe;
+    StrandUInt width, height, historyValid, temporalAA;
+    StrandUInt hasFringe, hasDepth, hasMotion, hasStrandMotion;
+    StrandUInt fringeUpscale, pad0, pad1, pad2, pad3;
+    STRAND_FLOAT4(params); // x: blendAlpha, y: varianceGamma, z: motionWeight, w: fringeStrength
+};
 #ifdef __cplusplus
 struct alignas(16) StrandOpaqueDepthParams
 #else
@@ -167,13 +198,18 @@ struct StrandParameters
     StrandCounts counts;
     StrandStorage color, motion;
     StrandCounts identity;
+    StrandStorage baseColor, fringeColor;         // Core (opaque+dense hair) HDR & premultiplied flyaway fringe
+    StrandDepthStorage primaryDepth;              // Standard [0,1] hardware depth (DLSS-SR / TAA contract)
+    StrandMotionStorage motionVectors;            // Unjittered current-to-previous UV motion (DLSS-SR / TAA contract)
     StrandSampled opaqueColor, opaqueDepth, opaqueDomDepth; // opaqueDomDepth: 1024x1024 2x2 D32Sfloat hardware shadow atlas
-    StrandSampled envRadiance;          // full-res HDRI equirectangular radiance texture
-    StrandSampler envSampler;           // linear repeat-U / clamp-V sampler for HDRI
+    StrandSampledMotion opaqueMotion;             // Optional Deferred.motionVectors (RG16Sfloat UV motion)
+    StrandSampled envRadiance;                    // full-res HDRI equirectangular radiance texture
+    StrandSampler envSampler;                     // linear repeat-U / clamp-V sampler for HDRI
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
-    StrandUInt hasOpaqueDom, bcsdfMode, hasOpaqueHiZ; // bcsdfMode: 0=adaptive, 1=chiang, 2=farField
+    StrandUInt hasOpaqueDom, bcsdfMode, hasOpaqueHiZ, hasOpaqueMotion; // bcsdfMode: 0=adaptive, 1=chiang, 2=farField
+    StrandUInt exportTemporalLayers, temporalPad0;
     STRAND_FLOAT4(light);               // xyz: direction toward key light, w: intensity
     STRAND_FLOAT4(rimLight);            // xyz: direction toward rim/back light, w: intensity
     STRAND_FLOAT4(background);          // rgb: fallback clear color, w: unused
@@ -184,17 +220,20 @@ struct StrandParameters
     STRAND_FLOAT4(envScatterParams);    // x: multiScatterScale, y: sceneLightScale, zw: reserved
     STRAND_FLOAT4(contactShadowParams); // x: opaqueHeadShadow, y: hairOnOpaqueShadow, z: scalpContactAO, w: opaqueShadowBias
     STRAND_FLOAT4(opaqueShadowTint);    // rgb: hair->opaque shadow tint multiplier, w: ambient floor [0..0.9]
+    STRAND_FLOAT4(temporalLayerParams); // x: coreOpacityThreshold, y: coreTransitionBand, zw: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e44000eull;
+inline constexpr uint64_t kStrandABI = 0x535452414e44000full;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
+inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445403ull;
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
 static_assert(sizeof(StrandSegmentHot) == 64 && sizeof(StrandSegmentCold) == 48 && kStrandSegmentTotalStride == 112);
 static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRecord) == 16);
-static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 480);
+static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 496);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
-static_assert(sizeof(StrandParameters) == 448 && offsetof(StrandParameters, light) == 288);
+static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
+static_assert(sizeof(StrandParameters) == 496 && offsetof(StrandParameters, light) == 320);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

@@ -14,6 +14,9 @@ void registerBuiltInRenderGraphPasses()
         []() { return builtin_pass::createStrandVisibilityPass(); });
     registerRenderGraphPassType("StrandLightingPass", "Fiber material evaluation and front-to-back strand compositing",
         []() { return builtin_pass::createStrandLightingPass(); });
+    registerRenderGraphPassType("StrandTemporalResolvePass",
+        "Hair-aware Temporal AA and post-TAA/DLSS premultiplied flyaway fringe composite",
+        []() { return builtin_pass::createStrandTemporalResolvePass(); });
 
     registerRenderGraphPassType(
         "LightGridDebugPass",

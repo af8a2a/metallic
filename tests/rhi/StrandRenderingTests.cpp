@@ -1740,5 +1740,691 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomHardwareOpaqueShadowTest);
+
+class GroomTemporalLayeredAATest final : public RHITest
+{
+public:
+    GroomTemporalLayeredAATest()
+    {
+        name = "groom_temporal_layered_aa";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+
+            // Build a synthetic two-zone strand fixture:
+            // - Left half (x in [-0.60, -0.08]): dense thin sub-pixel core strands (opacity = 0.95, r = 0.0028)
+            //   to stress sub-pixel fine-hair aliasing.
+            // - Right half (x in [0.10, 0.55]): sparse low-opacity flyaway wisps (opacity = 0.28, r = 0.009)
+            //   swinging horizontally with phase over a bright background to stress flyaway motion ghosting.
+            const auto strandPath = std::filesystem::absolute(context.outputDirectory / "TemporalLayeredAA.strands.json");
+            nlohmann::json strandAsset{
+                {"version", 1},
+                {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
+                {"strands", nlohmann::json::array()},
+            };
+            uint32_t nextId = 1;
+            for (int i = 0; i < 36; ++i) {
+                const float x = -0.40f + (0.35f * float(i)) / 35.0f;
+                const float z = -0.02f + 0.01f * float(i & 3);
+                // Slanted sub-pixel/1px core strands over the bright RGB triangle so core opacity >= 0.75.
+                for (int sub = 0; sub < 2; ++sub) {
+                    const float xOff = sub == 0 ? 0.0f : 0.0022f;
+                    strandAsset["strands"].push_back({
+                        {"id", nextId++},
+                        {"material", 0},
+                        {"opacity", 0.95},
+                        {"points",
+                         {{{"position", {x + xOff, -0.35, z}}, {"radius", 0.0048}},
+                          {{"position", {x + xOff + 0.05f, 0.35, z}}, {"radius", 0.0048}}}},
+                    });
+                }
+            }
+            for (int i = 0; i < 12; ++i) {
+                const float x = 0.05f + (0.36f * float(i)) / 11.0f;
+                strandAsset["strands"].push_back({
+                    {"id", nextId++},
+                    {"material", 0},
+                    {"opacity", 0.28},
+                    {"points",
+                     {{{"position", {x, -0.35, 0.02}}, {"radius", 0.009}},
+                      {{"position", {x, 0.35, 0.02}}, {"radius", 0.009}}}},
+                });
+            }
+            std::ofstream(strandPath) << strandAsset.dump(2);
+
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            auto* strandsNode = sample.graph.findNode("Strands");
+            auto* fiberNode = sample.graph.findNode("Fiber");
+            require(strandsNode != nullptr && fiberNode != nullptr, "Missing Strands/Fiber nodes");
+
+            strandsNode->properties["path"] = strandPath.string();
+            strandsNode->properties["capacity"] = 8;
+            strandsNode->properties["temporalJitter"] = false;
+            strandsNode->properties["amplitude"] = 0.25;
+            strandsNode->properties["phase"] = 0.0;
+            strandsNode->properties["camera"] = {
+                {"eye", {0.0, 0.0, 1.9}},
+                {"center", {0.0, 0.0, 0.0}},
+                {"up", {0.0, 1.0, 0.0}},
+                {"fovDegrees", 45.0},
+                {"znear", 0.05},
+                {"zfar", 100.0},
+            };
+
+            fiberNode->properties["shadows"] = false;
+            fiberNode->properties["lightDirection"] = {0.2, 0.4, 1.0};
+            fiberNode->properties["lightIntensity"] = 3.5;
+            fiberNode->properties["ambientIntensity"] = 0.25;
+            fiberNode->properties["background"] = {0.82, 0.84, 0.88};
+            fiberNode->properties["exportTemporalLayers"] = true;
+            fiberNode->properties["coreOpacityThreshold"] = 0.50;
+            fiberNode->properties["coreTransitionBand"] = 0.08;
+
+            auto* backdropNode = sample.graph.addNode(
+                "TriangleRasterPass", "Backdrop", RenderGraphProperties::object(), 150.0f, -200.0f);
+            require(backdropNode != nullptr, "Add TriangleRasterPass backdrop node");
+            require(sample.graph.addEdge("Backdrop.color", "Fiber.opaqueColor") != nullptr, "Wire Backdrop -> opaqueColor");
+
+            auto* resolveNode = sample.graph.addNode(
+                "StrandTemporalResolvePass",
+                "Resolve",
+                {{"temporalAA", true}, {"blendAlpha", 0.12}, {"varianceGamma", 1.25}, {"motionWeight", 0.35}},
+                520.0f,
+                0.0f);
+            require(resolveNode != nullptr, "Add StrandTemporalResolvePass node");
+            require(sample.graph.addEdge("Fiber.baseColor", "Resolve.baseColor") != nullptr, "Wire baseColor");
+            require(sample.graph.addEdge("Fiber.fringeColor", "Resolve.fringeColor") != nullptr, "Wire fringeColor");
+            require(sample.graph.addEdge("Fiber.depth", "Resolve.depth") != nullptr, "Wire depth");
+            require(sample.graph.addEdge("Fiber.motionVectors", "Resolve.motionVectors") != nullptr, "Wire motionVectors");
+            require(sample.graph.addEdge("Fiber.motion", "Resolve.strandMotion") != nullptr, "Wire strandMotion");
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize temporal layered AA preview");
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kW = 192;
+            constexpr uint32_t kH = 128;
+            auto setRuntime = [&](const char* node, const char* key, nlohmann::json value) {
+                require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(value)),
+                        std::string("Set runtime property ") + node + "." + key);
+            };
+            auto captureRgba32f = [&](const char* output) -> std::vector<float> {
+                require(bool(preview.render(sample.graph, kW, kH, output)), preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 16u,
+                        std::string("Unexpected RGBA32F readback size for ") + output);
+                std::vector<float> out(size_t(kW) * kH * 4u);
+                std::memcpy(out.data(), bytes.data(), bytes.size());
+                return out;
+            };
+            auto captureR32f = [&](const char* output) -> std::vector<float> {
+                require(bool(preview.render(sample.graph, kW, kH, output)), preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 4u,
+                        std::string("Unexpected R32F readback size for ") + output);
+                std::vector<float> out(size_t(kW) * kH);
+                std::memcpy(out.data(), bytes.data(), bytes.size());
+                return out;
+            };
+            auto halfToFloat = [](uint16_t h) -> float {
+                const uint32_t sign = (uint32_t(h) & 0x8000u) << 16u;
+                uint32_t exp = (uint32_t(h) >> 10u) & 0x1fu;
+                uint32_t mant = uint32_t(h) & 0x3ffu;
+                uint32_t bits = 0u;
+                if (exp == 0u) {
+                    if (mant != 0u) {
+                        exp = 127u - 14u;
+                        while ((mant & 0x400u) == 0u) { mant <<= 1u; --exp; }
+                        mant &= 0x3ffu;
+                        bits = sign | (exp << 23u) | (mant << 13u);
+                    } else {
+                        bits = sign;
+                    }
+                } else if (exp == 31u) {
+                    bits = sign | 0x7f800000u | (mant << 13u);
+                } else {
+                    bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+                }
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(f));
+                return f;
+            };
+            auto captureRg16f = [&](const char* output) -> std::vector<std::array<float, 2>> {
+                require(bool(preview.render(sample.graph, kW, kH, output)), preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 4u,
+                        std::string("Unexpected RG16F readback size for ") + output);
+                std::vector<std::array<float, 2>> out(size_t(kW) * kH);
+                for (size_t i = 0; i < out.size(); ++i) {
+                    uint16_t raw[2]{};
+                    std::memcpy(raw, bytes.data() + i * 4u, 4u);
+                    out[i] = {halfToFloat(raw[0]), halfToFloat(raw[1])};
+                }
+                return out;
+            };
+
+            auto captureRgba8Norm = [&](const char* output) -> std::vector<float> {
+                require(bool(preview.render(sample.graph, kW, kH, output)), preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 4u,
+                        std::string("Unexpected RGBA8 readback size for ") + output);
+                std::vector<float> out(size_t(kW) * kH * 4u);
+                for (size_t i = 0; i < out.size(); ++i) {
+                    out[i] = float(bytes[i]) / 255.0f;
+                }
+                return out;
+            };
+
+            // ------------------------------------------------------------------
+            // 1. Exact energy conservation + Core/Fringe depth & motion contracts
+            // ------------------------------------------------------------------
+            setRuntime("Strands", "temporalJitter", false);
+            setRuntime("Strands", "phase", 0.0);
+            setRuntime("Resolve", "temporalAA", false);
+            const auto backdropBg = captureRgba8Norm("Backdrop.color");
+            const auto refComposite = captureRgba32f("Fiber.color");
+            const auto layeredComposite = captureRgba32f("Resolve.color");
+            const auto baseLayer = captureRgba32f("Fiber.baseColor");
+            const auto depthGuide = captureR32f("Fiber.depth");
+
+            double energyAbsSum = 0.0;
+            double energyMaxDiff = 0.0;
+            uint32_t coreDepthPixels = 0;
+            uint32_t fringeCleanBgPixels = 0;
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const size_t i = size_t(y) * kW + x;
+                    for (int c = 0; c < 3; ++c) {
+                        const double d = std::abs(double(layeredComposite[i * 4u + c]) - double(refComposite[i * 4u + c]));
+                        energyAbsSum += d;
+                        energyMaxDiff = std::max(energyMaxDiff, d);
+                    }
+                    const float hairA = refComposite[i * 4u + 3u];
+                    if (x < kW / 2u && hairA >= 0.65f && depthGuide[i] < 0.99f) {
+                        ++coreDepthPixels;
+                    }
+                    if (x > kW / 2u && hairA > 0.12f && hairA < 0.38f) {
+                        // Flyaway pixel: baseColor must stay clean background and depth must stay 1.0!
+                        const float bgErr = std::abs(baseLayer[i * 4u + 0u] - backdropBg[i * 4u + 0u]) +
+                                            std::abs(baseLayer[i * 4u + 1u] - backdropBg[i * 4u + 1u]) +
+                                            std::abs(baseLayer[i * 4u + 2u] - backdropBg[i * 4u + 2u]);
+                        require(bgErr < 2e-3f && depthGuide[i] > 0.999f,
+                                "Flyaway pixel polluted baseColor or depth (bgErr=" + std::to_string(bgErr) +
+                                    ", depth=" + std::to_string(depthGuide[i]) + ")");
+                        ++fringeCleanBgPixels;
+                    }
+                }
+            }
+            const double energyMae = energyAbsSum / double(size_t(kW) * kH * 3u);
+            require(energyMae < 2e-4 && energyMaxDiff < 3e-3,
+                    "Core/Fringe split broke energy conservation (mae=" + std::to_string(energyMae) +
+                        ", maxDiff=" + std::to_string(energyMaxDiff) + ")");
+            require(coreDepthPixels > 100u && fringeCleanBgPixels > 100u,
+                    "Insufficient core/fringe test pixels (core=" + std::to_string(coreDepthPixels) +
+                        ", fringe=" + std::to_string(fringeCleanBgPixels) + ")");
+
+            // Stationary camera + Halton jitter MUST still produce zero UV motionVectors.
+            setRuntime("Strands", "temporalJitter", true);
+            (void)captureRgba32f("Fiber.color"); // prime history
+            const auto staticMv = captureRg16f("Fiber.motionVectors");
+            float maxStaticMv = 0.0f;
+            for (const auto& mv : staticMv) {
+                require(std::isfinite(mv[0]) && std::isfinite(mv[1]), "Non-finite motionVector");
+                maxStaticMv = std::max(maxStaticMv, std::max(std::abs(mv[0]), std::abs(mv[1])));
+            }
+            require(maxStaticMv < 1e-3f, "Jitter leaked into stationary motionVectors: max=" + std::to_string(maxStaticMv));
+
+            // ------------------------------------------------------------------
+            // 2. Sub-pixel fine-hair AA (Halton jitter + Hair-TAA vs unjittered)
+            // ------------------------------------------------------------------
+            // Accumulate a 16-frame Halton-jittered Monte Carlo reference on the left dense sub-pixel core strands.
+            setRuntime("Strands", "temporalJitter", true);
+            setRuntime("Strands", "phase", 0.0);
+            setRuntime("Resolve", "temporalAA", false);
+            std::vector<double> jitterAvgRef(size_t(kW) * kH * 3u, 0.0);
+            constexpr int kRefSamples = 16;
+            for (int s = 0; s < kRefSamples; ++s) {
+                const auto f = captureRgba32f("Fiber.color");
+                for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                    for (int c = 0; c < 3; ++c) {
+                        jitterAvgRef[i * 3u + c] += double(f[i * 4u + c]) / double(kRefSamples);
+                    }
+                }
+            }
+            // Single unjittered frame vs 12-frame Hair-TAA convergence on the left fine-hair half.
+            setRuntime("Strands", "temporalJitter", false);
+            const auto noTaaFrame = captureRgba32f("Fiber.color");
+
+            setRuntime("Strands", "temporalJitter", true);
+            setRuntime("Resolve", "temporalAA", true);
+            setRuntime("Resolve", "resetSerial", 1);
+            std::vector<float> taaFrame;
+            for (int fIdx = 0; fIdx < 16; ++fIdx) {
+                taaFrame = captureRgba32f("Resolve.color");
+            }
+            auto computeLeftHalfRmse = [&](const std::vector<float>& img) -> double {
+                double sq = 0.0;
+                uint64_t n = 0;
+                for (uint32_t y = 8; y < kH - 8; ++y) {
+                    for (uint32_t x = 8; x < kW / 2u - 4; ++x) {
+                        const size_t i = size_t(y) * kW + x;
+                        for (int c = 0; c < 3; ++c) {
+                            const double d = double(img[i * 4u + c]) - jitterAvgRef[i * 3u + c];
+                            sq += d * d;
+                            ++n;
+                        }
+                    }
+                }
+                return std::sqrt(sq / double(std::max<uint64_t>(n, 1u)));
+            };
+            const double noTaaRmse = computeLeftHalfRmse(noTaaFrame);
+            const double taaRmse = computeLeftHalfRmse(taaFrame);
+            require(taaRmse < noTaaRmse * 0.85,
+                    "Hair-TAA did not meaningfully reduce sub-pixel fine-hair aliasing (noTaaRmse=" +
+                        std::to_string(noTaaRmse) + ", taaRmse=" + std::to_string(taaRmse) + ")");
+
+            // ------------------------------------------------------------------
+            // 3. Moving flyaway ghosting elimination: Layered Core/Fringe vs Naive TAA
+            // ------------------------------------------------------------------
+            auto runFlyawaySway = [&](float coreThreshold, int resetId) -> std::vector<float> {
+                setRuntime("Strands", "temporalJitter", true);
+                setRuntime("Fiber", "coreOpacityThreshold", coreThreshold);
+                setRuntime("Resolve", "temporalAA", true);
+                setRuntime("Resolve", "resetSerial", resetId);
+                std::vector<float> last;
+                for (int step = 0; step < 12; ++step) {
+                    setRuntime("Strands", "phase", double(step) * 0.14);
+                    last = captureRgba32f("Resolve.color");
+                }
+                return last;
+            };
+            const auto naiveSway = runFlyawaySway(0.0f, 10);
+            const auto layeredSway = runFlyawaySway(0.50f, 20);
+
+            // Ground truth on the final frame (phase = 11 * 0.14, jitter off for exact instantaneous background+flyaway).
+            setRuntime("Strands", "temporalJitter", false);
+            setRuntime("Strands", "phase", 11.0 * 0.14);
+            const auto swayTruth = captureRgba32f("Fiber.color");
+
+            // Measure ghosting error across the right half (moving low-opacity flyaways + vacated RGB triangle edge).
+            auto rightHalfError = [&](const std::vector<float>& img, double& maxErr, double& wakeMae) -> double {
+                double absSum = 0.0, wakeSum = 0.0;
+                uint64_t n = 0, wakeN = 0;
+                maxErr = 0.0;
+                for (uint32_t y = 8; y < kH - 8; ++y) {
+                    for (uint32_t x = kW / 2u + 4; x < kW - 8; ++x) {
+                        const size_t i = size_t(y) * kW + x;
+                        const bool isBackgroundWake = swayTruth[i * 4u + 3u] < 0.05f;
+                        for (int c = 0; c < 3; ++c) {
+                            const double d = std::abs(double(img[i * 4u + c]) - double(swayTruth[i * 4u + c]));
+                            absSum += d;
+                            maxErr = std::max(maxErr, d);
+                            ++n;
+                            if (isBackgroundWake) {
+                                wakeSum += d;
+                                ++wakeN;
+                            }
+                        }
+                    }
+                }
+                wakeMae = wakeSum / double(std::max<uint64_t>(wakeN, 1u));
+                return absSum / double(std::max<uint64_t>(n, 1u));
+            };
+            double naiveMaxGhost = 0.0, layeredMaxGhost = 0.0;
+            double naiveWakeMae = 0.0, layeredWakeMae = 0.0;
+            const double naiveGhostMae = rightHalfError(naiveSway, naiveMaxGhost, naiveWakeMae);
+            const double layeredGhostMae = rightHalfError(layeredSway, layeredMaxGhost, layeredWakeMae);
+            require(layeredGhostMae < naiveGhostMae * 0.90 && layeredMaxGhost < naiveMaxGhost * 0.85 &&
+                        layeredWakeMae < naiveWakeMae * 0.85,
+                    "Layered Core/Fringe did not cut moving flyaway ghosting (naiveMae=" +
+                        std::to_string(naiveGhostMae) + ", layeredMae=" + std::to_string(layeredGhostMae) +
+                        ", naiveMax=" + std::to_string(naiveMaxGhost) + ", layeredMax=" +
+                        std::to_string(layeredMaxGhost) + ", naiveWakeMae=" + std::to_string(naiveWakeMae) +
+                        ", layeredWakeMae=" + std::to_string(layeredWakeMae) + ")");
+
+            return RHITestResult::pass(
+                "Temporal layered AA verified (energyMae=" + std::to_string(energyMae) +
+                ", fineHairRmse=" + std::to_string(noTaaRmse) + "->" + std::to_string(taaRmse) +
+                ", flyawayGhostMae=" + std::to_string(naiveGhostMae) + "->" + std::to_string(layeredGhostMae) +
+                ", wakeMae=" + std::to_string(naiveWakeMae) + "->" + std::to_string(layeredWakeMae) + ")");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomTemporalLayeredAATest);
+
+class GroomTemporalAABenchmarkTest final : public RHITest
+{
+public:
+    GroomTemporalAABenchmarkTest()
+    {
+        name = "groom_temporal_aa_benchmark";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
+
+            // Rewire graph:
+            // VBuffer (temporalJitter=true) + Deferred (exportUpscalerGuides=true)
+            // -> Strands (rasterInfo <- VBuffer.rasterInfo)
+            // -> Fiber (opaqueMotion <- Deferred.motionVectors, exportTemporalLayers=true)
+            // -> Resolve (StrandTemporalResolvePass)
+            // -> AutoExposure -> FinalBlit
+            auto* vbufNode = sample.graph.findNode("VBuffer");
+            auto* defNode = sample.graph.findNode("Deferred");
+            auto* strandsNode = sample.graph.findNode("Strands");
+            auto* fiberNode = sample.graph.findNode("Fiber");
+            require(vbufNode && defNode && strandsNode && fiberNode, "Missing core groom graph nodes");
+            vbufNode->properties["temporalJitter"] = true;
+            defNode->properties["exportUpscalerGuides"] = true;
+            fiberNode->properties["exportTemporalLayers"] = true;
+            fiberNode->properties["coreOpacityThreshold"] = 0.50;
+            fiberNode->properties["coreTransitionBand"] = 0.08;
+
+            // Remove Fiber.color -> AutoExposure.source edge and insert StrandTemporalResolvePass.
+            uint32_t oldEdgeId = 0;
+            for (const auto& edge : sample.graph.edges()) {
+                if (edge.srcPass == "Fiber" && edge.srcField == "color" &&
+                    edge.dstPass == "AutoExposure" && edge.dstField == "source") {
+                    oldEdgeId = edge.id;
+                    break;
+                }
+            }
+            require(oldEdgeId != 0 && sample.graph.removeEdge(oldEdgeId), "Remove Fiber.color -> AutoExposure.source");
+            require(sample.graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire rasterInfo");
+            require(sample.graph.addEdge("Deferred.motionVectors", "Fiber.opaqueMotion") != nullptr, "Wire opaqueMotion");
+            auto* backdropNode = sample.graph.addNode(
+                "TriangleRasterPass", "Backdrop", RenderGraphProperties::object(), 150.0f, -200.0f);
+            require(backdropNode != nullptr, "Add TriangleRasterPass backdrop node");
+            require(sample.graph.addEdge("Backdrop.color", "Fiber.opaqueColor") != nullptr, "Wire Backdrop -> opaqueColor");
+
+            auto* resolveNode = sample.graph.addNode(
+                "StrandTemporalResolvePass",
+                "Resolve",
+                {{"temporalAA", true}, {"blendAlpha", 0.10}, {"varianceGamma", 1.25}, {"motionWeight", 0.35}},
+                880.0f,
+                160.0f);
+            require(resolveNode != nullptr, "Add Resolve node");
+            require(sample.graph.addEdge("Fiber.baseColor", "Resolve.baseColor") != nullptr, "Wire Resolve.baseColor");
+            require(sample.graph.addEdge("Fiber.fringeColor", "Resolve.fringeColor") != nullptr, "Wire Resolve.fringeColor");
+            require(sample.graph.addEdge("Fiber.depth", "Resolve.depth") != nullptr, "Wire Resolve.depth");
+            require(sample.graph.addEdge("Fiber.motionVectors", "Resolve.motionVectors") != nullptr, "Wire Resolve.motionVectors");
+            require(sample.graph.addEdge("Fiber.motion", "Resolve.strandMotion") != nullptr, "Wire Resolve.strandMotion");
+            require(sample.graph.addEdge("Resolve.color", "AutoExposure.source") != nullptr, "Wire Resolve.color");
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, false, false, false, {}, true)),
+                    "Initialize Groom Temporal AA benchmark preview with Streamline");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1920;
+            constexpr uint32_t kHeight = 1080;
+            constexpr uint32_t kWarmup = 12;
+            constexpr uint32_t kSamples = 24;
+
+            auto setRuntime = [&](const char* node, const char* key, nlohmann::json value) {
+                require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(value)),
+                        std::string("Set runtime property ") + node + "." + key);
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+            auto makeCamera = [](std::array<float, 3> eye, std::array<float, 3> center) -> nlohmann::json {
+                return {
+                    {"eye", {eye[0], eye[1], eye[2]}},
+                    {"center", {center[0], center[1], center[2]}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 38.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 100.0f},
+                };
+            };
+
+            const auto frontCam = makeCamera({0.0f, 0.06f, 2.15f}, {0.0f, 0.02f, 0.0f});
+            setRuntime("VBuffer", "camera", frontCam);
+            setRuntime("Strands", "camera", frontCam);
+            setRuntime("Strands", "enableHiZ", true);
+            setRuntime("Strands", "autoLod", false);
+            setRuntime("Fiber", "bcsdfMode", "adaptive");
+
+            // 1. Measure 1080p steady-state GPU timings for Layered Hair-TAA (with 3-light DOM Atlas).
+            std::vector<double> totalGpu, strandsGpu, fiberGpu, resolveGpu;
+            for (uint32_t fIdx = 0; fIdx < kWarmup + kSamples; ++fIdx) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)), preview.lastLog());
+                std::vector<RenderGraphExecutionStats> completed;
+                require(bool(preview.collectCompletedGpuExecutionStats().transform(
+                            [&](auto value) { completed = std::move(value); })) &&
+                            !completed.empty(),
+                        "Missing GPU stats");
+                const auto& stats = completed.back();
+                require(stats.gpuTimingAvailable && !stats.profilingOverflow, "GPU timing unavailable");
+                if (fIdx >= kWarmup) {
+                    totalGpu.push_back(stats.gpuMilliseconds);
+                    for (const auto& node : stats.nodes) {
+                        if (node.name == "Strands") { strandsGpu.push_back(node.gpuMilliseconds); }
+                        else if (node.name == "Fiber") { fiberGpu.push_back(node.gpuMilliseconds); }
+                        else if (node.name == "Resolve") { resolveGpu.push_back(node.gpuMilliseconds); }
+                    }
+                }
+            }
+
+            // 2. Capture 1080p visual comparisons under active hair sway (phase sweep across 12 frames).
+            auto savePx = [&](const std::vector<uint32_t>& px, const char* filename) {
+                require(saveRgba8Png(context.outputDirectory / filename,
+                                     reinterpret_cast<const uint8_t*>(px.data()), kWidth, kHeight, log),
+                        log);
+            };
+            auto runSwayCapture = [&](bool jitter, bool temporalAA, float coreThreshold, int resetId,
+                                      double& temporalFlickerMae) -> std::vector<uint32_t> {
+                setRuntime("VBuffer", "temporalJitter", jitter);
+                setRuntime("Strands", "amplitude", 0.015);
+                setRuntime("Fiber", "coreOpacityThreshold", coreThreshold);
+                setRuntime("Resolve", "temporalAA", temporalAA);
+                setRuntime("Resolve", "resetSerial", resetId);
+                std::vector<uint32_t> prevPx, currPx;
+                double flickerAccum = 0.0;
+                int flickerPairs = 0;
+                for (int step = 0; step < 10; ++step) {
+                    const float angle = float(step) * 0.008f; // subtle camera micro-orbit + sway
+                    const auto cam = makeCamera({std::sin(angle) * 2.15f, 0.06f, std::cos(angle) * 2.15f},
+                                                {0.0f, 0.02f, 0.0f});
+                    setRuntime("VBuffer", "camera", cam);
+                    setRuntime("Strands", "camera", cam);
+                    setRuntime("Strands", "phase", double(step) * 0.16);
+                    const bool readBack = (step >= 7);
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", readBack)),
+                            preview.lastLog());
+                    if (readBack) {
+                        currPx = preview.pixels();
+                        if (!prevPx.empty()) {
+                            const auto* a = reinterpret_cast<const uint8_t*>(prevPx.data());
+                            const auto* b = reinterpret_cast<const uint8_t*>(currPx.data());
+                            double sum = 0.0;
+                            for (size_t i = 0; i < size_t(kWidth) * kHeight * 4u; i += 4u) {
+                                sum += (std::abs(int(b[i]) - int(a[i])) + std::abs(int(b[i + 1]) - int(a[i + 1])) +
+                                        std::abs(int(b[i + 2]) - int(a[i + 2]))) /
+                                       (3.0 * 255.0);
+                            }
+                            flickerAccum += sum / double(size_t(kWidth) * kHeight);
+                            ++flickerPairs;
+                        }
+                        prevPx = currPx;
+                    }
+                }
+                temporalFlickerMae = flickerPairs > 0 ? flickerAccum / double(flickerPairs) : 0.0;
+                return currPx;
+            };
+
+            double noTaaFlicker = 0.0, naiveTaaFlicker = 0.0, layeredTaaFlicker = 0.0;
+            const auto noTaaPx = runSwayCapture(false, false, 0.50f, 1, noTaaFlicker);
+            const auto naiveTaaPx = runSwayCapture(true, true, 0.0f, 2, naiveTaaFlicker);
+            const auto layeredTaaPx = runSwayCapture(true, true, 0.50f, 3, layeredTaaFlicker);
+
+            // Capture BaseLayer & FringeLayer diagnostic visualizations on the final frame.
+            setRuntime("VBuffer", "temporalJitter", false);
+            setRuntime("Strands", "phase", 9.0 * 0.16);
+            setRuntime("Fiber", "coreOpacityThreshold", 0.50f);
+            setRuntime("Resolve", "temporalAA", false);
+            setRuntime("Resolve", "fringeStrength", 0.0f);
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)), preview.lastLog());
+            const auto baseOnlyPx = preview.pixels();
+            setRuntime("Resolve", "fringeStrength", 1.0f);
+
+            savePx(noTaaPx, "GroomTemporal_NoTAA.png");
+            savePx(naiveTaaPx, "GroomTemporal_NaiveTAA.png");
+            savePx(layeredTaaPx, "GroomTemporal_LayeredTAA.png");
+            savePx(baseOnlyPx, "GroomTemporal_BaseLayerOnly.png");
+
+            // Compute Naive vs Layered pixel difference on the moving portrait (highlights flyaway halo reduction).
+            double naiveVsLayeredMae = 0.0;
+            uint32_t flyawayChangedPx = 0;
+            {
+                const auto* a = reinterpret_cast<const uint8_t*>(naiveTaaPx.data());
+                const auto* b = reinterpret_cast<const uint8_t*>(layeredTaaPx.data());
+                std::vector<uint8_t> diff(size_t(kWidth) * kHeight * 4u, 255u);
+                for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                    const size_t o = px * 4u;
+                    double pxMax = 0.0;
+                    for (int c = 0; c < 3; ++c) {
+                        const double d = std::abs(double(b[o + c]) - double(a[o + c])) / 255.0;
+                        naiveVsLayeredMae += d;
+                        pxMax = std::max(pxMax, d);
+                        diff[o + c] = uint8_t(std::clamp(std::round(d * 6.0 * 255.0), 0.0, 255.0));
+                    }
+                    if (pxMax >= 2.0 / 255.0) { ++flyawayChangedPx; }
+                }
+                naiveVsLayeredMae /= double(size_t(kWidth) * kHeight * 3u);
+                require(saveRgba8Png(context.outputDirectory / "GroomTemporal_NaiveVsLayered_Diff6x.png",
+                                     diff.data(), kWidth, kHeight, log),
+                        log);
+            }
+
+            // 3. Verify direct DLSS-SR (DLAA) + Post-DLSS Fringe Composite graph contract!
+            RenderSampleLoadResult dlssSample;
+            require(loadBuiltInRenderSample("groom-realtime-strands", dlssSample, log), log);
+            dlssSample.graph.findNode("VBuffer")->properties["temporalJitter"] = true;
+            dlssSample.graph.findNode("Deferred")->properties["exportUpscalerGuides"] = true;
+            dlssSample.graph.findNode("Fiber")->properties["exportTemporalLayers"] = true;
+            uint32_t dlssOldEdge = 0;
+            for (const auto& edge : dlssSample.graph.edges()) {
+                if (edge.srcPass == "Fiber" && edge.srcField == "color" &&
+                    edge.dstPass == "AutoExposure" && edge.dstField == "source") {
+                    dlssOldEdge = edge.id;
+                    break;
+                }
+            }
+            require(dlssOldEdge != 0 && dlssSample.graph.removeEdge(dlssOldEdge), "Remove DLSS old edge");
+            require(dlssSample.graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire DLSS rasterInfo");
+            require(dlssSample.graph.addEdge("Deferred.motionVectors", "Fiber.opaqueMotion") != nullptr, "Wire DLSS opaqueMotion");
+            auto* dlssNode = dlssSample.graph.addNode(
+                "StreamlineDLSSSRPass",
+                "DLSSSR",
+                {{"mode", "DLAA"}, {"useRasterCamera", true}},
+                840.0f,
+                160.0f);
+            auto* postDlssComposite = dlssSample.graph.addNode(
+                "StrandTemporalResolvePass",
+                "FringeComposite",
+                {{"temporalAA", false}},
+                1040.0f,
+                160.0f);
+            require(dlssNode != nullptr && postDlssComposite != nullptr, "Add DLSSSR + FringeComposite nodes");
+            require(dlssSample.graph.addEdge("Fiber.baseColor", "DLSSSR.inputColor") != nullptr, "Wire DLSSSR.inputColor");
+            require(dlssSample.graph.addEdge("Fiber.depth", "DLSSSR.depth") != nullptr, "Wire DLSSSR.depth");
+            require(dlssSample.graph.addEdge("Fiber.motionVectors", "DLSSSR.motionVectors") != nullptr, "Wire DLSSSR.motionVectors");
+            require(dlssSample.graph.addEdge("VBuffer.rasterInfo", "DLSSSR.rasterInfo") != nullptr, "Wire DLSSSR.rasterInfo");
+            require(dlssSample.graph.addEdge("DLSSSR.color", "FringeComposite.baseColor") != nullptr, "Wire Post-DLSS baseColor");
+            require(dlssSample.graph.addEdge("Fiber.fringeColor", "FringeComposite.fringeColor") != nullptr, "Wire Post-DLSS fringe");
+            require(dlssSample.graph.addEdge("FringeComposite.color", "AutoExposure.source") != nullptr, "Wire Post-DLSS output");
+            dlssSample.graph.markDirty();
+
+            std::vector<double> dlssTotalGpu, dlssNodeGpu, fringeCompGpu;
+            for (uint32_t fIdx = 0; fIdx < 6; ++fIdx) {
+                require(bool(preview.render(dlssSample.graph, kWidth, kHeight, "FinalBlit.color", fIdx == 5)),
+                        preview.lastLog());
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                    !completed.empty() && fIdx >= 2) {
+                    const auto& stats = completed.back();
+                    dlssTotalGpu.push_back(stats.gpuMilliseconds);
+                    for (const auto& node : stats.nodes) {
+                        if (node.name == "DLSSSR") { dlssNodeGpu.push_back(node.gpuMilliseconds); }
+                        else if (node.name == "FringeComposite") { fringeCompGpu.push_back(node.gpuMilliseconds); }
+                    }
+                }
+            }
+            savePx(preview.pixels(), "GroomTemporal_DLAA_PostFringe.png");
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"layeredTaa",
+                 {{"strandsGpuMedianMs", medianOf(strandsGpu)},
+                  {"fiberGpuMedianMs", medianOf(fiberGpu)},
+                  {"resolveGpuMedianMs", medianOf(resolveGpu)},
+                  {"totalGpuMedianMs", medianOf(totalGpu)}}},
+                {"swayFlickerMae",
+                 {{"noTaa", noTaaFlicker},
+                  {"naiveTaa", naiveTaaFlicker},
+                  {"layeredTaa", layeredTaaFlicker},
+                  {"naiveVsLayeredMae", naiveVsLayeredMae},
+                  {"flyawayChangedPixelsGe2", flyawayChangedPx}}},
+                {"dlssDlaaPostFringe",
+                 {{"dlssGpuMedianMs", medianOf(dlssNodeGpu)},
+                  {"fringeCompositeGpuMedianMs", medianOf(fringeCompGpu)},
+                  {"totalGpuMedianMs", medianOf(dlssTotalGpu)}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomTemporalAABenchmark.json") << report.dump(2);
+
+            require(medianOf(resolveGpu) < 1.0,
+                    "StrandTemporalResolvePass too slow at 1080p: " + std::to_string(medianOf(resolveGpu)) + " ms");
+            require(layeredTaaFlicker < noTaaFlicker,
+                    "Layered Hair-TAA did not reduce frame-to-frame shimmer under motion (noTaa=" +
+                        std::to_string(noTaaFlicker) + ", layered=" + std::to_string(layeredTaaFlicker) + ")");
+            require(flyawayChangedPx > 1000u,
+                    "Expected measurable flyaway separation between Naive and Layered TAA");
+            return RHITestResult::pass("Groom Temporal Layered AA + DLAA Post-Fringe benchmark recorded");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomTemporalAABenchmarkTest);
 } // namespace
 } // namespace metallic::tests

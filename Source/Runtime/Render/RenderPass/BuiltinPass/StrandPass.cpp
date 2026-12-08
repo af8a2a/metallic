@@ -1,6 +1,7 @@
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
@@ -637,6 +638,10 @@ public:
             r.addTextureInput("opaqueDepth", "Optional positive linear view-space Z, same camera/extent")
                 .sampledRead()
                 .setOptional();
+            r.addBufferInput("rasterInfo", "Optional VBuffer frame camera & Halton jitter")
+                .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
+                .shaderRead()
+                .setOptional();
         }
         else {
             for (const char* name : {"segments", "materials", "frame", "records"}) {
@@ -650,6 +655,9 @@ public:
             r.addTextureInput("opaqueDepth", "Optional opaque depth for Hair->Opaque contact shadow")
                 .sampledRead()
                 .setOptional();
+            r.addTextureInput("opaqueMotion", "Optional unjittered current-to-previous UV motion from Deferred")
+                .sampledRead()
+                .setOptional();
             for (const char* name : {"color", "motion"}) {
                 auto& output =
                     r.addTextureOutput(name).storageWrite().transient(RenderGraphInitialization::FullOverwrite);
@@ -659,6 +667,36 @@ public:
             r.addTextureOutput("identity", "uint strand ID, segment ID, float bits: root-to-tip, coverage")
                 .storageWrite()
                 .format = Format::RGBA32Uint;
+            if (properties().value("exportTemporalLayers", false)) {
+                auto& baseColor = r.addTextureOutput(
+                                       "baseColor", "Scene-linear HDR core hair + opaque background for TAA/DLSS-SR")
+                                      .storageReadWrite()
+                                      .transient(RenderGraphInitialization::FullOverwrite);
+                baseColor.format = Format::RGBA32Sfloat;
+                baseColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+                baseColor.usage = baseColor.usage | TextureUsageBits::Sampled | TextureUsageBits::TransferSource;
+
+                auto& fringeColor = r.addTextureOutput(
+                                         "fringeColor", "Premultiplied low-opacity flyaway fringe for post-TAA/DLSS composite")
+                                        .storageWrite()
+                                        .transient(RenderGraphInitialization::FullOverwrite);
+                fringeColor.format = Format::RGBA16Sfloat;
+                fringeColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+
+                auto& primaryDepth = r.addTextureOutput(
+                                          "depth", "Standard [0,1] hardware depth (core hair / opaque) for TAA/DLSS-SR")
+                                         .storageReadWrite()
+                                         .transient(RenderGraphInitialization::FullOverwrite);
+                primaryDepth.format = Format::R32Sfloat;
+                primaryDepth.usage = primaryDepth.usage | TextureUsageBits::Sampled;
+
+                auto& motionVectors = r.addTextureOutput(
+                                           "motionVectors", "Unjittered current-to-previous UV motion for TAA/DLSS-SR")
+                                          .storageReadWrite()
+                                          .transient(RenderGraphInitialization::FullOverwrite);
+                motionVectors.format = Format::RG16Sfloat;
+                motionVectors.usage = motionVectors.usage | TextureUsageBits::Sampled;
+            }
             const uint64_t tile8Total =
                 uint64_t(std::max(1u, (context.width + 7u) / 8u)) * std::max(1u, (context.height + 7u) / 8u);
             r.addBufferOutput("lightingIndirectArgs")
@@ -705,7 +743,14 @@ public:
                     runtimeFloatSetting("scalpContactAO", "Scalp & Cheek Contact AO", 0.0f, 0.0f, 1.0f),
                     runtimeFloatSetting("opaqueShadowBias", "Opaque Shadow Bias (m)", 0.016f, 0.002f, 0.08f),
                     runtimeFloatSetting("rootAO", "Root-to-Tip AO", 0.0f, 0.0f, 0.9f),
-                    runtimeFloatSetting("strandVariation", "Per-Strand Variation", 0.0f, 0.0f, 1.0f)};
+                    runtimeFloatSetting("strandVariation", "Per-Strand Variation", 0.0f, 0.0f, 1.0f),
+                    [] {
+                        auto s = runtimeBoolSetting("exportTemporalLayers", "Export Core/Fringe TAA & DLSS Layers", false, true);
+                        s.rebuildGraph = true;
+                        return s;
+                    }(),
+                    runtimeFloatSetting("coreOpacityThreshold", "Core Hair Opacity Threshold", 0.50f, 0.0f, 0.95f),
+                    runtimeFloatSetting("coreTransitionBand", "Core/Fringe Transition Band", 0.08f, 0.0f, 0.25f)};
         }
         auto cap = runtimeIntSetting("capacity", "Layers per Pixel", 4, 1, 8, true);
         cap.rebuildGraph = true;
@@ -713,6 +758,7 @@ public:
             cap, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
+            runtimeBoolSetting("temporalJitter", "Sub-Pixel Temporal Jitter (TAA/DLSS)", false, true),
             runtimeBoolSetting("useSceneLights", "Track Top Scene Lights for DOM Atlas", false, true),
             runtimeIntSetting("maxDomLights", "Multi-Light DOM Atlas Views", 4, 1, int(kStrandMaxDomViews)),
             runtimeBoolSetting("castOpaqueShadows", "Rasterize Opaque Head Shadow Map", false, true),
@@ -997,6 +1043,27 @@ public:
             f.domResolution = kStrandDomResolution;
             f.hasDom = 1u;
 
+            std::array<float, 2> jitter{0.0f, 0.0f};
+            if (context.viewConstants() != nullptr &&
+                (context.viewConstants()->jitter[0] != 0.0f || context.viewConstants()->jitter[1] != 0.0f)) {
+                jitter = {context.viewConstants()->jitter[0], context.viewConstants()->jitter[1]};
+            }
+            else if (auto rasterInfo = context.inputBuffer("rasterInfo");
+                     rasterInfo.valid() && rasterInfo.desc().size >= sizeof(VisibilityBufferFrameInfo) &&
+                     rasterInfo.desc().memoryLocation == MemoryLocation::HostUpload) {
+                VisibilityBufferFrameInfo info{};
+                if (readBuffer(rasterInfo.buffer(), &info, sizeof(info))) {
+                    jitter = {info.jitter[0], info.jitter[1]};
+                }
+            }
+            else if (context.properties().value("temporalJitter", false)) {
+                jitter = dlssTemporalJitter(context.frameIndex());
+            }
+            f.jitter[0] = jitter[0];
+            f.jitter[1] = jitter[1];
+            f.jitter[2] = valid ? history_->jitter[0] : jitter[0];
+            f.jitter[3] = valid ? history_->jitter[1] : jitter[1];
+
             // Fit multi-light orthographic Deep Opacity Map Atlas frustums tightly around Groom AABB
             const float pad = f.amplitude + maxRadius_ * 4.0f + 0.04f;
             const float3 bMin = boundsMin_ - float3(pad);
@@ -1102,6 +1169,7 @@ public:
             history_->camera = f.camera;
             history_->phase = f.phase;
             history_->amplitude = f.amplitude;
+            history_->jitter = {f.jitter[0], f.jitter[1]};
             history_->width = f.width;
             history_->height = f.height;
             history_->valid = true;
@@ -1385,6 +1453,27 @@ public:
             p.hasOpaqueDepth = 1u;
             p.opaqueDepthMode = resolveOpaqueDepthMode(context.properties(), lightingOpaqueDepth.desc().format);
         }
+        auto opaqueMotion = context.inputTexture("opaqueMotion");
+        if (opaqueMotion.valid()) {
+            p.opaqueMotion = writer.sampledImageHandle(opaqueMotion.view());
+            p.hasOpaqueMotion = 1u;
+        }
+        if (context.properties().value("exportTemporalLayers", false)) {
+            auto baseColor = context.outputTexture("baseColor");
+            auto fringeColor = context.outputTexture("fringeColor");
+            auto primaryDepth = context.outputTexture("depth");
+            auto motionVectors = context.outputTexture("motionVectors");
+            if (!baseColor.valid() || !fringeColor.valid() || !primaryDepth.valid() || !motionVectors.valid()) {
+                return makeError(Error::InvalidArgument);
+            }
+            p.baseColor = writer.storageImageHandle(baseColor.view());
+            p.fringeColor = writer.storageImageHandle(fringeColor.view());
+            p.primaryDepth = writer.storageImageHandle(primaryDepth.view());
+            p.motionVectors = writer.storageImageHandle(motionVectors.view());
+            p.exportTemporalLayers = 1u;
+            p.temporalLayerParams[0] = strandNumber(context.properties(), "coreOpacityThreshold", 0.50f, 0.0f, 0.95f);
+            p.temporalLayerParams[1] = strandNumber(context.properties(), "coreTransitionBand", 0.08f, 0.0f, 0.25f);
+        }
         p.overflowPolicy =
             context.properties().value("overflowPolicy", std::string("diagnostic")) == "nearest" ? 1u : 0u;
         p.shadows = context.properties().value("shadows", true) ? 1u : 0u;
@@ -1532,6 +1621,7 @@ private:
     {
         StrandCamera camera{};
         float phase = 0, amplitude = 0;
+        std::array<float, 2> jitter{0.0f, 0.0f};
         uint32_t width = 0, height = 0;
         bool valid = false;
     };
@@ -1573,6 +1663,255 @@ private:
     uint64_t opaqueMeshSceneId_ = 0;
     std::shared_ptr<const MaterialGeneration> generation_;
 };
+class StrandTemporalResolvePass final : public ComputePass
+{
+public:
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection r;
+        auto& baseColor = r.addTextureInput(
+                               "baseColor", "Scene-linear HDR core hair + opaque background (or DLSS-SR output)")
+                              .sampledRead();
+        baseColor.format = Format::RGBA32Sfloat;
+        auto& fringeColor = r.addTextureInput("fringeColor", "Optional premultiplied low-opacity flyaway fringe")
+                                .sampledRead()
+                                .setOptional();
+        fringeColor.matchOutputExtent = false;
+        r.addTextureInput("depth", "Optional standard [0,1] hardware depth for velocity dilation")
+            .sampledRead()
+            .setOptional();
+        r.addTextureInput("motionVectors", "Optional unjittered current-to-previous UV motion")
+            .sampledRead()
+            .setOptional();
+        r.addTextureInput("strandMotion", "Optional per-pixel front-strand pixel motion (Fiber.motion) for dual-velocity fringe AA")
+            .sampledRead()
+            .setOptional();
+        auto& outColor = r.addTextureOutput("color", "Temporally resolved HDR scene + post-TAA/DLSS hair fringe")
+                             .storageWrite()
+                             .transient(RenderGraphInitialization::FullOverwrite);
+        outColor.format = Format::RGBA32Sfloat;
+        outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+        return r;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        return {
+            runtimeBoolSetting("temporalAA", "Hair-Aware Temporal AA (Off = Post-DLSS Fringe Composite)", true, true),
+            runtimeFloatSetting("blendAlpha", "TAA History Blend Alpha", 0.10f, 0.02f, 1.0f),
+            runtimeFloatSetting("varianceGamma", "YCoCg Variance Clamp Gamma", 1.25f, 0.50f, 3.0f),
+            runtimeFloatSetting("motionWeight", "Velocity Clamp Tightening", 0.35f, 0.0f, 1.0f),
+            runtimeFloatSetting("fringeStrength", "Post-TAA Fringe Composite Weight", 1.0f, 0.0f, 2.0f),
+            runtimeActionCounterSetting("resetSerial", "Reset TAA History", true),
+        };
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device) {
+            log = "StrandTemporalResolvePass requires an RHI device";
+            return makeError(Error::InvalidArgument);
+        }
+        device_ = context.device;
+        hasHistoryState_ = false;
+        if (auto r = history_.initialize(*device_); !r) {
+            return r;
+        }
+        return ShaderRegistry::instance().getComputeKernel(
+            *device_,
+            {.moduleName = "Features/Strands/NativeStrands",
+             .entryPointName = "strandTemporalResolveMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<StrandTemporalResolveParams>(kStrandTemporalResolveABI),
+             .debugName = "StrandTemporalResolve"},
+            resolveKernel_,
+            log);
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto baseColor = context.inputTexture("baseColor");
+        auto outColor = context.outputTexture("color");
+        if (!baseColor.valid() || !outColor.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(registry.error());
+        }
+        auto& commands = context.commandBuffer();
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+
+        const uint32_t width = context.width();
+        const uint32_t height = context.height();
+        const bool temporalAA = context.properties().value("temporalAA", true);
+        const int resetSerial = context.properties().value("resetSerial", 0);
+        const uint32_t cameraCutSerial = context.viewConstants() != nullptr ? context.viewConstants()->frame[3] : 0u;
+        const bool viewHistoryReset = context.viewConstants() != nullptr && context.viewConstants()->frame[1] == 0u;
+
+        auto fringeColor = context.inputTexture("fringeColor");
+        auto depth = context.inputTexture("depth");
+        auto motionVectors = context.inputTexture("motionVectors");
+        auto strandMotion = context.inputTexture("strandMotion");
+
+        StrandTemporalResolveParams p{};
+        p.baseColor = writer.sampledImageHandle(baseColor.view());
+        p.fringeColor = fringeColor.valid() ? writer.sampledImageHandle(fringeColor.view()) : p.baseColor;
+        p.depth = depth.valid() ? writer.sampledImageHandle(depth.view()) : p.baseColor;
+        p.motionVectors = motionVectors.valid() ? writer.sampledImageHandle(motionVectors.view()) : p.baseColor;
+        p.strandMotion = strandMotion.valid() ? writer.sampledImageHandle(strandMotion.view()) : p.baseColor;
+        p.linearSampler = writer.samplerHandle(SamplerDesc{
+            .minFilter = SamplerFilter::Linear,
+            .magFilter = SamplerFilter::Linear,
+            .addressU = SamplerAddressMode::ClampToEdge,
+            .addressV = SamplerAddressMode::ClampToEdge,
+        });
+        p.outColor = writer.storageImageHandle(outColor.view());
+        p.outHistory = p.outColor;
+        p.outHistoryFringe = p.outColor;
+        p.historyColor = p.baseColor;
+        p.historyFringe = p.fringeColor;
+        p.width = width;
+        p.height = height;
+        p.temporalAA = temporalAA ? 1u : 0u;
+        p.hasFringe = fringeColor.valid() ? 1u : 0u;
+        p.hasDepth = depth.valid() ? 1u : 0u;
+        p.hasMotion = motionVectors.valid() ? 1u : 0u;
+        p.hasStrandMotion = strandMotion.valid() ? 1u : 0u;
+        p.fringeUpscale =
+            (fringeColor.valid() && (fringeColor.desc().width != width || fringeColor.desc().height != height)) ? 1u : 0u;
+        p.params[0] = strandNumber(context.properties(), "blendAlpha", 0.10f, 0.02f, 1.0f);
+        p.params[1] = strandNumber(context.properties(), "varianceGamma", 1.25f, 0.50f, 3.0f);
+        p.params[2] = strandNumber(context.properties(), "motionWeight", 0.35f, 0.0f, 1.0f);
+        p.params[3] = strandNumber(context.properties(), "fringeStrength", 1.0f, 0.0f, 2.0f);
+
+        using Access = RenderGraphResourceAccess;
+        std::vector<RenderGraphStageUse> uses{
+            {"baseColor", Access::TextureSampleRead},
+            {"color", Access::TextureStorageWrite},
+        };
+        if (fringeColor.valid()) { uses.push_back({"fringeColor", Access::TextureSampleRead}); }
+        if (depth.valid()) { uses.push_back({"depth", Access::TextureSampleRead}); }
+        if (motionVectors.valid()) { uses.push_back({"motionVectors", Access::TextureSampleRead}); }
+        if (strandMotion.valid()) { uses.push_back({"strandMotion", Access::TextureSampleRead}); }
+
+        std::vector<RenderGraphTextureImport> imports;
+        const std::string historyName = "StrandTemporalResolve." + context.passName() + ".color";
+        const std::string fringeHistoryName = "StrandTemporalResolve." + context.passName() + ".fringe";
+        const bool trackFringeHistory = temporalAA && fringeColor.valid() && p.fringeUpscale == 0u;
+        if (temporalAA) {
+            history_.beginFrame(context.frameIndex());
+            if (!hasHistoryState_ || lastWidth_ != width || lastHeight_ != height ||
+                lastFrame_ + 1 != context.frameIndex() || lastResetSerial_ != resetSerial ||
+                lastCameraCutSerial_ != cameraCutSerial || !lastTemporalAA_ || viewHistoryReset) {
+                history_.invalidateAll();
+            }
+            const TextureDesc desc{
+                .type = TextureType::Texture2D,
+                .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+                .format = Format::RGBA32Sfloat,
+                .width = width,
+                .height = height,
+                .depth = 1,
+                .mipCount = 1,
+                .layerCount = 1,
+                .memoryLocation = MemoryLocation::Device,
+            };
+            if (auto r = history_.ensureTexture(historyName, desc, TextureViewDesc{.format = desc.format}); !r) {
+                return r;
+            }
+            const auto currentHistory = history_.texture(historyName, HistorySlot::Current);
+            const auto previousHistory = history_.texture(historyName, HistorySlot::Previous);
+            bool historyValid = previousHistory.valid && previousHistory.texture != nullptr && previousHistory.view != nullptr;
+            p.outHistory = writer.storageImageHandle(currentHistory.view);
+            p.historyColor = historyValid ? writer.sampledImageHandle(previousHistory.view) : p.baseColor;
+            uses.push_back({"currentHistory", Access::TextureStorageWrite});
+            imports.push_back({"currentHistory", currentHistory.texture, currentHistory.view, currentHistory.state,
+                               ResourceState::ShaderRead});
+            if (historyValid) {
+                uses.push_back({"previousHistory", Access::TextureSampleRead});
+                imports.push_back({"previousHistory", previousHistory.texture, previousHistory.view,
+                                   previousHistory.state, ResourceState::ShaderRead});
+            }
+            if (trackFringeHistory) {
+                TextureDesc fringeDesc = desc;
+                fringeDesc.format = Format::RGBA16Sfloat;
+                if (auto r = history_.ensureTexture(fringeHistoryName, fringeDesc,
+                                                    TextureViewDesc{.format = fringeDesc.format});
+                    !r) {
+                    return r;
+                }
+                const auto currentFringeHist = history_.texture(fringeHistoryName, HistorySlot::Current);
+                const auto previousFringeHist = history_.texture(fringeHistoryName, HistorySlot::Previous);
+                const bool fringeHistValid =
+                    historyValid && previousFringeHist.valid && previousFringeHist.texture != nullptr &&
+                    previousFringeHist.view != nullptr;
+                historyValid = fringeHistValid;
+                p.outHistoryFringe = writer.storageImageHandle(currentFringeHist.view);
+                p.historyFringe = fringeHistValid ? writer.sampledImageHandle(previousFringeHist.view) : p.fringeColor;
+                uses.push_back({"currentFringeHistory", Access::TextureStorageWrite});
+                imports.push_back({"currentFringeHistory", currentFringeHist.texture, currentFringeHist.view,
+                                   currentFringeHist.state, ResourceState::ShaderRead});
+                if (fringeHistValid) {
+                    uses.push_back({"previousFringeHistory", Access::TextureSampleRead});
+                    imports.push_back({"previousFringeHistory", previousFringeHist.texture, previousFringeHist.view,
+                                       previousFringeHist.state, ResourceState::ShaderRead});
+                }
+            }
+            p.historyValid = historyValid ? 1u : 0u;
+        }
+
+        const auto encoded = writer.encode(p, kStrandTemporalResolveABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+        const RenderGraphStage stages[] = {
+            {"StrandTemporalResolve",
+             uses,
+             [&](CommandBuffer& cmd) {
+                 auto scope = context.profileScope(cmd, "StrandTemporalResolve");
+                 return resolveKernel_.dispatch(cmd, *encoded, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+             }},
+        };
+        if (auto r = context.executeStages(stages, {}, imports); !r) {
+            return r;
+        }
+        if (temporalAA) {
+            if (auto r = history_.publishTextureState(commands, historyName, HistorySlot::Current,
+                                                      ResourceState::ShaderRead, true);
+                !r) {
+                return r;
+            }
+            if (trackFringeHistory) {
+                if (auto r = history_.publishTextureState(commands, fringeHistoryName, HistorySlot::Current,
+                                                          ResourceState::ShaderRead, true);
+                    !r) {
+                    return r;
+                }
+            }
+        }
+        hasHistoryState_ = true;
+        lastWidth_ = width;
+        lastHeight_ = height;
+        lastFrame_ = context.frameIndex();
+        lastResetSerial_ = resetSerial;
+        lastCameraCutSerial_ = cameraCutSerial;
+        lastTemporalAA_ = temporalAA;
+        return {};
+    }
+
+private:
+    Device* device_ = nullptr;
+    ComputeKernel resolveKernel_;
+    HistoryResourceManager history_;
+    bool hasHistoryState_ = false;
+    bool lastTemporalAA_ = false;
+    uint32_t lastWidth_ = 0;
+    uint32_t lastHeight_ = 0;
+    uint64_t lastFrame_ = 0;
+    int lastResetSerial_ = 0;
+    uint32_t lastCameraCutSerial_ = 0;
+};
 } // namespace
 std::unique_ptr<RenderGraphPass> createStrandVisibilityPass()
 {
@@ -1581,5 +1920,9 @@ std::unique_ptr<RenderGraphPass> createStrandVisibilityPass()
 std::unique_ptr<RenderGraphPass> createStrandLightingPass()
 {
     return std::make_unique<StrandPass>(true);
+}
+std::unique_ptr<RenderGraphPass> createStrandTemporalResolvePass()
+{
+    return std::make_unique<StrandTemporalResolvePass>();
 }
 } // namespace metallic::render::builtin_pass
