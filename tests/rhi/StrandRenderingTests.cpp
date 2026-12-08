@@ -605,7 +605,7 @@ public:
         device_ = &device;
         if (!readback_) {
             auto created = device.createBuffer(BufferDesc{
-                .size = 64,
+                .size = 80,
                 .usage = BufferUsageBits::TransferDestination,
                 .memoryLocation = MemoryLocation::HostReadback,
             });
@@ -621,6 +621,7 @@ public:
         activeVisibilityTiles = 0;
         emptyVisibilityTiles = 0;
         activeLightingTiles = 0;
+        shadowOnlyLightingTiles = 0;
         backgroundLightingTiles = 0;
     }
     void boundary(render::CommandBuffer& cmd, std::string_view checkpoint, uint32_t, std::string_view,
@@ -660,13 +661,13 @@ public:
                 }
             }
             if (!sawIndirectArgs_ && b.buffer && b.id == "Fiber.lightingIndirectArgs") {
-                if (b.buffer->desc().size >= 6ull * sizeof(uint32_t)) {
+                if (b.buffer->desc().size >= 9ull * sizeof(uint32_t)) {
                     const MemoryBarrierDesc pre{
                         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                         .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
                     (void)cmd.synchronize({.memory = {&pre, 1}});
-                    auto src = b.buffer->slice({0, 6ull * sizeof(uint32_t)});
-                    auto dst = readback_->slice({40, 6ull * sizeof(uint32_t)});
+                    auto src = b.buffer->slice({0, 9ull * sizeof(uint32_t)});
+                    auto dst = readback_->slice({40, 9ull * sizeof(uint32_t)});
                     if (src && dst && cmd.copyBuffer(*src, *dst)) {
                         sawIndirectArgs_ = true;
                     }
@@ -680,7 +681,7 @@ public:
         if (!readback_) { return; }
         void* mapped = readback_->map();
         if (!mapped) { return; }
-        readback_->invalidate({0, 64});
+        readback_->invalidate({0, 80});
         if (sawTileMeta_) {
             std::memcpy(&tileEntriesTotal, mapped, sizeof(uint32_t));
         }
@@ -692,10 +693,11 @@ public:
             emptyVisibilityTiles = visArgs[6];
         }
         if (sawIndirectArgs_) {
-            uint32_t args[6]{};
+            uint32_t args[9]{};
             std::memcpy(args, static_cast<const uint8_t*>(mapped) + 40, sizeof(args));
             activeLightingTiles = args[0];
-            backgroundLightingTiles = args[3];
+            shadowOnlyLightingTiles = args[3];
+            backgroundLightingTiles = args[6];
         }
         readback_->unmap();
     }
@@ -705,6 +707,7 @@ public:
     uint32_t activeVisibilityTiles = 0;
     uint32_t emptyVisibilityTiles = 0;
     uint32_t activeLightingTiles = 0;
+    uint32_t shadowOnlyLightingTiles = 0;
     uint32_t backgroundLightingTiles = 0;
 
 private:
@@ -788,6 +791,7 @@ public:
             const uint32_t activeVisTilesHiZOn = observer.activeVisibilityTiles;
             const uint32_t emptyVisTilesHiZOn = observer.emptyVisibilityTiles;
             const uint32_t activeTiles = observer.activeLightingTiles;
+            const uint32_t shadowOnlyTiles = observer.shadowOnlyLightingTiles;
             const uint32_t bgTiles = observer.backgroundLightingTiles;
             preview.setDebugObserver(nullptr);
             (void)preview.collectCompletedGpuExecutionStats();
@@ -874,12 +878,19 @@ public:
                  (activeVisTilesHiZOn + emptyVisTilesHiZOn) > 0
                      ? 100.0 * double(activeVisTilesHiZOn) / double(activeVisTilesHiZOn + emptyVisTilesHiZOn)
                      : 0.0},
-                {"lightingTotalTiles8x8", activeTiles + bgTiles},
-                {"lightingActiveTiles8x8HiZOff", activeTilesHiZOff},
-                {"lightingActiveTiles8x8", activeTiles},
+                {"lightingTotalTiles8x8", activeTiles + shadowOnlyTiles + bgTiles},
+                {"lightingHairActiveTiles8x8HiZOff", activeTilesHiZOff},
+                {"lightingHairActiveTiles8x8", activeTiles},
+                {"lightingShadowOnlyTiles8x8", shadowOnlyTiles},
                 {"lightingBackgroundTiles8x8", bgTiles},
-                {"lightingActiveTilePct",
-                 (activeTiles + bgTiles) > 0 ? 100.0 * double(activeTiles) / double(activeTiles + bgTiles) : 0.0},
+                {"lightingHairActiveTilePct",
+                 (activeTiles + shadowOnlyTiles + bgTiles) > 0
+                     ? 100.0 * double(activeTiles) / double(activeTiles + shadowOnlyTiles + bgTiles)
+                     : 0.0},
+                {"lightingShadowOnlyTilePct",
+                 (activeTiles + shadowOnlyTiles + bgTiles) > 0
+                     ? 100.0 * double(shadowOnlyTiles) / double(activeTiles + shadowOnlyTiles + bgTiles)
+                     : 0.0},
                 {"coveredPixels", coveredPixels},
                 {"coveredPixelPct", 100.0 * double(coveredPixels) / double(size_t(kWidth) * kHeight)},
                 {"overflowPixels", overflowPixels},

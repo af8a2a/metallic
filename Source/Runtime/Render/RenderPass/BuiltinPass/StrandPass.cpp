@@ -552,12 +552,12 @@ public:
             const uint64_t tile8Total =
                 uint64_t(std::max(1u, (context.width + 7u) / 8u)) * std::max(1u, (context.height + 7u) / 8u);
             r.addBufferOutput("lightingIndirectArgs")
-                .buffer(6ull * sizeof(uint32_t), sizeof(uint32_t))
+                .buffer(9ull * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .stageAccess(RenderGraphResourceAccess::BufferIndirectRead)
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("lightingTiles")
-                .buffer(tile8Total * 2ull * sizeof(uint32_t), sizeof(uint32_t))
+                .buffer(tile8Total * 3ull * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
         }
@@ -749,6 +749,7 @@ public:
         if (lighting_) {
             if (auto r = compileKernel("strandLightingClearArgsMain", "StrandLightingClearArgs", lightingClearArgsProgram_); !r) { return r; }
             if (auto r = compileKernel("strandLightingClassifyMain", "StrandLightingClassify", lightingClassifyProgram_); !r) { return r; }
+            if (auto r = compileKernel("strandLightingShadowOnlyMain", "StrandLightingShadowOnly", lightingShadowOnlyProgram_); !r) { return r; }
             if (auto r = compileKernel("strandLightingBackgroundMain", "StrandLightingBackground", lightingBgProgram_); !r) { return r; }
             return compileKernel("strandLightingMain", "StrandLighting", program_);
         }
@@ -1159,18 +1160,25 @@ public:
                     const uint64_t bytes = sceneLights.size() * sizeof(StrandSceneLight);
                     auto created = device_->createBuffer(BufferDesc{
                         .size = bytes,
-                        .usage = BufferUsageBits::Storage,
-                        .memoryLocation = MemoryLocation::HostUpload,
+                        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                        .memoryLocation = MemoryLocation::Device,
                     });
                     if (!created || !*created) {
                         return makeError(created ? Error::Failure : created.error());
                     }
-                    if (!upload(created->get(), sceneLights.data(), static_cast<size_t>(bytes))) {
-                        return makeError(Error::Failure);
+                    bool wroteLightsTransfer = false;
+                    if (auto r = stageAndCopy(*device_, commands, created->get(), 0, sceneLights.data(),
+                                              static_cast<size_t>(bytes), wroteLightsTransfer);
+                        !r) {
+                        return r;
+                    }
+                    if (wroteLightsTransfer) {
+                        if (auto r = transferToComputeBarrier(commands); !r) {
+                            return r;
+                        }
                     }
                     sceneLightsBuffer_ = std::move(*created);
                     uploadedSceneLights_ = std::move(sceneLights);
-                    commands.hostWriteBarrier();
                 }
                 if (auto* frameCtx = RenderFrameContext::from(commands)) {
                     frameCtx->retain(sceneLightsBuffer_);
@@ -1211,8 +1219,9 @@ public:
             return makeError(encoded.error());
         }
         const auto activeArgsSlice = lightingIndirectArgs.buffer()->slice({0, 3u * sizeof(uint32_t)});
-        const auto bgArgsSlice = lightingIndirectArgs.buffer()->slice({3u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
-        if (!activeArgsSlice || !bgArgsSlice) {
+        const auto shadowOnlyArgsSlice = lightingIndirectArgs.buffer()->slice({3u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
+        const auto bgArgsSlice = lightingIndirectArgs.buffer()->slice({6u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
+        if (!activeArgsSlice || !shadowOnlyArgsSlice || !bgArgsSlice) {
             return makeError(Error::InvalidArgument);
         }
         const uint32_t tile8X = (context.width() + 7u) / 8u;
@@ -1227,6 +1236,10 @@ public:
         {
             auto scope = context.profileScope(commands, "StrandLightingActive");
             if (auto r = program_.dispatchIndirect(commands, *encoded, *activeArgsSlice); !r) { return r; }
+        }
+        {
+            auto scope = context.profileScope(commands, "StrandLightingShadowOnly");
+            if (auto r = lightingShadowOnlyProgram_.dispatchIndirect(commands, *encoded, *shadowOnlyArgsSlice); !r) { return r; }
         }
         {
             auto scope = context.profileScope(commands, "StrandLightingBackground");
@@ -1258,6 +1271,7 @@ private:
     ComputeKernel visibilityEmptyProgram_;
     ComputeKernel lightingClearArgsProgram_;
     ComputeKernel lightingClassifyProgram_;
+    ComputeKernel lightingShadowOnlyProgram_;
     ComputeKernel lightingBgProgram_;
     ComputeKernel program_;
     std::vector<StrandSegmentHot> segmentsHot_;
