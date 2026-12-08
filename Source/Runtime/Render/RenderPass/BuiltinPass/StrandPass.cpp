@@ -190,7 +190,8 @@ uint32_t peekStrandSegmentCapacity(const RenderGraphProperties& p)
             std::ifstream bin(binPath, std::ios::binary);
             uint32_t header[4]{};
             bin.read(reinterpret_cast<char*>(header), sizeof(header));
-            if (bin.good() && header[0] == scene::kStrandBinaryMagic && header[1] == scene::kStrandBinaryVersion &&
+            if (bin.good() && header[0] == scene::kStrandBinaryMagic &&
+                (header[1] == scene::kStrandBinaryVersion || header[1] == scene::kStrandBinaryVersionV2) &&
                 header[3] > header[2]) {
                 const uint32_t segs = std::min(header[3] - header[2], scene::kMaxStrandSegments);
                 requested = std::max(requested, segs);

@@ -350,9 +350,11 @@ add_library(MetallicRuntimeScene STATIC
     Runtime/Scene/MeshletStreamGPUCodec.cpp
     Runtime/Scene/MeshletStreamReferenceCodec.cpp
     Runtime/Scene/MeshletBuildParallel.cpp
+    Runtime/Scene/GroomBuilder.cpp
     Runtime/Scene/Scene.cpp
     Runtime/Scene/SceneDocument.cpp
     Runtime/Scene/StrandAsset.cpp
+    Runtime/Scene/USDGroomImporter.cpp
     Runtime/Scene/SceneGraph.cpp
     Runtime/Scene/SceneLoader.cpp
     Runtime/Scene/ScenePicker.cpp

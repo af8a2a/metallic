@@ -6,7 +6,9 @@
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
+#include "Runtime/Scene/GroomBuilder.h"
 #include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/Scene/USDGroomImporter.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -2770,5 +2772,150 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomSubsystemMultiInstanceTest);
+
+class GroomUsdMgrmV2PipelineTest final : public RHITest
+{
+public:
+    GroomUsdMgrmV2PipelineTest()
+    {
+        name = "groom_usd_mgrm_v2_pipeline";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto usdaPath = std::filesystem::absolute(context.outputDirectory / "UsdGroomTest.usda");
+            const auto cookedManifestPath = std::filesystem::absolute(context.outputDirectory / "UsdGroomTest.strands.json");
+
+            // Author a .usda scene with a scalp quad and 16 cubic pinned catmullRom strands (in meters, Y-up).
+            {
+                std::ostringstream usda;
+                usda << "#usda 1.0\n(\n    upAxis = \"Y\"\n    metersPerUnit = 1.0\n)\n\n";
+                usda << "def Xform \"GroomRoot\"\n{\n";
+                usda << "    def Mesh \"Scalp\"\n    {\n";
+                usda << "        int[] faceVertexCounts = [4]\n";
+                usda << "        int[] faceVertexIndices = [0, 1, 2, 3]\n";
+                usda << "        point3f[] points = [(-0.6, 0.4, -0.2), (0.6, 0.4, -0.2), (0.6, 0.4, 0.2), (-0.6, 0.4, 0.2)]\n";
+                usda << "    }\n\n";
+                usda << "    def BasisCurves \"HairStrands\"\n    {\n";
+                usda << "        uniform token type = \"cubic\"\n";
+                usda << "        uniform token basis = \"catmullRom\"\n";
+                usda << "        uniform token wrap = \"pinned\"\n";
+                usda << "        int[] curveVertexCounts = [";
+                constexpr uint32_t kCurves = 16u;
+                for (uint32_t i = 0; i < kCurves; ++i) {
+                    if (i > 0u) { usda << ", "; }
+                    usda << "4";
+                }
+                usda << "]\n";
+                usda << "        point3f[] points = [\n";
+                for (uint32_t i = 0; i < kCurves; ++i) {
+                    const float x = -0.48f + 0.96f * float(i) / float(kCurves - 1u);
+                    const float z = (i & 1u) ? 0.04f : -0.04f;
+                    usda << "            (" << x << ", 0.40, " << z << "), "
+                         << "(" << (x * 1.04f) << ", 0.15, " << (z + 0.03f) << "), "
+                         << "(" << (x * 1.08f) << ", -0.15, " << (z + 0.01f) << "), "
+                         << "(" << (x * 1.12f) << ", -0.42, " << z << ")";
+                    if (i + 1u < kCurves) { usda << ","; }
+                    usda << "\n";
+                }
+                usda << "        ]\n";
+                usda << "        float[] widths = [0.056] (interpolation = \"constant\")\n";
+                usda << "    }\n";
+                usda << "}\n";
+                std::ofstream(usdaPath, std::ios::trunc) << usda.str();
+            }
+
+            std::string error;
+            scene::UsdGroomImportOptions importOpts;
+            importOpts.defaultMaterials = {"asset://Materials/HairLibrary/GoldenBlondeHair.material"};
+            importOpts.cubicSubdivisionsPerSegment = 4u;
+            importOpts.autoGuideRatio = 0.25f;
+            importOpts.generateGuidesIfMissing = true;
+            importOpts.bindToScalpMesh = true;
+
+            scene::UsdGroomImportResult imported;
+            require(scene::importUsdGroom(usdaPath, importOpts, imported, error), error);
+            require(imported.importedCurveCount == 16u, "Expected 16 imported USD curves");
+            require(imported.importedGuideCount == 4u, "Expected 4 auto-generated guides");
+            require(imported.importedScalpTriangles == 2u, "Expected 2 scalp triangles");
+            require(imported.asset.hasGuides() && imported.asset.hasScalpBindings(),
+                    "Imported USD groom missing guides or scalp bindings");
+
+            require(scene::saveStrandAsset(cookedManifestPath, imported.asset, error), error);
+
+            // Mount cooked .mgrm v2 asset as a SceneDocument GroomInstance and render via GroomSubsystem.
+            scene::SceneDocument document;
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "UsdImportedGroom";
+            inst.assetPath = cookedManifestPath;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to attach cooked .mgrm v2 GroomInstance");
+
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            auto& vp = sample.graph.findNode("Strands")->properties;
+            vp["useSceneGrooms"] = true;
+            vp["capacity"] = 4;
+            vp["amplitude"] = 0.0;
+            sample.graph.findNode("Fiber")->properties["shadows"] = false;
+            sample.graph.findNode("Fiber")->properties["lightIntensity"] = 4.5;
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize USD/.mgrm v2 groom preview");
+            preview.bindRuntimeScene(&document);
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "Fiber.color")), preview.lastLog());
+            require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+            require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u, "Unexpected Fiber.color size");
+
+            std::vector<float> rgba(size_t(kWidth) * kHeight * 4u);
+            std::memcpy(rgba.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+
+            uint32_t coveredPx = 0u;
+            double lumSum = 0.0;
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                const float r = rgba[px * 4u + 0u];
+                const float g = rgba[px * 4u + 1u];
+                const float b = rgba[px * 4u + 2u];
+                const float a = rgba[px * 4u + 3u];
+                require(std::isfinite(r) && std::isfinite(g) && std::isfinite(b) && std::isfinite(a),
+                        "Nonfinite pixel from USD/.mgrm v2 groom render");
+                if (a > 0.1f) {
+                    ++coveredPx;
+                    lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                }
+            }
+            const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+            require(groomSub != nullptr && groomSub->snapshot().valid(), "GroomSubsystem snapshot invalid");
+            require(groomSub->snapshot().segmentCount == imported.asset.segmentCount,
+                    "GroomSubsystem segmentCount mismatch with cooked .mgrm v2 asset");
+            require(coveredPx > 500u && (lumSum / double(coveredPx)) > 0.05,
+                    "USD/.mgrm v2 groom render produced insufficient coverage/radiance (coveredPx=" +
+                        std::to_string(coveredPx) + ")");
+
+            return RHITestResult::pass("USD BasisCurves -> .mgrm v2 -> GroomSubsystem live GPU render passed");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomUsdMgrmV2PipelineTest);
 } // namespace
 } // namespace metallic::tests

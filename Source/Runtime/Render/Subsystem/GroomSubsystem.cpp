@@ -198,7 +198,8 @@ uint32_t peekSingleAssetSegmentCount(const std::filesystem::path& rawPath)
             uint32_t header[4]{};
             bin.read(reinterpret_cast<char*>(header), sizeof(header));
             if (bin.good() && header[0] == scene::kStrandBinaryMagic &&
-                header[1] == scene::kStrandBinaryVersion && header[3] > header[2]) {
+                (header[1] == scene::kStrandBinaryVersion || header[1] == scene::kStrandBinaryVersionV2) &&
+                header[3] > header[2]) {
                 return std::min(header[3] - header[2], scene::kMaxStrandSegments);
             }
         }
