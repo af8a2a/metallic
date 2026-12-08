@@ -687,6 +687,14 @@ public:
                 reflection.addTextureOutput(receiver.name, receiver.description).storageWrite().format = receiver.format;
             }
         }
+        if (visibilityDeferred_ && boolProperty(properties(), "exportSubsurfaceBuffers", false)) {
+            auto& sssDiffuse = reflection.addTextureOutput("subsurfaceDiffuse", "Split skin diffuse HDR radiance (RGB) and SSSS radius (A)")
+                .storageWrite();
+            sssDiffuse.format = Format::RGBA16Sfloat;
+            sssDiffuse.colorEncoding = DisplayColorEncoding::SceneLinear;
+            reflection.addTextureOutput("subsurfaceNormalDepth", "World shading normal (XYZ) and linear view depth (W) for SSSS")
+                .storageWrite().format = Format::RGBA16Sfloat;
+        }
         if (exportGuides) {
             reflection.addTextureOutput("albedo", "DLSS-RR diffuse albedo guide")
                 .storageReadWrite()
@@ -759,6 +767,9 @@ public:
                 auto guides = runtimeBoolSetting("exportUpscalerGuides", "Export DLSS-SR Guides", false, true);
                 guides.rebuildGraph = true;
                 settings.push_back(guides);
+                auto sssBuffers = runtimeBoolSetting("exportSubsurfaceBuffers", "Export Split Skin Subsurface Buffers", false, true);
+                sssBuffers.rebuildGraph = true;
+                settings.push_back(sssBuffers);
                 auto binning = runtimeBoolSetting("materialBinning", "Wave32 Material Tile Classification", true, true);
                 binning.rebuildGraph = true;
                 settings.push_back(binning);
@@ -962,6 +973,7 @@ public:
                 compiledTerrainVirtualTextureCompression_ != usesTerrainVirtualTextureCompression() ||
                 compiledExportUpscalerGuides_ != boolProperty(properties(), "exportUpscalerGuides", false) ||
                 compiledExportLumenReceivers_ != boolProperty(properties(), "exportLumenReceivers", false) ||
+                compiledExportSubsurfaceBuffers_ != boolProperty(properties(), "exportSubsurfaceBuffers", false) ||
                 compiledRetainEnvironmentDiffuse_ != boolProperty(properties(), "retainEnvironmentDiffuse", false) ||
                 compiledExportLumenPreviousPosition_ != boolProperty(properties(), "exportLumenPreviousPosition", false) ||
                 compiledExportLumenDiffuseAlbedo_ != boolProperty(properties(), "exportLumenDiffuseAlbedo", false) ||
@@ -1146,6 +1158,11 @@ public:
         }
 
         const bool exportLumenReceivers = visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false);
+        const bool exportSubsurfaceBuffers = visibilityDeferred_ && boolProperty(properties(), "exportSubsurfaceBuffers", false);
+        if (exportLumenReceivers && exportSubsurfaceBuffers) {
+            log = "exportSubsurfaceBuffers cannot be combined with exportLumenReceivers (shared storage slots)";
+            return makeError(Error::InvalidArgument);
+        }
         const bool retainEnvironmentDiffuse = visibilityDeferred_ && boolProperty(properties(), "retainEnvironmentDiffuse", false);
         const bool exportLumenPreviousPosition = visibilityDeferred_ && boolProperty(properties(), "exportLumenPreviousPosition", false);
         const bool exportLumenSpecular = visibilityDeferred_ && boolProperty(properties(), "exportLumenSpecular", false);
@@ -1188,6 +1205,7 @@ public:
             "|terrainVirtualTextureCompression=" + (usesTerrainVirtualTextureCompression() ? "1" : "0") +
             "|upscalerGuides=" + (boolProperty(properties(), "exportUpscalerGuides", false) ? "1" : "0") +
             (exportLumenReceivers ? "|lumenReceivers=1" : "") +
+            (exportSubsurfaceBuffers ? "|subsurfaceBuffers=1" : "") +
             (retainEnvironmentDiffuse ? "|retainEnvironmentDiffuse=1" : "") +
             (exportLumenPreviousPosition ? "|lumenPreviousPosition=1" : "") +
             (exportLumenSpecular ? "|lumenSpecular=1" : "") +
@@ -1364,6 +1382,10 @@ public:
                 for (const auto& receiver : lumenReceiverOutputs(properties())) {
                     baseBindings.push_back({.binding = receiver.member, .kind = ComputeResourceBindingKind::StorageImage});
                 }
+            }
+            if (exportSubsurfaceBuffers) {
+                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisyDiffuse), .kind = ComputeResourceBindingKind::StorageImage});
+                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalCurrent), .kind = ComputeResourceBindingKind::StorageImage});
             }
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibility), .kind = ComputeResourceBindingKind::SampledImage});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibilityDepth), .kind = ComputeResourceBindingKind::SampledImage});
@@ -1781,6 +1803,7 @@ public:
                     defines.push_back({name.c_str(), value.c_str()});
                 }
                 if (exportLumenReceivers) { defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"}); }
+                if (exportSubsurfaceBuffers) { defines.push_back({"METALLIC_DEFERRED_SUBSURFACE_BUFFERS", "1"}); }
                 if (retainEnvironmentDiffuse) { defines.push_back({"METALLIC_DEFERRED_RETAIN_ENVIRONMENT_DIFFUSE", "1"}); }
                 if (exportLumenPreviousPosition) { defines.push_back({"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"}); }
                 if (exportLumenSpecular) { defines.push_back({"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"}); }
@@ -1932,7 +1955,7 @@ public:
             for (auto& job : pendingJobs) {
                 if (!job.diagnostics.empty()) { log += job.diagnostics + '\n'; }
                 if (!job.result) {
-                    if (splitPrimaryGuides || wavefrontPathTrace || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers) {
+                    if (splitPrimaryGuides || wavefrontPathTrace || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers || exportSubsurfaceBuffers) {
                         clearPrograms();
                         compiledShaderKey_.clear();
                         return job.result;
@@ -2072,6 +2095,7 @@ public:
         compiledProgramBinning_ = boolProperty(properties(), "programBinning", true);
         compiledExportUpscalerGuides_ = visibilityDeferred_ && boolProperty(properties(), "exportUpscalerGuides", false);
         compiledExportLumenReceivers_ = exportLumenReceivers;
+        compiledExportSubsurfaceBuffers_ = exportSubsurfaceBuffers;
         compiledRetainEnvironmentDiffuse_ = retainEnvironmentDiffuse;
         compiledExportLumenPreviousPosition_ = exportLumenPreviousPosition;
         compiledExportLumenSpecular_ = exportLumenSpecular;
@@ -2833,6 +2857,15 @@ public:
                 for (const auto& receiver : lumenReceiverOutputs(properties())) {
                     bindings.push_back({.binding = receiver.member, .textureView = context.outputTexture(receiver.name).view()});
                 }
+            }
+            if (compiledExportSubsurfaceBuffers_) {
+                const auto sssDiff = context.outputTexture("subsurfaceDiffuse");
+                const auto sssNorm = context.outputTexture("subsurfaceNormalDepth");
+                if (!sssDiff.valid() || !sssNorm.valid() || sssDiff.view() == nullptr || sssNorm.view() == nullptr) {
+                    return makeError(Error::InvalidArgument);
+                }
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisyDiffuse), .textureView = sssDiff.view()});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalCurrent), .textureView = sssNorm.view()});
             }
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibility), .textureViews = {&visibilityView, 1}});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibilityDepth), .textureViews = {&visibilityDepthView, 1}});
@@ -3935,6 +3968,10 @@ private:
                 for (const auto& receiver : lumenReceiverOutputs(properties())) {
                     resources.uses.push_back({receiver.name, Access::TextureStorageWrite});
                 }
+            }
+            if (compiledExportSubsurfaceBuffers_) {
+                resources.uses.push_back({"subsurfaceDiffuse", Access::TextureStorageWrite});
+                resources.uses.push_back({"subsurfaceNormalDepth", Access::TextureStorageWrite});
             }
         }
         if (exportDenoiserGuides(context.properties())) {
@@ -5306,6 +5343,7 @@ private:
             request.defines.emplace_back("METALLIC_DEFERRED_STOCHASTIC_FILTERING", "1");
         }
         if (compiledExportLumenReceivers_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"); }
+        if (compiledExportSubsurfaceBuffers_) { request.defines.emplace_back("METALLIC_DEFERRED_SUBSURFACE_BUFFERS", "1"); }
         if (compiledExportLumenPreviousPosition_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"); }
         if (compiledExportLumenSpecular_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_SPECULAR", "1"); }
         if (compiledExportLumenDiffuseAlbedo_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"); }
@@ -5368,6 +5406,7 @@ private:
     bool compiledTerrainVirtualTextureCompression_ = false;
     bool compiledExportUpscalerGuides_ = false;
     bool compiledExportLumenReceivers_ = false;
+    bool compiledExportSubsurfaceBuffers_ = false;
     bool compiledRetainEnvironmentDiffuse_ = false;
     bool compiledExportLumenPreviousPosition_ = false;
     bool compiledExportLumenSpecular_ = false;

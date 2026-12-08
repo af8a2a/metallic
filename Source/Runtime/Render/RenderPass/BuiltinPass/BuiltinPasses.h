@@ -41,6 +41,7 @@ std::unique_ptr<RenderGraphPass> createGroomInterpolateStrandsPass();
 std::unique_ptr<RenderGraphPass> createStrandVisibilityPass();
 std::unique_ptr<RenderGraphPass> createStrandLightingPass();
 std::unique_ptr<RenderGraphPass> createStrandTemporalResolvePass();
+std::unique_ptr<RenderGraphPass> createScreenSpaceSubsurfacePass();
 std::unique_ptr<RenderGraphPass> createVisibilityBufferMaterialPass();
 std::unique_ptr<RenderGraphPass> createAutoExposurePass();
 std::unique_ptr<RenderGraphPass> createSunLensFlarePass();

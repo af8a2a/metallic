@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ScreenSpaceSubsurfaceParameters.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
@@ -2515,6 +2516,318 @@ private:
     int lastResetSerial_ = 0;
     uint32_t lastCameraCutSerial_ = 0;
 };
+
+class ScreenSpaceSubsurfacePass final : public ComputePass
+{
+public:
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection r;
+        auto& opaqueColor = r.addTextureInput(
+                                 "opaqueColor", "Deferred specular + non-SSS HDR scene color (RGBA32F)")
+                                .sampledRead();
+        opaqueColor.format = Format::RGBA32Sfloat;
+        auto& sssDiff = r.addTextureInput(
+                             "subsurfaceDiffuse", "Split skin diffuse HDR radiance (RGB) and SSSS radius (A)")
+                            .sampledRead();
+        sssDiff.format = Format::RGBA16Sfloat;
+        auto& sssND = r.addTextureInput(
+                           "subsurfaceNormalDepth", "World shading normal (XYZ) and linear view depth (W)")
+                          .sampledRead();
+        sssND.format = Format::RGBA16Sfloat;
+
+        r.addBufferInput("strandFrame", "Optional StrandFrame buffer for DOM shadow & camera projection")
+            .storageRead()
+            .setOptional();
+        r.addBufferInput("domDepth", "Optional StrandVisibilityPass hair DOM front-depth buffer")
+            .storageRead()
+            .setOptional();
+        r.addBufferInput("domOpacity", "Optional StrandVisibilityPass hair DOM 4-stratum opacity buffer")
+            .storageRead()
+            .setOptional();
+        r.addTextureInput("opaqueDomDepth", "Optional StrandVisibilityPass 2x2 hardware opaque head depth atlas for backlit thickness")
+            .sampledRead()
+            .setOptional()
+            .matchOutputExtent = false;
+
+        auto& outColor = r.addTextureOutput("color", "HDR opaque scene with Separable Burley SSS, hair-shadow bleed, and backlit translucency")
+                             .storageWrite()
+                             .transient(RenderGraphInitialization::FullOverwrite);
+        outColor.format = Format::RGBA32Sfloat;
+        outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+        return r;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        return {
+            runtimeFloatSetting("sssStrength", "Burley SSS Strength", 0.88f, 0.0f, 1.0f),
+            runtimeFloatSetting("worldRadius", "World Scatter Radius (scene units)", 0.017f, 0.002f, 0.08f),
+            runtimeFloatSetting("maxKernelPixels", "Max Screen Blur Radius (px)", 22.0f, 4.0f, 48.0f),
+            runtimeFloatSetting("depthFalloff", "Bilateral Depth Edge-Stop", 4.5f, 0.5f, 20.0f),
+            runtimeFloatSetting("normalFalloff", "Bilateral Normal Edge-Stop", 3.0f, 0.5f, 12.0f),
+            runtimeFloatSetting("hairOnOpaqueShadow", "Pre-SSS Hair-on-Skin DOM Shadow", 0.80f, 0.0f, 1.0f),
+            runtimeFloatSetting("shadowDensity", "Hair DOM Shadow Density", 2.2f, 0.1f, 8.0f),
+            runtimeFloatSetting("shadowFloor", "Hair Shadow Ambient Floor", 0.20f, 0.0f, 0.8f),
+            runtimeFloatSetting("specularShadowScale", "Hair Shadow Specular Attenuation", 0.55f, 0.0f, 1.0f),
+            runtimeFloatSetting("backlitStrength", "Backlit Ear/Nose Translucency", 0.85f, 0.0f, 3.0f),
+            runtimeFloatSetting("backlitThicknessScale", "Backlit Tissue Thickness Scale", 0.085f, 0.02f, 0.25f),
+            runtimeFloatSetting("backlitPower", "Backlit Forward Scatter Power", 2.5f, 0.5f, 8.0f),
+        };
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device) {
+            log = "ScreenSpaceSubsurfacePass requires an RHI device";
+            return makeError(Error::InvalidArgument);
+        }
+        device_ = context.device;
+        if (auto r = history_.initialize(*device_); !r) {
+            return r;
+        }
+        const auto abi = parameterAbi<ScreenSpaceSubsurfaceParams>(kScreenSpaceSubsurfaceABI);
+        if (auto r = ShaderRegistry::instance().getComputeKernel(
+                *device_,
+                {.moduleName = "Features/Subsurface/ScreenSpaceSubsurface",
+                 .entryPointName = "sssPrepareMain",
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = abi, .debugName = "ScreenSpaceSubsurface.Prepare"},
+                prepareKernel_,
+                log);
+            !r) {
+            return r;
+        }
+        if (auto r = ShaderRegistry::instance().getComputeKernel(
+                *device_,
+                {.moduleName = "Features/Subsurface/ScreenSpaceSubsurface",
+                 .entryPointName = "sssBurleyHMain",
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = abi, .debugName = "ScreenSpaceSubsurface.BurleyH"},
+                burleyHKernel_,
+                log);
+            !r) {
+            return r;
+        }
+        return ShaderRegistry::instance().getComputeKernel(
+            *device_,
+            {.moduleName = "Features/Subsurface/ScreenSpaceSubsurface",
+             .entryPointName = "sssBurleyVCompositeMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = abi, .debugName = "ScreenSpaceSubsurface.BurleyVComposite"},
+            burleyVCompositeKernel_,
+            log);
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto opaqueColor = context.inputTexture("opaqueColor");
+        auto sssDiff = context.inputTexture("subsurfaceDiffuse");
+        auto sssND = context.inputTexture("subsurfaceNormalDepth");
+        auto outColor = context.outputTexture("color");
+        if (!opaqueColor.valid() || !sssDiff.valid() || !sssND.valid() || !outColor.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(registry.error());
+        }
+        auto& commands = context.commandBuffer();
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+
+        const uint32_t width = context.width();
+        const uint32_t height = context.height();
+
+        const TextureDesc diffDesc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = Format::RGBA16Sfloat,
+            .width = width,
+            .height = height,
+            .depth = 1,
+            .mipCount = 1,
+            .layerCount = 1,
+            .memoryLocation = MemoryLocation::Device,
+        };
+        TextureDesc specDesc = diffDesc;
+        specDesc.format = Format::RGBA32Sfloat;
+
+        constexpr const char* kDiffAName = "sssTempDiffA";
+        constexpr const char* kDiffBName = "sssTempDiffB";
+        constexpr const char* kSpecName = "sssTempSpec";
+        history_.beginFrame(context.frameIndex());
+        if (auto r = history_.ensureTexture(kDiffAName, diffDesc, TextureViewDesc{.format = diffDesc.format}); !r) { return r; }
+        if (auto r = history_.ensureTexture(kDiffBName, diffDesc, TextureViewDesc{.format = diffDesc.format}); !r) { return r; }
+        if (auto r = history_.ensureTexture(kSpecName, specDesc, TextureViewDesc{.format = specDesc.format}); !r) { return r; }
+
+        const auto diffA = history_.texture(kDiffAName, HistorySlot::Current);
+        const auto diffB = history_.texture(kDiffBName, HistorySlot::Current);
+        const auto specTmp = history_.texture(kSpecName, HistorySlot::Current);
+
+        auto strandFrame = context.inputBuffer("strandFrame");
+        auto domDepth = context.inputBuffer("domDepth");
+        auto domOpacity = context.inputBuffer("domOpacity");
+        auto opaqueDomDepth = context.inputTexture("opaqueDomDepth");
+
+        const bool hasHairDom = strandFrame.valid() && domDepth.valid() && domOpacity.valid();
+        const bool hasOpaqueDom = strandFrame.valid() && opaqueDomDepth.valid();
+
+        // Compute vertical focal length in pixels from active camera projection (fallback to 38 deg vertical FOV)
+        float projScale = 0.5f * float(height) / std::tan(38.0f * 0.5f * std::numbers::pi_v<float> / 180.0f);
+        if (const auto* view = context.viewConstants()) {
+            const float upLen = std::sqrt(
+                view->currentBasis.upHalfFov[0] * view->currentBasis.upHalfFov[0] +
+                view->currentBasis.upHalfFov[1] * view->currentBasis.upHalfFov[1] +
+                view->currentBasis.upHalfFov[2] * view->currentBasis.upHalfFov[2]);
+            if (upLen > 1e-4f && std::isfinite(upLen)) {
+                projScale = 0.5f * float(height) / upLen;
+            }
+        }
+
+        const auto& props = context.properties();
+        ScreenSpaceSubsurfaceParams base{};
+        base.opaqueColor = writer.sampledImageHandle(opaqueColor.view());
+        base.subsurfaceDiffuse = writer.sampledImageHandle(sssDiff.view());
+        base.subsurfaceNormalDepth = writer.sampledImageHandle(sssND.view());
+        base.width = width;
+        base.height = height;
+        base.hasHairDom = hasHairDom ? 1u : 0u;
+        base.hasOpaqueDom = hasOpaqueDom ? 1u : 0u;
+
+        if (strandFrame.valid()) {
+            base.strandFrame = writer.bufferSpan<StrandFrame>(strandFrame.buffer());
+        }
+        if (hasHairDom) {
+            base.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
+            base.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+        }
+        base.opaqueDomDepth = hasOpaqueDom ? writer.sampledImageHandle(opaqueDomDepth.view()) : base.opaqueColor;
+
+        base.worldRadiusAndProj[0] = props.value("worldRadius", 0.017f);
+        base.worldRadiusAndProj[1] = projScale;
+        base.worldRadiusAndProj[2] = props.value("maxKernelPixels", 22.0f);
+        base.worldRadiusAndProj[3] = props.value("depthFalloff", 4.5f);
+
+        base.meanFreePathAndStrength[0] = 1.00f;
+        base.meanFreePathAndStrength[1] = 0.37f;
+        base.meanFreePathAndStrength[2] = 0.18f;
+        base.meanFreePathAndStrength[3] = props.value("sssStrength", 0.88f);
+
+        base.hairShadowParams[0] = props.value("hairOnOpaqueShadow", 0.80f);
+        base.hairShadowParams[1] = props.value("shadowDensity", 2.2f);
+        base.hairShadowParams[2] = props.value("shadowFloor", 0.20f);
+        base.hairShadowParams[3] = props.value("specularShadowScale", 0.55f);
+
+        base.backlitParams[0] = props.value("backlitStrength", 0.85f);
+        base.backlitParams[1] = props.value("backlitThicknessScale", 0.085f);
+        base.backlitParams[2] = props.value("backlitPower", 2.5f);
+        base.backlitParams[3] = props.value("normalFalloff", 3.0f);
+
+        const auto tintWorking = color::fromLinearRec709({1.0f, 0.24f, 0.08f});
+        base.backlitTint[0] = tintWorking[0];
+        base.backlitTint[1] = tintWorking[1];
+        base.backlitTint[2] = tintWorking[2];
+        base.backlitTint[3] = 0.0f;
+
+        ScreenSpaceSubsurfaceParams pPrep = base;
+        pPrep.tempDiffuseIn = base.subsurfaceDiffuse;
+        pPrep.tempSpecularIn = base.opaqueColor;
+        pPrep.outDiffuse = writer.storageImageHandle(diffA.view);
+        pPrep.outSpecularOrFinal = writer.storageImageHandle(specTmp.view);
+
+        ScreenSpaceSubsurfaceParams pBlurH = base;
+        pBlurH.tempDiffuseIn = writer.sampledImageHandle(diffA.view);
+        pBlurH.tempSpecularIn = writer.sampledImageHandle(specTmp.view);
+        pBlurH.outDiffuse = writer.storageImageHandle(diffB.view);
+        pBlurH.outSpecularOrFinal = writer.storageImageHandle(outColor.view());
+
+        ScreenSpaceSubsurfaceParams pBlurV = base;
+        pBlurV.tempDiffuseIn = writer.sampledImageHandle(diffB.view);
+        pBlurV.tempSpecularIn = writer.sampledImageHandle(specTmp.view);
+        pBlurV.outDiffuse = writer.storageImageHandle(diffA.view);
+        pBlurV.outSpecularOrFinal = writer.storageImageHandle(outColor.view());
+
+        const auto encPrep = writer.encode(pPrep, kScreenSpaceSubsurfaceABI);
+        const auto encBlurH = writer.encode(pBlurH, kScreenSpaceSubsurfaceABI);
+        const auto encBlurV = writer.encode(pBlurV, kScreenSpaceSubsurfaceABI);
+        if (!encPrep || !encBlurH || !encBlurV) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        const std::vector<RenderGraphTextureImport> imports{
+            {kDiffAName, diffA.texture, diffA.view, diffA.state, ResourceState::ShaderRead},
+            {kDiffBName, diffB.texture, diffB.view, diffB.state, ResourceState::ShaderRead},
+            {kSpecName, specTmp.texture, specTmp.view, specTmp.state, ResourceState::ShaderRead},
+        };
+
+        using Access = RenderGraphResourceAccess;
+        std::vector<RenderGraphStageUse> prepUses{
+            {"opaqueColor", Access::TextureSampleRead},
+            {"subsurfaceDiffuse", Access::TextureSampleRead},
+            {"subsurfaceNormalDepth", Access::TextureSampleRead},
+            {kDiffAName, Access::TextureStorageWrite},
+            {kSpecName, Access::TextureStorageWrite},
+        };
+        if (strandFrame.valid()) { prepUses.push_back({"strandFrame", Access::BufferStorageRead}); }
+        if (hasHairDom) {
+            prepUses.push_back({"domDepth", Access::BufferStorageRead});
+            prepUses.push_back({"domOpacity", Access::BufferStorageRead});
+        }
+        if (hasOpaqueDom) {
+            prepUses.push_back({"opaqueDomDepth", Access::TextureSampleRead});
+        }
+
+        const std::vector<RenderGraphStageUse> blurHUses{
+            {kDiffAName, Access::TextureSampleRead},
+            {"subsurfaceNormalDepth", Access::TextureSampleRead},
+            {kDiffBName, Access::TextureStorageWrite},
+        };
+        const std::vector<RenderGraphStageUse> blurVUses{
+            {kDiffBName, Access::TextureSampleRead},
+            {kSpecName, Access::TextureSampleRead},
+            {"subsurfaceNormalDepth", Access::TextureSampleRead},
+            {"color", Access::TextureStorageWrite},
+        };
+
+        const uint32_t gx = (width + 7u) / 8u;
+        const uint32_t gy = (height + 7u) / 8u;
+        const RenderGraphStage stages[] = {
+            {"SSSPrepareHairAndBacklit",
+             prepUses,
+             [&](CommandBuffer& cmd) {
+                 auto scope = context.profileScope(cmd, "SSSPrepareHairAndBacklit");
+                 return prepareKernel_.dispatch(cmd, *encPrep, gx, gy, 1u);
+             }},
+            {"SSSBurleyH",
+             blurHUses,
+             [&](CommandBuffer& cmd) {
+                 auto scope = context.profileScope(cmd, "SSSBurleyH");
+                 return burleyHKernel_.dispatch(cmd, *encBlurH, gx, gy, 1u);
+             }},
+            {"SSSBurleyVComposite",
+             blurVUses,
+             [&](CommandBuffer& cmd) {
+                 auto scope = context.profileScope(cmd, "SSSBurleyVComposite");
+                 return burleyVCompositeKernel_.dispatch(cmd, *encBlurV, gx, gy, 1u);
+             }},
+        };
+
+        if (auto r = context.executeStages(stages, {}, imports); !r) {
+            return r;
+        }
+        if (auto r = history_.publishTextureState(commands, kDiffAName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
+        if (auto r = history_.publishTextureState(commands, kDiffBName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
+        if (auto r = history_.publishTextureState(commands, kSpecName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
+        return {};
+    }
+
+private:
+    Device* device_ = nullptr;
+    ComputeKernel prepareKernel_;
+    ComputeKernel burleyHKernel_;
+    ComputeKernel burleyVCompositeKernel_;
+    HistoryResourceManager history_;
+};
 } // namespace
 std::unique_ptr<RenderGraphPass> createStrandVisibilityPass()
 {
@@ -2527,5 +2840,9 @@ std::unique_ptr<RenderGraphPass> createStrandLightingPass()
 std::unique_ptr<RenderGraphPass> createStrandTemporalResolvePass()
 {
     return std::make_unique<StrandTemporalResolvePass>();
+}
+std::unique_ptr<RenderGraphPass> createScreenSpaceSubsurfacePass()
+{
+    return std::make_unique<ScreenSpaceSubsurfacePass>();
 }
 } // namespace metallic::render::builtin_pass

@@ -39,7 +39,31 @@
         "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
         "bsdf": "openpbr",
         "outputLinear": true,
-        "exportUpscalerGuides": true
+        "exportUpscalerGuides": true,
+        "exportSubsurfaceBuffers": true
+      }
+    },
+    {
+      "id": 13,
+      "name": "SkinSSS",
+      "type": "ScreenSpaceSubsurfacePass",
+      "position": {
+        "x": 540,
+        "y": 0
+      },
+      "properties": {
+        "sssStrength": 0.88,
+        "worldRadius": 0.017,
+        "maxKernelPixels": 22.0,
+        "depthFalloff": 4.5,
+        "normalFalloff": 3.0,
+        "hairOnOpaqueShadow": 0.80,
+        "shadowDensity": 2.2,
+        "shadowFloor": 0.20,
+        "specularShadowScale": 0.55,
+        "backlitStrength": 0.95,
+        "backlitThicknessScale": 0.085,
+        "backlitPower": 2.5
       }
     },
     {
@@ -160,7 +184,7 @@
         "multiScatter": 0.65,
         "shadowDensity": 2.2,
         "opaqueHeadShadow": 0.85,
-        "hairOnOpaqueShadow": 0.80,
+        "hairOnOpaqueShadow": 0.0,
         "scalpContactAO": 0.55,
         "opaqueShadowBias": 0.016,
         "rootAO": 0.62,
@@ -286,8 +310,43 @@
     },
     {
       "id": 6,
-      "src": "Deferred.color",
+      "src": "SkinSSS.color",
       "dst": "Fiber.opaqueColor"
+    },
+    {
+      "id": 32,
+      "src": "Deferred.color",
+      "dst": "SkinSSS.opaqueColor"
+    },
+    {
+      "id": 33,
+      "src": "Deferred.subsurfaceDiffuse",
+      "dst": "SkinSSS.subsurfaceDiffuse"
+    },
+    {
+      "id": 34,
+      "src": "Deferred.subsurfaceNormalDepth",
+      "dst": "SkinSSS.subsurfaceNormalDepth"
+    },
+    {
+      "id": 35,
+      "src": "Strands.frame",
+      "dst": "SkinSSS.strandFrame"
+    },
+    {
+      "id": 36,
+      "src": "Strands.domDepth",
+      "dst": "SkinSSS.domDepth"
+    },
+    {
+      "id": 37,
+      "src": "Strands.domOpacity",
+      "dst": "SkinSSS.domOpacity"
+    },
+    {
+      "id": 38,
+      "src": "Strands.opaqueDomDepth",
+      "dst": "SkinSSS.opaqueDomDepth"
     },
     {
       "id": 22,

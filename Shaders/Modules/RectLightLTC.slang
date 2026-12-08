@@ -310,8 +310,8 @@ public float3 evaluateRectLightDiffuseIrradiance(GPURectLight light, float3 posi
     return light.radiance.rgb * irradiance * attenuation;
 }
 
-public float3 evaluateRectLightLTC(RectLightLTCReceiver receiver, GPURectLight light,
-    float3 center, float attenuation)
+public void evaluateRectLightLTCSplit(RectLightLTCReceiver receiver, GPURectLight light,
+    float3 center, float attenuation, out float3 outDiffuse, out float3 outSpecular)
 {
     float3 points[4];
     makeRectLightCorners(light, center, points);
@@ -345,7 +345,18 @@ public float3 evaluateRectLightLTC(RectLightLTCReceiver receiver, GPURectLight l
         coatSpec = evaluateLTC(receiver.basis, receiver.coatInverseTransform, points) * receiver.coatSpecularScale;
     }
 
-    return light.radiance.rgb * (coatSpec + receiver.baseUnderCoat * (spec + receiver.diffuseColor * diffRGB) + fuzz) * attenuation;
+    float3 lightCol = light.radiance.rgb * attenuation;
+    outDiffuse = lightCol * (receiver.baseUnderCoat * receiver.diffuseColor * diffRGB);
+    outSpecular = lightCol * (coatSpec + receiver.baseUnderCoat * spec + fuzz);
+}
+
+public float3 evaluateRectLightLTC(RectLightLTCReceiver receiver, GPURectLight light,
+    float3 center, float attenuation)
+{
+    float3 diffuse;
+    float3 specular;
+    evaluateRectLightLTCSplit(receiver, light, center, attenuation, diffuse, specular);
+    return diffuse + specular;
 }
 
 } // namespace Metallic.Lighting

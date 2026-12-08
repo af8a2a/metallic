@@ -26,6 +26,9 @@ void registerBuiltInRenderGraphPasses()
     registerRenderGraphPassType("StrandTemporalResolvePass",
         "Hair-aware Temporal AA and post-TAA/DLSS premultiplied flyaway fringe composite",
         []() { return builtin_pass::createStrandTemporalResolvePass(); });
+    registerRenderGraphPassType("ScreenSpaceSubsurfacePass",
+        "Separable Christensen-Burley screen-space skin SSS with pre-SSS hair DOM shadow and opaqueDomDepth backlit translucency",
+        []() { return builtin_pass::createScreenSpaceSubsurfacePass(); });
 
     registerRenderGraphPassType(
         "LightGridDebugPass",

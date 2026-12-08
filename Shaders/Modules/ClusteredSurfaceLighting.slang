@@ -109,8 +109,12 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
                         resolveUniform(rect.matrixLUT), resolveUniform(rect.amplitudeLUT), samplerState);
                     rectLTCPrepared = true;
                 }
+                float3 rectDiffuse;
+                float3 rectSpecular;
+                evaluateRectLightLTCSplit(rectReceiver, rectangle, center, attenuation, rectDiffuse, rectSpecular);
                 result.integrated = true;
-                result.integratedRadiance = evaluateRectLightLTC(rectReceiver, rectangle, center, attenuation);
+                result.integratedDiffuse = rectDiffuse;
+                result.integratedRadiance = rectDiffuse + rectSpecular;
                 return result;
             }
             let punctual = resolveBuffer<StructuredBuffer<GPUPunctualLight>>(

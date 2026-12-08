@@ -43,6 +43,7 @@ public struct SurfaceLightSample
     // Analytic area samples already include the material response and cosine.
     public bool integrated;
     public float3 integratedRadiance;
+    public float3 integratedDiffuse;
 };
 
 // Providers select/sample lights and trace visibility. They cannot access the

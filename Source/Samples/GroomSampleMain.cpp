@@ -1014,7 +1014,7 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
 
     RenderGraphPreviewRenderer preview;
     preview.subsystemHost()->configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 15000}, log);
-    if (!preview.initialize(enableValidation, false, false, false, {}, false)) {
+    if (!preview.initialize(enableValidation, false, false, false, {}, true)) {
         spdlog::error("[PortraitCapture] Preview init failed: {}", preview.lastLog());
         return 1;
     }
@@ -1028,10 +1028,11 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
         std::array<double, 3> center;
         double fovDeg;
     };
-    const std::array<PortraitShot, 3> shots{{
+    const std::array<PortraitShot, 4> shots{{
         {"FrontPortrait", {0.0, 0.08, 1.55}, {0.0, 0.06, 0.0}, 36.0},
         {"ThreeQuarterPortrait", {-0.88, 0.14, 1.16}, {0.0, 0.07, 0.06}, 36.0},
         {"FaceCloseup", {0.16, 0.12, 0.94}, {0.0, 0.10, 0.28}, 32.0},
+        {"BacklitProfile", {-1.05, 0.10, 0.62}, {0.0, 0.08, 0.04}, 34.0},
     }};
 
     std::filesystem::create_directories(outDir);
@@ -1070,10 +1071,12 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
         g.markDirty();
 
         double lastDeferredMs = 0.0;
+        double lastSkinSssMs = 0.0;
         double lastVBufferMs = 0.0;
         double lastStrandsMs = 0.0;
         double lastFiberMs = 0.0;
         double lastTotalMs = 0.0;
+        nlohmann::json sssSections = nlohmann::json::object();
         for (uint32_t f = 0; f < kTaaFrames; ++f) {
             const bool readback = (f == kTaaFrames - 1u);
             if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
@@ -1087,6 +1090,10 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
                 for (const auto& n : st.nodes) {
                     if (n.name == "VBuffer") { lastVBufferMs = n.gpuMilliseconds; }
                     else if (n.name == "Deferred") { lastDeferredMs = n.gpuMilliseconds; }
+                    else if (n.name == "SkinSSS") {
+                        lastSkinSssMs = n.gpuMilliseconds;
+                        for (const auto& s : n.sections) { sssSections[s.name] = s.gpuMilliseconds; }
+                    }
                     else if (n.name == "Strands") { lastStrandsMs = n.gpuMilliseconds; }
                     else if (n.name == "Fiber") { lastFiberMs = n.gpuMilliseconds; }
                 }
@@ -1097,10 +1104,66 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
             {"shot", shot.name},
             {"vbufferMs", lastVBufferMs},
             {"deferredMs", lastDeferredMs},
+            {"skinSssMs", lastSkinSssMs},
+            {"skinSssSections", sssSections},
             {"strandsMs", lastStrandsMs},
             {"fiberMs", lastFiberMs},
             {"totalMs", lastTotalMs},
         });
+    }
+
+    // Also verify DLSS-DLAA + Post-Fringe + SkinSSS graph compatibility on RTX hardware
+    RenderSampleLoadResult dlssSample;
+    if (loadBuiltInRenderSample(kDlssGroomSampleId, dlssSample, log)) {
+        for (const size_t shotIdx : {size_t(0), size_t(2)}) {
+            const auto& shot = shots[shotIdx];
+            nlohmann::json cam{
+                {"eye", shot.eye},
+                {"center", shot.center},
+                {"up", {0.0, 1.0, 0.0}},
+                {"fovDegrees", shot.fovDeg},
+                {"projection", "perspective"},
+                {"znear", 0.05},
+                {"zfar", 100.0},
+            };
+            RenderGraph dg = dlssSample.graph;
+            if (auto* vb = dg.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+            if (auto* st = dg.findNode("Strands")) { st->properties["camera"] = cam; st->properties["rasterMode"] = "meshShader"; st->properties["temporalJitter"] = true; }
+            if (auto* sim = dg.findNode("SimGuides")) {
+                sim->properties["wind"] = nlohmann::json::array({0.45, 0.0, 0.15});
+                sim->properties["windTurbulence"] = 0.15;
+                sim->properties["resetSerial"] = int(10 + shotIdx);
+            }
+            dg.markDirty();
+            double dlssDeferredMs = 0.0, dlssSkinSssMs = 0.0, dlssSrMs = 0.0, dlssTotalMs = 0.0;
+            bool ok = true;
+            for (uint32_t f = 0; f < kTaaFrames; ++f) {
+                if (!preview.render(dg, kWidth, kHeight, "FinalBlit.color", f == kTaaFrames - 1u)) {
+                    spdlog::error("[PortraitCapture] DLSS-DLAA {} render failed: {}", shot.name, preview.lastLog());
+                    ok = false;
+                    break;
+                }
+                std::vector<RenderGraphExecutionStats> stats;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                    const auto& st = stats.back();
+                    dlssTotalMs = st.gpuMilliseconds;
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "Deferred") { dlssDeferredMs = n.gpuMilliseconds; }
+                        else if (n.name == "SkinSSS") { dlssSkinSssMs = n.gpuMilliseconds; }
+                        else if (n.name == "DLSSSR") { dlssSrMs = n.gpuMilliseconds; }
+                    }
+                }
+            }
+            if (!ok) { return 1; }
+            writeRgba8Ppm(outDir / (std::string(shot.name) + "_DLAA.ppm"), preview.pixels(), kWidth, kHeight);
+            report.push_back({
+                {"shot", std::string(shot.name) + "_DLAA"},
+                {"deferredMs", dlssDeferredMs},
+                {"skinSssMs", dlssSkinSssMs},
+                {"dlssSrMs", dlssSrMs},
+                {"totalMs", dlssTotalMs},
+            });
+        }
     }
     std::ofstream(outDir / "PortraitReport.json") << report.dump(2);
     spdlog::info("[PortraitCapture] Complete:\n{}", report.dump(2));

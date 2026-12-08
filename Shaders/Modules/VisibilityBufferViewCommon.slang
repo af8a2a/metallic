@@ -43,6 +43,10 @@ public void clearDeferredLumenReceivers(uint2 pixel)
 #if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
     resolveUniform(resources.positionPrevious)[pixel] = 0.0f;
 #endif
+#elif METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+    let resources = getSceneResourceParameters();
+    resolveUniform(resources.noisyDiffuse)[pixel] = 0.0f;
+    resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
 #endif
 }
 

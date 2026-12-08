@@ -33,6 +33,9 @@ using Metallic.Lighting;
 #ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
 #define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
 #endif
+#ifndef METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+#define METALLIC_DEFERRED_SUBSURFACE_BUFFERS 0
+#endif
 #if METALLIC_DEFERRED_LUMEN_RECEIVERS
 import LumenProbeMath;
 #endif
@@ -49,6 +52,7 @@ namespace Metallic.VisibilityLighting
 #endif
 
 public static const bool kExportLumenReceivers = METALLIC_DEFERRED_LUMEN_RECEIVERS != 0;
+public static const bool kExportSubsurfaceBuffers = METALLIC_DEFERRED_SUBSURFACE_BUFFERS != 0;
 
 public struct DeferredLumenReceiver
 {
@@ -60,6 +64,10 @@ public struct DeferredLumenReceiver
 #endif
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
     public float4 specularAndRoughness;
+#endif
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+    public float4 subsurfaceDiffuseAndRadius;
+    public float4 subsurfaceNormalAndDepth;
 #endif
 };
 
@@ -254,32 +262,74 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     sampling.wavelengths = OpenPBRBaseRGBWavelengthsNm;
     sampling.exteriorIor = OpenPBRVacuumIor;
 #if METALLIC_CUSTOM_MATERIALS
-    let shaded = shadeEvaluatedSurface(evaluated, viewDirection, TransportMode.Radiance, sampling, lights);
-    float3 radiance = shaded.radiance;
-#if !METALLIC_DEFERRED_FAST_PATH
-    if (summary.subsurfaceWeight > 0.0 && (push.debugFlags & kOpenPBRDebugDisableDirectLighting) == 0u) {
-        // RectLights already applied skin chromatic wrap inside evaluateRectLightLTC;
-        // disable RectLight sampling here so we only loop over punctual/celestial lights.
-        lights.useRectLights = false;
-        uint punctualCount = lights.count();
+    const bool splitSubsurface = kExportSubsurfaceBuffers && (summary.subsurfaceWeight > 0.0) &&
+        (summary.subsurfaceRadius > 0.05) && !summary.numericalEnvironment;
+    float3 sssDiffuseAccum = float3(0.0);
+    float3 radiance = float3(0.0);
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && !METALLIC_DEFERRED_FAST_PATH
+    if (splitSubsurface) {
+        let prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
+        float3 emission = max(prepared.surfaceEmission(evaluated.emission), float3(0));
+        radiance = emission;
+        uint lightCount = lights.count();
         [loop]
-        for (uint li = 0u; li < punctualCount; ++li) {
+        for (uint li = 0u; li < lightCount; ++li) {
             SurfaceLightSample light = lights.sample(li);
-            if (light.integrated || light.inverseSourcePdf <= 0.0) { continue; }
+            if (light.integrated) {
+                sssDiffuseAccum += max(light.integratedDiffuse, float3(0.0));
+                radiance += max(light.integratedRadiance - light.integratedDiffuse, float3(0.0));
+                continue;
+            }
+            if (light.inverseSourcePdf <= 0.0) { continue; }
+            float3 vis = lights.visibility(light);
+            float3 lightFactor = light.illuminance * vis * light.inverseSourcePdf;
+            float3 totalDirect = max(prepared.evalProjected(light.direction), float3(0.0)) * lightFactor;
             float NoL = dot(hit.normal, light.direction);
             float lambert = max(NoL, 0.0);
+            float3 lambertDiffuse = min(totalDirect, (lambert / kPi) * summary.diffuseColor *
+                (float3(1.0) - summary.dielectricReflectance) * lightFactor);
             float3 wrapRGB = evaluateSkinChromaticWrap(NoL, summary.subsurfaceRadius, summary.subsurfaceColor);
             float3 wrapDelta = (wrapRGB - float3(lambert)) * summary.subsurfaceWeight * (summary.diffuseColor / kPi);
             float backScatter = pow(saturate(dot(viewDirection, -light.direction + hit.normal * 0.45)), 3.0) * saturate(0.45 - NoL);
             float3 translucency = summary.subsurfaceColor * summary.diffuseColor *
                 (summary.subsurfaceWeight * saturate(summary.subsurfaceRadius) * backScatter * 0.30);
-            float3 vis = lights.visibility(light);
-            radiance = max(radiance + (wrapDelta + translucency) * light.illuminance * vis * light.inverseSourcePdf, float3(0.0));
+            sssDiffuseAccum += max(lambertDiffuse + (wrapDelta + translucency) * lightFactor, float3(0.0));
+            radiance += max(totalDirect - lambertDiffuse, float3(0.0));
         }
-    }
+    } else
 #endif
-    if (summary.numericalEnvironment) {
-        return radiance + sceneSurfaceEnvironment(shaded.prepared, push) * summary.occlusion;
+    {
+        let shaded = shadeEvaluatedSurface(evaluated, viewDirection, TransportMode.Radiance, sampling, lights);
+        radiance = shaded.radiance;
+#if !METALLIC_DEFERRED_FAST_PATH
+        if (summary.subsurfaceWeight > 0.0 && (push.debugFlags & kOpenPBRDebugDisableDirectLighting) == 0u) {
+            // RectLights already applied skin chromatic wrap inside evaluateRectLightLTC;
+            // disable RectLight sampling here so we only loop over punctual/celestial lights.
+            lights.useRectLights = false;
+            uint punctualCount = lights.count();
+            [loop]
+            for (uint li = 0u; li < punctualCount; ++li) {
+                SurfaceLightSample light = lights.sample(li);
+                if (light.integrated || light.inverseSourcePdf <= 0.0) { continue; }
+                float NoL = dot(hit.normal, light.direction);
+                float lambert = max(NoL, 0.0);
+                float3 wrapRGB = evaluateSkinChromaticWrap(NoL, summary.subsurfaceRadius, summary.subsurfaceColor);
+                float3 wrapDelta = (wrapRGB - float3(lambert)) * summary.subsurfaceWeight * (summary.diffuseColor / kPi);
+                float backScatter = pow(saturate(dot(viewDirection, -light.direction + hit.normal * 0.45)), 3.0) * saturate(0.45 - NoL);
+                float3 translucency = summary.subsurfaceColor * summary.diffuseColor *
+                    (summary.subsurfaceWeight * saturate(summary.subsurfaceRadius) * backScatter * 0.30);
+                float3 vis = lights.visibility(light);
+                radiance = max(radiance + (wrapDelta + translucency) * light.illuminance * vis * light.inverseSourcePdf, float3(0.0));
+            }
+        }
+#endif
+        if (summary.numericalEnvironment) {
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+            receiver.subsurfaceDiffuseAndRadius = float4(0.0);
+            receiver.subsurfaceNormalAndDepth = float4(hit.normal, cameraLinearDepth(hit.position, sceneView()));
+#endif
+            return radiance + sceneSurfaceEnvironment(shaded.prepared, push) * summary.occlusion;
+        }
     }
 #else
     let prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
@@ -369,7 +419,19 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             }
 #endif
         }
-        if (!hasEnvironment) { return radiance; }
+        if (!hasEnvironment) {
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+            receiver.subsurfaceNormalAndDepth = float4(hit.normal, cameraLinearDepth(hit.position, sceneView()));
+#if METALLIC_CUSTOM_MATERIALS
+            receiver.subsurfaceDiffuseAndRadius = splitSubsurface
+                ? float4(max(sssDiffuseAccum, float3(0.0)), summary.subsurfaceWeight * summary.subsurfaceRadius)
+                : float4(0.0);
+#else
+            receiver.subsurfaceDiffuseAndRadius = float4(0.0);
+#endif
+#endif
+            return radiance;
+        }
 
         float3 specular = 0.0;
 #if METALLIC_DEFERRED_FAST_PATH && METALLIC_DEFERRED_LUMEN_RECEIVERS && METALLIC_DEFERRED_LUMEN_SPECULAR && !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
@@ -399,13 +461,23 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             float fuzzRim = pow(1.0 - NoV, fuzzPower);
             float3 fuzzIBL = (environmentDiffuseIrradiance(normal, push) / kPi) *
                 summary.fuzzColor * (summary.fuzzWeight * fuzzRim * 0.42);
-            diffuse += fuzzIBL;
+            // Keep grazing peach-fuzz sheen in specular so SSSS never blurs silhouette sheen.
+            specular += fuzzIBL;
         }
 #endif
 
 #if MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
         // All opaque classes (Dielectric, Conductor, General Opaque) are compile-time guaranteed zero transmission.
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_CUSTOM_MATERIALS
+        if (splitSubsurface) {
+            sssDiffuseAccum += max(diffuse * summary.occlusion, float3(0.0));
+            radiance += specular * summary.occlusion;
+        } else {
+            radiance += (diffuse + specular) * summary.occlusion;
+        }
+#else
         radiance += (diffuse + specular) * summary.occlusion;
+#endif
 #else
         float3 transmitted = float3(0.0);
         if (!isOpaque && summary.transmissionWeight > 0.0) {
@@ -419,9 +491,28 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
                     float3(transmissionColor);
             }
         }
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_CUSTOM_MATERIALS
+        if (splitSubsurface) {
+            sssDiffuseAccum += max(diffuse * summary.occlusion, float3(0.0));
+            radiance += (specular + transmitted) * summary.occlusion;
+        } else {
+            radiance += (diffuse + specular + transmitted) * summary.occlusion;
+        }
+#else
         radiance += (diffuse + specular + transmitted) * summary.occlusion;
 #endif
+#endif
     }
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+    receiver.subsurfaceNormalAndDepth = float4(hit.normal, cameraLinearDepth(hit.position, sceneView()));
+#if METALLIC_CUSTOM_MATERIALS
+    receiver.subsurfaceDiffuseAndRadius = splitSubsurface
+        ? float4(max(sssDiffuseAccum, float3(0.0)), summary.subsurfaceWeight * summary.subsurfaceRadius)
+        : float4(0.0);
+#else
+    receiver.subsurfaceDiffuseAndRadius = float4(0.0);
+#endif
+#endif
     return radiance;
 }
 
