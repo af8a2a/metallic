@@ -606,6 +606,9 @@ public:
             runtimeBoolSetting("useSceneLights", "Track Dominant Scene Light for DOM", false, true),
             runtimeBoolSetting("castOpaqueShadows", "Rasterize Opaque Head Shadow Map", false, true),
             runtimeBoolSetting("enableHiZ", "Hi-Z Opaque Back-Face Culling", true, true),
+            runtimeBoolSetting("autoLod", "Screen-Coverage Distance LOD", false, true),
+            runtimeFloatSetting("lodBias", "Distance LOD Coverage Bias", 1.0f, 0.25f, 4.0f),
+            runtimeFloatSetting("lodMinDensity", "Distance LOD Min Density", 0.15f, 0.05f, 1.0f),
             runtimeEnumSetting("opaqueDepthMode", "Opaque Depth Format", "auto",
                                {{"Auto (D32=Reversed-Z, Color=Linear)", "auto"},
                                 {"Linear View-Space Z", "linear"},
@@ -881,6 +884,40 @@ public:
             f.lightUpHalfY[3] = halfSquare;
             store3(f.lightFwdHalfZ, lightFwd);
             f.lightFwdHalfZ[3] = halfZ;
+
+            // Screen-coverage-driven Distance LOD with area- & transmittance-conserving radius/DOM compensation.
+            const float userDensity = strandNumber(context.properties(), "density", 1, 0, 1);
+            const float boundRadius = std::max(length(boundsMax_ - boundsMin_) * 0.5f, 1e-4f);
+            const float3 camEye{f.camera.eyeNear[0], f.camera.eyeNear[1], f.camera.eyeNear[2]};
+            const float3 camFwd{f.camera.forwardFar[0], f.camera.forwardFar[1], f.camera.forwardFar[2]};
+            const float viewDist = std::max(dot(center - camEye, camFwd), std::max(f.camera.eyeNear[3], 1e-4f));
+            const float halfHeightAtDist = f.camera.rightTan[3] > 0.0f
+                ? (viewDist * f.camera.rightTan[3])
+                : std::max(-f.camera.rightTan[3], 1e-4f);
+            const float screenCoverage = boundRadius / std::max(halfHeightAtDist, 1e-5f);
+            float lodDensityFactor = 1.0f;
+            float lodRadiusScale = 1.0f;
+            float lodOpacityScale = 1.0f;
+            float lodDomScale = 1.0f;
+            if (context.properties().value("autoLod", false)) {
+                const float lodBias = strandNumber(context.properties(), "lodBias", 1.0f, 0.25f, 4.0f);
+                const float lodMinDensity = strandNumber(context.properties(), "lodMinDensity", 0.15f, 0.05f, 1.0f);
+                // boundRadius is 3D AABB half-diagonal (~1.5x vertical half-height); 0.90 starts LOD below ~60% screen height.
+                constexpr float kFullCoverage = 0.90f;
+                const float normCov = std::clamp((screenCoverage * lodBias) / kFullCoverage, 0.0f, 1.0f);
+                if (normCov < 1.0f) {
+                    lodDensityFactor = std::clamp(std::pow(normCov, 1.15f), lodMinDensity, 1.0f);
+                    lodRadiusScale = std::clamp(std::pow(1.0f / lodDensityFactor, 0.78f), 1.0f, 2.75f);
+                    const float areaProduct = std::max(lodDensityFactor * lodRadiusScale, 0.15f);
+                    lodOpacityScale = std::clamp(std::pow(1.0f / areaProduct, 0.5f), 1.0f, 1.35f);
+                    lodDomScale = std::clamp(1.0f / areaProduct, 1.0f, 3.0f);
+                }
+            }
+            f.density = userDensity * lodDensityFactor;
+            f.lodParams[0] = lodRadiusScale;
+            f.lodParams[1] = lodOpacityScale;
+            f.lodParams[2] = lodDomScale;
+            f.lodParams[3] = screenCoverage;
 
             if (records.desc().size != uint64_t(f.width) * f.height * f.capacity * sizeof(StrandVisibilityRecord) ||
                 segmentCapacity < segmentsHot_.size() ||

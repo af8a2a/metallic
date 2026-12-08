@@ -70,6 +70,7 @@ struct StrandFrame
     STRAND_FLOAT4(lightRightHalfX); // xyz: light-space right, w: half-extent X
     STRAND_FLOAT4(lightUpHalfY);    // xyz: light-space up, w: half-extent Y
     STRAND_FLOAT4(lightFwdHalfZ);   // xyz: light-space forward (-L), w: half-extent Z
+    STRAND_FLOAT4(lodParams);       // x: radiusScale (>=1), y: opacityScale, z: domScale, w: screenCoverage
 };
 struct StrandSceneLight
 {
@@ -160,11 +161,11 @@ struct StrandParameters
     STRAND_FLOAT4(opaqueShadowTint);    // rgb: hair->opaque shadow tint multiplier, w: ambient floor [0..0.9]
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e44000bull;
+inline constexpr uint64_t kStrandABI = 0x535452414e44000cull;
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
 static_assert(sizeof(StrandSegmentHot) == 64 && sizeof(StrandSegmentCold) == 48 && kStrandSegmentTotalStride == 112);
 static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRecord) == 16);
-static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 256);
+static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 272);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandParameters) == 480 && offsetof(StrandParameters, light) == 320);
 #endif

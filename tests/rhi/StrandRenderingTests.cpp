@@ -605,7 +605,7 @@ public:
         device_ = &device;
         if (!readback_) {
             auto created = device.createBuffer(BufferDesc{
-                .size = 80,
+                .size = 80 + sizeof(StrandFrame),
                 .usage = BufferUsageBits::TransferDestination,
                 .memoryLocation = MemoryLocation::HostReadback,
             });
@@ -616,6 +616,7 @@ public:
         sawTileMeta_ = false;
         sawSortArgs_ = false;
         sawIndirectArgs_ = false;
+        sawFrame_ = false;
         tileEntriesTotal = 0;
         activeSortTiles = 0;
         activeVisibilityTiles = 0;
@@ -623,6 +624,7 @@ public:
         activeLightingTiles = 0;
         shadowOnlyLightingTiles = 0;
         backgroundLightingTiles = 0;
+        frame = {};
     }
     void boundary(render::CommandBuffer& cmd, std::string_view checkpoint, uint32_t, std::string_view,
                   std::span<const render::DebugResourceBinding> resources, const debug::DebugValue&) override
@@ -660,6 +662,15 @@ public:
                     }
                 }
             }
+            if (!sawFrame_ && b.buffer && b.id == "Strands.frame") {
+                if (b.buffer->desc().size >= sizeof(StrandFrame)) {
+                    auto src = b.buffer->slice({0, sizeof(StrandFrame)});
+                    auto dst = readback_->slice({80, sizeof(StrandFrame)});
+                    if (src && dst && cmd.copyBuffer(*src, *dst)) {
+                        sawFrame_ = true;
+                    }
+                }
+            }
             if (!sawIndirectArgs_ && b.buffer && b.id == "Fiber.lightingIndirectArgs") {
                 if (b.buffer->desc().size >= 9ull * sizeof(uint32_t)) {
                     const MemoryBarrierDesc pre{
@@ -681,7 +692,7 @@ public:
         if (!readback_) { return; }
         void* mapped = readback_->map();
         if (!mapped) { return; }
-        readback_->invalidate({0, 80});
+        readback_->invalidate({0, 80 + sizeof(StrandFrame)});
         if (sawTileMeta_) {
             std::memcpy(&tileEntriesTotal, mapped, sizeof(uint32_t));
         }
@@ -699,6 +710,9 @@ public:
             shadowOnlyLightingTiles = args[3];
             backgroundLightingTiles = args[6];
         }
+        if (sawFrame_) {
+            std::memcpy(&frame, static_cast<const uint8_t*>(mapped) + 80, sizeof(StrandFrame));
+        }
         readback_->unmap();
     }
 
@@ -709,6 +723,7 @@ public:
     uint32_t activeLightingTiles = 0;
     uint32_t shadowOnlyLightingTiles = 0;
     uint32_t backgroundLightingTiles = 0;
+    StrandFrame frame{};
 
 private:
     uint32_t tileTotal_ = 0;
@@ -717,6 +732,7 @@ private:
     bool sawTileMeta_ = false;
     bool sawSortArgs_ = false;
     bool sawIndirectArgs_ = false;
+    bool sawFrame_ = false;
 };
 
 class GroomRealtimeBenchmarkTest final : public RHITest
@@ -962,5 +978,302 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomRealtimeBenchmarkTest);
+
+class GroomDistanceLodBenchmarkTest final : public RHITest
+{
+public:
+    GroomDistanceLodBenchmarkTest()
+    {
+        name = "groom_distance_lod_benchmark";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, false, false)), "Initialize Groom LOD benchmark preview");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1920;
+            constexpr uint32_t kHeight = 1080;
+            constexpr uint32_t kWarmup = 16;
+            constexpr uint32_t kSamples = 32;
+
+            auto setRuntime = [&](const char* node, const char* key, nlohmann::json value) {
+                require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(value)),
+                        std::string("Set runtime property ") + node + "." + key);
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            struct ViewPreset {
+                const char* id;
+                std::array<float, 3> eye;
+                std::array<float, 3> center;
+            };
+            constexpr ViewPreset kViews[]{
+                {"near_2_15m", {0.0f, 0.06f, 2.15f}, {0.0f, 0.02f, 0.0f}},
+                {"mid_4_80m", {0.0f, 0.08f, 4.80f}, {0.0f, 0.02f, 0.0f}},
+                {"far_10_50m", {0.0f, 0.12f, 10.50f}, {0.0f, 0.02f, 0.0f}},
+            };
+            auto makeCamera = [](const ViewPreset& vp) -> nlohmann::json {
+                return {
+                    {"eye", {vp.eye[0], vp.eye[1], vp.eye[2]}},
+                    {"center", {vp.center[0], vp.center[1], vp.center[2]}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 38.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 100.0f},
+                };
+            };
+
+            setRuntime("Strands", "enableHiZ", true);
+            setRuntime("Fiber", "bcsdfMode", "adaptive");
+
+            struct ModeCapture {
+                StrandFrame frame{};
+                uint32_t tileEntries = 0;
+                uint32_t visActive = 0;
+                uint32_t lightHair = 0;
+                uint32_t coveredPixels = 0;
+                uint32_t maxCandidates = 0;
+                double strandsGpuMedianMs = 0.0;
+                double fiberGpuMedianMs = 0.0;
+                double totalGpuMedianMs = 0.0;
+                nlohmann::json sections = nlohmann::json::object();
+                std::vector<uint32_t> pixels;
+                std::vector<uint8_t> mask;
+            };
+            std::array<std::array<ModeCapture, 2>, 3> captures{};
+
+            // Stage 1: Pure GPU timing loop (FinalBlit.color only, zero mid-loop recompiles/readbacks/PNGs)
+            // so GPU boost clocks stay steady and VBuffer streaming settles before captures.
+            for (size_t vIdx = 0; vIdx < 3; ++vIdx) {
+                const auto cam = makeCamera(kViews[vIdx]);
+                setRuntime("VBuffer", "camera", cam);
+                setRuntime("Strands", "camera", cam);
+                for (int lodIdx = 0; lodIdx < 2; ++lodIdx) {
+                    setRuntime("Strands", "autoLod", lodIdx == 1);
+                    std::vector<double> totalGpu, strandsGpu, fiberGpu;
+                    std::map<std::string, std::vector<double>> sectionGpu;
+                    for (uint32_t fIdx = 0; fIdx < kWarmup + kSamples; ++fIdx) {
+                        require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)),
+                                preview.lastLog());
+                        std::vector<RenderGraphExecutionStats> completed;
+                        require(bool(preview.collectCompletedGpuExecutionStats().transform(
+                                    [&](auto value) { completed = std::move(value); })) &&
+                                    !completed.empty(),
+                                "Missing GPU stats");
+                        const auto& stats = completed.back();
+                        require(stats.gpuTimingAvailable && !stats.profilingOverflow, "GPU timing unavailable");
+                        if (fIdx >= kWarmup) {
+                            totalGpu.push_back(stats.gpuMilliseconds);
+                            for (const auto& node : stats.nodes) {
+                                if (node.name == "Strands") { strandsGpu.push_back(node.gpuMilliseconds); }
+                                else if (node.name == "Fiber") { fiberGpu.push_back(node.gpuMilliseconds); }
+                                for (const auto& sec : node.sections) {
+                                    if (sec.gpuTimingAvailable && sec.name.starts_with("Strand")) {
+                                        sectionGpu[sec.name].push_back(sec.gpuMilliseconds);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    auto& cap = captures[vIdx][lodIdx];
+                    cap.strandsGpuMedianMs = medianOf(strandsGpu);
+                    cap.fiberGpuMedianMs = medianOf(fiberGpu);
+                    cap.totalGpuMedianMs = medianOf(totalGpu);
+                    for (const auto& [secName, values] : sectionGpu) {
+                        cap.sections[secName] = medianOf(values);
+                    }
+                }
+            }
+
+            // Stage 2: Exact counters + StrandFrame + 1080p visual capture (FinalBlit.color only, observer on once).
+            GroomCountersObserver observer(kWidth, kHeight);
+            preview.setDebugObserver(&observer);
+            for (size_t vIdx = 0; vIdx < 3; ++vIdx) {
+                const auto cam = makeCamera(kViews[vIdx]);
+                setRuntime("VBuffer", "camera", cam);
+                setRuntime("Strands", "camera", cam);
+                setRuntime("Strands", "autoLod", false);
+                for (uint32_t settle = 0; settle < 4; ++settle) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)),
+                            preview.lastLog());
+                }
+                for (int lodIdx = 0; lodIdx < 2; ++lodIdx) {
+                    setRuntime("Strands", "autoLod", lodIdx == 1);
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)),
+                            preview.lastLog());
+                    observer.readCompletedCounters();
+                    auto& cap = captures[vIdx][lodIdx];
+                    cap.tileEntries = observer.tileEntriesTotal;
+                    cap.visActive = observer.activeVisibilityTiles;
+                    cap.lightHair = observer.activeLightingTiles;
+                    cap.frame = observer.frame;
+                    cap.pixels = preview.pixels();
+                }
+            }
+            preview.setDebugObserver(nullptr);
+            (void)preview.collectCompletedGpuExecutionStats();
+
+            // Stage 3: Exact Strands.counts coverage mask capture (Strands.counts only, raw readback on once).
+            preview.setRawReadbackEnabled(true);
+            for (size_t vIdx = 0; vIdx < 3; ++vIdx) {
+                const auto cam = makeCamera(kViews[vIdx]);
+                setRuntime("VBuffer", "camera", cam);
+                setRuntime("Strands", "camera", cam);
+                setRuntime("Strands", "autoLod", false);
+                for (uint32_t settle = 0; settle < 2; ++settle) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "Strands.counts", false)),
+                            preview.lastLog());
+                }
+                for (int lodIdx = 0; lodIdx < 2; ++lodIdx) {
+                    setRuntime("Strands", "autoLod", lodIdx == 1);
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "Strands.counts", true)),
+                            preview.lastLog());
+                    const auto& countsBytes = preview.readbackBytes();
+                    auto& cap = captures[vIdx][lodIdx];
+                    cap.coveredPixels = 0;
+                    cap.maxCandidates = 0;
+                    cap.mask.assign(size_t(kWidth) * kHeight, 0);
+                    for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                        std::array<uint32_t, 4> c{};
+                        std::memcpy(c.data(), countsBytes.data() + px * 16, 16);
+                        if (c[0] != 0) {
+                            ++cap.coveredPixels;
+                            cap.mask[px] = 1;
+                        }
+                        cap.maxCandidates = std::max(cap.maxCandidates, c[2]);
+                    }
+                }
+            }
+            preview.setRawReadbackEnabled(false);
+            (void)preview.collectCompletedGpuExecutionStats();
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"warmupFrames", kWarmup},
+                {"sampleFrames", kSamples},
+                {"views", nlohmann::json::object()},
+            };
+            auto modeToJson = [](const ModeCapture& cap) -> nlohmann::json {
+                return {
+                    {"density", cap.frame.density},
+                    {"lodRadiusScale", cap.frame.lodParams[0]},
+                    {"lodOpacityScale", cap.frame.lodParams[1]},
+                    {"lodDomScale", cap.frame.lodParams[2]},
+                    {"screenCoverage", cap.frame.lodParams[3]},
+                    {"tileEntries", cap.tileEntries},
+                    {"visibilityActiveTiles8x8", cap.visActive},
+                    {"lightingHairActiveTiles8x8", cap.lightHair},
+                    {"coveredPixels", cap.coveredPixels},
+                    {"maxCandidates", cap.maxCandidates},
+                    {"strandsGpuMedianMs", cap.strandsGpuMedianMs},
+                    {"fiberGpuMedianMs", cap.fiberGpuMedianMs},
+                    {"totalGpuMedianMs", cap.totalGpuMedianMs},
+                    {"sections", cap.sections},
+                };
+            };
+
+            for (size_t vIdx = 0; vIdx < 3; ++vIdx) {
+                const auto& vp = kViews[vIdx];
+                const auto& offCap = captures[vIdx][0];
+                const auto& onCap = captures[vIdx][1];
+                require(saveRgba8Png(context.outputDirectory / (std::string("GroomLod_") + vp.id + "_Off.png"),
+                                     reinterpret_cast<const uint8_t*>(offCap.pixels.data()), kWidth, kHeight, log),
+                        log);
+                require(saveRgba8Png(context.outputDirectory / (std::string("GroomLod_") + vp.id + "_On.png"),
+                                     reinterpret_cast<const uint8_t*>(onCap.pixels.data()), kWidth, kHeight, log),
+                        log);
+
+                double absSum = 0.0, sqSum = 0.0, offLum = 0.0, onLum = 0.0;
+                uint32_t unionPx = 0;
+                const auto* offB = reinterpret_cast<const uint8_t*>(offCap.pixels.data());
+                const auto* onB = reinterpret_cast<const uint8_t*>(onCap.pixels.data());
+                static constexpr double kW[3]{0.2126, 0.7152, 0.0722};
+                for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                    if (offCap.mask[px] || onCap.mask[px]) {
+                        ++unionPx;
+                        const size_t bOff = px * 4;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const double a = offB[bOff + ch] / 255.0;
+                            const double b = onB[bOff + ch] / 255.0;
+                            const double d = b - a;
+                            absSum += std::abs(d);
+                            sqSum += d * d;
+                            offLum += a * kW[ch];
+                            onLum += b * kW[ch];
+                        }
+                    }
+                }
+                const double mae = unionPx > 0 ? absSum / (double(unionPx) * 3.0) : 0.0;
+                const double rmse = unionPx > 0 ? std::sqrt(sqSum / (double(unionPx) * 3.0)) : 0.0;
+                const double lumRatio = offLum > 0.0 ? onLum / offLum : 1.0;
+                const double areaRatio = offCap.coveredPixels > 0
+                                             ? double(onCap.coveredPixels) / double(offCap.coveredPixels)
+                                             : 1.0;
+
+                report["views"][vp.id] = {
+                    {"lodOff", modeToJson(offCap)},
+                    {"lodOn", modeToJson(onCap)},
+                    {"hairUnionPixels", unionPx},
+                    {"coveredAreaRatio", areaRatio},
+                    {"lumRatio", lumRatio},
+                    {"mae", mae},
+                    {"rmse", rmse},
+                };
+            }
+
+            std::ofstream(context.outputDirectory / "GroomDistanceLodBenchmark.json") << report.dump(2);
+
+            for (const auto& vp : kViews) {
+                const auto& v = report["views"][vp.id];
+                if (std::string_view(vp.id) == "near_2_15m") {
+                    require(v["lodOn"]["density"].get<double>() > 0.999 && v["mae"].get<double>() < 1e-6,
+                            "Near close-up should keep 100% strands: screenCov=" +
+                                std::to_string(v["lodOn"]["screenCoverage"].get<double>()) +
+                                " density=" + std::to_string(v["lodOn"]["density"].get<double>()) +
+                                " mae=" + std::to_string(v["mae"].get<double>()));
+                } else {
+                    require(v["lodOn"]["tileEntries"].get<uint32_t>() < v["lodOff"]["tileEntries"].get<uint32_t>(),
+                            std::string("Distance LOD failed to reduce tileEntries at ") + vp.id);
+                    require(v["coveredAreaRatio"].get<double>() >= 0.85 && v["coveredAreaRatio"].get<double>() <= 1.15,
+                            std::string("Distance LOD silhouette area drift out of bounds at ") + vp.id +
+                                " areaRatio=" + std::to_string(v["coveredAreaRatio"].get<double>()));
+                    require(v["lodOn"]["strandsGpuMedianMs"].get<double>() < v["lodOff"]["strandsGpuMedianMs"].get<double>(),
+                            std::string("Distance LOD did not speed up Strands pass at ") + vp.id);
+                }
+            }
+            return RHITestResult::pass("Groom Distance LOD near/mid/far benchmark recorded");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomDistanceLodBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

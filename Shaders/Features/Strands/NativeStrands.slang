@@ -748,11 +748,14 @@ void strandBinCountMain(uint3 tid : SV_DispatchThreadID)
 
     float3 a = strandPosition(s.a.xyz, s.params.x, f.phase, f.amplitude);
     float3 b = strandPosition(s.b.xyz, s.params.y, f.phase, f.amplitude);
+    float lodRadiusScale = max(f.lodParams.x, 1.0);
+    float rA = s.a.w * lodRadiusScale;
+    float rB = s.b.w * lodRadiusScale;
     proj.screenMeta.y = opacity;
 
     float2 pa, pb;
     float maxRadius, minViewZ;
-    if (strandProjectEndpoints(a, b, s.a.w, s.b.w, f, pa, pb, maxRadius, minViewZ)) {
+    if (strandProjectEndpoints(a, b, rA, rB, f, pa, pb, maxRadius, minViewZ)) {
         float pad = maxRadius + 0.52;
         float2 bmin = clamp(min(pa, pb) - pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
         float2 bmax = clamp(max(pa, pb) + pad, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
@@ -794,8 +797,8 @@ void strandBinCountMain(uint3 tid : SV_DispatchThreadID)
         float2 domMin = min(ga, gb);
         float2 domMax = max(ga, gb);
         if (domMax.x >= 0.0 && domMax.y >= 0.0 && domMin.x < domResF && domMin.y < domResF) {
-            proj.domA = float4(ga, da.z, s.a.w);
-            proj.domB = float4(gb, db.z, s.b.w);
+            proj.domA = float4(ga, da.z, rA);
+            proj.domB = float4(gb, db.z, rB);
             proj.screenMeta.w = 1.0;
             float segPixLen = length(gb - ga);
             uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
@@ -1055,7 +1058,7 @@ void strandBinScatterMain(uint3 tid : SV_DispatchThreadID)
         uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
         float texelWorldSize = (2.0 * max(f.lightRightHalfX.w, f.lightUpHalfY.w)) / max(domResF, 1.0);
         float dzSlab = max(f.lightOriginSlab.w, 1e-4);
-        float domOpacityVal = proj.screenMeta.y;
+        float domOpacityVal = proj.screenMeta.y * max(f.lodParams.z, 1.0);
         for (uint k = 0u; k < steps; ++k) {
             float frac = steps > 1u ? float(k) / float(steps - 1u) : 0.5;
             float2 gp = lerp(ga, gb, frac);
@@ -1276,8 +1279,12 @@ void strandVisibilityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     float3 pb = strandProject(lerp(a, b, hi), f.camera, uint2(f.width, f.height));
                     float minSegZ = min(pa.z, pb.z);
                     if (minSegZ < blockMaxOpaque + 1e-5) {
-                        float rLo = lerp(s.a.w, s.b.w, lo);
-                        float rHi = lerp(s.a.w, s.b.w, hi);
+                        float lodRadiusScale = max(f.lodParams.x, 1.0);
+                        float lodOpacityScale = max(f.lodParams.y, 1.0);
+                        float rA = s.a.w * lodRadiusScale;
+                        float rB = s.b.w * lodRadiusScale;
+                        float rLo = lerp(rA, rB, lo);
+                        float rHi = lerp(rA, rB, hi);
                         float maxScreenR = isPerspective
                             ? max(rLo * perspRadiusScale / max(pa.z, f.camera.eyeNear.w),
                                   rHi * perspRadiusScale / max(pb.z, f.camera.eyeNear.w))
@@ -1297,9 +1304,9 @@ void strandVisibilityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             loadedCold.dz = dz;
                             loadedCold.lo = lo;
                             loadedCold.dLoHi = hi - lo;
-                            loadedCold.radiusA = s.a.w;
-                            loadedCold.dRadius = s.b.w - s.a.w;
-                            loadedCold.opacity = opacity;
+                            loadedCold.radiusA = rA;
+                            loadedCold.dRadius = rB - rA;
+                            loadedCold.opacity = saturate(opacity * lodOpacityScale);
                             loadedCold.maxWorldR = max(s.a.w, s.b.w);
                             loadedCold.segIdx = segIdx;
                             loadedCold.strandId = s.identity.x;
