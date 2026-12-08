@@ -353,12 +353,86 @@ bool upload(Buffer* buffer, const void* data, size_t size)
     buffer->unmap();
     return true;
 }
+bool readBuffer(Buffer* buffer, void* data, size_t size)
+{
+    if (size == 0) {
+        return true;
+    }
+    void* mapped = buffer->map();
+    if (!mapped) {
+        return false;
+    }
+    buffer->invalidate({0, size});
+    std::memcpy(data, mapped, size);
+    buffer->unmap();
+    return true;
+}
+uint64_t strandHiZTotalElements(uint32_t width, uint32_t height)
+{
+    uint64_t total = 0;
+    uint32_t w = std::max(1u, (width + 3u) / 4u);
+    uint32_t h = std::max(1u, (height + 3u) / 4u);
+    for (uint32_t mip = 0; mip < 6u; ++mip) {
+        total += uint64_t(w) * h;
+        w = std::max(1u, (w + 1u) >> 1u);
+        h = std::max(1u, (h + 1u) >> 1u);
+    }
+    return total;
+}
 Result<> computeBarrier(CommandBuffer& commands)
 {
     const MemoryBarrierDesc memory{
         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
         .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
     return commands.synchronize({.memory = {&memory, 1}});
+}
+Result<> computeToIndirectBarrier(CommandBuffer& commands)
+{
+    const MemoryBarrierDesc memory{
+        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::DrawIndirect | PipelineStageBits::ComputeShader,
+                  AccessBits::IndirectRead | AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+    return commands.synchronize({.memory = {&memory, 1}});
+}
+Result<> transferToComputeBarrier(CommandBuffer& commands)
+{
+    const MemoryBarrierDesc memory{
+        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}};
+    return commands.synchronize({.memory = {&memory, 1}});
+}
+Result<> stageAndCopy(Device& device, CommandBuffer& commands, Buffer* dst, uint64_t dstOffset, const void* data,
+                      size_t size, bool& wroteTransfer)
+{
+    if (size == 0) {
+        return {};
+    }
+    auto stagingResult = device.createBuffer(BufferDesc{
+        .size = size,
+        .usage = BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::HostUpload,
+    });
+    if (!stagingResult || !*stagingResult) {
+        return makeError(stagingResult ? Error::Failure : stagingResult.error());
+    }
+    std::shared_ptr<Buffer> staging(std::move(*stagingResult));
+    if (!upload(staging.get(), data, size)) {
+        return makeError(Error::Failure);
+    }
+    if (auto retained = commands.retainResource(staging); !retained) {
+        return retained;
+    }
+    commands.hostWriteBarrier();
+    const auto srcSlice = staging->slice({0, size});
+    const auto dstSlice = dst->slice({dstOffset, size});
+    if (!srcSlice || !dstSlice) {
+        return makeError(Error::InvalidArgument);
+    }
+    if (auto copied = commands.copyBuffer(*srcSlice, *dstSlice); !copied) {
+        return copied;
+    }
+    wroteTransfer = true;
+    return {};
 }
 
 class StrandPass final : public ComputePass
@@ -388,20 +462,26 @@ public:
             const uint32_t segCap = peekStrandSegmentCapacity(properties());
             const uint32_t tileX = tileGridDim(context.width);
             const uint32_t tileY = tileGridDim(context.height);
-            const uint64_t tileMetaWords = uint64_t(tileX) * tileY * 3ull + 1ull;
+            const uint64_t tileTotal = uint64_t(tileX) * tileY;
+            const uint64_t prefixBlocks = (tileTotal + 255ull) / 256ull;
+            const uint64_t tileMetaWords = tileTotal * 3ull + 1ull + prefixBlocks;
             const uint32_t tileEntries = tileEntryBudget(context.width, context.height, segCap);
             const uint64_t domPixels = uint64_t(kStrandDomResolution) * kStrandDomResolution;
 
-            auto& segments = r.addBufferOutput("segments")
-                                 .buffer(uint64_t(segCap) * sizeof(StrandSegment), sizeof(StrandSegment))
-                                 .shaderRead();
-            segments.memoryLocation = MemoryLocation::HostUpload;
-            auto& materials = r.addBufferOutput("materials")
-                                  .buffer(kMaxMaterials * sizeof(SceneMaterialData), sizeof(SceneMaterialData))
-                                  .shaderRead();
-            materials.memoryLocation = MemoryLocation::HostUpload;
+            r.addBufferOutput("segments")
+                .buffer(uint64_t(segCap) * kStrandSegmentTotalStride, 16u)
+                .transferWrite()
+                .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
+            r.addBufferOutput("materials")
+                .buffer(kMaxMaterials * sizeof(SceneMaterialData), sizeof(SceneMaterialData))
+                .transferWrite()
+                .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
             auto& frame = r.addBufferOutput("frame").buffer(sizeof(StrandFrame), sizeof(StrandFrame)).shaderRead();
             frame.memoryLocation = MemoryLocation::HostUpload;
+            r.addBufferOutput("projectedSegments")
+                .buffer(uint64_t(segCap) * sizeof(StrandProjectedSegment), sizeof(StrandProjectedSegment))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("records")
                 .buffer(uint64_t(context.width) * context.height * capacity(properties()) *
                             sizeof(StrandVisibilityRecord),
@@ -426,6 +506,19 @@ public:
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("opaqueDomDepth")
                 .buffer(domPixels * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("opaqueHiZ")
+                .buffer(strandHiZTotalElements(context.width, context.height) * sizeof(float), sizeof(float))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("sortIndirectArgs")
+                .buffer(9ull * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .stageAccess(RenderGraphResourceAccess::BufferIndirectRead)
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("sortTiles")
+                .buffer(std::max<uint64_t>(tileTotal, 1ull) * 3ull * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
             auto& counts =
@@ -456,6 +549,17 @@ public:
             r.addTextureOutput("identity", "uint strand ID, segment ID, float bits: root-to-tip, coverage")
                 .storageWrite()
                 .format = Format::RGBA32Uint;
+            const uint64_t tile8Total =
+                uint64_t(std::max(1u, (context.width + 7u) / 8u)) * std::max(1u, (context.height + 7u) / 8u);
+            r.addBufferOutput("lightingIndirectArgs")
+                .buffer(6ull * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .stageAccess(RenderGraphResourceAccess::BufferIndirectRead)
+                .transient(RenderGraphInitialization::FullOverwrite);
+            r.addBufferOutput("lightingTiles")
+                .buffer(tile8Total * 2ull * sizeof(uint32_t), sizeof(uint32_t))
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
         }
         return r;
     }
@@ -469,6 +573,10 @@ public:
                                        {{"Auto (DOM > 64 segs)", "auto"},
                                         {"Deep Opacity Map (DOM)", "deepOpacityMap"},
                                         {"Analytic Ray-Cylinder", "analytic"}}),
+                    runtimeEnumSetting("bcsdfMode", "Hair BCSDF Mode", "adaptive",
+                                       {{"Adaptive (FarField subpixel)", "adaptive"},
+                                        {"Near-Field Chiang (4-pt)", "chiang"},
+                                        {"Far-Field BCSDF (1-pt)", "farField"}}),
                     runtimeBoolSetting("useEnvironmentLighting", "Use Scene HDRI IBL", false, true),
                     runtimeBoolSetting("envBackground", "Show HDRI Sky Background", true, true),
                     runtimeBoolSetting("useSceneLights", "Use Real-Time Scene Lights", false, true),
@@ -483,6 +591,7 @@ public:
                     runtimeFloatSetting("shadowDensity", "DOM Shadow Density", 1.25f, 0.1f, 6.0f),
                     runtimeFloatSetting("opaqueHeadShadow", "Opaque Head->Hair Shadow", 0.0f, 0.0f, 1.0f),
                     runtimeFloatSetting("hairOnOpaqueShadow", "Hair->Head Contact Shadow", 0.0f, 0.0f, 1.0f),
+                    runtimeFloatSetting("hairOnOpaqueShadowFloor", "Hair->Head Shadow Ambient Floor", 0.36f, 0.0f, 0.9f),
                     runtimeFloatSetting("scalpContactAO", "Scalp & Cheek Contact AO", 0.0f, 0.0f, 1.0f),
                     runtimeFloatSetting("opaqueShadowBias", "Opaque Shadow Bias (m)", 0.016f, 0.002f, 0.08f),
                     runtimeFloatSetting("rootAO", "Root-to-Tip AO", 0.0f, 0.0f, 0.9f),
@@ -496,6 +605,7 @@ public:
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
             runtimeBoolSetting("useSceneLights", "Track Dominant Scene Light for DOM", false, true),
             runtimeBoolSetting("castOpaqueShadows", "Rasterize Opaque Head Shadow Map", false, true),
+            runtimeBoolSetting("enableHiZ", "Hi-Z Opaque Back-Face Culling", true, true),
             runtimeEnumSetting("opaqueDepthMode", "Opaque Depth Format", "auto",
                                {{"Auto (D32=Reversed-Z, Color=Linear)", "auto"},
                                 {"Linear View-Space Z", "linear"},
@@ -550,8 +660,10 @@ public:
             if (!generation || !generation->supports(MaterialEvaluationTarget::StrandVisibility, log)) {
                 return makeError(Error::InvalidArgument);
             }
-            std::vector<StrandSegment> segments;
-            segments.reserve(asset.segmentCount);
+            std::vector<StrandSegmentHot> segmentsHot;
+            std::vector<StrandSegmentCold> segmentsCold;
+            segmentsHot.reserve(asset.segmentCount);
+            segmentsCold.reserve(asset.segmentCount);
             float3 boundsMin(std::numeric_limits<float>::max());
             float3 boundsMax(std::numeric_limits<float>::lowest());
             float maxRadius = 0.001f;
@@ -581,28 +693,31 @@ public:
                 hash = (hash >> 22) ^ hash;
                 const float lodRank = float(hash & 0xffffffu) / float(0x1000000u) * 0.96875f;
                 for (uint32_t i = 0; i + 1 < strand.points.size(); ++i) {
-                    StrandSegment s;
+                    StrandSegmentHot hot{};
+                    StrandSegmentCold cold{};
                     for (size_t c = 0; c < 3; ++c) {
-                        s.a[c] = strand.points[i].position[c];
-                        s.b[c] = strand.points[i + 1].position[c];
-                        s.previousA[c] = strand.points[i].previousPosition[c];
-                        s.previousB[c] = strand.points[i + 1].previousPosition[c];
-                        s.normalU[c] = strand.normal[c];
+                        hot.a[c] = strand.points[i].position[c];
+                        hot.b[c] = strand.points[i + 1].position[c];
+                        cold.normal[c] = strand.normal[c];
+                        cold.previousA[c] = strand.points[i].previousPosition[c];
+                        cold.previousB[c] = strand.points[i + 1].previousPosition[c];
                     }
-                    s.a[3] = strand.points[i].radius;
-                    s.b[3] = strand.points[i + 1].radius;
-                    s.normalU[3] = lengths[i] * invTotalLen;
-                    s.shape[0] = lengths[i + 1] * invTotalLen;
-                    s.shape[1] = strand.opacity;
-                    s.shape[2] = lodRank;
-                    s.identity[0] = strand.id;
-                    s.identity[1] = i;
-                    s.identity[2] = strand.material;
-                    segments.push_back(s);
+                    hot.a[3] = strand.points[i].radius;
+                    hot.b[3] = strand.points[i + 1].radius;
+                    hot.params[0] = lengths[i] * invTotalLen;
+                    hot.params[1] = lengths[i + 1] * invTotalLen;
+                    hot.params[2] = strand.opacity;
+                    hot.params[3] = lodRank;
+                    hot.identity[0] = strand.id;
+                    hot.identity[1] = i;
+                    hot.identity[2] = strand.material;
+                    segmentsHot.push_back(hot);
+                    segmentsCold.push_back(cold);
                 }
             }
-            if (segments.size() != segments_.size() ||
-                std::memcmp(segments.data(), segments_.data(), segments.size() * sizeof(StrandSegment)) != 0) {
+            if (segmentsHot.size() != segmentsHot_.size() ||
+                std::memcmp(segmentsHot.data(), segmentsHot_.data(), segmentsHot.size() * sizeof(StrandSegmentHot)) != 0 ||
+                std::memcmp(segmentsCold.data(), segmentsCold_.data(), segmentsCold.size() * sizeof(StrandSegmentCold)) != 0) {
                 history_->valid = false;
                 uploadedSegmentsBuffer_ = nullptr;
             }
@@ -610,7 +725,8 @@ public:
             boundsMin_ = boundsMin;
             boundsMax_ = boundsMax;
             maxRadius_ = maxRadius;
-            segments_ = std::move(segments);
+            segmentsHot_ = std::move(segmentsHot);
+            segmentsCold_ = std::move(segmentsCold);
             generation_ = std::move(generation);
         }
         return {};
@@ -631,14 +747,22 @@ public:
                 out, log);
         };
         if (lighting_) {
+            if (auto r = compileKernel("strandLightingClearArgsMain", "StrandLightingClearArgs", lightingClearArgsProgram_); !r) { return r; }
+            if (auto r = compileKernel("strandLightingClassifyMain", "StrandLightingClassify", lightingClassifyProgram_); !r) { return r; }
+            if (auto r = compileKernel("strandLightingBackgroundMain", "StrandLightingBackground", lightingBgProgram_); !r) { return r; }
             return compileKernel("strandLightingMain", "StrandLighting", program_);
         }
         if (auto r = compileKernel("strandClearMain", "StrandClear", clearProgram_); !r) { return r; }
         if (auto r = compileKernel("strandOpaqueShadowMain", "StrandOpaqueShadow", opaqueShadowProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBuildHiZ0Main", "StrandBuildHiZ0", buildHiZ0Program_); !r) { return r; }
+        if (auto r = compileKernel("strandBuildHiZ1Main", "StrandBuildHiZ1", buildHiZ1Program_); !r) { return r; }
         if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandBinPrefixMain", "StrandBinPrefix", binPrefixProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixLocalMain", "StrandBinPrefixLocal", binPrefixLocalProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixBlocksMain", "StrandBinPrefixBlocks", binPrefixBlocksProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixAddMain", "StrandBinPrefixAdd", binPrefixAddProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinScatterMain", "StrandBinScatter", binScatterProgram_); !r) { return r; }
         if (auto r = compileKernel("strandTileSortMain", "StrandTileSort", tileSortProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandVisibilityEmptyMain", "StrandVisibilityEmpty", visibilityEmptyProgram_); !r) { return r; }
         return compileKernel("strandVisibilityMain", "StrandVisibility", program_);
     }
     Result<> execute(RenderGraphExecutionContext& context) override
@@ -659,8 +783,17 @@ public:
         auto& commands = context.commandBuffer();
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
 
+        if (segments.desc().size < kStrandSegmentTotalStride ||
+            (segments.desc().size % kStrandSegmentTotalStride) != 0) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint64_t segmentCapacity = segments.desc().size / kStrandSegmentTotalStride;
+        const uint64_t hotRegionBytes = segmentCapacity * sizeof(StrandSegmentHot);
+        const uint64_t coldRegionBytes = segmentCapacity * sizeof(StrandSegmentCold);
+
         StrandParameters p{};
-        p.segments = writer.bufferSpan<StrandSegment>(segments.buffer());
+        p.segmentsHot = writer.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0, hotRegionBytes});
+        p.segmentsCold = writer.bufferSpan<StrandSegmentCold>(segments.buffer(), BufferRange{hotRegionBytes, coldRegionBytes});
         p.materials = writer.bufferSpan<SceneMaterialData>(materials.buffer());
         p.frame = writer.bufferSpan<StrandFrame>(frame.buffer());
         p.records = writer.bufferSpan<StrandVisibilityRecord>(records.buffer());
@@ -668,22 +801,24 @@ public:
             (lighting_ ? context.inputTexture("counts") : context.outputTexture("counts")).view());
 
         if (!lighting_) {
-            if (!generation_ || segments_.empty()) {
+            if (!generation_ || segmentsHot_.empty() || segmentsHot_.size() != segmentsCold_.size()) {
                 return makeError(Error::InvalidArgument);
             }
+            auto projectedSegments = context.outputBuffer("projectedSegments");
             auto tileMeta = context.outputBuffer("tileMeta");
             auto tileSegments = context.outputBuffer("tileSegments");
             auto domDepth = context.outputBuffer("domDepth");
             auto domOpacity = context.outputBuffer("domOpacity");
             auto opaqueDomDepth = context.outputBuffer("opaqueDomDepth");
-            if (!tileMeta.valid() || !tileSegments.valid() || !domDepth.valid() || !domOpacity.valid() ||
-                !opaqueDomDepth.valid()) {
+            if (!projectedSegments.valid() || !tileMeta.valid() || !tileSegments.valid() || !domDepth.valid() ||
+                !domOpacity.valid() || !opaqueDomDepth.valid()) {
                 return makeError(Error::InvalidArgument);
             }
 
             const uint32_t tileX = tileGridDim(context.width());
             const uint32_t tileY = tileGridDim(context.height());
             const uint32_t tileTotal = tileX * tileY;
+            const uint32_t prefixBlocks = (tileTotal + 255u) / 256u;
             const uint32_t maxTileEntries = uint32_t(tileSegments.desc().size / sizeof(uint32_t));
 
             StrandFrame f{};
@@ -699,7 +834,7 @@ public:
             f.width = context.width();
             f.height = context.height();
             f.capacity = capacity(context.properties());
-            f.segmentCount = uint32_t(segments_.size());
+            f.segmentCount = uint32_t(segmentsHot_.size());
             f.density = strandNumber(context.properties(), "density", 1, 0, 1);
             f.amplitude = strandNumber(context.properties(), "amplitude", 0.15f, 0, 1);
             f.previousAmplitude = valid ? history_->amplitude : f.amplitude;
@@ -747,25 +882,36 @@ public:
             f.lightFwdHalfZ[3] = halfZ;
 
             if (records.desc().size != uint64_t(f.width) * f.height * f.capacity * sizeof(StrandVisibilityRecord) ||
-                segments.desc().size < segments_.size() * sizeof(StrandSegment)) {
+                segmentCapacity < segmentsHot_.size() ||
+                projectedSegments.desc().size < segmentsHot_.size() * sizeof(StrandProjectedSegment)) {
                 return makeError(Error::InvalidArgument);
             }
+            bool wroteTransfer = false;
             if (uploadedSegmentsBuffer_ != segments.buffer()) {
-                if (!upload(segments.buffer(), segments_.data(), segments_.size() * sizeof(StrandSegment))) {
-                    return makeError(Error::InvalidArgument);
+                if (auto r = stageAndCopy(*device_, commands, segments.buffer(), 0, segmentsHot_.data(),
+                                          segmentsHot_.size() * sizeof(StrandSegmentHot), wroteTransfer);
+                    !r) {
+                    return r;
+                }
+                if (auto r = stageAndCopy(*device_, commands, segments.buffer(), hotRegionBytes, segmentsCold_.data(),
+                                          segmentsCold_.size() * sizeof(StrandSegmentCold), wroteTransfer);
+                    !r) {
+                    return r;
                 }
                 uploadedSegmentsBuffer_ = segments.buffer();
             }
             if (uploadedMaterialsBuffer_ != materials.buffer()) {
-                if (!upload(materials.buffer(), generation_->parameters().data(),
-                            generation_->parameters().size_bytes())) {
-                    return makeError(Error::InvalidArgument);
+                if (auto r = stageAndCopy(*device_, commands, materials.buffer(), 0, generation_->parameters().data(),
+                                          generation_->parameters().size_bytes(), wroteTransfer);
+                    !r) {
+                    return r;
                 }
                 uploadedMaterialsBuffer_ = materials.buffer();
             }
             if (!upload(frame.buffer(), &f, sizeof(f))) {
                 return makeError(Error::InvalidArgument);
             }
+            commands.hostWriteBarrier();
 
             auto transaction = context.commandBuffer().addSubmissionTransaction(
                 std::make_shared<SubmissionTransaction>([] {}, [history = history_] { history->valid = false; }));
@@ -779,6 +925,7 @@ public:
             history_->height = f.height;
             history_->valid = true;
 
+            p.projectedSegments = writer.bufferSpan<StrandProjectedSegment>(projectedSegments.buffer());
             p.tileMeta = writer.bufferSpan<uint32_t>(tileMeta.buffer());
             p.tileSegments = writer.bufferSpan<uint32_t>(tileSegments.buffer());
             p.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
@@ -801,17 +948,18 @@ public:
                         const uint64_t bytes = verts.size() * sizeof(std::array<float, 4>);
                         auto created = device_->createBuffer(BufferDesc{
                             .size = bytes,
-                            .usage = BufferUsageBits::Storage,
-                            .memoryLocation = MemoryLocation::HostUpload,
+                            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                            .memoryLocation = MemoryLocation::Device,
                         });
                         if (!created || !*created) {
                             return makeError(created ? Error::Failure : created.error());
                         }
-                        if (!upload(created->get(), verts.data(), static_cast<size_t>(bytes))) {
-                            return makeError(Error::Failure);
+                        if (auto r = stageAndCopy(*device_, commands, created->get(), 0, verts.data(),
+                                                  static_cast<size_t>(bytes), wroteTransfer);
+                            !r) {
+                            return r;
                         }
                         opaqueTrisBuffer_ = std::move(*created);
-                        commands.hostWriteBarrier();
                     }
                     else {
                         opaqueTrisBuffer_.reset();
@@ -829,10 +977,26 @@ public:
                 }
             }
 
+            if (wroteTransfer) {
+                if (auto r = transferToComputeBarrier(commands); !r) {
+                    return r;
+                }
+            }
+
             auto depth = context.inputTexture("opaqueDepth");
+            auto opaqueHiZ = context.outputBuffer("opaqueHiZ");
+            auto sortIndirectArgs = context.outputBuffer("sortIndirectArgs");
+            auto sortTiles = context.outputBuffer("sortTiles");
+            if (!opaqueHiZ.valid() || !sortIndirectArgs.valid() || !sortTiles.valid()) {
+                return makeError(Error::InvalidArgument);
+            }
+            p.opaqueHiZ = writer.bufferSpan<float>(opaqueHiZ.buffer());
+            p.indirectArgs = writer.bufferSpan<uint32_t>(sortIndirectArgs.buffer());
+            p.tileList = writer.bufferSpan<uint32_t>(sortTiles.buffer());
             if (depth.valid()) {
                 p.opaqueDepth = writer.sampledImageHandle(depth.view());
                 p.hasOpaqueDepth = 1u;
+                p.hasOpaqueHiZ = context.properties().value("enableHiZ", true) ? 1u : 0u;
                 p.opaqueDepthMode = resolveOpaqueDepthMode(context.properties(), depth.desc().format);
             }
 
@@ -841,26 +1005,80 @@ public:
                 return makeError(encoded.error());
             }
 
-            const uint32_t clearCount = std::max(tileTotal * 3u + 1u, kStrandDomResolution * kStrandDomResolution);
+            const uint32_t clearCount =
+                std::max(tileTotal * 3u + 1u + prefixBlocks, kStrandDomResolution * kStrandDomResolution);
             const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
-            if (auto r = clearProgram_.dispatch(commands, *encoded, (clearCount + 255u) / 256u, 1u); !r) { return r; }
-            if (auto r = computeBarrier(commands); !r) { return r; }
+            {
+                auto scope = context.profileScope(commands, "StrandClear");
+                if (auto r = clearProgram_.dispatch(commands, *encoded, (clearCount + 255u) / 256u, 1u); !r) { return r; }
+            }
+            if (p.hasOpaqueHiZ != 0u) {
+                auto scope = context.profileScope(commands, "StrandHiZ");
+                const uint32_t hizW0 = std::max(1u, (context.width() + 3u) / 4u);
+                const uint32_t hizH0 = std::max(1u, (context.height() + 3u) / 4u);
+                const uint32_t hizW3 = std::max(1u, (hizW0 + 7u) / 8u);
+                const uint32_t hizH3 = std::max(1u, (hizH0 + 7u) / 8u);
+                if (auto r = buildHiZ0Program_.dispatch(commands, *encoded, hizW3, hizH3); !r) { return r; }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+                if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) { return r; }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+            }
+            else {
+                if (auto r = computeBarrier(commands); !r) { return r; }
+            }
             if (p.opaqueTriCount > 0u) {
+                auto scope = context.profileScope(commands, "StrandOpaqueShadow");
                 const uint32_t triGroups = (p.opaqueTriCount + 63u) / 64u;
                 if (auto r = opaqueShadowProgram_.dispatch(commands, *encoded, triGroups, 1u); !r) { return r; }
             }
-            if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
-            if (auto r = computeBarrier(commands); !r) { return r; }
-            if (auto r = binPrefixProgram_.dispatch(commands, *encoded, 1u, 1u); !r) { return r; }
-            if (auto r = computeBarrier(commands); !r) { return r; }
-            if (auto r = binScatterProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
-            if (auto r = computeBarrier(commands); !r) { return r; }
-            if (auto r = tileSortProgram_.dispatch(commands, *encoded, tileTotal, 1u); !r) { return r; }
-            if (auto r = computeBarrier(commands); !r) { return r; }
-            return program_.dispatch(commands, *encoded, (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);
+            {
+                auto scope = context.profileScope(commands, "StrandBinCount");
+                if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandPrefix");
+                if (auto r = binPrefixLocalProgram_.dispatch(commands, *encoded, prefixBlocks, 1u); !r) { return r; }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+                if (auto r = binPrefixBlocksProgram_.dispatch(commands, *encoded, 1u, 1u); !r) { return r; }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+                if (auto r = binPrefixAddProgram_.dispatch(commands, *encoded, prefixBlocks, 1u); !r) { return r; }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+            }
+            const auto sortArgsSlice = sortIndirectArgs.buffer()->slice({0, 3u * sizeof(uint32_t)});
+            const auto activeVisArgsSlice = sortIndirectArgs.buffer()->slice({3u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
+            const auto emptyVisArgsSlice = sortIndirectArgs.buffer()->slice({6u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
+            if (!sortArgsSlice || !activeVisArgsSlice || !emptyVisArgsSlice) {
+                return makeError(Error::InvalidArgument);
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandBinScatter");
+                if (auto r = binScatterProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
+                if (auto r = computeToIndirectBarrier(commands); !r) { return r; }
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandTileSort");
+                if (auto r = tileSortProgram_.dispatchIndirect(commands, *encoded, *sortArgsSlice); !r) { return r; }
+                if (auto r = computeToIndirectBarrier(commands); !r) { return r; }
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandVisibilityActive");
+                if (auto r = program_.dispatchIndirect(commands, *encoded, *activeVisArgsSlice); !r) { return r; }
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandVisibilityEmpty");
+                return visibilityEmptyProgram_.dispatchIndirect(commands, *encoded, *emptyVisArgsSlice);
+            }
         }
 
         // StrandLightingPass
+        auto lightingIndirectArgs = context.outputBuffer("lightingIndirectArgs");
+        auto lightingTiles = context.outputBuffer("lightingTiles");
+        if (!lightingIndirectArgs.valid() || !lightingTiles.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        p.indirectArgs = writer.bufferSpan<uint32_t>(lightingIndirectArgs.buffer());
+        p.tileList = writer.bufferSpan<uint32_t>(lightingTiles.buffer());
         p.color = writer.storageImageHandle(context.outputTexture("color").view());
         p.motion = writer.storageImageHandle(context.outputTexture("motion").view());
         p.identity = writer.storageImageHandle(context.outputTexture("identity").view());
@@ -892,6 +1110,8 @@ public:
         p.shadows = context.properties().value("shadows", true) ? 1u : 0u;
         const std::string shadowModeStr = context.properties().value("shadowMode", std::string("auto"));
         p.shadowMode = shadowModeStr == "deepOpacityMap" ? 1u : (shadowModeStr == "analytic" ? 2u : 0u);
+        const std::string bcsdfModeStr = context.properties().value("bcsdfMode", std::string("adaptive"));
+        p.bcsdfMode = bcsdfModeStr == "chiang" ? 1u : (bcsdfModeStr == "farField" ? 2u : 0u);
 
         readFloat3(context.properties(), "lightDirection", {0.4f, 0.5f, 1.0f}, p.light);
         p.light[3] = strandNumber(context.properties(), "lightIntensity", 3.0f, 0.0f, 30.0f);
@@ -907,6 +1127,8 @@ public:
         p.contactShadowParams[1] = strandNumber(context.properties(), "hairOnOpaqueShadow", 0.0f, 0.0f, 1.0f);
         p.contactShadowParams[2] = strandNumber(context.properties(), "scalpContactAO", 0.0f, 0.0f, 1.0f);
         p.contactShadowParams[3] = strandNumber(context.properties(), "opaqueShadowBias", 0.016f, 0.002f, 0.08f);
+        readFloat3(context.properties(), "hairOnOpaqueShadowTint", {1.0f, 1.0f, 1.0f}, p.opaqueShadowTint);
+        p.opaqueShadowTint[3] = strandNumber(context.properties(), "hairOnOpaqueShadowFloor", 0.36f, 0.0f, 0.9f);
 
         readFloat3(context.properties(), "ambientTop", {1.0f, 1.0f, 1.0f}, p.ambientTop);
         p.ambientTop[3] = strandNumber(context.properties(), "ambientIntensity", 0.30f, 0.0f, 5.0f);
@@ -914,8 +1136,20 @@ public:
 
         p.envScatterParams[1] = strandNumber(context.properties(), "sceneLightScale", 1.0f, 0.0f, 10.0f);
         if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
+            if (frame.desc().size < sizeof(StrandFrame)) {
+                return makeError(Error::InvalidArgument);
+            }
+            StrandFrame publishedFrame{};
+            if (!readBuffer(frame.buffer(), &publishedFrame, sizeof(publishedFrame))) {
+                return makeError(Error::InvalidArgument);
+            }
+            const float3 groomCenter{
+                publishedFrame.lightOriginSlab[0],
+                publishedFrame.lightOriginSlab[1],
+                publishedFrame.lightOriginSlab[2],
+            };
             std::vector<StrandSceneLight> sceneLights;
-            collectStrandSceneLights(context.world(), {0.0f, 0.24f, 0.0f}, sceneLights);
+            collectStrandSceneLights(context.world(), groomCenter, sceneLights);
             p.useSceneLights = 1u;
             if (!sceneLights.empty()) {
                 const bool changed = sceneLights.size() != uploadedSceneLights_.size() || !sceneLightsBuffer_ ||
@@ -976,7 +1210,28 @@ public:
         if (!encoded) {
             return makeError(encoded.error());
         }
-        return program_.dispatch(commands, *encoded, (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);
+        const auto activeArgsSlice = lightingIndirectArgs.buffer()->slice({0, 3u * sizeof(uint32_t)});
+        const auto bgArgsSlice = lightingIndirectArgs.buffer()->slice({3u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
+        if (!activeArgsSlice || !bgArgsSlice) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint32_t tile8X = (context.width() + 7u) / 8u;
+        const uint32_t tile8Y = (context.height() + 7u) / 8u;
+        {
+            auto scope = context.profileScope(commands, "StrandLightingClassify");
+            if (auto r = lightingClearArgsProgram_.dispatch(commands, *encoded, 1u, 1u); !r) { return r; }
+            if (auto r = computeBarrier(commands); !r) { return r; }
+            if (auto r = lightingClassifyProgram_.dispatch(commands, *encoded, tile8X, tile8Y); !r) { return r; }
+            if (auto r = computeToIndirectBarrier(commands); !r) { return r; }
+        }
+        {
+            auto scope = context.profileScope(commands, "StrandLightingActive");
+            if (auto r = program_.dispatchIndirect(commands, *encoded, *activeArgsSlice); !r) { return r; }
+        }
+        {
+            auto scope = context.profileScope(commands, "StrandLightingBackground");
+            return lightingBgProgram_.dispatchIndirect(commands, *encoded, *bgArgsSlice);
+        }
     }
 
 private:
@@ -992,12 +1247,21 @@ private:
     Device* device_ = nullptr;
     ComputeKernel clearProgram_;
     ComputeKernel opaqueShadowProgram_;
+    ComputeKernel buildHiZ0Program_;
+    ComputeKernel buildHiZ1Program_;
     ComputeKernel binCountProgram_;
-    ComputeKernel binPrefixProgram_;
+    ComputeKernel binPrefixLocalProgram_;
+    ComputeKernel binPrefixBlocksProgram_;
+    ComputeKernel binPrefixAddProgram_;
     ComputeKernel binScatterProgram_;
     ComputeKernel tileSortProgram_;
+    ComputeKernel visibilityEmptyProgram_;
+    ComputeKernel lightingClearArgsProgram_;
+    ComputeKernel lightingClassifyProgram_;
+    ComputeKernel lightingBgProgram_;
     ComputeKernel program_;
-    std::vector<StrandSegment> segments_;
+    std::vector<StrandSegmentHot> segmentsHot_;
+    std::vector<StrandSegmentCold> segmentsCold_;
     float3 boundsMin_{0.0f, 0.0f, 0.0f};
     float3 boundsMax_{0.0f, 0.0f, 0.0f};
     float maxRadius_ = 0.001f;

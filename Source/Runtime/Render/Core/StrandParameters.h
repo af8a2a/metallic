@@ -19,25 +19,37 @@ namespace Metallic {
 #define STRAND_UINT4(name) uint4 name
 typealias StrandUInt = uint;
 #endif
-static const StrandUInt kStrandTileSize = 16u;
+static const StrandUInt kStrandTileSize = 8u;
 static const StrandUInt kStrandDomResolution = 512u;
 static const StrandUInt kStrandMaxTileEntries = 4194304u;
 static const StrandUInt kStrandTileSortCap = 2048u;
 
-struct StrandSegment
+struct StrandSegmentHot
 {
-    STRAND_FLOAT4(a);
-    STRAND_FLOAT4(b); // xyz position, radius
-    STRAND_FLOAT4(previousA);
-    STRAND_FLOAT4(previousB);
-    STRAND_FLOAT4(normalU); // stable normal, root-to-tip parameter at a
-    STRAND_FLOAT4(shape);   // parameter at b, opacity, stable LOD rank, unused
-    STRAND_UINT4(identity); // strand, original segment, material, unused
+    STRAND_FLOAT4(a);       // xyz: position A, w: radius A
+    STRAND_FLOAT4(b);       // xyz: position B, w: radius B
+    STRAND_FLOAT4(params);  // x: uA, y: uB, z: opacity, w: lodRank
+    STRAND_UINT4(identity); // x: strandId, y: segIdx, z: materialIdx, w: unused
+};
+struct StrandSegmentCold
+{
+    STRAND_FLOAT4(normal);    // xyz: stable normal, w: unused
+    STRAND_FLOAT4(previousA); // xyz: previous position A, w: unused
+    STRAND_FLOAT4(previousB); // xyz: previous position B, w: unused
+};
+struct StrandProjectedSegment
+{
+    STRAND_FLOAT4(screenAB);   // xy: clipped screen pa, zw: clipped screen pb
+    STRAND_FLOAT4(screenMeta); // x: maxPixelRadius, y: opacity, z: screenVis, w: domVis
+    STRAND_FLOAT4(domA);       // xy: dom grid ga, z: da.z, w: radiusA
+    STRAND_FLOAT4(domB);       // xy: dom grid gb, z: db.z, w: radiusB
 };
 struct StrandVisibilityRecord
 {
     StrandUInt segment;
-    float u, coverage, depth;
+    StrandUInt uCoverage; // low 16: unorm16 u [0,1], high 16: fp16 coverage [0,1]
+    StrandUInt hRange;    // low 16: snorm16 hMin (+32767), high 16: snorm16 hMax (+32767)
+    float depth;
 };
 struct StrandCamera
 {
@@ -68,12 +80,15 @@ struct StrandSceneLight
     STRAND_FLOAT4(halfHeight);      // rect: (halfHeight.xyz, 0)
 };
 #ifdef __cplusplus
-using StrandData = GPUBufferSpan;
+using StrandHotData = GPUBufferSpan;
+using StrandColdData = GPUBufferSpan;
+using StrandProjectedData = GPUBufferSpan;
 using StrandRecords = GPUBufferSpan;
 using StrandMaterials = GPUBufferSpan;
 using StrandFrames = GPUBufferSpan;
 using StrandUIntBuffer = GPUBufferSpan;
 using StrandUInt4Buffer = GPUBufferSpan;
+using StrandFloatBuffer = GPUBufferSpan;
 using StrandFloat4Buffer = GPUBufferSpan;
 using StrandSceneLightBuffer = GPUBufferSpan;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
@@ -82,12 +97,15 @@ using StrandSampled = GPUResourceHandle<ResourceViewKind::SampledImage>;
 using StrandSampler = GPUSamplerHandle;
 #else
 import Material;
-typealias StrandData = BufferSpan<StrandSegment>;
+typealias StrandHotData = BufferSpan<StrandSegmentHot>;
+typealias StrandColdData = BufferSpan<StrandSegmentCold>;
+typealias StrandProjectedData = RWBufferSpan<StrandProjectedSegment>;
 typealias StrandRecords = RWBufferSpan<StrandVisibilityRecord>;
 typealias StrandMaterials = BufferSpan<SceneMaterialData>;
 typealias StrandFrames = BufferSpan<StrandFrame>;
 typealias StrandUIntBuffer = RWBufferSpan<uint>;
 typealias StrandUInt4Buffer = RWBufferSpan<uint4>;
+typealias StrandFloatBuffer = RWBufferSpan<float>;
 typealias StrandFloat4Buffer = BufferSpan<float4>;
 typealias StrandSceneLightBuffer = BufferSpan<StrandSceneLight>;
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
@@ -101,15 +119,20 @@ struct alignas(16) StrandParameters
 struct StrandParameters
 #endif
 {
-    StrandData segments;
+    StrandHotData segmentsHot;
+    StrandColdData segmentsCold;
+    StrandProjectedData projectedSegments;
     StrandRecords records;
     StrandMaterials materials;
     StrandFrames frame;
-    StrandUIntBuffer tileMeta;          // [0..T-1] counts, [T..2T-1] offsets, [2T..3T-1] cursors, [3T] total
+    StrandUIntBuffer tileMeta;          // [0..T-1] counts, [T..2T-1] offsets, [2T..3T-1] cursors, [3T] total, [3T+1..] blockSums
     StrandUIntBuffer tileSegments;      // compacted per-tile segment indices
     StrandUIntBuffer domDepth;          // domRes * domRes ordered-float atomic min front depth
     StrandUInt4Buffer domOpacity;       // domRes * domRes 4-layer fixed-point (1/1024) optical depth
     StrandUIntBuffer opaqueDomDepth;    // domRes * domRes ordered-float atomic min depth of opaque scene meshes
+    StrandFloatBuffer opaqueHiZ;        // 6-level conservative max linear view-Z pyramid (4x4..128x128 blocks)
+    StrandUIntBuffer indirectArgs;      // Visibility: [0..2] sort, [3..5] activeVis, [6..8] emptyVis; Lighting: [0..2] active, [3..5] bg
+    StrandUIntBuffer tileList;          // Visibility: 3*T (sort, activeVis, emptyVis); Lighting: 2*tile8Total packed tiles
     StrandFloat4Buffer opaqueTris;      // 3x float4 per opaque scene triangle (world space) for shadow rasterization
     StrandFloat4Buffer envIrradianceSH; // 9x float4 L2 cosine-convolved RGB irradiance SH
     StrandFloat4Buffer envPrefiltered;  // 8x 256x128 GGX-prefiltered lat-long specular layers
@@ -123,8 +146,8 @@ struct StrandParameters
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
-    StrandUInt hasOpaqueDom, opaqueTriCount, padding0, padding1;
-    StrandUInt padding2;
+    StrandUInt hasOpaqueDom, opaqueTriCount, bcsdfMode, hasOpaqueHiZ; // bcsdfMode: 0=adaptive, 1=chiang, 2=farField
+    StrandUInt padding0, padding1;
     STRAND_FLOAT4(light);               // xyz: direction toward key light, w: intensity
     STRAND_FLOAT4(rimLight);            // xyz: direction toward rim/back light, w: intensity
     STRAND_FLOAT4(background);          // rgb: fallback clear color, w: unused
@@ -134,13 +157,16 @@ struct StrandParameters
     STRAND_FLOAT4(envParams);           // x: intensity, y: rotationRadians, z: specularScale, w: transmissionScale
     STRAND_FLOAT4(envScatterParams);    // x: multiScatterScale, y: sceneLightScale, zw: reserved
     STRAND_FLOAT4(contactShadowParams); // x: opaqueHeadShadow, y: hairOnOpaqueShadow, z: scalpContactAO, w: opaqueShadowBias
+    STRAND_FLOAT4(opaqueShadowTint);    // rgb: hair->opaque shadow tint multiplier, w: ambient floor [0..0.9]
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440005ull;
-static_assert(sizeof(StrandSegment) == 112 && sizeof(StrandVisibilityRecord) == 16);
+inline constexpr uint64_t kStrandABI = 0x535452414e44000bull;
+inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
+static_assert(sizeof(StrandSegmentHot) == 64 && sizeof(StrandSegmentCold) == 48 && kStrandSegmentTotalStride == 112);
+static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRecord) == 16);
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 256);
 static_assert(sizeof(StrandSceneLight) == 80);
-static_assert(sizeof(StrandParameters) == 400 && offsetof(StrandParameters, light) == 256);
+static_assert(sizeof(StrandParameters) == 480 && offsetof(StrandParameters, light) == 320);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

@@ -1,10 +1,17 @@
 #include "RHITest.h"
+#include "Runtime/Render/Core/StrandParameters.h"
+#include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Scene/SceneDocument.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <numeric>
 
 namespace metallic::tests {
 namespace {
@@ -280,33 +287,296 @@ public:
             require(reloadDifference > 1e-5f && afterReload[center + 3] == beforeReload[center + 3],
                     "Fiber material reload failed or altered geometric coverage");
 
+            // Tile sort cap (> 2048 segments in one tile): must flag overflow explicitly without
+            // corrupting joint union on the canonically sorted prefix.
+            {
+                nlohmann::json denseAsset{{"version", 1},
+                                          {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                                          {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
+                                          {"strands", nlohmann::json::array()}};
+                for (uint32_t s = 0; s < 1025u; ++s) {
+                    const double z = s == 0u ? 0.0 : -0.1;
+                    denseAsset["strands"].push_back(
+                        {{"id", 1000u + s},
+                         {"material", 0},
+                         {"opacity", 0.5},
+                         {"points",
+                          {{{"position", {-0.7, 0.0, z}}, {"radius", 0.04}},
+                           {{"position", {0.0, 0.0, z}}, {"radius", 0.04}},
+                           {{"position", {0.7, 0.0, z}}, {"radius", 0.04}}}}});
+                }
+                std::ofstream(fixture) << denseAsset.dump();
+                sample.graph.findNode("Strands")->properties["path"] = fixture.string();
+                sample.graph.findNode("Strands")->properties["capacity"] = 1;
+                sample.graph.markDirty();
+                runtime("Fiber", "shadows", false);
+                runtime("Fiber", "overflowPolicy", "diagnostic");
+                auto denseCounts = capture("Strands.counts");
+                std::array<uint32_t, 4> denseCount{};
+                std::memcpy(denseCount.data(), denseCounts.data() + center * 4, 16);
+                require(denseCount[1] >= 2u,
+                        "Tile sort truncation (> 2048 segs) did not report overflow: " + std::to_string(denseCount[1]));
+                auto denseDiag = floats("Fiber.color");
+                require(denseDiag[center] == 1.0f && denseDiag[center + 1] == 0.0f && denseDiag[center + 2] == 1.0f,
+                        "Tile sort truncation was not diagnosed as magenta");
+                runtime("Fiber", "overflowPolicy", "nearest");
+                auto denseNearest = floats("Fiber.color");
+                require(std::abs(denseNearest[center + 3] - 0.5f) < 1e-4f,
+                        "Tile sort truncation corrupted joint union coverage: " + std::to_string(denseNearest[center + 3]));
+                // Binding an opaque occluder in front of all 2050 segments must cull them in Hi-Z
+                // BEFORE tile binning, eliminating tile sort overflow completely (counts.y == 0).
+                auto* hizDepthNode = sample.graph.addNode("ClearColorPass", "HiZDepth", {{"color", {1.0, 0.0, 0.0, 1.0}}});
+                require(hizDepthNode != nullptr, "Add Hi-Z opaque depth occluder");
+                auto* hizEdge = sample.graph.addEdge("HiZDepth.color", "Strands.opaqueDepth");
+                require(hizEdge != nullptr, "Bind Hi-Z opaque depth");
+                const auto hizEdgeId = hizEdge->id;
+                sample.graph.markDirty();
+                auto hizCounts = capture("Strands.counts");
+                std::array<uint32_t, 4> hizCount{};
+                std::memcpy(hizCount.data(), hizCounts.data() + center * 4, 16);
+                require(hizCount[0] == 0u && hizCount[1] == 0u && hizCount[2] == 0u,
+                        "Hi-Z culling failed to cull occluded strands before tile binning: counts=" +
+                            std::to_string(hizCount[0]) + "," + std::to_string(hizCount[1]) + "," +
+                            std::to_string(hizCount[2]));
+                sample.graph.removeEdge(hizEdgeId);
+                sample.graph.removeNode(sample.graph.findNode("HiZDepth")->id);
+                runtime("Fiber", "overflowPolicy", "diagnostic");
+            }
+
+            // Hair -> Opaque cast shadow must be neutral under neutral ambient (no hardcoded bisque tint).
+            {
+                nlohmann::json castAsset{
+                    {"version", 1},
+                    {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                    {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
+                    {"strands", nlohmann::json::array()}};
+                for (int row = 0; row < 17; ++row) {
+                    const double z = 1.36 + 0.005 * row;
+                    castAsset["strands"].push_back(
+                        {{"id", 5000u + uint32_t(row)},
+                         {"material", 0},
+                         {"opacity", 1.0},
+                         {"points",
+                          {{{"position", {-0.08, 0.18, z}}, {"radius", 0.02}},
+                           {{"position", {-0.04, 0.18, z}}, {"radius", 0.02}},
+                           {{"position", {0.0, 0.18, z}}, {"radius", 0.02}},
+                           {{"position", {0.04, 0.18, z}}, {"radius", 0.02}},
+                           {{"position", {0.08, 0.18, z}}, {"radius", 0.02}}}}});
+                }
+                std::ofstream(fixture) << castAsset.dump();
+                auto* opaqueNode = sample.graph.addNode("ClearColorPass", "CastOpaque", {{"color", {1.0, 1.0, 1.0, 1.0}}});
+                auto* depthNode = sample.graph.addNode("ClearColorPass", "CastDepth", {{"color", {1.0, 0.0, 0.0, 1.0}}});
+                require(opaqueNode != nullptr && depthNode != nullptr, "Add cast shadow opaque fixtures");
+                auto* eColor = sample.graph.addEdge("CastOpaque.color", "Fiber.opaqueColor");
+                auto* eVisDepth = sample.graph.addEdge("CastDepth.color", "Strands.opaqueDepth");
+                auto* eLitDepth = sample.graph.addEdge("CastDepth.color", "Fiber.opaqueDepth");
+                require(eColor != nullptr && eVisDepth != nullptr && eLitDepth != nullptr, "Bind cast shadow edges");
+                const auto eColorId = eColor->id, eVisDepthId = eVisDepth->id, eLitDepthId = eLitDepth->id;
+                auto& svp = sample.graph.findNode("Strands")->properties;
+                auto& flp = sample.graph.findNode("Fiber")->properties;
+                svp["path"] = fixture.string();
+                svp["capacity"] = 4;
+                svp["lightDirection"] = {0.0, 1.0, 0.0};
+                flp["lightDirection"] = {0.0, 1.0, 0.0};
+                flp["ambientTop"] = {1.0, 1.0, 1.0};
+                sample.graph.markDirty();
+                runtime("Fiber", "shadows", true);
+                runtime("Fiber", "shadowMode", "deepOpacityMap");
+                runtime("Fiber", "hairOnOpaqueShadow", 1.0);
+                runtime("Fiber", "hairOnOpaqueShadowFloor", 0.36);
+                auto castImg = floats("Fiber.color");
+                const float r = castImg[center + 0], g = castImg[center + 1], b = castImg[center + 2], a = castImg[center + 3];
+                require(a == 0.0f && r < 0.95f && r >= 0.34f,
+                        "Hair->Opaque DOM cast shadow did not attenuate background: rgba=" + std::to_string(r) + "," +
+                            std::to_string(g) + "," + std::to_string(b) + "," + std::to_string(a));
+                require(std::abs(r - g) < 1e-4f && std::abs(g - b) < 1e-4f,
+                        "Hair->Opaque cast shadow retained non-neutral hardcoded tint: rgb=" + std::to_string(r) + "," +
+                            std::to_string(g) + "," + std::to_string(b));
+                sample.graph.removeEdge(eColorId);
+                sample.graph.removeEdge(eVisDepthId);
+                sample.graph.removeEdge(eLitDepthId);
+                sample.graph.removeNode(sample.graph.findNode("CastOpaque")->id);
+                sample.graph.removeNode(sample.graph.findNode("CastDepth")->id);
+                sample.graph.findNode("Strands")->properties.erase("lightDirection");
+                sample.graph.findNode("Fiber")->properties.erase("lightDirection");
+                runtime("Fiber", "hairOnOpaqueShadow", 0.0);
+                runtime("Fiber", "shadowMode", "auto");
+            }
+
+            // Off-origin groom with useSceneLights must align Visibility DOM and Lighting dominant light
+            // around the true groom AABB center rather than a hardcoded origin offset.
+            {
+                nlohmann::json offOriginAsset{
+                    {"version", 1},
+                    {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                    {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
+                    {"strands",
+                     {{{"id", 6000u},
+                       {"material", 0},
+                       {"opacity", 1.0},
+                       {"points",
+                        {{{"position", {11.8, 0.0, 0.0}}, {"radius", 0.04}},
+                         {{"position", {12.2, 0.0, 0.0}}, {"radius", 0.04}}}}}}}};
+                for (int row = 0; row < 17; ++row) {
+                    const double z = -0.04 + 0.005 * row;
+                    offOriginAsset["strands"].push_back(
+                        {{"id", 6001u + uint32_t(row)},
+                         {"material", 0},
+                         {"opacity", 1.0},
+                         {"points",
+                          {{{"position", {11.92, 0.22, z}}, {"radius", 0.02}},
+                           {{"position", {11.96, 0.22, z}}, {"radius", 0.02}},
+                           {{"position", {12.00, 0.22, z}}, {"radius", 0.02}},
+                           {{"position", {12.04, 0.22, z}}, {"radius", 0.02}},
+                           {{"position", {12.08, 0.22, z}}, {"radius", 0.02}}}}});
+                }
+                std::ofstream(fixture) << offOriginAsset.dump();
+                scene::LightingSettings lighting{};
+                scene::PunctualLight originLight{};
+                originLight.name = "OriginLight";
+                originLight.properties.type = "point";
+                originLight.position = {0.0f, 0.24f, 0.5f};
+                originLight.properties.color = {1.0f, 0.0f, 0.0f};
+                originLight.properties.intensity = 25.0;
+                originLight.properties.range = 40.0;
+                originLight.enabled = true;
+                scene::PunctualLight localLight{};
+                localLight.name = "LocalLight";
+                localLight.properties.type = "point";
+                localLight.position = {12.0f, 0.65f, 0.0f};
+                localLight.properties.color = {0.0f, 1.0f, 0.0f};
+                localLight.properties.intensity = 25.0;
+                localLight.properties.range = 40.0;
+                localLight.enabled = true;
+                lighting.lights = {originLight, localLight};
+                require(preview.setLighting(lighting), "Set off-origin scene lights");
+
+                RenderView offOriginView;
+                require(offOriginView.setRenderResolution(w, h), "Set off-origin resolution");
+                ViewCamera offCam;
+                offCam.eye = {12.0f, 0.0f, 2.4f};
+                offCam.center = {12.0f, 0.0f, 0.0f};
+                offCam.fovDegrees = 45.0f;
+                require(offOriginView.setCamera(offCam), "Set off-origin camera");
+                preview.bindRenderView(&offOriginView);
+
+                auto& svp = sample.graph.findNode("Strands")->properties;
+                auto& flp = sample.graph.findNode("Fiber")->properties;
+                svp["path"] = fixture.string();
+                svp["capacity"] = 4;
+                flp["ambientIntensity"] = 0.0;
+                sample.graph.markDirty();
+                runtime("Strands", "useSceneLights", true);
+                runtime("Fiber", "useSceneLights", true);
+                runtime("Fiber", "shadowMode", "deepOpacityMap");
+                runtime("Fiber", "lightIntensity", 0.0);
+                runtime("Fiber", "multiScatter", 0.0);
+                runtime("Fiber", "shadowDensity", 3.0);
+                runtime("Fiber", "shadows", false);
+                auto unshadowedLocal = floats("Fiber.color");
+                runtime("Fiber", "shadows", true);
+                auto shadowedLocal = floats("Fiber.color");
+                require(unshadowedLocal[center + 1] > 1e-4f,
+                        "Off-origin local scene light did not illuminate strand: G=" +
+                            std::to_string(unshadowedLocal[center + 1]));
+                require(shadowedLocal[center + 1] < unshadowedLocal[center + 1] * 0.85f,
+                        "Off-origin DOM/Lighting dominant light mismatch: unshadowedG=" +
+                            std::to_string(unshadowedLocal[center + 1]) +
+                            " shadowedG=" + std::to_string(shadowedLocal[center + 1]));
+
+                preview.bindRenderView(nullptr);
+                preview.setLighting(scene::LightingSettings{});
+                runtime("Strands", "useSceneLights", false);
+                runtime("Fiber", "useSceneLights", false);
+                runtime("Fiber", "shadowMode", "auto");
+                runtime("Fiber", "lightIntensity", 3.0);
+                runtime("Fiber", "multiScatter", 0.55);
+                runtime("Fiber", "shadowDensity", 1.25);
+                flp.erase("ambientIntensity");
+            }
+
             // addNode may relocate node storage: reacquire properties after graph edits.
             sample.graph.findNode("Strands")->properties["path"] =
                 PROJECT_SOURCE_DIR "/Asset/Strands/NativeGroom.strands.json";
             sample.graph.findNode("Strands")->properties["capacity"] = 8;
             sample.graph.findNode("Fiber")->properties["shadows"] = true;
             sample.graph.markDirty();
+            runtime("Fiber", "bcsdfMode", "chiang");
             require(bool(preview.render(sample.graph, 512, 512, "FinalBlit.color")), preview.lastLog());
+            const auto chiangPixels = preview.pixels();
+            require(saveRgba8Png(context.outputDirectory / "NativeGroom_Chiang.png",
+                                 reinterpret_cast<const uint8_t*>(chiangPixels.data()), 512, 512, log),
+                    log);
+            runtime("Fiber", "bcsdfMode", "farField");
+            require(bool(preview.render(sample.graph, 512, 512, "FinalBlit.color")), preview.lastLog());
+            const auto farFieldPixels = preview.pixels();
+            require(saveRgba8Png(context.outputDirectory / "NativeGroom_FarField.png",
+                                 reinterpret_cast<const uint8_t*>(farFieldPixels.data()), 512, 512, log),
+                    log);
+            runtime("Fiber", "bcsdfMode", "adaptive");
+            require(bool(preview.render(sample.graph, 512, 512, "FinalBlit.color")), preview.lastLog());
+            const auto adaptivePixels = preview.pixels();
             require(saveRgba8Png(context.outputDirectory / "NativeGroom.png",
-                                 reinterpret_cast<const uint8_t*>(preview.pixels().data()), 512, 512, log),
+                                 reinterpret_cast<const uint8_t*>(adaptivePixels.data()), 512, 512, log),
                     log);
             require(bool(preview.render(sample.graph, 512, 512, "Strands.counts")), preview.lastLog());
             const auto& groomCounts = preview.readbackBytes();
             uint32_t maximumLayers = 0, maximumCandidates = 0, coveredPixels = 0, overflowPixels = 0;
-            for (size_t offset = 0; offset < groomCounts.size(); offset += 16) {
+            double adaptiveAbsSum = 0.0, adaptiveSqSum = 0.0, farFieldAbsSum = 0.0, farFieldSqSum = 0.0;
+            double chiangLumSum = 0.0, adaptiveLumSum = 0.0, farFieldLumSum = 0.0;
+            const auto* cBytes = reinterpret_cast<const uint8_t*>(chiangPixels.data());
+            const auto* aBytes = reinterpret_cast<const uint8_t*>(adaptivePixels.data());
+            const auto* fBytes = reinterpret_cast<const uint8_t*>(farFieldPixels.data());
+            for (size_t px = 0; px < 512u * 512u; ++px) {
                 std::array<uint32_t, 4> pixel;
-                std::memcpy(pixel.data(), groomCounts.data()+offset, 16);
+                std::memcpy(pixel.data(), groomCounts.data() + px * 16, 16);
                 overflowPixels += pixel[1] != 0;
                 maximumLayers = std::max(maximumLayers, pixel[0]);
                 maximumCandidates = std::max(maximumCandidates, pixel[2]);
-                coveredPixels += pixel[0] != 0;
+                if (pixel[0] != 0) {
+                    ++coveredPixels;
+                    const size_t bOff = px * 4;
+                    double cLum = 0.0, aLum = 0.0, fLum = 0.0;
+                    static constexpr double kLumW[3]{0.2126, 0.7152, 0.0722};
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double cv = cBytes[bOff + ch] / 255.0;
+                        const double av = aBytes[bOff + ch] / 255.0;
+                        const double fv = fBytes[bOff + ch] / 255.0;
+                        const double da = av - cv;
+                        const double df = fv - cv;
+                        adaptiveAbsSum += std::abs(da);
+                        adaptiveSqSum += da * da;
+                        farFieldAbsSum += std::abs(df);
+                        farFieldSqSum += df * df;
+                        cLum += cv * kLumW[ch];
+                        aLum += av * kLumW[ch];
+                        fLum += fv * kLumW[ch];
+                    }
+                    chiangLumSum += cLum;
+                    adaptiveLumSum += aLum;
+                    farFieldLumSum += fLum;
+                }
             }
             require(coveredPixels > 1000, "Default groom was not visible");
+            const double normSamples = double(coveredPixels) * 3.0;
+            const double adaptiveMae = adaptiveAbsSum / normSamples;
+            const double adaptiveRmse = std::sqrt(adaptiveSqSum / normSamples);
+            const double farFieldMae = farFieldAbsSum / normSamples;
+            const double farFieldRmse = std::sqrt(farFieldSqSum / normSamples);
+            const double adaptiveLumRatio = chiangLumSum > 0.0 ? adaptiveLumSum / chiangLumSum : 0.0;
+            const double farFieldLumRatio = chiangLumSum > 0.0 ? farFieldLumSum / chiangLumSum : 0.0;
+            require(adaptiveRmse < 0.08 && adaptiveLumRatio > 0.75 && adaptiveLumRatio < 1.25,
+                    "Adaptive FarField BCSDF diverged from Chiang reference: rmse=" + std::to_string(adaptiveRmse) +
+                        " lumRatio=" + std::to_string(adaptiveLumRatio));
             std::ofstream(context.outputDirectory / "NativeStrandMetrics.json") << nlohmann::json{
                 {"width",512},{"height",512},{"capacity",8},{"maximumLayers",maximumLayers},
                 {"maximumCandidates",maximumCandidates},{"coveredPixels",coveredPixels},
                 {"overflowPixels",overflowPixels},{"shadowRgbDifference",shadowDifference},
-                {"materialReloadRgbDifference",reloadDifference},{"subpixelCoverageRelativeTolerance",0.08}}.dump(2);
+                {"materialReloadRgbDifference",reloadDifference},{"subpixelCoverageRelativeTolerance",0.08},
+                {"adaptiveVsChiangMae",adaptiveMae},{"adaptiveVsChiangRmse",adaptiveRmse},
+                {"adaptiveVsChiangLumRatio",adaptiveLumRatio},
+                {"farFieldVsChiangMae",farFieldMae},{"farFieldVsChiangRmse",farFieldRmse},
+                {"farFieldVsChiangLumRatio",farFieldLumRatio}}.dump(2);
             require(overflowPixels == 0, "Default sample overflowed its declared capacity: " + std::to_string(maximumCandidates));
             return RHITestResult::pass(
                 "Native curves: layers, joints, IDs, deformation/camera motion, cuts, near clip, orthographic view, "
@@ -319,5 +589,367 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(NativeStrandTest);
+
+class GroomCountersObserver final : public render::IRenderDebugObserver
+{
+public:
+    explicit GroomCountersObserver(uint32_t width, uint32_t height)
+        : tileTotal_(((width + kStrandTileSize - 1u) / kStrandTileSize) *
+                     ((height + kStrandTileSize - 1u) / kStrandTileSize))
+    {
+    }
+    bool requiresResourceReadback() const override { return true; }
+    void compiled(debug::DebugValue) override {}
+    void beginExecution(render::Device& device, debug::DebugEvidenceStamp, render::RenderSubsystemHost*) override
+    {
+        device_ = &device;
+        if (!readback_) {
+            auto created = device.createBuffer(BufferDesc{
+                .size = 64,
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+            });
+            if (created && *created) {
+                readback_ = std::move(*created);
+            }
+        }
+        sawTileMeta_ = false;
+        sawSortArgs_ = false;
+        sawIndirectArgs_ = false;
+        tileEntriesTotal = 0;
+        activeSortTiles = 0;
+        activeVisibilityTiles = 0;
+        emptyVisibilityTiles = 0;
+        activeLightingTiles = 0;
+        backgroundLightingTiles = 0;
+    }
+    void boundary(render::CommandBuffer& cmd, std::string_view checkpoint, uint32_t, std::string_view,
+                  std::span<const render::DebugResourceBinding> resources, const debug::DebugValue&) override
+    {
+        if (!readback_ || checkpoint != "AfterPass") { return; }
+        for (const auto& b : resources) {
+            if (!sawTileMeta_ && b.buffer && b.id == "Strands.tileMeta") {
+                const uint64_t off = uint64_t(tileTotal_) * 3ull * sizeof(uint32_t);
+                if (b.buffer->desc().size >= off + sizeof(uint32_t)) {
+                    const MemoryBarrierDesc pre{
+                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                    (void)cmd.synchronize({.memory = {&pre, 1}});
+                    auto src = b.buffer->slice({off, sizeof(uint32_t)});
+                    auto dst = readback_->slice({0, sizeof(uint32_t)});
+                    if (src && dst && cmd.copyBuffer(*src, *dst)) {
+                        sawTileMeta_ = true;
+                    }
+                    const MemoryBarrierDesc post{
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+                    (void)cmd.synchronize({.memory = {&post, 1}});
+                }
+            }
+            if (!sawSortArgs_ && b.buffer && b.id == "Strands.sortIndirectArgs") {
+                if (b.buffer->desc().size >= 9ull * sizeof(uint32_t)) {
+                    const MemoryBarrierDesc pre{
+                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                    (void)cmd.synchronize({.memory = {&pre, 1}});
+                    auto src = b.buffer->slice({0, 9ull * sizeof(uint32_t)});
+                    auto dst = readback_->slice({4, 9ull * sizeof(uint32_t)});
+                    if (src && dst && cmd.copyBuffer(*src, *dst)) {
+                        sawSortArgs_ = true;
+                    }
+                }
+            }
+            if (!sawIndirectArgs_ && b.buffer && b.id == "Fiber.lightingIndirectArgs") {
+                if (b.buffer->desc().size >= 6ull * sizeof(uint32_t)) {
+                    const MemoryBarrierDesc pre{
+                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                    (void)cmd.synchronize({.memory = {&pre, 1}});
+                    auto src = b.buffer->slice({0, 6ull * sizeof(uint32_t)});
+                    auto dst = readback_->slice({40, 6ull * sizeof(uint32_t)});
+                    if (src && dst && cmd.copyBuffer(*src, *dst)) {
+                        sawIndirectArgs_ = true;
+                    }
+                }
+            }
+        }
+    }
+    void endExecution(bool) override {}
+    void readCompletedCounters()
+    {
+        if (!readback_) { return; }
+        void* mapped = readback_->map();
+        if (!mapped) { return; }
+        readback_->invalidate({0, 64});
+        if (sawTileMeta_) {
+            std::memcpy(&tileEntriesTotal, mapped, sizeof(uint32_t));
+        }
+        if (sawSortArgs_) {
+            uint32_t visArgs[9]{};
+            std::memcpy(visArgs, static_cast<const uint8_t*>(mapped) + 4, sizeof(visArgs));
+            activeSortTiles = visArgs[0];
+            activeVisibilityTiles = visArgs[3];
+            emptyVisibilityTiles = visArgs[6];
+        }
+        if (sawIndirectArgs_) {
+            uint32_t args[6]{};
+            std::memcpy(args, static_cast<const uint8_t*>(mapped) + 40, sizeof(args));
+            activeLightingTiles = args[0];
+            backgroundLightingTiles = args[3];
+        }
+        readback_->unmap();
+    }
+
+    uint32_t tileEntriesTotal = 0;
+    uint32_t activeSortTiles = 0;
+    uint32_t activeVisibilityTiles = 0;
+    uint32_t emptyVisibilityTiles = 0;
+    uint32_t activeLightingTiles = 0;
+    uint32_t backgroundLightingTiles = 0;
+
+private:
+    uint32_t tileTotal_ = 0;
+    render::Device* device_ = nullptr;
+    std::unique_ptr<render::Buffer> readback_;
+    bool sawTileMeta_ = false;
+    bool sawSortArgs_ = false;
+    bool sawIndirectArgs_ = false;
+};
+
+class GroomRealtimeBenchmarkTest final : public RHITest
+{
+public:
+    GroomRealtimeBenchmarkTest()
+    {
+        name = "groom_realtime_benchmark";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            // Disable validation during GPU timing collection for accurate release timings.
+            require(bool(preview.initialize(false, false, false)), "Initialize Groom benchmark preview");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1920;
+            constexpr uint32_t kHeight = 1080;
+            constexpr uint32_t kWarmup = 8;
+            constexpr uint32_t kSamples = 24;
+
+            auto setRuntime = [&](const char* node, const char* key, nlohmann::json value) {
+                require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(value)),
+                        std::string("Set runtime property ") + node + "." + key);
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+            auto meanOf = [](const std::vector<double>& values) -> double {
+                if (values.empty()) { return 0.0; }
+                return std::accumulate(values.begin(), values.end(), 0.0) / double(values.size());
+            };
+
+            // 1. Capture exact Hi-Z tile-entry counts & Indirect lighting tile split (single synchronized frames).
+            GroomCountersObserver observer(kWidth, kHeight);
+            preview.setDebugObserver(&observer);
+            setRuntime("Strands", "enableHiZ", false);
+            setRuntime("Fiber", "bcsdfMode", "adaptive");
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)), preview.lastLog());
+            observer.readCompletedCounters();
+            const uint32_t tileEntriesHiZOff = observer.tileEntriesTotal;
+            const uint32_t activeSortTilesHiZOff = observer.activeSortTiles;
+            const uint32_t activeVisTilesHiZOff = observer.activeVisibilityTiles;
+            const uint32_t activeTilesHiZOff = observer.activeLightingTiles;
+
+            setRuntime("Strands", "enableHiZ", true);
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)), preview.lastLog());
+            observer.readCompletedCounters();
+            const uint32_t tileEntriesHiZOn = observer.tileEntriesTotal;
+            const uint32_t activeSortTilesHiZOn = observer.activeSortTiles;
+            const uint32_t activeVisTilesHiZOn = observer.activeVisibilityTiles;
+            const uint32_t emptyVisTilesHiZOn = observer.emptyVisibilityTiles;
+            const uint32_t activeTiles = observer.activeLightingTiles;
+            const uint32_t bgTiles = observer.backgroundLightingTiles;
+            preview.setDebugObserver(nullptr);
+            (void)preview.collectCompletedGpuExecutionStats();
+            require(tileEntriesHiZOff > 0 && tileEntriesHiZOn > 0 && activeTiles > 0,
+                    "Failed to read back Groom Hi-Z or Indirect tile counters");
+
+            // 2. Capture 1080p visual A/B (chiang vs adaptive) and coverage stats.
+            preview.setRawReadbackEnabled(true);
+            setRuntime("Strands", "enableHiZ", true);
+            setRuntime("Fiber", "bcsdfMode", "chiang");
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)), preview.lastLog());
+            const auto chiangPixels = preview.pixels();
+            require(saveRgba8Png(context.outputDirectory / "Groom1080p_Chiang.png",
+                                 reinterpret_cast<const uint8_t*>(chiangPixels.data()), kWidth, kHeight, log),
+                    log);
+            setRuntime("Fiber", "bcsdfMode", "adaptive");
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)), preview.lastLog());
+            const auto adaptivePixels = preview.pixels();
+            require(saveRgba8Png(context.outputDirectory / "Groom1080p_Adaptive.png",
+                                 reinterpret_cast<const uint8_t*>(adaptivePixels.data()), kWidth, kHeight, log),
+                    log);
+            require(bool(preview.render(sample.graph, kWidth, kHeight, "Strands.counts", true)), preview.lastLog());
+            const auto& countsBytes = preview.readbackBytes();
+            uint32_t coveredPixels = 0, overflowPixels = 0, maxLayers = 0, maxCandidates = 0;
+            double absSum = 0.0, sqSum = 0.0, cLumSum = 0.0, aLumSum = 0.0;
+            const auto* cBytes = reinterpret_cast<const uint8_t*>(chiangPixels.data());
+            const auto* aBytes = reinterpret_cast<const uint8_t*>(adaptivePixels.data());
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                std::array<uint32_t, 4> c{};
+                std::memcpy(c.data(), countsBytes.data() + px * 16, 16);
+                overflowPixels += c[1] != 0;
+                maxLayers = std::max(maxLayers, c[0]);
+                maxCandidates = std::max(maxCandidates, c[2]);
+                if (c[0] != 0) {
+                    ++coveredPixels;
+                    const size_t bOff = px * 4;
+                    static constexpr double kW[3]{0.2126, 0.7152, 0.0722};
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double cv = cBytes[bOff + ch] / 255.0;
+                        const double av = aBytes[bOff + ch] / 255.0;
+                        const double d = av - cv;
+                        absSum += std::abs(d);
+                        sqSum += d * d;
+                        cLumSum += cv * kW[ch];
+                        aLumSum += av * kW[ch];
+                    }
+                }
+            }
+            preview.setRawReadbackEnabled(false);
+            (void)preview.collectCompletedGpuExecutionStats();
+
+            // 3. Timed GPU benchmark across 4 configurations (no readback, no debug observer).
+            struct BenchConfig {
+                const char* id;
+                bool enableHiZ;
+                const char* bcsdfMode;
+            };
+            constexpr BenchConfig kConfigs[]{
+                {"hiz_off_chiang", false, "chiang"},
+                {"hiz_on_chiang", true, "chiang"},
+                {"hiz_on_adaptive", true, "adaptive"},
+                {"hiz_on_farfield", true, "farField"},
+            };
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"warmupFrames", kWarmup},
+                {"sampleFrames", kSamples},
+                {"tileEntriesHiZOff", tileEntriesHiZOff},
+                {"tileEntriesHiZOn", tileEntriesHiZOn},
+                {"hizTileEntryReductionPct",
+                 tileEntriesHiZOff > 0 ? 100.0 * double(tileEntriesHiZOff - tileEntriesHiZOn) / double(tileEntriesHiZOff) : 0.0},
+                {"binTileSize", kStrandTileSize},
+                {"binTotalTiles",
+                 ((kWidth + kStrandTileSize - 1u) / kStrandTileSize) *
+                     ((kHeight + kStrandTileSize - 1u) / kStrandTileSize)},
+                {"sortActiveTilesHiZOff", activeSortTilesHiZOff},
+                {"sortActiveTilesHiZOn", activeSortTilesHiZOn},
+                {"visibilityActiveTiles8x8HiZOff", activeVisTilesHiZOff},
+                {"visibilityActiveTiles8x8HiZOn", activeVisTilesHiZOn},
+                {"visibilityEmptyTiles8x8HiZOn", emptyVisTilesHiZOn},
+                {"visibilityActiveTilePct",
+                 (activeVisTilesHiZOn + emptyVisTilesHiZOn) > 0
+                     ? 100.0 * double(activeVisTilesHiZOn) / double(activeVisTilesHiZOn + emptyVisTilesHiZOn)
+                     : 0.0},
+                {"lightingTotalTiles8x8", activeTiles + bgTiles},
+                {"lightingActiveTiles8x8HiZOff", activeTilesHiZOff},
+                {"lightingActiveTiles8x8", activeTiles},
+                {"lightingBackgroundTiles8x8", bgTiles},
+                {"lightingActiveTilePct",
+                 (activeTiles + bgTiles) > 0 ? 100.0 * double(activeTiles) / double(activeTiles + bgTiles) : 0.0},
+                {"coveredPixels", coveredPixels},
+                {"coveredPixelPct", 100.0 * double(coveredPixels) / double(size_t(kWidth) * kHeight)},
+                {"overflowPixels", overflowPixels},
+                {"maxLayers", maxLayers},
+                {"maxCandidates", maxCandidates},
+                {"adaptiveVsChiang1080pMae", coveredPixels > 0 ? absSum / (double(coveredPixels) * 3.0) : 0.0},
+                {"adaptiveVsChiang1080pRmse", coveredPixels > 0 ? std::sqrt(sqSum / (double(coveredPixels) * 3.0)) : 0.0},
+                {"adaptiveVsChiang1080pLumRatio", cLumSum > 0.0 ? aLumSum / cLumSum : 0.0},
+                {"configs", nlohmann::json::object()},
+            };
+
+            for (const auto& cfg : kConfigs) {
+                setRuntime("Strands", "enableHiZ", cfg.enableHiZ);
+                setRuntime("Fiber", "bcsdfMode", cfg.bcsdfMode);
+                std::vector<double> totalGpu, strandsGpu, fiberGpu, vbufferGpu, deferredGpu;
+                std::map<std::string, std::vector<double>> sectionGpu;
+                for (uint32_t frame = 0; frame < kWarmup + kSamples; ++frame) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)),
+                            preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    require(bool(preview.collectCompletedGpuExecutionStats().transform(
+                                [&](auto value) { completed = std::move(value); })) &&
+                                !completed.empty(),
+                            "Missing GPU execution stats");
+                    const auto& stats = completed.back();
+                    require(stats.gpuTimingAvailable && !stats.profilingOverflow,
+                            "GPU timing unavailable or overflowed");
+                    if (frame >= kWarmup) {
+                        totalGpu.push_back(stats.gpuMilliseconds);
+                        for (const auto& node : stats.nodes) {
+                            if (node.name == "Strands") { strandsGpu.push_back(node.gpuMilliseconds); }
+                            else if (node.name == "Fiber") { fiberGpu.push_back(node.gpuMilliseconds); }
+                            else if (node.name == "VBuffer") { vbufferGpu.push_back(node.gpuMilliseconds); }
+                            else if (node.name == "Deferred") { deferredGpu.push_back(node.gpuMilliseconds); }
+                            for (const auto& sec : node.sections) {
+                                if (sec.gpuTimingAvailable && sec.name.starts_with("Strand")) {
+                                    sectionGpu[sec.name].push_back(sec.gpuMilliseconds);
+                                }
+                            }
+                        }
+                    }
+                }
+                nlohmann::json sectionsJson = nlohmann::json::object();
+                for (const auto& [secName, values] : sectionGpu) {
+                    sectionsJson[secName] = {
+                        {"medianMs", medianOf(values)},
+                        {"meanMs", meanOf(values)},
+                    };
+                }
+                report["configs"][cfg.id] = {
+                    {"totalGpuMedianMs", medianOf(totalGpu)},
+                    {"totalGpuMeanMs", meanOf(totalGpu)},
+                    {"strandsGpuMedianMs", medianOf(strandsGpu)},
+                    {"strandsGpuMeanMs", meanOf(strandsGpu)},
+                    {"fiberGpuMedianMs", medianOf(fiberGpu)},
+                    {"fiberGpuMeanMs", meanOf(fiberGpu)},
+                    {"vbufferGpuMedianMs", medianOf(vbufferGpu)},
+                    {"deferredGpuMedianMs", medianOf(deferredGpu)},
+                    {"sections", std::move(sectionsJson)},
+                };
+            }
+
+            std::ofstream(context.outputDirectory / "GroomRealtimeBenchmark.json") << report.dump(2);
+            return RHITestResult::pass("Groom 15K-strand 1080p GPU benchmark recorded to GroomRealtimeBenchmark.json");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomRealtimeBenchmarkTest);
 } // namespace
 } // namespace metallic::tests
