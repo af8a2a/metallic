@@ -281,7 +281,9 @@ StrandDomView buildStrandDomView(float3 center, float3 ext, float3 toLight)
     const float halfSquare = std::max(halfX, halfY);
     StrandDomView view{};
     store3(view.originSlab, center);
-    view.originSlab[3] = std::max((2.0f * halfZ) / 6.0f, 0.005f);
+    // 4 exponential DOM strata cover [0, 1, 2, 4, 8] * dzSlab (= 80% of full light-space depth),
+    // concentrating 1.67x higher resolution in the frontmost 3-7 cm of overlapping curls.
+    view.originSlab[3] = std::max((2.0f * halfZ) / 10.0f, 0.004f);
     store3(view.rightHalfX, lightRight);
     view.rightHalfX[3] = halfSquare;
     store3(view.upHalfY, lightUp);

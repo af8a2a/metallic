@@ -393,12 +393,16 @@ void strandMeshDomOpacityMain(uint3 tid : SV_DispatchThreadID)
 
     uint sliceOff = viewIdx * (f.domResolution * f.domResolution);
     float segPixLen = length(gb - ga);
-    uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
+    uint steps = clamp(uint(ceil(segPixLen)), 1u, 32u);
+    float lodRadiusScale = max(f.lodParams.x, 1.0);
     float texelWorldSize = (2.0 * max(dv.rightHalfX.w, dv.upHalfY.w)) / max(domResF, 1.0);
+    float invTexelWorld = 1.0 / max(texelWorldSize, 1e-6);
     float dzSlab = max(dv.originSlab.w, 1e-4);
     float domOpacityVal = opacity * max(f.lodParams.z, 1.0);
     for (uint k = 0u; k < steps; ++k) {
-        float frac = steps > 1u ? float(k) / float(steps - 1u) : 0.5;
+        // Midpoint Riemann integration avoids double-counting shared vertices across adjacent segments
+        // and keeps DOM optical depth invariant to segment subdivision.
+        float frac = (float(k) + 0.5) / float(steps);
         float2 gp = lerp(ga, gb, frac);
         if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < domResF && gp.y < domResF) {
             uint2 cell = uint2(gp);
@@ -408,8 +412,10 @@ void strandMeshDomOpacityMain(uint3 tid : SV_DispatchThreadID)
             float zFront = meshOrderedUintToFloat(frontBits);
             float z = lerp(da.z, db.z, frac);
             float dz = max(z - zFront, 0.0);
-            float radiusWS = lerp(s.a.w, s.b.w, frac);
-            float coverage = saturate((2.0 * radiusWS) / max(texelWorldSize, 1e-6)) * domOpacityVal;
+            float radiusWS = lerp(s.a.w, s.b.w, frac) * lodRadiusScale;
+            float widthTex = (2.0 * radiusWS) * invTexelWorld;
+            float stepLenTex = max(segPixLen, widthTex) / float(steps);
+            float coverage = saturate(widthTex * min(stepLenTex, 1.5)) * domOpacityVal;
             uint fixedWeight = max(1u, uint(round(coverage * 1024.0)));
             uint layer = 3u;
             if (dz < dzSlab) { layer = 0u; }

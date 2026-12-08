@@ -190,9 +190,13 @@ float3 evaluateStrandEnvironmentIBL(
     float chiangBetaPoly = 5.969 + betaN * (-0.215 + betaN * (2.532 + betaN * (-10.73 + betaN * (5.574 + 0.245 * betaN))));
     float3 multiScatterAlbedo = exp(-chiangBetaPoly * sqrt(max(sigmaA, float3(0.0))));
 
-    // 4. Environment self-occlusion combining root AO + soft DOM volume depth attenuation
-    float envVisDirect = rootOcclusion * lerp(1.0, exp(-tauScaled * 0.55), 0.72);
-    float3 envVisScatter = rootOcclusion * lerp(float3(1.0), exp(logScatterAlbedo * (0.70 * sqrtTau)), 0.72);
+    // 4. Environment self-occlusion combining root AO + sharper R occlusion vs chromatic dual-scatter volume occlusion
+    float envVisDirect = rootOcclusion * lerp(1.0, exp(-tauScaled * 0.72), 0.78);
+    float3 envVisScatter = rootOcclusion * lerp(float3(1.0), exp(logScatterAlbedo * (0.75 * sqrtTau)), 0.75);
+    // Subtle grazing silhouette backlit rim translucency on outer hair locks (low tau, grazing view)
+    float sinThetaO = dot(wo, tangentWS);
+    float cosThetaO = sqrt(max(1.0 - sinThetaO * sinThetaO, 0.0));
+    float rimBacklitBoost = 1.0 + 0.45 * pow(1.0 - cosThetaO, 2.0) * exp(-tauScaled * 0.65);
 
     float specScale = p.envParams.z;
     float transScale = p.envParams.w;
@@ -210,13 +214,13 @@ float3 evaluateStrandEnvironmentIBL(
 
     // Lobe TT: backlit environment transmission halo
     float3 envTT = sampleStrandEnvSpecularSC(p, dirTT, clamp(0.35 * betaM + 0.45 * betaN + 0.15, 0.25, 1.0), envRotSC);
-    float ttWeight = oneMinusFCyl * oneMinusFCyl * 0.16;
+    float ttWeight = oneMinusFCyl * oneMinusFCyl * 0.18 * rimBacklitBoost;
     float3 iblTT = envTT * (ttWeight * attTT * envVisScatter * transScale);
 
     // Dual-Scattering Multi-Scatter Diffuse SH (from workgroup-cached gsEnvSH)
     float3 shIrradiance = evaluateStrandEnvIrradianceSHShared(p, nEnv, envRotSC);
     float3 iblMultiScatter = (shIrradiance * (1.0 / kStrandPi)) * multiScatterAlbedo *
-        envVisScatter * ((0.70 + 0.55 * multiScatterStrength) * scatterScale);
+        envVisScatter * ((0.68 + 0.58 * multiScatterStrength) * scatterScale);
 
     return iblR + iblTRT + iblTT + iblMultiScatter;
 }
@@ -1143,12 +1147,14 @@ void strandBinScatterMain(uint3 tid : SV_DispatchThreadID)
         float2 ga = proj.domA.xy;
         float2 gb = proj.domB.xy;
         float segPixLen = length(gb - ga);
-        uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
+        uint steps = clamp(uint(ceil(segPixLen)), 1u, 32u);
         float texelWorldSize = (2.0 * max(dv.rightHalfX.w, dv.upHalfY.w)) / max(domResF, 1.0);
+        float invTexelWorld = 1.0 / max(texelWorldSize, 1e-6);
         float dzSlab = max(dv.originSlab.w, 1e-4);
         float domOpacityVal = proj.screenMeta.y * max(f.lodParams.z, 1.0);
         for (uint k = 0u; k < steps; ++k) {
-            float frac = steps > 1u ? float(k) / float(steps - 1u) : 0.5;
+            // Midpoint Riemann integration avoids endpoint double-counting and stays subdivision-invariant.
+            float frac = (float(k) + 0.5) / float(steps);
             float2 gp = lerp(ga, gb, frac);
             if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < domResF && gp.y < domResF) {
                 uint2 cell = uint2(gp);
@@ -1159,8 +1165,9 @@ void strandBinScatterMain(uint3 tid : SV_DispatchThreadID)
                 float z = lerp(proj.domA.z, proj.domB.z, frac);
                 float dz = max(z - zFront, 0.0);
                 float radiusWS = lerp(proj.domA.w, proj.domB.w, frac);
-                // Effective texel coverage of this hair strand inside the DOM cell
-                float coverage = saturate((2.0 * radiusWS) / max(texelWorldSize, 1e-6)) * domOpacityVal;
+                float widthTex = (2.0 * radiusWS) * invTexelWorld;
+                float stepLenTex = max(segPixLen, widthTex) / float(steps);
+                float coverage = saturate(widthTex * min(stepLenTex, 1.5)) * domOpacityVal;
                 uint fixedWeight = max(1u, uint(round(coverage * 1024.0)));
                 uint layer = 3u;
                 if (dz < dzSlab) { layer = 0u; }
@@ -1207,13 +1214,14 @@ void strandDomOpacityExtraMain(uint3 tid : SV_DispatchThreadID)
     float rB = s.b.w * lodRadiusScale;
     float domOpacityVal = opacity * max(f.lodParams.z, 1.0);
     float texelWorldSize = (2.0 * max(dv.rightHalfX.w, dv.upHalfY.w)) / max(domResF, 1.0);
+    float invTexelWorld = 1.0 / max(texelWorldSize, 1e-6);
     float dzSlab = max(dv.originSlab.w, 1e-4);
     uint sliceOff = strandDomSliceOffset(f, viewIdx);
 
     float segPixLen = length(gb - ga);
-    uint steps = clamp(uint(ceil(segPixLen)) + 1u, 1u, 32u);
+    uint steps = clamp(uint(ceil(segPixLen)), 1u, 32u);
     for (uint k = 0u; k < steps; ++k) {
-        float frac = steps > 1u ? float(k) / float(steps - 1u) : 0.5;
+        float frac = (float(k) + 0.5) / float(steps);
         float2 gp = lerp(ga, gb, frac);
         if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < domResF && gp.y < domResF) {
             uint2 cell = uint2(gp);
@@ -1224,7 +1232,9 @@ void strandDomOpacityExtraMain(uint3 tid : SV_DispatchThreadID)
             float z = lerp(da.z, db.z, frac);
             float dz = max(z - zFront, 0.0);
             float radiusWS = lerp(rA, rB, frac);
-            float coverage = saturate((2.0 * radiusWS) / max(texelWorldSize, 1e-6)) * domOpacityVal;
+            float widthTex = (2.0 * radiusWS) * invTexelWorld;
+            float stepLenTex = max(segPixLen, widthTex) / float(steps);
+            float coverage = saturate(widthTex * min(stepLenTex, 1.5)) * domOpacityVal;
             uint fixedWeight = max(1u, uint(round(coverage * 1024.0)));
             uint layer = 3u;
             if (dz < dzSlab) { layer = 0u; }
@@ -1578,22 +1588,24 @@ float sampleDomOpticalDepthCellDirect(
     if (frontBits == 0xffffffffu) { return 0.0; }
     float zFront = orderedUintToFloat(frontBits);
     float dz = z - zFront;
-    // Tiny self-shadow bias prevents the frontmost hair from shadowing itself
-    if (dz <= dzSlab * 0.08) { return 0.0; }
+    // Smooth C1 self-shadow ramp prevents frontmost strands from popping near zFront
+    float selfFade = smoothstep(dzSlab * 0.04, dzSlab * 0.16, dz);
+    if (selfFade <= 0.0) { return 0.0; }
 
     float4 layers = float4(p.domOpacity.load(idx)) * (1.0 / 1024.0);
     // Piece-wise linear cumulative optical depth across the 4 DOM strata:
     // [0, dzSlab], [dzSlab, 2*dzSlab], [2*dzSlab, 4*dzSlab], [4*dzSlab, 8*dzSlab]
+    float tau;
     if (dz < dzSlab) {
-        return layers.x * saturate(dz / dzSlab);
+        tau = layers.x * saturate(dz / dzSlab);
+    } else if (dz < 2.0 * dzSlab) {
+        tau = layers.x + layers.y * saturate((dz - dzSlab) / dzSlab);
+    } else if (dz < 4.0 * dzSlab) {
+        tau = layers.x + layers.y + layers.z * saturate((dz - 2.0 * dzSlab) / (2.0 * dzSlab));
+    } else {
+        tau = layers.x + layers.y + layers.z + layers.w * saturate((dz - 4.0 * dzSlab) / (4.0 * dzSlab));
     }
-    if (dz < 2.0 * dzSlab) {
-        return layers.x + layers.y * saturate((dz - dzSlab) / dzSlab);
-    }
-    if (dz < 4.0 * dzSlab) {
-        return layers.x + layers.y + layers.z * saturate((dz - 2.0 * dzSlab) / (2.0 * dzSlab));
-    }
-    return layers.x + layers.y + layers.z + layers.w * saturate((dz - 4.0 * dzSlab) / (4.0 * dzSlab));
+    return tau * selfFade;
 }
 
 float sampleDomOpticalDepthAtDirect(
@@ -1973,6 +1985,95 @@ float3 evaluateChiang4PointFactored(
     return sum * 0.25;
 }
 
+struct DualScatterLayerPrecomp
+{
+    float3 multiScatterAlbedo; // Chiang 2016 single-fiber multi-scatter reflectance
+    float3 logForwardAlbedo;   // log(d_f * a_f) for global forward-scattered transmittance G_M
+    float3 localBounce;        // Zinke geometric series a_b^2 / (1 - a_b^2) for warm local clump multi-bounce L_M
+    float3 woPerp;             // Unit view direction perpendicular to tangent T
+    float sinThetaO;           // Longitudinal exit sine dot(wo, T)
+    float betaMSq;             // Longitudinal roughness squared
+};
+
+DualScatterLayerPrecomp prepareDualScatterLayer(
+    Metallic.RTXCR.HairMaterialData hairData,
+    float3 sigmaA,
+    float3 tangentWS,
+    float3 normalWS,
+    float3 wo)
+{
+    DualScatterLayerPrecomp d;
+    float betaM = clamp(hairData.longitudinalRoughness, 0.06, 0.95);
+    float betaN = clamp(hairData.azimuthalRoughness, 0.06, 0.95);
+    float chiangBetaPoly = 5.969 + betaN * (-0.215 + betaN * (2.532 + betaN * (-10.73 + betaN * (5.574 + 0.245 * betaN))));
+    d.multiScatterAlbedo = exp(-chiangBetaPoly * sqrt(max(sigmaA, float3(0.0))));
+
+    float f0 = (hairData.ior - 1.0) / max(hairData.ior + 1.0, 1e-4);
+    f0 = f0 * f0;
+    float oneMinusF0 = 1.0 - f0;
+    float3 tBar = clamp(exp(-sigmaA * 1.15), float3(0.015), float3(0.96));
+    float3 aF = clamp(tBar * (oneMinusF0 * oneMinusF0), float3(0.015), float3(0.94));
+    d.logForwardAlbedo = log(max(aF * 0.85, float3(1e-4)));
+
+    // Zinke 2008 average backward scattering albedo a_b (R + TRT + multi-scatter) and 2+ bounce series
+    float3 aB = clamp(float3(f0 * 0.55) + tBar * tBar * (oneMinusF0 * oneMinusF0 * f0 * 2.2) + d.multiScatterAlbedo * 0.35,
+                      float3(0.02), float3(0.88));
+    float3 aB2 = aB * aB;
+    d.localBounce = aB2 / max(float3(1.0) - aB2, float3(0.12));
+
+    float sinThetaO = clamp(dot(wo, tangentWS), -0.999, 0.999);
+    d.sinThetaO = sinThetaO;
+    d.woPerp = safeNormalize(wo - tangentWS * sinThetaO, normalWS);
+    d.betaMSq = betaM * betaM;
+    return d;
+}
+
+// Zinke 2008 / Chiang 2016 Dual-Scattering (Global Forward G_M + Local Clump Multi-Bounce L_M).
+// Separates crisp Beer-Lambert direct shadowing on R/TT/TRT from broadened chromatic volume scattering.
+float3 evaluateHairDualScattering(
+    DualScatterLayerPrecomp d,
+    float3 tangentWS,
+    float3 wiWS,
+    float3 illuminance,
+    float tauScaled,
+    float directShadow,
+    float3 globalTrans,
+    float opaqueHeadVis,
+    float opaqueHeadShadowStrength,
+    float multiScatterStrength)
+{
+    if (multiScatterStrength <= 1e-4) { return float3(0.0); }
+
+    float sinThetaI = clamp(dot(wiWS, tangentWS), -0.999, 0.999);
+    float sinThetaH = 0.5 * (sinThetaI + d.sinThetaO);
+    float sinThetaD = 0.5 * (sinThetaI - d.sinThetaO);
+    float cosThetaD = sqrt(max(1.0 - sinThetaD * sinThetaD, 0.0));
+
+    float3 wiPerp = wiWS - tangentWS * sinThetaI;
+    float wiPerpLenSq = dot(wiPerp, wiPerp);
+    float cosPhi = wiPerpLenSq > 1e-10 ? clamp(dot(wiPerp * rsqrt(wiPerpLenSq), d.woPerp), -1.0, 1.0) : 1.0;
+
+    float n = max(tauScaled, 0.0);
+
+    // 1. Global forward-scattered transmission lobe (broadened longitudinal M_G + backlit azimuthal N_G)
+    // Note: 1 - directShadow * sqrt(directShadow) closely approximates 1 - exp(-1.15 * n) with zero extra exp().
+    float scatterFrac = saturate(1.0 - directShadow);
+    float betaEffSq = d.betaMSq + min(n, 6.0) * 0.075 + 0.045;
+    float invBetaEff = rsqrt(betaEffSq);
+    float mGlobal = exp(-0.5 * (sinThetaH * sinThetaH) / betaEffSq) * (0.39894228 * invBetaEff);
+    float backFactor = saturate(0.5 - 0.5 * cosPhi);
+    float nGlobal = 0.18 + 0.65 * backFactor * sqrt(backFactor);
+    float3 globalScatter = globalTrans * (scatterFrac * mGlobal * nGlobal) * d.multiScatterAlbedo;
+
+    // 2. Local clump multi-bounce (warm internal 2+ bounce radiance inside the hair bundle)
+    float frontWrap = 0.25 + 0.75 * saturate(0.5 + 0.5 * cosPhi);
+    float3 localTrans = lerp(float3(directShadow), globalTrans, 0.68);
+    float3 localScatter = localTrans * d.localBounce * (frontWrap * (0.35 + 0.65 * cosThetaD) * (1.25 / kStrandPi));
+
+    float headVisScatter = lerp(1.0, lerp(0.10, 1.0, opaqueHeadVis), opaqueHeadShadowStrength);
+    return illuminance * (globalScatter + localScatter) * (multiScatterStrength * headVisScatter);
+}
+
 float3 evaluateHairDirectUnified(
     float3 wiWS,
     float3 weightedIllum,
@@ -2301,19 +2402,17 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
         Metallic.RTXCR.HairMaterialData hairData = makeRTXCRHairMaterial(fiberParams);
         float3 sigmaA = Metallic.RTXCR.computeAbsorptionCoefficient(hairData);
-        float3 scatterAlbedo = clamp(exp(-sigmaA * 1.15), float3(0.03), float3(0.92));
-        float3 logScatterAlbedo = log(scatterAlbedo);
+        DualScatterLayerPrecomp dualPre = prepareDualScatterLayer(hairData, sigmaA, context.tangentWS, context.normalWS, wo);
         float tauScaled = max(opticalDepthHair * shadowDensity, 0.0);
         float sqrtTau = sqrt(tauScaled);
-        float3 dualScatterTrans = exp(logScatterAlbedo * sqrtTau);
-        float3 keyTransmittance = lerp(float3(directShadow), min(dualScatterTrans, float3(1.0)), multiScatterStrength);
-        float3 headShadowTint = lerp(float3(0.08), scatterAlbedo * 0.35, multiScatterStrength);
+        float3 dualScatterTrans = exp(dualPre.logForwardAlbedo * sqrtTau);
 
         float opaqueHeadVis = 1.0;
         if (p.shadows != 0u && p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
             opaqueHeadVis = sampleOpaqueDomShadowAtDirect(p, f.domResolution, 0u, dom0.fwdHalfZ.w, domCoord, opaqueShadowBias);
-            keyTransmittance *= lerp(float3(1.0), lerp(headShadowTint, float3(1.0), opaqueHeadVis), opaqueHeadShadowStrength);
         }
+        float keyHeadVisDirect = lerp(1.0, opaqueHeadVis, opaqueHeadShadowStrength);
+        float keyDirectVis = directShadow * keyHeadVisDirect;
 
         float rootOcclusion = lerp(1.0 - rootAO, 1.0, smoothstep(0.0, 0.35, u));
         if (hasOpaqueGeometry && scalpContactAOStrength > 0.0) {
@@ -2367,11 +2466,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             radiance += (1.0 - farFieldWeight) * material.emission;
         }
 
-        // Unified single-pass light evaluation: each light is sampled ONCE per layer across FarField + 4-pt Chiang!
+        // Unified single-pass light evaluation: crisp Beer-Lambert direct BCSDF + Zinke Dual-Scattering!
         if (p.light.w > 0.0) {
+            float3 keyIllum = float3(p.light.w);
             radiance += evaluateHairDirectUnified(
-                keyDir, float3(p.light.w) * keyTransmittance, farFieldWeight,
+                keyDir, keyIllum * keyDirectVis, farFieldWeight,
                 nearValid, nfInteraction, nfFrame, nfPre, ffSurface, ffInteraction, wo);
+            radiance += evaluateHairDualScattering(
+                dualPre, context.tangentWS, keyDir, keyIllum, tauScaled, directShadow, dualScatterTrans,
+                opaqueHeadVis, opaqueHeadShadowStrength, multiScatterStrength);
         }
         if (p.ambientTop.w > 0.0) {
             radiance += evaluateHairDirectUnified(
@@ -2379,65 +2482,79 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 nearValid, nfInteraction, nfFrame, nfPre, ffSurface, ffInteraction, wo);
         }
         if (p.rimLight.w > 0.0) {
+            float3 rimIllum = float3(p.rimLight.w);
+            float rimDirect = lerp(1.0, directShadow, 0.35);
             radiance += evaluateHairDirectUnified(
-                rimDir, float3(p.rimLight.w) * lerp(float3(1.0), dualScatterTrans, 0.45), farFieldWeight,
+                rimDir, rimIllum * rimDirect, farFieldWeight,
                 nearValid, nfInteraction, nfFrame, nfPre, ffSurface, ffInteraction, wo);
+            radiance += evaluateHairDualScattering(
+                dualPre, context.tangentWS, rimDir, rimIllum, tauScaled * 0.5, rimDirect,
+                lerp(float3(1.0), dualScatterTrans, 0.70), 1.0, 0.0, multiScatterStrength * 0.75);
         }
         if (activeSceneLights > 0u) {
-            float3 softScatterTrans = lerp(float3(1.0), dualScatterTrans, 0.35);
             uint domViews = max(min(f.domViewCount, kStrandMaxDomViews), 1u);
             for (uint li = 0u; li < activeSceneLights; ++li) {
                 StrandSceneLight sl = gsSceneLights[li];
                 float3 slDir;
                 float3 slIllum;
                 if (sampleStrandSceneLight(sl, context.positionWS, slDir, slIllum)) {
-                    float3 slTrans = float3(1.0);
+                    float3 slScaledIllum = slIllum * sceneLightScale;
+                    float slTau = 0.0;
+                    float slDirect = 1.0;
+                    float3 slGlobalTrans = float3(1.0);
+                    float slHeadVis = 1.0;
                     if (p.shadows != 0u) {
                         uint domSlotPlus1 = uint(round(sl.spotOrHalfWidth.w));
                         if (domSlotPlus1 == 1u) {
-                            slTrans = keyTransmittance;
+                            slTau = tauScaled;
+                            slDirect = directShadow;
+                            slGlobalTrans = dualScatterTrans;
+                            slHeadVis = opaqueHeadVis;
                         } else if (domSlotPlus1 >= 2u && (domSlotPlus1 - 1u) < domViews && (useDom || (p.hasOpaqueDom != 0u && opaqueHeadShadowStrength > 0.0))) {
                             uint v = domSlotPlus1 - 1u;
                             StrandDomView dv = gsDomViews[v];
                             float3 slDomCoord = projectToDomView(context.positionWS, dv);
-                            float slHeadVis = 1.0;
                             if (p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
                                 slHeadVis = sampleOpaqueDomShadowBilinearDirect(p, f.domResolution, v, dv.fwdHalfZ.w, slDomCoord, opaqueShadowBias);
                             }
                             float dzSlabV = max(dv.originSlab.w, 1e-4);
-                            float slTau = opticalDepthHair;
+                            float slOpticalDepth = opticalDepthHair;
                             if (useDom) {
                                 // Fast 1-tap DOM lookup when already deeply occluded by the solid opaque head
-                                slTau = (slHeadVis < 0.05 && opaqueHeadShadowStrength > 0.7)
+                                slOpticalDepth = (slHeadVis < 0.05 && opaqueHeadShadowStrength > 0.7)
                                     ? sampleDomOpticalDepthNearestDirect(p, f.domResolution, dzSlabV, v, slDomCoord)
                                     : sampleDomOpticalDepthAtDirect(p, f.domResolution, dzSlabV, v, slDomCoord);
                             }
-                            float slDirect = exp(-slTau * shadowDensity);
-                            float3 slDual = exp(logScatterAlbedo * sqrt(max(slTau * shadowDensity, 0.0)));
-                            slTrans = lerp(float3(slDirect), min(slDual, float3(1.0)), multiScatterStrength);
-                            if (p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
-                                slTrans *= lerp(float3(1.0), lerp(headShadowTint, float3(1.0), slHeadVis), opaqueHeadShadowStrength);
-                            }
+                            slTau = max(slOpticalDepth * shadowDensity, 0.0);
+                            slDirect = exp(-slTau);
+                            slGlobalTrans = exp(dualPre.logForwardAlbedo * sqrt(slTau));
                         } else {
                             float align = saturate(dot(slDir, domLightDir));
                             float domWeight = max(sl.colorShadow.w, align * align * align);
-                            slTrans = lerp(softScatterTrans, keyTransmittance, domWeight);
+                            slTau = tauScaled * lerp(0.35, 1.0, domWeight);
+                            slDirect = exp(-slTau);
+                            slGlobalTrans = lerp(lerp(float3(1.0), dualScatterTrans, 0.59), dualScatterTrans, domWeight);
+                            slHeadVis = lerp(1.0, opaqueHeadVis, domWeight);
                         }
                     }
+                    float slDirectVis = slDirect * lerp(1.0, slHeadVis, opaqueHeadShadowStrength);
                     radiance += evaluateHairDirectUnified(
-                        slDir, (slIllum * sceneLightScale) * slTrans, farFieldWeight,
+                        slDir, slScaledIllum * slDirectVis, farFieldWeight,
                         nearValid, nfInteraction, nfFrame, nfPre, ffSurface, ffInteraction, wo);
+                    radiance += evaluateHairDualScattering(
+                        dualPre, context.tangentWS, slDir, slScaledIllum, slTau, slDirect, slGlobalTrans,
+                        slHeadVis, opaqueHeadShadowStrength, multiScatterStrength);
                 }
             }
         }
 
         if (p.hasEnvIBL != 0u) {
             radiance += evaluateStrandEnvironmentIBL(
-                p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, logScatterAlbedo,
+                p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
                 tauScaled, sqrtTau, multiScatterStrength, iblOcclusion, envRotSC);
         } else if (any(p.ambientBottom.rgb > float3(0.0))) {
             float hemi = saturate(context.normalWS.y * 0.5 + 0.5);
-            float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * scatterAlbedo * scatterAlbedo * iblOcclusion * 0.25;
+            float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * dualPre.multiScatterAlbedo * iblOcclusion * 0.30;
             radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
         }
 
