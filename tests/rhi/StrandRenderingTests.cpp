@@ -758,6 +758,8 @@ public:
             std::string log;
             RenderSampleLoadResult sample;
             require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            sample.graph.findNode("Strands")->properties["rasterMode"] = "compute";
+            sample.graph.markDirty();
             scene::SceneDocument document;
             require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
 
@@ -1002,6 +1004,8 @@ public:
             std::string log;
             RenderSampleLoadResult sample;
             require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            sample.graph.findNode("Strands")->properties["rasterMode"] = "compute";
+            sample.graph.markDirty();
             scene::SceneDocument document;
             require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
 
@@ -2146,40 +2150,64 @@ public:
             require(vbufNode && defNode && strandsNode && fiberNode, "Missing core groom graph nodes");
             vbufNode->properties["temporalJitter"] = true;
             defNode->properties["exportUpscalerGuides"] = true;
+            strandsNode->properties["rasterMode"] = "compute";
             fiberNode->properties["exportTemporalLayers"] = true;
             fiberNode->properties["coreOpacityThreshold"] = 0.50;
             fiberNode->properties["coreTransitionBand"] = 0.08;
-
-            // Remove Fiber.color -> AutoExposure.source edge and insert StrandTemporalResolvePass.
-            uint32_t oldEdgeId = 0;
-            for (const auto& edge : sample.graph.edges()) {
-                if (edge.srcPass == "Fiber" && edge.srcField == "color" &&
-                    edge.dstPass == "AutoExposure" && edge.dstField == "source") {
-                    oldEdgeId = edge.id;
-                    break;
-                }
+            if (auto* simNode = sample.graph.findNode("SimGuides")) {
+                simNode->properties["wind"] = {0.0f, 0.0f, 0.0f};
+                simNode->properties["gravity"] = {0.0f, 0.0f, 0.0f};
             }
-            require(oldEdgeId != 0 && sample.graph.removeEdge(oldEdgeId), "Remove Fiber.color -> AutoExposure.source");
-            require(sample.graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire rasterInfo");
-            require(sample.graph.addEdge("Deferred.motionVectors", "Fiber.opaqueMotion") != nullptr, "Wire opaqueMotion");
+
+            auto hasEdge = [](const RenderGraph& g, const char* sp, const char* sf, const char* dp, const char* df) {
+                for (const auto& e : g.edges()) {
+                    if (e.srcPass == sp && e.srcField == sf && e.dstPass == dp && e.dstField == df) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!hasEdge(sample.graph, "VBuffer", "rasterInfo", "Strands", "rasterInfo")) {
+                require(sample.graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire rasterInfo");
+            }
+            if (!hasEdge(sample.graph, "Deferred", "motionVectors", "Fiber", "opaqueMotion")) {
+                require(sample.graph.addEdge("Deferred.motionVectors", "Fiber.opaqueMotion") != nullptr, "Wire opaqueMotion");
+            }
             auto* backdropNode = sample.graph.addNode(
                 "TriangleRasterPass", "Backdrop", RenderGraphProperties::object(), 150.0f, -200.0f);
             require(backdropNode != nullptr, "Add TriangleRasterPass backdrop node");
             require(sample.graph.addEdge("Backdrop.color", "Fiber.opaqueColor") != nullptr, "Wire Backdrop -> opaqueColor");
 
-            auto* resolveNode = sample.graph.addNode(
-                "StrandTemporalResolvePass",
-                "Resolve",
-                {{"temporalAA", true}, {"blendAlpha", 0.10}, {"varianceGamma", 1.25}, {"motionWeight", 0.35}},
-                880.0f,
-                160.0f);
-            require(resolveNode != nullptr, "Add Resolve node");
-            require(sample.graph.addEdge("Fiber.baseColor", "Resolve.baseColor") != nullptr, "Wire Resolve.baseColor");
-            require(sample.graph.addEdge("Fiber.fringeColor", "Resolve.fringeColor") != nullptr, "Wire Resolve.fringeColor");
-            require(sample.graph.addEdge("Fiber.depth", "Resolve.depth") != nullptr, "Wire Resolve.depth");
-            require(sample.graph.addEdge("Fiber.motionVectors", "Resolve.motionVectors") != nullptr, "Wire Resolve.motionVectors");
-            require(sample.graph.addEdge("Fiber.motion", "Resolve.strandMotion") != nullptr, "Wire Resolve.strandMotion");
-            require(sample.graph.addEdge("Resolve.color", "AutoExposure.source") != nullptr, "Wire Resolve.color");
+            auto* resolveNode = sample.graph.findNode("Resolve");
+            if (resolveNode == nullptr) {
+                uint32_t oldEdgeId = 0;
+                for (const auto& edge : sample.graph.edges()) {
+                    if (edge.srcPass == "Fiber" && edge.srcField == "color" &&
+                        edge.dstPass == "AutoExposure" && edge.dstField == "source") {
+                        oldEdgeId = edge.id;
+                        break;
+                    }
+                }
+                require(oldEdgeId != 0 && sample.graph.removeEdge(oldEdgeId), "Remove Fiber.color -> AutoExposure.source");
+                resolveNode = sample.graph.addNode(
+                    "StrandTemporalResolvePass",
+                    "Resolve",
+                    {{"temporalAA", true}, {"blendAlpha", 0.10}, {"varianceGamma", 1.25}, {"motionWeight", 0.35}},
+                    880.0f,
+                    160.0f);
+                require(resolveNode != nullptr, "Add Resolve node");
+                require(sample.graph.addEdge("Fiber.baseColor", "Resolve.baseColor") != nullptr, "Wire Resolve.baseColor");
+                require(sample.graph.addEdge("Fiber.fringeColor", "Resolve.fringeColor") != nullptr, "Wire Resolve.fringeColor");
+                require(sample.graph.addEdge("Fiber.depth", "Resolve.depth") != nullptr, "Wire Resolve.depth");
+                require(sample.graph.addEdge("Fiber.motionVectors", "Resolve.motionVectors") != nullptr, "Wire Resolve.motionVectors");
+                require(sample.graph.addEdge("Fiber.motion", "Resolve.strandMotion") != nullptr, "Wire Resolve.strandMotion");
+                require(sample.graph.addEdge("Resolve.color", "AutoExposure.source") != nullptr, "Wire Resolve.color");
+            } else {
+                resolveNode->properties["temporalAA"] = true;
+                resolveNode->properties["blendAlpha"] = 0.10;
+                resolveNode->properties["varianceGamma"] = 1.25;
+                resolveNode->properties["motionWeight"] = 0.35;
+            }
             sample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
@@ -2344,17 +2372,21 @@ public:
             dlssSample.graph.findNode("VBuffer")->properties["temporalJitter"] = true;
             dlssSample.graph.findNode("Deferred")->properties["exportUpscalerGuides"] = true;
             dlssSample.graph.findNode("Fiber")->properties["exportTemporalLayers"] = true;
-            uint32_t dlssOldEdge = 0;
+            if (auto* existingResolve = dlssSample.graph.findNode("Resolve")) {
+                require(dlssSample.graph.removeNode(existingResolve->id), "Remove default Resolve for DLSS path");
+            }
             for (const auto& edge : dlssSample.graph.edges()) {
-                if (edge.srcPass == "Fiber" && edge.srcField == "color" &&
-                    edge.dstPass == "AutoExposure" && edge.dstField == "source") {
-                    dlssOldEdge = edge.id;
+                if (edge.dstPass == "AutoExposure" && edge.dstField == "source") {
+                    require(dlssSample.graph.removeEdge(edge.id), "Remove old AutoExposure.source edge");
                     break;
                 }
             }
-            require(dlssOldEdge != 0 && dlssSample.graph.removeEdge(dlssOldEdge), "Remove DLSS old edge");
-            require(dlssSample.graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire DLSS rasterInfo");
-            require(dlssSample.graph.addEdge("Deferred.motionVectors", "Fiber.opaqueMotion") != nullptr, "Wire DLSS opaqueMotion");
+            if (!hasEdge(dlssSample.graph, "VBuffer", "rasterInfo", "Strands", "rasterInfo")) {
+                require(dlssSample.graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire DLSS rasterInfo");
+            }
+            if (!hasEdge(dlssSample.graph, "Deferred", "motionVectors", "Fiber", "opaqueMotion")) {
+                require(dlssSample.graph.addEdge("Deferred.motionVectors", "Fiber.opaqueMotion") != nullptr, "Wire DLSS opaqueMotion");
+            }
             auto* dlssNode = dlssSample.graph.addNode(
                 "StreamlineDLSSSRPass",
                 "DLSSSR",
@@ -3175,34 +3207,40 @@ public:
             inst.visible = true;
             require(document.setGroomInstance(inst), "Failed to mount ChestnutLobV2 GroomInstance");
 
-            auto* simNode = sample.graph.addNode(
-                "GroomSimulateGuidesPass",
-                "SimGuides",
-                {{"substeps", 4},
-                 {"constraintIters", 2},
-                 {"deltaTime", 1.0f / 60.0f},
-                 {"gravity", {0.0f, -9.81f, 0.0f}},
-                 {"wind", {2.5f, 0.0f, 0.6f}},
-                 {"windTurbulence", 0.45f},
-                 {"damping", 3.5f},
-                 {"stretchCompliance", 0.0f},
-                 {"bendCompliance", 0.0008f},
-                 {"rootStiffness", 16.0f},
-                 {"colliders", nlohmann::json::array({{{"p0", {0.0f, 0.14f, 0.0f}}, {"r0", 0.11f},
-                                                       {"p1", {0.0f, 0.30f, -0.01f}}, {"r1", 0.115f}}})}},
-                -420.0f,
-                160.0f);
-            auto* interpNode = sample.graph.addNode(
-                "GroomInterpolateStrandsPass",
-                "InterpStrands",
-                {{"maxSegments", 262144}, {"clumpScale", 0.0f}},
-                -210.0f,
-                160.0f);
-            require(simNode != nullptr && interpNode != nullptr, "Add SimGuides + InterpStrands nodes");
-            require(sample.graph.addEdge("SimGuides.guideState", "InterpStrands.guideState") != nullptr,
-                    "Wire SimGuides -> InterpStrands");
-            require(sample.graph.addEdge("InterpStrands.segments", "Strands.simulatedSegments") != nullptr,
-                    "Wire InterpStrands -> Strands");
+            auto* simNode = sample.graph.findNode("SimGuides");
+            if (simNode == nullptr) {
+                simNode = sample.graph.addNode(
+                    "GroomSimulateGuidesPass",
+                    "SimGuides",
+                    {{"substeps", 4},
+                     {"constraintIters", 2},
+                     {"deltaTime", 1.0f / 60.0f},
+                     {"gravity", {0.0f, -9.81f, 0.0f}},
+                     {"wind", {2.5f, 0.0f, 0.6f}},
+                     {"windTurbulence", 0.45f},
+                     {"damping", 3.5f},
+                     {"stretchCompliance", 0.0f},
+                     {"bendCompliance", 0.0008f},
+                     {"rootStiffness", 16.0f},
+                     {"colliders", nlohmann::json::array({{{"p0", {0.0f, 0.14f, 0.0f}}, {"r0", 0.11f},
+                                                           {"p1", {0.0f, 0.30f, -0.01f}}, {"r1", 0.115f}}})}},
+                    -420.0f,
+                    160.0f);
+            }
+            auto* interpNode = sample.graph.findNode("InterpStrands");
+            if (interpNode == nullptr) {
+                interpNode = sample.graph.addNode(
+                    "GroomInterpolateStrandsPass",
+                    "InterpStrands",
+                    {{"maxSegments", 262144}, {"clumpScale", 0.0f}},
+                    -210.0f,
+                    160.0f);
+                require(simNode != nullptr && interpNode != nullptr, "Add SimGuides + InterpStrands nodes");
+                require(sample.graph.addEdge("SimGuides.guideState", "InterpStrands.guideState") != nullptr,
+                        "Wire SimGuides -> InterpStrands");
+                require(sample.graph.addEdge("InterpStrands.segments", "Strands.simulatedSegments") != nullptr,
+                        "Wire InterpStrands -> Strands");
+            }
 
             auto& strandsProps = sample.graph.findNode("Strands")->properties;
             strandsProps["useSceneGrooms"] = true;
@@ -3431,14 +3469,17 @@ public:
             constexpr uint32_t kSamples = 20u;
 
             struct BenchResult {
+                double simGuidesMs = 0.0;
+                double interpStrandsMs = 0.0;
                 double strandsMs = 0.0;
                 double fiberMs = 0.0;
+                double resolveMs = 0.0;
                 double totalMs = 0.0;
                 nlohmann::json sections = nlohmann::json::object();
                 std::vector<uint32_t> pixels;
             };
             auto runBench = [&](RenderGraph& graph) {
-                std::vector<double> strandsV, fiberV, totalV;
+                std::vector<double> simV, interpV, strandsV, fiberV, resolveV, totalV;
                 std::map<std::string, std::vector<double>> secMap;
                 for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
                     require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", i == kWarmup + kSamples - 1u)),
@@ -3449,7 +3490,13 @@ public:
                         const auto& st = completed.back();
                         totalV.push_back(st.gpuMilliseconds);
                         for (const auto& n : st.nodes) {
-                            if (n.name == "Strands") {
+                            if (n.name == "SimGuides") {
+                                simV.push_back(n.gpuMilliseconds);
+                            }
+                            else if (n.name == "InterpStrands") {
+                                interpV.push_back(n.gpuMilliseconds);
+                            }
+                            else if (n.name == "Strands") {
                                 strandsV.push_back(n.gpuMilliseconds);
                                 for (const auto& s : n.sections) {
                                     secMap[s.name].push_back(s.gpuMilliseconds);
@@ -3458,12 +3505,18 @@ public:
                             else if (n.name == "Fiber") {
                                 fiberV.push_back(n.gpuMilliseconds);
                             }
+                            else if (n.name == "Resolve") {
+                                resolveV.push_back(n.gpuMilliseconds);
+                            }
                         }
                     }
                 }
                 BenchResult out;
+                out.simGuidesMs = medianOf(simV);
+                out.interpStrandsMs = medianOf(interpV);
                 out.strandsMs = medianOf(strandsV);
                 out.fiberMs = medianOf(fiberV);
+                out.resolveMs = medianOf(resolveV);
                 out.totalMs = medianOf(totalV);
                 for (const auto& [k, v] : secMap) {
                     out.sections[k] = medianOf(v);
@@ -3515,6 +3568,12 @@ public:
                 require(document.setGroomInstance(inst), "Failed adding 1.25M crowd GroomInstance");
             }
 
+            if (auto* m1Sim = mesh1M.graph.findNode("SimGuides")) {
+                m1Sim->properties["maxGuidePoints"] = 65536;
+            }
+            if (auto* m1Interp = mesh1M.graph.findNode("InterpStrands")) {
+                m1Interp->properties["maxSegments"] = 1310720;
+            }
             auto& m1Props = mesh1M.graph.findNode("Strands")->properties;
             m1Props["useSceneGrooms"] = true;
             m1Props["rasterMode"] = "meshShader";
@@ -3551,21 +3610,30 @@ public:
                 {"portrait15kMaeComputeVsMesh", portraitDiff},
                 {"compute15k",
                  {{"segments", 249117},
+                  {"simGuidesMs", resCompute15k.simGuidesMs},
+                  {"interpStrandsMs", resCompute15k.interpStrandsMs},
                   {"strandsMs", resCompute15k.strandsMs},
                   {"fiberMs", resCompute15k.fiberMs},
+                  {"resolveMs", resCompute15k.resolveMs},
                   {"totalMs", resCompute15k.totalMs},
                   {"sections", resCompute15k.sections}}},
                 {"meshPpll15k",
                  {{"segments", 249117},
+                  {"simGuidesMs", resMesh15k.simGuidesMs},
+                  {"interpStrandsMs", resMesh15k.interpStrandsMs},
                   {"strandsMs", resMesh15k.strandsMs},
                   {"fiberMs", resMesh15k.fiberMs},
+                  {"resolveMs", resMesh15k.resolveMs},
                   {"totalMs", resMesh15k.totalMs},
                   {"sections", resMesh15k.sections}}},
                 {"meshPpll1_25M",
                  {{"instances", 5},
                   {"segments", groomSub->snapshot().segmentCount},
+                  {"simGuidesMs", resMesh1M.simGuidesMs},
+                  {"interpStrandsMs", resMesh1M.interpStrandsMs},
                   {"strandsMs", resMesh1M.strandsMs},
                   {"fiberMs", resMesh1M.fiberMs},
+                  {"resolveMs", resMesh1M.resolveMs},
                   {"totalMs", resMesh1M.totalMs},
                   {"sections", resMesh1M.sections}}},
             };

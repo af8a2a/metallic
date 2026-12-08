@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "Groom Real-Time Hair LookDev (Opaque Bust + Scene Lights + HDRI IBL)",
+  "name": "Groom Real-Time Hair LookDev (GroomSubsystem + XPBD Wind + Mesh+PPLL + Hair-TAA)",
   "nodes": [
     {
       "id": 1,
@@ -23,7 +23,8 @@
         },
         "visualization": "none",
         "autoLod": false,
-        "lodLevel": 0
+        "lodLevel": 0,
+        "temporalJitter": true
       }
     },
     {
@@ -37,7 +38,71 @@
       "properties": {
         "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
         "bsdf": "openpbr",
-        "outputLinear": true
+        "outputLinear": true,
+        "exportUpscalerGuides": true
+      }
+    },
+    {
+      "id": 8,
+      "name": "SimGuides",
+      "type": "GroomSimulateGuidesPass",
+      "position": {
+        "x": -340,
+        "y": 320
+      },
+      "properties": {
+        "substeps": 4,
+        "constraintIters": 2,
+        "deltaTime": 0.0166667,
+        "gravity": [0.0, -9.81, 0.0],
+        "wind": [1.6, 0.0, 0.45],
+        "windTurbulence": 0.45,
+        "damping": 3.5,
+        "stretchCompliance": 0.0,
+        "bendCompliance": 0.0008,
+        "rootStiffness": 16.0,
+        "collisionMargin": 0.004,
+        "friction": 0.35,
+        "maxSpeed": 6.0,
+        "colliders": [
+          {
+            "p0": [0.0, 0.34, -0.02],
+            "r0": 0.275,
+            "p1": [0.0, 0.17, 0.02],
+            "r1": 0.265
+          },
+          {
+            "p0": [0.0, 0.14, 0.04],
+            "r0": 0.255,
+            "p1": [0.0, -0.08, 0.05],
+            "r1": 0.21
+          },
+          {
+            "p0": [0.0, -0.1, -0.05],
+            "r0": 0.165,
+            "p1": [0.0, -0.36, -0.09],
+            "r1": 0.185
+          },
+          {
+            "p0": [-0.18, -0.46, -0.15],
+            "r0": 0.125,
+            "p1": [0.18, -0.46, -0.15],
+            "r1": 0.125
+          }
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "name": "InterpStrands",
+      "type": "GroomInterpolateStrandsPass",
+      "position": {
+        "x": 0,
+        "y": 320
+      },
+      "properties": {
+        "maxSegments": 262144,
+        "clumpScale": 0.0
       }
     },
     {
@@ -50,6 +115,10 @@
       },
       "properties": {
         "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
+        "useSceneGrooms": true,
+        "rasterMode": "meshShader",
+        "ppllNodeBudget": 16777216,
+        "maxSegments": 262144,
         "capacity": 8,
         "useSceneLights": true,
         "castOpaqueShadows": true,
@@ -98,6 +167,9 @@
         "opaqueShadowBias": 0.016,
         "rootAO": 0.62,
         "strandVariation": 0.40,
+        "exportTemporalLayers": true,
+        "coreOpacityThreshold": 0.50,
+        "coreTransitionBand": 0.08,
         "ambientTop": [1.0, 1.0, 1.0],
         "ambientIntensity": 0.0,
         "ambientBottom": [0.0, 0.0, 0.0],
@@ -105,11 +177,27 @@
       }
     },
     {
+      "id": 10,
+      "name": "Resolve",
+      "type": "StrandTemporalResolvePass",
+      "position": {
+        "x": 1040,
+        "y": 160
+      },
+      "properties": {
+        "temporalAA": true,
+        "blendAlpha": 0.10,
+        "varianceGamma": 1.25,
+        "motionWeight": 0.35,
+        "fringeStrength": 1.0
+      }
+    },
+    {
       "id": 5,
       "name": "AutoExposure",
       "type": "AutoExposurePass",
       "position": {
-        "x": 1040,
+        "x": 1380,
         "y": 160
       },
       "properties": {}
@@ -119,7 +207,7 @@
       "name": "FinalBlit",
       "type": "FinalBlitPass",
       "position": {
-        "x": 1380,
+        "x": 1720,
         "y": 160
       },
       "properties": {}
@@ -129,7 +217,7 @@
       "name": "ColorGrading",
       "type": "ColorGradingLUTPass",
       "position": {
-        "x": 1040,
+        "x": 1380,
         "y": 420
       },
       "properties": {
@@ -159,14 +247,34 @@
       "dst": "Deferred.domain"
     },
     {
+      "id": 19,
+      "src": "SimGuides.guideState",
+      "dst": "InterpStrands.guideState"
+    },
+    {
+      "id": 20,
+      "src": "InterpStrands.segments",
+      "dst": "Strands.simulatedSegments"
+    },
+    {
       "id": 5,
       "src": "VBuffer.depth",
       "dst": "Strands.opaqueDepth"
     },
     {
+      "id": 21,
+      "src": "VBuffer.rasterInfo",
+      "dst": "Strands.rasterInfo"
+    },
+    {
       "id": 6,
       "src": "Deferred.color",
       "dst": "Fiber.opaqueColor"
+    },
+    {
+      "id": 22,
+      "src": "Deferred.motionVectors",
+      "dst": "Fiber.opaqueMotion"
     },
     {
       "id": 7,
@@ -214,8 +322,33 @@
       "dst": "Fiber.opaqueDepth"
     },
     {
+      "id": 23,
+      "src": "Fiber.baseColor",
+      "dst": "Resolve.baseColor"
+    },
+    {
+      "id": 24,
+      "src": "Fiber.fringeColor",
+      "dst": "Resolve.fringeColor"
+    },
+    {
+      "id": 25,
+      "src": "Fiber.depth",
+      "dst": "Resolve.depth"
+    },
+    {
+      "id": 26,
+      "src": "Fiber.motionVectors",
+      "dst": "Resolve.motionVectors"
+    },
+    {
+      "id": 27,
+      "src": "Fiber.motion",
+      "dst": "Resolve.strandMotion"
+    },
+    {
       "id": 14,
-      "src": "Fiber.color",
+      "src": "Resolve.color",
       "dst": "AutoExposure.source"
     },
     {

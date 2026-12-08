@@ -1,13 +1,29 @@
-#include "Runtime/Render/Profiling/RHIProfiling.h"
+#include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
+#include "Runtime/Render/Profiling/RHIProfiling.h"
+#include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
+#include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/Scene/StrandAsset.h"
+#include "Runtime/Task/TaskSystem.h"
 #include "Editor/EditorApplication.h"
 #include "Editor/NsightLaunchOptions.h"
 
+#include <SDL3/SDL.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -23,9 +39,311 @@ void printUsage()
         "  Default: BisquePortrait sculpted head + 15K-strand ChestnutLob real-time Groom hair\n"
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
+        "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
+        "  --validation                 Enable Vulkan validation layers during --benchmark\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
+}
+
+bool writeRgba8Ppm(const std::filesystem::path& path, const std::vector<uint32_t>& rgba, uint32_t width, uint32_t height)
+{
+    if (rgba.size() < size_t(width) * size_t(height)) {
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.good()) {
+        return false;
+    }
+    const std::string header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
+    out.write(header.data(), std::streamsize(header.size()));
+    std::vector<uint8_t> rgb(size_t(width) * size_t(height) * 3u);
+    const auto* src = reinterpret_cast<const uint8_t*>(rgba.data());
+    for (size_t i = 0; i < size_t(width) * size_t(height); ++i) {
+        rgb[i * 3u + 0u] = src[i * 4u + 0u];
+        rgb[i * 3u + 1u] = src[i * 4u + 1u];
+        rgb[i * 3u + 2u] = src[i * 4u + 2u];
+    }
+    out.write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+    return out.good();
+}
+
+int runGroomBenchmark(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult compute15k, mesh15k, mesh1M;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, compute15k, log) ||
+        !loadBuiltInRenderSample(kDefaultGroomSampleId, mesh15k, log) ||
+        !loadBuiltInRenderSample(kDefaultGroomSampleId, mesh1M, log)) {
+        spdlog::error("Failed to load groom sample: {}", log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(compute15k.desc.scenePath)) {
+        spdlog::error("Failed to load GroomLookDev scene: {}", compute15k.desc.scenePath);
+        return 1;
+    }
+    if (document.groomInstances().empty()) {
+        spdlog::error("GroomLookDev scene has no world.grooms entries");
+        return 1;
+    }
+
+    scene::StrandAsset v2Asset;
+    std::string assetErr;
+    if (!scene::loadStrandAsset(document.groomInstances().front().assetPath, v2Asset, assetErr)) {
+        spdlog::error("Failed to load ChestnutLob .mgrm v2 asset: {}", assetErr);
+        return 1;
+    }
+    spdlog::info(
+        "[GroomBenchmark] Verified .mgrm v{}: strands={} segments={} guides={} guideSegs={} scalpBindings={} guideScalpBindings={}",
+        v2Asset.binaryVersion,
+        v2Asset.strands.size(),
+        v2Asset.segmentCount,
+        v2Asset.guides.size(),
+        v2Asset.guideSegmentCount,
+        v2Asset.scalpBindings.size(),
+        v2Asset.guideScalpBindings.size());
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("TaskSystem initialization failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("SDL_Init(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, false, false)) {
+        spdlog::error("Initialize RenderGraphPreviewRenderer failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kWarmup = enableValidation ? 4u : 16u;
+    const uint32_t kSamples = enableValidation ? 4u : 32u;
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    struct BenchResult {
+        double vbufferMs = 0.0;
+        double deferredMs = 0.0;
+        double simGuidesMs = 0.0;
+        double interpStrandsMs = 0.0;
+        double strandsMs = 0.0;
+        double fiberMs = 0.0;
+        double resolveMs = 0.0;
+        double totalMs = 0.0;
+        nlohmann::json sections = nlohmann::json::object();
+        std::vector<uint32_t> pixels;
+    };
+
+    auto runBench = [&](RenderGraph& graph, const char* label) -> std::optional<BenchResult> {
+        std::vector<double> vbV, defV, simV, interpV, strandsV, fiberV, resolveV, totalV;
+        std::map<std::string, std::vector<double>> secMap;
+        for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+            const bool readback = (i == kWarmup + kSamples - 1u);
+            if (!preview.render(graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[GroomBenchmark] {} render failed: {}", label, preview.lastLog());
+                return std::nullopt;
+            }
+            std::vector<RenderGraphExecutionStats> completed;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                !completed.empty() && i >= kWarmup) {
+                const auto& st = completed.back();
+                totalV.push_back(st.gpuMilliseconds);
+                for (const auto& n : st.nodes) {
+                    if (n.name == "VBuffer") { vbV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Deferred") { defV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "SimGuides") { simV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "InterpStrands") { interpV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Strands") {
+                        strandsV.push_back(n.gpuMilliseconds);
+                        for (const auto& s : n.sections) {
+                            secMap[s.name].push_back(s.gpuMilliseconds);
+                        }
+                    }
+                    else if (n.name == "Fiber") { fiberV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Resolve") { resolveV.push_back(n.gpuMilliseconds); }
+                }
+            }
+        }
+        BenchResult out;
+        out.vbufferMs = medianOf(vbV);
+        out.deferredMs = medianOf(defV);
+        out.simGuidesMs = medianOf(simV);
+        out.interpStrandsMs = medianOf(interpV);
+        out.strandsMs = medianOf(strandsV);
+        out.fiberMs = medianOf(fiberV);
+        out.resolveMs = medianOf(resolveV);
+        out.totalMs = medianOf(totalV);
+        for (const auto& [k, v] : secMap) {
+            out.sections[k] = medianOf(v);
+        }
+        out.pixels = preview.pixels();
+        return out;
+    };
+
+    // 1. 15K ChestnutLob Full P0 - Compute 8x8 Hi-Z
+    compute15k.graph.findNode("Strands")->properties["rasterMode"] = "compute";
+    compute15k.graph.markDirty();
+    const auto resCompute15k = runBench(compute15k.graph, "15k_Compute");
+    if (!resCompute15k) { return 1; }
+
+    // 2. 15K ChestnutLob Full P0 - Task+Mesh Shader + PPLL
+    mesh15k.graph.findNode("Strands")->properties["rasterMode"] = "meshShader";
+    mesh15k.graph.findNode("Strands")->properties["ppllNodeBudget"] = int(kStrandDefaultPpllNodes);
+    mesh15k.graph.markDirty();
+    const auto resMesh15k = runBench(mesh15k.graph, "15k_MeshPpll");
+    if (!resMesh15k) { return 1; }
+
+    // Pixel MAE & max diff between Compute and Mesh+PPLL
+    double portraitMae = 0.0;
+    double hairRegionMae = 0.0;
+    uint64_t diffPixelsGe4 = 0;
+    {
+        const auto* a = reinterpret_cast<const uint8_t*>(resCompute15k->pixels.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(resMesh15k->pixels.data());
+        uint64_t hairPx = 0;
+        for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+            double pxDiff = 0.0;
+            int maxCh = 0;
+            for (int c = 0; c < 3; ++c) {
+                const int d = std::abs(int(b[px * 4u + c]) - int(a[px * 4u + c]));
+                pxDiff += double(d) / 255.0;
+                maxCh = std::max(maxCh, d);
+            }
+            portraitMae += pxDiff / 3.0;
+            if (maxCh >= 4) { ++diffPixelsGe4; }
+            if (a[px * 4u + 0] < 175 || b[px * 4u + 0] < 175) {
+                hairRegionMae += pxDiff / 3.0;
+                ++hairPx;
+            }
+        }
+        portraitMae /= double(size_t(kWidth) * kHeight);
+        if (hairPx > 0) { hairRegionMae /= double(hairPx); }
+    }
+
+    // 3. 1.25M Crowd (5x ChestnutLob) - Full P0 XPBD + Mesh+PPLL + Hair-TAA
+    const auto chestnutPath = document.groomInstances().front().assetPath;
+    const std::array<std::array<float, 3>, 5> offsets{{
+        {0.0f, 0.0f, 0.0f},
+        {-0.42f, 0.0f, -0.18f},
+        {0.42f, 0.0f, -0.18f},
+        {-0.82f, 0.0f, -0.36f},
+        {0.82f, 0.0f, -0.36f},
+    }};
+    for (uint32_t i = 0; i < 5u; ++i) {
+        scene::GroomInstance inst;
+        inst.id = i + 1u;
+        inst.name = "ChestnutCrowd_" + std::to_string(i);
+        inst.assetPath = chestnutPath;
+        inst.localTransform = float4x4(
+            float4(1, 0, 0, 0),
+            float4(0, 1, 0, 0),
+            float4(0, 0, 1, 0),
+            float4(offsets[i][0], offsets[i][1], offsets[i][2], 1));
+        inst.visible = true;
+        if (!document.setGroomInstance(inst)) {
+            spdlog::error("Failed adding crowd GroomInstance {}", i);
+            return 1;
+        }
+    }
+    if (auto* m1Sim = mesh1M.graph.findNode("SimGuides")) {
+        m1Sim->properties["maxGuidePoints"] = 65536;
+    }
+    if (auto* m1Interp = mesh1M.graph.findNode("InterpStrands")) {
+        m1Interp->properties["maxSegments"] = 1310720;
+    }
+    auto& m1Props = mesh1M.graph.findNode("Strands")->properties;
+    m1Props["useSceneGrooms"] = true;
+    m1Props["rasterMode"] = "meshShader";
+    m1Props["maxSegments"] = 1310720;
+    m1Props["ppllNodeBudget"] = int(kStrandMaxPpllNodes);
+    const nlohmann::json crowdCam = {
+        {"eye", {0.0f, 0.12f, 2.95f}},
+        {"center", {0.0f, 0.06f, -0.10f}},
+        {"up", {0.0f, 1.0f, 0.0f}},
+        {"fovDegrees", 40.0f},
+        {"projection", "perspective"},
+        {"znear", 0.05f},
+        {"zfar", 100.0f},
+    };
+    m1Props["camera"] = crowdCam;
+    mesh1M.graph.findNode("VBuffer")->properties["camera"] = crowdCam;
+    mesh1M.graph.markDirty();
+    const auto resMesh1M = runBench(mesh1M.graph, "1_25M_MeshPpll");
+    if (!resMesh1M) { return 1; }
+
+    const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+    std::filesystem::create_directories(outDir);
+    writeRgba8Ppm(outDir / "GroomP0_15k_Compute.ppm", resCompute15k->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP0_15k_MeshPpll.ppm", resMesh15k->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP0_1_25M_Crowd.ppm", resMesh1M->pixels, kWidth, kHeight);
+
+    auto packResult = [](const BenchResult& r) -> nlohmann::json {
+        return {
+            {"vbufferMs", r.vbufferMs},
+            {"deferredMs", r.deferredMs},
+            {"simGuidesMs", r.simGuidesMs},
+            {"interpStrandsMs", r.interpStrandsMs},
+            {"strandsMs", r.strandsMs},
+            {"fiberMs", r.fiberMs},
+            {"resolveMs", r.resolveMs},
+            {"totalMs", r.totalMs},
+            {"fps", r.totalMs > 1e-4 ? (1000.0 / r.totalMs) : 0.0},
+            {"sections", r.sections},
+        };
+    };
+
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"mgrmV2",
+         {{"binaryVersion", v2Asset.binaryVersion},
+          {"strands", v2Asset.strands.size()},
+          {"segments", v2Asset.segmentCount},
+          {"guides", v2Asset.guides.size()},
+          {"guideSegments", v2Asset.guideSegmentCount},
+          {"scalpBindings", v2Asset.scalpBindings.size()},
+          {"guideScalpBindings", v2Asset.guideScalpBindings.size()}}},
+        {"portrait15kMaeComputeVsMesh", portraitMae},
+        {"hairRegionMaeComputeVsMesh", hairRegionMae},
+        {"diffPixelsGe4", diffPixelsGe4},
+        {"compute15k", packResult(*resCompute15k)},
+        {"meshPpll15k", packResult(*resMesh15k)},
+        {"meshPpll1_25M",
+         {{"instances", groomSub ? groomSub->snapshot().visibleInstanceCount : 5u},
+          {"segments", groomSub ? groomSub->snapshot().segmentCount : 0u},
+          {"guides", groomSub ? groomSub->snapshot().guideCount : 0u},
+          {"timings", packResult(*resMesh1M)}}},
+    };
+    std::ofstream(outDir / "GroomP0Benchmark.json") << report.dump(2);
+    spdlog::info("[GroomBenchmark] Complete:\n{}", report.dump(2));
+    return 0;
 }
 
 } // namespace
@@ -37,6 +355,8 @@ int main(int argc, char** argv)
     metallic::render::ShaderWarmupLaunchOptions warmupOptions;
     const char* sampleId = kDefaultGroomSampleId;
     std::string hdriPath;
+    std::filesystem::path benchmarkOutDir;
+    bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
     bool debugControl = false;
@@ -64,6 +384,19 @@ int main(int argc, char** argv)
             hdriPath = argv[++index];
             continue;
         }
+        if (argument == "--benchmark") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --benchmark");
+                printUsage();
+                return 1;
+            }
+            benchmarkOutDir = argv[++index];
+            continue;
+        }
+        if (argument == "--validation") {
+            benchmarkValidation = true;
+            continue;
+        }
         if (argument == "--smoke-test") {
             smokeTest = true;
             continue;
@@ -80,6 +413,10 @@ int main(int argc, char** argv)
         spdlog::error("Unknown argument: {}", argument);
         printUsage();
         return 1;
+    }
+
+    if (!benchmarkOutDir.empty()) {
+        return runGroomBenchmark(benchmarkOutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

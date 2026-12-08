@@ -11,8 +11,8 @@ typealias StrandMeshUInt = uint;
 
 static const StrandMeshUInt kStrandMeshClusterSize = 32u;
 static const StrandMeshUInt kStrandPpllNull = 0xFFFFFFFFu;
-static const StrandMeshUInt kStrandDefaultPpllNodes = 8388608u; // 8M fragments (~192 MiB at 24 B/node)
-static const StrandMeshUInt kStrandMaxPpllNodes = 16777216u;    // 16M fragments (~384 MiB at 24 B/node)
+static const StrandMeshUInt kStrandDefaultPpllNodes = 16777216u; // 16M fragments (~384 MiB at 24 B/node)
+static const StrandMeshUInt kStrandMaxPpllNodes = 33554432u;     // 32M fragments (~768 MiB at 24 B/node)
 
 struct StrandPpllNode
 {

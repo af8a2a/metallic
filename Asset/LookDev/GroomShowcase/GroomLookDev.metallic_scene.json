@@ -103,6 +103,14 @@
                     "enabled": true
                 }
             ]
-        }
+        },
+        "grooms": [
+            {
+                "id": 1,
+                "name": "ChestnutLob",
+                "assetPath": "Candidates/ChestnutLob/ChestnutLob.strands.json",
+                "visible": true
+            }
+        ]
     }
 }
