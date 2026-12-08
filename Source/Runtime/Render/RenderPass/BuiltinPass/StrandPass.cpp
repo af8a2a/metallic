@@ -195,18 +195,52 @@ StrandCamera strandCameraFromView(const ViewCameraConstants& cam, uint32_t width
     result.upAspect[3] = height > 0 ? float(width) / float(height) : 1.0f;
     return result;
 }
-void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter,
+struct StrandDomLightCandidate
+{
+    float3 toLight{0.0f, 1.0f, 0.0f};
+    float weight = 0.0f;
+};
+StrandDomView buildStrandDomView(float3 center, float3 ext, float3 toLight)
+{
+    const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
+    const float3 lightFwd = -unit(toLight, {0.0f, 0.0f, 1.0f});
+    const float3 refUp = std::abs(lightFwd.y) < 0.95f ? float3{0.0f, 1.0f, 0.0f} : float3{1.0f, 0.0f, 0.0f};
+    const float3 lightRight = unit(cross(refUp, lightFwd), {1.0f, 0.0f, 0.0f});
+    const float3 lightUp = unit(cross(lightFwd, lightRight), {0.0f, 1.0f, 0.0f});
+    const float halfX = std::max(0.05f, std::abs(lightRight.x) * ext.x + std::abs(lightRight.y) * ext.y + std::abs(lightRight.z) * ext.z);
+    const float halfY = std::max(0.05f, std::abs(lightUp.x) * ext.x + std::abs(lightUp.y) * ext.y + std::abs(lightUp.z) * ext.z);
+    const float halfZ = std::max(0.05f, std::abs(lightFwd.x) * ext.x + std::abs(lightFwd.y) * ext.y + std::abs(lightFwd.z) * ext.z);
+    const float halfSquare = std::max(halfX, halfY);
+    StrandDomView view{};
+    store3(view.originSlab, center);
+    view.originSlab[3] = std::max((2.0f * halfZ) / 6.0f, 0.005f);
+    store3(view.rightHalfX, lightRight);
+    view.rightHalfX[3] = halfSquare;
+    store3(view.upHalfY, lightUp);
+    view.upHalfY[3] = halfSquare;
+    store3(view.fwdHalfZ, lightFwd);
+    view.fwdHalfZ[3] = halfZ;
+    return view;
+}
+void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter, uint32_t maxDomViews,
                               std::vector<StrandSceneLight>& outLights,
-                              float3* outDominantToLight = nullptr)
+                              std::vector<StrandDomLightCandidate>* outDomViews = nullptr)
 {
     outLights.clear();
+    if (outDomViews) {
+        outDomViews->clear();
+    }
     if (!world) {
         return;
     }
     const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
-    float bestScore = -1.0f;
-    size_t bestIndex = std::numeric_limits<size_t>::max();
-    float3 bestToLight{0.4f, 0.5f, 1.0f};
+    struct ScoredLight
+    {
+        size_t outIndex = 0;
+        float score = 0.0f;
+        float3 toLight{0.4f, 0.5f, 1.0f};
+    };
+    std::vector<ScoredLight> scored;
 
     // 1. Celestial directional lights (sun / moon)
     const auto celestials = buildCelestialLightRecords(world->environmentSnapshot());
@@ -229,11 +263,7 @@ void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter,
         l.colorShadow[3] = 0.35f;
         const size_t idx = outLights.size();
         outLights.push_back(l);
-        if (lum > bestScore) {
-            bestScore = lum;
-            bestIndex = idx;
-            bestToLight = unit({-c.direction[0], -c.direction[1], -c.direction[2]}, {0.0f, 1.0f, 0.0f});
-        }
+        scored.push_back({idx, lum, unit({-c.direction[0], -c.direction[1], -c.direction[2]}, {0.0f, 1.0f, 0.0f})});
     }
 
     // 2. Scene punctual lights (point & spot) and studio area rect lights
@@ -273,11 +303,7 @@ void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter,
         l.spotOrHalfWidth[1] = pl.spot[1];
         const size_t idx = outLights.size();
         outLights.push_back(l);
-        if (score > bestScore) {
-            bestScore = score;
-            bestIndex = idx;
-            bestToLight = toLight;
-        }
+        scored.push_back({idx, score, toLight});
     }
 
     if (auto rects = buildRectLightRecords(lighting.rectLights); rects) {
@@ -311,20 +337,34 @@ void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter,
             l.colorShadow[3] = 0.35f;
             std::memcpy(l.spotOrHalfWidth, rl.halfWidth, sizeof(l.spotOrHalfWidth));
             std::memcpy(l.halfHeight, rl.halfHeight, sizeof(l.halfHeight));
+            l.spotOrHalfWidth[3] = 0.0f;
+            l.halfHeight[3] = 0.0f;
             const size_t idx = outLights.size();
             outLights.push_back(l);
-            if (score > bestScore) {
-                bestScore = score;
-                bestIndex = idx;
-                bestToLight = toLight;
-            }
+            scored.push_back({idx, score, toLight});
         }
     }
 
-    if (bestIndex < outLights.size()) {
-        outLights[bestIndex].colorShadow[3] = 1.0f;
-        if (outDominantToLight) {
-            *outDominantToLight = bestToLight;
+    if (!scored.empty()) {
+        std::stable_sort(scored.begin(), scored.end(), [](const ScoredLight& a, const ScoredLight& b) {
+            return a.score > b.score;
+        });
+        const uint32_t domSlots =
+            std::min<uint32_t>(std::clamp(maxDomViews, 1u, kStrandMaxDomViews), uint32_t(scored.size()));
+        float totalScore = 0.0f;
+        for (uint32_t v = 0; v < domSlots; ++v) {
+            totalScore += std::max(scored[v].score, 0.0f);
+        }
+        for (uint32_t v = 0; v < domSlots; ++v) {
+            const float w = totalScore > 1e-8f ? (std::max(scored[v].score, 0.0f) / totalScore)
+                                               : (1.0f / float(domSlots));
+            StrandSceneLight& target = outLights[scored[v].outIndex];
+            target.colorShadow[3] = 1.0f;
+            target.spotOrHalfWidth[3] = float(v + 1u); // 1-based DOM Atlas view index
+            target.halfHeight[3] = w;
+            if (outDomViews) {
+                outDomViews->push_back({scored[v].toLight, w});
+            }
         }
     }
 }
@@ -466,7 +506,7 @@ public:
             const uint64_t prefixBlocks = (tileTotal + 255ull) / 256ull;
             const uint64_t tileMetaWords = tileTotal * 3ull + 1ull + prefixBlocks;
             const uint32_t tileEntries = tileEntryBudget(context.width, context.height, segCap);
-            const uint64_t domPixels = uint64_t(kStrandDomResolution) * kStrandDomResolution;
+            const uint64_t domPixels = uint64_t(kStrandDomResolution) * kStrandDomResolution * kStrandMaxDomViews;
 
             r.addBufferOutput("segments")
                 .buffer(uint64_t(segCap) * kStrandSegmentTotalStride, 16u)
@@ -603,7 +643,8 @@ public:
             cap, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
-            runtimeBoolSetting("useSceneLights", "Track Dominant Scene Light for DOM", false, true),
+            runtimeBoolSetting("useSceneLights", "Track Top Scene Lights for DOM Atlas", false, true),
+            runtimeIntSetting("maxDomLights", "Multi-Light DOM Atlas Views", 4, 1, int(kStrandMaxDomViews)),
             runtimeBoolSetting("castOpaqueShadows", "Rasterize Opaque Head Shadow Map", false, true),
             runtimeBoolSetting("enableHiZ", "Hi-Z Opaque Back-Face Culling", true, true),
             runtimeBoolSetting("autoLod", "Screen-Coverage Distance LOD", false, true),
@@ -761,10 +802,12 @@ public:
         if (auto r = compileKernel("strandBuildHiZ0Main", "StrandBuildHiZ0", buildHiZ0Program_); !r) { return r; }
         if (auto r = compileKernel("strandBuildHiZ1Main", "StrandBuildHiZ1", buildHiZ1Program_); !r) { return r; }
         if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandDomDepthExtraMain", "StrandDomDepthExtra", domDepthExtraProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinPrefixLocalMain", "StrandBinPrefixLocal", binPrefixLocalProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinPrefixBlocksMain", "StrandBinPrefixBlocks", binPrefixBlocksProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinPrefixAddMain", "StrandBinPrefixAdd", binPrefixAddProgram_); !r) { return r; }
         if (auto r = compileKernel("strandBinScatterMain", "StrandBinScatter", binScatterProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandDomOpacityExtraMain", "StrandDomOpacityExtra", domOpacityExtraProgram_); !r) { return r; }
         if (auto r = compileKernel("strandTileSortMain", "StrandTileSort", tileSortProgram_); !r) { return r; }
         if (auto r = compileKernel("strandVisibilityEmptyMain", "StrandVisibilityEmpty", visibilityEmptyProgram_); !r) { return r; }
         return compileKernel("strandVisibilityMain", "StrandVisibility", program_);
@@ -849,7 +892,7 @@ public:
             f.domResolution = kStrandDomResolution;
             f.hasDom = 1u;
 
-            // Fit light-space orthographic Deep Opacity Map frustum tightly around Groom AABB
+            // Fit multi-light orthographic Deep Opacity Map Atlas frustums tightly around Groom AABB
             const float pad = f.amplitude + maxRadius_ * 4.0f + 0.04f;
             const float3 bMin = boundsMin_ - float3(pad);
             const float3 bMax = boundsMax_ + float3(pad);
@@ -859,31 +902,26 @@ public:
             float keyDirRaw[3]{0.4f, 0.5f, 1.0f};
             readFloat3(context.properties(), "lightDirection", {0.4f, 0.5f, 1.0f}, keyDirRaw);
             const auto unit = [](float3 v, float3 fallback) { return dot(v, v) > 1e-12f ? normalize(v) : fallback; };
-            float3 toLight = unit({keyDirRaw[0], keyDirRaw[1], keyDirRaw[2]}, {0.0f, 0.0f, 1.0f});
+            const float3 fallbackToLight = unit({keyDirRaw[0], keyDirRaw[1], keyDirRaw[2]}, {0.0f, 0.0f, 1.0f});
+            const uint32_t maxDomLights =
+                uint32_t(std::clamp(context.properties().value("maxDomLights", int(kStrandMaxDomViews)), 1, int(kStrandMaxDomViews)));
+            std::vector<StrandDomLightCandidate> domLights;
             if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
                 std::vector<StrandSceneLight> sceneLights;
-                float3 dominantToLight = toLight;
-                collectStrandSceneLights(context.world(), center, sceneLights, &dominantToLight);
-                if (!sceneLights.empty()) {
-                    toLight = dominantToLight;
-                }
+                collectStrandSceneLights(context.world(), center, maxDomLights, sceneLights, &domLights);
             }
-            const float3 lightFwd = -toLight;
-            const float3 refUp = std::abs(lightFwd.y) < 0.95f ? float3{0.0f, 1.0f, 0.0f} : float3{1.0f, 0.0f, 0.0f};
-            const float3 lightRight = unit(cross(refUp, lightFwd), {1.0f, 0.0f, 0.0f});
-            const float3 lightUp = unit(cross(lightFwd, lightRight), {0.0f, 1.0f, 0.0f});
-            const float halfX = std::max(0.05f, std::abs(lightRight.x) * ext.x + std::abs(lightRight.y) * ext.y + std::abs(lightRight.z) * ext.z);
-            const float halfY = std::max(0.05f, std::abs(lightUp.x) * ext.x + std::abs(lightUp.y) * ext.y + std::abs(lightUp.z) * ext.z);
-            const float halfZ = std::max(0.05f, std::abs(lightFwd.x) * ext.x + std::abs(lightFwd.y) * ext.y + std::abs(lightFwd.z) * ext.z);
-            const float halfSquare = std::max(halfX, halfY);
-            store3(f.lightOriginSlab, center);
-            f.lightOriginSlab[3] = std::max((2.0f * halfZ) / 6.0f, 0.005f);
-            store3(f.lightRightHalfX, lightRight);
-            f.lightRightHalfX[3] = halfSquare;
-            store3(f.lightUpHalfY, lightUp);
-            f.lightUpHalfY[3] = halfSquare;
-            store3(f.lightFwdHalfZ, lightFwd);
-            f.lightFwdHalfZ[3] = halfZ;
+            if (domLights.empty()) {
+                domLights.push_back({fallbackToLight, 1.0f});
+            }
+            f.domViewCount = uint32_t(std::min<size_t>(domLights.size(), kStrandMaxDomViews));
+            for (uint32_t v = 0u; v < f.domViewCount; ++v) {
+                f.domViews[v] = buildStrandDomView(center, ext, domLights[v].toLight);
+                f.domViewWeights[v] = domLights[v].weight;
+            }
+            for (uint32_t v = f.domViewCount; v < kStrandMaxDomViews; ++v) {
+                f.domViews[v] = f.domViews[0];
+                f.domViewWeights[v] = 0.0f;
+            }
 
             // Screen-coverage-driven Distance LOD with area- & transmittance-conserving radius/DOM compensation.
             const float userDensity = strandNumber(context.properties(), "density", 1, 0, 1);
@@ -1043,8 +1081,8 @@ public:
                 return makeError(encoded.error());
             }
 
-            const uint32_t clearCount =
-                std::max(tileTotal * 3u + 1u + prefixBlocks, kStrandDomResolution * kStrandDomResolution);
+            const uint32_t clearCount = std::max(
+                tileTotal * 3u + 1u + prefixBlocks, kStrandDomResolution * kStrandDomResolution * f.domViewCount);
             const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
             {
                 auto scope = context.profileScope(commands, "StrandClear");
@@ -1067,13 +1105,17 @@ public:
             if (p.opaqueTriCount > 0u) {
                 auto scope = context.profileScope(commands, "StrandOpaqueShadow");
                 const uint32_t triGroups = (p.opaqueTriCount + 63u) / 64u;
-                if (auto r = opaqueShadowProgram_.dispatch(commands, *encoded, triGroups, 1u); !r) { return r; }
+                if (auto r = opaqueShadowProgram_.dispatch(commands, *encoded, triGroups, f.domViewCount); !r) { return r; }
             }
             {
                 auto scope = context.profileScope(commands, "StrandBinCount");
                 if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
-                if (auto r = computeBarrier(commands); !r) { return r; }
             }
+            if (f.domViewCount > 1u) {
+                auto scope = context.profileScope(commands, "StrandDomDepthExtra");
+                if (auto r = domDepthExtraProgram_.dispatch(commands, *encoded, segGroups, f.domViewCount - 1u); !r) { return r; }
+            }
+            if (auto r = computeBarrier(commands); !r) { return r; }
             {
                 auto scope = context.profileScope(commands, "StrandPrefix");
                 if (auto r = binPrefixLocalProgram_.dispatch(commands, *encoded, prefixBlocks, 1u); !r) { return r; }
@@ -1092,8 +1134,12 @@ public:
             {
                 auto scope = context.profileScope(commands, "StrandBinScatter");
                 if (auto r = binScatterProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
-                if (auto r = computeToIndirectBarrier(commands); !r) { return r; }
             }
+            if (f.domViewCount > 1u) {
+                auto scope = context.profileScope(commands, "StrandDomOpacityExtra");
+                if (auto r = domOpacityExtraProgram_.dispatch(commands, *encoded, segGroups, f.domViewCount - 1u); !r) { return r; }
+            }
+            if (auto r = computeToIndirectBarrier(commands); !r) { return r; }
             {
                 auto scope = context.profileScope(commands, "StrandTileSort");
                 if (auto r = tileSortProgram_.dispatchIndirect(commands, *encoded, *sortArgsSlice); !r) { return r; }
@@ -1182,12 +1228,13 @@ public:
                 return makeError(Error::InvalidArgument);
             }
             const float3 groomCenter{
-                publishedFrame.lightOriginSlab[0],
-                publishedFrame.lightOriginSlab[1],
-                publishedFrame.lightOriginSlab[2],
+                publishedFrame.domViews[0].originSlab[0],
+                publishedFrame.domViews[0].originSlab[1],
+                publishedFrame.domViews[0].originSlab[2],
             };
+            const uint32_t activeDomViews = std::clamp(publishedFrame.domViewCount, 1u, kStrandMaxDomViews);
             std::vector<StrandSceneLight> sceneLights;
-            collectStrandSceneLights(context.world(), groomCenter, sceneLights);
+            collectStrandSceneLights(context.world(), groomCenter, activeDomViews, sceneLights);
             p.useSceneLights = 1u;
             if (!sceneLights.empty()) {
                 const bool changed = sceneLights.size() != uploadedSceneLights_.size() || !sceneLightsBuffer_ ||
@@ -1300,10 +1347,12 @@ private:
     ComputeKernel buildHiZ0Program_;
     ComputeKernel buildHiZ1Program_;
     ComputeKernel binCountProgram_;
+    ComputeKernel domDepthExtraProgram_;
     ComputeKernel binPrefixLocalProgram_;
     ComputeKernel binPrefixBlocksProgram_;
     ComputeKernel binPrefixAddProgram_;
     ComputeKernel binScatterProgram_;
+    ComputeKernel domOpacityExtraProgram_;
     ComputeKernel tileSortProgram_;
     ComputeKernel visibilityEmptyProgram_;
     ComputeKernel lightingClearArgsProgram_;

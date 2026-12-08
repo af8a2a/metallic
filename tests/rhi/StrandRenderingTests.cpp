@@ -1275,5 +1275,277 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomDistanceLodBenchmarkTest);
+
+class GroomMultiLightDomBenchmarkTest final : public RHITest
+{
+public:
+    GroomMultiLightDomBenchmarkTest()
+    {
+        name = "groom_multi_light_dom_benchmark";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, false, false)), "Initialize Groom Multi-DOM benchmark preview");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1920;
+            constexpr uint32_t kHeight = 1080;
+            constexpr uint32_t kWarmup = 12;
+            constexpr uint32_t kSamples = 24;
+
+            auto setRuntime = [&](const char* node, const char* key, nlohmann::json value) {
+                require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(value)),
+                        std::string("Set runtime property ") + node + "." + key);
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+            auto makeCamera = [](std::array<float, 3> eye, std::array<float, 3> center) -> nlohmann::json {
+                return {
+                    {"eye", {eye[0], eye[1], eye[2]}},
+                    {"center", {center[0], center[1], center[2]}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 38.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 100.0f},
+                };
+            };
+
+            setRuntime("Strands", "enableHiZ", true);
+            setRuntime("Strands", "autoLod", false);
+            setRuntime("Fiber", "bcsdfMode", "adaptive");
+
+            struct ModeResult {
+                uint32_t domViewCount = 0;
+                std::array<float, 4> domViewWeights{};
+                double strandsGpuMedianMs = 0.0;
+                double fiberGpuMedianMs = 0.0;
+                double totalGpuMedianMs = 0.0;
+                nlohmann::json sections = nlohmann::json::object();
+                std::vector<uint32_t> pixels;
+            };
+            auto toJson = [](const ModeResult& m) -> nlohmann::json {
+                return {
+                    {"domViewCount", m.domViewCount},
+                    {"domViewWeights", {m.domViewWeights[0], m.domViewWeights[1], m.domViewWeights[2], m.domViewWeights[3]}},
+                    {"strandsGpuMedianMs", m.strandsGpuMedianMs},
+                    {"fiberGpuMedianMs", m.fiberGpuMedianMs},
+                    {"totalGpuMedianMs", m.totalGpuMedianMs},
+                    {"sections", m.sections},
+                };
+            };
+
+            auto runTiming = [&](int maxDomLights, ModeResult& out) {
+                setRuntime("Strands", "maxDomLights", maxDomLights);
+                std::vector<double> totalGpu, strandsGpu, fiberGpu;
+                std::map<std::string, std::vector<double>> sectionGpu;
+                for (uint32_t fIdx = 0; fIdx < kWarmup + kSamples; ++fIdx) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)),
+                            preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    require(bool(preview.collectCompletedGpuExecutionStats().transform(
+                                [&](auto value) { completed = std::move(value); })) &&
+                                !completed.empty(),
+                            "Missing GPU stats");
+                    const auto& stats = completed.back();
+                    require(stats.gpuTimingAvailable && !stats.profilingOverflow, "GPU timing unavailable");
+                    if (fIdx >= kWarmup) {
+                        totalGpu.push_back(stats.gpuMilliseconds);
+                        for (const auto& node : stats.nodes) {
+                            if (node.name == "Strands") { strandsGpu.push_back(node.gpuMilliseconds); }
+                            else if (node.name == "Fiber") { fiberGpu.push_back(node.gpuMilliseconds); }
+                            for (const auto& sec : node.sections) {
+                                if (sec.gpuTimingAvailable && sec.name.starts_with("Strand")) {
+                                    sectionGpu[sec.name].push_back(sec.gpuMilliseconds);
+                                }
+                            }
+                        }
+                    }
+                }
+                out.strandsGpuMedianMs = medianOf(strandsGpu);
+                out.fiberGpuMedianMs = medianOf(fiberGpu);
+                out.totalGpuMedianMs = medianOf(totalGpu);
+                out.sections = nlohmann::json::object();
+                for (const auto& [secName, values] : sectionGpu) {
+                    out.sections[secName] = medianOf(values);
+                }
+            };
+
+            auto captureVisualAndFrame = [&](GroomCountersObserver& observer, int maxDomLights, ModeResult& out) {
+                setRuntime("Strands", "maxDomLights", maxDomLights);
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", true)),
+                        preview.lastLog());
+                observer.readCompletedCounters();
+                out.domViewCount = observer.frame.domViewCount;
+                for (size_t i = 0; i < 4; ++i) {
+                    out.domViewWeights[i] = observer.frame.domViewWeights[i];
+                }
+                out.pixels = preview.pixels();
+            };
+
+            auto compareAndSaveDiff = [&](const std::vector<uint32_t>& aPx, const std::vector<uint32_t>& bPx,
+                                          const std::string& diffPngName) -> nlohmann::json {
+                const auto* aB = reinterpret_cast<const uint8_t*>(aPx.data());
+                const auto* bB = reinterpret_cast<const uint8_t*>(bPx.data());
+                std::vector<uint8_t> diffRgba(size_t(kWidth) * kHeight * 4u, 255u);
+                double absSum = 0.0, sqSum = 0.0, maxDiff = 0.0;
+                uint32_t changedPx = 0;
+                for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                    const size_t off = px * 4u;
+                    double pxMax = 0.0;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double d = std::abs(double(bB[off + ch]) - double(aB[off + ch])) / 255.0;
+                        absSum += d;
+                        sqSum += d * d;
+                        pxMax = std::max(pxMax, d);
+                        diffRgba[off + ch] = uint8_t(std::clamp(std::round(d * 4.0 * 255.0), 0.0, 255.0));
+                    }
+                    maxDiff = std::max(maxDiff, pxMax);
+                    if (pxMax >= 2.0 / 255.0) { ++changedPx; }
+                }
+                require(saveRgba8Png(context.outputDirectory / (diffPngName + ".png"),
+                                     diffRgba.data(), kWidth, kHeight, log),
+                        log);
+                const double n = double(size_t(kWidth) * kHeight * 3u);
+                return {
+                    {"fullFrameMae", absSum / n},
+                    {"fullFrameRmse", std::sqrt(sqSum / n)},
+                    {"maxChannelDiff", maxDiff},
+                    {"changedPixelsGe2", changedPx},
+                };
+            };
+
+            const auto frontCam = makeCamera({0.0f, 0.06f, 2.15f}, {0.0f, 0.02f, 0.0f});
+            const auto sideCam = makeCamera({-1.55f, 0.14f, 1.45f}, {0.0f, 0.02f, 0.0f});
+
+            // Stage 1: Pure GPU timings (default 3-light studio rig, front portrait + 4-light studio rig, front portrait)
+            ModeResult front1Dom{}, front3Dom{}, side1Dom{}, side3Dom{}, rig4_1Dom{}, rig4_4Dom{};
+            setRuntime("VBuffer", "camera", frontCam);
+            setRuntime("Strands", "camera", frontCam);
+            runTiming(1, front1Dom);
+            runTiming(4, front3Dom);
+
+            setRuntime("VBuffer", "camera", sideCam);
+            setRuntime("Strands", "camera", sideCam);
+            runTiming(1, side1Dom);
+            runTiming(4, side3Dom);
+
+            // Build 4-light studio rig by adding a strong warm-left side key softbox.
+            scene::LightingSettings lighting4 = document.lighting();
+            scene::RectLight sideFill{};
+            sideFill.name = "Studio Left Side Softbox";
+            sideFill.position = {-1.75f, 0.95f, 0.85f};
+            sideFill.direction = {0.822f, -0.421f, -0.382f};
+            sideFill.color = {1.0f, 0.92f, 0.82f};
+            sideFill.width = 1.15f;
+            sideFill.height = 0.90f;
+            sideFill.luminance = 3.2f;
+            sideFill.range = 10.0f;
+            sideFill.enabled = true;
+            lighting4.rectLights.push_back(sideFill);
+
+            preview.setLighting(lighting4);
+            setRuntime("VBuffer", "camera", frontCam);
+            setRuntime("Strands", "camera", frontCam);
+            runTiming(1, rig4_1Dom);
+            runTiming(4, rig4_4Dom);
+
+            // Stage 2: Visual + StrandFrame captures with observer attached once.
+            GroomCountersObserver observer(kWidth, kHeight);
+            preview.setDebugObserver(&observer);
+
+            preview.setLighting(document.lighting());
+            setRuntime("VBuffer", "camera", frontCam);
+            setRuntime("Strands", "camera", frontCam);
+            for (int s = 0; s < 3; ++s) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)), preview.lastLog());
+            }
+            captureVisualAndFrame(observer, 1, front1Dom);
+            captureVisualAndFrame(observer, 4, front3Dom);
+
+            setRuntime("VBuffer", "camera", sideCam);
+            setRuntime("Strands", "camera", sideCam);
+            for (int s = 0; s < 3; ++s) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)), preview.lastLog());
+            }
+            captureVisualAndFrame(observer, 1, side1Dom);
+            captureVisualAndFrame(observer, 4, side3Dom);
+
+            preview.setLighting(lighting4);
+            setRuntime("VBuffer", "camera", frontCam);
+            setRuntime("Strands", "camera", frontCam);
+            for (int s = 0; s < 3; ++s) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", false)), preview.lastLog());
+            }
+            captureVisualAndFrame(observer, 1, rig4_1Dom);
+            captureVisualAndFrame(observer, 4, rig4_4Dom);
+            preview.setDebugObserver(nullptr);
+
+            auto savePx = [&](const std::vector<uint32_t>& px, const char* filename) {
+                require(saveRgba8Png(context.outputDirectory / filename,
+                                     reinterpret_cast<const uint8_t*>(px.data()), kWidth, kHeight, log),
+                        log);
+            };
+            savePx(front1Dom.pixels, "GroomMultiDom_front_1Dom.png");
+            savePx(front3Dom.pixels, "GroomMultiDom_front_3Dom.png");
+            savePx(side1Dom.pixels, "GroomMultiDom_side_1Dom.png");
+            savePx(side3Dom.pixels, "GroomMultiDom_side_3Dom.png");
+            savePx(rig4_1Dom.pixels, "GroomMultiDom_4Light_1Dom.png");
+            savePx(rig4_4Dom.pixels, "GroomMultiDom_4Light_4Dom.png");
+
+            const auto frontDiff = compareAndSaveDiff(front1Dom.pixels, front3Dom.pixels, "GroomMultiDom_front_Diff4x");
+            const auto sideDiff = compareAndSaveDiff(side1Dom.pixels, side3Dom.pixels, "GroomMultiDom_side_Diff4x");
+            const auto rig4Diff = compareAndSaveDiff(rig4_1Dom.pixels, rig4_4Dom.pixels, "GroomMultiDom_4Light_Diff4x");
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"warmupFrames", kWarmup},
+                {"sampleFrames", kSamples},
+                {"front_3lights", {{"dom1", toJson(front1Dom)}, {"domMulti", toJson(front3Dom)}, {"diff", frontDiff}}},
+                {"side_3lights", {{"dom1", toJson(side1Dom)}, {"domMulti", toJson(side3Dom)}, {"diff", sideDiff}}},
+                {"front_4lights", {{"dom1", toJson(rig4_1Dom)}, {"domMulti", toJson(rig4_4Dom)}, {"diff", rig4Diff}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomMultiLightDomBenchmark.json") << report.dump(2);
+
+            require(front1Dom.domViewCount == 1u && front3Dom.domViewCount == 3u,
+                    "Expected 1 vs 3 DOM views on default 3-light studio scene");
+            require(rig4_1Dom.domViewCount == 1u && rig4_4Dom.domViewCount == 4u,
+                    "Expected 1 vs 4 DOM views on 4-light studio scene");
+            require(frontDiff["changedPixelsGe2"].get<uint32_t>() > 5000u &&
+                        sideDiff["changedPixelsGe2"].get<uint32_t>() > 5000u &&
+                        rig4Diff["changedPixelsGe2"].get<uint32_t>() > 5000u,
+                    "Multi-light DOM Atlas did not produce measurable secondary-light shadow differences");
+            return RHITestResult::pass("Groom Multi-Light DOM Atlas benchmark recorded");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomMultiLightDomBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

@@ -21,6 +21,7 @@ typealias StrandUInt = uint;
 #endif
 static const StrandUInt kStrandTileSize = 8u;
 static const StrandUInt kStrandDomResolution = 512u;
+static const StrandUInt kStrandMaxDomViews = 4u;
 static const StrandUInt kStrandMaxTileEntries = 4194304u;
 static const StrandUInt kStrandTileSortCap = 2048u;
 
@@ -58,6 +59,13 @@ struct StrandCamera
     STRAND_FLOAT4(upAspect); // up vector, aspect
     STRAND_FLOAT4(forwardFar);
 };
+struct StrandDomView
+{
+    STRAND_FLOAT4(originSlab); // xyz: groom AABB center, w: DOM stratum thickness dz
+    STRAND_FLOAT4(rightHalfX); // xyz: light-space right, w: half-extent X
+    STRAND_FLOAT4(upHalfY);    // xyz: light-space up, w: half-extent Y
+    STRAND_FLOAT4(fwdHalfZ);   // xyz: light-space forward (-L), w: half-extent Z
+};
 struct StrandFrame
 {
     StrandCamera camera, previousCamera;
@@ -65,11 +73,9 @@ struct StrandFrame
     float phase, previousPhase, density, amplitude;
     float previousAmplitude;
     StrandUInt historyValid, tileGridX, tileGridY;
-    StrandUInt maxTileEntries, domResolution, shadowMode, hasDom;
-    STRAND_FLOAT4(lightOriginSlab); // xyz: groom AABB center, w: DOM stratum thickness dz
-    STRAND_FLOAT4(lightRightHalfX); // xyz: light-space right, w: half-extent X
-    STRAND_FLOAT4(lightUpHalfY);    // xyz: light-space up, w: half-extent Y
-    STRAND_FLOAT4(lightFwdHalfZ);   // xyz: light-space forward (-L), w: half-extent Z
+    StrandUInt maxTileEntries, domResolution, domViewCount, hasDom;
+    StrandDomView domViews[kStrandMaxDomViews];
+    STRAND_FLOAT4(domViewWeights);  // normalized per-view shadow weights for Hair->Opaque cast shadows (sum = 1)
     STRAND_FLOAT4(lodParams);       // x: radiusScale (>=1), y: opacityScale, z: domScale, w: screenCoverage
 };
 struct StrandSceneLight
@@ -77,8 +83,8 @@ struct StrandSceneLight
     STRAND_FLOAT4(positionRange);   // xyz: world position, w: range (0 = unbounded)
     STRAND_FLOAT4(directionType);   // xyz: emitted direction, w: 0=directional, 1=point, 2=spot, 3=rect
     STRAND_FLOAT4(colorShadow);     // rgb: working-color illuminance/intensity/radiance, w: DOM shadow weight [0..1]
-    STRAND_FLOAT4(spotOrHalfWidth); // spot: (cosInner, cosOuter, 0, 0); rect: (halfWidth.xyz, 0)
-    STRAND_FLOAT4(halfHeight);      // rect: (halfHeight.xyz, 0)
+    STRAND_FLOAT4(spotOrHalfWidth); // spot: (cosInner, cosOuter, 0, domSlot+1); rect: (halfWidth.xyz, domSlot+1)
+    STRAND_FLOAT4(halfHeight);      // rect: (halfHeight.xyz, domCastWeight)
 };
 #ifdef __cplusplus
 using StrandHotData = GPUBufferSpan;
@@ -128,9 +134,9 @@ struct StrandParameters
     StrandFrames frame;
     StrandUIntBuffer tileMeta;          // [0..T-1] counts, [T..2T-1] offsets, [2T..3T-1] cursors, [3T] total, [3T+1..] blockSums
     StrandUIntBuffer tileSegments;      // compacted per-tile segment indices
-    StrandUIntBuffer domDepth;          // domRes * domRes ordered-float atomic min front depth
-    StrandUInt4Buffer domOpacity;       // domRes * domRes 4-layer fixed-point (1/1024) optical depth
-    StrandUIntBuffer opaqueDomDepth;    // domRes * domRes ordered-float atomic min depth of opaque scene meshes
+    StrandUIntBuffer domDepth;          // domViewCount * domRes * domRes ordered-float atomic min front depth
+    StrandUInt4Buffer domOpacity;       // domViewCount * domRes * domRes 4-layer fixed-point (1/1024) optical depth
+    StrandUIntBuffer opaqueDomDepth;    // domViewCount * domRes * domRes ordered-float atomic min depth of opaque meshes
     StrandFloatBuffer opaqueHiZ;        // 6-level conservative max linear view-Z pyramid (4x4..128x128 blocks)
     StrandUIntBuffer indirectArgs;      // Visibility: [0..2] sort, [3..5] activeVis, [6..8] emptyVis; Lighting: [0..2] active, [3..5] bg
     StrandUIntBuffer tileList;          // Visibility: 3*T (sort, activeVis, emptyVis); Lighting: 2*tile8Total packed tiles
@@ -161,11 +167,11 @@ struct StrandParameters
     STRAND_FLOAT4(opaqueShadowTint);    // rgb: hair->opaque shadow tint multiplier, w: ambient floor [0..0.9]
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e44000cull;
+inline constexpr uint64_t kStrandABI = 0x535452414e44000dull;
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
 static_assert(sizeof(StrandSegmentHot) == 64 && sizeof(StrandSegmentCold) == 48 && kStrandSegmentTotalStride == 112);
 static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRecord) == 16);
-static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandFrame) == 272);
+static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 480);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandParameters) == 480 && offsetof(StrandParameters, light) == 320);
 #endif
