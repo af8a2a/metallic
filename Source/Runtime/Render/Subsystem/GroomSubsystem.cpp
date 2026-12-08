@@ -210,10 +210,22 @@ uint32_t fitAnatomicalHeadColliders(
     if (float3 lo, hi; bandBounds([](const float3&, float hn) { return hn >= 0.00f && hn <= 0.18f; }, lo, hi)) {
         const float shY = lo.y + 0.40f * (hi.y - lo.y);
         const float shZ = 0.5f * (lo.z + hi.z);
-        const float shR = 0.5f * (hi.z - lo.z) * 0.80f;
-        const float shSpan = std::max(0.5f * (hi.x - lo.x) - shR * 0.92f, 0.01f);
+        const float shR = 0.5f * (hi.z - lo.z) * 0.90f;
+        const float shSpan = std::max(0.5f * (hi.x - lo.x) - shR * 0.88f, 0.01f);
         if (n < kGroomMaxColliders) {
             out[n++] = makeCapsuleCollider(float3(cx0 - shSpan, shY, shZ), shR, float3(cx0 + shSpan, shY, shZ), shR);
+        }
+    }
+
+    // 7. Upper-Back / Trapezius ellipsoid (hugs the rear upper-back/shoulder-blade slope so +Z wind
+    // cannot push lower back hair into the opaque back skin when viewed from behind).
+    if (float3 lo, hi; bandBounds(
+            [&](const float3& p, float hn) { return hn >= 0.02f && hn <= 0.26f && p.z < cz0; },
+            lo, hi)) {
+        const float3 c(cx0, lo.y + 0.42f * (hi.y - lo.y), 0.5f * (lo.z + hi.z));
+        const float3 r(0.5f * (hi.x - lo.x) * 0.88f, 0.5f * (hi.y - lo.y) * 0.94f, 0.5f * (hi.z - lo.z) * 0.95f);
+        if (n < kGroomMaxColliders) {
+            out[n++] = makeEllipsoidCollider(c, r);
         }
     }
 

@@ -844,7 +844,7 @@ int runGroomP2Benchmark(const std::filesystem::path& outDir, bool enableValidati
     };
     std::ofstream(outDir / "GroomP2Benchmark.json") << report.dump(2);
     spdlog::info("[GroomP2] Complete:\n{}", report.dump(2));
-    return (autoColCount == 6u && restZeroPopMae < 0.002 && windDiffPx > 5000u) ? 0 : 1;
+    return (autoColCount >= 6u && restZeroPopMae < 0.002 && windDiffPx > 5000u) ? 0 : 1;
 }
 
 } // namespace
