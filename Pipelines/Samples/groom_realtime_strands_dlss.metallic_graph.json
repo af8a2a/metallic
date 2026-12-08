@@ -115,7 +115,7 @@
         "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
         "useSceneGrooms": true,
         "rasterMode": "meshShader",
-        "ppllNodeBudget": 16777216,
+        "ppllNodeBudget": 33423360,
         "maxSegments": 262144,
         "capacity": 8,
         "useSceneLights": true,

@@ -671,7 +671,7 @@ public:
                 .transient(RenderGraphInitialization::FullOverwrite);
             if (meshMode) {
                 const uint64_t headWords =
-                    uint64_t(context.width) * context.height +
+                    uint64_t(context.width) * context.height * 3ull +
                     uint64_t(kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
                 const uint32_t ppllBudget = resolvePpllNodeBudget(properties());
                 r.addBufferOutput("ppllHeads", "Per-pixel linked-list heads + 64-shard padded allocator/overflow counters")
@@ -1636,9 +1636,9 @@ public:
                 //   [Graphics] OpaqueShadow + DepthSeed -> MeshRaster
                 //   [Compute] ResolvePpll
                 const uint32_t pixelTotal = f.width * f.height;
-                const uint32_t headWordsTotal = pixelTotal + (kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
+                const uint32_t headClearCount = std::max(pixelTotal, (kStrandPpllShardCount + 1u) * kStrandPpllShardStride);
                 const uint32_t domTotal = kStrandDomResolution * kStrandDomResolution * f.domViewCount;
-                const uint32_t meshClearCount = std::max(headWordsTotal, domTotal);
+                const uint32_t meshClearCount = std::max(headClearCount, domTotal);
                 {
                     auto scope = context.profileScope(commands, "StrandMeshClear");
                     if (auto r = meshClearProgram_.dispatch(commands, *mpEncoded, (meshClearCount + 255u) / 256u, 1u); !r) {
@@ -1764,6 +1764,7 @@ public:
                 }
 
                 if (segGroups > 0u) {
+                    const uint32_t taskGroups = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
                     if (mp.hasOpaqueDepth != 0u && meshDepthSeedPipeline_) {
                         auto scope = context.profileScope(commands, "StrandMeshDepthSeed");
                         const RenderingAttachmentDesc seedDepthAttachment{
@@ -1834,7 +1835,6 @@ public:
                                 !meshDrawResult) {
                                 break;
                             }
-                            const uint32_t taskGroups = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
                             meshDrawResult = commands.drawMeshTasks(taskGroups, 1u, 1u);
                         } while (false);
                         commands.endRendering();

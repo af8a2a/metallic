@@ -847,6 +847,143 @@ int runGroomP2Benchmark(const std::filesystem::path& outDir, bool enableValidati
     return (autoColCount >= 6u && restZeroPopMae < 0.002 && windDiffPx > 5000u) ? 0 : 1;
 }
 
+int runCloseupTest(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+    constexpr uint32_t kWidth = 1920;
+    constexpr uint32_t kHeight = 1080;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, sample, log)) { return 1; }
+    scene::SceneDocument document;
+    if (!document.load(sample.desc.scenePath)) { return 1; }
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    preview.subsystemHost()->configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 15000}, log);
+    if (!preview.initialize(enableValidation, false, false, false, {}, false)) { return 1; }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    const float3 baseEye{0.097923f, 0.241845f, -1.903639f};
+    const float3 baseCenter{0.032814f, -0.042516f, 0.515949f};
+    const float3 fwd = normalize(baseCenter - baseEye);
+    const std::array<float, 4> offsets{0.0f, 0.50f, 0.85f, 1.10f};
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json report = nlohmann::json::array();
+    bool allPassed = true;
+
+    for (size_t idx = 0; idx < offsets.size(); ++idx) {
+        const float dist = offsets[idx];
+        const float3 eye = baseEye + fwd * dist;
+        const float3 ctr = baseCenter + fwd * dist;
+        nlohmann::json cam{
+            {"eye", {eye.x, eye.y, eye.z}},
+            {"center", {ctr.x, ctr.y, ctr.z}},
+            {"up", {-0.003139, 0.993170, 0.116637}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.001009},
+            {"zfar", 100.948441},
+        };
+
+        auto renderMode = [&](const char* mode, int serial, double& outStrandsMs, uint64_t& outCovered, uint64_t& outCand) {
+            RenderGraph g = sample.graph;
+            if (auto* vb = g.findNode("VBuffer")) {
+                vb->properties["camera"] = cam;
+                vb->properties["temporalJitter"] = false;
+            }
+            if (auto* st = g.findNode("Strands")) {
+                st->properties["camera"] = cam;
+                st->properties["rasterMode"] = mode;
+                st->properties["temporalJitter"] = false;
+            }
+            if (auto* sim = g.findNode("SimGuides")) {
+                sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+                sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+                sim->properties["resetSerial"] = serial;
+            }
+            if (auto* res = g.findNode("Resolve")) {
+                res->properties["temporalAA"] = false;
+                res->properties["resetSerial"] = serial;
+            }
+            g.markDirty();
+            preview.render(g, kWidth, kHeight, "FinalBlit.color", true);
+            std::vector<uint32_t> px = preview.pixels();
+            std::vector<RenderGraphExecutionStats> stats;
+            outStrandsMs = 0.0;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                for (const auto& n : stats.back().nodes) {
+                    if (n.name == "Strands") { outStrandsMs = n.gpuMilliseconds; }
+                }
+            }
+            outCovered = 0;
+            outCand = 0;
+            preview.setRawReadbackEnabled(true);
+            if (preview.render(g, kWidth, kHeight, "Strands.counts", true)) {
+                const auto& b = preview.readbackBytes();
+                if (b.size() >= size_t(kWidth) * kHeight * 16u) {
+                    for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+                        uint32_t c[4]{};
+                        std::memcpy(c, b.data() + i * 16u, 16u);
+                        if (c[0] > 0u) { ++outCovered; outCand += c[2]; }
+                    }
+                }
+            }
+            preview.setRawReadbackEnabled(false);
+            return px;
+        };
+
+        double meshMs = 0.0, compMs = 0.0;
+        uint64_t meshCov = 0, meshCand = 0, compCov = 0, compCand = 0;
+        auto meshPx = renderMode("meshShader", int(idx * 2 + 1), meshMs, meshCov, meshCand);
+        auto compPx = renderMode("compute", int(idx * 2 + 2), compMs, compCov, compCand);
+
+        const auto* a = reinterpret_cast<const uint8_t*>(meshPx.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(compPx.data());
+        double mae = 0.0;
+        uint64_t diffGe16 = 0;
+        for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+            int m = 0;
+            for (int c = 0; c < 3; ++c) {
+                int d = std::abs(int(a[i * 4 + c]) - int(b[i * 4 + c]));
+                mae += double(d) / 255.0;
+                m = std::max(m, d);
+            }
+            if (m >= 16) { ++diffGe16; }
+        }
+        mae /= double(size_t(kWidth) * kHeight * 3u);
+        if (mae > 0.005 || diffGe16 > 15000u) { allPassed = false; }
+
+        writeRgba8Ppm(outDir / ("Closeup_" + std::to_string(idx) + "_Mesh.ppm"), meshPx, kWidth, kHeight);
+        writeRgba8Ppm(outDir / ("Closeup_" + std::to_string(idx) + "_Compute.ppm"), compPx, kWidth, kHeight);
+        report.push_back({
+            {"step", idx},
+            {"forwardOffsetM", dist},
+            {"eyeZ", eye.z},
+            {"meshStrandsMs", meshMs},
+            {"computeStrandsMs", compMs},
+            {"meshCoveredPx", meshCov},
+            {"computeCoveredPx", compCov},
+            {"meshPpllCandidates", meshCand},
+            {"computeCandidates", compCand},
+            {"meshVsComputeMae", mae},
+            {"diffPixelsGe16", diffGe16},
+        });
+    }
+    std::ofstream(outDir / "CloseupReport.json") << report.dump(2);
+    spdlog::info("[CloseupTest] Complete:\n{}", report.dump(2));
+    return allPassed ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -859,6 +996,7 @@ int main(int argc, char** argv)
     std::filesystem::path benchmarkOutDir;
     std::filesystem::path benchmarkP1OutDir;
     std::filesystem::path benchmarkP2OutDir;
+    std::filesystem::path testCloseupOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
@@ -918,6 +1056,11 @@ int main(int argc, char** argv)
             benchmarkP2OutDir = argv[++index];
             continue;
         }
+        if (argument == "--test-closeup") {
+            if (index + 1 >= argc) { return 1; }
+            testCloseupOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--validation") {
             benchmarkValidation = true;
             continue;
@@ -948,6 +1091,9 @@ int main(int argc, char** argv)
     }
     if (!benchmarkP2OutDir.empty()) {
         return runGroomP2Benchmark(benchmarkP2OutDir, benchmarkValidation);
+    }
+    if (!testCloseupOutDir.empty()) {
+        return runCloseupTest(testCloseupOutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

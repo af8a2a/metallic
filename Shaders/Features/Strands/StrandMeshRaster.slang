@@ -297,11 +297,14 @@ void strandMeshClearMain(uint3 tid : SV_DispatchThreadID)
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
     uint idx = tid.x;
     uint pixelTotal = p.width * p.height;
-    uint headWordsTotal = pixelTotal + (kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
     if (idx < pixelTotal) {
         p.ppllHeads.store(idx, kStrandPpllNull);
-    } else if (idx < headWordsTotal) {
-        p.ppllHeads.store(idx, 0u);
+        p.ppllHeads.store(pixelTotal + idx, 0x00FFFFFFu); // per-pixel min hair depth24
+        p.ppllHeads.store(2u * pixelTotal + idx, 0u);     // per-pixel accepted PPLL count
+    }
+    uint shardWords = (kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
+    if (idx < shardWords) {
+        p.ppllHeads.store(3u * pixelTotal + idx, 0u);
     }
 
     StrandFrame f = p.frame.load(0);
@@ -462,7 +465,11 @@ void strandMeshTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
     StrandFrame f = p.frame.load(0);
 
-    uint segIdx = gid.x * kStrandMeshClusterSize + lane;
+    uint groupCount = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
+    // Bijective coprime permutation interleaves spatial regions globally while keeping each 32-segment cluster cache-coherent.
+    uint stride = ((groupCount % 7919u) != 0u) ? 7919u : (((groupCount % 7907u) != 0u) ? 7907u : 1u);
+    uint permGid = (groupCount > 0u) ? ((gid.x * stride) % groupCount) : gid.x;
+    uint segIdx = permGid * kStrandMeshClusterSize + lane;
     bool visible = false;
     PackedMeshSegment packed;
     packed.segIdx = 0u;
@@ -556,9 +563,9 @@ void strandMeshMain(
     float2 ndc2 = (c2 * invExt) * 2.0 - 1.0;
     float2 ndc3 = (c3 * invExt) * 2.0 - 1.0;
 
-    // Conservative front depth for Hardware Early-Z + ZCULL against seeded opaque mannequin depth.
+    // Conservative front depth for Hardware Early-Z + ZCULL against seeded opaque mannequin + core-hair front-slab depth.
     float zFront = max(min(seg.zRad.x, seg.zRad.y) - 2e-4, max(p.cameraNear, 0.0001));
-    float ndcZ = (p.hasOpaqueDepth != 0u) ? meshViewZToReversedNdcZ(zFront, p) : 0.5;
+    float ndcZ = meshViewZToReversedNdcZ(zFront, p);
 
     StrandMeshVertex vBase;
     vBase.segStrandId = uint2(seg.segIdx, seg.strandId & 0x00FFFFFFu);
@@ -623,13 +630,41 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         return;
     }
 
+    // Per-pixel front-depth + count gate: rejects deep hidden interior layers BEFORE allocating PPLL nodes,
+    // preventing close-up/macro PPLL pool overflow while ALWAYS admitting closer frontmost strands.
+    uint pixelTotal = p.width * p.height;
+    uint pixelIdx = px.y * p.width + px.x;
+    uint depth24 = (asuint(max(depth, 0.0)) >> 8u) & 0x00FFFFFFu;
+    uint curMinDepth24 = p.ppllHeads.load(pixelTotal + pixelIdx);
+    if (depth24 < curMinDepth24) {
+        meshAtomicMin(p.ppllHeads, pixelTotal + pixelIdx, depth24);
+        curMinDepth24 = depth24;
+    }
+    uint curPxCount = p.ppllHeads.load(2u * pixelTotal + pixelIdx);
+    if (curPxCount >= 12u && curMinDepth24 != 0x00FFFFFFu) {
+        float frontZ = asfloat(curMinDepth24 << 8u);
+        if (depth > frontZ + 0.012) {
+            return;
+        }
+        if (curPxCount >= 18u && depth > frontZ + 0.004) {
+            return;
+        }
+        if (curPxCount >= 28u && depth24 >= curMinDepth24) {
+            return;
+        }
+    }
+    if (curPxCount < 32u) {
+        uint prevPxCnt;
+        meshAtomicAdd(p.ppllHeads, 2u * pixelTotal + pixelIdx, 1u, prevPxCnt);
+    }
+
     float hitU = lerp(input.loHiOpInvAxis.x, input.loHiOpInvAxis.y, perspectiveT);
     float2 ortho = meshSafeNormalize2D(float2(-axis.y, axis.x), float2(1.0, 0.0));
     float center = -dot(offset, ortho);
     float2 hRange = clamp((center + float2(-0.5, 0.5)) / max(radius, 1e-8), -1.0, 1.0);
 
     // 64-shard striped wave-coalesced allocation (uniform spatial hash on 4x4 pixel blocks).
-    uint pixelTotal = p.width * p.height;
+    uint shardMetaBase = 3u * pixelTotal;
     uint shard = ((px.x >> 2u) ^ ((px.y >> 2u) * 17u)) & (kStrandPpllShardCount - 1u);
     uint localIdx = 0u;
     bool allocDone = false;
@@ -640,7 +675,7 @@ void strandMeshFragmentMain(StrandMeshVertex input)
             uint waveOffset = WavePrefixCountBits(true);
             uint waveBase = 0u;
             if (WaveIsFirstLane()) {
-                meshAtomicAdd(p.ppllHeads, pixelTotal + activeShard * kStrandPpllShardStride, waveCount, waveBase);
+                meshAtomicAdd(p.ppllHeads, shardMetaBase + activeShard * kStrandPpllShardStride, waveCount, waveBase);
             }
             localIdx = WaveReadLaneFirst(waveBase) + waveOffset;
             allocDone = true;
@@ -650,13 +685,12 @@ void strandMeshFragmentMain(StrandMeshVertex input)
     if (localIdx >= p.shardCapacity) {
         uint dummy;
         if (WaveIsFirstLane()) {
-            meshAtomicAdd(p.ppllHeads, pixelTotal + kStrandPpllShardCount * kStrandPpllShardStride, 1u, dummy);
+            meshAtomicAdd(p.ppllHeads, shardMetaBase + kStrandPpllShardCount * kStrandPpllShardStride, 1u, dummy);
         }
         return;
     }
 
     uint nodeIdx = shard * p.shardCapacity + localIdx;
-    uint pixelIdx = px.y * p.width + px.x;
     uint prevHead;
     meshAtomicExchange(p.ppllHeads, pixelIdx, nodeIdx, prevHead);
 
