@@ -2917,5 +2917,371 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomUsdMgrmV2PipelineTest);
+
+class GroomXpbdSimulationTest final : public RHITest
+{
+public:
+    GroomXpbdSimulationTest()
+    {
+        name = "groom_xpbd_simulation_and_interpolation";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto cookedManifest = std::filesystem::absolute(context.outputDirectory / "XpbdCurtain.strands.json");
+
+            // Build a 24-strand vertical curtain hanging from y=+0.45 to y=-0.35 (8 segments/strand, 4 guides).
+            scene::StrandAsset curtain;
+            curtain.materialRoot = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+            curtain.materials = {"asset://Materials/HairLibrary/GoldenBlondeHair.material"};
+            constexpr uint32_t kStrands = 24u;
+            constexpr uint32_t kPtsPerStrand = 9u;
+            for (uint32_t s = 0; s < kStrands; ++s) {
+                const float x = -0.18f + 0.36f * float(s) / float(kStrands - 1u);
+                scene::NativeStrand st;
+                st.id = 10u + s;
+                st.material = 0u;
+                st.opacity = 0.92f;
+                st.normal = {0.0f, 0.0f, 1.0f};
+                for (uint32_t p = 0; p < kPtsPerStrand; ++p) {
+                    const float t = float(p) / float(kPtsPerStrand - 1u);
+                    const std::array<float, 3> pos{x, 0.45f - 0.80f * t, 0.0f};
+                    st.points.push_back({pos, pos, 0.022f});
+                }
+                curtain.segmentCount += (kPtsPerStrand - 1u);
+                curtain.strands.push_back(std::move(st));
+            }
+            std::string error;
+            scene::GroomGuideBuildOptions gOpts;
+            gOpts.guideRatio = 0.17f; // 4 guides
+            require(scene::buildGroomGuides(curtain, gOpts, error), error);
+            require(curtain.guides.size() == 4u && curtain.hasGuides(), "Expected 4 FPS guides on curtain");
+            require(scene::saveStrandAsset(cookedManifest, curtain, error), error);
+
+            scene::SceneDocument document;
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "XpbdCurtain";
+            inst.assetPath = cookedManifest;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to add XpbdCurtain GroomInstance");
+
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            auto* simNode = sample.graph.addNode(
+                "GroomSimulateGuidesPass",
+                "SimGuides",
+                {{"substeps", 4},
+                 {"constraintIters", 2},
+                 {"deltaTime", 1.0f / 60.0f},
+                 {"gravity", {0.0f, -9.81f, 0.0f}},
+                 {"wind", {18.0f, 0.0f, 0.0f}},
+                 {"windTurbulence", 0.0f},
+                 {"damping", 1.2f},
+                 {"stretchCompliance", 0.0f},
+                 {"bendCompliance", 0.0005f},
+                 {"rootStiffness", 1.5f},
+                 {"resetSerial", 0}},
+                -420.0f,
+                0.0f);
+            auto* interpNode = sample.graph.addNode(
+                "GroomInterpolateStrandsPass",
+                "InterpStrands",
+                {{"clumpScale", 0.0f}},
+                -210.0f,
+                0.0f);
+            require(simNode != nullptr && interpNode != nullptr, "Failed to add XPBD simulation nodes");
+            require(sample.graph.addEdge("SimGuides.guideState", "InterpStrands.guideState") != nullptr,
+                    "Wire SimGuides -> InterpStrands");
+            require(sample.graph.addEdge("InterpStrands.segments", "Strands.simulatedSegments") != nullptr,
+                    "Wire InterpStrands -> Strands.simulatedSegments");
+
+            auto& vp = sample.graph.findNode("Strands")->properties;
+            vp["useSceneGrooms"] = true;
+            vp["capacity"] = 4;
+            vp["amplitude"] = 0.0;
+            sample.graph.findNode("Fiber")->properties["shadows"] = false;
+            sample.graph.findNode("Fiber")->properties["lightIntensity"] = 4.5;
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize XPBD simulation preview");
+            preview.bindRuntimeScene(&document);
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+
+            auto captureFloats = [&](const char* output) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, output)), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u,
+                        std::string("Unexpected readback size for ") + output);
+                std::vector<float> out(size_t(kWidth) * kHeight * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (float v : out) {
+                    require(std::isfinite(v), std::string("Nonfinite value in ") + output);
+                }
+                return out;
+            };
+
+            struct CurtainMetrics {
+                uint32_t coveredPx = 0;
+                double rootMeanX = 0.0;
+                double tipMeanX = 0.0;
+                uint32_t colliderBoxPx = 0;
+            };
+            auto measureCurtain = [&](const std::vector<float>& rgba) {
+                CurtainMetrics m{};
+                uint32_t rootPx = 0u, tipPx = 0u;
+                // Root sits near top (y in [25..55]), tip near bottom (y in [85..135]);
+                // Collider at world (0.28, -0.05, 0) radius 0.20 projects roughly to x in [142..182], y in [65..105].
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const float a = rgba[(size_t(y) * kWidth + x) * 4u + 3u];
+                        if (a > 0.1f) {
+                            ++m.coveredPx;
+                            if (y >= 25u && y <= 55u) {
+                                m.rootMeanX += double(x);
+                                ++rootPx;
+                            }
+                            if (y >= 85u && y <= 140u) {
+                                m.tipMeanX += double(x);
+                                ++tipPx;
+                            }
+                            if (x >= 145u && x <= 178u && y >= 70u && y <= 102u) {
+                                ++m.colliderBoxPx;
+                            }
+                        }
+                    }
+                }
+                if (rootPx > 0u) { m.rootMeanX /= double(rootPx); }
+                if (tipPx > 0u) { m.tipMeanX /= double(tipPx); }
+                return m;
+            };
+
+            // Frame 0: reset frame -> rest pose, zero motion.
+            const auto restColor = captureFloats("Fiber.color");
+            const CurtainMetrics restM = measureCurtain(restColor);
+            require(restM.coveredPx > 500u, "Expected visible curtain on rest frame");
+            const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+            require(groomSub != nullptr && groomSub->snapshot().hasSimulationData(),
+                    "GroomSubsystem did not upload GPU guide/binding simulation buffers");
+
+            // Step 12 frames under strong +X wind: verify tip swings right while root stays pinned, and motion is non-zero.
+            std::vector<float> windColor;
+            std::vector<float> windMotion;
+            for (int f = 0; f < 10; ++f) {
+                windColor = captureFloats("Fiber.color");
+            }
+            windMotion = captureFloats("Fiber.motion");
+            windColor = captureFloats("Fiber.color");
+
+            const CurtainMetrics windM = measureCurtain(windColor);
+            require(windM.coveredPx > 400u, "Wind-deflected curtain lost visibility");
+            require(std::abs(windM.rootMeanX - restM.rootMeanX) < 6.0,
+                    "Pinned root drifted excessively (restX=" + std::to_string(restM.rootMeanX) +
+                        ", windX=" + std::to_string(windM.rootMeanX) + ")");
+            require(windM.tipMeanX > restM.tipMeanX + 14.0,
+                    "XPBD wind did not swing hair tip rightward (restTipX=" + std::to_string(restM.tipMeanX) +
+                        ", windTipX=" + std::to_string(windM.tipMeanX) + ")");
+
+            float maxMotionX = 0.0f;
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                maxMotionX = std::max(maxMotionX, std::abs(windMotion[px * 4u + 0u]));
+            }
+            require(maxMotionX > 0.05f,
+                    "Expected non-zero true double-buffered motion from XPBD simulation (maxMotionX=" +
+                        std::to_string(maxMotionX) + ")");
+
+            // Reset simulation and place a sphere collider blocking the +X swing path!
+            require(sample.graph.setNodeRuntimeProperty(simNode->id, "resetSerial", 1), "Set resetSerial=1");
+            simNode->properties["colliders"] = nlohmann::json::array({
+                {{"center", {0.28f, -0.05f, 0.0f}}, {"radius", 0.22f}},
+            });
+            sample.graph.markDirty();
+            for (int f = 0; f < 13; ++f) {
+                windColor = captureFloats("Fiber.color");
+            }
+            const CurtainMetrics colM = measureCurtain(windColor);
+            require(colM.coveredPx > 400u, "Collided curtain lost visibility");
+            require(colM.colliderBoxPx < windM.colliderBoxPx,
+                    "Sphere collider did not push simulated strands out of its interior (uncollidedPx=" +
+                        std::to_string(windM.colliderBoxPx) + ", collidedPx=" + std::to_string(colM.colliderBoxPx) + ")");
+
+            return RHITestResult::pass("GPU XPBD Guide simulation, collider exclusion, and 3-guide interpolation passed");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomXpbdSimulationTest);
+
+class GroomXpbd15kBenchmarkTest final : public RHITest
+{
+public:
+    GroomXpbd15kBenchmarkTest()
+    {
+        name = "groom_xpbd_15k_benchmark";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene: " + sample.desc.scenePath);
+
+            // Load ChestnutLob (15,442 strands / 249,117 segments), synthesize 463 FPS guides, and save .mgrm v2.
+            const auto srcStrandPath = std::filesystem::path(PROJECT_SOURCE_DIR) /
+                sample.graph.findNode("Strands")->properties.value("path", std::string());
+            scene::StrandAsset asset;
+            std::string assetErr;
+            require(scene::loadStrandAsset(srcStrandPath, asset, assetErr), assetErr);
+            scene::GroomGuideBuildOptions gOpts;
+            gOpts.guideRatio = 0.03f;
+            gOpts.maxGuides = 512u;
+            require(scene::buildGroomGuides(asset, gOpts, assetErr), assetErr);
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto cookedV2Path = std::filesystem::absolute(context.outputDirectory / "ChestnutLobV2.strands.json");
+            require(scene::saveStrandAsset(cookedV2Path, asset, assetErr), assetErr);
+
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "ChestnutLobV2";
+            inst.assetPath = cookedV2Path;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to mount ChestnutLobV2 GroomInstance");
+
+            auto* simNode = sample.graph.addNode(
+                "GroomSimulateGuidesPass",
+                "SimGuides",
+                {{"substeps", 4},
+                 {"constraintIters", 2},
+                 {"deltaTime", 1.0f / 60.0f},
+                 {"gravity", {0.0f, -9.81f, 0.0f}},
+                 {"wind", {2.5f, 0.0f, 0.6f}},
+                 {"windTurbulence", 0.45f},
+                 {"damping", 3.5f},
+                 {"stretchCompliance", 0.0f},
+                 {"bendCompliance", 0.0008f},
+                 {"rootStiffness", 16.0f},
+                 {"colliders", nlohmann::json::array({{{"p0", {0.0f, 0.14f, 0.0f}}, {"r0", 0.11f},
+                                                       {"p1", {0.0f, 0.30f, -0.01f}}, {"r1", 0.115f}}})}},
+                -420.0f,
+                160.0f);
+            auto* interpNode = sample.graph.addNode(
+                "GroomInterpolateStrandsPass",
+                "InterpStrands",
+                {{"maxSegments", 262144}, {"clumpScale", 0.0f}},
+                -210.0f,
+                160.0f);
+            require(simNode != nullptr && interpNode != nullptr, "Add SimGuides + InterpStrands nodes");
+            require(sample.graph.addEdge("SimGuides.guideState", "InterpStrands.guideState") != nullptr,
+                    "Wire SimGuides -> InterpStrands");
+            require(sample.graph.addEdge("InterpStrands.segments", "Strands.simulatedSegments") != nullptr,
+                    "Wire InterpStrands -> Strands");
+
+            auto& strandsProps = sample.graph.findNode("Strands")->properties;
+            strandsProps["useSceneGrooms"] = true;
+            strandsProps["maxSegments"] = 262144;
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, false, false)), "Initialize 15K XPBD benchmark preview");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1920u;
+            constexpr uint32_t kHeight = 1080u;
+            constexpr uint32_t kWarmup = 12u;
+            constexpr uint32_t kSamples = 24u;
+
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            std::vector<double> simMs, interpMs, strandsMs, fiberMs, totalMs;
+            for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "FinalBlit.color", i == kWarmup + kSamples - 1u)),
+                        preview.lastLog());
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                    !completed.empty() && i >= kWarmup) {
+                    const auto& st = completed.back();
+                    totalMs.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "SimGuides") { simMs.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "InterpStrands") { interpMs.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Strands") { strandsMs.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Fiber") { fiberMs.push_back(n.gpuMilliseconds); }
+                    }
+                }
+            }
+
+            const double simMed = medianOf(simMs);
+            const double interpMed = medianOf(interpMs);
+            const double strandsMed = medianOf(strandsMs);
+            const double fiberMed = medianOf(fiberMs);
+            const double totalMed = medianOf(totalMs);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"renderStrands", asset.strands.size()},
+                {"renderSegments", asset.segmentCount},
+                {"guideCount", asset.guides.size()},
+                {"guideSegments", asset.guideSegmentCount},
+                {"simGuidesGpuMedianMs", simMed},
+                {"interpStrandsGpuMedianMs", interpMed},
+                {"simPlusInterpGpuMedianMs", simMed + interpMed},
+                {"strandsGpuMedianMs", strandsMed},
+                {"fiberGpuMedianMs", fiberMed},
+                {"totalGpuMedianMs", totalMed},
+            };
+            std::ofstream(context.outputDirectory / "GroomXpbd15kBenchmark.json") << report.dump(2);
+
+            require(simMed + interpMed < 1.5,
+                    "15K XPBD simulation + interpolation exceeded 1.5 ms budget: sim=" +
+                        std::to_string(simMed) + " ms, interp=" + std::to_string(interpMed) + " ms");
+
+            return RHITestResult::pass(
+                "15K XPBD benchmark: SimGuides=" + std::to_string(simMed) + " ms, InterpStrands=" +
+                std::to_string(interpMed) + " ms, Total=" + std::to_string(totalMed) + " ms");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomXpbd15kBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

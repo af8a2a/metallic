@@ -221,6 +221,37 @@ uint32_t peekSingleAssetSegmentCount(const std::filesystem::path& rawPath)
     return 0u;
 }
 
+uint32_t peekSingleAssetGuidePointCount(const std::filesystem::path& rawPath)
+{
+    try {
+        const auto path = resolveGroomAssetPath(rawPath);
+        std::ifstream stream(path);
+        if (!stream.good()) {
+            return 0u;
+        }
+        const auto json = nlohmann::json::parse(stream);
+        if (json.contains("binaryData") && json.at("binaryData").is_string()) {
+            const auto binPath = path.parent_path() / json.at("binaryData").get<std::string>();
+            std::ifstream bin(binPath, std::ios::binary);
+            uint32_t header[6]{};
+            bin.read(reinterpret_cast<char*>(header), sizeof(header));
+            if (bin.good() && header[0] == scene::kStrandBinaryMagic &&
+                header[1] == scene::kStrandBinaryVersionV2 && header[5] > 0u) {
+                return std::min(header[5], scene::kMaxStrandSegments);
+            }
+        }
+    }
+    catch (...) {
+    }
+    return 0u;
+}
+
+uint64_t hashCombineU64(uint64_t h, uint64_t v)
+{
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
 } // namespace
 
 uint32_t GroomSubsystem::peekSceneSegmentCount(const scene::Scene* scene)
@@ -234,6 +265,24 @@ uint32_t GroomSubsystem::peekSceneSegmentCount(const scene::Scene* scene)
             continue;
         }
         total += peekSingleAssetSegmentCount(inst.assetPath);
+        if (total >= scene::kMaxStrandSegments) {
+            return scene::kMaxStrandSegments;
+        }
+    }
+    return uint32_t(total);
+}
+
+uint32_t GroomSubsystem::peekSceneGuidePointCount(const scene::Scene* scene)
+{
+    if (scene == nullptr) {
+        return 0u;
+    }
+    uint64_t total = 0;
+    for (const scene::GroomInstance& inst : scene->groomInstances()) {
+        if (inst.assetPath.empty()) {
+            continue;
+        }
+        total += peekSingleAssetGuidePointCount(inst.assetPath);
         if (total >= scene::kMaxStrandSegments) {
             return scene::kMaxStrandSegments;
         }
@@ -300,13 +349,29 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
         if (snapshot_.materialsBuffer) {
             host->retire(snapshot_.materialsBuffer);
         }
+        if (snapshot_.guideCurvesBuffer) {
+            host->retire(snapshot_.guideCurvesBuffer);
+        }
+        if (snapshot_.guideRestPointsBuffer) {
+            host->retire(snapshot_.guideRestPointsBuffer);
+        }
+        if (snapshot_.segmentBindingsBuffer) {
+            host->retire(snapshot_.segmentBindingsBuffer);
+        }
     }
     snapshot_.segmentsBuffer.reset();
     snapshot_.materialsBuffer.reset();
+    snapshot_.guideCurvesBuffer.reset();
+    snapshot_.guideRestPointsBuffer.reset();
+    snapshot_.segmentBindingsBuffer.reset();
     snapshot_.segmentCount = 0;
     snapshot_.segmentCapacity = 0;
     snapshot_.hotRegionBytes = 0;
     snapshot_.coldRegionBytes = 0;
+    snapshot_.guideCount = 0;
+    snapshot_.guidePointCount = 0;
+    snapshot_.guideCapacity = 0;
+    snapshot_.guidePointCapacity = 0;
     snapshot_.materialCount = 0;
     snapshot_.visibleInstanceCount = 0;
     snapshot_.boundsMin = float3(0.0f, 0.0f, 0.0f);
@@ -316,8 +381,12 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
     snapshot_.materialGeneration.reset();
     pendingHot_.clear();
     pendingCold_.clear();
+    pendingGuideCurves_.clear();
+    pendingGuideRestPoints_.clear();
+    pendingSegmentBindings_.clear();
     pendingMaterials_.clear();
     lastBuiltMaterials_.clear();
+    lastGuideTopologyHash_ = 0;
     pendingGeometryUpload_ = false;
     pendingMaterialUpload_ = false;
 }
@@ -385,6 +454,9 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
 {
     std::vector<StrandSegmentHot> segmentsHot;
     std::vector<StrandSegmentCold> segmentsCold;
+    std::vector<GroomSimGuideCurve> guideCurves;
+    std::vector<GroomSimGuidePoint> guideRestPoints;
+    std::vector<GroomSimSegmentBinding> segmentBindings;
     std::vector<SceneMaterialData> payloads;
     std::vector<scene::RenderMaterial> authored;
 
@@ -394,6 +466,8 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
     float effectiveLodBias = 1.0f;
     uint32_t visibleCount = 0u;
     bool hasCustomLodBias = false;
+    bool anyInstanceHasGuides = false;
+    uint64_t guideTopologyHash = 14695981039346656037ull;
     outHadDynamicMotion = false;
 
     for (const scene::GroomInstance& inst : scene.groomInstances()) {
@@ -436,11 +510,59 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
         const float radiusScale = computeRadiusScale(worldMatrix);
         const NormalMatrix3 normalMatrix = computeNormalMatrix(worldMatrix);
 
+        const uint32_t instanceIndex = visibleCount;
         ++visibleCount;
         effectiveLodBias = hasCustomLodBias ? std::max(effectiveLodBias, inst.lodBias) : inst.lodBias;
         hasCustomLodBias = true;
 
-        for (const scene::NativeStrand& strand : asset->strands) {
+        const bool instHasGuides = asset->hasGuides();
+        const uint32_t guideBase = uint32_t(guideCurves.size());
+        if (instHasGuides) {
+            anyInstanceHasGuides = true;
+            guideTopologyHash = hashCombineU64(guideTopologyHash, inst.id);
+            guideTopologyHash = hashCombineU64(guideTopologyHash, asset->guides.size());
+            for (const scene::StrandGuide& g : asset->guides) {
+                const uint32_t ptCount = uint32_t(std::min<size_t>(g.points.size(), kGroomMaxGuidePoints));
+                if (ptCount < 2u) {
+                    continue;
+                }
+                guideTopologyHash = hashCombineU64(guideTopologyHash, ptCount);
+                GroomSimGuideCurve curve{};
+                curve.pointOffset = uint32_t(guideRestPoints.size());
+                curve.pointCount = ptCount;
+                curve.instanceIndex = instanceIndex;
+                curve.flags = 1u;
+
+                std::vector<float3> gWorld(ptCount);
+                std::vector<float> gLen(ptCount, 0.0f);
+                for (uint32_t i = 0; i < ptCount; ++i) {
+                    gWorld[i] = transformPoint(worldMatrix, g.points[i].position);
+                    if (i > 0u) {
+                        const float3 d = gWorld[i] - gWorld[i - 1u];
+                        gLen[i] = gLen[i - 1u] + std::sqrt(dot(d, d));
+                    }
+                }
+                const float invTotalG = gLen.back() > 1e-12f ? (1.0f / gLen.back()) : 1.0f;
+                for (uint32_t i = 0; i < ptCount; ++i) {
+                    GroomSimGuidePoint gp{};
+                    gp.restPosInvMass[0] = gWorld[i].x;
+                    gp.restPosInvMass[1] = gWorld[i].y;
+                    gp.restPosInvMass[2] = gWorld[i].z;
+                    const float u = gLen[i] * invTotalG;
+                    // Root (i == 0) is pinned (invMass = 0); tips have slightly lighter mass (higher invMass).
+                    gp.restPosInvMass[3] = (i == 0u) ? 0.0f : (0.65f + 0.70f * u);
+                    gp.restMeta[0] = (i > 0u) ? length(gWorld[i] - gWorld[i - 1u]) : 0.0f;
+                    gp.restMeta[1] = (i >= 2u) ? length(gWorld[i] - gWorld[i - 2u]) : 0.0f;
+                    gp.restMeta[2] = g.points[i].radius * radiusScale;
+                    gp.restMeta[3] = u;
+                    guideRestPoints.push_back(gp);
+                }
+                guideCurves.push_back(curve);
+            }
+        }
+
+        for (size_t strandIdx = 0; strandIdx < asset->strands.size(); ++strandIdx) {
+            const scene::NativeStrand& strand = asset->strands[strandIdx];
             if (strand.points.size() < 2u) {
                 continue;
             }
@@ -484,6 +606,19 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
             const float3 worldNormal = normalMatrix.transformNormalized(strand.normal);
             const uint32_t globalMaterial = materialBase + strand.material;
 
+            GroomSimSegmentBinding segBind{};
+            if (instHasGuides && strandIdx < asset->guideBindings.size()) {
+                const scene::StrandGuideBinding& gb = asset->guideBindings[strandIdx];
+                segBind.guideIndices[0] = guideBase + gb.guideIndices[0];
+                segBind.guideIndices[1] = guideBase + gb.guideIndices[1];
+                segBind.guideIndices[2] = guideBase + gb.guideIndices[2];
+                segBind.guideIndices[3] = 1u;
+                segBind.guideWeightsClump[0] = gb.guideWeights[0];
+                segBind.guideWeightsClump[1] = gb.guideWeights[1];
+                segBind.guideWeightsClump[2] = gb.guideWeights[2];
+                segBind.guideWeightsClump[3] = gb.clumpWeight;
+            }
+
             for (uint32_t i = 0; i + 1 < strand.points.size(); ++i) {
                 StrandSegmentHot hot{};
                 StrandSegmentCold cold{};
@@ -519,12 +654,15 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
 
                 segmentsHot.push_back(hot);
                 segmentsCold.push_back(cold);
+                segmentBindings.push_back(segBind);
             }
         }
     }
 
     if (segmentsHot.empty()) {
         snapshot_.segmentCount = 0;
+        snapshot_.guideCount = 0;
+        snapshot_.guidePointCount = 0;
         snapshot_.materialCount = 0;
         snapshot_.visibleInstanceCount = 0;
         snapshot_.boundsMin = float3(0.0f, 0.0f, 0.0f);
@@ -534,12 +672,17 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
         snapshot_.materialGeneration.reset();
         pendingHot_.clear();
         pendingCold_.clear();
+        pendingGuideCurves_.clear();
+        pendingGuideRestPoints_.clear();
+        pendingSegmentBindings_.clear();
         pendingMaterials_.clear();
         lastBuiltMaterials_.clear();
+        lastGuideTopologyHash_ = 0;
         pendingGeometryUpload_ = false;
         pendingMaterialUpload_ = false;
         ++snapshot_.geometryRevision;
         ++snapshot_.materialRevision;
+        ++snapshot_.guideTopologyRevision;
         ++snapshot_.revision;
         return {};
     }
@@ -551,6 +694,28 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
 
     pendingHot_ = std::move(segmentsHot);
     pendingCold_ = std::move(segmentsCold);
+    if (anyInstanceHasGuides && !guideCurves.empty() && !guideRestPoints.empty()) {
+        pendingGuideCurves_ = std::move(guideCurves);
+        pendingGuideRestPoints_ = std::move(guideRestPoints);
+        pendingSegmentBindings_ = std::move(segmentBindings);
+        snapshot_.guideCount = uint32_t(pendingGuideCurves_.size());
+        snapshot_.guidePointCount = uint32_t(pendingGuideRestPoints_.size());
+        if (guideTopologyHash != lastGuideTopologyHash_) {
+            lastGuideTopologyHash_ = guideTopologyHash;
+            ++snapshot_.guideTopologyRevision;
+        }
+    }
+    else {
+        pendingGuideCurves_.clear();
+        pendingGuideRestPoints_.clear();
+        pendingSegmentBindings_.clear();
+        snapshot_.guideCount = 0;
+        snapshot_.guidePointCount = 0;
+        if (lastGuideTopologyHash_ != 0) {
+            lastGuideTopologyHash_ = 0;
+            ++snapshot_.guideTopologyRevision;
+        }
+    }
     pendingGeometryUpload_ = true;
 
     const auto& genParams = generation->parameters();
@@ -727,9 +892,97 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
             lastLog_ = log;
             return r;
         }
+
+        if (!pendingGuideCurves_.empty() && !pendingGuideRestPoints_.empty() &&
+            pendingSegmentBindings_.size() == pendingHot_.size()) {
+            const uint32_t reqGuides = uint32_t(pendingGuideCurves_.size());
+            if (!snapshot_.guideCurvesBuffer || snapshot_.guideCapacity < reqGuides) {
+                const uint32_t newCap = std::max(reqGuides, 256u);
+                auto bufResult = device_->createBuffer(BufferDesc{
+                    .size = uint64_t(newCap) * sizeof(GroomSimGuideCurve),
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                    .memoryLocation = MemoryLocation::Device,
+                });
+                if (!bufResult || !*bufResult) {
+                    log = "GroomSubsystem failed to allocate Device guideCurvesBuffer";
+                    lastLog_ = log;
+                    return makeError(bufResult ? Error::Failure : bufResult.error());
+                }
+                if (snapshot_.guideCurvesBuffer) {
+                    context.host.retire(snapshot_.guideCurvesBuffer);
+                }
+                snapshot_.guideCurvesBuffer = std::shared_ptr<Buffer>(std::move(*bufResult));
+                snapshot_.guideCapacity = newCap;
+            }
+            const uint32_t reqGuidePts = uint32_t(pendingGuideRestPoints_.size());
+            if (!snapshot_.guideRestPointsBuffer || snapshot_.guidePointCapacity < reqGuidePts) {
+                const uint32_t newCap = std::max(reqGuidePts, 4096u);
+                auto bufResult = device_->createBuffer(BufferDesc{
+                    .size = uint64_t(newCap) * sizeof(GroomSimGuidePoint),
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                    .memoryLocation = MemoryLocation::Device,
+                });
+                if (!bufResult || !*bufResult) {
+                    log = "GroomSubsystem failed to allocate Device guideRestPointsBuffer";
+                    lastLog_ = log;
+                    return makeError(bufResult ? Error::Failure : bufResult.error());
+                }
+                if (snapshot_.guideRestPointsBuffer) {
+                    context.host.retire(snapshot_.guideRestPointsBuffer);
+                }
+                snapshot_.guideRestPointsBuffer = std::shared_ptr<Buffer>(std::move(*bufResult));
+                snapshot_.guidePointCapacity = newCap;
+            }
+            if (!snapshot_.segmentBindingsBuffer ||
+                snapshot_.segmentBindingsBuffer->desc().size <
+                    uint64_t(snapshot_.segmentCapacity) * sizeof(GroomSimSegmentBinding)) {
+                auto bufResult = device_->createBuffer(BufferDesc{
+                    .size = uint64_t(snapshot_.segmentCapacity) * sizeof(GroomSimSegmentBinding),
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                    .memoryLocation = MemoryLocation::Device,
+                });
+                if (!bufResult || !*bufResult) {
+                    log = "GroomSubsystem failed to allocate Device segmentBindingsBuffer";
+                    lastLog_ = log;
+                    return makeError(bufResult ? Error::Failure : bufResult.error());
+                }
+                if (snapshot_.segmentBindingsBuffer) {
+                    context.host.retire(snapshot_.segmentBindingsBuffer);
+                }
+                snapshot_.segmentBindingsBuffer = std::shared_ptr<Buffer>(std::move(*bufResult));
+            }
+            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.guideCurvesBuffer.get(), 0u,
+                                            pendingGuideCurves_.data(),
+                                            pendingGuideCurves_.size() * sizeof(GroomSimGuideCurve), wroteTransfer);
+                !r) {
+                log = "GroomSubsystem failed to upload guideCurvesBuffer";
+                lastLog_ = log;
+                return r;
+            }
+            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.guideRestPointsBuffer.get(), 0u,
+                                            pendingGuideRestPoints_.data(),
+                                            pendingGuideRestPoints_.size() * sizeof(GroomSimGuidePoint), wroteTransfer);
+                !r) {
+                log = "GroomSubsystem failed to upload guideRestPointsBuffer";
+                lastLog_ = log;
+                return r;
+            }
+            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.segmentBindingsBuffer.get(), 0u,
+                                            pendingSegmentBindings_.data(),
+                                            pendingSegmentBindings_.size() * sizeof(GroomSimSegmentBinding),
+                                            wroteTransfer);
+                !r) {
+                log = "GroomSubsystem failed to upload segmentBindingsBuffer";
+                lastLog_ = log;
+                return r;
+            }
+        }
         ++snapshot_.geometryUploadCount;
         pendingHot_.clear();
         pendingCold_.clear();
+        pendingGuideCurves_.clear();
+        pendingGuideRestPoints_.clear();
+        pendingSegmentBindings_.clear();
         pendingGeometryUpload_ = false;
     }
 
@@ -770,6 +1023,21 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
         }
         if (snapshot_.materialsBuffer) {
             if (auto r = commands.retainResource(snapshot_.materialsBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.guideCurvesBuffer) {
+            if (auto r = commands.retainResource(snapshot_.guideCurvesBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.guideRestPointsBuffer) {
+            if (auto r = commands.retainResource(snapshot_.guideRestPointsBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.segmentBindingsBuffer) {
+            if (auto r = commands.retainResource(snapshot_.segmentBindingsBuffer); !r) {
                 return r;
             }
         }

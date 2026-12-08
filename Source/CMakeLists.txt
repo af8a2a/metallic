@@ -164,6 +164,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderPass/BuiltinPass/RTXDIConfidencePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/RTXDICompositePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/RTXCRMaterialSamplePass.cpp
+    Runtime/Render/RenderPass/BuiltinPass/GroomSimulationPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/StrandPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SceneRTXDIPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SceneRayQueryVisualizationPass.cpp

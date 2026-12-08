@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Runtime/Render/Core/GroomSimulationParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
@@ -18,10 +19,17 @@ namespace metallic::render {
 struct GroomSnapshot {
     std::shared_ptr<Buffer> segmentsBuffer;
     std::shared_ptr<Buffer> materialsBuffer;
+    std::shared_ptr<Buffer> guideCurvesBuffer;
+    std::shared_ptr<Buffer> guideRestPointsBuffer;
+    std::shared_ptr<Buffer> segmentBindingsBuffer;
     uint32_t segmentCount = 0;
     uint32_t segmentCapacity = 0;
     uint64_t hotRegionBytes = 0;
     uint64_t coldRegionBytes = 0;
+    uint32_t guideCount = 0;
+    uint32_t guidePointCount = 0;
+    uint32_t guideCapacity = 0;
+    uint32_t guidePointCapacity = 0;
     uint32_t materialCount = 0;
     uint32_t visibleInstanceCount = 0;
     float3 boundsMin{0.0f, 0.0f, 0.0f};
@@ -31,6 +39,7 @@ struct GroomSnapshot {
     uint64_t revision = 0;
     uint64_t geometryRevision = 0;
     uint64_t materialRevision = 0;
+    uint64_t guideTopologyRevision = 0;
     uint64_t geometryUploadCount = 0;
     uint64_t materialUploadCount = 0;
     uint64_t assetCacheHits = 0;
@@ -43,6 +52,16 @@ struct GroomSnapshot {
             segmentsBuffer != nullptr &&
             materialsBuffer != nullptr &&
             materialGeneration != nullptr;
+    }
+
+    bool hasSimulationData() const
+    {
+        return valid() &&
+            guideCount > 0u &&
+            guidePointCount > 0u &&
+            guideCurvesBuffer != nullptr &&
+            guideRestPointsBuffer != nullptr &&
+            segmentBindingsBuffer != nullptr;
     }
 };
 
@@ -69,6 +88,7 @@ public:
     // Fast inspection of total segment count across authored scene groom instances
     // (reads compact binary headers or JSON strand counts without full GPU build).
     static uint32_t peekSceneSegmentCount(const scene::Scene* scene);
+    static uint32_t peekSceneGuidePointCount(const scene::Scene* scene);
 
 private:
     struct CachedStrandAsset {
@@ -101,8 +121,12 @@ private:
 
     std::vector<StrandSegmentHot> pendingHot_;
     std::vector<StrandSegmentCold> pendingCold_;
+    std::vector<GroomSimGuideCurve> pendingGuideCurves_;
+    std::vector<GroomSimGuidePoint> pendingGuideRestPoints_;
+    std::vector<GroomSimSegmentBinding> pendingSegmentBindings_;
     std::vector<SceneMaterialData> pendingMaterials_;
     std::vector<SceneMaterialData> lastBuiltMaterials_;
+    uint64_t lastGuideTopologyHash_ = 0;
     bool pendingGeometryUpload_ = false;
     bool pendingMaterialUpload_ = false;
 

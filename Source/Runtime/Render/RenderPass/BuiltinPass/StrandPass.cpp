@@ -661,6 +661,9 @@ public:
                 .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
                 .shaderRead()
                 .setOptional();
+            r.addBufferInput("simulatedSegments", "Optional GPU-simulated Hot+Cold strand segments from GroomInterpolateStrandsPass")
+                .transferRead()
+                .setOptional();
         }
         else {
             for (const char* name : {"segments", "materials", "frame", "records"}) {
@@ -1125,8 +1128,17 @@ public:
             f.jitter[2] = valid ? history_->jitter[0] : jitter[0];
             f.jitter[3] = valid ? history_->jitter[1] : jitter[1];
 
+            auto simSegments = context.inputBuffer("simulatedSegments");
+            const bool hasSimulatedSegments = simSegments.valid();
+            if (hasSimulatedSegments) {
+                f.amplitude = 0.0f;
+                f.previousAmplitude = 0.0f;
+            }
             // Fit multi-light orthographic Deep Opacity Map Atlas frustums tightly around Groom AABB
-            const float pad = f.amplitude + maxRadius_ * 4.0f + 0.04f;
+            const float simPad = hasSimulatedSegments
+                ? strandNumber(context.properties(), "simBoundsPad", 0.35f, 0.0f, 2.0f)
+                : 0.0f;
+            const float pad = f.amplitude + simPad + maxRadius_ * 4.0f + 0.04f;
             const float3 bMin = boundsMin_ - float3(pad);
             const float3 bMax = boundsMax_ + float3(pad);
             const float3 center = (bMin + bMax) * 0.5f;
@@ -1199,8 +1211,36 @@ public:
             bool wroteTransfer = false;
             if (useSceneGrooms) {
                 if (activeSegmentCount > 0u) {
-                    if (uploadedSegmentsBuffer_ != segments.buffer() ||
-                        uploadedGroomGeometryRevision_ != groomSnapshot->geometryRevision) {
+                    if (hasSimulatedSegments) {
+                        if (simSegments.desc().size < kStrandSegmentTotalStride ||
+                            (simSegments.desc().size % kStrandSegmentTotalStride) != 0u) {
+                            return makeError(Error::InvalidArgument);
+                        }
+                        const uint64_t simCap = simSegments.desc().size / kStrandSegmentTotalStride;
+                        if (simCap < activeSegmentCount) {
+                            return makeError(Error::InvalidArgument);
+                        }
+                        const uint64_t simHotRegionBytes = simCap * sizeof(StrandSegmentHot);
+                        const uint64_t hotCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentHot);
+                        const uint64_t coldCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentCold);
+                        const auto srcHot = simSegments.buffer()->slice({0u, hotCopyBytes});
+                        const auto dstHot = segments.buffer()->slice({0u, hotCopyBytes});
+                        const auto srcCold = simSegments.buffer()->slice({simHotRegionBytes, coldCopyBytes});
+                        const auto dstCold = segments.buffer()->slice({hotRegionBytes, coldCopyBytes});
+                        if (!srcHot || !dstHot || !srcCold || !dstCold) {
+                            return makeError(Error::InvalidArgument);
+                        }
+                        if (auto r = commands.copyBuffer(*srcHot, *dstHot); !r) {
+                            return r;
+                        }
+                        if (auto r = commands.copyBuffer(*srcCold, *dstCold); !r) {
+                            return r;
+                        }
+                        wroteTransfer = true;
+                        uploadedSegmentsBuffer_ = nullptr;
+                    }
+                    else if (uploadedSegmentsBuffer_ != segments.buffer() ||
+                             uploadedGroomGeometryRevision_ != groomSnapshot->geometryRevision) {
                         const uint64_t hotCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentHot);
                         const uint64_t coldCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentCold);
                         const auto srcHot = groomSnapshot->segmentsBuffer->slice({0u, hotCopyBytes});

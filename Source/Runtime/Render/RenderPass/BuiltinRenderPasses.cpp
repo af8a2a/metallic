@@ -10,6 +10,12 @@ void registerBuiltInRenderGraphPasses()
         return;
     }
     registered = true;
+    registerRenderGraphPassType("GroomSimulateGuidesPass",
+        "Substepped GPU XPBD Guide Curve physics solver with distance, bending, and capsule collision constraints",
+        []() { return builtin_pass::createGroomSimulateGuidesPass(); });
+    registerRenderGraphPassType("GroomInterpolateStrandsPass",
+        "Real-time GPU 3-guide strand interpolation producing double-buffered Hot+Cold segments and motion",
+        []() { return builtin_pass::createGroomInterpolateStrandsPass(); });
     registerRenderGraphPassType("StrandVisibilityPass", "Native variable-radius strands with bounded layered coverage and overflow diagnostics",
         []() { return builtin_pass::createStrandVisibilityPass(); });
     registerRenderGraphPassType("StrandLightingPass", "Fiber material evaluation and front-to-back strand compositing",

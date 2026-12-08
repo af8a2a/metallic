@@ -35,6 +35,8 @@ std::unique_ptr<RenderGraphPass> createLumenTemporalGatherPass();
 std::unique_ptr<RenderGraphPass> createLumenShortRangeAOPass();
 std::unique_ptr<RenderGraphPass> createLumenSceneVisualizePass();
 std::unique_ptr<RenderGraphPass> createLumenProbeVisualizePass();
+std::unique_ptr<RenderGraphPass> createGroomSimulateGuidesPass();
+std::unique_ptr<RenderGraphPass> createGroomInterpolateStrandsPass();
 std::unique_ptr<RenderGraphPass> createStrandVisibilityPass();
 std::unique_ptr<RenderGraphPass> createStrandLightingPass();
 std::unique_ptr<RenderGraphPass> createStrandTemporalResolvePass();
