@@ -3,7 +3,38 @@
     "source": "Candidates/ChestnutLob/BisquePortrait.glb",
     "sceneIndex": 0,
     "nodes": [],
-    "materials": [],
+    "materials": [
+        {
+            "sourceId": "main",
+            "materialIndex": 0,
+            "sourceName": "Unglazed warm bisque",
+            "materialAsset": {
+                "uri": "asset://Materials/BisquePortraitSkin.material",
+                "root": "Candidates/ChestnutLob"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 1,
+            "sourceName": "Warm sclera",
+            "materialAsset": {
+                "uri": "asset://Materials/BisquePortraitSclera.material",
+                "root": "Candidates/ChestnutLob"
+            },
+            "properties": {}
+        },
+        {
+            "sourceId": "main",
+            "materialIndex": 2,
+            "sourceName": "Hazel pigment",
+            "materialAsset": {
+                "uri": "asset://Materials/BisquePortraitIris.material",
+                "root": "Candidates/ChestnutLob"
+            },
+            "properties": {}
+        }
+    ],
     "world": {
         "environment": {
             "enabled": true,

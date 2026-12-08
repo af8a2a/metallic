@@ -33,6 +33,15 @@ public struct SceneSurfaceSummary
     public float ior;
     public float transmissionWeight;
     public float occlusion;
+    public float coatWeight;
+    public float coatRoughness;
+    public float coatIOR;
+    public float fuzzWeight;
+    public float3 fuzzColor;
+    public float fuzzRoughness;
+    public float subsurfaceWeight;
+    public float3 subsurfaceColor;
+    public float subsurfaceRadius;
     public bool unlit;
     public bool numericalEnvironment;
 };
@@ -89,9 +98,21 @@ public SceneSurfaceSummary summarizeOpenPBRSurface<TContext : IOpenPBRContext>(O
     summary.transmissionColor = inputs.transmission_color;
     summary.roughness = inputs.specular_roughness;
     summary.occlusion = closure.occlusion;
+    summary.coatWeight = saturate(inputs.coat_weight);
+    summary.coatRoughness = clamp(inputs.coat_roughness, 0.005, 1.0);
+    summary.coatIOR = max(inputs.coat_ior, 1.0);
+    summary.fuzzWeight = saturate(inputs.fuzz_weight);
+    summary.fuzzColor = saturate(inputs.fuzz_color);
+    summary.fuzzRoughness = clamp(inputs.fuzz_roughness, 0.05, 1.0);
+    summary.subsurfaceWeight = saturate(closure.realtimeSubsurfaceWeight);
+    summary.subsurfaceColor = saturate(closure.realtimeSubsurfaceColor);
+    summary.subsurfaceRadius = max(closure.realtimeSubsurfaceRadius, 0.0);
     summary.unlit = unlit;
-    summary.numericalEnvironment = inputs.coat_weight > 0.0 || inputs.fuzz_weight > 0.0 ||
-        inputs.specular_roughness_anisotropy > 0.0;
+    // Real-time subsurface materials use analytical split-sum coat + fuzz + chromatic wrap IBL
+    // for noise-free portrait skin/eye performance without altering non-SSS showcase paths.
+    summary.numericalEnvironment = (summary.subsurfaceWeight <= 0.0) &&
+        (inputs.coat_weight > 0.0 || inputs.fuzz_weight > 0.0 ||
+         inputs.specular_roughness_anisotropy > 0.0);
     return summary;
 }
 

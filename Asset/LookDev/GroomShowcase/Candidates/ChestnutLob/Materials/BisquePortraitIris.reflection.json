@@ -1,0 +1,31 @@
+{
+  "closureFamily": "OpenPBRComposite",
+  "features": 39,
+  "footprintMask": 4,
+  "parameterBytes": 256,
+  "parameterMask": 3,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Cornea Wetness",
+      "slot": 0,
+      "type": "scalar"
+    },
+    {
+      "max": 0.2,
+      "min": 0.005,
+      "name": "Cornea Roughness",
+      "slot": 1,
+      "type": "scalar"
+    }
+  ],
+  "resources": [
+    "baseColor"
+  ],
+  "sideEffects": false,
+  "signature": 14229176787464065123,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 1,
+  "valueNodes": 12
+}

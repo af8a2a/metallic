@@ -1,0 +1,43 @@
+{
+  "closureFamily": "OpenPBRComposite",
+  "features": 1,
+  "footprintMask": 0,
+  "parameterBytes": 256,
+  "parameterMask": 15,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Sclera Albedo",
+      "slot": 0,
+      "type": "color"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Cornea Wetness",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 0.2,
+      "min": 0.005,
+      "name": "Cornea Roughness",
+      "slot": 2,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Sclera SSS Weight",
+      "slot": 3,
+      "type": "scalar"
+    }
+  ],
+  "resources": [],
+  "sideEffects": false,
+  "signature": 322552294672108282,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 0,
+  "valueNodes": 11
+}

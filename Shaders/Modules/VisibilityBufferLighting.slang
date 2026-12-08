@@ -21,6 +21,7 @@ import SurfaceLighting;
 import VirtualShadowMapCommon;
 import VirtualShadowMapWorld;
 import ClusteredSurfaceLighting;
+import RectLightLTC;
 #include "../../Source/Runtime/Render/Shadow/VirtualShadowMapLights.h"
 using Metallic.SceneOpenPBR;
 using Metallic.SceneSurface;
@@ -255,6 +256,28 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #if METALLIC_CUSTOM_MATERIALS
     let shaded = shadeEvaluatedSurface(evaluated, viewDirection, TransportMode.Radiance, sampling, lights);
     float3 radiance = shaded.radiance;
+#if !METALLIC_DEFERRED_FAST_PATH
+    if (summary.subsurfaceWeight > 0.0 && (push.debugFlags & kOpenPBRDebugDisableDirectLighting) == 0u) {
+        // RectLights already applied skin chromatic wrap inside evaluateRectLightLTC;
+        // disable RectLight sampling here so we only loop over punctual/celestial lights.
+        lights.useRectLights = false;
+        uint punctualCount = lights.count();
+        [loop]
+        for (uint li = 0u; li < punctualCount; ++li) {
+            SurfaceLightSample light = lights.sample(li);
+            if (light.integrated || light.inverseSourcePdf <= 0.0) { continue; }
+            float NoL = dot(hit.normal, light.direction);
+            float lambert = max(NoL, 0.0);
+            float3 wrapRGB = evaluateSkinChromaticWrap(NoL, summary.subsurfaceRadius, summary.subsurfaceColor);
+            float3 wrapDelta = (wrapRGB - float3(lambert)) * summary.subsurfaceWeight * (summary.diffuseColor / kPi);
+            float backScatter = pow(saturate(dot(viewDirection, -light.direction + hit.normal * 0.45)), 3.0) * saturate(0.45 - NoL);
+            float3 translucency = summary.subsurfaceColor * summary.diffuseColor *
+                (summary.subsurfaceWeight * saturate(summary.subsurfaceRadius) * backScatter * 0.30);
+            float3 vis = lights.visibility(light);
+            radiance = max(radiance + (wrapDelta + translucency) * light.illuminance * vis * light.inverseSourcePdf, float3(0.0));
+        }
+    }
+#endif
     if (summary.numericalEnvironment) {
         return radiance + sceneSurfaceEnvironment(shaded.prepared, push) * summary.occlusion;
     }
@@ -324,6 +347,18 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
                 summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
         }
 #endif
+#if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+        if (useEnvironmentDiffuse && summary.subsurfaceWeight > 0.0) {
+            float3 irrN = environmentDiffuseIrradiance(normal, push);
+            float3 irrOpp = environmentDiffuseIrradiance(-normal, push);
+            float3 irrAvg = 0.5 * (irrN + irrOpp);
+            float3 wrapBlend = clamp(summary.subsurfaceRadius, 0.0, 2.0) * float3(0.32, 0.14, 0.06) * summary.subsurfaceWeight;
+            float3 skinIrr = lerp(irrN, irrAvg, wrapBlend);
+            float3 warmBoost = lerp(float3(1.0), summary.subsurfaceColor * 1.35, 0.25);
+            skinIrr = lerp(skinIrr, skinIrr * warmBoost, summary.subsurfaceWeight * 0.30);
+            diffuse = (skinIrr / kPi) * summary.diffuseColor * (float3(1.0) - float3(specularWeight));
+        }
+#endif
 
         if (replaceDiffuse) {
             receiver.positionAndDepth = float4(hit.position, cameraLinearDepth(hit.position, sceneView()));
@@ -346,6 +381,25 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #endif
         {
             specular = realtimeEnvironmentSpecular(reflect(-viewDirectionWS, normal), roughness, push) * float3(specularWeight);
+        }
+#endif
+#if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+        if (summary.coatWeight > 0.0) {
+            float coatIor = max(summary.coatIOR, 1.0);
+            float f0c = (coatIor - 1.0) / (coatIor + 1.0);
+            f0c *= f0c;
+            float3 coatSpecWeight = saturate(approxSpecularIntegralGGX(float3(f0c),
+                max(summary.coatRoughness * summary.coatRoughness, 0.0001), NoV)) * summary.coatWeight;
+            float3 coatIBL = realtimeEnvironmentSpecular(reflect(-viewDirectionWS, normal), summary.coatRoughness, push) * coatSpecWeight;
+            diffuse *= (float3(1.0) - coatSpecWeight);
+            specular = specular * (float3(1.0) - coatSpecWeight) + coatIBL;
+        }
+        if (summary.fuzzWeight > 0.0) {
+            float fuzzPower = lerp(2.2, 4.0, 1.0 - summary.fuzzRoughness);
+            float fuzzRim = pow(1.0 - NoV, fuzzPower);
+            float3 fuzzIBL = (environmentDiffuseIrradiance(normal, push) / kPi) *
+                summary.fuzzColor * (summary.fuzzWeight * fuzzRim * 0.42);
+            diffuse += fuzzIBL;
         }
 #endif
 

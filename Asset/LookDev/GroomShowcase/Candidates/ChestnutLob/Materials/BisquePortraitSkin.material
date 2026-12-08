@@ -1,0 +1,24 @@
+{
+    "definition": "asset://Materials/BisquePortraitSkin.materialdef",
+    "definitionVersion": 1,
+    "featurePolicies": {},
+    "features": {
+        "doubleSided": true
+    },
+    "parameters": {
+        "occlusionStrength": 0.88,
+        "normalScale": 1.0,
+        "ior": 1.4
+    },
+    "parent": null,
+    "resources": {
+        "baseColorTexture": "asset://Textures/BisquePortrait_Skin_Albedo.png",
+        "metallicRoughnessTexture": "asset://Textures/BisquePortrait_Skin_ORM.png",
+        "normalTexture": "asset://Textures/BisquePortrait_Skin_Normal.png",
+        "occlusionTexture": "asset://Textures/BisquePortrait_Skin_ORM.png",
+        "customTexture0": "asset://Textures/BisquePortrait_PoreDetail_Normal.png"
+    },
+    "type": "Metallic.MaterialInstance",
+    "valueParameters": {},
+    "version": 1
+}

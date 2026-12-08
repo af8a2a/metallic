@@ -1,0 +1,18 @@
+{
+    "definition": "asset://Materials/BisquePortraitIris.materialdef",
+    "definitionVersion": 1,
+    "featurePolicies": {},
+    "features": {
+        "doubleSided": true
+    },
+    "parameters": {
+        "ior": 1.376
+    },
+    "parent": null,
+    "resources": {
+        "baseColorTexture": "asset://Textures/BisquePortrait_Iris_Albedo.png"
+    },
+    "type": "Metallic.MaterialInstance",
+    "valueParameters": {},
+    "version": 1
+}

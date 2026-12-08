@@ -1,0 +1,16 @@
+{
+    "definition": "asset://Materials/BisquePortraitSclera.materialdef",
+    "definitionVersion": 1,
+    "featurePolicies": {},
+    "features": {
+        "doubleSided": true
+    },
+    "parameters": {
+        "ior": 1.376
+    },
+    "parent": null,
+    "resources": {},
+    "type": "Metallic.MaterialInstance",
+    "valueParameters": {},
+    "version": 1
+}

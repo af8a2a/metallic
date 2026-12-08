@@ -170,17 +170,45 @@ float evaluateLTC(float3x3 basis, float3x3 Minv, float3 points[4])
     return max(0.0, sum);
 }
 
+// Pre-Integrated Penner/Jimenez chromatic wrap diffuse (energy-conserving per channel).
+// Human dermis mean-free-path ratio (R > G > B) softens the terminator with warm scatter.
+public float3 evaluateSkinChromaticWrap(float NoL, float radius, float3 scatterColor)
+{
+    float r = clamp(radius, 0.0, 2.0);
+    float3 scatterWidth = r * float3(0.42, 0.16, 0.07);
+    float3 invDenom = 1.0 / ((1.0 + scatterWidth) * (1.0 + scatterWidth));
+    float3 wrapped = saturate((NoL + scatterWidth) * invDenom);
+    float terminator = saturate(1.0 - abs(NoL - 0.06) * 2.1);
+    float3 warmTint = lerp(float3(1.0), scatterColor * 1.45, 0.42);
+    return max(lerp(wrapped, wrapped * warmTint, terminator * saturate(r)), float3(0.0));
+}
+
 public struct RectLightLTCReceiver
 {
     public float3x3 basis;
     public float3x3 inverseTransform;
     public float3 specularScale;
     public float3 diffuseColor;
+    public float3 normal;
+    public float ndotv;
+    public float coatWeight;
+    public float baseUnderCoat;
+    public float3x3 coatInverseTransform;
+    public float3 coatSpecularScale;
+    public float fuzzWeight;
+    public float3 fuzzColor;
+    public float fuzzRoughness;
+    public float subsurfaceWeight;
+    public float3 subsurfaceColor;
+    public float subsurfaceRadius;
 };
 
-public RectLightLTCReceiver prepareRectLightLTC(float3 N, float3 V, float3 diffuseColor,
-    float3 specularColor, float roughness, Texture2D<float4> matrixLUT,
-    Texture2D<float4> amplitudeLUT, SamplerState samplerState)
+public RectLightLTCReceiver prepareRectLightLTCLayered(float3 N, float3 V, float3 diffuseColor,
+    float3 specularColor, float roughness,
+    float coatWeight, float coatRoughness, float coatIOR,
+    float fuzzWeight, float3 fuzzColor, float fuzzRoughness,
+    float subsurfaceWeight, float3 subsurfaceColor, float subsurfaceRadius,
+    Texture2D<float4> matrixLUT, Texture2D<float4> amplitudeLUT, SamplerState samplerState)
 {
     float ndotv = saturate(dot(N, V));
     float2 uv = float2(roughness, sqrt(1.0 - ndotv));
@@ -188,7 +216,7 @@ public RectLightLTCReceiver prepareRectLightLTC(float3 N, float3 V, float3 diffu
     float4 t1 = matrixLUT.SampleLevel(samplerState, uv, 0);
     float4 t2 = amplitudeLUT.SampleLevel(samplerState, uv, 0);
 
-    RectLightLTCReceiver result;
+    RectLightLTCReceiver result = (RectLightLTCReceiver)0;
     // Transpose the constructor's column arrangement from the GLSL reference.
     result.inverseTransform = float3x3(
         float3(t1.x, 0, t1.z),
@@ -196,12 +224,49 @@ public RectLightLTCReceiver prepareRectLightLTC(float3 N, float3 V, float3 diffu
         float3(t1.y, 0, t1.w));
     result.specularScale = specularColor * t2.x + (1.0 - specularColor) * t2.y;
     result.diffuseColor = diffuseColor;
+    result.normal = N;
+    result.ndotv = ndotv;
+    result.coatWeight = saturate(coatWeight);
+    result.baseUnderCoat = 1.0;
+
+    if (result.coatWeight > 0.0) {
+        float2 uvCoat = float2(clamp(coatRoughness, 0.01, 1.0), sqrt(1.0 - ndotv));
+        uvCoat = uvCoat * (63.0 / 64.0) + (0.5 / 64.0);
+        float4 c1 = matrixLUT.SampleLevel(samplerState, uvCoat, 0);
+        float4 c2 = amplitudeLUT.SampleLevel(samplerState, uvCoat, 0);
+        result.coatInverseTransform = float3x3(
+            float3(c1.x, 0, c1.z),
+            float3(   0, 1,    0),
+            float3(c1.y, 0, c1.w));
+        float ior = max(coatIOR, 1.0);
+        float f0 = (ior - 1.0) / (ior + 1.0);
+        f0 *= f0;
+        result.coatSpecularScale = (float3(f0) * c2.x + float3(1.0 - f0) * c2.y) * result.coatWeight;
+        float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
+        result.baseUnderCoat = 1.0 - result.coatWeight * fresnel;
+    }
+
+    result.fuzzWeight = saturate(fuzzWeight);
+    result.fuzzColor = fuzzColor;
+    result.fuzzRoughness = clamp(fuzzRoughness, 0.05, 1.0);
+    result.subsurfaceWeight = saturate(subsurfaceWeight);
+    result.subsurfaceColor = subsurfaceColor;
+    result.subsurfaceRadius = max(subsurfaceRadius, 0.0);
 
     float3 T1 = V - N * dot(V, N);
     T1 = dot(T1, T1) > 1e-12 ? normalize(T1) : rectLightOrthonormalTangent(N);
     float3 T2 = cross(N, T1);
     result.basis = float3x3(T1, T2, N);
     return result;
+}
+
+public RectLightLTCReceiver prepareRectLightLTC(float3 N, float3 V, float3 diffuseColor,
+    float3 specularColor, float roughness, Texture2D<float4> matrixLUT,
+    Texture2D<float4> amplitudeLUT, SamplerState samplerState)
+{
+    return prepareRectLightLTCLayered(N, V, diffuseColor, specularColor, roughness,
+        0.0, 0.03, 1.5, 0.0, float3(1.0), 0.5, 0.0, float3(1.0), 0.0,
+        matrixLUT, amplitudeLUT, samplerState);
 }
 
 public float rectLightAttenuation(GPURectLight light, float3 center)
@@ -252,7 +317,35 @@ public float3 evaluateRectLightLTC(RectLightLTCReceiver receiver, GPURectLight l
     makeRectLightCorners(light, center, points);
     float3 spec = evaluateLTC(receiver.basis, receiver.inverseTransform, points) * receiver.specularScale;
     float diff = evaluateLTC(receiver.basis, kRectLTCIdentity, points);
-    return light.radiance.rgb * (spec + receiver.diffuseColor * diff) * attenuation;
+    float3 diffRGB = float3(diff);
+    float3 fuzz = float3(0.0);
+
+    if (receiver.subsurfaceWeight > 0.0 || receiver.fuzzWeight > 0.0) {
+        float dist2 = max(dot(center, center), 1e-6);
+        float3 lightDir = center * rsqrt(dist2);
+        float NoL = dot(receiver.normal, lightDir);
+        float emitterCos = max(dot(-lightDir, light.direction.xyz), 0.0);
+        float area = rectLightArea(light);
+        float solidAngleApprox = (area * emitterCos) / max(dist2 + area / kRectLightPi, 1e-4) / kRectLightPi;
+        float effectiveFlux = lerp(solidAngleApprox, diff / max(NoL, 0.22), smoothstep(0.10, 0.35, NoL));
+        if (receiver.subsurfaceWeight > 0.0) {
+            float3 wrapDiff = effectiveFlux * evaluateSkinChromaticWrap(NoL, receiver.subsurfaceRadius, receiver.subsurfaceColor);
+            diffRGB = lerp(diffRGB, wrapDiff, receiver.subsurfaceWeight);
+        }
+        if (receiver.fuzzWeight > 0.0) {
+            float fuzzPower = lerp(2.2, 4.0, 1.0 - receiver.fuzzRoughness);
+            float fuzzRim = pow(1.0 - receiver.ndotv, fuzzPower);
+            float fuzzWrap = saturate((NoL + 0.35) / 1.35);
+            fuzz = receiver.fuzzColor * (receiver.fuzzWeight * fuzzRim * fuzzWrap * effectiveFlux * 0.35);
+        }
+    }
+
+    float3 coatSpec = float3(0.0);
+    if (receiver.coatWeight > 0.0) {
+        coatSpec = evaluateLTC(receiver.basis, receiver.coatInverseTransform, points) * receiver.coatSpecularScale;
+    }
+
+    return light.radiance.rgb * (coatSpec + receiver.baseUnderCoat * (spec + receiver.diffuseColor * diffRGB) + fuzz) * attenuation;
 }
 
 } // namespace Metallic.Lighting

@@ -1,0 +1,139 @@
+{
+  "type": "Metallic.MaterialGraph",
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Parameter",
+      "slot": 0,
+      "name": "Sclera Albedo",
+      "paramType": "color",
+      "default": [
+        0.7,
+        0.65,
+        0.6,
+        1.0
+      ],
+      "position": [
+        20,
+        40
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 2,
+      "kind": "Parameter",
+      "slot": 1,
+      "name": "Cornea Wetness",
+      "paramType": "scalar",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "position": [
+        20,
+        120
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 3,
+      "kind": "Parameter",
+      "slot": 2,
+      "name": "Cornea Roughness",
+      "paramType": "scalar",
+      "min": 0.005,
+      "max": 0.2,
+      "default": [
+        0.02,
+        0.02,
+        0.02,
+        0.02
+      ],
+      "position": [
+        20,
+        180
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 4,
+      "kind": "Parameter",
+      "slot": 3,
+      "name": "Sclera SSS Weight",
+      "paramType": "scalar",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [
+        0.35,
+        0.35,
+        0.35,
+        0.35
+      ],
+      "position": [
+        20,
+        240
+      ],
+      "inputs": {}
+    },
+    {
+      "id": 5,
+      "kind": "OpenPBR",
+      "position": [
+        400,
+        120
+      ],
+      "inputs": {
+        "baseColor": {
+          "node": 1
+        },
+        "metallic": 0.0,
+        "roughness": 0.26,
+        "normalTS": [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        "coatWeight": {
+          "node": 2
+        },
+        "coatRoughness": {
+          "node": 3
+        },
+        "coatIOR": 1.376,
+        "subsurfaceWeight": {
+          "node": 4
+        },
+        "subsurfaceColor": [
+          0.96,
+          0.44,
+          0.34,
+          1.0
+        ],
+        "subsurfaceRadius": 0.45,
+        "baseDiffuseRoughness": 0.1
+      }
+    },
+    {
+      "id": 6,
+      "kind": "Output",
+      "position": [
+        660,
+        120
+      ],
+      "inputs": {
+        "surface": {
+          "node": 5
+        },
+        "emissive": 0.0,
+        "coverage": 1.0
+      }
+    }
+  ],
+  "output": 6
+}

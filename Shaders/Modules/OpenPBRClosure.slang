@@ -106,6 +106,9 @@ public struct OpenPBRClosure<TContext : IOpenPBRContext> : ISurfaceClosure
     public TContext context;
     public OpenPBRResolvedInputs inputs;
     public float occlusion;
+    public float realtimeSubsurfaceWeight;
+    public float3 realtimeSubsurfaceColor;
+    public float realtimeSubsurfaceRadius;
 
     public override Prepared prepare(float3 woWS, TransportMode transportMode, SurfaceSamplingContext sampling)
     {

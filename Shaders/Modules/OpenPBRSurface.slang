@@ -599,6 +599,9 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.context = source.context();
     result.inputs = openPBRMakeDefaultResolvedInputs();
     result.occlusion = lerp(1.0, saturate(occlusionSample.r), saturate(material.textureParams.y));
+    result.realtimeSubsurfaceWeight = 0.0;
+    result.realtimeSubsurfaceColor = float3(1.0);
+    result.realtimeSubsurfaceRadius = 0.0;
 
     result.inputs.base_weight = 1.0;
     result.inputs.base_color = baseColor;
@@ -646,6 +649,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
     result.inputs.geometry_coat_basis = result.inputs.geometry_basis;
 #if METALLIC_CUSTOM_MATERIALS
+    result.inputs.base_diffuse_roughness = surface.baseDiffuseRoughness;
     result.inputs.coat_weight = surface.coatWeight;
     result.inputs.coat_roughness = surface.coatRoughness;
     result.inputs.coat_ior = surface.coatIOR;
@@ -655,6 +659,9 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.inputs.specular_roughness_anisotropy = surface.specularAnisotropy;
     result.inputs.specular_anisotropy_rotation_cos_sin = dot(surface.anisotropyTangent, surface.anisotropyTangent) > 1e-12
         ? normalize(surface.anisotropyTangent) : float2(1, 0);
+    result.realtimeSubsurfaceWeight = surface.subsurfaceWeight;
+    result.realtimeSubsurfaceColor = surface.subsurfaceColor;
+    result.realtimeSubsurfaceRadius = surface.subsurfaceRadius;
     // Explicit OpenPBR volume color is applied by the interior stack, without
     // the legacy glTF base-color surface tint being applied a second time.
     if (surface.volumeColor) { result.inputs.transmission_color = float3(1); }

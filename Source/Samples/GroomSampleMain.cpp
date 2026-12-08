@@ -44,6 +44,7 @@ void printUsage()
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
         "  --benchmark-p1 <dir>         Run 1080p P1 DLSS-DLAA Post-Fringe & GPU scalpBindings deformation benchmark\n"
         "  --benchmark-p2 <dir>         Run 1080p P2 anatomical head/cheek/neck collider stress test (Wind + Deform)\n"
+        "  --capture-portrait <dir>     Capture 1080p Front, 3/4, and Face Close-up portrait skin/eye lookdev views\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -984,6 +985,128 @@ int runCloseupTest(const std::filesystem::path& outDir, bool enableValidation)
     return allPassed ? 0 : 1;
 }
 
+int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, sample, log)) {
+        spdlog::error("[PortraitCapture] Failed to load sample: {}", log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(sample.desc.scenePath)) {
+        spdlog::error("[PortraitCapture] Failed to load scene: {}", sample.desc.scenePath);
+        return 1;
+    }
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr uint32_t kTaaFrames = 8u;
+
+    RenderGraphPreviewRenderer preview;
+    preview.subsystemHost()->configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 15000}, log);
+    if (!preview.initialize(enableValidation, false, false, false, {}, false)) {
+        spdlog::error("[PortraitCapture] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    struct PortraitShot {
+        const char* name;
+        std::array<double, 3> eye;
+        std::array<double, 3> center;
+        double fovDeg;
+    };
+    const std::array<PortraitShot, 3> shots{{
+        {"FrontPortrait", {0.0, 0.08, 1.55}, {0.0, 0.06, 0.0}, 36.0},
+        {"ThreeQuarterPortrait", {-0.88, 0.14, 1.16}, {0.0, 0.07, 0.06}, 36.0},
+        {"FaceCloseup", {0.16, 0.12, 0.94}, {0.0, 0.10, 0.28}, 32.0},
+    }};
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json report = nlohmann::json::array();
+
+    for (size_t idx = 0; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        nlohmann::json cam{
+            {"eye", shot.eye},
+            {"center", shot.center},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", shot.fovDeg},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({0.45, 0.0, 0.15});
+            sim->properties["windTurbulence"] = 0.15;
+            sim->properties["resetSerial"] = int(idx + 1);
+        }
+        if (auto* res = g.findNode("Resolve")) {
+            res->properties["temporalAA"] = true;
+            res->properties["resetSerial"] = int(idx + 1);
+        }
+        g.markDirty();
+
+        double lastDeferredMs = 0.0;
+        double lastVBufferMs = 0.0;
+        double lastStrandsMs = 0.0;
+        double lastFiberMs = 0.0;
+        double lastTotalMs = 0.0;
+        for (uint32_t f = 0; f < kTaaFrames; ++f) {
+            const bool readback = (f == kTaaFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[PortraitCapture] {} render failed: {}", shot.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                const auto& st = stats.back();
+                lastTotalMs = st.gpuMilliseconds;
+                for (const auto& n : st.nodes) {
+                    if (n.name == "VBuffer") { lastVBufferMs = n.gpuMilliseconds; }
+                    else if (n.name == "Deferred") { lastDeferredMs = n.gpuMilliseconds; }
+                    else if (n.name == "Strands") { lastStrandsMs = n.gpuMilliseconds; }
+                    else if (n.name == "Fiber") { lastFiberMs = n.gpuMilliseconds; }
+                }
+            }
+        }
+        writeRgba8Ppm(outDir / (std::string(shot.name) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        report.push_back({
+            {"shot", shot.name},
+            {"vbufferMs", lastVBufferMs},
+            {"deferredMs", lastDeferredMs},
+            {"strandsMs", lastStrandsMs},
+            {"fiberMs", lastFiberMs},
+            {"totalMs", lastTotalMs},
+        });
+    }
+    std::ofstream(outDir / "PortraitReport.json") << report.dump(2);
+    spdlog::info("[PortraitCapture] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -997,6 +1120,7 @@ int main(int argc, char** argv)
     std::filesystem::path benchmarkP1OutDir;
     std::filesystem::path benchmarkP2OutDir;
     std::filesystem::path testCloseupOutDir;
+    std::filesystem::path capturePortraitOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
@@ -1061,6 +1185,11 @@ int main(int argc, char** argv)
             testCloseupOutDir = argv[++index];
             continue;
         }
+        if (argument == "--capture-portrait") {
+            if (index + 1 >= argc) { return 1; }
+            capturePortraitOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--validation") {
             benchmarkValidation = true;
             continue;
@@ -1094,6 +1223,9 @@ int main(int argc, char** argv)
     }
     if (!testCloseupOutDir.empty()) {
         return runCloseupTest(testCloseupOutDir, benchmarkValidation);
+    }
+    if (!capturePortraitOutDir.empty()) {
+        return runPortraitLookDevCapture(capturePortraitOutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

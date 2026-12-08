@@ -486,6 +486,8 @@ MaterialValueIR MaterialValueIR::lower(const Json& root)
         const bool openPBR = name == "coatWeight" || name == "coatRoughness" || name == "coatIOR" ||
             name == "fuzzWeight" || name == "fuzzColor" || name == "fuzzRoughness" ||
             name == "specularAnisotropy" || name == "anisotropyTangent" || name == "attenuationColor" ||
+            name == "subsurfaceWeight" || name == "subsurfaceColor" || name == "subsurfaceRadius" ||
+            name == "baseDiffuseRoughness" ||
             name == "surfaceBaseColor" || name == "surfaceMetallic" || name == "surfaceRoughness" ||
             name == "surfaceEmission" || name == "normalTS";
         require(name == "baseColor" || name == "metallic" || name == "roughness" || name == "emissive" || name == "coverage" || openPBR, "Unsupported Value IR output");

@@ -1,0 +1,291 @@
+{
+    "defaults": {
+        "featurePolicies": {
+            "metalness": "Auto",
+            "transmission": "Auto"
+        },
+        "features": {
+            "alphaMode": "opaque",
+            "doubleSided": false,
+            "unlit": false
+        },
+        "parameters": {
+            "alphaCutoff": 0.5,
+            "attenuationColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "attenuationDistance": 0.0,
+            "baseColor": [
+                1,
+                1,
+                1
+            ],
+            "diffuseTransmission": 0.0,
+            "diffuseTransmissionColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "displacementCenter": 0.5,
+            "displacementMagnitude": 0.0,
+            "emission": [
+                0.0,
+                0.0,
+                0.0
+            ],
+            "ior": 1.5,
+            "metalness": 1.0,
+            "normalScale": 1.0,
+            "occlusionStrength": 1.0,
+            "opacity": 1.0,
+            "roughness": 1.0,
+            "specularColor": [
+                1.0,
+                1.0,
+                1.0
+            ],
+            "specularWeight": 1.0,
+            "thickness": 0.0,
+            "transmission": 0.0
+        },
+        "resources": {
+            "baseColorTexture": null,
+            "customTexture0": null,
+            "customTexture1": null,
+            "customTexture2": null,
+            "customTexture3": null,
+            "customTexture4": null,
+            "customTexture5": null,
+            "customTexture6": null,
+            "customTexture7": null,
+            "diffuseTransmissionColorTexture": null,
+            "diffuseTransmissionTexture": null,
+            "displacementTexture": null,
+            "emissiveTexture": null,
+            "metallicRoughnessTexture": null,
+            "normalTexture": null,
+            "occlusionTexture": null,
+            "specularColorTexture": null,
+            "specularTexture": null,
+            "thicknessTexture": null,
+            "transmissionTexture": null
+        },
+        "valueParameterMetadata": [
+            {
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Cornea Wetness",
+                "slot": 0,
+                "type": "scalar"
+            },
+            {
+                "max": 0.2,
+                "min": 0.005,
+                "name": "Cornea Roughness",
+                "slot": 1,
+                "type": "scalar"
+            }
+        ],
+        "valueParameters": {
+            "0": [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+            ],
+            "1": [
+                0.018,
+                0.018,
+                0.018,
+                0.018
+            ]
+        }
+    },
+    "definitionVersion": 1,
+    "implementation": "OpenPBR.Value",
+    "materialGraph": {
+        "nodes": [
+            {
+                "id": 1,
+                "inputs": {},
+                "kind": "UV",
+                "position": [
+                    20,
+                    60
+                ]
+            },
+            {
+                "footprint": "RayCone",
+                "id": 2,
+                "inputs": {
+                    "lod": 0.0,
+                    "uv": {
+                        "node": 1
+                    }
+                },
+                "kind": "Texture",
+                "position": [
+                    180,
+                    60
+                ],
+                "texture": "baseColor"
+            },
+            {
+                "default": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "id": 3,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 1.0,
+                "min": 0.0,
+                "name": "Cornea Wetness",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    140
+                ],
+                "slot": 0
+            },
+            {
+                "default": [
+                    0.018,
+                    0.018,
+                    0.018,
+                    0.018
+                ],
+                "id": 4,
+                "inputs": {},
+                "kind": "Parameter",
+                "max": 0.2,
+                "min": 0.005,
+                "name": "Cornea Roughness",
+                "paramType": "scalar",
+                "position": [
+                    20,
+                    200
+                ],
+                "slot": 1
+            },
+            {
+                "id": 5,
+                "inputs": {
+                    "baseColor": {
+                        "node": 2
+                    },
+                    "baseDiffuseRoughness": 0.05,
+                    "coatIOR": 1.376,
+                    "coatRoughness": {
+                        "node": 4
+                    },
+                    "coatWeight": {
+                        "node": 3
+                    },
+                    "metallic": 0.0,
+                    "normalTS": [
+                        0.0,
+                        0.0,
+                        1.0,
+                        0.0
+                    ],
+                    "roughness": 0.24,
+                    "subsurfaceColor": [
+                        0.82,
+                        0.52,
+                        0.26,
+                        1.0
+                    ],
+                    "subsurfaceRadius": 0.25,
+                    "subsurfaceWeight": 0.1
+                },
+                "kind": "OpenPBR",
+                "position": [
+                    420,
+                    120
+                ]
+            },
+            {
+                "id": 6,
+                "inputs": {
+                    "coverage": 1.0,
+                    "emissive": 0.0,
+                    "surface": {
+                        "node": 5
+                    }
+                },
+                "kind": "Output",
+                "position": [
+                    680,
+                    120
+                ]
+            }
+        ],
+        "output": 6,
+        "type": "Metallic.MaterialGraph",
+        "version": 1
+    },
+    "surfaceProgram": {
+        "nodes": {
+            "n1": {
+                "op": "uv"
+            },
+            "n2": {
+                "args": [
+                    {
+                        "ref": "n1"
+                    },
+                    0.0
+                ],
+                "footprint": "RayCone",
+                "op": "textureSampleLinear",
+                "texture": "baseColor"
+            },
+            "n3": {
+                "index": 0,
+                "op": "parameter"
+            },
+            "n4": {
+                "index": 1,
+                "op": "parameter"
+            }
+        },
+        "outputs": {
+            "baseDiffuseRoughness": 0.05,
+            "coatIOR": 1.376,
+            "coatRoughness": {
+                "ref": "n4"
+            },
+            "coatWeight": {
+                "ref": "n3"
+            },
+            "normalTS": [
+                0.0,
+                0.0,
+                1.0,
+                0.0
+            ],
+            "subsurfaceColor": [
+                0.82,
+                0.52,
+                0.26,
+                1.0
+            ],
+            "subsurfaceRadius": 0.25,
+            "subsurfaceWeight": 0.1,
+            "surfaceBaseColor": {
+                "ref": "n2"
+            },
+            "surfaceEmission": 0.0,
+            "surfaceMetallic": 0.0,
+            "surfaceRoughness": 0.24
+        },
+        "version": 2
+    },
+    "type": "Metallic.MaterialDefinition",
+    "version": 1
+}

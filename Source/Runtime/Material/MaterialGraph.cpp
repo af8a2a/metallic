@@ -93,7 +93,8 @@ const std::vector<MaterialGraphNodeDesc>& materialGraphNodes()
         {"Constant", {}}, {"Parameter", {}}, {"UV", {}}, {"Position", {}}, {"GeometryNormal", {}}, {"BaseAlpha", {}},
         {"Texture", {"uv", "lod"}}, {"Noise2D", {"uv", "scale"}}, {"Math", {"a", "b", "t"}}, {"Swizzle", {"value"}}, {"NormalMap", {"value"}},
         {"OpenPBR", {"baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness",
-            "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent"}, true},
+            "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent",
+            "subsurfaceWeight", "subsurfaceColor", "subsurfaceRadius", "baseDiffuseRoughness"}, true},
         {"Slab", {"diffuseAlbedo", "f0", "f90", "roughness", "anisotropy", "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"}, true},
         {"Mix", {"a", "b", "weight"}, true},
         {"Layer", {"a", "b"}, true}, {"Output", {"surface", "emissive", "coverage"}, true}};
@@ -130,6 +131,10 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
         node["inputs"]["fuzzRoughness"] = .5;
         node["inputs"]["specularAnisotropy"] = 0.0;
         node["inputs"]["anisotropyTangent"] = Json::array({1.,0.5,0.,0.});
+        node["inputs"]["subsurfaceWeight"] = 0.0;
+        node["inputs"]["subsurfaceColor"] = Json::array({1.0, 0.38, 0.24, 0.0});
+        node["inputs"]["subsurfaceRadius"] = 0.5;
+        node["inputs"]["baseDiffuseRoughness"] = 0.0;
     }
     if (kind == "Slab") {
         node["inputs"]["diffuseAlbedo"] = Json::array({.5, .5, .5, 0.});
@@ -262,8 +267,9 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 for (const char* key : coreKeys) { value["openPBR"][key] = get(key); }
                 const auto& nodeInputs = node.at("inputs");
                 const auto protoInputs = makeMaterialGraphNode("OpenPBR", 0).at("inputs");
-                static const std::array<const char*, 6> optionalKeys{
-                    "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent"};
+                static const std::array<const char*, 10> optionalKeys{
+                    "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent",
+                    "subsurfaceWeight", "subsurfaceColor", "subsurfaceRadius", "baseDiffuseRoughness"};
                 for (const char* key : optionalKeys) {
                     if (nodeInputs.contains(key) && nodeInputs.at(key) != protoInputs.at(key)) {
                         value["openPBR"][key] = input(nodeInputs.at(key), false);

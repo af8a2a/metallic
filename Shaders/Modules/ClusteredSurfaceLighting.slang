@@ -35,6 +35,15 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
     public float3 diffuseColor;
     public float3 specularColor;
     public float roughness;
+    public float coatWeight;
+    public float coatRoughness;
+    public float coatIOR;
+    public float fuzzWeight;
+    public float3 fuzzColor;
+    public float fuzzRoughness;
+    public float subsurfaceWeight;
+    public float3 subsurfaceColor;
+    public float subsurfaceRadius;
     public bool useRectLights;
     public uint4 gridCounts;
     public ClusterLightGridLookup lookup;
@@ -93,7 +102,10 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
                 if (!rectLTCPrepared) {
                     let samplerState = resolveUniform(
                         getSceneResourceParameterField<SamplerHandle>(kSceneOpenPBRLUTSamplerOffset));
-                    rectReceiver = prepareRectLightLTC(normal, view, diffuseColor, specularColor, roughness,
+                    rectReceiver = prepareRectLightLTCLayered(normal, view, diffuseColor, specularColor, roughness,
+                        coatWeight, coatRoughness, coatIOR,
+                        fuzzWeight, fuzzColor, fuzzRoughness,
+                        subsurfaceWeight, subsurfaceColor, subsurfaceRadius,
                         resolveUniform(rect.matrixLUT), resolveUniform(rect.amplitudeLUT), samplerState);
                     rectLTCPrepared = true;
                 }
@@ -133,6 +145,15 @@ public ClusteredSurfaceLights<TVisibility> makeClusteredSurfaceLights<TVisibilit
     lights.diffuseColor = summary.diffuseColor;
     lights.specularColor = summary.specularReflectance;
     lights.roughness = summary.roughness;
+    lights.coatWeight = summary.coatWeight;
+    lights.coatRoughness = summary.coatRoughness;
+    lights.coatIOR = summary.coatIOR;
+    lights.fuzzWeight = summary.fuzzWeight;
+    lights.fuzzColor = summary.fuzzColor;
+    lights.fuzzRoughness = summary.fuzzRoughness;
+    lights.subsurfaceWeight = summary.subsurfaceWeight;
+    lights.subsurfaceColor = summary.subsurfaceColor;
+    lights.subsurfaceRadius = summary.subsurfaceRadius;
     lights.useRectLights = useRectLights;
     if ((push.debugFlags & kOpenPBRDebugDisableDirectLighting) != 0u) { return lights; }
     let grid = resolveBuffer<StructuredBuffer<ClusterLightGridParams>>(

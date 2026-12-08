@@ -1,0 +1,69 @@
+{
+  "closureFamily": "OpenPBRComposite",
+  "features": 47,
+  "footprintMask": 4,
+  "parameterBytes": 256,
+  "parameterMask": 127,
+  "parameters": [
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "SSS Weight",
+      "slot": 0,
+      "type": "scalar"
+    },
+    {
+      "max": 2.0,
+      "min": 0.0,
+      "name": "SSS Radius Scale",
+      "slot": 1,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "SSS Scatter Color",
+      "slot": 2,
+      "type": "color"
+    },
+    {
+      "max": 2.0,
+      "min": 0.0,
+      "name": "Oil Coat Scale",
+      "slot": 3,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Peach Fuzz Weight",
+      "slot": 4,
+      "type": "scalar"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "name": "Pore Detail Strength",
+      "slot": 5,
+      "type": "scalar"
+    },
+    {
+      "max": 1.5,
+      "min": 0.5,
+      "name": "Roughness Scale",
+      "slot": 6,
+      "type": "scalar"
+    }
+  ],
+  "resources": [
+    "baseColor",
+    "metallicRoughness",
+    "normal",
+    "custom0"
+  ],
+  "sideEffects": false,
+  "signature": 357435254462520048,
+  "sourceColorSpace": "lin_rec709",
+  "textureMask": 71,
+  "valueNodes": 48
+}

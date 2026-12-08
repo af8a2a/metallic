@@ -114,7 +114,8 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
             manifest.outputMask |= 16;
         }
         if (key == "coatWeight" || key == "coatRoughness" || key == "fuzzWeight" ||
-            key == "fuzzRoughness" || key == "specularAnisotropy") {
+            key == "fuzzRoughness" || key == "specularAnisotropy" ||
+            key == "subsurfaceWeight" || key == "baseDiffuseRoughness") {
             statements += "    surface." + key + " = saturate(" + value + ".x);\n";
             manifest.outputMask |= 16;
         }
@@ -122,8 +123,14 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
             statements += "    surface.coatIOR = clamp(" + value + ".x,1.0,3.0);\n";
             manifest.outputMask |= 16;
         }
-        if (key == "fuzzColor" || key == "attenuationColor") {
-            statements += std::string("    ") + (key == "fuzzColor" ? "surface.fuzzColor" : "result.attenuationColor.rgb") +
+        if (key == "subsurfaceRadius") {
+            statements += "    surface.subsurfaceRadius = clamp(" + value + ".x,0.0,4.0);\n";
+            manifest.outputMask |= 16;
+        }
+        if (key == "fuzzColor" || key == "attenuationColor" || key == "subsurfaceColor") {
+            const char* target = key == "fuzzColor" ? "surface.fuzzColor"
+                : (key == "subsurfaceColor" ? "surface.subsurfaceColor" : "result.attenuationColor.rgb");
+            statements += std::string("    ") + target +
                 " = saturate(Metallic.WorkingColor::fromLinearRec709(" + value + ".rgb));\n";
             manifest.outputMask |= 16;
             if (key == "attenuationColor") { statements += "    surface.volumeColor = true;\n"; }
@@ -235,8 +242,8 @@ std::string dispatchPreamble(bool usesTextures)
         "namespace Metallic.SceneSurface\n{\nusing Metallic;\nusing Metallic.Material;\n"
         "public struct SlabMaterialEvaluation { public Metallic.Material.SlabMaterialInputs inputs; public float3 emission; };\n"
         "public struct MaterialValueTextureContext { public float normalizedRayLod; public uint textureCount; };\n"
-        "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; };\n"
-        "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); return v; }\n"
+        "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public float subsurfaceWeight; public float3 subsurfaceColor; public float subsurfaceRadius; public float baseDiffuseRoughness; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; };\n"
+        "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); v.subsurfaceColor=Metallic.WorkingColor::fromLinearRec709(float3(1.0,0.38,0.24)); v.subsurfaceRadius=0.5; return v; }\n"
         "public struct MaterialValueInstance { public uint programId; public uint coverageOffset; public uint coverageCount; public uint coverageFlags; public float4 parameters[16]; public uint customTextureIndices[8]; public uint customTextureFlags[8]; };\n"
         "float4 materialValueNormalize(float4 v) { return float4(dot(v.xyz,v.xyz)>1e-20?normalize(v.xyz):float3(0,0,1),0); }\n"
         "float4 materialValueSafeDiv(float4 a, float4 b) { float4 d = float4(abs(b.x)>1e-6?b.x:(b.x<0?-1e-6:1e-6),abs(b.y)>1e-6?b.y:(b.y<0?-1e-6:1e-6),abs(b.z)>1e-6?b.z:(b.z<0?-1e-6:1e-6),abs(b.w)>1e-6?b.w:(b.w<0?-1e-6:1e-6)); return a/d; }\n"
