@@ -43,6 +43,27 @@
       }
     },
     {
+      "id": 12,
+      "name": "DeformScalp",
+      "type": "GroomDeformScalpPass",
+      "position": {
+        "x": -680,
+        "y": 320
+      },
+      "properties": {
+        "deformEnabled": false,
+        "pivot": [0.0, 0.12, 0.0],
+        "headYawDeg": 0.0,
+        "headPitchDeg": 0.0,
+        "headRollDeg": 0.0,
+        "yawAmplitudeDeg": 0.0,
+        "pitchAmplitudeDeg": 0.0,
+        "rollAmplitudeDeg": 0.0,
+        "motionSpeed": 1.5,
+        "scalpBulge": 0.0
+      }
+    },
+    {
       "id": 8,
       "name": "SimGuides",
       "type": "GroomSimulateGuidesPass",
@@ -245,6 +266,16 @@
       "id": 4,
       "src": "VBuffer.domain",
       "dst": "Deferred.domain"
+    },
+    {
+      "id": 30,
+      "src": "DeformScalp.scalpVertices",
+      "dst": "SimGuides.scalpVertices"
+    },
+    {
+      "id": 31,
+      "src": "DeformScalp.scalpVertices",
+      "dst": "InterpStrands.scalpVertices"
     },
     {
       "id": 19,

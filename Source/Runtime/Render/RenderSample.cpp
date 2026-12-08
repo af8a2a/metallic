@@ -1683,6 +1683,25 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class GroomRealtimeStrandDLSSSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-realtime-strands-dlss"; }
+    std::string_view name() const override { return "Strands / Groom Real-Time Hair + DLSS-DLAA Post-Fringe"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Full P1 Groom pipeline: GroomSubsystem (.mgrm v2 guides + scalp bindings), GPU real-time scalp "
+            "deformation, XPBD wind physics, optimized 16B Task+Mesh Shader PPLL, Core/Fringe temporal layering "
+            "resolved through NVIDIA Streamline DLSS-SR/DLAA with post-DLSS flyaway fringe compositing.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands_dlss.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+    bool requiresStreamline() const override { return true; }
+};
+
 class GroomHairLibrarySample final : public RenderSample
 {
 public:
@@ -1781,6 +1800,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const VirtualShadowMapQualitySample virtualShadowMapQuality;
     static const NativeStrandSample nativeStrands;
     static const GroomRealtimeStrandSample groomRealtimeStrands;
+    static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomHairLibrarySample groomHairLibrary;
     static const GPUDrivenTessellationSample gpuDrivenTessellation;
     static const LightGridDebugSample lightGridDebug;
@@ -1826,6 +1846,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &virtualShadowMapQuality,
         &nativeStrands,
         &groomRealtimeStrands,
+        &groomRealtimeStrandsDlss,
         &groomHairLibrary,
         &gpuDrivenTessellation,
         &lightGridDebug,

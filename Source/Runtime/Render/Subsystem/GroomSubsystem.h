@@ -22,6 +22,10 @@ struct GroomSnapshot {
     std::shared_ptr<Buffer> guideCurvesBuffer;
     std::shared_ptr<Buffer> guideRestPointsBuffer;
     std::shared_ptr<Buffer> segmentBindingsBuffer;
+    std::shared_ptr<Buffer> guideScalpBindingsBuffer;
+    std::shared_ptr<Buffer> strandScalpBindingsBuffer;
+    std::shared_ptr<Buffer> scalpRestVerticesBuffer;
+    std::shared_ptr<Buffer> scalpIndicesBuffer;
     uint32_t segmentCount = 0;
     uint32_t segmentCapacity = 0;
     uint64_t hotRegionBytes = 0;
@@ -30,6 +34,9 @@ struct GroomSnapshot {
     uint32_t guidePointCount = 0;
     uint32_t guideCapacity = 0;
     uint32_t guidePointCapacity = 0;
+    uint32_t strandScalpBindingCount = 0;
+    uint32_t scalpVertexCount = 0;
+    uint32_t scalpIndexCount = 0;
     uint32_t materialCount = 0;
     uint32_t visibleInstanceCount = 0;
     float3 boundsMin{0.0f, 0.0f, 0.0f};
@@ -63,6 +70,18 @@ struct GroomSnapshot {
             guideRestPointsBuffer != nullptr &&
             segmentBindingsBuffer != nullptr;
     }
+
+    bool hasScalpDeformData() const
+    {
+        return hasSimulationData() &&
+            strandScalpBindingCount > 0u &&
+            scalpVertexCount > 0u &&
+            scalpIndexCount >= 3u &&
+            guideScalpBindingsBuffer != nullptr &&
+            strandScalpBindingsBuffer != nullptr &&
+            scalpRestVerticesBuffer != nullptr &&
+            scalpIndicesBuffer != nullptr;
+    }
 };
 
 class GroomSubsystem final : public IRenderSubsystem {
@@ -89,6 +108,7 @@ public:
     // (reads compact binary headers or JSON strand counts without full GPU build).
     static uint32_t peekSceneSegmentCount(const scene::Scene* scene);
     static uint32_t peekSceneGuidePointCount(const scene::Scene* scene);
+    static uint32_t peekSceneScalpVertexCount(const scene::Scene* scene);
 
 private:
     struct CachedStrandAsset {
@@ -124,6 +144,10 @@ private:
     std::vector<GroomSimGuideCurve> pendingGuideCurves_;
     std::vector<GroomSimGuidePoint> pendingGuideRestPoints_;
     std::vector<GroomSimSegmentBinding> pendingSegmentBindings_;
+    std::vector<GroomSimScalpBinding> pendingGuideScalpBindings_;
+    std::vector<GroomSimScalpBinding> pendingStrandScalpBindings_;
+    std::vector<std::array<float, 4>> pendingScalpRestVertices_;
+    std::vector<uint32_t> pendingScalpIndices_;
     std::vector<SceneMaterialData> pendingMaterials_;
     std::vector<SceneMaterialData> lastBuiltMaterials_;
     uint64_t lastGuideTopologyHash_ = 0;

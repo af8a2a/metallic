@@ -28,6 +28,7 @@
 namespace {
 
 constexpr const char* kDefaultGroomSampleId = "groom-realtime-strands";
+constexpr const char* kDlssGroomSampleId = "groom-realtime-strands-dlss";
 constexpr const char* kGalleryGroomSampleId = "groom-hair-library";
 
 void printUsage()
@@ -36,11 +37,13 @@ void printUsage()
     std::puts(metallic::NsightLaunchOptions::kUsage);
     spdlog::info(
         "MetallicGroomSample options:\n"
-        "  Default: BisquePortrait sculpted head + 15K-strand ChestnutLob real-time Groom hair\n"
+        "  Default: BisquePortrait sculpted head + 15K-strand ChestnutLob real-time Groom hair (Hair-TAA)\n"
+        "  --dlss                       Launch with NVIDIA Streamline DLSS-SR/DLAA + Post-Fringe composite\n"
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
-        "  --validation                 Enable Vulkan validation layers during --benchmark\n"
+        "  --benchmark-p1 <dir>         Run 1080p P1 DLSS-DLAA Post-Fringe & GPU scalpBindings deformation benchmark\n"
+        "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -382,6 +385,245 @@ int runGroomBenchmark(const std::filesystem::path& outDir, bool enableValidation
     return 0;
 }
 
+int runGroomP1Benchmark(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult taaSample, dlssSample, deformSample;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, taaSample, log) ||
+        !loadBuiltInRenderSample(kDlssGroomSampleId, dlssSample, log) ||
+        !loadBuiltInRenderSample(kDlssGroomSampleId, deformSample, log)) {
+        spdlog::error("Failed to load P1 groom samples: {}", log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(taaSample.desc.scenePath)) {
+        spdlog::error("Failed to load GroomLookDev scene: {}", taaSample.desc.scenePath);
+        return 1;
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("TaskSystem initialization failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("SDL_Init(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, false, false, false, {}, true)) {
+        spdlog::error("Initialize Streamline P1 RenderGraphPreviewRenderer failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kWarmup = enableValidation ? 4u : 16u;
+    const uint32_t kSamples = enableValidation ? 4u : 32u;
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    struct P1BenchResult {
+        double deformScalpMs = 0.0;
+        double simGuidesMs = 0.0;
+        double interpStrandsMs = 0.0;
+        double strandsMs = 0.0;
+        double fiberMs = 0.0;
+        double resolveMs = 0.0;
+        double dlssMs = 0.0;
+        double fringeCompMs = 0.0;
+        double totalMs = 0.0;
+        std::vector<uint32_t> pixels;
+    };
+
+    auto runPass = [&](RenderGraph& graph, const char* label) -> std::optional<P1BenchResult> {
+        std::vector<double> defV, simV, interpV, strandsV, fiberV, resV, dlssV, fringeV, totalV;
+        for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+            const bool readback = (i == kWarmup + kSamples - 1u);
+            if (!preview.render(graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[GroomP1] {} render failed: {}", label, preview.lastLog());
+                return std::nullopt;
+            }
+            std::vector<RenderGraphExecutionStats> completed;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                !completed.empty() && i >= kWarmup) {
+                const auto& st = completed.back();
+                totalV.push_back(st.gpuMilliseconds);
+                for (const auto& n : st.nodes) {
+                    if (n.name == "DeformScalp") { defV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "SimGuides") { simV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "InterpStrands") { interpV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Strands") { strandsV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Fiber") { fiberV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Resolve") { resV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "DLSSSR") { dlssV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "FringeComposite") { fringeV.push_back(n.gpuMilliseconds); }
+                }
+            }
+        }
+        P1BenchResult out;
+        out.deformScalpMs = medianOf(defV);
+        out.simGuidesMs = medianOf(simV);
+        out.interpStrandsMs = medianOf(interpV);
+        out.strandsMs = medianOf(strandsV);
+        out.fiberMs = medianOf(fiberV);
+        out.resolveMs = medianOf(resV);
+        out.dlssMs = medianOf(dlssV);
+        out.fringeCompMs = medianOf(fringeV);
+        out.totalMs = medianOf(totalV);
+        out.pixels = preview.pixels();
+        return out;
+    };
+
+    // 1. Hair-TAA baseline (Mesh+PPLL 16B/64-shard/Early-Z)
+    taaSample.graph.markDirty();
+    const auto resTaa = runPass(taaSample.graph, "HairTAA");
+    if (!resTaa) { return 1; }
+
+    // 2. NVIDIA Streamline DLSS-DLAA + Post-Fringe Composite
+    dlssSample.graph.markDirty();
+    const auto resDlss = runPass(dlssSample.graph, "DLAA_PostFringe");
+    if (!resDlss) { return 1; }
+
+    // 3. GPU .mgrm v2 scalpBindings Real-Time Deformation (head yaw + pitch + non-rigid bulge) + DLAA
+    if (auto* deformNode = deformSample.graph.findNode("DeformScalp")) {
+        deformNode->properties["deformEnabled"] = true;
+        deformNode->properties["headYawDeg"] = 18.0f;
+        deformNode->properties["headPitchDeg"] = -6.0f;
+        deformNode->properties["yawAmplitudeDeg"] = 8.0f;
+        deformNode->properties["scalpBulge"] = 0.012f;
+        deformNode->properties["motionSpeed"] = 2.0f;
+    }
+    deformSample.graph.markDirty();
+    const auto resDeform = runPass(deformSample.graph, "ScalpDeform_DLAA");
+    if (!resDeform) { return 1; }
+
+    // Audit GPU scalp deformation visually & via Fiber.motion texture readback.
+    const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+    const uint32_t scalpVerts = groomSub ? groomSub->snapshot().scalpVertexCount : 0u;
+    const uint32_t strandScalpBinds = groomSub ? groomSub->snapshot().strandScalpBindingCount : 0u;
+    const uint32_t guideCount = groomSub ? groomSub->snapshot().guideCount : 0u;
+
+    uint64_t deformChangedPx = 0;
+    double deformMaeVsRest = 0.0;
+    {
+        const auto* a = reinterpret_cast<const uint8_t*>(resDlss->pixels.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(resDeform->pixels.data());
+        for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+            int maxCh = 0;
+            for (int c = 0; c < 3; ++c) {
+                const int d = std::abs(int(b[px * 4u + c]) - int(a[px * 4u + c]));
+                deformMaeVsRest += double(d) / 255.0;
+                maxCh = std::max(maxCh, d);
+            }
+            if (maxCh >= 8) { ++deformChangedPx; }
+        }
+        deformMaeVsRest /= double(size_t(kWidth) * kHeight * 3u);
+    }
+
+    uint64_t nonZeroMotionPx = 0;
+    uint32_t nonFiniteMotionPx = 0;
+    double meanMotionPx = 0.0;
+    preview.setRawReadbackEnabled(true);
+    if (preview.render(deformSample.graph, kWidth, kHeight, "Fiber.motion", true)) {
+        const auto& bytes = preview.readbackBytes();
+        if (bytes.size() >= size_t(kWidth) * kHeight * 16u) {
+            const auto* f4 = reinterpret_cast<const float*>(bytes.data());
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                const float mx = f4[px * 4u + 0u];
+                const float my = f4[px * 4u + 1u];
+                if (!std::isfinite(mx) || !std::isfinite(my)) {
+                    ++nonFiniteMotionPx;
+                } else {
+                    const double mag = std::sqrt(double(mx) * mx + double(my) * my);
+                    if (mag > 1e-4) {
+                        ++nonZeroMotionPx;
+                        meanMotionPx += mag;
+                    }
+                }
+            }
+            if (nonZeroMotionPx > 0u) { meanMotionPx /= double(nonZeroMotionPx); }
+        }
+    }
+    preview.setRawReadbackEnabled(false);
+
+    // Pixel MAE between Hair-TAA and DLSS-DLAA + Post-Fringe
+    double taaVsDlaaMae = 0.0;
+    {
+        const auto* a = reinterpret_cast<const uint8_t*>(resTaa->pixels.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(resDlss->pixels.data());
+        for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+            for (int c = 0; c < 3; ++c) {
+                taaVsDlaaMae += std::abs(double(b[px * 4u + c]) - double(a[px * 4u + c])) / 255.0;
+            }
+        }
+        taaVsDlaaMae /= double(size_t(kWidth) * kHeight * 3u);
+    }
+
+    std::filesystem::create_directories(outDir);
+    writeRgba8Ppm(outDir / "GroomP1_15k_HairTAA.ppm", resTaa->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP1_15k_DLAA_PostFringe.ppm", resDlss->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP1_15k_ScalpDeform_DLAA.ppm", resDeform->pixels, kWidth, kHeight);
+
+    auto pack = [](const P1BenchResult& r) -> nlohmann::json {
+        return {
+            {"deformScalpMs", r.deformScalpMs},
+            {"simGuidesMs", r.simGuidesMs},
+            {"interpStrandsMs", r.interpStrandsMs},
+            {"strandsMs", r.strandsMs},
+            {"fiberMs", r.fiberMs},
+            {"resolveMs", r.resolveMs},
+            {"dlssMs", r.dlssMs},
+            {"fringeCompositeMs", r.fringeCompMs},
+            {"totalMs", r.totalMs},
+            {"fps", r.totalMs > 1e-4 ? (1000.0 / r.totalMs) : 0.0},
+        };
+    };
+
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"taaVsDlaaMae", taaVsDlaaMae},
+        {"hairTaa15k", pack(*resTaa)},
+        {"dlssDlaaPostFringe15k", pack(*resDlss)},
+        {"scalpDeformDlaa15k", pack(*resDeform)},
+        {"scalpDeformAudit",
+         {{"scalpVertexCount", scalpVerts},
+          {"guideScalpBindings", guideCount},
+          {"strandScalpBindings", strandScalpBinds},
+          {"deformChangedPixelsGe8", deformChangedPx},
+          {"deformMaeVsRest", deformMaeVsRest},
+          {"nonZeroMotionPixels", nonZeroMotionPx},
+          {"nonFiniteMotionPixels", nonFiniteMotionPx},
+          {"meanHairMotionPx", meanMotionPx}}},
+    };
+    std::ofstream(outDir / "GroomP1Benchmark.json") << report.dump(2);
+    spdlog::info("[GroomP1] Complete:\n{}", report.dump(2));
+    return (nonFiniteMotionPx == 0u && deformChangedPx > 10000u && nonZeroMotionPx > 10000u && resDlss->dlssMs > 0.0) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -392,6 +634,7 @@ int main(int argc, char** argv)
     const char* sampleId = kDefaultGroomSampleId;
     std::string hdriPath;
     std::filesystem::path benchmarkOutDir;
+    std::filesystem::path benchmarkP1OutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
@@ -406,6 +649,10 @@ int main(int argc, char** argv)
         if (argument == "--help" || argument == "-h") {
             printUsage();
             return 0;
+        }
+        if (argument == "--dlss") {
+            sampleId = kDlssGroomSampleId;
+            continue;
         }
         if (argument == "--gallery") {
             sampleId = kGalleryGroomSampleId;
@@ -427,6 +674,15 @@ int main(int argc, char** argv)
                 return 1;
             }
             benchmarkOutDir = argv[++index];
+            continue;
+        }
+        if (argument == "--benchmark-p1") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --benchmark-p1");
+                printUsage();
+                return 1;
+            }
+            benchmarkP1OutDir = argv[++index];
             continue;
         }
         if (argument == "--validation") {
@@ -453,6 +709,9 @@ int main(int argc, char** argv)
 
     if (!benchmarkOutDir.empty()) {
         return runGroomBenchmark(benchmarkOutDir, benchmarkValidation);
+    }
+    if (!benchmarkP1OutDir.empty()) {
+        return runGroomP1Benchmark(benchmarkP1OutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

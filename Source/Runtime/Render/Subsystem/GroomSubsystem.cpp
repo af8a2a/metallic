@@ -290,6 +290,42 @@ uint32_t GroomSubsystem::peekSceneGuidePointCount(const scene::Scene* scene)
     return uint32_t(total);
 }
 
+uint32_t GroomSubsystem::peekSceneScalpVertexCount(const scene::Scene* scene)
+{
+    if (scene == nullptr || scene->groomInstances().empty()) {
+        return 0u;
+    }
+    const auto& nodes = scene->renderNodes();
+    const auto& primitives = scene->renderPrimitives();
+    uint64_t total = 0;
+    for (const scene::GroomInstance& inst : scene->groomInstances()) {
+        if (!inst.visible || inst.assetPath.empty()) {
+            continue;
+        }
+        size_t nodeIdx = size_t(-1);
+        if (inst.attachedRenderNode < nodes.size()) {
+            nodeIdx = inst.attachedRenderNode;
+        }
+        else {
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                const int32_t pi = nodes[i].renderPrimitiveIndex;
+                if (nodes[i].visible && pi >= 0 && size_t(pi) < primitives.size() &&
+                    !primitives[size_t(pi)].positions.empty()) {
+                    nodeIdx = i;
+                    break;
+                }
+            }
+        }
+        if (nodeIdx < nodes.size()) {
+            const int32_t pi = nodes[nodeIdx].renderPrimitiveIndex;
+            if (pi >= 0 && size_t(pi) < primitives.size()) {
+                total += primitives[size_t(pi)].positions.size();
+            }
+        }
+    }
+    return uint32_t(std::min<uint64_t>(total, 1048576u));
+}
+
 Result<> GroomSubsystem::initialize(const RenderSubsystemInitContext& context, std::string& log)
 {
     device_ = &context.device;
@@ -358,12 +394,28 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
         if (snapshot_.segmentBindingsBuffer) {
             host->retire(snapshot_.segmentBindingsBuffer);
         }
+        if (snapshot_.guideScalpBindingsBuffer) {
+            host->retire(snapshot_.guideScalpBindingsBuffer);
+        }
+        if (snapshot_.strandScalpBindingsBuffer) {
+            host->retire(snapshot_.strandScalpBindingsBuffer);
+        }
+        if (snapshot_.scalpRestVerticesBuffer) {
+            host->retire(snapshot_.scalpRestVerticesBuffer);
+        }
+        if (snapshot_.scalpIndicesBuffer) {
+            host->retire(snapshot_.scalpIndicesBuffer);
+        }
     }
     snapshot_.segmentsBuffer.reset();
     snapshot_.materialsBuffer.reset();
     snapshot_.guideCurvesBuffer.reset();
     snapshot_.guideRestPointsBuffer.reset();
     snapshot_.segmentBindingsBuffer.reset();
+    snapshot_.guideScalpBindingsBuffer.reset();
+    snapshot_.strandScalpBindingsBuffer.reset();
+    snapshot_.scalpRestVerticesBuffer.reset();
+    snapshot_.scalpIndicesBuffer.reset();
     snapshot_.segmentCount = 0;
     snapshot_.segmentCapacity = 0;
     snapshot_.hotRegionBytes = 0;
@@ -372,6 +424,9 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
     snapshot_.guidePointCount = 0;
     snapshot_.guideCapacity = 0;
     snapshot_.guidePointCapacity = 0;
+    snapshot_.strandScalpBindingCount = 0;
+    snapshot_.scalpVertexCount = 0;
+    snapshot_.scalpIndexCount = 0;
     snapshot_.materialCount = 0;
     snapshot_.visibleInstanceCount = 0;
     snapshot_.boundsMin = float3(0.0f, 0.0f, 0.0f);
@@ -384,6 +439,10 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
     pendingGuideCurves_.clear();
     pendingGuideRestPoints_.clear();
     pendingSegmentBindings_.clear();
+    pendingGuideScalpBindings_.clear();
+    pendingStrandScalpBindings_.clear();
+    pendingScalpRestVertices_.clear();
+    pendingScalpIndices_.clear();
     pendingMaterials_.clear();
     lastBuiltMaterials_.clear();
     lastGuideTopologyHash_ = 0;
@@ -457,6 +516,10 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
     std::vector<GroomSimGuideCurve> guideCurves;
     std::vector<GroomSimGuidePoint> guideRestPoints;
     std::vector<GroomSimSegmentBinding> segmentBindings;
+    std::vector<GroomSimScalpBinding> guideScalpBindings;
+    std::vector<GroomSimScalpBinding> strandScalpBindings;
+    std::vector<std::array<float, 4>> scalpRestVertices;
+    std::vector<uint32_t> scalpIndices;
     std::vector<SceneMaterialData> payloads;
     std::vector<scene::RenderMaterial> authored;
 
@@ -517,11 +580,107 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
 
         const bool instHasGuides = asset->hasGuides();
         const uint32_t guideBase = uint32_t(guideCurves.size());
+
+        // Resolve matching scalp primitive from the scene for .mgrm v2 GPU scalp deformation.
+        bool instHasScalp = false;
+        uint32_t instScalpVertBase = 0u;
+        uint32_t instScalpIdxBase = 0u;
+        uint32_t instScalpTriCount = 0u;
+        if (asset->hasScalpBindings()) {
+            uint32_t maxTri = 0u;
+            for (const auto& sb : asset->scalpBindings) {
+                if (sb.bound()) { maxTri = std::max(maxTri, sb.triangleIndex); }
+            }
+            for (const auto& gb : asset->guideScalpBindings) {
+                if (gb.bound()) { maxTri = std::max(maxTri, gb.triangleIndex); }
+            }
+            const auto& renderNodes = scene.renderNodes();
+            const auto& renderPrims = scene.renderPrimitives();
+            size_t scalpNodeIdx = size_t(-1);
+            if (inst.attachedRenderNode < renderNodes.size()) {
+                scalpNodeIdx = inst.attachedRenderNode;
+            }
+            else {
+                for (size_t ni = 0; ni < renderNodes.size(); ++ni) {
+                    const int32_t pi = renderNodes[ni].renderPrimitiveIndex;
+                    if (!renderNodes[ni].visible || pi < 0 || size_t(pi) >= renderPrims.size()) {
+                        continue;
+                    }
+                    const auto& prim = renderPrims[size_t(pi)];
+                    const size_t triCnt = !prim.indices.empty() ? (prim.indices.size() / 3u) : (prim.positions.size() / 3u);
+                    if (triCnt > maxTri) {
+                        scalpNodeIdx = ni;
+                        break;
+                    }
+                }
+            }
+            if (scalpNodeIdx < renderNodes.size()) {
+                const int32_t pi = renderNodes[scalpNodeIdx].renderPrimitiveIndex;
+                if (pi >= 0 && size_t(pi) < renderPrims.size()) {
+                    const auto& prim = renderPrims[size_t(pi)];
+                    const size_t triCnt = !prim.indices.empty() ? (prim.indices.size() / 3u) : (prim.positions.size() / 3u);
+                    if (triCnt > maxTri && !prim.positions.empty()) {
+                        instScalpVertBase = uint32_t(scalpRestVertices.size());
+                        instScalpIdxBase = uint32_t(scalpIndices.size());
+                        instScalpTriCount = uint32_t(triCnt);
+                        // Transform scalp vertices by instance worldMatrix so crowd offsets stay aligned.
+                        const float4x4 scalpMat = worldMatrix * renderNodes[scalpNodeIdx].worldMatrix;
+                        scalpRestVertices.reserve(scalpRestVertices.size() + prim.positions.size());
+                        for (const float3& vp : prim.positions) {
+                            const float4 wv = scalpMat * float4(vp.x, vp.y, vp.z, 1.0f);
+                            scalpRestVertices.push_back({wv.x, wv.y, wv.z, 1.0f});
+                        }
+                        if (!prim.indices.empty()) {
+                            scalpIndices.reserve(scalpIndices.size() + triCnt * 3u);
+                            for (size_t ti = 0; ti < triCnt * 3u; ++ti) {
+                                scalpIndices.push_back(prim.indices[ti]);
+                            }
+                        }
+                        else {
+                            scalpIndices.reserve(scalpIndices.size() + triCnt * 3u);
+                            for (uint32_t ti = 0; ti < uint32_t(triCnt * 3u); ++ti) {
+                                scalpIndices.push_back(ti);
+                            }
+                        }
+                        instHasScalp = true;
+                    }
+                }
+            }
+        }
+
+        auto packScalpBinding = [&](const scene::StrandScalpBinding& sb) -> GroomSimScalpBinding {
+            GroomSimScalpBinding out{};
+            if (instHasScalp && sb.bound() && sb.triangleIndex < instScalpTriCount) {
+                const float3 rp = transformPoint(worldMatrix, sb.restPosition);
+                const float3 rn = normalMatrix.transformNormalized(sb.restNormal);
+                const float3 rt = normalMatrix.transformNormalized(sb.restTangent);
+                out.triMeta[0] = sb.triangleIndex;
+                out.triMeta[1] = instScalpVertBase;
+                out.triMeta[2] = instScalpIdxBase;
+                out.triMeta[3] = 1u;
+                out.baryOffset[0] = sb.barycentricUV[0];
+                out.baryOffset[1] = sb.barycentricUV[1];
+                out.baryOffset[2] = sb.rootOffset * radiusScale;
+                out.baryOffset[3] = 0.0f;
+                out.restPosition[0] = rp.x;
+                out.restPosition[1] = rp.y;
+                out.restPosition[2] = rp.z;
+                out.restNormal[0] = rn.x;
+                out.restNormal[1] = rn.y;
+                out.restNormal[2] = rn.z;
+                out.restTangent[0] = rt.x;
+                out.restTangent[1] = rt.y;
+                out.restTangent[2] = rt.z;
+            }
+            return out;
+        };
+
         if (instHasGuides) {
             anyInstanceHasGuides = true;
             guideTopologyHash = hashCombineU64(guideTopologyHash, inst.id);
             guideTopologyHash = hashCombineU64(guideTopologyHash, asset->guides.size());
-            for (const scene::StrandGuide& g : asset->guides) {
+            for (size_t gIdx = 0; gIdx < asset->guides.size(); ++gIdx) {
+                const scene::StrandGuide& g = asset->guides[gIdx];
                 const uint32_t ptCount = uint32_t(std::min<size_t>(g.points.size(), kGroomMaxGuidePoints));
                 if (ptCount < 2u) {
                     continue;
@@ -558,6 +717,12 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
                     guideRestPoints.push_back(gp);
                 }
                 guideCurves.push_back(curve);
+                if (instHasScalp && gIdx < asset->guideScalpBindings.size()) {
+                    guideScalpBindings.push_back(packScalpBinding(asset->guideScalpBindings[gIdx]));
+                }
+                else {
+                    guideScalpBindings.push_back(GroomSimScalpBinding{});
+                }
             }
         }
 
@@ -617,6 +782,11 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
                 segBind.guideWeightsClump[1] = gb.guideWeights[1];
                 segBind.guideWeightsClump[2] = gb.guideWeights[2];
                 segBind.guideWeightsClump[3] = gb.clumpWeight;
+            }
+            if (instHasScalp && strandIdx < asset->scalpBindings.size()) {
+                const uint32_t scalpIdx = uint32_t(strandScalpBindings.size());
+                strandScalpBindings.push_back(packScalpBinding(asset->scalpBindings[strandIdx]));
+                segBind.guideIndices[3] |= 0x80000000u | ((scalpIdx & 0x3FFFFFFFu) << 1u);
             }
 
             for (uint32_t i = 0; i + 1 < strand.points.size(); ++i) {
@@ -700,6 +870,25 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
         pendingSegmentBindings_ = std::move(segmentBindings);
         snapshot_.guideCount = uint32_t(pendingGuideCurves_.size());
         snapshot_.guidePointCount = uint32_t(pendingGuideRestPoints_.size());
+        if (!scalpRestVertices.empty() && !scalpIndices.empty() &&
+            !strandScalpBindings.empty() && guideScalpBindings.size() == pendingGuideCurves_.size()) {
+            pendingGuideScalpBindings_ = std::move(guideScalpBindings);
+            pendingStrandScalpBindings_ = std::move(strandScalpBindings);
+            pendingScalpRestVertices_ = std::move(scalpRestVertices);
+            pendingScalpIndices_ = std::move(scalpIndices);
+            snapshot_.strandScalpBindingCount = uint32_t(pendingStrandScalpBindings_.size());
+            snapshot_.scalpVertexCount = uint32_t(pendingScalpRestVertices_.size());
+            snapshot_.scalpIndexCount = uint32_t(pendingScalpIndices_.size());
+        }
+        else {
+            pendingGuideScalpBindings_.clear();
+            pendingStrandScalpBindings_.clear();
+            pendingScalpRestVertices_.clear();
+            pendingScalpIndices_.clear();
+            snapshot_.strandScalpBindingCount = 0;
+            snapshot_.scalpVertexCount = 0;
+            snapshot_.scalpIndexCount = 0;
+        }
         if (guideTopologyHash != lastGuideTopologyHash_) {
             lastGuideTopologyHash_ = guideTopologyHash;
             ++snapshot_.guideTopologyRevision;
@@ -709,8 +898,15 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
         pendingGuideCurves_.clear();
         pendingGuideRestPoints_.clear();
         pendingSegmentBindings_.clear();
+        pendingGuideScalpBindings_.clear();
+        pendingStrandScalpBindings_.clear();
+        pendingScalpRestVertices_.clear();
+        pendingScalpIndices_.clear();
         snapshot_.guideCount = 0;
         snapshot_.guidePointCount = 0;
+        snapshot_.strandScalpBindingCount = 0;
+        snapshot_.scalpVertexCount = 0;
+        snapshot_.scalpIndexCount = 0;
         if (lastGuideTopologyHash_ != 0) {
             lastGuideTopologyHash_ = 0;
             ++snapshot_.guideTopologyRevision;
@@ -976,6 +1172,49 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
                 lastLog_ = log;
                 return r;
             }
+            if (!pendingGuideScalpBindings_.empty() && !pendingStrandScalpBindings_.empty() &&
+                !pendingScalpRestVertices_.empty() && !pendingScalpIndices_.empty()) {
+                auto ensureAndUpload = [&](std::shared_ptr<Buffer>& buf, const void* data, size_t bytes, const char* label) -> Result<> {
+                    if (!buf || buf->desc().size < bytes) {
+                        auto created = device_->createBuffer(BufferDesc{
+                            .size = std::max<size_t>(bytes, 256u),
+                            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                            .memoryLocation = MemoryLocation::Device,
+                        });
+                        if (!created || !*created) {
+                            log = std::string("GroomSubsystem failed to allocate Device ") + label;
+                            lastLog_ = log;
+                            return makeError(created ? Error::Failure : created.error());
+                        }
+                        if (buf) {
+                            context.host.retire(buf);
+                        }
+                        buf = std::shared_ptr<Buffer>(std::move(*created));
+                    }
+                    if (auto r = stageAndCopyBuffer(*device_, commands, buf.get(), 0u, data, bytes, wroteTransfer); !r) {
+                        log = std::string("GroomSubsystem failed to upload ") + label;
+                        lastLog_ = log;
+                        return r;
+                    }
+                    return {};
+                };
+                if (auto r = ensureAndUpload(snapshot_.guideScalpBindingsBuffer, pendingGuideScalpBindings_.data(),
+                                             pendingGuideScalpBindings_.size() * sizeof(GroomSimScalpBinding),
+                                             "guideScalpBindingsBuffer");
+                    !r) { return r; }
+                if (auto r = ensureAndUpload(snapshot_.strandScalpBindingsBuffer, pendingStrandScalpBindings_.data(),
+                                             pendingStrandScalpBindings_.size() * sizeof(GroomSimScalpBinding),
+                                             "strandScalpBindingsBuffer");
+                    !r) { return r; }
+                if (auto r = ensureAndUpload(snapshot_.scalpRestVerticesBuffer, pendingScalpRestVertices_.data(),
+                                             pendingScalpRestVertices_.size() * sizeof(std::array<float, 4>),
+                                             "scalpRestVerticesBuffer");
+                    !r) { return r; }
+                if (auto r = ensureAndUpload(snapshot_.scalpIndicesBuffer, pendingScalpIndices_.data(),
+                                             pendingScalpIndices_.size() * sizeof(uint32_t),
+                                             "scalpIndicesBuffer");
+                    !r) { return r; }
+            }
         }
         ++snapshot_.geometryUploadCount;
         pendingHot_.clear();
@@ -983,6 +1222,10 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
         pendingGuideCurves_.clear();
         pendingGuideRestPoints_.clear();
         pendingSegmentBindings_.clear();
+        pendingGuideScalpBindings_.clear();
+        pendingStrandScalpBindings_.clear();
+        pendingScalpRestVertices_.clear();
+        pendingScalpIndices_.clear();
         pendingGeometryUpload_ = false;
     }
 
@@ -1038,6 +1281,26 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
         }
         if (snapshot_.segmentBindingsBuffer) {
             if (auto r = commands.retainResource(snapshot_.segmentBindingsBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.guideScalpBindingsBuffer) {
+            if (auto r = commands.retainResource(snapshot_.guideScalpBindingsBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.strandScalpBindingsBuffer) {
+            if (auto r = commands.retainResource(snapshot_.strandScalpBindingsBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.scalpRestVerticesBuffer) {
+            if (auto r = commands.retainResource(snapshot_.scalpRestVerticesBuffer); !r) {
+                return r;
+            }
+        }
+        if (snapshot_.scalpIndicesBuffer) {
+            if (auto r = commands.retainResource(snapshot_.scalpIndicesBuffer); !r) {
                 return r;
             }
         }

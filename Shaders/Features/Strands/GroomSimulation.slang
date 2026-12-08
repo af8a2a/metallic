@@ -23,6 +23,140 @@ float3 groomClampSpeed(float3 v, float maxSpeed)
     return v;
 }
 
+struct GroomScalpFrame
+{
+    float3 position;
+    float3 tangent;
+    float3 bitangent;
+    float3 normal;
+    bool valid;
+};
+
+GroomScalpFrame groomEvalScalpFrame(
+    GroomSimScalpBinding bind,
+    BufferSpan<uint> scalpIndices,
+    BufferSpan<float4> scalpVertices,
+    uint vertexOffset)
+{
+    GroomScalpFrame f;
+    f.position = float3(0.0);
+    f.tangent = float3(1.0, 0.0, 0.0);
+    f.bitangent = float3(0.0, 0.0, 1.0);
+    f.normal = float3(0.0, 1.0, 0.0);
+    f.valid = false;
+    if ((bind.triMeta.w & 1u) == 0u) {
+        return f;
+    }
+    uint idxBase = bind.triMeta.z + bind.triMeta.x * 3u;
+    uint vBase = vertexOffset + bind.triMeta.y;
+    uint i0 = scalpIndices.load(idxBase + 0u);
+    uint i1 = scalpIndices.load(idxBase + 1u);
+    uint i2 = scalpIndices.load(idxBase + 2u);
+    float3 a = scalpVertices.load(vBase + i0).xyz;
+    float3 b = scalpVertices.load(vBase + i1).xyz;
+    float3 c = scalpVertices.load(vBase + i2).xyz;
+
+    float3 ab = b - a;
+    float3 ac = c - a;
+    float3 nRaw = cross(ab, ac);
+    if (dot(nRaw, nRaw) <= 1e-14) {
+        return f;
+    }
+    f.normal = groomSafeNormalize(nRaw, float3(0.0, 1.0, 0.0));
+    float3 tRaw = ab - f.normal * dot(ab, f.normal);
+    if (dot(tRaw, tRaw) <= 1e-14) {
+        tRaw = ac - f.normal * dot(ac, f.normal);
+    }
+    if (dot(tRaw, tRaw) <= 1e-14) {
+        float3 axis = abs(f.normal.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+        tRaw = cross(axis, f.normal);
+    }
+    f.tangent = groomSafeNormalize(tRaw, float3(1.0, 0.0, 0.0));
+    f.bitangent = groomSafeNormalize(cross(f.normal, f.tangent), float3(0.0, 0.0, 1.0));
+    float u = bind.baryOffset.x;
+    float v = bind.baryOffset.y;
+    float w0 = 1.0 - u - v;
+    f.position = a * w0 + b * u + c * v;
+    f.valid = true;
+    return f;
+}
+
+float3 groomTransformPointByScalp(
+    float3 restPoint,
+    float3 restPos,
+    float3 restT,
+    float3 restB,
+    float3 restN,
+    GroomScalpFrame cur)
+{
+    float3 rel = restPoint - restPos;
+    return cur.position + cur.tangent * dot(rel, restT) + cur.bitangent * dot(rel, restB) + cur.normal * dot(rel, restN);
+}
+
+float3 groomTransformNormalByScalp(
+    float3 oldNormal,
+    float3 restT,
+    float3 restB,
+    float3 restN,
+    GroomScalpFrame cur)
+{
+    float3 moved = cur.tangent * dot(oldNormal, restT) + cur.bitangent * dot(oldNormal, restB) + cur.normal * dot(oldNormal, restN);
+    return groomSafeNormalize(moved, cur.normal);
+}
+
+float3 groomRotateEulerYXZ(float3 v, float yaw, float pitch, float roll)
+{
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    float cr = cos(roll), sr = sin(roll);
+    // Roll (Z) -> Pitch (X) -> Yaw (Y)
+    float3 r0 = float3(v.x * cr - v.y * sr, v.x * sr + v.y * cr, v.z);
+    float3 r1 = float3(r0.x, r0.y * cp - r0.z * sp, r0.y * sp + r0.z * cp);
+    return float3(r1.x * cy + r1.z * sy, r1.y, -r1.x * sy + r1.z * cy);
+}
+
+// ============================================================================
+// Pass 0: Real-Time GPU Scalp Mesh Deformer (double-buffered curr + prev vertices)
+// ============================================================================
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void groomDeformScalpMain(uint3 tid : SV_DispatchThreadID)
+{
+    GroomDeformScalpParams p = getParameters<GroomDeformScalpParams>();
+    uint vIdx = tid.x;
+    if (vIdx >= p.vertexCount) {
+        return;
+    }
+
+    float3 restP = p.restVertices.load(vIdx).xyz;
+    float3 prevP = (p.resetState != 0u) ? restP : p.outVertices.load(vIdx).xyz;
+    float3 currP = restP;
+
+    if (p.deformEnabled != 0u) {
+        float t = p.pitchRollBulgeT.w;
+        float w = p.motionAmpSpeed.w;
+        float yaw = p.pivotYaw.w + p.motionAmpSpeed.x * sin(t * w);
+        float pitch = p.pitchRollBulgeT.x + p.motionAmpSpeed.y * sin(t * w * 0.7);
+        float roll = p.pitchRollBulgeT.y + p.motionAmpSpeed.z * cos(t * w * 0.5);
+        float bulge = p.pitchRollBulgeT.z;
+
+        float3 pivot = p.pivotYaw.xyz;
+        float3 rel = restP - pivot;
+        if (abs(bulge) > 1e-6) {
+            float3 radialDir = groomSafeNormalize(float3(rel.x, rel.y * 0.4, rel.z), float3(0.0, 0.0, 1.0));
+            float wave = 0.5 + 0.5 * sin(t * max(w, 1.0) * 1.5 + rel.y * 5.0);
+            rel += radialDir * (bulge * wave);
+        }
+        currP = pivot + groomRotateEulerYXZ(rel, yaw, pitch, roll);
+        if (p.resetState != 0u) {
+            prevP = currP;
+        }
+    }
+
+    p.outVertices.store(vIdx, float4(currP, 1.0));
+    p.outVertices.store(p.vertexCount + vIdx, float4(prevP, 1.0));
+}
+
 void groomResolveCapsuleCollider(
     inout float3 pos,
     float3 prevSubPos,
@@ -63,7 +197,7 @@ void groomResolveCapsuleCollider(
     }
 }
 
-// Zero-spill groupshared storage for 1-warp-per-guide XPBD solving (~3.6 KB per workgroup).
+// Zero-spill groupshared storage for 1-warp-per-guide XPBD solving (~3.7 KB per workgroup).
 groupshared float3 gsPos[kGroomMaxGuidePoints];
 groupshared float3 gsPrevSub[kGroomMaxGuidePoints];
 groupshared float3 gsVel[kGroomMaxGuidePoints];
@@ -71,6 +205,16 @@ groupshared float3 gsRestPos[kGroomMaxGuidePoints];
 groupshared float3 gsFrameStart[kGroomMaxGuidePoints];
 groupshared float4 gsRestMeta[kGroomMaxGuidePoints]; // x: L1, y: L2, z: radius, w: u
 groupshared float gsInvMass[kGroomMaxGuidePoints];
+
+groupshared uint gsHasScalpFrame;
+groupshared float3 gsScalpRestPos;
+groupshared float3 gsScalpRestT;
+groupshared float3 gsScalpRestB;
+groupshared float3 gsScalpRestN;
+groupshared float3 gsScalpCurPos;
+groupshared float3 gsScalpCurT;
+groupshared float3 gsScalpCurB;
+groupshared float3 gsScalpCurN;
 
 void projectDistanceEdge(uint aIdx, uint bIdx, float restLen, float alpha)
 {
@@ -106,17 +250,52 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
     }
     uint baseOff = curve.pointOffset;
 
+    if (lane == 0u) {
+        gsHasScalpFrame = 0u;
+        if (p.hasScalpDeform != 0u) {
+            GroomSimScalpBinding sb = p.guideScalpBindings.load(guideIdx);
+            GroomScalpFrame cf = groomEvalScalpFrame(sb, p.scalpIndices, p.scalpVertices, 0u);
+            if (cf.valid) {
+                float3 rN = groomSafeNormalize(sb.restNormal.xyz, float3(0.0, 1.0, 0.0));
+                float3 rT = groomSafeNormalize(sb.restTangent.xyz, float3(1.0, 0.0, 0.0));
+                float3 rB = groomSafeNormalize(cross(rN, rT), float3(0.0, 0.0, 1.0));
+                gsScalpRestPos = sb.restPosition.xyz;
+                gsScalpRestT = rT;
+                gsScalpRestB = rB;
+                gsScalpRestN = rN;
+                gsScalpCurPos = cf.position;
+                gsScalpCurT = cf.tangent;
+                gsScalpCurB = cf.bitangent;
+                gsScalpCurN = cf.normal;
+                gsHasScalpFrame = 1u;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    GroomScalpFrame curScalp;
+    curScalp.position = gsScalpCurPos;
+    curScalp.tangent = gsScalpCurT;
+    curScalp.bitangent = gsScalpCurB;
+    curScalp.normal = gsScalpCurN;
+    curScalp.valid = (gsHasScalpFrame != 0u);
+
     for (uint i = lane; i < ptCount; i += 32u) {
         GroomSimGuidePoint rp = p.guideRestPoints.load(baseOff + i);
-        gsRestPos[i] = rp.restPosInvMass.xyz;
+        float3 targetRest = rp.restPosInvMass.xyz;
+        if (curScalp.valid) {
+            targetRest = groomTransformPointByScalp(
+                targetRest, gsScalpRestPos, gsScalpRestT, gsScalpRestB, gsScalpRestN, curScalp);
+        }
+        gsRestPos[i] = targetRest;
         gsInvMass[i] = rp.restPosInvMass.w;
         gsRestMeta[i] = rp.restMeta;
 
         GroomSimGuideState st = p.guideState.load(baseOff + i);
         if (p.resetState != 0u || st.currPos.w < 0.5) {
-            gsPos[i] = rp.restPosInvMass.xyz;
+            gsPos[i] = targetRest;
             gsVel[i] = float3(0.0, 0.0, 0.0);
-            gsFrameStart[i] = rp.restPosInvMass.xyz;
+            gsFrameStart[i] = targetRest;
         } else {
             gsPos[i] = st.currPos.xyz;
             gsVel[i] = st.velocity.xyz;
@@ -186,7 +365,6 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
 
         // 2. Parallel Red-Black XPBD constraint projection in groupshared memory.
         for (uint it = 0u; it < iters; ++it) {
-            // Distance constraints: even pairs (0,1), (2,3)... then odd pairs (1,2), (3,4)...
             for (uint i = 1u + lane * 2u; i < ptCount; i += 64u) {
                 projectDistanceEdge(i - 1u, i, gsRestMeta[i].x, stretchAlpha);
             }
@@ -196,7 +374,6 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
             }
             GroupMemoryBarrierWithGroupSync();
 
-            // 2-ring bending constraints: disjoint batches ((i-2)&2)==0 then ((i-2)&2)!=0.
             if (bendAlpha < 1e8) {
                 for (uint i = 2u + lane; i < ptCount; i += 32u) {
                     if (((i - 2u) & 2u) == 0u) {
@@ -212,7 +389,6 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
                 GroupMemoryBarrierWithGroupSync();
             }
 
-            // Soft rest-shape tether + capsule/sphere head colliders + root pin (fully parallel).
             for (uint i = lane; i < ptCount; i += 32u) {
                 if (i == 0u) {
                     gsPos[0] = rootPinned;
@@ -254,12 +430,14 @@ void sampleGuideAtU(
     GroomInterpolateStrandsParams p,
     uint guideIdx,
     float u,
-    out float3 outRest,
+    out float3 outRestCurr,
+    out float3 outRestPrev,
     out float3 outCurrDisp,
     out float3 outPrevDisp)
 {
     if (guideIdx >= p.guideCount) {
-        outRest = float3(0.0);
+        outRestCurr = float3(0.0);
+        outRestPrev = float3(0.0);
         outCurrDisp = float3(0.0);
         outPrevDisp = float3(0.0);
         return;
@@ -267,7 +445,8 @@ void sampleGuideAtU(
     GroomSimGuideCurve curve = p.guideCurves.load(guideIdx);
     uint ptCount = curve.pointCount;
     if (ptCount < 2u) {
-        outRest = float3(0.0);
+        outRestCurr = float3(0.0);
+        outRestPrev = float3(0.0);
         outCurrDisp = float3(0.0);
         outPrevDisp = float3(0.0);
         return;
@@ -284,11 +463,26 @@ void sampleGuideAtU(
     GroomSimGuideState s0 = p.guideState.load(idx0);
     GroomSimGuideState s1 = p.guideState.load(idx1);
 
-    outRest = lerp(r0, r1, alpha);
+    float3 rawRest = lerp(r0, r1, alpha);
+    outRestCurr = rawRest;
+    outRestPrev = rawRest;
+    if (p.hasScalpDeform != 0u) {
+        GroomSimScalpBinding gsb = p.guideScalpBindings.load(guideIdx);
+        GroomScalpFrame cfCurr = groomEvalScalpFrame(gsb, p.scalpIndices, p.scalpVertices, 0u);
+        GroomScalpFrame cfPrev = groomEvalScalpFrame(gsb, p.scalpIndices, p.scalpVertices, p.scalpVertexCount);
+        if (cfCurr.valid && cfPrev.valid) {
+            float3 rN = groomSafeNormalize(gsb.restNormal.xyz, float3(0.0, 1.0, 0.0));
+            float3 rT = groomSafeNormalize(gsb.restTangent.xyz, float3(1.0, 0.0, 0.0));
+            float3 rB = groomSafeNormalize(cross(rN, rT), float3(0.0, 0.0, 1.0));
+            outRestCurr = groomTransformPointByScalp(rawRest, gsb.restPosition.xyz, rT, rB, rN, cfCurr);
+            outRestPrev = groomTransformPointByScalp(rawRest, gsb.restPosition.xyz, rT, rB, rN, cfPrev);
+        }
+    }
+
     float3 currP = lerp(s0.currPos.xyz, s1.currPos.xyz, alpha);
     float3 prevP = lerp(s0.prevPos.xyz, s1.prevPos.xyz, alpha);
-    outCurrDisp = currP - outRest;
-    outPrevDisp = prevP - outRest;
+    outCurrDisp = currP - outRestCurr;
+    outPrevDisp = prevP - outRestPrev;
 }
 
 float3 rotateNormalForTangentChange(float3 normal, float3 restDir, float3 simDir)
@@ -323,48 +517,79 @@ void groomInterpolateStrandsMain(uint3 tid : SV_DispatchThreadID)
     StrandSegmentHot hot = p.restHot.load(segIdx);
     StrandSegmentCold cold = p.restCold.load(segIdx);
 
-    if (p.guideCount > 0u) {
-        GroomSimSegmentBinding bind = p.segmentBindings.load(segIdx);
-        if ((bind.guideIndices.w & 1u) != 0u) {
-            float uA = hot.params.x;
-            float uB = hot.params.y;
-            float w0 = bind.guideWeightsClump.x;
-            float w1 = bind.guideWeightsClump.y;
-            float w2 = bind.guideWeightsClump.z;
-            float clump = saturate(bind.guideWeightsClump.w * p.interpParams.x);
+    GroomSimSegmentBinding bind = p.segmentBindings.load(segIdx);
+    float3 baseCurrA = hot.a.xyz;
+    float3 baseCurrB = hot.b.xyz;
+    float3 basePrevA = cold.previousA.xyz;
+    float3 basePrevB = cold.previousB.xyz;
+    float3 baseNormal = cold.normal.xyz;
 
-            float3 restG0A, currDisp0A, prevDisp0A;
-            float3 restG1A, currDisp1A, prevDisp1A;
-            float3 restG2A, currDisp2A, prevDisp2A;
-            sampleGuideAtU(p, bind.guideIndices.x, uA, restG0A, currDisp0A, prevDisp0A);
-            sampleGuideAtU(p, bind.guideIndices.y, uA, restG1A, currDisp1A, prevDisp1A);
-            sampleGuideAtU(p, bind.guideIndices.z, uA, restG2A, currDisp2A, prevDisp2A);
-
-            float3 restG0B, currDisp0B, prevDisp0B;
-            float3 restG1B, currDisp1B, prevDisp1B;
-            float3 restG2B, currDisp2B, prevDisp2B;
-            sampleGuideAtU(p, bind.guideIndices.x, uB, restG0B, currDisp0B, prevDisp0B);
-            sampleGuideAtU(p, bind.guideIndices.y, uB, restG1B, currDisp1B, prevDisp1B);
-            sampleGuideAtU(p, bind.guideIndices.z, uB, restG2B, currDisp2B, prevDisp2B);
-
-            float3 currDispA = currDisp0A * w0 + currDisp1A * w1 + currDisp2A * w2;
-            float3 prevDispA = prevDisp0A * w0 + prevDisp1A * w1 + prevDisp2A * w2;
-            float3 currDispB = currDisp0B * w0 + currDisp1B * w1 + currDisp2B * w2;
-            float3 prevDispB = prevDisp0B * w0 + prevDisp1B * w1 + prevDisp2B * w2;
-
-            float3 baseA = lerp(hot.a.xyz, restG0A, clump * uA);
-            float3 baseB = lerp(hot.b.xyz, restG0B, clump * uB);
-            float3 simA = baseA + currDispA;
-            float3 simB = baseB + currDispB;
-            float3 prevA = baseA + prevDispA;
-            float3 prevB = baseB + prevDispB;
-
-            cold.normal.xyz = rotateNormalForTangentChange(cold.normal.xyz, hot.b.xyz - hot.a.xyz, simB - simA);
-            hot.a.xyz = simA;
-            hot.b.xyz = simB;
-            cold.previousA.xyz = prevA;
-            cold.previousB.xyz = prevB;
+    // 1. Transform rest render strand by its bound .mgrm v2 scalp triangle frame (both curr & prev frames).
+    if (p.hasScalpDeform != 0u && (bind.guideIndices.w & 0x80000000u) != 0u) {
+        uint scalpIdx = (bind.guideIndices.w >> 1u) & 0x3FFFFFFFu;
+        GroomSimScalpBinding ssb = p.strandScalpBindings.load(scalpIdx);
+        GroomScalpFrame sfCurr = groomEvalScalpFrame(ssb, p.scalpIndices, p.scalpVertices, 0u);
+        GroomScalpFrame sfPrev = groomEvalScalpFrame(ssb, p.scalpIndices, p.scalpVertices, p.scalpVertexCount);
+        if (sfCurr.valid && sfPrev.valid) {
+            float3 rN = groomSafeNormalize(ssb.restNormal.xyz, float3(0.0, 1.0, 0.0));
+            float3 rT = groomSafeNormalize(ssb.restTangent.xyz, float3(1.0, 0.0, 0.0));
+            float3 rB = groomSafeNormalize(cross(rN, rT), float3(0.0, 0.0, 1.0));
+            baseCurrA = groomTransformPointByScalp(hot.a.xyz, ssb.restPosition.xyz, rT, rB, rN, sfCurr);
+            baseCurrB = groomTransformPointByScalp(hot.b.xyz, ssb.restPosition.xyz, rT, rB, rN, sfCurr);
+            basePrevA = groomTransformPointByScalp(hot.a.xyz, ssb.restPosition.xyz, rT, rB, rN, sfPrev);
+            basePrevB = groomTransformPointByScalp(hot.b.xyz, ssb.restPosition.xyz, rT, rB, rN, sfPrev);
+            baseNormal = groomTransformNormalByScalp(cold.normal.xyz, rT, rB, rN, sfCurr);
         }
+    }
+
+    // 2. Add 3-guide XPBD dynamic displacement relative to the deformed scalp frame.
+    if (p.guideCount > 0u && (bind.guideIndices.w & 1u) != 0u) {
+        float uA = hot.params.x;
+        float uB = hot.params.y;
+        float w0 = bind.guideWeightsClump.x;
+        float w1 = bind.guideWeightsClump.y;
+        float w2 = bind.guideWeightsClump.z;
+        float clump = saturate(bind.guideWeightsClump.w * p.interpParams.x);
+
+        float3 restG0AC, restG0AP, currDisp0A, prevDisp0A;
+        float3 restG1AC, restG1AP, currDisp1A, prevDisp1A;
+        float3 restG2AC, restG2AP, currDisp2A, prevDisp2A;
+        sampleGuideAtU(p, bind.guideIndices.x, uA, restG0AC, restG0AP, currDisp0A, prevDisp0A);
+        sampleGuideAtU(p, bind.guideIndices.y, uA, restG1AC, restG1AP, currDisp1A, prevDisp1A);
+        sampleGuideAtU(p, bind.guideIndices.z, uA, restG2AC, restG2AP, currDisp2A, prevDisp2A);
+
+        float3 restG0BC, restG0BP, currDisp0B, prevDisp0B;
+        float3 restG1BC, restG1BP, currDisp1B, prevDisp1B;
+        float3 restG2BC, restG2BP, currDisp2B, prevDisp2B;
+        sampleGuideAtU(p, bind.guideIndices.x, uB, restG0BC, restG0BP, currDisp0B, prevDisp0B);
+        sampleGuideAtU(p, bind.guideIndices.y, uB, restG1BC, restG1BP, currDisp1B, prevDisp1B);
+        sampleGuideAtU(p, bind.guideIndices.z, uB, restG2BC, restG2BP, currDisp2B, prevDisp2B);
+
+        float3 currDispA = currDisp0A * w0 + currDisp1A * w1 + currDisp2A * w2;
+        float3 prevDispA = prevDisp0A * w0 + prevDisp1A * w1 + prevDisp2A * w2;
+        float3 currDispB = currDisp0B * w0 + currDisp1B * w1 + currDisp2B * w2;
+        float3 prevDispB = prevDisp0B * w0 + prevDisp1B * w1 + prevDisp2B * w2;
+
+        float3 clumpedCurrA = lerp(baseCurrA, restG0AC, clump * uA);
+        float3 clumpedCurrB = lerp(baseCurrB, restG0BC, clump * uB);
+        float3 clumpedPrevA = lerp(basePrevA, restG0AP, clump * uA);
+        float3 clumpedPrevB = lerp(basePrevB, restG0BP, clump * uB);
+        float3 simA = clumpedCurrA + currDispA;
+        float3 simB = clumpedCurrB + currDispB;
+        float3 prevA = clumpedPrevA + prevDispA;
+        float3 prevB = clumpedPrevB + prevDispB;
+
+        cold.normal.xyz = rotateNormalForTangentChange(baseNormal, baseCurrB - baseCurrA, simB - simA);
+        hot.a.xyz = simA;
+        hot.b.xyz = simB;
+        cold.previousA.xyz = prevA;
+        cold.previousB.xyz = prevB;
+    } else if (p.hasScalpDeform != 0u) {
+        cold.normal.xyz = baseNormal;
+        hot.a.xyz = baseCurrA;
+        hot.b.xyz = baseCurrB;
+        cold.previousA.xyz = basePrevA;
+        cold.previousB.xyz = basePrevB;
     }
 
     p.outHot.store(segIdx, hot);

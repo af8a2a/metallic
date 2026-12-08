@@ -18,6 +18,8 @@ namespace {
 
 constexpr uint32_t kDefaultGuidePointCapacity = 16384u;
 constexpr uint32_t kDefaultSimSegmentCapacity = 65536u;
+constexpr uint32_t kDefaultScalpVertexCapacity = 32768u;
+constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 
 float simClampFloat(const RenderGraphProperties& p, const char* key, float fallback, float lo, float hi)
 {
@@ -98,6 +100,199 @@ uint32_t parseColliders(const RenderGraphProperties& p, GroomSimColliderCapsule 
     return count;
 }
 
+class GroomDeformScalpPass final : public RenderGraphPass
+{
+public:
+    RenderGraphPassKind kind() const override { return RenderGraphPassKind::Unsafe; }
+
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{GroomSubsystem::kSubsystemId};
+        return required;
+    }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
+    {
+        RenderPassReflection r;
+        const scene::Scene* scene =
+            context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+        const uint32_t requested = uint32_t(std::clamp(
+            properties().value("maxScalpVertices", int(kDefaultScalpVertexCapacity)),
+            1024,
+            1048576));
+        const uint32_t sceneVerts = GroomSubsystem::peekSceneScalpVertexCount(scene);
+        const uint32_t vertCap = std::clamp(std::max(requested, sceneVerts), 1024u, 1048576u);
+
+        r.addBufferOutput("scalpVertices", "Double-buffered deformed world-space scalp mesh vertices (curr + prev)")
+            .buffer(uint64_t(vertCap) * 2ull * sizeof(float[4]), 16u)
+            .transferWrite()
+            .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
+        return r;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        return {
+            runtimeBoolSetting("deformEnabled", "Enable GPU Scalp Deformation", false),
+            runtimeFloatSetting("headYawDeg", "Head Yaw (deg)", 0.0f, -60.0f, 60.0f),
+            runtimeFloatSetting("headPitchDeg", "Head Pitch (deg)", 0.0f, -35.0f, 35.0f),
+            runtimeFloatSetting("headRollDeg", "Head Roll (deg)", 0.0f, -35.0f, 35.0f),
+            runtimeFloatSetting("yawAmplitudeDeg", "Oscillation Yaw Amp (deg)", 0.0f, 0.0f, 45.0f),
+            runtimeFloatSetting("pitchAmplitudeDeg", "Oscillation Pitch Amp (deg)", 0.0f, 0.0f, 25.0f),
+            runtimeFloatSetting("rollAmplitudeDeg", "Oscillation Roll Amp (deg)", 0.0f, 0.0f, 25.0f),
+            runtimeFloatSetting("motionSpeed", "Oscillation Speed (rad/s)", 1.5f, 0.0f, 8.0f),
+            runtimeFloatSetting("scalpBulge", "Non-Rigid Scalp Bulge (m)", 0.0f, -0.05f, 0.05f),
+            runtimeFloatSetting("deltaTime", "Fixed Delta Time (s)", 1.0f / 60.0f, 0.001f, 0.05f),
+            runtimeIntSetting("resetSerial", "Reset Scalp Serial", 0, 0, 1000000),
+        };
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        device_ = context.device;
+        if (!device_) {
+            return makeError(Error::InvalidArgument);
+        }
+        return ShaderRegistry::instance().getComputeKernel(
+            *device_,
+            {.moduleName = "Features/Strands/GroomSimulation",
+             .entryPointName = "groomDeformScalpMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<GroomDeformScalpParams>(kGroomDeformScalpABI),
+             .debugName = "GroomDeformScalp"},
+            deformKernel_,
+            log);
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto outScalp = context.outputBuffer("scalpVertices");
+        if (!outScalp.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        const auto* groomSub = context.subsystem<GroomSubsystem>();
+        if (groomSub == nullptr) {
+            return makeError(Error::InvalidArgument);
+        }
+        const GroomSnapshot& snap = groomSub->snapshot();
+        if (!snap.hasScalpDeformData()) {
+            return {};
+        }
+
+        const uint64_t requiredBytes = uint64_t(snap.scalpVertexCount) * 2ull * sizeof(float[4]);
+        if (outScalp.desc().size < requiredBytes) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(registry.error());
+        }
+        CommandBuffer& commands = context.commandBuffer();
+
+        const int resetSerial = context.properties().value("resetSerial", 0);
+        bool needReset = !persistentScalp_ ||
+            persistentVertCap_ < snap.scalpVertexCount ||
+            lastGeometryRevision_ != snap.geometryRevision ||
+            lastResetSerial_ != resetSerial;
+
+        if (!persistentScalp_ || persistentVertCap_ < snap.scalpVertexCount) {
+            const uint32_t newCap = std::max(snap.scalpVertexCount, 4096u);
+            auto bufRes = device_->createBuffer(BufferDesc{
+                .size = uint64_t(newCap) * 2ull * sizeof(float[4]),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource |
+                    BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!bufRes || !*bufRes) {
+                return makeError(bufRes ? Error::Failure : bufRes.error());
+            }
+            if (persistentScalp_ && context.subsystems() != nullptr) {
+                context.subsystems()->retire(persistentScalp_);
+            }
+            persistentScalp_ = std::shared_ptr<Buffer>(std::move(*bufRes));
+            persistentVertCap_ = newCap;
+            needReset = true;
+        }
+
+        if (auto r = commands.retainResource(persistentScalp_); !r) { return r; }
+        if (auto r = commands.retainResource(snap.scalpRestVerticesBuffer); !r) { return r; }
+
+        if (needReset) {
+            simTime_ = 0.0f;
+        }
+
+        const bool deformEnabled = context.properties().value("deformEnabled", false);
+        const float dt = simClampFloat(context.properties(), "deltaTime", 1.0f / 60.0f, 0.001f, 0.05f);
+        float pivot[3]{0.0f, 0.12f, 0.0f};
+        readSimFloat3(context.properties(), "pivot", {0.0f, 0.12f, 0.0f}, pivot);
+
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+        GroomDeformScalpParams p{};
+        p.restVertices = writer.bufferSpan<float[4]>(snap.scalpRestVerticesBuffer.get());
+        p.outVertices = writer.bufferSpan<float[4]>(persistentScalp_.get());
+        p.vertexCount = snap.scalpVertexCount;
+        p.deformEnabled = deformEnabled ? 1u : 0u;
+        p.resetState = needReset ? 1u : 0u;
+        p.pivotYaw[0] = pivot[0];
+        p.pivotYaw[1] = pivot[1];
+        p.pivotYaw[2] = pivot[2];
+        p.pivotYaw[3] = simClampFloat(context.properties(), "headYawDeg", 0.0f, -90.0f, 90.0f) * kDegToRad;
+        p.pitchRollBulgeT[0] = simClampFloat(context.properties(), "headPitchDeg", 0.0f, -60.0f, 60.0f) * kDegToRad;
+        p.pitchRollBulgeT[1] = simClampFloat(context.properties(), "headRollDeg", 0.0f, -60.0f, 60.0f) * kDegToRad;
+        p.pitchRollBulgeT[2] = simClampFloat(context.properties(), "scalpBulge", 0.0f, -0.1f, 0.1f);
+        p.pitchRollBulgeT[3] = simTime_;
+        p.motionAmpSpeed[0] = simClampFloat(context.properties(), "yawAmplitudeDeg", 0.0f, 0.0f, 60.0f) * kDegToRad;
+        p.motionAmpSpeed[1] = simClampFloat(context.properties(), "pitchAmplitudeDeg", 0.0f, 0.0f, 45.0f) * kDegToRad;
+        p.motionAmpSpeed[2] = simClampFloat(context.properties(), "rollAmplitudeDeg", 0.0f, 0.0f, 45.0f) * kDegToRad;
+        p.motionAmpSpeed[3] = simClampFloat(context.properties(), "motionSpeed", 1.5f, 0.0f, 12.0f);
+
+        auto encoded = writer.encode(p, kGroomDeformScalpABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+
+        const uint32_t groups = (snap.scalpVertexCount + 63u) / 64u;
+        {
+            auto scope = context.profileScope(commands, "GroomDeformScalp");
+            if (auto r = deformKernel_.dispatch(commands, *encoded, groups, 1u, 1u); !r) {
+                return r;
+            }
+        }
+        const MemoryBarrierDesc computeToTransfer{
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+        };
+        if (auto r = commands.synchronize({.memory = {&computeToTransfer, 1}}); !r) {
+            return r;
+        }
+        const auto srcSlice = persistentScalp_->slice({0u, requiredBytes});
+        const auto dstSlice = outScalp.buffer()->slice({0u, requiredBytes});
+        if (!srcSlice || !dstSlice) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (auto r = commands.copyBuffer(*srcSlice, *dstSlice); !r) {
+            return r;
+        }
+
+        if (!needReset && deformEnabled) {
+            simTime_ += dt;
+        }
+        lastGeometryRevision_ = snap.geometryRevision;
+        lastResetSerial_ = resetSerial;
+        return {};
+    }
+
+private:
+    Device* device_ = nullptr;
+    ComputeKernel deformKernel_;
+    std::shared_ptr<Buffer> persistentScalp_;
+    uint32_t persistentVertCap_ = 0;
+    uint64_t lastGeometryRevision_ = 0;
+    int lastResetSerial_ = 0;
+    float simTime_ = 0.0f;
+};
+
 class GroomSimulateGuidesPass final : public RenderGraphPass
 {
 public:
@@ -121,6 +316,9 @@ public:
         const uint32_t scenePoints = GroomSubsystem::peekSceneGuidePointCount(scene);
         const uint32_t ptCap = std::clamp(std::max(requested, scenePoints), 1024u, scene::kMaxStrandSegments);
 
+        r.addBufferInput("scalpVertices", "Optional double-buffered deformed scalp mesh vertices from GroomDeformScalpPass")
+            .storageRead()
+            .setOptional();
         r.addBufferOutput("guideState", "Double-buffered simulated Guide Curve particle state (currPos, prevPos, velocity)")
             .buffer(uint64_t(ptCap) * sizeof(GroomSimGuideState), 16u)
             .transferWrite()
@@ -235,6 +433,17 @@ public:
         p.guideCurves = writer.bufferSpan<GroomSimGuideCurve>(snap.guideCurvesBuffer.get());
         p.guideRestPoints = writer.bufferSpan<GroomSimGuidePoint>(snap.guideRestPointsBuffer.get());
         p.guideState = writer.bufferSpan<GroomSimGuideState>(persistentState_.get());
+        auto inScalpVerts = context.inputBuffer("scalpVertices");
+        if (inScalpVerts.valid() && snap.hasScalpDeformData() &&
+            inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * sizeof(float[4])) {
+            if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
+            if (auto r = commands.retainResource(snap.scalpIndicesBuffer); !r) { return r; }
+            p.guideScalpBindings = writer.bufferSpan<GroomSimScalpBinding>(snap.guideScalpBindingsBuffer.get());
+            p.scalpIndices = writer.bufferSpan<uint32_t>(snap.scalpIndicesBuffer.get());
+            p.scalpVertices = writer.bufferSpan<float[4]>(inScalpVerts.buffer());
+            p.hasScalpDeform = 1u;
+            p.scalpVertexCount = snap.scalpVertexCount;
+        }
         p.guideCount = snap.guideCount;
         p.substeps = uint32_t(std::clamp(context.properties().value("substeps", 4), 1, 16));
         p.constraintIters = uint32_t(std::clamp(context.properties().value("constraintIters", 2), 1, 8));
@@ -338,6 +547,9 @@ public:
         const uint32_t segCap = std::clamp(std::max(requested, sceneCount), 4096u, scene::kMaxStrandSegments);
 
         r.addBufferInput("guideState", "Simulated Guide Curve states from GroomSimulateGuidesPass").storageRead();
+        r.addBufferInput("scalpVertices", "Optional double-buffered deformed scalp mesh vertices from GroomDeformScalpPass")
+            .storageRead()
+            .setOptional();
         r.addBufferOutput("segments", "Deformed Hot+Cold strand segments with true previousA/previousB motion")
             .buffer(uint64_t(segCap) * kStrandSegmentTotalStride, 16u)
             .storageWrite()
@@ -408,6 +620,15 @@ public:
             if (auto r = commands.retainResource(snap.segmentBindingsBuffer); !r) { return r; }
         }
 
+        auto inScalpVerts = context.inputBuffer("scalpVertices");
+        const bool useScalpDeform = inScalpVerts.valid() && snap.hasScalpDeformData() &&
+            inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * 2ull * sizeof(float[4]);
+        if (useScalpDeform) {
+            if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
+            if (auto r = commands.retainResource(snap.strandScalpBindingsBuffer); !r) { return r; }
+            if (auto r = commands.retainResource(snap.scalpIndicesBuffer); !r) { return r; }
+        }
+
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
         GroomInterpolateStrandsParams p{};
         p.restHot = writer.bufferSpan<StrandSegmentHot>(snap.segmentsBuffer.get(), BufferRange{0u, snap.hotRegionBytes});
@@ -423,6 +644,14 @@ public:
             p.guideState = writer.bufferSpan<GroomSimGuideState>(inGuideState.buffer());
             p.segmentBindings = writer.bufferSpan<GroomSimSegmentBinding>(snap.segmentBindingsBuffer.get());
         }
+        if (useScalpDeform) {
+            p.guideScalpBindings = writer.bufferSpan<GroomSimScalpBinding>(snap.guideScalpBindingsBuffer.get());
+            p.strandScalpBindings = writer.bufferSpan<GroomSimScalpBinding>(snap.strandScalpBindingsBuffer.get());
+            p.scalpIndices = writer.bufferSpan<uint32_t>(snap.scalpIndicesBuffer.get());
+            p.scalpVertices = writer.bufferSpan<float[4]>(inScalpVerts.buffer());
+            p.hasScalpDeform = 1u;
+            p.scalpVertexCount = snap.scalpVertexCount;
+        }
         p.interpParams[0] = simClampFloat(context.properties(), "clumpScale", 1.0f, 0.0f, 1.0f);
         p.interpParams[1] = 1.0f;
 
@@ -433,13 +662,15 @@ public:
 
         const uint32_t groups = (snap.segmentCount + 63u) / 64u;
         using Access = RenderGraphResourceAccess;
-        const RenderGraphStageUse uses[] = {
+        std::array<RenderGraphStageUse, 3> uses{{
             {"guideState", Access::BufferStorageRead},
             {"segments", Access::BufferStorageWrite},
-        };
+            {"scalpVertices", Access::BufferStorageRead},
+        }};
+        const std::span<const RenderGraphStageUse> activeUses(uses.data(), inScalpVerts.valid() ? 3u : 2u);
         const RenderGraphStage stages[] = {
             {"GroomInterpolateStrands",
-             uses,
+             activeUses,
              [&](CommandBuffer& cmd) {
                  auto scope = context.profileScope(cmd, "GroomInterpolateStrands");
                  return interpKernel_.dispatch(cmd, *encoded, groups, 1u, 1u);
@@ -454,6 +685,11 @@ private:
 };
 
 } // namespace
+
+std::unique_ptr<RenderGraphPass> createGroomDeformScalpPass()
+{
+    return std::make_unique<GroomDeformScalpPass>();
+}
 
 std::unique_ptr<RenderGraphPass> createGroomSimulateGuidesPass()
 {

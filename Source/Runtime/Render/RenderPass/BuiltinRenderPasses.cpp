@@ -10,6 +10,9 @@ void registerBuiltInRenderGraphPasses()
         return;
     }
     registered = true;
+    registerRenderGraphPassType("GroomDeformScalpPass",
+        "GPU real-time scalp mesh deformation driving .mgrm v2 triangle-bound guide and render strand roots",
+        []() { return builtin_pass::createGroomDeformScalpPass(); });
     registerRenderGraphPassType("GroomSimulateGuidesPass",
         "Substepped GPU XPBD Guide Curve physics solver with distance, bending, and capsule collision constraints",
         []() { return builtin_pass::createGroomSimulateGuidesPass(); });
