@@ -1547,5 +1547,198 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomMultiLightDomBenchmarkTest);
+
+class GroomHardwareOpaqueShadowTest final : public RHITest
+{
+public:
+    GroomHardwareOpaqueShadowTest()
+    {
+        name = "groom_hardware_opaque_shadow";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+
+            // 1. Write a minimal strand curtain at Z = 0 spanning [-0.5, 0.5] in X/Y.
+            const auto strandPath = std::filesystem::absolute(context.outputDirectory / "HardwareOpaqueShadow.strands.json");
+            nlohmann::json strandAsset{
+                {"version", 1},
+                {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
+                {"strands", nlohmann::json::array()},
+            };
+            for (int i = 0; i < 16; ++i) {
+                const float x = -0.35f + (0.70f * float(i)) / 15.0f;
+                strandAsset["strands"].push_back({
+                    {"id", uint32_t(100 + i)},
+                    {"material", 0},
+                    {"opacity", 1.0},
+                    {"points",
+                     {{{"position", {x, -0.35, 0.0}}, {"radius", 0.025}},
+                      {{"position", {x, 0.35, 0.0}}, {"radius", 0.025}}}},
+                });
+            }
+            std::ofstream(strandPath) << strandAsset.dump(2);
+
+            // 2. Write a giant 4m x 4m 2-triangle opaque quad glTF (covers all 512x512 DOM texels;
+            //    the legacy >128-texel software rasterizer dropped both triangles completely).
+            const auto binPath = std::filesystem::absolute(context.outputDirectory / "GiantBlockerQuad.bin");
+            const auto gltfPath = std::filesystem::absolute(context.outputDirectory / "GiantBlockerQuad.gltf");
+            const std::array<float, 12> quadPositions{
+                -2.0f, -2.0f, 0.0f,
+                 2.0f, -2.0f, 0.0f,
+                 2.0f,  2.0f, 0.0f,
+                -2.0f,  2.0f, 0.0f,
+            };
+            const std::array<uint16_t, 6> quadIndices{0, 1, 2, 0, 2, 3};
+            {
+                std::ofstream bin(binPath, std::ios::binary);
+                bin.write(reinterpret_cast<const char*>(quadPositions.data()), sizeof(quadPositions));
+                bin.write(reinterpret_cast<const char*>(quadIndices.data()), sizeof(quadIndices));
+            }
+            nlohmann::json gltf{
+                {"asset", {{"version", "2.0"}}},
+                {"scene", 0},
+                {"scenes", {{{"nodes", {0}}}}},
+                {"nodes", {{{"mesh", 0}}}},
+                {"meshes",
+                 {{{"primitives",
+                    {{{"attributes", {{"POSITION", 0}}},
+                      {"indices", 1}}}}}}},
+                {"buffers", {{{"uri", binPath.filename().string()}, {"byteLength", 60}}}},
+                {"bufferViews",
+                 {{{"buffer", 0}, {"byteOffset", 0}, {"byteLength", 48}, {"target", 34962}},
+                  {{"buffer", 0}, {"byteOffset", 48}, {"byteLength", 12}, {"target", 34963}}}},
+                {"accessors",
+                 {{{"bufferView", 0},
+                   {"componentType", 5126},
+                   {"count", 4},
+                   {"type", "VEC3"},
+                   {"min", {-2.0, -2.0, 0.0}},
+                   {"max", {2.0, 2.0, 0.0}}},
+                  {{"bufferView", 1},
+                   {"componentType", 5123},
+                   {"count", 6},
+                   {"type", "SCALAR"}}}},
+            };
+            std::ofstream(gltfPath) << gltf.dump(2);
+
+            scene::Scene blockerScene;
+            require(blockerScene.load(gltfPath), "Load giant blocker quad glTF: " + blockerScene.lastLoadResult().error);
+            require(!blockerScene.renderNodes().empty(), "Blocker scene missing render node");
+            const uint64_t initialResourceId = blockerScene.resourceIdentity();
+
+            auto setBlockerZ = [&](float z) {
+                float4x4 xform = float4x4::Identity();
+                xform.a23 = z;
+                require(blockerScene.setRenderNodeWorldTransform(0, xform), "Update blocker world transform");
+            };
+            setBlockerZ(0.45f); // Between light (+Z) and hair strands (Z = 0)
+
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            require(sample.graph.addEdge("Strands.opaqueDomDepth", "Fiber.opaqueDomDepth") != nullptr,
+                    "Connect Strands.opaqueDomDepth -> Fiber.opaqueDomDepth");
+
+            auto& sp = sample.graph.findNode("Strands")->properties;
+            sp["path"] = strandPath.string();
+            sp["capacity"] = 4;
+            sp["castOpaqueShadows"] = true;
+            sp["lightDirection"] = {0.0, 0.0, 1.0};
+            sp["camera"] = {
+                {"eye", {0.0, 0.0, 2.0}},
+                {"center", {0.0, 0.0, 0.0}},
+                {"up", {0.0, 1.0, 0.0}},
+                {"fovDegrees", 45.0},
+            };
+
+            auto& fp = sample.graph.findNode("Fiber")->properties;
+            fp["shadows"] = true;
+            fp["lightDirection"] = {0.0, 0.0, 1.0};
+            fp["lightIntensity"] = 6.0;
+            fp["rimIntensity"] = 0.0;
+            fp["ambientIntensity"] = 0.02;
+            fp["opaqueHeadShadow"] = 1.0;
+            fp["opaqueShadowBias"] = 0.015;
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize hardware opaque shadow test renderer");
+            preview.bindRuntimeScene(&blockerScene);
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kW = 128;
+            constexpr uint32_t kH = 128;
+            auto measureHairMeanLuminance = [&]() -> double {
+                require(bool(preview.render(sample.graph, kW, kH, "Fiber.color")), preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 16u, "Unexpected Fiber.color readback size");
+                std::vector<float> rgba(size_t(kW) * kH * 4u);
+                std::memcpy(rgba.data(), bytes.data(), bytes.size());
+                double lumSum = 0.0;
+                uint32_t hairPixels = 0;
+                for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                    const float a = rgba[i * 4u + 3u];
+                    if (a > 0.5f) {
+                        const double lum = 0.2126 * rgba[i * 4u + 0u] + 0.7152 * rgba[i * 4u + 1u] +
+                                           0.0722 * rgba[i * 4u + 2u];
+                        require(std::isfinite(lum), "Non-finite hair luminance");
+                        lumSum += lum;
+                        ++hairPixels;
+                    }
+                }
+                require(hairPixels > 500u, "Expected >500 covered hair pixels, got " + std::to_string(hairPixels));
+                return lumSum / double(hairPixels);
+            };
+
+            // A. Blocker in front of hair (+0.45m): giant 2-triangle quad MUST cast opaque shadow.
+            const double shadowedLum = measureHairMeanLuminance();
+
+            // B. Move blocker BEHIND hair (-0.45m, still inside DOM bounds) without changing resourceIdentity().
+            setBlockerZ(-0.45f);
+            require(blockerScene.resourceIdentity() == initialResourceId,
+                    "Transform-only update unexpectedly invalidated scene resourceIdentity");
+            const double behindLum = measureHairMeanLuminance();
+
+            // C. Disable castOpaqueShadows completely as reference unshadowed luminance.
+            require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Strands")->id, "castOpaqueShadows", false),
+                    "Disable castOpaqueShadows");
+            const double unshadowedLum = measureHairMeanLuminance();
+
+            // D. Re-enable castOpaqueShadows and move blocker back in front (+0.45m).
+            require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Strands")->id, "castOpaqueShadows", true),
+                    "Re-enable castOpaqueShadows");
+            setBlockerZ(0.45f);
+            const double reShadowedLum = measureHairMeanLuminance();
+
+            require(unshadowedLum > 0.05, "Unshadowed hair too dark: " + std::to_string(unshadowedLum));
+            require(shadowedLum < unshadowedLum * 0.35,
+                    "Giant 2-triangle blocker failed to shadow hair (shadowed=" + std::to_string(shadowedLum) +
+                        ", unshadowed=" + std::to_string(unshadowedLum) + ")");
+            require(std::abs(behindLum - unshadowedLum) < unshadowedLum * 0.05,
+                    "Dynamic transform behind hair did not clear shadow (behind=" + std::to_string(behindLum) +
+                        ", unshadowed=" + std::to_string(unshadowedLum) + ")");
+            require(std::abs(reShadowedLum - shadowedLum) < unshadowedLum * 0.02,
+                    "Re-positioned blocker shadow did not match initial shadow (reShadowed=" +
+                        std::to_string(reShadowedLum) + ", shadowed=" + std::to_string(shadowedLum) + ")");
+
+            return RHITestResult::pass("Hardware depth-only opaque shadow verified (unshadowed=" +
+                                       std::to_string(unshadowedLum) + ", shadowed=" + std::to_string(shadowedLum) +
+                                       ", behind=" + std::to_string(behindLum) + ")");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomHardwareOpaqueShadowTest);
 } // namespace
 } // namespace metallic::tests

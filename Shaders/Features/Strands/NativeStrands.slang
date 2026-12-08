@@ -566,65 +566,25 @@ void strandClearMain(uint3 tid : SV_DispatchThreadID)
         if (idx < domPixels) {
             p.domDepth.store(idx, 0xffffffffu);
             p.domOpacity.store(idx, uint4(0u));
-            if (p.hasOpaqueDom != 0u) {
-                p.opaqueDomDepth.store(idx, 0xffffffffu);
-            }
         }
     }
 }
 
 // ============================================================================
-// Pass 1b: Rasterize opaque scene mesh triangles into 512x512 multi-view DOM depth atlas
+// Pass 1b: Hardware Depth-Only multi-view rasterizer into 1024x1024 (2x2) D32Sfloat atlas
 // ============================================================================
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void strandOpaqueShadowMain(uint3 tid : SV_DispatchThreadID)
+[shader("vertex")]
+float4 strandOpaqueDepthVertexMain(uint vertexId : SV_VertexID) : SV_Position
 {
-    StrandParameters p = getParameters<StrandParameters>();
-    StrandFrame f = p.frame.load(0);
-    uint triIdx = tid.x;
-    uint viewIdx = tid.y;
-    uint domViews = min(f.domViewCount, kStrandMaxDomViews);
-    if (f.hasDom == 0u || p.hasOpaqueDom == 0u || triIdx >= p.opaqueTriCount || viewIdx >= domViews) { return; }
+    StrandOpaqueDepthParams p = getParameters<StrandOpaqueDepthParams>();
+    uint localIdx = p.useIndices != 0u ? p.indices.load(p.firstIndex + vertexId) : vertexId;
+    float4 localPos = float4(p.vertices.load(p.firstVertex + localIdx).xyz, 1.0);
+    return float4(dot(localPos, p.clipRow0), dot(localPos, p.clipRow1), dot(localPos, p.clipRow2), 1.0);
+}
 
-    StrandDomView dv = f.domViews[viewIdx];
-    float3 v0 = p.opaqueTris.load(triIdx * 3u + 0u).xyz;
-    float3 v1 = p.opaqueTris.load(triIdx * 3u + 1u).xyz;
-    float3 v2 = p.opaqueTris.load(triIdx * 3u + 2u).xyz;
-
-    float3 d0 = projectToDomView(v0, dv);
-    float3 d1 = projectToDomView(v1, dv);
-    float3 d2 = projectToDomView(v2, dv);
-
-    float resF = float(f.domResolution);
-    float2 g0 = d0.xy * resF;
-    float2 g1 = d1.xy * resF;
-    float2 g2 = d2.xy * resF;
-
-    float area = (g1.x - g0.x) * (g2.y - g0.y) - (g1.y - g0.y) * (g2.x - g0.x);
-    if (abs(area) < 1e-6) { return; }
-    float invArea = 1.0 / area;
-
-    int resI = int(f.domResolution);
-    int2 bmin = clamp(int2(floor(min(g0, min(g1, g2)))), int2(0, 0), int2(resI - 1, resI - 1));
-    int2 bmax = clamp(int2(ceil(max(g0, max(g1, g2)))), int2(0, 0), int2(resI - 1, resI - 1));
-    if (bmin.x > bmax.x || bmin.y > bmax.y) { return; }
-    // Guard against degenerate giant floor/sky triangles stalling a single lane
-    if ((bmax.x - bmin.x) > 128 || (bmax.y - bmin.y) > 128) { return; }
-
-    uint sliceOff = strandDomSliceOffset(f, viewIdx);
-    for (int y = bmin.y; y <= bmax.y; ++y) {
-        for (int x = bmin.x; x <= bmax.x; ++x) {
-            float2 pt = float2(float(x) + 0.5, float(y) + 0.5);
-            float w0 = ((g1.x - pt.x) * (g2.y - pt.y) - (g1.y - pt.y) * (g2.x - pt.x)) * invArea;
-            float w1 = ((g2.x - pt.x) * (g0.y - pt.y) - (g2.y - pt.y) * (g0.x - pt.x)) * invArea;
-            float w2 = 1.0 - w0 - w1;
-            if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
-                float z = w0 * d0.z + w1 * d1.z + w2 * d2.z;
-                bufferAtomicMin(p.opaqueDomDepth, sliceOff + uint(y) * f.domResolution + uint(x), floatToOrderedUint(z));
-            }
-        }
-    }
+[shader("fragment")]
+void strandOpaqueDepthFragmentMain()
+{
 }
 
 // ============================================================================
@@ -1699,15 +1659,27 @@ float sampleHairOnOpaqueMultiDomTransShared(
     return saturate(1.0 - shadowOcclusion);
 }
 
-// 9-tap 3x3 PCF shadow visibility from primary opaque head/bust light-space depth map onto hair strands
+float strandOpaqueDomZSpan(float halfZ)
+{
+    return max(halfZ * kStrandOpaqueDomZSpanScale, kStrandOpaqueDomZSpanMin);
+}
+
+int2 strandOpaqueDomTileOrigin(uint domRes, uint viewIdx)
+{
+    return int2(int((viewIdx & 1u) * domRes), int((viewIdx >> 1u) * domRes));
+}
+
+// 9-tap 3x3 PCF shadow visibility from primary hardware D32Sfloat opaque shadow atlas tile onto hair strands
 float sampleOpaqueDomShadowAtDirect(
-    StrandParameters p, uint domRes, uint viewIdx, float3 domCoord, float bias)
+    StrandParameters p, uint domRes, uint viewIdx, float halfZ, float3 domCoord, float bias)
 {
     if (p.hasOpaqueDom == 0u) { return 1.0; }
     if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
     int res = int(domRes);
     int2 center = int2(floor(domCoord.xy * float(res)));
-    uint sliceOff = viewIdx * (domRes * domRes);
+    int2 tileOrigin = strandOpaqueDomTileOrigin(domRes, viewIdx);
+    float zSpan = strandOpaqueDomZSpan(halfZ);
+    Texture2D<float4> opaqueTex = resolveUniform(p.opaqueDomDepth);
     float vis = 0.0;
     [unroll] for (int dy = -1; dy <= 1; ++dy) {
         [unroll] for (int dx = -1; dx <= 1; ++dx) {
@@ -1715,9 +1687,9 @@ float sampleOpaqueDomShadowAtDirect(
             float kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
             float tapVis = 1.0;
             if (cell.x >= 0 && cell.y >= 0 && cell.x < res && cell.y < res) {
-                uint bits = p.opaqueDomDepth.load(sliceOff + uint(cell.y * res + cell.x));
-                if (bits != 0xffffffffu) {
-                    float zOpaque = orderedUintToFloat(bits);
+                float rawDepth = opaqueTex.Load(int3(tileOrigin + cell, 0)).x;
+                if (rawDepth < 0.999999) {
+                    float zOpaque = (rawDepth * 2.0 - 1.0) * zSpan;
                     float dz = domCoord.z - zOpaque;
                     // Smooth penumbra transition past bias so scalp-adjacent roots stay clean on the lit side
                     tapVis = 1.0 - smoothstep(bias, bias + 0.028, dz);
@@ -1729,9 +1701,9 @@ float sampleOpaqueDomShadowAtDirect(
     return vis * (1.0 / 16.0);
 }
 
-// Fast 4-tap 2x2 bilinear PCF opaque head shadow for secondary DOM Atlas views (2.25x fewer global loads)
+// Fast 4-tap 2x2 bilinear PCF hardware D32Sfloat opaque head shadow for secondary DOM Atlas views
 float sampleOpaqueDomShadowBilinearDirect(
-    StrandParameters p, uint domRes, uint viewIdx, float3 domCoord, float bias)
+    StrandParameters p, uint domRes, uint viewIdx, float halfZ, float3 domCoord, float bias)
 {
     if (p.hasOpaqueDom == 0u) { return 1.0; }
     if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
@@ -1739,15 +1711,18 @@ float sampleOpaqueDomShadowBilinearDirect(
     float2 gf = domCoord.xy * float(res) - 0.5;
     int2 c0 = int2(floor(gf));
     float2 w = frac(gf);
-    uint sliceOff = viewIdx * (domRes * domRes);
+    int2 tileOrigin = strandOpaqueDomTileOrigin(domRes, viewIdx);
+    float zSpan = strandOpaqueDomZSpan(halfZ);
+    Texture2D<float4> opaqueTex = resolveUniform(p.opaqueDomDepth);
     float v[4];
     [unroll] for (uint i = 0u; i < 4u; ++i) {
         int2 cell = c0 + int2(int(i & 1u), int(i >> 1u));
         float tapVis = 1.0;
         if (cell.x >= 0 && cell.y >= 0 && cell.x < res && cell.y < res) {
-            uint bits = p.opaqueDomDepth.load(sliceOff + uint(cell.y * res + cell.x));
-            if (bits != 0xffffffffu) {
-                float dz = domCoord.z - orderedUintToFloat(bits);
+            float rawDepth = opaqueTex.Load(int3(tileOrigin + cell, 0)).x;
+            if (rawDepth < 0.999999) {
+                float zOpaque = (rawDepth * 2.0 - 1.0) * zSpan;
+                float dz = domCoord.z - zOpaque;
                 tapVis = 1.0 - smoothstep(bias, bias + 0.028, dz);
             }
         }
@@ -2256,7 +2231,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
         float opaqueHeadVis = 1.0;
         if (p.shadows != 0u && p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
-            opaqueHeadVis = sampleOpaqueDomShadowAtDirect(p, f.domResolution, 0u, domCoord, opaqueShadowBias);
+            opaqueHeadVis = sampleOpaqueDomShadowAtDirect(p, f.domResolution, 0u, dom0.fwdHalfZ.w, domCoord, opaqueShadowBias);
             keyTransmittance *= lerp(float3(1.0), lerp(headShadowTint, float3(1.0), opaqueHeadVis), opaqueHeadShadowStrength);
         }
 
@@ -2347,7 +2322,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             float3 slDomCoord = projectToDomView(context.positionWS, dv);
                             float slHeadVis = 1.0;
                             if (p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
-                                slHeadVis = sampleOpaqueDomShadowBilinearDirect(p, f.domResolution, v, slDomCoord, opaqueShadowBias);
+                                slHeadVis = sampleOpaqueDomShadowBilinearDirect(p, f.domResolution, v, dv.fwdHalfZ.w, slDomCoord, opaqueShadowBias);
                             }
                             float dzSlabV = max(dv.originSlab.w, 1e-4);
                             float slTau = opticalDepthHair;

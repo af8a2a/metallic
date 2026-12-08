@@ -20,7 +20,6 @@ namespace {
 constexpr uint32_t kMaxMaterials = 64u;
 constexpr uint32_t kDefaultSegmentCapacity = 4096u;
 constexpr uint32_t kMaxStrandSceneLights = 32u;
-constexpr uint32_t kMaxOpaqueShadowTriangles = 300000u;
 
 uint32_t resolveOpaqueDepthMode(const RenderGraphProperties& p, Format format)
 {
@@ -34,54 +33,119 @@ uint32_t resolveOpaqueDepthMode(const RenderGraphProperties& p, Format format)
     return format == Format::D32Sfloat ? 1u : 0u;
 }
 
-void collectOpaqueShadowTriangles(const scene::Scene& scene, float3 bMin, float3 bMax,
-                                  std::vector<std::array<float, 4>>& outVerts)
+struct OpaqueShadowPrimitiveRange
 {
-    outVerts.clear();
-    const auto& primitives = scene.renderPrimitives();
-    const float3 expand(0.65f);
-    const float3 qMin = bMin - expand;
-    const float3 qMax = bMax + expand;
+    uint32_t firstVertex = 0;
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+    bool useIndices = false;
+    bool valid = false;
+    float3 localMin{0.0f, 0.0f, 0.0f};
+    float3 localMax{0.0f, 0.0f, 0.0f};
+};
 
-    for (const scene::RenderNode& node : scene.renderNodes()) {
-        if (!node.visible || node.renderPrimitiveIndex < 0 ||
-            static_cast<size_t>(node.renderPrimitiveIndex) >= primitives.size()) {
-            continue;
-        }
-        const scene::RenderPrimitive& prim = primitives[node.renderPrimitiveIndex];
+void buildOpaqueShadowMeshData(const scene::Scene& scene,
+                               std::vector<std::array<float, 4>>& outVertices,
+                               std::vector<uint32_t>& outIndices,
+                               std::vector<OpaqueShadowPrimitiveRange>& outRanges)
+{
+    outVertices.clear();
+    outIndices.clear();
+    const auto& primitives = scene.renderPrimitives();
+    outRanges.assign(primitives.size(), {});
+    for (size_t primIdx = 0; primIdx < primitives.size(); ++primIdx) {
+        const scene::RenderPrimitive& prim = primitives[primIdx];
         if (prim.mode != 4 || prim.positions.empty()) {
             continue;
         }
-        const float4x4& m = node.worldMatrix;
-        const auto xform = [&](float3 p) -> float3 {
-            const float4 w = m * float4(p.x, p.y, p.z, 1.0f);
-            return {w.x, w.y, w.z};
-        };
-        const size_t triCount = !prim.indices.empty() ? prim.indices.size() / 3 : prim.positions.size() / 3;
-        for (size_t t = 0; t < triCount; ++t) {
-            if (outVerts.size() / 3 >= kMaxOpaqueShadowTriangles) {
-                return;
-            }
-            const uint32_t i0 = !prim.indices.empty() ? prim.indices[t * 3 + 0] : uint32_t(t * 3 + 0);
-            const uint32_t i1 = !prim.indices.empty() ? prim.indices[t * 3 + 1] : uint32_t(t * 3 + 1);
-            const uint32_t i2 = !prim.indices.empty() ? prim.indices[t * 3 + 2] : uint32_t(t * 3 + 2);
-            if (i0 >= prim.positions.size() || i1 >= prim.positions.size() || i2 >= prim.positions.size()) {
-                continue;
-            }
-            const float3 v0 = xform(prim.positions[i0]);
-            const float3 v1 = xform(prim.positions[i1]);
-            const float3 v2 = xform(prim.positions[i2]);
-            const float3 tMin{std::min({v0.x, v1.x, v2.x}), std::min({v0.y, v1.y, v2.y}), std::min({v0.z, v1.z, v2.z})};
-            const float3 tMax{std::max({v0.x, v1.x, v2.x}), std::max({v0.y, v1.y, v2.y}), std::max({v0.z, v1.z, v2.z})};
-            if (tMax.x < qMin.x || tMin.x > qMax.x || tMax.y < qMin.y || tMin.y > qMax.y ||
-                tMax.z < qMin.z || tMin.z > qMax.z) {
-                continue;
-            }
-            outVerts.push_back({v0.x, v0.y, v0.z, 0.0f});
-            outVerts.push_back({v1.x, v1.y, v1.z, 0.0f});
-            outVerts.push_back({v2.x, v2.y, v2.z, 0.0f});
+        const bool indexed = !prim.indices.empty();
+        const uint32_t count = indexed ? uint32_t((prim.indices.size() / 3u) * 3u)
+                                       : uint32_t((prim.positions.size() / 3u) * 3u);
+        if (count == 0u) {
+            continue;
         }
+        OpaqueShadowPrimitiveRange range{};
+        range.firstVertex = uint32_t(outVertices.size());
+        range.firstIndex = uint32_t(outIndices.size());
+        range.indexCount = count;
+        range.useIndices = indexed;
+        range.localMin = float3(std::numeric_limits<float>::max());
+        range.localMax = float3(std::numeric_limits<float>::lowest());
+        for (const float3& pos : prim.positions) {
+            range.localMin.x = std::min(range.localMin.x, pos.x);
+            range.localMin.y = std::min(range.localMin.y, pos.y);
+            range.localMin.z = std::min(range.localMin.z, pos.z);
+            range.localMax.x = std::max(range.localMax.x, pos.x);
+            range.localMax.y = std::max(range.localMax.y, pos.y);
+            range.localMax.z = std::max(range.localMax.z, pos.z);
+            outVertices.push_back({pos.x, pos.y, pos.z, 1.0f});
+        }
+        if (indexed) {
+            outIndices.reserve(outIndices.size() + count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t idx = prim.indices[i];
+                outIndices.push_back(idx < prim.positions.size() ? idx : 0u);
+            }
+        }
+        range.valid = true;
+        outRanges[primIdx] = range;
     }
+}
+
+void computeOpaqueDepthClipRows(const StrandDomView& dv, const float4x4& m,
+                                float (&row0)[4], float (&row1)[4], float (&row2)[4])
+{
+    const float4 col0 = m * float4(1.0f, 0.0f, 0.0f, 0.0f);
+    const float4 col1 = m * float4(0.0f, 1.0f, 0.0f, 0.0f);
+    const float4 col2 = m * float4(0.0f, 0.0f, 1.0f, 0.0f);
+    const float4 col3 = m * float4(0.0f, 0.0f, 0.0f, 1.0f);
+    const float3 c0{col0.x, col0.y, col0.z};
+    const float3 c1{col1.x, col1.y, col1.z};
+    const float3 c2{col2.x, col2.y, col2.z};
+    const float3 c3{col3.x, col3.y, col3.z};
+
+    const float3 origin{dv.originSlab[0], dv.originSlab[1], dv.originSlab[2]};
+    const float3 right{dv.rightHalfX[0], dv.rightHalfX[1], dv.rightHalfX[2]};
+    const float3 up{dv.upHalfY[0], dv.upHalfY[1], dv.upHalfY[2]};
+    const float3 fwd{dv.fwdHalfZ[0], dv.fwdHalfZ[1], dv.fwdHalfZ[2]};
+    const float invHalfX = 1.0f / std::max(dv.rightHalfX[3], 1e-6f);
+    const float invHalfY = 1.0f / std::max(dv.upHalfY[3], 1e-6f);
+    const float zSpan = std::max(dv.fwdHalfZ[3] * kStrandOpaqueDomZSpanScale, kStrandOpaqueDomZSpanMin);
+    const float invTwoZSpan = 0.5f / zSpan;
+    const float3 relOrigin = c3 - origin;
+
+    row0[0] = dot(right, c0) * invHalfX;
+    row0[1] = dot(right, c1) * invHalfX;
+    row0[2] = dot(right, c2) * invHalfX;
+    row0[3] = dot(right, relOrigin) * invHalfX;
+
+    row1[0] = dot(up, c0) * invHalfY;
+    row1[1] = dot(up, c1) * invHalfY;
+    row1[2] = dot(up, c2) * invHalfY;
+    row1[3] = dot(up, relOrigin) * invHalfY;
+
+    row2[0] = dot(fwd, c0) * invTwoZSpan;
+    row2[1] = dot(fwd, c1) * invTwoZSpan;
+    row2[2] = dot(fwd, c2) * invTwoZSpan;
+    row2[3] = (dot(fwd, relOrigin) + zSpan) * invTwoZSpan;
+}
+
+bool worldBoundsOverlap(const float4x4& m, float3 localMin, float3 localMax, float3 qMin, float3 qMax)
+{
+    const float3 lCenter = (localMin + localMax) * 0.5f;
+    const float3 lExt = (localMax - localMin) * 0.5f;
+    const float4 cW = m * float4(lCenter.x, lCenter.y, lCenter.z, 1.0f);
+    const float4 ax = m * float4(1.0f, 0.0f, 0.0f, 0.0f);
+    const float4 ay = m * float4(0.0f, 1.0f, 0.0f, 0.0f);
+    const float4 az = m * float4(0.0f, 0.0f, 1.0f, 0.0f);
+    const float3 wExt{
+        std::abs(ax.x) * lExt.x + std::abs(ay.x) * lExt.y + std::abs(az.x) * lExt.z,
+        std::abs(ax.y) * lExt.x + std::abs(ay.y) * lExt.y + std::abs(az.y) * lExt.z,
+        std::abs(ax.z) * lExt.x + std::abs(ay.z) * lExt.y + std::abs(az.z) * lExt.z,
+    };
+    return (cW.x + wExt.x >= qMin.x && cW.x - wExt.x <= qMax.x) &&
+           (cW.y + wExt.y >= qMin.y && cW.y - wExt.y <= qMax.y) &&
+           (cW.z + wExt.z >= qMin.z && cW.z - wExt.z <= qMax.z);
 }
 
 float strandNumber(const RenderGraphProperties& p, const char* key, float fallback, float lo, float hi)
@@ -434,11 +498,11 @@ Result<> computeToIndirectBarrier(CommandBuffer& commands)
                   AccessBits::IndirectRead | AccessBits::ShaderRead | AccessBits::ShaderWrite}};
     return commands.synchronize({.memory = {&memory, 1}});
 }
-Result<> transferToComputeBarrier(CommandBuffer& commands)
+Result<> transferToShadersBarrier(CommandBuffer& commands)
 {
     const MemoryBarrierDesc memory{
         .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
-        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}};
+        .after = {PipelineStageBits::VertexShader | PipelineStageBits::ComputeShader, AccessBits::ShaderRead}};
     return commands.synchronize({.memory = {&memory, 1}});
 }
 Result<> stageAndCopy(Device& device, CommandBuffer& commands, Buffer* dst, uint64_t dstOffset, const void* data,
@@ -475,10 +539,14 @@ Result<> stageAndCopy(Device& device, CommandBuffer& commands, Buffer* dst, uint
     return {};
 }
 
-class StrandPass final : public ComputePass
+class StrandPass final : public RenderGraphPass
 {
 public:
     explicit StrandPass(bool lighting) : lighting_(lighting) {}
+    RenderGraphPassKind kind() const override
+    {
+        return lighting_ ? RenderGraphPassKind::Compute : RenderGraphPassKind::Unsafe;
+    }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
         if (!lighting_) {
@@ -544,10 +612,12 @@ public:
                 .buffer(domPixels * 16ull, 16u)
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
-            r.addBufferOutput("opaqueDomDepth")
-                .buffer(domPixels * sizeof(uint32_t), sizeof(uint32_t))
-                .storageWrite()
-                .transient(RenderGraphInitialization::FullOverwrite);
+            auto& opaqueDom = r.addTextureOutput("opaqueDomDepth", "Multi-view 2x2 hardware depth-only opaque shadow atlas")
+                                  .texture2D(kStrandDomResolution * 2u, kStrandDomResolution * 2u)
+                                  .depthStencilWrite()
+                                  .transient(RenderGraphInitialization::FullOverwrite);
+            opaqueDom.format = Format::D32Sfloat;
+            opaqueDom.matchOutputExtent = false;
             r.addBufferOutput("opaqueHiZ")
                 .buffer(strandHiZTotalElements(context.width, context.height) * sizeof(float), sizeof(float))
                 .storageWrite()
@@ -574,7 +644,7 @@ public:
             }
             r.addBufferInput("domDepth").storageRead().setOptional();
             r.addBufferInput("domOpacity").storageRead().setOptional();
-            r.addBufferInput("opaqueDomDepth").storageRead().setOptional();
+            r.addTextureInput("opaqueDomDepth").sampledRead().setOptional().matchOutputExtent = false;
             r.addTextureInput("counts").storageRead().format = Format::RGBA32Uint;
             r.addTextureInput("opaqueColor", "Scene-linear opaque background").sampledRead().setOptional();
             r.addTextureInput("opaqueDepth", "Optional opaque depth for Hair->Opaque contact shadow")
@@ -798,7 +868,42 @@ public:
             return compileKernel("strandLightingMain", "StrandLighting", program_);
         }
         if (auto r = compileKernel("strandClearMain", "StrandClear", clearProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandOpaqueShadowMain", "StrandOpaqueShadow", opaqueShadowProgram_); !r) { return r; }
+        {
+            const auto compileStage = [&](const char* entry, std::unique_ptr<ShaderModule>& outMod) -> Result<> {
+                auto compiled = ShaderRegistry::instance().getShader(
+                    {.moduleName = "Features/Strands/NativeStrands",
+                     .entryPointName = entry,
+                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    log);
+                if (!compiled) {
+                    return makeError(compiled.error());
+                }
+                auto mod = ShaderRegistry::instance().getShaderModule(*device_, {.spirv = compiled->spirv, .debugName = entry});
+                if (!mod) {
+                    return makeError(mod.error());
+                }
+                outMod = std::move(*mod);
+                return {};
+            };
+            if (auto r = compileStage("strandOpaqueDepthVertexMain", opaqueDepthVS_); !r) { return r; }
+            if (auto r = compileStage("strandOpaqueDepthFragmentMain", opaqueDepthFS_); !r) { return r; }
+            auto pipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
+                .vertexShader = {opaqueDepthVS_.get()},
+                .fragmentShader = {opaqueDepthFS_.get()},
+                .colorAttachmentCount = 0u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .topology = PrimitiveTopology::TriangleList,
+                .rasterization = {.cullMode = CullMode::None},
+                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::LessEqual},
+                .usesBindlessHeap = true,
+            });
+            if (!pipe) {
+                log += resultMessage("createGraphicsPipeline(StrandOpaqueDepth)", makeError(pipe.error()));
+                log += '\n';
+                return makeError(pipe.error());
+            }
+            opaqueDepthPipeline_ = std::move(*pipe);
+        }
         if (auto r = compileKernel("strandBuildHiZ0Main", "StrandBuildHiZ0", buildHiZ0Program_); !r) { return r; }
         if (auto r = compileKernel("strandBuildHiZ1Main", "StrandBuildHiZ1", buildHiZ1Program_); !r) { return r; }
         if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
@@ -856,7 +961,7 @@ public:
             auto tileSegments = context.outputBuffer("tileSegments");
             auto domDepth = context.outputBuffer("domDepth");
             auto domOpacity = context.outputBuffer("domOpacity");
-            auto opaqueDomDepth = context.outputBuffer("opaqueDomDepth");
+            auto opaqueDomDepth = context.outputTexture("opaqueDomDepth");
             if (!projectedSegments.valid() || !tileMeta.valid() || !tileSegments.valid() || !domDepth.valid() ||
                 !domOpacity.valid() || !opaqueDomDepth.valid()) {
                 return makeError(Error::InvalidArgument);
@@ -1006,55 +1111,63 @@ public:
             p.tileSegments = writer.bufferSpan<uint32_t>(tileSegments.buffer());
             p.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
             p.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
-            p.opaqueDomDepth = writer.bufferSpan<uint32_t>(opaqueDomDepth.buffer());
-            p.hasOpaqueDom = 1u;
 
-            if (context.properties().value("castOpaqueShadows", false) && context.world() != nullptr &&
-                context.world()->scene() != nullptr) {
+            const bool castOpaqueShadows =
+                context.properties().value("castOpaqueShadows", false) && context.world() != nullptr &&
+                context.world()->scene() != nullptr;
+            if (castOpaqueShadows) {
                 const scene::Scene& scene = *context.world()->scene();
                 const uint64_t sceneId = scene.resourceIdentity();
-                const uint64_t xformRev = scene.geometryTransformRevision();
-                const uint64_t visRev = scene.visibilityRevision();
-                if (!opaqueTrisBuffer_ || opaqueTrisSceneId_ != sceneId || opaqueTrisXformRev_ != xformRev ||
-                    opaqueTrisVisRev_ != visRev) {
-                    std::vector<std::array<float, 4>> verts;
-                    collectOpaqueShadowTriangles(scene, bMin, bMax, verts);
-                    opaqueTriCount_ = uint32_t(verts.size() / 3);
-                    if (opaqueTriCount_ > 0u) {
-                        const uint64_t bytes = verts.size() * sizeof(std::array<float, 4>);
-                        auto created = device_->createBuffer(BufferDesc{
-                            .size = bytes,
+                if (!opaqueMeshVertices_ || opaqueMeshSceneId_ != sceneId) {
+                    std::vector<std::array<float, 4>> vertices;
+                    std::vector<uint32_t> indices;
+                    buildOpaqueShadowMeshData(scene, vertices, indices, opaqueMeshRanges_);
+                    opaqueMeshVertices_.reset();
+                    opaqueMeshIndices_.reset();
+                    if (!vertices.empty()) {
+                        const uint64_t vBytes = vertices.size() * sizeof(std::array<float, 4>);
+                        auto vBuf = device_->createBuffer(BufferDesc{
+                            .size = vBytes,
                             .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
                             .memoryLocation = MemoryLocation::Device,
                         });
-                        if (!created || !*created) {
-                            return makeError(created ? Error::Failure : created.error());
+                        if (!vBuf || !*vBuf) {
+                            return makeError(vBuf ? Error::Failure : vBuf.error());
                         }
-                        if (auto r = stageAndCopy(*device_, commands, created->get(), 0, verts.data(),
-                                                  static_cast<size_t>(bytes), wroteTransfer);
+                        if (auto r = stageAndCopy(*device_, commands, vBuf->get(), 0, vertices.data(),
+                                                  static_cast<size_t>(vBytes), wroteTransfer);
                             !r) {
                             return r;
                         }
-                        opaqueTrisBuffer_ = std::move(*created);
+                        opaqueMeshVertices_ = std::move(*vBuf);
                     }
-                    else {
-                        opaqueTrisBuffer_.reset();
+                    if (!indices.empty()) {
+                        const uint64_t iBytes = indices.size() * sizeof(uint32_t);
+                        auto iBuf = device_->createBuffer(BufferDesc{
+                            .size = iBytes,
+                            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                            .memoryLocation = MemoryLocation::Device,
+                        });
+                        if (!iBuf || !*iBuf) {
+                            return makeError(iBuf ? Error::Failure : iBuf.error());
+                        }
+                        if (auto r = stageAndCopy(*device_, commands, iBuf->get(), 0, indices.data(),
+                                                  static_cast<size_t>(iBytes), wroteTransfer);
+                            !r) {
+                            return r;
+                        }
+                        opaqueMeshIndices_ = std::move(*iBuf);
                     }
-                    opaqueTrisSceneId_ = sceneId;
-                    opaqueTrisXformRev_ = xformRev;
-                    opaqueTrisVisRev_ = visRev;
+                    opaqueMeshSceneId_ = sceneId;
                 }
-                if (opaqueTrisBuffer_ && opaqueTriCount_ > 0u) {
-                    if (auto* frameCtx = RenderFrameContext::from(commands)) {
-                        frameCtx->retain(opaqueTrisBuffer_);
-                    }
-                    p.opaqueTris = writer.bufferSpan<float[4]>(opaqueTrisBuffer_.get());
-                    p.opaqueTriCount = opaqueTriCount_;
+                if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                    if (opaqueMeshVertices_) { frameCtx->retain(opaqueMeshVertices_); }
+                    if (opaqueMeshIndices_) { frameCtx->retain(opaqueMeshIndices_); }
                 }
             }
 
             if (wroteTransfer) {
-                if (auto r = transferToComputeBarrier(commands); !r) {
+                if (auto r = transferToShadersBarrier(commands); !r) {
                     return r;
                 }
             }
@@ -1102,10 +1215,93 @@ public:
             else {
                 if (auto r = computeBarrier(commands); !r) { return r; }
             }
-            if (p.opaqueTriCount > 0u) {
+            {
                 auto scope = context.profileScope(commands, "StrandOpaqueShadow");
-                const uint32_t triGroups = (p.opaqueTriCount + 63u) / 64u;
-                if (auto r = opaqueShadowProgram_.dispatch(commands, *encoded, triGroups, f.domViewCount); !r) { return r; }
+                struct OpaqueDepthDraw {
+                    Rect rect{};
+                    uint32_t vertexCount = 0;
+                    EncodedParameters params;
+                };
+                std::vector<OpaqueDepthDraw> opaqueDraws;
+                if (castOpaqueShadows && opaqueMeshVertices_ && opaqueDepthPipeline_) {
+                    const scene::Scene& scene = *context.world()->scene();
+                    const float3 qMin = bMin - float3(1.5f);
+                    const float3 qMax = bMax + float3(1.5f);
+                    for (uint32_t v = 0u; v < f.domViewCount; ++v) {
+                        const uint32_t tileX = (v & 1u) * kStrandDomResolution;
+                        const uint32_t tileY = (v >> 1u) * kStrandDomResolution;
+                        const Rect tileRect{int32_t(tileX), int32_t(tileY), kStrandDomResolution, kStrandDomResolution};
+                        for (const scene::RenderNode& node : scene.renderNodes()) {
+                            if (!node.visible || node.renderPrimitiveIndex < 0 ||
+                                static_cast<size_t>(node.renderPrimitiveIndex) >= opaqueMeshRanges_.size()) {
+                                continue;
+                            }
+                            const OpaqueShadowPrimitiveRange& range = opaqueMeshRanges_[node.renderPrimitiveIndex];
+                            if (!range.valid ||
+                                !worldBoundsOverlap(node.worldMatrix, range.localMin, range.localMax, qMin, qMax)) {
+                                continue;
+                            }
+                            ParameterWriter drawWriter(*device_, **registry, RenderFrameContext::from(commands));
+                            StrandOpaqueDepthParams dp{};
+                            dp.vertices = drawWriter.bufferSpan<float[4]>(opaqueMeshVertices_.get());
+                            dp.firstVertex = range.firstVertex;
+                            dp.indices = opaqueMeshIndices_
+                                ? drawWriter.bufferSpan<uint32_t>(opaqueMeshIndices_.get())
+                                : GPUBufferSpan{};
+                            dp.firstIndex = range.firstIndex;
+                            dp.indexCount = range.indexCount;
+                            dp.useIndices = range.useIndices ? 1u : 0u;
+                            computeOpaqueDepthClipRows(f.domViews[v], node.worldMatrix, dp.clipRow0, dp.clipRow1, dp.clipRow2);
+                            auto dpEncoded = drawWriter.encode(dp, kStrandOpaqueDepthABI);
+                            if (!dpEncoded) {
+                                return makeError(dpEncoded.error());
+                            }
+                            opaqueDraws.push_back({tileRect, range.indexCount, std::move(*dpEncoded)});
+                        }
+                    }
+                }
+                const uint32_t atlasDim = kStrandDomResolution * 2u;
+                const RenderingAttachmentDesc depthAttachment{
+                    .view = opaqueDomDepth.view(),
+                    .layout = TextureLayout::DepthStencilAttachment,
+                    .loadOp = LoadOp::Clear,
+                    .storeOp = StoreOp::Store,
+                    .clearDepth = 1.0f,
+                };
+                if (auto r = commands.beginRendering(RenderingDesc{
+                        .renderArea = {0, 0, atlasDim, atlasDim},
+                        .depthStencilAttachment = &depthAttachment,
+                    });
+                    !r) {
+                    return r;
+                }
+                Result<> drawResult;
+                if (!opaqueDraws.empty() && opaqueDepthPipeline_) {
+                    const auto execution = opaqueDepthPipeline_->execution();
+                    for (const OpaqueDepthDraw& draw : opaqueDraws) {
+                        if (drawResult = commands.setViewport({float(draw.rect.x), float(draw.rect.y),
+                                                               float(draw.rect.width), float(draw.rect.height),
+                                                               0.0f, 1.0f});
+                            !drawResult) {
+                            break;
+                        }
+                        commands.setScissor(draw.rect);
+                        if (drawResult = draw.params.bindResources(commands); !drawResult) {
+                            break;
+                        }
+                        const auto root = draw.params.root();
+                        if (drawResult = commands.bindExecution(execution, &root, sizeof(root)); !drawResult) {
+                            break;
+                        }
+                        if (drawResult = commands.draw(draw.vertexCount); !drawResult) {
+                            break;
+                        }
+                    }
+                }
+                commands.endRendering();
+                if (!drawResult) {
+                    return drawResult;
+                }
             }
             {
                 auto scope = context.profileScope(commands, "StrandBinCount");
@@ -1173,9 +1369,9 @@ public:
             p.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
             p.hasDomInputs = 1u;
         }
-        auto opaqueDomDepth = context.inputBuffer("opaqueDomDepth");
+        auto opaqueDomDepth = context.inputTexture("opaqueDomDepth");
         if (opaqueDomDepth.valid()) {
-            p.opaqueDomDepth = writer.bufferSpan<uint32_t>(opaqueDomDepth.buffer());
+            p.opaqueDomDepth = writer.sampledImageHandle(opaqueDomDepth.view());
             p.hasOpaqueDom = 1u;
         }
         auto opaque = context.inputTexture("opaqueColor");
@@ -1257,7 +1453,7 @@ public:
                         return r;
                     }
                     if (wroteLightsTransfer) {
-                        if (auto r = transferToComputeBarrier(commands); !r) {
+                        if (auto r = transferToShadersBarrier(commands); !r) {
                             return r;
                         }
                     }
@@ -1343,7 +1539,9 @@ private:
     std::shared_ptr<History> history_ = std::make_shared<History>();
     Device* device_ = nullptr;
     ComputeKernel clearProgram_;
-    ComputeKernel opaqueShadowProgram_;
+    std::unique_ptr<ShaderModule> opaqueDepthVS_;
+    std::unique_ptr<ShaderModule> opaqueDepthFS_;
+    std::unique_ptr<GraphicsPipeline> opaqueDepthPipeline_;
     ComputeKernel buildHiZ0Program_;
     ComputeKernel buildHiZ1Program_;
     ComputeKernel binCountProgram_;
@@ -1369,11 +1567,10 @@ private:
     Buffer* uploadedMaterialsBuffer_ = nullptr;
     std::shared_ptr<Buffer> sceneLightsBuffer_;
     std::vector<StrandSceneLight> uploadedSceneLights_;
-    std::shared_ptr<Buffer> opaqueTrisBuffer_;
-    uint32_t opaqueTriCount_ = 0;
-    uint64_t opaqueTrisSceneId_ = 0;
-    uint64_t opaqueTrisXformRev_ = 0;
-    uint64_t opaqueTrisVisRev_ = 0;
+    std::shared_ptr<Buffer> opaqueMeshVertices_;
+    std::shared_ptr<Buffer> opaqueMeshIndices_;
+    std::vector<OpaqueShadowPrimitiveRange> opaqueMeshRanges_;
+    uint64_t opaqueMeshSceneId_ = 0;
     std::shared_ptr<const MaterialGeneration> generation_;
 };
 } // namespace
