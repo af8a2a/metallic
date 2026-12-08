@@ -6,7 +6,7 @@
 #include <vector>
 
 namespace metallic::scene {
-inline constexpr uint32_t kMaxStrandSegments = 262144u;
+inline constexpr uint32_t kMaxStrandSegments = 2097152u;
 inline constexpr uint32_t kStrandBinaryMagic = 0x4D52474Du; // "MGRM"
 inline constexpr uint32_t kStrandBinaryVersion = 1u;
 inline constexpr uint32_t kStrandBinaryVersionV2 = 2u;

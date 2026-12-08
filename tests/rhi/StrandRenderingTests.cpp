@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
@@ -3283,5 +3284,308 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomXpbd15kBenchmarkTest);
+
+class GroomMeshShaderPpllParityTest final : public RHITest
+{
+public:
+    GroomMeshShaderPpllParityTest()
+    {
+        name = "groom_mesh_shader_ppll_parity";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+
+            std::string log;
+            RenderSampleLoadResult computeSample, meshSample;
+            require(loadBuiltInRenderSample("native-strands", computeSample, log), log);
+            require(loadBuiltInRenderSample("native-strands", meshSample, log), log);
+
+            computeSample.graph.findNode("Strands")->properties["capacity"] = 8;
+            computeSample.graph.findNode("Strands")->properties["rasterMode"] = "compute";
+            computeSample.graph.findNode("Strands")->properties["amplitude"] = 0.0;
+            computeSample.graph.findNode("Fiber")->properties["shadows"] = true;
+            computeSample.graph.markDirty();
+
+            meshSample.graph.findNode("Strands")->properties["capacity"] = 8;
+            meshSample.graph.findNode("Strands")->properties["rasterMode"] = "meshShader";
+            meshSample.graph.findNode("Strands")->properties["ppllNodeBudget"] = 1048576;
+            meshSample.graph.findNode("Strands")->properties["amplitude"] = 0.0;
+            meshSample.graph.findNode("Fiber")->properties["shadows"] = true;
+            meshSample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize Mesh Shader PPLL parity preview");
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+
+            auto captureFloats = [&](RenderGraph& graph, const char* output) {
+                require(bool(preview.render(graph, kWidth, kHeight, output)), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u,
+                        std::string("Unexpected float readback size for ") + output);
+                std::vector<float> out(size_t(kWidth) * kHeight * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (float v : out) {
+                    require(std::isfinite(v), std::string("Nonfinite value in ") + output);
+                }
+                return out;
+            };
+
+            const auto computeColor = captureFloats(computeSample.graph, "Fiber.color");
+            const auto meshColor = captureFloats(meshSample.graph, "Fiber.color");
+
+            uint32_t computeCovered = 0u, meshCovered = 0u;
+            double absDiffSum = 0.0;
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                const size_t o = px * 4u;
+                if (computeColor[o + 3u] > 0.05f) { ++computeCovered; }
+                if (meshColor[o + 3u] > 0.05f) { ++meshCovered; }
+                for (int c = 0; c < 4; ++c) {
+                    absDiffSum += std::abs(double(meshColor[o + c]) - double(computeColor[o + c]));
+                }
+            }
+            const double mae = absDiffSum / double(size_t(kWidth) * kHeight * 4u);
+            require(computeCovered > 1000u && meshCovered > 1000u,
+                    "Expected substantial strand coverage (compute=" + std::to_string(computeCovered) +
+                        ", mesh=" + std::to_string(meshCovered) + ")");
+            const double coverRatio = double(meshCovered) / double(computeCovered);
+            require(coverRatio >= 0.98 && coverRatio <= 1.02,
+                    "Mesh Shader PPLL coverage diverged from Compute reference (ratio=" +
+                        std::to_string(coverRatio) + ", compute=" + std::to_string(computeCovered) +
+                        ", mesh=" + std::to_string(meshCovered) + ")");
+            require(mae < 0.005,
+                    "Mesh Shader PPLL color diverged from Compute reference (MAE=" + std::to_string(mae) + ")");
+
+            return RHITestResult::pass(
+                "Hardware Task+Mesh+PPLL matches Compute reference (coverRatio=" + std::to_string(coverRatio) +
+                ", MAE=" + std::to_string(mae) + ")");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomMeshShaderPpllParityTest);
+
+class GroomMeshShader1MBenchmarkTest final : public RHITest
+{
+public:
+    GroomMeshShader1MBenchmarkTest()
+    {
+        name = "groom_mesh_shader_1m_benchmark";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+            auto makeTranslation = [](float x, float y, float z) {
+                float4x4 m = float4x4::Identity();
+                m.SetupByTranslation(float3(x, y, z));
+                return m;
+            };
+
+            std::string log;
+            RenderSampleLoadResult compute15k, mesh15k, mesh1M;
+            require(loadBuiltInRenderSample("groom-realtime-strands", compute15k, log), log);
+            require(loadBuiltInRenderSample("groom-realtime-strands", mesh15k, log), log);
+            require(loadBuiltInRenderSample("groom-realtime-strands", mesh1M, log), log);
+
+            scene::SceneDocument document;
+            require(document.load(compute15k.desc.scenePath), "Failed to load GroomLookDev scene");
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, false, false)), "Initialize Mesh Shader 1M benchmark preview");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1920u;
+            constexpr uint32_t kHeight = 1080u;
+            constexpr uint32_t kWarmup = 10u;
+            constexpr uint32_t kSamples = 20u;
+
+            struct BenchResult {
+                double strandsMs = 0.0;
+                double fiberMs = 0.0;
+                double totalMs = 0.0;
+                nlohmann::json sections = nlohmann::json::object();
+                std::vector<uint32_t> pixels;
+            };
+            auto runBench = [&](RenderGraph& graph) {
+                std::vector<double> strandsV, fiberV, totalV;
+                std::map<std::string, std::vector<double>> secMap;
+                for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", i == kWarmup + kSamples - 1u)),
+                            preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && i >= kWarmup) {
+                        const auto& st = completed.back();
+                        totalV.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "Strands") {
+                                strandsV.push_back(n.gpuMilliseconds);
+                                for (const auto& s : n.sections) {
+                                    secMap[s.name].push_back(s.gpuMilliseconds);
+                                }
+                            }
+                            else if (n.name == "Fiber") {
+                                fiberV.push_back(n.gpuMilliseconds);
+                            }
+                        }
+                    }
+                }
+                BenchResult out;
+                out.strandsMs = medianOf(strandsV);
+                out.fiberMs = medianOf(fiberV);
+                out.totalMs = medianOf(totalV);
+                for (const auto& [k, v] : secMap) {
+                    out.sections[k] = medianOf(v);
+                }
+                out.pixels = preview.pixels();
+                return out;
+            };
+
+            // Part A: 15K ChestnutLob (249,117 segments) Compute vs MeshShader+PPLL at 1080p.
+            compute15k.graph.findNode("Strands")->properties["rasterMode"] = "compute";
+            compute15k.graph.markDirty();
+            const BenchResult resCompute15k = runBench(compute15k.graph);
+
+            mesh15k.graph.findNode("Strands")->properties["rasterMode"] = "meshShader";
+            mesh15k.graph.findNode("Strands")->properties["ppllNodeBudget"] = int(kStrandDefaultPpllNodes);
+            mesh15k.graph.markDirty();
+            const BenchResult resMesh15k = runBench(mesh15k.graph);
+
+            // Compute pixel MAE between Compute and MeshShader+PPLL on full 1080p 15K LookDev portrait.
+            double portraitDiff = 0.0;
+            {
+                const auto* a = reinterpret_cast<const uint8_t*>(resCompute15k.pixels.data());
+                const auto* b = reinterpret_cast<const uint8_t*>(resMesh15k.pixels.data());
+                for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                    for (int c = 0; c < 3; ++c) {
+                        portraitDiff += std::abs(double(b[px * 4u + c]) - double(a[px * 4u + c])) / 255.0;
+                    }
+                }
+                portraitDiff /= double(size_t(kWidth) * kHeight * 3u);
+            }
+
+            // Part B: 1.25 Million segments (5x ChestnutLob = 77,210 strands / 1,245,585 segments) via GroomSubsystem!
+            const auto chestnutPath = std::filesystem::path(PROJECT_SOURCE_DIR) /
+                mesh1M.graph.findNode("Strands")->properties.value("path", std::string());
+            const std::array<std::array<float, 3>, 5> offsets{{
+                {0.0f, 0.0f, 0.0f},
+                {-0.42f, 0.0f, -0.18f},
+                {0.42f, 0.0f, -0.18f},
+                {-0.82f, 0.0f, -0.36f},
+                {0.82f, 0.0f, -0.36f},
+            }};
+            for (uint32_t i = 0; i < 5u; ++i) {
+                scene::GroomInstance inst;
+                inst.id = i + 1u;
+                inst.name = "ChestnutCrowd_" + std::to_string(i);
+                inst.assetPath = chestnutPath;
+                inst.localTransform = makeTranslation(offsets[i][0], offsets[i][1], offsets[i][2]);
+                inst.visible = true;
+                require(document.setGroomInstance(inst), "Failed adding 1.25M crowd GroomInstance");
+            }
+
+            auto& m1Props = mesh1M.graph.findNode("Strands")->properties;
+            m1Props["useSceneGrooms"] = true;
+            m1Props["rasterMode"] = "meshShader";
+            m1Props["maxSegments"] = 1310720;
+            m1Props["ppllNodeBudget"] = int(kStrandMaxPpllNodes);
+            m1Props["camera"] = {
+                {"eye", {0.0f, 0.22f, 2.85f}},
+                {"center", {0.0f, 0.16f, -0.10f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 40.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 100.0f},
+            };
+            mesh1M.graph.markDirty();
+
+            const BenchResult resMesh1M = runBench(mesh1M.graph);
+            const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+            require(groomSub != nullptr && groomSub->snapshot().segmentCount > 1000000u,
+                    "Expected > 1,000,000 active segments in 1.25M benchmark");
+            require(saveRgba8Png(context.outputDirectory / "GroomMeshShader_15k_Compute.png",
+                                 reinterpret_cast<const uint8_t*>(resCompute15k.pixels.data()), kWidth, kHeight, log),
+                    log);
+            require(saveRgba8Png(context.outputDirectory / "GroomMeshShader_15k_MeshPpll.png",
+                                 reinterpret_cast<const uint8_t*>(resMesh15k.pixels.data()), kWidth, kHeight, log),
+                    log);
+            require(saveRgba8Png(context.outputDirectory / "GroomMeshShader_1_25M_Crowd.png",
+                                 reinterpret_cast<const uint8_t*>(resMesh1M.pixels.data()), kWidth, kHeight, log),
+                    log);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"portrait15kMaeComputeVsMesh", portraitDiff},
+                {"compute15k",
+                 {{"segments", 249117},
+                  {"strandsMs", resCompute15k.strandsMs},
+                  {"fiberMs", resCompute15k.fiberMs},
+                  {"totalMs", resCompute15k.totalMs},
+                  {"sections", resCompute15k.sections}}},
+                {"meshPpll15k",
+                 {{"segments", 249117},
+                  {"strandsMs", resMesh15k.strandsMs},
+                  {"fiberMs", resMesh15k.fiberMs},
+                  {"totalMs", resMesh15k.totalMs},
+                  {"sections", resMesh15k.sections}}},
+                {"meshPpll1_25M",
+                 {{"instances", 5},
+                  {"segments", groomSub->snapshot().segmentCount},
+                  {"strandsMs", resMesh1M.strandsMs},
+                  {"fiberMs", resMesh1M.fiberMs},
+                  {"totalMs", resMesh1M.totalMs},
+                  {"sections", resMesh1M.sections}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomMeshShader1MBenchmark.json") << report.dump(2);
+
+            require(portraitDiff < 0.01,
+                    "1080p 15K LookDev MeshShader+PPLL diverged from Compute (MAE=" + std::to_string(portraitDiff) + ")");
+            require(resMesh1M.totalMs < 40.0,
+                    "1.25M-segment 1080p MeshShader+PPLL frame too slow: " + std::to_string(resMesh1M.totalMs) + " ms");
+
+            return RHITestResult::pass(
+                "15K Compute=" + std::to_string(resCompute15k.totalMs) + " ms vs Mesh=" +
+                std::to_string(resMesh15k.totalMs) + " ms (MAE=" + std::to_string(portraitDiff) +
+                "); 1.25M Mesh=" + std::to_string(resMesh1M.totalMs) + " ms");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomMeshShader1MBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

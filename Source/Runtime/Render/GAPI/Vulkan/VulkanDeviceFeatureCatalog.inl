@@ -276,6 +276,10 @@ MT_VK_FEATURE(shaderInt16, true, false,
     probe.features.features.shaderInt16 == VK_TRUE, 0,
     features.features.shaderInt16 = selection.shaderInt16;, )
 
+MT_VK_FEATURE(fragmentStoresAndAtomics, true, false,
+    probe.features.features.fragmentStoresAndAtomics == VK_TRUE, 0,
+    features.features.fragmentStoresAndAtomics = selection.fragmentStoresAndAtomics;, )
+
 // Core and multi-bit feature structures share one node between probe and enable.
 MT_VK_NODE(VkPhysicalDeviceVulkan11Features, vulkan11Features,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, true, true)

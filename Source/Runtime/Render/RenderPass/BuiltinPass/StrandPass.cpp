@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
@@ -505,8 +506,42 @@ Result<> transferToShadersBarrier(CommandBuffer& commands)
 {
     const MemoryBarrierDesc memory{
         .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
-        .after = {PipelineStageBits::VertexShader | PipelineStageBits::ComputeShader, AccessBits::ShaderRead}};
+        .after = {PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader |
+                      PipelineStageBits::ComputeShader,
+                  AccessBits::ShaderRead}};
     return commands.synchronize({.memory = {&memory, 1}});
+}
+Result<> computeToMeshGraphicsBarrier(CommandBuffer& commands)
+{
+    const MemoryBarrierDesc memory{
+        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader |
+                      PipelineStageBits::ComputeShader,
+                  AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+    return commands.synchronize({.memory = {&memory, 1}});
+}
+Result<> fragmentToComputeBarrier(CommandBuffer& commands)
+{
+    const MemoryBarrierDesc memory{
+        .before = {PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+    return commands.synchronize({.memory = {&memory, 1}});
+}
+bool shouldUseMeshShaderRaster(const RenderGraphProperties& p, uint32_t segCap)
+{
+    const std::string mode = p.value("rasterMode", std::string("compute"));
+    if (mode == "meshShader") {
+        return true;
+    }
+    if (mode == "auto") {
+        return segCap > 262144u;
+    }
+    return false;
+}
+uint32_t resolvePpllNodeBudget(const RenderGraphProperties& p)
+{
+    return uint32_t(std::clamp(
+        p.value("ppllNodeBudget", int(kStrandDefaultPpllNodes)), 65536, int(kStrandMaxPpllNodes)));
 }
 Result<> stageAndCopy(Device& device, CommandBuffer& commands, Buffer* dst, uint64_t dstOffset, const void* data,
                       size_t size, bool& wroteTransfer)
@@ -588,12 +623,13 @@ public:
             else {
                 segCap = peekStrandSegmentCapacity(properties());
             }
+            const bool meshMode = shouldUseMeshShaderRaster(properties(), segCap);
             const uint32_t tileX = tileGridDim(context.width);
             const uint32_t tileY = tileGridDim(context.height);
             const uint64_t tileTotal = uint64_t(tileX) * tileY;
             const uint64_t prefixBlocks = (tileTotal + 255ull) / 256ull;
             const uint64_t tileMetaWords = tileTotal * 3ull + 1ull + prefixBlocks;
-            const uint32_t tileEntries = tileEntryBudget(context.width, context.height, segCap);
+            const uint32_t tileEntries = meshMode ? 64u : tileEntryBudget(context.width, context.height, segCap);
             const uint64_t domPixels = uint64_t(kStrandDomResolution) * kStrandDomResolution * kStrandMaxDomViews;
 
             r.addBufferOutput("segments")
@@ -607,7 +643,7 @@ public:
             auto& frame = r.addBufferOutput("frame").buffer(sizeof(StrandFrame), sizeof(StrandFrame)).shaderRead();
             frame.memoryLocation = MemoryLocation::HostUpload;
             r.addBufferOutput("projectedSegments")
-                .buffer(uint64_t(segCap) * sizeof(StrandProjectedSegment), sizeof(StrandProjectedSegment))
+                .buffer((meshMode ? 1ull : uint64_t(segCap)) * sizeof(StrandProjectedSegment), sizeof(StrandProjectedSegment))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("records")
@@ -617,13 +653,29 @@ public:
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("tileMeta")
-                .buffer(tileMetaWords * sizeof(uint32_t), sizeof(uint32_t))
+                .buffer((meshMode ? 16ull : tileMetaWords) * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("tileSegments")
                 .buffer(uint64_t(tileEntries) * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
+            if (meshMode) {
+                const uint64_t headWords = uint64_t(context.width) * context.height + 2ull;
+                const uint32_t ppllBudget = resolvePpllNodeBudget(properties());
+                r.addBufferOutput("ppllHeads", "Per-pixel linked-list heads + atomic allocator/overflow counters")
+                    .buffer(headWords * sizeof(uint32_t), sizeof(uint32_t))
+                    .storageWrite()
+                    .transient(RenderGraphInitialization::FullOverwrite);
+                r.addBufferOutput("ppllNodes", "Per-pixel linked-list hair visibility fragments (20 B/node)")
+                    .buffer(uint64_t(ppllBudget) * sizeof(StrandPpllNode), 4u)
+                    .storageWrite()
+                    .transient(RenderGraphInitialization::FullOverwrite);
+                auto& ppllDepth = r.addTextureOutput("ppllDepth", "Attachment target for hardware Mesh Shader PPLL raster")
+                                      .depthStencilWrite()
+                                      .transient(RenderGraphInitialization::FullOverwrite);
+                ppllDepth.format = Format::D32Sfloat;
+            }
             r.addBufferOutput("domDepth")
                 .buffer(domPixels * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
@@ -778,8 +830,16 @@ public:
         cap.rebuildGraph = true;
         auto useSceneGrooms = runtimeBoolSetting("useSceneGrooms", "Use Scene GroomSubsystem Instances", false, true);
         useSceneGrooms.rebuildGraph = true;
+        auto rasterMode = runtimeEnumSetting("rasterMode", "Rasterizer Backend", "compute",
+                                             {{"Compute 8x8 Tile Binning", "compute"},
+                                              {"Hardware Task+Mesh Shader + PPLL (1M+ Segs)", "meshShader"},
+                                              {"Auto (Mesh Shader > 256K Segs)", "auto"}});
+        rasterMode.rebuildGraph = true;
+        auto ppllBudget = runtimeIntSetting("ppllNodeBudget", "PPLL Fragment Pool Size",
+                                            int(kStrandDefaultPpllNodes), 65536, int(kStrandMaxPpllNodes));
+        ppllBudget.rebuildGraph = true;
         std::vector<RenderGraphRuntimeSetting> settings{
-            cap, useSceneGrooms, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
+            cap, useSceneGrooms, rasterMode, ppllBudget, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
             runtimeBoolSetting("temporalJitter", "Sub-Pixel Temporal Jitter (TAA/DLSS)", false, true),
@@ -995,7 +1055,86 @@ public:
         if (auto r = compileKernel("strandDomOpacityExtraMain", "StrandDomOpacityExtra", domOpacityExtraProgram_); !r) { return r; }
         if (auto r = compileKernel("strandTileSortMain", "StrandTileSort", tileSortProgram_); !r) { return r; }
         if (auto r = compileKernel("strandVisibilityEmptyMain", "StrandVisibilityEmpty", visibilityEmptyProgram_); !r) { return r; }
-        return compileKernel("strandVisibilityMain", "StrandVisibility", program_);
+        if (auto r = compileKernel("strandVisibilityMain", "StrandVisibility", program_); !r) { return r; }
+
+        uint32_t segCap = 0u;
+        if (properties().value("useSceneGrooms", false)) {
+            const scene::Scene* scene =
+                context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+            const uint32_t requested = uint32_t(std::clamp(
+                properties().value("maxSegments", 65536), int(kDefaultSegmentCapacity), int(scene::kMaxStrandSegments)));
+            segCap = std::clamp(std::max(requested, GroomSubsystem::peekSceneSegmentCount(scene)),
+                                kDefaultSegmentCapacity, scene::kMaxStrandSegments);
+        }
+        else {
+            segCap = peekStrandSegmentCapacity(properties());
+        }
+        if (shouldUseMeshShaderRaster(properties(), segCap)) {
+            const DeviceCapabilities& caps = device_->capabilities();
+            if (!caps.taskShader || !caps.meshShader || !caps.bindlessDescriptorHeap) {
+                log = "StrandVisibilityPass(rasterMode=meshShader) requires taskShader, meshShader, and bindlessDescriptorHeap";
+                return makeError(Error::Unsupported);
+            }
+            const auto compileMeshKernel = [&](const char* entry, const char* debugName, ComputeKernel& out) -> Result<> {
+                return ShaderRegistry::instance().getComputeKernel(
+                    *device_,
+                    {.moduleName = "Features/Strands/StrandMeshRaster",
+                     .entryPointName = entry,
+                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<StrandMeshRasterParams>(kStrandMeshRasterABI), .debugName = debugName},
+                    out, log);
+            };
+            if (auto r = compileMeshKernel("strandMeshClearMain", "StrandMeshClear", meshClearProgram_); !r) { return r; }
+            if (auto r = compileMeshKernel("strandMeshDomDepthMain", "StrandMeshDomDepth", meshDomDepthProgram_); !r) { return r; }
+            if (auto r = compileMeshKernel("strandMeshDomOpacityMain", "StrandMeshDomOpacity", meshDomOpacityProgram_); !r) { return r; }
+            if (auto r = compileMeshKernel("strandMeshResolvePpllMain", "StrandMeshResolvePpll", meshResolvePpllProgram_); !r) { return r; }
+
+            static constexpr const char* kMeshCaps[] = {"spvMeshShadingEXT", "spvGroupNonUniformBallot"};
+            static constexpr const char* kFragCaps[] = {"spvGroupNonUniformBallot"};
+            const auto compileMeshStage = [&](const char* entry, bool meshStage, std::unique_ptr<ShaderModule>& outMod) -> Result<> {
+                SlangShaderDesc sd{
+                    .moduleName = "Features/Strands/StrandMeshRaster",
+                    .entryPointName = entry,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                };
+                if (meshStage) {
+                    sd.capabilities = {kMeshCaps, uint32_t(std::size(kMeshCaps))};
+                } else {
+                    sd.capabilities = {kFragCaps, uint32_t(std::size(kFragCaps))};
+                }
+                auto compiled = ShaderRegistry::instance().getShader(sd, log);
+                if (!compiled) {
+                    return makeError(compiled.error());
+                }
+                auto mod = ShaderRegistry::instance().getShaderModule(*device_, {.spirv = compiled->spirv, .debugName = entry});
+                if (!mod) {
+                    return makeError(mod.error());
+                }
+                outMod = std::move(*mod);
+                return {};
+            };
+            if (auto r = compileMeshStage("strandMeshTaskMain", true, meshTaskShader_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshMain", true, meshShader_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshFragmentMain", false, meshFragmentShader_); !r) { return r; }
+
+            auto pipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
+                .taskShader = {meshTaskShader_.get()},
+                .meshShader = {meshShader_.get()},
+                .fragmentShader = {meshFragmentShader_.get()},
+                .colorAttachmentCount = 0u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .rasterization = {.cullMode = CullMode::None},
+                .depthStencil = {.depthTestEnable = false, .depthWriteEnable = false},
+                .usesBindlessHeap = true,
+            });
+            if (!pipe) {
+                log += resultMessage("createGraphicsPipeline(StrandMeshRaster)", makeError(pipe.error()));
+                log += '\n';
+                return makeError(pipe.error());
+            }
+            meshRasterPipeline_ = std::move(*pipe);
+        }
+        return {};
     }
     Result<> execute(RenderGraphExecutionContext& context) override
     {
@@ -1203,9 +1342,16 @@ public:
             f.lodParams[2] = lodDomScale;
             f.lodParams[3] = screenCoverage;
 
+            auto ppllHeads = context.outputBuffer("ppllHeads");
+            auto ppllNodes = context.outputBuffer("ppllNodes");
+            auto ppllDepth = context.outputTexture("ppllDepth");
+            const bool useMeshRaster =
+                ppllHeads.valid() && ppllNodes.valid() && ppllDepth.valid() && meshRasterPipeline_ != nullptr;
+
             if (records.desc().size != uint64_t(f.width) * f.height * f.capacity * sizeof(StrandVisibilityRecord) ||
                 segmentCapacity < activeSegmentCount ||
-                projectedSegments.desc().size < uint64_t(activeSegmentCount) * sizeof(StrandProjectedSegment)) {
+                (!useMeshRaster &&
+                 projectedSegments.desc().size < uint64_t(activeSegmentCount) * sizeof(StrandProjectedSegment))) {
                 return makeError(Error::InvalidArgument);
             }
             bool wroteTransfer = false;
@@ -1418,7 +1564,7 @@ public:
             const uint32_t clearCount = std::max(
                 tileTotal * 3u + 1u + prefixBlocks, kStrandDomResolution * kStrandDomResolution * f.domViewCount);
             const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
-            {
+            if (!useMeshRaster) {
                 auto scope = context.profileScope(commands, "StrandClear");
                 if (auto r = clearProgram_.dispatch(commands, *encoded, (clearCount + 255u) / 256u, 1u); !r) { return r; }
             }
@@ -1433,7 +1579,7 @@ public:
                 if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) { return r; }
                 if (auto r = computeBarrier(commands); !r) { return r; }
             }
-            else {
+            else if (!useMeshRaster) {
                 if (auto r = computeBarrier(commands); !r) { return r; }
             }
             {
@@ -1522,6 +1668,105 @@ public:
                 commands.endRendering();
                 if (!drawResult) {
                     return drawResult;
+                }
+            }
+            if (useMeshRaster) {
+                ParameterWriter meshWriter(*device_, **registry, RenderFrameContext::from(commands));
+                StrandMeshRasterParams mp{};
+                mp.segmentsHot = meshWriter.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0u, hotRegionBytes});
+                mp.frame = meshWriter.bufferSpan<StrandFrame>(frame.buffer());
+                mp.opaqueHiZ = meshWriter.bufferSpan<float>(opaqueHiZ.buffer());
+                mp.ppllHeads = meshWriter.bufferSpan<uint32_t>(ppllHeads.buffer());
+                mp.ppllNodes = meshWriter.bufferSpan<StrandPpllNode>(ppllNodes.buffer());
+                mp.records = meshWriter.bufferSpan<StrandVisibilityRecord>(records.buffer());
+                mp.domDepth = meshWriter.bufferSpan<uint32_t>(domDepth.buffer());
+                mp.domOpacity = meshWriter.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+                if (depth.valid()) {
+                    mp.opaqueDepth = meshWriter.sampledImageHandle(depth.view());
+                    mp.hasOpaqueDepth = 1u;
+                    mp.opaqueDepthMode = p.opaqueDepthMode;
+                    mp.hasOpaqueHiZ = p.hasOpaqueHiZ;
+                }
+                mp.counts = meshWriter.storageImageHandle(context.outputTexture("counts").view());
+                mp.maxPpllNodes = uint32_t(ppllNodes.desc().size / sizeof(StrandPpllNode));
+                mp.maxResolveNodes = uint32_t(std::clamp(context.properties().value("maxResolveNodes", 128), 8, 512));
+
+                auto mpEncoded = meshWriter.encode(mp, kStrandMeshRasterABI);
+                if (!mpEncoded) {
+                    return makeError(mpEncoded.error());
+                }
+
+                const uint32_t pixelTotal = f.width * f.height;
+                const uint32_t domTotal = kStrandDomResolution * kStrandDomResolution * f.domViewCount;
+                const uint32_t meshClearCount = std::max(pixelTotal + 2u, domTotal);
+                {
+                    auto scope = context.profileScope(commands, "StrandMeshClear");
+                    if (auto r = meshClearProgram_.dispatch(commands, *mpEncoded, (meshClearCount + 255u) / 256u, 1u); !r) {
+                        return r;
+                    }
+                }
+                if (auto r = computeToMeshGraphicsBarrier(commands); !r) { return r; }
+
+                if (segGroups > 0u) {
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshDomDepth");
+                        if (auto r = meshDomDepthProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
+                            return r;
+                        }
+                    }
+                    if (auto r = computeBarrier(commands); !r) { return r; }
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshDomOpacity");
+                        if (auto r = meshDomOpacityProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
+                            return r;
+                        }
+                    }
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshRaster");
+                        const RenderingAttachmentDesc ppllDepthAttachment{
+                            .view = ppllDepth.view(),
+                            .layout = TextureLayout::DepthStencilAttachment,
+                            .loadOp = LoadOp::DontCare,
+                            .storeOp = StoreOp::DontCare,
+                            .clearDepth = 1.0f,
+                        };
+                        if (auto r = commands.beginRendering(RenderingDesc{
+                                .renderArea = {0, 0, f.width, f.height},
+                                .depthStencilAttachment = &ppllDepthAttachment,
+                            });
+                            !r) {
+                            return r;
+                        }
+                        Result<> meshDrawResult;
+                        do {
+                            if (meshDrawResult = commands.setViewport({0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
+                                !meshDrawResult) {
+                                break;
+                            }
+                            commands.setScissor({0, 0, f.width, f.height});
+                            if (meshDrawResult = mpEncoded->bindResources(commands); !meshDrawResult) {
+                                break;
+                            }
+                            const auto root = mpEncoded->root();
+                            if (meshDrawResult = commands.bindExecution(meshRasterPipeline_->execution(), &root, sizeof(root));
+                                !meshDrawResult) {
+                                break;
+                            }
+                            const uint32_t taskGroups = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
+                            meshDrawResult = commands.drawMeshTasks(taskGroups, 1u, 1u);
+                        } while (false);
+                        commands.endRendering();
+                        if (!meshDrawResult) {
+                            return meshDrawResult;
+                        }
+                    }
+                    if (auto r = fragmentToComputeBarrier(commands); !r) { return r; }
+                }
+
+                {
+                    auto scope = context.profileScope(commands, "StrandMeshResolvePpll");
+                    return meshResolvePpllProgram_.dispatch(
+                        commands, *mpEncoded, (f.width + 7u) / 8u, (f.height + 7u) / 8u);
                 }
             }
             if (segGroups > 0u) {
@@ -1789,6 +2034,14 @@ private:
     std::unique_ptr<ShaderModule> opaqueDepthVS_;
     std::unique_ptr<ShaderModule> opaqueDepthFS_;
     std::unique_ptr<GraphicsPipeline> opaqueDepthPipeline_;
+    ComputeKernel meshClearProgram_;
+    ComputeKernel meshDomDepthProgram_;
+    ComputeKernel meshDomOpacityProgram_;
+    ComputeKernel meshResolvePpllProgram_;
+    std::unique_ptr<ShaderModule> meshTaskShader_;
+    std::unique_ptr<ShaderModule> meshShader_;
+    std::unique_ptr<ShaderModule> meshFragmentShader_;
+    std::unique_ptr<GraphicsPipeline> meshRasterPipeline_;
     ComputeKernel buildHiZ0Program_;
     ComputeKernel buildHiZ1Program_;
     ComputeKernel binCountProgram_;
