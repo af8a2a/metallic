@@ -157,47 +157,120 @@ void groomDeformScalpMain(uint3 tid : SV_DispatchThreadID)
     p.outVertices.store(p.vertexCount + vIdx, float4(prevP, 1.0));
 }
 
-void groomResolveCapsuleCollider(
-    inout float3 pos,
-    float3 prevSubPos,
-    float strandRadius,
-    GroomSimColliderCapsule cap,
-    float margin,
-    float friction)
+// Evaluates analytical signed distance and outward unit normal for either a tapered capsule/sphere
+// (p0Radius.w > 0) or an ellipsoid (p0Radius.w < 0, p1Radius.xyz = semi-axes).
+bool groomEvalColliderSdf(float3 pos, GroomSimColliderCapsule col, out float outSdf, out float3 outNormal)
 {
-    float r0 = cap.p0Radius.w;
-    float r1 = cap.p1Radius.w;
-    if (r0 <= 0.0 && r1 <= 0.0) {
-        return;
+    float r0 = col.p0Radius.w;
+    float r1 = col.p1Radius.w;
+    if (r0 < 0.0) {
+        // Ellipsoid collider (Inigo Quilez exact-gradient SDF approximation)
+        float3 c = col.p0Radius.xyz;
+        float3 r = max(col.p1Radius.xyz, float3(1e-4));
+        float3 d = pos - c;
+        float3 invR = float3(1.0) / r;
+        float3 q0 = d * invR;
+        float k0 = length(q0);
+        float3 q1 = q0 * invR;
+        float k1 = length(q1);
+        if (k1 > 1e-8) {
+            outSdf = k0 * (k0 - 1.0) / k1;
+            outNormal = q1 / k1;
+        } else {
+            outSdf = -min(r.x, min(r.y, r.z));
+            outNormal = float3(0.0, 1.0, 0.0);
+        }
+        return true;
     }
-    float3 a = cap.p0Radius.xyz;
-    float3 b = cap.p1Radius.xyz;
+    if (r0 <= 0.0 && r1 <= 0.0) {
+        outSdf = 1e6;
+        outNormal = float3(0.0, 1.0, 0.0);
+        return false;
+    }
+    float3 a = col.p0Radius.xyz;
+    float3 b = col.p1Radius.xyz;
     float3 ab = b - a;
     float abLen2 = dot(ab, ab);
     float t = (abLen2 > 1e-10) ? saturate(dot(pos - a, ab) / abLen2) : 0.0;
     float3 q = a + ab * t;
-    float rEff = lerp(r0, r1, t) + strandRadius + margin;
+    float rEff = lerp(r0, r1, t);
     float3 diff = pos - q;
-    float dist2 = dot(diff, diff);
-    if (dist2 < rEff * rEff) {
-        float dist = sqrt(max(dist2, 1e-12));
-        float3 n = (dist > 1e-6) ? (diff / dist) : float3(0.0, 1.0, 0.0);
-        float3 pushed = q + n * rEff;
-        float3 stepDisp = pushed - prevSubPos;
-        float3 normalDisp = n * dot(stepDisp, n);
-        float3 tangentDisp = stepDisp - normalDisp;
-        pos = prevSubPos + normalDisp + tangentDisp * (1.0 - saturate(friction));
-        float3 d2 = pos - q;
-        float l2 = dot(d2, d2);
-        if (l2 < rEff * rEff) {
-            float l = sqrt(max(l2, 1e-12));
-            float3 n2 = (l > 1e-6) ? (d2 / l) : n;
-            pos = q + n2 * rEff;
+    float dist = length(diff);
+    outSdf = dist - rEff;
+    outNormal = (dist > 1e-6) ? (diff / dist) : float3(0.0, 1.0, 0.0);
+    return true;
+}
+
+float groomMinColliderSdf(float3 pos, uint colCount, GroomSimColliderCapsule colliders[kGroomMaxColliders])
+{
+    float minSdf = 1e6;
+    for (uint c = 0u; c < colCount; ++c) {
+        float sdf;
+        float3 n;
+        if (groomEvalColliderSdf(pos, colliders[c], sdf, n)) {
+            minSdf = min(minSdf, sdf);
+        }
+    }
+    return minSdf;
+}
+
+void groomResolveCollider(
+    inout float3 pos,
+    float3 prevSubPos,
+    float clearance,
+    GroomSimColliderCapsule col,
+    float friction)
+{
+    float sdf;
+    float3 n;
+    if (!groomEvalColliderSdf(pos, col, sdf, n)) {
+        return;
+    }
+    if (sdf < clearance) {
+        float3 pushed = pos + n * (clearance - sdf);
+        if (friction > 0.0) {
+            float3 stepDisp = pushed - prevSubPos;
+            float3 normalDisp = n * dot(stepDisp, n);
+            float3 tangentDisp = stepDisp - normalDisp;
+            pos = prevSubPos + normalDisp + tangentDisp * (1.0 - saturate(friction));
+            // Re-project once after tangential friction damping so the particle stays strictly outside.
+            float sdf2;
+            float3 n2;
+            if (groomEvalColliderSdf(pos, col, sdf2, n2) && sdf2 < clearance) {
+                pos += n2 * (clearance - sdf2);
+            }
+        } else {
+            pos = pushed;
         }
     }
 }
 
-// Zero-spill groupshared storage for 1-warp-per-guide XPBD solving (~3.7 KB per workgroup).
+void groomProjectStrandEndpoint(
+    inout float3 pos,
+    float3 rawRestPos,
+    float radius,
+    float uParam,
+    float colMargin,
+    uint colCount,
+    GroomSimColliderCapsule colliders[kGroomMaxColliders])
+{
+    if (colCount == 0u || uParam <= 1e-4) {
+        return;
+    }
+    float uFade = smoothstep(0.0, 0.16, uParam);
+    float targetClear = radius + colMargin * uFade;
+    float restMinSdf = groomMinColliderSdf(rawRestPos, colCount, colliders);
+    float clearance = min(targetClear, restMinSdf - 0.0005);
+    for (uint c = 0u; c < colCount; ++c) {
+        float sdf;
+        float3 n;
+        if (groomEvalColliderSdf(pos, colliders[c], sdf, n) && sdf < clearance) {
+            pos += n * (clearance - sdf);
+        }
+    }
+}
+
+// Zero-spill groupshared storage for 1-warp-per-guide XPBD solving (~4.0 KB per workgroup).
 groupshared float3 gsPos[kGroomMaxGuidePoints];
 groupshared float3 gsPrevSub[kGroomMaxGuidePoints];
 groupshared float3 gsVel[kGroomMaxGuidePoints];
@@ -205,6 +278,7 @@ groupshared float3 gsRestPos[kGroomMaxGuidePoints];
 groupshared float3 gsFrameStart[kGroomMaxGuidePoints];
 groupshared float4 gsRestMeta[kGroomMaxGuidePoints]; // x: L1, y: L2, z: radius, w: u
 groupshared float gsInvMass[kGroomMaxGuidePoints];
+groupshared float gsRestClearance[kGroomMaxGuidePoints];
 
 groupshared uint gsHasScalpFrame;
 groupshared float3 gsScalpRestPos;
@@ -280,16 +354,27 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
     curScalp.normal = gsScalpCurN;
     curScalp.valid = (gsHasScalpFrame != 0u);
 
+    float colMarginInit = max(p.simParams1.y, 0.0);
+    uint colCountInit = min(p.colliderCount, kGroomMaxColliders);
+
     for (uint i = lane; i < ptCount; i += 32u) {
         GroomSimGuidePoint rp = p.guideRestPoints.load(baseOff + i);
-        float3 targetRest = rp.restPosInvMass.xyz;
+        float3 rawRest = rp.restPosInvMass.xyz;
+        float3 targetRest = rawRest;
         if (curScalp.valid) {
             targetRest = groomTransformPointByScalp(
-                targetRest, gsScalpRestPos, gsScalpRestT, gsScalpRestB, gsScalpRestN, curScalp);
+                rawRest, gsScalpRestPos, gsScalpRestT, gsScalpRestB, gsScalpRestN, curScalp);
         }
         gsRestPos[i] = targetRest;
         gsInvMass[i] = rp.restPosInvMass.w;
         gsRestMeta[i] = rp.restMeta;
+
+        // Precompute rest-pose clearance clamping on authored rest pose so roots/eyebrows/eyelashes never pop,
+        // while free-hanging cheek/jaw/neck/shoulder strands strictly enforce full radius + margin clearance.
+        float uFade = smoothstep(0.0, 0.16, rp.restMeta.w);
+        float targetClear = rp.restMeta.z + colMarginInit * uFade;
+        float restMinSdf = (colCountInit > 0u) ? groomMinColliderSdf(rawRest, colCountInit, p.colliders) : 1e6;
+        gsRestClearance[i] = min(targetClear, restMinSdf - 0.0005);
 
         GroomSimGuideState st = p.guideState.load(baseOff + i);
         if (p.resetState != 0u || st.currPos.w < 0.5) {
@@ -399,13 +484,27 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
                         float k = saturate(rootStiff * falloff * falloff * subDt);
                         curP = lerp(curP, gsRestPos[i], k);
                     }
-                    float rad = gsRestMeta[i].z;
+                    float clearDist = gsRestClearance[i];
                     float3 prevP = gsPrevSub[i];
                     for (uint c = 0u; c < colCount; ++c) {
-                        groomResolveCapsuleCollider(curP, prevP, rad, p.colliders[c], colMargin, friction);
+                        groomResolveCollider(curP, prevP, clearDist, p.colliders[c], friction);
                     }
                     gsPos[i] = curP;
                 }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        // Final post-constraint collision projection prevents distance/bend iterations from pulling vertices into cheeks/neck.
+        if (colCount > 0u) {
+            for (uint i = 1u + lane; i < ptCount; i += 32u) {
+                float3 curP = gsPos[i];
+                float clearDist = gsRestClearance[i];
+                float3 prevP = gsPrevSub[i];
+                for (uint c = 0u; c < colCount; ++c) {
+                    groomResolveCollider(curP, prevP, clearDist, p.colliders[c], friction);
+                }
+                gsPos[i] = curP;
             }
             GroupMemoryBarrierWithGroupSync();
         }
@@ -579,12 +678,30 @@ void groomInterpolateStrandsMain(uint3 tid : SV_DispatchThreadID)
         float3 prevA = clumpedPrevA + prevDispA;
         float3 prevB = clumpedPrevB + prevDispB;
 
+        // 3. Strand-level collider safety prevents linear 3-guide chord-cutting into convex cheeks/jaw/neck/shoulders.
+        uint colCount = min(p.colliderCount, kGroomMaxColliders);
+        if (colCount > 0u) {
+            float colMargin = max(p.interpParams.z, 0.0);
+            groomProjectStrandEndpoint(simA, hot.a.xyz, hot.a.w, uA, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpoint(simB, hot.b.xyz, hot.b.w, uB, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpoint(prevA, hot.a.xyz, hot.a.w, uA, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpoint(prevB, hot.b.xyz, hot.b.w, uB, colMargin, colCount, p.colliders);
+        }
+
         cold.normal.xyz = rotateNormalForTangentChange(baseNormal, baseCurrB - baseCurrA, simB - simA);
         hot.a.xyz = simA;
         hot.b.xyz = simB;
         cold.previousA.xyz = prevA;
         cold.previousB.xyz = prevB;
     } else if (p.hasScalpDeform != 0u) {
+        uint colCount = min(p.colliderCount, kGroomMaxColliders);
+        if (colCount > 0u) {
+            float colMargin = max(p.interpParams.z, 0.0);
+            groomProjectStrandEndpoint(baseCurrA, hot.a.xyz, hot.a.w, hot.params.x, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpoint(baseCurrB, hot.b.xyz, hot.b.w, hot.params.y, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpoint(basePrevA, hot.a.xyz, hot.a.w, hot.params.x, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpoint(basePrevB, hot.b.xyz, hot.b.w, hot.params.y, colMargin, colCount, p.colliders);
+        }
         cold.normal.xyz = baseNormal;
         hot.a.xyz = baseCurrA;
         hot.b.xyz = baseCurrB;

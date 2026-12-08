@@ -55,47 +55,75 @@ void readSimFloat3(const RenderGraphProperties& p, const char* key, std::array<f
     out[2] = fallback[2];
 }
 
-uint32_t parseColliders(const RenderGraphProperties& p, GroomSimColliderCapsule (&out)[kGroomMaxColliders])
+uint32_t parseColliders(
+    const RenderGraphProperties& p,
+    const GroomSnapshot& snap,
+    GroomSimColliderCapsule (&out)[kGroomMaxColliders])
 {
     uint32_t count = 0u;
-    if (!p.contains("colliders") || !p.at("colliders").is_array()) {
-        return 0u;
+    if (p.contains("colliders") && p.at("colliders").is_array()) {
+        for (const auto& item : p.at("colliders")) {
+            if (count >= kGroomMaxColliders || !item.is_object()) {
+                break;
+            }
+            GroomSimColliderCapsule cap{};
+            if (item.contains("radii") || item.value("type", std::string{}) == "ellipsoid") {
+                float center[3]{0.0f, 0.0f, 0.0f};
+                float radii[3]{0.0f, 0.0f, 0.0f};
+                readSimFloat3(item, "center", {0.0f, 0.0f, 0.0f}, center);
+                readSimFloat3(item, "radii", {0.0f, 0.0f, 0.0f}, radii);
+                if (!std::isfinite(radii[0]) || !std::isfinite(radii[1]) || !std::isfinite(radii[2]) ||
+                    radii[0] <= 0.0f || radii[1] <= 0.0f || radii[2] <= 0.0f) {
+                    continue;
+                }
+                cap.p0Radius[0] = center[0];
+                cap.p0Radius[1] = center[1];
+                cap.p0Radius[2] = center[2];
+                cap.p0Radius[3] = -1.0f;
+                cap.p1Radius[0] = radii[0];
+                cap.p1Radius[1] = radii[1];
+                cap.p1Radius[2] = radii[2];
+                cap.p1Radius[3] = 0.0f;
+                out[count++] = cap;
+                continue;
+            }
+            float p0[3]{0.0f, 0.0f, 0.0f};
+            float p1[3]{0.0f, 0.0f, 0.0f};
+            float r0 = 0.0f;
+            float r1 = 0.0f;
+            if (item.contains("center")) {
+                readSimFloat3(item, "center", {0.0f, 0.0f, 0.0f}, p0);
+                p1[0] = p0[0];
+                p1[1] = p0[1];
+                p1[2] = p0[2];
+                r0 = std::max(item.value("radius", 0.0f), 0.0f);
+                r1 = r0;
+            }
+            else {
+                readSimFloat3(item, "p0", {0.0f, 0.0f, 0.0f}, p0);
+                readSimFloat3(item, "p1", {p0[0], p0[1], p0[2]}, p1);
+                r0 = std::max(item.value("r0", item.value("radius", 0.0f)), 0.0f);
+                r1 = std::max(item.value("r1", r0), 0.0f);
+            }
+            if (!std::isfinite(r0) || !std::isfinite(r1) || (r0 <= 0.0f && r1 <= 0.0f)) {
+                continue;
+            }
+            cap.p0Radius[0] = p0[0];
+            cap.p0Radius[1] = p0[1];
+            cap.p0Radius[2] = p0[2];
+            cap.p0Radius[3] = r0;
+            cap.p1Radius[0] = p1[0];
+            cap.p1Radius[1] = p1[1];
+            cap.p1Radius[2] = p1[2];
+            cap.p1Radius[3] = r1;
+            out[count++] = cap;
+        }
     }
-    for (const auto& item : p.at("colliders")) {
-        if (count >= kGroomMaxColliders || !item.is_object()) {
-            break;
+    if (p.value("autoHeadColliders", true) && snap.autoColliderCount > 0u) {
+        const uint32_t autoCount = std::min(snap.autoColliderCount, kGroomMaxColliders);
+        for (uint32_t i = 0u; i < autoCount && count < kGroomMaxColliders; ++i) {
+            out[count++] = snap.autoColliders[i];
         }
-        GroomSimColliderCapsule cap{};
-        float p0[3]{0.0f, 0.0f, 0.0f};
-        float p1[3]{0.0f, 0.0f, 0.0f};
-        float r0 = 0.0f;
-        float r1 = 0.0f;
-        if (item.contains("center")) {
-            readSimFloat3(item, "center", {0.0f, 0.0f, 0.0f}, p0);
-            p1[0] = p0[0];
-            p1[1] = p0[1];
-            p1[2] = p0[2];
-            r0 = std::max(item.value("radius", 0.0f), 0.0f);
-            r1 = r0;
-        }
-        else {
-            readSimFloat3(item, "p0", {0.0f, 0.0f, 0.0f}, p0);
-            readSimFloat3(item, "p1", {p0[0], p0[1], p0[2]}, p1);
-            r0 = std::max(item.value("r0", item.value("radius", 0.0f)), 0.0f);
-            r1 = std::max(item.value("r1", r0), 0.0f);
-        }
-        if (!std::isfinite(r0) || !std::isfinite(r1) || (r0 <= 0.0f && r1 <= 0.0f)) {
-            continue;
-        }
-        cap.p0Radius[0] = p0[0];
-        cap.p0Radius[1] = p0[1];
-        cap.p0Radius[2] = p0[2];
-        cap.p0Radius[3] = r0;
-        cap.p1Radius[0] = p1[0];
-        cap.p1Radius[1] = p1[1];
-        cap.p1Radius[2] = p1[2];
-        cap.p1Radius[3] = r1;
-        out[count++] = cap;
     }
     return count;
 }
@@ -339,8 +367,9 @@ public:
             runtimeFloatSetting("stretchCompliance", "Stretch Compliance", 0.0f, 0.0f, 0.01f),
             runtimeFloatSetting("bendCompliance", "Bend Compliance", 0.0005f, 0.0f, 0.1f),
             runtimeFloatSetting("rootStiffness", "Root Shape Stiffness", 12.0f, 0.0f, 60.0f),
-            runtimeFloatSetting("collisionMargin", "Collider Margin (m)", 0.004f, 0.0f, 0.05f),
-            runtimeFloatSetting("friction", "Collider Friction", 0.35f, 0.0f, 1.0f),
+            runtimeBoolSetting("autoHeadColliders", "Auto Head/Neck Colliders", true),
+            runtimeFloatSetting("collisionMargin", "Collider Margin (m)", 0.008f, 0.0f, 0.05f),
+            runtimeFloatSetting("friction", "Collider Friction", 0.45f, 0.0f, 1.0f),
             runtimeFloatSetting("maxSpeed", "Max Particle Speed (m/s)", 6.0f, 0.5f, 30.0f),
             runtimeIntSetting("resetSerial", "Reset Simulation Serial", 0, 0, 1000000),
         };
@@ -448,7 +477,7 @@ public:
         p.substeps = uint32_t(std::clamp(context.properties().value("substeps", 4), 1, 16));
         p.constraintIters = uint32_t(std::clamp(context.properties().value("constraintIters", 2), 1, 8));
         p.resetState = needReset ? 1u : 0u;
-        p.colliderCount = parseColliders(context.properties(), p.colliders);
+        p.colliderCount = parseColliders(context.properties(), snap, p.colliders);
         p.gravityDt[0] = gravity[0];
         p.gravityDt[1] = gravity[1];
         p.gravityDt[2] = gravity[2];
@@ -462,8 +491,8 @@ public:
         p.simParams0[2] = simClampFloat(context.properties(), "bendCompliance", 0.0005f, 0.0f, 0.1f);
         p.simParams0[3] = simClampFloat(context.properties(), "rootStiffness", 12.0f, 0.0f, 60.0f);
         p.simParams1[0] = simTime_;
-        p.simParams1[1] = simClampFloat(context.properties(), "collisionMargin", 0.004f, 0.0f, 0.05f);
-        p.simParams1[2] = simClampFloat(context.properties(), "friction", 0.35f, 0.0f, 1.0f);
+        p.simParams1[1] = simClampFloat(context.properties(), "collisionMargin", 0.008f, 0.0f, 0.05f);
+        p.simParams1[2] = simClampFloat(context.properties(), "friction", 0.45f, 0.0f, 1.0f);
         p.simParams1[3] = simClampFloat(context.properties(), "maxSpeed", 6.0f, 0.5f, 30.0f);
 
         auto encoded = writer.encode(p, kGroomSimulateGuidesABI);
@@ -561,6 +590,8 @@ public:
     {
         return {
             runtimeFloatSetting("clumpScale", "Guide Clumping Scale", 1.0f, 0.0f, 1.0f),
+            runtimeBoolSetting("autoHeadColliders", "Auto Head/Neck Colliders", true),
+            runtimeFloatSetting("collisionMargin", "Strand Collider Margin (m)", 0.006f, 0.0f, 0.05f),
         };
     }
 
@@ -654,6 +685,8 @@ public:
         }
         p.interpParams[0] = simClampFloat(context.properties(), "clumpScale", 1.0f, 0.0f, 1.0f);
         p.interpParams[1] = 1.0f;
+        p.interpParams[2] = simClampFloat(context.properties(), "collisionMargin", 0.006f, 0.0f, 0.05f);
+        p.colliderCount = parseColliders(context.properties(), snap, p.colliders);
 
         auto encoded = writer.encode(p, kGroomInterpolateStrandsABI);
         if (!encoded) {

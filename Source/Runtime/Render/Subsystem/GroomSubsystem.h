@@ -7,6 +7,7 @@
 #include "Runtime/Scene/StrandAsset.h"
 #include "Runtime/Scene/scene.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -39,6 +40,8 @@ struct GroomSnapshot {
     uint32_t scalpIndexCount = 0;
     uint32_t materialCount = 0;
     uint32_t visibleInstanceCount = 0;
+    std::array<GroomSimColliderCapsule, kGroomMaxColliders> autoColliders{};
+    uint32_t autoColliderCount = 0;
     float3 boundsMin{0.0f, 0.0f, 0.0f};
     float3 boundsMax{0.0f, 0.0f, 0.0f};
     float maxRadius = 0.001f;

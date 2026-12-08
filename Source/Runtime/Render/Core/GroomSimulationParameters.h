@@ -21,7 +21,7 @@ typealias GroomSimUInt = uint;
 #endif
 
 static const GroomSimUInt kGroomMaxGuidePoints = 64u;
-static const GroomSimUInt kGroomMaxColliders = 4u;
+static const GroomSimUInt kGroomMaxColliders = 8u;
 
 struct GroomSimGuideCurve
 {
@@ -63,8 +63,11 @@ struct GroomSimScalpBinding
 
 struct GroomSimColliderCapsule
 {
-    GROOM_SIM_FLOAT4(p0Radius); // xyz: capsule endpoint A (or sphere center), w: radius A (<= 0 disables collider)
-    GROOM_SIM_FLOAT4(p1Radius); // xyz: capsule endpoint B (same as A for sphere), w: radius B
+    // Tapered capsule/sphere: p0Radius = (ax, ay, az, rA > 0), p1Radius = (bx, by, bz, rB >= 0).
+    // Ellipsoid:              p0Radius = (cx, cy, cz, -1.0),   p1Radius = (rx, ry, rz, 0.0).
+    // Disabled:               p0Radius.w == 0.0 and p1Radius.w <= 0.0.
+    GROOM_SIM_FLOAT4(p0Radius);
+    GROOM_SIM_FLOAT4(p1Radius);
 };
 
 #ifdef __cplusplus
@@ -167,13 +170,18 @@ struct GroomInterpolateStrandsParams
     GroomSimUInt guideCount;
     GroomSimUInt hasScalpDeform;
     GroomSimUInt scalpVertexCount;
-    GROOM_SIM_FLOAT4(interpParams); // x: clumpScale [0..1], y: motionScale [0..2], z: reserved, w: reserved
+    GROOM_SIM_FLOAT4(interpParams); // x: clumpScale [0..1], y: motionScale [0..2], z: collisionMargin (m), w: reserved
+    GroomSimUInt colliderCount;
+    GroomSimUInt pad0;
+    GroomSimUInt pad1;
+    GroomSimUInt pad2;
+    GroomSimColliderCapsule colliders[kGroomMaxColliders];
 };
 
 #ifdef __cplusplus
 inline constexpr uint64_t kGroomDeformScalpABI = 0x47524f4f4d53434cull;        // "GROOMSCL"
-inline constexpr uint64_t kGroomSimulateGuidesABI = 0x47524f4f4d53494eull;     // "GROOMSIN" (v2 scalp deform)
-inline constexpr uint64_t kGroomInterpolateStrandsABI = 0x47524f4f4d494e55ull; // "GROOMINU" (v2 scalp deform)
+inline constexpr uint64_t kGroomSimulateGuidesABI = 0x47524f4f4d53494full;     // "GROOMSIO" (v3 8-collider)
+inline constexpr uint64_t kGroomInterpolateStrandsABI = 0x47524f4f4d494e56ull; // "GROOMINV" (v3 8-collider)
 static_assert(sizeof(GroomSimGuideCurve) == 16);
 static_assert(sizeof(GroomSimGuidePoint) == 32);
 static_assert(sizeof(GroomSimGuideState) == 48);
@@ -181,8 +189,8 @@ static_assert(sizeof(GroomSimSegmentBinding) == 32);
 static_assert(sizeof(GroomSimScalpBinding) == 80);
 static_assert(sizeof(GroomSimColliderCapsule) == 32);
 static_assert(sizeof(GroomDeformScalpParams) == 96 && offsetof(GroomDeformScalpParams, pivotYaw) == 48);
-static_assert(sizeof(GroomSimulateGuidesParams) == 304 && offsetof(GroomSimulateGuidesParams, gravityDt) == 112);
-static_assert(sizeof(GroomInterpolateStrandsParams) == 176 && offsetof(GroomInterpolateStrandsParams, interpParams) == 160);
+static_assert(sizeof(GroomSimulateGuidesParams) == 432 && offsetof(GroomSimulateGuidesParams, gravityDt) == 112);
+static_assert(sizeof(GroomInterpolateStrandsParams) == 448 && offsetof(GroomInterpolateStrandsParams, interpParams) == 160);
 #endif
 
 #undef GROOM_SIM_FLOAT4

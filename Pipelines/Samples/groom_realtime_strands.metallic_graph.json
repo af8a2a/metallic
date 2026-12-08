@@ -82,35 +82,10 @@
         "stretchCompliance": 0.0,
         "bendCompliance": 0.0008,
         "rootStiffness": 16.0,
-        "collisionMargin": 0.004,
-        "friction": 0.35,
-        "maxSpeed": 6.0,
-        "colliders": [
-          {
-            "p0": [0.0, 0.34, -0.02],
-            "r0": 0.275,
-            "p1": [0.0, 0.17, 0.02],
-            "r1": 0.265
-          },
-          {
-            "p0": [0.0, 0.14, 0.04],
-            "r0": 0.255,
-            "p1": [0.0, -0.08, 0.05],
-            "r1": 0.21
-          },
-          {
-            "p0": [0.0, -0.1, -0.05],
-            "r0": 0.165,
-            "p1": [0.0, -0.36, -0.09],
-            "r1": 0.185
-          },
-          {
-            "p0": [-0.18, -0.46, -0.15],
-            "r0": 0.125,
-            "p1": [0.18, -0.46, -0.15],
-            "r1": 0.125
-          }
-        ]
+        "autoHeadColliders": true,
+        "collisionMargin": 0.008,
+        "friction": 0.45,
+        "maxSpeed": 6.0
       }
     },
     {
@@ -123,7 +98,9 @@
       },
       "properties": {
         "maxSegments": 262144,
-        "clumpScale": 0.0
+        "clumpScale": 0.0,
+        "autoHeadColliders": true,
+        "collisionMargin": 0.006
       }
     },
     {

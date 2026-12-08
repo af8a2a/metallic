@@ -43,7 +43,8 @@ void printUsage()
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
         "  --benchmark-p1 <dir>         Run 1080p P1 DLSS-DLAA Post-Fringe & GPU scalpBindings deformation benchmark\n"
-        "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1\n"
+        "  --benchmark-p2 <dir>         Run 1080p P2 anatomical head/cheek/neck collider stress test (Wind + Deform)\n"
+        "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -624,6 +625,228 @@ int runGroomP1Benchmark(const std::filesystem::path& outDir, bool enableValidati
     return (nonFiniteMotionPx == 0u && deformChangedPx > 10000u && nonZeroMotionPx > 10000u && resDlss->dlssMs > 0.0) ? 0 : 1;
 }
 
+int runGroomP2Benchmark(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+    constexpr uint32_t kWidth = 1920;
+    constexpr uint32_t kHeight = 1080;
+    const uint32_t kSimFrames = enableValidation ? 12u : 36u;
+    const uint32_t kSampleWindow = enableValidation ? 4u : 10u;
+
+    std::string log;
+    RenderSampleLoadResult baseSample;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, baseSample, log)) {
+        spdlog::error("[GroomP2] Failed to load sample '{}': {}", kDefaultGroomSampleId, log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(baseSample.desc.scenePath)) {
+        spdlog::error("[GroomP2] Failed to load scene: {}", baseSample.desc.scenePath);
+        return 1;
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("[GroomP2] TaskSystem initialization failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("[GroomP2] SDL_Init(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[GroomP2] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, false, false, false, {}, false)) {
+        spdlog::error("[GroomP2] Initialize RenderGraphPreviewRenderer failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    struct P2ScenarioResult
+    {
+        double simGuidesMs = 0.0;
+        double interpStrandsMs = 0.0;
+        double strandsMs = 0.0;
+        double fiberMs = 0.0;
+        double totalMs = 0.0;
+        std::vector<uint32_t> pixels;
+    };
+
+    auto runScenario = [&](const char* label,
+                           bool enableColliders,
+                           std::array<float, 3> wind,
+                           float windTurb,
+                           float rootStiff,
+                           bool enableDeform,
+                           float yawDeg,
+                           float pitchDeg,
+                           int resetSerial,
+                           uint32_t frames) -> std::optional<P2ScenarioResult> {
+        RenderGraph graph = baseSample.graph;
+        if (auto* def = graph.findNode("DeformScalp")) {
+            def->properties["deformEnabled"] = enableDeform;
+            def->properties["headYawDeg"] = yawDeg;
+            def->properties["headPitchDeg"] = pitchDeg;
+            def->properties["yawAmplitudeDeg"] = enableDeform ? 6.0f : 0.0f;
+            def->properties["scalpBulge"] = 0.0f;
+            def->properties["resetSerial"] = resetSerial;
+        }
+        if (auto* sim = graph.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({wind[0], wind[1], wind[2]});
+            sim->properties["windTurbulence"] = windTurb;
+            sim->properties["rootStiffness"] = rootStiff;
+            sim->properties["autoHeadColliders"] = enableColliders;
+            sim->properties["collisionMargin"] = 0.008f;
+            sim->properties["friction"] = 0.45f;
+            sim->properties["resetSerial"] = resetSerial;
+        }
+        if (auto* interp = graph.findNode("InterpStrands")) {
+            interp->properties["autoHeadColliders"] = enableColliders;
+            interp->properties["collisionMargin"] = 0.006f;
+        }
+        if (auto* resolve = graph.findNode("Resolve")) {
+            resolve->properties["resetSerial"] = resetSerial;
+            if (frames == 1u) {
+                resolve->properties["temporalAA"] = false;
+            }
+        }
+        if (frames == 1u) {
+            if (auto* vbuf = graph.findNode("VBuffer")) {
+                vbuf->properties["temporalJitter"] = false;
+            }
+            if (auto* strands = graph.findNode("Strands")) {
+                strands->properties["temporalJitter"] = false;
+            }
+        }
+        graph.markDirty();
+
+        std::vector<double> simV, interpV, strandsV, fiberV, totalV;
+        for (uint32_t i = 0; i < frames; ++i) {
+            const bool readback = (i == frames - 1u);
+            if (!preview.render(graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[GroomP2] {} render failed: {}", label, preview.lastLog());
+                return std::nullopt;
+            }
+            std::vector<RenderGraphExecutionStats> completed;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                !completed.empty() && i + kSampleWindow >= frames) {
+                const auto& st = completed.back();
+                totalV.push_back(st.gpuMilliseconds);
+                for (const auto& n : st.nodes) {
+                    if (n.name == "SimGuides") { simV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "InterpStrands") { interpV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Strands") { strandsV.push_back(n.gpuMilliseconds); }
+                    else if (n.name == "Fiber") { fiberV.push_back(n.gpuMilliseconds); }
+                }
+            }
+        }
+        P2ScenarioResult out;
+        out.simGuidesMs = medianOf(simV);
+        out.interpStrandsMs = medianOf(interpV);
+        out.strandsMs = medianOf(strandsV);
+        out.fiberMs = medianOf(fiberV);
+        out.totalMs = medianOf(totalV);
+        out.pixels = preview.pixels();
+        return out;
+    };
+
+    auto pixelDiffStats = [&](const std::vector<uint32_t>& aPx, const std::vector<uint32_t>& bPx, uint64_t& outChangedGe8) {
+        const auto* a = reinterpret_cast<const uint8_t*>(aPx.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(bPx.data());
+        double sum = 0.0;
+        outChangedGe8 = 0;
+        for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+            int maxCh = 0;
+            for (int c = 0; c < 3; ++c) {
+                const int d = std::abs(int(b[px * 4u + c]) - int(a[px * 4u + c]));
+                sum += double(d) / 255.0;
+                maxCh = std::max(maxCh, d);
+            }
+            if (maxCh >= 8) { ++outChangedGe8; }
+        }
+        return sum / double(size_t(kWidth) * kHeight * 3u);
+    };
+
+    // 1. Rest-pose zero-pop check (frame 0 reset: Colliders OFF vs ON -> eyebrows/eyelashes/roots must not pop!)
+    const auto restOff = runScenario("Rest_NoCol", false, {0.0f, 0.0f, 0.0f}, 0.0f, 16.0f, false, 0.0f, 0.0f, 1, 1);
+    const auto restOn = runScenario("Rest_WithCol", true, {0.0f, 0.0f, 0.0f}, 0.0f, 16.0f, false, 0.0f, 0.0f, 2, 1);
+    if (!restOff || !restOn) { return 1; }
+    uint64_t restChangedPx = 0;
+    const double restZeroPopMae = pixelDiffStats(restOff->pixels, restOn->pixels, restChangedPx);
+
+    // 2. Strong inward crosswind stress test (blowing hair across cheeks, face, jawline & neck!)
+    const auto windOff = runScenario("Wind_NoCol", false, {-10.0f, -1.5f, 6.5f}, 0.55f, 6.0f, false, 0.0f, 0.0f, 3, kSimFrames);
+    const auto windOn = runScenario("Wind_WithCol", true, {-10.0f, -1.5f, 6.5f}, 0.55f, 6.0f, false, 0.0f, 0.0f, 4, kSimFrames);
+    if (!windOff || !windOn) { return 1; }
+    uint64_t windDiffPx = 0;
+    const double windColEffectMae = pixelDiffStats(windOff->pixels, windOn->pixels, windDiffPx);
+
+    // 3. Scalp deformation + crosswind stress test (head yaw + pitch + wind)
+    const auto defOff = runScenario("DeformWind_NoCol", false, {-6.5f, -0.5f, 4.5f}, 0.45f, 8.0f, true, 18.0f, -6.0f, 5, kSimFrames);
+    const auto defOn = runScenario("DeformWind_WithCol", true, {-6.5f, -0.5f, 4.5f}, 0.45f, 8.0f, true, 18.0f, -6.0f, 6, kSimFrames);
+    if (!defOff || !defOn) { return 1; }
+    uint64_t defDiffPx = 0;
+    const double deformColEffectMae = pixelDiffStats(defOff->pixels, defOn->pixels, defDiffPx);
+
+    const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+    const uint32_t autoColCount = groomSub ? groomSub->snapshot().autoColliderCount : 0u;
+
+    std::filesystem::create_directories(outDir);
+    writeRgba8Ppm(outDir / "GroomP2_Wind_NoColliders.ppm", windOff->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP2_Wind_WithColliders.ppm", windOn->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP2_DeformWind_NoColliders.ppm", defOff->pixels, kWidth, kHeight);
+    writeRgba8Ppm(outDir / "GroomP2_DeformWind_WithColliders.ppm", defOn->pixels, kWidth, kHeight);
+
+    auto pack = [](const P2ScenarioResult& r) -> nlohmann::json {
+        return {
+            {"simGuidesMs", r.simGuidesMs},
+            {"interpStrandsMs", r.interpStrandsMs},
+            {"strandsMs", r.strandsMs},
+            {"fiberMs", r.fiberMs},
+            {"totalMs", r.totalMs},
+            {"fps", r.totalMs > 1e-4 ? (1000.0 / r.totalMs) : 0.0},
+        };
+    };
+
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"autoColliderCount", autoColCount},
+        {"restPoseZeroPopMae", restZeroPopMae},
+        {"restPoseChangedPxGe8", restChangedPx},
+        {"windColliderEffectMae", windColEffectMae},
+        {"windColliderChangedPxGe8", windDiffPx},
+        {"deformWindColliderEffectMae", deformColEffectMae},
+        {"deformWindColliderChangedPxGe8", defDiffPx},
+        {"windNoColliders", pack(*windOff)},
+        {"windWithColliders", pack(*windOn)},
+        {"deformWindWithColliders", pack(*defOn)},
+    };
+    std::ofstream(outDir / "GroomP2Benchmark.json") << report.dump(2);
+    spdlog::info("[GroomP2] Complete:\n{}", report.dump(2));
+    return (autoColCount == 6u && restZeroPopMae < 0.002 && windDiffPx > 5000u) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -635,6 +858,7 @@ int main(int argc, char** argv)
     std::string hdriPath;
     std::filesystem::path benchmarkOutDir;
     std::filesystem::path benchmarkP1OutDir;
+    std::filesystem::path benchmarkP2OutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
@@ -685,6 +909,15 @@ int main(int argc, char** argv)
             benchmarkP1OutDir = argv[++index];
             continue;
         }
+        if (argument == "--benchmark-p2") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --benchmark-p2");
+                printUsage();
+                return 1;
+            }
+            benchmarkP2OutDir = argv[++index];
+            continue;
+        }
         if (argument == "--validation") {
             benchmarkValidation = true;
             continue;
@@ -712,6 +945,9 @@ int main(int argc, char** argv)
     }
     if (!benchmarkP1OutDir.empty()) {
         return runGroomP1Benchmark(benchmarkP1OutDir, benchmarkValidation);
+    }
+    if (!benchmarkP2OutDir.empty()) {
+        return runGroomP2Benchmark(benchmarkP2OutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

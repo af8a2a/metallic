@@ -66,6 +66,160 @@ struct NormalMatrix3 {
     }
 };
 
+GroomSimColliderCapsule makeEllipsoidCollider(float3 center, float3 radii)
+{
+    GroomSimColliderCapsule col{};
+    col.p0Radius[0] = center.x;
+    col.p0Radius[1] = center.y;
+    col.p0Radius[2] = center.z;
+    col.p0Radius[3] = -1.0f; // Ellipsoid tag
+    col.p1Radius[0] = std::max(radii.x, 1e-4f);
+    col.p1Radius[1] = std::max(radii.y, 1e-4f);
+    col.p1Radius[2] = std::max(radii.z, 1e-4f);
+    col.p1Radius[3] = 0.0f;
+    return col;
+}
+
+GroomSimColliderCapsule makeCapsuleCollider(float3 p0, float r0, float3 p1, float r1)
+{
+    GroomSimColliderCapsule col{};
+    col.p0Radius[0] = p0.x;
+    col.p0Radius[1] = p0.y;
+    col.p0Radius[2] = p0.z;
+    col.p0Radius[3] = std::max(r0, 1e-4f);
+    col.p1Radius[0] = p1.x;
+    col.p1Radius[1] = p1.y;
+    col.p1Radius[2] = p1.z;
+    col.p1Radius[3] = std::max(r1, 1e-4f);
+    return col;
+}
+
+// Fits a 6-primitive anatomical collider set (Cranium, Mid-Face/Cheeks, Jaw/Chin, Lower Occiput,
+// Tapered Neck Capsule, and Horizontal Shoulders Capsule) directly from a world-space head/bust mesh.
+// Uses density-invariant slice bounds so high-density eye/mouth topology never biases the fit.
+uint32_t fitAnatomicalHeadColliders(
+    const std::array<float, 4>* verts,
+    size_t count,
+    std::array<GroomSimColliderCapsule, kGroomMaxColliders>& out)
+{
+    out.fill({});
+    if (verts == nullptr || count < 64u) {
+        return 0u;
+    }
+
+    float3 bMin(std::numeric_limits<float>::max());
+    float3 bMax(std::numeric_limits<float>::lowest());
+    for (size_t i = 0; i < count; ++i) {
+        const float3 p(verts[i][0], verts[i][1], verts[i][2]);
+        bMin = float3(std::min(bMin.x, p.x), std::min(bMin.y, p.y), std::min(bMin.z, p.z));
+        bMax = float3(std::max(bMax.x, p.x), std::max(bMax.y, p.y), std::max(bMax.z, p.z));
+    }
+    const float H = bMax.y - bMin.y;
+    if (H < 1e-3f) {
+        return 0u;
+    }
+    const float cx0 = 0.5f * (bMin.x + bMax.x);
+    const float cz0 = 0.5f * (bMin.z + bMax.z);
+
+    auto bandBounds = [&](auto&& predicate, float3& lo, float3& hi) -> bool {
+        lo = float3(std::numeric_limits<float>::max());
+        hi = float3(std::numeric_limits<float>::lowest());
+        uint32_t hits = 0u;
+        for (size_t i = 0; i < count; ++i) {
+            const float3 p(verts[i][0], verts[i][1], verts[i][2]);
+            const float hn = (p.y - bMin.y) / H;
+            if (!predicate(p, hn)) {
+                continue;
+            }
+            lo = float3(std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z));
+            hi = float3(std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z));
+            ++hits;
+        }
+        return hits >= 16u;
+    };
+
+    uint32_t n = 0u;
+    float cranRx = 0.25f * H;
+
+    // 1. Cranium ellipsoid (forehead, temples, crown, upper occiput)
+    if (float3 lo, hi; bandBounds([](const float3&, float hn) { return hn >= 0.56f && hn <= 1.00f; }, lo, hi)) {
+        const float3 c(cx0, 0.5f * (lo.y + hi.y), 0.5f * (lo.z + hi.z));
+        const float3 r(0.5f * (hi.x - lo.x) * 0.90f, 0.5f * (hi.y - lo.y) * 0.95f, 0.5f * (hi.z - lo.z) * 0.92f);
+        cranRx = r.x;
+        if (n < kGroomMaxColliders) {
+            out[n++] = makeEllipsoidCollider(c, r);
+        }
+    }
+
+    // 2. Mid-face & Cheeks ellipsoid (excludes protruding ear tips via |x - cx0| <= cranRx * 1.05)
+    if (float3 lo, hi; bandBounds(
+            [&](const float3& p, float hn) {
+                return hn >= 0.40f && hn <= 0.68f && std::abs(p.x - cx0) <= cranRx * 1.05f;
+            },
+            lo, hi)) {
+        const float3 c(cx0, 0.5f * (lo.y + hi.y), 0.5f * (lo.z + hi.z));
+        const float3 r(0.5f * (hi.x - lo.x) * 0.90f, 0.5f * (hi.y - lo.y) * 0.92f, 0.5f * (hi.z - lo.z) * 0.88f);
+        if (n < kGroomMaxColliders) {
+            out[n++] = makeEllipsoidCollider(c, r);
+        }
+    }
+
+    // 3. Lower Jaw & Chin ellipsoid (front lower face)
+    if (float3 lo, hi; bandBounds(
+            [&](const float3& p, float hn) { return hn >= 0.23f && hn <= 0.46f && p.z > cz0 - 0.05f * H; },
+            lo, hi)) {
+        const float3 c(cx0, 0.5f * (lo.y + hi.y), 0.5f * (lo.z + hi.z));
+        const float3 r(0.5f * (hi.x - lo.x) * 0.84f, 0.5f * (hi.y - lo.y) * 0.90f, 0.5f * (hi.z - lo.z) * 0.88f);
+        if (n < kGroomMaxColliders) {
+            out[n++] = makeEllipsoidCollider(c, r);
+        }
+    }
+
+    // 4. Lower Occiput / Back of Head ellipsoid
+    if (float3 lo, hi; bandBounds(
+            [&](const float3& p, float hn) {
+                return hn >= 0.36f && hn <= 0.62f && p.z < cz0 + 0.05f * H && std::abs(p.x - cx0) <= cranRx * 0.98f;
+            },
+            lo, hi)) {
+        const float3 c(cx0, 0.5f * (lo.y + hi.y), 0.5f * (lo.z + hi.z));
+        const float3 r(0.5f * (hi.x - lo.x) * 0.88f, 0.5f * (hi.y - lo.y) * 0.90f, 0.5f * (hi.z - lo.z) * 0.88f);
+        if (n < kGroomMaxColliders) {
+            out[n++] = makeEllipsoidCollider(c, r);
+        }
+    }
+
+    // 5. Neck tapered capsule (connects upper chest into skull base behind jaw)
+    {
+        float3 lo0, hi0, lo1, hi1;
+        const bool ok0 = bandBounds(
+            [&](const float3& p, float hn) { return hn >= 0.14f && hn <= 0.22f && p.z < cz0 + 0.16f * H; },
+            lo0, hi0);
+        const bool ok1 = bandBounds(
+            [&](const float3& p, float hn) { return hn >= 0.28f && hn <= 0.38f && p.z < cz0 + 0.16f * H; },
+            lo1, hi1);
+        if (ok0 && ok1 && n < kGroomMaxColliders) {
+            const float3 p0(cx0, 0.5f * (lo0.y + hi0.y), 0.5f * (lo0.z + hi0.z));
+            const float3 p1(cx0, 0.5f * (lo1.y + hi1.y), 0.5f * (lo1.z + hi1.z));
+            const float r0 = std::min(0.5f * (hi0.x - lo0.x), 0.5f * (hi0.z - lo0.z)) * 0.82f;
+            const float r1 = std::min(0.5f * (hi1.x - lo1.x), 0.5f * (hi1.z - lo1.z)) * 0.82f;
+            out[n++] = makeCapsuleCollider(p0, r0, p1, r1);
+        }
+    }
+
+    // 6. Shoulders / Upper Chest horizontal capsule (keeps long lob tips gliding over clavicle/shoulders)
+    if (float3 lo, hi; bandBounds([](const float3&, float hn) { return hn >= 0.00f && hn <= 0.18f; }, lo, hi)) {
+        const float shY = lo.y + 0.40f * (hi.y - lo.y);
+        const float shZ = 0.5f * (lo.z + hi.z);
+        const float shR = 0.5f * (hi.z - lo.z) * 0.80f;
+        const float shSpan = std::max(0.5f * (hi.x - lo.x) - shR * 0.92f, 0.01f);
+        if (n < kGroomMaxColliders) {
+            out[n++] = makeCapsuleCollider(float3(cx0 - shSpan, shY, shZ), shR, float3(cx0 + shSpan, shY, shZ), shR);
+        }
+    }
+
+    return n;
+}
+
 NormalMatrix3 computeNormalMatrix(const float4x4& m)
 {
     const float4 c0v = m * float4(1.0f, 0.0f, 0.0f, 0.0f);
@@ -429,6 +583,8 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
     snapshot_.scalpIndexCount = 0;
     snapshot_.materialCount = 0;
     snapshot_.visibleInstanceCount = 0;
+    snapshot_.autoColliders.fill({});
+    snapshot_.autoColliderCount = 0;
     snapshot_.boundsMin = float3(0.0f, 0.0f, 0.0f);
     snapshot_.boundsMax = float3(0.0f, 0.0f, 0.0f);
     snapshot_.maxRadius = 0.001f;
@@ -530,6 +686,8 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
     uint32_t visibleCount = 0u;
     bool hasCustomLodBias = false;
     bool anyInstanceHasGuides = false;
+    uint32_t primaryScalpVertOffset = 0u;
+    uint32_t primaryScalpVertCount = 0u;
     uint64_t guideTopologyHash = 14695981039346656037ull;
     outHadDynamicMotion = false;
 
@@ -641,6 +799,10 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
                             for (uint32_t ti = 0; ti < uint32_t(triCnt * 3u); ++ti) {
                                 scalpIndices.push_back(ti);
                             }
+                        }
+                        if (primaryScalpVertCount == 0u) {
+                            primaryScalpVertOffset = instScalpVertBase;
+                            primaryScalpVertCount = uint32_t(prim.positions.size());
                         }
                         instHasScalp = true;
                     }
@@ -879,6 +1041,17 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
             snapshot_.strandScalpBindingCount = uint32_t(pendingStrandScalpBindings_.size());
             snapshot_.scalpVertexCount = uint32_t(pendingScalpRestVertices_.size());
             snapshot_.scalpIndexCount = uint32_t(pendingScalpIndices_.size());
+            if (primaryScalpVertCount > 0u &&
+                size_t(primaryScalpVertOffset) + size_t(primaryScalpVertCount) <= pendingScalpRestVertices_.size()) {
+                snapshot_.autoColliderCount = fitAnatomicalHeadColliders(
+                    pendingScalpRestVertices_.data() + primaryScalpVertOffset,
+                    primaryScalpVertCount,
+                    snapshot_.autoColliders);
+            }
+            else {
+                snapshot_.autoColliders.fill({});
+                snapshot_.autoColliderCount = 0;
+            }
         }
         else {
             pendingGuideScalpBindings_.clear();
@@ -888,6 +1061,8 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
             snapshot_.strandScalpBindingCount = 0;
             snapshot_.scalpVertexCount = 0;
             snapshot_.scalpIndexCount = 0;
+            snapshot_.autoColliders.fill({});
+            snapshot_.autoColliderCount = 0;
         }
         if (guideTopologyHash != lastGuideTopologyHash_) {
             lastGuideTopologyHash_ = guideTopologyHash;
