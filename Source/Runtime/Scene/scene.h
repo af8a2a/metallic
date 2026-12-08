@@ -248,6 +248,20 @@ struct RenderDecal {
     uint32_t receiverMask = 1;
 };
 
+// First-class Groom strand asset instance in Scene/SceneDocument.
+struct GroomInstance {
+    uint32_t id = 0;
+    std::string name;
+    std::filesystem::path assetPath;
+    float4x4 localTransform = float4x4::Identity();
+    int32_t attachedRenderNode = kInvalidSceneIndex;
+    std::vector<std::string> materialOverrides;
+    float lodBias = 1.0f;
+    float densityScale = 1.0f;
+    bool visible = true;
+    bool operator==(const GroomInstance&) const = default;
+};
+
 struct RenderNode {
     SceneEntity object = kNullSceneEntity;
     int32_t nodeIndex = kInvalidSceneIndex;
@@ -502,6 +516,11 @@ public:
     bool setDecal(RenderDecal decal, const std::filesystem::path& baseColorFile = {},
         const std::filesystem::path& roughnessFile = {});
     bool removeDecal(uint32_t id);
+    // Insert or update a first-class Groom strand instance by stable ID (> 0).
+    bool setGroomInstance(GroomInstance instance);
+    bool removeGroomInstance(uint32_t id);
+    bool setGroomInstanceTransform(uint32_t id, const float4x4& localTransform);
+    bool setGroomInstanceVisible(uint32_t id, bool visible);
     // Resolve semantic resources transactionally. New texture bindings invalidate
     // scene resource identity; factor-only changes retain the old upload fast path.
     bool applyMaterialInstance(int32_t materialIndex, const material::ResolvedMaterialInstance& instance,
@@ -552,6 +571,11 @@ public:
     const std::vector<RenderLight>& lights() const { return lights_; }
     const std::vector<RenderDecal>& decals() const { return decals_; }
     uint64_t decalRevision() const { return decalRevision_; }
+    const std::vector<GroomInstance>& groomInstances() const { return groomInstances_; }
+    float4x4 groomInstanceWorldMatrix(const GroomInstance& instance) const;
+    uint64_t groomRevision() const { return groomRevision_; }
+    uint64_t groomGeometryRevision() const { return groomGeometryRevision_; }
+    uint64_t groomMaterialRevision() const { return groomMaterialRevision_; }
     // Authored document lights remain available when a render graph resolves
     // this scene independently of the editor's active RenderWorld.
     const LightingSettings& authoredLighting() const { return lighting_; }
@@ -639,6 +663,10 @@ private:
     std::vector<RenderLight> lights_;
     std::vector<RenderDecal> decals_;
     uint64_t decalRevision_ = 0;
+    std::vector<GroomInstance> groomInstances_;
+    uint64_t groomRevision_ = 0;
+    uint64_t groomGeometryRevision_ = 0;
+    uint64_t groomMaterialRevision_ = 0;
     std::vector<SceneSourceDesc> sources_;
     std::vector<SceneEntity> sourceMountObjects_;
     std::vector<SourceRenderNodeRange> sourceRenderNodeRanges_;

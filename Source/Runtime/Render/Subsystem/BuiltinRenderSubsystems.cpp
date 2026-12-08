@@ -1,6 +1,7 @@
 #include "Runtime/Render/Subsystem/BuiltinRenderSubsystems.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/TerrainVirtualTextureSubsystem.h"
 
 #include <array>
@@ -20,6 +21,10 @@ bool registerBuiltInRenderSubsystems(RenderSubsystemHost& host, std::string& log
     }
     if (!host.isRegistered(EnvironmentLightingSubsystem::kSubsystemId) &&
         !host.registerSubsystem<EnvironmentLightingSubsystem>(dependencies, log)) {
+        return false;
+    }
+    if (!host.isRegistered(GroomSubsystem::kSubsystemId) &&
+        !host.registerSubsystem<GroomSubsystem>(log)) {
         return false;
     }
     return host.isRegistered(TerrainVirtualTextureSubsystem::kSubsystemId) ||

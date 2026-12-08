@@ -5399,6 +5399,94 @@ bool Scene::removeDecal(uint32_t id)
     return true;
 }
 
+bool Scene::setGroomInstance(GroomInstance instance)
+{
+    if (instance.id == 0u || instance.assetPath.empty() ||
+        !std::isfinite(instance.lodBias) || instance.lodBias <= 0.0f ||
+        !std::isfinite(instance.densityScale) || instance.densityScale < 0.0f || instance.densityScale > 1.0f ||
+        !std::ranges::all_of(instance.localTransform.a, [](float v) { return std::isfinite(v); }) ||
+        instance.localTransform.a30 != 0.0f || instance.localTransform.a31 != 0.0f ||
+        instance.localTransform.a32 != 0.0f || instance.localTransform.a33 != 1.0f) {
+        return false;
+    }
+    if (instance.attachedRenderNode != kInvalidSceneIndex &&
+        !validIndex(instance.attachedRenderNode, renderNodes_.size())) {
+        return false;
+    }
+    auto current = std::ranges::find(groomInstances_, instance.id, &GroomInstance::id);
+    if (current == groomInstances_.end()) {
+        groomInstances_.push_back(std::move(instance));
+        ++groomRevision_;
+        ++groomGeometryRevision_;
+        ++groomMaterialRevision_;
+        return true;
+    }
+    if (*current == instance) {
+        return true;
+    }
+    const bool geometryChanged =
+        current->assetPath != instance.assetPath ||
+        current->localTransform != instance.localTransform ||
+        current->attachedRenderNode != instance.attachedRenderNode ||
+        current->lodBias != instance.lodBias ||
+        current->densityScale != instance.densityScale ||
+        current->visible != instance.visible;
+    const bool materialChanged =
+        current->materialOverrides != instance.materialOverrides ||
+        current->assetPath != instance.assetPath;
+    *current = std::move(instance);
+    ++groomRevision_;
+    if (geometryChanged) { ++groomGeometryRevision_; }
+    if (materialChanged) { ++groomMaterialRevision_; }
+    return true;
+}
+
+bool Scene::removeGroomInstance(uint32_t id)
+{
+    const auto current = std::ranges::find(groomInstances_, id, &GroomInstance::id);
+    if (current == groomInstances_.end()) { return false; }
+    groomInstances_.erase(current);
+    ++groomRevision_;
+    ++groomGeometryRevision_;
+    ++groomMaterialRevision_;
+    return true;
+}
+
+bool Scene::setGroomInstanceTransform(uint32_t id, const float4x4& localTransform)
+{
+    if (!std::ranges::all_of(localTransform.a, [](float v) { return std::isfinite(v); }) ||
+        localTransform.a30 != 0.0f || localTransform.a31 != 0.0f ||
+        localTransform.a32 != 0.0f || localTransform.a33 != 1.0f) {
+        return false;
+    }
+    const auto current = std::ranges::find(groomInstances_, id, &GroomInstance::id);
+    if (current == groomInstances_.end()) { return false; }
+    if (current->localTransform == localTransform) { return true; }
+    current->localTransform = localTransform;
+    ++groomRevision_;
+    ++groomGeometryRevision_;
+    return true;
+}
+
+bool Scene::setGroomInstanceVisible(uint32_t id, bool visible)
+{
+    const auto current = std::ranges::find(groomInstances_, id, &GroomInstance::id);
+    if (current == groomInstances_.end()) { return false; }
+    if (current->visible == visible) { return true; }
+    current->visible = visible;
+    ++groomRevision_;
+    ++groomGeometryRevision_;
+    return true;
+}
+
+float4x4 Scene::groomInstanceWorldMatrix(const GroomInstance& instance) const
+{
+    if (validIndex(instance.attachedRenderNode, renderNodes_.size())) {
+        return renderNodes_[static_cast<size_t>(instance.attachedRenderNode)].worldMatrix * instance.localTransform;
+    }
+    return instance.localTransform;
+}
+
 bool Scene::applyMaterialInstance(int32_t materialIndex, const material::ResolvedMaterialInstance& instance,
     const material::MaterialAssetLibrary& library, const RenderMaterial& imported, std::string& error,
     bool replaceOwnedValueProgram)
@@ -5949,6 +6037,10 @@ void Scene::clearParsedData()
     lights_.clear();
     decals_.clear();
     decalRevision_ = 0;
+    groomInstances_.clear();
+    groomRevision_ = 0;
+    groomGeometryRevision_ = 0;
+    groomMaterialRevision_ = 0;
     sources_.clear();
     sourceMountObjects_.clear();
     sourceRenderNodeRanges_.clear();

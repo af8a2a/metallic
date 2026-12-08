@@ -10,6 +10,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/SceneLightResources.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/StrandAsset.h"
 #include <fstream>
@@ -551,6 +552,10 @@ public:
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
         if (!lighting_) {
+            if (properties().value("useSceneGrooms", false)) {
+                static constexpr std::array required{GroomSubsystem::kSubsystemId};
+                return required;
+            }
             return {};
         }
         static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
@@ -568,7 +573,20 @@ public:
     {
         RenderPassReflection r;
         if (!lighting_) {
-            const uint32_t segCap = peekStrandSegmentCapacity(properties());
+            uint32_t segCap = 0u;
+            if (properties().value("useSceneGrooms", false)) {
+                const scene::Scene* scene =
+                    context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+                const uint32_t requested = uint32_t(std::clamp(
+                    properties().value("maxSegments", 65536),
+                    int(kDefaultSegmentCapacity),
+                    int(scene::kMaxStrandSegments)));
+                const uint32_t sceneCount = GroomSubsystem::peekSceneSegmentCount(scene);
+                segCap = std::clamp(std::max(requested, sceneCount), kDefaultSegmentCapacity, scene::kMaxStrandSegments);
+            }
+            else {
+                segCap = peekStrandSegmentCapacity(properties());
+            }
             const uint32_t tileX = tileGridDim(context.width);
             const uint32_t tileY = tileGridDim(context.height);
             const uint64_t tileTotal = uint64_t(tileX) * tileY;
@@ -754,8 +772,10 @@ public:
         }
         auto cap = runtimeIntSetting("capacity", "Layers per Pixel", 4, 1, 8, true);
         cap.rebuildGraph = true;
+        auto useSceneGrooms = runtimeBoolSetting("useSceneGrooms", "Use Scene GroomSubsystem Instances", false, true);
+        useSceneGrooms.rebuildGraph = true;
         std::vector<RenderGraphRuntimeSetting> settings{
-            cap, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
+            cap, useSceneGrooms, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
             runtimeBoolSetting("temporalJitter", "Sub-Pixel Temporal Jitter (TAA/DLSS)", false, true),
@@ -780,6 +800,16 @@ public:
                 512ull * 1024 * 1024) {
                 log = "Strand record allocation exceeds 512 MiB; reduce capacity or render extent";
                 return makeError(Error::InvalidArgument);
+            }
+            if (properties().value("useSceneGrooms", false)) {
+                segmentsHot_.clear();
+                segmentsCold_.clear();
+                generation_.reset();
+                uploadedSegmentsBuffer_ = nullptr;
+                uploadedMaterialsBuffer_ = nullptr;
+                uploadedGroomGeometryRevision_ = 0;
+                uploadedGroomMaterialRevision_ = 0;
+                return {};
             }
             scene::StrandAsset asset;
             const auto path = resolveStrandPath(properties());
@@ -999,8 +1029,38 @@ public:
             (lighting_ ? context.inputTexture("counts") : context.outputTexture("counts")).view());
 
         if (!lighting_) {
-            if (!generation_ || segmentsHot_.empty() || segmentsHot_.size() != segmentsCold_.size()) {
-                return makeError(Error::InvalidArgument);
+            const bool useSceneGrooms = context.properties().value("useSceneGrooms", false);
+            const GroomSnapshot* groomSnapshot = nullptr;
+            uint32_t activeSegmentCount = 0u;
+            float effectiveLodBias = 1.0f;
+            if (useSceneGrooms) {
+                const auto* groomSubsystem = context.subsystem<GroomSubsystem>();
+                if (groomSubsystem == nullptr) {
+                    return makeError(Error::InvalidArgument);
+                }
+                groomSnapshot = &groomSubsystem->snapshot();
+                activeSegmentCount = groomSnapshot->segmentCount;
+                if (activeSegmentCount > 0u) {
+                    if (!groomSnapshot->valid()) {
+                        return makeError(Error::InvalidArgument);
+                    }
+                    boundsMin_ = groomSnapshot->boundsMin;
+                    boundsMax_ = groomSnapshot->boundsMax;
+                    maxRadius_ = groomSnapshot->maxRadius;
+                    effectiveLodBias = groomSnapshot->effectiveLodBias;
+                }
+                else {
+                    boundsMin_ = float3(-0.5f, -0.5f, -0.5f);
+                    boundsMax_ = float3(0.5f, 0.5f, 0.5f);
+                    maxRadius_ = 0.001f;
+                    effectiveLodBias = 1.0f;
+                }
+            }
+            else {
+                if (!generation_ || segmentsHot_.empty() || segmentsHot_.size() != segmentsCold_.size()) {
+                    return makeError(Error::InvalidArgument);
+                }
+                activeSegmentCount = uint32_t(segmentsHot_.size());
             }
             auto projectedSegments = context.outputBuffer("projectedSegments");
             auto tileMeta = context.outputBuffer("tileMeta");
@@ -1032,7 +1092,7 @@ public:
             f.width = context.width();
             f.height = context.height();
             f.capacity = capacity(context.properties());
-            f.segmentCount = uint32_t(segmentsHot_.size());
+            f.segmentCount = activeSegmentCount;
             f.density = strandNumber(context.properties(), "density", 1, 0, 1);
             f.amplitude = strandNumber(context.properties(), "amplitude", 0.15f, 0, 1);
             f.previousAmplitude = valid ? history_->amplitude : f.amplitude;
@@ -1110,7 +1170,8 @@ public:
             float lodOpacityScale = 1.0f;
             float lodDomScale = 1.0f;
             if (context.properties().value("autoLod", false)) {
-                const float lodBias = strandNumber(context.properties(), "lodBias", 1.0f, 0.25f, 4.0f);
+                const float lodBias = std::clamp(
+                    strandNumber(context.properties(), "lodBias", 1.0f, 0.25f, 4.0f) * effectiveLodBias, 0.25f, 4.0f);
                 const float lodMinDensity = strandNumber(context.properties(), "lodMinDensity", 0.15f, 0.05f, 1.0f);
                 // boundRadius is 3D AABB half-diagonal (~1.5x vertical half-height); 0.90 starts LOD below ~60% screen height.
                 constexpr float kFullCoverage = 0.90f;
@@ -1130,31 +1191,82 @@ public:
             f.lodParams[3] = screenCoverage;
 
             if (records.desc().size != uint64_t(f.width) * f.height * f.capacity * sizeof(StrandVisibilityRecord) ||
-                segmentCapacity < segmentsHot_.size() ||
-                projectedSegments.desc().size < segmentsHot_.size() * sizeof(StrandProjectedSegment)) {
+                segmentCapacity < activeSegmentCount ||
+                projectedSegments.desc().size < uint64_t(activeSegmentCount) * sizeof(StrandProjectedSegment)) {
                 return makeError(Error::InvalidArgument);
             }
             bool wroteTransfer = false;
-            if (uploadedSegmentsBuffer_ != segments.buffer()) {
-                if (auto r = stageAndCopy(*device_, commands, segments.buffer(), 0, segmentsHot_.data(),
-                                          segmentsHot_.size() * sizeof(StrandSegmentHot), wroteTransfer);
-                    !r) {
-                    return r;
+            if (useSceneGrooms) {
+                if (activeSegmentCount > 0u) {
+                    if (uploadedSegmentsBuffer_ != segments.buffer() ||
+                        uploadedGroomGeometryRevision_ != groomSnapshot->geometryRevision) {
+                        const uint64_t hotCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentHot);
+                        const uint64_t coldCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentCold);
+                        const auto srcHot = groomSnapshot->segmentsBuffer->slice({0u, hotCopyBytes});
+                        const auto dstHot = segments.buffer()->slice({0u, hotCopyBytes});
+                        const auto srcCold =
+                            groomSnapshot->segmentsBuffer->slice({groomSnapshot->hotRegionBytes, coldCopyBytes});
+                        const auto dstCold = segments.buffer()->slice({hotRegionBytes, coldCopyBytes});
+                        if (!srcHot || !dstHot || !srcCold || !dstCold) {
+                            return makeError(Error::InvalidArgument);
+                        }
+                        if (auto r = commands.retainResource(groomSnapshot->segmentsBuffer); !r) {
+                            return r;
+                        }
+                        if (auto r = commands.copyBuffer(*srcHot, *dstHot); !r) {
+                            return r;
+                        }
+                        if (auto r = commands.copyBuffer(*srcCold, *dstCold); !r) {
+                            return r;
+                        }
+                        wroteTransfer = true;
+                        uploadedSegmentsBuffer_ = segments.buffer();
+                        uploadedGroomGeometryRevision_ = groomSnapshot->geometryRevision;
+                    }
+                    if (uploadedMaterialsBuffer_ != materials.buffer() ||
+                        uploadedGroomMaterialRevision_ != groomSnapshot->materialRevision) {
+                        const uint64_t matCopyBytes = uint64_t(groomSnapshot->materialCount) * sizeof(SceneMaterialData);
+                        if (matCopyBytes > 0u) {
+                            const auto srcMat = groomSnapshot->materialsBuffer->slice({0u, matCopyBytes});
+                            const auto dstMat = materials.buffer()->slice({0u, matCopyBytes});
+                            if (!srcMat || !dstMat) {
+                                return makeError(Error::InvalidArgument);
+                            }
+                            if (auto r = commands.retainResource(groomSnapshot->materialsBuffer); !r) {
+                                return r;
+                            }
+                            if (auto r = commands.copyBuffer(*srcMat, *dstMat); !r) {
+                                return r;
+                            }
+                            wroteTransfer = true;
+                        }
+                        uploadedMaterialsBuffer_ = materials.buffer();
+                        uploadedGroomMaterialRevision_ = groomSnapshot->materialRevision;
+                    }
                 }
-                if (auto r = stageAndCopy(*device_, commands, segments.buffer(), hotRegionBytes, segmentsCold_.data(),
-                                          segmentsCold_.size() * sizeof(StrandSegmentCold), wroteTransfer);
-                    !r) {
-                    return r;
-                }
-                uploadedSegmentsBuffer_ = segments.buffer();
             }
-            if (uploadedMaterialsBuffer_ != materials.buffer()) {
-                if (auto r = stageAndCopy(*device_, commands, materials.buffer(), 0, generation_->parameters().data(),
-                                          generation_->parameters().size_bytes(), wroteTransfer);
-                    !r) {
-                    return r;
+            else {
+                if (uploadedSegmentsBuffer_ != segments.buffer()) {
+                    if (auto r = stageAndCopy(*device_, commands, segments.buffer(), 0, segmentsHot_.data(),
+                                              segmentsHot_.size() * sizeof(StrandSegmentHot), wroteTransfer);
+                        !r) {
+                        return r;
+                    }
+                    if (auto r = stageAndCopy(*device_, commands, segments.buffer(), hotRegionBytes, segmentsCold_.data(),
+                                              segmentsCold_.size() * sizeof(StrandSegmentCold), wroteTransfer);
+                        !r) {
+                        return r;
+                    }
+                    uploadedSegmentsBuffer_ = segments.buffer();
                 }
-                uploadedMaterialsBuffer_ = materials.buffer();
+                if (uploadedMaterialsBuffer_ != materials.buffer()) {
+                    if (auto r = stageAndCopy(*device_, commands, materials.buffer(), 0, generation_->parameters().data(),
+                                              generation_->parameters().size_bytes(), wroteTransfer);
+                        !r) {
+                        return r;
+                    }
+                    uploadedMaterialsBuffer_ = materials.buffer();
+                }
             }
             if (!upload(frame.buffer(), &f, sizeof(f))) {
                 return makeError(Error::InvalidArgument);
@@ -1371,13 +1483,15 @@ public:
                     return drawResult;
                 }
             }
-            {
-                auto scope = context.profileScope(commands, "StrandBinCount");
-                if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
-            }
-            if (f.domViewCount > 1u) {
-                auto scope = context.profileScope(commands, "StrandDomDepthExtra");
-                if (auto r = domDepthExtraProgram_.dispatch(commands, *encoded, segGroups, f.domViewCount - 1u); !r) { return r; }
+            if (segGroups > 0u) {
+                {
+                    auto scope = context.profileScope(commands, "StrandBinCount");
+                    if (auto r = binCountProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
+                }
+                if (f.domViewCount > 1u) {
+                    auto scope = context.profileScope(commands, "StrandDomDepthExtra");
+                    if (auto r = domDepthExtraProgram_.dispatch(commands, *encoded, segGroups, f.domViewCount - 1u); !r) { return r; }
+                }
             }
             if (auto r = computeBarrier(commands); !r) { return r; }
             {
@@ -1395,13 +1509,15 @@ public:
             if (!sortArgsSlice || !activeVisArgsSlice || !emptyVisArgsSlice) {
                 return makeError(Error::InvalidArgument);
             }
-            {
-                auto scope = context.profileScope(commands, "StrandBinScatter");
-                if (auto r = binScatterProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
-            }
-            if (f.domViewCount > 1u) {
-                auto scope = context.profileScope(commands, "StrandDomOpacityExtra");
-                if (auto r = domOpacityExtraProgram_.dispatch(commands, *encoded, segGroups, f.domViewCount - 1u); !r) { return r; }
+            if (segGroups > 0u) {
+                {
+                    auto scope = context.profileScope(commands, "StrandBinScatter");
+                    if (auto r = binScatterProgram_.dispatch(commands, *encoded, segGroups, 1u); !r) { return r; }
+                }
+                if (f.domViewCount > 1u) {
+                    auto scope = context.profileScope(commands, "StrandDomOpacityExtra");
+                    if (auto r = domOpacityExtraProgram_.dispatch(commands, *encoded, segGroups, f.domViewCount - 1u); !r) { return r; }
+                }
             }
             if (auto r = computeToIndirectBarrier(commands); !r) { return r; }
             {
@@ -1655,6 +1771,8 @@ private:
     float maxRadius_ = 0.001f;
     Buffer* uploadedSegmentsBuffer_ = nullptr;
     Buffer* uploadedMaterialsBuffer_ = nullptr;
+    uint64_t uploadedGroomGeometryRevision_ = 0;
+    uint64_t uploadedGroomMaterialRevision_ = 0;
     std::shared_ptr<Buffer> sceneLightsBuffer_;
     std::vector<StrandSceneLight> uploadedSceneLights_;
     std::shared_ptr<Buffer> opaqueMeshVertices_;

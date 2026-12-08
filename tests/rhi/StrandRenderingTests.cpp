@@ -5,6 +5,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include <algorithm>
 #include <cmath>
@@ -2426,5 +2427,348 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomTemporalAABenchmarkTest);
+
+class GroomSubsystemMultiInstanceTest final : public RHITest
+{
+public:
+    GroomSubsystemMultiInstanceTest()
+    {
+        name = "groom_subsystem_multi_instance";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            auto makeTranslation = [](float x, float y, float z) {
+                float4x4 m = float4x4::Identity();
+                m.SetupByTranslation(float3(x, y, z));
+                return m;
+            };
+
+            // 1. Copy tiny self-contained glTF fixture into test output dir so save/load sidecar stays isolated.
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto hostGltfPath = std::filesystem::absolute(context.outputDirectory / "GroomHostBoxes.gltf");
+            const auto hostSidecarPath = scene::SceneDocument::sidecarPathForSource(hostGltfPath);
+            std::error_code ec;
+            std::filesystem::remove(hostSidecarPath, ec);
+            std::filesystem::copy_file(
+                std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/MeshDistanceField/BoxInstances.gltf",
+                hostGltfPath,
+                std::filesystem::copy_options::overwrite_existing);
+
+            // Create a reusable strand clump fixture centered around the origin.
+            const auto strandFixturePath =
+                std::filesystem::absolute(context.outputDirectory / "MultiInstanceClump.strands.json");
+            nlohmann::json strandAsset{
+                {"version", 1},
+                {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                {"materials", {"asset://Materials/HairLibrary/JetBlackHair.material"}},
+                {"strands", nlohmann::json::array()},
+            };
+            constexpr uint32_t kFixtureStrands = 12u;
+            constexpr uint32_t kSegmentsPerStrand = 4u;
+            for (uint32_t s = 0; s < kFixtureStrands; ++s) {
+                const float xOff = -0.18f + (0.36f * float(s) / float(kFixtureStrands - 1u));
+                nlohmann::json pts = nlohmann::json::array();
+                for (uint32_t p = 0; p <= kSegmentsPerStrand; ++p) {
+                    const float t = float(p) / float(kSegmentsPerStrand);
+                    pts.push_back({
+                        {"position", {xOff, 0.30f - 0.60f * t, 0.0f}},
+                        {"radius", 0.028f},
+                    });
+                }
+                strandAsset["strands"].push_back({
+                    {"id", 100u + s},
+                    {"material", 0},
+                    {"opacity", 0.92f},
+                    {"points", std::move(pts)},
+                });
+            }
+            std::ofstream(strandFixturePath) << strandAsset.dump(2);
+
+            scene::SceneDocument document;
+            require(document.load(hostGltfPath), "Failed to load isolated BoxInstances.gltf host scene");
+            require(!document.renderNodes().empty(), "Expected at least one RenderNode in BoxInstances.gltf");
+            require(document.setRenderNodeWorldTransform(0, makeTranslation(0.45f, 0.0f, 0.0f)),
+                    "Failed to place host RenderNode 0");
+
+            // Validate boundary rejections on SceneDocument groom mutators.
+            {
+                scene::GroomInstance badId;
+                badId.id = 0;
+                badId.assetPath = strandFixturePath;
+                require(!document.setGroomInstance(badId), "GroomInstance with id=0 should be rejected");
+
+                scene::GroomInstance badPath;
+                badPath.id = 99;
+                require(!document.setGroomInstance(badPath), "GroomInstance with empty assetPath should be rejected");
+
+                scene::GroomInstance badNode;
+                badNode.id = 99;
+                badNode.assetPath = strandFixturePath;
+                badNode.attachedRenderNode = 9999;
+                require(!document.setGroomInstance(badNode), "GroomInstance with out-of-range attachedRenderNode should be rejected");
+
+                scene::GroomInstance badLod;
+                badLod.id = 99;
+                badLod.assetPath = strandFixturePath;
+                badLod.lodBias = std::numeric_limits<float>::quiet_NaN();
+                require(!document.setGroomInstance(badLod), "GroomInstance with NaN lodBias should be rejected");
+            }
+
+            scene::GroomInstance leftGroom;
+            leftGroom.id = 1;
+            leftGroom.name = "LeftGroom";
+            leftGroom.assetPath = strandFixturePath;
+            leftGroom.localTransform = makeTranslation(-0.45f, 0.0f, 0.0f);
+            leftGroom.attachedRenderNode = scene::kInvalidSceneIndex;
+            leftGroom.lodBias = 1.25f;
+            leftGroom.densityScale = 1.0f;
+            leftGroom.visible = true;
+
+            scene::GroomInstance rightGroom;
+            rightGroom.id = 2;
+            rightGroom.name = "RightAttachedGroom";
+            rightGroom.assetPath = strandFixturePath;
+            rightGroom.localTransform = float4x4::Identity();
+            rightGroom.attachedRenderNode = 0;
+            rightGroom.lodBias = 1.0f;
+            rightGroom.densityScale = 1.0f;
+            rightGroom.visible = true;
+
+            require(document.setGroomInstance(leftGroom), "Failed to add left GroomInstance");
+            require(document.setGroomInstance(rightGroom), "Failed to add right GroomInstance");
+            require(document.groomInstances().size() == 2u, "Expected 2 authored groom instances");
+
+            const float4x4 rightWorld = document.groomInstanceWorldMatrix(document.groomInstances()[1]);
+            const float4 rightOrigin = rightWorld * float4(0.0f, 0.0f, 0.0f, 1.0f);
+            require(std::abs(rightOrigin.x - 0.45f) < 1e-4f && std::abs(rightOrigin.y) < 1e-4f,
+                    "Attached GroomInstance did not inherit RenderNode worldMatrix");
+
+            // Verify SceneDocument save/load JSON sidecar round-trip for world.grooms.
+            std::string saveMessage;
+            require(document.save(saveMessage), "SceneDocument::save failed: " + saveMessage);
+            require(!document.dirty(), "SceneDocument should be clean after save");
+            {
+                scene::SceneDocument reloaded;
+                require(reloaded.load(hostGltfPath), "SceneDocument reload failed after saving grooms");
+                require(reloaded.groomInstances().size() == 2u, "Reloaded SceneDocument lost groom instances");
+                const auto& r0 = reloaded.groomInstances()[0];
+                const auto& r1 = reloaded.groomInstances()[1];
+                require(r0.id == 1u && r0.name == "LeftGroom" && r0.attachedRenderNode == scene::kInvalidSceneIndex &&
+                            std::abs(r0.lodBias - 1.25f) < 1e-5f && r0.visible,
+                        "Reloaded LeftGroom mismatch");
+                require(r1.id == 2u && r1.name == "RightAttachedGroom" && r1.attachedRenderNode == 0 && r1.visible,
+                        "Reloaded RightAttachedGroom mismatch");
+            }
+
+            // 2. Render both instances via GroomSubsystem + StrandVisibilityPass(useSceneGrooms=true).
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            auto& vp = sample.graph.findNode("Strands")->properties;
+            vp["useSceneGrooms"] = true;
+            vp["capacity"] = 4;
+            vp["amplitude"] = 0.0;
+            sample.graph.findNode("Fiber")->properties["shadows"] = false;
+            sample.graph.findNode("Fiber")->properties["lightIntensity"] = 5.0;
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize multi-instance groom preview");
+            preview.bindRuntimeScene(&document);
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+
+            auto captureFloats = [&](const char* output) {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, output)), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u,
+                        std::string("Unexpected float readback size for ") + output);
+                std::vector<float> out(size_t(kWidth) * kHeight * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                return out;
+            };
+            auto captureCounts = [&]() {
+                require(bool(preview.render(sample.graph, kWidth, kHeight, "Strands.counts")), preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u,
+                        "Unexpected Strands.counts readback size");
+                std::vector<uint32_t> out(size_t(kWidth) * kHeight * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                return out;
+            };
+            struct HalfStats {
+                uint32_t leftPx = 0;
+                uint32_t rightPx = 0;
+                double leftLumSum = 0.0;
+                double rightLumSum = 0.0;
+                double rightYSum = 0.0;
+            };
+            auto analyzeHalves = [&](const std::vector<float>& rgba) {
+                HalfStats st{};
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const size_t idx = (size_t(y) * kWidth + x) * 4u;
+                        const float alpha = rgba[idx + 3u];
+                        if (alpha > 0.1f) {
+                            const double lum = 0.2126 * rgba[idx] + 0.7152 * rgba[idx + 1u] + 0.0722 * rgba[idx + 2u];
+                            if (x < kWidth / 2u) {
+                                ++st.leftPx;
+                                st.leftLumSum += lum;
+                            }
+                            else {
+                                ++st.rightPx;
+                                st.rightLumSum += lum;
+                                st.rightYSum += double(y);
+                            }
+                        }
+                    }
+                }
+                return st;
+            };
+
+            const auto colorFrame1 = captureFloats("Fiber.color");
+            const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+            require(groomSub != nullptr, "GroomSubsystem was not activated by StrandVisibilityPass(useSceneGrooms=true)");
+            {
+                const auto& snap = groomSub->snapshot();
+                require(snap.valid(), "GroomSnapshot should be valid after frame 1");
+                require(snap.visibleInstanceCount == 2u, "Expected 2 visible groom instances in snapshot");
+                require(snap.segmentCount == 2u * kFixtureStrands * kSegmentsPerStrand,
+                        "Unexpected combined multi-instance segment count: " + std::to_string(snap.segmentCount));
+                require(snap.assetCacheMisses == 1u && snap.assetCacheHits >= 1u,
+                        "Expected shared StrandAsset cache hit across 2 instances (misses=" +
+                            std::to_string(snap.assetCacheMisses) + ", hits=" + std::to_string(snap.assetCacheHits) + ")");
+                require(snap.geometryUploadCount == 1u && snap.materialUploadCount == 1u,
+                        "Expected exactly 1 geometry + 1 material upload on frame 1");
+            }
+            const HalfStats stats1 = analyzeHalves(colorFrame1);
+            require(stats1.leftPx > 200u && stats1.rightPx > 200u,
+                    "Expected both left and right groom instances visible (left=" + std::to_string(stats1.leftPx) +
+                        ", right=" + std::to_string(stats1.rightPx) + ")");
+            const double leftLumBefore = stats1.leftLumSum / double(stats1.leftPx);
+            const double rightLumBefore = stats1.rightLumSum / double(stats1.rightPx);
+            const double rightCenterYBefore = stats1.rightYSum / double(stats1.rightPx);
+
+            // Clean frame 2: zero redundant GPU uploads.
+            (void)captureFloats("Fiber.color");
+            {
+                const auto& snap = groomSub->snapshot();
+                require(snap.geometryUploadCount == 1u && snap.materialUploadCount == 1u,
+                        "Clean frame triggered redundant GroomSubsystem GPU upload");
+            }
+
+            // 3. Material-only override on RightAttachedGroom: zero geometry re-upload, brighter right hair.
+            const uint64_t geomRevBeforeMat = document.groomGeometryRevision();
+            const uint64_t matRevBeforeMat = document.groomMaterialRevision();
+            rightGroom.materialOverrides = {"asset://Materials/HairLibrary/SilverWhiteHair.material"};
+            require(document.setGroomInstance(rightGroom), "Failed to apply material override on RightAttachedGroom");
+            require(document.groomGeometryRevision() == geomRevBeforeMat,
+                    "Material-only override must not bump groomGeometryRevision");
+            require(document.groomMaterialRevision() == matRevBeforeMat + 1u,
+                    "Material-only override must bump groomMaterialRevision");
+
+            const auto colorFrame3 = captureFloats("Fiber.color");
+            {
+                const auto& snap = groomSub->snapshot();
+                require(snap.geometryUploadCount == 1u,
+                        "Material-only override must NOT re-upload segmentsBuffer (geomUploads=" +
+                            std::to_string(snap.geometryUploadCount) + ")");
+                require(snap.materialUploadCount == 2u,
+                        "Material-only override should increment materialUploadCount to 2");
+            }
+            const HalfStats stats3 = analyzeHalves(colorFrame3);
+            require(stats3.leftPx > 200u && stats3.rightPx > 200u, "Both grooms should remain visible after material override");
+            const double leftLumAfter = stats3.leftLumSum / double(stats3.leftPx);
+            const double rightLumAfter = stats3.rightLumSum / double(stats3.rightPx);
+            require(rightLumAfter > rightLumBefore * 1.5,
+                    "SilverWhiteHair override did not brighten right groom (before=" + std::to_string(rightLumBefore) +
+                        ", after=" + std::to_string(rightLumAfter) + ")");
+            require(std::abs(leftLumAfter - leftLumBefore) < 0.02,
+                    "Left groom luminance changed unexpectedly when overriding only right groom");
+
+            // 4. Move attached RenderNode 0 upward: right groom follows node & emits non-zero motion.
+            require(document.setRenderNodeWorldTransform(0, makeTranslation(0.45f, 0.35f, 0.0f)),
+                    "Failed to move attached RenderNode 0");
+            const auto motionFrame4 = captureFloats("Fiber.motion");
+            {
+                const auto& snap = groomSub->snapshot();
+                require(snap.geometryUploadCount == 2u,
+                        "Moving attached RenderNode should upload updated geometry (geomUploads=" +
+                            std::to_string(snap.geometryUploadCount) + ")");
+                require(snap.materialUploadCount == 2u,
+                        "Moving attached RenderNode must NOT redundantly re-upload materialsBuffer");
+            }
+            const auto colorFrame5 = captureFloats("Fiber.color"); // settle frame (node stationary at new pose)
+            const HalfStats stats5 = analyzeHalves(colorFrame5);
+            require(stats5.rightPx > 200u, "Moved right groom should remain visible");
+            const double rightCenterYAfter = stats5.rightYSum / double(stats5.rightPx);
+            require(rightCenterYAfter < rightCenterYBefore - 10.0,
+                    "Attached groom did not move upward with RenderNode (yBefore=" +
+                        std::to_string(rightCenterYBefore) + ", yAfter=" + std::to_string(rightCenterYAfter) + ")");
+
+            float maxLeftMotion = 0.0f;
+            float maxRightMotionY = 0.0f;
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t idx = (size_t(y) * kWidth + x) * 4u;
+                    const float m = std::hypot(motionFrame4[idx], motionFrame4[idx + 1u]);
+                    if (x < kWidth / 2u) {
+                        maxLeftMotion = std::max(maxLeftMotion, m);
+                    }
+                    else {
+                        maxRightMotionY = std::max(maxRightMotionY, std::abs(motionFrame4[idx + 1u]));
+                    }
+                }
+            }
+            require(maxRightMotionY > 0.01f,
+                    "Expected non-zero vertical motion on moved attached groom (maxRightMotionY=" +
+                        std::to_string(maxRightMotionY) + ")");
+            require(maxLeftMotion < 1e-4f,
+                    "Static left groom reported unexpected motion (" + std::to_string(maxLeftMotion) + ")");
+
+            // Steady clean frame after settle: zero uploads.
+            const uint64_t geomUploadsAfterSettle = groomSub->snapshot().geometryUploadCount;
+            (void)captureFloats("Fiber.color");
+            require(groomSub->snapshot().geometryUploadCount == geomUploadsAfterSettle,
+                    "Steady frame after motion settle triggered redundant geometry upload");
+
+            // 5. Toggle visibility: hide left groom, then hide right groom (0-segment empty frame).
+            require(document.setGroomInstanceVisible(1, false), "Failed to hide LeftGroom");
+            const auto colorLeftHidden = captureFloats("Fiber.color");
+            const HalfStats statsLeftHidden = analyzeHalves(colorLeftHidden);
+            require(statsLeftHidden.leftPx == 0u && statsLeftHidden.rightPx > 200u,
+                    "Hiding LeftGroom should leave only RightAttachedGroom visible");
+            require(groomSub->snapshot().visibleInstanceCount == 1u, "Expected 1 visible instance after hiding LeftGroom");
+
+            require(document.setGroomInstanceVisible(2, false), "Failed to hide RightAttachedGroom");
+            const auto countsEmpty = captureCounts();
+            uint32_t nonZeroCounts = 0u;
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                if (countsEmpty[px * 4u] != 0u) {
+                    ++nonZeroCounts;
+                }
+            }
+            require(nonZeroCounts == 0u, "All-hidden groom frame should produce 0 covered hair pixels");
+            require(groomSub->snapshot().visibleInstanceCount == 0u && groomSub->snapshot().segmentCount == 0u,
+                    "All-hidden groom snapshot should report 0 instances and 0 segments");
+
+            return RHITestResult::pass("GroomSubsystem multi-instance hosting, dirty tracking, and SceneDocument round-trip passed");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomSubsystemMultiInstanceTest);
 } // namespace
 } // namespace metallic::tests

@@ -58,6 +58,10 @@ public:
     bool setDecal(RenderDecal decal, const std::filesystem::path& baseColorFile = {},
         const std::filesystem::path& roughnessFile = {});
     bool removeDecal(uint32_t id);
+    bool setGroomInstance(GroomInstance instance);
+    bool removeGroomInstance(uint32_t id);
+    bool setGroomInstanceTransform(uint32_t id, const float4x4& localTransform);
+    bool setGroomInstanceVisible(uint32_t id, bool visible);
     SceneEntity decalSceneGraphParent(uint32_t id) const;
     std::string_view decalName(uint32_t id) const;
     SceneEntity worldItemSceneGraphParent(WorldItemId item) const;

@@ -1289,6 +1289,98 @@ nlohmann::json serializeDecals(const Scene& scene, const std::filesystem::path& 
     return values;
 }
 
+bool loadGrooms(Scene& scene, const nlohmann::json& values, const std::filesystem::path& directory,
+    std::string& reason)
+{
+    if (!values.is_array()) { reason = "world.grooms must be an array."; return false; }
+    std::unordered_set<uint32_t> ids;
+    for (const auto& value : values) {
+        GroomInstance groom;
+        if (!value.is_object() || !value.contains("id") || !readInteger(value["id"], groom.id) ||
+            groom.id == 0u || !ids.insert(groom.id).second) {
+            reason = "Each world.grooms entry requires a unique non-zero uint32 id.";
+            return false;
+        }
+        reason = "Invalid world.grooms entry " + std::to_string(groom.id) + ".";
+        if (!value.contains("assetPath") || !value["assetPath"].is_string() ||
+            value["assetPath"].get_ref<const std::string&>().empty()) {
+            return false;
+        }
+        std::filesystem::path rawPath(value["assetPath"].get<std::string>());
+        if (rawPath.is_relative()) {
+            std::error_code ec;
+            const auto docRelative = (directory / rawPath).lexically_normal();
+            if (std::filesystem::exists(docRelative, ec)) {
+                rawPath = docRelative;
+            } else {
+                const auto projRelative = (std::filesystem::path(PROJECT_SOURCE_DIR) / rawPath).lexically_normal();
+                rawPath = std::filesystem::exists(projRelative, ec) ? projRelative : docRelative;
+            }
+        }
+        groom.assetPath = rawPath;
+        if (value.contains("name")) {
+            if (!value["name"].is_string()) { return false; }
+            groom.name = value["name"].get<std::string>();
+        }
+        if (value.contains("localTransform") && !readMatrix(value["localTransform"], groom.localTransform, reason)) {
+            return false;
+        }
+        if (value.contains("attachedRenderNode") && !readInteger(value["attachedRenderNode"], groom.attachedRenderNode)) {
+            return false;
+        }
+        if (value.contains("materialOverrides")) {
+            if (!value["materialOverrides"].is_array()) { return false; }
+            for (const auto& uri : value["materialOverrides"]) {
+                if (!uri.is_string()) { return false; }
+                groom.materialOverrides.push_back(uri.get<std::string>());
+            }
+        }
+        if (value.contains("lodBias")) {
+            if (!value["lodBias"].is_number()) { return false; }
+            groom.lodBias = value["lodBias"].get<float>();
+        }
+        if (value.contains("densityScale")) {
+            if (!value["densityScale"].is_number()) { return false; }
+            groom.densityScale = value["densityScale"].get<float>();
+        }
+        if (value.contains("visible")) {
+            if (!value["visible"].is_boolean()) { return false; }
+            groom.visible = value["visible"].get<bool>();
+        }
+        if (!scene.setGroomInstance(std::move(groom))) { return false; }
+    }
+    reason.clear();
+    return true;
+}
+
+nlohmann::json serializeGrooms(const Scene& scene, const std::filesystem::path& directory)
+{
+    auto values = nlohmann::json::array();
+    for (const auto& groom : scene.groomInstances()) {
+        std::filesystem::path serializedPath = groom.assetPath;
+        if (serializedPath.is_absolute()) {
+            std::error_code error;
+            const auto relative = std::filesystem::relative(serializedPath, directory, error);
+            if (!error && !relative.empty()) {
+                serializedPath = relative;
+            }
+        }
+        nlohmann::json value = {
+            {"id", groom.id},
+            {"assetPath", serializedPath.generic_string()},
+            {"localTransform", serializeMatrix(groom.localTransform)},
+            {"attachedRenderNode", groom.attachedRenderNode},
+            {"lodBias", groom.lodBias},
+            {"densityScale", groom.densityScale},
+            {"visible", groom.visible},
+        };
+        if (!groom.name.empty()) { value["name"] = groom.name; }
+        if (!groom.materialOverrides.empty()) { value["materialOverrides"] = groom.materialOverrides; }
+        values.push_back(std::move(value));
+    }
+    return values;
+}
+
 bool parseCompositeSources(
     const nlohmann::json& document,
     const std::filesystem::path& documentPath,
@@ -1829,6 +1921,34 @@ bool SceneDocument::removeDecal(uint32_t id)
 {
     if (!Scene::removeDecal(id)) { return false; }
     decalPresentations_.erase(id);
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::setGroomInstance(GroomInstance instance)
+{
+    if (!Scene::setGroomInstance(std::move(instance))) { return false; }
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::removeGroomInstance(uint32_t id)
+{
+    if (!Scene::removeGroomInstance(id)) { return false; }
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::setGroomInstanceTransform(uint32_t id, const float4x4& localTransform)
+{
+    if (!Scene::setGroomInstanceTransform(id, localTransform)) { return false; }
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::setGroomInstanceVisible(uint32_t id, bool visible)
+{
+    if (!Scene::setGroomInstanceVisible(id, visible)) { return false; }
     dirty_ = true;
     return true;
 }
@@ -2828,6 +2948,13 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
             }
         }
     }
+    if (document.contains("world") && document["world"].contains("grooms")) {
+        std::string reason;
+        if (!loadGrooms(*this, document["world"]["grooms"], path.parent_path(), reason)) {
+            documentWarning_ = std::move(reason);
+            return false;
+        }
+    }
     if (legacySun) {
         auto& sun = worldEnvironment_.sun;
         sun.direction = legacySun->direction;
@@ -3227,6 +3354,9 @@ bool SceneDocument::save(std::string& message)
             }
         }
         document["world"]["decals"] = std::move(values);
+    }
+    if (!groomInstances().empty()) {
+        document["world"]["grooms"] = serializeGrooms(*this, documentPath_.parent_path());
     }
     if (environment_.hasExplicitSourceColorSpace()) {
         document["world"]["environment"]["colorSpace"] = render::colorSpaceName(environment_.sourceColorSpace);
