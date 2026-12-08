@@ -527,6 +527,13 @@ Result<> fragmentToComputeBarrier(CommandBuffer& commands)
         .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
     return commands.synchronize({.memory = {&memory, 1}});
 }
+Result<> depthWriteToReadBarrier(CommandBuffer& commands)
+{
+    const MemoryBarrierDesc memory{
+        .before = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilWrite},
+        .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead}};
+    return commands.synchronize({.memory = {&memory, 1}});
+}
 bool shouldUseMeshShaderRaster(const RenderGraphProperties& p, uint32_t segCap)
 {
     const std::string mode = p.value("rasterMode", std::string("compute"));
@@ -661,14 +668,16 @@ public:
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
             if (meshMode) {
-                const uint64_t headWords = uint64_t(context.width) * context.height + 2ull;
+                const uint64_t headWords =
+                    uint64_t(context.width) * context.height +
+                    uint64_t(kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
                 const uint32_t ppllBudget = resolvePpllNodeBudget(properties());
-                r.addBufferOutput("ppllHeads", "Per-pixel linked-list heads + atomic allocator/overflow counters")
+                r.addBufferOutput("ppllHeads", "Per-pixel linked-list heads + 64-shard padded allocator/overflow counters")
                     .buffer(headWords * sizeof(uint32_t), sizeof(uint32_t))
                     .storageWrite()
                     .transient(RenderGraphInitialization::FullOverwrite);
-                r.addBufferOutput("ppllNodes", "Per-pixel linked-list hair visibility fragments (20 B/node)")
-                    .buffer(uint64_t(ppllBudget) * sizeof(StrandPpllNode), 4u)
+                r.addBufferOutput("ppllNodes", "Per-pixel linked-list hair visibility fragments (16 B/node)")
+                    .buffer(uint64_t(ppllBudget) * sizeof(StrandPpllNode), 16u)
                     .storageWrite()
                     .transient(RenderGraphInitialization::FullOverwrite);
                 auto& ppllDepth = r.addTextureOutput("ppllDepth", "Attachment target for hardware Mesh Shader PPLL raster")
@@ -1116,6 +1125,24 @@ public:
             if (auto r = compileMeshStage("strandMeshTaskMain", true, meshTaskShader_); !r) { return r; }
             if (auto r = compileMeshStage("strandMeshMain", true, meshShader_); !r) { return r; }
             if (auto r = compileMeshStage("strandMeshFragmentMain", false, meshFragmentShader_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshDepthSeedVertMain", false, meshDepthSeedVS_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshDepthSeedFragMain", false, meshDepthSeedFS_); !r) { return r; }
+
+            auto seedPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
+                .vertexShader = {meshDepthSeedVS_.get()},
+                .fragmentShader = {meshDepthSeedFS_.get()},
+                .colorAttachmentCount = 0u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .rasterization = {.cullMode = CullMode::None},
+                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always},
+                .usesBindlessHeap = true,
+            });
+            if (!seedPipe) {
+                log += resultMessage("createGraphicsPipeline(StrandMeshDepthSeed)", makeError(seedPipe.error()));
+                log += '\n';
+                return makeError(seedPipe.error());
+            }
+            meshDepthSeedPipeline_ = std::move(*seedPipe);
 
             auto pipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
                 .taskShader = {meshTaskShader_.get()},
@@ -1124,7 +1151,7 @@ public:
                 .colorAttachmentCount = 0u,
                 .depthStencilFormat = Format::D32Sfloat,
                 .rasterization = {.cullMode = CullMode::None},
-                .depthStencil = {.depthTestEnable = false, .depthWriteEnable = false},
+                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
                 .usesBindlessHeap = true,
             });
             if (!pipe) {
@@ -1564,7 +1591,265 @@ public:
             const uint32_t clearCount = std::max(
                 tileTotal * 3u + 1u + prefixBlocks, kStrandDomResolution * kStrandDomResolution * f.domViewCount);
             const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
-            if (!useMeshRaster) {
+            if (useMeshRaster) {
+                ParameterWriter meshWriter(*device_, **registry, RenderFrameContext::from(commands));
+                StrandMeshRasterParams mp{};
+                mp.segmentsHot = meshWriter.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0u, hotRegionBytes});
+                mp.frame = meshWriter.bufferSpan<StrandFrame>(frame.buffer());
+                mp.opaqueHiZ = meshWriter.bufferSpan<float>(opaqueHiZ.buffer());
+                mp.ppllHeads = meshWriter.bufferSpan<uint32_t>(ppllHeads.buffer());
+                mp.ppllNodes = meshWriter.bufferSpan<StrandPpllNode>(ppllNodes.buffer());
+                mp.records = meshWriter.bufferSpan<StrandVisibilityRecord>(records.buffer());
+                mp.domDepth = meshWriter.bufferSpan<uint32_t>(domDepth.buffer());
+                mp.domOpacity = meshWriter.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+                if (depth.valid()) {
+                    mp.opaqueDepth = meshWriter.sampledImageHandle(depth.view());
+                    mp.hasOpaqueDepth = 1u;
+                    mp.opaqueDepthMode = p.opaqueDepthMode;
+                    mp.hasOpaqueHiZ = p.hasOpaqueHiZ;
+                }
+                mp.counts = meshWriter.storageImageHandle(context.outputTexture("counts").view());
+                const uint32_t totalNodes = uint32_t(ppllNodes.desc().size / sizeof(StrandPpllNode));
+                mp.shardCapacity = totalNodes / kStrandPpllShardCount;
+                mp.maxPpllNodes = mp.shardCapacity * kStrandPpllShardCount;
+                mp.maxResolveNodes = uint32_t(std::clamp(context.properties().value("maxResolveNodes", 128), 8, 512));
+                mp.width = f.width;
+                mp.height = f.height;
+                mp.capacity = f.capacity;
+                mp.historyValid = f.historyValid;
+                mp.jitterX = f.jitter[0];
+                mp.jitterY = f.jitter[1];
+                mp.cameraNear = f.camera.eyeNear[3];
+                mp.cameraFar = f.camera.forwardFar[3];
+                mp.cameraRightTan = f.camera.rightTan[3];
+                mp.lodOpacityScale = std::max(f.lodParams[1], 1.0f);
+
+                auto mpEncoded = meshWriter.encode(mp, kStrandMeshRasterABI);
+                if (!mpEncoded) {
+                    return makeError(mpEncoded.error());
+                }
+
+                // Batch all Compute pre-passes together before entering Graphics to minimize C<->G context switches:
+                //   [Compute] HiZ + MeshClear -> DomDepth -> DomOpacity
+                //   [Graphics] OpaqueShadow + DepthSeed -> MeshRaster
+                //   [Compute] ResolvePpll
+                const uint32_t pixelTotal = f.width * f.height;
+                const uint32_t headWordsTotal = pixelTotal + (kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
+                const uint32_t domTotal = kStrandDomResolution * kStrandDomResolution * f.domViewCount;
+                const uint32_t meshClearCount = std::max(headWordsTotal, domTotal);
+                {
+                    auto scope = context.profileScope(commands, "StrandMeshClear");
+                    if (auto r = meshClearProgram_.dispatch(commands, *mpEncoded, (meshClearCount + 255u) / 256u, 1u); !r) {
+                        return r;
+                    }
+                }
+                if (p.hasOpaqueHiZ != 0u) {
+                    auto scope = context.profileScope(commands, "StrandHiZ");
+                    const uint32_t hizW0 = std::max(1u, (context.width() + 3u) / 4u);
+                    const uint32_t hizH0 = std::max(1u, (context.height() + 3u) / 4u);
+                    const uint32_t hizW3 = std::max(1u, (hizW0 + 7u) / 8u);
+                    const uint32_t hizH3 = std::max(1u, (hizH0 + 7u) / 8u);
+                    if (auto r = buildHiZ0Program_.dispatch(commands, *encoded, hizW3, hizH3); !r) { return r; }
+                    if (auto r = computeBarrier(commands); !r) { return r; }
+                    if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) { return r; }
+                }
+                if (auto r = computeBarrier(commands); !r) { return r; }
+                if (segGroups > 0u) {
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshDomDepth");
+                        if (auto r = meshDomDepthProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
+                            return r;
+                        }
+                    }
+                    if (auto r = computeBarrier(commands); !r) { return r; }
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshDomOpacity");
+                        if (auto r = meshDomOpacityProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
+                            return r;
+                        }
+                    }
+                }
+                if (auto r = computeToMeshGraphicsBarrier(commands); !r) { return r; }
+
+                // Graphics block: OpaqueShadow + DepthSeed + MeshRaster back-to-back.
+                {
+                    auto scope = context.profileScope(commands, "StrandOpaqueShadow");
+                    struct OpaqueDepthDraw {
+                        Rect rect{};
+                        uint32_t vertexCount = 0;
+                        EncodedParameters params;
+                    };
+                    std::vector<OpaqueDepthDraw> opaqueDraws;
+                    if (castOpaqueShadows && opaqueMeshVertices_ && opaqueDepthPipeline_) {
+                        const scene::Scene& scene = *context.world()->scene();
+                        const float3 qMin = bMin - float3(1.5f);
+                        const float3 qMax = bMax + float3(1.5f);
+                        for (uint32_t v = 0u; v < f.domViewCount; ++v) {
+                            const uint32_t tileX = (v & 1u) * kStrandDomResolution;
+                            const uint32_t tileY = (v >> 1u) * kStrandDomResolution;
+                            const Rect tileRect{int32_t(tileX), int32_t(tileY), kStrandDomResolution, kStrandDomResolution};
+                            for (const scene::RenderNode& node : scene.renderNodes()) {
+                                if (!node.visible || node.renderPrimitiveIndex < 0 ||
+                                    static_cast<size_t>(node.renderPrimitiveIndex) >= opaqueMeshRanges_.size()) {
+                                    continue;
+                                }
+                                const OpaqueShadowPrimitiveRange& range = opaqueMeshRanges_[node.renderPrimitiveIndex];
+                                if (!range.valid ||
+                                    !worldBoundsOverlap(node.worldMatrix, range.localMin, range.localMax, qMin, qMax)) {
+                                    continue;
+                                }
+                                ParameterWriter drawWriter(*device_, **registry, RenderFrameContext::from(commands));
+                                StrandOpaqueDepthParams dp{};
+                                dp.vertices = drawWriter.bufferSpan<float[4]>(opaqueMeshVertices_.get());
+                                dp.firstVertex = range.firstVertex;
+                                dp.indices = opaqueMeshIndices_
+                                    ? drawWriter.bufferSpan<uint32_t>(opaqueMeshIndices_.get())
+                                    : GPUBufferSpan{};
+                                dp.firstIndex = range.firstIndex;
+                                dp.indexCount = range.indexCount;
+                                dp.useIndices = range.useIndices ? 1u : 0u;
+                                computeOpaqueDepthClipRows(f.domViews[v], node.worldMatrix, dp.clipRow0, dp.clipRow1, dp.clipRow2);
+                                auto dpEncoded = drawWriter.encode(dp, kStrandOpaqueDepthABI);
+                                if (!dpEncoded) {
+                                    return makeError(dpEncoded.error());
+                                }
+                                opaqueDraws.push_back({tileRect, range.indexCount, std::move(*dpEncoded)});
+                            }
+                        }
+                    }
+                    const uint32_t atlasDim = kStrandDomResolution * 2u;
+                    const RenderingAttachmentDesc depthAttachment{
+                        .view = opaqueDomDepth.view(),
+                        .layout = TextureLayout::DepthStencilAttachment,
+                        .loadOp = LoadOp::Clear,
+                        .storeOp = StoreOp::Store,
+                        .clearDepth = 1.0f,
+                    };
+                    if (auto r = commands.beginRendering(RenderingDesc{
+                            .renderArea = {0, 0, atlasDim, atlasDim},
+                            .depthStencilAttachment = &depthAttachment,
+                        });
+                        !r) {
+                        return r;
+                    }
+                    Result<> drawResult;
+                    if (!opaqueDraws.empty() && opaqueDepthPipeline_) {
+                        const auto execution = opaqueDepthPipeline_->execution();
+                        for (const OpaqueDepthDraw& draw : opaqueDraws) {
+                            if (drawResult = commands.setViewport({float(draw.rect.x), float(draw.rect.y),
+                                                                   float(draw.rect.width), float(draw.rect.height),
+                                                                   0.0f, 1.0f});
+                                !drawResult) {
+                                break;
+                            }
+                            commands.setScissor(draw.rect);
+                            if (drawResult = draw.params.bindResources(commands); !drawResult) {
+                                break;
+                            }
+                            const auto root = draw.params.root();
+                            if (drawResult = commands.bindExecution(execution, &root, sizeof(root)); !drawResult) {
+                                break;
+                            }
+                            if (drawResult = commands.draw(draw.vertexCount); !drawResult) {
+                                break;
+                            }
+                        }
+                    }
+                    commands.endRendering();
+                    if (!drawResult) {
+                        return drawResult;
+                    }
+                }
+
+                if (segGroups > 0u) {
+                    if (mp.hasOpaqueDepth != 0u && meshDepthSeedPipeline_) {
+                        auto scope = context.profileScope(commands, "StrandMeshDepthSeed");
+                        const RenderingAttachmentDesc seedDepthAttachment{
+                            .view = ppllDepth.view(),
+                            .layout = TextureLayout::DepthStencilAttachment,
+                            .loadOp = LoadOp::DontCare,
+                            .storeOp = StoreOp::Store,
+                            .clearDepth = 0.0f,
+                        };
+                        if (auto r = commands.beginRendering(RenderingDesc{
+                                .renderArea = {0, 0, f.width, f.height},
+                                .depthStencilAttachment = &seedDepthAttachment,
+                            });
+                            !r) {
+                            return r;
+                        }
+                        Result<> seedDrawResult;
+                        do {
+                            if (seedDrawResult = commands.setViewport({0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
+                                !seedDrawResult) {
+                                break;
+                            }
+                            commands.setScissor({0, 0, f.width, f.height});
+                            if (seedDrawResult = mpEncoded->bindResources(commands); !seedDrawResult) {
+                                break;
+                            }
+                            const auto root = mpEncoded->root();
+                            if (seedDrawResult = commands.bindExecution(meshDepthSeedPipeline_->execution(), &root, sizeof(root));
+                                !seedDrawResult) {
+                                break;
+                            }
+                            seedDrawResult = commands.draw(3u);
+                        } while (false);
+                        commands.endRendering();
+                        if (!seedDrawResult) {
+                            return seedDrawResult;
+                        }
+                        if (auto r = depthWriteToReadBarrier(commands); !r) { return r; }
+                    }
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshRaster");
+                        const RenderingAttachmentDesc ppllDepthAttachment{
+                            .view = ppllDepth.view(),
+                            .layout = TextureLayout::DepthStencilAttachment,
+                            .loadOp = (mp.hasOpaqueDepth != 0u && meshDepthSeedPipeline_) ? LoadOp::Load : LoadOp::Clear,
+                            .storeOp = StoreOp::DontCare,
+                            .clearDepth = 0.0f,
+                        };
+                        if (auto r = commands.beginRendering(RenderingDesc{
+                                .renderArea = {0, 0, f.width, f.height},
+                                .depthStencilAttachment = &ppllDepthAttachment,
+                            });
+                            !r) {
+                            return r;
+                        }
+                        Result<> meshDrawResult;
+                        do {
+                            if (meshDrawResult = commands.setViewport({0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
+                                !meshDrawResult) {
+                                break;
+                            }
+                            commands.setScissor({0, 0, f.width, f.height});
+                            if (meshDrawResult = mpEncoded->bindResources(commands); !meshDrawResult) {
+                                break;
+                            }
+                            const auto root = mpEncoded->root();
+                            if (meshDrawResult = commands.bindExecution(meshRasterPipeline_->execution(), &root, sizeof(root));
+                                !meshDrawResult) {
+                                break;
+                            }
+                            const uint32_t taskGroups = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
+                            meshDrawResult = commands.drawMeshTasks(taskGroups, 1u, 1u);
+                        } while (false);
+                        commands.endRendering();
+                        if (!meshDrawResult) {
+                            return meshDrawResult;
+                        }
+                    }
+                    if (auto r = fragmentToComputeBarrier(commands); !r) { return r; }
+                }
+
+                {
+                    auto scope = context.profileScope(commands, "StrandMeshResolvePpll");
+                    return meshResolvePpllProgram_.dispatch(
+                        commands, *mpEncoded, (f.width + 7u) / 8u, (f.height + 3u) / 4u);
+                }
+            }
+            {
                 auto scope = context.profileScope(commands, "StrandClear");
                 if (auto r = clearProgram_.dispatch(commands, *encoded, (clearCount + 255u) / 256u, 1u); !r) { return r; }
             }
@@ -1579,7 +1864,7 @@ public:
                 if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) { return r; }
                 if (auto r = computeBarrier(commands); !r) { return r; }
             }
-            else if (!useMeshRaster) {
+            else {
                 if (auto r = computeBarrier(commands); !r) { return r; }
             }
             {
@@ -1668,105 +1953,6 @@ public:
                 commands.endRendering();
                 if (!drawResult) {
                     return drawResult;
-                }
-            }
-            if (useMeshRaster) {
-                ParameterWriter meshWriter(*device_, **registry, RenderFrameContext::from(commands));
-                StrandMeshRasterParams mp{};
-                mp.segmentsHot = meshWriter.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0u, hotRegionBytes});
-                mp.frame = meshWriter.bufferSpan<StrandFrame>(frame.buffer());
-                mp.opaqueHiZ = meshWriter.bufferSpan<float>(opaqueHiZ.buffer());
-                mp.ppllHeads = meshWriter.bufferSpan<uint32_t>(ppllHeads.buffer());
-                mp.ppllNodes = meshWriter.bufferSpan<StrandPpllNode>(ppllNodes.buffer());
-                mp.records = meshWriter.bufferSpan<StrandVisibilityRecord>(records.buffer());
-                mp.domDepth = meshWriter.bufferSpan<uint32_t>(domDepth.buffer());
-                mp.domOpacity = meshWriter.bufferSpan<uint32_t[4]>(domOpacity.buffer());
-                if (depth.valid()) {
-                    mp.opaqueDepth = meshWriter.sampledImageHandle(depth.view());
-                    mp.hasOpaqueDepth = 1u;
-                    mp.opaqueDepthMode = p.opaqueDepthMode;
-                    mp.hasOpaqueHiZ = p.hasOpaqueHiZ;
-                }
-                mp.counts = meshWriter.storageImageHandle(context.outputTexture("counts").view());
-                mp.maxPpllNodes = uint32_t(ppllNodes.desc().size / sizeof(StrandPpllNode));
-                mp.maxResolveNodes = uint32_t(std::clamp(context.properties().value("maxResolveNodes", 128), 8, 512));
-
-                auto mpEncoded = meshWriter.encode(mp, kStrandMeshRasterABI);
-                if (!mpEncoded) {
-                    return makeError(mpEncoded.error());
-                }
-
-                const uint32_t pixelTotal = f.width * f.height;
-                const uint32_t domTotal = kStrandDomResolution * kStrandDomResolution * f.domViewCount;
-                const uint32_t meshClearCount = std::max(pixelTotal + 2u, domTotal);
-                {
-                    auto scope = context.profileScope(commands, "StrandMeshClear");
-                    if (auto r = meshClearProgram_.dispatch(commands, *mpEncoded, (meshClearCount + 255u) / 256u, 1u); !r) {
-                        return r;
-                    }
-                }
-                if (auto r = computeToMeshGraphicsBarrier(commands); !r) { return r; }
-
-                if (segGroups > 0u) {
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshDomDepth");
-                        if (auto r = meshDomDepthProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
-                            return r;
-                        }
-                    }
-                    if (auto r = computeBarrier(commands); !r) { return r; }
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshDomOpacity");
-                        if (auto r = meshDomOpacityProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
-                            return r;
-                        }
-                    }
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshRaster");
-                        const RenderingAttachmentDesc ppllDepthAttachment{
-                            .view = ppllDepth.view(),
-                            .layout = TextureLayout::DepthStencilAttachment,
-                            .loadOp = LoadOp::DontCare,
-                            .storeOp = StoreOp::DontCare,
-                            .clearDepth = 1.0f,
-                        };
-                        if (auto r = commands.beginRendering(RenderingDesc{
-                                .renderArea = {0, 0, f.width, f.height},
-                                .depthStencilAttachment = &ppllDepthAttachment,
-                            });
-                            !r) {
-                            return r;
-                        }
-                        Result<> meshDrawResult;
-                        do {
-                            if (meshDrawResult = commands.setViewport({0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
-                                !meshDrawResult) {
-                                break;
-                            }
-                            commands.setScissor({0, 0, f.width, f.height});
-                            if (meshDrawResult = mpEncoded->bindResources(commands); !meshDrawResult) {
-                                break;
-                            }
-                            const auto root = mpEncoded->root();
-                            if (meshDrawResult = commands.bindExecution(meshRasterPipeline_->execution(), &root, sizeof(root));
-                                !meshDrawResult) {
-                                break;
-                            }
-                            const uint32_t taskGroups = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
-                            meshDrawResult = commands.drawMeshTasks(taskGroups, 1u, 1u);
-                        } while (false);
-                        commands.endRendering();
-                        if (!meshDrawResult) {
-                            return meshDrawResult;
-                        }
-                    }
-                    if (auto r = fragmentToComputeBarrier(commands); !r) { return r; }
-                }
-
-                {
-                    auto scope = context.profileScope(commands, "StrandMeshResolvePpll");
-                    return meshResolvePpllProgram_.dispatch(
-                        commands, *mpEncoded, (f.width + 7u) / 8u, (f.height + 7u) / 8u);
                 }
             }
             if (segGroups > 0u) {
@@ -2041,6 +2227,9 @@ private:
     std::unique_ptr<ShaderModule> meshTaskShader_;
     std::unique_ptr<ShaderModule> meshShader_;
     std::unique_ptr<ShaderModule> meshFragmentShader_;
+    std::unique_ptr<ShaderModule> meshDepthSeedVS_;
+    std::unique_ptr<ShaderModule> meshDepthSeedFS_;
+    std::unique_ptr<GraphicsPipeline> meshDepthSeedPipeline_;
     std::unique_ptr<GraphicsPipeline> meshRasterPipeline_;
     ComputeKernel buildHiZ0Program_;
     ComputeKernel buildHiZ1Program_;

@@ -97,11 +97,11 @@ uint meshHiZOffset(uint width, uint height, uint mip)
     return off;
 }
 
-bool meshHiZOccluded(StrandMeshRasterParams p, StrandFrame f, float2 bmin, float2 bmax, float segMinZ)
+bool meshHiZOccluded(StrandMeshRasterParams p, uint width, uint height, float2 bmin, float2 bmax, float segMinZ)
 {
     if (p.hasOpaqueHiZ == 0u) { return false; }
-    float2 cmin = clamp(bmin, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
-    float2 cmax = clamp(bmax, float2(0.0), float2(float(f.width - 1u), float(f.height - 1u)));
+    float2 cmin = clamp(bmin, float2(0.0), float2(float(width - 1u), float(height - 1u)));
+    float2 cmax = clamp(bmax, float2(0.0), float2(float(width - 1u), float(height - 1u)));
     float span = max(cmax.x - cmin.x, cmax.y - cmin.y);
     uint mip = 0u;
     if (span > 64.0) { mip = 5u; }
@@ -110,13 +110,13 @@ bool meshHiZOccluded(StrandMeshRasterParams p, StrandFrame f, float2 bmin, float
     else if (span > 8.0) { mip = 2u; }
     else if (span > 4.0) { mip = 1u; }
     uint shift = 2u + mip;
-    uint2 dim = meshHiZDim(f.width, f.height, mip);
+    uint2 dim = meshHiZDim(width, height, mip);
     uint2 tMin = min(uint2(cmin) >> shift, dim - 1u);
     uint2 tMax = min(uint2(cmax) >> shift, dim - 1u);
     if ((tMax.x - tMin.x) > 3u || (tMax.y - tMin.y) > 3u) {
         return false;
     }
-    uint baseOff = meshHiZOffset(f.width, f.height, mip);
+    uint baseOff = meshHiZOffset(width, height, mip);
     float maxOpaqueZ = 0.0;
     for (uint cy = tMin.y; cy <= tMax.y; ++cy) {
         for (uint cx = tMin.x; cx <= tMax.x; ++cx) {
@@ -126,20 +126,63 @@ bool meshHiZOccluded(StrandMeshRasterParams p, StrandFrame f, float2 bmin, float
     return segMinZ > maxOpaqueZ + 1e-4;
 }
 
-float meshResolveOpaqueViewZ(StrandMeshRasterParams p, StrandFrame f, uint2 pixel)
+float meshResolveOpaqueViewZ(StrandMeshRasterParams p, uint2 pixel)
 {
-    float farZ = f.camera.forwardFar.w;
+    float farZ = p.cameraFar;
     if (p.hasOpaqueDepth == 0u) { return farZ; }
     float rawDepth = resolveUniform(p.opaqueDepth).Load(int3(pixel, 0)).x;
     if (p.opaqueDepthMode == 0u) {
         return rawDepth;
     }
     if (rawDepth <= 0.0) { return farZ; }
-    float nearZ = max(f.camera.eyeNear.w, 0.0001);
+    float nearZ = max(p.cameraNear, 0.0001);
     float clampedFar = max(farZ, nearZ + 0.0001);
-    return f.camera.rightTan.w <= 0.0
+    return p.cameraRightTan <= 0.0
         ? (clampedFar - rawDepth * (clampedFar - nearZ))
         : (nearZ * clampedFar / max(nearZ + rawDepth * (clampedFar - nearZ), 1e-8));
+}
+
+float meshViewZToReversedNdcZ(float viewZ, StrandMeshRasterParams p)
+{
+    float nearZ = max(p.cameraNear, 0.0001);
+    float farZ = max(p.cameraFar, nearZ + 0.0001);
+    if (viewZ >= farZ) { return 0.0; }
+    if (viewZ <= nearZ) { return 1.0; }
+    return p.cameraRightTan <= 0.0
+        ? saturate((farZ - viewZ) / (farZ - nearZ))
+        : saturate((nearZ * (farZ - viewZ)) / max(viewZ * (farZ - nearZ), 1e-8));
+}
+
+struct StrandDepthSeedVert
+{
+    float4 position : SV_Position;
+};
+
+[shader("vertex")]
+StrandDepthSeedVert strandMeshDepthSeedVertMain(uint vid : SV_VertexID)
+{
+    float2 pos = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? 3.0 : -1.0);
+    StrandDepthSeedVert outV;
+    outV.position = float4(pos, 0.0, 1.0);
+    return outV;
+}
+
+[shader("fragment")]
+float strandMeshDepthSeedFragMain(StrandDepthSeedVert input) : SV_Depth
+{
+    StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
+    if (p.hasOpaqueDepth == 0u) {
+        return 0.0;
+    }
+    uint2 px = uint2(input.position.xy);
+    if (px.x >= p.width || px.y >= p.height) {
+        return 0.0;
+    }
+    float rawDepth = resolveUniform(p.opaqueDepth).Load(int3(px, 0)).x;
+    if (p.opaqueDepthMode != 0u) {
+        return saturate(rawDepth);
+    }
+    return meshViewZToReversedNdcZ(rawDepth, p);
 }
 
 float3 meshProjectToDomView(float3 pWS, StrandDomView v)
@@ -151,23 +194,43 @@ float3 meshProjectToDomView(float3 pWS, StrandDomView v)
     return float3(x * 0.5 + 0.5, y * 0.5 + 0.5, z);
 }
 
-uint meshPackUCoverage(float u, float coverage)
+uint meshPackUCoverageFromCompact(uint u7, uint cov11)
 {
-    uint u16 = uint(round(saturate(u) * 65535.0));
-    uint cov16 = f32tof16(saturate(coverage)) & 0xffffu;
+    uint u16 = uint(round(float(u7) * (65535.0 / 127.0)));
+    uint cov16 = f32tof16(float(cov11) * (1.0 / 2047.0)) & 0xffffu;
     return u16 | (cov16 << 16u);
 }
 
-float meshUnpackCoverage(uint packed)
+uint meshPackHRangeFromCompact(uint hMin8, uint hMax8)
 {
-    return f16tof32(packed >> 16u);
+    float loF = (float(hMin8) - 127.0) * (1.0 / 127.0);
+    float hiF = (float(hMax8) - 127.0) * (1.0 / 127.0);
+    uint lo = uint(int(round(clamp(loF, -1.0, 1.0) * 32767.0)) + 32767);
+    uint hi = uint(int(round(clamp(hiF, -1.0, 1.0) * 32767.0)) + 32767);
+    return (lo & 0xffffu) | ((hi & 0xffffu) << 16u);
 }
 
-uint meshPackHRange(float2 hRange)
+StrandPpllNode meshPackPpllNode(
+    uint segIdx,
+    uint strandId,
+    float hitU,
+    float coverage,
+    float2 hRange,
+    float depth,
+    uint nextIdx)
 {
-    uint lo = uint(int(round(clamp(hRange.x, -1.0, 1.0) * 32767.0)) + 32767);
-    uint hi = uint(int(round(clamp(hRange.y, -1.0, 1.0) * 32767.0)) + 32767);
-    return (lo & 0xffffu) | ((hi & 0xffffu) << 16u);
+    uint cov11 = min(uint(round(saturate(coverage) * 2047.0)), 2047u);
+    uint u7 = min(uint(round(saturate(hitU) * 127.0)), 127u);
+    uint depth24 = (asuint(max(depth, 0.0)) >> 8u) & 0x00FFFFFFu;
+    uint hMin8 = min(uint(int(round(clamp(hRange.x, -1.0, 1.0) * 127.0)) + 127), 254u);
+    uint hMax8 = min(uint(int(round(clamp(hRange.y, -1.0, 1.0) * 127.0)) + 127), 254u);
+
+    StrandPpllNode n;
+    n.w0 = (segIdx & 0x001FFFFFu) | (cov11 << 21u);
+    n.w1 = (nextIdx & 0x01FFFFFFu) | (u7 << 25u);
+    n.w2 = depth24 | (hMin8 << 24u);
+    n.w3 = (strandId & 0x00FFFFFFu) | (hMax8 << 24u);
+    return n;
 }
 
 bool meshProjectClippedSegment(
@@ -225,22 +288,23 @@ bool meshProjectClippedSegment(
 }
 
 // ============================================================================
-// Pass 1: Clear PPLL heads/counters and Multi-Light DOM Atlas
+// Pass 1: Clear PPLL heads, 64-shard counters, and Multi-Light DOM Atlas
 // ============================================================================
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void strandMeshClearMain(uint3 tid : SV_DispatchThreadID)
 {
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
-    StrandFrame f = p.frame.load(0);
     uint idx = tid.x;
-    uint pixelTotal = f.width * f.height;
+    uint pixelTotal = p.width * p.height;
+    uint headWordsTotal = pixelTotal + (kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
     if (idx < pixelTotal) {
         p.ppllHeads.store(idx, kStrandPpllNull);
-    } else if (idx == pixelTotal || idx == pixelTotal + 1u) {
+    } else if (idx < headWordsTotal) {
         p.ppllHeads.store(idx, 0u);
     }
 
+    StrandFrame f = p.frame.load(0);
     uint domViews = min(f.domViewCount, kStrandMaxDomViews);
     uint domPixels = f.domResolution * f.domResolution * max(domViews, 1u);
     if (idx < domPixels) {
@@ -289,13 +353,12 @@ void strandMeshDomDepthMain(uint3 tid : SV_DispatchThreadID)
         if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < domResF && gp.y < domResF) {
             uint2 cell = uint2(gp);
             uint cellIdx = sliceOff + cell.y * f.domResolution + cell.x;
+            if (cellIdx == lastCellIdx) { continue; }
+            lastCellIdx = cellIdx;
             float z = lerp(da.z, db.z, frac);
             uint zBits = meshFloatToOrderedUint(z);
-            if (cellIdx != lastCellIdx || zBits < p.domDepth.load(cellIdx)) {
-                lastCellIdx = cellIdx;
-                if (zBits < p.domDepth.load(cellIdx)) {
-                    meshAtomicMin(p.domDepth, cellIdx, zBits);
-                }
+            if (zBits < p.domDepth.load(cellIdx)) {
+                meshAtomicMin(p.domDepth, cellIdx, zBits);
             }
         }
     }
@@ -358,21 +421,30 @@ void strandMeshDomOpacityMain(uint3 tid : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Pass 3: Task + Mesh + Fragment Hardware Rasterization into PPLL
+// Pass 3: Wave32 Task + Mesh (Payload-Forwarded) + 64-Shard 16B PPLL Fragment
 // ============================================================================
+struct PackedMeshSegment
+{
+    uint segIdx;
+    uint strandId;
+    float4 screenAB; // pa.xy, pb.xy (unjittered screen coords)
+    float4 zRad;     // za, zb, rA_px, rB_px
+    float3 loHiOp;   // lo, hi, opacity * lodOpacityScale
+};
+
 struct StrandMeshPayload
 {
     uint count;
-    uint segIndices[kStrandMeshClusterSize];
+    PackedMeshSegment segs[kStrandMeshClusterSize];
 };
 
 struct StrandMeshVertex
 {
     float4 position : SV_Position;
-    [vk::location(0)] nointerpolation uint2 segStrandId : TEXCOORD0; // x: segIdx, y: strandId
-    [vk::location(1)] nointerpolation float4 screenAB : TEXCOORD1;  // pa.xy, pb.xy (unjittered screen coords)
-    [vk::location(2)] nointerpolation float4 zLoHi : TEXCOORD2;     // za, zb, lo, hi
-    [vk::location(3)] nointerpolation float4 radOp : TEXCOORD3;     // rawRadiusA, rawRadiusB, opacity, lodRadiusScale
+    [vk::location(0)] nointerpolation uint2 segStrandId : TEXCOORD0;   // x: segIdx, y: strandId24
+    [vk::location(1)] nointerpolation float4 screenAB : TEXCOORD1;     // pa.xy, pb.xy (unjittered)
+    [vk::location(2)] nointerpolation float4 zRad : TEXCOORD2;         // za, zb, rA_px, rB_px
+    [vk::location(3)] nointerpolation float4 loHiOpInvAxis : TEXCOORD3; // lo, hi, opacity*lodOp, 1/dot(axis,axis)
 };
 
 groupshared StrandMeshPayload gsMeshPayload;
@@ -384,107 +456,119 @@ void strandMeshTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
     StrandFrame f = p.frame.load(0);
 
-    if (lane == 0u) {
-        gsMeshPayload.count = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
     uint segIdx = gid.x * kStrandMeshClusterSize + lane;
     bool visible = false;
+    PackedMeshSegment packed;
+    packed.segIdx = 0u;
+    packed.strandId = 0u;
+    packed.screenAB = float4(0.0);
+    packed.zRad = float4(0.0);
+    packed.loHiOp = float3(0.0);
+
     if (segIdx < f.segmentCount) {
         StrandSegmentHot s = p.segmentsHot.load(segIdx);
         float2 pa, pb;
         float za, zb, lo, hi, rA, rB, opacity;
         if (meshProjectClippedSegment(s, f, pa, pb, za, zb, lo, hi, rA, rB, opacity)) {
-            float2 paJ = pa - f.jitter.xy;
-            float2 pbJ = pb - f.jitter.xy;
-            float pad = max(rA, rB) + 1.0;
+            float2 paJ = pa - float2(p.jitterX, p.jitterY);
+            float2 pbJ = pb - float2(p.jitterX, p.jitterY);
+            float pad = max(rA, rB) + 0.501;
             float2 bmin = min(paJ, pbJ) - pad;
             float2 bmax = max(paJ, pbJ) + pad;
-            if (bmax.x >= 0.0 && bmax.y >= 0.0 && bmin.x < float(f.width) && bmin.y < float(f.height)) {
-                if (!meshHiZOccluded(p, f, bmin, bmax, min(za, zb))) {
+            if (bmax.x >= 0.0 && bmax.y >= 0.0 && bmin.x < float(p.width) && bmin.y < float(p.height)) {
+                if (!meshHiZOccluded(p, p.width, p.height, bmin, bmax, min(za, zb))) {
                     visible = true;
+                    packed.segIdx = segIdx;
+                    packed.strandId = (s.identity.x & 0x00FFFFFFu) | (s.identity.y > 0u ? 0x80000000u : 0u);
+                    packed.screenAB = float4(pa, pb);
+                    packed.zRad = float4(za, zb, rA, rB);
+                    packed.loHiOp = float3(lo, hi, opacity * p.lodOpacityScale);
                 }
             }
         }
     }
 
-    if (visible) {
-        uint slot;
-        InterlockedAdd(gsMeshPayload.count, 1u, slot);
-        if (slot < kStrandMeshClusterSize) {
-            gsMeshPayload.segIndices[slot] = segIdx;
-        }
+    // Wave32 ballot compaction: zero groupshared atomics.
+    uint surviving = WaveActiveCountBits(visible);
+    uint slot = WavePrefixCountBits(visible);
+    if (lane == 0u) {
+        gsMeshPayload.count = surviving;
+    }
+    if (visible && slot < kStrandMeshClusterSize) {
+        gsMeshPayload.segs[slot] = packed;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint surviving = min(gsMeshPayload.count, kStrandMeshClusterSize);
-    uint meshGroups = (surviving + 15u) >> 4u; // 0, 1, or 2 mesh groups of <=16 segments (<=64 verts / 32 tris)
+    // Full Wave32 mesh group emits all <=32 surviving segments in 1 workgroup (128 verts / 64 tris).
+    uint meshGroups = surviving > 0u ? 1u : 0u;
     DispatchMesh(meshGroups, 1u, 1u, gsMeshPayload);
 }
 
 [shader("mesh")]
-[numthreads(16, 1, 1)]
+[numthreads(32, 1, 1)]
 [outputtopology("triangle")]
 void strandMeshMain(
     uint3 gid : SV_GroupID,
     uint lane : SV_GroupIndex,
     in payload StrandMeshPayload payload,
-    out vertices StrandMeshVertex vertices[64],
-    out indices uint3 triangles[32])
+    out vertices StrandMeshVertex vertices[128],
+    out indices uint3 triangles[64])
 {
-    uint base = gid.x * 16u;
-    uint total = min(payload.count, kStrandMeshClusterSize);
-    uint count = total > base ? min(total - base, 16u) : 0u;
+    uint count = min(payload.count, kStrandMeshClusterSize);
     SetMeshOutputCounts(count * 4u, count * 2u);
     if (lane >= count) {
         return;
     }
 
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
-    StrandFrame f = p.frame.load(0);
-    uint segIdx = payload.segIndices[base + lane];
-    StrandSegmentHot s = p.segmentsHot.load(segIdx);
+    PackedMeshSegment seg = payload.segs[lane];
 
-    float2 pa, pb;
-    float za, zb, lo, hi, rA, rB, opacity;
-    bool ok = meshProjectClippedSegment(s, f, pa, pb, za, zb, lo, hi, rA, rB, opacity);
-
-    float2 paJ = pa - f.jitter.xy;
-    float2 pbJ = pb - f.jitter.xy;
-    float2 delta = pbJ - paJ;
-    float2 tangent = meshSafeNormalize2D(delta, float2(1.0, 0.0));
+    float2 pa = seg.screenAB.xy;
+    float2 pb = seg.screenAB.zw;
+    float2 paJ = pa - float2(p.jitterX, p.jitterY);
+    float2 pbJ = pb - float2(p.jitterX, p.jitterY);
+    float2 axis = pb - pa;
+    float axisLen2 = max(dot(axis, axis), 1e-12);
+    float2 tangent = axis * rsqrt(axisLen2);
     float2 perp = float2(-tangent.y, tangent.x);
-    // Tight capsule bound: coverage > 0 requires dist < r + 0.5; clamp >= 0.65 so sub-pixel hair is >= 1.3px wide.
-    float halfWA = max(rA + 0.55, 0.65);
-    float halfWB = max(rB + 0.55, 0.65);
 
-    float2 c0 = paJ - tangent * halfWA - perp * halfWA;
-    float2 c1 = paJ - tangent * halfWA + perp * halfWA;
+    // Exact tight capsule bound: coverage > 0 requires dist < r + 0.5.
+    // Interior segments (bit 31 set) share vertex A with the previous segment's B cap, so trim backward cap to 0.18 px.
+    bool isInterior = (seg.strandId & 0x80000000u) != 0u;
+    float halfWA = seg.zRad.z + 0.501;
+    float halfWB = seg.zRad.w + 0.501;
+    float startExt = isInterior ? min(halfWA, 0.18) : halfWA;
+
+    float2 c0 = paJ - tangent * startExt - perp * halfWA;
+    float2 c1 = paJ - tangent * startExt + perp * halfWA;
     float2 c2 = pbJ + tangent * halfWB - perp * halfWB;
     float2 c3 = pbJ + tangent * halfWB + perp * halfWB;
 
-    float2 invExt = 1.0 / max(float2(float(f.width), float(f.height)), float2(1.0));
-    float2 ndc0 = ok ? ((c0 * invExt) * 2.0 - 1.0) : float2(-2.0, -2.0);
-    float2 ndc1 = ok ? ((c1 * invExt) * 2.0 - 1.0) : float2(-2.0, -2.0);
-    float2 ndc2 = ok ? ((c2 * invExt) * 2.0 - 1.0) : float2(-2.0, -2.0);
-    float2 ndc3 = ok ? ((c3 * invExt) * 2.0 - 1.0) : float2(-2.0, -2.0);
+    float2 invExt = 1.0 / max(float2(float(p.width), float(p.height)), float2(1.0));
+    float2 ndc0 = (c0 * invExt) * 2.0 - 1.0;
+    float2 ndc1 = (c1 * invExt) * 2.0 - 1.0;
+    float2 ndc2 = (c2 * invExt) * 2.0 - 1.0;
+    float2 ndc3 = (c3 * invExt) * 2.0 - 1.0;
+
+    // Conservative front depth for Hardware Early-Z + ZCULL against seeded opaque mannequin depth.
+    float zFront = max(min(seg.zRad.x, seg.zRad.y) - 2e-4, max(p.cameraNear, 0.0001));
+    float ndcZ = (p.hasOpaqueDepth != 0u) ? meshViewZToReversedNdcZ(zFront, p) : 0.5;
 
     StrandMeshVertex vBase;
-    vBase.segStrandId = uint2(segIdx, s.identity.x);
-    vBase.screenAB = float4(pa, pb);
-    vBase.zLoHi = float4(za, zb, lo, hi);
-    vBase.radOp = float4(s.a.w, s.b.w, opacity, max(f.lodParams.x, 1.0));
+    vBase.segStrandId = uint2(seg.segIdx, seg.strandId & 0x00FFFFFFu);
+    vBase.screenAB = seg.screenAB;
+    vBase.zRad = seg.zRad;
+    vBase.loHiOpInvAxis = float4(seg.loHiOp, 1.0 / axisLen2);
 
     uint vo = lane * 4u;
     vertices[vo + 0u] = vBase;
-    vertices[vo + 0u].position = float4(ndc0, 0.5, 1.0);
+    vertices[vo + 0u].position = float4(ndc0, ndcZ, 1.0);
     vertices[vo + 1u] = vBase;
-    vertices[vo + 1u].position = float4(ndc1, 0.5, 1.0);
+    vertices[vo + 1u].position = float4(ndc1, ndcZ, 1.0);
     vertices[vo + 2u] = vBase;
-    vertices[vo + 2u].position = float4(ndc2, 0.5, 1.0);
+    vertices[vo + 2u].position = float4(ndc2, ndcZ, 1.0);
     vertices[vo + 3u] = vBase;
-    vertices[vo + 3u].position = float4(ndc3, 0.5, 1.0);
+    vertices[vo + 3u].position = float4(ndc3, ndcZ, 1.0);
 
     uint to = lane * 2u;
     triangles[to + 0u] = uint3(vo + 0u, vo + 1u, vo + 2u);
@@ -498,137 +582,169 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         return;
     }
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
-    StrandFrame f = p.frame.load(0);
     uint2 px = uint2(input.position.xy);
-    if (px.x >= f.width || px.y >= f.height) {
+    if (px.x >= p.width || px.y >= p.height) {
         return;
     }
 
-    float2 pixel = input.position.xy + f.jitter.xy;
+    float2 pixel = input.position.xy + float2(p.jitterX, p.jitterY);
     float2 pa = input.screenAB.xy;
     float2 pb = input.screenAB.zw;
-    float za = input.zLoHi.x;
-    float zb = input.zLoHi.y;
-    float lo = input.zLoHi.z;
-    float hi = input.zLoHi.w;
+    float za = input.zRad.x;
+    float zb = input.zRad.y;
 
     float2 axis = pb - pa;
-    float t = saturate(dot(pixel - pa, axis) / max(dot(axis, axis), 1e-12));
-    float perspectiveT = f.camera.rightTan.w > 0.0
+    float t = saturate(dot(pixel - pa, axis) * input.loHiOpInvAxis.w);
+    float perspectiveT = p.cameraRightTan > 0.0
         ? (t / max(zb, 1e-8)) / max((1.0 - t) / max(za, 1e-8) + t / max(zb, 1e-8), 1e-12)
         : t;
-    float hitU = lerp(lo, hi, perspectiveT);
     float depth = lerp(za, zb, perspectiveT);
 
-    // Early opaque depth reject before allocating a PPLL node.
+    // Hardware Early-Z already rejected segments with min(za, zb) > opaqueZ + 2e-4.
+    // Refine exact per-fragment depth clip for segments grazing the opaque surface.
     if (p.hasOpaqueDepth != 0u) {
-        float opaqueZ = meshResolveOpaqueViewZ(p, f, px);
+        float opaqueZ = meshResolveOpaqueViewZ(p, px);
         if (depth > opaqueZ + 1e-4) {
             return;
         }
     }
 
-    float scale = f.camera.rightTan.w > 0.0 ? depth * f.camera.rightTan.w : -f.camera.rightTan.w;
-    float radius = lerp(input.radOp.x, input.radOp.y, hitU) * input.radOp.w * float(f.height) * 0.5 / max(scale, 1e-8);
+    float radius = lerp(input.zRad.z, input.zRad.w, perspectiveT);
     float2 offset = pixel - lerp(pa, pb, t);
-    float lodOpacityScale = max(f.lodParams.y, 1.0);
-    float coverage = saturate(min(saturate(radius + 0.5 - length(offset)), min(2.0 * radius, 1.0)) *
-                              input.radOp.z * lodOpacityScale);
+    float dist = length(offset);
+    float coverage = saturate(min(saturate(radius + 0.5 - dist), min(2.0 * radius, 1.0)) * input.loHiOpInvAxis.z);
     if (coverage <= 0.0) {
         return;
     }
 
+    float hitU = lerp(input.loHiOpInvAxis.x, input.loHiOpInvAxis.y, perspectiveT);
     float2 ortho = meshSafeNormalize2D(float2(-axis.y, axis.x), float2(1.0, 0.0));
     float center = -dot(offset, ortho);
     float2 hRange = clamp((center + float2(-0.5, 0.5)) / max(radius, 1e-8), -1.0, 1.0);
 
-    uint pixelTotal = f.width * f.height;
-    uint waveCount = WaveActiveCountBits(true);
-    uint waveOffset = WavePrefixCountBits(true);
-    uint waveBase = 0u;
-    if (WaveIsFirstLane()) {
-        meshAtomicAdd(p.ppllHeads, pixelTotal, waveCount, waveBase);
+    // 64-shard striped wave-coalesced allocation (uniform spatial hash on 4x4 pixel blocks).
+    uint pixelTotal = p.width * p.height;
+    uint shard = ((px.x >> 2u) ^ ((px.y >> 2u) * 17u)) & (kStrandPpllShardCount - 1u);
+    uint localIdx = 0u;
+    bool allocDone = false;
+    while (!allocDone) {
+        uint activeShard = WaveReadLaneFirst(shard);
+        if (shard == activeShard) {
+            uint waveCount = WaveActiveCountBits(true);
+            uint waveOffset = WavePrefixCountBits(true);
+            uint waveBase = 0u;
+            if (WaveIsFirstLane()) {
+                meshAtomicAdd(p.ppllHeads, pixelTotal + activeShard * kStrandPpllShardStride, waveCount, waveBase);
+            }
+            localIdx = WaveReadLaneFirst(waveBase) + waveOffset;
+            allocDone = true;
+        }
     }
-    uint nodeIdx = WaveReadLaneFirst(waveBase) + waveOffset;
-    if (nodeIdx >= p.maxPpllNodes) {
+
+    if (localIdx >= p.shardCapacity) {
         uint dummy;
         if (WaveIsFirstLane()) {
-            meshAtomicAdd(p.ppllHeads, pixelTotal + 1u, waveCount, dummy);
+            meshAtomicAdd(p.ppllHeads, pixelTotal + kStrandPpllShardCount * kStrandPpllShardStride, 1u, dummy);
         }
         return;
     }
 
-    uint pixelIdx = px.y * f.width + px.x;
+    uint nodeIdx = shard * p.shardCapacity + localIdx;
+    uint pixelIdx = px.y * p.width + px.x;
     uint prevHead;
     meshAtomicExchange(p.ppllHeads, pixelIdx, nodeIdx, prevHead);
 
-    StrandPpllNode node;
-    node.segment = input.segStrandId.x;
-    node.strandId = input.segStrandId.y;
-    node.uCoverage = meshPackUCoverage(hitU, coverage);
-    node.hRange = meshPackHRange(hRange);
-    node.depth = depth;
-    node.next = prevHead;
+    StrandPpllNode node = meshPackPpllNode(
+        input.segStrandId.x,
+        input.segStrandId.y,
+        hitU,
+        coverage,
+        hRange,
+        depth,
+        prevHead);
     p.ppllNodes.store(nodeIdx, node);
 }
 
+uint meshSelectTailDepth24(uint layerDepth24[8], uint cap)
+{
+    if (cap == 8u) {
+        return layerDepth24[7];
+    }
+    uint tail = layerDepth24[7];
+    [unroll] for (uint k = 0u; k < 8u; ++k) {
+        if (k + 1u == cap) {
+            tail = layerDepth24[k];
+        }
+    }
+    return tail;
+}
+
 // ============================================================================
-// Pass 4: Resolve Per-Pixel Linked List into sorted bounded StrandVisibilityRecord[capacity]
+// Pass 4: Fast Zero-Spill Wave32 FP24-Integer Resolve of 16B PPLL
 // ============================================================================
 [shader("compute")]
-[numthreads(8, 8, 1)]
+[numthreads(8, 4, 1)]
 void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
 {
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
-    StrandFrame f = p.frame.load(0);
     uint2 px = tid.xy;
-    if (px.x >= f.width || px.y >= f.height) {
+    if (px.x >= p.width || px.y >= p.height) {
         return;
     }
 
-    uint pixelIdx = px.y * f.width + px.x;
+    uint pixelIdx = px.y * p.width + px.x;
     uint head = p.ppllHeads.load(pixelIdx);
     if (head == kStrandPpllNull) {
-        resolveUniform(p.counts)[px] = uint4(0u, 0u, 0u, f.historyValid);
+        resolveUniform(p.counts)[px] = uint4(0u, 0u, 0u, p.historyValid);
         return;
     }
 
-    uint cap = min(f.capacity, 8u);
+    uint cap = min(p.capacity, 8u);
     uint maxNodes = max(p.maxResolveNodes, cap);
-    StrandVisibilityRecord layers[8];
-    uint layerStrandIds[8];
+
+    uint layerW0[8];      // seg21 | cov11
+    uint layerU7H[8];     // u7[6:0] | hMin8[15:8] | hMax8[23:16]
+    uint layerDepth24[8]; // monotonic FP24 uint
+    uint layerStrand[8];  // strandId24
     [unroll] for (uint k = 0u; k < 8u; ++k) {
-        layers[k].segment = 0u;
-        layers[k].uCoverage = 0u;
-        layers[k].hRange = 0u;
-        layers[k].depth = 1e30;
-        layerStrandIds[k] = 0xffffffffu;
+        layerW0[k] = 0u;
+        layerU7H[k] = 0u;
+        layerDepth24[k] = 0x00FFFFFFu;
+        layerStrand[k] = 0xFFFFFFFFu;
     }
+
     uint retained = 0u;
     uint overflow = 0u;
     uint candidateCount = 0u;
-    float tailDepth = 1e30;
+    uint tailDepth24 = 0x00FFFFFFu;
 
     uint curr = head;
     for (uint iter = 0u; iter < maxNodes && curr != kStrandPpllNull; ++iter) {
         StrandPpllNode node = p.ppllNodes.load(curr);
-        curr = node.next;
+        curr = node.w1 & 0x01FFFFFFu;
         ++candidateCount;
 
-        uint strandId = node.strandId;
-        float cov = meshUnpackCoverage(node.uCoverage);
+        uint depth24 = node.w2 & 0x00FFFFFFu;
+        // Fast integer early-out BEFORE Joint-Union or sorting when layer buffer is full.
+        if (retained == cap && depth24 >= tailDepth24) {
+            ++overflow;
+            continue;
+        }
 
-        // Joint Union: merge hits belonging to the same strand (100% static unrolled register scan).
+        uint strandId = node.w3 & 0x00FFFFFFu;
+        uint cov11 = node.w0 >> 21u;
+        uint packedU7H = (node.w1 >> 25u) | ((node.w2 >> 24u) << 8u) | ((node.w3 >> 24u) << 16u);
+
+        // Joint Union: merge hits belonging to the same strand (100% static register scan).
         bool merged = false;
         bool depthChanged = false;
         [unroll] for (uint k = 0u; k < 8u; ++k) {
-            if (layerStrandIds[k] == strandId) {
-                float existCov = meshUnpackCoverage(layers[k].uCoverage);
-                if (cov > existCov || (cov == existCov && node.depth < layers[k].depth)) {
-                    layers[k].segment = node.segment;
-                    layers[k].uCoverage = node.uCoverage;
-                    layers[k].hRange = node.hRange;
-                    layers[k].depth = node.depth;
+            if (layerStrand[k] == strandId) {
+                uint existCov11 = layerW0[k] >> 21u;
+                if (cov11 > existCov11 || (cov11 == existCov11 && depth24 < layerDepth24[k])) {
+                    layerW0[k] = node.w0;
+                    layerU7H[k] = packedU7H;
+                    layerDepth24[k] = depth24;
                     depthChanged = true;
                 }
                 merged = true;
@@ -636,73 +752,63 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
         }
         if (merged) {
             if (depthChanged) {
-                // Static adjacent bubble up + down to restore ascending depth order in registers.
                 [unroll] for (uint k = 0u; k < 7u; ++k) {
-                    if (layers[k + 1u].depth < layers[k].depth) {
-                        StrandVisibilityRecord tr = layers[k];
-                        layers[k] = layers[k + 1u];
-                        layers[k + 1u] = tr;
-                        uint ts = layerStrandIds[k];
-                        layerStrandIds[k] = layerStrandIds[k + 1u];
-                        layerStrandIds[k + 1u] = ts;
+                    if (layerDepth24[k + 1u] < layerDepth24[k]) {
+                        uint t0 = layerW0[k]; layerW0[k] = layerW0[k + 1u]; layerW0[k + 1u] = t0;
+                        uint t1 = layerU7H[k]; layerU7H[k] = layerU7H[k + 1u]; layerU7H[k + 1u] = t1;
+                        uint t2 = layerDepth24[k]; layerDepth24[k] = layerDepth24[k + 1u]; layerDepth24[k + 1u] = t2;
+                        uint t3 = layerStrand[k]; layerStrand[k] = layerStrand[k + 1u]; layerStrand[k + 1u] = t3;
                     }
                 }
                 [unroll] for (int k = 6; k >= 0; --k) {
-                    if (layers[k + 1].depth < layers[k].depth) {
-                        StrandVisibilityRecord tr = layers[k];
-                        layers[k] = layers[k + 1];
-                        layers[k + 1] = tr;
-                        uint ts = layerStrandIds[k];
-                        layerStrandIds[k] = layerStrandIds[k + 1];
-                        layerStrandIds[k + 1] = ts;
+                    if (layerDepth24[k + 1] < layerDepth24[k]) {
+                        uint t0 = layerW0[k]; layerW0[k] = layerW0[k + 1]; layerW0[k + 1] = t0;
+                        uint t1 = layerU7H[k]; layerU7H[k] = layerU7H[k + 1]; layerU7H[k + 1] = t1;
+                        uint t2 = layerDepth24[k]; layerDepth24[k] = layerDepth24[k + 1]; layerDepth24[k + 1] = t2;
+                        uint t3 = layerStrand[k]; layerStrand[k] = layerStrand[k + 1]; layerStrand[k + 1] = t3;
                     }
                 }
-                [unroll] for (uint k = 0u; k < 8u; ++k) {
-                    if (k + 1u == cap) { tailDepth = layers[k].depth; }
-                }
+                tailDepth24 = meshSelectTailDepth24(layerDepth24, cap);
             }
             continue;
         }
 
         if (retained == cap) {
             ++overflow;
-            if (node.depth >= tailDepth) {
-                continue;
-            }
         } else {
             ++retained;
         }
 
-        // Static unrolled register-resident sorted insert (zero dynamic indexing / stack spill).
-        StrandVisibilityRecord ins;
-        ins.segment = node.segment;
-        ins.uCoverage = node.uCoverage;
-        ins.hRange = node.hRange;
-        ins.depth = node.depth;
+        uint insW0 = node.w0;
+        uint insU7H = packedU7H;
+        uint insDepth = depth24;
         uint insStrand = strandId;
         [unroll] for (uint k = 0u; k < 8u; ++k) {
-            if (k < cap && ins.depth < layers[k].depth) {
-                StrandVisibilityRecord tr = layers[k];
-                layers[k] = ins;
-                ins = tr;
-                uint ts = layerStrandIds[k];
-                layerStrandIds[k] = insStrand;
-                insStrand = ts;
+            if (k < cap && insDepth < layerDepth24[k]) {
+                uint t0 = layerW0[k]; layerW0[k] = insW0; insW0 = t0;
+                uint t1 = layerU7H[k]; layerU7H[k] = insU7H; insU7H = t1;
+                uint t2 = layerDepth24[k]; layerDepth24[k] = insDepth; insDepth = t2;
+                uint t3 = layerStrand[k]; layerStrand[k] = insStrand; insStrand = t3;
             }
         }
-        [unroll] for (uint k = 0u; k < 8u; ++k) {
-            if (k + 1u == cap) { tailDepth = layers[k].depth; }
-        }
+        tailDepth24 = meshSelectTailDepth24(layerDepth24, cap);
     }
     if (curr != kStrandPpllNull) {
         ++overflow;
     }
 
-    uint baseOut = pixelIdx * f.capacity;
+    uint baseOut = pixelIdx * p.capacity;
     [unroll] for (uint i = 0u; i < 8u; ++i) {
         if (i < retained) {
-            p.records.store(baseOut + i, layers[i]);
+            uint w0 = layerW0[i];
+            uint u7h = layerU7H[i];
+            StrandVisibilityRecord rec;
+            rec.segment = w0 & 0x001FFFFFu;
+            rec.uCoverage = meshPackUCoverageFromCompact(u7h & 0x7Fu, w0 >> 21u);
+            rec.hRange = meshPackHRangeFromCompact((u7h >> 8u) & 0xFFu, (u7h >> 16u) & 0xFFu);
+            rec.depth = asfloat(layerDepth24[i] << 8u);
+            p.records.store(baseOut + i, rec);
         }
     }
-    resolveUniform(p.counts)[px] = uint4(retained, overflow, candidateCount, f.historyValid);
+    resolveUniform(p.counts)[px] = uint4(retained, overflow, candidateCount, p.historyValid);
 }

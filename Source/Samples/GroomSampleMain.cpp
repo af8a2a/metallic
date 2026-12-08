@@ -206,18 +206,53 @@ int runGroomBenchmark(const std::filesystem::path& outDir, bool enableValidation
         return out;
     };
 
+    auto readCountsStats = [&](RenderGraph& graph, nlohmann::json& sections) {
+        preview.setRawReadbackEnabled(true);
+        if (preview.render(graph, kWidth, kHeight, "Strands.counts", true)) {
+            const auto& bytes = preview.readbackBytes();
+            if (bytes.size() >= size_t(kWidth) * kHeight * 16u) {
+                uint64_t covered = 0, overflowPx = 0, totalCand = 0, gt32 = 0, gt64 = 0, gt128 = 0;
+                uint32_t maxCand = 0;
+                for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                    uint32_t c[4]{};
+                    std::memcpy(c, bytes.data() + px * 16u, 16u);
+                    if (c[0] > 0u) {
+                        ++covered;
+                        if (c[1] > 0u) { ++overflowPx; }
+                        totalCand += c[2];
+                        maxCand = std::max(maxCand, c[2]);
+                        if (c[2] > 32u) { ++gt32; }
+                        if (c[2] > 64u) { ++gt64; }
+                        if (c[2] >= 128u) { ++gt128; }
+                    }
+                }
+                sections["_coveredPixels"] = covered;
+                sections["_overflowPixels"] = overflowPx;
+                sections["_totalPpllCandidates"] = totalCand;
+                sections["_avgCandidatesPerHairPx"] = covered ? (double(totalCand) / double(covered)) : 0.0;
+                sections["_maxCandidates"] = maxCand;
+                sections["_pxGt32"] = gt32;
+                sections["_pxGt64"] = gt64;
+                sections["_pxGe128"] = gt128;
+            }
+        }
+        preview.setRawReadbackEnabled(false);
+    };
+
     // 1. 15K ChestnutLob Full P0 - Compute 8x8 Hi-Z
     compute15k.graph.findNode("Strands")->properties["rasterMode"] = "compute";
     compute15k.graph.markDirty();
-    const auto resCompute15k = runBench(compute15k.graph, "15k_Compute");
+    auto resCompute15k = runBench(compute15k.graph, "15k_Compute");
     if (!resCompute15k) { return 1; }
 
-    // 2. 15K ChestnutLob Full P0 - Task+Mesh Shader + PPLL
+    // 2. 15K ChestnutLob Full P0 - Task+Mesh Shader + PPLL (exact same Halton frame cadence as Compute)
     mesh15k.graph.findNode("Strands")->properties["rasterMode"] = "meshShader";
     mesh15k.graph.findNode("Strands")->properties["ppllNodeBudget"] = int(kStrandDefaultPpllNodes);
     mesh15k.graph.markDirty();
-    const auto resMesh15k = runBench(mesh15k.graph, "15k_MeshPpll");
+    auto resMesh15k = runBench(mesh15k.graph, "15k_MeshPpll");
     if (!resMesh15k) { return 1; }
+    readCountsStats(mesh15k.graph, resMesh15k->sections);
+    readCountsStats(compute15k.graph, resCompute15k->sections);
 
     // Pixel MAE & max diff between Compute and Mesh+PPLL
     double portraitMae = 0.0;
@@ -294,8 +329,9 @@ int runGroomBenchmark(const std::filesystem::path& outDir, bool enableValidation
     m1Props["camera"] = crowdCam;
     mesh1M.graph.findNode("VBuffer")->properties["camera"] = crowdCam;
     mesh1M.graph.markDirty();
-    const auto resMesh1M = runBench(mesh1M.graph, "1_25M_MeshPpll");
+    auto resMesh1M = runBench(mesh1M.graph, "1_25M_MeshPpll");
     if (!resMesh1M) { return 1; }
+    readCountsStats(mesh1M.graph, resMesh1M->sections);
 
     const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
     std::filesystem::create_directories(outDir);

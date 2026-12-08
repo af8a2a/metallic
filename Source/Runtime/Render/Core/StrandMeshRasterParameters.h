@@ -10,18 +10,23 @@ typealias StrandMeshUInt = uint;
 #endif
 
 static const StrandMeshUInt kStrandMeshClusterSize = 32u;
-static const StrandMeshUInt kStrandPpllNull = 0xFFFFFFFFu;
-static const StrandMeshUInt kStrandDefaultPpllNodes = 16777216u; // 16M fragments (~384 MiB at 24 B/node)
-static const StrandMeshUInt kStrandMaxPpllNodes = 33554432u;     // 32M fragments (~768 MiB at 24 B/node)
+static const StrandMeshUInt kStrandPpllNull = 0x01FFFFFFu;       // 25-bit null sentinel
+static const StrandMeshUInt kStrandPpllShardCount = 64u;         // 64 L2-striped allocators (zero single-line contention)
+static const StrandMeshUInt kStrandPpllShardStride = 16u;        // 64 bytes per shard counter (1 cache line, zero false sharing)
+static const StrandMeshUInt kStrandDefaultPpllNodes = 16777216u; // 16M fragments (~256 MiB at 16 B/node)
+static const StrandMeshUInt kStrandMaxPpllNodes = 33423360u;     // 31.875M fragments (< 25-bit sentinel, multiple of 64, ~510 MiB)
 
+// Compact 16-byte (uint4) 128-bit aligned PPLL node (single LDG.128 / STG.128 transaction):
+//   w0: segment[20:0] (21b, <=2,097,152) | cov11[31:21] (11b, [0..2047])
+//   w1: next[24:0] (25b, kStrandPpllNull = 0x01FFFFFF) | u7[31:25] (7b, [0..127])
+//   w2: depthFp24[23:0] (top 24b of positive IEEE-754 float32) | hMin8[31:24] (snorm8 + 127)
+//   w3: strandId24[23:0] (low 24b of strandId) | hMax8[31:24] (snorm8 + 127)
 struct StrandPpllNode
 {
-    StrandMeshUInt segment;
-    StrandMeshUInt strandId;  // cached from StrandSegmentHot.identity.x to avoid DRAM gather in PPLL resolve
-    StrandMeshUInt uCoverage; // low 16: unorm16 u [0,1], high 16: fp16 coverage [0,1]
-    StrandMeshUInt hRange;    // low 16: snorm16 hMin, high 16: snorm16 hMax
-    float depth;              // linear view-space depth
-    StrandMeshUInt next;      // next node index in PPLL or kStrandPpllNull
+    StrandMeshUInt w0;
+    StrandMeshUInt w1;
+    StrandMeshUInt w2;
+    StrandMeshUInt w3;
 };
 
 #ifdef __cplusplus
@@ -55,7 +60,7 @@ struct StrandMeshRasterParams
     StrandMeshHotBuf segmentsHot;
     StrandMeshFrameBuf frame;
     StrandMeshFloatROBuf opaqueHiZ;
-    StrandMeshUIntRWBuf ppllHeads;    // [0..W*H-1]: head indices, [W*H]: node allocator counter, [W*H+1]: overflow count
+    StrandMeshUIntRWBuf ppllHeads; // [0..W*H-1]: heads, [W*H + shard*16]: shard alloc counters, [W*H + 64*16]: overflow count
     StrandMeshPpllNodeRWBuf ppllNodes;
     StrandMeshRecordsRWBuf records;
     StrandMeshUIntRWBuf domDepth;
@@ -63,21 +68,29 @@ struct StrandMeshRasterParams
     StrandMeshSampledTex opaqueDepth;
     StrandMeshCountsTex counts;
     StrandMeshUInt maxPpllNodes;
+    StrandMeshUInt shardCapacity;
     StrandMeshUInt hasOpaqueDepth;
     StrandMeshUInt opaqueDepthMode;
     StrandMeshUInt hasOpaqueHiZ;
     StrandMeshUInt maxResolveNodes;
+    StrandMeshUInt width;
+    StrandMeshUInt height;
+    StrandMeshUInt capacity;
+    StrandMeshUInt historyValid;
+    float jitterX;
+    float jitterY;
+    float cameraNear;
+    float cameraFar;
+    float cameraRightTan;
+    float lodOpacityScale;
     StrandMeshUInt pad0;
     StrandMeshUInt pad1;
-    StrandMeshUInt pad2;
-    StrandMeshUInt pad3;
-    StrandMeshUInt pad4;
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandMeshRasterABI = 0x535452414e444d53ull; // "STRANDMS"
-static_assert(sizeof(StrandPpllNode) == 24);
-// 8 GPUBufferSpan (8*12=96) + 2 handles (2*4=8) + 10 uint32 (40) = 144 bytes.
-static_assert(sizeof(StrandMeshRasterParams) == 144);
+inline constexpr uint64_t kStrandMeshRasterABI = 0x535452414e444d54ull; // "STRANDMT" (v2 16B PPLL + 64-shard)
+static_assert(sizeof(StrandPpllNode) == 16);
+// 8 GPUBufferSpan (8*12=96) + 2 handles (2*4=8) + 18 scalars (72) = 176 bytes.
+static_assert(sizeof(StrandMeshRasterParams) == 176);
 #endif
 }
