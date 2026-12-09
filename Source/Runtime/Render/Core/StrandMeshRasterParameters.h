@@ -64,7 +64,7 @@ struct StrandMeshRasterParams
     StrandMeshHotBuf segmentsHot;
     StrandMeshFrameBuf frame;
     StrandMeshFloatROBuf opaqueHiZ;
-    StrandMeshUIntRWBuf ppllHeads; // [0..W*H-1]: heads, [W*H + shard*16]: shard alloc counters, [W*H + 64*16]: overflow count
+    StrandMeshUIntRWBuf ppllHeads; // [0..2*W*H-1]: interleaved {headWord(count7|node25), minDepth24}, [2*W*H + shard*16]: shard alloc counters, [2*W*H + 64*16]: overflow count
     StrandMeshPpllNodeRWBuf ppllNodes;
     StrandMeshRecordsRWBuf records;
     StrandMeshUIntRWBuf domDepth;

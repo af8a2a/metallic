@@ -1144,9 +1144,12 @@ void strandOpaqueDepthFragmentMain()
 }
 
 // ============================================================================
-// Pass 1c: Build 6-level conservative Max linear view-Z Hi-Z pyramid from opaqueDepth
+// Pass 1c: Build 6-level conservative Max + Min linear view-Z Hi-Z pyramid from opaqueDepth
+//   [0..total): Max opaque view-Z (proves segMinZ > maxOpaqueZ -> fully occluded)
+//   [total..2*total): Min opaque view-Z (proves segMaxZ <= minOpaqueZ -> fully in front, skip per-fragment depth fetch)
 // ============================================================================
 groupshared float gsHiZ[8][8];
+groupshared float gsHiZMin[8][8];
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -1160,13 +1163,15 @@ void strandBuildHiZ0Main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 dim1 = strandHiZDim(f.width, f.height, 1u);
     uint2 dim2 = strandHiZDim(f.width, f.height, 2u);
     uint2 dim3 = strandHiZDim(f.width, f.height, 3u);
+    uint minBase = strandHiZOffset(f.width, f.height, 6u);
 
     uint lx = gtid.x;
     uint ly = gtid.y;
     uint gx = gid.x * 8u + lx;
     uint gy = gid.y * 8u + ly;
 
-    float v = 0.0;
+    float vMax = 0.0;
+    float vMin = f.camera.forwardFar.w;
     if (gx < dim0.x && gy < dim0.y) {
         uint baseX = gx * 4u;
         uint baseY = gy * 4u;
@@ -1174,23 +1179,33 @@ void strandBuildHiZ0Main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             uint py = min(baseY + dy, f.height - 1u);
             [unroll] for (uint dx = 0u; dx < 4u; ++dx) {
                 uint px = min(baseX + dx, f.width - 1u);
-                v = max(v, resolveStrandOpaqueViewZ(p, f, uint2(px, py)));
+                float oz = resolveStrandOpaqueViewZ(p, f, uint2(px, py));
+                vMax = max(vMax, oz);
+                vMin = min(vMin, oz);
             }
         }
-        p.opaqueHiZ.store(gy * dim0.x + gx, v);
+        uint idx0 = gy * dim0.x + gx;
+        p.opaqueHiZ.store(idx0, vMax);
+        p.opaqueHiZ.store(minBase + idx0, vMin);
     }
-    gsHiZ[ly][lx] = v;
+    gsHiZ[ly][lx] = vMax;
+    gsHiZMin[ly][lx] = vMin;
     GroupMemoryBarrierWithGroupSync();
 
     // Level 1 (8x8 pixel blocks)
     if ((lx & 1u) == 0u && (ly & 1u) == 0u) {
         float m1 = max(max(gsHiZ[ly][lx], gsHiZ[ly][lx + 1u]),
                        max(gsHiZ[ly + 1u][lx], gsHiZ[ly + 1u][lx + 1u]));
+        float n1 = min(min(gsHiZMin[ly][lx], gsHiZMin[ly][lx + 1u]),
+                       min(gsHiZMin[ly + 1u][lx], gsHiZMin[ly + 1u][lx + 1u]));
         gsHiZ[ly][lx] = m1;
+        gsHiZMin[ly][lx] = n1;
         uint x1 = gid.x * 4u + (lx >> 1u);
         uint y1 = gid.y * 4u + (ly >> 1u);
         if (x1 < dim1.x && y1 < dim1.y) {
-            p.opaqueHiZ.store(strandHiZOffset(f.width, f.height, 1u) + y1 * dim1.x + x1, m1);
+            uint idx1 = strandHiZOffset(f.width, f.height, 1u) + y1 * dim1.x + x1;
+            p.opaqueHiZ.store(idx1, m1);
+            p.opaqueHiZ.store(minBase + idx1, n1);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1199,11 +1214,16 @@ void strandBuildHiZ0Main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if ((lx & 3u) == 0u && (ly & 3u) == 0u) {
         float m2 = max(max(gsHiZ[ly][lx], gsHiZ[ly][lx + 2u]),
                        max(gsHiZ[ly + 2u][lx], gsHiZ[ly + 2u][lx + 2u]));
+        float n2 = min(min(gsHiZMin[ly][lx], gsHiZMin[ly][lx + 2u]),
+                       min(gsHiZMin[ly + 2u][lx], gsHiZMin[ly + 2u][lx + 2u]));
         gsHiZ[ly][lx] = m2;
+        gsHiZMin[ly][lx] = n2;
         uint x2 = gid.x * 2u + (lx >> 2u);
         uint y2 = gid.y * 2u + (ly >> 2u);
         if (x2 < dim2.x && y2 < dim2.y) {
-            p.opaqueHiZ.store(strandHiZOffset(f.width, f.height, 2u) + y2 * dim2.x + x2, m2);
+            uint idx2 = strandHiZOffset(f.width, f.height, 2u) + y2 * dim2.x + x2;
+            p.opaqueHiZ.store(idx2, m2);
+            p.opaqueHiZ.store(minBase + idx2, n2);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1211,8 +1231,11 @@ void strandBuildHiZ0Main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // Level 3 (32x32 pixel blocks)
     if (lx == 0u && ly == 0u) {
         float m3 = max(max(gsHiZ[0][0], gsHiZ[0][4]), max(gsHiZ[4][0], gsHiZ[4][4]));
+        float n3 = min(min(gsHiZMin[0][0], gsHiZMin[0][4]), min(gsHiZMin[4][0], gsHiZMin[4][4]));
         if (gid.x < dim3.x && gid.y < dim3.y) {
-            p.opaqueHiZ.store(strandHiZOffset(f.width, f.height, 3u) + gid.y * dim3.x + gid.x, m3);
+            uint idx3 = strandHiZOffset(f.width, f.height, 3u) + gid.y * dim3.x + gid.x;
+            p.opaqueHiZ.store(idx3, m3);
+            p.opaqueHiZ.store(minBase + idx3, n3);
         }
     }
 }
@@ -1228,27 +1251,38 @@ void strandBuildHiZ1Main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 dim3 = strandHiZDim(f.width, f.height, 3u);
     uint2 dim4 = strandHiZDim(f.width, f.height, 4u);
     uint2 dim5 = strandHiZDim(f.width, f.height, 5u);
+    uint minBase = strandHiZOffset(f.width, f.height, 6u);
 
     uint lx = gtid.x;
     uint ly = gtid.y;
     uint gx = gid.x * 8u + lx;
     uint gy = gid.y * 8u + ly;
 
-    float v = (gx < dim3.x && gy < dim3.y)
-        ? p.opaqueHiZ.load(strandHiZOffset(f.width, f.height, 3u) + gy * dim3.x + gx)
-        : 0.0;
-    gsHiZ[ly][lx] = v;
+    float vMax = 0.0;
+    float vMin = f.camera.forwardFar.w;
+    if (gx < dim3.x && gy < dim3.y) {
+        uint idx3 = strandHiZOffset(f.width, f.height, 3u) + gy * dim3.x + gx;
+        vMax = p.opaqueHiZ.load(idx3);
+        vMin = p.opaqueHiZ.load(minBase + idx3);
+    }
+    gsHiZ[ly][lx] = vMax;
+    gsHiZMin[ly][lx] = vMin;
     GroupMemoryBarrierWithGroupSync();
 
     // Level 4 (64x64 pixel blocks)
     if ((lx & 1u) == 0u && (ly & 1u) == 0u) {
         float m4 = max(max(gsHiZ[ly][lx], gsHiZ[ly][lx + 1u]),
                        max(gsHiZ[ly + 1u][lx], gsHiZ[ly + 1u][lx + 1u]));
+        float n4 = min(min(gsHiZMin[ly][lx], gsHiZMin[ly][lx + 1u]),
+                       min(gsHiZMin[ly + 1u][lx], gsHiZMin[ly + 1u][lx + 1u]));
         gsHiZ[ly][lx] = m4;
+        gsHiZMin[ly][lx] = n4;
         uint x4 = gid.x * 4u + (lx >> 1u);
         uint y4 = gid.y * 4u + (ly >> 1u);
         if (x4 < dim4.x && y4 < dim4.y) {
-            p.opaqueHiZ.store(strandHiZOffset(f.width, f.height, 4u) + y4 * dim4.x + x4, m4);
+            uint idx4 = strandHiZOffset(f.width, f.height, 4u) + y4 * dim4.x + x4;
+            p.opaqueHiZ.store(idx4, m4);
+            p.opaqueHiZ.store(minBase + idx4, n4);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1257,10 +1291,14 @@ void strandBuildHiZ1Main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if ((lx & 3u) == 0u && (ly & 3u) == 0u) {
         float m5 = max(max(gsHiZ[ly][lx], gsHiZ[ly][lx + 2u]),
                        max(gsHiZ[ly + 2u][lx], gsHiZ[ly + 2u][lx + 2u]));
+        float n5 = min(min(gsHiZMin[ly][lx], gsHiZMin[ly][lx + 2u]),
+                       min(gsHiZMin[ly + 2u][lx], gsHiZMin[ly + 2u][lx + 2u]));
         uint x5 = gid.x * 2u + (lx >> 2u);
         uint y5 = gid.y * 2u + (ly >> 2u);
         if (x5 < dim5.x && y5 < dim5.y) {
-            p.opaqueHiZ.store(strandHiZOffset(f.width, f.height, 5u) + y5 * dim5.x + x5, m5);
+            uint idx5 = strandHiZOffset(f.width, f.height, 5u) + y5 * dim5.x + x5;
+            p.opaqueHiZ.store(idx5, m5);
+            p.opaqueHiZ.store(minBase + idx5, n5);
         }
     }
 }

@@ -7141,6 +7141,7 @@ public:
             require(sharedView.setCameraProperties(portraitCam), "Set portrait Lumen RenderView camera");
             require(sharedView.setRenderResolution(kWidth, kHeight), "Set portrait Lumen RenderView resolution");
             sharedView.setAdaptiveResolution(false);
+            sharedView.setTemporalJitter(true);
             preview.bindRenderView(&sharedView);
 
             auto makePortraitGraph = [&](bool enablePhaseL3Feedback) {
@@ -7466,5 +7467,433 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomPortraitLumenSkinBounceCompareTest);
+
+class GroomPortraitLumenHairTAACompatTest final : public RHITest
+{
+public:
+    GroomPortraitLumenHairTAACompatTest()
+    {
+        name = "groom_portrait_lumen_hair_taa_compat";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            RenderSampleLoadResult lumenSample;
+            std::string log;
+            require(loadBuiltInRenderSample("groom-realtime-strands-lumen", lumenSample, log),
+                    "Failed to load groom-realtime-strands-lumen: " + log);
+            require(!lumenSample.desc.scenePath.empty() && std::filesystem::exists(lumenSample.desc.scenePath),
+                    "Missing GroomLookDev scene: " + lumenSample.desc.scenePath);
+
+            scene::SceneDocument document;
+            require(document.load(lumenSample.desc.scenePath), "Failed to load GroomLookDev.metallic_scene.json");
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize preview for portrait Lumen + Hair-TAA compatibility test");
+            if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
+                return RHITestResult::skip("GPU does not support Mesh Shaders");
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 960u;
+            constexpr uint32_t kHeight = 720u;
+            const nlohmann::json portraitCam = {
+                {"eye", {0.0f, 0.06f, 2.15f}},
+                {"center", {0.0f, 0.02f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 38.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 100.0f},
+            };
+            RenderView sharedView;
+            require(sharedView.setCameraProperties(portraitCam), "Set Hair-TAA + Lumen camera");
+            require(sharedView.setRenderResolution(kWidth, kHeight), "Set Hair-TAA + Lumen resolution");
+            sharedView.setAdaptiveResolution(false);
+            preview.bindRenderView(&sharedView);
+
+            auto buildGraph = [&](bool temporalJitter, bool enableHairTaa, bool enablePhaseL3) {
+                RenderSampleLoadResult loaded;
+                std::string err;
+                require(loadBuiltInRenderSample("groom-realtime-strands-lumen", loaded, err), err);
+                RenderGraph graph = std::move(loaded.graph);
+                if (auto* vb = graph.findNode("VBuffer")) {
+                    vb->properties["temporalJitter"] = temporalJitter;
+                }
+                if (auto* sim = graph.findNode("SimGuides")) {
+                    sim->properties["wind"] = {0.0f, 0.0f, 0.0f};
+                    sim->properties["windTurbulence"] = 0.0f;
+                }
+                if (auto* res = graph.findNode("Resolve")) {
+                    res->properties["temporalAA"] = enableHairTaa;
+                }
+                if (!enablePhaseL3) {
+                    if (auto* st = graph.findNode("ScreenTrace")) {
+                        st->properties["historyProducer"] = "Temporal";
+                    }
+                    if (auto* temp = graph.findNode("Temporal")) {
+                        temp->properties["publishScreenTraceHistory"] = true;
+                    }
+                    if (auto* strands = graph.findNode("Strands")) {
+                        strands->properties["exportStrandDepth"] = false;
+                    }
+                    if (auto* fiber = graph.findNode("Fiber")) {
+                        fiber->properties["publishScreenTraceHistory"] = false;
+                    }
+                    for (const auto& edge : graph.edges()) {
+                        if (edge.dstPass == "ScreenTrace" && edge.dstField == "extraDepth") {
+                            require(graph.removeEdge(edge.id), "Remove extraDepth edge");
+                            break;
+                        }
+                    }
+                    require(graph.addEdge("VBuffer.depth", "Temporal.sceneDepth") != nullptr,
+                            "Wire Temporal.sceneDepth");
+                }
+                graph.markDirty();
+                return graph;
+            };
+
+            auto roiMae = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                              uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                double sum = 0.0;
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum += (std::abs(int(pa[i + 0]) - int(pb[i + 0])) +
+                                std::abs(int(pa[i + 1]) - int(pb[i + 1])) +
+                                std::abs(int(pa[i + 2]) - int(pb[i + 2]))) / (3.0 * 255.0);
+                        ++cnt;
+                    }
+                }
+                return cnt > 0u ? (sum / double(cnt)) : 0.0;
+            };
+
+            auto roiPsnr = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                               uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                double mse = 0.0;
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        for (uint32_t c = 0; c < 3u; ++c) {
+                            const double d = (double(pa[i + c]) - double(pb[i + c])) / 255.0;
+                            mse += d * d;
+                        }
+                        ++cnt;
+                    }
+                }
+                mse /= std::max(size_t(1u), cnt * 3u);
+                return mse > 1e-12 ? (10.0 * std::log10(1.0 / mse)) : 99.0;
+            };
+
+            // 1. 16x Halton SSAA Reference (jittered, Resolve.temporalAA=false, averaged over 16 converged frames)
+            //    Also measure raw jittered frame-to-frame shimmer without Hair-TAA.
+            sharedView.setTemporalJitter(true);
+            RenderGraph refGraph = buildGraph(true, false, true);
+            std::vector<double> refAccum(size_t(kWidth) * kHeight * 3u, 0.0);
+            std::vector<uint32_t> prevJitterNoTaa;
+            double jitterNoTaaShimmerSum = 0.0;
+            uint32_t jitterNoTaaShimmerCount = 0u;
+            constexpr uint32_t kRefWarmup = 12u;
+            constexpr uint32_t kRefSamples = 16u;
+            for (uint32_t f = 0; f < kRefWarmup + kRefSamples; ++f) {
+                const bool cap = (f >= kRefWarmup);
+                require(bool(preview.render(refGraph, kWidth, kHeight, "FinalBlit.color", cap)),
+                        "Hair-TAA SSAA reference render failed: " + preview.lastLog());
+                if (cap) {
+                    const auto& px = preview.pixels();
+                    const auto* b = reinterpret_cast<const uint8_t*>(px.data());
+                    for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+                        refAccum[i * 3u + 0u] += b[i * 4u + 0u];
+                        refAccum[i * 3u + 1u] += b[i * 4u + 1u];
+                        refAccum[i * 3u + 2u] += b[i * 4u + 2u];
+                    }
+                    if (!prevJitterNoTaa.empty()) {
+                        // Hair silhouette + hairline + flyaway ROI (covers crown, side locks, and wispy tips)
+                        jitterNoTaaShimmerSum += roiMae(prevJitterNoTaa, px, 230u, 20u, 730u, 640u);
+                        ++jitterNoTaaShimmerCount;
+                    }
+                    prevJitterNoTaa = px;
+                }
+            }
+            std::vector<uint32_t> ssaaRefPixels(size_t(kWidth) * kHeight, 0xffffffffu);
+            auto* refBytes = reinterpret_cast<uint8_t*>(ssaaRefPixels.data());
+            for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+                refBytes[i * 4u + 0u] = uint8_t(std::clamp(std::lround(refAccum[i * 3u + 0u] / kRefSamples), 0l, 255l));
+                refBytes[i * 4u + 1u] = uint8_t(std::clamp(std::lround(refAccum[i * 3u + 1u] / kRefSamples), 0l, 255l));
+                refBytes[i * 4u + 2u] = uint8_t(std::clamp(std::lround(refAccum[i * 3u + 2u] / kRefSamples), 0l, 255l));
+                refBytes[i * 4u + 3u] = 255u;
+            }
+            const double jitterNoTaaShimmer = jitterNoTaaShimmerSum / std::max(1u, jitterNoTaaShimmerCount);
+
+            // 2. No-TAA Unjittered 1-spp baseline (Lumen L1+L2+L3 ON)
+            sharedView.setTemporalJitter(false);
+            RenderGraph noTaaGraph = buildGraph(false, false, true);
+            for (uint32_t f = 0; f < 20u; ++f) {
+                require(bool(preview.render(noTaaGraph, kWidth, kHeight, "FinalBlit.color", f == 19u)),
+                        "No-TAA render failed: " + preview.lastLog());
+            }
+            const std::vector<uint32_t> noTaaPixels = preview.pixels();
+
+            // 3. Full Dual-Speed Hair-TAA + Core/Fringe + Lumen Phase L1+L2+L3 (jittered)
+            sharedView.setTemporalJitter(true);
+            RenderGraph taaL3Graph = buildGraph(true, true, true);
+            std::vector<uint32_t> prevTaaPixels;
+            double hairTaaShimmerSum = 0.0;
+            uint32_t hairTaaShimmerCount = 0u;
+            std::vector<double> sV, gV, rcV, fV, rV, tV;
+            constexpr uint32_t kTaaFrames = 28u;
+            for (uint32_t f = 0; f < kTaaFrames; ++f) {
+                const bool cap = (f >= kTaaFrames - 6u);
+                require(bool(preview.render(taaL3Graph, kWidth, kHeight, "FinalBlit.color", cap)),
+                        "Hair-TAA + Lumen L3 render failed: " + preview.lastLog());
+                if (cap) {
+                    const auto& px = preview.pixels();
+                    if (!prevTaaPixels.empty()) {
+                        hairTaaShimmerSum += roiMae(prevTaaPixels, px, 230u, 20u, 730u, 640u);
+                        ++hairTaaShimmerCount;
+                    }
+                    prevTaaPixels = px;
+                }
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                    !completed.empty() && f >= 6u) {
+                    const auto& st = completed.back();
+                    tV.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "Strands") { sV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Gather") { gV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "RadianceCache") { rcV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Fiber") { fV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Resolve") { rV.push_back(n.gpuMilliseconds); }
+                    }
+                }
+            }
+            const std::vector<uint32_t> hairTaaPixels = prevTaaPixels;
+            const double hairTaaShimmer = hairTaaShimmerSum / std::max(1u, hairTaaShimmerCount);
+
+            // Readback raw Fiber.fringeColor (RGBA16Sfloat) to verify non-empty flyaway Core/Fringe split
+            auto readbackHalfRgba = [&](RenderGraph& graph, const char* outputName) -> std::vector<float> {
+                preview.setRawReadbackEnabled(true);
+                require(bool(preview.render(graph, kWidth, kHeight, outputName, true)),
+                        std::string("Raw readback failed for ") + outputName + ": " + preview.lastLog());
+                const auto& raw = preview.readbackBytes();
+                const Format fmt = preview.readbackFormat();
+                std::vector<float> out(size_t(kWidth) * kHeight * 4u, 0.0f);
+                if (fmt == Format::RGBA32Sfloat && raw.size() == size_t(kWidth) * kHeight * 16u) {
+                    std::memcpy(out.data(), raw.data(), raw.size());
+                    preview.setRawReadbackEnabled(false);
+                    return out;
+                }
+                const auto halfToFloat = [](uint16_t h) -> float {
+                    const uint32_t s = uint32_t(h & 0x8000u) << 16u;
+                    uint32_t e = (h >> 10u) & 0x1fu;
+                    uint32_t m = h & 0x03ffu;
+                    uint32_t bits = 0u;
+                    if (e == 0u) {
+                        if (m != 0u) {
+                            float v = float(m) * (1.0f / 16777216.0f);
+                            return s != 0u ? -v : v;
+                        }
+                        bits = s;
+                    } else if (e == 31u) {
+                        bits = s | 0x7f800000u | (m << 13u);
+                    } else {
+                        bits = s | ((e + 112u) << 23u) | (m << 13u);
+                    }
+                    float outF = 0.0f;
+                    std::memcpy(&outF, &bits, sizeof(float));
+                    return outF;
+                };
+                require(fmt == Format::RGBA16Sfloat && raw.size() == size_t(kWidth) * kHeight * 8u,
+                        std::string("Unexpected raw readback format for ") + outputName +
+                            " (bytes=" + std::to_string(raw.size()) + ")");
+                const auto* h4 = reinterpret_cast<const uint16_t*>(raw.data());
+                for (size_t i = 0; i < size_t(kWidth) * kHeight * 4u; ++i) {
+                    out[i] = halfToFloat(h4[i]);
+                }
+                preview.setRawReadbackEnabled(false);
+                return out;
+            };
+
+            const std::vector<float> fringeRgba = readbackHalfRgba(taaL3Graph, "Fiber.fringeColor");
+            const std::vector<float> l3Indirect = readbackHalfRgba(taaL3Graph, "Temporal.indirectDiffuse");
+            size_t fringePixels = 0u;
+            for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+                if (fringeRgba[i * 4u + 3u] > 0.02f) { ++fringePixels; }
+            }
+
+            // 4. Hair-TAA + Jitter WITHOUT Phase L3 hair-skin feedback (for direct Lumen compatibility A/B)
+            RenderGraph taaNoL3Graph = buildGraph(true, true, false);
+            for (uint32_t f = 0; f < 20u; ++f) {
+                require(bool(preview.render(taaNoL3Graph, kWidth, kHeight, "FinalBlit.color", false)),
+                        "Hair-TAA no-L3 baseline render failed: " + preview.lastLog());
+            }
+            const std::vector<float> noL3Indirect = readbackHalfRgba(taaNoL3Graph, "Temporal.indirectDiffuse");
+
+            auto indirectRoi = [&](const std::vector<float>& rgba,
+                                   std::initializer_list<std::array<uint32_t, 4>> boxes) {
+                std::array<double, 3> sum{0.0, 0.0, 0.0};
+                size_t cnt = 0u;
+                for (const auto& box : boxes) {
+                    for (uint32_t y = box[1]; y < box[3]; ++y) {
+                        for (uint32_t x = box[0]; x < box[2]; ++x) {
+                            const size_t i = (size_t(y) * kWidth + x) * 4u;
+                            const double r = std::max(double(rgba[i + 0]), 0.0);
+                            const double g = std::max(double(rgba[i + 1]), 0.0);
+                            const double b = std::max(double(rgba[i + 2]), 0.0);
+                            if (0.2126 * r + 0.7152 * g + 0.0722 * b > 1e-4) {
+                                sum[0] += r; sum[1] += g; sum[2] += b; ++cnt;
+                            }
+                        }
+                    }
+                }
+                const double inv = cnt > 0u ? (1.0 / double(cnt)) : 0.0;
+                return std::array<double, 3>{sum[0] * inv, sum[1] * inv, sum[2] * inv};
+            };
+            auto lumaOf = [](const std::array<double, 3>& c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+            auto rbOf = [](const std::array<double, 3>& c) { return c[0] / std::max(c[2], 1e-5); };
+
+            const auto baseForehead = indirectRoi(noL3Indirect, {{365u, 115u, 595u, 195u}});
+            const auto l3Forehead = indirectRoi(l3Indirect, {{365u, 115u, 595u, 195u}});
+            const auto baseNeck = indirectRoi(noL3Indirect, {{300u, 515u, 425u, 620u}, {535u, 515u, 660u, 620u}});
+            const auto l3Neck = indirectRoi(l3Indirect, {{300u, 515u, 425u, 620u}, {535u, 515u, 660u, 620u}});
+
+            // Hair-zone AA metrics vs 16x Halton SSAA reference
+            const double noTaaHairMae = roiMae(noTaaPixels, ssaaRefPixels, 230u, 20u, 730u, 640u);
+            const double hairTaaHairMae = roiMae(hairTaaPixels, ssaaRefPixels, 230u, 20u, 730u, 640u);
+            const double noTaaHairPsnr = roiPsnr(noTaaPixels, ssaaRefPixels, 230u, 20u, 730u, 640u);
+            const double hairTaaHairPsnr = roiPsnr(hairTaaPixels, ssaaRefPixels, 230u, 20u, 730u, 640u);
+            // Flyaway tip zone (lower-left & lower-right wispy ChestnutLob ends)
+            const double noTaaFlyawayMae = 0.5 * (
+                roiMae(noTaaPixels, ssaaRefPixels, 240u, 440u, 360u, 620u) +
+                roiMae(noTaaPixels, ssaaRefPixels, 600u, 440u, 720u, 620u));
+            const double hairTaaFlyawayMae = 0.5 * (
+                roiMae(hairTaaPixels, ssaaRefPixels, 240u, 440u, 360u, 620u) +
+                roiMae(hairTaaPixels, ssaaRefPixels, 600u, 440u, 720u, 620u));
+
+            // Save 3-panel full comparison + 2x zoomed hairline/flyaway detail strip
+            std::filesystem::create_directories(context.outputDirectory);
+            auto save3Panel = [&](const std::filesystem::path& outPath,
+                                  const std::vector<uint32_t>& p0, const std::vector<uint32_t>& p1,
+                                  const std::vector<uint32_t>& p2,
+                                  uint32_t cropX, uint32_t cropY, uint32_t cropW, uint32_t cropH, uint32_t scale) {
+                const uint32_t panelW = cropW * scale;
+                const uint32_t panelH = cropH * scale;
+                std::vector<uint8_t> strip(size_t(panelW * 3u) * panelH * 4u, 255u);
+                const std::array<const uint8_t*, 3> src{
+                    reinterpret_cast<const uint8_t*>(p0.data()),
+                    reinterpret_cast<const uint8_t*>(p1.data()),
+                    reinterpret_cast<const uint8_t*>(p2.data())};
+                for (uint32_t y = 0; y < panelH; ++y) {
+                    const uint32_t sy = cropY + y / scale;
+                    const size_t dstRow = size_t(y) * (panelW * 3u) * 4u;
+                    for (uint32_t p = 0; p < 3u; ++p) {
+                        for (uint32_t x = 0; x < panelW; ++x) {
+                            const uint32_t sx = cropX + x / scale;
+                            const size_t si = (size_t(sy) * kWidth + sx) * 4u;
+                            const size_t di = dstRow + size_t(p * panelW + x) * 4u;
+                            strip[di + 0] = src[p][si + 0];
+                            strip[di + 1] = src[p][si + 1];
+                            strip[di + 2] = src[p][si + 2];
+                            strip[di + 3] = 255u;
+                        }
+                    }
+                    for (uint32_t div = 1u; div <= 2u; ++div) {
+                        const size_t di = dstRow + size_t(div * panelW) * 4u;
+                        strip[di + 0] = 230u; strip[di + 1] = 230u; strip[di + 2] = 230u; strip[di + 3] = 255u;
+                    }
+                }
+                require(saveRgba8Png(outPath, strip.data(), panelW * 3u, panelH, log), log);
+            };
+            save3Panel(context.outputDirectory / "GroomPortraitLumenHairTAA_Compare.png",
+                       noTaaPixels, hairTaaPixels, ssaaRefPixels, 0u, 0u, kWidth, kHeight, 1u);
+            // 2x zoom crop of forehead hairline + left temple + upper/mid ChestnutLob strands
+            save3Panel(context.outputDirectory / "GroomPortraitLumenHairTAA_ZoomCrop.png",
+                       noTaaPixels, hairTaaPixels, ssaaRefPixels, 250u, 40u, 320u, 320u, 2u);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"fringeActivePixels", fringePixels},
+                {"noTaaHairMaeVsSsaa16", noTaaHairMae},
+                {"hairTaaHairMaeVsSsaa16", hairTaaHairMae},
+                {"noTaaHairPsnrVsSsaa16", noTaaHairPsnr},
+                {"hairTaaHairPsnrVsSsaa16", hairTaaHairPsnr},
+                {"noTaaFlyawayMaeVsSsaa16", noTaaFlyawayMae},
+                {"hairTaaFlyawayMaeVsSsaa16", hairTaaFlyawayMae},
+                {"jitterNoTaaShimmerMae", jitterNoTaaShimmer},
+                {"hairTaaShimmerMae", hairTaaShimmer},
+                {"lumenUnderJitterHairTaa",
+                 {{"foreheadLumaBase", lumaOf(baseForehead)},
+                  {"foreheadLumaL3", lumaOf(l3Forehead)},
+                  {"foreheadRtoBBase", rbOf(baseForehead)},
+                  {"foreheadRtoBL3", rbOf(l3Forehead)},
+                  {"neckLumaBase", lumaOf(baseNeck)},
+                  {"neckLumaL3", lumaOf(l3Neck)},
+                  {"neckRtoBBase", rbOf(baseNeck)},
+                  {"neckRtoBL3", rbOf(l3Neck)}}},
+                {"gpuMs",
+                 {{"strands", medianOf(sV)},
+                  {"gather", medianOf(gV)},
+                  {"radianceCache", medianOf(rcV)},
+                  {"fiber", medianOf(fV)},
+                  {"resolve", medianOf(rV)},
+                  {"total", medianOf(tV)}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomPortraitLumenHairTAA.json") << report.dump(2);
+
+            require(fringePixels > 10000u,
+                    "Expected substantial Core/Fringe flyaway strand coverage (fringePixels=" +
+                        std::to_string(fringePixels) + ")");
+            require(hairTaaHairMae < noTaaHairMae * 0.80 && hairTaaHairPsnr > noTaaHairPsnr + 1.5,
+                    "Expected dual-speed Hair-TAA to significantly improve fine-strand AA vs 16x SSAA (MAE " +
+                        std::to_string(noTaaHairMae) + "->" + std::to_string(hairTaaHairMae) + ", PSNR " +
+                        std::to_string(noTaaHairPsnr) + "->" + std::to_string(hairTaaHairPsnr) + " dB)");
+            require(hairTaaShimmer < jitterNoTaaShimmer * 0.40,
+                    "Expected Hair-TAA to suppress fine-strand temporal shimmer (" +
+                        std::to_string(jitterNoTaaShimmer) + "->" + std::to_string(hairTaaShimmer) + ")");
+            require(lumaOf(l3Forehead) < lumaOf(baseForehead) * 0.90 &&
+                        lumaOf(l3Neck) < lumaOf(baseNeck) * 0.93 &&
+                        rbOf(l3Forehead) > rbOf(baseForehead) + 0.008 &&
+                        rbOf(l3Neck) > rbOf(baseNeck) + 0.010,
+                    "Expected Lumen Phase L3 contact occlusion & warm bounce to remain intact under Halton jitter + Hair-TAA");
+
+            return RHITestResult::pass(
+                "Portrait Hair-TAA + Lumen L1/L2/L3: Hair PSNR " + std::to_string(noTaaHairPsnr) + "->" +
+                std::to_string(hairTaaHairPsnr) + " dB, Shimmer " + std::to_string(jitterNoTaaShimmer) + "->" +
+                std::to_string(hairTaaShimmer) + ", FringePx=" + std::to_string(fringePixels) +
+                ", Forehead Luma " + std::to_string(lumaOf(baseForehead)) + "->" + std::to_string(lumaOf(l3Forehead)) +
+                " (Resolve=" + std::to_string(medianOf(rV)) + " ms, Total=" + std::to_string(medianOf(tV)) + " ms)");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomPortraitLumenHairTAACompatTest);
 } // namespace
 } // namespace metallic::tests

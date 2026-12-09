@@ -673,10 +673,10 @@ public:
                 .transient(RenderGraphInitialization::FullOverwrite);
             if (meshMode) {
                 const uint64_t headWords =
-                    uint64_t(context.width) * context.height * 3ull +
+                    uint64_t(context.width) * context.height * 2ull +
                     uint64_t(kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
                 const uint32_t ppllBudget = resolvePpllNodeBudget(properties());
-                r.addBufferOutput("ppllHeads", "Per-pixel linked-list heads + 64-shard padded allocator/overflow counters")
+                r.addBufferOutput("ppllHeads", "Interleaved per-pixel PPLL {head|count, minDepth} + 64-shard padded allocator/overflow counters")
                     .buffer(headWords * sizeof(uint32_t), sizeof(uint32_t))
                     .storageWrite()
                     .transient(RenderGraphInitialization::FullOverwrite);
@@ -704,7 +704,7 @@ public:
             opaqueDom.format = Format::D32Sfloat;
             opaqueDom.matchOutputExtent = false;
             r.addBufferOutput("opaqueHiZ")
-                .buffer(strandHiZTotalElements(context.width, context.height) * sizeof(float), sizeof(float))
+                .buffer(strandHiZTotalElements(context.width, context.height) * 2ull * sizeof(float), sizeof(float))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("sortIndirectArgs")
@@ -1712,10 +1712,10 @@ public:
                     return makeError(mpEncoded.error());
                 }
 
-                // Batch all Compute pre-passes together before entering Graphics to minimize C<->G context switches:
-                //   [Compute] HiZ + MeshClear -> DomDepth -> DomOpacity
+                // Batch Compute pre-passes before Graphics, then overlap DomDepth with ResolvePpll after MeshRaster:
+                //   [Compute] MeshClear + HiZ
                 //   [Graphics] OpaqueShadow + DepthSeed -> MeshRaster
-                //   [Compute] ResolvePpll
+                //   [Compute] (ResolvePpll || DomDepth) -> DomOpacity
                 const uint32_t pixelTotal = f.width * f.height;
                 const uint32_t headClearCount = std::max(pixelTotal, (kStrandPpllShardCount + 1u) * kStrandPpllShardStride);
                 const uint32_t domTotal = kStrandDomResolution * kStrandDomResolution * f.domViewCount;
@@ -1735,22 +1735,6 @@ public:
                     if (auto r = buildHiZ0Program_.dispatch(commands, *encoded, hizW3, hizH3); !r) { return r; }
                     if (auto r = computeBarrier(commands); !r) { return r; }
                     if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) { return r; }
-                }
-                if (auto r = computeBarrier(commands); !r) { return r; }
-                if (segGroups > 0u) {
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshDomDepth");
-                        if (auto r = meshDomDepthProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
-                            return r;
-                        }
-                    }
-                    if (auto r = computeBarrier(commands); !r) { return r; }
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshDomOpacity");
-                        if (auto r = meshDomOpacityProgram_.dispatch(commands, *mpEncoded, segGroups, f.domViewCount); !r) {
-                            return r;
-                        }
-                    }
                 }
                 if (auto r = computeToMeshGraphicsBarrier(commands); !r) { return r; }
 
@@ -1926,11 +1910,30 @@ public:
                     if (auto r = fragmentToComputeBarrier(commands); !r) { return r; }
                 }
 
+                // Overlap memory-latency-bound ResolvePpll concurrently with disjoint DomDepth (no barrier between them),
+                // then synchronize once before DomOpacity.
                 {
                     auto scope = context.profileScope(commands, "StrandMeshResolvePpll");
-                    return meshResolvePpllProgram_.dispatch(
-                        commands, *mpEncoded, (f.width + 7u) / 8u, (f.height + 3u) / 4u);
+                    if (auto r = meshResolvePpllProgram_.dispatch(
+                            commands, *mpEncoded, (f.width + 7u) / 8u, (f.height + 3u) / 4u);
+                        !r) {
+                        return r;
+                    }
                 }
+                if (segGroups > 0u) {
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshDomDepth");
+                        if (auto r = meshDomDepthProgram_.dispatch(commands, *mpEncoded, segGroups, 1u); !r) {
+                            return r;
+                        }
+                    }
+                    if (auto r = computeBarrier(commands); !r) { return r; }
+                    {
+                        auto scope = context.profileScope(commands, "StrandMeshDomOpacity");
+                        return meshDomOpacityProgram_.dispatch(commands, *mpEncoded, segGroups, 1u);
+                    }
+                }
+                return {};
             }
             {
                 auto scope = context.profileScope(commands, "StrandClear");

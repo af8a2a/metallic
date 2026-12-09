@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "Groom Real-Time Hair + Lumen Bidirectional GI (Mesh+PPLL + Phase L1/L2/L3)",
+  "name": "Groom Real-Time Hair + Lumen Bidirectional GI + Hair-TAA (Mesh+PPLL + Phase L1/L2/L3)",
   "nodes": [
     {
       "id": 1,
@@ -21,7 +21,7 @@
         "visualization": "none",
         "autoLod": false,
         "lodLevel": 0,
-        "temporalJitter": false
+        "temporalJitter": true
       }
     },
     {
@@ -33,6 +33,7 @@
         "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
         "bsdf": "openpbr",
         "outputLinear": true,
+        "exportUpscalerGuides": true,
         "exportLumenReceivers": true
       }
     },
@@ -254,7 +255,9 @@
         "opaqueShadowBias": 0.016,
         "rootAO": 0.62,
         "strandVariation": 0.40,
-        "exportTemporalLayers": false,
+        "exportTemporalLayers": true,
+        "coreOpacityThreshold": 0.50,
+        "coreTransitionBand": 0.08,
         "ambientTop": [1.0, 1.0, 1.0],
         "ambientIntensity": 0.0,
         "ambientBottom": [0.0, 0.0, 0.0],
@@ -262,17 +265,30 @@
       }
     },
     {
+      "id": 19,
+      "name": "Resolve",
+      "type": "StrandTemporalResolvePass",
+      "position": { "x": 1820, "y": 180 },
+      "properties": {
+        "temporalAA": true,
+        "blendAlpha": 0.10,
+        "varianceGamma": 1.25,
+        "motionWeight": 0.35,
+        "fringeStrength": 1.0
+      }
+    },
+    {
       "id": 16,
       "name": "AutoExposure",
       "type": "AutoExposurePass",
-      "position": { "x": 1880, "y": 180 },
+      "position": { "x": 2120, "y": 180 },
       "properties": {}
     },
     {
       "id": 17,
       "name": "ColorGrading",
       "type": "ColorGradingLUTPass",
-      "position": { "x": 1880, "y": 420 },
+      "position": { "x": 2120, "y": 420 },
       "properties": {
         "toneCurve": "aces2"
       }
@@ -281,7 +297,7 @@
       "id": 18,
       "name": "FinalBlit",
       "type": "FinalBlitPass",
-      "position": { "x": 2200, "y": 180 },
+      "position": { "x": 2440, "y": 180 },
       "properties": {}
     }
   ],
@@ -289,6 +305,7 @@
     { "id": 1, "src": "VBuffer.visibility", "dst": "Deferred.visibility" },
     { "id": 2, "src": "VBuffer.depth", "dst": "Deferred.depth" },
     { "id": 3, "src": "VBuffer.rasterInfo", "dst": "Deferred.rasterInfo" },
+    { "id": 100, "src": "VBuffer.domain", "dst": "Deferred.domain" },
 
     { "id": 4, "src": "DeformScalp.scalpVertices", "dst": "SimGuides.scalpVertices" },
     { "id": 5, "src": "DeformScalp.scalpVertices", "dst": "InterpStrands.scalpVertices" },
@@ -377,6 +394,7 @@
 
     { "id": 77, "src": "Temporal.color", "dst": "Fiber.opaqueColor" },
     { "id": 78, "src": "VBuffer.depth", "dst": "Fiber.opaqueDepth" },
+    { "id": 101, "src": "Deferred.motionVectors", "dst": "Fiber.opaqueMotion" },
     { "id": 79, "src": "Strands.segments", "dst": "Fiber.segments" },
     { "id": 80, "src": "Strands.materials", "dst": "Fiber.materials" },
     { "id": 81, "src": "Strands.frame", "dst": "Fiber.frame" },
@@ -392,7 +410,13 @@
     { "id": 91, "src": "RadianceCache.cacheClipmaps", "dst": "Fiber.cacheClipmaps" },
     { "id": 92, "src": "RadianceCache.cacheRadiance", "dst": "Fiber.cacheRadiance" },
 
-    { "id": 93, "src": "Fiber.color", "dst": "AutoExposure.source" },
+    { "id": 102, "src": "Fiber.baseColor", "dst": "Resolve.baseColor" },
+    { "id": 103, "src": "Fiber.fringeColor", "dst": "Resolve.fringeColor" },
+    { "id": 104, "src": "Fiber.depth", "dst": "Resolve.depth" },
+    { "id": 105, "src": "Fiber.motionVectors", "dst": "Resolve.motionVectors" },
+    { "id": 106, "src": "Fiber.motion", "dst": "Resolve.strandMotion" },
+
+    { "id": 93, "src": "Resolve.color", "dst": "AutoExposure.source" },
     { "id": 94, "src": "AutoExposure.color", "dst": "FinalBlit.source" },
     { "id": 95, "src": "ColorGrading.lut", "dst": "FinalBlit.lut" }
   ],
@@ -410,6 +434,6 @@
       "znear": 0.05,
       "zfar": 100.0
     },
-    "temporalJitter": false
+    "temporalJitter": true
   }
 }
