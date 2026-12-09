@@ -9,6 +9,9 @@ import RTXCRFiber;
 import RTXCRHair;
 import RTXCRMaterialAdapter;
 import RTXCRMaterialParameters;
+import LumenProbeMath;
+import LumenRadianceCache;
+import LumenRadianceCacheInterpolation;
 using Metallic;
 using Metallic.Material;
 using Metallic.Lighting;
@@ -329,6 +332,366 @@ float3 evaluateStrandLumenVolumeGI(
 
     float3 shIrradiance = evaluateStrandLumenSh1Irradiance(shR, shG, shB, nEnv) * giIntensity;
     float3 iblMultiScatter = (shIrradiance * (1.0 / kStrandPi)) * multiScatterAlbedo *
+        envVisScatter * ((0.68 + 0.58 * multiScatterStrength) * scatterScale);
+
+    return iblR + iblTRT + iblTT + iblMultiScatter;
+}
+
+float strandRcRaySphereExit(float3 rayOrigin, float3 rayDirection, float3 sphereCenter, float sphereRadius)
+{
+    float3 localPos = rayOrigin - sphereCenter;
+    float b = 2.0 * dot(rayDirection, localPos);
+    float c = dot(localPos, localPos) - sphereRadius * sphereRadius;
+    float disc = b * b - 4.0 * c;
+    return disc >= 0.0 ? 0.5 * (-b + sqrt(disc)) : 0.0;
+}
+
+float3 sampleStrandRcProbeParallax(
+    Metallic.Lumen.LumenRadianceCacheInputs rcInputs,
+    Metallic.Lumen.LumenRadianceCacheClipmap clipmap,
+    uint3 probeCoord,
+    uint probeIndex,
+    float3 worldPosition,
+    float3 worldDirection)
+{
+    float3 probeWorldPos = Metallic.Lumen.lumenRadianceProbeWorldPosition(probeCoord, clipmap);
+    float reprojectionRadius = clipmap.traceSettings.z * clipmap.traceSettings.x;
+    float t = strandRcRaySphereExit(worldPosition, worldDirection, probeWorldPos, reprojectionRadius);
+    float3 reprojectedDir = (worldPosition + worldDirection * t) - probeWorldPos;
+    float denom = max(reprojectionRadius * dot(reprojectedDir, worldDirection), 1e-6);
+    float correctionFactor = (t * t) / denom;
+
+    float2 probeUV = Metallic.Lumen.lumenInverseEquiAreaSphericalMapping(reprojectedDir);
+    uint probeRes = clipmap.layout.z;
+    uint atlasProbesPerAxis = clipmap.layout.w;
+    uint finalProbeRes = probeRes + 2u;
+    uint2 probeAtlasCoord = finalProbeRes * uint2(probeIndex % atlasProbesPerAxis, probeIndex / atlasProbesPerAxis);
+    float2 probeTexelCoord = probeUV * float(probeRes) + 1.0;
+    float invAtlasRes = 1.0 / float(atlasProbesPerAxis * finalProbeRes);
+    float2 probeAtlasUV = (float2(probeAtlasCoord) + probeTexelCoord) * invAtlasRes;
+    float3 rad = rcInputs.radiance.SampleLevel(rcInputs.sampler, probeAtlasUV, 0.0).xyz;
+    return max(rad * correctionFactor, float3(0.0));
+}
+
+float3 sampleStrandRcPartial(
+    Metallic.Lumen.LumenRadianceCacheInputs rcInputs,
+    Metallic.Lumen.LumenRadianceCacheClipmap clipmap,
+    uint3 corner,
+    uint probeIndices[8],
+    float cornerWeights[8],
+    float invWeightSum,
+    float3 worldPos,
+    float3 worldDir)
+{
+    float3 sum = float3(0.0);
+    [unroll] for (uint i = 0u; i < 8u; ++i) {
+        if (cornerWeights[i] > 0.0) {
+            uint3 offset = uint3(i >> 2u, (i >> 1u) & 1u, i & 1u);
+            sum += cornerWeights[i] * sampleStrandRcProbeParallax(
+                rcInputs, clipmap, corner + offset, probeIndices[i], worldPos, worldDir);
+        }
+    }
+    return sum * invWeightSum;
+}
+
+struct StrandRcPixelCache
+{
+    bool initialized;
+    bool useFullCoverage;
+    float rcCoverage;
+    float3 cachedPos;
+    float3 cachedTangent;
+    float cellSize;
+    Metallic.Lumen.LumenRadianceCacheCoverage cov;
+    Metallic.Lumen.LumenRadianceCacheClipmap partialClipmap;
+    uint3 partialCorner;
+    uint partialProbes[8];
+    float partialWeights[8];
+    float invPartialWeightSum;
+    // Exact 4x4 equal-area octahedral fiber-anisotropic convolution (hoisted per pixel depth/tangent cluster):
+    // applies Marschner/Chiang longitudinal M(theta_i, theta_o)*cos(theta_i) + azimuthal front/back kernels directly
+    // to all 64 texels of an 8x8 probe — capturing l>=2 equatorial ring selectivity impossible in SH1 Volume.
+    float3 cylIrradOverPi;
+    float3 cylSpecRad;
+    float3 cylBackRad;
+};
+
+void integrateStrandRcFiberOctahedral(
+    Metallic.Lumen.LumenRadianceCacheInputs rcInputs,
+    Metallic.Lumen.LumenRadianceCacheClipmap clipmap,
+    uint probeIndices[8],
+    float cornerWeights[8],
+    float invWeightSum,
+    float giIntensity,
+    float3 tangentWS,
+    float3 nFake,
+    float3 wo,
+    float betaM,
+    out float3 cylIrradOverPi,
+    out float3 cylSpecRad,
+    out float3 cylBackRad)
+{
+    uint probeRes = clipmap.layout.z;
+    uint atlasProbesPerAxis = clipmap.layout.w;
+    uint finalProbeRes = probeRes + 2u;
+    float invAtlasRes = 1.0 / float(atlasProbesPerAxis * finalProbeRes);
+    float probeResF = float(probeRes);
+
+    float2 probeOriginUV[8];
+    [unroll] for (uint i = 0u; i < 8u; ++i) {
+        uint idx = probeIndices[i];
+        uint2 atlasCoord = finalProbeRes * uint2(idx % atlasProbesPerAxis, idx / atlasProbesPerAxis);
+        probeOriginUV[i] = (float2(atlasCoord) + 1.0) * invAtlasRes;
+    }
+
+    float sinThetaO = clamp(dot(wo, tangentWS), -0.999, 0.999);
+    // Chiang 2016 longitudinal variance v = betaM^2 (exact (sinThetaI + sinThetaO)^2 / (2*v) Gaussian).
+    float vSpec = max(betaM * betaM, 0.02);
+    float vScatter = vSpec + 0.06;
+
+    float3 scatterSum = float3(0.0);
+    float scatterWSum = 0.0;
+    float3 specSum = float3(0.0);
+    float specWSum = 0.0;
+    float3 backSum = float3(0.0);
+    float backWSum = 0.0;
+
+    [unroll] for (uint iy = 0u; iy < 4u; ++iy) {
+        [unroll] for (uint ix = 0u; ix < 4u; ++ix) {
+            float2 uv = (float2(float(ix), float(iy)) + 0.5) * 0.25;
+            float2 uvOffset = (uv * probeResF) * invAtlasRes;
+            float3 rad = float3(0.0);
+            [unroll] for (uint i = 0u; i < 8u; ++i) {
+                if (cornerWeights[i] > 0.0) {
+                    rad += cornerWeights[i] * max(rcInputs.radiance.SampleLevel(
+                        rcInputs.sampler, probeOriginUV[i] + uvOffset, 0.0).xyz, float3(0.0));
+                }
+            }
+            rad *= (invWeightSum * giIntensity);
+
+            float3 dir = Metallic.Lumen.lumenEquiAreaSphericalMapping(uv);
+            float sinThetaI = clamp(dot(dir, tangentWS), -0.999, 0.999);
+            float cosThetaI = sqrt(max(1.0 - sinThetaI * sinThetaI, 0.0));
+            float sinThetaSum = sinThetaI + sinThetaO;
+
+            float3 dirPerp = dir - tangentWS * sinThetaI;
+            float perpLenSq = dot(dirPerp, dirPerp);
+            float cosPhi = perpLenSq > 1e-8 ? clamp(dot(dirPerp * rsqrt(perpLenSq), nFake), -1.0, 1.0) : 0.0;
+            // Exact Marschner/Chiang azimuthal distributions: cos(phi/2) for front/flank R/TRT/multi-scatter
+            // and sin(phi/2) for backlit TT transmission, paired with longitudinal M(theta_i, theta_o)*cos(theta_i).
+            float azFront = sqrt(saturate(0.5 + 0.5 * cosPhi));
+            float azBack = sqrt(saturate(0.5 - 0.5 * cosPhi));
+
+            float wScatter = cosThetaI * exp(-0.5 * (sinThetaSum * sinThetaSum) / vScatter) * azFront;
+            float wLongSpec = cosThetaI * exp(-0.5 * (sinThetaSum * sinThetaSum) / vSpec);
+            float wSpec = wLongSpec * azFront;
+            float wBack = wLongSpec * azBack;
+
+            scatterSum += rad * wScatter;
+            scatterWSum += wScatter;
+            specSum += rad * wSpec;
+            specWSum += wSpec;
+            backSum += rad * wBack;
+            backWSum += wBack;
+        }
+    }
+
+    cylIrradOverPi = scatterSum / max(scatterWSum, 1e-5);
+    cylSpecRad = specSum / max(specWSum, 1e-5);
+    cylBackRad = backSum / max(backWSum, 1e-5);
+}
+
+void populateStrandRcPixelCache(
+    StrandParameters p,
+    Metallic.Lumen.LumenRadianceCacheInputs rcInputs,
+    float3 worldPos,
+    float3 tangentWS,
+    float3 nFake,
+    float3 wo,
+    float betaM,
+    inout StrandRcPixelCache cache)
+{
+    cache.initialized = true;
+    cache.useFullCoverage = false;
+    cache.rcCoverage = 0.0;
+    cache.cachedPos = worldPos;
+    cache.cachedTangent = tangentWS;
+    cache.cellSize = 0.25;
+    cache.invPartialWeightSum = 0.0;
+    cache.cylIrradOverPi = float3(0.0);
+    cache.cylSpecRad = float3(0.0);
+    cache.cylBackRad = float3(0.0);
+    [unroll] for (uint k = 0u; k < 8u; ++k) {
+        cache.partialProbes[k] = 0u;
+        cache.partialWeights[k] = 0.0;
+    }
+
+    float giIntensity = p.lumenGiParams.y;
+    if (p.hasLumenRc == 0u || giIntensity <= 0.0) { return; }
+
+    uint clipmapCount = rcInputs.clipmaps[0].layout.y;
+    uint clipmapIndex = Metallic.Lumen.lumenRadianceClipmapForPosition(worldPos, rcInputs.clipmaps, 0.0);
+    if (clipmapIndex >= clipmapCount) {
+        return;
+    }
+    Metallic.Lumen.LumenRadianceCacheClipmap clipmap = rcInputs.clipmaps[clipmapIndex];
+    cache.cellSize = max(clipmap.cornerAndCellSize.w, 0.05);
+
+    float3 cornerFloat = Metallic.Lumen.lumenRadianceProbeCoordFloat(worldPos, clipmap) - 0.5;
+    uint3 corner = uint3(floor(cornerFloat));
+    float3 rawAlphas = frac(cornerFloat);
+    // C1 Hermite smoothstep eliminates Mach-band derivative ridges across probe cell boundaries (exact sum = 1.0).
+    float3 alphas = rawAlphas * rawAlphas * (3.0 - 2.0 * rawAlphas);
+    uint maxNumProbes = clipmap.layout.w * clipmap.layout.w;
+
+    float weightSum = 0.0;
+    uint validCount = 0u;
+    [unroll] for (uint i = 0u; i < 8u; ++i) {
+        uint3 offset = uint3(i >> 2u, (i >> 1u) & 1u, i & 1u);
+        uint addr = Metallic.Lumen.lumenRadianceIndirectionAddress(
+            corner + offset, clipmapIndex, clipmap.layout.x, clipmapCount);
+        uint probeIdx = rcInputs.indirection[addr];
+        cache.partialProbes[i] = probeIdx;
+        float w = 0.0;
+        if (probeIdx < maxNumProbes) {
+            float wx = offset.x != 0u ? alphas.x : (1.0 - alphas.x);
+            float wy = offset.y != 0u ? alphas.y : (1.0 - alphas.y);
+            float wz = offset.z != 0u ? alphas.z : (1.0 - alphas.z);
+            w = wx * wy * wz;
+            weightSum += w;
+            ++validCount;
+        }
+        cache.partialWeights[i] = w;
+    }
+    if (weightSum <= 0.05) {
+        return;
+    }
+
+    cache.partialClipmap = clipmap;
+    cache.partialCorner = corner;
+    cache.invPartialWeightSum = 1.0 / weightSum;
+    if (validCount == 8u) {
+        cache.cov = Metallic.Lumen.getLumenRadianceCacheCoverage(rcInputs, worldPos);
+        cache.useFullCoverage = cache.cov.valid;
+        cache.rcCoverage = 1.0;
+    } else {
+        cache.rcCoverage = smoothstep(0.05, 0.45, weightSum);
+    }
+
+    integrateStrandRcFiberOctahedral(
+        rcInputs, clipmap, cache.partialProbes, cache.partialWeights,
+        cache.invPartialWeightSum, giIntensity, tangentWS, nFake, wo, betaM,
+        cache.cylIrradOverPi, cache.cylSpecRad, cache.cylBackRad);
+}
+
+float3 sampleStrandRcDirectionCached(
+    Metallic.Lumen.LumenRadianceCacheInputs rcInputs,
+    StrandRcPixelCache cache,
+    float3 worldPos,
+    float3 worldDir,
+    float giIntensity)
+{
+    if (cache.useFullCoverage) {
+        return max(Metallic.Lumen.sampleLumenRadianceCache(rcInputs, cache.cov, worldPos, worldDir), float3(0.0)) * giIntensity;
+    }
+    return sampleStrandRcPartial(
+        rcInputs, cache.partialClipmap, cache.partialCorner, cache.partialProbes,
+        cache.partialWeights, cache.invPartialWeightSum, worldPos, worldDir) * giIntensity;
+}
+
+// Phase L2: World-Space LumenRadianceCache parallax-corrected octahedral probe radiance along hair R/TRT/TT
+// + hoisted 4x4 equal-area Marschner/Chiang longitudinal fiber integration, reporting rcCoverage for Volume fallback.
+float3 evaluateStrandLumenRadianceCacheGI(
+    StrandParameters p,
+    inout StrandRcPixelCache rcCache,
+    float3 worldPos,
+    float3 tangentWS,
+    float3 normalWS,
+    float3 wo,
+    Metallic.RTXCR.HairMaterialData hairData,
+    float3 sigmaA,
+    float3 logScatterAlbedo,
+    float tauScaled,
+    float sqrtTau,
+    float multiScatterStrength,
+    float rootOcclusion,
+    out float rcCoverage)
+{
+    rcCoverage = 0.0;
+    float giIntensity = p.lumenGiParams.y;
+    if (p.hasLumenRc == 0u || giIntensity <= 0.0) { return float3(0.0); }
+
+    Metallic.Lumen.LumenRadianceCacheInputs rcInputs;
+    rcInputs.indirection = resolveUniform(p.lumenRcIndirection);
+    rcInputs.clipmaps = resolveUniform(p.lumenRcClipmaps);
+    rcInputs.radiance = resolveUniform(p.lumenRcRadiance);
+    rcInputs.sampler = resolveUniform(p.lumenGiSampler);
+
+    float3 nFake = safeNormalize(wo - tangentWS * dot(wo, tangentWS), normalWS);
+    float3 nEnv = safeNormalize(lerp(nFake, normalWS, 0.35), nFake);
+    float betaM = clamp(hairData.longitudinalRoughness, 0.08, 0.95);
+    float3 deltaPos = worldPos - rcCache.cachedPos;
+    if (!rcCache.initialized ||
+        dot(deltaPos, deltaPos) > (0.5 * rcCache.cellSize) * (0.5 * rcCache.cellSize) ||
+        abs(dot(tangentWS, rcCache.cachedTangent)) < 0.92) {
+        populateStrandRcPixelCache(p, rcInputs, worldPos, tangentWS, nEnv, wo, betaM, rcCache);
+    }
+    rcCoverage = rcCache.rcCoverage;
+    if (rcCoverage <= 0.0) {
+        return float3(0.0);
+    }
+
+    float alphaRad = hairData.cuticleAngleInDegrees * (kStrandPi / 180.0);
+    float3 nR = safeNormalize(nFake - tangentWS * sin(2.0 * alphaRad), nFake);
+    float3 nTRT = safeNormalize(nFake + tangentWS * sin(3.0 * alphaRad), nFake);
+    float3 dirR = safeNormalize(reflect(-wo, nR), nFake);
+    float3 dirTRT = safeNormalize(reflect(-wo, nTRT), nFake);
+    float3 dirTT = safeNormalize(-wo + tangentWS * sin(alphaRad), -wo);
+
+    float3 envR   = sampleStrandRcDirectionCached(rcInputs, rcCache, worldPos, dirR, giIntensity);
+    float3 envTRT = sampleStrandRcDirectionCached(rcInputs, rcCache, worldPos, dirTRT, giIntensity);
+    float3 envTT  = sampleStrandRcDirectionCached(rcInputs, rcCache, worldPos, dirTT, giIntensity);
+
+    float3 cylIrradOverPi = rcCache.cylIrradOverPi;
+    float3 cylSpecRad = rcCache.cylSpecRad;
+    float3 cylBackRad = rcCache.cylBackRad;
+
+    float f0 = (hairData.ior - 1.0) / max(hairData.ior + 1.0, 1e-4);
+    f0 = f0 * f0;
+    float fCyl = lerp(f0, 0.16, 0.35);
+    float3 attTT = exp(-sigmaA * 2.0);
+    float3 attTRT = attTT * attTT;
+    float betaN = clamp(hairData.azimuthalRoughness, 0.06, 0.95);
+    float chiangBetaPoly = 5.969 + betaN * (-0.215 + betaN * (2.532 + betaN * (-10.73 + betaN * (5.574 + 0.245 * betaN))));
+    float3 multiScatterAlbedo = exp(-chiangBetaPoly * sqrt(max(sigmaA, float3(0.0))));
+
+    float envVisDirect = rootOcclusion * lerp(1.0, exp(-tauScaled * 0.72), 0.78);
+    float3 envVisScatter = rootOcclusion * lerp(float3(1.0), exp(logScatterAlbedo * (0.75 * sqrtTau)), 0.75);
+    float sinThetaO = dot(wo, tangentWS);
+    float cosThetaO = sqrt(max(1.0 - sinThetaO * sinThetaO, 0.0));
+    float rimBacklitBoost = 1.0 + 0.45 * pow(1.0 - cosThetaO, 2.0) * exp(-tauScaled * 0.65);
+
+    float specScale = p.envParams.z;
+    float transScale = p.envParams.w;
+    float scatterScale = p.envScatterParams.x;
+
+    // Combine sharp parallax-corrected R/TRT/TT probe samples with the exact equatorial fiber-cone integral.
+    float azimuthBlendR = clamp(betaN * 0.85, 0.25, 0.70);
+    float3 lobeR = lerp(envR, cylSpecRad, azimuthBlendR);
+    float3 iblR = lobeR * (fCyl * 0.55 * envVisDirect * specScale);
+
+    float azimuthBlendTRT = clamp(betaN * 0.85 + 0.15, 0.35, 0.75);
+    float3 lobeTRT = lerp(envTRT, cylSpecRad, azimuthBlendTRT);
+    float oneMinusFCyl = 1.0 - fCyl;
+    float trtWeight = oneMinusFCyl * oneMinusFCyl * fCyl * 1.45;
+    float3 iblTRT = lobeTRT * (trtWeight * attTRT * envVisScatter * specScale);
+
+    float azimuthBlendTT = clamp(betaN * 0.65, 0.20, 0.55);
+    float3 lobeTT = lerp(envTT, cylBackRad, azimuthBlendTT);
+    float ttWeight = oneMinusFCyl * oneMinusFCyl * 0.18 * rimBacklitBoost;
+    float3 iblTT = lobeTT * (ttWeight * attTT * envVisScatter * transScale);
+
+    float3 iblMultiScatter = cylIrradOverPi * multiScatterAlbedo *
         envVisScatter * ((0.68 + 0.58 * multiScatterStrength) * scatterScale);
 
     return iblR + iblTRT + iblTT + iblMultiScatter;
@@ -1425,6 +1788,9 @@ void strandVisibilityEmptyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
     uint2 px = tileCoord * kStrandTileSize + gtid.xy;
     if (px.x < f.width && px.y < f.height) {
         resolveUniform(p.counts)[px] = uint4(0u, 0u, 0u, f.historyValid);
+        if (p.exportFrontPosition != 0u) {
+            resolveUniform(p.frontPosition)[px] = float4(0.0, 0.0, 0.0, 0.0);
+        }
     }
 }
 
@@ -1680,6 +2046,18 @@ void strandVisibilityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
     uint layerOverflow = total > count ? total - count : 0u;
     resolveUniform(p.counts)[px] = uint4(count, layerOverflow + droppedInTile, total, f.historyValid);
+    if (p.exportFrontPosition != 0u) {
+        float4 frontPos = float4(0.0, 0.0, 0.0, 0.0);
+        if (count > 0u) {
+            StrandVisibilityRecord r0 = layers[0];
+            StrandSegmentHot s0 = p.segmentsHot.load(r0.segment);
+            float u0 = unpackStrandU(r0.uCoverage);
+            float3 a0 = strandPosition(s0.a.xyz, s0.params.x, f.phase, f.amplitude);
+            float3 b0 = strandPosition(s0.b.xyz, s0.params.y, f.phase, f.amplitude);
+            frontPos = float4(lerp(a0, b0, u0), 1.0);
+        }
+        resolveUniform(p.frontPosition)[px] = frontPos;
+    }
 }
 
 // ============================================================================
@@ -2438,6 +2816,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 primaryMotionUv = float2(0.0, 0.0);
     float primaryHairDepth = f.camera.forwardFar.w;
     bool hasDominantLayer = false;
+    StrandRcPixelCache rcPixelCache = (StrandRcPixelCache)0;
 
     float3 rimDir = safeNormalize(p.rimLight.xyz, float3(-0.6, 0.5, -0.8));
     static const float3 kAmbientFillDir = float3(-0.57735027, 0.57735027, 0.57735027);
@@ -2657,21 +3036,51 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
         }
 
-        if (p.hasLumenGi != 0u && p.lumenGiParams.y > 0.0) {
-            float2 lumenScreenUV = (float2(tid.xy) + 0.5) / max(float2(f.width, f.height), float2(1.0));
-            float lumenViewDepthM = max(dot(context.positionWS - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz), 0.0);
-            radiance += evaluateStrandLumenVolumeGI(
-                p, lumenScreenUV, lumenViewDepthM,
-                context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
-                tauScaled, sqrtTau, multiScatterStrength, iblOcclusion);
-        } else if (p.hasEnvIBL != 0u) {
-            radiance += evaluateStrandEnvironmentIBL(
-                p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
-                tauScaled, sqrtTau, multiScatterStrength, iblOcclusion, envRotSC);
-        } else if (any(p.ambientBottom.rgb > float3(0.0))) {
-            float hemi = saturate(context.normalWS.y * 0.5 + 0.5);
-            float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * dualPre.multiScatterAlbedo * iblOcclusion * 0.30;
-            radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
+        bool lumenHandled = false;
+        if (p.hasLumenRc != 0u && p.lumenGiParams.y > 0.0) {
+            float rcCoverage = 0.0;
+            float3 rcGi = evaluateStrandLumenRadianceCacheGI(
+                p, rcPixelCache, context.positionWS, context.tangentWS, context.normalWS, wo,
+                hairData, sigmaA, dualPre.logForwardAlbedo,
+                tauScaled, sqrtTau, multiScatterStrength, iblOcclusion, rcCoverage);
+            if (rcCoverage >= 0.999) {
+                radiance += rcGi;
+                lumenHandled = true;
+            } else if (rcCoverage > 0.0) {
+                float3 fallbackGi = float3(0.0);
+                if (p.hasLumenGi != 0u) {
+                    float2 lumenScreenUV = (float2(tid.xy) + 0.5) / max(float2(f.width, f.height), float2(1.0));
+                    float lumenViewDepthM = max(dot(context.positionWS - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz), 0.0);
+                    fallbackGi = evaluateStrandLumenVolumeGI(
+                        p, lumenScreenUV, lumenViewDepthM,
+                        context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
+                        tauScaled, sqrtTau, multiScatterStrength, iblOcclusion);
+                } else if (p.hasEnvIBL != 0u) {
+                    fallbackGi = evaluateStrandEnvironmentIBL(
+                        p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
+                        tauScaled, sqrtTau, multiScatterStrength, iblOcclusion, envRotSC);
+                }
+                radiance += lerp(fallbackGi, rcGi, rcCoverage);
+                lumenHandled = true;
+            }
+        }
+        if (!lumenHandled) {
+            if (p.hasLumenGi != 0u && p.lumenGiParams.y > 0.0) {
+                float2 lumenScreenUV = (float2(tid.xy) + 0.5) / max(float2(f.width, f.height), float2(1.0));
+                float lumenViewDepthM = max(dot(context.positionWS - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz), 0.0);
+                radiance += evaluateStrandLumenVolumeGI(
+                    p, lumenScreenUV, lumenViewDepthM,
+                    context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
+                    tauScaled, sqrtTau, multiScatterStrength, iblOcclusion);
+            } else if (p.hasEnvIBL != 0u) {
+                radiance += evaluateStrandEnvironmentIBL(
+                    p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
+                    tauScaled, sqrtTau, multiScatterStrength, iblOcclusion, envRotSC);
+            } else if (any(p.ambientBottom.rgb > float3(0.0))) {
+                float hemi = saturate(context.normalWS.y * 0.5 + 0.5);
+                float3 envBounce = lerp(p.ambientBottom.rgb, p.ambientTop.rgb, hemi) * dualPre.multiScatterAlbedo * iblOcclusion * 0.30;
+                radiance += envBounce * lerp(float3(0.35), dualScatterTrans, 0.65);
+            }
         }
 
         float prevOpacity = 1.0 - transmission;

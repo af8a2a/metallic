@@ -5584,5 +5584,466 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomLumenTranslucencyVolumeCornellCompareTest);
+
+class GroomLumenRadianceCacheCornellCompareTest final : public RHITest
+{
+public:
+    GroomLumenRadianceCacheCornellCompareTest()
+    {
+        name = "groom_lumen_radiance_cache_cornell_compare";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+            const auto scenePath = root / "Asset/Lumen/CornellBox.metallic_scene.json";
+            const auto cornellGraphPath = root / "Pipelines/Samples/lumen_cornell_box.metallic_graph.json";
+            if (!std::filesystem::exists(scenePath) || !std::filesystem::exists(cornellGraphPath)) {
+                return RHITestResult::skip("Missing CornellBox scene or lumen_cornell_box graph");
+            }
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto curtainsPath = std::filesystem::absolute(
+                context.outputDirectory / "CornellSilverHairCurtainsL2.strands.json");
+
+            scene::StrandAsset curtains;
+            curtains.materialRoot = root / "Asset";
+            curtains.materials = {"asset://Materials/HairLibrary/SilverWhiteHair.material"};
+            constexpr uint32_t kPerSide = 64u;
+            constexpr uint32_t kPts = 10u;
+            auto addCurtain = [&](float xMin, float xMax, uint32_t baseId) {
+                for (uint32_t s = 0; s < kPerSide; ++s) {
+                    const float u = float(s) / float(kPerSide - 1u);
+                    const float x = xMin + (xMax - xMin) * u;
+                    const float zOff = 0.025f * std::sin(u * 22.0f);
+                    scene::NativeStrand st;
+                    st.id = baseId + s;
+                    st.material = 0u;
+                    st.opacity = 1.0f;
+                    st.normal = {0.0f, 0.0f, 1.0f};
+                    for (uint32_t p = 0; p < kPts; ++p) {
+                        const float t = float(p) / float(kPts - 1u);
+                        const float waveX = 0.012f * std::sin(t * 7.0f + u * 5.0f);
+                        const std::array<float, 3> pos{x + waveX, 1.56f - 0.88f * t, 0.55f + zOff};
+                        st.points.push_back({pos, pos, 0.0065f});
+                    }
+                    curtains.segmentCount += (kPts - 1u);
+                    curtains.strands.push_back(std::move(st));
+                }
+            };
+            addCurtain(-0.84f, -0.38f, 100u);
+            addCurtain(0.38f, 0.84f, 200u);
+            std::string error;
+            require(scene::saveStrandAsset(curtainsPath, curtains, error), error);
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load CornellBox.metallic_scene.json");
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "CornellSilverCurtainsL2";
+            inst.assetPath = curtainsPath;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to mount CornellSilverCurtainsL2 GroomInstance");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, true, false)),
+                    "Initialize ray-query preview for CornellBox Phase L2 RadianceCache test");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 512u;
+            constexpr uint32_t kHeight = 512u;
+            const nlohmann::json cornellCam = {
+                {"eye", {0.0f, 1.03f, 3.55f}},
+                {"center", {0.0f, 0.98f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 43.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 8.0f},
+            };
+            RenderView sharedView;
+            require(sharedView.setCameraProperties(cornellCam), "Set CornellBox Phase L2 RenderView camera");
+            require(sharedView.setRenderResolution(kWidth, kHeight), "Set CornellBox Phase L2 RenderView resolution");
+            sharedView.setAdaptiveResolution(false);
+            preview.bindRenderView(&sharedView);
+
+            auto buildRealtimeCornellGraph = [&](bool connectVolume, bool connectRadianceCache, bool markStrandProbes) {
+                RenderSampleLoadResult loaded;
+                require(loadBuiltInRenderSample("lumen-cornell-box", loaded, error), error);
+                RenderGraph graph = std::move(loaded.graph);
+                if (auto* vb = graph.findNode("VBuffer")) {
+                    vb->properties["camera"] = cornellCam;
+                }
+                for (const auto& edge : graph.edges()) {
+                    if (edge.dstPass == "FinalBlit" && edge.dstField == "source") {
+                        require(graph.removeEdge(edge.id), "Remove Temporal -> FinalBlit edge");
+                        break;
+                    }
+                }
+                for (const char* dbg : {"LumenSceneDebug", "LumenProbeDebug"}) {
+                    if (auto* n = graph.findNode(dbg)) {
+                        graph.removeNode(n->id);
+                    }
+                }
+
+                auto* strandsNode = graph.addNode(
+                    "StrandVisibilityPass", "Strands",
+                    {{"useSceneGrooms", true},
+                     {"rasterMode", "compute"},
+                     {"capacity", 8},
+                     {"exportFrontPosition", markStrandProbes},
+                     {"useSceneLights", false},
+                     {"castOpaqueShadows", false},
+                     {"opaqueDepthMode", "auto"},
+                     {"camera", cornellCam}},
+                    665.0f, -120.0f);
+                auto* fiberNode = graph.addNode(
+                    "StrandLightingPass", "Fiber",
+                    {{"overflowPolicy", "nearest"},
+                     {"shadows", true},
+                     {"shadowMode", "deepOpacityMap"},
+                     {"useEnvironmentLighting", false},
+                     {"envBackground", false},
+                     {"useSceneLights", false},
+                     {"lightIntensity", 0.0f},
+                     {"rimIntensity", 0.0f},
+                     {"multiScatter", 0.70f},
+                     {"shadowDensity", 1.5f},
+                     {"rootAO", 0.0f},
+                     {"lumenGiIntensity", 1.0f},
+                     {"ambientTop", {0.55f, 0.55f, 0.55f}},
+                     {"ambientIntensity", 0.0f},
+                     {"ambientBottom", {0.42f, 0.42f, 0.42f}}},
+                    1040.0f, -120.0f);
+                require(strandsNode && fiberNode, "Add Strands + Fiber nodes to CornellBox Phase L2 graph");
+                require(graph.addEdge("VBuffer.depth", "Strands.opaqueDepth") != nullptr, "Wire depth -> Strands");
+                require(graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire rasterInfo -> Strands");
+                require(graph.addEdge("Temporal.color", "Fiber.opaqueColor") != nullptr, "Wire Temporal.color -> Fiber");
+                require(graph.addEdge("VBuffer.depth", "Fiber.opaqueDepth") != nullptr, "Wire depth -> Fiber");
+                for (const char* fPort : {"segments", "materials", "frame", "records", "counts", "domDepth", "domOpacity"}) {
+                    require(graph.addEdge(std::string("Strands.") + fPort, std::string("Fiber.") + fPort) != nullptr,
+                            std::string("Wire Strands -> Fiber.") + fPort);
+                }
+                require(graph.addEdge("Fiber.color", "FinalBlit.source") != nullptr, "Wire Fiber -> FinalBlit");
+
+                if (connectVolume) {
+                    auto* volNode = graph.addNode(
+                        "LumenTranslucencyVolumePass", "TranslucencyVolume",
+                        {{"gridPixelSize", 16},
+                         {"endDistanceMeters", 8.0f},
+                         {"spatialFilter", true},
+                         {"jitter", false}},
+                        665.0f, 340.0f);
+                    require(volNode != nullptr, "Add LumenTranslucencyVolumePass");
+                    require(graph.addEdge("VBuffer.depth", "TranslucencyVolume.depth") != nullptr, "Wire depth -> Volume");
+                    require(graph.addEdge("VBuffer.rasterInfo", "TranslucencyVolume.rasterInfo") != nullptr, "Wire rasterInfo -> Volume");
+                    for (const char* gPort : {"pageTable", "pageAtlas", "coarseMip", "domain", "objectGrid", "objectGridScene"}) {
+                        require(graph.addEdge(std::string("GlobalDistanceFieldPages.") + gPort,
+                                              std::string("TranslucencyVolume.") + gPort) != nullptr,
+                                std::string("Wire GDF -> Volume.") + gPort);
+                    }
+                    require(graph.addEdge("SurfaceCache.cards", "TranslucencyVolume.cards") != nullptr, "Wire cards -> Volume");
+                    require(graph.addEdge("SurfaceCache.scene", "TranslucencyVolume.cardScene") != nullptr, "Wire cardScene -> Volume");
+                    require(graph.addEdge("SurfaceCache.depth", "TranslucencyVolume.cardDepth") != nullptr, "Wire cardDepth -> Volume");
+                    require(graph.addEdge("Radiosity.lighting", "TranslucencyVolume.cardLighting") != nullptr, "Wire Radiosity -> Volume");
+                    for (const char* vPort : {"giAmbient", "giDirectional", "giGrid"}) {
+                        require(graph.addEdge(std::string("TranslucencyVolume.") + vPort,
+                                              std::string("Fiber.") + vPort) != nullptr,
+                                std::string("Wire Volume -> Fiber.") + vPort);
+                    }
+                }
+                if (connectRadianceCache) {
+                    auto* rcNode = graph.addNode(
+                        "LumenRadianceCachePass", "RadianceCache",
+                        {{"worldExtent", 5.0f},
+                         {"gridResolution", 96},
+                         {"clipmapCount", 1},
+                         {"probeResolution", 8},
+                         {"atlasProbesPerAxis", 64},
+                         {"traceBudget", 4096},
+                         {"maxTraceDistance", 5.0f}},
+                        665.0f, 520.0f);
+                    require(rcNode != nullptr, "Add LumenRadianceCachePass");
+                    require(graph.addEdge("Deferred.lumenPosition", "RadianceCache.position") != nullptr,
+                            "Wire Deferred.lumenPosition -> RadianceCache.position");
+                    require(graph.addEdge("Deferred.lumenNormal", "RadianceCache.normal") != nullptr,
+                            "Wire Deferred.lumenNormal -> RadianceCache.normal");
+                    if (markStrandProbes) {
+                        require(graph.addEdge("Strands.frontPosition", "RadianceCache.extraPosition") != nullptr,
+                                "Wire Strands.frontPosition -> RadianceCache.extraPosition");
+                    }
+                    for (const char* gPort : {"pageTable", "pageAtlas", "coarseMip", "domain", "objectGrid", "objectGridScene"}) {
+                        require(graph.addEdge(std::string("GlobalDistanceFieldPages.") + gPort,
+                                              std::string("RadianceCache.") + gPort) != nullptr,
+                                std::string("Wire GDF -> RadianceCache.") + gPort);
+                    }
+                    require(graph.addEdge("SurfaceCache.cards", "RadianceCache.cards") != nullptr, "Wire cards -> RadianceCache");
+                    require(graph.addEdge("SurfaceCache.scene", "RadianceCache.cardScene") != nullptr, "Wire cardScene -> RadianceCache");
+                    require(graph.addEdge("SurfaceCache.depth", "RadianceCache.cardDepth") != nullptr, "Wire cardDepth -> RadianceCache");
+                    require(graph.addEdge("Radiosity.lighting", "RadianceCache.cardLighting") != nullptr, "Wire Radiosity -> RadianceCache");
+                    for (const char* rcPort : {"cacheIndirection", "cacheClipmaps", "cacheRadiance"}) {
+                        require(graph.addEdge(std::string("RadianceCache.") + rcPort,
+                                              std::string("Fiber.") + rcPort) != nullptr,
+                                std::string("Wire RadianceCache -> Fiber.") + rcPort);
+                    }
+                }
+                graph.markDirty();
+                return graph;
+            };
+
+            struct RunResult {
+                std::vector<uint32_t> pixels;
+                double volumeMs = 0.0;
+                double radianceCacheMs = 0.0;
+                double fiberMs = 0.0;
+                double totalMs = 0.0;
+            };
+
+            auto runGraphFrames = [&](RenderGraph& graph, uint32_t frameCount) -> RunResult {
+                std::vector<double> volSamples, rcSamples, fibSamples, totSamples;
+                for (uint32_t f = 0; f < frameCount; ++f) {
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", f == frameCount - 1u)),
+                            "Render failed on frame " + std::to_string(f) + ": " + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && f >= 3u) {
+                        const auto& st = completed.back();
+                        totSamples.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "TranslucencyVolume") { volSamples.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "RadianceCache") { rcSamples.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "Fiber") { fibSamples.push_back(n.gpuMilliseconds); }
+                        }
+                    }
+                }
+                return {preview.pixels(), medianOf(volSamples), medianOf(rcSamples), medianOf(fibSamples), medianOf(totSamples)};
+            };
+
+            // 1. No-Lumen baseline
+            RenderGraph noLumenGraph = buildRealtimeCornellGraph(false, false, false);
+            const RunResult noLumenRes = runGraphFrames(noLumenGraph, 8u);
+
+            // 2. Phase L1: LumenTranslucencyVolume only
+            RenderGraph l1Graph = buildRealtimeCornellGraph(true, false, false);
+            const RunResult l1Res = runGraphFrames(l1Graph, 8u);
+
+            // 3. Phase L2: LumenRadianceCache (with strand probe marking) + Phase L1 Volume fallback
+            RenderGraph l2Graph = buildRealtimeCornellGraph(true, true, true);
+            const RunResult l2Res = runGraphFrames(l2Graph, 10u);
+
+            // 4. Uncovered fallback check: RadianceCache + Volume wired, WITHOUT strand probe marking so floating
+            //    curtains at cellSize=0.104m fall outside RadianceCache cells and must fall back cleanly to Phase L1 Volume.
+            RenderGraph fallbackGraph = buildRealtimeCornellGraph(true, true, false);
+            const RunResult fallbackRes = runGraphFrames(fallbackGraph, 8u);
+
+            // 5. Hardware LSS Path Tracing Ground Truth (6 bounces, 128 spp accumulated)
+            RenderGraph ptGraph;
+            auto* asNode = ptGraph.addNode(
+                "SceneAccelerationStructurePass", "SceneAS",
+                {{"groomCurveMode", "auto"}, {"AsyncComputePreferred", false}, {"camera", cornellCam}},
+                -240.0f, 0.0f);
+            auto* ptNode = ptGraph.addNode(
+                "ScenePathTracePass", "PathTrace",
+                {{"bsdf", "openpbr"},
+                 {"samples", 16},
+                 {"maxDepth", 6},
+                 {"accumulate", true},
+                 {"cacheMode", "off"},
+                 {"outputLinear", true},
+                 {"camera", cornellCam}},
+                0.0f, 0.0f);
+            auto* blitNode = ptGraph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+            require(asNode && ptNode && blitNode, "Build CornellBox Phase L2 LSS PT reference graph");
+            require(ptGraph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                    "Wire Cornell SceneAS -> PathTrace");
+            require(ptGraph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                    "Wire Cornell PathTrace -> FinalBlit");
+            ptGraph.markDirty();
+            const RunResult ptRes = runGraphFrames(ptGraph, 8u);
+
+            constexpr uint32_t kLeftX0 = 100u, kLeftX1 = 152u;
+            constexpr uint32_t kRightX0 = 360u, kRightX1 = 412u;
+            constexpr uint32_t kCurtainY0 = 165u, kCurtainY1 = 290u;
+            auto roiRgb = [&](const std::vector<uint32_t>& px, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* b = reinterpret_cast<const uint8_t*>(px.data());
+                std::array<double, 3> sum{0.0, 0.0, 0.0};
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum[0] += b[i + 0] / 255.0;
+                        sum[1] += b[i + 1] / 255.0;
+                        sum[2] += b[i + 2] / 255.0;
+                        ++cnt;
+                    }
+                }
+                const double inv = cnt > 0u ? (1.0 / double(cnt)) : 0.0;
+                return std::array<double, 3>{sum[0] * inv, sum[1] * inv, sum[2] * inv};
+            };
+            auto roiMae = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                              uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                double sum = 0.0;
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum += (std::abs(int(pa[i + 0]) - int(pb[i + 0])) +
+                                std::abs(int(pa[i + 1]) - int(pb[i + 1])) +
+                                std::abs(int(pa[i + 2]) - int(pb[i + 2]))) / (3.0 * 255.0);
+                        ++cnt;
+                    }
+                }
+                return cnt > 0u ? (sum / double(cnt)) : 0.0;
+            };
+
+            const auto noLumenL = roiRgb(noLumenRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto noLumenR = roiRgb(noLumenRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const auto l1L = roiRgb(l1Res.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto l1R = roiRgb(l1Res.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const auto l2L = roiRgb(l2Res.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto l2R = roiRgb(l2Res.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const auto fbL = roiRgb(fallbackRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto fbR = roiRgb(fallbackRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const auto ptL = roiRgb(ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto ptR = roiRgb(ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+
+            const double l1LeftRG = l1L[0] / std::max(l1L[1], 1e-4);
+            const double l1RightGR = l1R[1] / std::max(l1R[0], 1e-4);
+            const double l1RightRG = l1R[0] / std::max(l1R[1], 1e-4);
+            const double l2LeftRG = l2L[0] / std::max(l2L[1], 1e-4);
+            const double l2RightGR = l2R[1] / std::max(l2R[0], 1e-4);
+            const double l2RightRG = l2R[0] / std::max(l2R[1], 1e-4);
+            const double ptLeftRG = ptL[0] / std::max(ptL[1], 1e-4);
+            const double ptRightGR = ptR[1] / std::max(ptR[0], 1e-4);
+            const double ptRightRG = ptR[0] / std::max(ptR[1], 1e-4);
+
+            const double l1Split = l1LeftRG - l1RightRG;
+            const double l2Split = l2LeftRG - l2RightRG;
+            const double ptSplit = ptLeftRG - ptRightRG;
+
+            const double noLumenMae = 0.5 * (
+                roiMae(noLumenRes.pixels, ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(noLumenRes.pixels, ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+            const double l1Mae = 0.5 * (
+                roiMae(l1Res.pixels, ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(l1Res.pixels, ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+            const double l2Mae = 0.5 * (
+                roiMae(l2Res.pixels, ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(l2Res.pixels, ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+            const double fallbackVsL1Mae = 0.5 * (
+                roiMae(fallbackRes.pixels, l1Res.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(fallbackRes.pixels, l1Res.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+
+            // Save 4-panel comparison PNG (No-Lumen | Phase L1 Volume | Phase L2 RadianceCache | 128-spp LSS PT)
+            std::vector<uint8_t> strip(size_t(kWidth * 4u) * kHeight * 4u, 255u);
+            const uint8_t* srcs[4]{
+                reinterpret_cast<const uint8_t*>(noLumenRes.pixels.data()),
+                reinterpret_cast<const uint8_t*>(l1Res.pixels.data()),
+                reinterpret_cast<const uint8_t*>(l2Res.pixels.data()),
+                reinterpret_cast<const uint8_t*>(ptRes.pixels.data()),
+            };
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t panel = 0; panel < 4u; ++panel) {
+                    std::memcpy(&strip[(size_t(y) * (kWidth * 4u) + panel * kWidth) * 4u],
+                                &srcs[panel][size_t(y) * kWidth * 4u],
+                                size_t(kWidth) * 4u);
+                }
+                for (uint32_t div = 1u; div <= 3u; ++div) {
+                    const size_t idx = (size_t(y) * (kWidth * 4u) + div * kWidth) * 4u;
+                    strip[idx + 0] = 230u; strip[idx + 1] = 230u; strip[idx + 2] = 230u; strip[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomLumenPhaseL2_4WayCompare.png",
+                                 strip.data(), kWidth * 4u, kHeight, log),
+                    log);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"noLumen",
+                 {{"leftCurtainRgb", noLumenL},
+                  {"rightCurtainRgb", noLumenR},
+                  {"fiberMs", noLumenRes.fiberMs},
+                  {"totalMs", noLumenRes.totalMs},
+                  {"curtainMaeVsPt", noLumenMae}}},
+                {"phaseL1Volume",
+                 {{"leftCurtainRgb", l1L},
+                  {"rightCurtainRgb", l1R},
+                  {"leftRtoG", l1LeftRG},
+                  {"rightGtoR", l1RightGR},
+                  {"chromaSplit", l1Split},
+                  {"volumeMs", l1Res.volumeMs},
+                  {"fiberMs", l1Res.fiberMs},
+                  {"totalMs", l1Res.totalMs},
+                  {"curtainMaeVsPt", l1Mae}}},
+                {"phaseL2RadianceCache",
+                 {{"leftCurtainRgb", l2L},
+                  {"rightCurtainRgb", l2R},
+                  {"leftRtoG", l2LeftRG},
+                  {"rightGtoR", l2RightGR},
+                  {"chromaSplit", l2Split},
+                  {"volumeMs", l2Res.volumeMs},
+                  {"radianceCacheMs", l2Res.radianceCacheMs},
+                  {"fiberMs", l2Res.fiberMs},
+                  {"totalMs", l2Res.totalMs},
+                  {"curtainMaeVsPt", l2Mae}}},
+                {"uncoveredFallback",
+                 {{"leftCurtainRgb", fbL},
+                  {"rightCurtainRgb", fbR},
+                  {"maeVsPhaseL1Volume", fallbackVsL1Mae}}},
+                {"lssPathTrace128spp",
+                 {{"leftCurtainRgb", ptL},
+                  {"rightCurtainRgb", ptR},
+                  {"leftRtoG", ptLeftRG},
+                  {"rightGtoR", ptRightGR},
+                  {"chromaSplit", ptSplit}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomLumenPhaseL2Compare.json") << report.dump(2);
+
+            require(l2LeftRG > l1LeftRG && l2RightGR > l1RightGR && l2Split > l1Split + 0.015,
+                    "Expected Phase L2 RadianceCache to sharpen red/green chromaticity split over Phase L1 Volume (L1 split=" +
+                        std::to_string(l1Split) + ", L2 split=" + std::to_string(l2Split) +
+                        ", L2 leftRG=" + std::to_string(l2LeftRG) + ", L2 rightGR=" + std::to_string(l2RightGR) + ")");
+            require(l2Mae < l1Mae - 0.004,
+                    "Expected Phase L2 RadianceCache to reduce curtain MAE vs 128-spp LSS PT below Phase L1 Volume (L1=" +
+                        std::to_string(l1Mae) + ", L2=" + std::to_string(l2Mae) + ")");
+            require(fallbackVsL1Mae < 0.025 && fbL[0] > 0.15 && fbR[1] > 0.15,
+                    "Expected uncovered RadianceCache strands to fall back seamlessly to Phase L1 Volume (fallbackVsL1Mae=" +
+                        std::to_string(fallbackVsL1Mae) + ")");
+
+            return RHITestResult::pass(
+                "CornellBox Phase L2 RadianceCache: Split L1=" + std::to_string(l1Split) + " -> L2=" +
+                std::to_string(l2Split) + " (PT=" + std::to_string(ptSplit) + "), Curtain MAE vs PT: NoLumen=" +
+                std::to_string(noLumenMae) + " -> L1=" + std::to_string(l1Mae) + " -> L2=" + std::to_string(l2Mae) +
+                ", FallbackVsL1=" + std::to_string(fallbackVsL1Mae) + ", RC=" +
+                std::to_string(l2Res.radianceCacheMs) + " ms, Fiber=" + std::to_string(l2Res.fiberMs) + " ms");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomLumenRadianceCacheCornellCompareTest);
 } // namespace
 } // namespace metallic::tests

@@ -24,6 +24,7 @@ constexpr uint64_t kUpdateABI = 0x4c554d454e050005ull;
 constexpr uint64_t kTraceABI = 0x4c554d454e050008ull;
 constexpr uint64_t kCompactMarkABI = 0x4c554d454e050007ull;
 constexpr uint64_t kPriorityABI = 0x4c554d454e050004ull;
+constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
 constexpr uint32_t kGlobalLightingTraceBudgetScale = 4;
 constexpr uint32_t kMaxClipmaps = 6;
 constexpr uint32_t kTraceGroupEdge = 8;
@@ -63,6 +64,13 @@ struct RadianceCachePriorityParams {
     uint32_t probeTraceBudget, globalLightingChanged;
 };
 static_assert(sizeof(RadianceCachePriorityParams) == 12);
+
+struct ExtraRadianceCacheMarkParams {
+    ShaderSampledImage extraPosition;
+    ShaderBuffer clipmaps, indirection, updateState;
+    uint32_t width, height, gridResolution, clipmapCount;
+};
+static_assert(sizeof(ExtraRadianceCacheMarkParams) == 32);
 
 struct RadianceCacheTraceParams {
     ShaderLumenGlobalTraceBindings scene;
@@ -201,7 +209,7 @@ private:
     std::array<RadianceCacheClipmap, kMaxClipmaps> previousClipmaps_{};
     uint64_t previousFrame_ = 0;
     uint32_t historyFirstFrame_ = 0;
-    ComputeKernel place_, clear_, mark_, remap_, allocate_, priority_, select_, setupArgs_, save_;
+    ComputeKernel place_, clear_, mark_, markExtra_, remap_, allocate_, priority_, select_, setupArgs_, save_;
     ComputeKernel generateTiles_, traceArgs_, trace_, filter_, borders_;
 };
 
@@ -223,6 +231,11 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
     auto& position = reflection.addTextureInput("position", "Receiver world position and depth").sampledRead();
     position.format = Format::RGBA32Sfloat;
     position.matchOutputExtent = false;
+    auto& extraPosition = reflection.addTextureInput("extraPosition",
+        "Optional non-opaque receiver world positions (e.g. hair strands, translucency) to mark world probes")
+        .sampledRead().setOptional();
+    extraPosition.format = Format::RGBA32Sfloat;
+    extraPosition.matchOutputExtent = false;
     if (properties().value("prepareReflectionInputs", RenderGraphProperties(false)) == true) {
         // Establish the shared sampled layouts at the graphics boundary before
         // Gather and Reflections branch. The cache shaders do not sample these inputs.
@@ -352,6 +365,10 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
             parameterAbi<CompactRadianceCacheMarkParams>(kCompactMarkABI), mark_) :
         compileKernel(update, "lumenMarkRadianceCacheProbesMain", parameterAbi<RadianceCacheUpdateParams>(kUpdateABI), mark_);
     if (!markResult) { return markResult; }
+    if (auto result = compileKernel(update, "lumenMarkExtraRadianceCacheProbesMain",
+            parameterAbi<ExtraRadianceCacheMarkParams>(kExtraMarkABI), markExtra_); !result) {
+        return result;
+    }
     if (auto result = compileKernel(update, "lumenSelectRadianceCachePriorityMain",
             parameterAbi<RadianceCachePriorityParams>(kPriorityABI), priority_); !result) {
         return result;
@@ -503,6 +520,18 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     const auto mark = compactProbeAtlas_ ? writer.encode(CompactRadianceCacheMarkParams{updateParams,
         writer.buffer(context.inputBuffer("probeAdaptiveCount").buffer()), uniformCount}, kCompactMarkABI) : update;
     if (!mark) { return makeError(mark.error()); }
+    const auto extraPosition = context.inputTexture("extraPosition");
+    EncodedParameters markExtraEncoded;
+    uint32_t extraWidth = 0u, extraHeight = 0u;
+    if (extraPosition.valid()) {
+        extraWidth = extraPosition.desc().width;
+        extraHeight = extraPosition.desc().height;
+        const auto encodedExtra = writer.encode(ExtraRadianceCacheMarkParams{
+            writer.sampledImageHandle(extraPosition.view()), bind("cacheClipmaps"), bind("cacheIndirection"),
+            bind("updateState"), extraWidth, extraHeight, layout_.gridResolution, layout_.clipmapCount}, kExtraMarkABI);
+        if (!encodedExtra) { return makeError(encodedExtra.error()); }
+        markExtraEncoded = *encodedExtra;
+    }
     auto saveParams = updateParams;
     saveParams.previousIndirection = bind("savedIndirection");
     const auto saveUpdate = writer.encode(saveParams, kUpdateABI);
@@ -565,7 +594,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     constexpr Access sample = Access::TextureSampleRead;
 
     // Store the owners of the stage-use spans until all stages have been recorded.
-    std::array<std::vector<Use>, 13> stageUses;
+    std::array<std::vector<Use>, 14> stageUses;
     size_t useIndex = 0;
     const auto dispatch = [&](const char* name, ComputeKernel& kernel, const EncodedParameters& encoded,
         uint32_t groupCount, std::initializer_list<Use> uses) {
@@ -573,6 +602,14 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         ownedUses.assign(uses);
         stages.push_back({name, ownedUses, [&kernel, &encoded, groupCount](CommandBuffer& cmd) {
             return kernel.dispatch(cmd, encoded, groupCount, 1, 1);
+        }});
+    };
+    const auto dispatch2D = [&](const char* name, ComputeKernel& kernel, const EncodedParameters& encoded,
+        uint32_t groupsX, uint32_t groupsY, std::initializer_list<Use> uses) {
+        auto& ownedUses = stageUses[useIndex++];
+        ownedUses.assign(uses);
+        stages.push_back({name, ownedUses, [&kernel, &encoded, groupsX, groupsY](CommandBuffer& cmd) {
+            return kernel.dispatch(cmd, encoded, groupsX, groupsY, 1);
         }});
     };
     const auto dispatchIndirect = [&](const char* name, ComputeKernel& kernel, uint32_t argumentIndex,
@@ -600,6 +637,11 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     } else {
         dispatch("Mark world probes from screen probes", mark_, *mark, markGroups,
             {{"cacheClipmaps", read}, {"placedProbes", read}, {"position", sample}, {"cacheIndirection", rw}, {"updateState", rw}});
+    }
+    if (extraPosition.valid() && extraWidth > 0u && extraHeight > 0u) {
+        dispatch2D("Mark world probes from extra receivers", markExtra_, markExtraEncoded,
+            (extraWidth + 7u) / 8u, (extraHeight + 7u) / 8u,
+            {{"cacheClipmaps", read}, {"extraPosition", sample}, {"cacheIndirection", rw}, {"updateState", rw}});
     }
     if (historyValid) {
         dispatch("Remap persistent world probes", remap_, *update, groups,

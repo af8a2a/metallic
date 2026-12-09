@@ -102,6 +102,8 @@ using StrandUInt4Buffer = GPUBufferSpan;
 using StrandFloatBuffer = GPUBufferSpan;
 using StrandFloat4Buffer = GPUBufferSpan;
 using StrandSceneLightBuffer = GPUBufferSpan;
+using StrandRcIndirectionBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
+using StrandRcClipmapBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandCounts = StrandStorage;
 using StrandDepthStorage = StrandStorage;
@@ -113,6 +115,7 @@ using StrandSampledMotion = StrandSampled;
 using StrandSampler = GPUSamplerHandle;
 #else
 import Material;
+import LumenRadianceCache;
 typealias StrandHotData = BufferSpan<StrandSegmentHot>;
 typealias StrandColdData = BufferSpan<StrandSegmentCold>;
 typealias StrandProjectedData = RWBufferSpan<StrandProjectedSegment>;
@@ -125,6 +128,8 @@ typealias StrandUInt4Buffer = RWBufferSpan<uint4>;
 typealias StrandFloatBuffer = RWBufferSpan<float>;
 typealias StrandFloat4Buffer = BufferSpan<float4>;
 typealias StrandSceneLightBuffer = BufferSpan<StrandSceneLight>;
+typealias StrandRcIndirectionBuffer = ResourceHandle<StructuredBuffer<uint>>;
+typealias StrandRcClipmapBuffer = ResourceHandle<StructuredBuffer<Metallic.Lumen.LumenRadianceCacheClipmap>>;
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
 typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
 typealias StrandDepthStorage = ResourceHandle<RWTexture2D<float>>;
@@ -208,8 +213,14 @@ struct StrandParameters
     StrandSampled envRadiance;                    // full-res HDRI equirectangular radiance texture
     StrandSampler envSampler;                     // linear repeat-U / clamp-V sampler for HDRI
     StrandSampled3D lumenGiAmbient, lumenGiDirectional; // Optional LumenTranslucencyVolume SH1 3D GI textures
-    StrandSampler lumenGiSampler;                 // linear clamp-to-edge 3D sampler for Lumen GI volume
+    StrandSampler lumenGiSampler;                 // linear clamp-to-edge sampler for Lumen Volume & RadianceCache
     StrandUInt hasLumenGi;                        // 1 when LumenTranslucencyVolume inputs are bound (replaces global HDRI IBL)
+    StrandRcIndirectionBuffer lumenRcIndirection; // Optional LumenRadianceCache clipmap cell-to-probe indirection buffer
+    StrandRcClipmapBuffer lumenRcClipmaps;        // Optional LumenRadianceCache clipmap geometry & atlas descriptors
+    StrandSampled lumenRcRadiance;                // Optional LumenRadianceCache bordered octahedral radiance atlas
+    StrandUInt hasLumenRc;                        // 1 when LumenRadianceCache inputs are bound (Phase L2, falls back to Volume)
+    StrandStorage frontPosition;                  // Optional front-most strand world position (w=1 valid) for Lumen probe marking
+    StrandUInt exportFrontPosition, rcPad0, rcPad1;
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
@@ -230,7 +241,7 @@ struct StrandParameters
     STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, zw: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440010ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440011ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445403ull;
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
@@ -240,7 +251,7 @@ static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeo
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
 static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
-static_assert(sizeof(StrandParameters) == 544 && offsetof(StrandParameters, light) == 336);
+static_assert(sizeof(StrandParameters) == 576 && offsetof(StrandParameters, light) == 368);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

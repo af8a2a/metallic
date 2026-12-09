@@ -718,6 +718,14 @@ public:
             auto& counts =
                 r.addTextureOutput("counts", "retained, overflow, candidate count, history valid").storageWrite();
             counts.format = Format::RGBA32Uint;
+            if (properties().value("exportFrontPosition", false)) {
+                auto& frontPos =
+                    r.addTextureOutput("frontPosition", "Front-most strand world position (xyz, w=1 valid) for Lumen probes")
+                        .storageWrite()
+                        .transient(RenderGraphInitialization::FullOverwrite);
+                frontPos.format = Format::RGBA32Sfloat;
+                frontPos.usage = frontPos.usage | TextureUsageBits::Sampled;
+            }
             r.addTextureInput("opaqueDepth", "Optional positive linear view-space Z, same camera/extent")
                 .sampledRead()
                 .setOptional();
@@ -757,6 +765,20 @@ public:
                                .shaderRead()
                                .setOptional();
             giGrid.memoryLocation = MemoryLocation::HostUpload;
+            r.addBufferInput("cacheIndirection", "Optional LumenRadianceCache clipmap cell-to-probe indirection")
+                .buffer(0, sizeof(uint32_t))
+                .storageRead()
+                .setOptional();
+            r.addBufferInput("cacheClipmaps", "Optional LumenRadianceCache clipmap geometry and atlas layout")
+                .buffer(0, 48u)
+                .storageRead()
+                .setOptional();
+            auto& cacheRadiance =
+                r.addTextureInput("cacheRadiance", "Optional LumenRadianceCache bordered octahedral radiance atlas")
+                    .sampledRead()
+                    .setOptional();
+            cacheRadiance.format = Format::RGBA16Sfloat;
+            cacheRadiance.matchOutputExtent = false;
             for (const char* name : {"color", "motion"}) {
                 auto& output =
                     r.addTextureOutput(name).storageWrite().transient(RenderGraphInitialization::FullOverwrite);
@@ -832,7 +854,7 @@ public:
                     runtimeFloatSetting("envSpecularScale", "HDRI Specular (R/TRT) Scale", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("envTransmissionScale", "HDRI Backlit (TT) Scale", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("envMultiScatterScale", "HDRI Multi-Scatter SH Scale", 1.0f, 0.0f, 5.0f),
-                    runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Intensity", 1.0f, 0.0f, 5.0f),
+                    runtimeFloatSetting("lumenGiIntensity", "Lumen GI Intensity", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("lightIntensity", "Key Light Intensity", 3.0f, 0.0f, 30.0f),
                     runtimeFloatSetting("rimIntensity", "Rim Backlight Intensity", 0.0f, 0.0f, 20.0f),
                     runtimeFloatSetting("multiScatter", "Dual-Scattering Multi-Scatter", 0.55f, 0.0f, 1.0f),
@@ -864,8 +886,10 @@ public:
         auto ppllBudget = runtimeIntSetting("ppllNodeBudget", "PPLL Fragment Pool Size",
                                             int(kStrandDefaultPpllNodes), 65536, int(kStrandMaxPpllNodes));
         ppllBudget.rebuildGraph = true;
+        auto exportFrontPos = runtimeBoolSetting("exportFrontPosition", "Export Front Strand World Position", false, true);
+        exportFrontPos.rebuildGraph = true;
         std::vector<RenderGraphRuntimeSetting> settings{
-            cap, useSceneGrooms, rasterMode, ppllBudget, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
+            cap, useSceneGrooms, rasterMode, ppllBudget, exportFrontPos, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
             runtimeBoolSetting("temporalJitter", "Sub-Pixel Temporal Jitter (TAA/DLSS)", false, true),
@@ -1599,6 +1623,17 @@ public:
                 p.hasOpaqueHiZ = context.properties().value("enableHiZ", true) ? 1u : 0u;
                 p.opaqueDepthMode = resolveOpaqueDepthMode(context.properties(), depth.desc().format);
             }
+            if (context.properties().value("exportFrontPosition", false)) {
+                if (useMeshRaster) {
+                    return makeError(Error::Unsupported);
+                }
+                auto frontPos = context.outputTexture("frontPosition");
+                if (!frontPos.valid()) {
+                    return makeError(Error::InvalidArgument);
+                }
+                p.frontPosition = writer.storageImageHandle(frontPos.view());
+                p.exportFrontPosition = 1u;
+            }
 
             auto encoded = writer.encode(p, kStrandABI);
             if (!encoded) {
@@ -2135,6 +2170,25 @@ public:
             p.hasLumenGi = 1u;
             p.lumenGiParams[0] = float(ambDesc.depth);
             p.lumenGiParams[1] = strandNumber(context.properties(), "lumenGiIntensity", 1.0f, 0.0f, 5.0f);
+        }
+        const auto rcIndirection = context.inputBuffer("cacheIndirection");
+        const auto rcClipmaps = context.inputBuffer("cacheClipmaps");
+        const auto rcRadiance = context.inputTexture("cacheRadiance");
+        if (rcIndirection.valid() != rcClipmaps.valid() || rcIndirection.valid() != rcRadiance.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (rcIndirection.valid()) {
+            if (rcIndirection.desc().size < sizeof(uint32_t) || rcClipmaps.desc().size < 48u) {
+                return makeError(Error::InvalidArgument);
+            }
+            p.lumenRcIndirection = writer.buffer(rcIndirection.buffer());
+            p.lumenRcClipmaps = writer.buffer(rcClipmaps.buffer());
+            p.lumenRcRadiance = writer.sampledImageHandle(rcRadiance.view());
+            if (p.hasLumenGi == 0u) {
+                p.lumenGiSampler = writer.samplerHandle({});
+                p.lumenGiParams[1] = strandNumber(context.properties(), "lumenGiIntensity", 1.0f, 0.0f, 5.0f);
+            }
+            p.hasLumenRc = 1u;
         }
         if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
             if (frame.desc().size < sizeof(StrandFrame)) {

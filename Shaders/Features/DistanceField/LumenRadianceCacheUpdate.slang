@@ -47,6 +47,18 @@ struct LumenRadianceCachePriorityParams
     uint globalLightingChanged;
 };
 
+struct LumenExtraRadianceCacheMarkParams
+{
+    ResourceHandle<Texture2D<float4>> extraPosition;
+    ResourceHandle<StructuredBuffer<LumenRadianceCacheClipmap>> clipmaps;
+    ResourceHandle<RWStructuredBuffer<uint>> indirection;
+    ResourceHandle<RWStructuredBuffer<uint>> updateState;
+    uint width;
+    uint height;
+    uint gridResolution;
+    uint clipmapCount;
+};
+
 // Compact buffer adaptation of the UE 5.7.4 allocator, update and histogram buffers.
 static const uint kProbeAllocator = 0u;
 static const uint kFreeListCount = 1u;
@@ -135,6 +147,31 @@ void lumenClearRadianceCacheUpdateMain(uint3 thread : SV_DispatchThreadID)
     }
 }
 
+void markRadianceCacheWorldPosition(float3 worldPosition, StructuredBuffer<LumenRadianceCacheClipmap> clipmaps,
+    RWStructuredBuffer<uint> indirection, RWStructuredBuffer<uint> state, uint gridResolution, uint clipmapCount)
+{
+    uint clipmapIndex = lumenRadianceClipmapForPosition(worldPosition, clipmaps, 0.0f);
+    if (clipmapIndex >= clipmapCount) {
+        return;
+    }
+    float3 probeCoord = lumenRadianceProbeCoordFloat(worldPosition, clipmaps[clipmapIndex]);
+    int3 bottomCorner = int3(floor(probeCoord - 0.5f));
+    [unroll]
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        int3 cell = bottomCorner + int3(corner >> 2u, (corner >> 1u) & 1u, corner & 1u);
+        if (cacheCellInBounds(cell, gridResolution)) {
+            uint address = lumenRadianceIndirectionAddress(uint3(cell), clipmapIndex, gridResolution, clipmapCount);
+            if (indirection[address] == kLumenRadianceInvalidProbe) {
+                uint old;
+                InterlockedExchange(indirection[address], kLumenRadianceUsedProbe, old);
+                if (old == kLumenRadianceInvalidProbe) {
+                    InterlockedAdd(state[kMarkedProbes], 1u);
+                }
+            }
+        }
+    }
+}
+
 // UE MarkRadianceProbesUsedByScreenProbesCS, with world meters from the Deferred receiver texture.
 void markRadianceCacheProbe(LumenRadianceCacheUpdateParams params, uint index)
 {
@@ -146,28 +183,26 @@ void markRadianceCacheProbe(LumenRadianceCacheUpdateParams params, uint index)
     if (receiver.w <= 0.0f) {
         return;
     }
+    markRadianceCacheWorldPosition(receiver.xyz, resolveUniform(params.clipmaps),
+        resolveUniform(params.indirection), resolveUniform(params.updateState),
+        params.gridResolution, params.clipmapCount);
+}
 
-    StructuredBuffer<LumenRadianceCacheClipmap> clipmaps = resolveUniform(params.clipmaps);
-    uint clipmapIndex = lumenRadianceClipmapForPosition(receiver.xyz, clipmaps, 0.0f);
-    if (clipmapIndex >= params.clipmapCount) {
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void lumenMarkExtraRadianceCacheProbesMain(uint3 thread : SV_DispatchThreadID)
+{
+    LumenExtraRadianceCacheMarkParams params = getParameters<LumenExtraRadianceCacheMarkParams>();
+    if (thread.x >= params.width || thread.y >= params.height) {
         return;
     }
-    float3 probeCoord = lumenRadianceProbeCoordFloat(receiver.xyz, clipmaps[clipmapIndex]);
-    int3 bottomCorner = int3(floor(probeCoord - 0.5f));
-    RWStructuredBuffer<uint> indirection = resolveUniform(params.indirection);
-    RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
-    [unroll]
-    for (uint corner = 0u; corner < 8u; ++corner) {
-        int3 cell = bottomCorner + int3(corner >> 2u, (corner >> 1u) & 1u, corner & 1u);
-        if (cacheCellInBounds(cell, params.gridResolution)) {
-            uint address = lumenRadianceIndirectionAddress(uint3(cell), clipmapIndex, params.gridResolution, params.clipmapCount);
-            uint old;
-            InterlockedExchange(indirection[address], kLumenRadianceUsedProbe, old);
-            if (old == kLumenRadianceInvalidProbe) {
-                InterlockedAdd(state[kMarkedProbes], 1u);
-            }
-        }
+    float4 receiver = resolveUniform(params.extraPosition).Load(int3(thread.xy, 0));
+    if (receiver.w <= 0.0f) {
+        return;
     }
+    markRadianceCacheWorldPosition(receiver.xyz, resolveUniform(params.clipmaps),
+        resolveUniform(params.indirection), resolveUniform(params.updateState),
+        params.gridResolution, params.clipmapCount);
 }
 
 [shader("compute")]
