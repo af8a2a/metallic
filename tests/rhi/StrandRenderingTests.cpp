@@ -3476,11 +3476,13 @@ public:
                 double resolveMs = 0.0;
                 double totalMs = 0.0;
                 nlohmann::json sections = nlohmann::json::object();
+                nlohmann::json fiberSections = nlohmann::json::object();
                 std::vector<uint32_t> pixels;
             };
             auto runBench = [&](RenderGraph& graph) {
                 std::vector<double> simV, interpV, strandsV, fiberV, resolveV, totalV;
                 std::map<std::string, std::vector<double>> secMap;
+                std::map<std::string, std::vector<double>> fiberSecMap;
                 for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
                     require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", i == kWarmup + kSamples - 1u)),
                             preview.lastLog());
@@ -3504,6 +3506,9 @@ public:
                             }
                             else if (n.name == "Fiber") {
                                 fiberV.push_back(n.gpuMilliseconds);
+                                for (const auto& s : n.sections) {
+                                    fiberSecMap[s.name].push_back(s.gpuMilliseconds);
+                                }
                             }
                             else if (n.name == "Resolve") {
                                 resolveV.push_back(n.gpuMilliseconds);
@@ -3520,6 +3525,9 @@ public:
                 out.totalMs = medianOf(totalV);
                 for (const auto& [k, v] : secMap) {
                     out.sections[k] = medianOf(v);
+                }
+                for (const auto& [k, v] : fiberSecMap) {
+                    out.fiberSections[k] = medianOf(v);
                 }
                 out.pixels = preview.pixels();
                 return out;
@@ -3616,7 +3624,8 @@ public:
                   {"fiberMs", resCompute15k.fiberMs},
                   {"resolveMs", resCompute15k.resolveMs},
                   {"totalMs", resCompute15k.totalMs},
-                  {"sections", resCompute15k.sections}}},
+                  {"sections", resCompute15k.sections},
+                  {"fiberSections", resCompute15k.fiberSections}}},
                 {"meshPpll15k",
                  {{"segments", 249117},
                   {"simGuidesMs", resMesh15k.simGuidesMs},
@@ -3625,7 +3634,8 @@ public:
                   {"fiberMs", resMesh15k.fiberMs},
                   {"resolveMs", resMesh15k.resolveMs},
                   {"totalMs", resMesh15k.totalMs},
-                  {"sections", resMesh15k.sections}}},
+                  {"sections", resMesh15k.sections},
+                  {"fiberSections", resMesh15k.fiberSections}}},
                 {"meshPpll1_25M",
                  {{"instances", 5},
                   {"segments", groomSub->snapshot().segmentCount},
@@ -3635,7 +3645,8 @@ public:
                   {"fiberMs", resMesh1M.fiberMs},
                   {"resolveMs", resMesh1M.resolveMs},
                   {"totalMs", resMesh1M.totalMs},
-                  {"sections", resMesh1M.sections}}},
+                  {"sections", resMesh1M.sections},
+                  {"fiberSections", resMesh1M.fiberSections}}},
             };
             std::ofstream(context.outputDirectory / "GroomMeshShader1MBenchmark.json") << report.dump(2);
 

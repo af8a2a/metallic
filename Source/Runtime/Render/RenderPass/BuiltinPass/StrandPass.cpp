@@ -19,6 +19,7 @@
 #include <fstream>
 #include <limits>
 #include <numbers>
+#include <unordered_map>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -2224,12 +2225,13 @@ public:
             }
             p.hasLumenRc = 1u;
         }
+        StrandFrame publishedFrame{};
+        bool hasPublishedFrame = false;
+        if (frame.desc().size >= sizeof(StrandFrame)) {
+            hasPublishedFrame = readBuffer(frame.buffer(), &publishedFrame, sizeof(publishedFrame));
+        }
         if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
-            if (frame.desc().size < sizeof(StrandFrame)) {
-                return makeError(Error::InvalidArgument);
-            }
-            StrandFrame publishedFrame{};
-            if (!readBuffer(frame.buffer(), &publishedFrame, sizeof(publishedFrame))) {
+            if (!hasPublishedFrame) {
                 return makeError(Error::InvalidArgument);
             }
             const float3 groomCenter{
@@ -2342,6 +2344,74 @@ public:
         if (!activeArgsSlice || !shadowOnlyArgsSlice || !bgArgsSlice) {
             return makeError(Error::InvalidArgument);
         }
+        const bool specHasLumenRc = (p.hasLumenRc != 0u) && (p.lumenGiParams[1] > 0.0f);
+        const bool specHasLumenGi = (p.hasLumenGi != 0u) && (p.lumenGiParams[1] > 0.0f);
+        bool specHasNearField = (p.bcsdfMode != 2u);
+        if (p.bcsdfMode == 0u && hasPublishedFrame && publishedFrame.hasDom != 0u) {
+            if (const auto* groomSubsystem = context.subsystem<GroomSubsystem>();
+                groomSubsystem != nullptr && groomSubsystem->snapshot().valid() && groomSubsystem->snapshot().maxRadius > 0.0f) {
+                const auto& dv0 = publishedFrame.domViews[0];
+                const float3 center{dv0.originSlab[0], dv0.originSlab[1], dv0.originSlab[2]};
+                const float halfDiag = length(float3{dv0.rightHalfX[3], dv0.upHalfY[3], dv0.fwdHalfZ[3]});
+                const float3 camEye{
+                    publishedFrame.camera.eyeNear[0], publishedFrame.camera.eyeNear[1], publishedFrame.camera.eyeNear[2]};
+                const float3 camFwd{
+                    publishedFrame.camera.forwardFar[0], publishedFrame.camera.forwardFar[1], publishedFrame.camera.forwardFar[2]};
+                const float minViewZ = std::max(dot(center - camEye, camFwd) - halfDiag,
+                                                std::max(publishedFrame.camera.eyeNear[3], 1e-4f));
+                const float rightTan = publishedFrame.camera.rightTan[3];
+                const float camScaleMin = rightTan > 0.0f ? (minViewZ * rightTan) : std::max(-rightTan, 1e-4f);
+                const float lodRadiusScale = std::max(publishedFrame.lodParams[0], 1.0f);
+                const float maxPixelRadiusBound =
+                    (groomSubsystem->snapshot().maxRadius * lodRadiusScale) * float(publishedFrame.height) * 0.5f /
+                    std::max(camScaleMin, 1e-8f);
+                if (maxPixelRadiusBound < 0.84f) {
+                    specHasNearField = false;
+                }
+            }
+        }
+        const bool specUseDom = (p.hasDomInputs != 0u) && hasPublishedFrame && (publishedFrame.hasDom != 0u) &&
+            (p.shadowMode == 1u || (p.shadowMode == 0u && publishedFrame.segmentCount > 64u));
+        const bool specHasFixedLights = (p.light[3] > 0.0f) || (p.ambientTop[3] > 0.0f) || (p.rimLight[3] > 0.0f);
+        const bool specHasSceneLights = (p.useSceneLights != 0u) && (p.envScatterParams[1] > 0.0f) && (p.sceneLightCount > 0u);
+
+        const uint32_t specMask =
+            (specHasLumenRc ? 1u : 0u) |
+            (specHasLumenGi ? 2u : 0u) |
+            (specHasNearField ? 4u : 0u) |
+            (specUseDom ? 8u : 0u) |
+            (specHasFixedLights ? 16u : 0u) |
+            (specHasSceneLights ? 32u : 0u);
+
+        ComputeKernel* activeLightingKernel = &program_;
+        {
+            auto& variant = lightingVariants_[specMask];
+            if (!variant.valid()) {
+                const std::array<ShaderSpecializationConstant, 6> specs{
+                    ShaderSpecializationConstant{0u, ShaderSpecializationType::Bool32, specHasLumenRc ? 1u : 0u},
+                    ShaderSpecializationConstant{1u, ShaderSpecializationType::Bool32, specHasLumenGi ? 1u : 0u},
+                    ShaderSpecializationConstant{2u, ShaderSpecializationType::Bool32, specHasNearField ? 1u : 0u},
+                    ShaderSpecializationConstant{3u, ShaderSpecializationType::Bool32, specUseDom ? 1u : 0u},
+                    ShaderSpecializationConstant{4u, ShaderSpecializationType::Bool32, specHasFixedLights ? 1u : 0u},
+                    ShaderSpecializationConstant{5u, ShaderSpecializationType::Bool32, specHasSceneLights ? 1u : 0u},
+                };
+                std::string variantLog;
+                if (auto r = ShaderRegistry::instance().getComputeKernel(
+                        *device_,
+                        {.moduleName = "Features/Strands/NativeStrands",
+                         .entryPointName = "strandLightingMain",
+                         .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                        {.parameters = parameterAbi<StrandParameters>(kStrandABI),
+                         .debugName = "StrandLightingSpecialized",
+                         .specializationConstants = specs},
+                        variant, variantLog);
+                    !r) {
+                    return r;
+                }
+            }
+            activeLightingKernel = &variant;
+        }
+
         const uint32_t tile8X = (context.width() + 7u) / 8u;
         const uint32_t tile8Y = (context.height() + 7u) / 8u;
         {
@@ -2353,7 +2423,7 @@ public:
         }
         {
             auto scope = context.profileScope(commands, "StrandLightingActive");
-            if (auto r = program_.dispatchIndirect(commands, *encoded, *activeArgsSlice); !r) { return r; }
+            if (auto r = activeLightingKernel->dispatchIndirect(commands, *encoded, *activeArgsSlice); !r) { return r; }
         }
         {
             auto scope = context.profileScope(commands, "StrandLightingShadowOnly");
@@ -2424,6 +2494,7 @@ private:
     ComputeKernel lightingShadowOnlyProgram_;
     ComputeKernel lightingBgProgram_;
     ComputeKernel program_;
+    std::unordered_map<uint32_t, ComputeKernel> lightingVariants_;
     std::vector<StrandSegmentHot> segmentsHot_;
     std::vector<StrandSegmentCold> segmentsCold_;
     float3 boundsMin_{0.0f, 0.0f, 0.0f};
