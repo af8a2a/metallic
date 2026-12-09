@@ -96,13 +96,13 @@
             "lipMask": {
                 "op": "smoothstep",
                 "args": [
-                    0.11,
-                    0.22,
+                    0.08,
+                    0.17,
                     {
                         "op": "sub",
                         "args": [
                             { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "alb" }] },
-                            { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "alb" }] }
+                            { "op": "mul", "args": [{ "op": "swizzle", "components": "yyyy", "args": [{ "ref": "alb" }] }, 1.55] }
                         ]
                     }
                 ]
@@ -173,30 +173,6 @@
                     { "ref": "nonLip" }
                 ]
             },
-            "lipNx": {
-                "op": "mul",
-                "args": [
-                    {
-                        "op": "mul",
-                        "args": [
-                            {
-                                "op": "sin",
-                                "args": [
-                                    {
-                                        "op": "add",
-                                        "args": [
-                                            { "op": "mul", "args": [{ "op": "swizzle", "components": "xxxx", "args": [{ "ref": "uv" }] }, 440.0] },
-                                            { "op": "mul", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [36.0, 18.0, 1.0, 1.0]] }, 3.2] }
-                                        ]
-                                    }
-                                ]
-                            },
-                            0.14
-                        ]
-                    },
-                    { "ref": "lipMask" }
-                ]
-            },
             "finalN": {
                 "op": "normalize",
                 "args": [
@@ -206,14 +182,8 @@
                             {
                                 "op": "add",
                                 "args": [
-                                    {
-                                        "op": "add",
-                                        "args": [
-                                            { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "baseN" }] },
-                                            { "op": "mul", "args": [{ "op": "swizzle", "components": "xxxx", "args": [{ "ref": "poreN" }] }, { "ref": "poreAmp" }] }
-                                        ]
-                                    },
-                                    { "ref": "lipNx" }
+                                    { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "baseN" }] },
+                                    { "op": "mul", "args": [{ "op": "swizzle", "components": "xxxx", "args": [{ "ref": "poreN" }] }, { "ref": "poreAmp" }] }
                                 ]
                             },
                             {
@@ -239,8 +209,8 @@
                             {
                                 "op": "add",
                                 "args": [
-                                    { "op": "mul", "args": [{ "op": "sub", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [16.0, 16.0, 1.0, 1.0]] }, 0.5] }, 0.048] },
-                                    { "op": "mul", "args": [{ "op": "sub", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [62.0, 62.0, 1.0, 1.0]] }, 0.5] }, 0.032] }
+                                    { "op": "mul", "args": [{ "op": "sub", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [16.0, 16.0, 1.0, 1.0]] }, 0.5] }, 0.022] },
+                                    { "op": "mul", "args": [{ "op": "sub", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [62.0, 62.0, 1.0, 1.0]] }, 0.5] }, 0.016] }
                                 ]
                             },
                             { "ref": "nonLip" }
