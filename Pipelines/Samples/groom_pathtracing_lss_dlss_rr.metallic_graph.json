@@ -1,0 +1,256 @@
+{
+  "version": 1,
+  "name": "Groom Dynamic Hardware LSS Path Tracing + DLSS-RR (DeformScalp + XPBD + LSS Refit + 1 spp 6-Bounce PT + Ray Reconstruction)",
+  "nodes": [
+    {
+      "id": 1,
+      "name": "DeformScalp",
+      "type": "GroomDeformScalpPass",
+      "position": {
+        "x": -720,
+        "y": 0
+      },
+      "properties": {
+        "deformEnabled": false,
+        "pivot": [0.0, 0.12, 0.0],
+        "headYawDeg": 0.0,
+        "headPitchDeg": 0.0,
+        "headRollDeg": 0.0,
+        "yawAmplitudeDeg": 0.0,
+        "pitchAmplitudeDeg": 0.0,
+        "rollAmplitudeDeg": 0.0,
+        "motionSpeed": 1.5,
+        "scalpBulge": 0.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "SimGuides",
+      "type": "GroomSimulateGuidesPass",
+      "position": {
+        "x": -380,
+        "y": 0
+      },
+      "properties": {
+        "substeps": 4,
+        "constraintIters": 2,
+        "deltaTime": 0.0166667,
+        "gravity": [0.0, -9.81, 0.0],
+        "wind": [1.6, 0.0, 0.45],
+        "windTurbulence": 0.45,
+        "damping": 3.5,
+        "stretchCompliance": 0.0,
+        "bendCompliance": 0.0008,
+        "rootStiffness": 16.0,
+        "autoHeadColliders": true,
+        "collisionMargin": 0.008,
+        "friction": 0.45,
+        "maxSpeed": 6.0
+      }
+    },
+    {
+      "id": 3,
+      "name": "InterpStrands",
+      "type": "GroomInterpolateStrandsPass",
+      "position": {
+        "x": -40,
+        "y": 0
+      },
+      "properties": {
+        "maxSegments": 262144,
+        "clumpScale": 0.0,
+        "autoHeadColliders": true,
+        "collisionMargin": 0.006
+      }
+    },
+    {
+      "id": 4,
+      "name": "SceneAS",
+      "type": "SceneAccelerationStructurePass",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "properties": {
+        "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
+        "groomCurveMode": "auto",
+        "groomBlasRefit": true,
+        "AsyncComputePreferred": false,
+        "camera": {
+          "eye": [0.0, 0.06, 2.15],
+          "center": [0.0, 0.02, 0.0],
+          "up": [0.0, 1.0, 0.0],
+          "fovDegrees": 38.0,
+          "projection": "perspective",
+          "znear": 0.05,
+          "zfar": 100.0
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "PathTrace",
+      "type": "ScenePathTracePass",
+      "position": {
+        "x": 640,
+        "y": 0
+      },
+      "properties": {
+        "path": "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json",
+        "bsdf": "openpbr",
+        "samples": 1,
+        "maxDepth": 6,
+        "accumulate": false,
+        "exportDenoiserGuides": true,
+        "cacheMode": "off",
+        "outputLinear": true,
+        "camera": {
+          "eye": [0.0, 0.06, 2.15],
+          "center": [0.0, 0.02, 0.0],
+          "up": [0.0, 1.0, 0.0],
+          "fovDegrees": 38.0,
+          "projection": "perspective",
+          "znear": 0.05,
+          "zfar": 100.0
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "DLSSRR",
+      "type": "StreamlineDLSSRRPass",
+      "position": {
+        "x": 1000,
+        "y": 0
+      },
+      "properties": {
+        "mode": "Quality",
+        "resetSerial": 0,
+        "camera": {
+          "eye": [0.0, 0.06, 2.15],
+          "center": [0.0, 0.02, 0.0],
+          "up": [0.0, 1.0, 0.0],
+          "fovDegrees": 38.0,
+          "projection": "perspective",
+          "znear": 0.05,
+          "zfar": 100.0
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "AutoExposure",
+      "type": "AutoExposurePass",
+      "position": {
+        "x": 1340,
+        "y": 0
+      },
+      "properties": {}
+    },
+    {
+      "id": 8,
+      "name": "FinalBlit",
+      "type": "FinalBlitPass",
+      "position": {
+        "x": 1680,
+        "y": 0
+      },
+      "properties": {}
+    },
+    {
+      "id": 9,
+      "name": "ColorGrading",
+      "type": "ColorGradingLUTPass",
+      "position": {
+        "x": 1340,
+        "y": 260
+      },
+      "properties": {
+        "toneCurve": "aces2"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": 1,
+      "src": "DeformScalp.scalpVertices",
+      "dst": "SimGuides.scalpVertices"
+    },
+    {
+      "id": 2,
+      "src": "DeformScalp.scalpVertices",
+      "dst": "InterpStrands.scalpVertices"
+    },
+    {
+      "id": 3,
+      "src": "SimGuides.guideState",
+      "dst": "InterpStrands.guideState"
+    },
+    {
+      "id": 4,
+      "src": "InterpStrands.segments",
+      "dst": "SceneAS.simulatedSegments"
+    },
+    {
+      "id": 5,
+      "src": "InterpStrands.segments",
+      "dst": "PathTrace.simulatedSegments"
+    },
+    {
+      "id": 6,
+      "src": "SceneAS.accelerationStructure",
+      "dst": "PathTrace.accelerationStructure"
+    },
+    {
+      "id": 7,
+      "src": "PathTrace.color",
+      "dst": "DLSSRR.inputColor"
+    },
+    {
+      "id": 8,
+      "src": "PathTrace.albedo",
+      "dst": "DLSSRR.albedo"
+    },
+    {
+      "id": 9,
+      "src": "PathTrace.specularAlbedo",
+      "dst": "DLSSRR.specularAlbedo"
+    },
+    {
+      "id": 10,
+      "src": "PathTrace.normalRoughness",
+      "dst": "DLSSRR.normalRoughness"
+    },
+    {
+      "id": 11,
+      "src": "PathTrace.motionVectors",
+      "dst": "DLSSRR.motionVectors"
+    },
+    {
+      "id": 12,
+      "src": "PathTrace.linearDepth",
+      "dst": "DLSSRR.linearDepth"
+    },
+    {
+      "id": 13,
+      "src": "PathTrace.specularHitDistance",
+      "dst": "DLSSRR.specularHitDistance"
+    },
+    {
+      "id": 14,
+      "src": "DLSSRR.color",
+      "dst": "AutoExposure.source"
+    },
+    {
+      "id": 15,
+      "src": "AutoExposure.color",
+      "dst": "FinalBlit.source"
+    },
+    {
+      "id": 16,
+      "src": "ColorGrading.lut",
+      "dst": "FinalBlit.lut"
+    }
+  ],
+  "outputs": []
+}

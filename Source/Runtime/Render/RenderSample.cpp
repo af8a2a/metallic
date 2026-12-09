@@ -1720,6 +1720,26 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class GroomPathTracingLssDLSSRRSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-pathtracing-lss-dlss-rr"; }
+    std::string_view name() const override { return "Strands / Groom Dynamic Hardware LSS Path Tracing + DLSS-RR"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Real-time denoised dynamic hardware LSS path tracing for 15K GroomLookDev hair: "
+            "DeformScalp -> XPBD SimGuides -> InterpStrands -> SceneAS (in-place LSS BLAS Refit) "
+            "-> 1 spp 6-bounce OpenPBR+RTXCRChiang PathTrace (with per-strand animated motion vectors & guides) "
+            "-> NVIDIA Streamline DLSS Ray Reconstruction -> AutoExposure -> ACES2 FinalBlit.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_pathtracing_lss_dlss_rr.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"SceneAS", "PathTrace"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+    bool requiresStreamline() const override { return true; }
+};
+
 class GroomHairLibrarySample final : public RenderSample
 {
 public:
@@ -1820,6 +1840,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomPathTracingLssSample groomPathTracingLss;
+    static const GroomPathTracingLssDLSSRRSample groomPathTracingLssDlssRr;
     static const GroomHairLibrarySample groomHairLibrary;
     static const GPUDrivenTessellationSample gpuDrivenTessellation;
     static const LightGridDebugSample lightGridDebug;
@@ -1867,6 +1888,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &groomRealtimeStrands,
         &groomRealtimeStrandsDlss,
         &groomPathTracingLss,
+        &groomPathTracingLssDlssRr,
         &groomHairLibrary,
         &gpuDrivenTessellation,
         &lightGridDebug,

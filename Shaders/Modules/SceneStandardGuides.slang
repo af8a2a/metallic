@@ -40,7 +40,13 @@ public DLSSRRGuideData evaluateStandardDlssRrGuidesAtHit(
         data.specularAlbedo = saturate(approxSpecularIntegralGGX(guides.specularReflectance,
             guides.roughness * guides.roughness, nDotV));
         data.roughness = guides.roughness;
-        data.motionVector = motionVectorToPrevious(hit.position, samplePixel, view);
+        float3 motionWorldPos = hit.position;
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+        if ((hit.materialIndex & kGroomMaterialIndexBit) != 0u) {
+            motionWorldPos = resolveGroomPreviousWorldPosition(hit.primitiveIndex, hit.position);
+        }
+#endif
+        data.motionVector = motionVectorToPrevious(motionWorldPos, samplePixel, view);
         data.linearDepth = cameraLinearDepth(hit.position, view);
         return data;
     }

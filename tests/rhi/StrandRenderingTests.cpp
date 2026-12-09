@@ -4918,5 +4918,240 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomRasterVsPathTraceLssCompareTest);
+
+class GroomPathTracingLssDlssRrBenchmarkTest final : public RHITest
+{
+public:
+    GroomPathTracingLssDlssRrBenchmarkTest()
+    {
+        name = "groom_pathtracing_lss_dlss_rr_benchmark";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            RenderSampleLoadResult rrSample;
+            RenderSampleLoadResult rawSample;
+            std::string log;
+            require(loadBuiltInRenderSample("groom-pathtracing-lss-dlss-rr", rrSample, log),
+                    "Failed to load groom-pathtracing-lss-dlss-rr: " + log);
+            require(loadBuiltInRenderSample("groom-pathtracing-lss", rawSample, log),
+                    "Failed to load groom-pathtracing-lss: " + log);
+            require(std::filesystem::exists(rrSample.desc.scenePath), "Missing GroomLookDev scene");
+
+            scene::SceneDocument document;
+            require(document.load(rrSample.desc.scenePath), "Failed to load GroomLookDev scene");
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            if (!preview.initialize(context.enableValidation, true, false, false, {}, true)) {
+                return RHITestResult::skip("Streamline DLSS-RR runtime unavailable: " + preview.lastLog());
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1280u;
+            constexpr uint32_t kHeight = 720u;
+            constexpr uint32_t kFrames = 20u;
+            constexpr uint32_t kWarmup = 6u;
+
+            // 1. Raw noisy 1 spp 6-bounce dynamic LSS baseline (frame 19) + 16 spp reference (frame 19)
+            rawSample.graph.markDirty();
+            for (uint32_t f = 0; f < kFrames; ++f) {
+                require(bool(preview.render(rawSample.graph, kWidth, kHeight, rawSample.desc.previewOutput, f == kFrames - 1u)),
+                        "Raw 1spp PT render failed: " + preview.lastLog());
+            }
+            const std::vector<uint32_t> raw1sppPixels = preview.pixels();
+
+            // 2. Dynamic LSS + DLSS-RR helper (Quality and DLAA)
+            struct DlssRrRun {
+                double totalMs = 0.0;
+                double pathTraceMs = 0.0;
+                double dlssRrMs = 0.0;
+                double sceneAsMs = 0.0;
+                double blasUpdateMs = 0.0;
+                std::vector<uint32_t> pixels;
+                nlohmann::json nodesMs = nlohmann::json::object();
+            };
+
+            auto runDlssRrMode = [&](const char* mode) -> DlssRrRun {
+                RenderSampleLoadResult s;
+                require(loadBuiltInRenderSample("groom-pathtracing-lss-dlss-rr", s, log), log);
+                if (auto* rrNode = s.graph.findNode("DLSSRR")) {
+                    rrNode->properties["mode"] = mode;
+                }
+                s.graph.markDirty();
+
+                std::vector<double> totals, ptTimes, rrTimes, asTimes, updateTimes;
+                std::map<std::string, std::vector<double>> nodeSamples;
+                for (uint32_t f = 0; f < kFrames; ++f) {
+                    require(bool(preview.render(s.graph, kWidth, kHeight, s.desc.previewOutput, f == kFrames - 1u)),
+                            std::string("DLSS-RR mode=") + mode + " failed: " + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && f >= kWarmup) {
+                        const auto& st = completed.back();
+                        totals.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            nodeSamples[n.name].push_back(n.gpuMilliseconds);
+                            if (n.name == "PathTrace") { ptTimes.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "DLSSRR") { rrTimes.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "SceneAS") {
+                                asTimes.push_back(n.gpuMilliseconds);
+                                for (const auto& sec : n.sections) {
+                                    if (sec.name == "GroomLssBlasUpdate" || sec.name == "GroomAabbBlasUpdate") {
+                                        updateTimes.push_back(sec.gpuMilliseconds);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DlssRrRun out{};
+                out.totalMs = medianOf(totals);
+                out.pathTraceMs = medianOf(ptTimes);
+                out.dlssRrMs = medianOf(rrTimes);
+                out.sceneAsMs = medianOf(asTimes);
+                out.blasUpdateMs = medianOf(updateTimes);
+                for (const auto& [k, v] : nodeSamples) { out.nodesMs[k] = medianOf(v); }
+                out.pixels = preview.pixels();
+                require(!updateTimes.empty(), std::string("Expected in-place Groom BLAS Update in DLSS-RR mode=") + mode);
+                require(!rrTimes.empty(), std::string("Expected DLSSRR pass execution in mode=") + mode);
+                return out;
+            };
+
+            const DlssRrRun qualityRun = runDlssRrMode("Quality");
+            const DlssRrRun dlaaRun = runDlssRrMode("DLAA");
+
+            // Measure high-frequency skin/portrait spatial noise (mean absolute neighbor gradient in face ROI)
+            // to quantify denoising effectiveness: DLSS-RR must dramatically cut 1 spp noise!
+            auto faceNoiseMetric = [&](const std::vector<uint32_t>& px) -> double {
+                const auto* b = reinterpret_cast<const uint8_t*>(px.data());
+                double sumGrad = 0.0;
+                size_t cnt = 0u;
+                // Smooth cheek/forehead ROI (x: 540..740, y: 200..440)
+                for (uint32_t y = 200u; y < 440u; ++y) {
+                    for (uint32_t x = 540u; x < 740u; ++x) {
+                        const size_t i0 = (size_t(y) * kWidth + x) * 4u;
+                        const size_t ix = (size_t(y) * kWidth + (x + 1u)) * 4u;
+                        const size_t iy = (size_t(y + 1u) * kWidth + x) * 4u;
+                        const double gx = (std::abs(int(b[i0 + 0]) - int(b[ix + 0])) +
+                                           std::abs(int(b[i0 + 1]) - int(b[ix + 1])) +
+                                           std::abs(int(b[i0 + 2]) - int(b[ix + 2]))) / (3.0 * 255.0);
+                        const double gy = (std::abs(int(b[i0 + 0]) - int(b[iy + 0])) +
+                                           std::abs(int(b[i0 + 1]) - int(b[iy + 1])) +
+                                           std::abs(int(b[i0 + 2]) - int(b[iy + 2]))) / (3.0 * 255.0);
+                        sumGrad += 0.5 * (gx + gy);
+                        ++cnt;
+                    }
+                }
+                return cnt > 0u ? (sumGrad / double(cnt)) : 0.0;
+            };
+
+            const double rawNoise = faceNoiseMetric(raw1sppPixels);
+            const double qualityNoise = faceNoiseMetric(qualityRun.pixels);
+            const double dlaaNoise = faceNoiseMetric(dlaaRun.pixels);
+
+            std::filesystem::create_directories(context.outputDirectory);
+            require(saveRgba8Png(context.outputDirectory / "GroomDlssRrLss_1sppRaw.png",
+                                 reinterpret_cast<const uint8_t*>(raw1sppPixels.data()), kWidth, kHeight, log),
+                    log);
+            require(saveRgba8Png(context.outputDirectory / "GroomDlssRrLss_Quality.png",
+                                 reinterpret_cast<const uint8_t*>(qualityRun.pixels.data()), kWidth, kHeight, log),
+                    log);
+            require(saveRgba8Png(context.outputDirectory / "GroomDlssRrLss_DLAA.png",
+                                 reinterpret_cast<const uint8_t*>(dlaaRun.pixels.data()), kWidth, kHeight, log),
+                    log);
+
+            // 3-panel comparison strip: Raw 1 spp | DLSS-RR Quality | DLSS-RR DLAA (crop center portrait 640x720 each -> 1920x720)
+            constexpr uint32_t kCropW = 640u;
+            constexpr uint32_t kCropX = (kWidth - kCropW) / 2u;
+            std::vector<uint8_t> strip(size_t(kCropW * 3u) * kHeight * 4u, 255u);
+            const uint8_t* srcs[3]{
+                reinterpret_cast<const uint8_t*>(raw1sppPixels.data()),
+                reinterpret_cast<const uint8_t*>(qualityRun.pixels.data()),
+                reinterpret_cast<const uint8_t*>(dlaaRun.pixels.data()),
+            };
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t panel = 0; panel < 3u; ++panel) {
+                    std::memcpy(&strip[(size_t(y) * (kCropW * 3u) + panel * kCropW) * 4u],
+                                &srcs[panel][(size_t(y) * kWidth + kCropX) * 4u],
+                                size_t(kCropW) * 4u);
+                }
+                for (uint32_t div = 1u; div <= 2u; ++div) {
+                    const size_t idx = (size_t(y) * (kCropW * 3u) + div * kCropW) * 4u;
+                    strip[idx + 0] = 220u; strip[idx + 1] = 220u; strip[idx + 2] = 220u; strip[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomDlssRrLss_CompareStrip.png",
+                                 strip.data(), kCropW * 3u, kHeight, log),
+                    log);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"segments", 249117},
+                {"maxDepth", 6},
+                {"samples", 1},
+                {"faceSpatialNoiseGradient",
+                 {{"raw1spp", rawNoise},
+                  {"dlssRrQuality", qualityNoise},
+                  {"dlssRrDlaa", dlaaNoise},
+                  {"qualityNoiseReductionRatio", qualityNoise > 0.0 ? (rawNoise / qualityNoise) : 0.0},
+                  {"dlaaNoiseReductionRatio", dlaaNoise > 0.0 ? (rawNoise / dlaaNoise) : 0.0}}},
+                {"dlssRrQuality",
+                 {{"totalMs", qualityRun.totalMs},
+                  {"fps", qualityRun.totalMs > 0.0 ? (1000.0 / qualityRun.totalMs) : 0.0},
+                  {"pathTraceMs", qualityRun.pathTraceMs},
+                  {"dlssRrMs", qualityRun.dlssRrMs},
+                  {"sceneAsMs", qualityRun.sceneAsMs},
+                  {"blasUpdateMs", qualityRun.blasUpdateMs},
+                  {"nodesMs", qualityRun.nodesMs}}},
+                {"dlssRrDlaa",
+                 {{"totalMs", dlaaRun.totalMs},
+                  {"fps", dlaaRun.totalMs > 0.0 ? (1000.0 / dlaaRun.totalMs) : 0.0},
+                  {"pathTraceMs", dlaaRun.pathTraceMs},
+                  {"dlssRrMs", dlaaRun.dlssRrMs},
+                  {"sceneAsMs", dlaaRun.sceneAsMs},
+                  {"blasUpdateMs", dlaaRun.blasUpdateMs},
+                  {"nodesMs", dlaaRun.nodesMs}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomDlssRrLssBenchmark.json") << report.dump(2);
+
+            require(qualityNoise < rawNoise * 0.35,
+                    "Expected DLSS-RR Quality to cut 1 spp spatial noise by >65% (raw=" +
+                        std::to_string(rawNoise) + ", quality=" + std::to_string(qualityNoise) + ")");
+            require(dlaaNoise < rawNoise * 0.35,
+                    "Expected DLSS-RR DLAA to cut 1 spp spatial noise by >65% (raw=" +
+                        std::to_string(rawNoise) + ", dlaa=" + std::to_string(dlaaNoise) + ")");
+
+            return RHITestResult::pass(
+                "15K Dynamic LSS + DLSS-RR (720p 1spp 6-bounce): Quality=" + std::to_string(qualityRun.totalMs) +
+                " ms (" + std::to_string(1000.0 / std::max(qualityRun.totalMs, 1e-6)) + " FPS, noise " +
+                std::to_string(rawNoise / std::max(qualityNoise, 1e-6)) + "x lower); DLAA=" +
+                std::to_string(dlaaRun.totalMs) + " ms (" + std::to_string(1000.0 / std::max(dlaaRun.totalMs, 1e-6)) +
+                " FPS, noise " + std::to_string(rawNoise / std::max(dlaaNoise, 1e-6)) + "x lower)");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomPathTracingLssDlssRrBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

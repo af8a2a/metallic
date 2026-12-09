@@ -172,6 +172,33 @@ public StructuredBuffer<SceneMaterialData> sceneGroomMaterials()
             kSceneGroomMaterialsOffset));
 #endif
 }
+
+// Reconstructs the previous-frame world position of an animated Groom segment hit
+// from StrandSegmentHot (64 B) + StrandSegmentCold (48 B, total stride 112 B)
+// so DLSS-RR receives exact camera + XPBD/DeformScalp hair motion vectors.
+public float3 resolveGroomPreviousWorldPosition(uint segIdx, float3 worldPos)
+{
+    ByteAddressBuffer segs = sceneGroomSegmentsBuffer();
+    uint totalBytes = 0u;
+    segs.GetDimensions(totalBytes);
+    uint segCap = totalBytes / 112u;
+    if (segIdx >= segCap) {
+        return worldPos;
+    }
+    uint hotBase = segIdx * 64u;
+    float3 p0 = asfloat(segs.Load4(hotBase + 0u)).xyz;
+    float3 p1 = asfloat(segs.Load4(hotBase + 16u)).xyz;
+    float3 axis = p1 - p0;
+    float axisLen2 = dot(axis, axis);
+    float u = axisLen2 > 1e-12 ? saturate(dot(worldPos - p0, axis) / axisLen2) : 0.5;
+    float3 spinePos = lerp(p0, p1, u);
+    float3 radial = worldPos - spinePos;
+
+    uint coldBase = segCap * 64u + segIdx * 48u;
+    float3 prevA = asfloat(segs.Load4(coldBase + 16u)).xyz;
+    float3 prevB = asfloat(segs.Load4(coldBase + 32u)).xyz;
+    return lerp(prevA, prevB, u) + radial;
+}
 #endif
 
 public SceneMaterialData loadSceneMaterial(uint materialIndex)
