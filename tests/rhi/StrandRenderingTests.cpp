@@ -3477,12 +3477,18 @@ public:
                 double totalMs = 0.0;
                 nlohmann::json sections = nlohmann::json::object();
                 nlohmann::json fiberSections = nlohmann::json::object();
+                nlohmann::json deferredSections = nlohmann::json::object();
+                nlohmann::json skinSssSections = nlohmann::json::object();
+                nlohmann::json allPasses = nlohmann::json::object();
                 std::vector<uint32_t> pixels;
             };
             auto runBench = [&](RenderGraph& graph) {
                 std::vector<double> simV, interpV, strandsV, fiberV, resolveV, totalV;
                 std::map<std::string, std::vector<double>> secMap;
                 std::map<std::string, std::vector<double>> fiberSecMap;
+                std::map<std::string, std::vector<double>> deferredSecMap;
+                std::map<std::string, std::vector<double>> skinSssSecMap;
+                std::map<std::string, std::vector<double>> passMap;
                 for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
                     require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", i == kWarmup + kSamples - 1u)),
                             preview.lastLog());
@@ -3492,6 +3498,7 @@ public:
                         const auto& st = completed.back();
                         totalV.push_back(st.gpuMilliseconds);
                         for (const auto& n : st.nodes) {
+                            passMap[n.name].push_back(n.gpuMilliseconds);
                             if (n.name == "SimGuides") {
                                 simV.push_back(n.gpuMilliseconds);
                             }
@@ -3508,6 +3515,16 @@ public:
                                 fiberV.push_back(n.gpuMilliseconds);
                                 for (const auto& s : n.sections) {
                                     fiberSecMap[s.name].push_back(s.gpuMilliseconds);
+                                }
+                            }
+                            else if (n.name == "Deferred") {
+                                for (const auto& s : n.sections) {
+                                    deferredSecMap[s.name].push_back(s.gpuMilliseconds);
+                                }
+                            }
+                            else if (n.name == "SkinSSS") {
+                                for (const auto& s : n.sections) {
+                                    skinSssSecMap[s.name].push_back(s.gpuMilliseconds);
                                 }
                             }
                             else if (n.name == "Resolve") {
@@ -3528,6 +3545,15 @@ public:
                 }
                 for (const auto& [k, v] : fiberSecMap) {
                     out.fiberSections[k] = medianOf(v);
+                }
+                for (const auto& [k, v] : deferredSecMap) {
+                    out.deferredSections[k] = medianOf(v);
+                }
+                for (const auto& [k, v] : skinSssSecMap) {
+                    out.skinSssSections[k] = medianOf(v);
+                }
+                for (const auto& [k, v] : passMap) {
+                    out.allPasses[k] = medianOf(v);
                 }
                 out.pixels = preview.pixels();
                 return out;
@@ -3586,7 +3612,7 @@ public:
             m1Props["useSceneGrooms"] = true;
             m1Props["rasterMode"] = "meshShader";
             m1Props["maxSegments"] = 1310720;
-            m1Props["ppllNodeBudget"] = int(kStrandMaxPpllNodes);
+            m1Props["ppllNodeBudget"] = int(kStrandDefaultPpllNodes);
             m1Props["camera"] = {
                 {"eye", {0.0f, 0.22f, 2.85f}},
                 {"center", {0.0f, 0.16f, -0.10f}},
@@ -3646,7 +3672,10 @@ public:
                   {"resolveMs", resMesh1M.resolveMs},
                   {"totalMs", resMesh1M.totalMs},
                   {"sections", resMesh1M.sections},
-                  {"fiberSections", resMesh1M.fiberSections}}},
+                  {"fiberSections", resMesh1M.fiberSections},
+                  {"deferredSections", resMesh1M.deferredSections},
+                  {"skinSssSections", resMesh1M.skinSssSections},
+                  {"allPasses", resMesh1M.allPasses}}},
             };
             std::ofstream(context.outputDirectory / "GroomMeshShader1MBenchmark.json") << report.dump(2);
 

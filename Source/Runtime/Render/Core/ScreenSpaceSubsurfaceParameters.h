@@ -9,13 +9,13 @@ struct alignas(16) ScreenSpaceSubsurfaceParams
     StrandSampled subsurfaceDiffuse{};
     StrandSampled subsurfaceNormalDepth{};
     StrandSampled tempDiffuseIn{};
-    StrandSampled tempSpecularIn{};
     StrandStorage outDiffuse{};
     StrandStorage outSpecularOrFinal{};
     StrandFrames strandFrame{};
     StrandReadOnlyUIntBuffer domDepth{};
     StrandUInt4Buffer domOpacity{};
     StrandSampled opaqueDomDepth{};
+    StrandUIntBuffer tileMask{};
     StrandUInt width = 0u;
     StrandUInt height = 0u;
     StrandUInt hasHairDom = 0u;
@@ -27,7 +27,7 @@ struct alignas(16) ScreenSpaceSubsurfaceParams
     float backlitTint[4]{};             // rgb: working-color hemoglobin backlit tint, w: unused
 };
 
-inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555201ull;
+inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555202ull;
 } // namespace metallic::render
 #else
 namespace Metallic {
@@ -37,13 +37,13 @@ struct ScreenSpaceSubsurfaceParams
     StrandSampled subsurfaceDiffuse;
     StrandSampled subsurfaceNormalDepth;
     StrandSampled tempDiffuseIn;
-    StrandSampled tempSpecularIn;
     StrandStorage outDiffuse;
     StrandStorage outSpecularOrFinal;
     StrandFrames strandFrame;
     StrandReadOnlyUIntBuffer domDepth;
     StrandUInt4Buffer domOpacity;
     StrandSampled opaqueDomDepth;
+    StrandUIntBuffer tileMask;
     StrandUInt width;
     StrandUInt height;
     StrandUInt hasHairDom;

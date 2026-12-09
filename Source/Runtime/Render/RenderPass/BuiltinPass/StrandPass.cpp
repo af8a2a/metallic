@@ -2175,6 +2175,8 @@ public:
         auto opaqueDomDepth = context.inputTexture("opaqueDomDepth");
         if (opaqueDomDepth.valid()) {
             p.opaqueDomDepth = writer.sampledImageHandle(opaqueDomDepth.view());
+            p.opaqueDomSampler = writer.samplerHandle(
+                {.minFilter = SamplerFilter::Nearest, .magFilter = SamplerFilter::Nearest});
             p.hasOpaqueDom = 1u;
         }
         auto opaque = context.inputTexture("opaqueColor");
@@ -2353,6 +2355,11 @@ public:
                         p.envIrradianceSH = writer.bufferSpan<float[4]>(env.sphericalHarmonicsBuffer);
                         p.envPrefiltered = writer.bufferSpan<float[4]>(env.prefilteredSpecularBuffer);
                         p.hasEnvIBL = 1u;
+                        if (env.prefilteredSpecularView != nullptr && env.prefilteredSpecularSampler != nullptr) {
+                            p.envPrefilteredTex = writer.sampledImageHandle(env.prefilteredSpecularView);
+                            p.envPrefilteredSampler = writer.samplerHandle(*env.prefilteredSpecularSampler);
+                            p.hasEnvPrefilteredTex = 1u;
+                        }
                     }
                     if (env.mapAvailable && env.radianceView) {
                         p.envRadiance = writer.sampledImageHandle(env.radianceView);
@@ -2856,7 +2863,7 @@ public:
             .matchOutputExtent = false;
 
         auto& outColor = r.addTextureOutput("color", "HDR opaque scene with Separable Burley SSS, hair-shadow bleed, and backlit translucency")
-                             .storageWrite()
+                             .storageReadWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
         outColor.format = Format::RGBA32Sfloat;
         outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
@@ -2943,6 +2950,8 @@ public:
         const uint32_t width = context.width();
         const uint32_t height = context.height();
 
+        const uint32_t gx = (width + 7u) / 8u;
+        const uint32_t gy = (height + 7u) / 8u;
         const TextureDesc diffDesc{
             .type = TextureType::Texture2D,
             .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
@@ -2954,20 +2963,25 @@ public:
             .layerCount = 1,
             .memoryLocation = MemoryLocation::Device,
         };
-        TextureDesc specDesc = diffDesc;
-        specDesc.format = Format::RGBA32Sfloat;
+        const BufferDesc tileMaskDesc{
+            .size = uint64_t(std::max(gx * gy, 1u)) * sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::Device,
+        };
 
         constexpr const char* kDiffAName = "sssTempDiffA";
         constexpr const char* kDiffBName = "sssTempDiffB";
-        constexpr const char* kSpecName = "sssTempSpec";
+        constexpr const char* kTileMaskName = "sssTileMask";
         history_.beginFrame(context.frameIndex());
         if (auto r = history_.ensureTexture(kDiffAName, diffDesc, TextureViewDesc{.format = diffDesc.format}); !r) { return r; }
         if (auto r = history_.ensureTexture(kDiffBName, diffDesc, TextureViewDesc{.format = diffDesc.format}); !r) { return r; }
-        if (auto r = history_.ensureTexture(kSpecName, specDesc, TextureViewDesc{.format = specDesc.format}); !r) { return r; }
+        if (auto r = history_.ensureBuffer(kTileMaskName, tileMaskDesc); !r) { return r; }
 
         const auto diffA = history_.texture(kDiffAName, HistorySlot::Current);
         const auto diffB = history_.texture(kDiffBName, HistorySlot::Current);
-        const auto specTmp = history_.texture(kSpecName, HistorySlot::Current);
+        const auto tileMask = history_.buffer(kTileMaskName, HistorySlot::Current);
+        auto tileMaskSlice = tileMask.buffer ? tileMask.buffer->slice() : Result<BufferSlice>(makeError(Error::InvalidArgument));
+        if (!tileMaskSlice) { return makeError(tileMaskSlice.error()); }
 
         auto strandFrame = context.inputBuffer("strandFrame");
         auto domDepth = context.inputBuffer("domDepth");
@@ -3007,6 +3021,7 @@ public:
             base.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
         }
         base.opaqueDomDepth = hasOpaqueDom ? writer.sampledImageHandle(opaqueDomDepth.view()) : base.opaqueColor;
+        base.tileMask = writer.bufferSpan<uint32_t>(tileMask.buffer);
 
         base.worldRadiusAndProj[0] = props.value("worldRadius", 0.017f);
         base.worldRadiusAndProj[1] = projScale;
@@ -3036,19 +3051,16 @@ public:
 
         ScreenSpaceSubsurfaceParams pPrep = base;
         pPrep.tempDiffuseIn = base.subsurfaceDiffuse;
-        pPrep.tempSpecularIn = base.opaqueColor;
         pPrep.outDiffuse = writer.storageImageHandle(diffA.view);
-        pPrep.outSpecularOrFinal = writer.storageImageHandle(specTmp.view);
+        pPrep.outSpecularOrFinal = writer.storageImageHandle(outColor.view());
 
         ScreenSpaceSubsurfaceParams pBlurH = base;
         pBlurH.tempDiffuseIn = writer.sampledImageHandle(diffA.view);
-        pBlurH.tempSpecularIn = writer.sampledImageHandle(specTmp.view);
         pBlurH.outDiffuse = writer.storageImageHandle(diffB.view);
         pBlurH.outSpecularOrFinal = writer.storageImageHandle(outColor.view());
 
         ScreenSpaceSubsurfaceParams pBlurV = base;
         pBlurV.tempDiffuseIn = writer.sampledImageHandle(diffB.view);
-        pBlurV.tempSpecularIn = writer.sampledImageHandle(specTmp.view);
         pBlurV.outDiffuse = writer.storageImageHandle(diffA.view);
         pBlurV.outSpecularOrFinal = writer.storageImageHandle(outColor.view());
 
@@ -3059,19 +3071,22 @@ public:
             return makeError(Error::InvalidArgument);
         }
 
+        using Access = RenderGraphResourceAccess;
+        const std::vector<RenderGraphBufferImport> bufferImports{
+            {kTileMaskName, *tileMaskSlice, Access::BufferStorageReadWrite},
+        };
         const std::vector<RenderGraphTextureImport> imports{
             {kDiffAName, diffA.texture, diffA.view, diffA.state, ResourceState::ShaderRead},
             {kDiffBName, diffB.texture, diffB.view, diffB.state, ResourceState::ShaderRead},
-            {kSpecName, specTmp.texture, specTmp.view, specTmp.state, ResourceState::ShaderRead},
         };
 
-        using Access = RenderGraphResourceAccess;
         std::vector<RenderGraphStageUse> prepUses{
             {"opaqueColor", Access::TextureSampleRead},
             {"subsurfaceDiffuse", Access::TextureSampleRead},
             {"subsurfaceNormalDepth", Access::TextureSampleRead},
             {kDiffAName, Access::TextureStorageWrite},
-            {kSpecName, Access::TextureStorageWrite},
+            {kTileMaskName, Access::BufferStorageWrite},
+            {"color", Access::TextureStorageWrite},
         };
         if (strandFrame.valid()) { prepUses.push_back({"strandFrame", Access::BufferStorageRead}); }
         if (hasHairDom) {
@@ -3085,17 +3100,16 @@ public:
         const std::vector<RenderGraphStageUse> blurHUses{
             {kDiffAName, Access::TextureSampleRead},
             {"subsurfaceNormalDepth", Access::TextureSampleRead},
+            {kTileMaskName, Access::BufferStorageRead},
             {kDiffBName, Access::TextureStorageWrite},
         };
         const std::vector<RenderGraphStageUse> blurVUses{
             {kDiffBName, Access::TextureSampleRead},
-            {kSpecName, Access::TextureSampleRead},
             {"subsurfaceNormalDepth", Access::TextureSampleRead},
-            {"color", Access::TextureStorageWrite},
+            {kTileMaskName, Access::BufferStorageRead},
+            {"color", Access::TextureStorageReadWrite},
         };
 
-        const uint32_t gx = (width + 7u) / 8u;
-        const uint32_t gy = (height + 7u) / 8u;
         const RenderGraphStage stages[] = {
             {"SSSPrepareHairAndBacklit",
              prepUses,
@@ -3117,12 +3131,12 @@ public:
              }},
         };
 
-        if (auto r = context.executeStages(stages, {}, imports); !r) {
+        if (auto r = context.executeStages(stages, bufferImports, imports); !r) {
             return r;
         }
         if (auto r = history_.publishTextureState(commands, kDiffAName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
         if (auto r = history_.publishTextureState(commands, kDiffBName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
-        if (auto r = history_.publishTextureState(commands, kSpecName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
+        if (auto r = history_.publishBufferState(commands, kTileMaskName, HistorySlot::Current, ResourceState::ShaderRead, false); !r) { return r; }
         return {};
     }
 

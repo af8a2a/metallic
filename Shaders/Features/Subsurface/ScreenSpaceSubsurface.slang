@@ -10,6 +10,7 @@ import ParameterRoot;
 static const float kSSSPi = 3.14159265358979323846;
 
 groupshared StrandDomView gsSSSDomViews[kStrandMaxDomViews];
+groupshared uint gsSSSTileHasSkin;
 
 float sssOrderedUintToFloat(uint u)
 {
@@ -95,21 +96,14 @@ float sssSampleDomOpticalDepthSoft(
     uint sliceOff = viewIdx * (domRes * domRes);
     int2 center = int2(floor(domCoord.xy * float(domRes)));
     if (full9Tap) {
-        float sum = 0.0;
-        [unroll] for (int dy = -1; dy <= 1; ++dy) {
-            [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                float kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-                sum += kw * sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2(dx, dy) * 2, domCoord.z);
-            }
-        }
-        return sum * (1.0 / 16.0);
+        float sum5 = 4.0 * sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
+        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2(-2, 0), domCoord.z);
+        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 2, 0), domCoord.z);
+        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 0,-2), domCoord.z);
+        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 0, 2), domCoord.z);
+        return sum5 * (1.0 / 8.0);
     }
-    float sum5 = 4.0 * sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
-    sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2(-2, 0), domCoord.z);
-    sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 2, 0), domCoord.z);
-    sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 0,-2), domCoord.z);
-    sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 0, 2), domCoord.z);
-    return sum5 * (1.0 / 8.0);
+    return sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
 }
 
 // Sample world-space tissue thickness from the existing 2x2 hardware D32Sfloat opaqueDomDepth atlas
@@ -151,122 +145,143 @@ float sssSampleOpaqueThickness(
 // ============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void sssPrepareMain(uint3 tid : SV_DispatchThreadID, uint gIndex : SV_GroupIndex)
+void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uint gIndex : SV_GroupIndex)
 {
     ScreenSpaceSubsurfaceParams p = getParameters<ScreenSpaceSubsurfaceParams>();
     bool hasDom = (p.hasHairDom != 0u || p.hasOpaqueDom != 0u);
     StrandFrame f = (StrandFrame)0;
+    if (gIndex == 0u) {
+        gsSSSTileHasSkin = 0u;
+    }
     if (hasDom) {
         f = p.strandFrame.load(0u);
         if (gIndex < kStrandMaxDomViews) {
             gsSSSDomViews[gIndex] = f.domViews[gIndex];
         }
-        GroupMemoryBarrierWithGroupSync();
     }
+    GroupMemoryBarrierWithGroupSync();
 
     uint2 px = tid.xy;
-    if (px.x >= p.width || px.y >= p.height) { return; }
+    bool inBounds = (px.x < p.width && px.y < p.height);
 
     Texture2D<float4> opaqueTex = resolveUniform(p.opaqueColor);
-    Texture2D<float4> diffTex = resolveUniform(p.subsurfaceDiffuse);
     Texture2D<float4> normDepthTex = resolveUniform(p.subsurfaceNormalDepth);
     RWTexture2D<float4> outDiff = resolveUniform(p.outDiffuse);
-    RWTexture2D<float4> outSpec = resolveUniform(p.outSpecularOrFinal);
+    RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
 
-    float4 specOrBase = opaqueTex.Load(int3(px, 0));
-    float4 diffAndRadius = diffTex.Load(int3(px, 0));
-    float4 normAndDepth = normDepthTex.Load(int3(px, 0));
+    bool isSubsurface = false;
+    float4 diffOutVal = float4(0.0);
 
-    float linearZ = normAndDepth.w;
-    if (linearZ <= 0.0 || !hasDom || f.hasDom == 0u) {
-        outDiff[px] = diffAndRadius;
-        outSpec[px] = specOrBase;
-        return;
-    }
+    if (inBounds) {
+        float4 normAndDepth = normDepthTex.Load(int3(px, 0));
+        float linearZ = normAndDepth.w;
+        if (linearZ <= 0.0) {
+            outColor[px] = opaqueTex.Load(int3(px, 0));
+        } else {
+            Texture2D<float4> diffTex = resolveUniform(p.subsurfaceDiffuse);
+            float4 specOrBase = opaqueTex.Load(int3(px, 0));
+            float4 diffAndRadius = diffTex.Load(int3(px, 0));
+            isSubsurface = diffAndRadius.w > 1e-4;
+            if (!hasDom || f.hasDom == 0u) {
+                diffOutVal = isSubsurface ? diffAndRadius : float4(0.0);
+                outColor[px] = specOrBase;
+            } else {
+                float3 normalWS = sssSafeNormalize(normAndDepth.xyz, float3(0.0, 0.0, 1.0));
+                uint2 extent = uint2(p.width, p.height);
+                float2 samplePx = float2(px) + 0.5 + f.jitter.xy;
+                float3 posWS = sssReconstructWorldPosition(f.camera, samplePx, extent, linearZ);
+                float3 viewDir = sssSafeNormalize(f.camera.eyeNear.xyz - posWS, -f.camera.forwardFar.xyz);
 
-    float3 normalWS = sssSafeNormalize(normAndDepth.xyz, float3(0.0, 0.0, 1.0));
-    uint2 extent = uint2(p.width, p.height);
-    float2 samplePx = float2(px) + 0.5 + f.jitter.xy;
-    float3 posWS = sssReconstructWorldPosition(f.camera, samplePx, extent, linearZ);
-    float3 viewDir = sssSafeNormalize(f.camera.eyeNear.xyz - posWS, -f.camera.forwardFar.xyz);
+                uint domViews = max(min(f.domViewCount, kStrandMaxDomViews), 1u);
+                uint domRes = f.domResolution;
+                float4 domWeights = f.domViewWeights;
 
-    uint domViews = max(min(f.domViewCount, kStrandMaxDomViews), 1u);
-    uint domRes = f.domResolution;
-    float4 domWeights = f.domViewWeights;
+                float hairShadowStrength = saturate(p.hairShadowParams.x);
+                float shadowDensity = p.hairShadowParams.y;
+                float shadowFloor = saturate(p.hairShadowParams.z);
+                float specShadowScale = saturate(p.hairShadowParams.w);
 
-    float hairShadowStrength = saturate(p.hairShadowParams.x);
-    float shadowDensity = p.hairShadowParams.y;
-    float shadowFloor = saturate(p.hairShadowParams.z);
-    float specShadowScale = saturate(p.hairShadowParams.w);
+                float backlitStrength = max(p.backlitParams.x, 0.0);
+                float backlitThicknessScale = max(p.backlitParams.y, 1e-4);
+                float backlitPower = max(p.backlitParams.z, 0.5);
 
-    float backlitStrength = max(p.backlitParams.x, 0.0);
-    float backlitThicknessScale = max(p.backlitParams.y, 1e-4);
-    float backlitPower = max(p.backlitParams.z, 0.5);
+                float shadowOcclusion = 0.0;
+                float3 backlitAccum = float3(0.0);
 
-    bool isSubsurface = diffAndRadius.w > 1e-4;
-    float shadowOcclusion = 0.0;
-    float3 backlitAccum = float3(0.0);
+                for (uint v = 0u; v < domViews; ++v) {
+                    float w = (v == 0u) ? domWeights.x : ((v == 1u) ? domWeights.y : ((v == 2u) ? domWeights.z : domWeights.w));
+                    if (w <= 1e-4 && domViews > 1u) { continue; }
+                    float useW = (domViews == 1u) ? 1.0 : w;
+                    StrandDomView dv = gsSSSDomViews[v];
+                    float3 lDir = sssSafeNormalize(-dv.fwdHalfZ.xyz, float3(0.0, 0.0, 1.0));
+                    float NoL = dot(normalWS, lDir);
 
-    for (uint v = 0u; v < domViews; ++v) {
-        float w = (v == 0u) ? domWeights.x : ((v == 1u) ? domWeights.y : ((v == 2u) ? domWeights.z : domWeights.w));
-        if (w <= 1e-4 && domViews > 1u) { continue; }
-        float useW = (domViews == 1u) ? 1.0 : w;
-        StrandDomView dv = gsSSSDomViews[v];
-        float3 lDir = sssSafeNormalize(-dv.fwdHalfZ.xyz, float3(0.0, 0.0, 1.0));
-        float NoL = dot(normalWS, lDir);
-
-        // 1. Hair -> Opaque Head DOM shadow (applied to skin diffuse BEFORE Burley SSSS blur!)
-        if (p.hasHairDom != 0u && hairShadowStrength > 0.0) {
-            float surfaceLitVis = (domViews > 1u) ? smoothstep(0.0, 0.35, NoL) : 1.0;
-            float effW = useW * surfaceLitVis;
-            if (effW > 1e-4) {
-                float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
-                float hairTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, posWS - lDir * hairCastNudge, v == 0u);
-                shadowOcclusion += effW * (1.0 - exp(-hairTau * shadowDensity * 0.72));
-            }
-        }
-
-        // 2. Zero-cost backlit thin-tissue translucency (ears, nostril wings, lips) from opaqueDomDepth
-        if (isSubsurface && p.hasOpaqueDom != 0u && backlitStrength > 0.0) {
-            float backMask = smoothstep(0.30, -0.15, NoL);
-            if (backMask > 1e-4) {
-                float3 domCoord = sssProjectToDomView(posWS, dv);
-                float thickness = sssSampleOpaqueThickness(p, domRes, v, dv.fwdHalfZ.w, domCoord);
-                if (thickness > 0.008 && thickness < 0.32) {
-                    // Reject self-depth jitter on front surfaces; smoothly engage on thin ear/nose tissue
-                    float thinGate = smoothstep(0.008, 0.026, thickness);
-                    float3 mfp = backlitThicknessScale * float3(1.0, 0.28, 0.11);
-                    float3 transmit = exp(-thickness / mfp) * thinGate;
-
-                    // Attenuate backlit ear glow if hair covers the back-lit entry side
-                    float hairBackTrans = 1.0;
+                    // 1. Hair -> Opaque Head DOM shadow (applied to skin diffuse BEFORE Burley SSSS blur!)
                     if (p.hasHairDom != 0u && hairShadowStrength > 0.0) {
-                        float3 entryPosWS = posWS + lDir * (thickness + 0.012);
-                        float backTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, entryPosWS, false);
-                        hairBackTrans = exp(-backTau * shadowDensity * 0.55);
+                        float surfaceLitVis = (domViews > 1u) ? smoothstep(0.0, 0.35, NoL) : 1.0;
+                        float effW = useW * surfaceLitVis;
+                        if (effW > 1e-4) {
+                            float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
+                            float hairTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, posWS - lDir * hairCastNudge, v == 0u);
+                            shadowOcclusion += effW * (1.0 - exp(-hairTau * shadowDensity * 0.72));
+                        }
                     }
 
-                    // Forward Henyey-Greenstein-like lobe toward camera through back-lit tissue
-                    float phase = 0.28 + 0.72 * pow(saturate(dot(viewDir, -lDir + normalWS * 0.35)), backlitPower);
-                    backlitAccum += transmit * (phase * backMask * hairBackTrans * useW);
+                    // 2. Zero-cost backlit thin-tissue translucency (ears, nostril wings, lips) from opaqueDomDepth
+                    if (isSubsurface && p.hasOpaqueDom != 0u && backlitStrength > 0.0) {
+                        float backMask = smoothstep(0.30, -0.15, NoL);
+                        if (backMask > 1e-4) {
+                            float3 domCoord = sssProjectToDomView(posWS, dv);
+                            float thickness = sssSampleOpaqueThickness(p, domRes, v, dv.fwdHalfZ.w, domCoord);
+                            if (thickness > 0.008 && thickness < 0.32) {
+                                float thinGate = smoothstep(0.008, 0.026, thickness);
+                                float3 mfp = backlitThicknessScale * float3(1.0, 0.28, 0.11);
+                                float3 transmit = exp(-thickness / mfp) * thinGate;
+
+                                float hairBackTrans = 1.0;
+                                if (p.hasHairDom != 0u && hairShadowStrength > 0.0) {
+                                    float3 entryPosWS = posWS + lDir * (thickness + 0.012);
+                                    float backTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, entryPosWS, false);
+                                    hairBackTrans = exp(-backTau * shadowDensity * 0.55);
+                                }
+
+                                float phase = 0.28 + 0.72 * pow(saturate(dot(viewDir, -lDir + normalWS * 0.35)), backlitPower);
+                                backlitAccum += transmit * (phase * backMask * hairBackTrans * useW);
+                            }
+                        }
+                    }
+                }
+
+                float hairTrans = saturate(1.0 - shadowOcclusion);
+                float shadowFactor = lerp(1.0, lerp(shadowFloor, 1.0, hairTrans), hairShadowStrength);
+
+                if (isSubsurface) {
+                    float3 shadowedDiff = diffAndRadius.rgb * shadowFactor;
+                    float3 backlitGlow = backlitAccum * p.backlitTint.rgb * (backlitStrength * saturate(diffAndRadius.w));
+                    float specFactor = lerp(1.0, lerp(0.35, 1.0, hairTrans), hairShadowStrength * specShadowScale);
+                    diffOutVal = float4(max(shadowedDiff + backlitGlow, float3(0.0)), diffAndRadius.w);
+                    outColor[px] = float4(max(specOrBase.rgb * specFactor, float3(0.0)), specOrBase.a);
+                } else {
+                    outColor[px] = float4(max(specOrBase.rgb * shadowFactor, float3(0.0)), specOrBase.a);
                 }
             }
         }
     }
 
-    float hairTrans = saturate(1.0 - shadowOcclusion);
-    float shadowFactor = lerp(1.0, lerp(shadowFloor, 1.0, hairTrans), hairShadowStrength);
+    if (WaveActiveAnyTrue(isSubsurface) && WaveIsFirstLane()) {
+        InterlockedOr(gsSSSTileHasSkin, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-    if (isSubsurface) {
-        float3 shadowedDiff = diffAndRadius.rgb * shadowFactor;
-        // Scale backlit hemoglobin scatter gently by sssRadius & diffuse albedo proxy
-        float3 backlitGlow = backlitAccum * p.backlitTint.rgb * (backlitStrength * saturate(diffAndRadius.w));
-        float specFactor = lerp(1.0, lerp(0.35, 1.0, hairTrans), hairShadowStrength * specShadowScale);
-        outDiff[px] = float4(max(shadowedDiff + backlitGlow, float3(0.0)), diffAndRadius.w);
-        outSpec[px] = float4(max(specOrBase.rgb * specFactor, float3(0.0)), specOrBase.a);
-    } else {
-        outDiff[px] = float4(0.0);
-        outSpec[px] = float4(max(specOrBase.rgb * shadowFactor, float3(0.0)), specOrBase.a);
+    uint tilesX = (p.width + 7u) >> 3u;
+    uint tileHasSkin = gsSSSTileHasSkin;
+    if (gIndex == 0u) {
+        p.tileMask.store(gid.y * tilesX + gid.x, tileHasSkin);
+    }
+    // Only write diffA for 8x8 tiles that actually contain SSS skin (~12% of 1080p);
+    // BurleyH & BurleyV gate on tileMask and never touch empty tiles.
+    if (tileHasSkin != 0u && inBounds) {
+        outDiff[px] = diffOutVal;
     }
 }
 
@@ -284,8 +299,12 @@ float3 evalBurley1D(float normalizedR, float3 dRgb)
     return (exp(-r * invD) + exp(-r * (invD * (1.0 / 3.0)))) * invD;
 }
 
-void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool finalComposite)
+void runSeparableBurley(uint3 gid, uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool finalComposite)
 {
+    uint tilesX = (p.width + 7u) >> 3u;
+    // Uniform tile-level early exit: ~88% of 1080p tiles contain zero SSS skin and already have
+    // their final color written into outColor by sssPrepareMain.
+    if (p.tileMask.load(gid.y * tilesX + gid.x) == 0u) { return; }
     if (px.x >= p.width || px.y >= p.height) { return; }
 
     Texture2D<float4> diffIn = resolveUniform(p.tempDiffuseIn);
@@ -293,10 +312,7 @@ void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool
     float4 centerDiff = diffIn.Load(int3(px, 0));
 
     if (centerDiff.a <= 1e-4) {
-        if (finalComposite) {
-            Texture2D<float4> specIn = resolveUniform(p.tempSpecularIn);
-            resolveUniform(p.outSpecularOrFinal)[px] = specIn.Load(int3(px, 0));
-        } else {
+        if (!finalComposite) {
             resolveUniform(p.outDiffuse)[px] = float4(0.0);
         }
         return;
@@ -305,10 +321,7 @@ void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool
     float4 centerND = normDepthTex.Load(int3(px, 0));
     float centerZ = centerND.w;
     if (centerZ <= 0.0) {
-        if (finalComposite) {
-            Texture2D<float4> specIn = resolveUniform(p.tempSpecularIn);
-            resolveUniform(p.outSpecularOrFinal)[px] = specIn.Load(int3(px, 0));
-        } else {
+        if (!finalComposite) {
             resolveUniform(p.outDiffuse)[px] = centerDiff;
         }
         return;
@@ -328,9 +341,9 @@ void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool
 
     if (radiusPx < 0.75 || sssStrength <= 1e-4) {
         if (finalComposite) {
-            Texture2D<float4> specIn = resolveUniform(p.tempSpecularIn);
-            float4 spec = specIn.Load(int3(px, 0));
-            resolveUniform(p.outSpecularOrFinal)[px] = float4(max(centerDiff.rgb + spec.rgb, float3(0.0)), spec.a);
+            RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
+            float4 spec = outColor[px];
+            outColor[px] = float4(max(centerDiff.rgb + spec.rgb, float3(0.0)), spec.a);
         } else {
             resolveUniform(p.outDiffuse)[px] = centerDiff;
         }
@@ -355,6 +368,10 @@ void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool
         int2 offsetPx = int2(round(float2(axis) * (u * radiusPx)));
         int2 spx = clamp(int2(px) + offsetPx, int2(0, 0), maxCoord);
 
+        if (i != 5u) {
+            uint sTileIdx = (uint(spx.y) >> 3u) * tilesX + (uint(spx.x) >> 3u);
+            if (p.tileMask.load(sTileIdx) == 0u) { continue; }
+        }
         float4 sDiff = (i == 5u) ? centerDiff : diffIn.Load(int3(spx, 0));
         if (sDiff.a <= 1e-4) { continue; }
 
@@ -378,9 +395,9 @@ void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool
     float3 finalDiff = lerp(centerDiff.rgb, blurred, sssStrength);
 
     if (finalComposite) {
-        Texture2D<float4> specIn = resolveUniform(p.tempSpecularIn);
-        float4 spec = specIn.Load(int3(px, 0));
-        resolveUniform(p.outSpecularOrFinal)[px] = float4(max(finalDiff + spec.rgb, float3(0.0)), spec.a);
+        RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
+        float4 spec = outColor[px];
+        outColor[px] = float4(max(finalDiff + spec.rgb, float3(0.0)), spec.a);
     } else {
         resolveUniform(p.outDiffuse)[px] = float4(max(finalDiff, float3(0.0)), centerDiff.a);
     }
@@ -391,10 +408,10 @@ void runSeparableBurley(uint2 px, ScreenSpaceSubsurfaceParams p, int2 axis, bool
 // ============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void sssBurleyHMain(uint3 tid : SV_DispatchThreadID)
+void sssBurleyHMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID)
 {
     ScreenSpaceSubsurfaceParams p = getParameters<ScreenSpaceSubsurfaceParams>();
-    runSeparableBurley(tid.xy, p, int2(1, 0), false);
+    runSeparableBurley(gid, tid.xy, p, int2(1, 0), false);
 }
 
 // ============================================================================
@@ -402,8 +419,8 @@ void sssBurleyHMain(uint3 tid : SV_DispatchThreadID)
 // ============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void sssBurleyVCompositeMain(uint3 tid : SV_DispatchThreadID)
+void sssBurleyVCompositeMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID)
 {
     ScreenSpaceSubsurfaceParams p = getParameters<ScreenSpaceSubsurfaceParams>();
-    runSeparableBurley(tid.xy, p, int2(0, 1), true);
+    runSeparableBurley(gid, tid.xy, p, int2(0, 1), true);
 }

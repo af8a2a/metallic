@@ -140,7 +140,7 @@
         "useSceneGrooms": true,
         "zeroCopySimulatedSegments": true,
         "rasterMode": "meshShader",
-        "ppllNodeBudget": 33423360,
+        "ppllNodeBudget": 16777216,
         "maxSegments": 262144,
         "capacity": 8,
         "useSceneLights": true,

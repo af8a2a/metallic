@@ -358,7 +358,7 @@ void strandMeshClearMain(uint3 tid : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Pass 2: Multi-Light DOM Atlas (single load + coprime permutation + 4-way view rotation + 8-lane coalesce)
+// Pass 2: Multi-Light DOM Atlas (single load + zero-div ortho + warp-shared b->a + 16-lane coalesce)
 // ============================================================================
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -396,6 +396,7 @@ void strandMeshDomDepthMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     for (uint viewIdx = 0u; viewIdx < domViews; ++viewIdx) {
         StrandDomView dv = f.domViews[viewIdx];
         uint sliceOff = viewIdx * domSliceSize;
+
         uint shortCell = 0xffffffffu;
         uint shortZ = 0xffffffffu;
         bool multiStep = false;
@@ -538,7 +539,7 @@ void strandMeshDomOpacityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
                 float2 d = gb - ga;
                 float segPixLen2 = dot(d, d);
                 segPixLen = sqrt(segPixLen2);
-                if (segPixLen2 <= 1.0) {
+                if (segPixLen2 <= 2.25) {
                     float2 gp = 0.5 * (ga + gb);
                     if (gp.x >= 0.0 && gp.y >= 0.0 && gp.x < domResF && gp.y < domResF) {
                         uint2 cell = uint2(gp);
@@ -561,7 +562,7 @@ void strandMeshDomOpacityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
             }
         }
 
-        // 1-shot lockstep 8-lane coalesce for steps==1 short segments (low VGPR + 4-way view rotation).
+        // 1-shot lockstep 8-lane coalesce for steps==1 short segments (zero loop / low VGPR).
         [unroll] for (uint s = 1u; s <= 4u; s <<= 1u) {
             uint partner = laneId ^ s;
             uint pKey = WaveReadLaneAt(shortKey, partner);
@@ -579,7 +580,7 @@ void strandMeshDomOpacityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
         }
 
         if (multiStep) {
-            uint steps = clamp(uint(ceil(segPixLen)), 2u, 32u);
+            uint steps = clamp(uint(ceil(segPixLen * (2.0 / 3.0))), 2u, 24u);
             float invSteps = 1.0 / float(steps);
             uint accumKey = 0xffffffffu;
             uint accumWeight = 0u;
@@ -871,13 +872,13 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         meshAtomicMin(p.ppllHeads, headBase + 1u, depth24);
     } else if (curPxCount >= 8u && curMinDepth24 != 0x00FFFFFFu) {
         float frontZ = asfloat(curMinDepth24 << 8u);
-        if (depth > frontZ + 0.010) {
+        if (depth > frontZ + 0.009) {
             return;
         }
-        if (curPxCount >= 14u && depth > frontZ + 0.0035) {
+        if (curPxCount >= 12u && depth > frontZ + 0.0035) {
             return;
         }
-        if (curPxCount >= 22u && depth24 >= curMinDepth24) {
+        if (curPxCount >= 18u && depth24 >= curMinDepth24) {
             return;
         }
     }
@@ -1080,7 +1081,9 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
                 uint t3 = layerStrand[k]; layerStrand[k] = insStrand; insStrand = t3;
             }
         }
-        tailDepth24 = meshSelectTailDepth24(layerDepth24, cap);
+        if (retained == cap) {
+            tailDepth24 = meshSelectTailDepth24(layerDepth24, cap);
+        }
     }
     if (curr != kStrandPpllNull) {
         ++overflow;
