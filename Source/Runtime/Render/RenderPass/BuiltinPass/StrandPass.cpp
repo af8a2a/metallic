@@ -10,6 +10,7 @@
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenTraceHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
@@ -726,6 +727,14 @@ public:
                 frontPos.format = Format::RGBA32Sfloat;
                 frontPos.usage = frontPos.usage | TextureUsageBits::Sampled;
             }
+            if (properties().value("exportStrandDepth", false)) {
+                auto& strandDepth =
+                    r.addTextureOutput("strandDepth", "Reversed-Z dense strand depth for LumenScreenTrace closestHZB")
+                        .storageWrite()
+                        .transient(RenderGraphInitialization::FullOverwrite);
+                strandDepth.format = Format::R32Sfloat;
+                strandDepth.usage = strandDepth.usage | TextureUsageBits::Sampled;
+            }
             r.addTextureInput("opaqueDepth", "Optional positive linear view-space Z, same camera/extent")
                 .sampledRead()
                 .setOptional();
@@ -871,6 +880,8 @@ public:
                         s.rebuildGraph = true;
                         return s;
                     }(),
+                    runtimeBoolSetting("publishScreenTraceHistory", "Publish Lumen ScreenTrace History", false, true),
+                    runtimeFloatSetting("strandDepthOpacityThreshold", "ScreenTrace Hair Opacity Threshold", 0.35f, 0.05f, 0.95f),
                     runtimeFloatSetting("coreOpacityThreshold", "Core Hair Opacity Threshold", 0.50f, 0.0f, 0.95f),
                     runtimeFloatSetting("coreTransitionBand", "Core/Fringe Transition Band", 0.08f, 0.0f, 0.25f)};
         }
@@ -888,8 +899,12 @@ public:
         ppllBudget.rebuildGraph = true;
         auto exportFrontPos = runtimeBoolSetting("exportFrontPosition", "Export Front Strand World Position", false, true);
         exportFrontPos.rebuildGraph = true;
+        auto exportStrandDepth = runtimeBoolSetting("exportStrandDepth", "Export Dense Strand Depth (Lumen HZB)", false, true);
+        exportStrandDepth.rebuildGraph = true;
         std::vector<RenderGraphRuntimeSetting> settings{
-            cap, useSceneGrooms, rasterMode, ppllBudget, exportFrontPos, runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
+            cap, useSceneGrooms, rasterMode, ppllBudget, exportFrontPos, exportStrandDepth,
+            runtimeFloatSetting("strandDepthOpacityThreshold", "ScreenTrace Hair Opacity Threshold", 0.35f, 0.05f, 0.95f),
+            runtimeFloatSetting("phase", "Groom Phase", 0, -6.2832f, 6.2832f),
             runtimeFloatSetting("density", "Strand LOD Density", 1, 0, 1),
             runtimeFloatSetting("amplitude", "Motion Amplitude", 0.15f, 0, 1),
             runtimeBoolSetting("temporalJitter", "Sub-Pixel Temporal Jitter (TAA/DLSS)", false, true),
@@ -1634,6 +1649,19 @@ public:
                 p.frontPosition = writer.storageImageHandle(frontPos.view());
                 p.exportFrontPosition = 1u;
             }
+            if (context.properties().value("exportStrandDepth", false)) {
+                if (useMeshRaster) {
+                    return makeError(Error::Unsupported);
+                }
+                auto strandDepth = context.outputTexture("strandDepth");
+                if (!strandDepth.valid()) {
+                    return makeError(Error::InvalidArgument);
+                }
+                p.strandDepth = writer.storageImageHandle(strandDepth.view());
+                p.exportStrandDepth = 1u;
+                p.lumenGiParams[2] =
+                    strandNumber(context.properties(), "strandDepthOpacityThreshold", 0.35f, 0.05f, 0.95f);
+            }
 
             auto encoded = writer.encode(p, kStrandABI);
             if (!encoded) {
@@ -2269,6 +2297,35 @@ public:
             }
         }
 
+        const bool publishScreenTraceHistory = context.properties().value("publishScreenTraceHistory", false);
+        std::array<std::string, 2> screenHistoryNames{};
+        if (publishScreenTraceHistory) {
+            screenHistoryNames = lumenScreenTraceHistoryNames(context.passName());
+            auto& graphHistory = context.graphHistoryResources();
+            if (auto r = ensureLumenScreenTraceHistory(
+                    graphHistory, screenHistoryNames, context.width(), context.height(), false);
+                !r) {
+                return r;
+            }
+            for (const auto& name : screenHistoryNames) {
+                if (auto r = graphHistory.transitionTexture(
+                        commands, name, HistorySlot::Current, ResourceState::General, true);
+                    !r) {
+                    return r;
+                }
+            }
+            const auto currentHistDepth = graphHistory.texture(screenHistoryNames[0], HistorySlot::Current);
+            const auto currentHistColor = graphHistory.texture(screenHistoryNames[1], HistorySlot::Current);
+            if (!currentHistDepth.view || !currentHistColor.view) {
+                return makeError(Error::InvalidArgument);
+            }
+            p.screenHistoryDepth = writer.storageImageHandle(currentHistDepth.view);
+            p.screenHistoryColor = writer.storageImageHandle(currentHistColor.view);
+            p.publishScreenTraceHistory = 1u;
+            p.lumenGiParams[2] =
+                strandNumber(context.properties(), "strandDepthOpacityThreshold", 0.35f, 0.05f, 0.95f);
+        }
+
         auto encoded = writer.encode(p, kStrandABI);
         if (!encoded) {
             return makeError(encoded.error());
@@ -2298,8 +2355,24 @@ public:
         }
         {
             auto scope = context.profileScope(commands, "StrandLightingBackground");
-            return lightingBgProgram_.dispatchIndirect(commands, *encoded, *bgArgsSlice);
+            if (auto r = lightingBgProgram_.dispatchIndirect(commands, *encoded, *bgArgsSlice); !r) { return r; }
         }
+        if (publishScreenTraceHistory) {
+            auto& graphHistory = context.graphHistoryResources();
+            for (const auto& name : screenHistoryNames) {
+                if (auto r = graphHistory.transitionTexture(
+                        commands, name, HistorySlot::Current, ResourceState::ShaderRead, true);
+                    !r) {
+                    return r;
+                }
+                if (auto r = graphHistory.publishTextureState(
+                        commands, name, HistorySlot::Current, ResourceState::ShaderRead, true);
+                    !r) {
+                    return r;
+                }
+            }
+        }
+        return {};
     }
 
 private:

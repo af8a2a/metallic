@@ -15,7 +15,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kSetupABI = 0x4c554d454e020003ull;
+constexpr uint64_t kSetupABI = 0x4c554d454e020004ull;
 constexpr uint64_t kReduceABI = 0x4c554d454e020002ull;
 constexpr uint32_t kUEHZBMipBatchSize = 4u;
 using Extent = std::array<uint32_t, 2>;
@@ -28,12 +28,12 @@ static_assert(sizeof(LumenScreenTraceView) == sizeof(ViewConstants) + 16);
 
 struct LumenScreenTraceSetupParams {
     LumenScreenTraceView traceView;
-    ShaderSampledImage depth, color, historyDepth, historyColor;
+    ShaderSampledImage depth, extraDepth, color, historyDepth, historyColor;
     ShaderStorageImage previousDepth, previousColor, currentDepth, currentColor;
     ShaderBuffer closestHZB, view;
-    uint32_t writeCurrentHistory, padding;
+    uint32_t writeCurrentHistory, hasExtraDepth, padding0, padding1, padding2;
 };
-static_assert(sizeof(LumenScreenTraceSetupParams) == sizeof(LumenScreenTraceView) + 48);
+static_assert(sizeof(LumenScreenTraceSetupParams) == sizeof(LumenScreenTraceView) + 64);
 
 struct LumenClosestHZBReduceParams {
     ShaderBuffer closestHZB;
@@ -93,6 +93,10 @@ RenderPassReflection LumenScreenTraceSetupPass::reflect(const RenderGraphCompile
 {
     RenderPassReflection reflection;
     reflection.addTextureInput("depth", "Current reversed-Z scene depth").sampledRead().format = Format::D32Sfloat;
+    auto& extraDepth = reflection.addTextureInput(
+        "extraDepth", "Optional reversed-Z non-opaque depth (e.g. dense hair strands) merged into closest HZB")
+        .sampledRead().setOptional();
+    extraDepth.format = Format::R32Sfloat;
     if (!usesCompositedHistory()) {
         reflection.addTextureInput("color", "Scene-linear color before indirect diffuse").sampledRead().format = Format::RGBA32Sfloat;
     }
@@ -211,6 +215,7 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
     const uint32_t historyMode = historyValid ? (requiresHitReprojection ? 2u : 1u) : 0u;
     params.traceView.state = {historyMode, layout.baseExtent[0], layout.baseExtent[1], layout.mipCount};
     params.depth = writer.sampledImageHandle(context.inputTexture("depth").view());
+    params.extraDepth = params.depth;
     if (historyValid) {
         params.historyDepth = writer.sampledImageHandle(previousDepth.view);
         params.historyColor = writer.sampledImageHandle(previousColor.view);
@@ -225,6 +230,12 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
         {"closestHZB", Access::BufferStorageWrite}, {"traceView", Access::BufferStorageWrite},
         {"previousDepth", Access::TextureStorageWrite}, {"previousColor", Access::TextureStorageWrite},
     };
+    const auto extraDepth = context.inputTexture("extraDepth");
+    if (extraDepth.valid()) {
+        params.extraDepth = writer.sampledImageHandle(extraDepth.view());
+        params.hasExtraDepth = 1u;
+        snapshotUses.push_back({"extraDepth", Access::TextureSampleRead});
+    }
     std::vector<RenderGraphTextureImport> textures;
     if (!compositedHistory) {
         const auto currentDepth = history.texture(historyNames_[0], HistorySlot::Current);

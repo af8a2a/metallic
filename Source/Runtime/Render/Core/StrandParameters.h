@@ -220,7 +220,10 @@ struct StrandParameters
     StrandSampled lumenRcRadiance;                // Optional LumenRadianceCache bordered octahedral radiance atlas
     StrandUInt hasLumenRc;                        // 1 when LumenRadianceCache inputs are bound (Phase L2, falls back to Volume)
     StrandStorage frontPosition;                  // Optional front-most strand world position (w=1 valid) for Lumen probe marking
-    StrandUInt exportFrontPosition, rcPad0, rcPad1;
+    StrandDepthStorage strandDepth;               // Optional reversed-Z dense strand depth for LumenScreenTrace HZB
+    StrandDepthStorage screenHistoryDepth;        // Optional LumenScreenTrace composited reversed-Z history depth
+    StrandStorage screenHistoryColor;             // Optional LumenScreenTrace composited scene-linear HDR history color
+    StrandUInt exportFrontPosition, exportStrandDepth, publishScreenTraceHistory, rcPad0;
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
@@ -238,10 +241,10 @@ struct StrandParameters
     STRAND_FLOAT4(opaqueShadowTint);    // rgb: hair->opaque shadow tint multiplier, w: ambient floor [0..0.9]
     STRAND_FLOAT4(temporalLayerParams); // x: coreOpacityThreshold, y: coreTransitionBand, zw: reserved
     STRAND_FLOAT4(lumenGiGridZ);        // LumenTranslucencyVolume log-depth mapping (B, O, S, activeSlices)
-    STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, zw: reserved
+    STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, z: strandDepthOpacityThreshold, w: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440011ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440012ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445403ull;
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
@@ -251,7 +254,7 @@ static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeo
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
 static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
-static_assert(sizeof(StrandParameters) == 576 && offsetof(StrandParameters, light) == 368);
+static_assert(sizeof(StrandParameters) == 592 && offsetof(StrandParameters, light) == 384);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

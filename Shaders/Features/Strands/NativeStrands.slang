@@ -1021,6 +1021,29 @@ float strandStandardDepth(StrandCamera c, float viewZ)
     return saturate((farZ / (farZ - nearZ)) * (1.0 - nearZ / z));
 }
 
+// Convert positive view-space Z to Reversed-Z [0, 1] hardware depth (1 = near, 0 = far), matching LumenScreenTrace.
+float strandReversedZDepth(StrandCamera c, float viewZ)
+{
+    float nearZ = max(c.eyeNear.w, 0.0001);
+    float farZ = max(c.forwardFar.w, nearZ + 0.0001);
+    if (viewZ >= farZ) { return 0.0; }
+    float z = max(viewZ, nearZ);
+    if (c.rightTan.w <= 0.0) {
+        return saturate((farZ - z) / (farZ - nearZ));
+    }
+    return saturate((nearZ * (farZ - z)) / (z * (farZ - nearZ)));
+}
+
+float resolveStrandOpaqueReversedZ(StrandParameters p, StrandFrame f, uint2 pixel)
+{
+    if (p.hasOpaqueDepth == 0u) { return 0.0; }
+    float rawDepth = resolveUniform(p.opaqueDepth).Load(int3(pixel, 0)).x;
+    if (p.opaqueDepthMode != 0u) {
+        return rawDepth;
+    }
+    return rawDepth < f.camera.forwardFar.w * 0.985 ? strandReversedZDepth(f.camera, rawDepth) : 0.0;
+}
+
 // Unjittered current-to-previous UV motion vector (prevUv - currUv) for background/opaque pixels.
 float2 strandBackgroundMotionUv(StrandParameters p, StrandFrame f, uint2 px, float opaqueViewZ, bool hasOpaqueGeometry)
 {
@@ -1791,6 +1814,9 @@ void strandVisibilityEmptyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
         if (p.exportFrontPosition != 0u) {
             resolveUniform(p.frontPosition)[px] = float4(0.0, 0.0, 0.0, 0.0);
         }
+        if (p.exportStrandDepth != 0u) {
+            resolveUniform(p.strandDepth)[px] = 0.0;
+        }
     }
 }
 
@@ -2057,6 +2083,31 @@ void strandVisibilityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             frontPos = float4(lerp(a0, b0, u0), 1.0);
         }
         resolveUniform(p.frontPosition)[px] = frontPos;
+    }
+    if (p.exportStrandDepth != 0u) {
+        float strandDevZ = 0.0;
+        if (count > 0u) {
+            float trans = 1.0;
+            float chosenDepth = layers[0].depth;
+            bool foundDominant = false;
+            [unroll] for (uint i = 0u; i < 8u; ++i) {
+                if (i < count) {
+                    float cov = unpackStrandCoverage(layers[i].uCoverage);
+                    float prevAlpha = 1.0 - trans;
+                    trans *= (1.0 - cov);
+                    float newAlpha = 1.0 - trans;
+                    if (!foundDominant && prevAlpha < 0.25 && newAlpha >= 0.25) {
+                        chosenDepth = layers[i].depth;
+                        foundDominant = true;
+                    }
+                }
+            }
+            float hairAlpha = saturate(1.0 - trans);
+            if (hairAlpha >= p.lumenGiParams.z) {
+                strandDevZ = strandReversedZDepth(f.camera, chosenDepth);
+            }
+        }
+        resolveUniform(p.strandDepth)[px] = strandDevZ;
     }
 }
 
@@ -2731,6 +2782,10 @@ void strandLightingShadowOnlyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
         resolveUniform(p.primaryDepth)[px] = hasOpaqueGeometry ? strandStandardDepth(f.camera, opaqueViewZ) : 1.0;
         resolveUniform(p.motionVectors)[px] = strandBackgroundMotionUv(p, f, px, opaqueViewZ, hasOpaqueGeometry);
     }
+    if (p.publishScreenTraceHistory != 0u) {
+        resolveUniform(p.screenHistoryDepth)[px] = resolveStrandOpaqueReversedZ(p, f, px);
+        resolveUniform(p.screenHistoryColor)[px] = float4(clampedBg, 1.0);
+    }
 }
 
 // ============================================================================
@@ -2764,6 +2819,10 @@ void strandLightingBackgroundMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
         resolveUniform(p.fringeColor)[px] = float4(0.0, 0.0, 0.0, 0.0);
         resolveUniform(p.primaryDepth)[px] = hasOpaqueGeometry ? strandStandardDepth(f.camera, opaqueViewZ) : 1.0;
         resolveUniform(p.motionVectors)[px] = strandBackgroundMotionUv(p, f, px, opaqueViewZ, hasOpaqueGeometry);
+    }
+    if (p.publishScreenTraceHistory != 0u) {
+        resolveUniform(p.screenHistoryDepth)[px] = resolveStrandOpaqueReversedZ(p, f, px);
+        resolveUniform(p.screenHistoryColor)[px] = float4(clampedBg, 1.0);
     }
 }
 
@@ -3166,6 +3225,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         resolveUniform(p.fringeColor)[tid.xy] = fringeOut;
         resolveUniform(p.primaryDepth)[tid.xy] = outStdDepth;
         resolveUniform(p.motionVectors)[tid.xy] = outMotionUv;
+    }
+    if (p.publishScreenTraceHistory != 0u) {
+        float opaqueDevZ = resolveStrandOpaqueReversedZ(p, f, tid.xy);
+        float hairAlpha = saturate(1.0 - transmission);
+        float historyDevZ = (counts.x > 0u && hairAlpha >= p.lumenGiParams.z)
+            ? max(opaqueDevZ, strandReversedZDepth(f.camera, primaryHairDepth))
+            : opaqueDevZ;
+        resolveUniform(p.screenHistoryDepth)[tid.xy] = historyDevZ;
+        resolveUniform(p.screenHistoryColor)[tid.xy] = float4(max(result, 0.0), 1.0);
     }
 }
 

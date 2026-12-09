@@ -14,6 +14,7 @@ struct LumenScreenTraceSetupParams
 {
     LumenScreenTraceView traceView;
     ResourceHandle<Texture2D<float>> depth;
+    ResourceHandle<Texture2D<float>> extraDepth;
     ResourceHandle<Texture2D<float4>> color;
     ResourceHandle<Texture2D<float>> historyDepth;
     ResourceHandle<Texture2D<float4>> historyColor;
@@ -24,6 +25,10 @@ struct LumenScreenTraceSetupParams
     ResourceHandle<RWStructuredBuffer<float>> closestHZB;
     ResourceHandle<RWStructuredBuffer<LumenScreenTraceView>> view;
     uint writeCurrentHistory;
+    uint hasExtraDepth;
+    uint padding0;
+    uint padding1;
+    uint padding2;
 };
 
 [shader("compute")]
@@ -38,6 +43,9 @@ void lumenScreenTraceSetupMain(uint3 dispatch : SV_DispatchThreadID)
 
     int3 pixel = int3(dispatch.xy, 0);
     float depth = resolveUniform(params.depth).Load(pixel);
+    if (params.hasExtraDepth != 0u) {
+        depth = max(depth, resolveUniform(params.extraDepth).Load(pixel));
+    }
     float previousDepth = 0.0f;
     float4 previousColor = 0.0f;
     if (params.traceView.state.x != 0u) {
