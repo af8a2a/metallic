@@ -28,16 +28,22 @@ public:
 
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
     {
+        (void)context;
         RenderPassReflection reflection;
-        reflection.addTextureInput("depth", "Current full-resolution reversed-Z depth")
-            .sampledRead().format = Format::D32Sfloat;
-        reflection.addTextureInput("normal", "Current receiver world shading normal")
-            .sampledRead().format = Format::RGBA16Sfloat;
+        auto& depth = reflection.addTextureInput("depth", "Current full-resolution reversed-Z depth")
+            .sampledRead();
+        depth.format = Format::D32Sfloat;
+        depth.matchOutputExtent = false;
+        auto& normal = reflection.addTextureInput("normal", "Current receiver world shading normal")
+            .sampledRead();
+        normal.format = Format::RGBA16Sfloat;
+        normal.matchOutputExtent = false;
         auto& raw = reflection.addTextureOutput("shortRangeAORaw", "Half-resolution packed world-space bent normal")
-            .texture2D((context.width + 1u) / 2u, (context.height + 1u) / 2u)
             .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
         raw.format = Format::R32Uint;
         raw.matchOutputExtent = false;
+        raw.extentSourceInput = "depth";
+        raw.extentDivisor = 2u;
         return reflection;
     }
 

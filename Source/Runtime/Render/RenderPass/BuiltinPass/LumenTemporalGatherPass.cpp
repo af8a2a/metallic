@@ -165,8 +165,10 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
             .sampledRead().format = Format::D32Sfloat;
     }
     if (shortRangeAO) {
-        reflection.addTextureInput("shortRangeAORaw", "Current half-resolution packed world-space bent normal")
-            .texture2D((context.width + 1u) / 2u, (context.height + 1u) / 2u).sampledRead().format = Format::R32Uint;
+        auto& aoRaw = reflection.addTextureInput("shortRangeAORaw", "Current half-resolution packed world-space bent normal")
+            .sampledRead();
+        aoRaw.format = Format::R32Uint;
+        aoRaw.matchOutputExtent = false;
         reflection.addTextureInput("diffuseAlbedo", "Unoccluded diffuse receiver response")
             .sampledRead().format = Format::RGBA16Sfloat;
         reflection.addTextureOutput("shortRangeAO", "Reprojected full-resolution packed world-space bent normal")
