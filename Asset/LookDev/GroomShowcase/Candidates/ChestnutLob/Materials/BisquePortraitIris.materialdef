@@ -53,24 +53,16 @@
             "transmissionTexture": null
         },
         "valueParameterMetadata": [
-            {
-                "max": 1.0,
-                "min": 0.0,
-                "name": "Cornea Wetness",
-                "slot": 0,
-                "type": "scalar"
-            },
-            {
-                "max": 0.2,
-                "min": 0.005,
-                "name": "Cornea Roughness",
-                "slot": 1,
-                "type": "scalar"
-            }
+            { "max": 1.0, "min": 0.0, "name": "Cornea Wetness", "slot": 0, "type": "scalar" },
+            { "max": 0.2, "min": 0.005, "name": "Cornea Roughness", "slot": 1, "type": "scalar" },
+            { "max": 0.45, "min": 0.0, "name": "Cornea Chamber Depth", "slot": 2, "type": "scalar" },
+            { "max": 2.0, "min": 0.0, "name": "Iris Concavity", "slot": 3, "type": "scalar" }
         ],
         "valueParameters": {
             "0": [1.0, 1.0, 1.0, 1.0],
-            "1": [0.009, 0.009, 0.009, 0.009]
+            "1": [0.009, 0.009, 0.009, 0.009],
+            "2": [0.24, 0.24, 0.24, 0.24],
+            "3": [1.15, 1.15, 1.15, 1.15]
         }
     },
     "definitionVersion": 1,
@@ -78,69 +70,169 @@
     "surfaceProgram": {
         "nodes": {
             "uv": { "op": "uv" },
+            "vTS": { "op": "viewDirectionTS" },
             "gn": { "op": "geometryNormal" },
             "pWet": { "index": 0, "op": "parameter" },
             "pRough": { "index": 1, "op": "parameter" },
+            "pDepth": { "index": 2, "op": "parameter" },
+            "pConcavity": { "index": 3, "op": "parameter" },
 
-            "uvCentered": { "op": "sub", "args": [{ "ref": "uv" }, [0.5, 0.5, 0.0, 0.0]] },
+            "d0": {
+                "op": "mul",
+                "args": [
+                    { "op": "sub", "args": [{ "ref": "uv" }, [0.5, 0.5, 0.0, 0.0]] },
+                    [2.0, 2.0, 0.0, 0.0]
+                ]
+            },
+            "dome": {
+                "op": "saturate",
+                "args": [{ "op": "oneMinus", "args": [{ "op": "dot", "args": [{ "ref": "d0" }, { "ref": "d0" }] }] }]
+            },
+            "vXY": { "op": "mul", "args": [{ "ref": "vTS" }, [1.0, 1.0, 0.0, 0.0]] },
+            "cosT": {
+                "op": "sqrt",
+                "args": [
+                    {
+                        "op": "add",
+                        "args": [
+                            1.0,
+                            { "op": "mul", "args": [{ "op": "dot", "args": [{ "ref": "vXY" }, { "ref": "vXY" }] }, -0.528157] }
+                        ]
+                    }
+                ]
+            },
+            "uvIris": {
+                "op": "clamp",
+                "args": [
+                    {
+                        "op": "sub",
+                        "args": [
+                            { "ref": "uv" },
+                            {
+                                "op": "mul",
+                                "args": [
+                                    { "ref": "vXY" },
+                                    {
+                                        "op": "div",
+                                        "args": [
+                                            { "op": "mul", "args": [{ "op": "mul", "args": [{ "ref": "dome" }, { "ref": "pDepth" }] }, 0.726744] },
+                                            { "ref": "cosT" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    [0.002, 0.002, 0.0, 0.0],
+                    [0.998, 0.998, 0.0, 0.0]
+                ]
+            },
+            "dI": {
+                "op": "mul",
+                "args": [
+                    { "op": "sub", "args": [{ "ref": "uvIris" }, [0.5, 0.5, 0.0, 0.0]] },
+                    [2.0, 2.0, 0.0, 0.0]
+                ]
+            },
+            "r": { "op": "length", "args": [{ "ref": "dI" }] },
+            "irisInner": { "op": "smoothstep", "args": [0.27, 0.43, { "ref": "r" }] },
+            "irisOuterRaw": { "op": "smoothstep", "args": [0.80, 0.99, { "ref": "r" }] },
+            "irisRing": {
+                "op": "mul",
+                "args": [{ "ref": "irisInner" }, { "op": "oneMinus", "args": [{ "ref": "irisOuterRaw" }] }]
+            },
+            "negConc": { "op": "mul", "args": [{ "op": "mul", "args": [{ "ref": "pConcavity" }, { "ref": "irisRing" }] }, -1.0] },
+            "irisNormalTS": {
+                "op": "normalize",
+                "args": [
+                    {
+                        "op": "vec3",
+                        "args": [
+                            { "op": "mul", "args": [{ "op": "swizzle", "components": "xxxx", "args": [{ "ref": "dI" }] }, { "ref": "negConc" }] },
+                            { "op": "mul", "args": [{ "op": "swizzle", "components": "yyyy", "args": [{ "ref": "dI" }] }, { "ref": "negConc" }] },
+                            1.0
+                        ]
+                    }
+                ]
+            },
+
             "irisTex": {
                 "op": "textureSampleLinear",
                 "texture": "baseColor",
                 "footprint": "RayCone",
-                "args": [{ "ref": "uv" }, 0.0]
+                "args": [{ "ref": "uvIris" }, 0.0]
             },
-
-            "d2": { "op": "mul", "args": [{ "ref": "uvCentered" }, [2.0, 2.0, 0.0, 0.0]] },
-            "r": { "op": "length", "args": [{ "ref": "d2" }] },
-
-            "pupilMask": { "op": "smoothstep", "args": [0.22, 0.31, { "ref": "r" }] },
-            "irisInner": { "op": "smoothstep", "args": [0.26, 0.42, { "ref": "r" }] },
-            "irisOuterRaw": { "op": "smoothstep", "args": [0.80, 0.99, { "ref": "r" }] },
-            "irisOuterInv": { "op": "oneMinus", "args": [{ "ref": "irisOuterRaw" }] },
-            "irisRing": { "op": "mul", "args": [{ "ref": "irisInner" }, { "ref": "irisOuterInv" }] },
-
-            "colOuterRaw": { "op": "smoothstep", "args": [0.46, 0.72, { "ref": "r" }] },
-            "colOuterInv": { "op": "oneMinus", "args": [{ "ref": "colOuterRaw" }] },
-            "collarette": { "op": "mul", "args": [{ "ref": "irisInner" }, { "ref": "colOuterInv" }] },
-            "colWeight": { "op": "mul", "args": [{ "ref": "collarette" }, 0.80] },
-            "colTint": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [1.65, 1.32, 0.82, 1.0], { "ref": "colWeight" }] },
-
-            "liftedPow": { "op": "pow", "args": [{ "ref": "irisTex" }, [0.52, 0.55, 0.60, 1.0]] },
-            "lifted": { "op": "mul", "args": [{ "ref": "liftedPow" }, [2.85, 2.55, 1.95, 1.0]] },
-            "stroma": { "op": "mul", "args": [{ "ref": "lifted" }, { "ref": "colTint" }] },
-
-            "gnX": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "gn" }] },
-            "gnY": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "gn" }] },
-            "cX": { "op": "mul", "args": [{ "ref": "gnX" }, -0.45] },
-            "cY": { "op": "mul", "args": [{ "ref": "gnY" }, -0.82] },
-            "cSum": { "op": "add", "args": [{ "ref": "cX" }, { "ref": "cY" }] },
-            "cScaled": { "op": "mul", "args": [{ "ref": "cSum" }, 1.25] },
-            "cBiased": { "op": "add", "args": [{ "ref": "cScaled" }, 0.42] },
-            "cSat": { "op": "saturate", "args": [{ "ref": "cBiased" }] },
-            "cSq": { "op": "mul", "args": [{ "ref": "cSat" }, { "ref": "cSat" }] },
-            "causticAmt": { "op": "mul", "args": [{ "ref": "cSq" }, { "ref": "irisRing" }] },
-            "causticTint": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [2.40, 1.92, 1.28, 1.0], { "ref": "causticAmt" }] },
-            "withCaustic": { "op": "mul", "args": [{ "ref": "stroma" }, { "ref": "causticTint" }] },
-
-            "limbusDark": { "op": "mix", "args": [1.0, 0.44, { "ref": "irisOuterRaw" }] },
-            "upperLid": { "op": "smoothstep", "args": [0.28, 0.68, { "ref": "gnY" }] },
-            "lidShadow": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.74, 0.70, 0.68, 1.0], { "ref": "upperLid" }] },
-
-            "m1": { "op": "mul", "args": [{ "ref": "withCaustic" }, { "ref": "pupilMask" }] },
-            "m2": { "op": "mul", "args": [{ "ref": "m1" }, { "ref": "limbusDark" }] },
-            "m3": { "op": "mul", "args": [{ "ref": "m2" }, { "ref": "lidShadow" }] },
-            "finalBase": { "op": "add", "args": [{ "ref": "m3" }, [0.008, 0.007, 0.007, 0.0]] },
-            "clampedBase": { "op": "saturate", "args": [{ "ref": "finalBase" }] }
+            "colTint": {
+                "op": "mix",
+                "args": [
+                    [1.0, 1.0, 1.0, 1.0],
+                    [1.28, 1.06, 0.78, 1.0],
+                    {
+                        "op": "mul",
+                        "args": [
+                            {
+                                "op": "mul",
+                                "args": [
+                                    { "ref": "irisInner" },
+                                    { "op": "oneMinus", "args": [{ "op": "smoothstep", "args": [0.46, 0.72, { "ref": "r" }] }] }
+                                ]
+                            },
+                            0.48
+                        ]
+                    }
+                ]
+            },
+            "stroma": {
+                "op": "mul",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [
+                            { "op": "pow", "args": [{ "ref": "irisTex" }, [0.90, 0.92, 0.95, 1.0]] },
+                            [1.24, 1.08, 0.88, 1.0]
+                        ]
+                    },
+                    { "ref": "colTint" }
+                ]
+            },
+            "lidShadow": {
+                "op": "mix",
+                "args": [
+                    [1.0, 1.0, 1.0, 1.0],
+                    [0.62, 0.58, 0.56, 1.0],
+                    { "op": "smoothstep", "args": [0.22, 0.65, { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "gn" }] }] }
+                ]
+            },
+            "irisMask": {
+                "op": "mul",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [
+                            { "op": "smoothstep", "args": [0.28, 0.36, { "ref": "r" }] },
+                            { "op": "mix", "args": [1.0, 0.30, { "ref": "irisOuterRaw" }] }
+                        ]
+                    },
+                    { "ref": "lidShadow" }
+                ]
+            },
+            "clampedBase": {
+                "op": "saturate",
+                "args": [
+                    { "op": "add", "args": [{ "op": "mul", "args": [{ "ref": "stroma" }, { "ref": "irisMask" }] }, [0.008, 0.007, 0.007, 0.0]] }
+                ]
+            }
         },
         "outputs": {
             "baseDiffuseRoughness": 0.15,
             "coatIOR": 1.376,
+            "coatNormalTS": [0.0, 0.0, 1.0, 0.0],
             "coatRoughness": { "ref": "pRough" },
             "coatWeight": { "ref": "pWet" },
-            "normalTS": [0.0, 0.0, 1.0, 0.0],
-            "subsurfaceColor": [0.85, 0.55, 0.25, 1.0],
+            "normalTS": { "ref": "irisNormalTS" },
+            "subsurfaceColor": [0.92, 0.62, 0.28, 1.0],
             "subsurfaceRadius": 0.0,
-            "subsurfaceWeight": 0.0,
+            "subsurfaceWeight": 0.12,
             "surfaceBaseColor": { "ref": "clampedBase" },
             "surfaceEmission": 0.0,
             "surfaceMetallic": 0.0,

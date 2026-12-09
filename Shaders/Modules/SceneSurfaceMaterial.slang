@@ -36,6 +36,7 @@ public struct SceneSurfaceSummary
     public float coatWeight;
     public float coatRoughness;
     public float coatIOR;
+    public float3 coatNormal;
     public float fuzzWeight;
     public float3 fuzzColor;
     public float fuzzRoughness;
@@ -101,6 +102,7 @@ public SceneSurfaceSummary summarizeOpenPBRSurface<TContext : IOpenPBRContext>(O
     summary.coatWeight = saturate(inputs.coat_weight);
     summary.coatRoughness = clamp(inputs.coat_roughness, 0.005, 1.0);
     summary.coatIOR = max(inputs.coat_ior, 1.0);
+    summary.coatNormal = inputs.geometry_coat_basis.n;
     summary.fuzzWeight = saturate(inputs.fuzz_weight);
     summary.fuzzColor = saturate(inputs.fuzz_color);
     summary.fuzzRoughness = clamp(inputs.fuzz_roughness, 0.05, 1.0);

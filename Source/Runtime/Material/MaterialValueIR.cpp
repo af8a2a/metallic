@@ -351,7 +351,8 @@ struct MaterialValueIRBuilder
         }
         static const std::map<std::string, MaterialValueOp> inputs{
             {"uv", MaterialValueOp::UV}, {"alpha", MaterialValueOp::Alpha}, {"position", MaterialValueOp::Position},
-            {"geometryNormal", MaterialValueOp::GeometryNormal}, {"baseColor", MaterialValueOp::BaseColor},
+            {"geometryNormal", MaterialValueOp::GeometryNormal}, {"viewDirectionTS", MaterialValueOp::ViewDirectionTS},
+            {"baseColor", MaterialValueOp::BaseColor},
             {"metallic", MaterialValueOp::Metallic}, {"roughness", MaterialValueOp::Roughness}, {"emissive", MaterialValueOp::Emissive}};
         if (const auto found = inputs.find(op); found != inputs.end()) {
             require(value.size() == 1, "Value IR input takes no arguments"); node.op = found->second; return insert(node);
@@ -489,7 +490,7 @@ MaterialValueIR MaterialValueIR::lower(const Json& root)
             name == "subsurfaceWeight" || name == "subsurfaceColor" || name == "subsurfaceRadius" ||
             name == "baseDiffuseRoughness" ||
             name == "surfaceBaseColor" || name == "surfaceMetallic" || name == "surfaceRoughness" ||
-            name == "surfaceEmission" || name == "normalTS";
+            name == "surfaceEmission" || name == "normalTS" || name == "coatNormalTS";
         require(name == "baseColor" || name == "metallic" || name == "roughness" || name == "emissive" || name == "coverage" || openPBR, "Unsupported Value IR output");
         require(!closures || name == "emissive" || name == "coverage", "Slab material outputs support only emissive and coverage");
         builder.ir.outputs_[name] = builder.expression(value);
@@ -516,11 +517,13 @@ void MaterialValueIR::finalize()
     for (const auto& node : nodes_) {
         encoded.push_back(encode(node));
         if (node.op == MaterialValueOp::Parameter) { usage_.parameterMask |= 1u << node.index; usage_.features |= ValueParameters; }
-        const std::array<MaterialValueOp, 7> inputs{MaterialValueOp::Position, MaterialValueOp::GeometryNormal, MaterialValueOp::UV,
-            MaterialValueOp::BaseColor, MaterialValueOp::Metallic, MaterialValueOp::Roughness, MaterialValueOp::Emissive};
+        const std::array<MaterialValueOp, 8> inputs{MaterialValueOp::Position, MaterialValueOp::GeometryNormal, MaterialValueOp::UV,
+            MaterialValueOp::BaseColor, MaterialValueOp::Metallic, MaterialValueOp::Roughness, MaterialValueOp::Emissive,
+            MaterialValueOp::ViewDirectionTS};
         const auto input = std::find(inputs.begin(), inputs.end(), node.op);
         if (input != inputs.end()) { usage_.inputMask |= 1u << (input - inputs.begin()); }
-        if (node.op == MaterialValueOp::Position || node.op == MaterialValueOp::GeometryNormal || node.op == MaterialValueOp::UV) { usage_.features |= ValueGeometry; }
+        if (node.op == MaterialValueOp::Position || node.op == MaterialValueOp::GeometryNormal ||
+            node.op == MaterialValueOp::UV || node.op == MaterialValueOp::ViewDirectionTS) { usage_.features |= ValueGeometry; }
         if (node.op == MaterialValueOp::NormalMap) { usage_.features |= ValueNormalMapping; }
         if (node.op == MaterialValueOp::TextureSample || node.op == MaterialValueOp::TextureSampleLinear || node.op == MaterialValueOp::Alpha) {
             usage_.features |= ValueTextures; usage_.textureMask |= 1u << node.index;

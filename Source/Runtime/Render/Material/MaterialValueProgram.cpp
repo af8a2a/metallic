@@ -45,6 +45,7 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         case MaterialValueOp::Parameter: value = "instance.parameters[" + std::to_string(node.index) + "]"; break;
         case MaterialValueOp::Position: value = "float4(position,0.0)"; break;
         case MaterialValueOp::GeometryNormal: value = "float4(geometryNormal,0.0)"; break;
+        case MaterialValueOp::ViewDirectionTS: value = "float4(materialValueViewDirectionTS(textureContext),0.0)"; break;
         case MaterialValueOp::UV: value = "float4(uv,0.0,0.0)"; break;
         case MaterialValueOp::BaseColor: value = "float4(Metallic.WorkingColor::toLinearRec709(material.baseColor.rgb),material.baseColor.a)"; break;
         case MaterialValueOp::Metallic: value = "float4(material.params.x)"; break;
@@ -111,6 +112,10 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         if (overrideBit) { statements += "    surface.overrideMask |= " + std::to_string(overrideBit) + "u;\n"; }
         if (key == "normalTS") {
             statements += "    surface.normalTS = " + value + ".xyz; surface.hasNormal = true;\n";
+            manifest.outputMask |= 16;
+        }
+        if (key == "coatNormalTS") {
+            statements += "    surface.coatNormalTS = " + value + ".xyz; surface.hasCoatNormal = true;\n";
             manifest.outputMask |= 16;
         }
         if (key == "coatWeight" || key == "coatRoughness" || key == "fuzzWeight" ||
@@ -241,10 +246,11 @@ std::string dispatchPreamble(bool usesTextures)
         "import Core;\nimport Material;\nimport WorkingColor;\n"
         "namespace Metallic.SceneSurface\n{\nusing Metallic;\nusing Metallic.Material;\n"
         "public struct SlabMaterialEvaluation { public Metallic.Material.SlabMaterialInputs inputs; public float3 emission; };\n"
-        "public struct MaterialValueTextureContext { public float normalizedRayLod; public uint textureCount; };\n"
-        "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public float subsurfaceWeight; public float3 subsurfaceColor; public float subsurfaceRadius; public float baseDiffuseRoughness; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; };\n"
-        "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); v.subsurfaceColor=Metallic.WorkingColor::fromLinearRec709(float3(1.0,0.38,0.24)); v.subsurfaceRadius=0.5; return v; }\n"
+        "public struct MaterialValueTextureContext { public float normalizedRayLod; public uint textureCount; public float3 viewDirectionTS; };\n"
+        "public struct MaterialValueOpenPBRInputs { public float coatWeight; public float coatRoughness; public float coatIOR; public float fuzzWeight; public float3 fuzzColor; public float fuzzRoughness; public float specularAnisotropy; public float2 anisotropyTangent; public float subsurfaceWeight; public float3 subsurfaceColor; public float subsurfaceRadius; public float baseDiffuseRoughness; public bool volumeColor; public uint overrideMask; public float3 normalTS; public bool hasNormal; public float3 coatNormalTS; public bool hasCoatNormal; };\n"
+        "public MaterialValueOpenPBRInputs defaultMaterialValueOpenPBRInputs() { MaterialValueOpenPBRInputs v = (MaterialValueOpenPBRInputs)0; v.coatIOR=1.5; v.coatRoughness=0.03; v.fuzzRoughness=0.5; v.fuzzColor=1.0; v.anisotropyTangent=float2(1,0); v.subsurfaceColor=Metallic.WorkingColor::fromLinearRec709(float3(1.0,0.38,0.24)); v.subsurfaceRadius=0.5; v.coatNormalTS=float3(0,0,1); return v; }\n"
         "public struct MaterialValueInstance { public uint programId; public uint coverageOffset; public uint coverageCount; public uint coverageFlags; public float4 parameters[16]; public uint customTextureIndices[8]; public uint customTextureFlags[8]; };\n"
+        "float3 materialValueViewDirectionTS(MaterialValueTextureContext ctx) { return dot(ctx.viewDirectionTS,ctx.viewDirectionTS)>1e-12?normalize(ctx.viewDirectionTS):float3(0,0,1); }\n"
         "float4 materialValueNormalize(float4 v) { return float4(dot(v.xyz,v.xyz)>1e-20?normalize(v.xyz):float3(0,0,1),0); }\n"
         "float4 materialValueSafeDiv(float4 a, float4 b) { float4 d = float4(abs(b.x)>1e-6?b.x:(b.x<0?-1e-6:1e-6),abs(b.y)>1e-6?b.y:(b.y<0?-1e-6:1e-6),abs(b.z)>1e-6?b.z:(b.z<0?-1e-6:1e-6),abs(b.w)>1e-6?b.w:(b.w<0?-1e-6:1e-6)); return a/d; }\n"
         "float4 materialValueSmoothstep(float4 e0, float4 e1, float4 x) { float4 s = e1 - e0; float4 t = saturate(float4(abs(s.x)>1e-6?(x.x-e0.x)/s.x:(x.x>=e0.x?1.0:0.0),abs(s.y)>1e-6?(x.y-e0.y)/s.y:(x.y>=e0.y?1.0:0.0),abs(s.z)>1e-6?(x.z-e0.z)/s.z:(x.z>=e0.z?1.0:0.0),abs(s.w)>1e-6?(x.w-e0.w)/s.w:(x.w>=e0.w?1.0:0.0))); return t*t*(3.0-2.0*t); }\n"

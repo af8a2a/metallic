@@ -67,8 +67,8 @@
             "2": [0.96, 0.28, 0.15, 1.0],
             "3": [1.0, 1.0, 1.0, 1.0],
             "4": [0.18, 0.18, 0.18, 0.18],
-            "5": [0.42, 0.42, 0.42, 0.42],
-            "6": [1.0, 1.0, 1.0, 1.0]
+            "5": [0.30, 0.30, 0.30, 0.30],
+            "6": [1.08, 1.08, 1.08, 1.08]
         }
     },
     "definitionVersion": 1,
@@ -86,90 +86,199 @@
 
             "alb": { "op": "textureSampleLinear", "texture": "baseColor", "footprint": "RayCone", "args": [{ "ref": "uv" }, 0.0] },
             "orm": { "op": "textureSampleLinear", "texture": "metallicRoughness", "footprint": "RayCone", "args": [{ "ref": "uv" }, 0.0] },
-            "baseNMap": { "op": "textureSampleLinear", "texture": "normal", "footprint": "RayCone", "args": [{ "ref": "uv" }, 0.0] },
-            "baseN": { "op": "normalMap", "args": [{ "ref": "baseNMap" }] },
-
+            "baseN": {
+                "op": "normalMap",
+                "args": [{ "op": "textureSampleLinear", "texture": "normal", "footprint": "RayCone", "args": [{ "ref": "uv" }, 0.0] }]
+            },
             "ormG": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "orm" }] },
             "ormB": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "orm" }] },
 
-            "albR": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "alb" }] },
-            "albG": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "alb" }] },
-            "rgDiff": { "op": "sub", "args": [{ "ref": "albR" }, { "ref": "albG" }] },
-            "lipMask": { "op": "smoothstep", "args": [0.11, 0.22, { "ref": "rgDiff" }] },
+            "lipMask": {
+                "op": "smoothstep",
+                "args": [
+                    0.11,
+                    0.22,
+                    {
+                        "op": "sub",
+                        "args": [
+                            { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "alb" }] },
+                            { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "alb" }] }
+                        ]
+                    }
+                ]
+            },
             "nonLip": { "op": "oneMinus", "args": [{ "ref": "lipMask" }] },
 
-            "poreUv": { "op": "mul", "args": [{ "ref": "uv" }, [28.0, 28.0, 1.0, 1.0]] },
-            "poreTex": { "op": "textureSampleLinear", "texture": "custom0", "footprint": "RayCone", "args": [{ "ref": "poreUv" }, 0.0] },
-            "poreN": { "op": "normalMap", "args": [{ "ref": "poreTex" }] },
-            "poreZ": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "poreN" }] },
-            "oneMinusPoreZ": { "op": "oneMinus", "args": [{ "ref": "poreZ" }] },
-            "poreCavRaw": { "op": "mul", "args": [{ "ref": "oneMinusPoreZ" }, 7.0] },
-            "poreCavSat": { "op": "saturate", "args": [{ "ref": "poreCavRaw" }] },
-            "poreCav": { "op": "mul", "args": [{ "ref": "poreCavSat" }, { "ref": "nonLip" }] },
+            "poreN": {
+                "op": "normalMap",
+                "args": [
+                    {
+                        "op": "textureSampleLinear",
+                        "texture": "custom0",
+                        "footprint": "RayCone",
+                        "args": [{ "op": "mul", "args": [{ "ref": "uv" }, [28.0, 28.0, 1.0, 1.0]] }, 0.0]
+                    }
+                ]
+            },
+            "poreCav": {
+                "op": "mul",
+                "args": [
+                    {
+                        "op": "saturate",
+                        "args": [
+                            {
+                                "op": "mul",
+                                "args": [
+                                    { "op": "oneMinus", "args": [{ "op": "swizzle", "components": "zzzz", "args": [{ "ref": "poreN" }] }] },
+                                    7.0
+                                ]
+                            }
+                        ]
+                    },
+                    { "ref": "nonLip" }
+                ]
+            },
 
-            "uvX": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "uv" }] },
-            "lipWarpN": { "op": "noise2D", "args": [{ "ref": "uv" }, [36.0, 18.0, 1.0, 1.0]] },
-            "lipWarp": { "op": "mul", "args": [{ "ref": "lipWarpN" }, 3.2] },
-            "lipFreq": { "op": "mul", "args": [{ "ref": "uvX" }, 440.0] },
-            "lipPhase": { "op": "add", "args": [{ "ref": "lipFreq" }, { "ref": "lipWarp" }] },
-            "lipWave": { "op": "sin", "args": [{ "ref": "lipPhase" }] },
-            "lipBump": { "op": "mul", "args": [{ "ref": "lipWave" }, 0.14] },
-            "lipNx": { "op": "mul", "args": [{ "ref": "lipBump" }, { "ref": "lipMask" }] },
+            "finalCoatRough": {
+                "op": "mix",
+                "args": [
+                    0.34,
+                    0.22,
+                    { "op": "saturate", "args": [{ "op": "add", "args": [{ "op": "mul", "args": [{ "ref": "ormB" }, 0.85] }, { "ref": "lipMask" }] }] }
+                ]
+            },
+            "finalCoatW": {
+                "op": "saturate",
+                "args": [
+                    {
+                        "op": "add",
+                        "args": [
+                            {
+                                "op": "mul",
+                                "args": [
+                                    { "op": "mul", "args": [{ "op": "mix", "args": [0.03, 0.13, { "ref": "ormB" }] }, { "ref": "pOil" }] },
+                                    { "op": "oneMinus", "args": [{ "op": "mul", "args": [{ "ref": "poreCav" }, 0.65] }] }
+                                ]
+                            },
+                            { "op": "mul", "args": [{ "ref": "lipMask" }, 0.12] }
+                        ]
+                    }
+                ]
+            },
 
-            "poreZoneScale": { "op": "mix", "args": [0.75, 1.20, { "ref": "ormB" }] },
-            "poreAmp0": { "op": "mul", "args": [{ "ref": "pPore" }, { "ref": "poreZoneScale" }] },
-            "poreAmp": { "op": "mul", "args": [{ "ref": "poreAmp0" }, { "ref": "nonLip" }] },
+            "poreAmp": {
+                "op": "mul",
+                "args": [
+                    { "op": "mul", "args": [{ "ref": "pPore" }, { "op": "mix", "args": [0.75, 1.20, { "ref": "ormB" }] }] },
+                    { "ref": "nonLip" }
+                ]
+            },
+            "lipNx": {
+                "op": "mul",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [
+                            {
+                                "op": "sin",
+                                "args": [
+                                    {
+                                        "op": "add",
+                                        "args": [
+                                            { "op": "mul", "args": [{ "op": "swizzle", "components": "xxxx", "args": [{ "ref": "uv" }] }, 440.0] },
+                                            { "op": "mul", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [36.0, 18.0, 1.0, 1.0]] }, 3.2] }
+                                        ]
+                                    }
+                                ]
+                            },
+                            0.14
+                        ]
+                    },
+                    { "ref": "lipMask" }
+                ]
+            },
+            "finalN": {
+                "op": "normalize",
+                "args": [
+                    {
+                        "op": "vec3",
+                        "args": [
+                            {
+                                "op": "add",
+                                "args": [
+                                    {
+                                        "op": "add",
+                                        "args": [
+                                            { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "baseN" }] },
+                                            { "op": "mul", "args": [{ "op": "swizzle", "components": "xxxx", "args": [{ "ref": "poreN" }] }, { "ref": "poreAmp" }] }
+                                        ]
+                                    },
+                                    { "ref": "lipNx" }
+                                ]
+                            },
+                            {
+                                "op": "add",
+                                "args": [
+                                    { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "baseN" }] },
+                                    { "op": "mul", "args": [{ "op": "swizzle", "components": "yyyy", "args": [{ "ref": "poreN" }] }, { "ref": "poreAmp" }] }
+                                ]
+                            },
+                            { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "baseN" }] }
+                        ]
+                    }
+                ]
+            },
 
-            "bNx": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "baseN" }] },
-            "bNy": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "baseN" }] },
-            "bNz": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "baseN" }] },
-            "pNx": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "poreN" }] },
-            "pNy": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "poreN" }] },
-            "dNx": { "op": "mul", "args": [{ "ref": "pNx" }, { "ref": "poreAmp" }] },
-            "dNy": { "op": "mul", "args": [{ "ref": "pNy" }, { "ref": "poreAmp" }] },
-            "nX0": { "op": "add", "args": [{ "ref": "bNx" }, { "ref": "dNx" }] },
-            "nX": { "op": "add", "args": [{ "ref": "nX0" }, { "ref": "lipNx" }] },
-            "nY": { "op": "add", "args": [{ "ref": "bNy" }, { "ref": "dNy" }] },
-            "nVec": { "op": "vec3", "args": [{ "ref": "nX" }, { "ref": "nY" }, { "ref": "bNz" }] },
-            "finalN": { "op": "normalize", "args": [{ "ref": "nVec" }] },
-
-            "mottleCoarse": { "op": "noise2D", "args": [{ "ref": "uv" }, [16.0, 16.0, 1.0, 1.0]] },
-            "mottleFine": { "op": "noise2D", "args": [{ "ref": "uv" }, [62.0, 62.0, 1.0, 1.0]] },
-            "mcCentered": { "op": "sub", "args": [{ "ref": "mottleCoarse" }, 0.5] },
-            "mfCentered": { "op": "sub", "args": [{ "ref": "mottleFine" }, 0.5] },
-            "mcScaled": { "op": "mul", "args": [{ "ref": "mcCentered" }, 0.048] },
-            "mfScaled": { "op": "mul", "args": [{ "ref": "mfCentered" }, 0.032] },
-            "mottleSum": { "op": "add", "args": [{ "ref": "mcScaled" }, { "ref": "mfScaled" }] },
-            "mottleSkin": { "op": "mul", "args": [{ "ref": "mottleSum" }, { "ref": "nonLip" }] },
-            "mottleMul": { "op": "add", "args": [1.0, { "ref": "mottleSkin" }] },
-            "poreDarkW": { "op": "mul", "args": [{ "ref": "poreCav" }, 0.06] },
-            "poreDark": { "op": "oneMinus", "args": [{ "ref": "poreDarkW" }] },
-            "albMod0": { "op": "mul", "args": [{ "ref": "alb" }, { "ref": "mottleMul" }] },
-            "albMod1": { "op": "mul", "args": [{ "ref": "albMod0" }, { "ref": "poreDark" }] },
-            "finalAlb": { "op": "saturate", "args": [{ "ref": "albMod1" }] },
-
-            "roughBase": { "op": "mul", "args": [{ "ref": "ormG" }, { "ref": "pRough" }] },
-            "poreRoughAdd": { "op": "mul", "args": [{ "ref": "poreCav" }, 0.14] },
-            "roughPored": { "op": "add", "args": [{ "ref": "roughBase" }, { "ref": "poreRoughAdd" }] },
-            "roughWithLip": { "op": "mix", "args": [{ "ref": "roughPored" }, 0.28, { "ref": "lipMask" }] },
-            "finalRough": { "op": "clamp", "args": [{ "ref": "roughWithLip" }, 0.20, 0.85] },
-
-            "coatBase": { "op": "mix", "args": [0.06, 0.28, { "ref": "ormB" }] },
-            "coatScaled": { "op": "mul", "args": [{ "ref": "coatBase" }, { "ref": "pOil" }] },
-            "poreSpecAttenW": { "op": "mul", "args": [{ "ref": "poreCav" }, 0.65] },
-            "poreSpecAtten": { "op": "oneMinus", "args": [{ "ref": "poreSpecAttenW" }] },
-            "coatPored": { "op": "mul", "args": [{ "ref": "coatScaled" }, { "ref": "poreSpecAtten" }] },
-            "lipCoatAdd": { "op": "mul", "args": [{ "ref": "lipMask" }, 0.16] },
-            "coatSum": { "op": "add", "args": [{ "ref": "coatPored" }, { "ref": "lipCoatAdd" }] },
-            "finalCoatW": { "op": "saturate", "args": [{ "ref": "coatSum" }] },
-
-            "coatGlossMask0": { "op": "mul", "args": [{ "ref": "ormB" }, 0.85] },
-            "coatGlossMask1": { "op": "add", "args": [{ "ref": "coatGlossMask0" }, { "ref": "lipMask" }] },
-            "coatGlossMask": { "op": "saturate", "args": [{ "ref": "coatGlossMask1" }] },
-            "finalCoatRough": { "op": "mix", "args": [0.25, 0.16, { "ref": "coatGlossMask" }] },
-
-            "sssRadBase": { "op": "mix", "args": [0.45, 1.32, { "ref": "ormB" }] },
-            "finalSssRad": { "op": "mul", "args": [{ "ref": "sssRadBase" }, { "ref": "pSssR" }] }
+            "mottleMul": {
+                "op": "add",
+                "args": [
+                    1.0,
+                    {
+                        "op": "mul",
+                        "args": [
+                            {
+                                "op": "add",
+                                "args": [
+                                    { "op": "mul", "args": [{ "op": "sub", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [16.0, 16.0, 1.0, 1.0]] }, 0.5] }, 0.048] },
+                                    { "op": "mul", "args": [{ "op": "sub", "args": [{ "op": "noise2D", "args": [{ "ref": "uv" }, [62.0, 62.0, 1.0, 1.0]] }, 0.5] }, 0.032] }
+                                ]
+                            },
+                            { "ref": "nonLip" }
+                        ]
+                    }
+                ]
+            },
+            "finalAlb": {
+                "op": "saturate",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [
+                            { "op": "mul", "args": [{ "ref": "alb" }, { "ref": "mottleMul" }] },
+                            { "op": "oneMinus", "args": [{ "op": "mul", "args": [{ "ref": "poreCav" }, 0.06] }] }
+                        ]
+                    }
+                ]
+            },
+            "finalRough": {
+                "op": "clamp",
+                "args": [
+                    {
+                        "op": "mix",
+                        "args": [
+                            { "op": "add", "args": [{ "op": "mul", "args": [{ "ref": "ormG" }, { "ref": "pRough" }] }, { "op": "mul", "args": [{ "ref": "poreCav" }, 0.14] }] },
+                            0.30,
+                            { "ref": "lipMask" }
+                        ]
+                    },
+                    0.34,
+                    0.88
+                ]
+            },
+            "finalSssRad": {
+                "op": "mul",
+                "args": [{ "op": "mix", "args": [0.45, 1.32, { "ref": "ormB" }] }, { "ref": "pSssR" }]
+            }
         },
         "outputs": {
             "baseDiffuseRoughness": 0.26,

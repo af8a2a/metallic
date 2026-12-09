@@ -214,6 +214,8 @@ public struct RectLightLTCReceiver
     public float ndotv;
     public float coatWeight;
     public float baseUnderCoat;
+    public bool separateCoatBasis;
+    public float3x3 coatBasis;
     public float3x3 coatInverseTransform;
     public float3 coatSpecularScale;
     public float fuzzWeight;
@@ -229,7 +231,8 @@ public RectLightLTCReceiver prepareRectLightLTCLayered(float3 N, float3 V, float
     float coatWeight, float coatRoughness, float coatIOR,
     float fuzzWeight, float3 fuzzColor, float fuzzRoughness,
     float subsurfaceWeight, float3 subsurfaceColor, float subsurfaceRadius,
-    Texture2D<float4> matrixLUT, Texture2D<float4> amplitudeLUT, SamplerState samplerState)
+    Texture2D<float4> matrixLUT, Texture2D<float4> amplitudeLUT, SamplerState samplerState,
+    float3 coatNormal = float3(0.0))
 {
     float ndotv = saturate(dot(N, V));
     float2 uv = float2(roughness, sqrt(1.0 - ndotv));
@@ -249,9 +252,18 @@ public RectLightLTCReceiver prepareRectLightLTCLayered(float3 N, float3 V, float
     result.ndotv = ndotv;
     result.coatWeight = saturate(coatWeight);
     result.baseUnderCoat = 1.0;
+    result.separateCoatBasis = false;
+
+    float3 T1 = V - N * dot(V, N);
+    T1 = dot(T1, T1) > 1e-12 ? normalize(T1) : rectLightOrthonormalTangent(N);
+    float3 T2 = cross(N, T1);
+    result.basis = float3x3(T1, T2, N);
+    result.coatBasis = result.basis;
 
     if (result.coatWeight > 0.0) {
-        float2 uvCoat = float2(clamp(coatRoughness, 0.01, 1.0), sqrt(1.0 - ndotv));
+        float3 coatN = dot(coatNormal, coatNormal) > 0.5 ? normalize(coatNormal) : N;
+        float coatNdotV = saturate(dot(coatN, V));
+        float2 uvCoat = float2(clamp(coatRoughness, 0.01, 1.0), sqrt(1.0 - coatNdotV));
         uvCoat = uvCoat * (63.0 / 64.0) + (0.5 / 64.0);
         float4 c1 = matrixLUT.SampleLevel(samplerState, uvCoat, 0);
         float4 c2 = amplitudeLUT.SampleLevel(samplerState, uvCoat, 0);
@@ -263,8 +275,15 @@ public RectLightLTCReceiver prepareRectLightLTCLayered(float3 N, float3 V, float
         float f0 = (ior - 1.0) / (ior + 1.0);
         f0 *= f0;
         result.coatSpecularScale = (float3(f0) * c2.x + float3(1.0 - f0) * c2.y) * result.coatWeight;
-        float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
+        float fresnel = f0 + (1.0 - f0) * pow(1.0 - coatNdotV, 5.0);
         result.baseUnderCoat = 1.0 - result.coatWeight * fresnel;
+        if (dot(N, coatN) < 0.9995) {
+            float3 cT1 = V - coatN * dot(V, coatN);
+            cT1 = dot(cT1, cT1) > 1e-12 ? normalize(cT1) : rectLightOrthonormalTangent(coatN);
+            float3 cT2 = cross(coatN, cT1);
+            result.coatBasis = float3x3(cT1, cT2, coatN);
+            result.separateCoatBasis = true;
+        }
     }
 
     result.fuzzWeight = saturate(fuzzWeight);
@@ -273,11 +292,6 @@ public RectLightLTCReceiver prepareRectLightLTCLayered(float3 N, float3 V, float
     result.subsurfaceWeight = saturate(subsurfaceWeight);
     result.subsurfaceColor = subsurfaceColor;
     result.subsurfaceRadius = max(subsurfaceRadius, 0.0);
-
-    float3 T1 = V - N * dot(V, N);
-    T1 = dot(T1, T1) > 1e-12 ? normalize(T1) : rectLightOrthonormalTangent(N);
-    float3 T2 = cross(N, T1);
-    result.basis = float3x3(T1, T2, N);
     return result;
 }
 
@@ -373,11 +387,15 @@ public void evaluateRectLightLTCSplit(RectLightLTCReceiver receiver, GPURectLigh
 
     float3 coatSpec = float3(0.0);
     if (receiver.coatWeight > 0.0) {
+        float3 Lc0 = receiver.separateCoatBasis ? mul(receiver.coatBasis, points[0]) : Lb0;
+        float3 Lc1 = receiver.separateCoatBasis ? mul(receiver.coatBasis, points[1]) : Lb1;
+        float3 Lc2 = receiver.separateCoatBasis ? mul(receiver.coatBasis, points[2]) : Lb2;
+        float3 Lc3 = receiver.separateCoatBasis ? mul(receiver.coatBasis, points[3]) : Lb3;
         coatSpec = evaluateLTCTransformed(
-            applySparseLTCInverse(receiver.coatInverseTransform, Lb0),
-            applySparseLTCInverse(receiver.coatInverseTransform, Lb1),
-            applySparseLTCInverse(receiver.coatInverseTransform, Lb2),
-            applySparseLTCInverse(receiver.coatInverseTransform, Lb3)) * receiver.coatSpecularScale;
+            applySparseLTCInverse(receiver.coatInverseTransform, Lc0),
+            applySparseLTCInverse(receiver.coatInverseTransform, Lc1),
+            applySparseLTCInverse(receiver.coatInverseTransform, Lc2),
+            applySparseLTCInverse(receiver.coatInverseTransform, Lc3)) * receiver.coatSpecularScale;
     }
 
     float3 lightCol = light.radiance.rgb * attenuation;

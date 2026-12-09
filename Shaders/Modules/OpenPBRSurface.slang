@@ -503,8 +503,22 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     MaterialValueTextureContext valueContext;
     valueContext.normalizedRayLod = sampler.lod0();
     valueContext.textureCount = push.materialTextureCount;
+    {
+        float3 smoothN = Metallic::safeNormalize(authoredNormal, context.geometryNormalWS);
+        if (faceForwardNormal) { smoothN = faceForwardShadingNormal(smoothN, context.geometryNormalWS, rayDirection); }
+        float3 refAxis = abs(smoothN.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+        float3 fallbackT = Metallic::safeNormalize(cross(refAxis, smoothN), float3(1.0, 0.0, 0.0));
+        float3 orthoT = Metallic::safeNormalize(frame.tangent.xyz - smoothN * dot(smoothN, frame.tangent.xyz), fallbackT);
+        float tSign = frame.tangent.w >= 0.0 ? 1.0 : -1.0;
+        float3 orthoB = Metallic::safeNormalize(frame.bitangent - smoothN * dot(smoothN, frame.bitangent), cross(smoothN, orthoT) * tSign);
+        float3 viewWS = -rayDirection;
+        valueContext.viewDirectionTS = Metallic::safeNormalize(
+            float3(dot(viewWS, orthoT), dot(viewWS, orthoB), dot(viewWS, smoothN)),
+            float3(0.0, 0.0, 1.0));
+    }
     MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs();
     material = evaluateMaterialValue(materialIndex, context.positionWS, context.geometryNormalWS, context.texCoord0, material, valueContext, surface);
+    float3 coatNormalWS = frame.normal;
     if (surface.hasNormal && !openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
         !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures) &&
         !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
@@ -512,6 +526,14 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         frame.normal = applyNormalMap(authoredNormal, context.geometryNormalWS, frame.tangent, frame.bitangent,
             float4(Metallic::safeNormalize(surface.normalTS, float3(0,0,1)) * 0.5 + 0.5, 1), 1.0);
         if (faceForwardNormal) { frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection); }
+        coatNormalWS = frame.normal;
+    }
+    if (surface.hasCoatNormal && !openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
+        !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures) &&
+        !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
+        coatNormalWS = applyNormalMap(authoredNormal, context.geometryNormalWS, frame.tangent, frame.bitangent,
+            float4(Metallic::safeNormalize(surface.coatNormalTS, float3(0,0,1)) * 0.5 + 0.5, 1), 1.0);
+        if (faceForwardNormal) { coatNormalWS = faceForwardShadingNormal(coatNormalWS, context.geometryNormalWS, rayDirection); }
     }
 #endif
     bool baseColorSampled = false;
@@ -647,8 +669,13 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         Metallic::safeNormalize(frame.normal, context.geometryNormalWS),
         Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
         Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
-    result.inputs.geometry_coat_basis = result.inputs.geometry_basis;
 #if METALLIC_CUSTOM_MATERIALS
+    result.inputs.geometry_coat_basis = surface.hasCoatNormal
+        ? openPBRMakeBasis(
+              Metallic::safeNormalize(coatNormalWS, context.geometryNormalWS),
+              Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
+              Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)))
+        : result.inputs.geometry_basis;
     result.inputs.base_diffuse_roughness = surface.baseDiffuseRoughness;
     result.inputs.coat_weight = surface.coatWeight;
     result.inputs.coat_roughness = surface.coatRoughness;
@@ -952,6 +979,18 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
         MaterialValueTextureContext valueContext;
         valueContext.normalizedRayLod = context.isotropicLod0;
         valueContext.textureCount = push.materialTextureCount;
+        {
+            float3 smoothN = Metallic::safeNormalize(frame.normal, context.geometryNormalWS);
+            float3 refAxis = abs(smoothN.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+            float3 fallbackT = Metallic::safeNormalize(cross(refAxis, smoothN), float3(1.0, 0.0, 0.0));
+            float3 orthoT = Metallic::safeNormalize(frame.tangent.xyz - smoothN * dot(smoothN, frame.tangent.xyz), fallbackT);
+            float tSign = frame.tangent.w >= 0.0 ? 1.0 : -1.0;
+            float3 orthoB = Metallic::safeNormalize(frame.bitangent - smoothN * dot(smoothN, frame.bitangent), cross(smoothN, orthoT) * tSign);
+            float3 viewWS = -rayDirection;
+            valueContext.viewDirectionTS = Metallic::safeNormalize(
+                float3(dot(viewWS, orthoT), dot(viewWS, orthoB), dot(viewWS, smoothN)),
+                float3(0.0, 0.0, 1.0));
+        }
         let values = evaluateMaterialSlab(materialIndex, context.positionWS, context.geometryNormalWS, context.texCoord0,
             sceneMaterialValueParameters(transport), valueContext, specializedProgramId);
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;

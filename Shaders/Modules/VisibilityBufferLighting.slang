@@ -479,12 +479,14 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #endif
 #if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
         if (summary.coatWeight > 0.0) {
+            float3 coatN = dot(summary.coatNormal, summary.coatNormal) > 0.5 ? summary.coatNormal : normal;
+            float NoVc = saturate(dot(coatN, viewDirectionWS));
             float coatIor = max(summary.coatIOR, 1.0);
             float f0c = (coatIor - 1.0) / (coatIor + 1.0);
             f0c *= f0c;
             float3 coatSpecWeight = saturate(approxSpecularIntegralGGX(float3(f0c),
-                max(summary.coatRoughness * summary.coatRoughness, 0.0001), NoV)) * summary.coatWeight;
-            float3 coatIBL = realtimeEnvironmentSpecular(reflect(-viewDirectionWS, normal), summary.coatRoughness, push) * coatSpecWeight;
+                max(summary.coatRoughness * summary.coatRoughness, 0.0001), NoVc)) * summary.coatWeight;
+            float3 coatIBL = realtimeEnvironmentSpecular(reflect(-viewDirectionWS, coatN), summary.coatRoughness, push) * coatSpecWeight;
             diffuse *= (float3(1.0) - coatSpecWeight);
             specular = specular * (float3(1.0) - coatSpecWeight) + coatIBL;
         }
@@ -537,7 +539,16 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #endif
     }
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
-    receiver.subsurfaceNormalAndDepth = float4(hit.normal, cameraLinearDepth(hit.position, sceneView()));
+    {
+        float3 sssOutNormal = hit.normal;
+#if METALLIC_CUSTOM_MATERIALS
+        if (!splitSubsurface && dot(summary.coatNormal, summary.coatNormal) > 0.5) {
+            // Preserve the smooth outer surface normal (e.g. convex eye cornea) for screen-space contact shadow & DOM bias.
+            sssOutNormal = summary.coatNormal;
+        }
+#endif
+        receiver.subsurfaceNormalAndDepth = float4(sssOutNormal, cameraLinearDepth(hit.position, sceneView()));
+    }
 #if METALLIC_CUSTOM_MATERIALS
     receiver.subsurfaceDiffuseAndRadius = splitSubsurface
         ? float4(max(sssDiffuseAccum, float3(0.0)), summary.subsurfaceWeight * summary.subsurfaceRadius)

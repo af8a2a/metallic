@@ -7152,6 +7152,8 @@ public:
 
             scene::SceneDocument document;
             require(document.load(lumenSample.desc.scenePath), "Failed to load GroomLookDev.metallic_scene.json");
+            require(document.documentWarning().empty(),
+                    "Unexpected SceneDocument material warning: " + document.documentWarning());
 
             RenderGraphPreviewRenderer preview;
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
@@ -7536,6 +7538,8 @@ public:
 
             scene::SceneDocument document;
             require(document.load(lumenSample.desc.scenePath), "Failed to load GroomLookDev.metallic_scene.json");
+            require(document.documentWarning().empty(),
+                    "Unexpected SceneDocument material warning: " + document.documentWarning());
 
             RenderGraphPreviewRenderer preview;
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
@@ -7929,5 +7933,211 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomPortraitLumenHairTAACompatTest);
+
+class GroomPortraitEyeRefractionParallaxTest final : public RHITest
+{
+public:
+    GroomPortraitEyeRefractionParallaxTest()
+    {
+        name = "groom_portrait_eye_refraction_parallax";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            RenderSampleLoadResult lumenSample;
+            std::string log;
+            require(loadBuiltInRenderSample("groom-realtime-strands-lumen", lumenSample, log),
+                    "Failed to load groom-realtime-strands-lumen: " + log);
+            require(!lumenSample.desc.scenePath.empty() && std::filesystem::exists(lumenSample.desc.scenePath),
+                    "Missing GroomLookDev scene: " + lumenSample.desc.scenePath);
+
+            scene::SceneDocument document;
+            require(document.load(lumenSample.desc.scenePath), "Failed to load GroomLookDev.metallic_scene.json");
+            require(document.documentWarning().empty(),
+                    "Unexpected SceneDocument material warning: " + document.documentWarning());
+
+            int32_t irisMaterialIdx = -1;
+            for (int32_t i = 0; i < static_cast<int32_t>(document.materials().size()); ++i) {
+                const auto& m = document.materials()[size_t(i)];
+                if (m.name.find("Hazel") != std::string::npos || m.name.find("Iris") != std::string::npos) {
+                    irisMaterialIdx = i;
+                    break;
+                }
+            }
+            require(irisMaterialIdx >= 0, "Could not locate BisquePortraitIris material in GroomLookDev scene");
+            const scene::RenderMaterial physicalIrisMat = document.materials()[size_t(irisMaterialIdx)];
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize preview for eye refraction parallax verification");
+            if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
+                return RHITestResult::skip("GPU does not support Mesh Shaders");
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 640u;
+            constexpr uint32_t kHeight = 480u;
+            const nlohmann::json frontCam = {
+                {"eye", {0.0f, 0.135f, 1.05f}},
+                {"center", {0.0f, 0.13f, 0.05f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 22.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 100.0f},
+            };
+            const nlohmann::json obliqueCam = {
+                {"eye", {0.72f, 0.145f, 0.78f}},
+                {"center", {0.06f, 0.13f, 0.15f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 20.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 100.0f},
+            };
+
+            RenderView sharedView;
+            require(sharedView.setRenderResolution(kWidth, kHeight), "Set eye macro RenderView resolution");
+            sharedView.setAdaptiveResolution(false);
+            sharedView.setTemporalJitter(true);
+            preview.bindRenderView(&sharedView);
+
+            auto makeGraph = [&]() {
+                RenderSampleLoadResult loaded;
+                std::string err;
+                require(loadBuiltInRenderSample("groom-realtime-strands-lumen", loaded, err), err);
+                RenderGraph graph = std::move(loaded.graph);
+                if (auto* sim = graph.findNode("SimGuides")) {
+                    sim->properties["wind"] = {0.0f, 0.0f, 0.0f};
+                    sim->properties["windTurbulence"] = 0.0f;
+                }
+                graph.markDirty();
+                return graph;
+            };
+
+            auto renderShot = [&](const nlohmann::json& cam, uint32_t frames) {
+                require(sharedView.setCameraProperties(cam), "Set eye macro camera");
+                RenderGraph graph = makeGraph();
+                for (uint32_t f = 0; f < frames; ++f) {
+                    const bool cap = (f + 1u == frames);
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", cap)),
+                            "Eye macro render failed on frame " + std::to_string(f) + ": " + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                }
+                return preview.pixels();
+            };
+
+            // 1. Front 0-deg close-up with full physical cornea refraction + separate smooth coatNormal & concave iris
+            const auto frontPhysical = renderShot(frontCam, 12u);
+
+            // 2. Oblique ~40-deg side close-up with full physical cornea refraction + concave iris + smooth cornea coat
+            const auto obliquePhysical = renderShot(obliqueCam, 12u);
+
+            // 3. Oblique ~40-deg side close-up with Flat Eye baseline (chamberDepth = 0.0, irisConcavity = 0.0)
+            scene::RenderMaterial flatIrisMat = physicalIrisMat;
+            for (size_t k = 0; k < 4u; ++k) {
+                flatIrisMat.valueParameters[2u * 4u + k] = 0.0f; // Cornea Chamber Depth = 0
+                flatIrisMat.valueParameters[3u * 4u + k] = 0.0f; // Iris Concavity = 0
+            }
+            require(document.setMaterialProperties(irisMaterialIdx, flatIrisMat),
+                    "Set flat iris baseline parameters (idx=" + std::to_string(irisMaterialIdx) +
+                    ", name=" + physicalIrisMat.name +
+                    ", p2=" + std::to_string(physicalIrisMat.valueParameters[8]) +
+                    ", p3=" + std::to_string(physicalIrisMat.valueParameters[12]) +
+                    ", vpLen=" + std::to_string(physicalIrisMat.valueProgram.size()) +
+                    ", warning=" + document.documentWarning() + ")");
+            const auto obliqueFlat = renderShot(obliqueCam, 12u);
+
+            // Restore original material parameters cleanly
+            require(document.setMaterialProperties(irisMaterialIdx, physicalIrisMat), "Restore physical iris parameters");
+
+            // Measure oblique eye-band visual difference & peak cornea catchlight preservation
+            double diffSum = 0.0;
+            uint32_t changedEyePixels = 0u;
+            double maxPhysLuma = 0.0;
+            double maxFlatLuma = 0.0;
+            const auto* pPhys = reinterpret_cast<const uint8_t*>(obliquePhysical.data());
+            const auto* pFlat = reinterpret_cast<const uint8_t*>(obliqueFlat.data());
+            for (uint32_t y = 80u; y < 400u; ++y) {
+                for (uint32_t x = 80u; x < 560u; ++x) {
+                    const size_t i = (size_t(y) * kWidth + x) * 4u;
+                    const double d = (std::abs(int(pPhys[i + 0]) - int(pFlat[i + 0])) +
+                                      std::abs(int(pPhys[i + 1]) - int(pFlat[i + 1])) +
+                                      std::abs(int(pPhys[i + 2]) - int(pFlat[i + 2]))) / (3.0 * 255.0);
+                    diffSum += d;
+                    if (d > 0.03) { ++changedEyePixels; }
+                    const double lP = (0.2126 * pPhys[i + 0] + 0.7152 * pPhys[i + 1] + 0.0722 * pPhys[i + 2]) / 255.0;
+                    const double lF = (0.2126 * pFlat[i + 0] + 0.7152 * pFlat[i + 1] + 0.0722 * pFlat[i + 2]) / 255.0;
+                    if (lP > maxPhysLuma) { maxPhysLuma = lP; }
+                    if (lF > maxFlatLuma) { maxFlatLuma = lF; }
+                }
+            }
+            const double roiMae = diffSum / double((400u - 80u) * (560u - 80u));
+
+            // Save 4-panel comparison PNG: Front Physical | Oblique Flat | Oblique Physical (IOR 1.376) | 6x Diff
+            std::filesystem::create_directories(context.outputDirectory);
+            std::vector<uint8_t> strip(size_t(kWidth * 4u) * kHeight * 4u, 255u);
+            const auto* pFront = reinterpret_cast<const uint8_t*>(frontPhysical.data());
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                const size_t dstRow = size_t(y) * (kWidth * 4u) * 4u;
+                const size_t srcRow = size_t(y) * kWidth * 4u;
+                std::memcpy(&strip[dstRow + 0u * kWidth * 4u], &pFront[srcRow], size_t(kWidth) * 4u);
+                std::memcpy(&strip[dstRow + 1u * kWidth * 4u], &pFlat[srcRow], size_t(kWidth) * 4u);
+                std::memcpy(&strip[dstRow + 2u * kWidth * 4u], &pPhys[srcRow], size_t(kWidth) * 4u);
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t s = srcRow + size_t(x) * 4u;
+                    const size_t d = dstRow + (3u * kWidth + x) * 4u;
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        strip[d + c] = uint8_t(std::min(std::abs(int(pPhys[s + c]) - int(pFlat[s + c])) * 6, 255));
+                    }
+                    strip[d + 3u] = 255u;
+                }
+                for (uint32_t div = 1u; div <= 3u; ++div) {
+                    const size_t idx = dstRow + div * kWidth * 4u;
+                    strip[idx + 0] = 235u; strip[idx + 1] = 235u; strip[idx + 2] = 235u; strip[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomPortraitEyeRefraction_4Panel.png",
+                                 strip.data(), kWidth * 4u, kHeight, log),
+                    log);
+
+            const nlohmann::json report = {
+                {"width", kWidth},
+                {"height", kHeight},
+                {"obliqueRoiMae", roiMae},
+                {"changedEyePixelsGt003", changedEyePixels},
+                {"maxObliquePhysicalLuma", maxPhysLuma},
+                {"maxObliqueFlatLuma", maxFlatLuma},
+            };
+            std::ofstream(context.outputDirectory / "GroomPortraitEyeRefraction.json") << report.dump(2);
+
+            require(changedEyePixels > 200u,
+                    "Expected clear oblique cornea refraction parallax & concave iris shift (changedEyePixels=" +
+                        std::to_string(changedEyePixels) + ", roiMae=" + std::to_string(roiMae) + ")");
+            require(maxPhysLuma >= maxFlatLuma * 0.90,
+                    "Expected independent smooth coatNormalTS to preserve bright cornea catchlight (phys=" +
+                        std::to_string(maxPhysLuma) + ", flat=" + std::to_string(maxFlatLuma) + ")");
+
+            return RHITestResult::pass(
+                "Eye Cornea Refraction (IOR 1.376) + Separate Coat/Iris Normals: Oblique changedPx=" +
+                std::to_string(changedEyePixels) + ", ROI MAE=" + std::to_string(roiMae) +
+                ", Catchlight Peak=" + std::to_string(maxPhysLuma) + " vs Flat=" + std::to_string(maxFlatLuma));
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomPortraitEyeRefractionParallaxTest);
 } // namespace
 } // namespace metallic::tests

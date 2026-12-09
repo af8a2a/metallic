@@ -38,6 +38,7 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
     public float coatWeight;
     public float coatRoughness;
     public float coatIOR;
+    public float3 coatNormal;
     public float fuzzWeight;
     public float3 fuzzColor;
     public float fuzzRoughness;
@@ -106,7 +107,8 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
                         coatWeight, coatRoughness, coatIOR,
                         fuzzWeight, fuzzColor, fuzzRoughness,
                         subsurfaceWeight, subsurfaceColor, subsurfaceRadius,
-                        resolveUniform(rect.matrixLUT), resolveUniform(rect.amplitudeLUT), samplerState);
+                        resolveUniform(rect.matrixLUT), resolveUniform(rect.amplitudeLUT), samplerState,
+                        coatNormal);
                     rectLTCPrepared = true;
                 }
                 float3 rectDiffuse;
@@ -152,6 +154,7 @@ public ClusteredSurfaceLights<TVisibility> makeClusteredSurfaceLights<TVisibilit
     lights.coatWeight = summary.coatWeight;
     lights.coatRoughness = summary.coatRoughness;
     lights.coatIOR = summary.coatIOR;
+    lights.coatNormal = dot(summary.coatNormal, summary.coatNormal) > 0.5 ? summary.coatNormal : hit.normal;
     lights.fuzzWeight = summary.fuzzWeight;
     lights.fuzzColor = summary.fuzzColor;
     lights.fuzzRoughness = summary.fuzzRoughness;
