@@ -107,6 +107,7 @@ using StrandCounts = StrandStorage;
 using StrandDepthStorage = StrandStorage;
 using StrandMotionStorage = StrandStorage;
 using StrandSampled = GPUResourceHandle<ResourceViewKind::SampledImage>;
+using StrandSampled3D = StrandSampled;
 using StrandSampledDepth = StrandSampled;
 using StrandSampledMotion = StrandSampled;
 using StrandSampler = GPUSamplerHandle;
@@ -129,6 +130,7 @@ typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
 typealias StrandDepthStorage = ResourceHandle<RWTexture2D<float>>;
 typealias StrandMotionStorage = ResourceHandle<RWTexture2D<float2>>;
 typealias StrandSampled = ResourceHandle<Texture2D<float4>>;
+typealias StrandSampled3D = ResourceHandle<Texture3D<float4>>;
 typealias StrandSampledDepth = ResourceHandle<Texture2D<float>>;
 typealias StrandSampledMotion = ResourceHandle<Texture2D<float2>>;
 typealias StrandSampler = SamplerHandle;
@@ -205,6 +207,9 @@ struct StrandParameters
     StrandSampledMotion opaqueMotion;             // Optional Deferred.motionVectors (RG16Sfloat UV motion)
     StrandSampled envRadiance;                    // full-res HDRI equirectangular radiance texture
     StrandSampler envSampler;                     // linear repeat-U / clamp-V sampler for HDRI
+    StrandSampled3D lumenGiAmbient, lumenGiDirectional; // Optional LumenTranslucencyVolume SH1 3D GI textures
+    StrandSampler lumenGiSampler;                 // linear clamp-to-edge 3D sampler for Lumen GI volume
+    StrandUInt hasLumenGi;                        // 1 when LumenTranslucencyVolume inputs are bound (replaces global HDRI IBL)
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
@@ -221,9 +226,11 @@ struct StrandParameters
     STRAND_FLOAT4(contactShadowParams); // x: opaqueHeadShadow, y: hairOnOpaqueShadow, z: scalpContactAO, w: opaqueShadowBias
     STRAND_FLOAT4(opaqueShadowTint);    // rgb: hair->opaque shadow tint multiplier, w: ambient floor [0..0.9]
     STRAND_FLOAT4(temporalLayerParams); // x: coreOpacityThreshold, y: coreTransitionBand, zw: reserved
+    STRAND_FLOAT4(lumenGiGridZ);        // LumenTranslucencyVolume log-depth mapping (B, O, S, activeSlices)
+    STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, zw: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e44000full;
+inline constexpr uint64_t kStrandABI = 0x535452414e440010ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445403ull;
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
@@ -233,7 +240,7 @@ static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeo
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
 static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
-static_assert(sizeof(StrandParameters) == 496 && offsetof(StrandParameters, light) == 320);
+static_assert(sizeof(StrandParameters) == 544 && offsetof(StrandParameters, light) == 336);
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

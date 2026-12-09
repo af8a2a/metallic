@@ -744,6 +744,19 @@ public:
             r.addTextureInput("opaqueMotion", "Optional unjittered current-to-previous UV motion from Deferred")
                 .sampledRead()
                 .setOptional();
+            for (const char* name : {"giAmbient", "giDirectional"}) {
+                auto& field = r.addTextureInput(name, "Optional LumenTranslucencyVolume 3D SH1 GI volume")
+                                  .texture3D(0, 0, 0)
+                                  .sampledRead()
+                                  .setOptional();
+                field.format = Format::RGBA16Sfloat;
+                field.matchOutputExtent = false;
+            }
+            auto& giGrid = r.addBufferInput("giGrid", "Optional LumenTranslucencyVolume log-depth mapping (B, O, S, activeSlices)")
+                               .buffer(16, 16)
+                               .shaderRead()
+                               .setOptional();
+            giGrid.memoryLocation = MemoryLocation::HostUpload;
             for (const char* name : {"color", "motion"}) {
                 auto& output =
                     r.addTextureOutput(name).storageWrite().transient(RenderGraphInitialization::FullOverwrite);
@@ -819,6 +832,7 @@ public:
                     runtimeFloatSetting("envSpecularScale", "HDRI Specular (R/TRT) Scale", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("envTransmissionScale", "HDRI Backlit (TT) Scale", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("envMultiScatterScale", "HDRI Multi-Scatter SH Scale", 1.0f, 0.0f, 5.0f),
+                    runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Intensity", 1.0f, 0.0f, 5.0f),
                     runtimeFloatSetting("lightIntensity", "Key Light Intensity", 3.0f, 0.0f, 30.0f),
                     runtimeFloatSetting("rimIntensity", "Rim Backlight Intensity", 0.0f, 0.0f, 20.0f),
                     runtimeFloatSetting("multiScatter", "Dual-Scattering Multi-Scatter", 0.55f, 0.0f, 1.0f),
@@ -2094,7 +2108,34 @@ public:
         p.ambientTop[3] = strandNumber(context.properties(), "ambientIntensity", 0.30f, 0.0f, 5.0f);
         readFloat3(context.properties(), "ambientBottom", {0.0f, 0.0f, 0.0f}, p.ambientBottom);
 
+        p.envParams[2] = strandNumber(context.properties(), "envSpecularScale", 1.0f, 0.0f, 5.0f);
+        p.envParams[3] = strandNumber(context.properties(), "envTransmissionScale", 1.0f, 0.0f, 5.0f);
+        p.envScatterParams[0] = strandNumber(context.properties(), "envMultiScatterScale", 1.0f, 0.0f, 5.0f);
         p.envScatterParams[1] = strandNumber(context.properties(), "sceneLightScale", 1.0f, 0.0f, 10.0f);
+
+        const auto giAmbient = context.inputTexture("giAmbient");
+        const auto giDirectional = context.inputTexture("giDirectional");
+        const auto giGrid = context.inputBuffer("giGrid");
+        if (giAmbient.valid() != giDirectional.valid() || giAmbient.valid() != giGrid.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (giAmbient.valid()) {
+            const auto& ambDesc = giAmbient.desc();
+            const auto& dirDesc = giDirectional.desc();
+            if (ambDesc.width != dirDesc.width || ambDesc.height != dirDesc.height || ambDesc.depth != dirDesc.depth ||
+                ambDesc.depth == 0u || giGrid.desc().size < sizeof(p.lumenGiGridZ)) {
+                return makeError(Error::InvalidArgument);
+            }
+            if (!readBuffer(giGrid.buffer(), p.lumenGiGridZ, sizeof(p.lumenGiGridZ))) {
+                return makeError(Error::InvalidArgument);
+            }
+            p.lumenGiAmbient = writer.sampledImageHandle(giAmbient.view());
+            p.lumenGiDirectional = writer.sampledImageHandle(giDirectional.view());
+            p.lumenGiSampler = writer.samplerHandle({});
+            p.hasLumenGi = 1u;
+            p.lumenGiParams[0] = float(ambDesc.depth);
+            p.lumenGiParams[1] = strandNumber(context.properties(), "lumenGiIntensity", 1.0f, 0.0f, 5.0f);
+        }
         if (context.properties().value("useSceneLights", false) && context.world() != nullptr) {
             if (frame.desc().size < sizeof(StrandFrame)) {
                 return makeError(Error::InvalidArgument);

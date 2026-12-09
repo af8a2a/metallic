@@ -5153,5 +5153,436 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomPathTracingLssDlssRrBenchmarkTest);
+
+class GroomLumenTranslucencyVolumeCornellCompareTest final : public RHITest
+{
+public:
+    GroomLumenTranslucencyVolumeCornellCompareTest()
+    {
+        name = "groom_lumen_translucency_volume_cornell_compare";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+            const auto scenePath = root / "Asset/Lumen/CornellBox.metallic_scene.json";
+            const auto cornellGraphPath = root / "Pipelines/Samples/lumen_cornell_box.metallic_graph.json";
+            if (!std::filesystem::exists(scenePath) || !std::filesystem::exists(cornellGraphPath)) {
+                return RHITestResult::skip("Missing CornellBox scene or lumen_cornell_box graph");
+            }
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto curtainsPath = std::filesystem::absolute(
+                context.outputDirectory / "CornellSilverHairCurtains.strands.json");
+
+            // Build two dense silver-white hair curtains inside CornellBox (z = +0.55, clear of tall/short boxes):
+            // Left curtain hugs the RED wall (x in [-0.84, -0.38]); Right curtain hugs the GREEN wall (x in [+0.38, +0.84]).
+            scene::StrandAsset curtains;
+            curtains.materialRoot = root / "Asset";
+            curtains.materials = {"asset://Materials/HairLibrary/SilverWhiteHair.material"};
+            constexpr uint32_t kPerSide = 64u;
+            constexpr uint32_t kPts = 10u;
+            auto addCurtain = [&](float xMin, float xMax, uint32_t baseId) {
+                for (uint32_t s = 0; s < kPerSide; ++s) {
+                    const float u = float(s) / float(kPerSide - 1u);
+                    const float x = xMin + (xMax - xMin) * u;
+                    const float zOff = 0.025f * std::sin(u * 22.0f);
+                    scene::NativeStrand st;
+                    st.id = baseId + s;
+                    st.material = 0u;
+                    st.opacity = 1.0f;
+                    st.normal = {0.0f, 0.0f, 1.0f};
+                    for (uint32_t p = 0; p < kPts; ++p) {
+                        const float t = float(p) / float(kPts - 1u);
+                        const float waveX = 0.012f * std::sin(t * 7.0f + u * 5.0f);
+                        const std::array<float, 3> pos{x + waveX, 1.56f - 0.88f * t, 0.55f + zOff};
+                        st.points.push_back({pos, pos, 0.0065f});
+                    }
+                    curtains.segmentCount += (kPts - 1u);
+                    curtains.strands.push_back(std::move(st));
+                }
+            };
+            addCurtain(-0.84f, -0.38f, 100u);
+            addCurtain(0.38f, 0.84f, 200u);
+            std::string error;
+            require(scene::saveStrandAsset(curtainsPath, curtains, error), error);
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load CornellBox.metallic_scene.json");
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "CornellSilverCurtains";
+            inst.assetPath = curtainsPath;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to mount CornellSilverCurtains GroomInstance");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, true, false)),
+                    "Initialize ray-query preview for CornellBox Lumen-Strand test");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 512u;
+            constexpr uint32_t kHeight = 512u;
+            const nlohmann::json cornellCam = {
+                {"eye", {0.0f, 1.03f, 3.55f}},
+                {"center", {0.0f, 0.98f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 43.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 8.0f},
+            };
+            RenderView sharedView;
+            require(sharedView.setCameraProperties(cornellCam), "Set CornellBox RenderView camera");
+            require(sharedView.setRenderResolution(kWidth, kHeight), "Set CornellBox RenderView resolution");
+            sharedView.setAdaptiveResolution(false);
+            preview.bindRenderView(&sharedView);
+
+            auto buildRealtimeCornellGraph = [&](bool connectLumenVolume, bool enableHdriIbl) {
+                RenderSampleLoadResult loaded;
+                require(loadBuiltInRenderSample("lumen-cornell-box", loaded, error), error);
+                RenderGraph graph = std::move(loaded.graph);
+                if (auto* vb = graph.findNode("VBuffer")) {
+                    vb->properties["camera"] = cornellCam;
+                }
+                // Remove old Temporal.color -> FinalBlit.source edge so Fiber composites over Lumen Temporal.color.
+                for (const auto& edge : graph.edges()) {
+                    if (edge.dstPass == "FinalBlit" && edge.dstField == "source") {
+                        require(graph.removeEdge(edge.id), "Remove Temporal -> FinalBlit edge");
+                        break;
+                    }
+                }
+                // Remove debug visualization nodes to keep benchmark focused.
+                for (const char* dbg : {"LumenSceneDebug", "LumenProbeDebug"}) {
+                    if (auto* n = graph.findNode(dbg)) {
+                        graph.removeNode(n->id);
+                    }
+                }
+
+                auto* strandsNode = graph.addNode(
+                    "StrandVisibilityPass", "Strands",
+                    {{"useSceneGrooms", true},
+                     {"rasterMode", "compute"},
+                     {"capacity", 8},
+                     {"useSceneLights", false},
+                     {"castOpaqueShadows", false},
+                     {"opaqueDepthMode", "auto"},
+                     {"camera", cornellCam}},
+                    665.0f, -120.0f);
+                auto* fiberNode = graph.addNode(
+                    "StrandLightingPass", "Fiber",
+                    {{"overflowPolicy", "nearest"},
+                     {"shadows", true},
+                     {"shadowMode", "deepOpacityMap"},
+                     {"useEnvironmentLighting", enableHdriIbl},
+                     {"envBackground", false},
+                     {"useSceneLights", false},
+                     {"lightIntensity", 0.0f},
+                     {"rimIntensity", 0.0f},
+                     {"multiScatter", 0.70f},
+                     {"shadowDensity", 1.5f},
+                     {"rootAO", 0.0f},
+                     {"lumenGiIntensity", 1.0f},
+                     {"ambientTop", {0.45f, 0.45f, 0.45f}},
+                     {"ambientIntensity", 0.45f},
+                     {"ambientBottom", {0.25f, 0.25f, 0.25f}}},
+                    1040.0f, -120.0f);
+                require(strandsNode && fiberNode, "Add Strands + Fiber nodes to CornellBox Lumen graph");
+                require(graph.addEdge("VBuffer.depth", "Strands.opaqueDepth") != nullptr, "Wire depth -> Strands");
+                require(graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire rasterInfo -> Strands");
+                require(graph.addEdge("Temporal.color", "Fiber.opaqueColor") != nullptr, "Wire Temporal.color -> Fiber");
+                require(graph.addEdge("VBuffer.depth", "Fiber.opaqueDepth") != nullptr, "Wire depth -> Fiber");
+                for (const char* fPort : {"segments", "materials", "frame", "records", "counts", "domDepth", "domOpacity"}) {
+                    require(graph.addEdge(std::string("Strands.") + fPort, std::string("Fiber.") + fPort) != nullptr,
+                            std::string("Wire Strands -> Fiber.") + fPort);
+                }
+                require(graph.addEdge("Fiber.color", "FinalBlit.source") != nullptr, "Wire Fiber -> FinalBlit");
+
+                if (connectLumenVolume) {
+                    auto* volNode = graph.addNode(
+                        "LumenTranslucencyVolumePass", "TranslucencyVolume",
+                        {{"gridPixelSize", 16},
+                         {"endDistanceMeters", 8.0f},
+                         {"spatialFilter", true},
+                         {"jitter", false}},
+                        665.0f, 340.0f);
+                    require(volNode != nullptr, "Add LumenTranslucencyVolumePass");
+                    require(graph.addEdge("VBuffer.depth", "TranslucencyVolume.depth") != nullptr, "Wire depth -> Volume");
+                    require(graph.addEdge("VBuffer.rasterInfo", "TranslucencyVolume.rasterInfo") != nullptr, "Wire rasterInfo -> Volume");
+                    for (const char* gPort : {"pageTable", "pageAtlas", "coarseMip", "domain", "objectGrid", "objectGridScene"}) {
+                        require(graph.addEdge(std::string("GlobalDistanceFieldPages.") + gPort,
+                                              std::string("TranslucencyVolume.") + gPort) != nullptr,
+                                std::string("Wire GDF -> Volume.") + gPort);
+                    }
+                    require(graph.addEdge("SurfaceCache.cards", "TranslucencyVolume.cards") != nullptr, "Wire cards -> Volume");
+                    require(graph.addEdge("SurfaceCache.scene", "TranslucencyVolume.cardScene") != nullptr, "Wire cardScene -> Volume");
+                    require(graph.addEdge("SurfaceCache.depth", "TranslucencyVolume.cardDepth") != nullptr, "Wire cardDepth -> Volume");
+                    require(graph.addEdge("Radiosity.lighting", "TranslucencyVolume.cardLighting") != nullptr, "Wire Radiosity -> Volume");
+                    for (const char* vPort : {"giAmbient", "giDirectional", "giGrid"}) {
+                        require(graph.addEdge(std::string("TranslucencyVolume.") + vPort,
+                                              std::string("Fiber.") + vPort) != nullptr,
+                                std::string("Wire Volume -> Fiber.") + vPort);
+                    }
+                }
+                graph.markDirty();
+                return graph;
+            };
+
+            struct RunResult {
+                std::vector<uint32_t> pixels;
+                double volumeMs = 0.0;
+                double fiberMs = 0.0;
+                double totalMs = 0.0;
+            };
+
+            auto runGraphFrames = [&](RenderGraph& graph, uint32_t frameCount) -> RunResult {
+                std::vector<double> volSamples, fibSamples, totSamples;
+                for (uint32_t f = 0; f < frameCount; ++f) {
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", f == frameCount - 1u)),
+                            "Render failed on frame " + std::to_string(f) + ": " + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && f >= 2u) {
+                        const auto& st = completed.back();
+                        totSamples.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "TranslucencyVolume") { volSamples.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "Fiber") { fibSamples.push_back(n.gpuMilliseconds); }
+                        }
+                    }
+                }
+                return {preview.pixels(), medianOf(volSamples), medianOf(fibSamples), medianOf(totSamples)};
+            };
+
+            // 1. No-Lumen Strand baseline (8 frames so opaque room Lumen converges)
+            RenderGraph noLumenGraph = buildRealtimeCornellGraph(false, false);
+            const RunResult noLumenRes = runGraphFrames(noLumenGraph, 8u);
+
+            // 2. Phase L1 Lumen-Strand (LumenTranslucencyVolume -> StrandLightingPass)
+            RenderGraph lumenGraph = buildRealtimeCornellGraph(true, false);
+            const RunResult lumenRes = runGraphFrames(lumenGraph, 8u);
+
+            // 3. No-double-counting check: keep bright HDRI active while Lumen Volume is wired,
+            // toggling ONLY Fiber.useEnvironmentLighting (false vs true) -> HDRI IBL must NOT double-count!
+            // Also verify the same bright HDRI WITHOUT Lumen would drastically brighten the hair.
+            const auto brightHdrPath = root / "Asset/ABeautifulGame/environment.hdr";
+            {
+                EnvironmentSettings env = document.environment();
+                env.enabled = true;
+                env.path = brightHdrPath;
+                env.intensity = 2.0f;
+                env.visible = false;
+                preview.setEnvironment(env);
+            }
+            RenderGraph noLumenHdriGraph = buildRealtimeCornellGraph(false, true);
+            const RunResult noLumenHdriRes = runGraphFrames(noLumenHdriGraph, 8u);
+            RenderGraph lumenWithEnvOffGraph = buildRealtimeCornellGraph(true, false);
+            const RunResult lumenWithEnvOffRes = runGraphFrames(lumenWithEnvOffGraph, 8u);
+            RenderGraph lumenWithEnvOnGraph = buildRealtimeCornellGraph(true, true);
+            const RunResult lumenWithEnvOnRes = runGraphFrames(lumenWithEnvOnGraph, 8u);
+            preview.setEnvironment(document.environment());
+
+            // 4. Hardware LSS Path Tracing Ground Truth (6 bounces, 128 spp accumulated)
+            RenderGraph ptGraph;
+            auto* asNode = ptGraph.addNode(
+                "SceneAccelerationStructurePass", "SceneAS",
+                {{"groomCurveMode", "auto"}, {"AsyncComputePreferred", false}, {"camera", cornellCam}},
+                -240.0f, 0.0f);
+            auto* ptNode = ptGraph.addNode(
+                "ScenePathTracePass", "PathTrace",
+                {{"bsdf", "openpbr"},
+                 {"samples", 16},
+                 {"maxDepth", 6},
+                 {"accumulate", true},
+                 {"cacheMode", "off"},
+                 {"outputLinear", true},
+                 {"camera", cornellCam}},
+                0.0f, 0.0f);
+            auto* blitNode = ptGraph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+            require(asNode && ptNode && blitNode, "Build CornellBox LSS PT reference graph");
+            require(ptGraph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                    "Wire Cornell SceneAS -> PathTrace");
+            require(ptGraph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                    "Wire Cornell PathTrace -> FinalBlit");
+            ptGraph.markDirty();
+            const RunResult ptRes = runGraphFrames(ptGraph, 8u); // 8 x 16 = 128 spp
+
+            // Project exact curtain centers (-0.61, 1.12, 0.55) and (+0.61, 1.12, 0.55) under shared 43-deg square camera:
+            // d = 3.0m -> halfExtent = 3.0 * tan(21.5 deg) = 1.182m -> x in [-0.78, -0.44] => u in [0.17, 0.31] => px in [90, 158];
+            // right x in [+0.44, +0.78] => u in [0.69, 0.83] => px in [354, 422]; y in [0.76, 1.48] => py in [148, 300].
+            // Use inner curtain core boxes so 100% of sampled pixels sit on hair strands (zero wall overlap).
+            constexpr uint32_t kLeftX0 = 100u, kLeftX1 = 152u;
+            constexpr uint32_t kRightX0 = 360u, kRightX1 = 412u;
+            constexpr uint32_t kCurtainY0 = 165u, kCurtainY1 = 290u;
+            auto roiRgb = [&](const std::vector<uint32_t>& px, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* b = reinterpret_cast<const uint8_t*>(px.data());
+                std::array<double, 3> sum{0.0, 0.0, 0.0};
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum[0] += b[i + 0] / 255.0;
+                        sum[1] += b[i + 1] / 255.0;
+                        sum[2] += b[i + 2] / 255.0;
+                        ++cnt;
+                    }
+                }
+                const double inv = cnt > 0u ? (1.0 / double(cnt)) : 0.0;
+                return std::array<double, 3>{sum[0] * inv, sum[1] * inv, sum[2] * inv};
+            };
+            auto roiMae = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                              uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                double sum = 0.0;
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum += (std::abs(int(pa[i + 0]) - int(pb[i + 0])) +
+                                std::abs(int(pa[i + 1]) - int(pb[i + 1])) +
+                                std::abs(int(pa[i + 2]) - int(pb[i + 2]))) / (3.0 * 255.0);
+                        ++cnt;
+                    }
+                }
+                return cnt > 0u ? (sum / double(cnt)) : 0.0;
+            };
+
+            const auto noLumenL = roiRgb(noLumenRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto noLumenR = roiRgb(noLumenRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const auto lumenL = roiRgb(lumenRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto lumenR = roiRgb(lumenRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const auto ptL = roiRgb(ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const auto ptR = roiRgb(ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+
+            const double noLumenLeftRG = noLumenL[0] / std::max(noLumenL[1], 1e-4);
+            const double noLumenRightRG = noLumenR[0] / std::max(noLumenR[1], 1e-4);
+            const double lumenLeftRG = lumenL[0] / std::max(lumenL[1], 1e-4);
+            const double lumenRightGR = lumenR[1] / std::max(lumenR[0], 1e-4);
+            const double ptLeftRG = ptL[0] / std::max(ptL[1], 1e-4);
+            const double ptRightGR = ptR[1] / std::max(ptR[0], 1e-4);
+
+            const double hdriDoubleCountDeltaL = roiMae(
+                lumenWithEnvOffRes.pixels, lumenWithEnvOnRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1);
+            const double hdriDoubleCountDeltaR = roiMae(
+                lumenWithEnvOffRes.pixels, lumenWithEnvOnRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1);
+            const double noLumenHdriDelta = 0.5 * (
+                roiMae(noLumenRes.pixels, noLumenHdriRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(noLumenRes.pixels, noLumenHdriRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+
+            const double noLumenVsPtCurtainMae = 0.5 * (
+                roiMae(noLumenRes.pixels, ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(noLumenRes.pixels, ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+            const double lumenVsPtCurtainMae = 0.5 * (
+                roiMae(lumenRes.pixels, ptRes.pixels, kLeftX0, kCurtainY0, kLeftX1, kCurtainY1) +
+                roiMae(lumenRes.pixels, ptRes.pixels, kRightX0, kCurtainY0, kRightX1, kCurtainY1));
+
+            // Save 3-panel side-by-side comparison PNG (Left: No-Lumen | Center: Lumen-Strand | Right: LSS PathTrace 64 spp)
+            std::vector<uint8_t> strip(size_t(kWidth * 3u) * kHeight * 4u, 255u);
+            const uint8_t* srcs[3]{
+                reinterpret_cast<const uint8_t*>(noLumenRes.pixels.data()),
+                reinterpret_cast<const uint8_t*>(lumenRes.pixels.data()),
+                reinterpret_cast<const uint8_t*>(ptRes.pixels.data()),
+            };
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t panel = 0; panel < 3u; ++panel) {
+                    std::memcpy(&strip[(size_t(y) * (kWidth * 3u) + panel * kWidth) * 4u],
+                                &srcs[panel][size_t(y) * kWidth * 4u],
+                                size_t(kWidth) * 4u);
+                }
+                for (uint32_t div = 1u; div <= 2u; ++div) {
+                    const size_t idx = (size_t(y) * (kWidth * 3u) + div * kWidth) * 4u;
+                    strip[idx + 0] = 230u; strip[idx + 1] = 230u; strip[idx + 2] = 230u; strip[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomLumenCornell_3WayCompare.png",
+                                 strip.data(), kWidth * 3u, kHeight, log),
+                    log);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"noLumen",
+                 {{"leftCurtainRgb", noLumenL},
+                  {"rightCurtainRgb", noLumenR},
+                  {"leftRtoG", noLumenLeftRG},
+                  {"rightRtoG", noLumenRightRG},
+                  {"fiberMs", noLumenRes.fiberMs},
+                  {"totalMs", noLumenRes.totalMs},
+                  {"curtainMaeVsPt", noLumenVsPtCurtainMae}}},
+                {"lumenStrand",
+                 {{"leftCurtainRgb", lumenL},
+                  {"rightCurtainRgb", lumenR},
+                  {"leftRtoG", lumenLeftRG},
+                  {"rightGtoR", lumenRightGR},
+                  {"volumeMs", lumenRes.volumeMs},
+                  {"fiberMs", lumenRes.fiberMs},
+                  {"totalMs", lumenRes.totalMs},
+                  {"curtainMaeVsPt", lumenVsPtCurtainMae},
+                  {"hdriDoubleCountDeltaL", hdriDoubleCountDeltaL},
+                  {"hdriDoubleCountDeltaR", hdriDoubleCountDeltaR},
+                  {"noLumenHdriBaselineDelta", noLumenHdriDelta}}},
+                {"lssPathTrace64spp",
+                 {{"leftCurtainRgb", ptL},
+                  {"rightCurtainRgb", ptR},
+                  {"leftRtoG", ptLeftRG},
+                  {"rightGtoR", ptRightGR}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomLumenCornellCompare.json") << report.dump(2);
+
+            const double lumenRightRG = lumenR[0] / std::max(lumenR[1], 1e-4);
+            const double chromaSplitNoLumen = noLumenLeftRG - noLumenRightRG;
+            const double chromaSplitLumen = lumenLeftRG - lumenRightRG;
+            require(std::abs(chromaSplitNoLumen) < 0.05,
+                    "Expected No-Lumen baseline curtains to lack wall color bleeding (split=" +
+                        std::to_string(chromaSplitNoLumen) + ")");
+            require(lumenLeftRG > noLumenLeftRG + 0.07 && lumenRightGR > 1.01 && chromaSplitLumen > 0.15,
+                    "Expected Lumen-Strand red-left / green-right GI color bleeding (leftRG=" +
+                        std::to_string(lumenLeftRG) + ", rightGR=" + std::to_string(lumenRightGR) +
+                        ", split=" + std::to_string(chromaSplitLumen) + ")");
+            require(ptLeftRG > 1.15 && ptRightGR > 1.15,
+                    "Expected LSS PT reference to show red-left / green-right color bleeding");
+            require(noLumenHdriDelta > 0.15,
+                    "Expected bright HDRI probe to strongly light No-Lumen strands (delta=" +
+                        std::to_string(noLumenHdriDelta) + ")");
+            require(hdriDoubleCountDeltaL < 0.005 && hdriDoubleCountDeltaR < 0.005,
+                    "HDRI IBL leaked / double-counted on top of LumenTranslucencyVolume (deltaL=" +
+                        std::to_string(hdriDoubleCountDeltaL) + ", deltaR=" + std::to_string(hdriDoubleCountDeltaR) + ")");
+            require(lumenVsPtCurtainMae < noLumenVsPtCurtainMae,
+                    "Expected Lumen-Strand to move closer to LSS PT ground truth than No-Lumen (" +
+                        std::to_string(lumenVsPtCurtainMae) + " vs " + std::to_string(noLumenVsPtCurtainMae) + ")");
+
+            return RHITestResult::pass(
+                "CornellBox Phase L1 Lumen-Strand: Left R/G=" + std::to_string(lumenLeftRG) +
+                " (PT=" + std::to_string(ptLeftRG) + "), Right G/R=" + std::to_string(lumenRightGR) +
+                " (PT=" + std::to_string(ptRightGR) + "), Curtain MAE vs PT: NoLumen=" +
+                std::to_string(noLumenVsPtCurtainMae) + " -> Lumen=" + std::to_string(lumenVsPtCurtainMae) +
+                ", Volume=" + std::to_string(lumenRes.volumeMs) + " ms");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomLumenTranslucencyVolumeCornellCompareTest);
 } // namespace
 } // namespace metallic::tests

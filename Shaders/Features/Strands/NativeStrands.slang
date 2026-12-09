@@ -225,6 +225,115 @@ float3 evaluateStrandEnvironmentIBL(
     return iblR + iblTRT + iblTT + iblMultiScatter;
 }
 
+float4 strandLumenSh1Basis(float3 dirMetallic)
+{
+    // LumenTranslucencyVolume stores SH1 on UE axes: Metallic (-Z, X, Y) -> UE (X, Y, Z).
+    float3 dUE = float3(-dirMetallic.z, dirMetallic.x, dirMetallic.y);
+    return float4(0.282095, -0.488603 * dUE.y, 0.488603 * dUE.z, -0.488603 * dUE.x);
+}
+
+float3 evaluateStrandLumenSh1Radiance(float4 shR, float4 shG, float4 shB, float3 dirMetallic)
+{
+    // LumenTranslucencyVolume integrates with normalizeFactor = pi / N (= 0.25 * 4*pi / N),
+    // so multiplying by 4.0 recovers physical radiance L(dir) (1.0 for unit uniform radiance).
+    float4 basis = strandLumenSh1Basis(dirMetallic);
+    return max(float3(dot(shR, basis), dot(shG, basis), dot(shB, basis)) * 4.0, float3(0.0));
+}
+
+float3 evaluateStrandLumenSh1Irradiance(float4 shR, float4 shG, float4 shB, float3 normalMetallic)
+{
+    // Cosine-convolved L1 diffuse transfer (l0 = pi, l1 = 2*pi/3); 4.0 restores pi for unit radiance.
+    float4 transfer = strandLumenSh1Basis(normalMetallic) *
+        float4(kStrandPi, 2.0 * kStrandPi / 3.0, 2.0 * kStrandPi / 3.0, 2.0 * kStrandPi / 3.0);
+    return max(float3(dot(shR, transfer), dot(shG, transfer), dot(shB, transfer)) * 4.0, float3(0.0));
+}
+
+// Phase L1: LumenTranslucencyVolume 3D Froxel SH1 indirect lighting for real-time strands.
+// Replaces global unoccluded HDRI IBL when bound (Lumen Volume already includes sky miss radiance),
+// while preserving micro-scale DOM + Zinke Dual-Scattering self-occlusion and Chiang lobe weights.
+float3 evaluateStrandLumenVolumeGI(
+    StrandParameters p,
+    float2 screenUV,
+    float viewDepthM,
+    float3 tangentWS,
+    float3 normalWS,
+    float3 wo,
+    Metallic.RTXCR.HairMaterialData hairData,
+    float3 sigmaA,
+    float3 logScatterAlbedo,
+    float tauScaled,
+    float sqrtTau,
+    float multiScatterStrength,
+    float rootOcclusion)
+{
+    float giIntensity = p.lumenGiParams.y;
+    if (p.hasLumenGi == 0u || giIntensity <= 0.0) { return float3(0.0); }
+
+    float viewDepthCm = max(viewDepthM * 100.0, 0.0);
+    float slice = log2(max(viewDepthCm * p.lumenGiGridZ.x + p.lumenGiGridZ.y, 1.0)) * p.lumenGiGridZ.z;
+    float maxSlice = max(p.lumenGiGridZ.w - 0.5, 0.0);
+    float z = clamp(slice, 0.0, maxSlice) / max(p.lumenGiParams.x, 1.0);
+    float3 volumeUV = float3(saturate(screenUV), z);
+
+    SamplerState giSampler = resolveUniform(p.lumenGiSampler);
+    float3 ambient = max(resolveUniform(p.lumenGiAmbient).SampleLevel(giSampler, volumeUV, 0.0).rgb, float3(0.0));
+    float3 directional = resolveUniform(p.lumenGiDirectional).SampleLevel(giSampler, volumeUV, 0.0).rgb;
+
+    // Reconstruct per-channel SH1 while bounding chroma scale <= 1.0 so saturated walls (e.g. Cornell red/green)
+    // match exact directional amplitude without overshoot.
+    float avgAmbient = dot(ambient, float3(1.0 / 3.0)) + 1e-5;
+    float3 chroma = min(ambient / avgAmbient, float3(1.0));
+    float4 shR = float4(ambient.r, directional * chroma.r);
+    float4 shG = float4(ambient.g, directional * chroma.g);
+    float4 shB = float4(ambient.b, directional * chroma.b);
+
+    float3 nFake = safeNormalize(wo - tangentWS * dot(wo, tangentWS), normalWS);
+    float3 nEnv = safeNormalize(lerp(nFake, normalWS, 0.35), nFake);
+    float alphaRad = hairData.cuticleAngleInDegrees * (kStrandPi / 180.0);
+    float3 nR = safeNormalize(nFake - tangentWS * sin(2.0 * alphaRad), nFake);
+    float3 nTRT = safeNormalize(nFake + tangentWS * sin(3.0 * alphaRad), nFake);
+    float3 dirR = reflect(-wo, nR);
+    float3 dirTRT = reflect(-wo, nTRT);
+    float3 dirTT = safeNormalize(-wo + tangentWS * sin(alphaRad), -wo);
+
+    float f0 = (hairData.ior - 1.0) / max(hairData.ior + 1.0, 1e-4);
+    f0 = f0 * f0;
+    float fCyl = lerp(f0, 0.16, 0.35);
+    float3 attTT = exp(-sigmaA * 2.0);
+    float3 attTRT = attTT * attTT;
+    float betaN = clamp(hairData.azimuthalRoughness, 0.06, 0.95);
+    float chiangBetaPoly = 5.969 + betaN * (-0.215 + betaN * (2.532 + betaN * (-10.73 + betaN * (5.574 + 0.245 * betaN))));
+    float3 multiScatterAlbedo = exp(-chiangBetaPoly * sqrt(max(sigmaA, float3(0.0))));
+
+    float envVisDirect = rootOcclusion * lerp(1.0, exp(-tauScaled * 0.72), 0.78);
+    float3 envVisScatter = rootOcclusion * lerp(float3(1.0), exp(logScatterAlbedo * (0.75 * sqrtTau)), 0.75);
+    float sinThetaO = dot(wo, tangentWS);
+    float cosThetaO = sqrt(max(1.0 - sinThetaO * sinThetaO, 0.0));
+    float rimBacklitBoost = 1.0 + 0.45 * pow(1.0 - cosThetaO, 2.0) * exp(-tauScaled * 0.65);
+
+    float specScale = p.envParams.z;
+    float transScale = p.envParams.w;
+    float scatterScale = p.envScatterParams.x;
+
+    float3 envR = evaluateStrandLumenSh1Radiance(shR, shG, shB, dirR) * giIntensity;
+    float3 iblR = envR * (fCyl * 0.55 * envVisDirect * specScale);
+
+    float3 envTRT = evaluateStrandLumenSh1Radiance(shR, shG, shB, dirTRT) * giIntensity;
+    float oneMinusFCyl = 1.0 - fCyl;
+    float trtWeight = oneMinusFCyl * oneMinusFCyl * fCyl * 1.45;
+    float3 iblTRT = envTRT * (trtWeight * attTRT * envVisScatter * specScale);
+
+    float3 envTT = evaluateStrandLumenSh1Radiance(shR, shG, shB, dirTT) * giIntensity;
+    float ttWeight = oneMinusFCyl * oneMinusFCyl * 0.18 * rimBacklitBoost;
+    float3 iblTT = envTT * (ttWeight * attTT * envVisScatter * transScale);
+
+    float3 shIrradiance = evaluateStrandLumenSh1Irradiance(shR, shG, shB, nEnv) * giIntensity;
+    float3 iblMultiScatter = (shIrradiance * (1.0 / kStrandPi)) * multiScatterAlbedo *
+        envVisScatter * ((0.68 + 0.58 * multiScatterStrength) * scatterScale);
+
+    return iblR + iblTRT + iblTT + iblMultiScatter;
+}
+
 uint floatToOrderedUint(float v)
 {
     uint bits = asuint(v);
@@ -2548,7 +2657,14 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
         }
 
-        if (p.hasEnvIBL != 0u) {
+        if (p.hasLumenGi != 0u && p.lumenGiParams.y > 0.0) {
+            float2 lumenScreenUV = (float2(tid.xy) + 0.5) / max(float2(f.width, f.height), float2(1.0));
+            float lumenViewDepthM = max(dot(context.positionWS - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz), 0.0);
+            radiance += evaluateStrandLumenVolumeGI(
+                p, lumenScreenUV, lumenViewDepthM,
+                context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
+                tauScaled, sqrtTau, multiScatterStrength, iblOcclusion);
+        } else if (p.hasEnvIBL != 0u) {
             radiance += evaluateStrandEnvironmentIBL(
                 p, context.tangentWS, context.normalWS, wo, hairData, sigmaA, dualPre.logForwardAlbedo,
                 tauScaled, sqrtTau, multiScatterStrength, iblOcclusion, envRotSC);
