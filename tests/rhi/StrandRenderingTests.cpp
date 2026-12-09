@@ -4065,5 +4065,538 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomRayTracing15kBenchmarkTest);
+
+class GroomXpbdDynamicLssPathTraceTest final : public RHITest
+{
+public:
+    GroomXpbdDynamicLssPathTraceTest()
+    {
+        name = "groom_xpbd_dynamic_lss_path_trace";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+
+            const auto scenePath = std::filesystem::path(PROJECT_SOURCE_DIR) /
+                "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json";
+            if (!std::filesystem::exists(scenePath)) {
+                return RHITestResult::skip("Missing GroomLookDev.metallic_scene.json for dynamic LSS PT test");
+            }
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto curtainPath = std::filesystem::absolute(
+                context.outputDirectory / "GroomXpbdDynamicRtCurtain.strands.json");
+
+            // Build a 24-strand golden curtain with 4 FPS guides hanging in front of the bust
+            // (z = +0.62) so XPBD wind visibly swings both strands and ray-traced Hair->Skin shadows.
+            scene::StrandAsset curtain;
+            curtain.materialRoot = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+            curtain.materials = {"asset://Materials/HairLibrary/GoldenBlondeHair.material"};
+            constexpr uint32_t kStrands = 24u;
+            constexpr uint32_t kPtsPerStrand = 7u;
+            for (uint32_t s = 0; s < kStrands; ++s) {
+                const float x = -0.24f + 0.48f * float(s) / float(kStrands - 1u);
+                scene::NativeStrand st;
+                st.id = 200u + s;
+                st.material = 0u;
+                st.opacity = 1.0f;
+                st.normal = {0.0f, 0.0f, 1.0f};
+                for (uint32_t p = 0; p < kPtsPerStrand; ++p) {
+                    const float t = float(p) / float(kPtsPerStrand - 1u);
+                    const std::array<float, 3> pos{x, 0.42f - 0.72f * t, 0.62f};
+                    st.points.push_back({pos, pos, 0.011f});
+                }
+                curtain.segmentCount += (kPtsPerStrand - 1u);
+                curtain.strands.push_back(std::move(st));
+            }
+            std::string error;
+            scene::GroomGuideBuildOptions gOpts;
+            gOpts.guideRatio = 0.17f; // 4 guides
+            require(scene::buildGroomGuides(curtain, gOpts, error), error);
+            require(curtain.guides.size() == 4u && curtain.hasGuides(), "Expected 4 FPS guides on dynamic RT curtain");
+            require(scene::saveStrandAsset(curtainPath, curtain, error), error);
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load GroomLookDev scene");
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "DynamicRtCurtain";
+            inst.assetPath = curtainPath;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to mount DynamicRtCurtain GroomInstance");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, true, false)),
+                    "Initialize ray-query preview for dynamic Groom LSS PT test");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+            preview.setRawReadbackEnabled(true);
+
+            const bool hasLss = preview.device() != nullptr &&
+                preview.device()->capabilities().rayTracingLinearSweptSpheres;
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+
+            const nlohmann::json portraitCam = {
+                {"eye", {0.0f, 0.06f, 2.15f}},
+                {"center", {0.0f, 0.02f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 38.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 100.0f},
+            };
+
+            auto readLinearFrame = [&](const char* label) {
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u,
+                        std::string("Unexpected PathTrace.color readback size for ") + label);
+                std::vector<float> out(size_t(kWidth) * kHeight * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (float v : out) {
+                    require(std::isfinite(v), std::string("Non-finite PT pixel in ") + label);
+                }
+                return out;
+            };
+
+            // Baseline without groom so we can measure exact horizontal displacement of hair + ray-traced shadow.
+            std::vector<float> offImg;
+            {
+                RenderGraph offGraph;
+                auto* asNode = offGraph.addNode(
+                    "SceneAccelerationStructurePass", "SceneAS",
+                    {{"groomCurveMode", "off"}, {"AsyncComputePreferred", false}, {"camera", portraitCam}},
+                    -240.0f, 0.0f);
+                auto* ptNode = offGraph.addNode(
+                    "ScenePathTracePass", "PathTrace",
+                    {{"bsdf", "openpbr"}, {"samples", 16}, {"maxDepth", 4},
+                     {"accumulate", false}, {"cacheMode", "off"}, {"outputLinear", false},
+                     {"camera", portraitCam}},
+                    0.0f, 0.0f);
+                auto* blitNode = offGraph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+                require(asNode && ptNode && blitNode, "Failed to build off baseline graph");
+                require(offGraph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                        "Wire off SceneAS -> PathTrace");
+                require(offGraph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                        "Wire off PathTrace -> FinalBlit");
+                offGraph.markDirty();
+                require(bool(preview.render(offGraph, kWidth, kHeight, "PathTrace.color")), preview.lastLog());
+                offImg = readLinearFrame("off");
+            }
+
+            auto makeDynamicGraph = [&](bool blasRefit) {
+                RenderGraph graph;
+                auto* simNode = graph.addNode(
+                    "GroomSimulateGuidesPass", "SimGuides",
+                    {{"substeps", 4},
+                     {"constraintIters", 2},
+                     {"deltaTime", 1.0f / 60.0f},
+                     {"gravity", {0.0f, -9.81f, 0.0f}},
+                     {"wind", {18.0f, 0.0f, 0.0f}},
+                     {"windTurbulence", 0.0f},
+                     {"damping", 1.5f},
+                     {"stretchCompliance", 0.0f},
+                     {"bendCompliance", 0.002f},
+                     {"rootStiffness", 4.0f},
+                     {"autoHeadColliders", false},
+                     {"maxSpeed", 8.0f}},
+                    -720.0f, 0.0f);
+                auto* interpNode = graph.addNode(
+                    "GroomInterpolateStrandsPass", "InterpStrands",
+                    {{"maxSegments", 4096}, {"clumpScale", 0.0f}, {"autoHeadColliders", false}},
+                    -480.0f, 0.0f);
+                auto* asNode = graph.addNode(
+                    "SceneAccelerationStructurePass", "SceneAS",
+                    {{"groomCurveMode", "auto"},
+                     {"groomBlasRefit", blasRefit},
+                     {"AsyncComputePreferred", false},
+                     {"camera", portraitCam}},
+                    -240.0f, 0.0f);
+                auto* ptNode = graph.addNode(
+                    "ScenePathTracePass", "PathTrace",
+                    {{"bsdf", "openpbr"},
+                     {"samples", 16},
+                     {"maxDepth", 4},
+                     {"accumulate", false},
+                     {"cacheMode", "off"},
+                     {"outputLinear", false},
+                     {"diagnosticSampleFrame", 42},
+                     {"camera", portraitCam}},
+                    0.0f, 0.0f);
+                auto* blitNode = graph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+                require(simNode && interpNode && asNode && ptNode && blitNode,
+                        "Failed to build dynamic XPBD->LSS->PT graph");
+                require(graph.addEdge("SimGuides.guideState", "InterpStrands.guideState") != nullptr,
+                        "Wire SimGuides -> InterpStrands");
+                require(graph.addEdge("InterpStrands.segments", "SceneAS.simulatedSegments") != nullptr,
+                        "Wire InterpStrands -> SceneAS.simulatedSegments");
+                require(graph.addEdge("InterpStrands.segments", "PathTrace.simulatedSegments") != nullptr,
+                        "Wire InterpStrands -> PathTrace.simulatedSegments");
+                require(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                        "Wire SceneAS -> PathTrace.accelerationStructure");
+                require(graph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                        "Wire PathTrace -> FinalBlit");
+                graph.markDirty();
+                return graph;
+            };
+
+            struct DynamicRun {
+                std::vector<float> frame0;
+                std::vector<float> frame12;
+                bool sawBuild = false;
+                bool sawUpdate = false;
+            };
+
+            auto runDynamicSequence = [&](bool blasRefit) -> DynamicRun {
+                RenderGraph graph = makeDynamicGraph(blasRefit);
+                DynamicRun out;
+                constexpr uint32_t kLastFrame = 12u;
+                for (uint32_t f = 0; f <= kLastFrame; ++f) {
+                    const bool readback = (f == 0u || f == kLastFrame);
+                    require(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color", readback)),
+                            std::string("Dynamic render failed (refit=") + (blasRefit ? "true" : "false") +
+                                ", frame=" + std::to_string(f) + "): " + preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); })) {
+                        for (const auto& st : completed) {
+                            for (const auto& n : st.nodes) {
+                                if (n.name != "SceneAS") { continue; }
+                                for (const auto& s : n.sections) {
+                                    if (s.name == "GroomLssBlasBuild" || s.name == "GroomAabbBlasBuild") {
+                                        out.sawBuild = true;
+                                    } else if (s.name == "GroomLssBlasUpdate" || s.name == "GroomAabbBlasUpdate") {
+                                        out.sawUpdate = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (f == 0u) {
+                        out.frame0 = readLinearFrame(blasRefit ? "refit_f0" : "rebuild_f0");
+                    } else if (f == kLastFrame) {
+                        out.frame12 = readLinearFrame(blasRefit ? "refit_f12" : "rebuild_f12");
+                    }
+                }
+                return out;
+            };
+
+            const DynamicRun refitRun = runDynamicSequence(true);
+            const DynamicRun rebuildRun = runDynamicSequence(false);
+
+            require(refitRun.sawBuild && refitRun.sawUpdate,
+                    "Expected refit run to execute initial BLAS Build and subsequent in-place BLAS Update");
+            require(rebuildRun.sawBuild && !rebuildRun.sawUpdate,
+                    "Expected rebuild run to execute BLAS Build without in-place Update");
+
+            auto diffStats = [&](const std::vector<float>& a, const std::vector<float>& b,
+                                 uint32_t& outChangedPx, double& outCentroidX) {
+                double sumAbs = 0.0;
+                double weightSum = 0.0;
+                double weightedX = 0.0;
+                outChangedPx = 0u;
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const size_t i = size_t(y) * kWidth + x;
+                        const float da = std::abs(a[i * 4 + 0] - b[i * 4 + 0]) +
+                                         std::abs(a[i * 4 + 1] - b[i * 4 + 1]) +
+                                         std::abs(a[i * 4 + 2] - b[i * 4 + 2]);
+                        sumAbs += double(da) / 3.0;
+                        if (da > 0.08f) {
+                            ++outChangedPx;
+                            weightSum += double(da);
+                            weightedX += double(da) * double(x);
+                        }
+                    }
+                }
+                outCentroidX = weightSum > 0.0 ? (weightedX / weightSum) : 0.0;
+                return sumAbs / double(size_t(kWidth) * kHeight);
+            };
+
+            uint32_t restChanged = 0u, windChanged = 0u, motionChanged = 0u, parityChanged = 0u;
+            double restCentroidX = 0.0, windCentroidX = 0.0, motionCentroidX = 0.0, parityCentroidX = 0.0;
+            const double restVsOffMae = diffStats(offImg, refitRun.frame0, restChanged, restCentroidX);
+            const double windVsOffMae = diffStats(offImg, refitRun.frame12, windChanged, windCentroidX);
+            const double motionMae = diffStats(refitRun.frame0, refitRun.frame12, motionChanged, motionCentroidX);
+            const double refitVsRebuildMae = diffStats(refitRun.frame12, rebuildRun.frame12, parityChanged, parityCentroidX);
+
+            require(restChanged > 250u && restVsOffMae > 0.005,
+                    "Dynamic Frame 0 rest curtain missing in PT (changedPx=" + std::to_string(restChanged) + ")");
+            require(windChanged > 250u && windVsOffMae > 0.005,
+                    "Dynamic Frame 12 wind curtain missing in PT (changedPx=" + std::to_string(windChanged) + ")");
+            require(motionChanged > 300u && motionMae > 0.008,
+                    "Expected visible XPBD wind motion in LSS PathTrace (motionChangedPx=" +
+                        std::to_string(motionChanged) + ", motionMae=" + std::to_string(motionMae) + ")");
+            require(windCentroidX > restCentroidX + 4.0,
+                    "Expected +X wind to shift hair+shadow centroid rightward (restX=" +
+                        std::to_string(restCentroidX) + ", windX=" + std::to_string(windCentroidX) + ")");
+            require(refitVsRebuildMae < 0.025,
+                    "Multi-bounce PT diverged between LSS BLAS Update (refit) and fresh Build (MAE=" +
+                        std::to_string(refitVsRebuildMae) + ")");
+
+            return RHITestResult::pass(
+                std::string(hasLss ? "LSS" : "AABB") + " dynamic XPBD->PT: motionChangedPx=" +
+                std::to_string(motionChanged) + " centroidX=" + std::to_string(restCentroidX) + "->" +
+                std::to_string(windCentroidX) + " refit_vs_rebuild_MAE=" + std::to_string(refitVsRebuildMae));
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomXpbdDynamicLssPathTraceTest);
+
+class GroomXpbdDynamicLss15kBenchmarkTest final : public RHITest
+{
+public:
+    GroomXpbdDynamicLss15kBenchmarkTest()
+    {
+        name = "groom_xpbd_dynamic_lss_15k_benchmark";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            const auto scenePath = std::filesystem::path(PROJECT_SOURCE_DIR) /
+                "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json";
+            if (!std::filesystem::exists(scenePath)) {
+                return RHITestResult::skip("Missing GroomLookDev.metallic_scene.json");
+            }
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load GroomLookDev scene");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, true, false)),
+                    "Initialize ray-query preview for 15K dynamic LSS benchmark");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            const bool hasLss = preview.device() != nullptr &&
+                preview.device()->capabilities().rayTracingLinearSweptSpheres;
+            const char* curveMode = hasLss ? "lss" : "aabb";
+            constexpr uint32_t kWidth = 1280u;
+            constexpr uint32_t kHeight = 720u;
+
+            struct DynamicBench {
+                double simGuidesMs = 0.0;
+                double interpStrandsMs = 0.0;
+                double blasInputMs = 0.0;
+                double blasOpMs = 0.0;
+                double tlasBuildMs = 0.0;
+                double sceneAsMs = 0.0;
+                double pathTraceMs = 0.0;
+                double totalMs = 0.0;
+                std::vector<uint32_t> pixels;
+                nlohmann::json sections = nlohmann::json::object();
+            };
+
+            auto runDynamicMode = [&](bool blasRefit) -> DynamicBench {
+                RenderGraph graph;
+                const nlohmann::json portraitCam = {
+                    {"eye", {0.0f, 0.06f, 2.15f}},
+                    {"center", {0.0f, 0.02f, 0.0f}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 38.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 100.0f},
+                };
+                auto* simNode = graph.addNode(
+                    "GroomSimulateGuidesPass", "SimGuides",
+                    {{"substeps", 4},
+                     {"constraintIters", 2},
+                     {"deltaTime", 1.0f / 60.0f},
+                     {"gravity", {0.0f, -9.81f, 0.0f}},
+                     {"wind", {3.2f, 0.0f, 0.65f}},
+                     {"windTurbulence", 0.45f},
+                     {"damping", 3.5f},
+                     {"stretchCompliance", 0.0f},
+                     {"bendCompliance", 0.0008f},
+                     {"rootStiffness", 16.0f},
+                     {"autoHeadColliders", true},
+                     {"collisionMargin", 0.008f},
+                     {"friction", 0.45f},
+                     {"maxSpeed", 6.0f}},
+                    -720.0f, 0.0f);
+                auto* interpNode = graph.addNode(
+                    "GroomInterpolateStrandsPass", "InterpStrands",
+                    {{"maxSegments", 262144},
+                     {"clumpScale", 0.0f},
+                     {"autoHeadColliders", true},
+                     {"collisionMargin", 0.006f}},
+                    -480.0f, 0.0f);
+                auto* asNode = graph.addNode(
+                    "SceneAccelerationStructurePass", "SceneAS",
+                    {{"groomCurveMode", curveMode},
+                     {"groomBlasRefit", blasRefit},
+                     {"AsyncComputePreferred", false},
+                     {"camera", portraitCam}},
+                    -240.0f, 0.0f);
+                auto* ptNode = graph.addNode(
+                    "ScenePathTracePass", "PathTrace",
+                    {{"bsdf", "openpbr"},
+                     {"samples", 1},
+                     {"maxDepth", 4},
+                     {"accumulate", false},
+                     {"cacheMode", "off"},
+                     {"outputLinear", false},
+                     {"diagnosticSampleFrame", 42},
+                     {"camera", portraitCam}},
+                    0.0f, 0.0f);
+                auto* blitNode = graph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+                require(simNode && interpNode && asNode && ptNode && blitNode,
+                        "Failed to construct 15K dynamic LSS benchmark graph");
+                require(graph.addEdge("SimGuides.guideState", "InterpStrands.guideState") != nullptr,
+                        "Wire SimGuides -> InterpStrands");
+                require(graph.addEdge("InterpStrands.segments", "SceneAS.simulatedSegments") != nullptr,
+                        "Wire InterpStrands -> SceneAS.simulatedSegments");
+                require(graph.addEdge("InterpStrands.segments", "PathTrace.simulatedSegments") != nullptr,
+                        "Wire InterpStrands -> PathTrace.simulatedSegments");
+                require(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                        "Wire SceneAS -> PathTrace.accelerationStructure");
+                require(graph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                        "Wire PathTrace -> FinalBlit");
+                graph.markDirty();
+
+                constexpr uint32_t kWarmup = 4u;
+                constexpr uint32_t kSamples = 16u;
+                std::vector<double> simTimes, interpTimes, sceneAsTimes, ptTimes, totals;
+                std::map<std::string, std::vector<double>> secSamples;
+                for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+                    const bool readback = (i == kWarmup + kSamples - 1u);
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", readback)),
+                            preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && i >= kWarmup) {
+                        const auto& st = completed.back();
+                        totals.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "SimGuides") { simTimes.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "InterpStrands") { interpTimes.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "SceneAS") { sceneAsTimes.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "PathTrace") { ptTimes.push_back(n.gpuMilliseconds); }
+                            for (const auto& s : n.sections) {
+                                secSamples[s.name].push_back(s.gpuMilliseconds);
+                            }
+                        }
+                    }
+                }
+
+                DynamicBench out{};
+                out.simGuidesMs = medianOf(simTimes);
+                out.interpStrandsMs = medianOf(interpTimes);
+                out.sceneAsMs = medianOf(sceneAsTimes);
+                out.pathTraceMs = medianOf(ptTimes);
+                out.totalMs = medianOf(totals);
+                for (const auto& [k, v] : secSamples) {
+                    const double med = medianOf(v);
+                    out.sections[k] = med;
+                    if (k == "GroomLssBlasInput" || k == "GroomAabbBlasInput") {
+                        out.blasInputMs = med;
+                    } else if (k == "GroomLssBlasUpdate" || k == "GroomAabbBlasUpdate" ||
+                               k == "GroomLssBlasBuild" || k == "GroomAabbBlasBuild") {
+                        out.blasOpMs = med;
+                    } else if (k == "GroomMergedTlasBuild") {
+                        out.tlasBuildMs = med;
+                    }
+                }
+                out.pixels = preview.pixels();
+                return out;
+            };
+
+            const DynamicBench rebuildBench = runDynamicMode(false);
+            const DynamicBench refitBench = runDynamicMode(true);
+
+            std::filesystem::create_directories(context.outputDirectory);
+            require(saveRgba8Png(context.outputDirectory / "GroomDynamicLss_15k_Rebuild.png",
+                                 reinterpret_cast<const uint8_t*>(rebuildBench.pixels.data()), kWidth, kHeight, log),
+                    log);
+            require(saveRgba8Png(context.outputDirectory / "GroomDynamicLss_15k_Refit.png",
+                                 reinterpret_cast<const uint8_t*>(refitBench.pixels.data()), kWidth, kHeight, log),
+                    log);
+
+            double mae = 0.0;
+            const auto* pb = reinterpret_cast<const uint8_t*>(rebuildBench.pixels.data());
+            const auto* pr = reinterpret_cast<const uint8_t*>(refitBench.pixels.data());
+            const size_t pxCount = size_t(kWidth) * kHeight;
+            for (size_t i = 0; i < pxCount; ++i) {
+                mae += (std::abs(int(pr[i * 4 + 0]) - int(pb[i * 4 + 0])) +
+                        std::abs(int(pr[i * 4 + 1]) - int(pb[i * 4 + 1])) +
+                        std::abs(int(pr[i * 4 + 2]) - int(pb[i * 4 + 2]))) /
+                       (3.0 * 255.0);
+            }
+            mae /= double(pxCount);
+
+            auto benchJson = [](const DynamicBench& b) {
+                return nlohmann::json{
+                    {"simGuidesMs", b.simGuidesMs},
+                    {"interpStrandsMs", b.interpStrandsMs},
+                    {"blasInputMs", b.blasInputMs},
+                    {"blasOpMs", b.blasOpMs},
+                    {"tlasBuildMs", b.tlasBuildMs},
+                    {"sceneAsMs", b.sceneAsMs},
+                    {"pathTraceMs", b.pathTraceMs},
+                    {"totalMs", b.totalMs},
+                    {"sections", b.sections},
+                };
+            };
+
+            const double blasSpeedup = refitBench.blasOpMs > 0.0 ? (rebuildBench.blasOpMs / refitBench.blasOpMs) : 0.0;
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"segments", 249117},
+                {"curveMode", curveMode},
+                {"lssSupported", hasLss},
+                {"rebuild", benchJson(rebuildBench)},
+                {"refit", benchJson(refitBench)},
+                {"blasRefitSpeedup", blasSpeedup},
+                {"refitVsRebuildMae", mae},
+            };
+            std::ofstream(context.outputDirectory / "GroomDynamicLssBenchmark.json") << report.dump(2);
+
+            require(mae < 0.05,
+                    "15K dynamic Refit vs Rebuild diverged excessively (MAE=" + std::to_string(mae) + ")");
+
+            return RHITestResult::pass(
+                std::string(curveMode) + " 15K dynamic 720p: Rebuild BLAS=" + std::to_string(rebuildBench.blasOpMs) +
+                " ms (PT=" + std::to_string(rebuildBench.pathTraceMs) + " ms, total=" +
+                std::to_string(rebuildBench.totalMs) + " ms) vs Refit BLAS=" + std::to_string(refitBench.blasOpMs) +
+                " ms (" + std::to_string(blasSpeedup) + "x, PT=" + std::to_string(refitBench.pathTraceMs) +
+                " ms, total=" + std::to_string(refitBench.totalMs) + " ms, MAE=" + std::to_string(mae) + ")");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomXpbdDynamicLss15kBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

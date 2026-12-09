@@ -60,6 +60,10 @@ public:
              {"aabb", "Procedural AABB Curve BLAS"},
              {"off", "Disabled"}},
             true));
+        settings.push_back(runtimeBoolSetting(
+            "groomBlasRefit",
+            "Refit Dynamic Groom BLAS (Update)",
+            true));
         appendStreamRayLODRuntimeSettings(settings);
         return settings;
     }
@@ -201,19 +205,40 @@ public:
         }
         const uint32_t segCount = snap.segmentCount;
         const uint64_t geomRev = snap.geometryRevision;
+        const bool allowRefit = context.properties().value("groomBlasRefit", true);
+        const RayTracingAccelerationStructureBuildFlags desiredBuildFlags = dynamicSegments
+            ? (allowRefit
+                ? (RayTracingAccelerationStructureBuildFlags::PreferFastBuild |
+                   RayTracingAccelerationStructureBuildFlags::AllowUpdate)
+                : RayTracingAccelerationStructureBuildFlags::PreferFastBuild)
+            : RayTracingAccelerationStructureBuildFlags::PreferFastTrace;
 
-        if (auto r = ensureGroomBlasResources(context, segCount, dynamicSegments); !r) {
+        if (auto r = ensureGroomBlasResources(context, segCount, desiredBuildFlags); !r) {
             return r;
         }
 
-        bool groomBlasUpdated = false;
         if (dynamicSegments || !groomBlasBuilt_ || groomBlasRevision_ != geomRev || groomBlasSegmentCount_ != segCount) {
+            const bool doRefit = dynamicSegments && allowRefit && groomBlasBuilt_ &&
+                hasFlag(groomBlasBuildFlags_, RayTracingAccelerationStructureBuildFlags::AllowUpdate) &&
+                groomBlasRevision_ == geomRev && groomBlasSegmentCount_ == segCount;
+
             auto registry = ResourceRegistry::forDevice(*device_);
             if (!registry) { return makeError(registry.error()); }
             if (!dynamicSegments) {
                 if (auto r = commands.retainResource(snap.segmentsBuffer); !r) { return r; }
             }
             if (auto r = commands.retainResource(groomInputBuffer_); !r) { return r; }
+
+            if (groomBlasBuilt_) {
+                const MemoryBarrierDesc prevBuildToInput{
+                    .before = {PipelineStageBits::AccelerationStructureBuild,
+                               AccessBits::ShaderRead | AccessBits::AccelerationStructureRead},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                };
+                if (auto r = commands.synchronize({.memory = {&prevBuildToInput, 1}}); !r) {
+                    return r;
+                }
+            }
 
             ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
             GroomCurveBlasParams p{};
@@ -233,9 +258,15 @@ public:
                 }
             }
 
+            const PipelineStageBits prevBlasStages =
+                PipelineStageBits::ComputeShader |
+                PipelineStageBits::AccelerationStructureBuild |
+                (device_->capabilities().rayTracingPipeline ? PipelineStageBits::RayTracingShader : PipelineStageBits::None);
             const MemoryBarrierDesc inputToBuild{
-                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-                .after = {PipelineStageBits::AccelerationStructureBuild, AccessBits::ShaderRead | AccessBits::AccelerationStructureRead},
+                .before = {prevBlasStages,
+                           AccessBits::ShaderWrite | AccessBits::AccelerationStructureRead | AccessBits::AccelerationStructureWrite},
+                .after = {PipelineStageBits::AccelerationStructureBuild,
+                          AccessBits::ShaderRead | AccessBits::AccelerationStructureRead | AccessBits::AccelerationStructureWrite},
             };
             if (auto r = commands.synchronize({.memory = {&inputToBuild, 1}}); !r) {
                 return r;
@@ -247,7 +278,9 @@ public:
 
             RayTracingAccelerationStructureBuildDesc blasBuild{
                 .destination = groomBlas_.get(),
-                .mode = RayTracingAccelerationStructureBuildMode::Build,
+                .source = doRefit ? groomBlas_.get() : nullptr,
+                .mode = doRefit ? RayTracingAccelerationStructureBuildMode::Update
+                                : RayTracingAccelerationStructureBuildMode::Build,
                 .bottomLevelGeometryKind = useLss_
                     ? RayTracingBottomLevelGeometryKind::LinearSweptSpheres
                     : RayTracingBottomLevelGeometryKind::Aabbs,
@@ -263,7 +296,10 @@ public:
                 .graphManagedSynchronization = true,
             };
             {
-                auto scope = context.profileScope(commands, useLss_ ? "GroomLssBlasBuild" : "GroomAabbBlasBuild");
+                const char* scopeName = doRefit
+                    ? (useLss_ ? "GroomLssBlasUpdate" : "GroomAabbBlasUpdate")
+                    : (useLss_ ? "GroomLssBlasBuild" : "GroomAabbBlasBuild");
+                auto scope = context.profileScope(commands, scopeName);
                 if (auto r = commands.buildRayTracingAccelerationStructure(blasBuild); !r) {
                     return r;
                 }
@@ -279,7 +315,6 @@ public:
             groomBlasBuilt_ = true;
             groomBlasRevision_ = geomRev;
             groomBlasSegmentCount_ = segCount;
-            groomBlasUpdated = true;
         }
 
         const uint32_t sceneInstCount = geometry_->tlasInstanceCount();
@@ -394,6 +429,7 @@ private:
         groomBlasCapacity_ = 0u;
         groomBlasSegmentCount_ = 0u;
         groomBlasRevision_ = 0u;
+        groomBlasBuildFlags_ = RayTracingAccelerationStructureBuildFlags::None;
         groomBlasBuilt_ = false;
         mergedTlasCapacity_ = 0u;
         mergedTlasSceneInstCount_ = 0u;
@@ -404,18 +440,16 @@ private:
     Result<> ensureGroomBlasResources(
         RenderGraphExecutionContext& context,
         uint32_t segmentCount,
-        bool allowUpdate)
+        RayTracingAccelerationStructureBuildFlags buildFlags)
     {
-        if (groomBlas_ && groomInputBuffer_ && groomBlasScratchBuffer_ && groomBlasCapacity_ >= segmentCount) {
+        if (groomBlas_ && groomInputBuffer_ && groomBlasScratchBuffer_ &&
+            groomBlasCapacity_ >= segmentCount && groomBlasBuildFlags_ == buildFlags) {
             return {};
         }
         const uint32_t newCap = std::max(segmentCount, 1024u);
         const auto rtProps = device_->queryRayTracingAccelerationStructureProperties();
         if (!rtProps) { return makeError(rtProps.error()); }
 
-        const RayTracingAccelerationStructureBuildFlags buildFlags = allowUpdate
-            ? (RayTracingAccelerationStructureBuildFlags::PreferFastBuild | RayTracingAccelerationStructureBuildFlags::AllowUpdate)
-            : RayTracingAccelerationStructureBuildFlags::PreferFastTrace;
         const auto sizes = device_->queryRayTracingAccelerationStructureBuildSizes({
             .type = RayTracingAccelerationStructureType::BottomLevel,
             .flags = buildFlags,
@@ -467,6 +501,7 @@ private:
         groomBlasScratchBuffer_ = std::shared_ptr<Buffer>(std::move(*scratchBuf));
         groomBlas_ = std::shared_ptr<RayTracingAccelerationStructure>(std::move(*blas));
         groomBlasCapacity_ = newCap;
+        groomBlasBuildFlags_ = buildFlags;
         groomBlasBuilt_ = false;
         return {};
     }
@@ -558,6 +593,7 @@ private:
     uint32_t groomBlasCapacity_ = 0u;
     uint32_t groomBlasSegmentCount_ = 0u;
     uint64_t groomBlasRevision_ = 0u;
+    RayTracingAccelerationStructureBuildFlags groomBlasBuildFlags_ = RayTracingAccelerationStructureBuildFlags::None;
     bool groomBlasBuilt_ = false;
 
     std::shared_ptr<Buffer> mergedTlasInstanceBuffer_;
