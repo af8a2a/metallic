@@ -96,8 +96,8 @@
             "lipMask": {
                 "op": "smoothstep",
                 "args": [
-                    0.08,
-                    0.17,
+                    0.065,
+                    0.145,
                     {
                         "op": "sub",
                         "args": [
@@ -108,6 +108,13 @@
                 ]
             },
             "nonLip": { "op": "oneMinus", "args": [{ "ref": "lipMask" }] },
+            "lipWet": {
+                "op": "mul",
+                "args": [
+                    { "ref": "lipMask" },
+                    { "op": "oneMinus", "args": [{ "op": "smoothstep", "args": [0.18, 0.36, { "ref": "ormG" }] }] }
+                ]
+            },
 
             "poreN": {
                 "op": "normalMap",
@@ -139,12 +146,20 @@
                 ]
             },
 
-            "finalCoatRough": {
+            "skinCoatRough": {
                 "op": "mix",
                 "args": [
                     0.34,
-                    0.22,
-                    { "op": "saturate", "args": [{ "op": "add", "args": [{ "op": "mul", "args": [{ "ref": "ormB" }, 0.85] }, { "ref": "lipMask" }] }] }
+                    0.24,
+                    { "op": "saturate", "args": [{ "op": "mul", "args": [{ "ref": "ormB" }, 0.85] }] }
+                ]
+            },
+            "finalCoatRough": {
+                "op": "mix",
+                "args": [
+                    { "op": "mix", "args": [{ "ref": "skinCoatRough" }, 0.18, { "ref": "lipMask" }] },
+                    0.115,
+                    { "ref": "lipWet" }
                 ]
             },
             "finalCoatW": {
@@ -160,10 +175,20 @@
                                     { "op": "oneMinus", "args": [{ "op": "mul", "args": [{ "ref": "poreCav" }, 0.65] }] }
                                 ]
                             },
-                            { "op": "mul", "args": [{ "ref": "lipMask" }, 0.12] }
+                            {
+                                "op": "add",
+                                "args": [
+                                    { "op": "mul", "args": [{ "ref": "lipMask" }, 0.09] },
+                                    { "op": "mul", "args": [{ "ref": "lipWet" }, 0.26] }
+                                ]
+                            }
                         ]
                     }
                 ]
+            },
+            "finalFuzzW": {
+                "op": "mul",
+                "args": [{ "ref": "pFuzz" }, { "ref": "nonLip" }]
             },
 
             "poreAmp": {
@@ -231,18 +256,18 @@
                 ]
             },
             "finalRough": {
-                "op": "clamp",
+                "op": "mix",
                 "args": [
                     {
-                        "op": "mix",
+                        "op": "clamp",
                         "args": [
                             { "op": "add", "args": [{ "op": "mul", "args": [{ "ref": "ormG" }, { "ref": "pRough" }] }, { "op": "mul", "args": [{ "ref": "poreCav" }, 0.14] }] },
-                            0.30,
-                            { "ref": "lipMask" }
+                            0.34,
+                            0.88
                         ]
                     },
-                    0.34,
-                    0.88
+                    { "op": "clamp", "args": [{ "ref": "ormG" }, 0.18, 0.52] },
+                    { "ref": "lipMask" }
                 ]
             },
             "finalSssRad": {
@@ -257,7 +282,7 @@
             "coatWeight": { "ref": "finalCoatW" },
             "fuzzColor": [0.98, 0.90, 0.84, 1.0],
             "fuzzRoughness": 0.72,
-            "fuzzWeight": { "ref": "pFuzz" },
+            "fuzzWeight": { "ref": "finalFuzzW" },
             "normalTS": { "ref": "finalN" },
             "subsurfaceColor": { "ref": "pSssC" },
             "subsurfaceRadius": { "ref": "finalSssRad" },
