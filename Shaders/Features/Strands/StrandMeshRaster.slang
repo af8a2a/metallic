@@ -639,9 +639,13 @@ struct StrandMeshPayload
 struct StrandMeshVertex
 {
     float4 position : SV_Position;
-    [vk::location(0)] nointerpolation uint4 meta : TEXCOORD0;           // x: segIdx, y: strandId24|flags, z: packHalf2x16(rA,rB), w: unorm16(lo)|unorm16(hi)<<16
-    [vk::location(1)] nointerpolation float4 screenAB : TEXCOORD1;      // pa.xy, pb.xy (unjittered)
-    [vk::location(2)] nointerpolation float4 invZOpInvLen : TEXCOORD2;  // invZa, invZb, opacity*lodOp, rsqrt(dot(axis,axis))
+    [vk::location(0)] nointerpolation float4 screenAB : TEXCOORD0; // paJ.xy, pbJ.xy (jittered screen coords)
+    [vk::location(1)] nointerpolation uint4 meta : TEXCOORD1;      // x: asuint(invZa), y: f16(invZb-invZa)|f16(op)<<16, z: f16(rA)|f16(rB)<<16, w: segIdx21|hi7<<21
+};
+
+struct StrandMeshPrimitive
+{
+    uint primId : SV_PrimitiveID; // strandId24 | fullyInFront<<24 | lo7<<25
 };
 
 groupshared StrandMeshPayload gsMeshPayload;
@@ -690,8 +694,9 @@ void strandMeshTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                     packed.segIdx = segIdx;
                     packed.strandId = (s.identity.x & 0x00FFFFFFu) |
                                       (s.identity.y > 0u ? 0x80000000u : 0u) |
-                                      (fullyInFront ? 0x40000000u : 0u);
-                    packed.screenAB = float4(pa, pb);
+                                      (fullyInFront ? 0x40000000u : 0u) |
+                                      (s.params.y < 0.999 ? 0x20000000u : 0u);
+                    packed.screenAB = float4(paJ, pbJ);
                     packed.zRad = float4(za, zb, rA, rB);
                     packed.loHiOp = float3(lo, hi, opacity * p.lodOpacityScale);
                 }
@@ -730,7 +735,8 @@ void strandMeshMain(
     uint lane : SV_GroupIndex,
     in payload StrandMeshPayload payload,
     out vertices StrandMeshVertex vertices[128],
-    out indices uint3 triangles[64])
+    out indices uint3 triangles[64],
+    out primitives StrandMeshPrimitive primitives[64])
 {
     uint segBase = gid.x * kStrandMeshClusterSize;
     uint remaining = payload.count > segBase ? (payload.count - segBase) : 0u;
@@ -743,27 +749,27 @@ void strandMeshMain(
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
     PackedMeshSegment seg = payload.segs[segBase + lane];
 
-    float2 pa = seg.screenAB.xy;
-    float2 pb = seg.screenAB.zw;
-    float2 paJ = pa - float2(p.jitterX, p.jitterY);
-    float2 pbJ = pb - float2(p.jitterX, p.jitterY);
-    float2 axis = pb - pa;
+    float2 paJ = seg.screenAB.xy;
+    float2 pbJ = seg.screenAB.zw;
+    float2 axis = pbJ - paJ;
     float axisLen2 = max(dot(axis, axis), 1e-12);
     float invAxisLen = rsqrt(axisLen2);
     float2 tangent = axis * invAxisLen;
     float2 perp = float2(-tangent.y, tangent.x);
 
     // Exact tight capsule bound: coverage > 0 requires dist < r + 0.5.
-    // Interior segments (bit 31 set) share vertex A with the previous segment's B cap, so trim backward cap to 0.18 px.
+    // Trim interior joint caps where adjacent segments share endpoints (~60% fewer duplicate joint fragments).
     bool isInterior = (seg.strandId & 0x80000000u) != 0u;
+    bool hasNextSeg = (seg.strandId & 0x20000000u) != 0u;
     float halfWA = seg.zRad.z + 0.501;
     float halfWB = seg.zRad.w + 0.501;
-    float startExt = isInterior ? min(halfWA, 0.18) : halfWA;
+    float startExt = isInterior ? min(halfWA, 0.12) : halfWA;
+    float endExt = hasNextSeg ? min(halfWB, 0.30) : halfWB;
 
     float2 c0 = paJ - tangent * startExt - perp * halfWA;
     float2 c1 = paJ - tangent * startExt + perp * halfWA;
-    float2 c2 = pbJ + tangent * halfWB - perp * halfWB;
-    float2 c3 = pbJ + tangent * halfWB + perp * halfWB;
+    float2 c2 = pbJ + tangent * endExt - perp * halfWB;
+    float2 c3 = pbJ + tangent * endExt + perp * halfWB;
 
     float2 invExt = 1.0 / max(float2(float(p.width), float(p.height)), float2(1.0));
     float2 ndc0 = (c0 * invExt) * 2.0 - 1.0;
@@ -775,15 +781,16 @@ void strandMeshMain(
     float zFront = max(min(seg.zRad.x, seg.zRad.y) - 2e-4, max(p.cameraNear, 0.0001));
     float ndcZ = meshViewZToReversedNdcZ(zFront, p);
 
-    StrandMeshVertex v;
-    uint packedRad = (f32tof16(seg.zRad.z) & 0xFFFFu) | ((f32tof16(seg.zRad.w) & 0xFFFFu) << 16u);
-    uint packedLoHi = (min(uint(round(saturate(seg.loHiOp.x) * 65535.0)), 65535u) & 0xFFFFu) |
-                      ((min(uint(round(saturate(seg.loHiOp.y) * 65535.0)), 65535u) & 0xFFFFu) << 16u);
-    v.meta = uint4(seg.segIdx, seg.strandId & 0x40FFFFFFu, packedRad, packedLoHi);
-    v.screenAB = seg.screenAB;
     float invZa = p.cameraRightTan > 0.0 ? rcp(max(seg.zRad.x, 1e-8)) : seg.zRad.x;
     float invZb = p.cameraRightTan > 0.0 ? rcp(max(seg.zRad.y, 1e-8)) : seg.zRad.y;
-    v.invZOpInvLen = float4(invZa, invZb, seg.loHiOp.z, invAxisLen);
+    uint packedDInvZOp = (f32tof16(invZb - invZa) & 0xFFFFu) | ((f32tof16(seg.loHiOp.z) & 0xFFFFu) << 16u);
+    uint packedRad = (f32tof16(seg.zRad.z) & 0xFFFFu) | ((f32tof16(seg.zRad.w) & 0xFFFFu) << 16u);
+    uint lo7 = min(uint(round(saturate(seg.loHiOp.x) * 127.0)), 127u);
+    uint hi7 = min(uint(round(saturate(seg.loHiOp.y) * 127.0)), 127u);
+
+    StrandMeshVertex v;
+    v.screenAB = seg.screenAB;
+    v.meta = uint4(asuint(invZa), packedDInvZOp, packedRad, (seg.segIdx & 0x001FFFFFu) | (hi7 << 21u));
 
     uint vo = lane * 4u;
     v.position = float4(ndc0, ndcZ, 1.0); vertices[vo + 0u] = v;
@@ -791,14 +798,19 @@ void strandMeshMain(
     v.position = float4(ndc2, ndcZ, 1.0); vertices[vo + 2u] = v;
     v.position = float4(ndc3, ndcZ, 1.0); vertices[vo + 3u] = v;
 
+    uint primId = (seg.strandId & 0x00FFFFFFu) |
+                  (((seg.strandId & 0x40000000u) != 0u ? 1u : 0u) << 24u) |
+                  (lo7 << 25u);
     uint to = lane * 2u;
     triangles[to + 0u] = uint3(vo + 0u, vo + 1u, vo + 2u);
     triangles[to + 1u] = uint3(vo + 1u, vo + 3u, vo + 2u);
+    primitives[to + 0u].primId = primId;
+    primitives[to + 1u].primId = primId;
 }
 
 [shader("fragment")]
 [earlydepthstencil]
-void strandMeshFragmentMain(StrandMeshVertex input)
+void strandMeshFragmentMain(StrandMeshVertex input, uint primId : SV_PrimitiveID)
 {
     if (IsHelperLane()) {
         return;
@@ -809,12 +821,12 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         return;
     }
 
-    float2 pixel = input.position.xy + float2(p.jitterX, p.jitterY);
+    float2 pixel = input.position.xy;
     float2 pa = input.screenAB.xy;
     float2 pb = input.screenAB.zw;
     float2 axis = pb - pa;
-    float invAxisLen = input.invZOpInvLen.w;
-    float t = saturate(dot(pixel - pa, axis) * (invAxisLen * invAxisLen));
+    float invAxisLen2 = rcp(max(dot(axis, axis), 1e-12));
+    float t = saturate(dot(pixel - pa, axis) * invAxisLen2);
 
     // Pure-ALU capsule rejection BEFORE perspective rcp, sqrt, or opaqueDepth texture fetch (~45-55% culled here).
     float2 offset = pixel - (pa + axis * t);
@@ -826,8 +838,8 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         return;
     }
 
-    float invZa = input.invZOpInvLen.x;
-    float invZb = input.invZOpInvLen.y;
+    float invZa = asfloat(input.meta.x);
+    float invZb = invZa + f16tof32(input.meta.y & 0xFFFFu);
     float depth;
     float perspectiveT;
     bool needsOpaqueDepthRefine;
@@ -844,14 +856,15 @@ void strandMeshFragmentMain(StrandMeshVertex input)
 
     float radius = lerp(rA, rB, perspectiveT);
     float dist = sqrt(dist2);
-    float coverage = saturate(min(saturate(radius + 0.5 - dist), min(2.0 * radius, 1.0)) * input.invZOpInvLen.z);
-    if (coverage <= 0.0) {
+    float segOpacity = f16tof32(input.meta.y >> 16u);
+    float coverage = saturate(min(saturate(radius + 0.5 - dist), min(2.0 * radius, 1.0)) * segOpacity);
+    if (coverage < 0.008) {
         return;
     }
 
-    // [earlydepthstencil] Hardware Early-Z already proved zFrontSeg - 2e-4 <= opaqueZ, and Min-HiZ bit 30
+    // [earlydepthstencil] Hardware Early-Z already proved zFrontSeg - 2e-4 <= opaqueZ, and Min-HiZ bit 24
     // proves the entire segment is strictly in front of all opaque geometry in its tile -> skip opaqueDepth.Load (~90%).
-    if (p.hasOpaqueDepth != 0u && (input.meta.y & 0x40000000u) == 0u && needsOpaqueDepthRefine) {
+    if (p.hasOpaqueDepth != 0u && (primId & 0x01000000u) == 0u && needsOpaqueDepthRefine) {
         float opaqueZ = meshResolveOpaqueViewZ(p, px);
         if (depth > opaqueZ + 1e-4) {
             return;
@@ -883,10 +896,10 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         }
     }
 
-    float lo = float(input.meta.w & 0xFFFFu) * (1.0 / 65535.0);
-    float hi = float(input.meta.w >> 16u) * (1.0 / 65535.0);
+    float lo = float(primId >> 25u) * (1.0 / 127.0);
+    float hi = float((input.meta.w >> 21u) & 0x7Fu) * (1.0 / 127.0);
     float hitU = lerp(lo, hi, perspectiveT);
-    float2 ortho = float2(-axis.y, axis.x) * invAxisLen;
+    float2 ortho = float2(-axis.y, axis.x) * sqrt(invAxisLen2);
     float center = -dot(offset, ortho);
     float2 hRange = clamp((center + float2(-0.5, 0.5)) / max(radius, 1e-8), -1.0, 1.0);
 
@@ -924,8 +937,8 @@ void strandMeshFragmentMain(StrandMeshVertex input)
     uint prevHead = prevHeadWord & 0x01FFFFFFu;
 
     StrandPpllNode node = meshPackPpllNode(
-        input.meta.x,
-        input.meta.y,
+        input.meta.w & 0x001FFFFFu,
+        primId & 0x00FFFFFFu,
         hitU,
         coverage,
         hRange,

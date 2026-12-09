@@ -45,7 +45,7 @@ public void clearDeferredLumenReceivers(uint2 pixel)
 #endif
 #elif METALLIC_DEFERRED_SUBSURFACE_BUFFERS
     let resources = getSceneResourceParameters();
-    resolveUniform(resources.noisyDiffuse)[pixel] = 0.0f;
+    // ScreenSpaceSubsurfacePass gates on linearZ (normalCurrent.w <= 0) first and never reads noisyDiffuse on sky pixels.
     resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
 #endif
 }

@@ -39,12 +39,18 @@ void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, Cam
     Ray ray = cameraRayFromPixel(basis, rayPixel);
 
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
-        float deviceDepth = gSkyVisibilityDepth.Load(int3(pixel, 0));
-        gSkyUpscalerDepth[pixel] = 1.0 - deviceDepth;
+        // Sky pixels (visibility == 0) always have reversed-Z clear depth 0.0 -> standard depth 1.0.
+        gSkyUpscalerDepth[pixel] = 1.0;
         gSkyUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
 
+#if defined(METALLIC_PHYSICAL_ATMOSPHERE) && METALLIC_PHYSICAL_ATMOSPHERE == 0
+    float3 radiance = (push.environmentVisible != 0u)
+        ? environmentIndirectRadiance(ray.direction, push)
+        : float3(0.0, 0.0, 0.0);
+#else
     float3 radiance = environmentRadiance(ray.direction, push, true, ray.origin, skyAtmosphereShadow(ray.origin));
+#endif
     clearDeferredLumenReceivers(pixel);
     sceneOutput()[pixel] = float4(max(radiance, float3(0.0)), 1.0);
 }

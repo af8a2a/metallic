@@ -138,16 +138,17 @@ void clipQuadToHorizon(inout float3 L[5], out int n)
     if (n == 4) { L[4] = L[0]; }
 }
 
-float evaluateLTC(float3x3 basis, float3x3 Minv, float3 points[4])
+float evaluateLTCTransformed(float3 L0, float3 L1, float3 L2, float3 L3)
 {
-    // points are already relative to the receiver. Slang vectors initialize matrix rows.
-    Minv = mul(Minv, basis);
-
+    if (L0.z <= 0.0 && L1.z <= 0.0 && L2.z <= 0.0 && L3.z <= 0.0) {
+        return 0.0;
+    }
     float3 L[5];
-    L[0] = mul(Minv, points[0]);
-    L[1] = mul(Minv, points[1]);
-    L[2] = mul(Minv, points[2]);
-    L[3] = mul(Minv, points[3]);
+    L[0] = L0;
+    L[1] = L1;
+    L[2] = L2;
+    L[3] = L3;
+    L[4] = float3(0.0);
 
     int n;
     clipQuadToHorizon(L, n);
@@ -168,6 +169,26 @@ float evaluateLTC(float3x3 basis, float3x3 Minv, float3 points[4])
     }
     if (n == 5) { sum += integrateEdge(L[4], L[0]); }
     return max(0.0, sum);
+}
+
+// Sparse LTC inverse matrix multiply for M_inv = [m00 0 m02; 0 1 0; m20 0 m22] (4 FMAs vs 9 + 27-FMA matmul).
+float3 applySparseLTCInverse(float3x3 Minv, float3 p)
+{
+    return float3(
+        Minv[0][0] * p.x + Minv[0][2] * p.z,
+        p.y,
+        Minv[2][0] * p.x + Minv[2][2] * p.z);
+}
+
+float evaluateLTC(float3x3 basis, float3x3 Minv, float3 points[4])
+{
+    // points are already relative to the receiver. Slang vectors initialize matrix rows.
+    Minv = mul(Minv, basis);
+    return evaluateLTCTransformed(
+        mul(Minv, points[0]),
+        mul(Minv, points[1]),
+        mul(Minv, points[2]),
+        mul(Minv, points[3]));
 }
 
 // Pre-Integrated Penner/Jimenez chromatic wrap diffuse (energy-conserving per channel).
@@ -315,8 +336,18 @@ public void evaluateRectLightLTCSplit(RectLightLTCReceiver receiver, GPURectLigh
 {
     float3 points[4];
     makeRectLightCorners(light, center, points);
-    float3 spec = evaluateLTC(receiver.basis, receiver.inverseTransform, points) * receiver.specularScale;
-    float diff = evaluateLTC(receiver.basis, kRectLTCIdentity, points);
+    // Transform corners into tangent basis ONCE and reuse across diffuse, specular, and coat LTC lobes.
+    float3 Lb0 = mul(receiver.basis, points[0]);
+    float3 Lb1 = mul(receiver.basis, points[1]);
+    float3 Lb2 = mul(receiver.basis, points[2]);
+    float3 Lb3 = mul(receiver.basis, points[3]);
+
+    float diff = evaluateLTCTransformed(Lb0, Lb1, Lb2, Lb3);
+    float3 spec = evaluateLTCTransformed(
+        applySparseLTCInverse(receiver.inverseTransform, Lb0),
+        applySparseLTCInverse(receiver.inverseTransform, Lb1),
+        applySparseLTCInverse(receiver.inverseTransform, Lb2),
+        applySparseLTCInverse(receiver.inverseTransform, Lb3)) * receiver.specularScale;
     float3 diffRGB = float3(diff);
     float3 fuzz = float3(0.0);
 
@@ -342,7 +373,11 @@ public void evaluateRectLightLTCSplit(RectLightLTCReceiver receiver, GPURectLigh
 
     float3 coatSpec = float3(0.0);
     if (receiver.coatWeight > 0.0) {
-        coatSpec = evaluateLTC(receiver.basis, receiver.coatInverseTransform, points) * receiver.coatSpecularScale;
+        coatSpec = evaluateLTCTransformed(
+            applySparseLTCInverse(receiver.coatInverseTransform, Lb0),
+            applySparseLTCInverse(receiver.coatInverseTransform, Lb1),
+            applySparseLTCInverse(receiver.coatInverseTransform, Lb2),
+            applySparseLTCInverse(receiver.coatInverseTransform, Lb3)) * receiver.coatSpecularScale;
     }
 
     float3 lightCol = light.radiance.rgb * attenuation;

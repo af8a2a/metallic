@@ -159,6 +159,19 @@ public float3 environmentDiffuseIrradiance(float3 normal, ScenePathTracePush pus
     return max(irradiance, float3(0.0)) * push.environmentIntensity;
 }
 
+public void environmentDiffuseIrradiancePair(float3 normal, ScenePathTracePush push, out float3 irrN, out float3 irrOpp)
+{
+    if (push.environmentMode == kEnvironmentModeDisabled || push.environmentIntensity <= 0.0) {
+        irrN = float3(0.0);
+        irrOpp = float3(0.0);
+        return;
+    }
+    float3 localNormal = environmentLocalDirectionToWorld(normal, -push.environmentRotationRadians);
+    SH::IrradianceL2RGB environment = SH::loadIrradianceL2RGB(gEnvironmentIrradianceSH);
+    irrN = max(environment.evaluate(localNormal), float3(0.0)) * push.environmentIntensity;
+    irrOpp = max(environment.evaluate(-localNormal), float3(0.0)) * push.environmentIntensity;
+}
+
 public struct RasterLightVisibility : IClusteredLightVisibility
 {
     public uint debugFlags;
@@ -268,9 +281,9 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     float3 radiance = float3(0.0);
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && !METALLIC_DEFERRED_FAST_PATH
     if (splitSubsurface) {
-        let prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
-        float3 emission = max(prepared.surfaceEmission(evaluated.emission), float3(0));
-        radiance = emission;
+        bool preparedReady = false;
+        TProgram.Closure.Prepared prepared = {};
+        radiance = max(evaluated.emission, float3(0.0));
         uint lightCount = lights.count();
         [loop]
         for (uint li = 0u; li < lightCount; ++li) {
@@ -283,11 +296,19 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             if (light.inverseSourcePdf <= 0.0) { continue; }
             float3 vis = lights.visibility(light);
             float3 lightFactor = light.illuminance * vis * light.inverseSourcePdf;
-            float3 totalDirect = max(prepared.evalProjected(light.direction), float3(0.0)) * lightFactor;
             float NoL = dot(hit.normal, light.direction);
             float lambert = max(NoL, 0.0);
-            float3 lambertDiffuse = min(totalDirect, (lambert / kPi) * summary.diffuseColor *
-                (float3(1.0) - summary.dielectricReflectance) * lightFactor);
+            float3 totalDirect = float3(0.0);
+            float3 lambertDiffuse = float3(0.0);
+            if (NoL > 0.0 || summary.transmissionWeight > 0.0) {
+                if (!preparedReady) {
+                    prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
+                    preparedReady = true;
+                }
+                totalDirect = max(prepared.evalProjected(light.direction), float3(0.0)) * lightFactor;
+                lambertDiffuse = min(totalDirect, (lambert / kPi) * summary.diffuseColor *
+                    (float3(1.0) - summary.dielectricReflectance) * lightFactor);
+            }
             float3 wrapRGB = evaluateSkinChromaticWrap(NoL, summary.subsurfaceRadius, summary.subsurfaceColor);
             float3 wrapDelta = (wrapRGB - float3(lambert)) * summary.subsurfaceWeight * (summary.diffuseColor / kPi);
             float backScatter = pow(saturate(dot(viewDirection, -light.direction + hit.normal * 0.45)), 3.0) * saturate(0.45 - NoL);
@@ -368,6 +389,14 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         DeferredColor specularWeight = DeferredColor(saturate(approxSpecularIntegralGGX(f0,
             max(roughness * roughness, 0.0001), NoV)));
 
+#if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+        const bool skinWrapDiffuse = useEnvironmentDiffuse && (summary.subsurfaceWeight > 0.0);
+        const bool evalBaseEnvDiffuse = useEnvironmentDiffuse && !skinWrapDiffuse;
+        float3 cachedEnvIrrN = float3(0.0);
+        bool hasCachedEnvIrrN = false;
+#else
+        const bool evalBaseEnvDiffuse = useEnvironmentDiffuse;
+#endif
 #if MATERIAL_CLASS == 1
         // Dielectric: conductorFraction is 0, surfaceTransmission is 0 (opaque).
 #if METALLIC_DEFERRED_RUNTIME_PRECISION && METALLIC_WORKING_SPACE_ACESCG
@@ -376,7 +405,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight));
 #endif
         float3 diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
-            summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
+            summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
 #elif MATERIAL_CLASS == 2
         // Conductor: zero diffuse contribution.
         float3 diffuse = float3(0.0);
@@ -394,13 +423,16 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
                 (DeferredWeight(1.0) - conductorFraction) * (isOpaque ? DeferredWeight(1.0) : (DeferredWeight(1.0) - surfaceTransmission));
 #endif
             diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
-                summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
+                summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
         }
 #endif
 #if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
-        if (useEnvironmentDiffuse && summary.subsurfaceWeight > 0.0) {
-            float3 irrN = environmentDiffuseIrradiance(normal, push);
-            float3 irrOpp = environmentDiffuseIrradiance(-normal, push);
+        if (skinWrapDiffuse) {
+            float3 irrN;
+            float3 irrOpp;
+            environmentDiffuseIrradiancePair(normal, push, irrN, irrOpp);
+            cachedEnvIrrN = irrN;
+            hasCachedEnvIrrN = true;
             float3 irrAvg = 0.5 * (irrN + irrOpp);
             float3 wrapBlend = clamp(summary.subsurfaceRadius, 0.0, 2.0) * float3(0.32, 0.14, 0.06) * summary.subsurfaceWeight;
             float3 skinIrr = lerp(irrN, irrAvg, wrapBlend);
@@ -459,7 +491,8 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         if (summary.fuzzWeight > 0.0) {
             float fuzzPower = lerp(2.2, 4.0, 1.0 - summary.fuzzRoughness);
             float fuzzRim = pow(1.0 - NoV, fuzzPower);
-            float3 fuzzIBL = (environmentDiffuseIrradiance(normal, push) / kPi) *
+            float3 fuzzIrr = hasCachedEnvIrrN ? cachedEnvIrrN : environmentDiffuseIrradiance(normal, push);
+            float3 fuzzIBL = (fuzzIrr / kPi) *
                 summary.fuzzColor * (summary.fuzzWeight * fuzzRim * 0.42);
             // Keep grazing peach-fuzz sheen in specular so SSSS never blurs silhouette sheen.
             specular += fuzzIBL;
