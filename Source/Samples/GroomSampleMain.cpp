@@ -31,6 +31,7 @@ constexpr const char* kDefaultGroomSampleId = "groom-realtime-strands";
 constexpr const char* kDlssGroomSampleId = "groom-realtime-strands-dlss";
 constexpr const char* kLumenGroomSampleId = "groom-realtime-strands-lumen";
 constexpr const char* kLumenDlssGroomSampleId = "groom-realtime-strands-lumen-dlss";
+constexpr const char* kLumenDlssNrGroomSampleId = "groom-realtime-strands-lumen-dlss-nr";
 constexpr const char* kPathTracingLssSampleId = "groom-pathtracing-lss";
 constexpr const char* kPathTracingLssDlssRrSampleId = "groom-pathtracing-lss-dlss-rr";
 constexpr const char* kGalleryGroomSampleId = "groom-hair-library";
@@ -45,6 +46,7 @@ void printUsage()
         "  --dlss                       Launch with NVIDIA Streamline DLSS-SR/DLAA + Post-Fringe composite\n"
         "  --lumen                      Launch with Lumen Phase L1/L2/L3 Bidirectional GI + SkinSSS + Hair-TAA\n"
         "  --lumen-dlss                 Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + Post-Fringe pipeline\n"
+        "  --lumen-dlss-nr              Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + DLSS-NR pipeline\n"
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
@@ -52,6 +54,7 @@ void printUsage()
         "  --benchmark-p2 <dir>         Run 1080p P2 anatomical head/cheek/neck collider stress test (Wind + Deform)\n"
         "  --capture-portrait <dir>     Capture 1080p Front, 3/4, and Face Close-up portrait skin/eye lookdev views\n"
         "  --compare-flagship <dir>     Run 1080p Strands-DLAA / Lumen-TAA / Lumen-DLAA vs LSS Path Tracing portrait benchmark\n"
+        "  --test-dlss-nr <dir>         Run 1080p Groom Flagship DLSS-NR OFF vs ON verification & save captures\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -1519,6 +1522,174 @@ int runFlagshipLumenVsPtCompare(const std::filesystem::path& outDir, bool enable
     return 0;
 }
 
+int runDlssNrVerification(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult nrSample;
+    if (!loadBuiltInRenderSample(kLumenDlssNrGroomSampleId, nrSample, log)) {
+        spdlog::error("[GroomDLSSNR] Failed to load '{}': {}", kLumenDlssNrGroomSampleId, log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(nrSample.desc.scenePath)) {
+        spdlog::error("[GroomDLSSNR] Failed to load scene: {}", nrSample.desc.scenePath);
+        return 1;
+    }
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[GroomDLSSNR] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, false, false, false, {}, true)) {
+        spdlog::error("[GroomDLSSNR] Preview init (Streamline) failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kWarmup = enableValidation ? 6u : 24u;
+    const uint32_t kTimed = enableValidation ? 4u : 12u;
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    struct ShotSpec {
+        const char* name;
+        std::array<double, 3> eye;
+        std::array<double, 3> center;
+        double fovDeg;
+    };
+    const std::array<ShotSpec, 2> shots{{
+        {"FrontPortrait", {0.0, 0.08, 1.55}, {0.0, 0.06, 0.0}, 36.0},
+        {"FaceCloseup", {0.16, 0.12, 0.94}, {0.0, 0.10, 0.28}, 32.0},
+    }};
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json report{
+        {"sampleId", kLumenDlssNrGroomSampleId},
+        {"previewOutput", nrSample.desc.previewOutput},
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"shots", nlohmann::json::array()},
+    };
+
+    int serial = 1;
+    for (const auto& shot : shots) {
+        const nlohmann::json cam{
+            {"eye", shot.eye},
+            {"center", shot.center},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", shot.fovDeg},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) { return 1; }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        auto runMode = [&](bool enableNr, double& outNrMs, double& outTotalMs, std::vector<uint32_t>& outPx) -> bool {
+            RenderGraph g = nrSample.graph;
+            if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+            if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; st->properties["temporalJitter"] = true; }
+            if (auto* sim = g.findNode("SimGuides")) {
+                sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+                sim->properties["windTurbulence"] = 0.0;
+                sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+                sim->properties["resetSerial"] = serial;
+            }
+            if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = serial; }
+            if (auto* nr = g.findNode("DLSSNR")) {
+                nr->properties["enabled"] = enableNr;
+                nr->properties["fallbackToInput"] = true;
+                nr->properties["resetSerial"] = serial;
+            }
+            ++serial;
+            g.markDirty();
+
+            std::vector<double> nrV, totV;
+            for (uint32_t f = 0u; f < kWarmup + kTimed; ++f) {
+                const bool readback = (f == kWarmup + kTimed - 1u);
+                if (!preview.render(g, kWidth, kHeight, nrSample.desc.previewOutput, readback)) {
+                    spdlog::error("[GroomDLSSNR] {} (nr={}) failed: {}", shot.name, enableNr, preview.lastLog());
+                    return false;
+                }
+                std::vector<RenderGraphExecutionStats> stats;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                    !stats.empty() && f >= kWarmup) {
+                    const auto& st = stats.back();
+                    totV.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "DLSSNR") { nrV.push_back(n.gpuMilliseconds); }
+                    }
+                }
+            }
+            outNrMs = medianOf(nrV);
+            outTotalMs = medianOf(totV);
+            outPx = preview.pixels();
+            return true;
+        };
+
+        double offNrMs = 0.0, offTotalMs = 0.0, onNrMs = 0.0, onTotalMs = 0.0;
+        std::vector<uint32_t> offPx, onPx;
+        if (!runMode(false, offNrMs, offTotalMs, offPx) || !runMode(true, onNrMs, onTotalMs, onPx)) {
+            return 1;
+        }
+
+        double mae = 0.0;
+        uint64_t diffGe4 = 0u;
+        const auto* a = reinterpret_cast<const uint8_t*>(offPx.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(onPx.data());
+        for (size_t px = 0u; px < size_t(kWidth) * kHeight; ++px) {
+            int maxCh = 0;
+            for (int c = 0; c < 3; ++c) {
+                const int d = std::abs(int(b[px * 4u + c]) - int(a[px * 4u + c]));
+                mae += double(d) / 255.0;
+                maxCh = std::max(maxCh, d);
+            }
+            if (maxCh >= 4) { ++diffGe4; }
+        }
+        mae /= double(size_t(kWidth) * kHeight * 3u);
+
+        const std::string prefix(shot.name);
+        writeRgba8Ppm(outDir / (prefix + "_NR_Off.ppm"), offPx, kWidth, kHeight);
+        writeRgba8Ppm(outDir / (prefix + "_NR_On.ppm"), onPx, kWidth, kHeight);
+
+        report["shots"].push_back({
+            {"shot", shot.name},
+            {"nrOff", {{"dlssNrMs", offNrMs}, {"totalMs", offTotalMs}, {"fps", offTotalMs > 1e-4 ? (1000.0 / offTotalMs) : 0.0}}},
+            {"nrOn", {{"dlssNrMs", onNrMs}, {"totalMs", onTotalMs}, {"fps", onTotalMs > 1e-4 ? (1000.0 / onTotalMs) : 0.0}}},
+            {"nrOnVsOffMae", mae},
+            {"nrChangedPixelsGe4", diffGe4},
+        });
+    }
+
+    preview.bindRenderView(nullptr);
+    std::ofstream(outDir / "DlssNrReport.json") << report.dump(2);
+    spdlog::info("[GroomDLSSNR] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1534,6 +1705,7 @@ int main(int argc, char** argv)
     std::filesystem::path testCloseupOutDir;
     std::filesystem::path capturePortraitOutDir;
     std::filesystem::path compareFlagshipOutDir;
+    std::filesystem::path testDlssNrOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
@@ -1559,6 +1731,10 @@ int main(int argc, char** argv)
         }
         if (argument == "--lumen-dlss") {
             sampleId = kLumenDlssGroomSampleId;
+            continue;
+        }
+        if (argument == "--lumen-dlss-nr") {
+            sampleId = kLumenDlssNrGroomSampleId;
             continue;
         }
         if (argument == "--gallery") {
@@ -1616,6 +1792,11 @@ int main(int argc, char** argv)
             compareFlagshipOutDir = argv[++index];
             continue;
         }
+        if (argument == "--test-dlss-nr") {
+            if (index + 1 >= argc) { return 1; }
+            testDlssNrOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--validation") {
             benchmarkValidation = true;
             continue;
@@ -1655,6 +1836,9 @@ int main(int argc, char** argv)
     }
     if (!compareFlagshipOutDir.empty()) {
         return runFlagshipLumenVsPtCompare(compareFlagshipOutDir, benchmarkValidation);
+    }
+    if (!testDlssNrOutDir.empty()) {
+        return runDlssNrVerification(testDlssNrOutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

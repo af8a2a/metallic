@@ -1741,6 +1741,25 @@ public:
     bool requiresStreamline() const override { return true; }
 };
 
+class GroomRealtimeStrandLumenDLSSNRSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-realtime-strands-lumen-dlss-nr"; }
+    std::string_view name() const override { return "Strands / Groom Flagship + DLSS-NR (Experimental)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Flagship Groom portrait pipeline (Lumen GI + SkinSSS + 16.8M Mesh+PPLL + DLSS-DLAA Post-Fringe) "
+            "followed by display-referred NVIDIA DLSS Neural Rendering (DLSS-NR) with skin/local-structure controls "
+            "and interactive Before/After slider debug. Passes through cleanly if the DLSS-NR runtime is unavailable.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands_lumen_dlss_nr.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "DLSSNR.color"; }
+    bool requiresStreamline() const override { return true; }
+};
+
 class GroomPathTracingLssSample final : public RenderSample
 {
 public:
@@ -1880,6 +1899,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomRealtimeStrandLumenSample groomRealtimeStrandsLumen;
     static const GroomRealtimeStrandLumenDLSSSample groomRealtimeStrandsLumenDlss;
+    static const GroomRealtimeStrandLumenDLSSNRSample groomRealtimeStrandsLumenDlssNr;
     static const GroomPathTracingLssSample groomPathTracingLss;
     static const GroomPathTracingLssDLSSRRSample groomPathTracingLssDlssRr;
     static const GroomHairLibrarySample groomHairLibrary;
@@ -1930,6 +1950,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &groomRealtimeStrandsDlss,
         &groomRealtimeStrandsLumen,
         &groomRealtimeStrandsLumenDlss,
+        &groomRealtimeStrandsLumenDlssNr,
         &groomPathTracingLss,
         &groomPathTracingLssDlssRr,
         &groomHairLibrary,
