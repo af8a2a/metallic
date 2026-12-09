@@ -565,9 +565,11 @@ VkSamplerAddressMode toVkSamplerAddressMode(SamplerAddressMode mode)
     return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 }
 
-VkAccelerationStructureTypeKHR toVkAccelerationStructureType(RayTracingAccelerationStructureType)
+VkAccelerationStructureTypeKHR toVkAccelerationStructureType(RayTracingAccelerationStructureType type)
 {
-    return VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    return type == RayTracingAccelerationStructureType::BottomLevel
+        ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 }
 
 VkBuildAccelerationStructureFlagsKHR toVkAccelerationStructureBuildFlags(
@@ -5923,26 +5925,88 @@ Result<> CommandBuffer::buildRayTracingAccelerationStructure(
 
     std::vector<VkAccelerationStructureGeometryKHR> geometries;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
-    if (destinationDesc.type != RayTracingAccelerationStructureType::TopLevel ||
-        !desc.instanceCount || !validCommandSlice(*impl_, desc.instanceBuffer,
-            BufferUsageBits::AccelerationStructureBuildInput, uint64_t(desc.instanceCount) * sizeof(VkAccelerationStructureInstanceKHR), 16)) {
+#ifdef VK_NV_ray_tracing_linear_swept_spheres
+    VkAccelerationStructureGeometryLinearSweptSpheresDataNV lssGeometry{
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_LINEAR_SWEPT_SPHERES_DATA_NV,
+    };
+#endif
+    if (destinationDesc.type == RayTracingAccelerationStructureType::TopLevel) {
+        if (!desc.instanceCount || !validCommandSlice(*impl_, desc.instanceBuffer,
+                BufferUsageBits::AccelerationStructureBuildInput, uint64_t(desc.instanceCount) * sizeof(VkAccelerationStructureInstanceKHR), 16)) {
+            return makeError(Error::InvalidArgument);
+        }
+        const VkDeviceAddress instanceAddress = desc.instanceBuffer.deviceAddress();
+        VkAccelerationStructureGeometryInstancesDataKHR instances{
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+            .arrayOfPointers = VK_FALSE,
+            .data = {.deviceAddress = instanceAddress},
+        };
+        VkAccelerationStructureGeometryKHR geometry{
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+            .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+        };
+        geometry.geometry.instances = instances;
+        geometries.push_back(geometry);
+        ranges.push_back(VkAccelerationStructureBuildRangeInfoKHR{
+            .primitiveCount = desc.instanceCount,
+        });
+    } else if (destinationDesc.type == RayTracingAccelerationStructureType::BottomLevel) {
+        if (!desc.primitiveCount) { return makeError(Error::InvalidArgument); }
+        VkAccelerationStructureGeometryKHR geometry{
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+            .flags = desc.geometryOpaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u,
+        };
+        if (desc.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Aabbs) {
+            if (desc.aabbStride < sizeof(VkAabbPositionsKHR) || (desc.aabbStride % 8u) != 0u ||
+                !validCommandSlice(*impl_, desc.aabbBuffer, BufferUsageBits::AccelerationStructureBuildInput,
+                    uint64_t(desc.primitiveCount) * desc.aabbStride, 8)) {
+                return makeError(Error::InvalidArgument);
+            }
+            geometry.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+            geometry.geometry.aabbs = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+                .data = {.deviceAddress = desc.aabbBuffer.deviceAddress()},
+                .stride = desc.aabbStride,
+            };
+        } else if (desc.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::LinearSweptSpheres) {
+            if (!impl_->device->capabilities.rayTracingLinearSweptSpheres) {
+                return makeError(Error::Unsupported);
+            }
+#ifdef VK_NV_ray_tracing_linear_swept_spheres
+            if (desc.lssVertexStride < 16u || desc.lssRadiusOffset + sizeof(float) > desc.lssVertexStride ||
+                !validCommandSlice(*impl_, desc.lssVertexBuffer, BufferUsageBits::AccelerationStructureBuildInput,
+                    uint64_t(desc.primitiveCount) * 2ull * desc.lssVertexStride, 16)) {
+                return makeError(Error::InvalidArgument);
+            }
+            const VkDeviceAddress baseAddress = desc.lssVertexBuffer.deviceAddress();
+            lssGeometry.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            lssGeometry.vertexData = {.deviceAddress = baseAddress};
+            lssGeometry.vertexStride = desc.lssVertexStride;
+            lssGeometry.radiusFormat = VK_FORMAT_R32_SFLOAT;
+            lssGeometry.radiusData = {.deviceAddress = baseAddress + desc.lssRadiusOffset};
+            lssGeometry.radiusStride = desc.lssVertexStride;
+            lssGeometry.indexType = VK_INDEX_TYPE_NONE_KHR;
+            lssGeometry.indexData = {.deviceAddress = 0};
+            lssGeometry.indexStride = 0;
+            lssGeometry.indexingMode = VK_RAY_TRACING_LSS_INDEXING_MODE_LIST_NV;
+            lssGeometry.endCapsMode = desc.lssChainedEndCaps
+                ? VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_CHAINED_NV
+                : VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_NONE_NV;
+            geometry.pNext = &lssGeometry;
+            geometry.geometryType = VK_GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV;
+#else
+            return makeError(Error::Unsupported);
+#endif
+        } else {
+            return makeError(Error::InvalidArgument);
+        }
+        geometries.push_back(geometry);
+        ranges.push_back(VkAccelerationStructureBuildRangeInfoKHR{
+            .primitiveCount = desc.primitiveCount,
+        });
+    } else {
         return makeError(Error::InvalidArgument);
     }
-    const VkDeviceAddress instanceAddress = desc.instanceBuffer.deviceAddress();
-    VkAccelerationStructureGeometryInstancesDataKHR instances{
-        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
-        .arrayOfPointers = VK_FALSE,
-        .data = {.deviceAddress = instanceAddress},
-    };
-    VkAccelerationStructureGeometryKHR geometry{
-        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-        .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
-    };
-    geometry.geometry.instances = instances;
-    geometries.push_back(geometry);
-    ranges.push_back(VkAccelerationStructureBuildRangeInfoKHR{
-        .primitiveCount = desc.instanceCount,
-    });
     const uint64_t scratchAlignment = rayTracingScratchAlignment(*impl_->device);
     auto scratch = alignedBuildScratch(*impl_, desc.scratchBuffer, scratchAlignment, 1);
     if (!scratch) { return makeError(scratch.error()); }
@@ -5953,6 +6017,8 @@ Result<> CommandBuffer::buildRayTracingAccelerationStructure(
         if (result) { result = retainResource(desc.scratchBuffer.retainAllocation()); }
         if (result && desc.source) { result = retainResource(desc.source->retainAllocation()); }
         if (result && desc.instanceBuffer.valid()) { result = retainResource(desc.instanceBuffer.retainAllocation()); }
+        if (result && desc.aabbBuffer.valid()) { result = retainResource(desc.aabbBuffer.retainAllocation()); }
+        if (result && desc.lssVertexBuffer.valid()) { result = retainResource(desc.lssVertexBuffer.retainAllocation()); }
         return result;
     };
 
@@ -7171,21 +7237,61 @@ Result<RayTracingAccelerationStructureBuildSizes> Device::queryRayTracingAcceler
 {
     if (!impl_) { return makeError(Error::InvalidArgument); }
     if (!impl_->capabilities.rayTracingAccelerationStructure) { return makeError(Error::Unsupported); }
-    if (inputs.type != RayTracingAccelerationStructureType::TopLevel ||
-        !inputs.instanceCount) { return makeError(Error::InvalidArgument); }
-    VkAccelerationStructureGeometryKHR geometry{.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-        .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR};
-    geometry.geometry.instances = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+    VkAccelerationStructureGeometryKHR geometry{.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+#ifdef VK_NV_ray_tracing_linear_swept_spheres
+    VkAccelerationStructureGeometryLinearSweptSpheresDataNV lssGeometry{
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_LINEAR_SWEPT_SPHERES_DATA_NV,
+    };
+#endif
+    uint32_t primitiveCount = 0;
+    if (inputs.type == RayTracingAccelerationStructureType::TopLevel) {
+        if (!inputs.instanceCount) { return makeError(Error::InvalidArgument); }
+        geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        geometry.geometry.instances = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+        primitiveCount = inputs.instanceCount;
+    } else if (inputs.type == RayTracingAccelerationStructureType::BottomLevel) {
+        if (!inputs.primitiveCount) { return makeError(Error::InvalidArgument); }
+        primitiveCount = inputs.primitiveCount;
+        if (inputs.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Aabbs) {
+            geometry.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+            geometry.geometry.aabbs = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+                .stride = sizeof(VkAabbPositionsKHR),
+            };
+        } else if (inputs.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::LinearSweptSpheres) {
+            if (!impl_->capabilities.rayTracingLinearSweptSpheres) { return makeError(Error::Unsupported); }
+#ifdef VK_NV_ray_tracing_linear_swept_spheres
+            lssGeometry.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            lssGeometry.vertexStride = 16;
+            lssGeometry.radiusFormat = VK_FORMAT_R32_SFLOAT;
+            lssGeometry.radiusStride = 16;
+            lssGeometry.indexType = VK_INDEX_TYPE_NONE_KHR;
+            lssGeometry.indexingMode = VK_RAY_TRACING_LSS_INDEXING_MODE_LIST_NV;
+            lssGeometry.endCapsMode = inputs.lssChainedEndCaps
+                ? VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_CHAINED_NV
+                : VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_NONE_NV;
+            geometry.pNext = &lssGeometry;
+            geometry.geometryType = VK_GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV;
+            geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+#else
+            return makeError(Error::Unsupported);
+#endif
+        } else {
+            return makeError(Error::InvalidArgument);
+        }
+    } else {
+        return makeError(Error::InvalidArgument);
+    }
     const VkAccelerationStructureBuildGeometryInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-        .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        .type = toVkAccelerationStructureType(inputs.type),
         .flags = toVkAccelerationStructureBuildFlags(inputs.flags),
         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .geometryCount = 1, .pGeometries = &geometry,
     };
     VkAccelerationStructureBuildSizesInfoKHR sizes{.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     impl_->functions.vkGetAccelerationStructureBuildSizesKHR(impl_->device,
-        VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &inputs.instanceCount, &sizes);
+        VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &primitiveCount, &sizes);
     if (!sizes.accelerationStructureSize || !sizes.buildScratchSize) { return makeError(Error::Failure); }
     return RayTracingAccelerationStructureBuildSizes{sizes.accelerationStructureSize, sizes.buildScratchSize, sizes.updateScratchSize};
 }
@@ -7194,7 +7300,8 @@ Result<std::unique_ptr<RayTracingAccelerationStructure>> Device::createRayTracin
     const RayTracingAccelerationStructureDesc& desc)
 {
     if (!impl_ || !desc.size || desc.topLevelBackend != RayTracingTopLevelBackend::Standard ||
-        desc.type != RayTracingAccelerationStructureType::TopLevel) {
+        (desc.type != RayTracingAccelerationStructureType::TopLevel &&
+         desc.type != RayTracingAccelerationStructureType::BottomLevel)) {
         return makeError(Error::InvalidArgument);
     }
     if (!impl_->capabilities.rayTracingAccelerationStructure) { return makeError(Error::Unsupported); }
@@ -9532,7 +9639,13 @@ Result<std::unique_ptr<RayTracingPipeline>> Device::createRayTracingPipeline(
     };
     VkPipelineCreateFlags2CreateInfo flags{.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
         .flags = (desc.usesBindlessHeap ? VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT : 0) |
-            (desc.disableOptimization ? VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT : 0)};
+            (desc.disableOptimization ? VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT : 0)
+#ifdef VK_NV_ray_tracing_linear_swept_spheres
+            | (impl_->capabilities.rayTracingLinearSweptSpheres
+                ? VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV
+                : 0)
+#endif
+    };
     VkRayTracingPipelineCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
         .pNext = &flags, .stageCount = static_cast<uint32_t>(stages.size()), .pStages = stages.data(),
         .groupCount = static_cast<uint32_t>(groups.size()), .pGroups = groups.data(),

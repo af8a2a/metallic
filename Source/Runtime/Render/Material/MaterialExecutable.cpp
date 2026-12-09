@@ -109,8 +109,8 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
     }
     if (layout.resourceParameterSize == sizeof(ScenePrimarySplitResourceParameters) &&
         source.moduleName && source.entryPointName) {
-        // Split primary-guides path tracing and its SHaRC update pass share the
-        // ScenePrimarySplitResourceParameters packet with its trusted Scene prefix at offset 0.
+        // Split primary-guides and Groom curve-ray path tracing share a 424-byte packet
+        // retaining the trusted SceneResourceParameters prefix at offset 0.
         const std::string_view mod(source.moduleName);
         const std::string_view entry(source.entryPointName);
         validPacket |=
@@ -119,7 +119,13 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
             (mod == "Features/PathTracing/OpenPBRPathContinuation" &&
                 entry == "openPbrPathContinuationMain") ||
             (mod == "Features/PathTracing/OpenPBRRayQueryPathTrace" &&
-                entry == "openPbrRayQueryPathTraceMain");
+                entry == "openPbrRayQueryPathTraceMain") ||
+            (mod == "Features/PathTracing/OpenPBRRayQueryPathTraceGuides" &&
+                entry == "openPbrRayQueryPathTraceGuidesMain") ||
+            (mod == "Features/PathTracing/ScenePathTrace" &&
+                entry == "scenePathTraceMain") ||
+            (mod == "Features/PathTracing/ScenePathTraceGuides" &&
+                entry == "scenePathTraceGuidesMain");
     }
     if (layout.resourceParameterSize == sizeof(SceneWavefrontResourceParameters) &&
         source.moduleName && source.entryPointName) {

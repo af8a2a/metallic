@@ -197,6 +197,18 @@ MT_VK_FEATURE(rayTracingInvocationReorder, desc.enableRayTracingInvocationReorde
 #endif
 MT_VK_DEPENDENCY(rayTracingInvocationReorder, rayTracingPipeline)
 
+#ifdef VK_NV_ray_tracing_linear_swept_spheres
+MT_VK_SIMPLE(rayTracingLinearSweptSpheres, VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME,
+    VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV,
+    linearSweptSpheres, true, false,
+    result.rayTracingAccelerationStructure && result.rayTracingPipeline, 0,
+    caps.rayTracingLinearSweptSpheres = rayTracingLinearSweptSpheres;)
+#else
+MT_VK_FEATURE(rayTracingLinearSweptSpheres, true, false, false, 0, ,
+    caps.rayTracingLinearSweptSpheres = rayTracingLinearSweptSpheres;)
+#endif
+
 // SDK prerequisite, derived by the backend; ordinary ray queries do not need it.
 MT_VK_FEATURE(pushDescriptor, false, false,
     request.streamline && extensions.pushDescriptor, 1,

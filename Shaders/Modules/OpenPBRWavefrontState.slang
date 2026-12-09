@@ -203,6 +203,11 @@ public bool loadWavefrontHitFromQueue(uint queueFieldOffset, uint hitIndex, Scen
         rayFlags = rayRec.flags;
     }
 
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+    if ((a.y & kGroomRayInstanceIdBit) != 0u) {
+        return Metallic.ScenePathTracing.decodeGroomRayHit(a.w, ray, asfloat(b.z), hit);
+    }
+#endif
     return streamRaySurface(a.y, a.z, a.w, asfloat(b.xy), ray, asfloat(b.z),
         push.bitangentFlip, hit, false, METALLIC_STREAM_CLAS_CLUSTER_STRIDE, true);
 }

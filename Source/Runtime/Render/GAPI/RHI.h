@@ -492,6 +492,7 @@ struct DeviceCapabilities {
     bool rayQuery = false;
     bool rayTracingPipeline = false;
     bool rayTracingInvocationReorder = false;
+    bool rayTracingLinearSweptSpheres = false;
     // Device hint only: extension support does not guarantee actual reordering.
     bool rayTracingInvocationReorderReorderingHint = false;
     bool clusterAccelerationStructure = false;
@@ -873,6 +874,7 @@ struct ClusterAccelerationStructureIndirectMoveDesc {
 
 enum class RayTracingAccelerationStructureType : uint8_t {
     TopLevel,
+    BottomLevel,
 };
 
 enum class RayTracingAccelerationStructureBuildMode : uint8_t {
@@ -922,12 +924,21 @@ struct RayTracingAccelerationStructureProperties {
     uint64_t instanceRecordSize = 0;
 };
 
+enum class RayTracingBottomLevelGeometryKind : uint8_t {
+    Aabbs,
+    LinearSweptSpheres,
+};
+
 struct RayTracingAccelerationStructureBuildInputs {
     RayTracingAccelerationStructureType type =
         RayTracingAccelerationStructureType::TopLevel;
     RayTracingAccelerationStructureBuildFlags flags =
         RayTracingAccelerationStructureBuildFlags::PreferFastTrace;
     uint32_t instanceCount = 0;
+    RayTracingBottomLevelGeometryKind bottomLevelGeometryKind =
+        RayTracingBottomLevelGeometryKind::Aabbs;
+    uint32_t primitiveCount = 0;
+    bool lssChainedEndCaps = false;
 };
 
 struct RayTracingAccelerationStructureBuildSizes {
@@ -992,6 +1003,16 @@ struct RayTracingAccelerationStructureBuildDesc {
         RayTracingAccelerationStructureBuildMode::Build;
     BufferSlice instanceBuffer;
     uint32_t instanceCount = 0;
+    RayTracingBottomLevelGeometryKind bottomLevelGeometryKind =
+        RayTracingBottomLevelGeometryKind::Aabbs;
+    uint32_t primitiveCount = 0;
+    BufferSlice aabbBuffer;
+    uint32_t aabbStride = 24;
+    BufferSlice lssVertexBuffer;
+    uint32_t lssVertexStride = 16;
+    uint32_t lssRadiusOffset = 12;
+    bool lssChainedEndCaps = false;
+    bool geometryOpaque = true;
     BufferSlice scratchBuffer;
     // RenderGraph declares the AS write and synchronizes subsequent consumers.
     // Standalone builds retain the legacy post-build dependency by default.

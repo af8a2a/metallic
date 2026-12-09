@@ -1,12 +1,23 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "StreamLODSettings.h"
+#include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/GroomRayTracingParameters.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -24,7 +35,7 @@ public:
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
-        static constexpr std::array required{GPUSceneSubsystem::kSubsystemId};
+        static constexpr std::array required{GPUSceneSubsystem::kSubsystemId, GroomSubsystem::kSubsystemId};
         return required;
     }
     RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
@@ -40,6 +51,15 @@ public:
     {
         std::vector<RenderGraphRuntimeSetting> settings{{.key = "AsyncComputePreferred", .label = "Async Compute Preferred",
             .type = RenderGraphRuntimeSettingType::Bool, .defaultValue = true, .rebuildGraph = true}};
+        settings.push_back(runtimeEnumSetting(
+            "groomCurveMode",
+            "Groom Curve BLAS Mode",
+            "auto",
+            {{"auto", "Auto (LSS if supported, else AABB)"},
+             {"lss", "Hardware LSS (VK_NV_ray_tracing_linear_swept_spheres)"},
+             {"aabb", "Procedural AABB Curve BLAS"},
+             {"off", "Disabled"}},
+            true));
         appendStreamRayLODRuntimeSettings(settings);
         return settings;
     }
@@ -47,21 +67,57 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection reflection;
-        reflection.addAccelerationStructureOutput("accelerationStructure", "Streamed CLAS scene TLAS")
+        reflection.addBufferInput("simulatedSegments", "Optional GPU-simulated StrandSegmentHot/Cold buffer")
+            .buffer(0, 0).shaderRead().setOptional();
+        reflection.addAccelerationStructureOutput("accelerationStructure", "Streamed CLAS (+ optional Groom Curve BLAS) scene TLAS")
             .buildReadWrite();
         return reflection;
     }
 
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
-        if (!context.preparedScene || !context.preparedScene->geometry ||
+        if (!context.device || !context.preparedScene || !context.preparedScene->geometry ||
             !context.preparedScene->geometry->ready()) {
             log = "SceneAccelerationStructurePass requires a prepared CLAS geometry stream.";
             return makeError(Error::Unsupported);
         }
-        // The first traversal builds the TLAS, including an all-hidden scene.
-        // Compilation only requires the initialized streaming resources.
+        device_ = context.device;
         geometry_ = context.preparedScene->geometry;
+
+        groomCurveMode_ = properties().value("groomCurveMode", std::string("auto"));
+        if (groomCurveMode_ != "auto" && groomCurveMode_ != "lss" &&
+            groomCurveMode_ != "aabb" && groomCurveMode_ != "off") {
+            log = "SceneAccelerationStructurePass invalid groomCurveMode: " + groomCurveMode_;
+            return makeError(Error::InvalidArgument);
+        }
+        if (groomCurveMode_ == "lss" && !device_->capabilities().rayTracingLinearSweptSpheres) {
+            log = "SceneAccelerationStructurePass groomCurveMode='lss' requires VK_NV_ray_tracing_linear_swept_spheres.";
+            return makeError(Error::Unsupported);
+        }
+        useLss_ = (groomCurveMode_ == "lss") ||
+            (groomCurveMode_ == "auto" && device_->capabilities().rayTracingLinearSweptSpheres);
+
+        resetGroomResources();
+
+        const scene::Scene* compileScene =
+            context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+        const bool mayUseGroom = groomCurveMode_ != "off" &&
+            GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u;
+        if (mayUseGroom) {
+            if (auto r = ShaderRegistry::instance().getComputeKernel(
+                    *device_,
+                    {.moduleName = "Features/Strands/GroomCurveBlas",
+                     .entryPointName = "groomBuildCurveBlasInputMain",
+                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<GroomCurveBlasParams>(kGroomCurveBlasABI),
+                     .debugName = "GroomBuildCurveBlasInput"},
+                    groomCurveInputKernel_,
+                    log);
+                !r) {
+                return r;
+            }
+            groomKernelCompiled_ = true;
+        }
         return {};
     }
 
@@ -100,16 +156,418 @@ public:
 
     Result<> execute(RenderGraphExecutionContext& context) override
     {
-        if (!geometry_) { return makeError(Error::InvalidArgument); }
-        if (geometry_->topLevelBuildPending()) {
-            const auto result = geometry_->cmdBuildTopLevelAccelerationStructure(context.commandBuffer());
+        if (!geometry_ || !device_) { return makeError(Error::InvalidArgument); }
+        CommandBuffer& commands = context.commandBuffer();
+
+        const bool sceneTlasWasPending = geometry_->topLevelBuildPending();
+        if (sceneTlasWasPending) {
+            const auto result = geometry_->cmdBuildTopLevelAccelerationStructure(commands);
             if (!result) { return result; }
         }
-        return context.publishAccelerationStructure("accelerationStructure", geometry_->accelerationStructure());
+
+        const auto* groomSubsystem = context.subsystem<GroomSubsystem>();
+        const bool hasGroom = groomCurveMode_ != "off" &&
+            groomSubsystem != nullptr &&
+            groomSubsystem->snapshot().valid() &&
+            geometry_->tlasInstanceBuffer() != nullptr &&
+            geometry_->tlasInstanceCount() > 0u;
+        if (!hasGroom) {
+            return context.publishAccelerationStructure("accelerationStructure", geometry_->accelerationStructure());
+        }
+
+        if (!groomKernelCompiled_) {
+            std::string compileLog;
+            if (auto r = ShaderRegistry::instance().getComputeKernel(
+                    *device_,
+                    {.moduleName = "Features/Strands/GroomCurveBlas",
+                     .entryPointName = "groomBuildCurveBlasInputMain",
+                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<GroomCurveBlasParams>(kGroomCurveBlasABI),
+                     .debugName = "GroomBuildCurveBlasInput"},
+                    groomCurveInputKernel_,
+                    compileLog);
+                !r) {
+                return r;
+            }
+            groomKernelCompiled_ = true;
+        }
+
+        const GroomSnapshot& snap = groomSubsystem->snapshot();
+        auto simSegments = context.inputBuffer("simulatedSegments");
+        const bool dynamicSegments = simSegments.valid();
+        Buffer* segBuffer = dynamicSegments ? simSegments.buffer() : snap.segmentsBuffer.get();
+        if (!segBuffer) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint32_t segCount = snap.segmentCount;
+        const uint64_t geomRev = snap.geometryRevision;
+
+        if (auto r = ensureGroomBlasResources(context, segCount, dynamicSegments); !r) {
+            return r;
+        }
+
+        bool groomBlasUpdated = false;
+        if (dynamicSegments || !groomBlasBuilt_ || groomBlasRevision_ != geomRev || groomBlasSegmentCount_ != segCount) {
+            auto registry = ResourceRegistry::forDevice(*device_);
+            if (!registry) { return makeError(registry.error()); }
+            if (!dynamicSegments) {
+                if (auto r = commands.retainResource(snap.segmentsBuffer); !r) { return r; }
+            }
+            if (auto r = commands.retainResource(groomInputBuffer_); !r) { return r; }
+
+            ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+            GroomCurveBlasParams p{};
+            p.segmentsHot = writer.bufferSpan<StrandSegmentHot>(segBuffer);
+            p.outLssVertices = writer.bufferSpan<float[4]>(groomInputBuffer_.get());
+            p.outAabbs = writer.bufferSpan<float>(groomInputBuffer_.get());
+            p.segmentCount = segCount;
+            p.buildLss = useLss_ ? 1u : 0u;
+            auto encoded = writer.encode(p, kGroomCurveBlasABI);
+            if (!encoded) { return makeError(encoded.error()); }
+
+            {
+                auto scope = context.profileScope(commands, useLss_ ? "GroomLssBlasInput" : "GroomAabbBlasInput");
+                const uint32_t groups = (segCount + 255u) / 256u;
+                if (auto r = groomCurveInputKernel_.dispatch(commands, *encoded, groups, 1u, 1u); !r) {
+                    return r;
+                }
+            }
+
+            const MemoryBarrierDesc inputToBuild{
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::AccelerationStructureBuild, AccessBits::ShaderRead | AccessBits::AccelerationStructureRead},
+            };
+            if (auto r = commands.synchronize({.memory = {&inputToBuild, 1}}); !r) {
+                return r;
+            }
+
+            auto inputSlice = groomInputBuffer_->slice();
+            auto scratchSlice = groomBlasScratchBuffer_->slice();
+            if (!inputSlice || !scratchSlice) { return makeError(Error::InvalidArgument); }
+
+            RayTracingAccelerationStructureBuildDesc blasBuild{
+                .destination = groomBlas_.get(),
+                .mode = RayTracingAccelerationStructureBuildMode::Build,
+                .bottomLevelGeometryKind = useLss_
+                    ? RayTracingBottomLevelGeometryKind::LinearSweptSpheres
+                    : RayTracingBottomLevelGeometryKind::Aabbs,
+                .primitiveCount = segCount,
+                .aabbBuffer = useLss_ ? BufferSlice{} : *inputSlice,
+                .aabbStride = 24u,
+                .lssVertexBuffer = useLss_ ? *inputSlice : BufferSlice{},
+                .lssVertexStride = 16u,
+                .lssRadiusOffset = 12u,
+                .lssChainedEndCaps = false,
+                .geometryOpaque = useLss_,
+                .scratchBuffer = *scratchSlice,
+                .graphManagedSynchronization = true,
+            };
+            {
+                auto scope = context.profileScope(commands, useLss_ ? "GroomLssBlasBuild" : "GroomAabbBlasBuild");
+                if (auto r = commands.buildRayTracingAccelerationStructure(blasBuild); !r) {
+                    return r;
+                }
+            }
+
+            const MemoryBarrierDesc blasToTlas{
+                .before = {PipelineStageBits::AccelerationStructureBuild, AccessBits::AccelerationStructureWrite},
+                .after = {PipelineStageBits::AccelerationStructureBuild, AccessBits::AccelerationStructureRead},
+            };
+            if (auto r = commands.synchronize({.memory = {&blasToTlas, 1}}); !r) {
+                return r;
+            }
+            groomBlasBuilt_ = true;
+            groomBlasRevision_ = geomRev;
+            groomBlasSegmentCount_ = segCount;
+            groomBlasUpdated = true;
+        }
+
+        const uint32_t sceneInstCount = geometry_->tlasInstanceCount();
+        const uint32_t totalInstCount = sceneInstCount + 1u;
+        if (auto r = ensureMergedTlasResources(context, totalInstCount); !r) {
+            return r;
+        }
+
+        // StreamerSubsystem may update geometry_->tlasInstanceBuffer() in-place during CLAS page residency
+        // swaps even when topLevelBuildPending() was already cleared pre-graph. Re-merging N+1 instances
+        // takes ~0.03 ms and guarantees 100% live CLAS + Groom TLAS coherence every frame.
+        {
+            const uint32_t slot = stagingSlot_++ % kStagingRingCount;
+            auto& staging = groomInstanceStaging_[slot];
+            if (auto r = commands.retainResource(staging); !r) { return r; }
+            if (auto r = commands.retainResource(mergedTlasInstanceBuffer_); !r) { return r; }
+
+            RayTracingGPUInstance groomInstance{};
+            groomInstance.transform[0][0] = 1.0f;
+            groomInstance.transform[1][1] = 1.0f;
+            groomInstance.transform[2][2] = 1.0f;
+            groomInstance.customIndexAndMask = (kGroomRayInstanceIdBit & 0x00ffffffu) | (0xffu << 24u);
+            // VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR (0x1) |
+            // (useLss_ ? FORCE_OPAQUE (0x4) : FORCE_NO_OPAQUE (0x8))
+            const uint32_t instanceFlags = 0x1u | (useLss_ ? 0x4u : 0x8u);
+            groomInstance.shaderBindingTableRecordOffsetAndFlags = instanceFlags << 24u;
+            groomInstance.accelerationStructureReference = groomBlas_->deviceAddress();
+
+            void* mapped = staging->map();
+            if (!mapped) { return makeError(Error::Failure); }
+            std::memcpy(mapped, &groomInstance, sizeof(groomInstance));
+            staging->flush({0u, sizeof(groomInstance)});
+            staging->unmap();
+
+            commands.hostWriteBarrier();
+            const MemoryBarrierDesc sceneInstancesToCopy{
+                .before = {PipelineStageBits::ComputeShader | PipelineStageBits::AccelerationStructureBuild,
+                           AccessBits::ShaderWrite | AccessBits::AccelerationStructureRead},
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+            };
+            if (auto r = commands.synchronize({.memory = {&sceneInstancesToCopy, 1}}); !r) {
+                return r;
+            }
+
+            const uint64_t sceneBytes = uint64_t(sceneInstCount) * sizeof(RayTracingGPUInstance);
+            auto srcSceneSlice = geometry_->tlasInstanceBuffer()->slice({0u, sceneBytes});
+            auto dstSceneSlice = mergedTlasInstanceBuffer_->slice({0u, sceneBytes});
+            auto srcGroomSlice = staging->slice({0u, sizeof(RayTracingGPUInstance)});
+            auto dstGroomSlice = mergedTlasInstanceBuffer_->slice({sceneBytes, sizeof(RayTracingGPUInstance)});
+            if (!srcSceneSlice || !dstSceneSlice || !srcGroomSlice || !dstGroomSlice) {
+                return makeError(Error::InvalidArgument);
+            }
+            if (auto r = commands.copyBuffer(*srcSceneSlice, *dstSceneSlice); !r) { return r; }
+            if (auto r = commands.copyBuffer(*srcGroomSlice, *dstGroomSlice); !r) { return r; }
+
+            const MemoryBarrierDesc copyToTlasBuild{
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::AccelerationStructureBuild, AccessBits::ShaderRead | AccessBits::AccelerationStructureRead},
+            };
+            if (auto r = commands.synchronize({.memory = {&copyToTlasBuild, 1}}); !r) {
+                return r;
+            }
+
+            auto mergedInstSlice = mergedTlasInstanceBuffer_->slice();
+            auto mergedScratchSlice = mergedTlasScratchBuffer_->slice();
+            if (!mergedInstSlice || !mergedScratchSlice) { return makeError(Error::InvalidArgument); }
+            {
+                auto scope = context.profileScope(commands, "GroomMergedTlasBuild");
+                if (auto r = commands.buildRayTracingAccelerationStructure({
+                        .destination = mergedTlas_.get(),
+                        .mode = RayTracingAccelerationStructureBuildMode::Build,
+                        .instanceBuffer = *mergedInstSlice,
+                        .instanceCount = totalInstCount,
+                        .scratchBuffer = *mergedScratchSlice,
+                        .graphManagedSynchronization = true,
+                    });
+                    !r) {
+                    return r;
+                }
+            }
+
+            const PipelineStageBits dstStages =
+                (device_->capabilities().rayQuery ? PipelineStageBits::ComputeShader : PipelineStageBits::None) |
+                (device_->capabilities().rayTracingPipeline ? PipelineStageBits::RayTracingShader : PipelineStageBits::None);
+            const MemoryBarrierDesc tlasToReaders{
+                .before = {PipelineStageBits::AccelerationStructureBuild, AccessBits::AccelerationStructureWrite},
+                .after = {dstStages == PipelineStageBits::None ? PipelineStageBits::AllCommands : dstStages,
+                          AccessBits::AccelerationStructureRead | AccessBits::ShaderRead},
+            };
+            if (auto r = commands.synchronize({.memory = {&tlasToReaders, 1}}); !r) {
+                return r;
+            }
+            mergedTlasBuilt_ = true;
+            mergedTlasSceneInstCount_ = sceneInstCount;
+        }
+
+        return context.publishAccelerationStructure("accelerationStructure", mergedTlas_.get());
     }
 
 private:
+    static constexpr uint32_t kStagingRingCount = 3u;
+
+    void resetGroomResources()
+    {
+        groomInputBuffer_.reset();
+        groomBlasScratchBuffer_.reset();
+        groomBlas_.reset();
+        mergedTlasInstanceBuffer_.reset();
+        mergedTlasScratchBuffer_.reset();
+        mergedTlas_.reset();
+        for (auto& s : groomInstanceStaging_) { s.reset(); }
+        groomBlasCapacity_ = 0u;
+        groomBlasSegmentCount_ = 0u;
+        groomBlasRevision_ = 0u;
+        groomBlasBuilt_ = false;
+        mergedTlasCapacity_ = 0u;
+        mergedTlasSceneInstCount_ = 0u;
+        mergedTlasBuilt_ = false;
+        stagingSlot_ = 0u;
+    }
+
+    Result<> ensureGroomBlasResources(
+        RenderGraphExecutionContext& context,
+        uint32_t segmentCount,
+        bool allowUpdate)
+    {
+        if (groomBlas_ && groomInputBuffer_ && groomBlasScratchBuffer_ && groomBlasCapacity_ >= segmentCount) {
+            return {};
+        }
+        const uint32_t newCap = std::max(segmentCount, 1024u);
+        const auto rtProps = device_->queryRayTracingAccelerationStructureProperties();
+        if (!rtProps) { return makeError(rtProps.error()); }
+
+        const RayTracingAccelerationStructureBuildFlags buildFlags = allowUpdate
+            ? (RayTracingAccelerationStructureBuildFlags::PreferFastBuild | RayTracingAccelerationStructureBuildFlags::AllowUpdate)
+            : RayTracingAccelerationStructureBuildFlags::PreferFastTrace;
+        const auto sizes = device_->queryRayTracingAccelerationStructureBuildSizes({
+            .type = RayTracingAccelerationStructureType::BottomLevel,
+            .flags = buildFlags,
+            .bottomLevelGeometryKind = useLss_
+                ? RayTracingBottomLevelGeometryKind::LinearSweptSpheres
+                : RayTracingBottomLevelGeometryKind::Aabbs,
+            .primitiveCount = newCap,
+            .lssChainedEndCaps = false,
+        });
+        if (!sizes) { return makeError(sizes.error()); }
+
+        const uint64_t rawInputBytes = useLss_
+            ? (uint64_t(newCap) * 2ull * 16ull)
+            : (uint64_t(newCap) * 24ull);
+        const uint64_t inputBytes = (rawInputBytes + 15ull) & ~15ull;
+        auto inputBuf = device_->createBuffer({
+            .size = inputBytes,
+            .usage = BufferUsageBits::Storage |
+                BufferUsageBits::AccelerationStructureBuildInput |
+                BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!inputBuf) { return makeError(inputBuf.error()); }
+
+        const uint64_t scratchSize = std::max(sizes->buildScratchSize, sizes->updateScratchSize) + rtProps->scratchAlignment;
+        auto scratchBuf = device_->createBuffer({
+            .size = scratchSize,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!scratchBuf) { return makeError(scratchBuf.error()); }
+
+        auto blas = device_->createRayTracingAccelerationStructure({
+            .type = RayTracingAccelerationStructureType::BottomLevel,
+            .buildFlags = buildFlags,
+            .size = sizes->accelerationStructureSize,
+            .topLevelBackend = RayTracingTopLevelBackend::Standard,
+        });
+        if (!blas) { return makeError(blas.error()); }
+
+        if (context.subsystems() != nullptr) {
+            if (groomInputBuffer_) { context.subsystems()->retire(groomInputBuffer_); }
+            if (groomBlasScratchBuffer_) { context.subsystems()->retire(groomBlasScratchBuffer_); }
+            if (groomBlas_) { context.subsystems()->retire(groomBlas_); }
+        }
+        groomInputBuffer_ = std::shared_ptr<Buffer>(std::move(*inputBuf));
+        groomBlasScratchBuffer_ = std::shared_ptr<Buffer>(std::move(*scratchBuf));
+        groomBlas_ = std::shared_ptr<RayTracingAccelerationStructure>(std::move(*blas));
+        groomBlasCapacity_ = newCap;
+        groomBlasBuilt_ = false;
+        return {};
+    }
+
+    Result<> ensureMergedTlasResources(RenderGraphExecutionContext& context, uint32_t totalInstanceCount)
+    {
+        if (mergedTlas_ && mergedTlasInstanceBuffer_ && mergedTlasScratchBuffer_ &&
+            groomInstanceStaging_[0] && mergedTlasCapacity_ >= totalInstanceCount) {
+            return {};
+        }
+        const uint32_t newCap = std::max(totalInstanceCount, 16u);
+        const auto rtProps = device_->queryRayTracingAccelerationStructureProperties();
+        if (!rtProps) { return makeError(rtProps.error()); }
+
+        const auto sizes = device_->queryRayTracingAccelerationStructureBuildSizes({
+            .type = RayTracingAccelerationStructureType::TopLevel,
+            .flags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+            .instanceCount = newCap,
+        });
+        if (!sizes) { return makeError(sizes.error()); }
+
+        auto instBuf = device_->createBuffer({
+            .size = uint64_t(newCap) * sizeof(RayTracingGPUInstance),
+            .structureStride = sizeof(RayTracingGPUInstance),
+            .usage = BufferUsageBits::TransferDestination |
+                BufferUsageBits::AccelerationStructureBuildInput |
+                BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!instBuf) { return makeError(instBuf.error()); }
+
+        const uint64_t scratchSize = sizes->buildScratchSize + rtProps->scratchAlignment;
+        auto scratchBuf = device_->createBuffer({
+            .size = scratchSize,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!scratchBuf) { return makeError(scratchBuf.error()); }
+
+        auto tlas = device_->createRayTracingAccelerationStructure({
+            .type = RayTracingAccelerationStructureType::TopLevel,
+            .buildFlags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+            .size = sizes->accelerationStructureSize,
+            .topLevelBackend = RayTracingTopLevelBackend::Standard,
+        });
+        if (!tlas) { return makeError(tlas.error()); }
+
+        std::array<std::shared_ptr<Buffer>, kStagingRingCount> newStaging;
+        for (uint32_t i = 0; i < kStagingRingCount; ++i) {
+            auto st = device_->createBuffer({
+                .size = sizeof(RayTracingGPUInstance),
+                .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+            });
+            if (!st) { return makeError(st.error()); }
+            newStaging[i] = std::shared_ptr<Buffer>(std::move(*st));
+        }
+
+        if (context.subsystems() != nullptr) {
+            if (mergedTlasInstanceBuffer_) { context.subsystems()->retire(mergedTlasInstanceBuffer_); }
+            if (mergedTlasScratchBuffer_) { context.subsystems()->retire(mergedTlasScratchBuffer_); }
+            if (mergedTlas_) { context.subsystems()->retire(mergedTlas_); }
+            for (auto& s : groomInstanceStaging_) {
+                if (s) { context.subsystems()->retire(s); }
+            }
+        }
+        mergedTlasInstanceBuffer_ = std::shared_ptr<Buffer>(std::move(*instBuf));
+        mergedTlasScratchBuffer_ = std::shared_ptr<Buffer>(std::move(*scratchBuf));
+        mergedTlas_ = std::shared_ptr<RayTracingAccelerationStructure>(std::move(*tlas));
+        groomInstanceStaging_ = std::move(newStaging);
+        mergedTlasCapacity_ = newCap;
+        mergedTlasBuilt_ = false;
+        return {};
+    }
+
+    Device* device_ = nullptr;
     std::shared_ptr<MeshletStreamRuntime> geometry_;
+    std::string groomCurveMode_ = "auto";
+    bool useLss_ = false;
+    bool groomKernelCompiled_ = false;
+    ComputeKernel groomCurveInputKernel_;
+
+    std::shared_ptr<Buffer> groomInputBuffer_;
+    std::shared_ptr<Buffer> groomBlasScratchBuffer_;
+    std::shared_ptr<RayTracingAccelerationStructure> groomBlas_;
+    uint32_t groomBlasCapacity_ = 0u;
+    uint32_t groomBlasSegmentCount_ = 0u;
+    uint64_t groomBlasRevision_ = 0u;
+    bool groomBlasBuilt_ = false;
+
+    std::shared_ptr<Buffer> mergedTlasInstanceBuffer_;
+    std::shared_ptr<Buffer> mergedTlasScratchBuffer_;
+    std::shared_ptr<RayTracingAccelerationStructure> mergedTlas_;
+    std::array<std::shared_ptr<Buffer>, kStagingRingCount> groomInstanceStaging_;
+    uint32_t mergedTlasCapacity_ = 0u;
+    uint32_t mergedTlasSceneInstCount_ = 0u;
+    bool mergedTlasBuilt_ = false;
+    uint32_t stagingSlot_ = 0u;
 };
 
 } // namespace

@@ -429,13 +429,8 @@ DR_PUBLIC struct SceneWavefrontResourceParameters
     DR_PUBLIC DR_BUFFER complexHits;
     DR_PUBLIC DR_BUFFER pathStates;
     DR_PUBLIC DR_BUFFER interiorStacks;
-#ifdef __cplusplus
-    uint32_t reserved0 = 0;
-    uint32_t reserved1 = 0;
-#else
-    public uint reserved0;
-    public uint reserved1;
-#endif
+    DR_PUBLIC DR_BUFFER groomSegments;
+    DR_PUBLIC DR_BUFFER groomMaterials;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kOpenPBRWavefrontQueueHeaderBytes = 16;
@@ -451,6 +446,8 @@ inline constexpr uint32_t kSceneWavefrontOpaqueHitsOffset = 424;
 inline constexpr uint32_t kSceneWavefrontComplexHitsOffset = 428;
 inline constexpr uint32_t kSceneWavefrontPathStatesOffset = 432;
 inline constexpr uint32_t kSceneWavefrontInteriorStacksOffset = 436;
+inline constexpr uint32_t kSceneWavefrontGroomSegmentsOffset = 440;
+inline constexpr uint32_t kSceneWavefrontGroomMaterialsOffset = 444;
 static_assert(offsetof(SceneWavefrontResourceParameters, scene) == 0);
 static_assert(offsetof(SceneWavefrontResourceParameters, rayQueueIn) == kSceneWavefrontRayQueueInOffset);
 static_assert(offsetof(SceneWavefrontResourceParameters, rayQueueOut) == kSceneWavefrontRayQueueOutOffset);
@@ -458,6 +455,8 @@ static_assert(offsetof(SceneWavefrontResourceParameters, opaqueHits) == kSceneWa
 static_assert(offsetof(SceneWavefrontResourceParameters, complexHits) == kSceneWavefrontComplexHitsOffset);
 static_assert(offsetof(SceneWavefrontResourceParameters, pathStates) == kSceneWavefrontPathStatesOffset);
 static_assert(offsetof(SceneWavefrontResourceParameters, interiorStacks) == kSceneWavefrontInteriorStacksOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, groomSegments) == kSceneWavefrontGroomSegmentsOffset);
+static_assert(offsetof(SceneWavefrontResourceParameters, groomMaterials) == kSceneWavefrontGroomMaterialsOffset);
 static_assert(sizeof(SceneWavefrontResourceParameters) == 448);
 #else
 public static const uint kOpenPBRWavefrontQueueHeaderBytes = 16;
@@ -473,6 +472,27 @@ public static const uint kSceneWavefrontOpaqueHitsOffset = 424;
 public static const uint kSceneWavefrontComplexHitsOffset = 428;
 public static const uint kSceneWavefrontPathStatesOffset = 432;
 public static const uint kSceneWavefrontInteriorStacksOffset = 436;
+public static const uint kSceneWavefrontGroomSegmentsOffset = 440;
+public static const uint kSceneWavefrontGroomMaterialsOffset = 444;
+#endif
+
+// Opt-in Groom curve ray tracing extends SceneResourceParameters without altering base offsets.
+DR_PUBLIC struct SceneGroomResourceParameters
+{
+    DR_PUBLIC SceneResourceParameters scene;
+    DR_PUBLIC DR_BUFFER groomSegments;
+    DR_PUBLIC DR_BUFFER groomMaterials;
+};
+#ifdef __cplusplus
+inline constexpr uint32_t kSceneGroomSegmentsOffset = 416;
+inline constexpr uint32_t kSceneGroomMaterialsOffset = 420;
+static_assert(offsetof(SceneGroomResourceParameters, scene) == 0);
+static_assert(offsetof(SceneGroomResourceParameters, groomSegments) == kSceneGroomSegmentsOffset);
+static_assert(offsetof(SceneGroomResourceParameters, groomMaterials) == kSceneGroomMaterialsOffset);
+static_assert(sizeof(SceneGroomResourceParameters) == 424);
+#else
+public static const uint kSceneGroomSegmentsOffset = 416;
+public static const uint kSceneGroomMaterialsOffset = 420;
 #endif
 
 // Opt-in path diagnostics extend only their own packet; production offsets stay fixed.

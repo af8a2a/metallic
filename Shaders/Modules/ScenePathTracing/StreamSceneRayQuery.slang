@@ -103,6 +103,141 @@ public bool traceStrictOpaqueShadow(Ray ray, float nearDistance, float farDistan
 }
 #endif
 
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+public uint decodeGroomSegmentMaterialIndex(uint segIdx)
+{
+    ByteAddressBuffer segs = sceneGroomSegmentsBuffer();
+    uint4 identity = segs.Load4(segIdx * 64u + 48u);
+    return kGroomMaterialIndexBit | (identity.z & 0x7fffffffu);
+}
+
+public bool intersectGroomSegmentRay(uint segIdx, Ray ray, float tMin, float tMax, out float outHitT)
+{
+    outHitT = tMax;
+    ByteAddressBuffer segs = sceneGroomSegmentsBuffer();
+    uint base = segIdx * 64u;
+    float4 a = asfloat(segs.Load4(base + 0u));
+    float4 b = asfloat(segs.Load4(base + 16u));
+    float4 params = asfloat(segs.Load4(base + 32u));
+    if (params.z <= 0.0) { return false; }
+
+    float3 p0 = a.xyz;
+    float r0 = max(a.w, 1e-5);
+    float3 p1 = b.xyz;
+    float r1 = max(b.w, 1e-5);
+    float3 d = ray.direction;
+    float3 v = p1 - p0;
+    float dr = r1 - r0;
+    float3 w = ray.origin - p0;
+
+    float bestT = tMax;
+    bool hitAny = false;
+
+    float vv = dot(v, v);
+    float k2 = vv - dr * dr;
+    if (k2 > 1e-12) {
+        float invK2 = 1.0 / k2;
+        float u0 = (dot(v, w) + r0 * dr) * invK2;
+        float u1 = dot(v, d) * invK2;
+        float3 q0 = w - v * u0;
+        float3 q1 = d - v * u1;
+        float rho0 = r0 + dr * u0;
+        float rho1 = dr * u1;
+        float A = dot(q1, q1) - rho1 * rho1;
+        float B = dot(q0, q1) - rho0 * rho1;
+        float C = dot(q0, q0) - rho0 * rho0;
+        float disc = B * B - A * C;
+        if (disc >= 0.0 && abs(A) > 1e-12) {
+            float sqrtDisc = sqrt(disc);
+            float invA = 1.0 / A;
+            float t0 = (-B - sqrtDisc) * invA;
+            float t1 = (-B + sqrtDisc) * invA;
+            float tNear = min(t0, t1);
+            float tFar = max(t0, t1);
+            float uNear = u0 + tNear * u1;
+            if (tNear >= tMin && tNear < bestT && uNear >= 0.0 && uNear <= 1.0 && (r0 + dr * uNear) > 0.0) {
+                bestT = tNear;
+                hitAny = true;
+            } else {
+                float uFar = u0 + tFar * u1;
+                if (tFar >= tMin && tFar < bestT && uFar >= 0.0 && uFar <= 1.0 && (r0 + dr * uFar) > 0.0) {
+                    bestT = tFar;
+                    hitAny = true;
+                }
+            }
+        }
+    }
+
+    [unroll] for (uint cap = 0u; cap < 2u; ++cap) {
+        float3 c = cap == 0u ? p0 : p1;
+        float r = cap == 0u ? r0 : r1;
+        float3 oc = ray.origin - c;
+        float bS = dot(oc, d);
+        float cS = dot(oc, oc) - r * r;
+        float discS = bS * bS - cS;
+        if (discS >= 0.0) {
+            float s = sqrt(discS);
+            float tS = -bS - s;
+            if (tS < tMin) { tS = -bS + s; }
+            if (tS >= tMin && tS < bestT) {
+                bestT = tS;
+                hitAny = true;
+            }
+        }
+    }
+
+    outHitT = bestT;
+    return hitAny;
+}
+
+public bool decodeGroomRayHit(uint segIdx, Ray ray, float hitT, out HitInfo hit)
+{
+    hit = (HitInfo)0;
+    ByteAddressBuffer segs = sceneGroomSegmentsBuffer();
+    uint base = segIdx * 64u;
+    float4 a = asfloat(segs.Load4(base + 0u));
+    float4 b = asfloat(segs.Load4(base + 16u));
+    float4 params = asfloat(segs.Load4(base + 32u));
+    uint4 identity = segs.Load4(base + 48u);
+
+    float3 p0 = a.xyz;
+    float3 p1 = b.xyz;
+    float3 axis = p1 - p0;
+    float axisLen2 = dot(axis, axis);
+    float3 tangent = axisLen2 > 1e-12 ? (axis * rsqrt(axisLen2)) : float3(0.0, 1.0, 0.0);
+
+    float3 pos = ray.origin + ray.direction * hitT;
+    float u = axisLen2 > 1e-12 ? saturate(dot(pos - p0, axis) / axisLen2) : 0.5;
+    float3 spinePos = lerp(p0, p1, u);
+    float3 radial = pos - spinePos;
+    radial -= tangent * dot(radial, tangent);
+    float radialLen2 = dot(radial, radial);
+    float3 normalFallback = -ray.direction - tangent * dot(-ray.direction, tangent);
+    float fallbackLen2 = dot(normalFallback, normalFallback);
+    float3 geoNormal = radialLen2 > 1e-14
+        ? (radial * rsqrt(radialLen2))
+        : (fallbackLen2 > 1e-12 ? (normalFallback * rsqrt(fallbackLen2)) : float3(0.0, 0.0, 1.0));
+    float3 bitangent = cross(geoNormal, tangent);
+    float bitanLen2 = dot(bitangent, bitangent);
+    bitangent = bitanLen2 > 1e-12 ? (bitangent * rsqrt(bitanLen2)) : float3(1.0, 0.0, 0.0);
+
+    hit.t = hitT;
+    hit.position = pos;
+    hit.geometryNormal = geoNormal;
+    hit.normal = geoNormal;
+    hit.tangent = float4(tangent, 1.0);
+    hit.bitangent = bitangent;
+    hit.texcoord = float2(lerp(params.x, params.y, u), 0.5);
+    hit.materialIndex = kGroomMaterialIndexBit | (identity.z & 0x7fffffffu);
+    hit.instanceIndex = kGroomRayInstanceIdBit;
+    hit.primitiveIndex = segIdx;
+    hit.triangleIndex = segIdx;
+    hit.rayConeLodConstant = 0.0;
+    hit.frontFace = dot(geoNormal, ray.direction) <= 0.0;
+    return true;
+}
+#endif
+
 public struct StreamRawHit
 {
     public uint instanceId;
@@ -156,13 +291,44 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_NONE, 0xff, desc);
     while (query.Proceed()) {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+        uint candType = query.CandidateType();
+        if (candType == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             streamRayAlphaAccepts(query.CandidateInstanceID(), uint(query.CandidateClusterID()),
                 query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), ray, query.CandidateTriangleRayT(), push)) {
             query.CommitNonOpaqueTriangleHit();
         }
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+        else if (candType == CANDIDATE_PROCEDURAL_PRIMITIVE &&
+            (query.CandidateInstanceID() & kGroomRayInstanceIdBit) != 0u) {
+            float candT;
+            if (intersectGroomSegmentRay(query.CandidatePrimitiveIndex(), ray, desc.TMin, query.CommittedRayT(), candT)) {
+                query.CommitProceduralPrimitiveHit(candT);
+            }
+        }
+#endif
     }
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { return false; }
+    uint committedStatus = query.CommittedStatus();
+    if (committedStatus == COMMITTED_NOTHING) { return false; }
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+    if ((query.CommittedInstanceID() & kGroomRayInstanceIdBit) != 0u) {
+        hitT = query.CommittedRayT();
+        if (occlusionOnly) { return true; }
+        uint segIdx = query.CommittedPrimitiveIndex();
+        rawHit.instanceId = query.CommittedInstanceID();
+        rawHit.clusterId = 0u;
+        rawHit.primitiveId = segIdx;
+        rawHit.barycentrics = float2(0.0);
+        rawHit.t = hitT;
+        if (classifyShadow) {
+            opaqueShadow = true;
+            hit.t = hitT;
+            hit.materialIndex = decodeGroomSegmentMaterialIndex(segIdx);
+            return true;
+        }
+        return decodeGroomRayHit(segIdx, ray, hitT, hit);
+    }
+#endif
+    if (committedStatus != COMMITTED_TRIANGLE_HIT) { return false; }
     // Coverage is already accepted; shadow callers need no committed surface.
     if (occlusionOnly) { return true; }
     instanceIndex = query.CommittedInstanceID();

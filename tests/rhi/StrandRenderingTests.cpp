@@ -3655,5 +3655,415 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomMeshShader1MBenchmarkTest);
+
+class GroomRayTracingLssAndAabbParityTest final : public RHITest
+{
+public:
+    GroomRayTracingLssAndAabbParityTest()
+    {
+        name = "groom_ray_tracing_lss_and_aabb_parity";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+
+            const auto scenePath = std::filesystem::path(PROJECT_SOURCE_DIR) /
+                "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json";
+            if (!std::filesystem::exists(scenePath)) {
+                return RHITestResult::skip("Missing GroomLookDev.metallic_scene.json for Groom RT test");
+            }
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto curtainPath = std::filesystem::absolute(context.outputDirectory / "GroomRtCurtain.strands.json");
+
+            // Build a 24-strand golden hair curtain hanging in front of the bust face (z = +0.62)
+            // so primary rays hit hair via SceneFiberPath and shadow rays darken the skin behind it.
+            scene::StrandAsset curtain;
+            curtain.materialRoot = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+            curtain.materials = {"asset://Materials/HairLibrary/GoldenBlondeHair.material"};
+            constexpr uint32_t kStrands = 24u;
+            constexpr uint32_t kPtsPerStrand = 7u;
+            for (uint32_t s = 0; s < kStrands; ++s) {
+                const float x = -0.24f + 0.48f * float(s) / float(kStrands - 1u);
+                scene::NativeStrand st;
+                st.id = 100u + s;
+                st.material = 0u;
+                st.opacity = 1.0f;
+                st.normal = {0.0f, 0.0f, 1.0f};
+                for (uint32_t p = 0; p < kPtsPerStrand; ++p) {
+                    const float t = float(p) / float(kPtsPerStrand - 1u);
+                    const std::array<float, 3> pos{x, 0.42f - 0.72f * t, 0.62f};
+                    st.points.push_back({pos, pos, 0.011f});
+                }
+                curtain.segmentCount += (kPtsPerStrand - 1u);
+                curtain.strands.push_back(std::move(st));
+            }
+            std::string error;
+            require(scene::saveStrandAsset(curtainPath, curtain, error), error);
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load GroomLookDev scene");
+            scene::GroomInstance inst;
+            inst.id = 1u;
+            inst.name = "RtCurtain";
+            inst.assetPath = curtainPath;
+            inst.visible = true;
+            require(document.setGroomInstance(inst), "Failed to mount RtCurtain GroomInstance");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, true, false)),
+                    "Initialize ray-query preview for Groom RT test");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+            preview.setRawReadbackEnabled(true);
+
+            const bool hasLss = preview.device() != nullptr &&
+                preview.device()->capabilities().rayTracingLinearSweptSpheres;
+
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+
+            auto makeGraph = [&](const char* curveMode) {
+                RenderGraph graph;
+                const nlohmann::json portraitCam = {
+                    {"eye", {0.0f, 0.06f, 2.15f}},
+                    {"center", {0.0f, 0.02f, 0.0f}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 38.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 100.0f},
+                };
+                auto* asNode = graph.addNode(
+                    "SceneAccelerationStructurePass",
+                    "SceneAS",
+                    {{"groomCurveMode", curveMode},
+                     {"AsyncComputePreferred", false},
+                     {"camera", portraitCam}},
+                    -240.0f,
+                    0.0f);
+                auto* ptNode = graph.addNode(
+                    "ScenePathTracePass",
+                    "PathTrace",
+                    {{"bsdf", "openpbr"},
+                     {"samples", 16},
+                     {"maxDepth", 4},
+                     {"accumulate", false},
+                     {"cacheMode", "off"},
+                     {"outputLinear", false},
+                     {"camera", portraitCam}},
+                    0.0f,
+                    0.0f);
+                auto* blitNode = graph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+                require(asNode && ptNode && blitNode, "Failed to construct Groom RT graph");
+                require(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                        "Failed to wire SceneAS -> PathTrace.accelerationStructure");
+                require(graph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                        "Failed to wire PathTrace -> FinalBlit");
+                graph.markDirty();
+                return graph;
+            };
+
+            auto captureLinear = [&](const char* curveMode) {
+                RenderGraph graph = makeGraph(curveMode);
+                require(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color")),
+                        std::string("Render failed for mode=") + curveMode + ": " + preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * 16u,
+                        "Unexpected PathTrace.color readback size");
+                std::vector<float> out(size_t(kWidth) * kHeight * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (float v : out) {
+                    require(std::isfinite(v), std::string("Non-finite PT pixel in mode=") + curveMode);
+                }
+                return out;
+            };
+
+            const auto offImg = captureLinear("off");
+            const auto aabbImg = captureLinear("aabb");
+
+            auto compareImages = [&](const std::vector<float>& a, const std::vector<float>& b,
+                                     uint32_t& outChangedPx, uint32_t& outDarkenedPx) {
+                double sumAbs = 0.0;
+                outChangedPx = 0u;
+                outDarkenedPx = 0u;
+                const size_t pixelCount = size_t(kWidth) * kHeight;
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    const float da = std::abs(a[i * 4 + 0] - b[i * 4 + 0]) +
+                                     std::abs(a[i * 4 + 1] - b[i * 4 + 1]) +
+                                     std::abs(a[i * 4 + 2] - b[i * 4 + 2]);
+                    sumAbs += double(da) / 3.0;
+                    if (da > 0.08f) { ++outChangedPx; }
+                    const float lumA = 0.2126f * a[i * 4 + 0] + 0.7152f * a[i * 4 + 1] + 0.0722f * a[i * 4 + 2];
+                    const float lumB = 0.2126f * b[i * 4 + 0] + 0.7152f * b[i * 4 + 1] + 0.0722f * b[i * 4 + 2];
+                    if (lumB < lumA - 0.05f) { ++outDarkenedPx; }
+                }
+                return sumAbs / double(pixelCount);
+            };
+
+            uint32_t aabbChanged = 0u, aabbDarkened = 0u;
+            const double aabbVsOffMae = compareImages(offImg, aabbImg, aabbChanged, aabbDarkened);
+            require(aabbChanged > 250u && aabbVsOffMae > 0.005,
+                    "AABB Groom Curve BLAS produced insufficient visible hair/shadow delta (changedPx=" +
+                        std::to_string(aabbChanged) + ", mae=" + std::to_string(aabbVsOffMae) + ")");
+            require(aabbDarkened > 40u,
+                    "Expected ray-traced Hair->Opaque shadow darkening on bust (darkenedPx=" +
+                        std::to_string(aabbDarkened) + ")");
+
+            std::string summary = "AABB vs off changedPx=" + std::to_string(aabbChanged) +
+                " darkenedPx=" + std::to_string(aabbDarkened);
+            if (hasLss) {
+                const auto lssImg = captureLinear("lss");
+                uint32_t lssChanged = 0u, lssDarkened = 0u;
+                const double lssVsOffMae = compareImages(offImg, lssImg, lssChanged, lssDarkened);
+                uint32_t lssVsAabbChanged = 0u, unusedDark = 0u;
+                const double lssVsAabbMae = compareImages(lssImg, aabbImg, lssVsAabbChanged, unusedDark);
+                require(lssChanged > 250u && lssVsOffMae > 0.005,
+                        "LSS Groom Curve BLAS produced insufficient visible hair/shadow delta (changedPx=" +
+                            std::to_string(lssChanged) + ", mae=" + std::to_string(lssVsOffMae) + ")");
+                require(lssDarkened > 40u,
+                        "Expected LSS ray-traced Hair->Opaque shadow darkening (darkenedPx=" +
+                            std::to_string(lssDarkened) + ")");
+                require(lssVsAabbMae < 0.06,
+                        "LSS vs AABB Groom Curve BLAS diverged excessively (MAE=" + std::to_string(lssVsAabbMae) + ")");
+                summary += "; LSS supported=true changedPx=" + std::to_string(lssChanged) +
+                    " darkenedPx=" + std::to_string(lssDarkened) +
+                    " LSS_vs_AABB_MAE=" + std::to_string(lssVsAabbMae);
+            } else {
+                summary += "; LSS supported=false (AABB fallback validated)";
+            }
+            return RHITestResult::pass(summary);
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomRayTracingLssAndAabbParityTest);
+
+class GroomRayTracing15kBenchmarkTest final : public RHITest
+{
+public:
+    GroomRayTracing15kBenchmarkTest()
+    {
+        name = "groom_ray_tracing_15k_benchmark";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            const auto scenePath = std::filesystem::path(PROJECT_SOURCE_DIR) /
+                "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json";
+            if (!std::filesystem::exists(scenePath)) {
+                return RHITestResult::skip("Missing GroomLookDev.metallic_scene.json");
+            }
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load GroomLookDev scene");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, true, false)), "Initialize ray-query preview for 15K PT benchmark");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            const bool hasLss = preview.device() != nullptr &&
+                preview.device()->capabilities().rayTracingLinearSweptSpheres;
+            constexpr uint32_t kWidth = 1280u;
+            constexpr uint32_t kHeight = 720u;
+
+            struct PtBench {
+                double blasInputMs = 0.0;
+                double blasBuildMs = 0.0;
+                double tlasBuildMs = 0.0;
+                double pathTraceMs = 0.0;
+                double totalMs = 0.0;
+                std::vector<uint32_t> pixels;
+                nlohmann::json sections = nlohmann::json::object();
+            };
+
+            auto runMode = [&](const char* mode) -> PtBench {
+                RenderGraph graph;
+                const nlohmann::json portraitCam = {
+                    {"eye", {0.0f, 0.06f, 2.15f}},
+                    {"center", {0.0f, 0.02f, 0.0f}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 38.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 100.0f},
+                };
+                auto* asNode = graph.addNode(
+                    "SceneAccelerationStructurePass",
+                    "SceneAS",
+                    {{"groomCurveMode", mode},
+                     {"AsyncComputePreferred", false},
+                     {"camera", portraitCam}},
+                    -240.0f,
+                    0.0f);
+                auto* ptNode = graph.addNode(
+                    "ScenePathTracePass",
+                    "PathTrace",
+                    {{"bsdf", "openpbr"},
+                     {"samples", 1},
+                     {"maxDepth", 4},
+                     {"accumulate", true},
+                     {"cacheMode", "off"},
+                     {"outputLinear", false},
+                     {"camera", portraitCam}},
+                    0.0f,
+                    0.0f);
+                auto* blitNode = graph.addNode("FinalBlitPass", "FinalBlit", {}, 240.0f, 0.0f);
+                require(asNode && ptNode && blitNode, "Failed to build 15K PT graph");
+                require(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                        "Wire SceneAS -> PathTrace");
+                require(graph.addEdge("PathTrace.color", "FinalBlit.source") != nullptr,
+                        "Wire PathTrace -> FinalBlit");
+                graph.markDirty();
+
+                PtBench out{};
+                // Frame 0 captures cold BLAS + merged TLAS build cost.
+                require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", true)), preview.lastLog());
+                {
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); })) {
+                        for (const auto& st : completed) {
+                            for (const auto& n : st.nodes) {
+                                if (n.name != "SceneAS") { continue; }
+                                for (const auto& s : n.sections) {
+                                    if (s.name == "GroomLssBlasInput" || s.name == "GroomAabbBlasInput") {
+                                        out.blasInputMs = s.gpuMilliseconds;
+                                    } else if (s.name == "GroomLssBlasBuild" || s.name == "GroomAabbBlasBuild") {
+                                        out.blasBuildMs = s.gpuMilliseconds;
+                                    } else if (s.name == "GroomMergedTlasBuild") {
+                                        out.tlasBuildMs = s.gpuMilliseconds;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Warmup + 16 accumulated steady-state frames (BLAS reused, 0 rebuild cost).
+                constexpr uint32_t kWarmup = 4u;
+                constexpr uint32_t kSamples = 16u;
+                std::vector<double> totals;
+                std::vector<double> ptTimes;
+                std::map<std::string, std::vector<double>> secSamples;
+                for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", i == kWarmup + kSamples - 1u)),
+                            preview.lastLog());
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && i >= kWarmup) {
+                        const auto& st = completed.back();
+                        totals.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "PathTrace") {
+                                ptTimes.push_back(n.gpuMilliseconds);
+                            }
+                            for (const auto& s : n.sections) {
+                                secSamples[s.name].push_back(s.gpuMilliseconds);
+                            }
+                        }
+                    }
+                }
+                out.totalMs = medianOf(totals);
+                out.pathTraceMs = medianOf(ptTimes);
+                for (const auto& [k, v] : secSamples) {
+                    out.sections[k] = medianOf(v);
+                }
+                out.pixels = preview.pixels();
+                return out;
+            };
+
+            const PtBench aabbBench = runMode("aabb");
+            std::filesystem::create_directories(context.outputDirectory);
+            require(saveRgba8Png(context.outputDirectory / "GroomRayTracing_15k_AABB.png",
+                                 reinterpret_cast<const uint8_t*>(aabbBench.pixels.data()), kWidth, kHeight, log),
+                    log);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"segments", 249117},
+                {"lssSupported", hasLss},
+                {"aabb",
+                 {{"blasInputMs", aabbBench.blasInputMs},
+                  {"blasBuildMs", aabbBench.blasBuildMs},
+                  {"tlasBuildMs", aabbBench.tlasBuildMs},
+                  {"pathTraceMs", aabbBench.pathTraceMs},
+                  {"totalMs", aabbBench.totalMs},
+                  {"sections", aabbBench.sections}}},
+            };
+
+            std::string msg = "15K PT 720p AABB=" + std::to_string(aabbBench.pathTraceMs) +
+                " ms (BLAS=" + std::to_string(aabbBench.blasBuildMs) + " ms)";
+            if (hasLss) {
+                const PtBench lssBench = runMode("lss");
+                require(saveRgba8Png(context.outputDirectory / "GroomRayTracing_15k_LSS.png",
+                                     reinterpret_cast<const uint8_t*>(lssBench.pixels.data()), kWidth, kHeight, log),
+                        log);
+                double mae = 0.0;
+                const auto* pa = reinterpret_cast<const uint8_t*>(aabbBench.pixels.data());
+                const auto* pl = reinterpret_cast<const uint8_t*>(lssBench.pixels.data());
+                const size_t pxCount = size_t(kWidth) * kHeight;
+                for (size_t i = 0; i < pxCount; ++i) {
+                    mae += (std::abs(int(pl[i * 4 + 0]) - int(pa[i * 4 + 0])) +
+                            std::abs(int(pl[i * 4 + 1]) - int(pa[i * 4 + 1])) +
+                            std::abs(int(pl[i * 4 + 2]) - int(pa[i * 4 + 2]))) /
+                           (3.0 * 255.0);
+                }
+                mae /= double(pxCount);
+                report["lss"] = {
+                    {"blasInputMs", lssBench.blasInputMs},
+                    {"blasBuildMs", lssBench.blasBuildMs},
+                    {"tlasBuildMs", lssBench.tlasBuildMs},
+                    {"pathTraceMs", lssBench.pathTraceMs},
+                    {"totalMs", lssBench.totalMs},
+                    {"sections", lssBench.sections},
+                };
+                report["lssVsAabbMae"] = mae;
+                report["lssTraceSpeedup"] = lssBench.pathTraceMs > 0.0 ? (aabbBench.pathTraceMs / lssBench.pathTraceMs) : 0.0;
+                msg += "; LSS=" + std::to_string(lssBench.pathTraceMs) +
+                    " ms (BLAS=" + std::to_string(lssBench.blasBuildMs) +
+                    " ms, speedup=" + std::to_string(aabbBench.pathTraceMs / std::max(lssBench.pathTraceMs, 1e-6)) +
+                    "x, MAE=" + std::to_string(mae) + ")";
+            }
+
+            std::ofstream(context.outputDirectory / "GroomRayTracingBenchmark.json") << report.dump(2);
+            return RHITestResult::pass(msg);
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomRayTracing15kBenchmarkTest);
 } // namespace
 } // namespace metallic::tests

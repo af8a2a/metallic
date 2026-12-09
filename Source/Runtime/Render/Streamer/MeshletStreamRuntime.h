@@ -772,6 +772,8 @@ public:
     Buffer* shadingChangeBuffer() const { return blasHeaderBuffer_.get(); }
     bool topLevelBuildPending() const { return topLevelBuildPending_; }
     RayTracingAccelerationStructure* accelerationStructure() const;
+    Buffer* tlasInstanceBuffer() const { return tlasInstanceBuffer_.get(); }
+    uint32_t tlasInstanceCount() const { return asset_.instanceCount(); }
 
     // Frame submissions share persistent CLAS/BLAS/TLAS storage and must be
     // ordered after all consumers of the preceding frame. RenderGraphExecutor

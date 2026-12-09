@@ -145,10 +145,42 @@ public static const uint kPrimitiveHasAuthoredTangents = 1u;
 public static const uint kEnvironmentModeProcedural = 0u;
 public static const uint kEnvironmentModeMap = 1u;
 public static const uint kEnvironmentModeDisabled = 2u;
+public static const uint kGroomRayInstanceIdBit = 0x00800000u;
+public static const uint kGroomMaterialIndexBit = 0x80000000u;
 
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+public ByteAddressBuffer sceneGroomSegmentsBuffer()
+{
+#if defined(METALLIC_GROOM_SEGMENTS_OFFSET) && (METALLIC_GROOM_SEGMENTS_OFFSET == 440)
+    return resolveUniform(getResourceParameterField<SceneWavefrontResourceParameters, ResourceHandle<ByteAddressBuffer>>(
+        kSceneWavefrontGroomSegmentsOffset));
+#else
+    return resolveUniform(getResourceParameterField<SceneGroomResourceParameters, ResourceHandle<ByteAddressBuffer>>(
+        kSceneGroomSegmentsOffset));
+#endif
+}
+
+public StructuredBuffer<SceneMaterialData> sceneGroomMaterials()
+{
+#if defined(METALLIC_GROOM_MATERIALS_OFFSET) && (METALLIC_GROOM_MATERIALS_OFFSET == 444)
+    return resolveBuffer<StructuredBuffer<SceneMaterialData>>(
+        getResourceParameterField<SceneWavefrontResourceParameters, ResourceHandle<ByteAddressBuffer>>(
+            kSceneWavefrontGroomMaterialsOffset));
+#else
+    return resolveBuffer<StructuredBuffer<SceneMaterialData>>(
+        getResourceParameterField<SceneGroomResourceParameters, ResourceHandle<ByteAddressBuffer>>(
+            kSceneGroomMaterialsOffset));
+#endif
+}
+#endif
 
 public SceneMaterialData loadSceneMaterial(uint materialIndex)
 {
+#if defined(METALLIC_GROOM_RAY_TRACING) && METALLIC_GROOM_RAY_TRACING
+    if ((materialIndex & kGroomMaterialIndexBit) != 0u) {
+        return sceneGroomMaterials()[materialIndex & 0x7fffffffu];
+    }
+#endif
     return sceneMaterials()[materialIndex];
 }
 

@@ -32,6 +32,8 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/RenderGraph/RenderGraphAccessPlan.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Render/Subsystem/TerrainVirtualTextureSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 
@@ -607,10 +609,11 @@ public:
     {
         static constexpr std::array required{
             EnvironmentLightingSubsystem::kSubsystemId, GPUSceneSubsystem::kSubsystemId,
+            GroomSubsystem::kSubsystemId,
         };
         static constexpr std::array terrainRequired{
             EnvironmentLightingSubsystem::kSubsystemId, GPUSceneSubsystem::kSubsystemId,
-            TerrainVirtualTextureSubsystem::kSubsystemId,
+            GroomSubsystem::kSubsystemId, TerrainVirtualTextureSubsystem::kSubsystemId,
         };
         if (usesTerrainVirtualTexture()) { return terrainRequired; }
         return required;
@@ -626,6 +629,13 @@ public:
             auto& info = reflection.addBufferInput("rasterInfo", "Visibility producer's camera and scene identity")
                 .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
             info.memoryLocation = MemoryLocation::HostUpload;
+        } else if (!visibilityDeferred_) {
+            reflection.addAccelerationStructureInput("accelerationStructure", "Optional external scene TLAS (e.g. SceneAccelerationStructurePass with Groom Curve BLAS)")
+                .accelerationStructureRead().setOptional();
+        }
+        if (!visibilityDeferred_) {
+            reflection.addBufferInput("simulatedSegments", "Optional GPU-simulated StrandSegmentHot/Cold buffer for Groom ray tracing")
+                .buffer(0, 0).shaderRead().setOptional();
         }
         if (visibilityDeferred_) {
             reflection.addTextureInput("visibility", "Streamed GPUScene visibility IDs").sampledRead().format = Format::R32Uint;
@@ -955,9 +965,17 @@ public:
             resolveWorldEnvironment(context.runtimeScene, context.world()).source ==
                 environment::EnvironmentSource::PhysicalAtmosphere;
         if (currentPhysicalAtmosphere != compiledPhysicalAtmosphere_) { return compile(context, log); }
+        const scene::Scene* recompileScene =
+            context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+        const bool currentGroomRT = !visibilityDeferred_ && !realtime_ &&
+            !boolProperty(properties(), "rayTracingPipeline", false) &&
+            !pathDiagnosticsEnabled() &&
+            !boolProperty(properties(), "splitPrimaryGuides", false) &&
+            GroomSubsystem::peekSceneSegmentCount(recompileScene) > 0u;
+        if (currentGroomRT != compiledGroomRayTracing_) { return compile(context, log); }
         if (const auto binding = sceneResources_.materialBinding()) {
-            if (binding->hasFiberMaterials() != compiledSceneHasFiber_ ||
-                binding->strictlyOpaqueSurface() != compiledSceneStrictlyOpaque_ ||
+            if ((binding->hasFiberMaterials() || currentGroomRT) != compiledSceneHasFiber_ ||
+                (binding->strictlyOpaqueSurface() && !currentGroomRT) != compiledSceneStrictlyOpaque_ ||
                 binding->hasAlphaCoverage() != compiledSceneHasAlphaCoverage_) {
                 return compile(context, log);
             }
@@ -1171,8 +1189,13 @@ public:
             log = "Deferred Lumen previous position, specular and diffuse albedo outputs require exportLumenReceivers";
             return makeError(Error::InvalidArgument);
         }
-        const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials();
-        const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface();
+        const scene::Scene* compileScene =
+            context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+        const bool groomRayTracing = !visibilityDeferred_ && !realtime_ && !rayPipeline &&
+            !pathDiagnosticsEnabled() && !splitPrimaryGuides &&
+            GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u;
+        const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials() || groomRayTracing;
+        const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface() && !groomRayTracing;
         const bool sceneHasAlphaCoverage = sceneResources_.materialBinding()->hasAlphaCoverage();
         const bool physicalAtmosphere =
             (context.runtimeScene == nullptr && context.world() == nullptr) ||
@@ -1184,6 +1207,7 @@ public:
             "|programBinning=" + (programBinning ? "1" : "0") +
             "|coveragePrograms=" + std::to_string(materialCoverageShaderKey(valuePrograms.get())) +
             "|hasFiber=" + (sceneHasFiber ? "1" : "0") +
+            "|groomRT=" + (groomRayTracing ? "1" : "0") +
             "|strictOpaque=" + (sceneStrictlyOpaque ? "1" : "0") +
             "|alphaCoverage=" + (sceneHasAlphaCoverage ? "1" : "0") +
             "|physicalAtmosphere=" + (physicalAtmosphere ? "1" : "0") +
@@ -1491,6 +1515,17 @@ public:
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, pathStates),
                 .kind = ComputeResourceBindingKind::StorageBuffer});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, interiorStacks),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            if (groomRayTracing) {
+                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomSegments),
+                    .kind = ComputeResourceBindingKind::StorageBuffer});
+                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomMaterials),
+                    .kind = ComputeResourceBindingKind::StorageBuffer});
+            }
+        } else if (groomRayTracing) {
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments),
+                .kind = ComputeResourceBindingKind::StorageBuffer});
+            baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomMaterials),
                 .kind = ComputeResourceBindingKind::StorageBuffer});
         }
         if (rayPipeline) {
@@ -1885,7 +1920,20 @@ public:
                     if (!visibilityDeferred_ && !sceneHasFiber && !hasDefine("METALLIC_SCENE_HAS_FIBER")) {
                         request.defines.emplace_back("METALLIC_SCENE_HAS_FIBER", "0");
                     }
-                    if (!visibilityDeferred_ && useOpenPBR && !rayPipeline && !sceneHasAlphaCoverage &&
+                    if (groomRayTracing) {
+                        if (!hasDefine("METALLIC_GROOM_RAY_TRACING")) {
+                            request.defines.emplace_back("METALLIC_GROOM_RAY_TRACING", "1");
+                        }
+                        if (!hasDefine("METALLIC_GROOM_SEGMENTS_OFFSET")) {
+                            request.defines.emplace_back("METALLIC_GROOM_SEGMENTS_OFFSET",
+                                wavefrontPathTrace ? "440" : "416");
+                        }
+                        if (!hasDefine("METALLIC_GROOM_MATERIALS_OFFSET")) {
+                            request.defines.emplace_back("METALLIC_GROOM_MATERIALS_OFFSET",
+                                wavefrontPathTrace ? "444" : "420");
+                        }
+                    }
+                    if (!visibilityDeferred_ && useOpenPBR && !rayPipeline && !sceneHasAlphaCoverage && !groomRayTracing &&
                         !hasDefine("METALLIC_SCENE_NO_ALPHA_COVERAGE")) {
                         request.defines.emplace_back("METALLIC_SCENE_NO_ALPHA_COVERAGE", "1");
                     }
@@ -1925,6 +1973,7 @@ public:
                         .resourceParameterSize = pathDiagnosticsEnabled() ? sizeof(ScenePathDiagnosticResourceParameters) :
                             wavefrontPathTrace ? sizeof(SceneWavefrontResourceParameters) :
                             splitPrimaryGuides ? sizeof(ScenePrimarySplitResourceParameters) :
+                            groomRayTracing ? sizeof(SceneGroomResourceParameters) :
                             realtime_ ? sizeof(SceneRealtimeResourceParameters) : sizeof(SceneResourceParameters),
                         .specializationConstants = specializationConstants,
                         .rootTransport = sourcePolicy.rootTransport()},
@@ -2077,6 +2126,7 @@ public:
         compiledSceneHasFiber_ = sceneHasFiber;
         compiledSceneStrictlyOpaque_ = sceneStrictlyOpaque;
         compiledSceneHasAlphaCoverage_ = sceneHasAlphaCoverage;
+        compiledGroomRayTracing_ = groomRayTracing;
         compiledSingleSampleGuides_ = singleSampleGuides;
         compiledInlineComputeRoot_ = inlineComputeRoot;
         compiledTrustedSceneParameters_ = trustedSceneParameters;
@@ -2627,16 +2677,22 @@ public:
         const auto* prepared = context.preparedScene();
         const auto streamGeometry = diagnosticUsesVisibilityStream() ? diagnosticStream :
             (prepared && prepared->geometry ? prepared->geometry->deferredGpuResources() : MeshletStreamDeferredGPUResourcesView{});
-        if (!visibilityDeferred_ && (!streamGeometry.valid() || !streamGeometry.accelerationStructure)) {
-            return makeError(Error::InvalidArgument);
+        RayTracingAccelerationStructure* boundAccelerationStructure = nullptr;
+        if (!visibilityDeferred_) {
+            boundAccelerationStructure = context.inputAccelerationStructure("accelerationStructure");
+            if (!boundAccelerationStructure) {
+                boundAccelerationStructure = streamGeometry.accelerationStructure;
+            }
+            if (!streamGeometry.valid() || !boundAccelerationStructure) {
+                return makeError(Error::InvalidArgument);
+            }
         }
         std::vector<ComputeDispatchBinding> bindings{
             ComputeDispatchBinding{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lights), .buffer = lights_.buffer()},
             ComputeDispatchBinding{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.celestialLights), .buffer = celestial.buffer.get()},
             ComputeDispatchBinding{
                 .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, scene),
-                .accelerationStructure = visibilityDeferred_ ? nullptr :
-                    streamGeometry.accelerationStructure,
+                .accelerationStructure = boundAccelerationStructure,
             },
             ComputeDispatchBinding{
                 .binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, output),
@@ -2737,6 +2793,34 @@ public:
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePathDiagnosticResourceParameters, pathDiagnostics),
                 .textureView = diagnostic.view()});
         }
+        if (compiledGroomRayTracing_) {
+            const auto* groomSub = context.subsystem<GroomSubsystem>();
+            const auto simSegments = context.inputBuffer("simulatedSegments");
+            Buffer* groomSegBuf = sceneResources_.materialBuffer();
+            Buffer* groomMatBuf = sceneResources_.materialBuffer();
+            if (groomSub != nullptr && groomSub->snapshot().valid()) {
+                const GroomSnapshot& gsnap = groomSub->snapshot();
+                if (gsnap.revision != lastGroomRevision_ || simSegments.valid()) {
+                    lastGroomRevision_ = gsnap.revision;
+                    resetAccumulation_ = true;
+                }
+                if (simSegments.valid()) {
+                    groomSegBuf = simSegments.buffer();
+                } else {
+                    groomSegBuf = gsnap.segmentsBuffer.get();
+                    if (auto r = context.commandBuffer().retainResource(gsnap.segmentsBuffer); !r) { return r; }
+                }
+                groomMatBuf = gsnap.materialsBuffer.get();
+                if (auto r = context.commandBuffer().retainResource(gsnap.materialsBuffer); !r) { return r; }
+            }
+            if (compiledWavefrontPathTrace_) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomSegments), .buffer = groomSegBuf});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomMaterials), .buffer = groomMatBuf});
+            } else {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments), .buffer = groomSegBuf});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomMaterials), .buffer = groomMatBuf});
+            }
+        }
         if (visibilityDeferred_) {
             std::erase_if(bindings, [](const auto& binding) {
                 return binding.binding == METALLIC_RESOURCE_MEMBER(SceneResourceParameters, scene);
@@ -2759,7 +2843,7 @@ public:
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, regirGrid), .buffer = lights_.reGIRBuffer()});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lightsPdf), .textureViews = {punctualPdfViews, 1}});
         }
-        if (sceneResources_.materialBinding()->strictlyOpaqueShadows()) {
+        if (sceneResources_.materialBinding()->strictlyOpaqueShadows() && !compiledGroomRayTracing_) {
             push.deferredSettings |= kScenePathTraceStrictOpaqueShadows;
         }
         MaterialBinningResult materialBins;
@@ -5415,6 +5499,8 @@ private:
     bool compiledSceneHasFiber_ = true;
     bool compiledSceneStrictlyOpaque_ = false;
     bool compiledSceneHasAlphaCoverage_ = true;
+    bool compiledGroomRayTracing_ = false;
+    uint64_t lastGroomRevision_ = 0u;
     Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
         uint32_t width, uint32_t height)
     {
