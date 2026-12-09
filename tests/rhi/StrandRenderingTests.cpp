@@ -7080,5 +7080,391 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomMeshShaderLumenL2L3ParityTest);
+
+class GroomPortraitLumenSkinBounceCompareTest final : public RHITest
+{
+public:
+    GroomPortraitLumenSkinBounceCompareTest()
+    {
+        name = "groom_portrait_lumen_skin_bounce_compare";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            RenderSampleLoadResult lumenSample;
+            std::string log;
+            require(loadBuiltInRenderSample("groom-realtime-strands-lumen", lumenSample, log),
+                    "Failed to load groom-realtime-strands-lumen: " + log);
+            require(!lumenSample.desc.scenePath.empty() && std::filesystem::exists(lumenSample.desc.scenePath),
+                    "Missing GroomLookDev scene: " + lumenSample.desc.scenePath);
+
+            scene::SceneDocument document;
+            require(document.load(lumenSample.desc.scenePath), "Failed to load GroomLookDev.metallic_scene.json");
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize preview for portrait Lumen skin bounce comparison");
+            if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
+                return RHITestResult::skip("GPU does not support Mesh Shaders");
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 960u;
+            constexpr uint32_t kHeight = 720u;
+            const nlohmann::json portraitCam = {
+                {"eye", {0.0f, 0.06f, 2.15f}},
+                {"center", {0.0f, 0.02f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 38.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 100.0f},
+            };
+            RenderView sharedView;
+            require(sharedView.setCameraProperties(portraitCam), "Set portrait Lumen RenderView camera");
+            require(sharedView.setRenderResolution(kWidth, kHeight), "Set portrait Lumen RenderView resolution");
+            sharedView.setAdaptiveResolution(false);
+            preview.bindRenderView(&sharedView);
+
+            auto makePortraitGraph = [&](bool enablePhaseL3Feedback) {
+                RenderSampleLoadResult loaded;
+                std::string err;
+                require(loadBuiltInRenderSample("groom-realtime-strands-lumen", loaded, err), err);
+                RenderGraph graph = std::move(loaded.graph);
+                // Keep static rest pose during A/B comparison so skin ROIs match pixel-for-pixel.
+                if (auto* sim = graph.findNode("SimGuides")) {
+                    sim->properties["wind"] = {0.0f, 0.0f, 0.0f};
+                    sim->properties["windTurbulence"] = 0.0f;
+                }
+                if (!enablePhaseL3Feedback) {
+                    if (auto* st = graph.findNode("ScreenTrace")) {
+                        st->properties["historyProducer"] = "Temporal";
+                    }
+                    if (auto* temp = graph.findNode("Temporal")) {
+                        temp->properties["publishScreenTraceHistory"] = true;
+                    }
+                    if (auto* strands = graph.findNode("Strands")) {
+                        strands->properties["exportStrandDepth"] = false;
+                    }
+                    if (auto* fiber = graph.findNode("Fiber")) {
+                        fiber->properties["publishScreenTraceHistory"] = false;
+                    }
+                    for (const auto& edge : graph.edges()) {
+                        if (edge.dstPass == "ScreenTrace" && edge.dstField == "extraDepth") {
+                            require(graph.removeEdge(edge.id), "Remove Strands.strandDepth -> ScreenTrace.extraDepth");
+                            break;
+                        }
+                    }
+                    require(graph.addEdge("VBuffer.depth", "Temporal.sceneDepth") != nullptr,
+                            "Wire VBuffer.depth -> Temporal.sceneDepth for opaque-only ScreenTrace baseline");
+                }
+                graph.markDirty();
+                return graph;
+            };
+
+            struct PortraitRun {
+                std::vector<uint32_t> finalPixels;
+                std::vector<uint32_t> midFinalPixels;
+                std::vector<float> indirectRgb; // 3 floats per pixel (scene-linear Temporal.indirectDiffuse)
+                double strandsMs = 0.0;
+                double gatherMs = 0.0;
+                double rcMs = 0.0;
+                double fiberMs = 0.0;
+                double totalMs = 0.0;
+            };
+
+            auto runPortrait = [&](RenderGraph& graph, uint32_t frames) -> PortraitRun {
+                graph.markDirty();
+                PortraitRun out{};
+                std::vector<double> sV, gV, rcV, fV, tV;
+                for (uint32_t f = 0; f < frames; ++f) {
+                    const bool cap = (f == frames - 1u) || (f == frames - 5u);
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", cap)),
+                            "Portrait FinalBlit render failed on frame " + std::to_string(f) + ": " + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                    if (f == frames - 5u) {
+                        out.midFinalPixels = preview.pixels();
+                    }
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && f >= 4u) {
+                        const auto& st = completed.back();
+                        tV.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "Strands") { sV.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "Gather") { gV.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "RadianceCache") { rcV.push_back(n.gpuMilliseconds); }
+                            else if (n.name == "Fiber") { fV.push_back(n.gpuMilliseconds); }
+                        }
+                    }
+                }
+                out.finalPixels = preview.pixels();
+
+                // Readback raw Temporal.indirectDiffuse (RGBA16Sfloat or RGBA32Sfloat) on next steady-state frame.
+                preview.setRawReadbackEnabled(true);
+                require(bool(preview.render(graph, kWidth, kHeight, "Temporal.indirectDiffuse", true)),
+                        "Portrait Temporal.indirectDiffuse readback failed: " + preview.lastLog());
+                const auto& raw = preview.readbackBytes();
+                const Format fmt = preview.readbackFormat();
+                out.indirectRgb.resize(size_t(kWidth) * kHeight * 3u, 0.0f);
+                if (fmt == Format::RGBA32Sfloat && raw.size() == size_t(kWidth) * kHeight * 16u) {
+                    const auto* f4 = reinterpret_cast<const float*>(raw.data());
+                    for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+                        out.indirectRgb[i * 3u + 0u] = std::max(f4[i * 4u + 0u], 0.0f);
+                        out.indirectRgb[i * 3u + 1u] = std::max(f4[i * 4u + 1u], 0.0f);
+                        out.indirectRgb[i * 3u + 2u] = std::max(f4[i * 4u + 2u], 0.0f);
+                    }
+                } else {
+                    const auto halfToFloat = [](uint16_t h) -> float {
+                        const uint32_t s = uint32_t(h & 0x8000u) << 16u;
+                        uint32_t e = (h >> 10u) & 0x1fu;
+                        uint32_t m = h & 0x03ffu;
+                        uint32_t bits = 0u;
+                        if (e == 0u) {
+                            if (m != 0u) {
+                                float v = float(m) * (1.0f / 16777216.0f);
+                                return s != 0u ? -v : v;
+                            }
+                            bits = s;
+                        } else if (e == 31u) {
+                            bits = s | 0x7f800000u | (m << 13u);
+                        } else {
+                            bits = s | ((e + 112u) << 23u) | (m << 13u);
+                        }
+                        float outF = 0.0f;
+                        std::memcpy(&outF, &bits, sizeof(float));
+                        return outF;
+                    };
+                    require(fmt == Format::RGBA16Sfloat && raw.size() == size_t(kWidth) * kHeight * 8u,
+                            "Unexpected Temporal.indirectDiffuse format/size");
+                    const auto* h4 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (size_t i = 0; i < size_t(kWidth) * kHeight; ++i) {
+                        out.indirectRgb[i * 3u + 0u] = std::max(halfToFloat(h4[i * 4u + 0u]), 0.0f);
+                        out.indirectRgb[i * 3u + 1u] = std::max(halfToFloat(h4[i * 4u + 1u]), 0.0f);
+                        out.indirectRgb[i * 3u + 2u] = std::max(halfToFloat(h4[i * 4u + 2u]), 0.0f);
+                    }
+                }
+                preview.setRawReadbackEnabled(false);
+
+                out.strandsMs = medianOf(sV);
+                out.gatherMs = medianOf(gV);
+                out.rcMs = medianOf(rcV);
+                out.fiberMs = medianOf(fV);
+                out.totalMs = medianOf(tV);
+                return out;
+            };
+
+            RenderGraph baselineGraph = makePortraitGraph(false);
+            const PortraitRun baseRes = runPortrait(baselineGraph, 20u);
+
+            RenderGraph feedbackGraph = makePortraitGraph(true);
+            const PortraitRun l3Res = runPortrait(feedbackGraph, 20u);
+
+            // Measure scene-linear Temporal.indirectDiffuse over anatomical face ROIs (960x720 portrait):
+            //  - Forehead hairline (y=115..195 immediately below the chestnut parting)
+            //  - Temples & outer cheeks (x=340..405 & 555..620, y=200..360 framed by side locks)
+            //  - Lateral neck & collarbone (x=300..425 & 535..660, y=515..620 framed by hanging lob tips)
+            auto indirectRoi = [&](const std::vector<float>& rgb,
+                                   std::initializer_list<std::array<uint32_t, 4>> boxes) {
+                std::array<double, 3> sum{0.0, 0.0, 0.0};
+                size_t cnt = 0u;
+                for (const auto& box : boxes) {
+                    for (uint32_t y = box[1]; y < box[3]; ++y) {
+                        for (uint32_t x = box[0]; x < box[2]; ++x) {
+                            const size_t i = (size_t(y) * kWidth + x) * 3u;
+                            const double lum = 0.2126 * rgb[i + 0] + 0.7152 * rgb[i + 1] + 0.0722 * rgb[i + 2];
+                            if (lum > 1e-4) {
+                                sum[0] += rgb[i + 0];
+                                sum[1] += rgb[i + 1];
+                                sum[2] += rgb[i + 2];
+                                ++cnt;
+                            }
+                        }
+                    }
+                }
+                const double inv = cnt > 0u ? (1.0 / double(cnt)) : 0.0;
+                return std::array<double, 3>{sum[0] * inv, sum[1] * inv, sum[2] * inv};
+            };
+            auto lumaOf = [](const std::array<double, 3>& c) {
+                return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            };
+            auto rbOf = [](const std::array<double, 3>& c) {
+                return c[0] / std::max(c[2], 1e-5);
+            };
+            auto rgOf = [](const std::array<double, 3>& c) {
+                return c[0] / std::max(c[1], 1e-5);
+            };
+            auto pixelMae = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                double sum = 0.0;
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum += (std::abs(int(pa[i + 0]) - int(pb[i + 0])) +
+                                std::abs(int(pa[i + 1]) - int(pb[i + 1])) +
+                                std::abs(int(pa[i + 2]) - int(pb[i + 2]))) / (3.0 * 255.0);
+                        ++cnt;
+                    }
+                }
+                return cnt > 0u ? (sum / double(cnt)) : 0.0;
+            };
+
+            const auto baseForehead = indirectRoi(baseRes.indirectRgb, {{365u, 115u, 595u, 195u}});
+            const auto l3Forehead = indirectRoi(l3Res.indirectRgb, {{365u, 115u, 595u, 195u}});
+            const auto baseCheeks = indirectRoi(baseRes.indirectRgb, {{340u, 200u, 405u, 360u}, {555u, 200u, 620u, 360u}});
+            const auto l3Cheeks = indirectRoi(l3Res.indirectRgb, {{340u, 200u, 405u, 360u}, {555u, 200u, 620u, 360u}});
+            const auto baseNeck = indirectRoi(baseRes.indirectRgb, {{300u, 515u, 425u, 620u}, {535u, 515u, 660u, 620u}});
+            const auto l3Neck = indirectRoi(l3Res.indirectRgb, {{300u, 515u, 425u, 620u}, {535u, 515u, 660u, 620u}});
+
+            const double stabilityMae = pixelMae(l3Res.midFinalPixels, l3Res.finalPixels, 0u, 0u, kWidth, kHeight);
+            const double faceFinalDelta = pixelMae(baseRes.finalPixels, l3Res.finalPixels, 300u, 105u, 660u, 625u);
+
+            std::filesystem::create_directories(context.outputDirectory);
+            // 1. Save 3-panel FinalBlit comparison PNG: No-Feedback Baseline | Phase L3 Hair-Skin Feedback | 8x Diff
+            std::vector<uint8_t> finalStrip(size_t(kWidth * 3u) * kHeight * 4u, 255u);
+            const uint8_t* pBase = reinterpret_cast<const uint8_t*>(baseRes.finalPixels.data());
+            const uint8_t* pL3 = reinterpret_cast<const uint8_t*>(l3Res.finalPixels.data());
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                const size_t rowBase = size_t(y) * (kWidth * 3u) * 4u;
+                const size_t srcRow = size_t(y) * kWidth * 4u;
+                std::memcpy(&finalStrip[rowBase + 0u * kWidth * 4u], &pBase[srcRow], size_t(kWidth) * 4u);
+                std::memcpy(&finalStrip[rowBase + 1u * kWidth * 4u], &pL3[srcRow], size_t(kWidth) * 4u);
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t s = srcRow + size_t(x) * 4u;
+                    const size_t d = rowBase + (2u * kWidth + x) * 4u;
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        finalStrip[d + c] = uint8_t(std::min(std::abs(int(pL3[s + c]) - int(pBase[s + c])) * 8, 255));
+                    }
+                    finalStrip[d + 3u] = 255u;
+                }
+                for (uint32_t div = 1u; div <= 2u; ++div) {
+                    const size_t idx = rowBase + div * kWidth * 4u;
+                    finalStrip[idx + 0] = 230u; finalStrip[idx + 1] = 230u; finalStrip[idx + 2] = 230u; finalStrip[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomPortraitLumen_3WayCompare.png",
+                                 finalStrip.data(), kWidth * 3u, kHeight, log),
+                    log);
+
+            // 2. Save 3-panel Temporal.indirectDiffuse comparison PNG (sRGB Reinhard display of raw skin indirect GI)
+            auto toDisp = [](float v) -> uint8_t {
+                const float tm = v / (1.0f + std::max(v, 0.0f));
+                const float srgb = std::pow(std::clamp(tm, 0.0f, 1.0f), 1.0f / 2.2f);
+                return uint8_t(std::clamp(int(std::lround(srgb * 255.0f)), 0, 255));
+            };
+            std::vector<uint8_t> indStrip(size_t(kWidth * 3u) * kHeight * 4u, 255u);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                const size_t rowBase = size_t(y) * (kWidth * 3u) * 4u;
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t i = (size_t(y) * kWidth + x) * 3u;
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        const float b = baseRes.indirectRgb[i + c] * 2.0f;
+                        const float l = l3Res.indirectRgb[i + c] * 2.0f;
+                        indStrip[rowBase + (0u * kWidth + x) * 4u + c] = toDisp(b);
+                        indStrip[rowBase + (1u * kWidth + x) * 4u + c] = toDisp(l);
+                        indStrip[rowBase + (2u * kWidth + x) * 4u + c] = toDisp(std::abs(l - b) * 6.0f);
+                    }
+                    indStrip[rowBase + (0u * kWidth + x) * 4u + 3u] = 255u;
+                    indStrip[rowBase + (1u * kWidth + x) * 4u + 3u] = 255u;
+                    indStrip[rowBase + (2u * kWidth + x) * 4u + 3u] = 255u;
+                }
+                for (uint32_t div = 1u; div <= 2u; ++div) {
+                    const size_t idx = rowBase + div * kWidth * 4u;
+                    indStrip[idx + 0] = 230u; indStrip[idx + 1] = 230u; indStrip[idx + 2] = 230u; indStrip[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomPortraitLumen_IndirectDiffuseCompare.png",
+                                 indStrip.data(), kWidth * 3u, kHeight, log),
+                    log);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"baselineNoHairFeedback",
+                 {{"foreheadIndirectRgb", baseForehead},
+                  {"foreheadLuma", lumaOf(baseForehead)},
+                  {"foreheadRtoB", rbOf(baseForehead)},
+                  {"foreheadRtoG", rgOf(baseForehead)},
+                  {"cheeksIndirectRgb", baseCheeks},
+                  {"cheeksLuma", lumaOf(baseCheeks)},
+                  {"cheeksRtoB", rbOf(baseCheeks)},
+                  {"cheeksRtoG", rgOf(baseCheeks)},
+                  {"neckIndirectRgb", baseNeck},
+                  {"neckLuma", lumaOf(baseNeck)},
+                  {"neckRtoB", rbOf(baseNeck)},
+                  {"strandsMs", baseRes.strandsMs},
+                  {"gatherMs", baseRes.gatherMs},
+                  {"radianceCacheMs", baseRes.rcMs},
+                  {"fiberMs", baseRes.fiberMs},
+                  {"totalMs", baseRes.totalMs}}},
+                {"phaseL3HairSkinFeedback",
+                 {{"foreheadIndirectRgb", l3Forehead},
+                  {"foreheadLuma", lumaOf(l3Forehead)},
+                  {"foreheadRtoB", rbOf(l3Forehead)},
+                  {"foreheadRtoG", rgOf(l3Forehead)},
+                  {"cheeksIndirectRgb", l3Cheeks},
+                  {"cheeksLuma", lumaOf(l3Cheeks)},
+                  {"cheeksRtoB", rbOf(l3Cheeks)},
+                  {"cheeksRtoG", rgOf(l3Cheeks)},
+                  {"neckIndirectRgb", l3Neck},
+                  {"neckLuma", lumaOf(l3Neck)},
+                  {"neckRtoB", rbOf(l3Neck)},
+                  {"faceFinalDeltaMae", faceFinalDelta},
+                  {"stabilityMae", stabilityMae},
+                  {"strandsMs", l3Res.strandsMs},
+                  {"gatherMs", l3Res.gatherMs},
+                  {"radianceCacheMs", l3Res.rcMs},
+                  {"fiberMs", l3Res.fiberMs},
+                  {"totalMs", l3Res.totalMs}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomPortraitLumenCompare.json") << report.dump(2);
+
+            require(stabilityMae < 0.015,
+                    "Expected portrait Lumen Phase L3 feedback to converge stably (stabilityMae=" +
+                        std::to_string(stabilityMae) + ")");
+            require(lumaOf(l3Forehead) < lumaOf(baseForehead) * 0.94 &&
+                        lumaOf(l3Neck) < lumaOf(baseNeck) * 0.92,
+                    "Expected forehead hairline & neck contact indirect occlusion from hair (forehead " +
+                        std::to_string(lumaOf(baseForehead)) + "->" + std::to_string(lumaOf(l3Forehead)) +
+                        ", neck " + std::to_string(lumaOf(baseNeck)) + "->" + std::to_string(lumaOf(l3Neck)) + ")");
+            require(rbOf(l3Cheeks) > rbOf(baseCheeks) + 0.005 || rbOf(l3Forehead) > rbOf(baseForehead) + 0.005,
+                    "Expected warm chestnut bounce shift on cheeks/forehead (cheeks R/B " +
+                        std::to_string(rbOf(baseCheeks)) + "->" + std::to_string(rbOf(l3Cheeks)) +
+                        ", forehead R/B " + std::to_string(rbOf(baseForehead)) + "->" +
+                        std::to_string(rbOf(l3Forehead)) + ")");
+
+            return RHITestResult::pass(
+                "GroomLookDev Portrait Lumen L1+L2+L3: Forehead Luma " + std::to_string(lumaOf(baseForehead)) + "->" +
+                std::to_string(lumaOf(l3Forehead)) + " (R/B " + std::to_string(rbOf(baseForehead)) + "->" +
+                std::to_string(rbOf(l3Forehead)) + "), Cheeks R/B " + std::to_string(rbOf(baseCheeks)) + "->" +
+                std::to_string(rbOf(l3Cheeks)) + ", Neck Luma " + std::to_string(lumaOf(baseNeck)) + "->" +
+                std::to_string(lumaOf(l3Neck)) + ", Total=" + std::to_string(l3Res.totalMs) + " ms");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomPortraitLumenSkinBounceCompareTest);
 } // namespace
 } // namespace metallic::tests

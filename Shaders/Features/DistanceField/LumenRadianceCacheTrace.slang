@@ -6,6 +6,7 @@ import GlobalDistanceField;
 import LumenGlobalRay;
 import LumenProbeMath;
 import LumenRadianceCache;
+import LumenSky;
 #if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
 import LumenSurfaceCache;
 import OpenPBR;
@@ -21,6 +22,7 @@ typealias RadianceCacheImage = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
 struct LumenRadianceCacheTraceParams
 {
     LumenGlobalTraceBindings scene;
+    LumenSkyParameters sky;
     ResourceHandle<StructuredBuffer<LumenRadianceCacheClipmap>> clipmaps;
     ResourceHandle<StructuredBuffer<uint>> indirection;
     ResourceHandle<StructuredBuffer<float4>> traceData;
@@ -299,7 +301,9 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     const bool opaqueHit = hit.state.x == kGlobalDistanceFieldHit;
     // LumenSoftwareRayTracing.ush, the cache's bZeroRadianceIfRayStartsInsideGeometry branch.
     const bool sampleHitRadiance = opaqueHit && hit.metrics.x > minTraceDistance;
-    sharedTraceRadiance[lane.y][lane.x] = sampleHitRadiance ? hit.radiance.xyz : 0.0f;
+    sharedTraceRadiance[lane.y][lane.x] = sampleHitRadiance
+        ? hit.radiance.xyz
+        : (!opaqueHit ? sampleLumenSky(params.sky, direction) : 0.0f);
     sharedTraceHitDistance[lane.y][lane.x] = opaqueHit ? hit.metrics.x : params.maxTraceDistance;
     if (progressive) {
         sharedTraceHitClass[lane.y][lane.x] = (hit.state.x << 8u) | (hit.state.w << 1u) | uint(sampleHitRadiance);

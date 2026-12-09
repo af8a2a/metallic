@@ -2,6 +2,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/RenderView.h"
@@ -21,7 +22,7 @@ namespace metallic::render::builtin_pass {
 namespace {
 
 constexpr uint64_t kUpdateABI = 0x4c554d454e050005ull;
-constexpr uint64_t kTraceABI = 0x4c554d454e050008ull;
+constexpr uint64_t kTraceABI = 0x4c554d454e05000aull;
 constexpr uint64_t kCompactMarkABI = 0x4c554d454e050007ull;
 constexpr uint64_t kPriorityABI = 0x4c554d454e050004ull;
 constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
@@ -74,6 +75,7 @@ static_assert(sizeof(ExtraRadianceCacheMarkParams) == 32);
 
 struct RadianceCacheTraceParams {
     ShaderLumenGlobalTraceBindings scene;
+    LumenSkyParameters sky;
     ShaderBuffer clipmaps, indirection, traceData, updateState;
     ShaderBuffer traceTiles, indirectArgs, rawAtlas, filteredAtlas;
     ShaderStorageImage radianceAtlas;
@@ -86,7 +88,7 @@ struct RadianceCacheTraceParams {
     ShaderBuffer continuationHistory;
     float continuationProbability;
 };
-static_assert(sizeof(RadianceCacheTraceParams) == 120);
+static_assert(sizeof(RadianceCacheTraceParams) == 136);
 
 struct RadianceCacheLayout {
     uint32_t gridResolution = 48;
@@ -190,6 +192,16 @@ public:
             .hasUndeclaredImplicitAccesses = true,
             .conservativeReason = "Persistent probe atlas, probeFrames, and freeList remain conservative; indirection history is declaratively TemporalOwned",
         };
+    }
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
+        return required;
+    }
+    Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
+        RenderGraphResourceRequestBuilder& builder, std::string& log) override
+    {
+        return declareLumenSky(context, builder, log);
     }
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override;
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;
@@ -406,9 +418,8 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         return makeError(Error::InvalidArgument);
     }
     const auto* world = context.world();
-    if (world && (world->environment().enabled ||
-        world->worldEnvironment().source == environment::EnvironmentSource::PhysicalAtmosphere)) {
-        spdlog::error("This Lumen Radiance Cache permutation requires skylight to be disabled");
+    if (world && world->worldEnvironment().source == environment::EnvironmentSource::PhysicalAtmosphere) {
+        spdlog::error("This Lumen Radiance Cache permutation requires physical atmosphere to be disabled");
         return makeError(Error::InvalidArgument);
     }
     const auto gdfClipmaps = lumenGlobalTraceClipmapCount(context);
@@ -552,8 +563,10 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         traceScene.cardLighting = writer.sampledImageHandle(direct.view());
         cardAlbedo = writer.sampledImageHandle(albedo.view());
     }
+    const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
+        ? bindLumenSky(context, writer) : LumenSkyParameters{};
     const auto trace = writer.encode(RadianceCacheTraceParams{
-        traceScene, bind("cacheClipmaps"), bind("cacheIndirection"), bind("traceData"),
+        traceScene, sky, bind("cacheClipmaps"), bind("cacheIndirection"), bind("traceData"),
         bind("updateState"), bind("traceTiles"), bind("indirectArgs"),
         bind("rawAtlas"), bind("filteredAtlas"), writer.storageImageHandle(context.outputTexture("cacheRadiance").view()),
         *gdfClipmaps, eye, layout_.maxTraceDistance, progressiveAccumulation_ ? bind("directionHistory") : ShaderBuffer{},

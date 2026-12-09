@@ -1702,6 +1702,25 @@ public:
     bool requiresStreamline() const override { return true; }
 };
 
+class GroomRealtimeStrandLumenSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-realtime-strands-lumen"; }
+    std::string_view name() const override { return "Strands / Groom Real-Time Hair + Lumen Bidirectional GI"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Full MeshShader+PPLL Groom pipeline coupled with Lumen Phase L1/L2/L3 bidirectional GI: "
+            "DeformScalp -> XPBD SimGuides -> InterpStrands -> Task+Mesh+PPLL Strands (exportFrontPosition & "
+            "exportStrandDepth) -> Lumen TranslucencyVolume + World RadianceCache + ScreenTrace feedback -> "
+            "StrandLightingPass (publishing composited HDR hair history) -> AutoExposure -> ACES2 FinalBlit.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands_lumen.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 class GroomPathTracingLssSample final : public RenderSample
 {
 public:
@@ -1839,6 +1858,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const NativeStrandSample nativeStrands;
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
+    static const GroomRealtimeStrandLumenSample groomRealtimeStrandsLumen;
     static const GroomPathTracingLssSample groomPathTracingLss;
     static const GroomPathTracingLssDLSSRRSample groomPathTracingLssDlssRr;
     static const GroomHairLibrarySample groomHairLibrary;
@@ -1887,6 +1907,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &nativeStrands,
         &groomRealtimeStrands,
         &groomRealtimeStrandsDlss,
+        &groomRealtimeStrandsLumen,
         &groomPathTracingLss,
         &groomPathTracingLssDlssRr,
         &groomHairLibrary,
