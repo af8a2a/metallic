@@ -3229,6 +3229,9 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float rCoverage = unpackStrandCoverage(r.uCoverage);
         float2 hRange = unpackStrandHRange(r.hRange);
         float u = lerp(s.params.x, s.params.y, rU);
+        // Soften follicle emergence over the first ~6.5% of strand length so brow, lash,
+        // and hairline shafts blend organically out of skin pores instead of clipping abruptly.
+        rCoverage *= lerp(0.56, 1.0, smoothstep(0.0, 0.065, u));
         float3 a = strandPosition(s.a.xyz, s.params.x, f.phase, f.amplitude);
         float3 b = strandPosition(s.b.xyz, s.params.y, f.phase, f.amplitude);
 
