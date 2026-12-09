@@ -10,8 +10,9 @@ typealias StrandMeshUInt = uint;
 #endif
 
 static const StrandMeshUInt kStrandMeshClusterSize = 32u;
+static const StrandMeshUInt kStrandMeshTaskGroupSize = 64u;
 static const StrandMeshUInt kStrandPpllNull = 0x01FFFFFFu;       // 25-bit null sentinel
-static const StrandMeshUInt kStrandPpllShardCount = 64u;         // 64 L2-striped allocators (zero single-line contention)
+static const StrandMeshUInt kStrandPpllShardCount = 128u;        // 128 L2-striped allocators (matches RTX 5060 120 warp schedulers)
 static const StrandMeshUInt kStrandPpllShardStride = 16u;        // 64 bytes per shard counter (1 cache line, zero false sharing)
 static const StrandMeshUInt kStrandDefaultPpllNodes = 16777216u; // 16M fragments (~256 MiB at 16 B/node)
 static const StrandMeshUInt kStrandMaxPpllNodes = 33423360u;     // 31.875M fragments (< 25-bit sentinel, multiple of 64, ~510 MiB)

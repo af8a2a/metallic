@@ -644,8 +644,9 @@ public:
             const uint32_t tileEntries = meshMode ? 64u : tileEntryBudget(context.width, context.height, segCap);
             const uint64_t domPixels = uint64_t(kStrandDomResolution) * kStrandDomResolution * kStrandMaxDomViews;
 
+            const bool zeroCopySim = properties().value("zeroCopySimulatedSegments", false);
             r.addBufferOutput("segments")
-                .buffer(uint64_t(segCap) * kStrandSegmentTotalStride, 16u)
+                .buffer((zeroCopySim ? 1ull : uint64_t(segCap)) * kStrandSegmentTotalStride, 16u)
                 .transferWrite()
                 .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
             r.addBufferOutput("materials")
@@ -677,7 +678,7 @@ public:
                     uint64_t(context.width) * context.height * 2ull +
                     uint64_t(kStrandPpllShardCount + 1u) * kStrandPpllShardStride;
                 const uint32_t ppllBudget = resolvePpllNodeBudget(properties());
-                r.addBufferOutput("ppllHeads", "Interleaved per-pixel PPLL {head|count, minDepth} + 64-shard padded allocator/overflow counters")
+                r.addBufferOutput("ppllHeads", "Interleaved per-pixel PPLL {head|count, minDepth} + 128-shard padded allocator/overflow counters")
                     .buffer(headWords * sizeof(uint32_t), sizeof(uint32_t))
                     .storageWrite()
                     .transient(RenderGraphInitialization::FullOverwrite);
@@ -744,7 +745,8 @@ public:
                 .shaderRead()
                 .setOptional();
             r.addBufferInput("simulatedSegments", "Optional GPU-simulated Hot+Cold strand segments from GroomInterpolateStrandsPass")
-                .transferRead()
+                .storageRead()
+                .stageAccess(RenderGraphResourceAccess::BufferTransferRead)
                 .setOptional();
         }
         else {
@@ -1031,6 +1033,7 @@ public:
                     hot.identity[0] = strand.id;
                     hot.identity[1] = i;
                     hot.identity[2] = strand.material;
+                    hot.identity[3] = packStrandOctNormal(strand.normal[0], strand.normal[1], strand.normal[2]);
                     segmentsHot.push_back(hot);
                     segmentsCold.push_back(cold);
                 }
@@ -1432,12 +1435,17 @@ public:
             const bool useMeshRaster =
                 ppllHeads.valid() && ppllNodes.valid() && ppllDepth.valid() && meshRasterPipeline_ != nullptr;
 
+            const bool zeroCopySim =
+                context.properties().value("zeroCopySimulatedSegments", false) && hasSimulatedSegments;
             if (records.desc().size != uint64_t(f.width) * f.height * f.capacity * sizeof(StrandVisibilityRecord) ||
-                segmentCapacity < activeSegmentCount ||
+                (!zeroCopySim && segmentCapacity < activeSegmentCount) ||
                 (!useMeshRaster &&
                  projectedSegments.desc().size < uint64_t(activeSegmentCount) * sizeof(StrandProjectedSegment))) {
                 return makeError(Error::InvalidArgument);
             }
+            Buffer* activeSegBuf = segments.buffer();
+            uint64_t activeHotRegionBytes = hotRegionBytes;
+            uint64_t activeColdRegionBytes = coldRegionBytes;
             bool wroteTransfer = false;
             if (useSceneGrooms) {
                 if (activeSegmentCount > 0u) {
@@ -1451,22 +1459,31 @@ public:
                             return makeError(Error::InvalidArgument);
                         }
                         const uint64_t simHotRegionBytes = simCap * sizeof(StrandSegmentHot);
-                        const uint64_t hotCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentHot);
-                        const uint64_t coldCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentCold);
-                        const auto srcHot = simSegments.buffer()->slice({0u, hotCopyBytes});
-                        const auto dstHot = segments.buffer()->slice({0u, hotCopyBytes});
-                        const auto srcCold = simSegments.buffer()->slice({simHotRegionBytes, coldCopyBytes});
-                        const auto dstCold = segments.buffer()->slice({hotRegionBytes, coldCopyBytes});
-                        if (!srcHot || !dstHot || !srcCold || !dstCold) {
-                            return makeError(Error::InvalidArgument);
+                        const uint64_t simColdRegionBytes = simCap * sizeof(StrandSegmentCold);
+                        activeSegBuf = simSegments.buffer();
+                        activeHotRegionBytes = simHotRegionBytes;
+                        activeColdRegionBytes = simColdRegionBytes;
+                        p.segmentsHot = writer.bufferSpan<StrandSegmentHot>(activeSegBuf, BufferRange{0u, activeHotRegionBytes});
+                        p.segmentsCold = writer.bufferSpan<StrandSegmentCold>(
+                            activeSegBuf, BufferRange{activeHotRegionBytes, activeColdRegionBytes});
+                        if (!zeroCopySim) {
+                            const uint64_t hotCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentHot);
+                            const uint64_t coldCopyBytes = uint64_t(activeSegmentCount) * sizeof(StrandSegmentCold);
+                            const auto srcHot = simSegments.buffer()->slice({0u, hotCopyBytes});
+                            const auto dstHot = segments.buffer()->slice({0u, hotCopyBytes});
+                            const auto srcCold = simSegments.buffer()->slice({simHotRegionBytes, coldCopyBytes});
+                            const auto dstCold = segments.buffer()->slice({hotRegionBytes, coldCopyBytes});
+                            if (!srcHot || !dstHot || !srcCold || !dstCold) {
+                                return makeError(Error::InvalidArgument);
+                            }
+                            if (auto r = commands.copyBuffer(*srcHot, *dstHot); !r) {
+                                return r;
+                            }
+                            if (auto r = commands.copyBuffer(*srcCold, *dstCold); !r) {
+                                return r;
+                            }
+                            wroteTransfer = true;
                         }
-                        if (auto r = commands.copyBuffer(*srcHot, *dstHot); !r) {
-                            return r;
-                        }
-                        if (auto r = commands.copyBuffer(*srcCold, *dstCold); !r) {
-                            return r;
-                        }
-                        wroteTransfer = true;
                         uploadedSegmentsBuffer_ = nullptr;
                     }
                     else if (uploadedSegmentsBuffer_ != segments.buffer() ||
@@ -1667,63 +1684,70 @@ public:
                 tileTotal * 3u + 1u + prefixBlocks, kStrandDomResolution * kStrandDomResolution * f.domViewCount);
             const uint32_t segGroups = (f.segmentCount + 63u) / 64u;
             if (useMeshRaster) {
-                ParameterWriter meshWriter(*device_, **registry, RenderFrameContext::from(commands));
-                StrandMeshRasterParams mp{};
-                mp.segmentsHot = meshWriter.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0u, hotRegionBytes});
-                mp.frame = meshWriter.bufferSpan<StrandFrame>(frame.buffer());
-                mp.opaqueHiZ = meshWriter.bufferSpan<float>(opaqueHiZ.buffer());
-                mp.ppllHeads = meshWriter.bufferSpan<uint32_t>(ppllHeads.buffer());
-                mp.ppllNodes = meshWriter.bufferSpan<StrandPpllNode>(ppllNodes.buffer());
-                mp.records = meshWriter.bufferSpan<StrandVisibilityRecord>(records.buffer());
-                mp.domDepth = meshWriter.bufferSpan<uint32_t>(domDepth.buffer());
-                mp.domOpacity = meshWriter.bufferSpan<uint32_t[4]>(domOpacity.buffer());
-                if (depth.valid()) {
-                    mp.opaqueDepth = meshWriter.sampledImageHandle(depth.view());
-                    mp.hasOpaqueDepth = 1u;
-                    mp.opaqueDepthMode = p.opaqueDepthMode;
-                    mp.hasOpaqueHiZ = p.hasOpaqueHiZ;
-                }
-                mp.counts = meshWriter.storageImageHandle(context.outputTexture("counts").view());
-                if (p.exportFrontPosition != 0u) {
-                    mp.frontPosition = meshWriter.storageImageHandle(context.outputTexture("frontPosition").view());
-                    mp.exportFrontPosition = 1u;
-                }
-                if (p.exportStrandDepth != 0u) {
-                    mp.strandDepth = meshWriter.storageImageHandle(context.outputTexture("strandDepth").view());
-                    mp.exportStrandDepth = 1u;
-                    mp.strandDepthOpacityThreshold = p.lumenGiParams[2];
-                }
                 const uint32_t totalNodes = uint32_t(ppllNodes.desc().size / sizeof(StrandPpllNode));
-                mp.shardCapacity = totalNodes / kStrandPpllShardCount;
-                mp.maxPpllNodes = mp.shardCapacity * kStrandPpllShardCount;
-                mp.maxResolveNodes = uint32_t(std::clamp(context.properties().value("maxResolveNodes", 128), 8, 512));
-                mp.width = f.width;
-                mp.height = f.height;
-                mp.capacity = f.capacity;
-                mp.historyValid = f.historyValid;
-                mp.jitterX = f.jitter[0];
-                mp.jitterY = f.jitter[1];
-                mp.cameraNear = f.camera.eyeNear[3];
-                mp.cameraFar = f.camera.forwardFar[3];
-                mp.cameraRightTan = f.camera.rightTan[3];
-                mp.lodOpacityScale = std::max(f.lodParams[1], 1.0f);
+                const uint32_t shardCapacity = totalNodes / kStrandPpllShardCount;
+                const uint32_t maxResolveNodes =
+                    uint32_t(std::clamp(context.properties().value("maxResolveNodes", 128), 8, 512));
+                const auto encodeMeshParams = [&](CommandBuffer& cmd) -> Result<EncodedParameters> {
+                    ParameterWriter meshWriter(*device_, **registry, RenderFrameContext::from(cmd));
+                    StrandMeshRasterParams mp{};
+                    mp.segmentsHot = meshWriter.bufferSpan<StrandSegmentHot>(
+                        activeSegBuf, BufferRange{0u, activeHotRegionBytes});
+                    mp.frame = meshWriter.bufferSpan<StrandFrame>(frame.buffer());
+                    mp.opaqueHiZ = meshWriter.bufferSpan<float>(opaqueHiZ.buffer());
+                    mp.ppllHeads = meshWriter.bufferSpan<uint32_t>(ppllHeads.buffer());
+                    mp.ppllNodes = meshWriter.bufferSpan<StrandPpllNode>(ppllNodes.buffer());
+                    mp.records = meshWriter.bufferSpan<StrandVisibilityRecord>(records.buffer());
+                    mp.domDepth = meshWriter.bufferSpan<uint32_t>(domDepth.buffer());
+                    mp.domOpacity = meshWriter.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+                    if (depth.valid()) {
+                        mp.opaqueDepth = meshWriter.sampledImageHandle(depth.view());
+                        mp.hasOpaqueDepth = 1u;
+                        mp.opaqueDepthMode = p.opaqueDepthMode;
+                        mp.hasOpaqueHiZ = p.hasOpaqueHiZ;
+                    }
+                    mp.counts = meshWriter.storageImageHandle(context.outputTexture("counts").view());
+                    if (p.exportFrontPosition != 0u) {
+                        mp.frontPosition = meshWriter.storageImageHandle(context.outputTexture("frontPosition").view());
+                        mp.exportFrontPosition = 1u;
+                    }
+                    if (p.exportStrandDepth != 0u) {
+                        mp.strandDepth = meshWriter.storageImageHandle(context.outputTexture("strandDepth").view());
+                        mp.exportStrandDepth = 1u;
+                        mp.strandDepthOpacityThreshold = p.lumenGiParams[2];
+                    }
+                    mp.shardCapacity = shardCapacity;
+                    mp.maxPpllNodes = shardCapacity * kStrandPpllShardCount;
+                    mp.maxResolveNodes = maxResolveNodes;
+                    mp.width = f.width;
+                    mp.height = f.height;
+                    mp.capacity = f.capacity;
+                    mp.historyValid = f.historyValid;
+                    mp.jitterX = f.jitter[0];
+                    mp.jitterY = f.jitter[1];
+                    mp.cameraNear = f.camera.eyeNear[3];
+                    mp.cameraFar = f.camera.forwardFar[3];
+                    mp.cameraRightTan = f.camera.rightTan[3];
+                    mp.lodOpacityScale = std::max(f.lodParams[1], 1.0f);
+                    return meshWriter.encode(mp, kStrandMeshRasterABI);
+                };
 
-                auto mpEncoded = meshWriter.encode(mp, kStrandMeshRasterABI);
-                if (!mpEncoded) {
-                    return makeError(mpEncoded.error());
+                auto mpClearEncoded = encodeMeshParams(commands);
+                if (!mpClearEncoded) {
+                    return makeError(mpClearEncoded.error());
                 }
 
-                // Batch Compute pre-passes before Graphics, then overlap DomDepth with ResolvePpll after MeshRaster:
-                //   [Compute] MeshClear + HiZ
-                //   [Graphics] OpaqueShadow + DepthSeed -> MeshRaster
-                //   [Compute] (ResolvePpll || DomDepth) -> DomOpacity
+                // Pre-fork Compute: MeshClear + HiZ.
+                // Fork via Async Compute: [Compute] DomDepth -> DomOpacity || [Graphics] OpaqueShadow -> DepthSeed -> MeshRaster -> ResolvePpll.
                 const uint32_t pixelTotal = f.width * f.height;
-                const uint32_t headClearCount = std::max(pixelTotal, (kStrandPpllShardCount + 1u) * kStrandPpllShardStride);
+                const uint32_t headClearCount = std::max(
+                    pixelTotal, (kStrandPpllShardCount + 1u) * kStrandPpllShardStride);
                 const uint32_t domTotal = kStrandDomResolution * kStrandDomResolution * f.domViewCount;
                 const uint32_t meshClearCount = std::max(headClearCount, domTotal);
                 {
                     auto scope = context.profileScope(commands, "StrandMeshClear");
-                    if (auto r = meshClearProgram_.dispatch(commands, *mpEncoded, (meshClearCount + 255u) / 256u, 1u); !r) {
+                    if (auto r = meshClearProgram_.dispatch(commands, *mpClearEncoded, (meshClearCount + 255u) / 256u, 1u);
+                        !r) {
                         return r;
                     }
                 }
@@ -1735,204 +1759,240 @@ public:
                     const uint32_t hizH3 = std::max(1u, (hizH0 + 7u) / 8u);
                     if (auto r = buildHiZ0Program_.dispatch(commands, *encoded, hizW3, hizH3); !r) { return r; }
                     if (auto r = computeBarrier(commands); !r) { return r; }
-                    if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) { return r; }
+                    if (auto r = buildHiZ1Program_.dispatch(commands, *encoded, (hizW3 + 7u) / 8u, (hizH3 + 7u) / 8u); !r) {
+                        return r;
+                    }
                 }
                 if (auto r = computeToMeshGraphicsBarrier(commands); !r) { return r; }
 
-                // Graphics block: OpaqueShadow + DepthSeed + MeshRaster back-to-back.
-                {
-                    auto scope = context.profileScope(commands, "StrandOpaqueShadow");
-                    struct OpaqueDepthDraw {
-                        Rect rect{};
-                        uint32_t vertexCount = 0;
-                        EncodedParameters params;
-                    };
-                    std::vector<OpaqueDepthDraw> opaqueDraws;
-                    if (castOpaqueShadows && opaqueMeshVertices_ && opaqueDepthPipeline_) {
-                        const scene::Scene& scene = *context.world()->scene();
-                        const float3 qMin = bMin - float3(1.5f);
-                        const float3 qMax = bMax + float3(1.5f);
-                        for (uint32_t v = 0u; v < f.domViewCount; ++v) {
-                            const uint32_t tileX = (v & 1u) * kStrandDomResolution;
-                            const uint32_t tileY = (v >> 1u) * kStrandDomResolution;
-                            const Rect tileRect{int32_t(tileX), int32_t(tileY), kStrandDomResolution, kStrandDomResolution};
-                            for (const scene::RenderNode& node : scene.renderNodes()) {
-                                if (!node.visible || node.renderPrimitiveIndex < 0 ||
-                                    static_cast<size_t>(node.renderPrimitiveIndex) >= opaqueMeshRanges_.size()) {
-                                    continue;
-                                }
-                                const OpaqueShadowPrimitiveRange& range = opaqueMeshRanges_[node.renderPrimitiveIndex];
-                                if (!range.valid ||
-                                    !worldBoundsOverlap(node.worldMatrix, range.localMin, range.localMax, qMin, qMax)) {
-                                    continue;
-                                }
-                                ParameterWriter drawWriter(*device_, **registry, RenderFrameContext::from(commands));
-                                StrandOpaqueDepthParams dp{};
-                                dp.vertices = drawWriter.bufferSpan<float[4]>(opaqueMeshVertices_.get());
-                                dp.firstVertex = range.firstVertex;
-                                dp.indices = opaqueMeshIndices_
-                                    ? drawWriter.bufferSpan<uint32_t>(opaqueMeshIndices_.get())
-                                    : GPUBufferSpan{};
-                                dp.firstIndex = range.firstIndex;
-                                dp.indexCount = range.indexCount;
-                                dp.useIndices = range.useIndices ? 1u : 0u;
-                                computeOpaqueDepthClipRows(f.domViews[v], node.worldMatrix, dp.clipRow0, dp.clipRow1, dp.clipRow2);
-                                auto dpEncoded = drawWriter.encode(dp, kStrandOpaqueDepthABI);
-                                if (!dpEncoded) {
-                                    return makeError(dpEncoded.error());
-                                }
-                                opaqueDraws.push_back({tileRect, range.indexCount, std::move(*dpEncoded)});
-                            }
+                const auto recordDomCompute = [&](CommandBuffer& computeCmd) -> Result<> {
+                    auto mpDom = encodeMeshParams(computeCmd);
+                    if (!mpDom) {
+                        return makeError(mpDom.error());
+                    }
+                    {
+                        auto scope = context.profileScope(computeCmd, "StrandMeshDomDepth");
+                        if (auto r = meshDomDepthProgram_.dispatch(computeCmd, *mpDom, segGroups, 1u); !r) {
+                            return r;
                         }
                     }
-                    const uint32_t atlasDim = kStrandDomResolution * 2u;
-                    const RenderingAttachmentDesc depthAttachment{
-                        .view = opaqueDomDepth.view(),
-                        .layout = TextureLayout::DepthStencilAttachment,
-                        .loadOp = LoadOp::Clear,
-                        .storeOp = StoreOp::Store,
-                        .clearDepth = 1.0f,
-                    };
-                    if (auto r = commands.beginRendering(RenderingDesc{
-                            .renderArea = {0, 0, atlasDim, atlasDim},
-                            .depthStencilAttachment = &depthAttachment,
-                        });
-                        !r) {
-                        return r;
+                    if (auto r = computeBarrier(computeCmd); !r) { return r; }
+                    {
+                        auto scope = context.profileScope(computeCmd, "StrandMeshDomOpacity");
+                        return meshDomOpacityProgram_.dispatch(computeCmd, *mpDom, segGroups, 1u);
                     }
-                    Result<> drawResult;
-                    if (!opaqueDraws.empty() && opaqueDepthPipeline_) {
-                        const auto execution = opaqueDepthPipeline_->execution();
-                        for (const OpaqueDepthDraw& draw : opaqueDraws) {
-                            if (drawResult = commands.setViewport({float(draw.rect.x), float(draw.rect.y),
-                                                                   float(draw.rect.width), float(draw.rect.height),
-                                                                   0.0f, 1.0f});
-                                !drawResult) {
-                                break;
-                            }
-                            commands.setScissor(draw.rect);
-                            if (drawResult = draw.params.bindResources(commands); !drawResult) {
-                                break;
-                            }
-                            const auto root = draw.params.root();
-                            if (drawResult = commands.bindExecution(execution, &root, sizeof(root)); !drawResult) {
-                                break;
-                            }
-                            if (drawResult = commands.draw(draw.vertexCount); !drawResult) {
-                                break;
-                            }
-                        }
-                    }
-                    commands.endRendering();
-                    if (!drawResult) {
-                        return drawResult;
-                    }
-                }
+                };
 
-                if (segGroups > 0u) {
-                    const uint32_t taskGroups = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
-                    if (mp.hasOpaqueDepth != 0u && meshDepthSeedPipeline_) {
-                        auto scope = context.profileScope(commands, "StrandMeshDepthSeed");
-                        const RenderingAttachmentDesc seedDepthAttachment{
-                            .view = ppllDepth.view(),
+                const bool hasOpaqueDepthInput = depth.valid();
+                const auto recordMeshGraphics = [&](CommandBuffer& gfxCmd) -> Result<> {
+                    auto mpGfx = encodeMeshParams(gfxCmd);
+                    if (!mpGfx) {
+                        return makeError(mpGfx.error());
+                    }
+                    if (opaqueMeshVertices_) {
+                        if (auto r = gfxCmd.retainResource(opaqueMeshVertices_); !r) { return r; }
+                    }
+                    if (opaqueMeshIndices_) {
+                        if (auto r = gfxCmd.retainResource(opaqueMeshIndices_); !r) { return r; }
+                    }
+
+                    // Graphics block: OpaqueShadow + DepthSeed + MeshRaster back-to-back.
+                    {
+                        auto scope = context.profileScope(gfxCmd, "StrandOpaqueShadow");
+                        struct OpaqueDepthDraw {
+                            Rect rect{};
+                            uint32_t vertexCount = 0;
+                            EncodedParameters params;
+                        };
+                        std::vector<OpaqueDepthDraw> opaqueDraws;
+                        if (castOpaqueShadows && opaqueMeshVertices_ && opaqueDepthPipeline_) {
+                            const scene::Scene& scene = *context.world()->scene();
+                            const float3 qMin = bMin - float3(1.5f);
+                            const float3 qMax = bMax + float3(1.5f);
+                            for (uint32_t v = 0u; v < f.domViewCount; ++v) {
+                                const uint32_t tileX = (v & 1u) * kStrandDomResolution;
+                                const uint32_t tileY = (v >> 1u) * kStrandDomResolution;
+                                const Rect tileRect{
+                                    int32_t(tileX), int32_t(tileY), kStrandDomResolution, kStrandDomResolution};
+                                for (const scene::RenderNode& node : scene.renderNodes()) {
+                                    if (!node.visible || node.renderPrimitiveIndex < 0 ||
+                                        static_cast<size_t>(node.renderPrimitiveIndex) >= opaqueMeshRanges_.size()) {
+                                        continue;
+                                    }
+                                    const OpaqueShadowPrimitiveRange& range =
+                                        opaqueMeshRanges_[node.renderPrimitiveIndex];
+                                    if (!range.valid ||
+                                        !worldBoundsOverlap(node.worldMatrix, range.localMin, range.localMax, qMin, qMax)) {
+                                        continue;
+                                    }
+                                    ParameterWriter drawWriter(*device_, **registry, RenderFrameContext::from(gfxCmd));
+                                    StrandOpaqueDepthParams dp{};
+                                    dp.vertices = drawWriter.bufferSpan<float[4]>(opaqueMeshVertices_.get());
+                                    dp.firstVertex = range.firstVertex;
+                                    dp.indices = opaqueMeshIndices_
+                                        ? drawWriter.bufferSpan<uint32_t>(opaqueMeshIndices_.get())
+                                        : GPUBufferSpan{};
+                                    dp.firstIndex = range.firstIndex;
+                                    dp.indexCount = range.indexCount;
+                                    dp.useIndices = range.useIndices ? 1u : 0u;
+                                    computeOpaqueDepthClipRows(
+                                        f.domViews[v], node.worldMatrix, dp.clipRow0, dp.clipRow1, dp.clipRow2);
+                                    auto dpEncoded = drawWriter.encode(dp, kStrandOpaqueDepthABI);
+                                    if (!dpEncoded) {
+                                        return makeError(dpEncoded.error());
+                                    }
+                                    opaqueDraws.push_back({tileRect, range.indexCount, std::move(*dpEncoded)});
+                                }
+                            }
+                        }
+                        const uint32_t atlasDim = kStrandDomResolution * 2u;
+                        const RenderingAttachmentDesc depthAttachment{
+                            .view = opaqueDomDepth.view(),
                             .layout = TextureLayout::DepthStencilAttachment,
-                            .loadOp = LoadOp::DontCare,
+                            .loadOp = LoadOp::Clear,
                             .storeOp = StoreOp::Store,
-                            .clearDepth = 0.0f,
+                            .clearDepth = 1.0f,
                         };
-                        if (auto r = commands.beginRendering(RenderingDesc{
-                                .renderArea = {0, 0, f.width, f.height},
-                                .depthStencilAttachment = &seedDepthAttachment,
+                        if (auto r = gfxCmd.beginRendering(RenderingDesc{
+                                .renderArea = {0, 0, atlasDim, atlasDim},
+                                .depthStencilAttachment = &depthAttachment,
                             });
                             !r) {
                             return r;
                         }
-                        Result<> seedDrawResult;
-                        do {
-                            if (seedDrawResult = commands.setViewport({0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
-                                !seedDrawResult) {
-                                break;
+                        Result<> drawResult;
+                        if (!opaqueDraws.empty() && opaqueDepthPipeline_) {
+                            const auto execution = opaqueDepthPipeline_->execution();
+                            for (const OpaqueDepthDraw& draw : opaqueDraws) {
+                                if (drawResult = gfxCmd.setViewport({float(draw.rect.x), float(draw.rect.y),
+                                                                     float(draw.rect.width), float(draw.rect.height),
+                                                                     0.0f, 1.0f});
+                                    !drawResult) {
+                                    break;
+                                }
+                                gfxCmd.setScissor(draw.rect);
+                                if (drawResult = draw.params.bindResources(gfxCmd); !drawResult) {
+                                    break;
+                                }
+                                const auto root = draw.params.root();
+                                if (drawResult = gfxCmd.bindExecution(execution, &root, sizeof(root)); !drawResult) {
+                                    break;
+                                }
+                                if (drawResult = gfxCmd.draw(draw.vertexCount); !drawResult) {
+                                    break;
+                                }
                             }
-                            commands.setScissor({0, 0, f.width, f.height});
-                            if (seedDrawResult = mpEncoded->bindResources(commands); !seedDrawResult) {
-                                break;
-                            }
-                            const auto root = mpEncoded->root();
-                            if (seedDrawResult = commands.bindExecution(meshDepthSeedPipeline_->execution(), &root, sizeof(root));
-                                !seedDrawResult) {
-                                break;
-                            }
-                            seedDrawResult = commands.draw(3u);
-                        } while (false);
-                        commands.endRendering();
-                        if (!seedDrawResult) {
-                            return seedDrawResult;
                         }
-                        if (auto r = depthWriteToReadBarrier(commands); !r) { return r; }
-                    }
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshRaster");
-                        const RenderingAttachmentDesc ppllDepthAttachment{
-                            .view = ppllDepth.view(),
-                            .layout = TextureLayout::DepthStencilAttachment,
-                            .loadOp = (mp.hasOpaqueDepth != 0u && meshDepthSeedPipeline_) ? LoadOp::Load : LoadOp::Clear,
-                            .storeOp = StoreOp::DontCare,
-                            .clearDepth = 0.0f,
-                        };
-                        if (auto r = commands.beginRendering(RenderingDesc{
-                                .renderArea = {0, 0, f.width, f.height},
-                                .depthStencilAttachment = &ppllDepthAttachment,
-                            });
-                            !r) {
-                            return r;
-                        }
-                        Result<> meshDrawResult;
-                        do {
-                            if (meshDrawResult = commands.setViewport({0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
-                                !meshDrawResult) {
-                                break;
-                            }
-                            commands.setScissor({0, 0, f.width, f.height});
-                            if (meshDrawResult = mpEncoded->bindResources(commands); !meshDrawResult) {
-                                break;
-                            }
-                            const auto root = mpEncoded->root();
-                            if (meshDrawResult = commands.bindExecution(meshRasterPipeline_->execution(), &root, sizeof(root));
-                                !meshDrawResult) {
-                                break;
-                            }
-                            meshDrawResult = commands.drawMeshTasks(taskGroups, 1u, 1u);
-                        } while (false);
-                        commands.endRendering();
-                        if (!meshDrawResult) {
-                            return meshDrawResult;
+                        gfxCmd.endRendering();
+                        if (!drawResult) {
+                            return drawResult;
                         }
                     }
-                    if (auto r = fragmentToComputeBarrier(commands); !r) { return r; }
-                }
 
-                // Overlap memory-latency-bound ResolvePpll concurrently with disjoint DomDepth (no barrier between them),
-                // then synchronize once before DomOpacity.
-                {
-                    auto scope = context.profileScope(commands, "StrandMeshResolvePpll");
-                    if (auto r = meshResolvePpllProgram_.dispatch(
-                            commands, *mpEncoded, (f.width + 7u) / 8u, (f.height + 3u) / 4u);
-                        !r) {
-                        return r;
-                    }
-                }
-                if (segGroups > 0u) {
-                    {
-                        auto scope = context.profileScope(commands, "StrandMeshDomDepth");
-                        if (auto r = meshDomDepthProgram_.dispatch(commands, *mpEncoded, segGroups, 1u); !r) {
-                            return r;
+                    if (segGroups > 0u) {
+                        const uint32_t taskGroups =
+                            (f.segmentCount + kStrandMeshTaskGroupSize - 1u) / kStrandMeshTaskGroupSize;
+                        if (hasOpaqueDepthInput && meshDepthSeedPipeline_) {
+                            auto scope = context.profileScope(gfxCmd, "StrandMeshDepthSeed");
+                            const RenderingAttachmentDesc seedDepthAttachment{
+                                .view = ppllDepth.view(),
+                                .layout = TextureLayout::DepthStencilAttachment,
+                                .loadOp = LoadOp::DontCare,
+                                .storeOp = StoreOp::Store,
+                                .clearDepth = 0.0f,
+                            };
+                            if (auto r = gfxCmd.beginRendering(RenderingDesc{
+                                    .renderArea = {0, 0, f.width, f.height},
+                                    .depthStencilAttachment = &seedDepthAttachment,
+                                });
+                                !r) {
+                                return r;
+                            }
+                            Result<> seedDrawResult;
+                            do {
+                                if (seedDrawResult = gfxCmd.setViewport(
+                                        {0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
+                                    !seedDrawResult) {
+                                    break;
+                                }
+                                gfxCmd.setScissor({0, 0, f.width, f.height});
+                                if (seedDrawResult = mpGfx->bindResources(gfxCmd); !seedDrawResult) {
+                                    break;
+                                }
+                                const auto root = mpGfx->root();
+                                if (seedDrawResult = gfxCmd.bindExecution(
+                                        meshDepthSeedPipeline_->execution(), &root, sizeof(root));
+                                    !seedDrawResult) {
+                                    break;
+                                }
+                                seedDrawResult = gfxCmd.draw(3u);
+                            } while (false);
+                            gfxCmd.endRendering();
+                            if (!seedDrawResult) {
+                                return seedDrawResult;
+                            }
+                            if (auto r = depthWriteToReadBarrier(gfxCmd); !r) { return r; }
                         }
+                        {
+                            auto scope = context.profileScope(gfxCmd, "StrandMeshRaster");
+                            const RenderingAttachmentDesc ppllDepthAttachment{
+                                .view = ppllDepth.view(),
+                                .layout = TextureLayout::DepthStencilAttachment,
+                                .loadOp = (hasOpaqueDepthInput && meshDepthSeedPipeline_) ? LoadOp::Load : LoadOp::Clear,
+                                .storeOp = StoreOp::DontCare,
+                                .clearDepth = 0.0f,
+                            };
+                            if (auto r = gfxCmd.beginRendering(RenderingDesc{
+                                    .renderArea = {0, 0, f.width, f.height},
+                                    .depthStencilAttachment = &ppllDepthAttachment,
+                                });
+                                !r) {
+                                return r;
+                            }
+                            Result<> meshDrawResult;
+                            do {
+                                if (meshDrawResult = gfxCmd.setViewport(
+                                        {0.0f, 0.0f, float(f.width), float(f.height), 0.0f, 1.0f});
+                                    !meshDrawResult) {
+                                    break;
+                                }
+                                gfxCmd.setScissor({0, 0, f.width, f.height});
+                                if (meshDrawResult = mpGfx->bindResources(gfxCmd); !meshDrawResult) {
+                                    break;
+                                }
+                                const auto root = mpGfx->root();
+                                if (meshDrawResult = gfxCmd.bindExecution(
+                                        meshRasterPipeline_->execution(), &root, sizeof(root));
+                                    !meshDrawResult) {
+                                    break;
+                                }
+                                meshDrawResult = gfxCmd.drawMeshTasks(taskGroups, 1u, 1u);
+                            } while (false);
+                            gfxCmd.endRendering();
+                            if (!meshDrawResult) {
+                                return meshDrawResult;
+                            }
+                        }
+                        if (auto r = fragmentToComputeBarrier(gfxCmd); !r) { return r; }
                     }
-                    if (auto r = computeBarrier(commands); !r) { return r; }
+
                     {
-                        auto scope = context.profileScope(commands, "StrandMeshDomOpacity");
-                        return meshDomOpacityProgram_.dispatch(commands, *mpEncoded, segGroups, 1u);
+                        auto scope = context.profileScope(gfxCmd, "StrandMeshResolvePpll");
+                        return meshResolvePpllProgram_.dispatch(
+                            gfxCmd, *mpGfx, (f.width + 7u) / 8u, (f.height + 3u) / 4u);
                     }
+                };
+
+                const bool runAsyncDom = segGroups > 0u && f.hasDom != 0u &&
+                    context.supportsParallelCompute() && context.properties().value("asyncDomCompute", false);
+                if (runAsyncDom) {
+                    return context.parallelCompute(recordDomCompute, recordMeshGraphics);
+                }
+                if (auto r = recordMeshGraphics(commands); !r) {
+                    return r;
+                }
+                if (segGroups > 0u && f.hasDom != 0u) {
+                    return recordDomCompute(commands);
                 }
                 return {};
             }

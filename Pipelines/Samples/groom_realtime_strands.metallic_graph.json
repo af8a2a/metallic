@@ -138,6 +138,7 @@
       "properties": {
         "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
         "useSceneGrooms": true,
+        "zeroCopySimulatedSegments": true,
         "rasterMode": "meshShader",
         "ppllNodeBudget": 33423360,
         "maxSegments": 262144,
@@ -345,7 +346,7 @@
     },
     {
       "id": 7,
-      "src": "Strands.segments",
+      "src": "InterpStrands.segments",
       "dst": "Fiber.segments"
     },
     {

@@ -262,6 +262,8 @@ public:
         p.vertexCount = snap.scalpVertexCount;
         p.deformEnabled = deformEnabled ? 1u : 0u;
         p.resetState = needReset ? 1u : 0u;
+        const bool scalpActiveThisFrame = deformEnabled || (!needReset && wasDeformedPrevFrame_);
+        p.pad0 = scalpActiveThisFrame ? 1u : 0u;
         p.pivotYaw[0] = pivot[0];
         p.pivotYaw[1] = pivot[1];
         p.pivotYaw[2] = pivot[2];
@@ -306,6 +308,7 @@ public:
         if (!needReset && deformEnabled) {
             simTime_ += dt;
         }
+        wasDeformedPrevFrame_ = deformEnabled;
         lastGeometryRevision_ = snap.geometryRevision;
         lastResetSerial_ = resetSerial;
         return {};
@@ -319,6 +322,7 @@ private:
     uint64_t lastGeometryRevision_ = 0;
     int lastResetSerial_ = 0;
     float simTime_ = 0.0f;
+    bool wasDeformedPrevFrame_ = false;
 };
 
 class GroomSimulateGuidesPass final : public RenderGraphPass
@@ -601,6 +605,18 @@ public:
         if (!device_) {
             return makeError(Error::InvalidArgument);
         }
+        if (auto r = ShaderRegistry::instance().getComputeKernel(
+                *device_,
+                {.moduleName = "Features/Strands/GroomSimulation",
+                 .entryPointName = "groomPrepareGuideDispMain",
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<GroomPrepareGuideDispParams>(kGroomPrepareGuideDispABI),
+                 .debugName = "GroomPrepareGuideDisp"},
+                prepareGuideDispKernel_,
+                log);
+            !r) {
+            return r;
+        }
         return ShaderRegistry::instance().getComputeKernel(
             *device_,
             {.moduleName = "Features/Strands/GroomSimulation",
@@ -660,6 +676,51 @@ public:
             if (auto r = commands.retainResource(snap.scalpIndicesBuffer); !r) { return r; }
         }
 
+        const bool hasSim = snap.hasSimulationData();
+        if (hasSim) {
+            if (!guideDispBuffer_ || guideDispCapacity_ < snap.guidePointCount) {
+                const uint32_t newCap = std::max(snap.guidePointCount, 4096u);
+                auto bufRes = device_->createBuffer(BufferDesc{
+                    .size = uint64_t(newCap) * 2ull * sizeof(GroomSimGuideDisp),
+                    .usage = BufferUsageBits::Storage,
+                    .memoryLocation = MemoryLocation::Device,
+                });
+                if (!bufRes || !*bufRes) {
+                    return makeError(bufRes ? Error::Failure : bufRes.error());
+                }
+                if (guideDispBuffer_ && context.subsystems() != nullptr) {
+                    context.subsystems()->retire(guideDispBuffer_);
+                }
+                guideDispBuffer_ = std::shared_ptr<Buffer>(std::move(*bufRes));
+                guideDispCapacity_ = newCap;
+            }
+            if (auto r = commands.retainResource(guideDispBuffer_); !r) { return r; }
+        }
+
+        std::optional<EncodedParameters> prepEncoded;
+        if (hasSim) {
+            ParameterWriter prepWriter(*device_, **registry, RenderFrameContext::from(commands));
+            GroomPrepareGuideDispParams gp{};
+            gp.guideCurves = prepWriter.bufferSpan<GroomSimGuideCurve>(snap.guideCurvesBuffer.get());
+            gp.guideRestPoints = prepWriter.bufferSpan<GroomSimGuidePoint>(snap.guideRestPointsBuffer.get());
+            gp.guideState = prepWriter.bufferSpan<GroomSimGuideState>(inGuideState.buffer());
+            if (useScalpDeform) {
+                gp.guideScalpBindings = prepWriter.bufferSpan<GroomSimScalpBinding>(snap.guideScalpBindingsBuffer.get());
+                gp.scalpIndices = prepWriter.bufferSpan<uint32_t>(snap.scalpIndicesBuffer.get());
+                gp.scalpVertices = prepWriter.bufferSpan<float[4]>(inScalpVerts.buffer());
+                gp.hasScalpDeform = 1u;
+                gp.scalpVertexCount = snap.scalpVertexCount;
+            }
+            gp.outGuideDisp = prepWriter.bufferSpan<GroomSimGuideDisp>(guideDispBuffer_.get());
+            gp.guideCount = snap.guideCount;
+            gp.guidePointCount = snap.guidePointCount;
+            auto encodedPrep = prepWriter.encode(gp, kGroomPrepareGuideDispABI);
+            if (!encodedPrep) {
+                return makeError(encodedPrep.error());
+            }
+            prepEncoded = std::move(*encodedPrep);
+        }
+
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
         GroomInterpolateStrandsParams p{};
         p.restHot = writer.bufferSpan<StrandSegmentHot>(snap.segmentsBuffer.get(), BufferRange{0u, snap.hotRegionBytes});
@@ -668,15 +729,13 @@ public:
         p.outHot = writer.bufferSpan<StrandSegmentHot>(outSegments.buffer(), BufferRange{0u, outHotBytes});
         p.outCold = writer.bufferSpan<StrandSegmentCold>(outSegments.buffer(), BufferRange{outHotBytes, outColdBytes});
         p.segmentCount = snap.segmentCount;
-        p.guideCount = snap.hasSimulationData() ? snap.guideCount : 0u;
-        if (snap.hasSimulationData()) {
+        p.guideCount = hasSim ? snap.guideCount : 0u;
+        if (hasSim) {
             p.guideCurves = writer.bufferSpan<GroomSimGuideCurve>(snap.guideCurvesBuffer.get());
-            p.guideRestPoints = writer.bufferSpan<GroomSimGuidePoint>(snap.guideRestPointsBuffer.get());
-            p.guideState = writer.bufferSpan<GroomSimGuideState>(inGuideState.buffer());
+            p.guideDisp = writer.bufferSpan<GroomSimGuideDisp>(guideDispBuffer_.get());
             p.segmentBindings = writer.bufferSpan<GroomSimSegmentBinding>(snap.segmentBindingsBuffer.get());
         }
         if (useScalpDeform) {
-            p.guideScalpBindings = writer.bufferSpan<GroomSimScalpBinding>(snap.guideScalpBindingsBuffer.get());
             p.strandScalpBindings = writer.bufferSpan<GroomSimScalpBinding>(snap.strandScalpBindingsBuffer.get());
             p.scalpIndices = writer.bufferSpan<uint32_t>(snap.scalpIndicesBuffer.get());
             p.scalpVertices = writer.bufferSpan<float[4]>(inScalpVerts.buffer());
@@ -687,13 +746,14 @@ public:
         p.interpParams[1] = 1.0f;
         p.interpParams[2] = simClampFloat(context.properties(), "collisionMargin", 0.006f, 0.0f, 0.05f);
         p.colliderCount = parseColliders(context.properties(), snap, p.colliders);
+        p.guidePointCount = hasSim ? snap.guidePointCount : 0u;
 
         auto encoded = writer.encode(p, kGroomInterpolateStrandsABI);
         if (!encoded) {
             return makeError(encoded.error());
         }
 
-        const uint32_t groups = (snap.segmentCount + 63u) / 64u;
+        const uint32_t groups = (snap.segmentCount + 127u) / 128u;
         using Access = RenderGraphResourceAccess;
         std::array<RenderGraphStageUse, 3> uses{{
             {"guideState", Access::BufferStorageRead},
@@ -704,7 +764,20 @@ public:
         const RenderGraphStage stages[] = {
             {"GroomInterpolateStrands",
              activeUses,
-             [&](CommandBuffer& cmd) {
+             [&](CommandBuffer& cmd) -> Result<> {
+                 if (prepEncoded) {
+                     auto prepScope = context.profileScope(cmd, "GroomPrepareGuideDisp");
+                     if (auto r = prepareGuideDispKernel_.dispatch(cmd, *prepEncoded, snap.guideCount, 1u, 1u); !r) {
+                         return r;
+                     }
+                     const MemoryBarrierDesc dispBarrier{
+                         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                         .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                     };
+                     if (auto r = cmd.synchronize({.memory = {&dispBarrier, 1}}); !r) {
+                         return r;
+                     }
+                 }
                  auto scope = context.profileScope(cmd, "GroomInterpolateStrands");
                  return interpKernel_.dispatch(cmd, *encoded, groups, 1u, 1u);
              }},
@@ -714,7 +787,10 @@ public:
 
 private:
     Device* device_ = nullptr;
+    ComputeKernel prepareGuideDispKernel_;
     ComputeKernel interpKernel_;
+    std::shared_ptr<Buffer> guideDispBuffer_;
+    uint32_t guideDispCapacity_ = 0;
 };
 
 } // namespace

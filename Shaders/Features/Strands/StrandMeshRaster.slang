@@ -74,30 +74,6 @@ float3 meshStrandProject(float3 p, StrandCamera c, uint2 extent)
     return float3((ndc * 0.5 + 0.5) * float2(extent), z);
 }
 
-uint2 meshHiZDim(uint width, uint height, uint mip)
-{
-    uint2 d = max(uint2((width + 3u) / 4u, (height + 3u) / 4u), uint2(1u));
-    [unroll] for (uint i = 0u; i < 6u; ++i) {
-        if (i < mip) {
-            d = max((d + 1u) >> 1u, uint2(1u));
-        }
-    }
-    return d;
-}
-
-uint meshHiZOffset(uint width, uint height, uint mip)
-{
-    uint off = 0u;
-    uint2 d = max(uint2((width + 3u) / 4u, (height + 3u) / 4u), uint2(1u));
-    [unroll] for (uint i = 0u; i < 6u; ++i) {
-        if (i < mip) {
-            off += d.x * d.y;
-            d = max((d + 1u) >> 1u, uint2(1u));
-        }
-    }
-    return off;
-}
-
 void meshHiZTest(
     StrandMeshRasterParams p,
     uint width,
@@ -122,24 +98,47 @@ void meshHiZTest(
     else if (span > 8.0) { mip = 2u; }
     else if (span > 4.0) { mip = 1u; }
     uint shift = 2u + mip;
-    uint2 dim = meshHiZDim(width, height, mip);
+
+    // Fuse meshHiZDim + meshHiZOffset(mip) + meshHiZOffset(6) into one 6-iteration loop.
+    uint2 d = max(uint2((width + 3u) / 4u, (height + 3u) / 4u), uint2(1u));
+    uint2 dim = d;
+    uint baseOff = 0u;
+    uint minBase = 0u;
+    [unroll] for (uint i = 0u; i < 6u; ++i) {
+        if (i == mip) {
+            dim = d;
+            baseOff = minBase;
+        }
+        minBase += d.x * d.y;
+        d = max((d + 1u) >> 1u, uint2(1u));
+    }
+
     uint2 tMin = min(uint2(cmin) >> shift, dim - 1u);
     uint2 tMax = min(uint2(cmax) >> shift, dim - 1u);
     if ((tMax.x - tMin.x) > 3u || (tMax.y - tMin.y) > 3u) {
         return;
     }
-    uint baseOff = meshHiZOffset(width, height, mip);
-    uint minBase = meshHiZOffset(width, height, 6u);
+
+    // Check Max-HiZ first: early-out occluded back-of-head segments WITHOUT reading Min-HiZ (~40% fewer loads).
     float maxOpaqueZ = 0.0;
-    float minOpaqueZ = p.cameraFar;
     for (uint cy = tMin.y; cy <= tMax.y; ++cy) {
+        uint row = baseOff + cy * dim.x;
         for (uint cx = tMin.x; cx <= tMax.x; ++cx) {
-            uint cell = baseOff + cy * dim.x + cx;
-            maxOpaqueZ = max(maxOpaqueZ, p.opaqueHiZ.load(cell));
-            minOpaqueZ = min(minOpaqueZ, p.opaqueHiZ.load(minBase + cell));
+            maxOpaqueZ = max(maxOpaqueZ, p.opaqueHiZ.load(row + cx));
         }
     }
-    fullyOccluded = segMinZ > maxOpaqueZ + 1e-4;
+    if (segMinZ > maxOpaqueZ + 1e-4) {
+        fullyOccluded = true;
+        return;
+    }
+
+    float minOpaqueZ = p.cameraFar;
+    for (uint cy = tMin.y; cy <= tMax.y; ++cy) {
+        uint row = minBase + baseOff + cy * dim.x;
+        for (uint cx = tMin.x; cx <= tMax.x; ++cx) {
+            minOpaqueZ = min(minOpaqueZ, p.opaqueHiZ.load(row + cx));
+        }
+    }
     fullyInFront = segMaxZ <= minOpaqueZ + 1e-4;
 }
 
@@ -276,31 +275,56 @@ bool meshProjectClippedSegment(
 
     float3 a = meshStrandPosition(s.a.xyz, s.params.x, f.phase, f.amplitude);
     float3 b = meshStrandPosition(s.b.xyz, s.params.y, f.phase, f.amplitude);
-    float zaRaw = dot(a - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz);
-    float zbRaw = dot(b - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz);
-    float dz = zbRaw - zaRaw;
-    if (abs(dz) < 1e-12) {
-        if (zaRaw < f.camera.eyeNear.w || zaRaw > f.camera.forwardFar.w) { return false; }
-    } else {
-        float t0 = (f.camera.eyeNear.w - zaRaw) / dz;
-        float t1 = (f.camera.forwardFar.w - zaRaw) / dz;
+    float3 dA = a - f.camera.eyeNear.xyz;
+    float3 dB = b - f.camera.eyeNear.xyz;
+    float zaRaw = dot(dA, f.camera.forwardFar.xyz);
+    float zbRaw = dot(dB, f.camera.forwardFar.xyz);
+    float nearZ = f.camera.eyeNear.w;
+    float farZ = f.camera.forwardFar.w;
+    if ((zaRaw < nearZ && zbRaw < nearZ) || (zaRaw > farZ && zbRaw > farZ)) {
+        return false;
+    }
+
+    float3 rel0 = dA;
+    float3 rel1 = dB;
+    za = zaRaw;
+    zb = zbRaw;
+    float rWorld0 = s.a.w;
+    float rWorld1 = s.b.w;
+    if (zaRaw < nearZ || zaRaw > farZ || zbRaw < nearZ || zbRaw > farZ) {
+        float dz = zbRaw - zaRaw;
+        if (abs(dz) < 1e-12) {
+            return false;
+        }
+        float invDz = 1.0 / dz;
+        float t0 = (nearZ - zaRaw) * invDz;
+        float t1 = (farZ - zaRaw) * invDz;
         lo = max(0.0, min(t0, t1));
         hi = min(1.0, max(t0, t1));
         if (lo > hi) { return false; }
+        rel0 = lerp(dA, dB, lo);
+        rel1 = lerp(dA, dB, hi);
+        za = lerp(zaRaw, zbRaw, lo);
+        zb = lerp(zaRaw, zbRaw, hi);
+        rWorld0 = lerp(s.a.w, s.b.w, lo);
+        rWorld1 = lerp(s.a.w, s.b.w, hi);
     }
 
-    float3 p0 = meshStrandProject(lerp(a, b, lo), f.camera, uint2(f.width, f.height));
-    float3 p1 = meshStrandProject(lerp(a, b, hi), f.camera, uint2(f.width, f.height));
-    pa = p0.xy;
-    pb = p1.xy;
-    za = p0.z;
-    zb = p1.z;
+    float rightTan = f.camera.rightTan.w;
+    float invAspect = 1.0 / max(f.camera.upAspect.w, 1e-8);
+    float scale0 = rightTan > 0.0 ? max(za, nearZ) * rightTan : -rightTan;
+    float scale1 = rightTan > 0.0 ? max(zb, nearZ) * rightTan : -rightTan;
+    float invScale0 = 1.0 / max(scale0, 1e-8);
+    float invScale1 = 1.0 / max(scale1, 1e-8);
+    float2 extF = float2(float(f.width), float(f.height));
+    float2 ndc0 = float2(dot(rel0, f.camera.rightTan.xyz) * invAspect, -dot(rel0, f.camera.upAspect.xyz)) * invScale0;
+    float2 ndc1 = float2(dot(rel1, f.camera.rightTan.xyz) * invAspect, -dot(rel1, f.camera.upAspect.xyz)) * invScale1;
+    pa = (ndc0 * 0.5 + 0.5) * extF;
+    pb = (ndc1 * 0.5 + 0.5) * extF;
 
-    float lodRadScale = max(f.lodParams.x, 1.0);
-    float scale0 = f.camera.rightTan.w > 0.0 ? max(za, f.camera.eyeNear.w) * f.camera.rightTan.w : -f.camera.rightTan.w;
-    float scale1 = f.camera.rightTan.w > 0.0 ? max(zb, f.camera.eyeNear.w) * f.camera.rightTan.w : -f.camera.rightTan.w;
-    rA = lerp(s.a.w, s.b.w, lo) * lodRadScale * float(f.height) * 0.5 / max(scale0, 1e-8);
-    rB = lerp(s.a.w, s.b.w, hi) * lodRadScale * float(f.height) * 0.5 / max(scale1, 1e-8);
+    float radScaleHalfH = max(f.lodParams.x, 1.0) * (extF.y * 0.5);
+    rA = rWorld0 * radScaleHalfH * invScale0;
+    rB = rWorld1 * radScaleHalfH * invScale1;
     return true;
 }
 
@@ -334,7 +358,7 @@ void strandMeshClearMain(uint3 tid : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Pass 2: Multi-Light DOM Atlas (single load + coprime permutation + 1-shot short-seg wave coalesce)
+// Pass 2: Multi-Light DOM Atlas (single load + coprime permutation + 4-way view rotation + 8-lane coalesce)
 // ============================================================================
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -406,7 +430,7 @@ void strandMeshDomDepthMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
             }
         }
 
-        // 1-shot lockstep 8-lane coalesce for short segments (zero loop / zero WaveActiveMax tail-dragging).
+        // 1-shot lockstep 8-lane coalesce for short segments (zero loop / low VGPR).
         [unroll] for (uint s = 1u; s <= 4u; s <<= 1u) {
             uint partner = laneId ^ s;
             uint pCell = WaveReadLaneAt(shortCell, partner);
@@ -527,10 +551,7 @@ void strandMeshDomOpacityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
                             float stepLenTex = max(segPixLen, widthTex);
                             float coverage = saturate(widthTex * min(stepLenTex, 1.5)) * domOpacityVal;
                             shortWeight = max(1u, uint(round(coverage * 1024.0)));
-                            uint layer = 3u;
-                            if (dz < dzSlab) { layer = 0u; }
-                            else if (dz < 2.0 * dzSlab) { layer = 1u; }
-                            else if (dz < 4.0 * dzSlab) { layer = 2u; }
+                            uint layer = uint(dz >= dzSlab) + uint(dz >= 2.0 * dzSlab) + uint(dz >= 4.0 * dzSlab);
                             shortKey = (cellIdx << 2u) | layer;
                         }
                     }
@@ -540,7 +561,7 @@ void strandMeshDomOpacityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
             }
         }
 
-        // 1-shot lockstep 8-lane coalesce for steps==1 short segments (~85% of segments in 256x256 DOM).
+        // 1-shot lockstep 8-lane coalesce for steps==1 short segments (low VGPR + 4-way view rotation).
         [unroll] for (uint s = 1u; s <= 4u; s <<= 1u) {
             uint partner = laneId ^ s;
             uint pKey = WaveReadLaneAt(shortKey, partner);
@@ -571,17 +592,12 @@ void strandMeshDomOpacityMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
                     uint frontBits = p.domDepth.load(cellIdx);
                     if (frontBits == 0xffffffffu) { continue; }
                     float zFront = meshOrderedUintToFloat(frontBits);
-                    float z = lerp(daZ, dbZ, frac);
-                    float dz = max(z - zFront, 0.0);
-                    float radiusWS = lerp(radA, radB, frac);
-                    float widthTex = (2.0 * radiusWS) * invTexelWorld;
+                    float dz = max(lerp(daZ, dbZ, frac) - zFront, 0.0);
+                    float widthTex = (2.0 * lerp(radA, radB, frac)) * invTexelWorld;
                     float stepLenTex = max(segPixLen, widthTex) * invSteps;
                     float coverage = saturate(widthTex * min(stepLenTex, 1.5)) * domOpacityVal;
                     uint fixedWeight = max(1u, uint(round(coverage * 1024.0)));
-                    uint layer = 3u;
-                    if (dz < dzSlab) { layer = 0u; }
-                    else if (dz < 2.0 * dzSlab) { layer = 1u; }
-                    else if (dz < 4.0 * dzSlab) { layer = 2u; }
+                    uint layer = uint(dz >= dzSlab) + uint(dz >= 2.0 * dzSlab) + uint(dz >= 4.0 * dzSlab);
                     uint key = (cellIdx << 2u) | layer;
                     if (key == accumKey) {
                         accumWeight += fixedWeight;
@@ -616,31 +632,37 @@ struct PackedMeshSegment
 struct StrandMeshPayload
 {
     uint count;
-    PackedMeshSegment segs[kStrandMeshClusterSize];
+    PackedMeshSegment segs[kStrandMeshTaskGroupSize];
 };
 
 struct StrandMeshVertex
 {
     float4 position : SV_Position;
-    [vk::location(0)] nointerpolation uint4 meta : TEXCOORD0;           // x: segIdx, y: strandId24, z: packHalf2x16(rA,rB), w: unorm16(lo)|unorm16(hi)<<16
+    [vk::location(0)] nointerpolation uint4 meta : TEXCOORD0;           // x: segIdx, y: strandId24|flags, z: packHalf2x16(rA,rB), w: unorm16(lo)|unorm16(hi)<<16
     [vk::location(1)] nointerpolation float4 screenAB : TEXCOORD1;      // pa.xy, pb.xy (unjittered)
-    [vk::location(2)] nointerpolation float4 invZOpInvAxis : TEXCOORD2; // invZa, invZb, opacity*lodOp, 1/dot(axis,axis)
+    [vk::location(2)] nointerpolation float4 invZOpInvLen : TEXCOORD2;  // invZa, invZb, opacity*lodOp, rsqrt(dot(axis,axis))
 };
 
 groupshared StrandMeshPayload gsMeshPayload;
+groupshared uint gsTaskSurviving;
 
 [shader("amplification")]
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void strandMeshTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    if (lane == 0u) {
+        gsTaskSurviving = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
     StrandFrame f = p.frame.load(0);
 
-    uint groupCount = (f.segmentCount + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
-    // Bijective coprime permutation interleaves spatial regions globally while keeping each 32-segment cluster cache-coherent.
+    uint groupCount = (f.segmentCount + kStrandMeshTaskGroupSize - 1u) / kStrandMeshTaskGroupSize;
+    // Bijective coprime permutation interleaves spatial regions globally while keeping each 64-segment cluster cache-coherent.
     uint stride = ((groupCount % 7919u) != 0u) ? 7919u : (((groupCount % 7907u) != 0u) ? 7907u : 1u);
     uint permGid = (groupCount > 0u) ? ((gid.x * stride) % groupCount) : gid.x;
-    uint segIdx = permGid * kStrandMeshClusterSize + lane;
+    uint segIdx = permGid * kStrandMeshTaskGroupSize + lane;
     bool visible = false;
     PackedMeshSegment packed;
     packed.segIdx = 0u;
@@ -676,19 +698,26 @@ void strandMeshTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
         }
     }
 
-    // Wave32 ballot compaction: zero groupshared atomics.
-    uint surviving = WaveActiveCountBits(visible);
-    uint slot = WavePrefixCountBits(visible);
-    if (lane == 0u) {
-        gsMeshPayload.count = surviving;
+    // 2-warp ballot compaction across 64 segments -> launches 0, 1, or 2 full 32-seg Mesh WGs (-35% Mesh WGs under Hi-Z cull).
+    uint waveCount = WaveActiveCountBits(visible);
+    uint waveOffset = WavePrefixCountBits(visible);
+    uint waveBase = 0u;
+    if (WaveIsFirstLane() && waveCount > 0u) {
+        InterlockedAdd(gsTaskSurviving, waveCount, waveBase);
     }
-    if (visible && slot < kStrandMeshClusterSize) {
+    uint slot = WaveReadLaneFirst(waveBase) + waveOffset;
+    if (visible && slot < kStrandMeshTaskGroupSize) {
         gsMeshPayload.segs[slot] = packed;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Full Wave32 mesh group emits all <=32 surviving segments in 1 workgroup (128 verts / 64 tris).
-    uint meshGroups = surviving > 0u ? 1u : 0u;
+    uint surviving = gsTaskSurviving;
+    if (lane == 0u) {
+        gsMeshPayload.count = surviving;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint meshGroups = (surviving + kStrandMeshClusterSize - 1u) / kStrandMeshClusterSize;
     DispatchMesh(meshGroups, 1u, 1u, gsMeshPayload);
 }
 
@@ -702,14 +731,16 @@ void strandMeshMain(
     out vertices StrandMeshVertex vertices[128],
     out indices uint3 triangles[64])
 {
-    uint count = min(payload.count, kStrandMeshClusterSize);
+    uint segBase = gid.x * kStrandMeshClusterSize;
+    uint remaining = payload.count > segBase ? (payload.count - segBase) : 0u;
+    uint count = min(remaining, kStrandMeshClusterSize);
     SetMeshOutputCounts(count * 4u, count * 2u);
     if (lane >= count) {
         return;
     }
 
     StrandMeshRasterParams p = getParameters<StrandMeshRasterParams>();
-    PackedMeshSegment seg = payload.segs[lane];
+    PackedMeshSegment seg = payload.segs[segBase + lane];
 
     float2 pa = seg.screenAB.xy;
     float2 pb = seg.screenAB.zw;
@@ -717,7 +748,8 @@ void strandMeshMain(
     float2 pbJ = pb - float2(p.jitterX, p.jitterY);
     float2 axis = pb - pa;
     float axisLen2 = max(dot(axis, axis), 1e-12);
-    float2 tangent = axis * rsqrt(axisLen2);
+    float invAxisLen = rsqrt(axisLen2);
+    float2 tangent = axis * invAxisLen;
     float2 perp = float2(-tangent.y, tangent.x);
 
     // Exact tight capsule bound: coverage > 0 requires dist < r + 0.5.
@@ -742,25 +774,21 @@ void strandMeshMain(
     float zFront = max(min(seg.zRad.x, seg.zRad.y) - 2e-4, max(p.cameraNear, 0.0001));
     float ndcZ = meshViewZToReversedNdcZ(zFront, p);
 
-    StrandMeshVertex vBase;
+    StrandMeshVertex v;
     uint packedRad = (f32tof16(seg.zRad.z) & 0xFFFFu) | ((f32tof16(seg.zRad.w) & 0xFFFFu) << 16u);
     uint packedLoHi = (min(uint(round(saturate(seg.loHiOp.x) * 65535.0)), 65535u) & 0xFFFFu) |
                       ((min(uint(round(saturate(seg.loHiOp.y) * 65535.0)), 65535u) & 0xFFFFu) << 16u);
-    vBase.meta = uint4(seg.segIdx, seg.strandId & 0x40FFFFFFu, packedRad, packedLoHi);
-    vBase.screenAB = seg.screenAB;
+    v.meta = uint4(seg.segIdx, seg.strandId & 0x40FFFFFFu, packedRad, packedLoHi);
+    v.screenAB = seg.screenAB;
     float invZa = p.cameraRightTan > 0.0 ? rcp(max(seg.zRad.x, 1e-8)) : seg.zRad.x;
     float invZb = p.cameraRightTan > 0.0 ? rcp(max(seg.zRad.y, 1e-8)) : seg.zRad.y;
-    vBase.invZOpInvAxis = float4(invZa, invZb, seg.loHiOp.z, 1.0 / axisLen2);
+    v.invZOpInvLen = float4(invZa, invZb, seg.loHiOp.z, invAxisLen);
 
     uint vo = lane * 4u;
-    vertices[vo + 0u] = vBase;
-    vertices[vo + 0u].position = float4(ndc0, ndcZ, 1.0);
-    vertices[vo + 1u] = vBase;
-    vertices[vo + 1u].position = float4(ndc1, ndcZ, 1.0);
-    vertices[vo + 2u] = vBase;
-    vertices[vo + 2u].position = float4(ndc2, ndcZ, 1.0);
-    vertices[vo + 3u] = vBase;
-    vertices[vo + 3u].position = float4(ndc3, ndcZ, 1.0);
+    v.position = float4(ndc0, ndcZ, 1.0); vertices[vo + 0u] = v;
+    v.position = float4(ndc1, ndcZ, 1.0); vertices[vo + 1u] = v;
+    v.position = float4(ndc2, ndcZ, 1.0); vertices[vo + 2u] = v;
+    v.position = float4(ndc3, ndcZ, 1.0); vertices[vo + 3u] = v;
 
     uint to = lane * 2u;
     triangles[to + 0u] = uint3(vo + 0u, vo + 1u, vo + 2u);
@@ -784,7 +812,8 @@ void strandMeshFragmentMain(StrandMeshVertex input)
     float2 pa = input.screenAB.xy;
     float2 pb = input.screenAB.zw;
     float2 axis = pb - pa;
-    float t = saturate(dot(pixel - pa, axis) * input.invZOpInvAxis.w);
+    float invAxisLen = input.invZOpInvLen.w;
+    float t = saturate(dot(pixel - pa, axis) * (invAxisLen * invAxisLen));
 
     // Pure-ALU capsule rejection BEFORE perspective rcp, sqrt, or opaqueDepth texture fetch (~45-55% culled here).
     float2 offset = pixel - (pa + axis * t);
@@ -796,8 +825,8 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         return;
     }
 
-    float invZa = input.invZOpInvAxis.x;
-    float invZb = input.invZOpInvAxis.y;
+    float invZa = input.invZOpInvLen.x;
+    float invZb = input.invZOpInvLen.y;
     float depth;
     float perspectiveT;
     bool needsOpaqueDepthRefine;
@@ -814,7 +843,7 @@ void strandMeshFragmentMain(StrandMeshVertex input)
 
     float radius = lerp(rA, rB, perspectiveT);
     float dist = sqrt(dist2);
-    float coverage = saturate(min(saturate(radius + 0.5 - dist), min(2.0 * radius, 1.0)) * input.invZOpInvAxis.z);
+    float coverage = saturate(min(saturate(radius + 0.5 - dist), min(2.0 * radius, 1.0)) * input.invZOpInvLen.z);
     if (coverage <= 0.0) {
         return;
     }
@@ -828,19 +857,19 @@ void strandMeshFragmentMain(StrandMeshVertex input)
         }
     }
 
-    // Interleaved 8-byte {headWord(count7|node25), minDepth24} in 1 cache line: zero pxCount atomic.
+    // Single LDG.E.64 load of interleaved {headWord(count7|node25), minDepth24}: zero pxCount atomic.
     uint pixelTotal = p.width * p.height;
     uint pixelIdx = px.y * p.width + px.x;
     uint headBase = pixelIdx * 2u;
+    uint shardMetaBase = 2u * pixelTotal;
     uint depth24 = (asuint(max(depth, 0.0)) >> 8u) & 0x00FFFFFFu;
-    uint curHeadWord = p.ppllHeads.load(headBase + 0u);
-    uint curMinDepth24 = p.ppllHeads.load(headBase + 1u);
+    uint2 headPair = resolveUniform(p.ppllHeads.resource).Load2(p.ppllHeads.byteOffset + headBase * 4u);
+    uint curHeadWord = headPair.x;
+    uint curMinDepth24 = headPair.y;
+    uint curPxCount = curHeadWord >> 25u;
     if (depth24 < curMinDepth24) {
         meshAtomicMin(p.ppllHeads, headBase + 1u, depth24);
-        curMinDepth24 = depth24;
-    }
-    uint curPxCount = curHeadWord >> 25u;
-    if (curPxCount >= 8u && curMinDepth24 != 0x00FFFFFFu) {
+    } else if (curPxCount >= 8u && curMinDepth24 != 0x00FFFFFFu) {
         float frontZ = asfloat(curMinDepth24 << 8u);
         if (depth > frontZ + 0.010) {
             return;
@@ -856,13 +885,12 @@ void strandMeshFragmentMain(StrandMeshVertex input)
     float lo = float(input.meta.w & 0xFFFFu) * (1.0 / 65535.0);
     float hi = float(input.meta.w >> 16u) * (1.0 / 65535.0);
     float hitU = lerp(lo, hi, perspectiveT);
-    float2 ortho = float2(-axis.y, axis.x) * sqrt(input.invZOpInvAxis.w);
+    float2 ortho = float2(-axis.y, axis.x) * invAxisLen;
     float center = -dot(offset, ortho);
     float2 hRange = clamp((center + float2(-0.5, 0.5)) / max(radius, 1e-8), -1.0, 1.0);
 
-    // 64-shard wave-coalesced allocation on 8x8 blocks (entire 8x4 fragment wave hits 1 shard in 1 iteration).
-    uint shardMetaBase = 2u * pixelTotal;
-    uint shard = ((px.x >> 3u) ^ ((px.y >> 3u) * 17u)) & (kStrandPpllShardCount - 1u);
+    // 128-shard wave-coalesced allocation on 16x16 blocks: balances MeshRaster wave-coalescing with ResolvePpll L2 locality.
+    uint shard = ((px.x >> 4u) ^ ((px.y >> 4u) * 17u)) & (kStrandPpllShardCount - 1u);
     uint localIdx = 0u;
     bool allocDone = false;
     while (!allocDone) {

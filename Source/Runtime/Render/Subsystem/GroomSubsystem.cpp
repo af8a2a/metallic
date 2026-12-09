@@ -981,7 +981,7 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
                 hot.identity[0] = namespacedStrandId;
                 hot.identity[1] = i;
                 hot.identity[2] = globalMaterial;
-                hot.identity[3] = inst.id;
+                hot.identity[3] = packStrandOctNormal(worldNormal.x, worldNormal.y, worldNormal.z);
 
                 cold.normal[0] = worldNormal.x;
                 cold.normal[1] = worldNormal.y;

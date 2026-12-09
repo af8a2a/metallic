@@ -3161,7 +3161,9 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         if (transmission < 0.004) { break; }
         StrandVisibilityRecord r = p.records.load(pixelRecordBase + layer);
         StrandSegmentHot s = p.segmentsHot.load(r.segment);
-        float3 segNormal = p.segmentsCold.load(r.segment).normal.xyz;
+        float3 segNormal = ((s.identity.w & kStrandOctNormalValidBit) != 0u)
+            ? unpackStrandOctNormal(s.identity.w)
+            : p.segmentsCold.load(r.segment).normal.xyz;
         float rU = unpackStrandU(r.uCoverage);
         float rCoverage = unpackStrandCoverage(r.uCoverage);
         float2 hRange = unpackStrandHRange(r.hRange);

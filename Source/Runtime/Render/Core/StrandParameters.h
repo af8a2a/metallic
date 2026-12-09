@@ -1,6 +1,8 @@
 #pragma once
 #ifdef __cplusplus
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include <algorithm>
+#include <cmath>
 namespace metallic::render {
 #define STRAND_FLOAT4(name)                                                                                            \
     float name[4]                                                                                                      \
@@ -247,6 +249,25 @@ struct StrandParameters
 inline constexpr uint64_t kStrandABI = 0x535452414e440012ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445403ull;
+inline constexpr uint32_t kStrandOctNormalValidBit = 0x80000000u;
+inline uint32_t packStrandOctNormal(float nx, float ny, float nz) noexcept
+{
+    const float invL1 = 1.0f / (std::abs(nx) + std::abs(ny) + std::abs(nz) + 1e-8f);
+    float px = nx * invL1;
+    float py = ny * invL1;
+    if (nz < 0.0f) {
+        const float ox = (1.0f - std::abs(py)) * (px >= 0.0f ? 1.0f : -1.0f);
+        const float oy = (1.0f - std::abs(px)) * (py >= 0.0f ? 1.0f : -1.0f);
+        px = ox;
+        py = oy;
+    }
+    const float ux = std::clamp(px * 0.5f + 0.5f, 0.0f, 1.0f);
+    const float uy = std::clamp(py * 0.5f + 0.5f, 0.0f, 1.0f);
+    const uint32_t qx = static_cast<uint32_t>(ux * 32767.0f + 0.5f) & 0x7FFFu;
+    const uint32_t qy = static_cast<uint32_t>(uy * 32767.0f + 0.5f) & 0x7FFFu;
+    return kStrandOctNormalValidBit | qx | (qy << 15u);
+}
+
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
 static_assert(sizeof(StrandSegmentHot) == 64 && sizeof(StrandSegmentCold) == 48 && kStrandSegmentTotalStride == 112);
 static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRecord) == 16);
@@ -255,6 +276,30 @@ static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
 static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
 static_assert(sizeof(StrandParameters) == 592 && offsetof(StrandParameters, light) == 384);
+#else
+static const uint kStrandOctNormalValidBit = 0x80000000u;
+uint packStrandOctNormal(float3 n)
+{
+    float invL1 = 1.0 / (abs(n.x) + abs(n.y) + abs(n.z) + 1e-8);
+    float2 p = n.xy * invL1;
+    if (n.z < 0.0) {
+        p = (1.0 - abs(p.yx)) * float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    }
+    uint qx = uint(round(saturate(p.x * 0.5 + 0.5) * 32767.0)) & 0x7FFFu;
+    uint qy = uint(round(saturate(p.y * 0.5 + 0.5) * 32767.0)) & 0x7FFFu;
+    return kStrandOctNormalValidBit | qx | (qy << 15u);
+}
+
+float3 unpackStrandOctNormal(uint packed)
+{
+    float2 f = float2(float(packed & 0x7FFFu), float((packed >> 15u) & 0x7FFFu)) * (2.0 / 32767.0) - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = saturate(-n.z);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float len2 = dot(n, n);
+    return len2 > 1e-12 ? (n * rsqrt(len2)) : float3(0.0, 0.0, 1.0);
+}
 #endif
 #undef STRAND_FLOAT4
 #undef STRAND_UINT4

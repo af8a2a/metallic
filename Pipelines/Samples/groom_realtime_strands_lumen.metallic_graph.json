@@ -97,6 +97,7 @@
       "properties": {
         "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
         "useSceneGrooms": true,
+        "zeroCopySimulatedSegments": true,
         "rasterMode": "meshShader",
         "ppllNodeBudget": 33423360,
         "maxSegments": 262144,
@@ -395,7 +396,7 @@
     { "id": 77, "src": "Temporal.color", "dst": "Fiber.opaqueColor" },
     { "id": 78, "src": "VBuffer.depth", "dst": "Fiber.opaqueDepth" },
     { "id": 101, "src": "Deferred.motionVectors", "dst": "Fiber.opaqueMotion" },
-    { "id": 79, "src": "Strands.segments", "dst": "Fiber.segments" },
+    { "id": 79, "src": "InterpStrands.segments", "dst": "Fiber.segments" },
     { "id": 80, "src": "Strands.materials", "dst": "Fiber.materials" },
     { "id": 81, "src": "Strands.frame", "dst": "Fiber.frame" },
     { "id": 82, "src": "Strands.records", "dst": "Fiber.records" },

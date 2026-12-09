@@ -44,6 +44,14 @@ struct GroomSimGuideState
     GROOM_SIM_FLOAT4(velocity); // xyz: current world velocity, w: unused
 };
 
+struct GroomSimGuideDisp
+{
+    // Split-pair 32B layout: [0..guidePointCount) stores (currDisp, prevDisp);
+    // [guidePointCount..2*guidePointCount) stores (restCurr, restPrev), read only when clump > 0.
+    GROOM_SIM_FLOAT4(currVal);
+    GROOM_SIM_FLOAT4(prevVal);
+};
+
 struct GroomSimSegmentBinding
 {
     // xyz: 3 bound guide curve indices
@@ -75,6 +83,8 @@ using GroomSimGuideCurvesBuf = GPUBufferSpan;
 using GroomSimGuideRestBuf = GPUBufferSpan;
 using GroomSimGuideStateRWBuf = GPUBufferSpan;
 using GroomSimGuideStateROBuf = GPUBufferSpan;
+using GroomSimGuideDispRWBuf = GPUBufferSpan;
+using GroomSimGuideDispROBuf = GPUBufferSpan;
 using GroomSimBindingsBuf = GPUBufferSpan;
 using GroomSimScalpBindingsBuf = GPUBufferSpan;
 using GroomSimUIntROBuf = GPUBufferSpan;
@@ -89,6 +99,8 @@ typealias GroomSimGuideCurvesBuf = BufferSpan<GroomSimGuideCurve>;
 typealias GroomSimGuideRestBuf = BufferSpan<GroomSimGuidePoint>;
 typealias GroomSimGuideStateRWBuf = RWBufferSpan<GroomSimGuideState>;
 typealias GroomSimGuideStateROBuf = BufferSpan<GroomSimGuideState>;
+typealias GroomSimGuideDispRWBuf = RWBufferSpan<GroomSimGuideDisp>;
+typealias GroomSimGuideDispROBuf = BufferSpan<GroomSimGuideDisp>;
 typealias GroomSimBindingsBuf = BufferSpan<GroomSimSegmentBinding>;
 typealias GroomSimScalpBindingsBuf = BufferSpan<GroomSimScalpBinding>;
 typealias GroomSimUIntROBuf = BufferSpan<uint>;
@@ -149,6 +161,28 @@ struct GroomSimulateGuidesParams
 };
 
 #ifdef __cplusplus
+struct alignas(16) GroomPrepareGuideDispParams
+#else
+struct GroomPrepareGuideDispParams
+#endif
+{
+    GroomSimGuideCurvesBuf guideCurves;
+    GroomSimGuideRestBuf guideRestPoints;
+    GroomSimGuideStateROBuf guideState;
+    GroomSimScalpBindingsBuf guideScalpBindings;
+    GroomSimUIntROBuf scalpIndices;
+    GroomSimFloat4ROBuf scalpVertices; // [0..V-1]: curr deformed, [V..2V-1]: prev deformed
+    GroomSimGuideDispRWBuf outGuideDisp;
+    GroomSimUInt guideCount;
+    GroomSimUInt hasScalpDeform;
+    GroomSimUInt scalpVertexCount;
+    GroomSimUInt guidePointCount;
+    GroomSimUInt pad1;
+    GroomSimUInt pad2;
+    GroomSimUInt pad3;
+};
+
+#ifdef __cplusplus
 struct alignas(16) GroomInterpolateStrandsParams
 #else
 struct GroomInterpolateStrandsParams
@@ -157,12 +191,10 @@ struct GroomInterpolateStrandsParams
     GroomSimStrandHotROBuf restHot;
     GroomSimStrandColdROBuf restCold;
     GroomSimGuideCurvesBuf guideCurves;
-    GroomSimGuideRestBuf guideRestPoints;
-    GroomSimGuideStateROBuf guideState;
+    GroomSimGuideDispROBuf guideDisp;
     GroomSimBindingsBuf segmentBindings;
     GroomSimStrandHotRWBuf outHot;
     GroomSimStrandColdRWBuf outCold;
-    GroomSimScalpBindingsBuf guideScalpBindings;
     GroomSimScalpBindingsBuf strandScalpBindings;
     GroomSimUIntROBuf scalpIndices;
     GroomSimFloat4ROBuf scalpVertices; // [0..V-1]: curr deformed, [V..2V-1]: prev deformed
@@ -170,27 +202,28 @@ struct GroomInterpolateStrandsParams
     GroomSimUInt guideCount;
     GroomSimUInt hasScalpDeform;
     GroomSimUInt scalpVertexCount;
-    GROOM_SIM_FLOAT4(interpParams); // x: clumpScale [0..1], y: motionScale [0..2], z: collisionMargin (m), w: reserved
     GroomSimUInt colliderCount;
-    GroomSimUInt pad0;
-    GroomSimUInt pad1;
-    GroomSimUInt pad2;
+    GroomSimUInt guidePointCount;
+    GROOM_SIM_FLOAT4(interpParams); // x: clumpScale [0..1], y: motionScale [0..2], z: collisionMargin (m), w: reserved
     GroomSimColliderCapsule colliders[kGroomMaxColliders];
 };
 
 #ifdef __cplusplus
 inline constexpr uint64_t kGroomDeformScalpABI = 0x47524f4f4d53434cull;        // "GROOMSCL"
 inline constexpr uint64_t kGroomSimulateGuidesABI = 0x47524f4f4d53494full;     // "GROOMSIO" (v3 8-collider)
-inline constexpr uint64_t kGroomInterpolateStrandsABI = 0x47524f4f4d494e56ull; // "GROOMINV" (v3 8-collider)
+inline constexpr uint64_t kGroomPrepareGuideDispABI = 0x47524f4f4d474451ull;   // "GROOMGDQ" (v2 split 32B pair)
+inline constexpr uint64_t kGroomInterpolateStrandsABI = 0x47524f4f4d494e58ull; // "GROOMINX" (v5 split 32B disp/rest)
 static_assert(sizeof(GroomSimGuideCurve) == 16);
 static_assert(sizeof(GroomSimGuidePoint) == 32);
 static_assert(sizeof(GroomSimGuideState) == 48);
+static_assert(sizeof(GroomSimGuideDisp) == 32);
 static_assert(sizeof(GroomSimSegmentBinding) == 32);
 static_assert(sizeof(GroomSimScalpBinding) == 80);
 static_assert(sizeof(GroomSimColliderCapsule) == 32);
 static_assert(sizeof(GroomDeformScalpParams) == 96 && offsetof(GroomDeformScalpParams, pivotYaw) == 48);
 static_assert(sizeof(GroomSimulateGuidesParams) == 432 && offsetof(GroomSimulateGuidesParams, gravityDt) == 112);
-static_assert(sizeof(GroomInterpolateStrandsParams) == 448 && offsetof(GroomInterpolateStrandsParams, interpParams) == 160);
+static_assert(sizeof(GroomPrepareGuideDispParams) == 112);
+static_assert(sizeof(GroomInterpolateStrandsParams) == 416 && offsetof(GroomInterpolateStrandsParams, interpParams) == 144);
 #endif
 
 #undef GROOM_SIM_FLOAT4
