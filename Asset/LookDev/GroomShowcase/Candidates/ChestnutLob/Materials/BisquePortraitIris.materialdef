@@ -60,7 +60,7 @@
         ],
         "valueParameters": {
             "0": [1.0, 1.0, 1.0, 1.0],
-            "1": [0.009, 0.009, 0.009, 0.009],
+            "1": [0.008, 0.008, 0.008, 0.008],
             "2": [0.24, 0.24, 0.24, 0.24],
             "3": [1.15, 1.15, 1.15, 1.15]
         }
@@ -71,7 +71,6 @@
         "nodes": {
             "uv": { "op": "uv" },
             "vTS": { "op": "viewDirectionTS" },
-            "gn": { "op": "geometryNormal" },
             "pWet": { "index": 0, "op": "parameter" },
             "pRough": { "index": 1, "op": "parameter" },
             "pDepth": { "index": 2, "op": "parameter" },
@@ -84,6 +83,7 @@
                     [2.0, 2.0, 0.0, 0.0]
                 ]
             },
+            "r0": { "op": "length", "args": [{ "ref": "d0" }] },
             "dome": {
                 "op": "saturate",
                 "args": [{ "op": "oneMinus", "args": [{ "op": "dot", "args": [{ "ref": "d0" }, { "ref": "d0" }] }] }]
@@ -135,11 +135,12 @@
                 ]
             },
             "r": { "op": "length", "args": [{ "ref": "dI" }] },
-            "irisInner": { "op": "smoothstep", "args": [0.27, 0.43, { "ref": "r" }] },
-            "irisOuterRaw": { "op": "smoothstep", "args": [0.80, 0.99, { "ref": "r" }] },
+            "irisInner": { "op": "smoothstep", "args": [0.26, 0.43, { "ref": "r" }] },
+            "irisOuterSoft": { "op": "smoothstep", "args": [0.76, 0.95, { "ref": "r" }] },
+            "limbusFeather": { "op": "smoothstep", "args": [0.92, 1.00, { "ref": "r0" }] },
             "irisRing": {
                 "op": "mul",
-                "args": [{ "ref": "irisInner" }, { "op": "oneMinus", "args": [{ "ref": "irisOuterRaw" }] }]
+                "args": [{ "ref": "irisInner" }, { "op": "oneMinus", "args": [{ "ref": "limbusFeather" }] }]
             },
             "negConc": { "op": "mul", "args": [{ "op": "mul", "args": [{ "ref": "pConcavity" }, { "ref": "irisRing" }] }, -1.0] },
             "irisNormalTS": {
@@ -166,7 +167,7 @@
                 "op": "mix",
                 "args": [
                     [1.0, 1.0, 1.0, 1.0],
-                    [1.28, 1.06, 0.78, 1.0],
+                    [1.30, 1.08, 0.78, 1.0],
                     {
                         "op": "mul",
                         "args": [
@@ -195,31 +196,44 @@
                     { "ref": "colTint" }
                 ]
             },
+            "smoothY": {
+                "op": "mul",
+                "args": [{ "op": "swizzle", "components": "yyyy", "args": [{ "ref": "d0" }] }, -0.5]
+            },
             "lidShadow": {
                 "op": "mix",
                 "args": [
                     [1.0, 1.0, 1.0, 1.0],
-                    [0.62, 0.58, 0.56, 1.0],
-                    { "op": "smoothstep", "args": [0.22, 0.65, { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "gn" }] }] }
+                    [0.22, 0.20, 0.21, 1.0],
+                    { "op": "smoothstep", "args": [-0.04, 0.34, { "ref": "smoothY" }] }
                 ]
             },
-            "irisMask": {
+            "pupilAndLimbus": {
                 "op": "mul",
                 "args": [
-                    {
-                        "op": "mul",
-                        "args": [
-                            { "op": "smoothstep", "args": [0.28, 0.36, { "ref": "r" }] },
-                            { "op": "mix", "args": [1.0, 0.30, { "ref": "irisOuterRaw" }] }
-                        ]
-                    },
-                    { "ref": "lidShadow" }
+                    { "op": "smoothstep", "args": [0.25, 0.37, { "ref": "r" }] },
+                    { "op": "mix", "args": [1.0, 0.42, { "ref": "irisOuterSoft" }] }
+                ]
+            },
+            "irisBody": {
+                "op": "add",
+                "args": [
+                    { "op": "mul", "args": [{ "ref": "stroma" }, { "ref": "pupilAndLimbus" }] },
+                    [0.008, 0.007, 0.007, 0.0]
+                ]
+            },
+            "withLimbusBlend": {
+                "op": "mix",
+                "args": [
+                    { "ref": "irisBody" },
+                    [0.24, 0.23, 0.22, 1.0],
+                    { "op": "mul", "args": [{ "ref": "limbusFeather" }, 0.42] }
                 ]
             },
             "clampedBase": {
                 "op": "saturate",
                 "args": [
-                    { "op": "add", "args": [{ "op": "mul", "args": [{ "ref": "stroma" }, { "ref": "irisMask" }] }, [0.008, 0.007, 0.007, 0.0]] }
+                    { "op": "mul", "args": [{ "ref": "withLimbusBlend" }, { "ref": "lidShadow" }] }
                 ]
             }
         },

@@ -83,7 +83,7 @@
             }
         ],
         "valueParameters": {
-            "0": [0.86, 0.82, 0.78, 1.0],
+            "0": [0.88, 0.83, 0.79, 1.0],
             "1": [1.0, 1.0, 1.0, 1.0],
             "2": [0.014, 0.014, 0.014, 0.014],
             "3": [0.25, 0.25, 0.25, 0.25]
@@ -94,40 +94,118 @@
     "surfaceProgram": {
         "nodes": {
             "uv": { "op": "uv" },
-            "gn": { "op": "geometryNormal" },
             "pAlbedo": { "index": 0, "op": "parameter" },
             "pWet": { "index": 1, "op": "parameter" },
             "pRough": { "index": 2, "op": "parameter" },
             "pSss": { "index": 3, "op": "parameter" },
 
-            "gnX": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "gn" }] },
-            "gnY": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "gn" }] },
-            "gnZ": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "gn" }] },
-            "absX": { "op": "abs", "args": [{ "ref": "gnX" }] },
+            "theta": {
+                "op": "mul",
+                "args": [
+                    { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "uv" }] },
+                    3.14159265
+                ]
+            },
+            "phi": {
+                "op": "mul",
+                "args": [
+                    {
+                        "op": "sub",
+                        "args": [
+                            { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "uv" }] },
+                            0.25
+                        ]
+                    },
+                    6.28318531
+                ]
+            },
+            "sinT": { "op": "sin", "args": [{ "ref": "theta" }] },
+            "gnY": { "op": "cos", "args": [{ "ref": "theta" }] },
+            "gnZ": { "op": "mul", "args": [{ "ref": "sinT" }, { "op": "cos", "args": [{ "ref": "phi" }] }] },
+            "absX": { "op": "abs", "args": [{ "op": "mul", "args": [{ "ref": "sinT" }, { "op": "sin", "args": [{ "ref": "phi" }] }] }] },
 
-            "cornerMask": { "op": "smoothstep", "args": [0.22, 0.72, { "ref": "absX" }] },
-            "veinNoise": { "op": "noise2D", "args": [{ "ref": "uv" }, [22.0, 34.0, 1.0, 1.0]] },
-            "veinMod": { "op": "mix", "args": [0.28, 0.56, { "ref": "veinNoise" }] },
-            "redBlend": { "op": "mul", "args": [{ "ref": "cornerMask" }, { "ref": "veinMod" }] },
-            "withCorners": { "op": "mix", "args": [{ "ref": "pAlbedo" }, [0.80, 0.44, 0.40, 1.0], { "ref": "redBlend" }] },
+            "veinNoise": { "op": "noise2D", "args": [{ "ref": "uv" }, [26.0, 42.0, 1.0, 1.0]] },
+            "veinFine": { "op": "noise2D", "args": [{ "ref": "uv" }, [64.0, 96.0, 1.0, 1.0]] },
+            "redBlend": {
+                "op": "mul",
+                "args": [
+                    { "op": "smoothstep", "args": [0.18, 0.64, { "ref": "absX" }] },
+                    {
+                        "op": "mix",
+                        "args": [
+                            0.28,
+                            0.64,
+                            {
+                                "op": "add",
+                                "args": [
+                                    { "op": "mul", "args": [{ "ref": "veinNoise" }, 0.65] },
+                                    { "op": "mul", "args": [{ "ref": "veinFine" }, 0.35] }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+            "scleraBase": {
+                "op": "mix",
+                "args": [
+                    { "op": "mix", "args": [{ "ref": "pAlbedo" }, [0.84, 0.44, 0.42, 1.0], { "ref": "redBlend" }] },
+                    [0.62, 0.59, 0.58, 1.0],
+                    { "op": "mul", "args": [{ "op": "smoothstep", "args": [0.80, 0.89, { "ref": "gnZ" }] }, 0.24] }
+                ]
+            },
 
-            "limbusMask": { "op": "smoothstep", "args": [0.84, 0.96, { "ref": "gnZ" }] },
-            "limbusW": { "op": "mul", "args": [{ "ref": "limbusMask" }, 0.22] },
-            "withLimbus": { "op": "mix", "args": [{ "ref": "withCorners" }, [0.64, 0.66, 0.70, 1.0], { "ref": "limbusW" }] },
-
-            "upperLid": { "op": "smoothstep", "args": [0.12, 0.58, { "ref": "gnY" }] },
-            "upperShade": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.46, 0.41, 0.40, 1.0], { "ref": "upperLid" }] },
+            "upperShade": {
+                "op": "mul",
+                "args": [
+                    { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.34, 0.30, 0.30, 1.0], { "op": "smoothstep", "args": [0.06, 0.34, { "ref": "gnY" }] }] },
+                    { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.52, 0.46, 0.46, 1.0], { "op": "smoothstep", "args": [0.18, 0.36, { "ref": "gnY" }] }] }
+                ]
+            },
             "negGnY": { "op": "mul", "args": [{ "ref": "gnY" }, -1.0] },
-            "lowerLid": { "op": "smoothstep", "args": [0.22, 0.60, { "ref": "negGnY" }] },
-            "lowerShade": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.78, 0.72, 0.70, 1.0], { "ref": "lowerLid" }] },
+            "lowerCornerShade": {
+                "op": "mul",
+                "args": [
+                    { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.68, 0.56, 0.54, 1.0], { "op": "smoothstep", "args": [0.30, 0.58, { "ref": "negGnY" }] }] },
+                    { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.66, 0.50, 0.49, 1.0], { "op": "smoothstep", "args": [0.38, 0.82, { "ref": "absX" }] }] }
+                ]
+            },
 
-            "s1": { "op": "mul", "args": [{ "ref": "withLimbus" }, { "ref": "upperShade" }] },
-            "finalSclera": { "op": "mul", "args": [{ "ref": "s1" }, { "ref": "lowerShade" }] }
+            "meniscus": {
+                "op": "mul",
+                "args": [
+                    { "op": "smoothstep", "args": [0.26, 0.36, { "ref": "negGnY" }] },
+                    { "op": "oneMinus", "args": [{ "op": "smoothstep", "args": [0.42, 0.54, { "ref": "negGnY" }] }] }
+                ]
+            },
+            "meniscusCoatN": {
+                "op": "normalize",
+                "args": [
+                    {
+                        "op": "vec3",
+                        "args": [
+                            0.0,
+                            { "op": "mul", "args": [{ "ref": "meniscus" }, -0.58] },
+                            1.0
+                        ]
+                    }
+                ]
+            },
+            "coatRough": { "op": "mix", "args": [{ "ref": "pRough" }, 0.005, { "ref": "meniscus" }] },
+
+            "finalSclera": {
+                "op": "mul",
+                "args": [
+                    { "ref": "scleraBase" },
+                    { "op": "mul", "args": [{ "ref": "upperShade" }, { "ref": "lowerCornerShade" }] }
+                ]
+            }
         },
         "outputs": {
             "baseDiffuseRoughness": 0.12,
             "coatIOR": 1.376,
-            "coatRoughness": { "ref": "pRough" },
+            "coatNormalTS": { "ref": "meniscusCoatN" },
+            "coatRoughness": { "ref": "coatRough" },
             "coatWeight": { "ref": "pWet" },
             "normalTS": [0.0, 0.0, 1.0, 0.0],
             "subsurfaceColor": [0.96, 0.48, 0.38, 1.0],
