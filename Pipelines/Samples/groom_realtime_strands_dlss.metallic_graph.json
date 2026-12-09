@@ -63,7 +63,11 @@
         "specularShadowScale": 0.55,
         "backlitStrength": 0.95,
         "backlitThicknessScale": 0.085,
-        "backlitPower": 2.5
+        "backlitPower": 2.5,
+        "headSelfShadow": 0.78,
+        "headShadowFloor": 0.30,
+        "contactShadowStrength": 0.72,
+        "contactShadowDistance": 0.032
       }
     },
     {
@@ -138,8 +142,9 @@
       "properties": {
         "path": "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json",
         "useSceneGrooms": true,
+        "zeroCopySimulatedSegments": true,
         "rasterMode": "meshShader",
-        "ppllNodeBudget": 33423360,
+        "ppllNodeBudget": 16777216,
         "maxSegments": 262144,
         "capacity": 8,
         "useSceneLights": true,
@@ -349,13 +354,18 @@
       "dst": "SkinSSS.opaqueDomDepth"
     },
     {
+      "id": 39,
+      "src": "VBuffer.depth",
+      "dst": "SkinSSS.sceneDepth"
+    },
+    {
       "id": 22,
       "src": "Deferred.motionVectors",
       "dst": "Fiber.opaqueMotion"
     },
     {
       "id": 7,
-      "src": "Strands.segments",
+      "src": "InterpStrands.segments",
       "dst": "Fiber.segments"
     },
     {

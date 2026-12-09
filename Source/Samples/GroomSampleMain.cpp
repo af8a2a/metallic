@@ -29,6 +29,10 @@ namespace {
 
 constexpr const char* kDefaultGroomSampleId = "groom-realtime-strands";
 constexpr const char* kDlssGroomSampleId = "groom-realtime-strands-dlss";
+constexpr const char* kLumenGroomSampleId = "groom-realtime-strands-lumen";
+constexpr const char* kLumenDlssGroomSampleId = "groom-realtime-strands-lumen-dlss";
+constexpr const char* kPathTracingLssSampleId = "groom-pathtracing-lss";
+constexpr const char* kPathTracingLssDlssRrSampleId = "groom-pathtracing-lss-dlss-rr";
 constexpr const char* kGalleryGroomSampleId = "groom-hair-library";
 
 void printUsage()
@@ -39,12 +43,15 @@ void printUsage()
         "MetallicGroomSample options:\n"
         "  Default: BisquePortrait sculpted head + 15K-strand ChestnutLob real-time Groom hair (Hair-TAA)\n"
         "  --dlss                       Launch with NVIDIA Streamline DLSS-SR/DLAA + Post-Fringe composite\n"
+        "  --lumen                      Launch with Lumen Phase L1/L2/L3 Bidirectional GI + SkinSSS + Hair-TAA\n"
+        "  --lumen-dlss                 Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + Post-Fringe pipeline\n"
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
         "  --benchmark-p1 <dir>         Run 1080p P1 DLSS-DLAA Post-Fringe & GPU scalpBindings deformation benchmark\n"
         "  --benchmark-p2 <dir>         Run 1080p P2 anatomical head/cheek/neck collider stress test (Wind + Deform)\n"
         "  --capture-portrait <dir>     Capture 1080p Front, 3/4, and Face Close-up portrait skin/eye lookdev views\n"
+        "  --compare-flagship <dir>     Run 1080p Strands-DLAA / Lumen-TAA / Lumen-DLAA vs LSS Path Tracing portrait benchmark\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -1170,6 +1177,299 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
     return 0;
 }
 
+int runFlagshipLumenVsPtCompare(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult dlssSample;
+    RenderSampleLoadResult lumenTaaSample;
+    RenderSampleLoadResult lumenDlssSample;
+    RenderSampleLoadResult ptDlssRrSample;
+    RenderSampleLoadResult ptSample;
+    if (!loadBuiltInRenderSample(kDlssGroomSampleId, dlssSample, log) ||
+        !loadBuiltInRenderSample(kLumenGroomSampleId, lumenTaaSample, log) ||
+        !loadBuiltInRenderSample(kLumenDlssGroomSampleId, lumenDlssSample, log) ||
+        !loadBuiltInRenderSample(kPathTracingLssDlssRrSampleId, ptDlssRrSample, log) ||
+        !loadBuiltInRenderSample(kPathTracingLssSampleId, ptSample, log)) {
+        spdlog::error("[FlagshipCompare] Failed to load built-in groom samples: {}", log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(lumenDlssSample.desc.scenePath)) {
+        spdlog::error("[FlagshipCompare] Failed to load scene: {}", lumenDlssSample.desc.scenePath);
+        return 1;
+    }
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kPtRefSamples = enableValidation ? 8u : 64u;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[FlagshipCompare] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, true, false, false, {}, true)) {
+        spdlog::error("[FlagshipCompare] Preview init (RayQuery + Streamline) failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    auto computeMetrics = [&](const std::vector<uint32_t>& testPx,
+                              const std::vector<uint32_t>& refPx,
+                              uint32_t x0,
+                              uint32_t y0,
+                              uint32_t x1,
+                              uint32_t y1) -> nlohmann::json {
+        const auto* a = reinterpret_cast<const uint8_t*>(testPx.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(refPx.data());
+        double sumAbs = 0.0;
+        double sumSq = 0.0;
+        double meanTestLuma = 0.0;
+        double meanRefLuma = 0.0;
+        size_t count = 0u;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const size_t i = (size_t(y) * kWidth + x) * 4u;
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    const double d = (double(a[i + c]) - double(b[i + c])) / 255.0;
+                    sumAbs += std::abs(d);
+                    sumSq += d * d;
+                }
+                meanTestLuma += (0.2126 * a[i + 0] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2]) / 255.0;
+                meanRefLuma += (0.2126 * b[i + 0] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2]) / 255.0;
+                ++count;
+            }
+        }
+        const double mae = count > 0u ? (sumAbs / double(count * 3u)) : 0.0;
+        const double mse = count > 0u ? (sumSq / double(count * 3u)) : 0.0;
+        const double psnr = mse > 1e-12 ? (10.0 * std::log10(1.0 / mse)) : 99.0;
+        return {
+            {"mae", mae},
+            {"psnrDb", psnr},
+            {"meanLuma", count > 0u ? (meanTestLuma / double(count)) : 0.0},
+            {"refMeanLuma", count > 0u ? (meanRefLuma / double(count)) : 0.0},
+        };
+    };
+
+    struct ShotSpec {
+        const char* name;
+        std::array<double, 3> eye;
+        std::array<double, 3> center;
+        double fovDeg;
+        std::array<uint32_t, 4> faceRoi; // x0, y0, x1, y1
+    };
+    const std::array<ShotSpec, 2> shots{{
+        {"FrontPortrait", {0.0, 0.08, 1.55}, {0.0, 0.06, 0.0}, 36.0, {680u, 220u, 1240u, 860u}},
+        {"FaceCloseup", {0.16, 0.12, 0.94}, {0.0, 0.10, 0.28}, 32.0, {560u, 140u, 1360u, 940u}},
+    }};
+
+    struct PipelineRun {
+        double totalMs = 0.0;
+        std::map<std::string, double> passMs;
+        std::vector<uint32_t> pixels;
+    };
+
+    auto runPipeline = [&](const RenderGraph& baseGraph,
+                           const nlohmann::json& cam,
+                           int serial,
+                           uint32_t warmupFrames,
+                           uint32_t timedFrames,
+                           bool isPathTrace,
+                           const char* label) -> std::optional<PipelineRun> {
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[FlagshipCompare] Failed to configure RenderView for {}", label);
+            return std::nullopt;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = baseGraph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* pt = g.findNode("PathTrace")) {
+            pt->properties["camera"] = cam;
+            pt->properties["samples"] = 1;
+            pt->properties["maxDepth"] = 6;
+            pt->properties["accumulate"] = false;
+        }
+        if (auto* rr = g.findNode("DLSSRR")) {
+            rr->properties["camera"] = cam;
+            rr->properties["mode"] = "DLAA";
+            rr->properties["resetSerial"] = serial;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            sim->properties["windTurbulence"] = 0.0;
+            sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            sim->properties["resetSerial"] = serial;
+        }
+        if (auto* res = g.findNode("Resolve")) {
+            res->properties["resetSerial"] = serial;
+        }
+        if (auto* fc = g.findNode("FringeComposite")) {
+            fc->properties["resetSerial"] = serial;
+        }
+        g.markDirty();
+
+        const uint32_t totalFrames = isPathTrace ? (warmupFrames + timedFrames) : (warmupFrames + timedFrames);
+        const uint32_t timingStart = warmupFrames;
+        std::vector<double> totalV;
+        std::map<std::string, std::vector<double>> nodeV;
+        for (uint32_t f = 0u; f < totalFrames; ++f) {
+            const bool isLast = (f == totalFrames - 1u);
+            const bool readback = !isPathTrace && isLast;
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[FlagshipCompare] {} render failed at frame {}: {}", label, f, preview.lastLog());
+                return std::nullopt;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                !stats.empty() && f >= timingStart) {
+                const auto& st = stats.back();
+                totalV.push_back(st.gpuMilliseconds);
+                for (const auto& n : st.nodes) {
+                    nodeV[n.name].push_back(n.gpuMilliseconds);
+                }
+            }
+        }
+        if (isPathTrace) {
+            if (auto* pt = g.findNode("PathTrace")) {
+                pt->runtimeProperties["samples"] = int(kPtRefSamples);
+            }
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", true)) {
+                spdlog::error("[FlagshipCompare] {} {}spp reference render failed: {}", label, kPtRefSamples, preview.lastLog());
+                return std::nullopt;
+            }
+        }
+        PipelineRun out;
+        out.totalMs = medianOf(totalV);
+        for (const auto& [name, vals] : nodeV) {
+            out.passMs[name] = medianOf(vals);
+        }
+        out.pixels = preview.pixels();
+        return out;
+    };
+
+    auto packTimings = [](const PipelineRun& r) -> nlohmann::json {
+        double lumenSumMs = 0.0;
+        nlohmann::json passes = nlohmann::json::object();
+        for (const auto& [name, ms] : r.passMs) {
+            passes[name] = ms;
+            if (name == "GlobalDistanceFieldPages" || name == "SurfaceCache" || name == "Radiosity" ||
+                name == "TranslucencyVolume" || name == "RadianceCache" || name == "ScreenTrace" ||
+                name == "Gather" || name == "ShortRangeAO" || name == "Temporal") {
+                lumenSumMs += ms;
+            }
+        }
+        return {
+            {"totalMs", r.totalMs},
+            {"fps", r.totalMs > 1e-4 ? (1000.0 / r.totalMs) : 0.0},
+            {"lumenTotalMs", lumenSumMs},
+            {"passes", passes},
+        };
+    };
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"ptRefSamples", kPtRefSamples},
+        {"shots", nlohmann::json::array()},
+    };
+
+    int serial = 1;
+    for (const auto& shot : shots) {
+        const nlohmann::json cam{
+            {"eye", shot.eye},
+            {"center", shot.center},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", shot.fovDeg},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        const uint32_t rtWarmup = enableValidation ? 4u : 16u;
+        const uint32_t lumenWarmup = enableValidation ? 6u : 24u;
+        const uint32_t ptWarmup = enableValidation ? 2u : 8u;
+        const uint32_t timed = enableValidation ? 4u : 16u;
+
+        const auto resStrandsDlaa = runPipeline(dlssSample.graph, cam, serial++, rtWarmup, timed, false, "Strands_DLAA");
+        const auto resLumenTaa = runPipeline(lumenTaaSample.graph, cam, serial++, lumenWarmup, timed, false, "Lumen_HairTAA");
+        const auto resLumenDlaa = runPipeline(lumenDlssSample.graph, cam, serial++, lumenWarmup, timed, false, "Lumen_DLAA");
+        const auto resPtDlssRr = runPipeline(ptDlssRrSample.graph, cam, serial++, rtWarmup, timed, false, "PathTrace_LSS_DLSS_RR");
+        const auto resPtRef = runPipeline(ptSample.graph, cam, serial++, ptWarmup, timed, true, "PathTrace_LSS_Ref");
+        if (!resStrandsDlaa || !resLumenTaa || !resLumenDlaa || !resPtDlssRr || !resPtRef) {
+            return 1;
+        }
+
+        const std::string prefix(shot.name);
+        writeRgba8Ppm(outDir / (prefix + "_Strands_DLAA.ppm"), resStrandsDlaa->pixels, kWidth, kHeight);
+        writeRgba8Ppm(outDir / (prefix + "_Lumen_HairTAA.ppm"), resLumenTaa->pixels, kWidth, kHeight);
+        writeRgba8Ppm(outDir / (prefix + "_Lumen_DLAA.ppm"), resLumenDlaa->pixels, kWidth, kHeight);
+        writeRgba8Ppm(outDir / (prefix + "_PathTrace_LSS_DLSS_RR.ppm"), resPtDlssRr->pixels, kWidth, kHeight);
+        writeRgba8Ppm(outDir / (prefix + "_PathTrace_LSS_Ref.ppm"), resPtRef->pixels, kWidth, kHeight);
+
+        const auto& roi = shot.faceRoi;
+        report["shots"].push_back({
+            {"shot", shot.name},
+            {"timings",
+             {{"Strands_DLAA", packTimings(*resStrandsDlaa)},
+              {"Lumen_HairTAA", packTimings(*resLumenTaa)},
+              {"Lumen_DLAA", packTimings(*resLumenDlaa)},
+              {"PathTrace_LSS_DLSS_RR", packTimings(*resPtDlssRr)},
+              {"PathTrace_LSS_1spp", packTimings(*resPtRef)}}},
+            {"vsPathTraceFull",
+             {{"Strands_DLAA", computeMetrics(resStrandsDlaa->pixels, resPtRef->pixels, 0u, 0u, kWidth, kHeight)},
+              {"Lumen_HairTAA", computeMetrics(resLumenTaa->pixels, resPtRef->pixels, 0u, 0u, kWidth, kHeight)},
+              {"Lumen_DLAA", computeMetrics(resLumenDlaa->pixels, resPtRef->pixels, 0u, 0u, kWidth, kHeight)},
+              {"PathTrace_LSS_DLSS_RR", computeMetrics(resPtDlssRr->pixels, resPtRef->pixels, 0u, 0u, kWidth, kHeight)}}},
+            {"vsPathTracePortraitRoi",
+             {{"Strands_DLAA", computeMetrics(resStrandsDlaa->pixels, resPtRef->pixels, roi[0], roi[1], roi[2], roi[3])},
+              {"Lumen_HairTAA", computeMetrics(resLumenTaa->pixels, resPtRef->pixels, roi[0], roi[1], roi[2], roi[3])},
+              {"Lumen_DLAA", computeMetrics(resLumenDlaa->pixels, resPtRef->pixels, roi[0], roi[1], roi[2], roi[3])},
+              {"PathTrace_LSS_DLSS_RR", computeMetrics(resPtDlssRr->pixels, resPtRef->pixels, roi[0], roi[1], roi[2], roi[3])}}},
+            {"lumenDlaaVsLumenTaaPortraitRoi",
+             computeMetrics(resLumenDlaa->pixels, resLumenTaa->pixels, roi[0], roi[1], roi[2], roi[3])},
+        });
+    }
+
+    preview.bindRenderView(nullptr);
+    std::ofstream(outDir / "FlagshipReport.json") << report.dump(2);
+    spdlog::info("[FlagshipCompare] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1184,6 +1484,7 @@ int main(int argc, char** argv)
     std::filesystem::path benchmarkP2OutDir;
     std::filesystem::path testCloseupOutDir;
     std::filesystem::path capturePortraitOutDir;
+    std::filesystem::path compareFlagshipOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
     bool waitForGraphicsDebugger = false;
@@ -1201,6 +1502,14 @@ int main(int argc, char** argv)
         }
         if (argument == "--dlss") {
             sampleId = kDlssGroomSampleId;
+            continue;
+        }
+        if (argument == "--lumen") {
+            sampleId = kLumenGroomSampleId;
+            continue;
+        }
+        if (argument == "--lumen-dlss") {
+            sampleId = kLumenDlssGroomSampleId;
             continue;
         }
         if (argument == "--gallery") {
@@ -1253,6 +1562,11 @@ int main(int argc, char** argv)
             capturePortraitOutDir = argv[++index];
             continue;
         }
+        if (argument == "--compare-flagship") {
+            if (index + 1 >= argc) { return 1; }
+            compareFlagshipOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--validation") {
             benchmarkValidation = true;
             continue;
@@ -1289,6 +1603,9 @@ int main(int argc, char** argv)
     }
     if (!capturePortraitOutDir.empty()) {
         return runPortraitLookDevCapture(capturePortraitOutDir, benchmarkValidation);
+    }
+    if (!compareFlagshipOutDir.empty()) {
+        return runFlagshipLumenVsPtCompare(compareFlagshipOutDir, benchmarkValidation);
     }
 
     metallic::EditorApplication app;

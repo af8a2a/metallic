@@ -1721,6 +1721,26 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class GroomRealtimeStrandLumenDLSSSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-realtime-strands-lumen-dlss"; }
+    std::string_view name() const override { return "Strands / Groom Flagship (Lumen GI + SkinSSS + DLSS-DLAA)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Flagship real-time portrait hair & skin pipeline combining GroomSubsystem (.mgrm v2), "
+            "16.8M zero-copy Task+Mesh+PPLL strands, Lumen Phase L1/L2/L3 bidirectional GI (TranslucencyVolume + "
+            "World RadianceCache + ScreenTrace hair bounce + ShortRangeAO), unified Lumen+SkinSSS with "
+            "split-albedo & hairline contact AO, and NVIDIA Streamline DLSS-DLAA with Post-Fringe compositing.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands_lumen_dlss.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+    bool requiresStreamline() const override { return true; }
+};
+
 class GroomPathTracingLssSample final : public RenderSample
 {
 public:
@@ -1859,6 +1879,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomRealtimeStrandLumenSample groomRealtimeStrandsLumen;
+    static const GroomRealtimeStrandLumenDLSSSample groomRealtimeStrandsLumenDlss;
     static const GroomPathTracingLssSample groomPathTracingLss;
     static const GroomPathTracingLssDLSSRRSample groomPathTracingLssDlssRr;
     static const GroomHairLibrarySample groomHairLibrary;
@@ -1908,6 +1929,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &groomRealtimeStrands,
         &groomRealtimeStrandsDlss,
         &groomRealtimeStrandsLumen,
+        &groomRealtimeStrandsLumenDlss,
         &groomPathTracingLss,
         &groomPathTracingLssDlssRr,
         &groomHairLibrary,
