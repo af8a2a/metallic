@@ -3243,7 +3243,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         if (strandVarAmp > 0.0) {
             float strandRand = s.params.w;
             float delta = (strandRand - 0.5) * 2.0 * strandVarAmp;
-            float melaninSpan = 0.004 + 0.24 * fiberParams.melanin.x * (1.0 - 0.55 * fiberParams.melanin.x);
+            float melaninSpan = 0.004 + 0.24 * fiberParams.melanin.x * (1.0 - fiberParams.melanin.x);
             float roughSpan = 0.012 + 0.18 * fiberParams.roughnessIOR.x;
             fiberParams.melanin.x = saturate(fiberParams.melanin.x + delta * melaninSpan);
             fiberParams.roughnessIOR.x = clamp(fiberParams.roughnessIOR.x + delta * roughSpan, 0.04, 0.95);

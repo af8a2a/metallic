@@ -2913,6 +2913,7 @@ public:
             runtimeFloatSetting("splitAlbedoStrength", "Split-Albedo (sqrt) Burley Sharpness", 0.85f, 0.0f, 1.0f),
             runtimeFloatSetting("hairlineContactAO", "Hairline & Brow Screen-Space Contact AO", 0.34f, 0.0f, 1.0f),
             runtimeFloatSetting("hairlineContactDistance", "Hairline Contact AO Distance (scene units)", 0.026f, 0.004f, 0.08f),
+            runtimeFloatSetting("lumenIndirectScale", "Lumen Indirect Diffuse Scale", 1.0f, 0.0f, 2.0f),
         };
     }
 
@@ -3119,7 +3120,7 @@ public:
         base.detailParams[0] = props.value("splitAlbedoStrength", 0.85f);
         base.detailParams[1] = props.value("hairlineContactAO", 0.34f);
         base.detailParams[2] = props.value("hairlineContactDistance", 0.026f);
-        base.detailParams[3] = 0.0f;
+        base.detailParams[3] = std::clamp(props.value("lumenIndirectScale", 1.0f), 0.0f, 2.0f);
 
         ScreenSpaceSubsurfaceParams pPrep = base;
         pPrep.tempDiffuseIn = base.subsurfaceDiffuse;

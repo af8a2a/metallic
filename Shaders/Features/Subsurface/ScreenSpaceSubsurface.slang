@@ -360,8 +360,9 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
             Texture2D<float4> diffTex = resolveUniform(p.subsurfaceDiffuse);
             float4 specOrBase = opaqueTex.Load(int3(px, 0));
             float4 diffAndRadius = diffTex.Load(int3(px, 0));
+            float lumenIndirectScale = max(p.detailParams.w, 0.0);
             float3 lumenIndirect = hasLumenIndirect
-                ? max(resolveUniform(p.lumenIndirectDiffuse).Load(int3(px, 0)).rgb, float3(0.0))
+                ? max(resolveUniform(p.lumenIndirectDiffuse).Load(int3(px, 0)).rgb * lumenIndirectScale, float3(0.0))
                 : float3(0.0);
             isSubsurface = diffAndRadius.w > 1e-4;
 

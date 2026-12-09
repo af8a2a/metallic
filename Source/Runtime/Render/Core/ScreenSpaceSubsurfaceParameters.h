@@ -43,7 +43,7 @@ struct alignas(16) ScreenSpaceSubsurfaceParams
     float backlitParams[4]{};           // x: backlitStrength, y: backlitThicknessScale, z: backlitPower, w: normalFalloff
     float backlitTint[4]{};             // rgb: working-color hemoglobin backlit tint, w: specularOcclusionStrength
     float headShadowParams[4]{};        // x: headSelfShadow, y: headShadowFloor, z: contactShadowStrength, w: contactShadowDistance
-    float detailParams[4]{};            // x: splitAlbedoStrength, y: hairlineContactAO, z: hairlineContactDist, w: unused
+    float detailParams[4]{};            // x: splitAlbedoStrength, y: hairlineContactAO, z: hairlineContactDist, w: lumenIndirectScale
 };
 
 inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555204ull;

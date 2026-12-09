@@ -1464,6 +1464,55 @@ int runFlagshipLumenVsPtCompare(const std::filesystem::path& outDir, bool enable
         });
     }
 
+    // Also evaluate Matched-Lighting Physical Parity (HDRI + punctual lights only, clearing rectLights which
+    // ScenePathTracePass does not currently sample) so Lumen_DLAA vs 64 spp LSS Path Tracing measures pure BSDF/SSS/GI parity.
+    {
+        scene::LightingSettings matchedLighting = document.lighting();
+        matchedLighting.rectLights.clear();
+        preview.setLighting(matchedLighting);
+
+        nlohmann::json matchedShots = nlohmann::json::array();
+        for (const auto& shot : shots) {
+            const nlohmann::json cam{
+                {"eye", shot.eye},
+                {"center", shot.center},
+                {"up", {0.0, 1.0, 0.0}},
+                {"fovDegrees", shot.fovDeg},
+                {"projection", "perspective"},
+                {"znear", 0.05},
+                {"zfar", 100.0},
+            };
+            const uint32_t rtWarmup = enableValidation ? 4u : 16u;
+            const uint32_t lumenWarmup = enableValidation ? 6u : 24u;
+            const uint32_t ptWarmup = enableValidation ? 2u : 8u;
+            const uint32_t timed = enableValidation ? 2u : 8u;
+
+            const auto mStrandsDlaa = runPipeline(dlssSample.graph, cam, serial++, rtWarmup, timed, false, "Matched_Strands_DLAA");
+            const auto mLumenDlaa = runPipeline(lumenDlssSample.graph, cam, serial++, lumenWarmup, timed, false, "Matched_Lumen_DLAA");
+            const auto mPtRef = runPipeline(ptSample.graph, cam, serial++, ptWarmup, timed, true, "Matched_PathTrace_Ref");
+            if (!mStrandsDlaa || !mLumenDlaa || !mPtRef) {
+                return 1;
+            }
+            const std::string prefix = std::string(shot.name) + "_Matched";
+            writeRgba8Ppm(outDir / (prefix + "_Strands_DLAA.ppm"), mStrandsDlaa->pixels, kWidth, kHeight);
+            writeRgba8Ppm(outDir / (prefix + "_Lumen_DLAA.ppm"), mLumenDlaa->pixels, kWidth, kHeight);
+            writeRgba8Ppm(outDir / (prefix + "_PathTrace_LSS_Ref.ppm"), mPtRef->pixels, kWidth, kHeight);
+
+            const auto& roi = shot.faceRoi;
+            matchedShots.push_back({
+                {"shot", shot.name},
+                {"vsPathTraceFull",
+                 {{"Strands_DLAA", computeMetrics(mStrandsDlaa->pixels, mPtRef->pixels, 0u, 0u, kWidth, kHeight)},
+                  {"Lumen_DLAA", computeMetrics(mLumenDlaa->pixels, mPtRef->pixels, 0u, 0u, kWidth, kHeight)}}},
+                {"vsPathTracePortraitRoi",
+                 {{"Strands_DLAA", computeMetrics(mStrandsDlaa->pixels, mPtRef->pixels, roi[0], roi[1], roi[2], roi[3])},
+                  {"Lumen_DLAA", computeMetrics(mLumenDlaa->pixels, mPtRef->pixels, roi[0], roi[1], roi[2], roi[3])}}},
+            });
+        }
+        report["matchedLightingShots"] = std::move(matchedShots);
+        preview.setLighting(document.lighting());
+    }
+
     preview.bindRenderView(nullptr);
     std::ofstream(outDir / "FlagshipReport.json") << report.dump(2);
     spdlog::info("[FlagshipCompare] Complete:\n{}", report.dump(2));
