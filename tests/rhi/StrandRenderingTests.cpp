@@ -7201,9 +7201,6 @@ public:
                     if (auto* temp = graph.findNode("Temporal")) {
                         temp->properties["publishScreenTraceHistory"] = true;
                     }
-                    if (auto* strands = graph.findNode("Strands")) {
-                        strands->properties["exportStrandDepth"] = false;
-                    }
                     if (auto* fiber = graph.findNode("Fiber")) {
                         fiber->properties["publishScreenTraceHistory"] = false;
                     }
@@ -7591,9 +7588,6 @@ public:
                     }
                     if (auto* temp = graph.findNode("Temporal")) {
                         temp->properties["publishScreenTraceHistory"] = true;
-                    }
-                    if (auto* strands = graph.findNode("Strands")) {
-                        strands->properties["exportStrandDepth"] = false;
                     }
                     if (auto* fiber = graph.findNode("Fiber")) {
                         fiber->properties["publishScreenTraceHistory"] = false;

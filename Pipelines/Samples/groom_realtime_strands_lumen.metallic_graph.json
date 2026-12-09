@@ -34,7 +34,9 @@
         "bsdf": "openpbr",
         "outputLinear": true,
         "exportUpscalerGuides": true,
-        "exportLumenReceivers": true
+        "exportLumenReceivers": true,
+        "exportLumenDiffuseAlbedo": true,
+        "exportSubsurfaceBuffers": true
       }
     },
     {
@@ -209,8 +211,16 @@
         "radianceCache": true,
         "screenTraceRelativeDepthThickness": 0.015,
         "irradianceFormat": "SH3",
-        "maxRayDirections": 64
+        "maxRayDirections": 64,
+        "exportIndirectIrradiance": true
       }
+    },
+    {
+      "id": 20,
+      "name": "ShortRangeAO",
+      "type": "LumenShortRangeAOPass",
+      "position": { "x": 960, "y": -200 },
+      "properties": {}
     },
     {
       "id": 14,
@@ -220,7 +230,36 @@
       "properties": {
         "publishScreenTraceHistory": false,
         "maxFramesAccumulated": 24,
-        "stochasticHistoryQuantization": true
+        "stochasticHistoryQuantization": true,
+        "shortRangeAO": true
+      }
+    },
+    {
+      "id": 21,
+      "name": "SkinSSS",
+      "type": "ScreenSpaceSubsurfacePass",
+      "position": { "x": 1420, "y": 180 },
+      "properties": {
+        "sssStrength": 0.88,
+        "worldRadius": 0.017,
+        "maxKernelPixels": 22.0,
+        "depthFalloff": 4.5,
+        "normalFalloff": 3.0,
+        "hairOnOpaqueShadow": 0.80,
+        "shadowDensity": 2.2,
+        "shadowFloor": 0.20,
+        "specularShadowScale": 0.55,
+        "backlitStrength": 0.95,
+        "backlitThicknessScale": 0.085,
+        "backlitPower": 2.5,
+        "headSelfShadow": 0.78,
+        "headShadowFloor": 0.30,
+        "contactShadowStrength": 0.72,
+        "contactShadowDistance": 0.032,
+        "specularOcclusionStrength": 0.85,
+        "splitAlbedoStrength": 0.85,
+        "hairlineContactAO": 0.34,
+        "hairlineContactDistance": 0.026
       }
     },
     {
@@ -250,7 +289,7 @@
         "multiScatter": 0.65,
         "shadowDensity": 2.2,
         "opaqueHeadShadow": 0.85,
-        "hairOnOpaqueShadow": 0.65,
+        "hairOnOpaqueShadow": 0.0,
         "hairOnOpaqueShadowFloor": 0.25,
         "scalpContactAO": 0.55,
         "opaqueShadowBias": 0.016,
@@ -388,12 +427,30 @@
     { "id": 98, "src": "RadianceCache.cacheClipmaps", "dst": "Gather.cacheClipmaps" },
     { "id": 99, "src": "RadianceCache.cacheRadiance", "dst": "Gather.cacheRadiance" },
 
+    { "id": 107, "src": "VBuffer.depth", "dst": "ShortRangeAO.depth" },
+    { "id": 108, "src": "Deferred.lumenNormal", "dst": "ShortRangeAO.normal" },
+
     { "id": 73, "src": "Gather.indirectDiffuse", "dst": "Temporal.currentIndirectDiffuse" },
     { "id": 74, "src": "Deferred.lumenPosition", "dst": "Temporal.position" },
     { "id": 75, "src": "Deferred.lumenNormal", "dst": "Temporal.normal" },
     { "id": 76, "src": "Deferred.color", "dst": "Temporal.directColor" },
+    { "id": 109, "src": "ShortRangeAO.shortRangeAORaw", "dst": "Temporal.shortRangeAORaw" },
+    { "id": 110, "src": "Deferred.lumenDiffuseAlbedo", "dst": "Temporal.diffuseAlbedo" },
 
-    { "id": 77, "src": "Temporal.color", "dst": "Fiber.opaqueColor" },
+    { "id": 111, "src": "Deferred.color", "dst": "SkinSSS.opaqueColor" },
+    { "id": 112, "src": "Deferred.subsurfaceDiffuse", "dst": "SkinSSS.subsurfaceDiffuse" },
+    { "id": 113, "src": "Deferred.subsurfaceNormalDepth", "dst": "SkinSSS.subsurfaceNormalDepth" },
+    { "id": 114, "src": "Temporal.indirectDiffuse", "dst": "SkinSSS.lumenIndirectDiffuse" },
+    { "id": 115, "src": "Temporal.shortRangeAO", "dst": "SkinSSS.shortRangeAO" },
+    { "id": 116, "src": "VBuffer.depth", "dst": "SkinSSS.sceneDepth" },
+    { "id": 121, "src": "Deferred.lumenDiffuseAlbedo", "dst": "SkinSSS.diffuseAlbedo" },
+    { "id": 122, "src": "Strands.strandDepth", "dst": "SkinSSS.strandDepth" },
+    { "id": 117, "src": "Strands.frame", "dst": "SkinSSS.strandFrame" },
+    { "id": 118, "src": "Strands.domDepth", "dst": "SkinSSS.domDepth" },
+    { "id": 119, "src": "Strands.domOpacity", "dst": "SkinSSS.domOpacity" },
+    { "id": 120, "src": "Strands.opaqueDomDepth", "dst": "SkinSSS.opaqueDomDepth" },
+
+    { "id": 77, "src": "SkinSSS.color", "dst": "Fiber.opaqueColor" },
     { "id": 78, "src": "VBuffer.depth", "dst": "Fiber.opaqueDepth" },
     { "id": 101, "src": "Deferred.motionVectors", "dst": "Fiber.opaqueMotion" },
     { "id": 79, "src": "InterpStrands.segments", "dst": "Fiber.segments" },

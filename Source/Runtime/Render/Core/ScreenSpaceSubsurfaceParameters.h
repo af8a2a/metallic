@@ -3,6 +3,15 @@
 
 #ifdef __cplusplus
 namespace metallic::render {
+using SSSSampledUInt = StrandSampled;
+inline constexpr uint32_t kSSSFlagHasHairDom = 1u << 0u;
+inline constexpr uint32_t kSSSFlagHasOpaqueDom = 1u << 1u;
+inline constexpr uint32_t kSSSFlagHasLumenIndirect = 1u << 2u;
+inline constexpr uint32_t kSSSFlagHasShortRangeAO = 1u << 3u;
+inline constexpr uint32_t kSSSFlagHasSceneDepth = 1u << 4u;
+inline constexpr uint32_t kSSSFlagHasDiffuseAlbedo = 1u << 5u;
+inline constexpr uint32_t kSSSFlagHasStrandDepth = 1u << 6u;
+
 struct alignas(16) ScreenSpaceSubsurfaceParams
 {
     StrandSampled opaqueColor{};
@@ -16,21 +25,40 @@ struct alignas(16) ScreenSpaceSubsurfaceParams
     StrandUInt4Buffer domOpacity{};
     StrandSampled opaqueDomDepth{};
     StrandUIntBuffer tileMask{};
+    StrandSampler opaqueDomSampler{};
+    StrandSampled lumenIndirectDiffuse{};
+    SSSSampledUInt shortRangeAO{};
+    StrandSampledDepth sceneDepth{};
+    StrandSampled diffuseAlbedo{};
+    StrandSampledDepth strandDepth{};
+    StrandUInt padHandle0 = 0u;
+    StrandUInt padHandle1 = 0u;
     StrandUInt width = 0u;
     StrandUInt height = 0u;
-    StrandUInt hasHairDom = 0u;
-    StrandUInt hasOpaqueDom = 0u;
+    StrandUInt flags = 0u;
+    StrandUInt pad0 = 0u;
     float worldRadiusAndProj[4]{};      // x: worldRadius (scene units), y: projScale (px), z: maxKernelPx, w: depthFalloff
     float meanFreePathAndStrength[4]{}; // xyz: Burley RGB mean-free-path ratio (1.0, 0.37, 0.18), w: sssStrength [0..1]
     float hairShadowParams[4]{};        // x: hairOnOpaqueShadow, y: shadowDensity, z: shadowFloor, w: specShadowScale
     float backlitParams[4]{};           // x: backlitStrength, y: backlitThicknessScale, z: backlitPower, w: normalFalloff
-    float backlitTint[4]{};             // rgb: working-color hemoglobin backlit tint, w: unused
+    float backlitTint[4]{};             // rgb: working-color hemoglobin backlit tint, w: specularOcclusionStrength
+    float headShadowParams[4]{};        // x: headSelfShadow, y: headShadowFloor, z: contactShadowStrength, w: contactShadowDistance
+    float detailParams[4]{};            // x: splitAlbedoStrength, y: hairlineContactAO, z: hairlineContactDist, w: unused
 };
 
-inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555202ull;
+inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555204ull;
 } // namespace metallic::render
 #else
 namespace Metallic {
+typealias SSSSampledUInt = ResourceHandle<Texture2D<uint>>;
+static const uint kSSSFlagHasHairDom = 1u << 0u;
+static const uint kSSSFlagHasOpaqueDom = 1u << 1u;
+static const uint kSSSFlagHasLumenIndirect = 1u << 2u;
+static const uint kSSSFlagHasShortRangeAO = 1u << 3u;
+static const uint kSSSFlagHasSceneDepth = 1u << 4u;
+static const uint kSSSFlagHasDiffuseAlbedo = 1u << 5u;
+static const uint kSSSFlagHasStrandDepth = 1u << 6u;
+
 struct ScreenSpaceSubsurfaceParams
 {
     StrandSampled opaqueColor;
@@ -44,15 +72,25 @@ struct ScreenSpaceSubsurfaceParams
     StrandUInt4Buffer domOpacity;
     StrandSampled opaqueDomDepth;
     StrandUIntBuffer tileMask;
+    StrandSampler opaqueDomSampler;
+    StrandSampled lumenIndirectDiffuse;
+    SSSSampledUInt shortRangeAO;
+    StrandSampledDepth sceneDepth;
+    StrandSampled diffuseAlbedo;
+    StrandSampledDepth strandDepth;
+    StrandUInt padHandle0;
+    StrandUInt padHandle1;
     StrandUInt width;
     StrandUInt height;
-    StrandUInt hasHairDom;
-    StrandUInt hasOpaqueDom;
+    StrandUInt flags;
+    StrandUInt pad0;
     float4 worldRadiusAndProj;
     float4 meanFreePathAndStrength;
     float4 hairShadowParams;
     float4 backlitParams;
     float4 backlitTint;
+    float4 headShadowParams;
+    float4 detailParams;
 };
 } // namespace Metallic
 #endif

@@ -11,42 +11,22 @@
         },
         "parameters": {
             "alphaCutoff": 0.5,
-            "attenuationColor": [
-                1.0,
-                1.0,
-                1.0
-            ],
+            "attenuationColor": [1.0, 1.0, 1.0],
             "attenuationDistance": 0.0,
-            "baseColor": [
-                1,
-                1,
-                1
-            ],
+            "baseColor": [1, 1, 1],
             "diffuseTransmission": 0.0,
-            "diffuseTransmissionColor": [
-                1.0,
-                1.0,
-                1.0
-            ],
+            "diffuseTransmissionColor": [1.0, 1.0, 1.0],
             "displacementCenter": 0.5,
             "displacementMagnitude": 0.0,
-            "emission": [
-                0.0,
-                0.0,
-                0.0
-            ],
-            "ior": 1.5,
-            "metalness": 1.0,
+            "emission": [0.0, 0.0, 0.0],
+            "ior": 1.376,
+            "metalness": 0.0,
             "normalScale": 1.0,
             "occlusionStrength": 1.0,
             "opacity": 1.0,
-            "roughness": 1.0,
-            "specularColor": [
-                1.0,
-                1.0,
-                1.0
-            ],
-            "specularWeight": 1.0,
+            "roughness": 0.42,
+            "specularColor": [1.0, 1.0, 1.0],
+            "specularWeight": 0.35,
             "thickness": 0.0,
             "transmission": 0.0
         },
@@ -89,200 +69,82 @@
             }
         ],
         "valueParameters": {
-            "0": [
-                1.0,
-                1.0,
-                1.0,
-                1.0
-            ],
-            "1": [
-                0.018,
-                0.018,
-                0.018,
-                0.018
-            ]
+            "0": [1.0, 1.0, 1.0, 1.0],
+            "1": [0.009, 0.009, 0.009, 0.009]
         }
     },
     "definitionVersion": 1,
     "implementation": "OpenPBR.Value",
-    "materialGraph": {
-        "nodes": [
-            {
-                "id": 1,
-                "inputs": {},
-                "kind": "UV",
-                "position": [
-                    20,
-                    60
-                ]
-            },
-            {
-                "footprint": "RayCone",
-                "id": 2,
-                "inputs": {
-                    "lod": 0.0,
-                    "uv": {
-                        "node": 1
-                    }
-                },
-                "kind": "Texture",
-                "position": [
-                    180,
-                    60
-                ],
-                "texture": "baseColor"
-            },
-            {
-                "default": [
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0
-                ],
-                "id": 3,
-                "inputs": {},
-                "kind": "Parameter",
-                "max": 1.0,
-                "min": 0.0,
-                "name": "Cornea Wetness",
-                "paramType": "scalar",
-                "position": [
-                    20,
-                    140
-                ],
-                "slot": 0
-            },
-            {
-                "default": [
-                    0.018,
-                    0.018,
-                    0.018,
-                    0.018
-                ],
-                "id": 4,
-                "inputs": {},
-                "kind": "Parameter",
-                "max": 0.2,
-                "min": 0.005,
-                "name": "Cornea Roughness",
-                "paramType": "scalar",
-                "position": [
-                    20,
-                    200
-                ],
-                "slot": 1
-            },
-            {
-                "id": 5,
-                "inputs": {
-                    "baseColor": {
-                        "node": 2
-                    },
-                    "baseDiffuseRoughness": 0.05,
-                    "coatIOR": 1.376,
-                    "coatRoughness": {
-                        "node": 4
-                    },
-                    "coatWeight": {
-                        "node": 3
-                    },
-                    "metallic": 0.0,
-                    "normalTS": [
-                        0.0,
-                        0.0,
-                        1.0,
-                        0.0
-                    ],
-                    "roughness": 0.24,
-                    "subsurfaceColor": [
-                        0.82,
-                        0.52,
-                        0.26,
-                        1.0
-                    ],
-                    "subsurfaceRadius": 0.25,
-                    "subsurfaceWeight": 0.1
-                },
-                "kind": "OpenPBR",
-                "position": [
-                    420,
-                    120
-                ]
-            },
-            {
-                "id": 6,
-                "inputs": {
-                    "coverage": 1.0,
-                    "emissive": 0.0,
-                    "surface": {
-                        "node": 5
-                    }
-                },
-                "kind": "Output",
-                "position": [
-                    680,
-                    120
-                ]
-            }
-        ],
-        "output": 6,
-        "type": "Metallic.MaterialGraph",
-        "version": 1
-    },
     "surfaceProgram": {
         "nodes": {
-            "n1": {
-                "op": "uv"
-            },
-            "n2": {
-                "args": [
-                    {
-                        "ref": "n1"
-                    },
-                    0.0
-                ],
-                "footprint": "RayCone",
+            "uv": { "op": "uv" },
+            "gn": { "op": "geometryNormal" },
+            "pWet": { "index": 0, "op": "parameter" },
+            "pRough": { "index": 1, "op": "parameter" },
+
+            "uvCentered": { "op": "sub", "args": [{ "ref": "uv" }, [0.5, 0.5, 0.0, 0.0]] },
+            "irisTex": {
                 "op": "textureSampleLinear",
-                "texture": "baseColor"
+                "texture": "baseColor",
+                "footprint": "RayCone",
+                "args": [{ "ref": "uv" }, 0.0]
             },
-            "n3": {
-                "index": 0,
-                "op": "parameter"
-            },
-            "n4": {
-                "index": 1,
-                "op": "parameter"
-            }
+
+            "d2": { "op": "mul", "args": [{ "ref": "uvCentered" }, [2.0, 2.0, 0.0, 0.0]] },
+            "r": { "op": "length", "args": [{ "ref": "d2" }] },
+
+            "pupilMask": { "op": "smoothstep", "args": [0.22, 0.31, { "ref": "r" }] },
+            "irisInner": { "op": "smoothstep", "args": [0.26, 0.42, { "ref": "r" }] },
+            "irisOuterRaw": { "op": "smoothstep", "args": [0.80, 0.99, { "ref": "r" }] },
+            "irisOuterInv": { "op": "oneMinus", "args": [{ "ref": "irisOuterRaw" }] },
+            "irisRing": { "op": "mul", "args": [{ "ref": "irisInner" }, { "ref": "irisOuterInv" }] },
+
+            "colOuterRaw": { "op": "smoothstep", "args": [0.46, 0.72, { "ref": "r" }] },
+            "colOuterInv": { "op": "oneMinus", "args": [{ "ref": "colOuterRaw" }] },
+            "collarette": { "op": "mul", "args": [{ "ref": "irisInner" }, { "ref": "colOuterInv" }] },
+            "colWeight": { "op": "mul", "args": [{ "ref": "collarette" }, 0.80] },
+            "colTint": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [1.65, 1.32, 0.82, 1.0], { "ref": "colWeight" }] },
+
+            "liftedPow": { "op": "pow", "args": [{ "ref": "irisTex" }, [0.52, 0.55, 0.60, 1.0]] },
+            "lifted": { "op": "mul", "args": [{ "ref": "liftedPow" }, [2.85, 2.55, 1.95, 1.0]] },
+            "stroma": { "op": "mul", "args": [{ "ref": "lifted" }, { "ref": "colTint" }] },
+
+            "gnX": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "gn" }] },
+            "gnY": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "gn" }] },
+            "cX": { "op": "mul", "args": [{ "ref": "gnX" }, -0.45] },
+            "cY": { "op": "mul", "args": [{ "ref": "gnY" }, -0.82] },
+            "cSum": { "op": "add", "args": [{ "ref": "cX" }, { "ref": "cY" }] },
+            "cScaled": { "op": "mul", "args": [{ "ref": "cSum" }, 1.25] },
+            "cBiased": { "op": "add", "args": [{ "ref": "cScaled" }, 0.42] },
+            "cSat": { "op": "saturate", "args": [{ "ref": "cBiased" }] },
+            "cSq": { "op": "mul", "args": [{ "ref": "cSat" }, { "ref": "cSat" }] },
+            "causticAmt": { "op": "mul", "args": [{ "ref": "cSq" }, { "ref": "irisRing" }] },
+            "causticTint": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [2.40, 1.92, 1.28, 1.0], { "ref": "causticAmt" }] },
+            "withCaustic": { "op": "mul", "args": [{ "ref": "stroma" }, { "ref": "causticTint" }] },
+
+            "limbusDark": { "op": "mix", "args": [1.0, 0.44, { "ref": "irisOuterRaw" }] },
+            "upperLid": { "op": "smoothstep", "args": [0.28, 0.68, { "ref": "gnY" }] },
+            "lidShadow": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.74, 0.70, 0.68, 1.0], { "ref": "upperLid" }] },
+
+            "m1": { "op": "mul", "args": [{ "ref": "withCaustic" }, { "ref": "pupilMask" }] },
+            "m2": { "op": "mul", "args": [{ "ref": "m1" }, { "ref": "limbusDark" }] },
+            "m3": { "op": "mul", "args": [{ "ref": "m2" }, { "ref": "lidShadow" }] },
+            "finalBase": { "op": "add", "args": [{ "ref": "m3" }, [0.008, 0.007, 0.007, 0.0]] },
+            "clampedBase": { "op": "saturate", "args": [{ "ref": "finalBase" }] }
         },
         "outputs": {
-            "baseDiffuseRoughness": 0.05,
+            "baseDiffuseRoughness": 0.15,
             "coatIOR": 1.376,
-            "coatRoughness": {
-                "ref": "n4"
-            },
-            "coatWeight": {
-                "ref": "n3"
-            },
-            "normalTS": [
-                0.0,
-                0.0,
-                1.0,
-                0.0
-            ],
-            "subsurfaceColor": [
-                0.82,
-                0.52,
-                0.26,
-                1.0
-            ],
-            "subsurfaceRadius": 0.25,
-            "subsurfaceWeight": 0.1,
-            "surfaceBaseColor": {
-                "ref": "n2"
-            },
+            "coatRoughness": { "ref": "pRough" },
+            "coatWeight": { "ref": "pWet" },
+            "normalTS": [0.0, 0.0, 1.0, 0.0],
+            "subsurfaceColor": [0.85, 0.55, 0.25, 1.0],
+            "subsurfaceRadius": 0.0,
+            "subsurfaceWeight": 0.0,
+            "surfaceBaseColor": { "ref": "clampedBase" },
             "surfaceEmission": 0.0,
             "surfaceMetallic": 0.0,
-            "surfaceRoughness": 0.24
+            "surfaceRoughness": 0.42
         },
         "version": 2
     },

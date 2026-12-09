@@ -2857,10 +2857,30 @@ public:
         r.addBufferInput("domOpacity", "Optional StrandVisibilityPass hair DOM 4-stratum opacity buffer")
             .storageRead()
             .setOptional();
-        r.addTextureInput("opaqueDomDepth", "Optional StrandVisibilityPass 2x2 hardware opaque head depth atlas for backlit thickness")
+        r.addTextureInput("opaqueDomDepth", "Optional StrandVisibilityPass 2x2 hardware opaque head depth atlas for self-shadow and backlit thickness")
             .sampledRead()
             .setOptional()
             .matchOutputExtent = false;
+        auto& lumenIndirect = r.addTextureInput("lumenIndirectDiffuse", "Optional Lumen Temporal indirect diffuse folded into pre-SSS skin and non-SSS composite")
+                                  .sampledRead()
+                                  .setOptional();
+        lumenIndirect.format = Format::RGBA16Sfloat;
+        auto& srao = r.addTextureInput("shortRangeAO", "Optional Lumen Temporal packed world-space bent normal for specular occlusion")
+                         .sampledRead()
+                         .setOptional();
+        srao.format = Format::R32Uint;
+        auto& sceneDepth = r.addTextureInput("sceneDepth", "Optional VBuffer reversed-Z depth for screen-space millimeter contact shadows")
+                               .sampledRead()
+                               .setOptional();
+        sceneDepth.format = Format::D32Sfloat;
+        auto& diffuseAlbedo = r.addTextureInput("diffuseAlbedo", "Optional unoccluded diffuse albedo (Deferred.lumenDiffuseAlbedo) for Split-Albedo Burley SSS")
+                                  .sampledRead()
+                                  .setOptional();
+        diffuseAlbedo.format = Format::RGBA16Sfloat;
+        auto& strandDepth = r.addTextureInput("strandDepth", "Optional Strands reversed-Z front depth for hairline/eyebrow/eyelash micro-contact AO")
+                                .sampledRead()
+                                .setOptional();
+        strandDepth.format = Format::R32Sfloat;
 
         auto& outColor = r.addTextureOutput("color", "HDR opaque scene with Separable Burley SSS, hair-shadow bleed, and backlit translucency")
                              .storageReadWrite()
@@ -2885,6 +2905,14 @@ public:
             runtimeFloatSetting("backlitStrength", "Backlit Ear/Nose Translucency", 0.85f, 0.0f, 3.0f),
             runtimeFloatSetting("backlitThicknessScale", "Backlit Tissue Thickness Scale", 0.085f, 0.02f, 0.25f),
             runtimeFloatSetting("backlitPower", "Backlit Forward Scatter Power", 2.5f, 0.5f, 8.0f),
+            runtimeFloatSetting("headSelfShadow", "Opaque Head Self-Shadow Strength", 0.78f, 0.0f, 1.0f),
+            runtimeFloatSetting("headShadowFloor", "Non-Lumen Head Self-Shadow Ambient Floor", 0.30f, 0.0f, 0.8f),
+            runtimeFloatSetting("contactShadowStrength", "Screen-Space Micro Contact Shadow", 0.72f, 0.0f, 1.0f),
+            runtimeFloatSetting("contactShadowDistance", "Contact Shadow Distance (scene units)", 0.032f, 0.005f, 0.10f),
+            runtimeFloatSetting("specularOcclusionStrength", "Short-Range AO Specular Occlusion", 0.85f, 0.0f, 1.0f),
+            runtimeFloatSetting("splitAlbedoStrength", "Split-Albedo (sqrt) Burley Sharpness", 0.85f, 0.0f, 1.0f),
+            runtimeFloatSetting("hairlineContactAO", "Hairline & Brow Screen-Space Contact AO", 0.34f, 0.0f, 1.0f),
+            runtimeFloatSetting("hairlineContactDistance", "Hairline Contact AO Distance (scene units)", 0.026f, 0.004f, 0.08f),
         };
     }
 
@@ -2987,9 +3015,19 @@ public:
         auto domDepth = context.inputBuffer("domDepth");
         auto domOpacity = context.inputBuffer("domOpacity");
         auto opaqueDomDepth = context.inputTexture("opaqueDomDepth");
+        auto lumenIndirectDiffuse = context.inputTexture("lumenIndirectDiffuse");
+        auto shortRangeAO = context.inputTexture("shortRangeAO");
+        auto sceneDepth = context.inputTexture("sceneDepth");
+        auto diffuseAlbedo = context.inputTexture("diffuseAlbedo");
+        auto strandDepth = context.inputTexture("strandDepth");
 
         const bool hasHairDom = strandFrame.valid() && domDepth.valid() && domOpacity.valid();
         const bool hasOpaqueDom = strandFrame.valid() && opaqueDomDepth.valid();
+        const bool hasLumenIndirect = lumenIndirectDiffuse.valid();
+        const bool hasShortRangeAO = shortRangeAO.valid();
+        const bool hasSceneDepth = strandFrame.valid() && sceneDepth.valid();
+        const bool hasDiffuseAlbedo = diffuseAlbedo.valid();
+        const bool hasStrandDepth = strandFrame.valid() && strandDepth.valid();
 
         // Compute vertical focal length in pixels from active camera projection (fallback to 38 deg vertical FOV)
         float projScale = 0.5f * float(height) / std::tan(38.0f * 0.5f * std::numbers::pi_v<float> / 180.0f);
@@ -3010,8 +3048,13 @@ public:
         base.subsurfaceNormalDepth = writer.sampledImageHandle(sssND.view());
         base.width = width;
         base.height = height;
-        base.hasHairDom = hasHairDom ? 1u : 0u;
-        base.hasOpaqueDom = hasOpaqueDom ? 1u : 0u;
+        base.flags = (hasHairDom ? kSSSFlagHasHairDom : 0u) |
+                     (hasOpaqueDom ? kSSSFlagHasOpaqueDom : 0u) |
+                     (hasLumenIndirect ? kSSSFlagHasLumenIndirect : 0u) |
+                     (hasShortRangeAO ? kSSSFlagHasShortRangeAO : 0u) |
+                     (hasSceneDepth ? kSSSFlagHasSceneDepth : 0u) |
+                     (hasDiffuseAlbedo ? kSSSFlagHasDiffuseAlbedo : 0u) |
+                     (hasStrandDepth ? kSSSFlagHasStrandDepth : 0u);
 
         if (strandFrame.valid()) {
             base.strandFrame = writer.bufferSpan<StrandFrame>(strandFrame.buffer());
@@ -3020,7 +3063,26 @@ public:
             base.domDepth = writer.bufferSpan<uint32_t>(domDepth.buffer());
             base.domOpacity = writer.bufferSpan<uint32_t[4]>(domOpacity.buffer());
         }
-        base.opaqueDomDepth = hasOpaqueDom ? writer.sampledImageHandle(opaqueDomDepth.view()) : base.opaqueColor;
+        if (hasOpaqueDom) {
+            base.opaqueDomDepth = writer.sampledImageHandle(opaqueDomDepth.view());
+            base.opaqueDomSampler = writer.samplerHandle(
+                {.minFilter = SamplerFilter::Nearest, .magFilter = SamplerFilter::Nearest});
+        }
+        if (hasLumenIndirect) {
+            base.lumenIndirectDiffuse = writer.sampledImageHandle(lumenIndirectDiffuse.view());
+        }
+        if (hasShortRangeAO) {
+            base.shortRangeAO = writer.sampledImageHandle(shortRangeAO.view());
+        }
+        if (hasSceneDepth) {
+            base.sceneDepth = writer.sampledImageHandle(sceneDepth.view());
+        }
+        if (hasDiffuseAlbedo) {
+            base.diffuseAlbedo = writer.sampledImageHandle(diffuseAlbedo.view());
+        }
+        if (hasStrandDepth) {
+            base.strandDepth = writer.sampledImageHandle(strandDepth.view());
+        }
         base.tileMask = writer.bufferSpan<uint32_t>(tileMask.buffer);
 
         base.worldRadiusAndProj[0] = props.value("worldRadius", 0.017f);
@@ -3047,7 +3109,17 @@ public:
         base.backlitTint[0] = tintWorking[0];
         base.backlitTint[1] = tintWorking[1];
         base.backlitTint[2] = tintWorking[2];
-        base.backlitTint[3] = 0.0f;
+        base.backlitTint[3] = props.value("specularOcclusionStrength", 0.85f);
+
+        base.headShadowParams[0] = props.value("headSelfShadow", 0.78f);
+        base.headShadowParams[1] = props.value("headShadowFloor", 0.30f);
+        base.headShadowParams[2] = props.value("contactShadowStrength", 0.72f);
+        base.headShadowParams[3] = props.value("contactShadowDistance", 0.032f);
+
+        base.detailParams[0] = props.value("splitAlbedoStrength", 0.85f);
+        base.detailParams[1] = props.value("hairlineContactAO", 0.34f);
+        base.detailParams[2] = props.value("hairlineContactDistance", 0.026f);
+        base.detailParams[3] = 0.0f;
 
         ScreenSpaceSubsurfaceParams pPrep = base;
         pPrep.tempDiffuseIn = base.subsurfaceDiffuse;
@@ -3096,6 +3168,21 @@ public:
         if (hasOpaqueDom) {
             prepUses.push_back({"opaqueDomDepth", Access::TextureSampleRead});
         }
+        if (hasLumenIndirect) {
+            prepUses.push_back({"lumenIndirectDiffuse", Access::TextureSampleRead});
+        }
+        if (hasShortRangeAO) {
+            prepUses.push_back({"shortRangeAO", Access::TextureSampleRead});
+        }
+        if (hasSceneDepth) {
+            prepUses.push_back({"sceneDepth", Access::TextureSampleRead});
+        }
+        if (hasDiffuseAlbedo) {
+            prepUses.push_back({"diffuseAlbedo", Access::TextureSampleRead});
+        }
+        if (hasStrandDepth) {
+            prepUses.push_back({"strandDepth", Access::TextureSampleRead});
+        }
 
         const std::vector<RenderGraphStageUse> blurHUses{
             {kDiffAName, Access::TextureSampleRead},
@@ -3103,12 +3190,15 @@ public:
             {kTileMaskName, Access::BufferStorageRead},
             {kDiffBName, Access::TextureStorageWrite},
         };
-        const std::vector<RenderGraphStageUse> blurVUses{
+        std::vector<RenderGraphStageUse> blurVUses{
             {kDiffBName, Access::TextureSampleRead},
             {"subsurfaceNormalDepth", Access::TextureSampleRead},
             {kTileMaskName, Access::BufferStorageRead},
             {"color", Access::TextureStorageReadWrite},
         };
+        if (hasDiffuseAlbedo) {
+            blurVUses.push_back({"diffuseAlbedo", Access::TextureSampleRead});
+        }
 
         const RenderGraphStage stages[] = {
             {"SSSPrepareHairAndBacklit",

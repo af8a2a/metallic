@@ -22,6 +22,9 @@ using Metallic.ScenePath;
 #ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
 #define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
 #endif
+#ifndef METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+#define METALLIC_DEFERRED_SUBSURFACE_BUFFERS 0
+#endif
 
 namespace Metallic.VisibilityView
 {
@@ -43,10 +46,13 @@ public void clearDeferredLumenReceivers(uint2 pixel)
 #if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
     resolveUniform(resources.positionPrevious)[pixel] = 0.0f;
 #endif
-#elif METALLIC_DEFERRED_SUBSURFACE_BUFFERS
-    let resources = getSceneResourceParameters();
-    // ScreenSpaceSubsurfacePass gates on linearZ (normalCurrent.w <= 0) first and never reads noisyDiffuse on sky pixels.
-    resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
+#endif
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+    {
+        let resources = getSceneResourceParameters();
+        // ScreenSpaceSubsurfacePass gates on linearZ (normalPrevious.w <= 0) first and never reads emissive on sky pixels.
+        resolveUniform(resources.normalPrevious)[pixel] = 0.0f;
+    }
 #endif
 }
 

@@ -1177,10 +1177,6 @@ public:
 
         const bool exportLumenReceivers = visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false);
         const bool exportSubsurfaceBuffers = visibilityDeferred_ && boolProperty(properties(), "exportSubsurfaceBuffers", false);
-        if (exportLumenReceivers && exportSubsurfaceBuffers) {
-            log = "exportSubsurfaceBuffers cannot be combined with exportLumenReceivers (shared storage slots)";
-            return makeError(Error::InvalidArgument);
-        }
         const bool retainEnvironmentDiffuse = visibilityDeferred_ && boolProperty(properties(), "retainEnvironmentDiffuse", false);
         const bool exportLumenPreviousPosition = visibilityDeferred_ && boolProperty(properties(), "exportLumenPreviousPosition", false);
         const bool exportLumenSpecular = visibilityDeferred_ && boolProperty(properties(), "exportLumenSpecular", false);
@@ -1408,8 +1404,10 @@ public:
                 }
             }
             if (exportSubsurfaceBuffers) {
-                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisyDiffuse), .kind = ComputeResourceBindingKind::StorageImage});
-                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalCurrent), .kind = ComputeResourceBindingKind::StorageImage});
+                // Dedicated storage slots that never collide with Lumen receiver outputs
+                // (positionCurrent, normalCurrent, baseColorMetalness, noisyDiffuse, noisySpecular, positionPrevious).
+                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, emissive), .kind = ComputeResourceBindingKind::StorageImage});
+                baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalPrevious), .kind = ComputeResourceBindingKind::StorageImage});
             }
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibility), .kind = ComputeResourceBindingKind::SampledImage});
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibilityDepth), .kind = ComputeResourceBindingKind::SampledImage});
@@ -2948,8 +2946,8 @@ public:
                 if (!sssDiff.valid() || !sssNorm.valid() || sssDiff.view() == nullptr || sssNorm.view() == nullptr) {
                     return makeError(Error::InvalidArgument);
                 }
-                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisyDiffuse), .textureView = sssDiff.view()});
-                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalCurrent), .textureView = sssNorm.view()});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, emissive), .textureView = sssDiff.view()});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalPrevious), .textureView = sssNorm.view()});
             }
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibility), .textureViews = {&visibilityView, 1}});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibilityDepth), .textureViews = {&visibilityDepthView, 1}});

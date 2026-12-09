@@ -157,8 +157,8 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
     {
         let resources = getSceneResourceParameters();
-        resolveUniform(resources.noisyDiffuse)[pixel] = receiver.subsurfaceDiffuseAndRadius;
-        resolveUniform(resources.normalCurrent)[pixel] = receiver.subsurfaceNormalAndDepth;
+        resolveUniform(resources.emissive)[pixel] = receiver.subsurfaceDiffuseAndRadius;
+        resolveUniform(resources.normalPrevious)[pixel] = receiver.subsurfaceNormalAndDepth;
     }
 #endif
     sceneOutput()[pixel] = float4(max(radiance, float3(0.0)), 1.0);

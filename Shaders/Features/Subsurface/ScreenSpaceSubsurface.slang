@@ -2,8 +2,10 @@
 module ScreenSpaceSubsurface;
 import ShaderCore;
 import Material;
+import LumenShortRangeAOPacking;
 using Metallic;
 using Metallic.Material;
+using Metallic.Lumen;
 #include "../../../Source/Runtime/Render/Core/ScreenSpaceSubsurfaceParameters.h"
 import ParameterRoot;
 
@@ -51,6 +53,35 @@ float3 sssReconstructWorldPosition(StrandCamera c, float2 pixelSample, uint2 ext
     return c.eyeNear.xyz + rayDir * (viewZ / cosForward);
 }
 
+float sssConvertDeviceZToLinear(StrandCamera c, float deviceZ)
+{
+    float nearP = c.eyeNear.w;
+    float farP = c.forwardFar.w;
+    if (c.rightTan.w <= 0.0) {
+        return lerp(farP, nearP, deviceZ);
+    }
+    return (nearP * farP) / max(nearP + deviceZ * (farP - nearP), 1e-6);
+}
+
+// Project a world-space point into jittered pixel coordinates and camera-forward linear depth.
+float3 sssProjectWorldToPixel(StrandCamera c, float2 jitter, uint2 extent, float3 pWS)
+{
+    float3 rel = pWS - c.eyeNear.xyz;
+    float rayZ = dot(rel, c.forwardFar.xyz);
+    float2 ndc;
+    if (c.rightTan.w <= 0.0) {
+        float halfH = max(-c.rightTan.w, 1e-6);
+        ndc.x = dot(rel, c.rightTan.xyz) / (max(c.upAspect.w, 1e-6) * halfH);
+        ndc.y = -dot(rel, c.upAspect.xyz) / halfH;
+    } else {
+        float invScaleY = 1.0 / max(rayZ * c.rightTan.w, 1e-6);
+        ndc.x = dot(rel, c.rightTan.xyz) * invScaleY / max(c.upAspect.w, 1e-6);
+        ndc.y = -dot(rel, c.upAspect.xyz) * invScaleY;
+    }
+    float2 samplePx = (ndc * 0.5 + 0.5) * float2(extent) - jitter;
+    return float3(samplePx, rayZ);
+}
+
 float3 sssProjectToDomView(float3 pWS, StrandDomView v)
 {
     float3 rel = pWS - v.originSlab.xyz;
@@ -88,14 +119,14 @@ float sssSampleDomOpticalDepthCell(
 }
 
 float sssSampleDomOpticalDepthSoft(
-    ScreenSpaceSubsurfaceParams p, uint domRes, StrandDomView dv, uint viewIdx, float3 positionWS, bool full9Tap)
+    ScreenSpaceSubsurfaceParams p, uint domRes, StrandDomView dv, uint viewIdx, float3 positionWS, bool full5Tap)
 {
     float3 domCoord = sssProjectToDomView(positionWS, dv);
     if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 0.0; }
     float dzSlab = max(dv.originSlab.w, 1e-4);
     uint sliceOff = viewIdx * (domRes * domRes);
     int2 center = int2(floor(domCoord.xy * float(domRes)));
-    if (full9Tap) {
+    if (full5Tap) {
         float sum5 = 4.0 * sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
         sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2(-2, 0), domCoord.z);
         sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 2, 0), domCoord.z);
@@ -106,12 +137,101 @@ float sssSampleDomOpticalDepthSoft(
     return sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
 }
 
+// Hardware GatherRed bilinear PCF sample of the 2x2 opaqueDomDepth atlas for soft head self-shadowing.
+float sssSampleOpaqueDomShadowBilinear(
+    ScreenSpaceSubsurfaceParams p, uint domRes, uint viewIdx, float halfZ, float3 domCoord, float bias, float penumbra)
+{
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
+    int res = int(domRes);
+    float2 gf = domCoord.xy * float(res) - 0.5;
+    int2 c0 = int2(floor(gf));
+    float2 w = frac(gf);
+    int2 tileOrigin = int2(int((viewIdx & 1u) * domRes), int((viewIdx >> 1u) * domRes));
+    float zSpan = max(halfZ * kStrandOpaqueDomZSpanScale, kStrandOpaqueDomZSpanMin);
+    Texture2D<float4> opaqueTex = resolveUniform(p.opaqueDomDepth);
+    if (c0.x >= 0 && c0.y >= 0 && c0.x + 1 < res && c0.y + 1 < res) {
+        float2 gatherUv = (float2(tileOrigin + c0) + 1.0) * (1.0 / float(domRes * 2u));
+        float4 rawD = opaqueTex.GatherRed(resolveUniform(p.opaqueDomSampler), gatherUv);
+        float4 zOpaque = (rawD * 2.0 - 1.0) * zSpan;
+        float4 dz = float4(domCoord.z) - zOpaque;
+        float4 vis4 = select(rawD < 0.999999, 1.0 - smoothstep(bias, bias + penumbra, dz), float4(1.0));
+        return lerp(lerp(vis4.w, vis4.z, w.x), lerp(vis4.x, vis4.y, w.x), w.y);
+    }
+    return 1.0;
+}
+
+// Soft studio-softbox head self-shadowing (nose on cheek, chin on neck, brow on eye socket)
+// reusing the existing 512x512 per-view opaqueDomDepth hardware atlas with normal-offset bias.
+float sssSampleHeadSelfShadow(
+    ScreenSpaceSubsurfaceParams p, uint domRes, StrandDomView dv, uint viewIdx,
+    float3 posWS, float3 normalWS, float NoL, bool softMultiTap)
+{
+    float texelWorld = max(dv.rightHalfX.w, dv.upHalfY.w) * (2.0 / max(float(domRes), 1.0));
+    float slope = 1.0 - saturate(NoL);
+    float3 shadowPos = posWS + normalWS * (texelWorld * (1.45 + 1.85 * slope));
+    float3 domCoord = sssProjectToDomView(shadowPos, dv);
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
+
+    float bias = max(texelWorld * 1.15, 0.005);
+    float penumbra = max(texelWorld * 5.0, 0.026);
+    if (!softMultiTap) {
+        return sssSampleOpaqueDomShadowBilinear(p, domRes, viewIdx, dv.fwdHalfZ.w, domCoord, bias, penumbra);
+    }
+    // 4 diagonal GatherRed taps (~4x4 softbox PCF kernel in 4 TMU ops) for creamy penumbra edges.
+    float dUv = 1.15 / max(float(domRes), 1.0);
+    float v0 = sssSampleOpaqueDomShadowBilinear(p, domRes, viewIdx, dv.fwdHalfZ.w, domCoord + float3(-dUv, -dUv, 0.0), bias, penumbra);
+    float v1 = sssSampleOpaqueDomShadowBilinear(p, domRes, viewIdx, dv.fwdHalfZ.w, domCoord + float3( dUv, -dUv, 0.0), bias, penumbra);
+    float v2 = sssSampleOpaqueDomShadowBilinear(p, domRes, viewIdx, dv.fwdHalfZ.w, domCoord + float3(-dUv,  dUv, 0.0), bias, penumbra);
+    float v3 = sssSampleOpaqueDomShadowBilinear(p, domRes, viewIdx, dv.fwdHalfZ.w, domCoord + float3( dUv,  dUv, 0.0), bias, penumbra);
+    return 0.25 * (v0 + v1 + v2 + v3);
+}
+
+// Millimeter-scale screen-space contact shadow raymarch along the primary light direction
+// to resolve upper eyelid on eyeball, nostril rims, lip crease, and ear folds below DOM texel size.
+float sssComputeScreenSpaceContactShadow(
+    ScreenSpaceSubsurfaceParams p, StrandCamera cam, float2 jitter, uint2 extent,
+    float3 posWS, float3 normalWS, float3 lDir, float maxDist, float strength)
+{
+    if (strength <= 1e-4 || maxDist <= 1e-4) { return 1.0; }
+    float NoL = dot(normalWS, lDir);
+    if (NoL <= 0.03) { return 1.0; }
+
+    Texture2D<float> depthTex = resolveUniform(p.sceneDepth);
+    float3 rayOrigin = posWS + normalWS * 0.0022;
+    float nearP = cam.eyeNear.w;
+    float contactOcc = 0.0;
+
+    [unroll] for (uint s = 0u; s < 6u; ++s) {
+        float tFrac = (float(s) + 0.65) * (1.0 / 6.0);
+        float stepDist = maxDist * (tFrac * tFrac * 0.65 + tFrac * 0.35);
+        float3 sampleWS = rayOrigin + lDir * stepDist;
+        float3 proj = sssProjectWorldToPixel(cam, jitter, extent, sampleWS);
+        if (proj.z <= nearP) { break; }
+        int2 spx = int2(floor(proj.xy));
+        if (spx.x < 0 || spx.y < 0 || spx.x >= int(extent.x) || spx.y >= int(extent.y)) { break; }
+
+        float deviceZ = depthTex.Load(int3(spx, 0));
+        if (deviceZ > 0.0) {
+            float sceneZ = sssConvertDeviceZToLinear(cam, deviceZ);
+            float dz = proj.z - sceneZ;
+            float minThick = 0.0016 + stepDist * 0.035;
+            float maxThick = 0.022;
+            if (dz > minThick && dz < maxThick) {
+                float hitW = smoothstep(minThick, minThick + 0.0026, dz) * smoothstep(maxThick, maxThick * 0.45, dz);
+                float distFade = 1.0 - smoothstep(0.65, 1.0, tFrac);
+                contactOcc = max(contactOcc, hitW * distFade);
+            }
+        }
+    }
+    return 1.0 - contactOcc * strength * smoothstep(0.03, 0.16, NoL);
+}
+
 // Sample world-space tissue thickness from the existing 2x2 hardware D32Sfloat opaqueDomDepth atlas
 // (reused directly from StrandVisibilityPass with zero extra shadow passes).
 float sssSampleOpaqueThickness(
     ScreenSpaceSubsurfaceParams p, uint domRes, uint viewIdx, float halfZ, float3 domCoord)
 {
-    if (p.hasOpaqueDom == 0u) { return -1.0; }
+    if ((p.flags & kSSSFlagHasOpaqueDom) == 0u) { return -1.0; }
     if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return -1.0; }
     int res = int(domRes);
     int2 tileOrigin = int2(int((viewIdx & 1u) * domRes), int((viewIdx >> 1u) * domRes));
@@ -140,15 +260,74 @@ float sssSampleOpaqueThickness(
     return max(domCoord.z - zFront, 0.0);
 }
 
+// Lagarde (2014) analytical specular occlusion from horizon AO & view angle.
+float sssComputeSpecularOcclusion(float NoV, float ao, float roughness)
+{
+    return saturate(pow(max(NoV + ao, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
+}
+
+// Split-Albedo (Pre/Post sqrt(albedo)) factor: demodulated before Burley blur and re-multiplied on composite
+// so lip boundaries, brows, freckles, and fine pigment stay crisp while illumination diffuses softly.
+float3 sssSplitAlbedoFactor(ScreenSpaceSubsurfaceParams p, uint2 px)
+{
+    float splitStrength = saturate(p.detailParams.x);
+    if ((p.flags & kSSSFlagHasDiffuseAlbedo) == 0u || splitStrength <= 1e-4) {
+        return float3(1.0);
+    }
+    float4 alb = resolveUniform(p.diffuseAlbedo).Load(int3(px, 0));
+    if (alb.a <= 0.5) { return float3(1.0); }
+    float3 sqrtAlb = sqrt(max(alb.rgb, float3(0.015)));
+    return lerp(float3(1.0), sqrtAlb, splitStrength);
+}
+
+// Screen-space hairline, eyebrow, and eyelash micro-contact AO using Strands.strandDepth.
+// Grounds hair roots naturally into skin at millimeter precision below DOM texel size.
+float sssComputeHairlineContactAO(
+    ScreenSpaceSubsurfaceParams p, StrandCamera cam, uint2 px, float skinLinearZ)
+{
+    float aoStrength = saturate(p.detailParams.y);
+    float maxGap = max(p.detailParams.z, 1e-4);
+    if ((p.flags & kSSSFlagHasStrandDepth) == 0u || aoStrength <= 1e-4) { return 1.0; }
+
+    Texture2D<float> strandDepthTex = resolveUniform(p.strandDepth);
+    int2 maxCoord = int2(int(p.width) - 1, int(p.height) - 1);
+    static const int2 kOffsets[5] = {
+        int2(0, 0), int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)
+    };
+    static const float kWeights[5] = { 0.40, 0.15, 0.15, 0.15, 0.15 };
+
+    float occ = 0.0;
+    [unroll] for (uint i = 0u; i < 5u; ++i) {
+        int2 spx = clamp(int2(px) + kOffsets[i], int2(0, 0), maxCoord);
+        float sDevZ = strandDepthTex.Load(int3(spx, 0));
+        if (sDevZ > 0.0) {
+            float strandZ = sssConvertDeviceZToLinear(cam, sDevZ);
+            float gap = skinLinearZ - strandZ;
+            if (gap > 0.0003 && gap < maxGap) {
+                float prox = 1.0 - smoothstep(0.002, maxGap, gap);
+                occ += kWeights[i] * prox;
+            }
+        }
+    }
+    return 1.0 - saturate(occ) * aoStrength;
+}
+
 // ============================================================================
-// Stage 1: Pre-SSS Hair DOM Shadow Injection + opaqueDomDepth Backlit Ear/Nose Translucency
+// Stage 1: Pre-SSS Hair DOM + Head Self-Shadow + Contact Shadow + Lumen GI + Specular AO + Backlit Ears
 // ============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uint gIndex : SV_GroupIndex)
 {
     ScreenSpaceSubsurfaceParams p = getParameters<ScreenSpaceSubsurfaceParams>();
-    bool hasDom = (p.hasHairDom != 0u || p.hasOpaqueDom != 0u);
+    bool hasHairDom = (p.flags & kSSSFlagHasHairDom) != 0u;
+    bool hasOpaqueDom = (p.flags & kSSSFlagHasOpaqueDom) != 0u;
+    bool hasLumenIndirect = (p.flags & kSSSFlagHasLumenIndirect) != 0u;
+    bool hasShortRangeAO = (p.flags & kSSSFlagHasShortRangeAO) != 0u;
+    bool hasSceneDepth = (p.flags & kSSSFlagHasSceneDepth) != 0u;
+    bool hasStrandDepth = (p.flags & kSSSFlagHasStrandDepth) != 0u;
+    bool hasDom = hasHairDom || hasOpaqueDom || hasSceneDepth || hasStrandDepth;
+
     StrandFrame f = (StrandFrame)0;
     if (gIndex == 0u) {
         gsSSSTileHasSkin = 0u;
@@ -181,16 +360,26 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
             Texture2D<float4> diffTex = resolveUniform(p.subsurfaceDiffuse);
             float4 specOrBase = opaqueTex.Load(int3(px, 0));
             float4 diffAndRadius = diffTex.Load(int3(px, 0));
+            float3 lumenIndirect = hasLumenIndirect
+                ? max(resolveUniform(p.lumenIndirectDiffuse).Load(int3(px, 0)).rgb, float3(0.0))
+                : float3(0.0);
             isSubsurface = diffAndRadius.w > 1e-4;
+
             if (!hasDom || f.hasDom == 0u) {
-                diffOutVal = isSubsurface ? diffAndRadius : float4(0.0);
-                outColor[px] = specOrBase;
+                if (isSubsurface) {
+                    float3 postAlbedo = sssSplitAlbedoFactor(p, px);
+                    diffOutVal = float4(max((diffAndRadius.rgb + lumenIndirect) / postAlbedo, float3(0.0)), diffAndRadius.w);
+                    outColor[px] = specOrBase;
+                } else {
+                    outColor[px] = float4(max(specOrBase.rgb + lumenIndirect, float3(0.0)), specOrBase.a);
+                }
             } else {
                 float3 normalWS = sssSafeNormalize(normAndDepth.xyz, float3(0.0, 0.0, 1.0));
                 uint2 extent = uint2(p.width, p.height);
                 float2 samplePx = float2(px) + 0.5 + f.jitter.xy;
                 float3 posWS = sssReconstructWorldPosition(f.camera, samplePx, extent, linearZ);
                 float3 viewDir = sssSafeNormalize(f.camera.eyeNear.xyz - posWS, -f.camera.forwardFar.xyz);
+                float NoV = saturate(dot(normalWS, viewDir));
 
                 uint domViews = max(min(f.domViewCount, kStrandMaxDomViews), 1u);
                 uint domRes = f.domResolution;
@@ -205,7 +394,24 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                 float backlitThicknessScale = max(p.backlitParams.y, 1e-4);
                 float backlitPower = max(p.backlitParams.z, 0.5);
 
-                float shadowOcclusion = 0.0;
+                float headSelfShadowStrength = saturate(p.headShadowParams.x);
+                float headShadowFloor = saturate(p.headShadowParams.y);
+                float contactShadowStrength = saturate(p.headShadowParams.z);
+                float contactShadowDistance = max(p.headShadowParams.w, 0.0);
+                float specOcclusionStrength = saturate(p.backlitTint.w);
+
+                // Millimeter-scale screen-space contact shadow along the primary softbox direction
+                float contactVis0 = 1.0;
+                if (hasSceneDepth && contactShadowStrength > 0.0) {
+                    float3 lDir0 = sssSafeNormalize(-gsSSSDomViews[0].fwdHalfZ.xyz, float3(0.0, 0.0, 1.0));
+                    contactVis0 = sssComputeScreenSpaceContactShadow(
+                        p, f.camera, f.jitter.xy, extent, posWS, normalWS, lDir0,
+                        contactShadowDistance, contactShadowStrength);
+                }
+
+                float hairOcclusion = 0.0;
+                float headOcclusion = 0.0;
+                float combinedOcclusion = 0.0;
                 float3 backlitAccum = float3(0.0);
 
                 for (uint v = 0u; v < domViews; ++v) {
@@ -216,19 +422,33 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                     float3 lDir = sssSafeNormalize(-dv.fwdHalfZ.xyz, float3(0.0, 0.0, 1.0));
                     float NoL = dot(normalWS, lDir);
 
+                    float surfaceLitVis = (domViews > 1u) ? smoothstep(0.0, 0.35, NoL) : 1.0;
+                    float effW = useW * surfaceLitVis;
+                    float hairVisV = 1.0;
+                    float headVisV = 1.0;
+
                     // 1. Hair -> Opaque Head DOM shadow (applied to skin diffuse BEFORE Burley SSSS blur!)
-                    if (p.hasHairDom != 0u && hairShadowStrength > 0.0) {
-                        float surfaceLitVis = (domViews > 1u) ? smoothstep(0.0, 0.35, NoL) : 1.0;
-                        float effW = useW * surfaceLitVis;
-                        if (effW > 1e-4) {
-                            float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
-                            float hairTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, posWS - lDir * hairCastNudge, v == 0u);
-                            shadowOcclusion += effW * (1.0 - exp(-hairTau * shadowDensity * 0.72));
-                        }
+                    if (hasHairDom && hairShadowStrength > 0.0 && effW > 1e-4) {
+                        float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
+                        float hairTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, posWS - lDir * hairCastNudge, v == 0u);
+                        hairVisV = exp(-hairTau * shadowDensity * 0.72);
+                        hairOcclusion += effW * (1.0 - hairVisV);
                     }
 
-                    // 2. Zero-cost backlit thin-tissue translucency (ears, nostril wings, lips) from opaqueDomDepth
-                    if (isSubsurface && p.hasOpaqueDom != 0u && backlitStrength > 0.0) {
+                    // 2. Opaque Head -> Head soft self-shadow (nose on cheek, chin on neck, brow on eye socket)
+                    if (hasOpaqueDom && headSelfShadowStrength > 0.0 && effW > 1e-4 && NoL > 0.02) {
+                        headVisV = sssSampleHeadSelfShadow(p, domRes, dv, v, posWS, normalWS, NoL, v == 0u);
+                    }
+                    float contactV = (v == 0u) ? contactVis0 : 1.0;
+                    float headAndContactV = lerp(1.0, headVisV, headSelfShadowStrength) * contactV;
+                    if (effW > 1e-4) {
+                        headOcclusion += effW * (1.0 - headAndContactV);
+                        float hairTermV = lerp(1.0, hairVisV, hairShadowStrength);
+                        combinedOcclusion += effW * (1.0 - hairTermV * headAndContactV);
+                    }
+
+                    // 3. Zero-cost backlit thin-tissue translucency (ears, nostril wings, lips) from opaqueDomDepth
+                    if (isSubsurface && hasOpaqueDom && backlitStrength > 0.0) {
                         float backMask = smoothstep(0.30, -0.15, NoL);
                         if (backMask > 1e-4) {
                             float3 domCoord = sssProjectToDomView(posWS, dv);
@@ -239,7 +459,7 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                                 float3 transmit = exp(-thickness / mfp) * thinGate;
 
                                 float hairBackTrans = 1.0;
-                                if (p.hasHairDom != 0u && hairShadowStrength > 0.0) {
+                                if (hasHairDom && hairShadowStrength > 0.0) {
                                     float3 entryPosWS = posWS + lDir * (thickness + 0.012);
                                     float backTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, entryPosWS, false);
                                     hairBackTrans = exp(-backTau * shadowDensity * 0.55);
@@ -252,17 +472,50 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                     }
                 }
 
-                float hairTrans = saturate(1.0 - shadowOcclusion);
-                float shadowFactor = lerp(1.0, lerp(shadowFloor, 1.0, hairTrans), hairShadowStrength);
+                float hairTrans = saturate(1.0 - hairOcclusion);
+                float headTrans = saturate(1.0 - headOcclusion);
+                float directTrans = saturate(1.0 - combinedOcclusion);
+
+                // In Lumen mode, Deferred.subsurfaceDiffuse holds pure direct diffuse while Lumen GI
+                // provides the physical ambient/bounce fill — so direct shadow needs only a small softbox wrap floor.
+                // In non-Lumen mode, Deferred.subsurfaceDiffuse includes HDRI ambient diffuse, so preserve shadowFloor.
+                float directShadowFactor;
+                if (hasLumenIndirect) {
+                    directShadowFactor = lerp(0.08, 1.0, directTrans);
+                } else {
+                    float hairFactor = lerp(1.0, lerp(shadowFloor, 1.0, hairTrans), hairShadowStrength);
+                    float headFactor = lerp(headShadowFloor, 1.0, headTrans);
+                    directShadowFactor = max(hairFactor * headFactor, min(shadowFloor, headShadowFloor));
+                }
+
+                // ShortRangeAO Horizon Specular Occlusion (eliminates plastic sheen inside eye sockets, nostrils, ear folds)
+                float specAO = 1.0;
+                if (hasShortRangeAO && specOcclusionStrength > 0.0) {
+                    uint packedAO = resolveUniform(p.shortRangeAO).Load(int3(px, 0));
+                    float3 bentNormal = unpackLumenScreenBentNormal(packedAO);
+                    float srao = saturate(length(bentNormal));
+                    float effRough = isSubsurface ? 0.42 : 0.18;
+                    specAO = lerp(1.0, sssComputeSpecularOcclusion(NoV, srao, effRough), specOcclusionStrength);
+                }
 
                 if (isSubsurface) {
-                    float3 shadowedDiff = diffAndRadius.rgb * shadowFactor;
+                    float hairlineAO = sssComputeHairlineContactAO(p, f.camera, px, linearZ);
+                    float3 shadowedDiff = (diffAndRadius.rgb * directShadowFactor + lumenIndirect) * hairlineAO;
                     float3 backlitGlow = backlitAccum * p.backlitTint.rgb * (backlitStrength * saturate(diffAndRadius.w));
-                    float specFactor = lerp(1.0, lerp(0.35, 1.0, hairTrans), hairShadowStrength * specShadowScale);
-                    diffOutVal = float4(max(shadowedDiff + backlitGlow, float3(0.0)), diffAndRadius.w);
+                    float3 postAlbedo = sssSplitAlbedoFactor(p, px);
+                    float hairSpecFactor = lerp(1.0, lerp(0.35, 1.0, hairTrans), hairShadowStrength * specShadowScale);
+                    float headSpecFactor = lerp(1.0, lerp(0.30, 1.0, headTrans), specShadowScale);
+                    float specFactor = specAO * hairSpecFactor * headSpecFactor * lerp(1.0, hairlineAO, 0.75);
+                    diffOutVal = float4(max((shadowedDiff + backlitGlow) / postAlbedo, float3(0.0)), diffAndRadius.w);
                     outColor[px] = float4(max(specOrBase.rgb * specFactor, float3(0.0)), specOrBase.a);
                 } else {
-                    outColor[px] = float4(max(specOrBase.rgb * shadowFactor, float3(0.0)), specOrBase.a);
+                    // Non-SSS recessed features (eyes: sclera/iris + cornea catchlight) preserve
+                    // soft upper-eyelid shadow without crushing the glossy cornea catchlight or iris lumen.
+                    float eyeDirectFactor = hasLumenIndirect
+                        ? lerp(0.34, 1.0, directTrans)
+                        : max(directShadowFactor, 0.34);
+                    float nonSssDirectFactor = eyeDirectFactor * lerp(1.0, specAO, 0.25);
+                    outColor[px] = float4(max(specOrBase.rgb * nonSssDirectFactor + lumenIndirect, float3(0.0)), specOrBase.a);
                 }
             }
         }
@@ -343,7 +596,8 @@ void runSeparableBurley(uint3 gid, uint2 px, ScreenSpaceSubsurfaceParams p, int2
         if (finalComposite) {
             RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
             float4 spec = outColor[px];
-            outColor[px] = float4(max(centerDiff.rgb + spec.rgb, float3(0.0)), spec.a);
+            float3 postAlbedo = sssSplitAlbedoFactor(p, px);
+            outColor[px] = float4(max(centerDiff.rgb * postAlbedo + spec.rgb, float3(0.0)), spec.a);
         } else {
             resolveUniform(p.outDiffuse)[px] = centerDiff;
         }
@@ -397,7 +651,8 @@ void runSeparableBurley(uint3 gid, uint2 px, ScreenSpaceSubsurfaceParams p, int2
     if (finalComposite) {
         RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
         float4 spec = outColor[px];
-        outColor[px] = float4(max(finalDiff + spec.rgb, float3(0.0)), spec.a);
+        float3 postAlbedo = sssSplitAlbedoFactor(p, px);
+        outColor[px] = float4(max(finalDiff * postAlbedo + spec.rgb, float3(0.0)), spec.a);
     } else {
         resolveUniform(p.outDiffuse)[px] = float4(max(finalDiff, float3(0.0)), centerDiff.a);
     }

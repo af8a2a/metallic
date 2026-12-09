@@ -11,42 +11,22 @@
         },
         "parameters": {
             "alphaCutoff": 0.5,
-            "attenuationColor": [
-                1.0,
-                1.0,
-                1.0
-            ],
+            "attenuationColor": [1.0, 1.0, 1.0],
             "attenuationDistance": 0.0,
-            "baseColor": [
-                1,
-                1,
-                1
-            ],
+            "baseColor": [1, 1, 1],
             "diffuseTransmission": 0.0,
-            "diffuseTransmissionColor": [
-                1.0,
-                1.0,
-                1.0
-            ],
+            "diffuseTransmissionColor": [1.0, 1.0, 1.0],
             "displacementCenter": 0.5,
             "displacementMagnitude": 0.0,
-            "emission": [
-                0.0,
-                0.0,
-                0.0
-            ],
-            "ior": 1.5,
-            "metalness": 1.0,
+            "emission": [0.0, 0.0, 0.0],
+            "ior": 1.376,
+            "metalness": 0.0,
             "normalScale": 1.0,
             "occlusionStrength": 1.0,
             "opacity": 1.0,
-            "roughness": 1.0,
-            "specularColor": [
-                1.0,
-                1.0,
-                1.0
-            ],
-            "specularWeight": 1.0,
+            "roughness": 0.30,
+            "specularColor": [1.0, 1.0, 1.0],
+            "specularWeight": 0.45,
             "thickness": 0.0,
             "transmission": 0.0
         },
@@ -103,223 +83,60 @@
             }
         ],
         "valueParameters": {
-            "0": [
-                0.7,
-                0.65,
-                0.6,
-                1.0
-            ],
-            "1": [
-                1.0,
-                1.0,
-                1.0,
-                1.0
-            ],
-            "2": [
-                0.02,
-                0.02,
-                0.02,
-                0.02
-            ],
-            "3": [
-                0.35,
-                0.35,
-                0.35,
-                0.35
-            ]
+            "0": [0.86, 0.82, 0.78, 1.0],
+            "1": [1.0, 1.0, 1.0, 1.0],
+            "2": [0.014, 0.014, 0.014, 0.014],
+            "3": [0.25, 0.25, 0.25, 0.25]
         }
     },
     "definitionVersion": 1,
     "implementation": "OpenPBR.Value",
-    "materialGraph": {
-        "nodes": [
-            {
-                "default": [
-                    0.7,
-                    0.65,
-                    0.6,
-                    1.0
-                ],
-                "id": 1,
-                "inputs": {},
-                "kind": "Parameter",
-                "name": "Sclera Albedo",
-                "paramType": "color",
-                "position": [
-                    20,
-                    40
-                ],
-                "slot": 0
-            },
-            {
-                "default": [
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0
-                ],
-                "id": 2,
-                "inputs": {},
-                "kind": "Parameter",
-                "max": 1.0,
-                "min": 0.0,
-                "name": "Cornea Wetness",
-                "paramType": "scalar",
-                "position": [
-                    20,
-                    120
-                ],
-                "slot": 1
-            },
-            {
-                "default": [
-                    0.02,
-                    0.02,
-                    0.02,
-                    0.02
-                ],
-                "id": 3,
-                "inputs": {},
-                "kind": "Parameter",
-                "max": 0.2,
-                "min": 0.005,
-                "name": "Cornea Roughness",
-                "paramType": "scalar",
-                "position": [
-                    20,
-                    180
-                ],
-                "slot": 2
-            },
-            {
-                "default": [
-                    0.35,
-                    0.35,
-                    0.35,
-                    0.35
-                ],
-                "id": 4,
-                "inputs": {},
-                "kind": "Parameter",
-                "max": 1.0,
-                "min": 0.0,
-                "name": "Sclera SSS Weight",
-                "paramType": "scalar",
-                "position": [
-                    20,
-                    240
-                ],
-                "slot": 3
-            },
-            {
-                "id": 5,
-                "inputs": {
-                    "baseColor": {
-                        "node": 1
-                    },
-                    "baseDiffuseRoughness": 0.1,
-                    "coatIOR": 1.376,
-                    "coatRoughness": {
-                        "node": 3
-                    },
-                    "coatWeight": {
-                        "node": 2
-                    },
-                    "metallic": 0.0,
-                    "normalTS": [
-                        0.0,
-                        0.0,
-                        1.0,
-                        0.0
-                    ],
-                    "roughness": 0.26,
-                    "subsurfaceColor": [
-                        0.96,
-                        0.44,
-                        0.34,
-                        1.0
-                    ],
-                    "subsurfaceRadius": 0.45,
-                    "subsurfaceWeight": {
-                        "node": 4
-                    }
-                },
-                "kind": "OpenPBR",
-                "position": [
-                    400,
-                    120
-                ]
-            },
-            {
-                "id": 6,
-                "inputs": {
-                    "coverage": 1.0,
-                    "emissive": 0.0,
-                    "surface": {
-                        "node": 5
-                    }
-                },
-                "kind": "Output",
-                "position": [
-                    660,
-                    120
-                ]
-            }
-        ],
-        "output": 6,
-        "type": "Metallic.MaterialGraph",
-        "version": 1
-    },
     "surfaceProgram": {
         "nodes": {
-            "n1": {
-                "index": 0,
-                "op": "parameter"
-            },
-            "n2": {
-                "index": 1,
-                "op": "parameter"
-            },
-            "n3": {
-                "index": 2,
-                "op": "parameter"
-            },
-            "n4": {
-                "index": 3,
-                "op": "parameter"
-            }
+            "uv": { "op": "uv" },
+            "gn": { "op": "geometryNormal" },
+            "pAlbedo": { "index": 0, "op": "parameter" },
+            "pWet": { "index": 1, "op": "parameter" },
+            "pRough": { "index": 2, "op": "parameter" },
+            "pSss": { "index": 3, "op": "parameter" },
+
+            "gnX": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "gn" }] },
+            "gnY": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "gn" }] },
+            "gnZ": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "gn" }] },
+            "absX": { "op": "abs", "args": [{ "ref": "gnX" }] },
+
+            "cornerMask": { "op": "smoothstep", "args": [0.22, 0.72, { "ref": "absX" }] },
+            "veinNoise": { "op": "noise2D", "args": [{ "ref": "uv" }, [22.0, 34.0, 1.0, 1.0]] },
+            "veinMod": { "op": "mix", "args": [0.28, 0.56, { "ref": "veinNoise" }] },
+            "redBlend": { "op": "mul", "args": [{ "ref": "cornerMask" }, { "ref": "veinMod" }] },
+            "withCorners": { "op": "mix", "args": [{ "ref": "pAlbedo" }, [0.80, 0.44, 0.40, 1.0], { "ref": "redBlend" }] },
+
+            "limbusMask": { "op": "smoothstep", "args": [0.84, 0.96, { "ref": "gnZ" }] },
+            "limbusW": { "op": "mul", "args": [{ "ref": "limbusMask" }, 0.22] },
+            "withLimbus": { "op": "mix", "args": [{ "ref": "withCorners" }, [0.64, 0.66, 0.70, 1.0], { "ref": "limbusW" }] },
+
+            "upperLid": { "op": "smoothstep", "args": [0.12, 0.58, { "ref": "gnY" }] },
+            "upperShade": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.46, 0.41, 0.40, 1.0], { "ref": "upperLid" }] },
+            "negGnY": { "op": "mul", "args": [{ "ref": "gnY" }, -1.0] },
+            "lowerLid": { "op": "smoothstep", "args": [0.22, 0.60, { "ref": "negGnY" }] },
+            "lowerShade": { "op": "mix", "args": [[1.0, 1.0, 1.0, 1.0], [0.78, 0.72, 0.70, 1.0], { "ref": "lowerLid" }] },
+
+            "s1": { "op": "mul", "args": [{ "ref": "withLimbus" }, { "ref": "upperShade" }] },
+            "finalSclera": { "op": "mul", "args": [{ "ref": "s1" }, { "ref": "lowerShade" }] }
         },
         "outputs": {
-            "baseDiffuseRoughness": 0.1,
+            "baseDiffuseRoughness": 0.12,
             "coatIOR": 1.376,
-            "coatRoughness": {
-                "ref": "n3"
-            },
-            "coatWeight": {
-                "ref": "n2"
-            },
-            "normalTS": [
-                0.0,
-                0.0,
-                1.0,
-                0.0
-            ],
-            "subsurfaceColor": [
-                0.96,
-                0.44,
-                0.34,
-                1.0
-            ],
-            "subsurfaceRadius": 0.45,
-            "subsurfaceWeight": {
-                "ref": "n4"
-            },
-            "surfaceBaseColor": {
-                "ref": "n1"
-            },
+            "coatRoughness": { "ref": "pRough" },
+            "coatWeight": { "ref": "pWet" },
+            "normalTS": [0.0, 0.0, 1.0, 0.0],
+            "subsurfaceColor": [0.96, 0.48, 0.38, 1.0],
+            "subsurfaceRadius": 0.04,
+            "subsurfaceWeight": { "ref": "pSss" },
+            "surfaceBaseColor": { "ref": "finalSclera" },
             "surfaceEmission": 0.0,
             "surfaceMetallic": 0.0,
-            "surfaceRoughness": 0.26
+            "surfaceRoughness": 0.30
         },
         "version": 2
     },

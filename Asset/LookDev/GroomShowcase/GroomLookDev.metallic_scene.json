@@ -40,7 +40,7 @@
             "enabled": true,
             "path": "../WhiteStudio02/white_studio_02_4k.exr",
             "colorSpace": "lin_rec709",
-            "intensity": 0.924192,
+            "intensity": 0.64,
             "rotationDegrees": 270.0,
             "visible": true
         },
@@ -101,12 +101,12 @@
                     ],
                     "color": [
                         1.0,
-                        0.97,
-                        0.92
+                        0.95,
+                        0.89
                     ],
                     "width": 1.25,
                     "height": 0.95,
-                    "luminance": 3.8,
+                    "luminance": 6.4,
                     "range": 10.0,
                     "enabled": true
                 },
@@ -123,13 +123,13 @@
                         0.68945
                     ],
                     "color": [
-                        0.84,
-                        0.93,
+                        0.80,
+                        0.91,
                         1.0
                     ],
                     "width": 1.1,
                     "height": 0.85,
-                    "luminance": 2.8,
+                    "luminance": 3.5,
                     "range": 10.0,
                     "enabled": true
                 }
