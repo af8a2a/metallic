@@ -1702,6 +1702,24 @@ public:
     bool requiresStreamline() const override { return true; }
 };
 
+class GroomPathTracingLssSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-pathtracing-lss"; }
+    std::string_view name() const override { return "Strands / Groom Dynamic Hardware LSS Path Tracing"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Dynamic hardware Linear Swept Spheres (LSS) path tracing for 15K GroomLookDev hair: "
+            "DeformScalp -> XPBD SimGuides -> InterpStrands -> SceneAccelerationStructurePass (in-place LSS BLAS Update refit) "
+            "-> OpenPBR + RTXCRChiang multi-bounce ScenePathTracePass -> AutoExposure -> ACES2 FinalBlit.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_pathtracing_lss.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"SceneAS", "PathTrace"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 class GroomHairLibrarySample final : public RenderSample
 {
 public:
@@ -1801,6 +1819,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const NativeStrandSample nativeStrands;
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
+    static const GroomPathTracingLssSample groomPathTracingLss;
     static const GroomHairLibrarySample groomHairLibrary;
     static const GPUDrivenTessellationSample gpuDrivenTessellation;
     static const LightGridDebugSample lightGridDebug;
@@ -1847,6 +1866,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &nativeStrands,
         &groomRealtimeStrands,
         &groomRealtimeStrandsDlss,
+        &groomPathTracingLss,
         &groomHairLibrary,
         &gpuDrivenTessellation,
         &lightGridDebug,

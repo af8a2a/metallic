@@ -4598,5 +4598,325 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomXpbdDynamicLss15kBenchmarkTest);
+
+class GroomPathTracingLssSampleSmokeTest final : public RHITest
+{
+public:
+    GroomPathTracingLssSampleSmokeTest()
+    {
+        name = "groom_pathtracing_lss_sample_smoke";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+
+            RenderSampleLoadResult sample;
+            std::string log;
+            require(loadBuiltInRenderSample("groom-pathtracing-lss", sample, log),
+                    "Failed to load built-in sample groom-pathtracing-lss: " + log);
+            require(!sample.desc.scenePath.empty() && std::filesystem::exists(sample.desc.scenePath),
+                    "Missing scene for groom-pathtracing-lss: " + sample.desc.scenePath);
+
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Failed to load GroomLookDev scene");
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, true, false)),
+                    "Initialize ray-query preview for groom-pathtracing-lss smoke test");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 256u;
+            constexpr uint32_t kHeight = 160u;
+            bool sawBuild = false;
+            bool sawUpdate = false;
+            for (uint32_t f = 0; f < 4u; ++f) {
+                if (f == 2u) {
+                    if (auto* deform = sample.graph.findNode("DeformScalp")) {
+                        deform->runtimeProperties["deformEnabled"] = true;
+                        deform->runtimeProperties["yawAmplitudeDeg"] = 8.0f;
+                    }
+                }
+                require(bool(preview.render(sample.graph, kWidth, kHeight, sample.desc.previewOutput, f == 3u)),
+                        "Render failed on frame " + std::to_string(f) + ": " + preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); })) {
+                    for (const auto& st : completed) {
+                        for (const auto& n : st.nodes) {
+                            if (n.name != "SceneAS") { continue; }
+                            for (const auto& s : n.sections) {
+                                if (s.name == "GroomLssBlasBuild" || s.name == "GroomAabbBlasBuild") {
+                                    sawBuild = true;
+                                } else if (s.name == "GroomLssBlasUpdate" || s.name == "GroomAabbBlasUpdate") {
+                                    sawUpdate = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            require(sawBuild && sawUpdate,
+                    "Expected groom-pathtracing-lss to execute initial BLAS Build and subsequent Update refit");
+            const auto& px = preview.pixels();
+            require(px.size() == size_t(kWidth) * kHeight, "Unexpected FinalBlit pixel buffer size");
+            uint32_t nonBlack = 0u;
+            const auto* rgba = reinterpret_cast<const uint8_t*>(px.data());
+            for (size_t i = 0; i < px.size(); ++i) {
+                if (rgba[i * 4 + 0] > 8u || rgba[i * 4 + 1] > 8u || rgba[i * 4 + 2] > 8u) {
+                    ++nonBlack;
+                }
+            }
+            require(nonBlack > px.size() / 2u, "Expected bright portrait output from groom-pathtracing-lss");
+            return RHITestResult::pass(
+                "groom-pathtracing-lss sample smoke passed (DeformScalp+XPBD+LSS Refit+AutoExposure+ACES2, nonBlack=" +
+                std::to_string(nonBlack) + "/" + std::to_string(px.size()) + ")");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomPathTracingLssSampleSmokeTest);
+
+class GroomRasterVsPathTraceLssCompareTest final : public RHITest
+{
+public:
+    GroomRasterVsPathTraceLssCompareTest()
+    {
+        name = "groom_raster_vs_pathtrace_lss_compare";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+
+            RenderSampleLoadResult rasterSample;
+            RenderSampleLoadResult ptSample;
+            std::string log;
+            require(loadBuiltInRenderSample("groom-realtime-strands", rasterSample, log),
+                    "Failed to load groom-realtime-strands: " + log);
+            require(loadBuiltInRenderSample("groom-pathtracing-lss", ptSample, log),
+                    "Failed to load groom-pathtracing-lss: " + log);
+            require(std::filesystem::exists(rasterSample.desc.scenePath), "Missing GroomLookDev scene");
+
+            scene::SceneDocument document;
+            require(document.load(rasterSample.desc.scenePath), "Failed to load GroomLookDev scene");
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(false, true, false)),
+                    "Initialize ray-query preview for raster-vs-PT comparison");
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 1280u;
+            constexpr uint32_t kHeight = 720u;
+            constexpr uint32_t kFrames = 16u;
+            constexpr uint32_t kWarmup = 4u;
+
+            // 1. Real-time rasterization (Mesh+PPLL + 3-DOM + Zinke Dual-Scattering + SkinSSS + Hair-TAA + AutoExposure + ACES2)
+            rasterSample.graph.markDirty();
+            std::vector<double> rasterTotals;
+            std::map<std::string, std::vector<double>> rasterNodes;
+            for (uint32_t f = 0; f < kFrames; ++f) {
+                require(bool(preview.render(rasterSample.graph, kWidth, kHeight, rasterSample.desc.previewOutput, f == kFrames - 1u)),
+                        "Raster render failed: " + preview.lastLog());
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                    !completed.empty() && f >= kWarmup) {
+                    const auto& st = completed.back();
+                    rasterTotals.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        rasterNodes[n.name].push_back(n.gpuMilliseconds);
+                    }
+                }
+            }
+            require(rasterNodes.contains("Strands") && rasterNodes.contains("Fiber") && !rasterNodes.contains("PathTrace"),
+                    "Expected realtime raster graph to execute Strands + Fiber passes");
+            const std::vector<uint32_t> rasterPixels = preview.pixels();
+            require(rasterPixels.size() == size_t(kWidth) * kHeight, "Unexpected raster pixel count");
+
+            // 2. Dynamic hardware LSS Path Tracing (DeformScalp -> SimGuides -> InterpStrands -> SceneAS(LSS+Refit) -> PathTrace -> AutoExposure -> ACES2)
+            ptSample.graph.markDirty();
+            std::vector<double> pt1sppTotals;
+            std::map<std::string, std::vector<double>> pt1sppNodes;
+            std::map<std::string, std::vector<double>> pt1sppSections;
+            for (uint32_t f = 0; f < kFrames - 1u; ++f) {
+                require(bool(preview.render(ptSample.graph, kWidth, kHeight, ptSample.desc.previewOutput, false)),
+                        "PT 1spp render failed: " + preview.lastLog());
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                    !completed.empty() && f >= kWarmup) {
+                    const auto& st = completed.back();
+                    pt1sppTotals.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        pt1sppNodes[n.name].push_back(n.gpuMilliseconds);
+                        for (const auto& s : n.sections) {
+                            pt1sppSections[s.name].push_back(s.gpuMilliseconds);
+                        }
+                    }
+                }
+            }
+            require(pt1sppNodes.contains("SceneAS") && pt1sppNodes.contains("PathTrace") && !pt1sppNodes.contains("VBuffer"),
+                    "Expected groom-pathtracing-lss graph to execute SceneAS + PathTrace passes");
+
+            // Bump final frame (frame 15, exact same animated XPBD pose & converged AutoExposure) to 16 spp via runtimeProperties.
+            if (auto* ptNode = ptSample.graph.findNode("PathTrace")) {
+                ptNode->runtimeProperties["samples"] = 16;
+            }
+            require(bool(preview.render(ptSample.graph, kWidth, kHeight, ptSample.desc.previewOutput, true)),
+                    "PT 16spp reference render failed: " + preview.lastLog());
+            double pt16sppMs = 0.0;
+            {
+                std::vector<RenderGraphExecutionStats> completed;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                    !completed.empty()) {
+                    for (const auto& n : completed.back().nodes) {
+                        if (n.name == "PathTrace") { pt16sppMs = n.gpuMilliseconds; }
+                    }
+                }
+            }
+            const std::vector<uint32_t> ptPixels = preview.pixels();
+            require(ptPixels.size() == size_t(kWidth) * kHeight, "Unexpected PT pixel count");
+
+            // Save individual renders and side-by-side comparison (Left: Real-Time Raster, Right: Hardware LSS PT 16 spp).
+            std::filesystem::create_directories(context.outputDirectory);
+            require(saveRgba8Png(context.outputDirectory / "GroomCompare_15k_RealtimeRaster.png",
+                                 reinterpret_cast<const uint8_t*>(rasterPixels.data()), kWidth, kHeight, log),
+                    log);
+            require(saveRgba8Png(context.outputDirectory / "GroomCompare_15k_PathTraceLss_16spp.png",
+                                 reinterpret_cast<const uint8_t*>(ptPixels.data()), kWidth, kHeight, log),
+                    log);
+
+            std::vector<uint8_t> sideBySide(size_t(kWidth) * 2u * kHeight * 4u, 255u);
+            const auto* rBytes = reinterpret_cast<const uint8_t*>(rasterPixels.data());
+            const auto* pBytes = reinterpret_cast<const uint8_t*>(ptPixels.data());
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                std::memcpy(&sideBySide[size_t(y) * (kWidth * 2u) * 4u],
+                            &rBytes[size_t(y) * kWidth * 4u], size_t(kWidth) * 4u);
+                std::memcpy(&sideBySide[(size_t(y) * (kWidth * 2u) + kWidth) * 4u],
+                            &pBytes[size_t(y) * kWidth * 4u], size_t(kWidth) * 4u);
+                // 2px subtle white center divider
+                for (uint32_t dx = 0; dx < 2u; ++dx) {
+                    const size_t idx = (size_t(y) * (kWidth * 2u) + (kWidth - 1u + dx)) * 4u;
+                    sideBySide[idx + 0] = 220u;
+                    sideBySide[idx + 1] = 220u;
+                    sideBySide[idx + 2] = 220u;
+                    sideBySide[idx + 3] = 255u;
+                }
+            }
+            require(saveRgba8Png(context.outputDirectory / "GroomCompare_15k_SideBySide.png",
+                                 sideBySide.data(), kWidth * 2u, kHeight, log),
+                    log);
+
+            // Compute quantitative metrics (full frame + central portrait ROI + hair/skin sub-regions).
+            auto regionStats = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                double mae = 0.0, rmseSq = 0.0;
+                double rLum = 0.0, pLum = 0.0;
+                double rRgb[3]{0.0, 0.0, 0.0}, pRgb[3]{0.0, 0.0, 0.0};
+                size_t count = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        const double rr = rBytes[i + 0] / 255.0, rg = rBytes[i + 1] / 255.0, rb = rBytes[i + 2] / 255.0;
+                        const double pr = pBytes[i + 0] / 255.0, pg = pBytes[i + 1] / 255.0, pb = pBytes[i + 2] / 255.0;
+                        const double dr = std::abs(rr - pr), dg = std::abs(rg - pg), db = std::abs(rb - pb);
+                        mae += (dr + dg + db) / 3.0;
+                        rmseSq += (dr * dr + dg * dg + db * db) / 3.0;
+                        rLum += 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
+                        pLum += 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
+                        rRgb[0] += rr; rRgb[1] += rg; rRgb[2] += rb;
+                        pRgb[0] += pr; pRgb[1] += pg; pRgb[2] += pb;
+                        ++count;
+                    }
+                }
+                const double inv = count > 0u ? (1.0 / double(count)) : 0.0;
+                return nlohmann::json{
+                    {"mae", mae * inv},
+                    {"rmse", std::sqrt(rmseSq * inv)},
+                    {"rasterMeanLum", rLum * inv},
+                    {"ptMeanLum", pLum * inv},
+                    {"rasterMeanRgb", {rRgb[0] * inv, rRgb[1] * inv, rRgb[2] * inv}},
+                    {"ptMeanRgb", {pRgb[0] * inv, pRgb[1] * inv, pRgb[2] * inv}},
+                };
+            };
+
+            nlohmann::json rasterNodeMed = nlohmann::json::object();
+            for (const auto& [k, v] : rasterNodes) { rasterNodeMed[k] = medianOf(v); }
+            nlohmann::json ptNodeMed = nlohmann::json::object();
+            for (const auto& [k, v] : pt1sppNodes) { ptNodeMed[k] = medianOf(v); }
+            nlohmann::json ptSecMed = nlohmann::json::object();
+            for (const auto& [k, v] : pt1sppSections) { ptSecMed[k] = medianOf(v); }
+
+            const auto fullStats = regionStats(0u, 0u, kWidth, kHeight);
+            const auto portraitStats = regionStats(380u, 20u, 900u, 690u);
+            const auto hairCrownStats = regionStats(430u, 35u, 850u, 175u);
+            const auto faceSkinStats = regionStats(505u, 185u, 775u, 485u);
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"animatedFrameIndex", kFrames - 1u},
+                {"lssSupported", preview.device() != nullptr && preview.device()->capabilities().rayTracingLinearSweptSpheres},
+                {"realtimeRaster",
+                 {{"sample", "groom-realtime-strands"},
+                  {"totalMs", medianOf(rasterTotals)},
+                  {"nodesMs", rasterNodeMed}}},
+                {"pathTraceLss",
+                 {{"sample", "groom-pathtracing-lss"},
+                  {"interactive1sppTotalMs", medianOf(pt1sppTotals)},
+                  {"referenceSamples", 16},
+                  {"reference16sppPathTraceMs", pt16sppMs},
+                  {"maxDepth", 6},
+                  {"nodesMs", ptNodeMed},
+                  {"sectionsMs", ptSecMed}}},
+                {"comparison",
+                 {{"fullFrame", fullStats},
+                  {"portraitRoi", portraitStats},
+                  {"hairCrownRoi", hairCrownStats},
+                  {"faceSkinRoi", faceSkinStats}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomRasterVsPtLssCompare.json") << report.dump(2);
+
+            const double portraitMae = portraitStats["mae"].get<double>();
+            require(portraitMae < 0.25,
+                    "Unexpectedly large divergence between realtime raster and LSS PT reference (portraitMAE=" +
+                        std::to_string(portraitMae) + ")");
+
+            return RHITestResult::pass(
+                "1280x720 Raster=" + std::to_string(medianOf(rasterTotals)) + " ms vs Dynamic LSS PT(1spp)=" +
+                std::to_string(medianOf(pt1sppTotals)) + " ms; fullMAE=" +
+                std::to_string(fullStats["mae"].get<double>()) + " portraitMAE=" + std::to_string(portraitMae));
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomRasterVsPathTraceLssCompareTest);
 } // namespace
 } // namespace metallic::tests
