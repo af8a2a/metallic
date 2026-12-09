@@ -736,6 +736,12 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
     uint head = p.ppllHeads.load(pixelIdx);
     if (head == kStrandPpllNull) {
         resolveUniform(p.counts)[px] = uint4(0u, 0u, 0u, p.historyValid);
+        if (p.exportFrontPosition != 0u) {
+            resolveUniform(p.frontPosition)[px] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+        if (p.exportStrandDepth != 0u) {
+            resolveUniform(p.strandDepth)[px] = 0.0;
+        }
         return;
     }
 
@@ -851,4 +857,42 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
         }
     }
     resolveUniform(p.counts)[px] = uint4(retained, overflow, candidateCount, p.historyValid);
+    if (p.exportFrontPosition != 0u) {
+        float4 frontPos = float4(0.0, 0.0, 0.0, 0.0);
+        if (retained > 0u) {
+            StrandFrame f = p.frame.load(0);
+            uint seg0 = layerW0[0] & 0x001FFFFFu;
+            float u0 = float(layerU7H[0] & 0x7Fu) * (1.0 / 127.0);
+            StrandSegmentHot s0 = p.segmentsHot.load(seg0);
+            float3 a0 = meshStrandPosition(s0.a.xyz, s0.params.x, f.phase, f.amplitude);
+            float3 b0 = meshStrandPosition(s0.b.xyz, s0.params.y, f.phase, f.amplitude);
+            frontPos = float4(lerp(a0, b0, u0), 1.0);
+        }
+        resolveUniform(p.frontPosition)[px] = frontPos;
+    }
+    if (p.exportStrandDepth != 0u) {
+        float strandDevZ = 0.0;
+        if (retained > 0u) {
+            float trans = 1.0;
+            float chosenDepth = asfloat(layerDepth24[0] << 8u);
+            bool foundDominant = false;
+            [unroll] for (uint i = 0u; i < 8u; ++i) {
+                if (i < retained) {
+                    float cov = f16tof32(f32tof16(float(layerW0[i] >> 21u) * (1.0 / 2047.0)));
+                    float prevAlpha = 1.0 - trans;
+                    trans *= (1.0 - cov);
+                    float newAlpha = 1.0 - trans;
+                    if (!foundDominant && prevAlpha < 0.25 && newAlpha >= 0.25) {
+                        chosenDepth = asfloat(layerDepth24[i] << 8u);
+                        foundDominant = true;
+                    }
+                }
+            }
+            float hairAlpha = saturate(1.0 - trans);
+            if (hairAlpha >= p.strandDepthOpacityThreshold) {
+                strandDevZ = meshViewZToReversedNdcZ(chosenDepth, p);
+            }
+        }
+        resolveUniform(p.strandDepth)[px] = strandDevZ;
+    }
 }

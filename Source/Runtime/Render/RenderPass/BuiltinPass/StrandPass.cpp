@@ -1639,9 +1639,6 @@ public:
                 p.opaqueDepthMode = resolveOpaqueDepthMode(context.properties(), depth.desc().format);
             }
             if (context.properties().value("exportFrontPosition", false)) {
-                if (useMeshRaster) {
-                    return makeError(Error::Unsupported);
-                }
                 auto frontPos = context.outputTexture("frontPosition");
                 if (!frontPos.valid()) {
                     return makeError(Error::InvalidArgument);
@@ -1650,9 +1647,6 @@ public:
                 p.exportFrontPosition = 1u;
             }
             if (context.properties().value("exportStrandDepth", false)) {
-                if (useMeshRaster) {
-                    return makeError(Error::Unsupported);
-                }
                 auto strandDepth = context.outputTexture("strandDepth");
                 if (!strandDepth.valid()) {
                     return makeError(Error::InvalidArgument);
@@ -1689,6 +1683,15 @@ public:
                     mp.hasOpaqueHiZ = p.hasOpaqueHiZ;
                 }
                 mp.counts = meshWriter.storageImageHandle(context.outputTexture("counts").view());
+                if (p.exportFrontPosition != 0u) {
+                    mp.frontPosition = meshWriter.storageImageHandle(context.outputTexture("frontPosition").view());
+                    mp.exportFrontPosition = 1u;
+                }
+                if (p.exportStrandDepth != 0u) {
+                    mp.strandDepth = meshWriter.storageImageHandle(context.outputTexture("strandDepth").view());
+                    mp.exportStrandDepth = 1u;
+                    mp.strandDepthOpacityThreshold = p.lumenGiParams[2];
+                }
                 const uint32_t totalNodes = uint32_t(ppllNodes.desc().size / sizeof(StrandPpllNode));
                 mp.shardCapacity = totalNodes / kStrandPpllShardCount;
                 mp.maxPpllNodes = mp.shardCapacity * kStrandPpllShardCount;

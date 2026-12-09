@@ -39,6 +39,8 @@ using StrandMeshPpllNodeRWBuf = GPUBufferSpan;
 using StrandMeshRecordsRWBuf = GPUBufferSpan;
 using StrandMeshSampledTex = GPUResourceHandle<ResourceViewKind::SampledImage>;
 using StrandMeshCountsTex = GPUResourceHandle<ResourceViewKind::StorageImage>;
+using StrandMeshFrontPosTex = GPUResourceHandle<ResourceViewKind::StorageImage>;
+using StrandMeshDepthTex = GPUResourceHandle<ResourceViewKind::StorageImage>;
 #else
 typealias StrandMeshHotBuf = BufferSpan<StrandSegmentHot>;
 typealias StrandMeshFrameBuf = BufferSpan<StrandFrame>;
@@ -49,6 +51,8 @@ typealias StrandMeshPpllNodeRWBuf = RWBufferSpan<StrandPpllNode>;
 typealias StrandMeshRecordsRWBuf = RWBufferSpan<StrandVisibilityRecord>;
 typealias StrandMeshSampledTex = ResourceHandle<Texture2D<float4>>;
 typealias StrandMeshCountsTex = ResourceHandle<RWTexture2D<uint4>>;
+typealias StrandMeshFrontPosTex = ResourceHandle<RWTexture2D<float4>>;
+typealias StrandMeshDepthTex = ResourceHandle<RWTexture2D<float>>;
 #endif
 
 #ifdef __cplusplus
@@ -67,6 +71,8 @@ struct StrandMeshRasterParams
     StrandMeshUInt4RWBuf domOpacity;
     StrandMeshSampledTex opaqueDepth;
     StrandMeshCountsTex counts;
+    StrandMeshFrontPosTex frontPosition;
+    StrandMeshDepthTex strandDepth;
     StrandMeshUInt maxPpllNodes;
     StrandMeshUInt shardCapacity;
     StrandMeshUInt hasOpaqueDepth;
@@ -83,14 +89,16 @@ struct StrandMeshRasterParams
     float cameraFar;
     float cameraRightTan;
     float lodOpacityScale;
+    float strandDepthOpacityThreshold;
+    StrandMeshUInt exportFrontPosition;
+    StrandMeshUInt exportStrandDepth;
     StrandMeshUInt pad0;
-    StrandMeshUInt pad1;
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandMeshRasterABI = 0x535452414e444d54ull; // "STRANDMT" (v2 16B PPLL + 64-shard)
+inline constexpr uint64_t kStrandMeshRasterABI = 0x535452414e444d55ull; // "STRANDMU" (v3 + Lumen frontPos/strandDepth)
 static_assert(sizeof(StrandPpllNode) == 16);
-// 8 GPUBufferSpan (8*12=96) + 2 handles (2*4=8) + 18 scalars (72) = 176 bytes.
-static_assert(sizeof(StrandMeshRasterParams) == 176);
+// 8 GPUBufferSpan (8*12=96) + 4 handles (4*4=16) + 20 scalars (80) = 192 bytes.
+static_assert(sizeof(StrandMeshRasterParams) == 192);
 #endif
 }

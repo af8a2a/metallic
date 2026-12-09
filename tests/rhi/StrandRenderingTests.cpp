@@ -6527,5 +6527,558 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomLumenScreenTraceHairBounceCompareTest);
+
+class GroomMeshShaderLumenL2L3ParityTest final : public RHITest
+{
+public:
+    GroomMeshShaderLumenL2L3ParityTest()
+    {
+        name = "groom_mesh_shader_lumen_l2_l3_parity";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            auto medianOf = [](std::vector<double> values) -> double {
+                if (values.empty()) { return 0.0; }
+                std::sort(values.begin(), values.end());
+                const size_t mid = values.size() / 2;
+                return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+            };
+            auto makeTranslation = [](float x, float y, float z) {
+                float4x4 m = float4x4::Identity();
+                m.SetupByTranslation(float3(x, y, z));
+                return m;
+            };
+
+            const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+            const auto scenePath = root / "Asset/Lumen/CornellBox.metallic_scene.json";
+            const auto cornellGraphPath = root / "Pipelines/Samples/lumen_cornell_box.metallic_graph.json";
+            const auto chestnutPath = root / "Asset/LookDev/GroomShowcase/Candidates/ChestnutLob/ChestnutLob.strands.json";
+            if (!std::filesystem::exists(scenePath) || !std::filesystem::exists(cornellGraphPath)) {
+                return RHITestResult::skip("Missing CornellBox scene or lumen_cornell_box graph");
+            }
+
+            std::filesystem::create_directories(context.outputDirectory);
+            const auto curtainPath = std::filesystem::absolute(
+                context.outputDirectory / "CornellCopperCurtainMeshL3.strands.json");
+
+            scene::StrandAsset curtain;
+            curtain.materialRoot = root / "Asset";
+            curtain.materials = {"asset://Materials/HairLibrary/CopperAuburnRedHair.material"};
+            constexpr uint32_t kStrands = 96u;
+            constexpr uint32_t kPts = 12u;
+            for (uint32_t s = 0; s < kStrands; ++s) {
+                const float u = float(s) / float(kStrands - 1u);
+                const float x = -0.34f + 0.68f * u;
+                const float zOff = 0.022f * std::sin(u * 26.0f);
+                scene::NativeStrand st;
+                st.id = 400u + s;
+                st.material = 0u;
+                st.opacity = 1.0f;
+                st.normal = {0.0f, 0.0f, 1.0f};
+                for (uint32_t p = 0; p < kPts; ++p) {
+                    const float t = float(p) / float(kPts - 1u);
+                    const float waveX = 0.008f * std::sin(t * 6.5f + u * 5.0f);
+                    const std::array<float, 3> pos{x + waveX, 1.62f - 1.46f * t, 0.56f + zOff};
+                    st.points.push_back({pos, pos, 0.0075f});
+                }
+                curtain.segmentCount += (kPts - 1u);
+                curtain.strands.push_back(std::move(st));
+            }
+            std::string error;
+            require(scene::saveStrandAsset(curtainPath, curtain, error), error);
+
+            scene::SceneDocument document;
+            require(document.load(scenePath), "Failed to load CornellBox.metallic_scene.json");
+            scene::GroomInstance curtainInst;
+            curtainInst.id = 1u;
+            curtainInst.name = "CornellCopperCurtainMeshL3";
+            curtainInst.assetPath = curtainPath;
+            curtainInst.visible = true;
+            require(document.setGroomInstance(curtainInst), "Failed to mount CornellCopperCurtainMeshL3");
+
+            RenderGraphPreviewRenderer preview;
+            std::string log;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(preview.initialize(context.enableValidation, false, false)),
+                    "Initialize preview for MeshShader Lumen L2/L3 parity test");
+            if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
+                return RHITestResult::skip("GPU does not support Mesh Shaders");
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+
+            constexpr uint32_t kWidth = 512u;
+            constexpr uint32_t kHeight = 512u;
+            const nlohmann::json cornellCam = {
+                {"eye", {0.0f, 1.03f, 3.55f}},
+                {"center", {0.0f, 0.98f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 43.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 8.0f},
+            };
+            RenderView sharedView;
+            require(sharedView.setCameraProperties(cornellCam), "Set MeshShader Lumen RenderView camera");
+            require(sharedView.setRenderResolution(kWidth, kHeight), "Set MeshShader Lumen RenderView resolution");
+            sharedView.setAdaptiveResolution(false);
+            preview.bindRenderView(&sharedView);
+
+            auto buildGraph = [&](const char* rasterMode, bool enableL3Feedback, uint32_t maxSegs, uint32_t ppllBudget) {
+                RenderSampleLoadResult loaded;
+                require(loadBuiltInRenderSample("lumen-cornell-box", loaded, error), error);
+                RenderGraph graph = std::move(loaded.graph);
+                if (auto* vb = graph.findNode("VBuffer")) {
+                    vb->properties["camera"] = cornellCam;
+                }
+                for (const auto& edge : graph.edges()) {
+                    if (edge.dstPass == "FinalBlit" && edge.dstField == "source") {
+                        require(graph.removeEdge(edge.id), "Remove Temporal -> FinalBlit edge");
+                        break;
+                    }
+                }
+                for (const char* dbg : {"LumenSceneDebug", "LumenProbeDebug"}) {
+                    if (auto* n = graph.findNode(dbg)) {
+                        graph.removeNode(n->id);
+                    }
+                }
+                if (auto* st = graph.findNode("ScreenTrace")) {
+                    st->properties["historySource"] = "composited";
+                    st->properties["historyProducer"] = enableL3Feedback ? "Fiber" : "Temporal";
+                }
+                if (auto* temp = graph.findNode("Temporal")) {
+                    temp->properties["publishScreenTraceHistory"] = !enableL3Feedback;
+                }
+                if (enableL3Feedback) {
+                    for (const auto& edge : graph.edges()) {
+                        if (edge.dstPass == "Temporal" && edge.dstField == "sceneDepth") {
+                            require(graph.removeEdge(edge.id), "Remove VBuffer.depth -> Temporal.sceneDepth edge");
+                            break;
+                        }
+                    }
+                }
+
+                auto* strandsNode = graph.addNode(
+                    "StrandVisibilityPass", "Strands",
+                    {{"useSceneGrooms", true},
+                     {"rasterMode", rasterMode},
+                     {"maxSegments", int(maxSegs)},
+                     {"ppllNodeBudget", int(ppllBudget)},
+                     {"capacity", 8},
+                     {"exportFrontPosition", true},
+                     {"exportStrandDepth", enableL3Feedback},
+                     {"strandDepthOpacityThreshold", 0.35f},
+                     {"useSceneLights", false},
+                     {"castOpaqueShadows", false},
+                     {"opaqueDepthMode", "auto"},
+                     {"camera", cornellCam}},
+                    340.0f, -150.0f);
+                auto* volNode = graph.addNode(
+                    "LumenTranslucencyVolumePass", "TranslucencyVolume",
+                    {{"gridPixelSize", 16},
+                     {"endDistanceMeters", 8.0f},
+                     {"spatialFilter", true},
+                     {"jitter", false}},
+                    665.0f, 340.0f);
+                auto* rcNode = graph.addNode(
+                    "LumenRadianceCachePass", "RadianceCache",
+                    {{"worldExtent", 5.0f},
+                     {"gridResolution", 96},
+                     {"clipmapCount", 1},
+                     {"probeResolution", 8},
+                     {"atlasProbesPerAxis", 64},
+                     {"traceBudget", 4096},
+                     {"maxTraceDistance", 5.0f}},
+                    665.0f, 520.0f);
+                auto* fiberNode = graph.addNode(
+                    "StrandLightingPass", "Fiber",
+                    {{"overflowPolicy", "nearest"},
+                     {"shadows", true},
+                     {"shadowMode", "deepOpacityMap"},
+                     {"useEnvironmentLighting", false},
+                     {"envBackground", false},
+                     {"useSceneLights", false},
+                     {"lightIntensity", 0.0f},
+                     {"rimIntensity", 0.0f},
+                     {"multiScatter", 0.70f},
+                     {"shadowDensity", 1.5f},
+                     {"rootAO", 0.0f},
+                     {"lumenGiIntensity", 1.0f},
+                     {"publishScreenTraceHistory", enableL3Feedback},
+                     {"strandDepthOpacityThreshold", 0.35f},
+                     {"ambientTop", {0.55f, 0.55f, 0.55f}},
+                     {"ambientIntensity", 0.0f},
+                     {"ambientBottom", {0.42f, 0.42f, 0.42f}}},
+                    1120.0f, 140.0f);
+                require(strandsNode && volNode && rcNode && fiberNode, "Add MeshShader Lumen L2/L3 nodes");
+
+                require(graph.addEdge("VBuffer.depth", "Strands.opaqueDepth") != nullptr, "Wire depth -> Strands");
+                require(graph.addEdge("VBuffer.rasterInfo", "Strands.rasterInfo") != nullptr, "Wire rasterInfo -> Strands");
+                if (enableL3Feedback) {
+                    require(graph.addEdge("Strands.strandDepth", "ScreenTrace.extraDepth") != nullptr,
+                            "Wire Strands.strandDepth -> ScreenTrace.extraDepth");
+                }
+                require(graph.addEdge("Temporal.color", "Fiber.opaqueColor") != nullptr, "Wire Temporal.color -> Fiber");
+                require(graph.addEdge("VBuffer.depth", "Fiber.opaqueDepth") != nullptr, "Wire depth -> Fiber");
+                for (const char* fPort : {"segments", "materials", "frame", "records", "counts", "domDepth", "domOpacity"}) {
+                    require(graph.addEdge(std::string("Strands.") + fPort, std::string("Fiber.") + fPort) != nullptr,
+                            std::string("Wire Strands -> Fiber.") + fPort);
+                }
+                require(graph.addEdge("VBuffer.depth", "TranslucencyVolume.depth") != nullptr, "Wire depth -> Volume");
+                require(graph.addEdge("VBuffer.rasterInfo", "TranslucencyVolume.rasterInfo") != nullptr, "Wire rasterInfo -> Volume");
+                require(graph.addEdge("Deferred.lumenPosition", "RadianceCache.position") != nullptr, "Wire position -> RC");
+                require(graph.addEdge("Deferred.lumenNormal", "RadianceCache.normal") != nullptr, "Wire normal -> RC");
+                require(graph.addEdge("Strands.frontPosition", "RadianceCache.extraPosition") != nullptr, "Wire frontPosition -> RC");
+                for (const char* gPort : {"pageTable", "pageAtlas", "coarseMip", "domain", "objectGrid", "objectGridScene"}) {
+                    require(graph.addEdge(std::string("GlobalDistanceFieldPages.") + gPort,
+                                          std::string("TranslucencyVolume.") + gPort) != nullptr,
+                            std::string("Wire GDF -> Volume.") + gPort);
+                    require(graph.addEdge(std::string("GlobalDistanceFieldPages.") + gPort,
+                                          std::string("RadianceCache.") + gPort) != nullptr,
+                            std::string("Wire GDF -> RC.") + gPort);
+                }
+                require(graph.addEdge("SurfaceCache.cards", "TranslucencyVolume.cards") != nullptr, "Wire cards -> Volume");
+                require(graph.addEdge("SurfaceCache.scene", "TranslucencyVolume.cardScene") != nullptr, "Wire cardScene -> Volume");
+                require(graph.addEdge("SurfaceCache.depth", "TranslucencyVolume.cardDepth") != nullptr, "Wire cardDepth -> Volume");
+                require(graph.addEdge("Radiosity.lighting", "TranslucencyVolume.cardLighting") != nullptr, "Wire Radiosity -> Volume");
+                require(graph.addEdge("SurfaceCache.cards", "RadianceCache.cards") != nullptr, "Wire cards -> RC");
+                require(graph.addEdge("SurfaceCache.scene", "RadianceCache.cardScene") != nullptr, "Wire cardScene -> RC");
+                require(graph.addEdge("SurfaceCache.depth", "RadianceCache.cardDepth") != nullptr, "Wire cardDepth -> RC");
+                require(graph.addEdge("Radiosity.lighting", "RadianceCache.cardLighting") != nullptr, "Wire Radiosity -> RC");
+                for (const char* vPort : {"giAmbient", "giDirectional", "giGrid"}) {
+                    require(graph.addEdge(std::string("TranslucencyVolume.") + vPort,
+                                          std::string("Fiber.") + vPort) != nullptr,
+                            std::string("Wire Volume -> Fiber.") + vPort);
+                }
+                for (const char* rcPort : {"cacheIndirection", "cacheClipmaps", "cacheRadiance"}) {
+                    require(graph.addEdge(std::string("RadianceCache.") + rcPort,
+                                          std::string("Fiber.") + rcPort) != nullptr,
+                            std::string("Wire RC -> Fiber.") + rcPort);
+                }
+                require(graph.addEdge("Fiber.color", "FinalBlit.source") != nullptr, "Wire Fiber -> FinalBlit");
+                graph.markDirty();
+                return graph;
+            };
+
+            struct RunOut {
+                std::vector<uint32_t> midPixels;
+                std::vector<uint32_t> pixels;
+                double strandsMs = 0.0;
+                double resolvePpllMs = 0.0;
+                double rcMs = 0.0;
+                double fiberMs = 0.0;
+                double totalMs = 0.0;
+            };
+
+            auto runFrames = [&](RenderGraph& graph, uint32_t frames, uint32_t midFrame) -> RunOut {
+                graph.markDirty();
+                RunOut out{};
+                std::vector<double> sSamples, rSamples, rcSamples, fSamples, tSamples;
+                for (uint32_t f = 0; f < frames; ++f) {
+                    const bool capture = (f == frames - 1u) || (midFrame < frames && f == midFrame);
+                    require(bool(preview.render(graph, kWidth, kHeight, "FinalBlit.color", capture)),
+                            "Render failed on frame " + std::to_string(f) + ": " + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                    if (midFrame < frames && f == midFrame) {
+                        out.midPixels = preview.pixels();
+                    }
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                        !completed.empty() && f >= 3u) {
+                        const auto& st = completed.back();
+                        tSamples.push_back(st.gpuMilliseconds);
+                        for (const auto& n : st.nodes) {
+                            if (n.name == "Strands") {
+                                sSamples.push_back(n.gpuMilliseconds);
+                                for (const auto& sec : n.sections) {
+                                    if (sec.name == "StrandMeshResolvePpll") { rSamples.push_back(sec.gpuMilliseconds); }
+                                }
+                            } else if (n.name == "RadianceCache") {
+                                rcSamples.push_back(n.gpuMilliseconds);
+                            } else if (n.name == "Fiber") {
+                                fSamples.push_back(n.gpuMilliseconds);
+                            }
+                        }
+                    }
+                }
+                out.pixels = preview.pixels();
+                out.strandsMs = medianOf(sSamples);
+                out.resolvePpllMs = medianOf(rSamples);
+                out.rcMs = medianOf(rcSamples);
+                out.fiberMs = medianOf(fSamples);
+                out.totalMs = medianOf(tSamples);
+                return out;
+            };
+
+            auto roiRgb = [&](const std::vector<uint32_t>& px, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* b = reinterpret_cast<const uint8_t*>(px.data());
+                std::array<double, 3> sum{0.0, 0.0, 0.0};
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum[0] += b[i + 0] / 255.0;
+                        sum[1] += b[i + 1] / 255.0;
+                        sum[2] += b[i + 2] / 255.0;
+                        ++cnt;
+                    }
+                }
+                const double inv = cnt > 0u ? (1.0 / double(cnt)) : 0.0;
+                return std::array<double, 3>{sum[0] * inv, sum[1] * inv, sum[2] * inv};
+            };
+            auto roiMae = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                              uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                double sum = 0.0;
+                size_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum += (std::abs(int(pa[i + 0]) - int(pb[i + 0])) +
+                                std::abs(int(pa[i + 1]) - int(pb[i + 1])) +
+                                std::abs(int(pa[i + 2]) - int(pb[i + 2]))) / (3.0 * 255.0);
+                        ++cnt;
+                    }
+                }
+                return cnt > 0u ? (sum / double(cnt)) : 0.0;
+            };
+
+            // Part A: Direct Strands.frontPosition & Strands.strandDepth parity + full Phase L1+L2+L3 parity
+            RenderGraph computeL3 = buildGraph("compute", true, 65536u, 2097152u);
+            RenderGraph meshL2 = buildGraph("meshShader", false, 65536u, 2097152u);
+            RenderGraph meshL3 = buildGraph("meshShader", true, 65536u, 2097152u);
+
+            auto readFloatOutput = [&](RenderGraph& graph, const char* output, uint32_t channels) {
+                graph.markDirty();
+                preview.setRawReadbackEnabled(true);
+                require(bool(preview.render(graph, kWidth, kHeight, output, true)),
+                        std::string("Float readback failed for ") + output + ": " + preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kWidth) * kHeight * channels * sizeof(float),
+                        std::string("Unexpected float readback byte size for ") + output);
+                std::vector<float> vals(size_t(kWidth) * kHeight * channels);
+                std::memcpy(vals.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                preview.setRawReadbackEnabled(false);
+                for (float v : vals) {
+                    require(std::isfinite(v), std::string("Non-finite float in ") + output);
+                }
+                return vals;
+            };
+
+            const auto computeFrontPos = readFloatOutput(computeL3, "Strands.frontPosition", 4u);
+            const auto meshFrontPos = readFloatOutput(meshL3, "Strands.frontPosition", 4u);
+            const auto computeStrandDepth = readFloatOutput(computeL3, "Strands.strandDepth", 1u);
+            const auto meshStrandDepth = readFloatOutput(meshL3, "Strands.strandDepth", 1u);
+
+            uint32_t computePosValid = 0u, meshPosValid = 0u, bothPosValid = 0u;
+            double posErrSum = 0.0;
+            uint32_t computeDepthValid = 0u, meshDepthValid = 0u, bothDepthValid = 0u;
+            double depthErrSum = 0.0;
+            for (size_t px = 0; px < size_t(kWidth) * kHeight; ++px) {
+                const bool cPos = computeFrontPos[px * 4u + 3u] > 0.5f;
+                const bool mPos = meshFrontPos[px * 4u + 3u] > 0.5f;
+                if (cPos) { ++computePosValid; }
+                if (mPos) { ++meshPosValid; }
+                if (cPos && mPos) {
+                    ++bothPosValid;
+                    const float dx = meshFrontPos[px * 4u + 0u] - computeFrontPos[px * 4u + 0u];
+                    const float dy = meshFrontPos[px * 4u + 1u] - computeFrontPos[px * 4u + 1u];
+                    const float dz = meshFrontPos[px * 4u + 2u] - computeFrontPos[px * 4u + 2u];
+                    posErrSum += std::sqrt(double(dx * dx + dy * dy + dz * dz));
+                }
+                const bool cDep = computeStrandDepth[px] > 0.0f;
+                const bool mDep = meshStrandDepth[px] > 0.0f;
+                if (cDep) { ++computeDepthValid; }
+                if (mDep) { ++meshDepthValid; }
+                if (cDep && mDep) {
+                    ++bothDepthValid;
+                    depthErrSum += std::abs(double(meshStrandDepth[px]) - double(computeStrandDepth[px]));
+                }
+            }
+            const double posMeanErrM = bothPosValid > 0u ? (posErrSum / double(bothPosValid)) : 1.0;
+            const double depthMeanErr = bothDepthValid > 0u ? (depthErrSum / double(bothDepthValid)) : 1.0;
+            const double posCoverRatio = computePosValid > 0u ? (double(meshPosValid) / double(computePosValid)) : 0.0;
+            const double depthCoverRatio = computeDepthValid > 0u ? (double(meshDepthValid) / double(computeDepthValid)) : 0.0;
+
+            require(computePosValid > 10000u && posCoverRatio >= 0.98 && posCoverRatio <= 1.02 && posMeanErrM < 0.005,
+                    "MeshShader exportFrontPosition diverged from Compute (valid=" + std::to_string(meshPosValid) +
+                        "/" + std::to_string(computePosValid) + ", meanErrM=" + std::to_string(posMeanErrM) + ")");
+            require(computeDepthValid > 10000u && depthCoverRatio >= 0.98 && depthCoverRatio <= 1.02 && depthMeanErr < 0.001,
+                    "MeshShader exportStrandDepth diverged from Compute (valid=" + std::to_string(meshDepthValid) +
+                        "/" + std::to_string(computeDepthValid) + ", meanErr=" + std::to_string(depthMeanErr) + ")");
+
+            const RunOut resComputeL3 = runFrames(computeL3, 16u, 99u);
+            const RunOut resMeshL2 = runFrames(meshL2, 16u, 99u);
+            const RunOut resMeshL3 = runFrames(meshL3, 16u, 11u);
+
+            constexpr uint32_t kFloorX0 = 176u, kFloorX1 = 336u, kFloorY0 = 445u, kFloorY1 = 500u;
+            const double computeVsMeshFullMae = roiMae(resComputeL3.pixels, resMeshL3.pixels, 0u, 0u, kWidth, kHeight);
+            const double computeVsMeshFloorMae = roiMae(resComputeL3.pixels, resMeshL3.pixels, kFloorX0, kFloorY0, kFloorX1, kFloorY1);
+            const auto computeL3Floor = roiRgb(resComputeL3.pixels, kFloorX0, kFloorY0, kFloorX1, kFloorY1);
+            const auto meshL2Floor = roiRgb(resMeshL2.pixels, kFloorX0, kFloorY0, kFloorX1, kFloorY1);
+            const auto meshL3Floor = roiRgb(resMeshL3.pixels, kFloorX0, kFloorY0, kFloorX1, kFloorY1);
+            const double computeL3Luma = 0.2126 * computeL3Floor[0] + 0.7152 * computeL3Floor[1] + 0.0722 * computeL3Floor[2];
+            const double meshL2Luma = 0.2126 * meshL2Floor[0] + 0.7152 * meshL2Floor[1] + 0.0722 * meshL2Floor[2];
+            const double meshL3Luma = 0.2126 * meshL3Floor[0] + 0.7152 * meshL3Floor[1] + 0.0722 * meshL3Floor[2];
+            const double computeL3RB = computeL3Floor[0] / std::max(computeL3Floor[2], 1e-4);
+            const double meshL2RB = meshL2Floor[0] / std::max(meshL2Floor[2], 1e-4);
+            const double meshL3RB = meshL3Floor[0] / std::max(meshL3Floor[2], 1e-4);
+            const double meshStabilityMae = roiMae(resMeshL3.midPixels, resMeshL3.pixels, 0u, 0u, kWidth, kHeight);
+
+            require(computeVsMeshFullMae < 0.015 &&
+                        std::abs(meshL3Luma - computeL3Luma) < 0.02 &&
+                        std::abs(meshL3RB - computeL3RB) < 0.02,
+                    "MeshShader+PPLL Phase L2/L3 diverged from Compute reference (fullMAE=" +
+                        std::to_string(computeVsMeshFullMae) + ", floorMAE=" + std::to_string(computeVsMeshFloorMae) +
+                        ", luma C=" + std::to_string(computeL3Luma) + " M=" + std::to_string(meshL3Luma) +
+                        ", RB C=" + std::to_string(computeL3RB) + " M=" + std::to_string(meshL3RB) + ")");
+            require(meshL3Luma < meshL2Luma - 0.08 && meshL3RB > meshL2RB + 0.02,
+                    "Expected MeshShader Phase L3 contact darkening & warm bounce (L2 luma=" +
+                        std::to_string(meshL2Luma) + " R/B=" + std::to_string(meshL2RB) + " -> L3 luma=" +
+                        std::to_string(meshL3Luma) + " R/B=" + std::to_string(meshL3RB) + ")");
+            require(meshStabilityMae < 0.01,
+                    "Expected MeshShader Phase L3 feedback loop to converge stably (MAE=" +
+                        std::to_string(meshStabilityMae) + ")");
+
+            // Part B: 0-segment empty frame safety on MeshShader + exportFrontPosition + exportStrandDepth
+            curtainInst.visible = false;
+            require(document.setGroomInstance(curtainInst), "Hide curtain for 0-segment MeshShader check");
+            const RunOut resEmptyMesh = runFrames(meshL3, 2u, 99u);
+            require(resEmptyMesh.pixels.size() == size_t(kWidth) * kHeight, "Empty MeshShader readback size");
+
+            // Part C: 1.25M segments (5x ChestnutLob.mgrm = 1,245,585 segments) with rasterMode="auto" (-> meshShader)
+            //         + Phase L2 RadianceCache (exportFrontPosition) + Phase L3 ScreenTrace (exportStrandDepth + Fiber history)
+            uint32_t active1MSegments = 0u;
+            double crowdL2Luma = 0.0, crowdL3Luma = 0.0, crowdFloorDelta = 0.0;
+            RunOut resCrowdL2{}, resCrowdL3{};
+            if (std::filesystem::exists(chestnutPath)) {
+                require(document.removeGroomInstance(curtainInst.id), "Remove temporary curtain before 1.25M crowd");
+                const std::array<std::array<float, 3>, 5> crowdPos{{
+                    {0.00f, 0.56f, 0.42f},
+                    {-0.38f, 0.56f, 0.34f},
+                    {0.38f, 0.56f, 0.34f},
+                    {-0.20f, 0.92f, 0.24f},
+                    {0.20f, 0.92f, 0.24f},
+                }};
+                for (uint32_t i = 0; i < 5u; ++i) {
+                    scene::GroomInstance g;
+                    g.id = 10u + i;
+                    g.name = "CornellChestnut1M_" + std::to_string(i);
+                    g.assetPath = chestnutPath;
+                    g.localTransform = makeTranslation(crowdPos[i][0], crowdPos[i][1], crowdPos[i][2]);
+                    g.visible = true;
+                    require(document.setGroomInstance(g), "Mount 1.25M ChestnutLob GroomInstance " + std::to_string(i));
+                }
+
+                RenderGraph crowdL2Graph = buildGraph("auto", false, 1310720u, 8388608u);
+                resCrowdL2 = runFrames(crowdL2Graph, 8u, 99u);
+
+                RenderGraph crowdL3Graph = buildGraph("auto", true, 1310720u, 8388608u);
+                resCrowdL3 = runFrames(crowdL3Graph, 8u, 99u);
+
+                const auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+                require(groomSub != nullptr, "Missing GroomSubsystem after 1.25M render");
+                active1MSegments = groomSub->snapshot().segmentCount;
+                require(active1MSegments > 1000000u,
+                        "Expected > 1,000,000 active segments in MeshShader Lumen L2/L3 stress test (got " +
+                            std::to_string(active1MSegments) + ")");
+
+                // Floor strip directly beneath the 1.25M hair crowd
+                constexpr uint32_t kCrowdFloorX0 = 128u, kCrowdFloorX1 = 384u, kCrowdFloorY0 = 435u, kCrowdFloorY1 = 504u;
+                const auto cL2F = roiRgb(resCrowdL2.pixels, kCrowdFloorX0, kCrowdFloorY0, kCrowdFloorX1, kCrowdFloorY1);
+                const auto cL3F = roiRgb(resCrowdL3.pixels, kCrowdFloorX0, kCrowdFloorY0, kCrowdFloorX1, kCrowdFloorY1);
+                crowdL2Luma = 0.2126 * cL2F[0] + 0.7152 * cL2F[1] + 0.0722 * cL2F[2];
+                crowdL3Luma = 0.2126 * cL3F[0] + 0.7152 * cL3F[1] + 0.0722 * cL3F[2];
+                crowdFloorDelta = roiMae(resCrowdL2.pixels, resCrowdL3.pixels, kCrowdFloorX0, kCrowdFloorY0, kCrowdFloorX1, kCrowdFloorY1);
+
+                require(crowdFloorDelta > 0.006 && crowdL3Luma < crowdL2Luma - 0.005,
+                        "Expected 1.25M MeshShader Phase L3 ScreenTrace feedback on CornellBox floor (L2 luma=" +
+                            std::to_string(crowdL2Luma) + " -> L3 luma=" + std::to_string(crowdL3Luma) +
+                            ", delta=" + std::to_string(crowdFloorDelta) + ")");
+
+                // Save 3-panel 1.25M comparison PNG: L2 Baseline | L3 MeshShader Feedback | 6x |L3-L2| Diff
+                std::vector<uint8_t> strip(size_t(kWidth * 3u) * kHeight * 4u, 255u);
+                const uint8_t* p2 = reinterpret_cast<const uint8_t*>(resCrowdL2.pixels.data());
+                const uint8_t* p3 = reinterpret_cast<const uint8_t*>(resCrowdL3.pixels.data());
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    const size_t rowBase = size_t(y) * (kWidth * 3u) * 4u;
+                    const size_t srcRow = size_t(y) * kWidth * 4u;
+                    std::memcpy(&strip[rowBase + 0u * kWidth * 4u], &p2[srcRow], size_t(kWidth) * 4u);
+                    std::memcpy(&strip[rowBase + 1u * kWidth * 4u], &p3[srcRow], size_t(kWidth) * 4u);
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const size_t s = srcRow + size_t(x) * 4u;
+                        const size_t d = rowBase + (2u * kWidth + x) * 4u;
+                        for (uint32_t c = 0; c < 3u; ++c) {
+                            strip[d + c] = uint8_t(std::min(std::abs(int(p3[s + c]) - int(p2[s + c])) * 6, 255));
+                        }
+                        strip[d + 3u] = 255u;
+                    }
+                    for (uint32_t div = 1u; div <= 2u; ++div) {
+                        const size_t idx = rowBase + div * kWidth * 4u;
+                        strip[idx + 0] = 230u; strip[idx + 1] = 230u; strip[idx + 2] = 230u; strip[idx + 3] = 255u;
+                    }
+                }
+                require(saveRgba8Png(context.outputDirectory / "GroomMeshShader_1M_LumenL2L3.png",
+                                     strip.data(), kWidth * 3u, kHeight, log),
+                        log);
+            }
+
+            nlohmann::json report{
+                {"width", kWidth},
+                {"height", kHeight},
+                {"curtainParity",
+                 {{"frontPosCoverRatio", posCoverRatio},
+                  {"frontPosMeanErrM", posMeanErrM},
+                  {"strandDepthCoverRatio", depthCoverRatio},
+                  {"strandDepthMeanErr", depthMeanErr},
+                  {"computeVsMeshFullMae", computeVsMeshFullMae},
+                  {"computeVsMeshFloorMae", computeVsMeshFloorMae},
+                  {"computeL3FloorLuma", computeL3Luma},
+                  {"computeL3FloorRB", computeL3RB},
+                  {"meshL2FloorLuma", meshL2Luma},
+                  {"meshL3FloorLuma", meshL3Luma},
+                  {"meshL2FloorRB", meshL2RB},
+                  {"meshL3FloorRB", meshL3RB},
+                  {"meshStabilityMae", meshStabilityMae},
+                  {"meshStrandsMs", resMeshL3.strandsMs},
+                  {"meshResolvePpllMs", resMeshL3.resolvePpllMs},
+                  {"meshFiberMs", resMeshL3.fiberMs},
+                  {"meshTotalMs", resMeshL3.totalMs}}},
+                {"crowd1M",
+                 {{"activeSegments", active1MSegments},
+                  {"floorL2Luma", crowdL2Luma},
+                  {"floorL3Luma", crowdL3Luma},
+                  {"floorDeltaMae", crowdFloorDelta},
+                  {"strandsMs", resCrowdL3.strandsMs},
+                  {"resolvePpllMs", resCrowdL3.resolvePpllMs},
+                  {"radianceCacheMs", resCrowdL3.rcMs},
+                  {"fiberMs", resCrowdL3.fiberMs},
+                  {"totalMs", resCrowdL3.totalMs}}},
+            };
+            std::ofstream(context.outputDirectory / "GroomMeshShaderLumenL2L3.json") << report.dump(2);
+
+            return RHITestResult::pass(
+                "MeshShader+PPLL Lumen L2/L3 parity: ComputeVsMesh MAE=" + std::to_string(computeVsMeshFullMae) +
+                " (Floor " + std::to_string(meshL2Luma) + "->" + std::to_string(meshL3Luma) + ", R/B " +
+                std::to_string(meshL2RB) + "->" + std::to_string(meshL3RB) + "), 1.25M (" +
+                std::to_string(active1MSegments) + " segs) Floor " + std::to_string(crowdL2Luma) + "->" +
+                std::to_string(crowdL3Luma) + " (Strands=" + std::to_string(resCrowdL3.strandsMs) + " ms, Resolve=" +
+                std::to_string(resCrowdL3.resolvePpllMs) + " ms, Fiber=" + std::to_string(resCrowdL3.fiberMs) + " ms)");
+        }
+        catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomMeshShaderLumenL2L3ParityTest);
 } // namespace
 } // namespace metallic::tests
