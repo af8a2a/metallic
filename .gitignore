@@ -98,6 +98,10 @@ Asset/SuperSponza/
 Asset/MiniZorah/
 Asset/Caldera/*
 Asset/ZorahFull/*
+# Local-only high-quality reconstructed character test assets (excluded from source control and CI)
+Asset/LookDev/GroomShowcase/Candidates/SkyrimAnnie/
+Asset/LookDev/GroomShowcase/LocalCharacters/
+Asset/LookDev/GroomShowcase/GroomLookDev_Annie*.metallic_scene.json
 Captures/NsightGraphics/
 Captures/*.tracy
 *.bin

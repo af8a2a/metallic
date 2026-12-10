@@ -25,6 +25,7 @@ inline constexpr bool isGPUDrivenSceneSample(std::string_view id)
 inline constexpr const char* kGPUDrivenVisibilitySampleId = "gpu-driven-visibility-buffer";
 inline constexpr const char* kVSMSponzaSampleId = "virtual-shadow-map-sponza";
 inline constexpr std::string_view kPCGWorldSampleId = "gpu-driven-ancient-rift-valley-4x4-daylight";
+inline constexpr const char* kDefaultHighQualityCharacterSampleId = "high-quality-character-annie-wolfcut";
 
 struct RenderSampleEnvironmentDesc {
     bool enabled = true;
@@ -91,6 +92,8 @@ bool loadRenderSample(
     RenderSampleLoadResult& outResult,
     std::string& outMessage);
 std::vector<RenderSampleDesc> listBuiltInRenderSamples();
+// Local-only reconstructed character scenes discovered on disk (empty when absent, e.g. CI).
+std::vector<RenderSampleDesc> listLocalHighQualityCharacterSamples();
 // The standalone GPUDriven application exposes only these two production scenes.
 std::vector<RenderSampleDesc> listGPUDrivenSceneSamples();
 const char* gpuDrivenSceneSampleIdForPath(const std::filesystem::path& path);

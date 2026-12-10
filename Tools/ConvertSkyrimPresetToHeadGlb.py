@@ -911,7 +911,8 @@ def write_metallic_materials_and_scene(
     skin_def = json.loads(src_skin_def.read_text(encoding="utf-8"))
     # Tune defaults cleanly for 4K real human skin texture (preserve full 4K Viper Diamond skin detail + Burley SkinSSS!)
     skin_def["defaults"]["valueParameters"]["0"] = [0.85, 0.85, 0.85, 0.85]  # SSS Weight
-    skin_def["defaults"]["valueParameters"]["4"] = [0.16, 0.16, 0.16, 0.16]  # Peach Fuzz
+    # Disable OpenPBR white Peach Fuzz by default to avoid chalky/whitish grazing halo on fair cheeks.
+    skin_def["defaults"]["valueParameters"]["4"] = [0.0, 0.0, 0.0, 0.0]  # Peach Fuzz
     skin_def["defaults"]["valueParameters"]["5"] = [0.22, 0.22, 0.22, 0.22]  # Micro Pore Detail Strength
     skin_def["defaults"]["valueParameters"]["6"] = [1.02, 1.02, 1.02, 1.02]  # Roughness Scale
     (mat_dir / f"{name}Skin.materialdef").write_text(json.dumps(skin_def, indent=4), encoding="utf-8")
