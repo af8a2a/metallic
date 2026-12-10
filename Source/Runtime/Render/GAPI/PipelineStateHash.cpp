@@ -72,6 +72,51 @@ uint64_t graphicsPipelineStateHash(const GraphicsPipelineDesc& desc)
     hash = hashValue(hash, static_cast<uint32_t>(desc.depthStencil.depthCompareOp));
     hash = hashValue(hash, hashBool(desc.usesBindlessHeap));
     hash = hashValue(hash, hashBool(desc.indirectBindable));
+    // Preserve all existing default (non-blended RGBA) PSO identities while distinguishing blend state.
+    bool hasCustomBlend = false;
+    bool usesBlendConstants = false;
+    const uint32_t blendCount = desc.colorAttachmentCount < desc.colorBlend.attachments.size()
+        ? desc.colorAttachmentCount
+        : static_cast<uint32_t>(desc.colorBlend.attachments.size());
+    for (uint32_t index = 0; index < blendCount; ++index) {
+        const auto& att = desc.colorBlend.attachments[index];
+        if (att.blendEnable || att.colorWriteMask != ColorWriteMaskBits::All) {
+            hasCustomBlend = true;
+        }
+        if (att.blendEnable) {
+            const auto usesConst = [](BlendFactor f) {
+                return f == BlendFactor::ConstantColor || f == BlendFactor::OneMinusConstantColor ||
+                    f == BlendFactor::ConstantAlpha || f == BlendFactor::OneMinusConstantAlpha;
+            };
+            if (usesConst(att.srcColorBlendFactor) || usesConst(att.dstColorBlendFactor) ||
+                usesConst(att.srcAlphaBlendFactor) || usesConst(att.dstAlphaBlendFactor)) {
+                usesBlendConstants = true;
+            }
+        }
+    }
+    if (hasCustomBlend) {
+        hash = hashValue(hash, uint32_t{0x424c4e44u});
+        for (uint32_t index = 0; index < blendCount; ++index) {
+            const auto& att = desc.colorBlend.attachments[index];
+            hash = hashValue(hash, hashBool(att.blendEnable));
+            hash = hashValue(hash, static_cast<uint8_t>(att.colorWriteMask));
+            if (att.blendEnable) {
+                hash = hashValue(hash, static_cast<uint8_t>(att.srcColorBlendFactor));
+                hash = hashValue(hash, static_cast<uint8_t>(att.dstColorBlendFactor));
+                hash = hashValue(hash, static_cast<uint8_t>(att.colorBlendOp));
+                hash = hashValue(hash, static_cast<uint8_t>(att.srcAlphaBlendFactor));
+                hash = hashValue(hash, static_cast<uint8_t>(att.dstAlphaBlendFactor));
+                hash = hashValue(hash, static_cast<uint8_t>(att.alphaBlendOp));
+            }
+        }
+        if (usesBlendConstants) {
+            for (const float c : desc.colorBlend.blendConstants) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &c, sizeof(bits));
+                hash = hashValue(hash, bits);
+            }
+        }
+    }
     // Preserve all existing default PSO identities while distinguishing experiments.
     if (desc.disableOptimization) { hash = hashValue(hash, uint32_t{0x444f5054u}); }
     return hash;

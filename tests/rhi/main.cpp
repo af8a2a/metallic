@@ -59,6 +59,8 @@ struct Options {
     bool enableAsyncCompute = false;
     bool enableAftermath = false;
     bool preferUnifiedImageLayouts = true;
+    bool requireAll = false;
+    bool enableHtmlReport = true;
     std::filesystem::path outputDirectory = "rhi-test-output";
 };
 
@@ -77,6 +79,9 @@ void printRhiUsage()
         "  --rhi-nsight-export      Also export a Sponza realtime frame for replay testing\n"
         "  --rhi-async-compute      Enable an independent compute queue like the editor\n"
         "  --rhi-aftermath          Enable Aftermath GPU crash diagnostics like the editor\n"
+        "  --rhi-require-all        Fail with non-zero exit if any selected test is skipped\n"
+        "  --rhi-no-html-report     Skip HTML report generation and output-dir artifact scanning\n"
+        "  --rhi-html-report        Enable HTML report generation (default)\n"
         "\n"
         "GoogleTest options replace the old custom runner flags:\n"
         "  --gtest_list_tests       List registered tests\n"
@@ -129,6 +134,18 @@ bool parseArguments(int argc, char** argv, Options& options, std::vector<std::st
             options.enableAftermath = true;
             continue;
         }
+        if (argument == "--rhi-require-all") {
+            options.requireAll = true;
+            continue;
+        }
+        if (argument == "--rhi-no-html-report") {
+            options.enableHtmlReport = false;
+            continue;
+        }
+        if (argument == "--rhi-html-report") {
+            options.enableHtmlReport = true;
+            continue;
+        }
         if (argument == "--output-dir") {
             if (index + 1 >= argc) {
                 spdlog::error("--output-dir requires a value");
@@ -168,9 +185,10 @@ bool parseArguments(int argc, char** argv, Options& options, std::vector<std::st
         gtestArguments.emplace_back(argument);
     }
 
-    if (hasLegacyFilter) {
-        // A legacy regression filter must select tests by default. Prepend the
-        // policy so explicit GoogleTest CLI options can still override it.
+    if (hasLegacyFilter || options.requireAll) {
+        // A legacy regression filter or --rhi-require-all must select tests by
+        // default. Prepend the policy so explicit GoogleTest CLI options can
+        // still override it.
         gtestArguments.insert(gtestArguments.begin() + 1, "--gtest_fail_if_no_test_selected");
     }
     return true;
@@ -439,13 +457,21 @@ int main(int argc, char** argv)
         spdlog::error("TaskSystem initialization failed: {}", taskInitialization.error().message);
         return 1;
     }
-    auto report = metallic::tests::bench::installGTestHtmlReport(options.outputDirectory, "legacy", [environment] {
-        if (!environment->context()) { return metallic::tests::bench::Json::object(); }
-        auto device = metallic::tests::bench::describeDevice(environment->context()->device, {"legacy", {}});
-        device.erase("capabilities"); // No legacy requested-feature provenance is inferred.
-        return device;
-    });
+    std::shared_ptr<metallic::tests::bench::GTestHtmlState> report;
+    if (options.enableHtmlReport && !GTEST_FLAG_GET(list_tests)) {
+        report = metallic::tests::bench::installGTestHtmlReport(options.outputDirectory, "legacy", [environment] {
+            if (!environment->context()) { return metallic::tests::bench::Json::object(); }
+            auto device = metallic::tests::bench::describeDevice(environment->context()->device, {"legacy", {}});
+            device.erase("capabilities"); // No legacy requested-feature provenance is inferred.
+            return device;
+        });
+    }
     const int result = RUN_ALL_TESTS();
+    const int skippedCount = ::testing::UnitTest::GetInstance()->skipped_test_count();
+    const bool skippedFailure = options.requireAll && !GTEST_FLAG_GET(list_tests) && skippedCount > 0;
+    if (skippedFailure) {
+        spdlog::error("--rhi-require-all rejected {} skipped test(s)", skippedCount);
+    }
     metallic::task::shutdownTaskSystem();
-    return result || report->failed ? 1 : 0;
+    return (result || (report && report->failed) || skippedFailure) ? 1 : 0;
 }

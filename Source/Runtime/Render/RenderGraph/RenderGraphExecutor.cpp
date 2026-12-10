@@ -7057,7 +7057,8 @@ struct RenderGraphPreviewRenderer::Impl {
         (void)submissions.reset();
     }
 
-    std::unique_ptr<Device> device;
+    std::unique_ptr<Device> ownedDevice;
+    Device* device = nullptr;
     Queue* graphicsQueue = nullptr;
     std::unique_ptr<CommandPool> commandPool;
     std::unique_ptr<CommandBuffer> commandBuffer;
@@ -7176,7 +7177,7 @@ RenderSubsystemHost* RenderGraphPreviewRenderer::subsystemHost()
 
 Device* RenderGraphPreviewRenderer::device() const
 {
-    return impl_->device.get();
+    return impl_->device;
 }
 
 const RenderSubsystemHost* RenderGraphPreviewRenderer::subsystemHost() const
@@ -7189,34 +7190,55 @@ const RenderGraphExecutionStats& RenderGraphPreviewRenderer::executionStats() co
     return impl_->executor.executionStats();
 }
 
+DeviceDesc RenderGraphPreviewRenderer::defaultDeviceDesc(bool enableValidation, bool enableRayQuery, bool enableAftermath,
+    bool enableSynchronizationValidation, ValidationSink validationSink, bool enableStreamline)
+{
+    return DeviceDesc{
+        .applicationName = "Metallic RenderGraph Preview",
+        .enableValidation = enableValidation,
+        .enableSynchronizationValidation = enableSynchronizationValidation,
+        .enableBindlessDescriptorHeap = true,
+        .enableShaderObject = true,
+        .enableMeshShader = true,
+        .enableTaskShader = true,
+        .enableTaskShaderSubgroupBallot = true,
+        .enableGeometryShader = true,
+        .enableSubgroupSizeControl = true,
+        .enableComputeFullSubgroups = true,
+        .preferredTaskSubgroupSize = 32,
+        .enableRayTracingAccelerationStructure = enableRayQuery,
+        .enableRayQuery = enableRayQuery,
+        .enableRayTracingPipeline = enableRayQuery,
+        .enableRayTracingInvocationReorder = enableRayQuery,
+        .enableClusterAccelerationStructure = enableRayQuery,
+        .validationSink = validationSink,
+        .enableAsyncCompute = true,
+        .enableStreamline = enableStreamline,
+        .enableAftermath = enableAftermath,
+    };
+}
+
 Result<> RenderGraphPreviewRenderer::initialize(bool enableValidation, bool enableRayQuery, bool enableAftermath,
     bool enableSynchronizationValidation, ValidationSink validationSink, bool enableStreamline)
 {
-    Result<> result = createDevice(DeviceDesc{
-            .applicationName = "Metallic RenderGraph Preview",
-            .enableValidation = enableValidation,
-            .enableSynchronizationValidation = enableSynchronizationValidation,
-            .enableBindlessDescriptorHeap = true,
-            .enableShaderObject = true,
-            .enableMeshShader = true,
-            .enableTaskShader = true,
-            .enableTaskShaderSubgroupBallot = true,
-            .enableGeometryShader = true,
-            .enableSubgroupSizeControl = true,
-            .enableComputeFullSubgroups = true,
-            .preferredTaskSubgroupSize = 32,
-            .enableRayTracingAccelerationStructure = enableRayQuery,
-            .enableRayQuery = enableRayQuery,
-            .enableRayTracingPipeline = enableRayQuery,
-            .enableRayTracingInvocationReorder = enableRayQuery,
-            .enableClusterAccelerationStructure = enableRayQuery,
-            .validationSink = validationSink,
-            .enableAsyncCompute = true,
-            .enableStreamline = enableStreamline,
-            .enableAftermath = enableAftermath,
-        }).transform([&](auto rhiValue) { impl_->device = std::move(rhiValue); });
+    Result<> result = createDevice(defaultDeviceDesc(enableValidation, enableRayQuery, enableAftermath,
+            enableSynchronizationValidation, validationSink, enableStreamline))
+        .transform([&](auto rhiValue) {
+            impl_->ownedDevice = std::move(rhiValue);
+            impl_->device = impl_->ownedDevice.get();
+        });
     if (!result) {
         return result;
+    }
+
+    return initializeWithDevice(*impl_->device, enableStreamline);
+}
+
+Result<> RenderGraphPreviewRenderer::initializeWithDevice(Device& externalDevice, bool enableStreamline)
+{
+    if (impl_->ownedDevice.get() != &externalDevice) {
+        impl_->ownedDevice.reset();
+        impl_->device = &externalDevice;
     }
 
     impl_->enableStreamline = enableStreamline;
@@ -7225,7 +7247,7 @@ Result<> RenderGraphPreviewRenderer::initialize(bool enableValidation, bool enab
         return makeError(Error::Unsupported);
     }
 
-    result = impl_->device->createCommandPool(*impl_->graphicsQueue).transform([&](auto rhiValue) { impl_->commandPool = std::move(rhiValue); });
+    Result<> result = impl_->device->createCommandPool(*impl_->graphicsQueue).transform([&](auto rhiValue) { impl_->commandPool = std::move(rhiValue); });
     if (!result) {
         return result;
     }
@@ -7461,6 +7483,192 @@ Result<> RenderGraphPreviewRenderer::render(
 
     impl_->width = outputWidth;
     impl_->height = outputHeight;
+    return {};
+}
+
+Result<> RenderGraphPreviewRenderer::readbackOutput(
+    std::string_view outputName,
+    std::vector<std::byte>& outBytes,
+    Format* outFormat)
+{
+    std::vector<std::vector<std::byte>> batchBytes;
+    std::vector<Format> batchFormats;
+    Result<> result = readbackOutputs(
+        std::span<const std::string_view>(&outputName, 1),
+        batchBytes,
+        outFormat != nullptr ? &batchFormats : nullptr);
+    if (!result) {
+        return result;
+    }
+    outBytes = std::move(batchBytes[0]);
+    if (outFormat != nullptr) {
+        *outFormat = batchFormats[0];
+    }
+    return {};
+}
+
+Result<> RenderGraphPreviewRenderer::readbackOutputs(
+    std::span<const std::string_view> outputNames,
+    std::vector<std::vector<std::byte>>& outBytes,
+    std::vector<Format>* outFormats)
+{
+    outBytes.clear();
+    if (outFormats != nullptr) {
+        outFormats->clear();
+    }
+    if (outputNames.empty()) {
+        return {};
+    }
+    if (impl_->device == nullptr ||
+        impl_->graphicsQueue == nullptr ||
+        impl_->commandPool == nullptr ||
+        impl_->commandBuffer == nullptr ||
+        !impl_->executor.compiled()) {
+        return makeError(Error::InvalidArgument);
+    }
+
+    Result<> result = impl_->frameContext.wait();
+    if (!result) {
+        return result;
+    }
+
+    struct Target {
+        std::string name;
+        RenderGraphResource* resource = nullptr;
+        uint64_t offset = 0;
+        uint64_t byteSize = 0;
+    };
+    std::vector<Target> targets;
+    targets.reserve(outputNames.size());
+    uint64_t totalBytes = 0;
+    for (const std::string_view outputName : outputNames) {
+        if (outputName.empty()) {
+            impl_->lastLog = "RenderGraph preview readback output name is empty";
+            return makeError(Error::InvalidArgument);
+        }
+        std::string name(outputName);
+        RenderGraphResource* output = impl_->executor.outputResource(name);
+        if (output == nullptr) {
+            impl_->lastLog = std::string("RenderGraph preview output resource is missing '") + name + "'";
+            return makeError(Error::InvalidArgument);
+        }
+        if (output->type != RenderGraphResourceType::Texture2D || output->texture == nullptr ||
+            output->desc.type != TextureType::Texture2D || output->desc.layerCount != 1) {
+            impl_->lastLog = std::string("RenderGraph preview output is not a Texture2D '") + name + "'";
+            return makeError(Error::InvalidArgument);
+        }
+        const uint32_t texelByteSize = previewReadbackTexelByteSize(output->desc.format);
+        if (output->desc.width == 0 || output->desc.height == 0 || texelByteSize == 0) {
+            impl_->lastLog = std::string("RenderGraph preview output has an unsupported readback format '") + name + "'";
+            return makeError(Error::Unsupported);
+        }
+        totalBytes = (totalBytes + 15u) & ~uint64_t(15u);
+        const uint64_t byteSize =
+            static_cast<uint64_t>(output->desc.width) *
+            static_cast<uint64_t>(output->desc.height) *
+            static_cast<uint64_t>(texelByteSize);
+        targets.push_back(Target{
+            .name = std::move(name),
+            .resource = output,
+            .offset = totalBytes,
+            .byteSize = byteSize,
+        });
+        totalBytes += byteSize;
+    }
+
+    std::unique_ptr<Buffer> staging;
+    result = impl_->device->createBuffer(BufferDesc{
+            .size = totalBytes,
+            .usage = BufferUsageBits::TransferDestination,
+            .memoryLocation = MemoryLocation::HostReadback,
+        }).transform([&](auto rhiValue) { staging = std::move(rhiValue); });
+    if (!result) {
+        return result;
+    }
+
+    result = impl_->frameContext.begin(impl_->historyFrameIndex);
+    if (!result) {
+        return result;
+    }
+    struct ReadbackRecordingScope {
+        Impl& impl;
+        ~ReadbackRecordingScope()
+        {
+            if (impl.frameContext.recording()) {
+                (void)impl.commandPool->reset();
+                impl.frameContext.cancel();
+            }
+        }
+    } recordingScope{*impl_};
+
+    result = impl_->commandPool->reset();
+    if (!result) {
+        return result;
+    }
+    result = impl_->commandBuffer->begin(impl_->frameContext.submissionContext());
+    if (!result) {
+        return result;
+    }
+
+    for (const Target& target : targets) {
+        result = impl_->executor.transitionOutput(
+            *impl_->commandBuffer,
+            target.name,
+            ResourceState::TransferSource);
+        if (!result) {
+            return result;
+        }
+        result = staging->slice({target.offset, target.byteSize}).and_then([&](const auto& bufferSlice) {
+            return impl_->commandBuffer->copyTextureToBuffer(BufferTextureRegion{
+                .texture = target.resource->texture,
+                .buffer = bufferSlice,
+                .width = target.resource->desc.width,
+                .height = target.resource->desc.height,
+                .depth = 1,
+                .mipLevel = 0,
+                .baseLayer = 0,
+            });
+        });
+        if (!result) {
+            return result;
+        }
+    }
+
+    result = impl_->commandBuffer->end();
+    if (!result) {
+        return result;
+    }
+
+    CommandBuffer* commandBuffers[] = {impl_->commandBuffer.get()};
+    result = impl_->submissions.submit(QueueSubmitDesc{
+        .commandBuffers = {commandBuffers, 1},
+    }, impl_->frameContext);
+    if (!result) {
+        return result;
+    }
+    result = impl_->frameContext.wait();
+    if (!result) {
+        return result;
+    }
+
+    staging->invalidate();
+    void* mapped = staging->map();
+    if (mapped == nullptr) {
+        return makeError(Error::Failure);
+    }
+    const auto* base = static_cast<const std::byte*>(mapped);
+    outBytes.resize(targets.size());
+    if (outFormats != nullptr) {
+        outFormats->resize(targets.size());
+    }
+    for (size_t index = 0; index < targets.size(); ++index) {
+        const Target& target = targets[index];
+        outBytes[index].assign(base + target.offset, base + target.offset + target.byteSize);
+        if (outFormats != nullptr) {
+            (*outFormats)[index] = target.resource->desc.format;
+        }
+    }
+    staging->unmap();
     return {};
 }
 Result<std::vector<RenderGraphExecutionStats>> RenderGraphPreviewRenderer::collectCompletedGpuExecutionStats()

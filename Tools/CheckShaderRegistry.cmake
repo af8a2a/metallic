@@ -10,7 +10,7 @@ foreach(path IN LISTS shader_clients)
     # with explicit isolated caches; it never acquires production render work.
     if(relative STREQUAL "Source/Tools/ShaderPipelineBench.cpp" OR
        relative MATCHES "^Source/Runtime/Render/GAPI/" OR
-       relative MATCHES "^Source/Runtime/Render/Core/(SlangCompiler\\.(cpp|h)|NativeShaderWarmup\\.cpp|ShaderRegistry(Compiler)?\\.cpp|ShaderRegistry\\.h)$")
+       relative MATCHES "^Source/Runtime/Render/Core/(SlangCompiler(Api)?\\.(cpp|h)|NativeShaderWarmup\\.cpp|ShaderRegistry(Compiler)?\\.cpp|ShaderRegistry\\.h)$")
         continue()
     endif()
     file(READ "${path}" source)

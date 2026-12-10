@@ -29,6 +29,15 @@ void registerBuiltInRenderGraphPasses()
     registerRenderGraphPassType("ScreenSpaceSubsurfacePass",
         "Separable Christensen-Burley screen-space skin SSS with pre-SSS hair DOM shadow and opaqueDomDepth backlit translucency",
         []() { return builtin_pass::createScreenSpaceSubsurfacePass(); });
+    registerRenderGraphPassType("ShellFurVisibilityPass",
+        "Task/Mesh Shader shell-fur extrusion with welded smooth normals, micro-parallax, and stochastic Early-Z Fur V-Buffer",
+        []() { return builtin_pass::createShellFurVisibilityPass(); });
+    registerRenderGraphPassType("ShellFurLightingPass",
+        "O(1) deferred shell-fur physical lighting (RTXCR FarField / Kajiya-Kay+Fuzz, VSM, Lumen GI) and DLSS depth/motion export",
+        []() { return builtin_pass::createShellFurLightingPass(); });
+    registerRenderGraphPassType("ShellFurBlendPass",
+        "Hardware premultiplied alpha-blended back-to-front shell-fur pass using RHI ColorBlendState",
+        []() { return builtin_pass::createShellFurBlendPass(); });
 
     registerRenderGraphPassType(
         "LightGridDebugPass",

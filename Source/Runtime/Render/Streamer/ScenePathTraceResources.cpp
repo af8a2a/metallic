@@ -622,7 +622,7 @@ bool decodeSceneTexture(
     return true;
 }
 
-class CpuMaterialTexturePrefetch {
+class CPUMaterialTexturePrefetch {
 public:
     struct Request {
         std::string label;
@@ -639,7 +639,7 @@ public:
         std::string warning;
     };
 
-    CpuMaterialTexturePrefetch(std::vector<Request> requests, uint32_t requestedWorkers)
+    CPUMaterialTexturePrefetch(std::vector<Request> requests, uint32_t requestedWorkers)
         : requests_(std::move(requests)),
           results_(requests_.size()),
           maxInFlight_(std::max<size_t>(1u, std::min<size_t>(requests_.size(), std::clamp<size_t>(requestedWorkers, 1u, 8u) * 2u)))
@@ -652,7 +652,7 @@ public:
         }
     }
 
-    ~CpuMaterialTexturePrefetch()
+    ~CPUMaterialTexturePrefetch()
     {
         {
             std::lock_guard lock(mutex_);
@@ -2502,7 +2502,7 @@ struct ScenePathTraceResources::Impl {
 
         std::vector<Ktx2PrefetchRequest> requests;
         prefetchedImages.assign(ktxImages.size(), false);
-        std::vector<CpuMaterialTexturePrefetch::Request> cpuRequests;
+        std::vector<CPUMaterialTexturePrefetch::Request> cpuRequests;
         prefetchedCpuImages.assign(loadedScene.images().size(), false);
         // Admission follows logical texture order, so a later ready result can
         // never hold all credits ahead of an unscheduled earlier texture.
@@ -2521,7 +2521,7 @@ struct ScenePathTraceResources::Impl {
                 const bool hasEncoded = !img.encodedData.empty();
                 const bool hasFileUri = !img.uri.empty() && img.uri.rfind("data:", 0) != 0;
                 if (!hasEncoded && !hasFileUri) { continue; }
-                CpuMaterialTexturePrefetch::Request req;
+                CPUMaterialTexturePrefetch::Request req;
                 req.label = loadedScene.textures()[t].name.empty() ? img.name : loadedScene.textures()[t].name;
                 if (hasEncoded) {
                     req.encodedData = &img.encodedData;
@@ -2539,7 +2539,7 @@ struct ScenePathTraceResources::Impl {
         const uint32_t cpuDecodeWorkers = std::clamp<uint32_t>(std::max<uint32_t>(textureLoadWorkers, std::thread::hardware_concurrency()), 1u, 8u);
         cpuTexturePrefetch = cpuRequests.empty()
             ? nullptr
-            : std::make_unique<CpuMaterialTexturePrefetch>(std::move(cpuRequests), cpuDecodeWorkers);
+            : std::make_unique<CPUMaterialTexturePrefetch>(std::move(cpuRequests), cpuDecodeWorkers);
 
         const uint8_t fallbackPixels[4] = {255, 255, 255, 255};
         ScenePathTraceMaterialTexture fallbackTexture;
@@ -2955,7 +2955,7 @@ struct ScenePathTraceResources::Impl {
     static constexpr uint64_t kTexturePrefetchBytes = 64ull * 1024 * 1024;
     uint32_t textureLoadWorkers = 4;
     std::unique_ptr<Ktx2TexturePrefetch> ktxPrefetch;
-    std::unique_ptr<CpuMaterialTexturePrefetch> cpuTexturePrefetch;
+    std::unique_ptr<CPUMaterialTexturePrefetch> cpuTexturePrefetch;
     std::vector<bool> prefetchedImages;
     std::vector<bool> prefetchedCpuImages;
     bool textureDecodePending = false;

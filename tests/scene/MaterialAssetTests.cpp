@@ -21,6 +21,7 @@ protected:
     {
         root = std::filesystem::path(PROJECT_SOURCE_DIR) / "build/material-phase1-cpu" /
             ::testing::UnitTest::GetInstance()->current_test_info()->name();
+        std::filesystem::remove_all(root);
         std::filesystem::create_directories(root);
         write("OpenPBR.materialdef", serializeMaterialDefinition(definition));
     }

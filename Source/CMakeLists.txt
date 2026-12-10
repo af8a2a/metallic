@@ -89,6 +89,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Subsystem/GPUScene.cpp
     Runtime/Render/Subsystem/GPUSceneSubsystem.cpp
     Runtime/Render/Subsystem/GroomSubsystem.cpp
+    Runtime/Render/Subsystem/ShellFurSubsystem.cpp
     Runtime/Render/Subsystem/RenderSubsystem.cpp
     Runtime/Render/Subsystem/RenderWorld.cpp
     Runtime/Render/Subsystem/TerrainVirtualTextureSubsystem.cpp
@@ -166,6 +167,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderPass/BuiltinPass/RTXCRMaterialSamplePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/GroomSimulationPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/StrandPass.cpp
+    Runtime/Render/RenderPass/BuiltinPass/ShellFurPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SceneRTXDIPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SceneRayQueryVisualizationPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SceneAccelerationStructurePass.cpp
@@ -498,6 +500,7 @@ set(METALLIC_EDITOR_SOURCES
     Editor/EditorRasterComparison.cpp
     Editor/EditorMaterialInspector.cpp
     Editor/EditorMaterialInspectorSmoke.cpp
+    Editor/EditorShellFurInspector.cpp
     Editor/EditorMaterialGraph.cpp
     Editor/EditorMaterialGraphSmoke.cpp
     Editor/EditorSliderDebug.cpp

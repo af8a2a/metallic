@@ -37,6 +37,11 @@ MT_VK_FEATURE(shaderStorageImageExtendedFormats, true, false,
     features.features.shaderStorageImageExtendedFormats = selection.shaderStorageImageExtendedFormats;,
     caps.shaderStorageImageExtendedFormats = shaderStorageImageExtendedFormats;)
 
+MT_VK_FEATURE(independentBlend, true, false,
+    probe.features.features.independentBlend == VK_TRUE, 0,
+    features.features.independentBlend = selection.independentBlend;,
+    caps.independentBlend = independentBlend;)
+
 MT_VK_SIMPLE(memoryDecompression, VK_EXT_MEMORY_DECOMPRESSION_EXTENSION_NAME,
     VkPhysicalDeviceMemoryDecompressionFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_DECOMPRESSION_FEATURES_EXT,
     memoryDecompression, true, false,

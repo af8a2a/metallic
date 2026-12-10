@@ -12,6 +12,7 @@ import RTXCRMaterialParameters;
 import LumenProbeMath;
 import LumenRadianceCache;
 import LumenRadianceCacheInterpolation;
+import WorkingColor;
 using Metallic;
 using Metallic.Material;
 using Metallic.Lighting;
@@ -163,12 +164,12 @@ float3 computeHairOnOpaqueShadowFloor(StrandParameters p, float3 domLightDir, fl
     if (p.hasEnvIBL != 0u && p.envParams.x > 0.0) {
         float3 envIrr = evaluateStrandEnvIrradianceSHDirect(
             p, safeNormalize(-domLightDir + float3(0.0, 0.5, 0.0), float3(0.0, 1.0, 0.0)), envRotSC);
-        float envLum = dot(envIrr, float3(0.2126, 0.7152, 0.0722));
+        float envLum = Metallic.WorkingColor::luminance(envIrr);
         if (envLum > 1e-5) {
             ambientTint = clamp(envIrr / envLum, float3(0.65), float3(1.35));
         }
     } else if (any(p.ambientTop.rgb > float3(0.0))) {
-        float ambLum = dot(p.ambientTop.rgb, float3(0.2126, 0.7152, 0.0722));
+        float ambLum = Metallic.WorkingColor::luminance(p.ambientTop.rgb);
         if (ambLum > 1e-5) {
             ambientTint = clamp(p.ambientTop.rgb / ambLum, float3(0.65), float3(1.35));
         }

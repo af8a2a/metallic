@@ -482,13 +482,17 @@ private:
 class FinalBlitPipelinesTest : public RHITest {
     struct ExpectedPresentation {
         ExpectedPresentation(const char* source, bool fixedDisplay = false, bool solarFlare = false,
-            bool fixedExposure = false)
-            : source(source), fixedDisplay(fixedDisplay), solarFlare(solarFlare), fixedExposure(fixedExposure) {}
+            bool fixedExposure = false, bool allowAuxiliaryOutputs = false, bool postDisplayNR = false)
+            : source(source), fixedDisplay(fixedDisplay), solarFlare(solarFlare),
+              fixedExposure(fixedExposure), allowAuxiliaryOutputs(allowAuxiliaryOutputs),
+              postDisplayNR(postDisplayNR) {}
 
         std::string_view source;
         bool fixedDisplay;
         bool solarFlare;
         bool fixedExposure;
+        bool allowAuxiliaryOutputs;
+        bool postDisplayNR;
     };
 
 public:
@@ -526,6 +530,18 @@ public:
             {"lookdev_abeautiful_game.metallic_graph.json", "Slider.color"},
             {"material_visualization_abeautiful_game.metallic_graph.json", "MaterialViz.color"},
             {"native_strands.metallic_graph.json", "Fiber.color"},
+            {"groom_hair_library.metallic_graph.json", "Fiber.color"},
+            {"groom_pathtracing_lss.metallic_graph.json", "PathTrace.color"},
+            {"groom_pathtracing_lss_dlss_rr.metallic_graph.json", "DLSSRR.color"},
+            {"groom_realtime_strands.metallic_graph.json", "Resolve.color"},
+            {"groom_realtime_strands_dlss.metallic_graph.json", "FringeComposite.color"},
+            {"groom_realtime_strands_lumen.metallic_graph.json", {"Resolve.color", false, false, false, true}},
+            {"groom_realtime_strands_lumen_dlss.metallic_graph.json", {"FringeComposite.color", false, false, false, true}},
+            {"groom_realtime_strands_lumen_dlss_nr.metallic_graph.json", {"FringeComposite.color", false, false, false, true, true}},
+            {"shell_fur_blend_lookdev.metallic_graph.json", "FurBlend.color"},
+            {"shell_fur_compare_lookdev.metallic_graph.json", "Slider.color"},
+            {"shell_fur_deferred_lookdev.metallic_graph.json", "DLSSSR.color"},
+            {"shell_fur_vsm_lumen_lookdev.metallic_graph.json", "Slider.color"},
             {"pathtracing_abeautiful_game_openpbr.metallic_graph.json", "PathTrace.color"},
             {"pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json", "DLSSRR.color"},
             {"pathtracing_abeautiful_game_openpbr_dlss_nr.metallic_graph.json", "DLSSRR.color"},
@@ -592,18 +608,26 @@ public:
             return RHITestResult::fail("Not all expected pipeline assets were checked");
         }
         for (const render::RenderSampleDesc& desc : render::listBuiltInRenderSamples()) {
+            const auto expected = expectedSources.find(std::filesystem::path(desc.graphPath).filename().string());
+            const std::string_view expectedPreview =
+                (expected != expectedSources.end() && expected->second.postDisplayNR) ? "DLSSNR.color" : "FinalBlit.color";
             render::RenderSampleLoadResult sample;
             if (!render::loadBuiltInRenderSample(desc.id, sample, log)) {
-                if (desc.id == "sponza-technology-showcase-advanced" &&
-                    desc.previewOutput == "FinalBlit.color" &&
+                const bool missingSuperSponza =
+                    desc.id == "sponza-technology-showcase-advanced" &&
                     log.find("Missing manually downloaded Intel SuperSponza") != std::string::npos &&
-                    log.find("https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html") != std::string::npos) {
+                    log.find("https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html") != std::string::npos;
+                const bool unbakedGeneratedScene =
+                    log.starts_with("Bake ") &&
+                    log.find(" to generate ") != std::string::npos &&
+                    log.find("Asset/MeshletCache/") != std::string::npos;
+                if ((missingSuperSponza || unbakedGeneratedScene) &&
+                    expected != expectedSources.end() && desc.previewOutput == expectedPreview) {
                     continue;
                 }
                 return RHITestResult::fail(desc.id + ": " + log);
             }
-            const auto expected = expectedSources.find(std::filesystem::path(desc.graphPath).filename().string());
-            if (desc.previewOutput != "FinalBlit.color" || sample.desc.previewOutput != "FinalBlit.color" ||
+            if (desc.previewOutput != expectedPreview || sample.desc.previewOutput != expectedPreview ||
                 expected == expectedSources.end() || !hasFinalOutput(sample.graph, expected->second)) {
                 return RHITestResult::fail(desc.id + " bypasses FinalBlit presentation");
             }
@@ -657,7 +681,8 @@ private:
             }
             sourceOutput = "SunLensFlare.color";
         }
-        if (const auto* nr = graph.findNode("DLSSNR"); nr != nullptr) {
+        const auto* nr = graph.findNode("DLSSNR");
+        if (!expected.postDisplayNR && nr != nullptr) {
             if (nr->type != "DLSSNRPass") { return false; }
             size_t colorConnections = 0;
             for (const auto& edge : graph.edges()) {
@@ -670,7 +695,13 @@ private:
             sourceOutput = "DLSSNR.color";
         }
         const render::RenderGraphNode* final = graph.findNode("FinalBlit");
-        if (final == nullptr || final->type != "FinalBlitPass" || (!expected.fixedDisplay && !graph.outputs().empty()) ||
+        const std::string_view expectedPrimaryOutput = expected.postDisplayNR ? "DLSSNR.color" : "FinalBlit.color";
+        const bool outputsValid = expected.fixedDisplay ||
+            (expected.allowAuxiliaryOutputs
+                ? (!graph.outputs().empty() &&
+                    render::makeRenderGraphFieldName(graph.outputs().front().passName, graph.outputs().front().fieldName) == expectedPrimaryOutput)
+                : graph.outputs().empty());
+        if (final == nullptr || final->type != "FinalBlitPass" || !outputsValid ||
             graph.firstOutputName() != "FinalBlit.color") {
             return false;
         }
@@ -691,8 +722,26 @@ private:
                 ++connections;
             }
         }
-        return sourceOutput.empty() ? connections == 0 && final->properties.value("calibrationPattern", false)
+        const bool finalConnected = sourceOutput.empty()
+            ? (connections == 0 && final->properties.value("calibrationPattern", false))
             : connections == 1;
+        if (!finalConnected) { return false; }
+        if (expected.postDisplayNR) {
+            if (nr == nullptr || nr->type != "DLSSNRPass" || !nr->properties.value("displayReferredInput", false)) {
+                return false;
+            }
+            size_t nrConnections = 0;
+            for (const auto& edge : graph.edges()) {
+                if (edge.dstPass == nr->name && edge.dstField == "inputColor") {
+                    if (render::makeRenderGraphFieldName(edge.srcPass, edge.srcField) != "FinalBlit.color") {
+                        return false;
+                    }
+                    ++nrConnections;
+                }
+            }
+            return nrConnections == 1;
+        }
+        return true;
     }
 };
 

@@ -312,7 +312,7 @@ GraphicsPipelineDesc PipelineRecipe::graphicsDesc(ShaderModule* vertex, ShaderMo
         .taskRequiredSubgroupSize = taskRequiredSubgroupSize, .taskRequireFullSubgroups = taskRequireFullSubgroups,
         .colorFormats = colorFormats, .colorAttachmentCount = colorAttachmentCount,
         .depthStencilFormat = depthStencilFormat, .topology = topology, .rasterization = rasterization,
-        .depthStencil = depthStencil, .usesBindlessHeap = usesBindlessHeap,
+        .depthStencil = depthStencil, .colorBlend = colorBlend, .usesBindlessHeap = usesBindlessHeap,
         .pipelineCache = cache, .indirectBindable = indirectBindable, .disableOptimization = disableOptimization};
 }
 
@@ -360,6 +360,33 @@ Result<> writePipelineRecipe(const PipelineRecipe& recipe, const std::filesystem
                 {"depth_test_enable", recipe.depthStencil.depthTestEnable}, {"depth_write_enable", recipe.depthStencil.depthWriteEnable},
                 {"depth_compare_op", static_cast<uint32_t>(recipe.depthStencil.depthCompareOp)}}}};
         for (const auto format : recipe.colorFormats) { json["state"]["color_formats"].push_back(static_cast<uint32_t>(format)); }
+        bool hasCustomBlend = false;
+        for (uint32_t i = 0; i < recipe.colorAttachmentCount && i < recipe.colorBlend.attachments.size(); ++i) {
+            if (recipe.colorBlend.attachments[i] != ColorBlendAttachmentState{}) {
+                hasCustomBlend = true;
+                break;
+            }
+        }
+        if (hasCustomBlend) {
+            Json blendAttachments = Json::array();
+            for (uint32_t i = 0; i < recipe.colorAttachmentCount && i < recipe.colorBlend.attachments.size(); ++i) {
+                const auto& att = recipe.colorBlend.attachments[i];
+                blendAttachments.push_back(Json{
+                    {"blend_enable", att.blendEnable},
+                    {"src_color_blend_factor", static_cast<uint32_t>(att.srcColorBlendFactor)},
+                    {"dst_color_blend_factor", static_cast<uint32_t>(att.dstColorBlendFactor)},
+                    {"color_blend_op", static_cast<uint32_t>(att.colorBlendOp)},
+                    {"src_alpha_blend_factor", static_cast<uint32_t>(att.srcAlphaBlendFactor)},
+                    {"dst_alpha_blend_factor", static_cast<uint32_t>(att.dstAlphaBlendFactor)},
+                    {"alpha_blend_op", static_cast<uint32_t>(att.alphaBlendOp)},
+                    {"color_write_mask", static_cast<uint32_t>(att.colorWriteMask)},
+                });
+            }
+            json["state"]["color_blend"] = Json{
+                {"attachments", std::move(blendAttachments)},
+                {"blend_constants", recipe.colorBlend.blendConstants},
+            };
+        }
         if (recipe.type == PipelineRecipeType::RayTracing) {
             json["shaders"]["ray_generation"] = writeShader(recipe.rayGenerationShader, directory, version);
             json["shaders"]["miss"] = writeShader(recipe.missShader, directory, version);
@@ -457,6 +484,34 @@ Result<PipelineRecipe> readPipelineRecipe(const std::filesystem::path& path, std
         recipe.depthStencil.depthTestEnable = state.at("depth_test_enable").get<bool>();
         recipe.depthStencil.depthWriteEnable = state.at("depth_write_enable").get<bool>();
         recipe.depthStencil.depthCompareOp = readEnum(state.at("depth_compare_op"), CompareOp::Always);
+        if (state.contains("color_blend")) {
+            const auto& blendJson = state.at("color_blend");
+            const auto& attachments = blendJson.at("attachments");
+            if (attachments.size() > recipe.colorBlend.attachments.size()) {
+                throw std::runtime_error("invalid color blend attachment array size");
+            }
+            for (size_t i = 0; i < attachments.size(); ++i) {
+                const auto& item = attachments[i];
+                auto& att = recipe.colorBlend.attachments[i];
+                att.blendEnable = item.at("blend_enable").get<bool>();
+                att.srcColorBlendFactor = readEnum(item.at("src_color_blend_factor"), BlendFactor::SrcAlphaSaturate);
+                att.dstColorBlendFactor = readEnum(item.at("dst_color_blend_factor"), BlendFactor::SrcAlphaSaturate);
+                att.colorBlendOp = readEnum(item.at("color_blend_op"), BlendOp::Max);
+                att.srcAlphaBlendFactor = readEnum(item.at("src_alpha_blend_factor"), BlendFactor::SrcAlphaSaturate);
+                att.dstAlphaBlendFactor = readEnum(item.at("dst_alpha_blend_factor"), BlendFactor::SrcAlphaSaturate);
+                att.alphaBlendOp = readEnum(item.at("alpha_blend_op"), BlendOp::Max);
+                const uint32_t mask = readUint32(item.at("color_write_mask"));
+                if (mask > static_cast<uint32_t>(ColorWriteMaskBits::All)) {
+                    throw std::runtime_error("invalid color write mask");
+                }
+                att.colorWriteMask = static_cast<ColorWriteMaskBits>(mask);
+            }
+            if (blendJson.contains("blend_constants")) {
+                const auto& constants = blendJson.at("blend_constants");
+                if (constants.size() != 4) { throw std::runtime_error("invalid blend constants size"); }
+                for (size_t i = 0; i < 4; ++i) { recipe.colorBlend.blendConstants[i] = constants[i].get<float>(); }
+            }
+        }
         validateRecipe(recipe);
         return recipe;
     } catch (const std::exception& error) {

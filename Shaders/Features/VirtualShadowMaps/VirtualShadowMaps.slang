@@ -38,7 +38,7 @@ using Metallic.Shadow;
 using Metallic.Lighting;
 
 // Compatibility union module for RHI tests and probes. Production passes compile
-// lean stage modules (VsmMark, VsmPageAlloc, VsmBuild, VsmRaster, VsmDepthFragment, VsmProject).
+// lean stage modules (VSMMark, VSMPageAlloc, VSMBuild, VSMRaster, VSMDepthFragment, VSMProject).
 #include "VirtualShadowMaps/ParametersAndDiagnostics.slang"
 #include "VirtualShadowMaps/BatchExecution.slang"
 #include "VirtualShadowMaps/ProjectionGeometry.slang"

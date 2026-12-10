@@ -110,10 +110,10 @@ public:
         if (mayUseGroom) {
             if (auto r = ShaderRegistry::instance().getComputeKernel(
                     *device_,
-                    {.moduleName = "Features/Strands/GroomCurveBlas",
+                    {.moduleName = "Features/Strands/GroomCurveBLAS",
                      .entryPointName = "groomBuildCurveBlasInputMain",
                      .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-                    {.parameters = parameterAbi<GroomCurveBlasParams>(kGroomCurveBlasABI),
+                    {.parameters = parameterAbi<GroomCurveBLASParams>(kGroomCurveBlasABI),
                      .debugName = "GroomBuildCurveBlasInput"},
                     groomCurveInputKernel_,
                     log);
@@ -183,10 +183,10 @@ public:
             std::string compileLog;
             if (auto r = ShaderRegistry::instance().getComputeKernel(
                     *device_,
-                    {.moduleName = "Features/Strands/GroomCurveBlas",
+                    {.moduleName = "Features/Strands/GroomCurveBLAS",
                      .entryPointName = "groomBuildCurveBlasInputMain",
                      .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-                    {.parameters = parameterAbi<GroomCurveBlasParams>(kGroomCurveBlasABI),
+                    {.parameters = parameterAbi<GroomCurveBLASParams>(kGroomCurveBlasABI),
                      .debugName = "GroomBuildCurveBlasInput"},
                     groomCurveInputKernel_,
                     compileLog);
@@ -241,7 +241,7 @@ public:
             }
 
             ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
-            GroomCurveBlasParams p{};
+            GroomCurveBLASParams p{};
             p.segmentsHot = writer.bufferSpan<StrandSegmentHot>(segBuffer);
             p.outLssVertices = writer.bufferSpan<float[4]>(groomInputBuffer_.get());
             p.outAabbs = writer.bufferSpan<float>(groomInputBuffer_.get());

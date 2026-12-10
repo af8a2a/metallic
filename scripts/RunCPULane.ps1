@@ -78,7 +78,33 @@ Invoke-LoggedNative -FilePath cmake -Arguments @(
 Invoke-LoggedNative -FilePath ./External/slang/bin/slangc.exe -Arguments @('-version') -LogName 'slang-version.log'
 Invoke-LoggedNative -FilePath cmake -Arguments @('--build', '--preset', 'metallic-ci', '--parallel', '2') -LogName 'build.log'
 # JUnit describes outer CTest jobs, not native GoogleTest skip counts.
-# Keep the existing native skip policy unchanged; do not infer zero native skips from JUnit.
+# Keep the existing native skip policy unchanged; summarize outer jobs and native
+# Scene/Task/Debug XMLs explicitly against tests/KnownSkips.json so unexpected skips fail CI.
 Invoke-LoggedNative -FilePath ctest -Arguments @(
     '--preset', 'metallic-ci', '--output-on-failure', '--no-tests=error', '--output-junit', $junitPath
 ) -LogName 'ctest.log'
+Invoke-LoggedNative -FilePath $pythonExecutable -Arguments @(
+    '-B', 'Tools/SummarizeTestResults.py', $junitPath, '--require-all',
+    '--json', (Join-Path $logDirectory 'ctest-summary.json')
+) -LogName 'ctest-summary.log'
+$sceneXml = Join-Path $logDirectory 'scene-gtest.xml'
+$taskXml = Join-Path $logDirectory 'task-gtest.xml'
+$debugXml = Join-Path $logDirectory 'debug-gtest.xml'
+Invoke-LoggedNative -FilePath ./build-ci/tests/MetallicSceneTests.exe -Arguments @(
+    '--gtest_color=no', "--gtest_output=xml:$sceneXml"
+) -LogName 'scene-gtest.log'
+Invoke-LoggedNative -FilePath ./build-ci/tests/MetallicTaskTests.exe -Arguments @(
+    '--gtest_color=no', "--gtest_output=xml:$taskXml"
+) -LogName 'task-gtest.log'
+Invoke-LoggedNative -FilePath ./build-ci/tests/MetallicDebugTests.exe -Arguments @(
+    '--gtest_color=no', "--gtest_output=xml:$debugXml"
+) -LogName 'debug-gtest.log'
+Invoke-LoggedNative -FilePath $pythonExecutable -Arguments @(
+    '-B', 'Tools/SummarizeTestResults.py', $sceneXml,
+    '--known-skips', 'tests/KnownSkips.json', '--skip-profile', 'cpu-ci-scene-sdk-off',
+    '--json', (Join-Path $logDirectory 'scene-summary.json')
+) -LogName 'scene-summary.log'
+Invoke-LoggedNative -FilePath $pythonExecutable -Arguments @(
+    '-B', 'Tools/SummarizeTestResults.py', $taskXml, $debugXml, '--require-all',
+    '--json', (Join-Path $logDirectory 'task-debug-summary.json')
+) -LogName 'task-debug-summary.log'

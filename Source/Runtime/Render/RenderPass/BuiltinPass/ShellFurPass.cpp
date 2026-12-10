@@ -1,0 +1,1710 @@
+#include "Runtime/Render/Core/ColorSpace.h"
+#include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ShellFurParameters.h"
+#include "Runtime/Render/Environment/CelestialLighting.h"
+#include "Runtime/Render/GPUDrivenRaster.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/SceneLightResources.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Render/Subsystem/ShellFurSubsystem.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <numbers>
+#include <string>
+#include <vector>
+
+namespace metallic::render::builtin_pass {
+namespace {
+
+float shellFurFloat(const RenderGraphProperties& props, const char* key, float def, float lo, float hi)
+{
+    const float v = props.value(key, def);
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+}
+
+float3 shellFurVec3(const RenderGraphProperties& props, const char* key, float3 def)
+{
+    if (!props.contains(key) || !props[key].is_array() || props[key].size() != 3) {
+        return def;
+    }
+    const auto& arr = props[key];
+    if (!arr[0].is_number() || !arr[1].is_number() || !arr[2].is_number()) {
+        return def;
+    }
+    return float3(arr[0].get<float>(), arr[1].get<float>(), arr[2].get<float>());
+}
+
+float3 unit3(float3 v, float3 fallback)
+{
+    const float l2 = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (l2 <= 1e-12f || !std::isfinite(l2)) {
+        return fallback;
+    }
+    const float inv = 1.0f / std::sqrt(l2);
+    return float3(v.x * inv, v.y * inv, v.z * inv);
+}
+
+bool readHostBuffer(Buffer* buffer, void* dst, size_t bytes)
+{
+    if (buffer == nullptr || dst == nullptr || bytes == 0u || buffer->desc().size < bytes) {
+        return false;
+    }
+    buffer->invalidate({.offset = 0u, .size = bytes});
+    void* mapped = buffer->map();
+    if (mapped == nullptr) {
+        return false;
+    }
+    std::memcpy(dst, mapped, bytes);
+    buffer->unmap();
+    return true;
+}
+
+struct CameraBasisInput {
+    float3 eye{0.0f, 0.2f, 2.5f};
+    float3 center{0.0f, 0.0f, 0.0f};
+    float3 upHint{0.0f, 1.0f, 0.0f};
+    float aspect = 1.0f;
+    float fovY = 0.78539816f;
+    float nearZ = 0.01f;
+    float farZ = 1000.0f;
+    float orthoHeight = 2.0f;
+    bool ortho = false;
+};
+
+void fillCameraMatrices(const CameraBasisInput& in, float r0[4], float r1[4], float r2[4], float r3[4],
+                        float eyeNear[4], float rightTan[4], float upAspect[4], float forwardFar[4])
+{
+    const float3 forward = unit3(in.center - in.eye, float3(0.0f, 0.0f, -1.0f));
+    const float3 upRef = unit3(in.upHint, float3(0.0f, 1.0f, 0.0f));
+    const float3 right = unit3(cross(forward, upRef), float3(1.0f, 0.0f, 0.0f));
+    const float3 up = unit3(cross(right, forward), float3(0.0f, 1.0f, 0.0f));
+
+    const float zNear = std::max(in.nearZ, 0.0001f);
+    const float zFar = std::max(in.farZ, zNear + 0.0001f);
+    const float aspect = std::max(in.aspect, 0.001f);
+    const float fov = std::clamp(in.fovY, 0.017453292f, 3.12413936f);
+    const float tanHalf = std::tan(fov * 0.5f);
+
+    if (eyeNear != nullptr) {
+        eyeNear[0] = in.eye.x; eyeNear[1] = in.eye.y; eyeNear[2] = in.eye.z; eyeNear[3] = zNear;
+        rightTan[0] = right.x; rightTan[1] = right.y; rightTan[2] = right.z;
+        rightTan[3] = in.ortho ? (-std::max(in.orthoHeight * 0.5f, 0.0001f)) : tanHalf;
+        upAspect[0] = up.x; upAspect[1] = up.y; upAspect[2] = up.z; upAspect[3] = aspect;
+        forwardFar[0] = forward.x; forwardFar[1] = forward.y; forwardFar[2] = forward.z; forwardFar[3] = zFar;
+    }
+
+    const float eyeR = dot(in.eye, right);
+    const float eyeU = dot(in.eye, up);
+    const float eyeF = dot(in.eye, forward);
+
+    if (in.ortho) {
+        const float halfH = std::max(in.orthoHeight * 0.5f, 0.0001f);
+        const float sx = 1.0f / (halfH * aspect);
+        const float sy = -1.0f / halfH; // Vulkan clip-Y flip matching VisibilityBufferPass
+        const float invRange = 1.0f / (zFar - zNear);
+        r0[0] = right.x * sx; r0[1] = right.y * sx; r0[2] = right.z * sx; r0[3] = -eyeR * sx;
+        r1[0] = up.x * sy;    r1[1] = up.y * sy;    r1[2] = up.z * sy;    r1[3] = -eyeU * sy;
+        r2[0] = -forward.x * invRange; r2[1] = -forward.y * invRange; r2[2] = -forward.z * invRange;
+        r2[3] = (zFar + eyeF) * invRange;
+        r3[0] = 0.0f; r3[1] = 0.0f; r3[2] = 0.0f; r3[3] = 1.0f;
+    } else {
+        const float yScale = 1.0f / tanHalf;
+        const float sx = yScale / aspect;
+        const float sy = -yScale; // Vulkan clip-Y flip matching VisibilityBufferPass
+        const float invRange = 1.0f / (zFar - zNear);
+        r0[0] = right.x * sx; r0[1] = right.y * sx; r0[2] = right.z * sx; r0[3] = -eyeR * sx;
+        r1[0] = up.x * sy;    r1[1] = up.y * sy;    r1[2] = up.z * sy;    r1[3] = -eyeU * sy;
+        // Reversed-Z perspective: clip.z = zNear * (zFar - viewZ) / (zFar - zNear), clip.w = viewZ.
+        r2[0] = -forward.x * zNear * invRange;
+        r2[1] = -forward.y * zNear * invRange;
+        r2[2] = -forward.z * zNear * invRange;
+        r2[3] = zNear * (zFar + eyeF) * invRange;
+        r3[0] = forward.x; r3[1] = forward.y; r3[2] = forward.z; r3[3] = -eyeF;
+    }
+}
+
+CameraBasisInput cameraFromViewCamera(const ViewCameraConstants& vc, uint32_t width, uint32_t height)
+{
+    CameraBasisInput out{};
+    out.eye = float3(vc.eye[0], vc.eye[1], vc.eye[2]);
+    out.center = float3(vc.center[0], vc.center[1], vc.center[2]);
+    out.upHint = float3(vc.upProjection[0], vc.upProjection[1], vc.upProjection[2]);
+    out.ortho = vc.upProjection[3] > 0.5f;
+    out.aspect = vc.viewport[0] > 0.001f ? vc.viewport[0] : (height > 0u ? float(width) / float(height) : 1.0f);
+    out.fovY = vc.viewport[3] > 0.01f ? vc.viewport[3] : 0.78539816f;
+    out.nearZ = vc.clipOrtho[0] > 0.0f ? vc.clipOrtho[0] : 0.01f;
+    out.farZ = vc.clipOrtho[1] > out.nearZ ? vc.clipOrtho[1] : 1000.0f;
+    out.orthoHeight = vc.clipOrtho[2] > 0.0f ? vc.clipOrtho[2] : 2.0f;
+    return out;
+}
+
+CameraBasisInput cameraFromRasterInfo(const VisibilityBufferFrameInfo& info, uint32_t width, uint32_t height)
+{
+    CameraBasisInput out{};
+    out.eye = float3(info.eye[0], info.eye[1], info.eye[2]);
+    out.center = float3(info.center[0], info.center[1], info.center[2]);
+    out.upHint = float3(info.upProjection[0], info.upProjection[1], info.upProjection[2]);
+    out.ortho = info.upProjection[3] > 0.5f;
+    out.aspect = info.viewport[0] > 0.001f ? info.viewport[0] : (height > 0u ? float(width) / float(height) : 1.0f);
+    out.fovY = info.viewport[3] > 0.01f ? info.viewport[3] : 0.78539816f;
+    out.nearZ = info.clipOrtho[0] > 0.0f ? info.clipOrtho[0] : 0.01f;
+    out.farZ = info.clipOrtho[1] > out.nearZ ? info.clipOrtho[1] : 1000.0f;
+    out.orthoHeight = info.clipOrtho[2] > 0.0f ? info.clipOrtho[2] : 2.0f;
+    return out;
+}
+
+void buildShellFurCamera(
+    const RenderGraphExecutionContext& context,
+    ShellFurCamera& outCam,
+    std::array<float, 2>& outJitter,
+    std::array<float, 2>& outPrevJitter,
+    uint64_t& outFrameIndex)
+{
+    CameraBasisInput curr{};
+    CameraBasisInput prev{};
+    outJitter = {0.0f, 0.0f};
+    outPrevJitter = {0.0f, 0.0f};
+    outFrameIndex = context.frameIndex();
+
+    bool hasRasterInfo = false;
+    if (auto rasterInfo = context.inputBuffer("rasterInfo");
+        rasterInfo.valid() && rasterInfo.desc().size >= sizeof(VisibilityBufferFrameInfo) &&
+        rasterInfo.desc().memoryLocation == MemoryLocation::HostUpload) {
+        VisibilityBufferFrameInfo info{};
+        if (readHostBuffer(rasterInfo.buffer(), &info, sizeof(info))) {
+            curr = cameraFromRasterInfo(info, context.width(), context.height());
+            outJitter = {info.jitter[0], info.jitter[1]};
+            outFrameIndex = info.frameIndex;
+            hasRasterInfo = true;
+        }
+    }
+
+    if (const auto* vc = context.viewConstants(); vc != nullptr) {
+        if (!hasRasterInfo) {
+            curr = cameraFromViewCamera(vc->current, context.width(), context.height());
+            outJitter = {vc->jitter[0], vc->jitter[1]};
+        }
+        prev = cameraFromViewCamera(vc->previous, context.width(), context.height());
+        outPrevJitter = {vc->jitter[2], vc->jitter[3]};
+    } else {
+        prev = curr;
+    }
+
+    fillCameraMatrices(
+        curr,
+        outCam.viewProjRow0, outCam.viewProjRow1, outCam.viewProjRow2, outCam.viewProjRow3,
+        outCam.eyeNear, outCam.rightTan, outCam.upAspect, outCam.forwardFar);
+    fillCameraMatrices(
+        prev,
+        outCam.prevViewProjRow0, outCam.prevViewProjRow1, outCam.prevViewProjRow2, outCam.prevViewProjRow3,
+        nullptr, nullptr, nullptr, nullptr);
+}
+
+ShellFurOverrideConfig parseOverrideConfig(const RenderGraphProperties& props, scene::ShellFurRenderMode defaultMode)
+{
+    ShellFurOverrideConfig cfg{};
+    cfg.autoAttachPrimaryMesh = props.value("autoAttachPrimaryMesh", true);
+    cfg.overrideParameters = props.value("overrideParameters", true);
+    cfg.targetRenderNode = props.value("targetRenderNode", -1);
+
+    auto& d = cfg.defaults;
+    d.id = 1u;
+    d.renderMode = defaultMode;
+    const std::string shadingStr = props.value("shadingModel", std::string("rtxcrFarField"));
+    d.shadingModel = (shadingStr == "kajiyaKayFuzz")
+        ? scene::ShellFurShadingModel::KajiyaKayFuzz
+        : scene::ShellFurShadingModel::RTXCRFarField;
+    d.shellCount = static_cast<uint32_t>(std::clamp(props.value("shellCount", 24), 1, int(kShellFurMaxShellCount)));
+    d.furLength = shellFurFloat(props, "furLength", 0.045f, 0.001f, 0.5f);
+    d.shellDistributionPower = shellFurFloat(props, "shellDistributionPower", 1.15f, 0.35f, 3.0f);
+    d.strandDensity = shellFurFloat(props, "strandDensity", 140.0f, 8.0f, 800.0f);
+    d.strandRadius = shellFurFloat(props, "strandRadius", 0.50f, 0.08f, 0.95f);
+    d.taperPower = shellFurFloat(props, "taperPower", 0.85f, 0.15f, 3.0f);
+    d.clumpScale = shellFurFloat(props, "clumpScale", 18.0f, 1.0f, 128.0f);
+    d.clumpStrength = shellFurFloat(props, "clumpStrength", 0.38f, 0.0f, 1.0f);
+    d.curlAmplitude = shellFurFloat(props, "curlAmplitude", 0.008f, 0.0f, 0.08f);
+    d.curlFrequency = shellFurFloat(props, "curlFrequency", 10.0f, 0.0f, 40.0f);
+    d.combStrength = shellFurFloat(props, "combStrength", 0.45f, 0.0f, 2.0f);
+    d.combDirection = shellFurVec3(props, "combDirection", float3(0.0f, -1.0f, 0.0f));
+    d.gravity = shellFurVec3(props, "gravity", float3(0.0f, -0.018f, 0.0f));
+    d.windStrength = shellFurFloat(props, "windStrength", 0.004f, 0.0f, 0.05f);
+    d.windFrequency = shellFurFloat(props, "windFrequency", 1.6f, 0.0f, 10.0f);
+    d.rootColor = shellFurVec3(props, "rootColor", float3(0.14f, 0.09f, 0.06f));
+    d.tipColor = shellFurVec3(props, "tipColor", float3(0.58f, 0.44f, 0.30f));
+    d.colorCurve = shellFurFloat(props, "colorCurve", 1.15f, 0.2f, 4.0f);
+    d.colorVariation = shellFurFloat(props, "colorVariation", 0.18f, 0.0f, 0.8f);
+    d.roughness = shellFurFloat(props, "roughness", 0.32f, 0.06f, 0.95f);
+    d.azimuthalRoughness = shellFurFloat(props, "azimuthalRoughness", 0.38f, 0.08f, 0.95f);
+    d.aoRoot = shellFurFloat(props, "aoRoot", 0.22f, 0.0f, 1.0f);
+    d.aoPower = shellFurFloat(props, "aoPower", 1.35f, 0.2f, 4.0f);
+    d.selfShadowDensity = shellFurFloat(props, "selfShadowDensity", 2.2f, 0.0f, 8.0f);
+    d.backscatterStrength = shellFurFloat(props, "backscatterStrength", 0.55f, 0.0f, 3.0f);
+    d.microParallaxSteps = shellFurFloat(props, "microParallaxSteps", 2.0f, 0.0f, 4.0f);
+    d.colorMapStrength = shellFurFloat(props, "colorMapStrength", 1.0f, 0.0f, 1.0f);
+    d.windDirection = shellFurVec3(props, "windDirection", float3(1.0f, 0.08f, 0.35f));
+    d.windTurbulence = shellFurFloat(props, "windTurbulence", 0.45f, 0.0f, 4.0f);
+    d.stiffness = shellFurFloat(props, "stiffness", 28.0f, 1.0f, 500.0f);
+    d.damping = shellFurFloat(props, "damping", 6.5f, 0.0f, 100.0f);
+    d.inertiaScale = shellFurFloat(props, "inertiaScale", 1.0f, 0.0f, 10.0f);
+    d.maxDisplacement = shellFurFloat(props, "maxDisplacement", 0.85f, 0.0f, 3.0f);
+    d.enableFins = props.value("enableFins", true);
+    d.finGrazingThreshold = shellFurFloat(props, "finGrazingThreshold", 0.42f, 0.05f, 0.95f);
+    d.finOpacity = shellFurFloat(props, "finOpacity", 0.85f, 0.0f, 2.0f);
+    d.lodFullScreenPixels = shellFurFloat(props, "lodFullScreenPixels", 16.0f, 2.0f, 128.0f);
+    d.lodCullScreenPixels = shellFurFloat(props, "lodCullScreenPixels", 0.45f, 0.0f, 16.0f);
+    d.enableProxySimplification = props.value("enableProxySimplification", true);
+    d.proxyTargetTriangles = static_cast<uint32_t>(std::clamp(props.value("proxyTargetTriangles", 16000), 64, 500000));
+    d.proxyMaxError = shellFurFloat(props, "proxyMaxError", 0.015f, 0.0001f, 0.5f);
+    if (props.contains("lengthDensityMap") && props["lengthDensityMap"].is_string()) {
+        d.lengthDensityMap = props["lengthDensityMap"].get<std::string>();
+    }
+    if (props.contains("combFlowMap") && props["combFlowMap"].is_string()) {
+        d.combFlowMap = props["combFlowMap"].get<std::string>();
+    }
+    if (props.contains("colorTintMap") && props["colorTintMap"].is_string()) {
+        d.colorTintMap = props["colorTintMap"].get<std::string>();
+    }
+    d.visible = true;
+    return cfg;
+}
+
+Result<std::shared_ptr<Buffer>> uploadTransientHostBuffer(
+    Device& device,
+    CommandBuffer& commands,
+    const void* data,
+    uint64_t bytes);
+
+Result<> bindShellFurTextures(
+    Device& device,
+    CommandBuffer& commands,
+    ParameterWriter& writer,
+    const ShellFurSnapshot* snap,
+    ShellFurPassParams& params)
+{
+    params.furTextureSampler = writer.samplerHandle({
+        .addressU = SamplerAddressMode::Repeat,
+        .addressV = SamplerAddressMode::Repeat,
+    });
+    params.furTextureCount = 0u;
+    if (snap == nullptr || snap->textureViews.empty()) {
+        return {};
+    }
+    std::vector<uint32_t> handles;
+    handles.reserve(snap->textureViews.size());
+    for (size_t i = 0; i < snap->textureViews.size(); ++i) {
+        const auto& view = snap->textureViews[i];
+        if (!view) {
+            handles.push_back(0xFFFFFFFFu);
+            continue;
+        }
+        if (i < snap->textures.size() && snap->textures[i]) {
+            if (auto r = commands.retainResource(snap->textures[i]); !r) { return r; }
+        }
+        if (auto r = commands.retainResource(view); !r) { return r; }
+        const auto handle = writer.sampledImageHandle(view.get());
+        handles.push_back(handle.index);
+    }
+    auto handleBuf = uploadTransientHostBuffer(device, commands, handles.data(), handles.size() * sizeof(uint32_t));
+    if (!handleBuf) {
+        return makeError(handleBuf.error());
+    }
+    params.furTextureHandles = writer.bufferSpan<uint32_t>(handleBuf->get());
+    params.furTextureCount = static_cast<uint32_t>(handles.size());
+    return {};
+}
+
+void collectShellFurSceneLights(const RenderWorld* world, std::vector<ShellFurSceneLight>& outLights)
+{
+    outLights.clear();
+    if (world == nullptr) {
+        return;
+    }
+
+    // 1. Celestial directional lights (Sun/Moon), retaining slot index for 3D World VSM lookup.
+    const auto celestials = buildCelestialLightRecords(world->environmentSnapshot());
+    for (size_t slot = 0; slot < celestials.size() && outLights.size() < kShellFurMaxSceneLights; ++slot) {
+        const GPUCelestialLight& c = celestials[slot];
+        if ((c.flags & kGPUCelestialLightEnabled) == 0u) {
+            continue;
+        }
+        const float lum = color::luminance({c.irradiance[0], c.irradiance[1], c.irradiance[2]});
+        if (!std::isfinite(lum) || lum <= 0.0f) {
+            continue;
+        }
+        ShellFurSceneLight l{};
+        l.directionType[0] = c.direction[0];
+        l.directionType[1] = c.direction[1];
+        l.directionType[2] = c.direction[2];
+        l.directionType[3] = 0.0f;
+        l.colorShadow[0] = c.irradiance[0];
+        l.colorShadow[1] = c.irradiance[1];
+        l.colorShadow[2] = c.irradiance[2];
+        l.colorShadow[3] = static_cast<float>(slot + 1u);
+        outLights.push_back(l);
+    }
+
+    // 2. Local punctual lights (point / spot)
+    const scene::LightingSettings lighting = resolveSceneLighting(world->scene(), world);
+    const auto punctuals = buildPunctualLightRecords(world->scene(), lighting);
+    for (size_t i = 1; i < punctuals.size() && outLights.size() < kShellFurMaxSceneLights; ++i) {
+        const GPUPunctualLight& pl = punctuals[i];
+        if (pl.directionType[3] < 0.5f) {
+            continue;
+        }
+        const float3 rgb{
+            pl.colorIntensity[0] * pl.colorIntensity[3],
+            pl.colorIntensity[1] * pl.colorIntensity[3],
+            pl.colorIntensity[2] * pl.colorIntensity[3],
+        };
+        const float lum = color::luminance({rgb.x, rgb.y, rgb.z});
+        if (!std::isfinite(lum) || lum <= 0.0f) {
+            continue;
+        }
+        ShellFurSceneLight l{};
+        std::memcpy(l.positionRange, pl.positionRange, sizeof(l.positionRange));
+        std::memcpy(l.directionType, pl.directionType, sizeof(l.directionType));
+        l.colorShadow[0] = rgb.x;
+        l.colorShadow[1] = rgb.y;
+        l.colorShadow[2] = rgb.z;
+        l.colorShadow[3] = static_cast<float>(i); // local slot = i-1 -> +1
+        l.spotOrHalfWidth[0] = pl.spot[0];
+        l.spotOrHalfWidth[1] = pl.spot[1];
+        outLights.push_back(l);
+    }
+
+    // 3. Rect area lights (approximated as directional-facing point emitters with area flux)
+    if (auto rects = buildRectLightRecords(lighting.rectLights); rects) {
+        for (const GPURectLight& rl : *rects) {
+            if (outLights.size() >= kShellFurMaxSceneLights) {
+                break;
+            }
+            const float3 hw{rl.halfWidth[0], rl.halfWidth[1], rl.halfWidth[2]};
+            const float3 hh{rl.halfHeight[0], rl.halfHeight[1], rl.halfHeight[2]};
+            const float area = (2.0f * std::sqrt(dot(hw, hw))) * (2.0f * std::sqrt(dot(hh, hh)));
+            const float lum = color::luminance({rl.radiance[0], rl.radiance[1], rl.radiance[2]});
+            if (!std::isfinite(lum) || lum <= 0.0f || area <= 0.0f) {
+                continue;
+            }
+            ShellFurSceneLight l{};
+            std::memcpy(l.positionRange, rl.positionRange, sizeof(l.positionRange));
+            l.directionType[0] = rl.direction[0];
+            l.directionType[1] = rl.direction[1];
+            l.directionType[2] = rl.direction[2];
+            l.directionType[3] = 1.0f; // point-like area emitter
+            l.colorShadow[0] = rl.radiance[0] * area * (1.0f / std::numbers::pi_v<float>);
+            l.colorShadow[1] = rl.radiance[1] * area * (1.0f / std::numbers::pi_v<float>);
+            l.colorShadow[2] = rl.radiance[2] * area * (1.0f / std::numbers::pi_v<float>);
+            l.colorShadow[3] = 0.0f;
+            outLights.push_back(l);
+        }
+    }
+}
+
+Result<std::shared_ptr<Buffer>> uploadTransientHostBuffer(
+    Device& device,
+    CommandBuffer& commands,
+    const void* data,
+    uint64_t bytes)
+{
+    const uint64_t allocBytes = std::max<uint64_t>(bytes, 16u);
+    auto created = device.createBuffer(BufferDesc{
+        .size = allocBytes,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::HostUpload,
+    });
+    if (!created || !*created) {
+        return makeError(created ? Error::Failure : created.error());
+    }
+    std::shared_ptr<Buffer> buf(std::move(*created));
+    void* mapped = buf->map();
+    if (mapped == nullptr) {
+        return makeError(Error::Failure);
+    }
+    if (data != nullptr && bytes > 0u) {
+        std::memcpy(mapped, data, static_cast<size_t>(bytes));
+    } else {
+        std::memset(mapped, 0, static_cast<size_t>(allocBytes));
+    }
+    buf->flush({.offset = 0u, .size = allocBytes});
+    buf->unmap();
+    if (auto r = commands.retainResource(buf); !r) {
+        return makeError(r.error());
+    }
+    return buf;
+}
+
+uint32_t parseDebugView(const RenderGraphProperties& props)
+{
+    const std::string mode = props.value("debugView", std::string("shaded"));
+    if (mode == "shellHeight") { return 1u; }
+    if (mode == "hairTangent") { return 2u; }
+    if (mode == "selfShadow") { return 3u; }
+    if (mode == "coverage") { return 4u; }
+    if (mode == "lodHeatmap") { return 5u; }
+    if (mode == "finsOnly") { return 6u; }
+    return 0u;
+}
+
+Result<> prepareGpuStatsBuffer(
+    Device& device,
+    CommandBuffer& cmd,
+    ParameterWriter& writer,
+    const ShellFurSnapshot* snap,
+    bool collectStats,
+    ShellFurPassParams& params)
+{
+    if (!collectStats || snap == nullptr || !snap->gpuStatsBuffer || !snap->gpuStatsReadbackBuffer) {
+        return {};
+    }
+    const ShellFurGPUStats zeros{};
+    auto zeroBuf = uploadTransientHostBuffer(device, cmd, &zeros, sizeof(zeros));
+    if (!zeroBuf) {
+        return makeError(zeroBuf.error());
+    }
+    auto srcSlice = (*zeroBuf)->slice({.offset = 0u, .size = sizeof(zeros)});
+    auto dstSlice = snap->gpuStatsBuffer->slice({.offset = 0u, .size = sizeof(zeros)});
+    if (!srcSlice || !dstSlice) {
+        return makeError(Error::InvalidArgument);
+    }
+    if (auto r = cmd.retainResource(snap->gpuStatsBuffer); !r) { return r; }
+    if (auto r = cmd.copyBuffer(*srcSlice, *dstSlice); !r) { return r; }
+    const BufferBarrierDesc toShader{
+        .buffer = snap->gpuStatsBuffer.get(),
+        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+        .after = {PipelineStageBits::PreRasterization, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+    };
+    if (auto r = cmd.synchronize({.buffers = {&toShader, 1}}); !r) { return r; }
+    params.statsBuffer = writer.buffer(snap->gpuStatsBuffer.get());
+    params.hasStatsBuffer = 1u;
+    return {};
+}
+
+Result<> readbackGpuStatsBuffer(
+    CommandBuffer& cmd,
+    const ShellFurSnapshot* snap,
+    bool collectStats)
+{
+    if (!collectStats || snap == nullptr || !snap->gpuStatsBuffer || !snap->gpuStatsReadbackBuffer) {
+        return {};
+    }
+    const BufferBarrierDesc toTransfer{
+        .buffer = snap->gpuStatsBuffer.get(),
+        .before = {PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+    };
+    if (auto r = cmd.synchronize({.buffers = {&toTransfer, 1}}); !r) { return r; }
+    auto srcSlice = snap->gpuStatsBuffer->slice({.offset = 0u, .size = sizeof(ShellFurGPUStats)});
+    auto dstSlice = snap->gpuStatsReadbackBuffer->slice({.offset = 0u, .size = sizeof(ShellFurGPUStats)});
+    if (!srcSlice || !dstSlice) {
+        return makeError(Error::InvalidArgument);
+    }
+    if (auto r = cmd.retainResource(snap->gpuStatsReadbackBuffer); !r) { return r; }
+    return cmd.copyBuffer(*srcSlice, *dstSlice);
+}
+
+// Persistent previous-frame conservative Reversed-Z min-depth HZB pyramid for Task Shader occlusion culling.
+struct ShellFurHZBHistory {
+    std::shared_ptr<Texture> texture;
+    std::shared_ptr<TextureView> fullView;
+    std::vector<std::shared_ptr<TextureView>> mipViews;
+    uint32_t frameWidth = 0;
+    uint32_t frameHeight = 0;
+    uint32_t hzbWidth = 0;
+    uint32_t hzbHeight = 0;
+    uint32_t mipCount = 0;
+    bool valid = false;
+    TextureLayout currentLayout = TextureLayout::Undefined;
+
+    void reset()
+    {
+        mipViews.clear();
+        fullView.reset();
+        texture.reset();
+        frameWidth = 0;
+        frameHeight = 0;
+        hzbWidth = 0;
+        hzbHeight = 0;
+        mipCount = 0;
+        valid = false;
+        currentLayout = TextureLayout::Undefined;
+    }
+
+    Result<> ensureAllocated(Device& device, uint32_t fw, uint32_t fh)
+    {
+        if (fw == 0u || fh == 0u) { return {}; }
+        if (texture && frameWidth == fw && frameHeight == fh) {
+            return {};
+        }
+        reset();
+        hzbWidth = std::max(1u, (fw + 1u) / 2u);
+        hzbHeight = std::max(1u, (fh + 1u) / 2u);
+        uint32_t maxDim = std::max(hzbWidth, hzbHeight);
+        mipCount = 1u;
+        while (maxDim > 1u) {
+            maxDim >>= 1u;
+            ++mipCount;
+        }
+        auto texRes = device.createTexture(TextureDesc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = Format::R32Sfloat,
+            .width = hzbWidth,
+            .height = hzbHeight,
+            .depth = 1u,
+            .mipCount = mipCount,
+            .layerCount = 1u,
+            .memoryLocation = MemoryLocation::Device,
+        });
+        if (!texRes || !*texRes) {
+            return makeError(texRes ? Error::Failure : texRes.error());
+        }
+        texture = std::shared_ptr<Texture>(std::move(*texRes));
+        auto fullRes = device.createTextureView(*texture, TextureViewDesc{
+            .format = Format::R32Sfloat,
+            .range = {.baseMip = 0u, .mipCount = mipCount, .baseLayer = 0u, .layerCount = 1u},
+        });
+        if (!fullRes || !*fullRes) {
+            reset();
+            return makeError(fullRes ? Error::Failure : fullRes.error());
+        }
+        fullView = std::shared_ptr<TextureView>(std::move(*fullRes));
+
+        mipViews.reserve(mipCount);
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            auto mv = device.createTextureView(*texture, TextureViewDesc{
+                .format = Format::R32Sfloat,
+                .range = {.baseMip = m, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            });
+            if (!mv || !*mv) {
+                reset();
+                return makeError(mv ? Error::Failure : mv.error());
+            }
+            mipViews.emplace_back(std::move(*mv));
+        }
+        frameWidth = fw;
+        frameHeight = fh;
+        valid = false;
+        currentLayout = TextureLayout::Undefined;
+        return {};
+    }
+
+    Result<> bindPreviousForCulling(
+        CommandBuffer& cmd,
+        ParameterWriter& writer,
+        bool enableHzb,
+        ShellFurPassParams& params) const
+    {
+        if (!enableHzb || !valid || !texture || !fullView || currentLayout != TextureLayout::ShaderRead) {
+            return {};
+        }
+        if (auto r = cmd.retainResource(texture); !r) { return r; }
+        if (auto r = cmd.retainResource(fullView); !r) { return r; }
+        params.prevHzb = writer.sampledImageHandle(fullView.get());
+        params.hasPrevHzb = 1u;
+        params.hzbSizeMipCount[0] = hzbWidth;
+        params.hzbSizeMipCount[1] = hzbHeight;
+        params.hzbSizeMipCount[2] = mipCount;
+        params.hzbSizeMipCount[3] = 0u;
+        return {};
+    }
+
+    Result<> buildFromOpaqueDepth(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        ComputePipeline& hzbPipeline,
+        TextureView* opaqueDepthView,
+        uint32_t fw,
+        uint32_t fh)
+    {
+        if (opaqueDepthView == nullptr || fw == 0u || fh == 0u) {
+            return {};
+        }
+        if (auto r = ensureAllocated(device, fw, fh); !r) {
+            return r;
+        }
+        if (auto r = cmd.retainResource(texture); !r) { return r; }
+        if (auto r = cmd.retainResource(fullView); !r) { return r; }
+        for (const auto& mv : mipViews) {
+            if (auto r = cmd.retainResource(mv); !r) { return r; }
+        }
+
+        // Ensure opaqueDepth is visible to ComputeShader and transition all HZB mips to General for writing.
+        const MemoryBarrierDesc depthToCompute{
+            .before = {PipelineStageBits::AllCommands, AccessBits::ShaderRead | AccessBits::DepthStencilWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        const TextureBarrierDesc toGeneral{
+            .texture = texture.get(),
+            .oldLayout = currentLayout,
+            .newLayout = TextureLayout::General,
+            .before = (currentLayout == TextureLayout::ShaderRead)
+                ? SyncScope{PipelineStageBits::PreRasterization | PipelineStageBits::ComputeShader, AccessBits::ShaderRead}
+                : SyncScope{},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .range = {.baseMip = 0u, .mipCount = mipCount, .baseLayer = 0u, .layerCount = 1u},
+        };
+        if (auto r = cmd.synchronize({.textures = {&toGeneral, 1}, .memory = {&depthToCompute, 1}}); !r) {
+            return r;
+        }
+
+        uint32_t curSrcW = fw;
+        uint32_t curSrcH = fh;
+        TextureView* curSrcView = opaqueDepthView;
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            const uint32_t dstW = std::max(1u, hzbWidth >> m);
+            const uint32_t dstH = std::max(1u, hzbHeight >> m);
+
+            ParameterWriter writer(device, registry, RenderFrameContext::from(cmd));
+            ShellFurHZBBuildParams hp{};
+            hp.srcDepth = writer.sampledImageHandle(curSrcView);
+            hp.dstMip = writer.storageImageHandle(mipViews[m].get());
+            hp.srcWidth = curSrcW;
+            hp.srcHeight = curSrcH;
+            hp.dstWidth = dstW;
+            hp.dstHeight = dstH;
+
+            auto encoded = writer.encode(hp, kShellFurHzbABI);
+            if (!encoded) { return makeError(encoded.error()); }
+            if (auto r = encoded->bindResources(cmd); !r) { return r; }
+            const auto root = encoded->root();
+            if (auto r = cmd.bindExecution(hzbPipeline.execution(), &root, sizeof(root)); !r) { return r; }
+            if (auto r = cmd.dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u); !r) { return r; }
+
+            // Transition completed mip m from General -> ShaderRead so both next mip (Compute) and next frame (Task) can read it.
+            const TextureBarrierDesc mipReady{
+                .texture = texture.get(),
+                .oldLayout = TextureLayout::General,
+                .newLayout = TextureLayout::ShaderRead,
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead},
+                .range = {.baseMip = m, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            };
+            if (auto r = cmd.synchronize({.textures = {&mipReady, 1}}); !r) { return r; }
+
+            curSrcW = dstW;
+            curSrcH = dstH;
+            curSrcView = mipViews[m].get();
+        }
+        currentLayout = TextureLayout::ShaderRead;
+        valid = true;
+        return {};
+    }
+};
+
+Result<> compileShellFurShaderStage(
+    Device& device,
+    const char* entryPoint,
+    bool meshStage,
+    std::unique_ptr<ShaderModule>& outMod,
+    std::string& log)
+{
+    static constexpr const char* kMeshCaps[] = {"spvMeshShadingEXT", "spvGroupNonUniformBallot"};
+    static constexpr const char* kBasicCaps[] = {"spvGroupNonUniformBallot"};
+    SlangShaderDesc sd{
+        .moduleName = "Features/ShellFur/ShellFur",
+        .entryPointName = entryPoint,
+        .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+        .capabilities = meshStage
+            ? std::span<const char* const>{kMeshCaps, std::size(kMeshCaps)}
+            : std::span<const char* const>{kBasicCaps, std::size(kBasicCaps)},
+    };
+    auto compiled = ShaderRegistry::instance().getShader(sd, log);
+    if (!compiled) {
+        return makeError(compiled.error());
+    }
+    auto mod = ShaderRegistry::instance().getShaderModule(device, {.spirv = compiled->spirv, .debugName = entryPoint});
+    if (!mod) {
+        return makeError(mod.error());
+    }
+    outMod = std::move(*mod);
+    return {};
+}
+
+void bindLightingEnvironmentAndShadows(
+    RenderGraphExecutionContext& context,
+    Device& device,
+    CommandBuffer& commands,
+    ParameterWriter& writer,
+    ShellFurPassParams& params)
+{
+    const auto& props = context.properties();
+    params.debugView = parseDebugView(props);
+    params.lumenGiParams[2] = shellFurFloat(props, "alphaScale", 1.0f, 0.25f, 2.5f);
+
+    // Real-time scene lights
+    std::vector<ShellFurSceneLight> lights;
+    if (props.value("useSceneLights", true)) {
+        collectShellFurSceneLights(context.world(), lights);
+    }
+    if (!lights.empty()) {
+        if (auto lightBuf = uploadTransientHostBuffer(
+                device, commands, lights.data(), lights.size() * sizeof(ShellFurSceneLight));
+            lightBuf) {
+            params.sceneLights = writer.bufferSpan<ShellFurSceneLight>(lightBuf->get());
+            params.sceneLightCount = static_cast<uint32_t>(lights.size());
+        }
+    }
+
+    // Fallback studio key light + ambient fill
+    const float3 keyDir = unit3(shellFurVec3(props, "keyLightDirection", float3(0.55f, 0.72f, 0.42f)), float3(0.55f, 0.72f, 0.42f));
+    params.keyLightDir[0] = keyDir.x;
+    params.keyLightDir[1] = keyDir.y;
+    params.keyLightDir[2] = keyDir.z;
+    params.keyLightDir[3] = shellFurFloat(props, "fallbackKeyIntensity", 2.8f, 0.0f, 30.0f);
+
+    const float3 ambFill = shellFurVec3(props, "ambientFill", float3(0.28f, 0.30f, 0.34f));
+    params.ambientFill[0] = ambFill.x;
+    params.ambientFill[1] = ambFill.y;
+    params.ambientFill[2] = ambFill.z;
+    params.ambientFill[3] = 1.0f;
+
+    // 3D World-space VSM shadow faces
+    if (auto worldShadows = context.inputBuffer("worldShadowFaces");
+        worldShadows.valid() && worldShadows.desc().size >= sizeof(VirtualShadowMapWorldFace)) {
+        params.worldShadowFaces = writer.buffer(worldShadows.buffer());
+        params.hasWorldShadows = 1u;
+    }
+
+    // Environment Lighting Subsystem (HDRI L2 SH + 8-mip GGX prefiltered specular)
+    if (props.value("useEnvironmentLighting", true)) {
+        if (const auto* envRes = context.resources<EnvironmentResourceSet>()) {
+            const auto& env = envRes->lighting;
+            if (env.settings.enabled) {
+                const float envScale = shellFurFloat(props, "envIntensity", 1.0f, 0.0f, 10.0f);
+                params.envParams[0] = env.settings.intensity * envScale;
+                params.envParams[1] = env.settings.rotationDegrees * (std::numbers::pi_v<float> / 180.0f);
+                params.envParams[2] = shellFurFloat(props, "envSpecularScale", 1.0f, 0.0f, 5.0f);
+                params.envParams[3] = 1.0f;
+                if (env.sphericalHarmonicsBuffer != nullptr) {
+                    params.envIrradianceSH = writer.bufferSpan<float[4]>(env.sphericalHarmonicsBuffer);
+                    params.hasEnvIBL = 1u;
+                }
+                if (env.prefilteredSpecularView != nullptr && env.prefilteredSpecularSampler != nullptr) {
+                    params.envPrefilteredTex = writer.sampledImageHandle(env.prefilteredSpecularView);
+                    params.envPrefilteredSampler = writer.samplerHandle(*env.prefilteredSpecularSampler);
+                    params.hasEnvPrefilteredTex = 1u;
+                }
+            }
+        }
+    }
+
+    // Optional Lumen TranslucencyVolume 3D SH1 GI
+    const auto giAmbient = context.inputTexture("giAmbient");
+    const auto giDirectional = context.inputTexture("giDirectional");
+    const auto giGrid = context.inputBuffer("giGrid");
+    if (giAmbient.valid() && giDirectional.valid() && giGrid.valid() &&
+        giAmbient.desc().depth > 0u && giGrid.desc().size >= sizeof(params.lumenGiGridZ)) {
+        if (readHostBuffer(giGrid.buffer(), params.lumenGiGridZ, sizeof(params.lumenGiGridZ))) {
+            params.lumenGiAmbient = writer.sampledImageHandle(giAmbient.view());
+            params.lumenGiDirectional = writer.sampledImageHandle(giDirectional.view());
+            params.lumenGiSampler = writer.samplerHandle({});
+            params.hasLumenGi = 1u;
+            params.lumenGiParams[0] = static_cast<float>(giAmbient.desc().depth);
+            params.lumenGiParams[1] = shellFurFloat(props, "lumenGiIntensity", 1.0f, 0.0f, 5.0f);
+        }
+    }
+}
+
+void pushCommonSettings(std::vector<RenderGraphRuntimeSetting>& settings)
+{
+    settings.push_back(runtimeBoolSetting("autoAttachPrimaryMesh", "Auto-Attach to Primary Scene Mesh", true, true));
+    settings.push_back(runtimeBoolSetting("overrideParameters", "Override Scene Fur Parameters", true, true));
+    settings.push_back(runtimeIntSetting("shellCount", "Shell Layer Count", 24, 1, int(kShellFurMaxShellCount)));
+    settings.push_back(runtimeFloatSetting("furLength", "Fur Length (m)", 0.045f, 0.002f, 0.25f));
+    settings.push_back(runtimeFloatSetting("strandDensity", "Strand Density", 140.0f, 16.0f, 400.0f));
+    settings.push_back(runtimeFloatSetting("strandRadius", "Strand Radius", 0.50f, 0.1f, 0.9f));
+    settings.push_back(runtimeFloatSetting("clumpStrength", "Clump Strength", 0.38f, 0.0f, 1.0f));
+    settings.push_back(runtimeFloatSetting("combStrength", "Comb Bend Strength", 0.45f, 0.0f, 1.5f));
+    settings.push_back(runtimeFloatSetting("microParallaxSteps", "Inter-Shell Micro-Parallax Steps", 2.0f, 0.0f, 4.0f));
+    settings.push_back(runtimeFloatSetting("colorMapStrength", "Color Tint Map Strength", 1.0f, 0.0f, 1.0f));
+    settings.push_back(runtimeFloatSetting("alphaScale", "Alpha / Coverage Scale", 1.0f, 0.25f, 2.5f));
+    settings.push_back(runtimeBoolSetting("enableAdaptiveLod", "Screen-Space Adaptive Shell LOD", true, true));
+    settings.push_back(runtimeBoolSetting("enableNormalConeCull", "Cluster Normal-Cone Backface Cull", true, true));
+    settings.push_back(runtimeBoolSetting("enableHzbCull", "Previous-Frame HZB Occlusion Cull", true, true));
+    settings.push_back(runtimeBoolSetting("enableProxySimplification", "High-Density Proxy Meshlet LOD", true, true));
+    settings.push_back(runtimeIntSetting("proxyTargetTriangles", "Proxy Target Triangles", 16000, 1024, 200000));
+    settings.push_back(runtimeBoolSetting("enableFins", "Grazing-Angle Silhouette Fins", true, true));
+    settings.push_back(runtimeFloatSetting("finGrazingThreshold", "Fin Grazing Threshold", 0.42f, 0.05f, 0.95f));
+    settings.push_back(runtimeFloatSetting("finOpacity", "Fin Opacity", 0.85f, 0.0f, 2.0f));
+    settings.push_back(runtimeFloatSetting("windStrength", "Wind Strength (m)", 0.004f, 0.0f, 0.08f));
+    settings.push_back(runtimeFloatSetting("windTurbulence", "Wind Turbulence", 0.45f, 0.0f, 4.0f));
+    settings.push_back(runtimeFloatSetting("stiffness", "Spring Stiffness", 28.0f, 1.0f, 200.0f));
+    settings.push_back(runtimeFloatSetting("damping", "Spring Damping", 6.5f, 0.0f, 50.0f));
+    settings.push_back(runtimeFloatSetting("inertiaScale", "Motion Inertia Scale", 1.0f, 0.0f, 5.0f));
+    settings.push_back(runtimeEnumSetting("shadingModel", "Shading Model", "rtxcrFarField",
+                                          {{"RTXCR Far-Field BCSDF", "rtxcrFarField"},
+                                           {"Kajiya-Kay + Fuzz", "kajiyaKayFuzz"}}));
+    settings.push_back(runtimeEnumSetting("debugView", "Debug Visualization", "shaded",
+                                          {{"Shaded", "shaded"},
+                                           {"Shell Height", "shellHeight"},
+                                           {"Hair Tangent", "hairTangent"},
+                                           {"Self-Shadow", "selfShadow"},
+                                           {"Coverage", "coverage"},
+                                           {"LOD Heatmap", "lodHeatmap"},
+                                           {"Fins Only", "finsOnly"}}));
+}
+
+// ============================================================================
+// Pass 1: ShellFurVisibilityPass (Path 1: Deferred Stochastic Cutout Raster)
+// ============================================================================
+class ShellFurVisibilityPass final : public RenderGraphPass {
+public:
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{ShellFurSubsystem::kSubsystemId};
+        return required;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        std::vector<RenderGraphRuntimeSetting> s;
+        pushCommonSettings(s);
+        return s;
+    }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection r;
+        r.addTextureInput("opaqueDepth", "Optional opaque reversed-Z depth (VBuffer.depth)")
+            .sampledRead()
+            .setOptional();
+        r.addBufferInput("rasterInfo", "Optional VBuffer frame camera & Halton jitter")
+            .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
+            .shaderRead()
+            .setOptional();
+
+        auto& vis0 = r.addTextureOutput("furVis0", "Compact Fur Visibility Buffer 0 (instance, normal, tangent, variation)")
+                         .colorWrite()
+                         .transient(RenderGraphInitialization::FullOverwrite);
+        vis0.format = Format::RGBA32Uint;
+        vis0.usage = vis0.usage | TextureUsageBits::Sampled;
+
+        auto& vis1 = r.addTextureOutput("furVis1", "Compact Fur Visibility Buffer 1 (worldPos.xyz, shellHeight)")
+                         .colorWrite()
+                         .transient(RenderGraphInitialization::FullOverwrite);
+        vis1.format = Format::RGBA32Sfloat;
+        vis1.usage = vis1.usage | TextureUsageBits::Sampled;
+
+        auto& depth = r.addTextureOutput("furDepth", "Merged reversed-Z opaque + fur hardware depth")
+                          .depthStencilWrite()
+                          .transient(RenderGraphInitialization::FullOverwrite);
+        depth.format = Format::D32Sfloat;
+        depth.usage = depth.usage | TextureUsageBits::Sampled;
+        return r;
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        device_ = context.device;
+        if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+        const auto& caps = device_->capabilities();
+        if (!caps.taskShader || !caps.meshShader || !caps.bindlessDescriptorHeap) {
+            log = "ShellFurVisibilityPass requires taskShader, meshShader, and bindlessDescriptorHeap";
+            return makeError(Error::Unsupported);
+        }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurSeedVertMain", false, seedVS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurDepthSeedFragMain", false, seedFS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurDeferredFragmentMain", false, fragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinMeshMain", true, finMeshShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinDeferredFragmentMain", false, finFragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurHzbDownsampleMain", false, hzbShader_, log); !r) { return r; }
+        auto hzbPipe = ShaderRegistry::instance().getComputePipeline(*device_, ComputePipelineDesc{
+            .computeShader = {hzbShader_.get()},
+            .usesBindlessHeap = true,
+        });
+        if (!hzbPipe) {
+            log = "ShellFurVisibilityPass failed to create HZB downsample pipeline";
+            return makeError(hzbPipe.error());
+        }
+        hzbPipeline_ = std::move(*hzbPipe);
+
+        // Depth seed pipeline: writes only SV_Depth (ColorWriteMaskBits::None on both color attachments).
+        ColorBlendState seedBlend{};
+        seedBlend.attachments[0].colorWriteMask = ColorWriteMaskBits::None;
+        seedBlend.attachments[1].colorWriteMask = ColorWriteMaskBits::None;
+        auto seedPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .vertexShader = {seedVS_.get()},
+            .fragmentShader = {seedFS_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always},
+            .colorBlend = seedBlend,
+            .usesBindlessHeap = true,
+        });
+        if (!seedPipe) {
+            log = "ShellFurVisibilityPass failed to create depth seed pipeline";
+            return makeError(seedPipe.error());
+        }
+        seedPipeline_ = std::move(*seedPipe);
+
+        // Deferred stochastic cutout shell pipeline: outer->inner Early-Z Reversed-Z.
+        auto furPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {taskShader_.get()},
+            .meshShader = {meshShader_.get()},
+            .fragmentShader = {fragShader_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!furPipe) {
+            log = "ShellFurVisibilityPass failed to create mesh raster pipeline";
+            return makeError(furPipe.error());
+        }
+        furPipeline_ = std::move(*furPipe);
+
+        // Deferred stochastic Silhouette Fin pipeline: double-sided grazing contour fins sharing Fur V-Buffer.
+        auto finPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {finTaskShader_.get()},
+            .meshShader = {finMeshShader_.get()},
+            .fragmentShader = {finFragShader_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!finPipe) {
+            log = "ShellFurVisibilityPass failed to create silhouette fin pipeline";
+            return makeError(finPipe.error());
+        }
+        finPipeline_ = std::move(*finPipe);
+        return {};
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto vis0 = context.outputTexture("furVis0");
+        auto vis1 = context.outputTexture("furVis1");
+        auto furDepth = context.outputTexture("furDepth");
+        if (!vis0.valid() || !vis1.valid() || !furDepth.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        auto* furSub = const_cast<ShellFurSubsystem*>(context.subsystem<ShellFurSubsystem>());
+        if (furSub != nullptr) {
+            furSub->setLookDevOverride(parseOverrideConfig(context.properties(), scene::ShellFurRenderMode::DeferredStochastic));
+        }
+        const ShellFurSnapshot* snap = furSub != nullptr ? &furSub->snapshot() : nullptr;
+
+        CommandBuffer& cmd = context.commandBuffer();
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(Error::Failure);
+        }
+
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(cmd));
+        ShellFurPassParams params{};
+        params.width = context.width();
+        params.height = context.height();
+        params.renderMode = 0u; // DeferredStochastic
+        params.enableAdaptiveLod = context.properties().value("enableAdaptiveLod", true) ? 1u : 0u;
+        params.enableFins = context.properties().value("enableFins", true) ? 1u : 0u;
+        params.enableNormalConeCull = context.properties().value("enableNormalConeCull", true) ? 1u : 0u;
+        params.enableHzbCull = context.properties().value("enableHzbCull", true) ? 1u : 0u;
+        params.debugView = parseDebugView(context.properties());
+        params.lumenGiParams[2] = shellFurFloat(context.properties(), "alphaScale", 1.0f, 0.25f, 2.5f);
+        const bool collectStats = context.properties().value("collectGpuStats", false);
+
+        auto opaqueDepth = context.inputTexture("opaqueDepth");
+        if (opaqueDepth.valid()) {
+            params.opaqueDepth = writer.sampledImageHandle(opaqueDepth.view());
+            params.hasOpaqueDepth = 1u;
+        }
+
+        ShellFurCamera cam{};
+        std::array<float, 2> jitter{};
+        std::array<float, 2> prevJitter{};
+        uint64_t frameIdx = 0u;
+        buildShellFurCamera(context, cam, jitter, prevJitter, frameIdx);
+        params.frameIndex = static_cast<uint32_t>(frameIdx);
+        params.jitter[0] = jitter[0];
+        params.jitter[1] = jitter[1];
+        params.jitter[2] = prevJitter[0];
+        params.jitter[3] = prevJitter[1];
+
+        auto camBuf = uploadTransientHostBuffer(*device_, cmd, &cam, sizeof(cam));
+        if (!camBuf) {
+            return makeError(camBuf.error());
+        }
+        params.camera = writer.bufferSpan<ShellFurCamera>(camBuf->get());
+
+        uint32_t clusterCount = 0u;
+        uint32_t finClusterCount = 0u;
+        if (snap != nullptr && snap->valid()) {
+            params.vertices = writer.bufferSpan<ShellFurVertex>(snap->verticesBuffer.get());
+            params.meshletVertices = writer.bufferSpan<uint32_t>(snap->meshletVerticesBuffer.get());
+            params.meshletTriangles = writer.bufferSpan<uint32_t>(snap->meshletTrianglesBuffer.get());
+            params.clusters = writer.bufferSpan<ShellFurCluster>(snap->clustersBuffer.get());
+            if (snap->finEdgesBuffer && snap->finClustersBuffer && snap->finClusterCount > 0u) {
+                params.finEdges = writer.bufferSpan<ShellFurFinEdge>(snap->finEdgesBuffer.get());
+                params.finClusters = writer.bufferSpan<ShellFurFinCluster>(snap->finClustersBuffer.get());
+                params.finClusterCount = snap->finClusterCount;
+                finClusterCount = snap->finClusterCount;
+            }
+            params.instances = writer.bufferSpan<ShellFurInstanceGPU>(snap->instancesBuffer.get());
+            params.clusterCount = snap->clusterCount;
+            params.instanceCount = snap->instanceCount;
+            clusterCount = snap->clusterCount;
+        }
+        if (auto r = bindShellFurTextures(*device_, cmd, writer, snap, params); !r) {
+            return r;
+        }
+        if (auto r = hzbHistory_.bindPreviousForCulling(cmd, writer, params.enableHzbCull != 0u, params); !r) {
+            return r;
+        }
+        if (auto r = prepareGpuStatsBuffer(*device_, cmd, writer, snap, collectStats, params); !r) {
+            return r;
+        }
+
+        auto encoded = writer.encode(params, kShellFurABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+        if (auto r = encoded->bindResources(cmd); !r) {
+            return r;
+        }
+        const auto root = encoded->root();
+
+        const Rect area{0, 0, context.width(), context.height()};
+        std::array<RenderingAttachmentDesc, 2> colorAtts = {
+            RenderingAttachmentDesc{
+                .view = vis0.view(),
+                .layout = TextureLayout::ColorAttachment,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearColor = {0.0f, 0.0f, 0.0f, 0.0f},
+            },
+            RenderingAttachmentDesc{
+                .view = vis1.view(),
+                .layout = TextureLayout::ColorAttachment,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearColor = {0.0f, 0.0f, 0.0f, 0.0f},
+            },
+        };
+        RenderingAttachmentDesc depthAtt{
+            .view = furDepth.view(),
+            .layout = TextureLayout::DepthStencilAttachment,
+            .loadOp = LoadOp::Clear,
+            .storeOp = StoreOp::Store,
+            .clearDepth = 0.0f, // Reversed-Z far
+        };
+
+        if (auto r = cmd.beginRendering(RenderingDesc{
+                .renderArea = area,
+                .colorAttachments = {colorAtts.data(), colorAtts.size()},
+                .depthStencilAttachment = &depthAtt,
+            }); !r) {
+            return r;
+        }
+        Result<> drawResult;
+        drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
+        if (drawResult) {
+            cmd.setScissor(area);
+        }
+        // Step 1: Seed reversed-Z hardware depth from opaqueDepth.
+        if (drawResult && params.hasOpaqueDepth != 0u) {
+            drawResult = cmd.bindExecution(seedPipeline_->execution(), &root, sizeof(root));
+            if (drawResult) {
+                drawResult = cmd.draw(3u);
+            }
+        }
+        // Step 2: Emit shell layers via Task/Mesh shaders with stochastic Early-Z cutout.
+        if (drawResult && clusterCount > 0u) {
+            drawResult = cmd.bindExecution(furPipeline_->execution(), &root, sizeof(root));
+            if (drawResult) {
+                drawResult = cmd.drawMeshTasks(clusterCount, 1u, 1u);
+            }
+        }
+        // Step 3: Emit grazing-angle Silhouette Fins into the same Fur V-Buffer.
+        if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
+            drawResult = cmd.bindExecution(finPipeline_->execution(), &root, sizeof(root));
+            if (drawResult) {
+                drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+            }
+        }
+        cmd.endRendering();
+        if (drawResult && params.enableHzbCull != 0u && opaqueDepth.valid() && hzbPipeline_) {
+            drawResult = hzbHistory_.buildFromOpaqueDepth(
+                *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height());
+        }
+        if (drawResult) {
+            drawResult = readbackGpuStatsBuffer(cmd, snap, collectStats);
+        }
+        return drawResult;
+    }
+
+private:
+    Device* device_ = nullptr;
+    std::unique_ptr<ShaderModule> seedVS_;
+    std::unique_ptr<ShaderModule> seedFS_;
+    std::unique_ptr<ShaderModule> taskShader_;
+    std::unique_ptr<ShaderModule> meshShader_;
+    std::unique_ptr<ShaderModule> fragShader_;
+    std::unique_ptr<ShaderModule> finTaskShader_;
+    std::unique_ptr<ShaderModule> finMeshShader_;
+    std::unique_ptr<ShaderModule> finFragShader_;
+    std::unique_ptr<ShaderModule> hzbShader_;
+    std::unique_ptr<GraphicsPipeline> seedPipeline_;
+    std::unique_ptr<GraphicsPipeline> furPipeline_;
+    std::unique_ptr<GraphicsPipeline> finPipeline_;
+    std::unique_ptr<ComputePipeline> hzbPipeline_;
+    ShellFurHZBHistory hzbHistory_;
+};
+
+// ============================================================================
+// Pass 2: ShellFurLightingPass (Path 1: O(1) Deferred Fur Lighting + DLSS Guides)
+// ============================================================================
+class ShellFurLightingPass final : public RenderGraphPass {
+public:
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{
+            ShellFurSubsystem::kSubsystemId,
+            EnvironmentLightingSubsystem::kSubsystemId,
+        };
+        return required;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        std::vector<RenderGraphRuntimeSetting> s;
+        s.push_back(runtimeBoolSetting("useSceneLights", "Use Real-Time Scene Lights", true, true));
+        s.push_back(runtimeBoolSetting("useEnvironmentLighting", "Use Environment IBL", true, true));
+        s.push_back(runtimeFloatSetting("envIntensity", "Environment IBL Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeFloatSetting("envSpecularScale", "Environment Specular Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeEnumSetting("debugView", "Debug Visualization", "shaded",
+                                       {{"Shaded", "shaded"},
+                                        {"Shell Height", "shellHeight"},
+                                        {"Hair Tangent", "hairTangent"},
+                                        {"Self-Shadow", "selfShadow"},
+                                        {"Coverage", "coverage"},
+                                        {"LOD Heatmap", "lodHeatmap"},
+                                        {"Fins Only", "finsOnly"}}));
+        return s;
+    }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection r;
+        r.addTextureInput("furVis0", "Fur visibility buffer 0").sampledRead().format = Format::RGBA32Uint;
+        r.addTextureInput("furVis1", "Fur visibility buffer 1").sampledRead().format = Format::RGBA32Sfloat;
+        r.addTextureInput("furDepth", "Merged reversed-Z fur depth").sampledRead();
+        r.addTextureInput("opaqueColor", "Scene-linear opaque color").sampledRead().setOptional();
+        r.addTextureInput("opaqueDepth", "Optional opaque standard deviceDepth [0,1]").sampledRead().setOptional();
+        r.addTextureInput("opaqueMotion", "Optional opaque unjittered UV motion vectors").sampledRead().setOptional();
+        r.addBufferInput("rasterInfo", "Optional VBuffer frame camera & Halton jitter")
+            .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
+            .shaderRead()
+            .setOptional();
+        r.addBufferInput("worldShadowFaces", "Optional 3D world-space VSM shadow faces")
+            .buffer(0, sizeof(VirtualShadowMapWorldFace))
+            .storageRead()
+            .setOptional();
+        for (const char* name : {"giAmbient", "giDirectional"}) {
+            auto& field = r.addTextureInput(name, "Optional LumenTranslucencyVolume 3D SH1 GI")
+                              .texture3D(0, 0, 0)
+                              .sampledRead()
+                              .setOptional();
+            field.format = Format::RGBA16Sfloat;
+            field.matchOutputExtent = false;
+        }
+        auto& giGrid = r.addBufferInput("giGrid", "Optional LumenTranslucencyVolume log-depth grid")
+                           .buffer(16, 16)
+                           .shaderRead()
+                           .setOptional();
+        giGrid.memoryLocation = MemoryLocation::HostUpload;
+
+        auto& outColor = r.addTextureOutput("color", "Composited HDR scene-linear color")
+                             .storageWrite()
+                             .transient(RenderGraphInitialization::FullOverwrite);
+        outColor.format = Format::RGBA32Sfloat;
+        outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+        outColor.usage = outColor.usage | TextureUsageBits::Sampled | TextureUsageBits::TransferSource;
+
+        auto& outDepth = r.addTextureOutput("deviceDepth", "Standard [0,1] depth for DLSS-SR / DLAA")
+                             .storageWrite()
+                             .transient(RenderGraphInitialization::FullOverwrite);
+        outDepth.format = Format::R32Sfloat;
+        outDepth.usage = outDepth.usage | TextureUsageBits::Sampled;
+
+        auto& outMotion = r.addTextureOutput("motionVectors", "Unjittered UV motion vectors for DLSS-SR / DLAA")
+                              .storageWrite()
+                              .transient(RenderGraphInitialization::FullOverwrite);
+        outMotion.format = Format::RG16Sfloat;
+        outMotion.usage = outMotion.usage | TextureUsageBits::Sampled;
+        return r;
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        device_ = context.device;
+        if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+        return ShaderRegistry::instance().getComputeKernel(
+            *device_,
+            {.moduleName = "Features/ShellFur/ShellFur",
+             .entryPointName = "shellFurLightingComputeMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<ShellFurPassParams>(kShellFurABI), .debugName = "ShellFurLighting"},
+            lightingKernel_,
+            log);
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto furVis0 = context.inputTexture("furVis0");
+        auto furVis1 = context.inputTexture("furVis1");
+        auto furDepth = context.inputTexture("furDepth");
+        auto outColor = context.outputTexture("color");
+        auto outDepth = context.outputTexture("deviceDepth");
+        auto outMotion = context.outputTexture("motionVectors");
+        if (!furVis0.valid() || !furVis1.valid() || !furDepth.valid() ||
+            !outColor.valid() || !outDepth.valid() || !outMotion.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        CommandBuffer& cmd = context.commandBuffer();
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(Error::Failure);
+        }
+
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(cmd));
+        ShellFurPassParams params{};
+        params.width = context.width();
+        params.height = context.height();
+        params.renderMode = 0u;
+
+        params.furVis0 = writer.sampledImageHandle(furVis0.view());
+        params.furVis1 = writer.sampledImageHandle(furVis1.view());
+        params.furDepth = writer.sampledImageHandle(furDepth.view());
+        params.outColor = writer.storageImageHandle(outColor.view());
+        params.outDeviceDepth = writer.storageImageHandle(outDepth.view());
+        params.outMotionVectors = writer.storageImageHandle(outMotion.view());
+
+        if (auto opaqueColor = context.inputTexture("opaqueColor"); opaqueColor.valid()) {
+            params.opaqueColor = writer.sampledImageHandle(opaqueColor.view());
+            params.hasOpaqueColor = 1u;
+        }
+        if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
+            params.opaqueDepth = writer.sampledImageHandle(opaqueDepth.view());
+            params.hasOpaqueDepth = 1u;
+        }
+        if (auto opaqueMotion = context.inputTexture("opaqueMotion"); opaqueMotion.valid()) {
+            params.opaqueMotion = writer.sampledImageHandle(opaqueMotion.view());
+            params.hasOpaqueMotion = 1u;
+        }
+
+        ShellFurCamera cam{};
+        std::array<float, 2> jitter{};
+        std::array<float, 2> prevJitter{};
+        uint64_t frameIdx = 0u;
+        buildShellFurCamera(context, cam, jitter, prevJitter, frameIdx);
+        params.frameIndex = static_cast<uint32_t>(frameIdx);
+        params.jitter[0] = jitter[0];
+        params.jitter[1] = jitter[1];
+        params.jitter[2] = prevJitter[0];
+        params.jitter[3] = prevJitter[1];
+
+        auto camBuf = uploadTransientHostBuffer(*device_, cmd, &cam, sizeof(cam));
+        if (!camBuf) {
+            return makeError(camBuf.error());
+        }
+        params.camera = writer.bufferSpan<ShellFurCamera>(camBuf->get());
+
+        const ShellFurSnapshot* furSnap = nullptr;
+        if (const auto* furSub = context.subsystem<ShellFurSubsystem>(); furSub != nullptr && furSub->snapshot().valid()) {
+            furSnap = &furSub->snapshot();
+            params.instances = writer.bufferSpan<ShellFurInstanceGPU>(furSnap->instancesBuffer.get());
+            params.instanceCount = furSnap->instanceCount;
+        }
+        if (auto r = bindShellFurTextures(*device_, cmd, writer, furSnap, params); !r) {
+            return r;
+        }
+
+        bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+
+        auto encoded = writer.encode(params, kShellFurABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+        const uint32_t gx = (context.width() + 7u) / 8u;
+        const uint32_t gy = (context.height() + 7u) / 8u;
+        return lightingKernel_.dispatch(cmd, *encoded, gx, gy, 1u);
+    }
+
+private:
+    Device* device_ = nullptr;
+    ComputeKernel lightingKernel_;
+};
+
+// ============================================================================
+// Pass 3: ShellFurBlendPass (Path 2: Hardware Premultiplied Alpha-Blended Shells)
+// Uses newly added RHI ColorBlendState (inner->outer shell ordering via Mesh Shader).
+// ============================================================================
+class ShellFurBlendPass final : public RenderGraphPass {
+public:
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{
+            ShellFurSubsystem::kSubsystemId,
+            EnvironmentLightingSubsystem::kSubsystemId,
+        };
+        return required;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        std::vector<RenderGraphRuntimeSetting> s;
+        pushCommonSettings(s);
+        s.push_back(runtimeBoolSetting("useSceneLights", "Use Real-Time Scene Lights", true, true));
+        s.push_back(runtimeBoolSetting("useEnvironmentLighting", "Use Environment IBL", true, true));
+        s.push_back(runtimeFloatSetting("envIntensity", "Environment IBL Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeFloatSetting("envSpecularScale", "Environment Specular Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Scale", 1.0f, 0.0f, 5.0f));
+        return s;
+    }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection r;
+        r.addTextureInput("opaqueColor", "Scene-linear opaque color").sampledRead().setOptional();
+        r.addTextureInput("opaqueDepth", "Optional opaque reversed-Z depth (VBuffer.depth)")
+            .sampledRead()
+            .setOptional();
+        r.addBufferInput("rasterInfo", "Optional VBuffer frame camera & Halton jitter")
+            .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
+            .shaderRead()
+            .setOptional();
+        r.addBufferInput("worldShadowFaces", "Optional 3D world-space VSM shadow faces")
+            .buffer(0, sizeof(VirtualShadowMapWorldFace))
+            .storageRead()
+            .setOptional();
+        for (const char* name : {"giAmbient", "giDirectional"}) {
+            auto& field = r.addTextureInput(name, "Optional LumenTranslucencyVolume 3D SH1 GI")
+                              .texture3D(0, 0, 0)
+                              .sampledRead()
+                              .setOptional();
+            field.format = Format::RGBA16Sfloat;
+            field.matchOutputExtent = false;
+        }
+        auto& giGrid = r.addBufferInput("giGrid", "Optional LumenTranslucencyVolume log-depth grid")
+                           .buffer(16, 16)
+                           .shaderRead()
+                           .setOptional();
+        giGrid.memoryLocation = MemoryLocation::HostUpload;
+
+        auto& outColor = r.addTextureOutput("color", "Hardware alpha-blended HDR scene-linear color")
+                             .colorWrite()
+                             .transient(RenderGraphInitialization::FullOverwrite);
+        outColor.format = Format::RGBA32Sfloat;
+        outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+        outColor.usage = outColor.usage | TextureUsageBits::Sampled | TextureUsageBits::TransferSource;
+
+        auto& depth = r.addTextureOutput("depth", "Seeded reversed-Z opaque depth buffer")
+                          .depthStencilWrite()
+                          .transient(RenderGraphInitialization::FullOverwrite);
+        depth.format = Format::D32Sfloat;
+        depth.usage = depth.usage | TextureUsageBits::Sampled;
+        return r;
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        device_ = context.device;
+        if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+        const auto& caps = device_->capabilities();
+        if (!caps.taskShader || !caps.meshShader || !caps.bindlessDescriptorHeap) {
+            log = "ShellFurBlendPass requires taskShader, meshShader, and bindlessDescriptorHeap";
+            return makeError(Error::Unsupported);
+        }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurSeedVertMain", false, seedVS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurColorDepthSeedFragMain", false, seedFS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendFragmentMain", false, fragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinMeshMain", true, finMeshShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinBlendFragmentMain", false, finFragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurHzbDownsampleMain", false, hzbShader_, log); !r) { return r; }
+        auto hzbPipe = ShaderRegistry::instance().getComputePipeline(*device_, ComputePipelineDesc{
+            .computeShader = {hzbShader_.get()},
+            .usesBindlessHeap = true,
+        });
+        if (!hzbPipe) {
+            log = "ShellFurBlendPass failed to create HZB downsample pipeline";
+            return makeError(hzbPipe.error());
+        }
+        hzbPipeline_ = std::move(*hzbPipe);
+
+        auto seedPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .vertexShader = {seedVS_.get()},
+            .fragmentShader = {seedFS_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always},
+            .usesBindlessHeap = true,
+        });
+        if (!seedPipe) {
+            log = "ShellFurBlendPass failed to create color+depth seed pipeline";
+            return makeError(seedPipe.error());
+        }
+        seedPipeline_ = std::move(*seedPipe);
+
+        // Hardware Premultiplied Alpha-Blend pipeline using RHI ColorBlendState.
+        ColorBlendState blendState{};
+        blendState.attachments[0] = ColorBlendAttachmentState::premultipliedAlphaBlend();
+
+        auto blendPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {taskShader_.get()},
+            .meshShader = {meshShader_.get()},
+            .fragmentShader = {fragShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!blendPipe) {
+            log = "ShellFurBlendPass failed to create alpha-blended shell pipeline";
+            return makeError(blendPipe.error());
+        }
+        blendPipeline_ = std::move(*blendPipe);
+
+        auto finBlendPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {finTaskShader_.get()},
+            .meshShader = {finMeshShader_.get()},
+            .fragmentShader = {finFragShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!finBlendPipe) {
+            log = "ShellFurBlendPass failed to create alpha-blended silhouette fin pipeline";
+            return makeError(finBlendPipe.error());
+        }
+        finBlendPipeline_ = std::move(*finBlendPipe);
+        return {};
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto outColor = context.outputTexture("color");
+        auto outDepth = context.outputTexture("depth");
+        if (!outColor.valid() || !outDepth.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        auto* furSub = const_cast<ShellFurSubsystem*>(context.subsystem<ShellFurSubsystem>());
+        if (furSub != nullptr) {
+            furSub->setLookDevOverride(parseOverrideConfig(context.properties(), scene::ShellFurRenderMode::ForwardAlphaBlend));
+        }
+        const ShellFurSnapshot* snap = furSub != nullptr ? &furSub->snapshot() : nullptr;
+
+        CommandBuffer& cmd = context.commandBuffer();
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) {
+            return makeError(Error::Failure);
+        }
+
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(cmd));
+        ShellFurPassParams params{};
+        params.width = context.width();
+        params.height = context.height();
+        params.renderMode = 1u; // ForwardAlphaBlend (inner->outer)
+        params.enableAdaptiveLod = context.properties().value("enableAdaptiveLod", true) ? 1u : 0u;
+        params.enableFins = context.properties().value("enableFins", true) ? 1u : 0u;
+        params.enableNormalConeCull = context.properties().value("enableNormalConeCull", true) ? 1u : 0u;
+        params.enableHzbCull = context.properties().value("enableHzbCull", true) ? 1u : 0u;
+        const bool collectStats = context.properties().value("collectGpuStats", false);
+
+        if (auto opaqueColor = context.inputTexture("opaqueColor"); opaqueColor.valid()) {
+            params.opaqueColor = writer.sampledImageHandle(opaqueColor.view());
+            params.hasOpaqueColor = 1u;
+        }
+        if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
+            params.opaqueDepth = writer.sampledImageHandle(opaqueDepth.view());
+            params.hasOpaqueDepth = 1u;
+        }
+
+        ShellFurCamera cam{};
+        std::array<float, 2> jitter{};
+        std::array<float, 2> prevJitter{};
+        uint64_t frameIdx = 0u;
+        buildShellFurCamera(context, cam, jitter, prevJitter, frameIdx);
+        params.frameIndex = static_cast<uint32_t>(frameIdx);
+        params.jitter[0] = jitter[0];
+        params.jitter[1] = jitter[1];
+        params.jitter[2] = prevJitter[0];
+        params.jitter[3] = prevJitter[1];
+
+        auto camBuf = uploadTransientHostBuffer(*device_, cmd, &cam, sizeof(cam));
+        if (!camBuf) {
+            return makeError(camBuf.error());
+        }
+        params.camera = writer.bufferSpan<ShellFurCamera>(camBuf->get());
+
+        uint32_t clusterCount = 0u;
+        uint32_t finClusterCount = 0u;
+        uint32_t maxShellCount = 0u;
+        if (snap != nullptr && snap->valid()) {
+            params.vertices = writer.bufferSpan<ShellFurVertex>(snap->verticesBuffer.get());
+            params.meshletVertices = writer.bufferSpan<uint32_t>(snap->meshletVerticesBuffer.get());
+            params.meshletTriangles = writer.bufferSpan<uint32_t>(snap->meshletTrianglesBuffer.get());
+            params.clusters = writer.bufferSpan<ShellFurCluster>(snap->clustersBuffer.get());
+            if (snap->finEdgesBuffer && snap->finClustersBuffer && snap->finClusterCount > 0u) {
+                params.finEdges = writer.bufferSpan<ShellFurFinEdge>(snap->finEdgesBuffer.get());
+                params.finClusters = writer.bufferSpan<ShellFurFinCluster>(snap->finClustersBuffer.get());
+                params.finClusterCount = snap->finClusterCount;
+                finClusterCount = snap->finClusterCount;
+            }
+            params.instances = writer.bufferSpan<ShellFurInstanceGPU>(snap->instancesBuffer.get());
+            params.clusterCount = snap->clusterCount;
+            params.instanceCount = snap->instanceCount;
+            clusterCount = snap->clusterCount;
+            maxShellCount = std::clamp(snap->maxShellCount, 1u, kShellFurMaxShellCount);
+        }
+        if (auto r = bindShellFurTextures(*device_, cmd, writer, snap, params); !r) {
+            return r;
+        }
+        if (auto r = hzbHistory_.bindPreviousForCulling(cmd, writer, params.enableHzbCull != 0u, params); !r) {
+            return r;
+        }
+        if (auto r = prepareGpuStatsBuffer(*device_, cmd, writer, snap, collectStats, params); !r) {
+            return r;
+        }
+
+        bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+
+        auto encoded = writer.encode(params, kShellFurABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+        if (auto r = encoded->bindResources(cmd); !r) {
+            return r;
+        }
+        const auto root = encoded->root();
+
+        const Rect area{0, 0, context.width(), context.height()};
+        RenderingAttachmentDesc colorAtt{
+            .view = outColor.view(),
+            .layout = TextureLayout::ColorAttachment,
+            .loadOp = LoadOp::Clear,
+            .storeOp = StoreOp::Store,
+            .clearColor = {0.0f, 0.0f, 0.0f, 1.0f},
+        };
+        RenderingAttachmentDesc depthAtt{
+            .view = outDepth.view(),
+            .layout = TextureLayout::DepthStencilAttachment,
+            .loadOp = LoadOp::Clear,
+            .storeOp = StoreOp::Store,
+            .clearDepth = 0.0f,
+        };
+
+        if (auto r = cmd.beginRendering(RenderingDesc{
+                .renderArea = area,
+                .colorAttachments = {&colorAtt, 1},
+                .depthStencilAttachment = &depthAtt,
+            }); !r) {
+            return r;
+        }
+        Result<> drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
+        if (drawResult) {
+            cmd.setScissor(area);
+        }
+        // Step 1: Seed opaque HDR color & reversed-Z depth.
+        if (drawResult && (params.hasOpaqueColor != 0u || params.hasOpaqueDepth != 0u)) {
+            drawResult = cmd.bindExecution(seedPipeline_->execution(), &root, sizeof(root));
+            if (drawResult) {
+                drawResult = cmd.draw(3u);
+            }
+        }
+        // Step 2: Hardware Premultiplied Alpha-Blended Grazing Silhouette Fins (drawn before shells so outer tips blend cleanly over fin roots).
+        if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
+            drawResult = cmd.bindExecution(finBlendPipeline_->execution(), &root, sizeof(root));
+            if (drawResult) {
+                drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+            }
+        }
+        // Step 3: Hardware Premultiplied Alpha-Blended Shells (height-monotonic global inner -> outer via Y = shellLayer).
+        if (drawResult && clusterCount > 0u && maxShellCount > 0u) {
+            drawResult = cmd.bindExecution(blendPipeline_->execution(), &root, sizeof(root));
+            if (drawResult) {
+                drawResult = cmd.drawMeshTasks(clusterCount, maxShellCount, 1u);
+            }
+        }
+        cmd.endRendering();
+        if (drawResult && params.enableHzbCull != 0u && params.hasOpaqueDepth != 0u && hzbPipeline_) {
+            if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
+                drawResult = hzbHistory_.buildFromOpaqueDepth(
+                    *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height());
+            }
+        }
+        if (drawResult) {
+            drawResult = readbackGpuStatsBuffer(cmd, snap, collectStats);
+        }
+        return drawResult;
+    }
+
+private:
+    Device* device_ = nullptr;
+    std::unique_ptr<ShaderModule> seedVS_;
+    std::unique_ptr<ShaderModule> seedFS_;
+    std::unique_ptr<ShaderModule> taskShader_;
+    std::unique_ptr<ShaderModule> meshShader_;
+    std::unique_ptr<ShaderModule> fragShader_;
+    std::unique_ptr<ShaderModule> finTaskShader_;
+    std::unique_ptr<ShaderModule> finMeshShader_;
+    std::unique_ptr<ShaderModule> finFragShader_;
+    std::unique_ptr<ShaderModule> hzbShader_;
+    std::unique_ptr<GraphicsPipeline> seedPipeline_;
+    std::unique_ptr<GraphicsPipeline> blendPipeline_;
+    std::unique_ptr<GraphicsPipeline> finBlendPipeline_;
+    std::unique_ptr<ComputePipeline> hzbPipeline_;
+    ShellFurHZBHistory hzbHistory_;
+};
+
+} // namespace
+
+std::unique_ptr<RenderGraphPass> createShellFurVisibilityPass()
+{
+    return std::make_unique<ShellFurVisibilityPass>();
+}
+
+std::unique_ptr<RenderGraphPass> createShellFurLightingPass()
+{
+    return std::make_unique<ShellFurLightingPass>();
+}
+
+std::unique_ptr<RenderGraphPass> createShellFurBlendPass()
+{
+    return std::make_unique<ShellFurBlendPass>();
+}
+
+} // namespace metallic::render::builtin_pass

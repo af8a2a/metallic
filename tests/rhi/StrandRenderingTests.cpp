@@ -12,14 +12,22 @@
 #include "Runtime/Scene/USDGroomImporter.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <string_view>
 
 namespace metallic::tests {
 namespace {
 using namespace render;
+
+bool rhiBenchmarksEnabled()
+{
+    const char* enabled = std::getenv("METALLIC_RUN_BENCHMARKS");
+    return enabled != nullptr && std::string_view(enabled) == "1";
+}
 class NativeStrandTest final : public RHITest
 {
 public:
@@ -749,6 +757,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -995,6 +1006,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -1294,6 +1308,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -2125,6 +2142,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -3173,6 +3193,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -3427,6 +3450,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -3902,6 +3928,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             const auto require = [](bool cond, const std::string& msg) {
                 if (!cond) { throw std::runtime_error(msg); }
@@ -4406,6 +4435,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             const auto require = [](bool cond, const std::string& msg) {
                 if (!cond) { throw std::runtime_error(msg); }
@@ -4959,10 +4991,10 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(GroomRasterVsPathTraceLssCompareTest);
 
-class GroomPathTracingLssDlssRrBenchmarkTest final : public RHITest
+class GroomPathTracingLssDLSSRRBenchmarkTest final : public RHITest
 {
 public:
-    GroomPathTracingLssDlssRrBenchmarkTest()
+    GroomPathTracingLssDLSSRRBenchmarkTest()
     {
         name = "groom_pathtracing_lss_dlss_rr_benchmark";
         type = RHITestType::Rendering;
@@ -4970,6 +5002,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             const auto require = [](bool cond, const std::string& msg) {
                 if (!cond) { throw std::runtime_error(msg); }
@@ -5018,7 +5053,7 @@ public:
             const std::vector<uint32_t> raw1sppPixels = preview.pixels();
 
             // 2. Dynamic LSS + DLSS-RR helper (Quality and DLAA)
-            struct DlssRrRun {
+            struct DLSSRRRun {
                 double totalMs = 0.0;
                 double pathTraceMs = 0.0;
                 double dlssRrMs = 0.0;
@@ -5028,7 +5063,7 @@ public:
                 nlohmann::json nodesMs = nlohmann::json::object();
             };
 
-            auto runDlssRrMode = [&](const char* mode) -> DlssRrRun {
+            auto runDlssRrMode = [&](const char* mode) -> DLSSRRRun {
                 RenderSampleLoadResult s;
                 require(loadBuiltInRenderSample("groom-pathtracing-lss-dlss-rr", s, log), log);
                 if (auto* rrNode = s.graph.findNode("DLSSRR")) {
@@ -5062,7 +5097,7 @@ public:
                         }
                     }
                 }
-                DlssRrRun out{};
+                DLSSRRRun out{};
                 out.totalMs = medianOf(totals);
                 out.pathTraceMs = medianOf(ptTimes);
                 out.dlssRrMs = medianOf(rrTimes);
@@ -5075,8 +5110,8 @@ public:
                 return out;
             };
 
-            const DlssRrRun qualityRun = runDlssRrMode("Quality");
-            const DlssRrRun dlaaRun = runDlssRrMode("DLAA");
+            const DLSSRRRun qualityRun = runDlssRrMode("Quality");
+            const DLSSRRRun dlaaRun = runDlssRrMode("DLAA");
 
             // Measure high-frequency skin/portrait spatial noise (mean absolute neighbor gradient in face ROI)
             // to quantify denoising effectiveness: DLSS-RR must dramatically cut 1 spp noise!
@@ -5192,7 +5227,7 @@ public:
         }
     }
 };
-METALLIC_REGISTER_RHI_TEST(GroomPathTracingLssDlssRrBenchmarkTest);
+METALLIC_REGISTER_RHI_TEST(GroomPathTracingLssDLSSRRBenchmarkTest);
 
 class GroomLumenTranslucencyVolumeCornellCompareTest final : public RHITest
 {

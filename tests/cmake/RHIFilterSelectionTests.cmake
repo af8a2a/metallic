@@ -79,6 +79,9 @@ check_selection(native-default empty-run "--gtest_filter=${missing}")
 check_selection(opt-out-before empty-run --gtest_fail_if_no_test_selected=false --filter "${missing}")
 check_selection(opt-out-after empty-run "--filter=${missing}" --gtest_fail_if_no_test_selected=false)
 check_selection(native-strict strict "--gtest_filter=${missing}" --gtest_fail_if_no_test_selected)
+check_selection(require-all-missing strict --rhi-require-all "--gtest_filter=${missing}")
+check_selection(require-all-opt-out empty-run --rhi-require-all --gtest_fail_if_no_test_selected=false "--gtest_filter=${missing}")
+check_selection(require-all-list list --rhi-require-all --filter "${current}" --list)
 # Keep the missing-value option last; no trailing output/color flag may supply it.
 execute_process(COMMAND "${RHI_EXECUTABLE}" --filter RESULT_VARIABLE missing_result
     OUTPUT_VARIABLE missing_output ERROR_VARIABLE missing_error TIMEOUT 10)
@@ -86,6 +89,13 @@ math(EXPR case_count "${case_count} + 1")
 if(NOT missing_result STREQUAL "1" OR NOT "${missing_output}${missing_error}" MATCHES "--filter requires a value")
     list(APPEND failures "missing-value")
     string(APPEND failure_details "\nmissing-value: exit=${missing_result}, stdout=${missing_output}, stderr=${missing_error}")
+endif()
+execute_process(COMMAND "${RHI_EXECUTABLE}" --help RESULT_VARIABLE help_result
+    OUTPUT_VARIABLE help_output ERROR_VARIABLE help_error TIMEOUT 10)
+math(EXPR case_count "${case_count} + 1")
+if(NOT help_result STREQUAL "0" OR NOT "${help_output}${help_error}" MATCHES "--rhi-require-all")
+    list(APPEND failures "require-all-help")
+    string(APPEND failure_details "\nrequire-all-help: exit=${help_result}, stdout=${help_output}, stderr=${help_error}")
 endif()
 
 if(failures)

@@ -1722,6 +1722,76 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class ShellFurDeferredLookDevSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "shell-fur-deferred-lookdev"; }
+    std::string_view name() const override { return "Shell-Fur / Deferred Stochastic + DLAA"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Task/Mesh Shader shell-fur extrusion with position-welded smooth normals, inter-shell micro-parallax, "
+            "STBN stochastic Early-Z Fur V-Buffer, O(1) deferred RTXCR FarField / Kajiya-Kay+Fuzz lighting, and DLSS-DLAA.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/shell_fur_deferred_lookdev.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+    bool requiresStreamline() const override { return true; }
+};
+
+class ShellFurBlendLookDevSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "shell-fur-blend-lookdev"; }
+    std::string_view name() const override { return "Shell-Fur / Hardware Alpha-Blended Shells"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Traditional back-to-front hardware premultiplied alpha-blended shells rendered via Task/Mesh Shaders "
+            "and RHI ColorBlendState with welded smooth normals, micro-parallax, and RTXCR FarField shading.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/shell_fur_blend_lookdev.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
+class ShellFurCompareLookDevSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "shell-fur-compare-lookdev"; }
+    std::string_view name() const override { return "Shell-Fur / Deferred vs Alpha-Blend Compare"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Interactive side-by-side Slider comparison of Deferred Stochastic Cutout Shell-Fur (left) "
+            "against Hardware Premultiplied Alpha-Blended Shell-Fur (right) on the LookDev Shaderball.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/shell_fur_compare_lookdev.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
+class ShellFurVSMLumenLookDevSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "shell-fur-vsm-lumen-lookdev"; }
+    std::string_view name() const override { return "Shell-Fur / World VSM + Lumen GI + Bindless Maps"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Shell-Fur M1 LookDev pipeline combining Bindless Length/Density, Comb/Flow, and Color Tint maps "
+            "with VirtualShadowMapLightsPass (worldShadowFaces) and LumenTranslucencyVolumePass indirect GI "
+            "across both Deferred Stochastic and Hardware Alpha-Blend paths.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/OpenPbrDefault/ShellFurVsmLumen.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/shell_fur_vsm_lumen_lookdev.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
 class GroomRealtimeStrandLumenDLSSSample final : public RenderSample
 {
 public:
@@ -2034,6 +2104,10 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomRealtimeStrandLumenSample groomRealtimeStrandsLumen;
+    static const ShellFurDeferredLookDevSample shellFurDeferredLookDev;
+    static const ShellFurBlendLookDevSample shellFurBlendLookDev;
+    static const ShellFurCompareLookDevSample shellFurCompareLookDev;
+    static const ShellFurVSMLumenLookDevSample shellFurVsmLumenLookDev;
     static const GroomRealtimeStrandLumenDLSSSample groomRealtimeStrandsLumenDlss;
     static const GroomRealtimeStrandLumenDLSSNRSample groomRealtimeStrandsLumenDlssNr;
     static const GroomPathTracingLssSample groomPathTracingLss;
@@ -2085,6 +2159,10 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &groomRealtimeStrands,
         &groomRealtimeStrandsDlss,
         &groomRealtimeStrandsLumen,
+        &shellFurDeferredLookDev,
+        &shellFurBlendLookDev,
+        &shellFurCompareLookDev,
+        &shellFurVsmLumenLookDev,
         &groomRealtimeStrandsLumenDlss,
         &groomRealtimeStrandsLumenDlssNr,
         &groomPathTracingLss,

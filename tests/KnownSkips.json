@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceRevision": "c911c6d57",
+  "sourceRevision": "8961cc87",
   "profiles": {
     "minizorah-opt-in-disabled": {
       "description": "Limited source-backed opt-in-disabled profile, not GPU observed. Only these two MiniZorah opt-in gates are covered; this is not a complete device, capability, or GPU skip baseline. Select only when METALLIC_TEST_MINIZORAH is unset or not 1. Known skips remain skipped and do not establish runtime acceptance.",
@@ -20,6 +20,83 @@
           "category": "opt-in",
           "requires": "METALLIC_TEST_MINIZORAH=1 and the local GPU-ready MiniZorah cache to exercise the quality audit",
           "source": "source-backed, not GPU observed: tests/rhi/MiniZorahQualityTests.cpp MiniZorahQualityAuditTest::run; tests/rhi/main.cpp suiteNameFor and RHIGTestAdapter map Validation to RHIValidation and forward the exact skip reason"
+        }
+      ]
+    },
+    "cpu-ci-scene-sdk-off": {
+      "description": "MetallicSceneTests native skip baseline for the metallic-ci SDK-off CPU lane (METALLIC_ENABLE_OPENUSD=OFF, METALLIC_ENABLE_NVIDIA_SDKS=OFF, local Zorah/SuperSponza opt-in env vars unset). Any additional or changed skip fails CI.",
+      "skips": [
+        {
+          "suite": "glTFInstancing",
+          "name": "ZorahFullMetadata",
+          "reason": "Set METALLIC_TEST_ZORAH_FULL=1 for the local asset",
+          "category": "opt-in",
+          "requires": "METALLIC_TEST_ZORAH_FULL=1 and local Zorah full asset",
+          "source": "tests/scene/glTFInstancingTests.cpp:195; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "glTFInstancing",
+          "name": "ZorahFullProbes",
+          "reason": "Set METALLIC_ZORAH_Z1_PROBES to generated probes.json",
+          "category": "opt-in",
+          "requires": "METALLIC_ZORAH_Z1_PROBES pointing to generated Z1 probes.json",
+          "source": "tests/scene/glTFInstancingTests.cpp:234; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "GeometryAttributes",
+          "name": "ZorahProbesMatchIndependentResidentImport",
+          "reason": "Set METALLIC_ZORAH_Z2_PROBES to cooked probes.json",
+          "category": "opt-in",
+          "requires": "METALLIC_ZORAH_Z2_PROBES pointing to cooked Z2 probes.json",
+          "source": "tests/scene/GeometryAttributesTests.cpp:724; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "SceneImport",
+          "name": "USDFeatures",
+          "reason": "USD import is disabled in this build",
+          "category": "build-feature",
+          "requires": "METALLIC_ENABLE_OPENUSD=ON",
+          "source": "tests/scene/main.cpp:4997; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "SceneImport",
+          "name": "UsdcBinary",
+          "reason": "USD import is disabled in this build",
+          "category": "build-feature",
+          "requires": "METALLIC_ENABLE_OPENUSD=ON",
+          "source": "tests/scene/main.cpp:5022; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "SceneImport",
+          "name": "UsdzEmbeddedTexture",
+          "reason": "USD import is disabled in this build",
+          "category": "build-feature",
+          "requires": "METALLIC_ENABLE_OPENUSD=ON",
+          "source": "tests/scene/main.cpp:5041; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "SceneImport",
+          "name": "SuperSponzaUSDSmoke",
+          "reason": "USD import is disabled in this build",
+          "category": "build-feature",
+          "requires": "METALLIC_ENABLE_OPENUSD=ON and METALLIC_TEST_SUPER_SPONZA_USD=1",
+          "source": "tests/scene/main.cpp:5068; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "SceneLoading",
+          "name": "ZorahFullOpenReportsMissingCook",
+          "reason": "Set METALLIC_TEST_ZORAH_FULL=1 for the local asset",
+          "category": "opt-in",
+          "requires": "METALLIC_TEST_ZORAH_FULL=1 and local Zorah full asset",
+          "source": "tests/scene/main.cpp:7584; observed in hosted CPU CI run 43564254434"
+        },
+        {
+          "suite": "SceneLoading",
+          "name": "SuperSponzaImagesSmoke",
+          "reason": "Set METALLIC_TEST_SUPER_SPONZA_IMAGES=1 to decode the 6 GiB image fixture",
+          "category": "opt-in",
+          "requires": "METALLIC_TEST_SUPER_SPONZA_IMAGES=1 and local 6 GiB SuperSponza glTF fixture",
+          "source": "tests/scene/main.cpp:7786; observed in hosted CPU CI run 43564254434"
         }
       ]
     }

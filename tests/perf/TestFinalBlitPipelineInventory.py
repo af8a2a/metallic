@@ -32,13 +32,14 @@ def parse_expected_sources(text):
     entry = re.compile(
         r'\s*\{"([^"\\]+\.metallic_graph\.json)",\s*'
         r'(?:"([^"\\]*)"|\{\s*"([^"\\]*)",\s*(true|false)'
-        r'(?:,\s*(true|false)(?:,\s*(true|false))?)?\s*\})\s*\},')
+        r'(?:,\s*(true|false)(?:,\s*(true|false)(?:,\s*(true|false)(?:,\s*(true|false))?)?)?)?\s*\})\s*\},')
     expected = {}
     position = 0
     while block[position:].strip():
         match = entry.match(block, position)
         require(match is not None, "Unparsed expectedSources initializer entry")
-        filename, source, braced_source, fixed_display, solar_flare, fixed_exposure = match.groups()
+        (filename, source, braced_source, fixed_display, solar_flare,
+         fixed_exposure, allow_auxiliary_outputs, post_display_nr) = match.groups()
         require(filename not in expected, f"Duplicate expectedSources key: {filename}")
         require(Path(filename).name == filename and "/" not in filename and "\\" not in filename,
                 f"Expected a pipeline basename: {filename}")
@@ -47,6 +48,8 @@ def parse_expected_sources(text):
             fixed_display == "true",
             solar_flare == "true",
             fixed_exposure == "true",
+            allow_auxiliary_outputs == "true",
+            post_display_nr == "true",
         )
         position = match.end()
     require(expected, "Empty expectedSources initializer")
@@ -64,7 +67,8 @@ def validate_inventory(expected, paths):
     return actual
 
 
-def validate_presentation(graph, expected_source, fixed_display=False, solar_flare=False, fixed_exposure=False):
+def validate_presentation(graph, expected_source, fixed_display=False, solar_flare=False,
+                          fixed_exposure=False, allow_auxiliary_outputs=False, post_display_nr=False):
     """Mirror the static part of FinalBlitPipelinesTest::hasFinalOutput exactly."""
     nodes = {}
     node_ids = set()
@@ -107,14 +111,21 @@ def validate_presentation(graph, expected_source, fixed_display=False, solar_fla
             require(upstream in incoming(destination), f"{destination} must receive {upstream}")
         expected_source = "SunLensFlare.color"
     nr = nodes.get("DLSSNR")
-    if nr is not None:
+    if not post_display_nr and nr is not None:
         require(nr["type"] == "DLSSNRPass", "DLSSNR has wrong pass type")
         require(incoming("DLSSNR.inputColor") == [expected_source],
                 "DLSSNR.inputColor must have exactly the expected source")
         expected_source = "DLSSNR.color"
     final = nodes.get("FinalBlit")
     require(final is not None and final["type"] == "FinalBlitPass", "Missing FinalBlitPass terminal")
-    require(fixed_display or not graph.get("outputs", []), "Explicit graph outputs bypass automatic presentation")
+    outputs = graph.get("outputs", [])
+    expected_terminal = "DLSSNR.color" if post_display_nr else "FinalBlit.color"
+    if not fixed_display:
+        if allow_auxiliary_outputs:
+            require(bool(outputs) and outputs[0] == expected_terminal,
+                    f"Auxiliary outputs must list {expected_terminal} first")
+        else:
+            require(not outputs, "Explicit graph outputs bypass automatic presentation")
     grading = nodes.get("ColorGrading")
     require(not fixed_display or grading is None, "Fixed display must omit ColorGrading")
     if needs_grading:
@@ -129,6 +140,12 @@ def validate_presentation(graph, expected_source, fixed_display=False, solar_fla
         require(not incoming("FinalBlit.source") and
                 final.get("properties", {}).get("calibrationPattern", False),
                 "Unconnected FinalBlit requires calibrationPattern")
+    if post_display_nr:
+        require(nr is not None and nr["type"] == "DLSSNRPass", "Post-display DLSSNR requires DLSSNRPass")
+        require(nr.get("properties", {}).get("displayReferredInput", False),
+                "Post-display DLSSNR must enable displayReferredInput")
+        require(incoming("DLSSNR.inputColor") == ["FinalBlit.color"],
+                "Post-display DLSSNR.inputColor must receive FinalBlit.color")
 
 
 class FinalBlitPipelineInventoryTests(unittest.TestCase):
@@ -192,15 +209,19 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
             '{"d.metallic_graph.json", {"Source.color", false}},\n'
             '{"e.metallic_graph.json", {"Source.color", false, true}},\n'
             '{"f.metallic_graph.json", {"Trace.color", true, false}},\n'
-            '{"g.metallic_graph.json", {"Deferred.color", false, false, true}},')
+            '{"g.metallic_graph.json", {"Deferred.color", false, false, true}},\n'
+            '{"h.metallic_graph.json", {"Resolve.color", false, false, false, true}},\n'
+            '{"i.metallic_graph.json", {"Fringe.color", false, false, false, true, true}},')
         self.assertEqual(parse_expected_sources(text), {
-            "a.metallic_graph.json": ("Source.color", False, False, False),
-            "b.metallic_graph.json": ("", False, False, False),
-            "c.metallic_graph.json": ("Trace.color", True, False, False),
-            "d.metallic_graph.json": ("Source.color", False, False, False),
-            "e.metallic_graph.json": ("Source.color", False, True, False),
-            "f.metallic_graph.json": ("Trace.color", True, False, False),
-            "g.metallic_graph.json": ("Deferred.color", False, False, True),
+            "a.metallic_graph.json": ("Source.color", False, False, False, False, False),
+            "b.metallic_graph.json": ("", False, False, False, False, False),
+            "c.metallic_graph.json": ("Trace.color", True, False, False, False, False),
+            "d.metallic_graph.json": ("Source.color", False, False, False, False, False),
+            "e.metallic_graph.json": ("Source.color", False, True, False, False, False),
+            "f.metallic_graph.json": ("Trace.color", True, False, False, False, False),
+            "g.metallic_graph.json": ("Deferred.color", False, False, True, False, False),
+            "h.metallic_graph.json": ("Resolve.color", False, False, False, True, False),
+            "i.metallic_graph.json": ("Fringe.color", False, False, False, True, True),
         })
 
     def test_initializer_rejects_duplicate_key(self):
@@ -396,6 +417,26 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
                 graph["edges"].append(copy.deepcopy(graph["edges"][0]))
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "Duplicate"):
                 validate_presentation(graph, "Source.color")
+
+    def test_auxiliary_outputs_and_post_display_nr(self):
+        graph = self.fixture(physical=True)
+        graph["outputs"] = ["FinalBlit.color", "Temporal.indirectDiffuse"]
+        with self.assertRaisesRegex(ValueError, "Explicit graph outputs"):
+            validate_presentation(graph, "Source.color")
+        validate_presentation(graph, "Source.color", allow_auxiliary_outputs=True)
+        graph["outputs"] = ["Temporal.indirectDiffuse", "FinalBlit.color"]
+        with self.assertRaisesRegex(ValueError, "FinalBlit.color"):
+            validate_presentation(graph, "Source.color", allow_auxiliary_outputs=True)
+
+        nr_graph = self.fixture(physical=True)
+        nr_graph["nodes"].append({"id": 5, "name": "DLSSNR", "type": "DLSSNRPass",
+                                  "properties": {"displayReferredInput": True}})
+        nr_graph["edges"].append({"id": 9, "src": "FinalBlit.color", "dst": "DLSSNR.inputColor"})
+        nr_graph["outputs"] = ["DLSSNR.color", "Temporal.indirectDiffuse"]
+        validate_presentation(nr_graph, "Source.color", allow_auxiliary_outputs=True, post_display_nr=True)
+        nr_graph["nodes"][-1]["properties"]["displayReferredInput"] = False
+        with self.assertRaisesRegex(ValueError, "displayReferredInput"):
+            validate_presentation(nr_graph, "Source.color", allow_auxiliary_outputs=True, post_display_nr=True)
 
 
 if __name__ == "__main__":
