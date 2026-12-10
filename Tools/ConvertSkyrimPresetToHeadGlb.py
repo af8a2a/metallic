@@ -1266,6 +1266,8 @@ def main() -> None:
     parser.add_argument("--tex-size", type=int, default=2048, help="Output skin texture resolution (default 2048)")
     parser.add_argument("--no-cbbe-bust", action="store_true", help="Export head-only without attaching CBBE neck/shoulder bust")
     parser.add_argument("--keep-hair", action="store_true", help="Keep original NIF hair/hairline card meshes")
+    parser.add_argument("--groom-lashes", action="store_true", help="Omit flat alpha-cutout eyelash cards from GLB and attach 3D Groom eyelashes instead")
+    parser.add_argument("--groom-brows", action="store_true", help="Omit flat alpha-cutout eyebrow cards from GLB and attach 3D Groom eyebrows instead")
     parser.add_argument("--bust-z-cut", type=float, default=103.5, help="Skyrim Z height for horizontal bust cut (default 103.5 = upper chest)")
     parser.add_argument("--bust-x-radius", type=float, default=9.1, help="Skyrim half-width for sculptural shoulder clip (default 9.1)")
     args = parser.parse_args()
@@ -1606,7 +1608,7 @@ def main() -> None:
                 )
             )
         lash_sub = extract_submesh(lash_comp_ids)
-        if lash_sub is not None and lash_alb_png is not None:
+        if lash_sub is not None and lash_alb_png is not None and not args.groom_lashes:
             lv, ln, ltg, lu, lt = lash_sub
             parts.append(
                 GlbMeshPart(
@@ -1664,27 +1666,28 @@ def main() -> None:
                 brow_nrm_png = png_bytes_from_array(flat, "RGB")
             (tex_dir / f"{args.name}_Brow_Normal.png").write_bytes(brow_nrm_png)
 
-            bv = skyrim_to_gltf_pos(brow.verts, eye_center_sky, scale)
-            bn_v = compute_smooth_normals(bv, brow.tris)
-            bt_v = compute_mikkt_tangents(bv, bn_v, brow.uvs, brow.tris)
-            parts.append(
-                GlbMeshPart(
-                    node_name=f"{args.name}_Brows",
-                    material_name="Brows",
-                    verts=bv,
-                    normals=bn_v,
-                    tangents=bt_v,
-                    uvs=brow.uvs,
-                    tris=brow.tris,
-                    base_color_png=brow_alb_png,
-                    normal_png=brow_nrm_png,
-                    alpha_mode="MASK",
-                    alpha_cutoff=0.28,
-                    double_sided=True,
-                    roughness_factor=0.58,
+            if not args.groom_brows:
+                bv = skyrim_to_gltf_pos(brow.verts, eye_center_sky, scale)
+                bn_v = compute_smooth_normals(bv, brow.tris)
+                bt_v = compute_mikkt_tangents(bv, bn_v, brow.uvs, brow.tris)
+                parts.append(
+                    GlbMeshPart(
+                        node_name=f"{args.name}_Brows",
+                        material_name="Brows",
+                        verts=bv,
+                        normals=bn_v,
+                        tangents=bt_v,
+                        uvs=brow.uvs,
+                        tris=brow.tris,
+                        base_color_png=brow_alb_png,
+                        normal_png=brow_nrm_png,
+                        alpha_mode="MASK",
+                        alpha_cutoff=0.28,
+                        double_sided=True,
+                        roughness_factor=0.58,
+                    )
                 )
-            )
-            has_brow = True
+                has_brow = True
 
     # Mouth (recess gently inside oral cavity and darken so teeth never peek through closed-lip micro-gap!)
     has_mouth = False
@@ -1757,6 +1760,69 @@ def main() -> None:
         has_mouth=has_mouth,
         has_lashes=has_lashes,
     )
+
+    scene_out = REPO_ROOT / "Asset" / "LookDev" / "GroomShowcase" / f"GroomLookDev_{args.name}.metallic_scene.json"
+    companion_grooms: list[dict] = []
+
+    if args.groom_lashes:
+        from GenerateSkyrimEyelashGroom import (
+            extract_lash_curves_from_nif,
+            synthesize_eyelashes,
+            write_eyelash_materials_and_json,
+            write_eyelash_mgrm_v2,
+        )
+
+        lash_name = f"{args.name}Eyelashes"
+        lash_dir = out_dir / "Grooms" / lash_name
+        lash_dir.mkdir(parents=True, exist_ok=True)
+        lash_curves = extract_lash_curves_from_nif(nif_path, eye_center_sky, scale, head_glb=glb_path)
+        lash_recs, lash_pts = synthesize_eyelashes(lash_curves, glb_path)
+        write_eyelash_mgrm_v2(lash_dir / f"{lash_name}.mgrm", lash_recs, lash_pts, glb_path, scalp_mesh_index=0)
+        lash_json = write_eyelash_materials_and_json(lash_dir, lash_name)
+        companion_grooms.append(
+            {
+                "id": 2,
+                "name": lash_name,
+                "assetPath": lash_json.relative_to(scene_out.parent).as_posix(),
+                "visible": True,
+            }
+        )
+
+    if args.groom_brows and (tex_dir / f"{args.name}_Brow_Albedo.png").exists():
+        from GenerateSkyrimEyebrowGroom import (
+            extract_brow_mesh_from_nif,
+            synthesize_eyebrows,
+            write_eyebrow_materials_and_json,
+            write_eyebrow_mgrm_v2,
+        )
+
+        brow_name = f"{args.name}Eyebrows"
+        brow_dir = out_dir / "Grooms" / brow_name
+        brow_dir.mkdir(parents=True, exist_ok=True)
+        bv_g, bu_g, bt_g = extract_brow_mesh_from_nif(nif_path, eye_center_sky, scale)
+        brow_recs, brow_pts = synthesize_eyebrows(
+            brow_v=bv_g,
+            brow_uv=bu_g,
+            brow_tris=bt_g,
+            brow_alpha_tex=(tex_dir / f"{args.name}_Brow_Albedo.png"),
+            head_glb=glb_path,
+        )
+        write_eyebrow_mgrm_v2(brow_dir / f"{brow_name}.mgrm", brow_recs, brow_pts, glb_path, scalp_mesh_index=0)
+        brow_json = write_eyebrow_materials_and_json(brow_dir, brow_name)
+        companion_grooms.append(
+            {
+                "id": 3,
+                "name": brow_name,
+                "assetPath": brow_json.relative_to(scene_out.parent).as_posix(),
+                "visible": True,
+            }
+        )
+
+    if companion_grooms:
+        sc = json.loads(scene_out.read_text(encoding="utf-8"))
+        sc["world"]["grooms"] = companion_grooms
+        scene_out.write_text(json.dumps(sc, indent=4), encoding="utf-8")
+        print(f"[Scene] Attached 3D facial grooms {[g['name'] for g in companion_grooms]} -> {scene_out}")
 
     all_v = np.vstack([p.verts for p in parts])
     print(f"\n[Done] Exported {glb_path} ({glb_path.stat().st_size / (1024*1024):.2f} MB)")

@@ -413,8 +413,19 @@ def synthesize_groom_strands(
         f"strands/ribbon min={counts.min()} med={int(np.median(counts))} max={counts.max()}"
     )
 
-    # Build fast spatial lookup trees on target head & head+bust surface
-    head_tree = cKDTree(head_v)
+    # Build fast spatial lookup trees on anatomical true-scalp (strictly excluding protruding ear
+    # pinnae, cheeks, face below brows, and jawline so floating side-curtain cards never snap their
+    # roots onto the cheek or ear cartilage) and full head+bust surface for collision clearance.
+    is_ear_v = (
+        (np.abs(head_v[:, 0]) > 0.250)
+        & (head_v[:, 1] < 0.31)
+        & (head_v[:, 2] > -0.18)
+        & (head_v[:, 2] < 0.08)
+    )
+    is_scalp_v = ((head_v[:, 1] >= 0.295) | ((head_v[:, 2] <= -0.15) & (head_v[:, 1] >= -0.05))) & (~is_ear_v)
+    scalp_v = head_v[is_scalp_v] if np.any(is_scalp_v) else head_v
+    scalp_n = head_n[is_scalp_v] if np.any(is_scalp_v) else head_n
+    scalp_tree = cKDTree(scalp_v)
     body_tree = cKDTree(body_v)
     scalp_center_gltf = np.array([0.0, 0.24, -0.02], dtype=np.float32)
 
@@ -544,27 +555,29 @@ def synthesize_groom_strands(
         pts += wave_lat[..., None] * w_dir + wave_nrm[..., None] * p_cn
         pts_f = pts.astype(np.float32)
 
-        # 1. Scalp Root Grounding (smooth exponential falloff from root)
+        # 1. Anatomical Scalp-Only Root Grounding (smooth exponential falloff from root; never snaps
+        #    floating mid-height curtain cards onto ears, cheeks, or jawline)
         roots_r = pts_f[:, 0, :]
-        r_dists, r_nn = head_tree.query(roots_r)
-        ground_mask = (r_dists < 0.045) & ((roots_r[:, 1] > 0.14) | (roots_r[:, 2] < 0.16))
+        r_dists, r_nn = scalp_tree.query(roots_r)
+        ground_mask = r_dists < 0.036
         if np.any(ground_mask):
-            target_root = head_v[r_nn[ground_mask]] - 0.0025 * head_n[r_nn[ground_mask]]
+            target_root = scalp_v[r_nn[ground_mask]] - 0.0025 * scalp_n[r_nn[ground_mask]]
             delta_root = target_root - roots_r[ground_mask]
             falloff = np.exp(-((t_base / 0.16) ** 2)).astype(np.float32)
             pts_f[ground_mask] += delta_root[:, None, :] * falloff[None, :, None]
             grounded_total += int(ground_mask.sum())
 
-        # 2. Smooth cheekbone bare-skin corridor tuck (preserves center forehead bangs |X| < 0.202)
+        # 2. Smooth cheekbone bare-skin corridor tuck (preserves center forehead bangs |X| < 0.202
+        #    and covers the full cheekbone-to-earlobe Y/Z corridor so no lower tips hook back inward)
         if cheek_tuck > 0.0:
             ax = np.abs(pts_f[:, :, 0])
             py_c = pts_f[:, :, 1]
             pz_c = pts_f[:, :, 2]
-            target_ax = 0.280
-            w_x = _smoothstep(0.202, 0.222, ax) * (1.0 - _smoothstep(0.270, 0.284, ax))
-            w_y = _smoothstep(0.02, 0.06, py_c) * (1.0 - _smoothstep(0.215, 0.248, py_c))
-            w_z = _smoothstep(0.160, 0.205, pz_c)
-            w_t = (t_base.astype(np.float32)[None, :] ** 1.25)
+            target_ax = 0.296
+            w_x = _smoothstep(0.202, 0.222, ax) * (1.0 - _smoothstep(0.286, 0.302, ax))
+            w_y = _smoothstep(-0.10, -0.03, py_c) * (1.0 - _smoothstep(0.215, 0.248, py_c))
+            w_z = _smoothstep(0.005, 0.050, pz_c)
+            w_t = _smoothstep(0.0, 0.22, t_base.astype(np.float32))[None, :]
             tuck_w = np.clip(cheek_tuck, 0.0, 1.0) * w_x * w_y * w_z * w_t
             need_push = np.maximum(0.0, target_ax - ax) * tuck_w
             if np.any(need_push > 1e-4):
@@ -733,13 +746,16 @@ def write_hair_materials_and_scene(
     if head_scene_path is not None and head_scene_path.exists():
         sc = json.loads(head_scene_path.read_text(encoding="utf-8"))
         rel_groom = strands_json.relative_to(head_scene_path.parent).as_posix()
+        # Preserve any companion grooms (e.g. 3D eyelashes id=2) attached to the head scene
+        companions = [g for g in sc.get("world", {}).get("grooms", []) if int(g.get("id", 1)) != 1]
         sc["world"]["grooms"] = [
             {
                 "id": 1,
                 "name": name,
                 "assetPath": rel_groom,
                 "visible": True,
-            }
+            },
+            *companions,
         ]
         scene_out = head_scene_path.parent / f"GroomLookDev_Annie_{name}.metallic_scene.json"
         scene_out.write_text(json.dumps(sc, indent=4), encoding="utf-8")
@@ -759,7 +775,7 @@ def main() -> None:
     parser.add_argument("--color-preset", choices=sorted(COLOR_PRESETS.keys()), default="chestnut")
     parser.add_argument("--strands", type=int, default=26000, help="Target total 3D strand count (default 26000)")
     parser.add_argument("--points", type=int, default=0, help="Control vertices per strand (0 = length-adaptive 8..14, default 0)")
-    parser.add_argument("--max-segments", type=int, default=258000, help="Segment cap to stay within 262K real-time fast path (default 258000)")
+    parser.add_argument("--max-segments", type=int, default=253500, help="Segment cap leaving headroom for 3D eyelashes + eyebrows within 262K fast path (default 253500)")
     parser.add_argument("--guide-ratio", type=float, default=0.03, help="Fallback guide ratio when ribbon guides are disabled")
     parser.add_argument("--eye-center", type=float, nargs=3, default=[0.0, 6.778, 123.277], help="Skyrim eye center matching AnniePortrait.glb")
     parser.add_argument("--scale", type=float, default=0.05155, help="Skyrim->glTF scale matching AnniePortrait.glb")
