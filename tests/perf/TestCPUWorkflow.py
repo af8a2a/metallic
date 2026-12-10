@@ -112,6 +112,9 @@ def contract_errors(workflow, script, requirements):
     require(script, "Invoke-LoggedNative -FilePath ./External/slang/bin/slangc.exe -Arguments @('-version')", 'Slang version')
     require(script, "Invoke-LoggedNative -FilePath cmake -Arguments @('--build', '--preset', 'metallic-ci', '--parallel', '2') -LogName 'build.log'", 'bounded preset build')
     require(script, "Invoke-LoggedNative -FilePath ctest -Arguments @(\n    '--preset', 'metallic-ci', '--output-on-failure', '--no-tests=error', '--output-junit', $junitPath\n) -LogName 'ctest.log'", 'preset CTest with JUnit')
+    require(script, "'-B', 'Tools/SummarizeTestResults.py', $junitPath, '--require-all',", 'outer CTest skip summary')
+    require(script, "'--known-skips', 'tests/KnownSkips.json', '--skip-profile', 'cpu-ci-scene-sdk-off',", 'native Scene KnownSkips baseline check')
+    require(script, "'-B', 'Tools/SummarizeTestResults.py', $taskXml, $debugXml, '--require-all',", 'native Task/Debug zero-skip check')
     return errors
 
 
@@ -258,6 +261,14 @@ class CPUWorkflowSourceTests(unittest.TestCase):
     def test_comments_cannot_supply_install_or_pins(self):
         self.reject('script', "    '-m', 'pip', 'install',", "    # '-m', 'pip', 'install',", 'CPU dependency install')
         self.reject('requirements', 'scipy==1.15.3', '# scipy==1.15.3', 'CPU dependency pins')
+
+    def test_skip_summaries_and_known_skips_baseline_cannot_disappear(self):
+        self.reject('script', "'-B', 'Tools/SummarizeTestResults.py', $junitPath, '--require-all',",
+                    "'-B', 'Tools/SummarizeTestResults.py', $junitPath,", 'outer CTest skip summary')
+        self.reject('script', "'--known-skips', 'tests/KnownSkips.json', '--skip-profile', 'cpu-ci-scene-sdk-off',",
+                    '', 'native Scene KnownSkips baseline check')
+        self.reject('script', "'-B', 'Tools/SummarizeTestResults.py', $taskXml, $debugXml, '--require-all',",
+                    "'-B', 'Tools/SummarizeTestResults.py', $taskXml, $debugXml,", 'native Task/Debug zero-skip check')
 
 
 if __name__ == '__main__':

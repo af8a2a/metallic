@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "description": "Source-verified inventory of every GTEST_SKIP site in tests/editor/ plus Nsight integration opt-in contracts. Enforced by tests/perf/TestEditorSkipMatrix.py.",
+  "productionPlatformGuards": [
+    "Source/Runtime/Render/Core/SlangSnapshotFileSystem.h::validateNotifications returns false on non-Windows because directory change notifications require Windows IOCP/ReadDirectoryChangesW.",
+    "Source/Runtime/Render/Core/SlangCompileContext.inc::CompilerProducerSeal::create throws on non-Windows rather than creating an unverified persistent-cache seal.",
+    "Source/Runtime/Render/Core/SlangWarmupBatch.inc routes non-Windows warmup batches to the fresh-compile path instead of unverified persistent-cache reuse."
+  ],
+  "editorSkipSites": [
+    {
+      "file": "tests/editor/NativeShaderWarmupRequestsTests.cpp",
+      "suite": "NativeShaderWarmupRequests",
+      "tests": ["FoldedFamiliesHaveOnlyTheirClosedRuntimeTuples"],
+      "reasonPrefix": "Closed source families use ACEScg",
+      "category": "config",
+      "platformLimit": "Process-static working color space configuration (not Windows-only).",
+      "retentionReason": "Closed runtime tuple assertions are defined for the ACEScg working color space.",
+      "substitutePlan": "Run dedicated ACEScg and Rec.709 child processes with separate expected tuple sets."
+    },
+    {
+      "file": "tests/editor/CompilerProducerSealTests.cpp",
+      "suite": "CompilerProducerSealTest",
+      "tests": ["CacheHitRetainsHostAndSDKWriteDeleteExclusion"],
+      "reasonPrefix": "Compiler producer pinning requires Windows sharing semantics",
+      "category": "platform-windows",
+      "platformLimit": "Requires Windows CreateFileW read-only/share-read handles that deny GENERIC_WRITE/DELETE on host and Slang SDK DLLs.",
+      "retentionReason": "POSIX advisory locks are not equivalent to Windows share-deny enforcement; non-Windows refuses persistent cache seal creation in production.",
+      "substitutePlan": "Add pure host contract tests for seal identity/invalidation once a non-Windows immutable producer mechanism is specified."
+    },
+    {
+      "file": "tests/editor/ShaderPostprocessTests.cpp",
+      "suite": "ShaderPostprocessTest",
+      "tests": ["SlangAppendedPassesPreserveSelectedO0AndEliminateResolvedO1Branches"],
+      "reasonPrefix": "Both appended Slang passes and the external cleanup control require SPIRV-Tools",
+      "category": "build-feature",
+      "platformLimit": "Requires METALLIC_ENABLE_SPIRV_TOOLS=ON (not OS-specific).",
+      "retentionReason": "Compares real SPIR-V dead-branch cleanup output produced by SPIRV-Tools.",
+      "substitutePlan": "Run in a SPIRV-Tools-enabled lane; do not substitute a fake optimizer for bytecode assertions."
+    },
+    {
+      "file": "tests/editor/ShaderPostprocessTests.cpp",
+      "suite": "ShaderPostprocessTest",
+      "tests": ["UnavailableOptimizerDoesNotFallBackToSourceOrWriteCache"],
+      "reasonPrefix": "Run with METALLIC_ENABLE_SPIRV_TOOLS=OFF to exercise unavailable backend",
+      "category": "build-feature",
+      "platformLimit": "Requires METALLIC_ENABLE_SPIRV_TOOLS=OFF so the optimizer backend is absent.",
+      "retentionReason": "Exercises the negative path where SPIRV-Tools is compiled out and explicit cleanup must fail without writing cache.",
+      "substitutePlan": "Covered by SDK-off / SPIRV-Tools-off builds (such as metallic-ci when MetallicShaderRequestsTests is built)."
+    },
+    {
+      "file": "tests/editor/ShaderRequestsTests.cpp",
+      "suite": "ShaderRequestCompileTest",
+      "tests": ["ReusedCompilerReportsOnlyCurrentInvocationTiming"],
+      "reasonPrefix": "Slang SDK elapsed-time counters are unavailable",
+      "category": "sdk-capability",
+      "platformLimit": "Depends on Slang SDK reporting elapsed-time performance counters.",
+      "retentionReason": "Avoids fabricating timing bounds when the active Slang SDK does not expose timing counters.",
+      "substitutePlan": "Keep SDK counter integration on builds with timing counters; cover per-invocation reset plumbing separately if a fake timing sink is added."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["RejectedOriginalAliasDoesNotRegisterRepresentativeIdentity"],
+      "reasonPrefix": "Windows process environment policy injection",
+      "category": "platform-windows",
+      "platformLimit": "Fixture mutates METALLIC_SLANG_OPTIMIZATION with _putenv_s mid-batch.",
+      "retentionReason": "Verifies mid-batch policy drift rejects provisional alias registration.",
+      "substitutePlan": "Replace _putenv_s with portable setenv/unsetenv RAII helper to enable on non-Windows."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["RealSlangColdAllHitMixedPrivateHeaderShadowAndOrdinaryCacheFailures"],
+      "reasonPrefix": "Live epoch qualification uses Windows notifications; fresh fallback is covered separately",
+      "category": "platform-windows",
+      "platformLimit": "Requires Windows directory notifications for live epoch qualification.",
+      "retentionReason": "Non-Windows takes the fresh-compile fallback instead of live epoch reuse.",
+      "substitutePlan": "Inject controllable epoch/proof backend for cache-transition contract tests; keep real Windows notification integration."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["IndependentModulesKeepPrivateDependenciesThroughMixedPublication"],
+      "reasonPrefix": "Live epoch qualification uses Windows notifications",
+      "category": "platform-windows",
+      "platformLimit": "Requires Windows directory notifications for live epoch qualification.",
+      "retentionReason": "Verifies per-module private dependency isolation during live epoch publication.",
+      "substitutePlan": "Add synthetic invocation-proof provenance unit tests while keeping real Slang/Windows integration."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["IssuedTokensAcceptedHitUnionAndActualFilePublicationGates"],
+      "reasonPrefix": "Windows notification epoch contract",
+      "category": "platform-windows",
+      "platformLimit": "Uses Windows SlangSnapshotFileSystem notification epochs.",
+      "retentionReason": "Verifies issued token tracking, accepted-read union, corrupt envelope rejection, and edit-then-restore invalidation.",
+      "substitutePlan": "Split pure token/envelope/publication checks onto synthetic snapshot backend; retain OS notification test on Windows."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["TransactionPreservesDistinctItemProofsWithoutBatchUnion"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Constructs dependency proofs via Windows SlangSnapshotFileSystem.",
+      "retentionReason": "Ensures transaction stages per-item proofs without merging unrelated batch dependencies.",
+      "substitutePlan": "Test SlangWarmupCacheTransaction with synthetic ShaderNamespaceProof fixtures on non-Windows."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["NamespaceEnumerationPreservesHiddenUnicodeAndEmptyDirectories"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Uses Windows FILE_ATTRIBUTE_HIDDEN/FILE_ATTRIBUTE_SYSTEM and Windows snapshot enumeration.",
+      "retentionReason": "POSIX dotfiles are not equivalent to Windows HIDDEN/SYSTEM file attributes.",
+      "substitutePlan": "Split portable Unicode/empty-directory enumeration tests from Windows attribute-specific checks."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["CachedProofIgnoresUnrelatedNamesButRejectsObservedChanges"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Uses Windows SlangSnapshotFileSystem proof capture and cache acceptance.",
+      "retentionReason": "Verifies positively/negatively observed path changes invalidate cached proofs while unrelated names do not.",
+      "substitutePlan": "Cover pure proof-matching logic with synthetic ShaderNamespaceProof inputs on non-Windows."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["CacheHitValidationReadsOnlyInvocationDependencies"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Uses Windows writable file mapping to mutate bytes without close-time notifications.",
+      "retentionReason": "Proves cache-hit validation hashes invocation dependencies even when directory notifications do not fire.",
+      "substitutePlan": "Use injectable byte/notification source on non-Windows; keep Windows mapping integration."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["CacheHitValidationChecksOriginalDependencyBytes"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Uses Windows writable file mapping with monitor_original snapshot mapping.",
+      "retentionReason": "Proves original dependency byte mutations invalidate hits even when frozen copies match.",
+      "substitutePlan": "Test original-vs-frozen provenance comparison with synthetic snapshot fixtures on non-Windows."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["CacheHitValidationRejectsNamespaceShadow"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Uses Windows SlangSnapshotFileSystem negative-lookup proof capture.",
+      "retentionReason": "Verifies newly created shadowing headers invalidate recorded negative lookups.",
+      "substitutePlan": "Cover negative-lookup shadow rejection with injectable namespace state on non-Windows."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["CacheHitValidationRejectsReparseReplacement"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Tests Windows directory reparse-point replacement.",
+      "retentionReason": "Verifies directory replacement with a reparse point invalidates cached proofs.",
+      "substitutePlan": "Add POSIX symlink-replacement contract test separately without claiming full Windows reparse coverage."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["CacheHitValidationRejectsReparseReplacement"],
+      "reasonPrefix": "Windows directory symlink unavailable: ",
+      "category": "os-capability",
+      "platformLimit": "Requires Windows privilege or Developer Mode for CreateSymbolicLinkW directory symlinks.",
+      "retentionReason": "Reports actual GetLastError() rather than fabricating pass or mutating machine ACLs.",
+      "substitutePlan": "Run in Developer Mode / elevated Windows lane when symlink verification is required."
+    },
+    {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderWarmupBatch",
+      "tests": ["GenericSnapshotsKeepPerFileProofQualification"],
+      "reasonPrefix": "Windows snapshot proof fixture",
+      "category": "platform-windows",
+      "platformLimit": "Seeds initial ShaderNamespaceProof from Windows SlangSnapshotFileSystem.",
+      "retentionReason": "Verifies notification-less GenericSnapshot still qualifies every persisted envelope.",
+      "substitutePlan": "Construct synthetic valid ShaderNamespaceProof directly to run this pure transaction test on all platforms."
+    },
+    {
+      "file": "tests/editor/SlangSourcePreparationTests.cpp",
+      "suite": "SlangSourcePreparationTest",
+      "tests": [
+        "SearchOrderKeepsRequestIdentityAndOutputWhileSharingSourceImage",
+        "PreparationDoesNotWriteCacheAndSharesOnlyEquivalentCaptureRoots",
+        "ChangedDependencyInvalidatesPreparedImageEvenWithRestoredTimestamp",
+        "MissingSearchPathOutsideCapturedNamespaceRejectsReuse",
+        "NewShadowingHeaderInvalidatesPreparedNamespace",
+        "PipelineDumpOverwriteKeepsWatchingTheWorkingDirectory",
+        "ConcurrentPreparationAndOrdinaryAcquisitionCaptureOnce",
+        "PreparedImageSurvivesWorkerExitAndStillDetectsDependencyChanges"
+      ],
+      "reasonPrefix": "Live source epoch qualification requires Windows directory notifications",
+      "category": "platform-windows",
+      "platformLimit": "Fixture SetUp skips on non-Windows because live source epoch reuse requires Windows directory notifications and producer seal.",
+      "retentionReason": "Non-Windows refuses live epoch reuse in production; skipping prevents false failures without faking OS notifications.",
+      "substitutePlan": "Keep live OS notification integration on Windows; split pure capture-root/single-flight contracts onto an injectable provider if cross-platform persistent caching is added."
+    }
+  ],
+  "nsightIntegration": {
+    "cmakeOption": "METALLIC_NSIGHT_INTEGRATION_TESTS",
+    "defaultEnabled": false,
+    "requirements": [
+      "WIN32",
+      "METALLIC_HAS_NSIGHT_GRAPHICS_CAPTURE",
+      "METALLIC_NSIGHT_INTEGRATION_TESTS=ON",
+      "Installed NVIDIA Nsight Graphics host (ngfx / ngfx-replay)",
+      "METALLIC_HAS_STREAMLINE (additionally required for startup case)"
+    ],
+    "externalProcesses": [
+      "LookDev (target editor executable)",
+      "ngfx (Nsight Graphics host launched during live GPU Trace handshake and replay requests)",
+      "MetallicNsightReplay (uninjected worker process launched before capture injection for collection)",
+      "ngfx-replay (launched by ngfx host with --loop-count 3 --trace-timeout 120 during collection)"
+    ],
+    "cases": {
+      "disabled": {"scriptTimeoutSeconds": 180, "ctestTimeoutSeconds": 200},
+      "startup": {"scriptTimeoutSeconds": 180, "ctestTimeoutSeconds": 200, "requiresStreamline": true},
+      "export": {"scriptTimeoutSeconds": 180, "ctestTimeoutSeconds": 200},
+      "collection": {"scriptTimeoutSeconds": 600, "ctestTimeoutSeconds": 620},
+      "invalid-metrics": {"scriptTimeoutSeconds": 75, "ctestTimeoutSeconds": 200}
+    }
+  }
+}

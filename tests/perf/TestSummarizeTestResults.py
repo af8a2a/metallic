@@ -269,6 +269,44 @@ class SummarizeTestResultsTests(unittest.TestCase):
         self.assertEqual(report["skipBaseline"], {
             "profile": "minizorah-opt-in-disabled", "known": 2, "unexpected": 0})
 
+    def test_repository_cpu_ci_scene_profile_matches_sources(self):
+        root = SOURCE.parent.parent
+        data = json.loads((root / "tests/KnownSkips.json").read_text(encoding="utf-8"))
+        profile = data["profiles"]["cpu-ci-scene-sdk-off"]
+        self.assertEqual(len(profile["skips"]), 9)
+        expected = [
+            ("glTFInstancing", "ZorahFullMetadata", "Set METALLIC_TEST_ZORAH_FULL=1 for the local asset",
+             "tests/scene/glTFInstancingTests.cpp"),
+            ("glTFInstancing", "ZorahFullProbes", "Set METALLIC_ZORAH_Z1_PROBES to generated probes.json",
+             "tests/scene/glTFInstancingTests.cpp"),
+            ("GeometryAttributes", "ZorahProbesMatchIndependentResidentImport", "Set METALLIC_ZORAH_Z2_PROBES to cooked probes.json",
+             "tests/scene/GeometryAttributesTests.cpp"),
+            ("SceneImport", "USDFeatures", "USD import is disabled in this build", "tests/scene/main.cpp"),
+            ("SceneImport", "UsdcBinary", "USD import is disabled in this build", "tests/scene/main.cpp"),
+            ("SceneImport", "UsdzEmbeddedTexture", "USD import is disabled in this build", "tests/scene/main.cpp"),
+            ("SceneImport", "SuperSponzaUSDSmoke", "USD import is disabled in this build", "tests/scene/main.cpp"),
+            ("SceneLoading", "ZorahFullOpenReportsMissingCook", "Set METALLIC_TEST_ZORAH_FULL=1 for the local asset",
+             "tests/scene/main.cpp"),
+            ("SceneLoading", "SuperSponzaImagesSmoke", "Set METALLIC_TEST_SUPER_SPONZA_IMAGES=1 to decode the 6 GiB image fixture",
+             "tests/scene/main.cpp"),
+        ]
+        xml = ET.Element("testsuites")
+        for entry, (suite, name, reason, source) in zip(profile["skips"], expected):
+            self.assertEqual((entry["suite"], entry["name"], entry["reason"]), (suite, name, reason))
+            self.assertIn(source, entry["source"])
+            text = (root / source).read_text(encoding="utf-8")
+            self.assertIn(f'GTEST_SKIP() << "{reason}"', text)
+            case = ET.SubElement(ET.SubElement(xml, "testsuite", name=suite), "testcase", name=name)
+            ET.SubElement(case, "skipped", message=f"{source}:1\n{reason}")
+        path = self.fixture(ET.tostring(xml, encoding="unicode"))
+        output = self.directory / "cpu-ci-scene-profile.json"
+        self.assertEqual(self.invoke(path, "--known-skips", root / "tests/KnownSkips.json",
+                                     "--skip-profile", "cpu-ci-scene-sdk-off", "--json", output)[0], 0)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["counts"], {"passed": 0, "skipped": 9, "failed": 0, "total": 9})
+        self.assertEqual(report["skipBaseline"], {
+            "profile": "cpu-ci-scene-sdk-off", "known": 9, "unexpected": 0})
+
     def test_mixed_counts_use_cases_not_root_or_suite_totals(self):
         path = self.fixture(MIXED)
         report = summary.summarize([path])

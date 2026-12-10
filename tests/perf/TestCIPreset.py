@@ -16,7 +16,8 @@ REQUIRED_CHECKS = ("MetallicShaderModuleOwnershipAudit", "MetallicShaderModuleOw
                    "MetallicRepositoryConventionsAudit", "MetallicRepositoryConventionsTests",
                    "MetallicSceneStreamingBoundaryAudit", "MetallicWorkingColorAudit",
                    "MetallicShaderRegistryUsageAudit", "MetallicComputeKernelUsageAudit",
-                   "MetallicShaderPipelineBenchTests", "MetallicCPUWorkflowTests")
+                   "MetallicShaderPipelineBenchTests", "MetallicCPUWorkflowTests",
+                   "MetallicEditorSkipMatrixTests")
 BUILD_DIR = None
 
 

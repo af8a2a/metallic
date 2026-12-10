@@ -1026,6 +1026,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME MetallicTestResultSummaryTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/TestSummarizeTestResults.py")
     set_tests_properties(MetallicTestResultSummaryTests PROPERTIES LABELS "tools;cpu;skip-policy" TIMEOUT 30)
+    add_test(NAME MetallicEditorSkipMatrixTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/TestEditorSkipMatrix.py")
+    set_tests_properties(MetallicEditorSkipMatrixTests PROPERTIES LABELS "tools;cpu;skip-policy" TIMEOUT 30)
     add_test(NAME MetallicPathTraceSSAEvidenceTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/TestPathTraceSSA.py")
     set_tests_properties(MetallicPathTraceSSAEvidenceTests PROPERTIES LABELS "shader;perf;cpu" TIMEOUT 120)
