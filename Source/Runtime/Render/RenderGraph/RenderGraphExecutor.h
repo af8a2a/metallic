@@ -233,8 +233,12 @@ public:
     RenderGraphPreviewRenderer(const RenderGraphPreviewRenderer&) = delete;
     RenderGraphPreviewRenderer& operator=(const RenderGraphPreviewRenderer&) = delete;
 
+    static DeviceDesc defaultDeviceDesc(bool enableValidation = false, bool enableRayQuery = false, bool enableAftermath = true,
+        bool enableSynchronizationValidation = false, ValidationSink validationSink = {}, bool enableStreamline = false);
     Result<> initialize(bool enableValidation = false, bool enableRayQuery = false, bool enableAftermath = true,
         bool enableSynchronizationValidation = false, ValidationSink validationSink = {}, bool enableStreamline = false);
+    // Borrow an external Device (caller must keep externalDevice alive past renderer destruction).
+    Result<> initializeWithDevice(Device& externalDevice, bool enableStreamline = false);
     Result<> render(RenderGraph& graph, uint32_t width, uint32_t height);
     // Disabling readback still completes the frame, but leaves pixels() empty.
     Result<> render(
@@ -243,6 +247,12 @@ public:
         uint32_t height,
         std::string_view outputName,
         bool readback = true);
+    // Read back exported Texture2D outputs from the last rendered frame without re-executing the graph.
+    Result<> readbackOutput(std::string_view outputName, std::vector<std::byte>& outBytes, Format* outFormat = nullptr);
+    Result<> readbackOutputs(
+        std::span<const std::string_view> outputNames,
+        std::vector<std::vector<std::byte>>& outBytes,
+        std::vector<Format>* outFormats = nullptr);
     // Bind before rendering; the scene must outlive the preview renderer.
     // This keeps scene-owned lighting and world overrides in the same scene.
     void bindRuntimeScene(const scene::Scene* scene);

@@ -101,6 +101,16 @@ public:
                 "OneBounceNoCache", "OneBounceCached"};
             const std::array guideNames{"albedo", "specularAlbedo", "normalRoughness", "linearDepth",
                 "motionVectors", "specularHitDistance", "depth"};
+            const std::array<std::string_view, 7> guideOutputs{
+                "PathTrace.albedo", "PathTrace.specularAlbedo", "PathTrace.normalRoughness",
+                "PathTrace.linearDepth", "PathTrace.motionVectors", "PathTrace.specularHitDistance",
+                "PathTrace.depth"};
+            std::unique_ptr<Device> sharedDevice;
+            const auto createdDevice = createDevice(
+                RenderGraphPreviewRenderer::defaultDeviceDesc(context.enableValidation, true, false))
+                .transform([&](auto value) { sharedDevice = std::move(value); });
+            if (hasError(createdDevice, Error::Unsupported)) { return RHITestResult::skip("SHaRC requires ray query and bindless"); }
+            requireSharc(bool(createdDevice), "Create shared SHaRC preview device");
             Json report = Json::object();
             for (uint32_t mode = 0; mode < averages.size(); ++mode) {
                 const std::string label = labels[mode];
@@ -162,8 +172,7 @@ public:
                 requireSharc(preview.setWorldEnvironment(world), "Set world");
                 preview.setRawReadbackEnabled(true);
                 preview.setExecutionCaptureEnabled(true);
-                const auto initialized = preview.initialize(context.enableValidation, true, false);
-                if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("SHaRC requires ray query and bindless"); }
+                const auto initialized = preview.initializeWithDevice(*sharedDevice, false);
                 requireSharc(bool(initialized), "Initialize preview");
                 auto& mean = averages[mode];
                 mean.resize(kSize * kSize * 4, 0.0);
@@ -214,10 +223,10 @@ public:
                 hdr.write(reinterpret_cast<const char*>(meanFloat.data()), std::streamsize(meanFloat.size() * sizeof(float)));
                 std::string log;
                 requireSharc(saveRgba8Png(root / (label + ".png"), reinterpret_cast<const uint8_t*>(preview.pixels().data()), kSize, kSize, log), log);
-                for (const char* name : guideNames) {
-                    requireSharc(bool(preview.render(graph, kSize, kSize, "PathTrace." + std::string(name))), preview.lastLog());
-                    guides[mode].push_back(preview.readbackBytes());
-                    requireSharc(!guides[mode].back().empty(), "Missing guide bytes");
+                requireSharc(bool(preview.readbackOutputs(guideOutputs, guides[mode])), preview.lastLog());
+                requireSharc(guides[mode].size() == guideNames.size(), "Missing guide outputs");
+                for (const auto& bytes : guides[mode]) {
+                    requireSharc(!bytes.empty(), "Missing guide bytes");
                 }
                 auto& movingMean = movingAverages[mode];
                 movingMean.resize(mean.size(), 0.0);
@@ -234,15 +243,16 @@ public:
                 if (defaultBudget_ && (mode == 0 || mode == 2)) {
                     // Runtime 1 -> 4 -> 1 must select the matching Base/Query
                     // program, including resource-only compiled-pass reuse.
-                    requireSharc(bool(preview.render(graph, kSize, kSize, "PathTrace.linearDepth")), preview.lastLog());
-                    const auto primaryDepth = preview.readbackBytes();
+                    std::vector<std::byte> primaryDepth;
+                    requireSharc(bool(preview.readbackOutput("PathTrace.linearDepth", primaryDepth)), preview.lastLog());
                     for (uint32_t samples : {4u, 1u}) {
                         requireSharc(graph.setNodeRuntimeProperty(nodeId, "samples", samples), "Change camera ray count");
                         requireSharc(graph.dirty(), "Sample specialization change did not invalidate the graph");
                         renderColor();
                         requireSharc(hasStage("SHaRC query") == cacheEnabled, "Sample switch changed the cache mode");
-                        requireSharc(bool(preview.render(graph, kSize, kSize, "PathTrace.linearDepth")), preview.lastLog());
-                        requireSharc(preview.readbackBytes() == primaryDepth, "Sample switch changed primary depth guides");
+                        std::vector<std::byte> switchedDepth;
+                        requireSharc(bool(preview.readbackOutput("PathTrace.linearDepth", switchedDepth)), preview.lastLog());
+                        requireSharc(switchedDepth == primaryDepth, "Sample switch changed primary depth guides");
                     }
                 }
                 if (cacheEnabled) {

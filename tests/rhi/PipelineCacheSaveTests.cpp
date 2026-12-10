@@ -14,6 +14,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 
 namespace metallic::tests {
@@ -48,6 +49,21 @@ void writeSamples(std::ofstream& file, const std::vector<SaveSample>& samples)
     file << ']';
 }
 
+bool ensureProbeSource(const std::filesystem::path& path, std::string_view content)
+{
+    std::error_code error;
+    if (std::filesystem::is_regular_file(path, error) && !error) {
+        std::ifstream existing(path, std::ios::binary);
+        std::string current((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+        if (existing && current == content) { return true; }
+    }
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error) { return false; }
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(content.data(), std::streamsize(content.size()));
+    return bool(output);
+}
+
 class PipelineCacheDeferredSaveTest final : public RHITest {
 public:
     PipelineCacheDeferredSaveTest()
@@ -59,18 +75,18 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        const auto root = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-save" /
-            std::to_string(Clock::now().time_since_epoch().count()));
+        const auto baseDir = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-save");
+        const auto root = baseDir / std::to_string(Clock::now().time_since_epoch().count());
+        const auto shaderRoot = baseDir / "shared-shaders";
         std::filesystem::create_directories(root);
-        {
-            std::ofstream source(root / "DeferredCacheProbe.slang");
-            source << "#ifndef SAVE_THREADS\n#define SAVE_THREADS 31\n#endif\n"
-                      "[shader(\"compute\")] [numthreads(SAVE_THREADS, 1, 1)]\n"
-                      "void cacheProbeMain(uint3 id : SV_DispatchThreadID) {}\n";
-            if (!source) { return RHITestResult::fail("could not write cache-save source fixture"); }
+        if (!ensureProbeSource(shaderRoot / "DeferredCacheProbe.slang",
+                "#ifndef SAVE_THREADS\n#define SAVE_THREADS 31\n#endif\n"
+                "[shader(\"compute\")] [numthreads(SAVE_THREADS, 1, 1)]\n"
+                "void cacheProbeMain(uint3 id : SV_DispatchThreadID) {}\n")) {
+            return RHITestResult::fail("could not write cache-save source fixture");
         }
-        const std::string sourceRoot = root.string();
-        const std::string sourceCacheRoot = (root / "spirv").string();
+        const std::string sourceRoot = shaderRoot.string();
+        const std::string sourceCacheRoot = (baseDir / "shared-spirv").string();
         auto& registry = ShaderRegistry::instance();
         std::vector<std::unique_ptr<ShaderModule>> modules;
         std::string log;
@@ -87,19 +103,49 @@ public:
             modules.push_back(std::move(*module));
         }
 
+        const char* useProductionEnv = std::getenv("METALLIC_TEST_PRODUCTION_PSO_CACHE");
+        const bool useProductionFixture = useProductionEnv != nullptr && std::string_view(useProductionEnv) == "1";
         const std::filesystem::path productionFixture = PROJECT_SOURCE_DIR "/.cache/pso/ScenePathTracePass.pso";
         const auto syncPath = root / "synchronous.pso";
         const auto deferredPath = root / "deferred.pso";
         std::error_code fileError;
-        const bool fixtureAvailable = std::filesystem::is_regular_file(productionFixture, fileError);
-        if (fileError == std::errc::no_such_file_or_directory) { fileError.clear(); }
-        if (fileError) { return RHITestResult::fail("could not inspect optional production cache: " + fileError.message()); }
-        if (fixtureAvailable) {
-            // Keep the user's cache immutable; all native exports target these copies.
-            std::filesystem::copy_file(productionFixture, syncPath, fileError);
-            if (fileError) { return RHITestResult::fail("could not copy cache fixture: " + fileError.message()); }
-            std::filesystem::copy_file(syncPath, deferredPath, fileError);
-            if (fileError) { return RHITestResult::fail("could not duplicate cache fixture: " + fileError.message()); }
+        bool fixtureAvailable = false;
+        if (useProductionFixture) {
+            fixtureAvailable = std::filesystem::is_regular_file(productionFixture, fileError);
+            if (fileError == std::errc::no_such_file_or_directory) { fileError.clear(); }
+            if (fileError) { return RHITestResult::fail("could not inspect optional production cache: " + fileError.message()); }
+            if (fixtureAvailable) {
+                // Keep the user's cache immutable; all native exports target these copies.
+                std::filesystem::copy_file(productionFixture, syncPath, fileError);
+                if (fileError) { return RHITestResult::fail("could not copy cache fixture: " + fileError.message()); }
+                std::filesystem::copy_file(syncPath, deferredPath, fileError);
+                if (fileError) { return RHITestResult::fail("could not duplicate cache fixture: " + fileError.message()); }
+            }
+        } else {
+            // Build a small deterministic synthetic seed cache instead of copying and re-exporting
+            // a multi-megabyte production .pso on every run. Set METALLIC_TEST_PRODUCTION_PSO_CACHE=1
+            // to exercise the full production ScenePathTracePass.pso fixture.
+            const SlangMacroDefine seedMacro{"SAVE_THREADS", "30"};
+            auto seedCode = registry.getShader({.moduleName = "DeferredCacheProbe", .entryPointName = "cacheProbeMain",
+                .searchPath = sourceRoot.c_str(), .macroDefines = {&seedMacro, 1}},
+                {.cacheDirectory = sourceCacheRoot.c_str()}, log);
+            if (!seedCode) { return RHITestResult::fail("cache-save seed shader compilation failed: " + log); }
+            auto seedModule = registry.getShaderModule(context.device, {.spirv = seedCode->spirv});
+            if (!seedModule) { return RHITestResult::fail("cache-save seed shader module creation failed"); }
+            const auto seedPath = root / "seed.pso";
+            const std::string seedPathString = seedPath.string();
+            auto seedCache = context.device.createPipelineCache({.filePath = seedPathString.c_str(), .saveOnDestroy = false});
+            if (!seedCache) { return RHITestResult::fail("synthetic seed cache creation failed"); }
+            auto seedPipeline = context.device.createComputePipeline(
+                {.computeShader = {seedModule->get()}, .pipelineCache = seedCache->get()});
+            if (!seedPipeline || !(*seedCache)->save()) {
+                return RHITestResult::fail("synthetic seed cache persistence failed");
+            }
+            std::filesystem::copy_file(seedPath, syncPath, fileError);
+            if (fileError) { return RHITestResult::fail("could not copy synthetic seed cache: " + fileError.message()); }
+            std::filesystem::copy_file(seedPath, deferredPath, fileError);
+            if (fileError) { return RHITestResult::fail("could not duplicate synthetic seed cache: " + fileError.message()); }
+            fixtureAvailable = true;
         }
         const std::string syncPathString = syncPath.string();
         const std::string deferredPathString = deferredPath.string();
@@ -343,17 +389,17 @@ public:
         constexpr uint32_t kWorkerCount = 4;
         constexpr uint32_t kRounds = 8;
         constexpr uint32_t kCreateCount = kWorkerCount * kRounds;
-        const auto root = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-concurrent" /
-            std::to_string(Clock::now().time_since_epoch().count()));
+        const auto baseDir = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-concurrent");
+        const auto root = baseDir / std::to_string(Clock::now().time_since_epoch().count());
+        const auto shaderRoot = baseDir / "shared-shaders";
         std::filesystem::create_directories(root);
-        {
-            std::ofstream source(root / "ConcurrentCacheProbe.slang");
-            source << "[shader(\"compute\")] [numthreads(CACHE_THREADS, 1, 1)]\n"
-                      "void computeMain(uint3 id : SV_DispatchThreadID) {}\n";
-            if (!source) { return RHITestResult::fail("could not write concurrent cache shader fixture"); }
+        if (!ensureProbeSource(shaderRoot / "ConcurrentCacheProbe.slang",
+                "[shader(\"compute\")] [numthreads(CACHE_THREADS, 1, 1)]\n"
+                "void computeMain(uint3 id : SV_DispatchThreadID) {}\n")) {
+            return RHITestResult::fail("could not write concurrent cache shader fixture");
         }
-        const std::string sourceRoot = root.string();
-        const std::string spirvRoot = (root / "spirv").string();
+        const std::string sourceRoot = shaderRoot.string();
+        const std::string spirvRoot = (baseDir / "shared-spirv").string();
         std::array<std::unique_ptr<ShaderModule>, kVariantCount> modules;
         for (uint32_t variant = 0; variant < kVariantCount; ++variant) {
             const std::string threads = std::to_string(41 + variant);
@@ -599,18 +645,18 @@ public:
 #endif
             }
         } limit;
-        const auto root = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-rebuild" /
-            std::to_string(Clock::now().time_since_epoch().count()));
+        const auto baseDir = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-rebuild");
+        const auto root = baseDir / std::to_string(Clock::now().time_since_epoch().count());
+        const auto shaderRoot = baseDir / "shared-shaders";
         std::filesystem::create_directories(root);
-        {
-            std::ofstream source(root / "CacheRebuildProbe.slang");
-            source << "module CacheRebuildProbe;\n"
-                      "[shader(\"compute\")] [numthreads(REBUILD_THREADS, 1, 1)]\n"
-                      "void rebuildMain(uint3 id : SV_DispatchThreadID) {}\n";
-            if (!source) { return RHITestResult::fail("could not write rebuild shader fixture"); }
+        if (!ensureProbeSource(shaderRoot / "CacheRebuildProbe.slang",
+                "module CacheRebuildProbe;\n"
+                "[shader(\"compute\")] [numthreads(REBUILD_THREADS, 1, 1)]\n"
+                "void rebuildMain(uint3 id : SV_DispatchThreadID) {}\n")) {
+            return RHITestResult::fail("could not write rebuild shader fixture");
         }
-        const auto sourceRoot = root.string();
-        const auto sourceCacheRoot = (root / "spirv").string();
+        const auto sourceRoot = shaderRoot.string();
+        const auto sourceCacheRoot = (baseDir / "shared-spirv").string();
         std::array<std::unique_ptr<ShaderModule>, 2> modules;
         auto& registry = ShaderRegistry::instance();
         for (size_t index = 0; index < modules.size(); ++index) {

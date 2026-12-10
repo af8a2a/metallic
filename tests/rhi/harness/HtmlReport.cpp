@@ -147,71 +147,75 @@ Json htmlCase(const std::filesystem::path& directory, const Json& input, const J
     entry["seed"] = input.value("seed", Json(nullptr));
     entry["coverage"] = metadata.value("coverage", Json::array());
     auto& warnings = entry["warnings"];
-    const auto device = optionalObject(directory, "capabilities.json", warnings);
+    const bool hasDirectory = !directory.empty() && std::filesystem::is_directory(directory);
+    Json device = hasDirectory ? optionalObject(directory, "capabilities.json", warnings) : Json::object();
+    if (device.empty() && input.contains("device") && input.at("device").is_object()) {
+        device = input.at("device");
+    }
     entry["device"] = device.value("device", metadata.value("requiresDevice", true) ? "Unavailable" : "CPU only");
     entry["driver"] = device.value("driverInfo", "");
-    entry["validation"] = optionalObject(directory, "validation.json", warnings);
-    if (entry["validation"].dump().size() > 32000) {
+    entry["validation"] = hasDirectory ? optionalObject(directory, "validation.json", warnings) : Json::object();
+    if (!entry["validation"].empty() && entry["validation"].dump().size() > 32000) {
         entry["details"]["validation.json"] = boundedText(entry["validation"]);
         entry["validation"].erase("messages"); warnings.push_back("Validation text truncated for display; full artifact retained.");
     }
     entry["validationMode"] = device.value("validationMode", "Unknown");
     entry["details"]["input"] = boundedText(input);
     entry["details"]["result"] = boundedText(result);
-    for (const auto* name : {"diff.json", "sequence-diff.json", "graph-trace-checks.json", "graph.json", "encoding.json", "capabilities.json"}) {
-        const auto document = optionalJson(directory, name, warnings);
-        if (!document.empty()) { entry["details"][name] = boundedText(document); }
-    }
-    const auto trace = optionalObject(directory, "trace.json", warnings);
-    if (!trace.empty()) {
-        entry["trace"] = {{"compiled", trace.value("compiled", false)}, {"captureFailed", trace.value("captureFailed", true)},
-            {"events", trace.value("events", Json::array()).size()}, {"eventLimit", trace.value("eventLimit", 0)}};
-        if (trace.contains("events") && trace.at("events").is_array()) {
-            const auto& events = trace.at("events");
-            entry["details"]["trace (first 16 events)"] = boundedText(Json(events.begin(), events.begin() + std::min(size_t(16), events.size())));
+    if (hasDirectory) {
+        for (const auto* name : {"diff.json", "sequence-diff.json", "graph-trace-checks.json", "graph.json", "encoding.json", "capabilities.json"}) {
+            const auto document = optionalJson(directory, name, warnings);
+            if (!document.empty()) { entry["details"][name] = boundedText(document); }
         }
-    }
-    std::vector<std::string> names;
-    if (std::filesystem::exists(directory)) {
+        const auto trace = optionalObject(directory, "trace.json", warnings);
+        if (!trace.empty()) {
+            entry["trace"] = {{"compiled", trace.value("compiled", false)}, {"captureFailed", trace.value("captureFailed", true)},
+                {"events", trace.value("events", Json::array()).size()}, {"eventLimit", trace.value("eventLimit", 0)}};
+            if (trace.contains("events") && trace.at("events").is_array()) {
+                const auto& events = trace.at("events");
+                entry["details"]["trace (first 16 events)"] = boundedText(Json(events.begin(), events.begin() + std::min(size_t(16), events.size())));
+            }
+        }
+        std::vector<std::string> names;
         for (const auto& file : std::filesystem::directory_iterator(directory)) {
             const auto name = utf8(file.path().filename());
             if (name.ends_with(".html") || name.ends_with(".tmp") || !artifact(directory, name)) { continue; }
             names.push_back(name);
         }
-    }
-    std::sort(names.begin(), names.end());
-    size_t imageBytes = 0;
-    for (const auto& name : names) {
-        const auto path = artifact(directory, name).value();
-        entry["artifacts"].push_back({{"name", name}, {"href", url(name)}, {"bytes", std::filesystem::file_size(path)}});
-        try {
-            if (name.ends_with(".png") && entry["images"].size() < 4 && imageBytes < 512 * 1024) {
-                const auto data = bytes(path, 256 * 1024); imageBytes += data.size();
-                entry["images"].push_back({{"label", name}, {"actual", {{"src", "data:image/png;base64," + base64(data)}}}});
-            }
-            std::string expected;
-            if (name.ends_with("-actual.bin")) { expected = name.substr(0, name.size() - 11) + "-expected.bin"; }
-            else if (name == "actual.bin" || name == "readback.bin") { expected = "expected.bin"; }
-            if (!expected.empty() && entry["buffers"].size() < 4) {
-                if (const auto reference = artifact(directory, expected)) { entry["buffers"].push_back(binaryComparison(path, *reference)); }
-            }
-            if (name == "stderr.log" || name == "stdout.log") {
-                std::ifstream stream(path, std::ios::binary); std::string text(12000, '\0');
-                stream.read(text.data(), std::streamsize(text.size())); text.resize(size_t(stream.gcount()));
-                if (!text.empty()) { entry["details"][name] = text; }
-            }
-        } catch (const std::exception& error) { warnings.push_back(name + ": " + error.what()); }
-    }
-    const auto visuals = optionalJson(directory, "visuals.json", warnings);
-    if (visuals.is_array()) {
-        for (const auto& description : visuals) {
-            if (entry["images"].size() >= 4) { break; }
+        std::sort(names.begin(), names.end());
+        size_t imageBytes = 0;
+        for (const auto& name : names) {
+            const auto path = artifact(directory, name).value();
+            entry["artifacts"].push_back({{"name", name}, {"href", url(name)}, {"bytes", std::filesystem::file_size(path)}});
             try {
-                if (description.at("format") != "rgba8") { throw std::runtime_error("unsupported explicit preview format"); }
-                auto pair = Json{{"label", description.value("label", "RGBA8")}, {"actual", rgba(directory, description, "actual")}};
-                if (description.contains("expected")) { pair["expected"] = rgba(directory, description, "expected"); }
-                entry["images"].push_back(pair);
-            } catch (const std::exception& error) { warnings.push_back(std::string("visuals.json: ") + error.what()); }
+                if (name.ends_with(".png") && entry["images"].size() < 4 && imageBytes < 512 * 1024) {
+                    const auto data = bytes(path, 256 * 1024); imageBytes += data.size();
+                    entry["images"].push_back({{"label", name}, {"actual", {{"src", "data:image/png;base64," + base64(data)}}}});
+                }
+                std::string expected;
+                if (name.ends_with("-actual.bin")) { expected = name.substr(0, name.size() - 11) + "-expected.bin"; }
+                else if (name == "actual.bin" || name == "readback.bin") { expected = "expected.bin"; }
+                if (!expected.empty() && entry["buffers"].size() < 4) {
+                    if (const auto reference = artifact(directory, expected)) { entry["buffers"].push_back(binaryComparison(path, *reference)); }
+                }
+                if (name == "stderr.log" || name == "stdout.log") {
+                    std::ifstream stream(path, std::ios::binary); std::string text(12000, '\0');
+                    stream.read(text.data(), std::streamsize(text.size())); text.resize(size_t(stream.gcount()));
+                    if (!text.empty()) { entry["details"][name] = text; }
+                }
+            } catch (const std::exception& error) { warnings.push_back(name + ": " + error.what()); }
+        }
+        const auto visuals = optionalJson(directory, "visuals.json", warnings);
+        if (visuals.is_array()) {
+            for (const auto& description : visuals) {
+                if (entry["images"].size() >= 4) { break; }
+                try {
+                    if (description.at("format") != "rgba8") { throw std::runtime_error("unsupported explicit preview format"); }
+                    auto pair = Json{{"label", description.value("label", "RGBA8")}, {"actual", rgba(directory, description, "actual")}};
+                    if (description.contains("expected")) { pair["expected"] = rgba(directory, description, "expected"); }
+                    entry["images"].push_back(pair);
+                } catch (const std::exception& error) { warnings.push_back(std::string("visuals.json: ") + error.what()); }
+            }
         }
     }
     entry["kind"] = !entry["images"].empty() ? "texture" : !entry["buffers"].empty() ? "buffer" :
@@ -225,6 +229,7 @@ void writeHtmlReport(const std::filesystem::path& root, const Json& run, const J
         .dump(-1, ' ', true, Json::error_handler_t::replace);
     // JSON inside a script element must not contain a literal HTML end tag.
     std::string safe;
+    safe.reserve(data.size() + data.size() / 16);
     for (char c : data) {
         if (c == '<') { safe += "\\u003c"; }
         else if (c == '>') { safe += "\\u003e"; }
@@ -240,26 +245,35 @@ void writeHtmlReport(const std::filesystem::path& root, const Json& run, const J
     output.write(html.data(), std::streamsize(html.size())); output.close();
     std::filesystem::rename(temp, root / "report.html");
 }
-HtmlReport::HtmlReport(std::filesystem::path root, Json run) : root_(std::move(root)), run_(std::move(run))
+HtmlReport::HtmlReport(std::filesystem::path root, Json run, std::chrono::milliseconds aggregateFlushInterval)
+    : root_(std::move(root)), run_(std::move(run)), aggregateFlushInterval_(aggregateFlushInterval)
 {
     writeHtmlReport(root_, run_, cases_, false);
 }
 void HtmlReport::append(const std::filesystem::path& directory, const Json& input, const Json& result)
 {
     auto entry = htmlCase(directory, input, result);
-    writeHtmlReport(directory, {{"mode", "case"}}, Json::array({entry}), true);
-    const auto prefix = url(utf8(directory.lexically_relative(root_))) + "/";
-    entry["casePage"] = prefix + "report.html";
-    for (auto& file : entry["artifacts"]) { file["href"] = prefix + file.at("href").get<std::string>(); }
+    if (!directory.empty()) {
+        writeHtmlReport(directory, {{"mode", "case"}}, Json::array({entry}), true);
+        const auto prefix = url(utf8(directory.lexically_relative(root_))) + "/";
+        entry["casePage"] = prefix + "report.html";
+        for (auto& file : entry["artifacts"]) { file["href"] = prefix + file.at("href").get<std::string>(); }
+    }
     // Keep large repeated runs usable. The per-case report retains its previews.
-    if (previewBytes_ + entry.dump().size() > 24 * 1024 * 1024) {
+    size_t entryBytes = entry.dump().size();
+    if (previewBytes_ + entryBytes > 24 * 1024 * 1024) {
         entry["images"] = Json::array(); entry["buffers"] = Json::array(); entry["details"] = Json::object();
         entry["warnings"].push_back("Run preview budget reached; open the case report for details.");
+        entryBytes = entry.dump().size();
     }
-    previewBytes_ += entry.dump().size();
+    previewBytes_ += entryBytes;
     cases_.push_back(std::move(entry));
-    run_["durationMs"] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started_).count();
-    writeHtmlReport(root_, run_, cases_, false);
+    const auto now = std::chrono::steady_clock::now();
+    run_["durationMs"] = std::chrono::duration<double, std::milli>(now - started_).count();
+    if (aggregateFlushInterval_.count() <= 0 || now - lastAggregateFlush_ >= aggregateFlushInterval_) {
+        writeHtmlReport(root_, run_, cases_, false);
+        lastAggregateFlush_ = now;
+    }
 }
 void HtmlReport::finish()
 {

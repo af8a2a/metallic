@@ -669,9 +669,16 @@ Json verifyDeferred(const std::filesystem::path& directory, RenderGraphPreviewRe
     return report;
 }
 
+Result<std::unique_ptr<Device>> createSharedVsmPreviewDevice(
+    const RHITestContext& context, bench::ValidationRecorder& validation)
+{
+    return createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+        context.enableValidation, false, false, context.enableValidation, validation.sink()));
+}
+
 Json verifyMaskScene(RHITestContext& context, const std::filesystem::path& directory,
     const std::filesystem::path& source, const std::filesystem::path& cache,
-    bool metadataOnly, bench::ValidationRecorder& validation)
+    bool metadataOnly, bench::ValidationRecorder& validation, Device* sharedDevice = nullptr)
 {
     scene::SceneDocument scene;
     require(metadataOnly ? scene.loadStreamMetadata(source) : scene.load(source), scene.lastLoadResult().error);
@@ -682,8 +689,12 @@ Json verifyMaskScene(RHITestContext& context, const std::filesystem::path& direc
     RenderGraphPreviewRenderer preview;
     preview.bindRuntimeScene(&scene);
     validation.phase("MASK Preview initialize");
-    require(preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink()),
-        "MASK preview initialize");
+    if (sharedDevice != nullptr) {
+        require(preview.initializeWithDevice(*sharedDevice), "MASK preview initialize");
+    } else {
+        require(preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink()),
+            "MASK preview initialize");
+    }
     preview.setEnvironment({.enabled = false});
     auto lighting = scene.lighting();
     lighting.autoExposure.enabled = false; lighting.exposureEV100 = 0;
@@ -757,6 +768,13 @@ public:
                 {"width", kWidth}, {"height", kHeight}, {"cases", Json::array()}, {"validationEnabled", context.enableValidation},
                 {"standardDepthSource", "GPU fullscreen D32 conversion 1-depth from actual VisibilityBuffer depth, with matching camera metadata"},
                 {"rasterGeometry", "Both camera-raster paths use cooked StreamAsset geometry; resident/metadata-only distinguish VSM caster acquisition"}};
+            validation.phase("Preview initialize");
+            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            if (hasError(createdSharedDevice, Error::Unsupported)) {
+                return RHITestResult::skip("VSM scene requires Vulkan mesh shaders and native bindless descriptors");
+            }
+            require(createdSharedDevice, "VSM shared preview device initialize");
+            auto sharedDevice = std::move(*createdSharedDevice);
             std::map<std::string, Snapshot> decoded;
             for (bool metadataOnly : {false, true}) {
                 std::map<std::string, Snapshot> receiverOnly;
@@ -767,9 +785,7 @@ public:
                     RenderGraphPreviewRenderer preview;
                     preview.bindRuntimeScene(&scene);
                     validation.phase("Preview initialize");
-                    const auto initialized = preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink());
-                    if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("VSM scene requires Vulkan mesh shaders and native bindless descriptors"); }
-                    require(initialized, "VSM preview initialize: " + preview.lastLog());
+                    require(preview.initializeWithDevice(*sharedDevice), "VSM preview initialize: " + preview.lastLog());
                     preview.setEnvironment({.enabled = false});
                     auto lighting = scene.lighting();
                     lighting.autoExposure.enabled = false; lighting.exposureEV100 = 0;
@@ -851,7 +867,7 @@ public:
             }
             report["mask"] = Json::array();
             for (bool metadataOnly : {false, true}) {
-                for (auto& item : verifyMaskScene(context, directory, maskSource, maskCache, metadataOnly, validation)) {
+                for (auto& item : verifyMaskScene(context, directory, maskSource, maskCache, metadataOnly, validation, sharedDevice.get())) {
                     report["mask"].push_back(std::move(item));
                 }
             }
@@ -977,15 +993,19 @@ size_t visibilityDifference(const Snapshot& first, const Snapshot& second)
 
 void configureCachePreview(RenderGraphPreviewRenderer& preview, scene::SceneDocument& scene,
     RenderView& view, RHITestContext& context, bench::ValidationRecorder& validation,
-    const environment::WorldEnvironment& world)
+    const environment::WorldEnvironment& world, Device* sharedDevice = nullptr)
 {
     preview.bindRuntimeScene(&scene);
     require(view.setRenderResolution(kWidth, kHeight), "Set cache render extent");
     require(view.setCamera({.eye = {0,4,6}, .center = {0,0,0}, .fovDegrees = 50,
         .nearPlane = .1f, .farPlane = 100, .orthoHeight = 7}), "Set cache camera");
     preview.bindRenderView(&view);
-    require(preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink()),
-        "Initialize cache preview");
+    if (sharedDevice != nullptr) {
+        require(preview.initializeWithDevice(*sharedDevice), "Initialize cache preview");
+    } else {
+        require(preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink()),
+            "Initialize cache preview");
+    }
     preview.setEnvironment({.enabled = false});
     auto lighting = scene.lighting();
     lighting.autoExposure.enabled = false; lighting.exposureEV100 = 0;
@@ -1233,6 +1253,9 @@ public:
             std::string log;
             require(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = cache,
                 .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook cache fixture: " + log);
+            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared VSM cache device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (bool metadataOnly : {false, true}) {
                 const std::string mode = metadataOnly ? "Stream" : "Resident";
                 const auto modeDirectory = directory / mode;
@@ -1247,7 +1270,7 @@ public:
                 world.moon.illuminance = 3; world.moon.angularRadius = 0; world.moon.color = float3(.15f, .3f, 1);
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
-                configureCachePreview(preview, scene, view, context, validation, world);
+                configureCachePreview(preview, scene, view, context, validation, world, sharedDevice.get());
                 activeEvidence = std::make_shared<EvidenceState>();
                 auto graph = makeCacheGraph(source, cache);
                 auto compare = [&](const std::string& name, bool allowWorkOverflow = false) {
@@ -2186,6 +2209,9 @@ public:
             const auto floor = writeLocalFixture(directory/"Floor",false);
             const auto room = writeLocalFixture(directory/"Room",true);
             const auto nearFixture = writeLocalFixture(directory/"NearCrossing",false,true);
+            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared VSM local-lights device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (bool metadataOnly : {false,true}) {
                 const std::string mode = metadataOnly ? "Stream" : "Resident";
                 for (const LocalFixture* fixture : {&floor,&room,&nearFixture}) {
@@ -2196,7 +2222,7 @@ public:
                     require(metadataOnly ? scene.loadStreamMetadata(fixture->source) : scene.load(fixture->source),"Load local VSM fixture");
                     environment::WorldEnvironment world; world.sun.enabled=false; world.moon.enabled=false;
                     RenderView view; RenderGraphPreviewRenderer preview;
-                    configureCachePreview(preview,scene,view,context,validation,world);
+                    configureCachePreview(preview,scene,view,context,validation,world,sharedDevice.get());
                     scene::LightingSettings lighting; lighting.autoExposure.enabled=false;
                     if (isRoom) { lighting.lights.push_back(localLight("Point",false,{0,0,0})); }
                     else if (isNear) { lighting.lights.push_back(localLight("NearSpot",true,{0,3,0})); }
@@ -3680,6 +3706,9 @@ public:
             struct ProfileCase { uint32_t variant, timedArm; };
             constexpr std::array<ProfileCase, 7> cases{{
                 {0, UINT32_MAX}, {1, 1}, {1, 3}, {2, 1}, {2, 3}, {3, UINT32_MAX}, {4, UINT32_MAX}}};
+            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared VSM profiling device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const auto profileCase : cases) {
                 const uint32_t variant = profileCase.variant;
                 const bool local = variant == 1 || variant == 2, compact = variant == 2, streamed = variant == 3, tiny = variant == 4;
@@ -3708,7 +3737,7 @@ public:
                 world.moon.enabled = false;
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
-                configureCachePreview(preview, scene, view, context, validation, world);
+                configureCachePreview(preview, scene, view, context, validation, world, sharedDevice.get());
                 scene::LightingSettings lighting; lighting.autoExposure.enabled = false;
                 lighting.lights = {localLight("Point", false, {-1, 4, 0}), localLight("Spot", true, {1, 4, 0})};
                 for (auto& light : lighting.lights) { light.properties.sourceRadius = .05f; }
@@ -3988,6 +4017,9 @@ public:
             std::array<uint32_t, 12> clipmapStates{};
             std::array<uint32_t, 8> pageSizeStates{};
             std::array<uint64_t, 2> directionalReceivers{}, localReceivers{}, bitsetWords{};
+            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared VSM equivalence device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (bool streamed : {false, true}) {
                 for (const LocalFixture* fixture : std::array<const LocalFixture*, 4>{&floor, &near, &offscreen, &room}) {
                     if (focusedRoom && fixture != &room) { continue; }
@@ -4023,7 +4055,7 @@ public:
                         world.sun.illuminance = 3; world.moon.enabled = false;
                         RenderView view;
                         RenderGraphPreviewRenderer preview;
-                        configureCachePreview(preview, scene, view, context, validation, world);
+                        configureCachePreview(preview, scene, view, context, validation, world, sharedDevice.get());
                         if (roomCase) {
                             require(view.setCamera({.eye = {0,0,3}, .center = {6,6,0}, .fovDegrees = 65,
                                 .nearPlane = .05f, .farPlane = 30}), "Set point seam optimization view");

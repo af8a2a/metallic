@@ -12,14 +12,22 @@
 #include "Runtime/Scene/USDGroomImporter.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <string_view>
 
 namespace metallic::tests {
 namespace {
 using namespace render;
+
+bool rhiBenchmarksEnabled()
+{
+    const char* enabled = std::getenv("METALLIC_RUN_BENCHMARKS");
+    return enabled != nullptr && std::string_view(enabled) == "1";
+}
 class NativeStrandTest final : public RHITest
 {
 public:
@@ -749,6 +757,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -995,6 +1006,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -1294,6 +1308,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -2125,6 +2142,9 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -3173,6 +3193,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -3427,6 +3450,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& message) {
                 if (!ok) {
@@ -3902,6 +3928,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             const auto require = [](bool cond, const std::string& msg) {
                 if (!cond) { throw std::runtime_error(msg); }
@@ -4406,6 +4435,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             const auto require = [](bool cond, const std::string& msg) {
                 if (!cond) { throw std::runtime_error(msg); }
@@ -4970,6 +5002,9 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (!rhiBenchmarksEnabled()) {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             const auto require = [](bool cond, const std::string& msg) {
                 if (!cond) { throw std::runtime_error(msg); }

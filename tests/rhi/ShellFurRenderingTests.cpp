@@ -11,12 +11,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace metallic::tests {
@@ -928,6 +930,10 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
+        if (const char* enabled = std::getenv("METALLIC_RUN_BENCHMARKS");
+            enabled == nullptr || std::string_view(enabled) != "1") {
+            return RHITestResult::skip("Manual benchmark: set METALLIC_RUN_BENCHMARKS=1");
+        }
         try {
             auto require = [](bool ok, const std::string& msg) {
                 if (!ok) { throw std::runtime_error(msg); }
