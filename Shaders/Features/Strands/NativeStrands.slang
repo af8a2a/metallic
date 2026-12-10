@@ -2342,38 +2342,26 @@ float3 reconstructOpaqueSurfaceNormalWS(StrandParameters p, StrandFrame f, uint2
     return dot(n, toCam) < 0.0 ? -n : n;
 }
 
-// Energy-conserving Hair -> Opaque Head cast shadow across all active DOM Atlas views.
-// Each light v can only occlude up to its normalized contribution weight w_v * NdotL_v, preventing
-// both back-light skull bleed-through and terminator cliffs on grazing cheeks.
+// Hair -> opaque cast shadow across the active DOM atlas views.
 float sampleHairOnOpaqueMultiDomTransShared(
     StrandParameters p, StrandFrame f, uint2 px, float opaqueViewZ, float3 opaquePosWS, float shadowDensity)
 {
     uint domViews = max(min(f.domViewCount, kStrandMaxDomViews), 1u);
     uint domRes = f.domResolution;
-    float4 domWeights = f.domViewWeights;
-    float3 surfNormalWS = (domViews > 1u)
-        ? reconstructOpaqueSurfaceNormalWS(p, f, px, opaqueViewZ, opaquePosWS)
-        : float3(0.0, 0.0, 1.0);
+    float3 surfNormalWS = reconstructOpaqueSurfaceNormalWS(p, f, px, opaqueViewZ, opaquePosWS);
     float shadowOcclusion = 0.0;
     for (uint v = 0u; v < domViews; ++v) {
-        float w = (v == 0u) ? domWeights.x : ((v == 1u) ? domWeights.y : ((v == 2u) ? domWeights.z : domWeights.w));
-        if (w <= 1e-4 && domViews > 1u) { continue; }
-        float useW = domViews == 1u ? 1.0 : w;
+        float lightWeight = f.domViewWeights[v];
+        if (lightWeight <= 1e-4) { continue; }
         StrandDomView dv = gsDomViews[v];
         float3 lDir = safeNormalize(-dv.fwdHalfZ.xyz, float3(0, 0, 1));
         float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
 
-        float surfaceLitVis = 1.0;
-        if (domViews > 1u) {
-            // Smooth Lambertian facing factor: zero on back-facing skull (eliminates through-skull hair shadows),
-            // C1-continuous across grazing cheek/jawline terminators with zero shadow-map acne.
-            surfaceLitVis = smoothstep(0.0, 0.35, dot(surfNormalWS, lDir));
-        }
-        float effW = useW * surfaceLitVis;
-        if (effW <= 1e-4) { continue; }
+        float shadowWeight = strandOpaqueShadowWeight(lightWeight, dot(surfNormalWS, lDir));
+        if (shadowWeight <= 1e-4) { continue; }
 
         float hairTau = sampleDomOpticalDepthSoftDirect(p, domRes, dv, v, opaquePosWS - lDir * hairCastNudge, v == 0u);
-        shadowOcclusion += effW * (1.0 - exp(-hairTau * shadowDensity * 0.72));
+        shadowOcclusion += shadowWeight * (1.0 - exp(-hairTau * shadowDensity * 0.72));
     }
     return saturate(1.0 - shadowOcclusion);
 }

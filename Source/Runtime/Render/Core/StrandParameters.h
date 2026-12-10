@@ -283,6 +283,12 @@ static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDept
 static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
 static_assert(sizeof(StrandParameters) == 608 && offsetof(StrandParameters, light) == 400);
 #else
+// A DOM view can shadow only the part of the receiver lit from that direction.
+float strandOpaqueShadowWeight(float lightWeight, float NoL)
+{
+    return lightWeight * smoothstep(0.0, 0.35, NoL);
+}
+
 static const uint kStrandOctNormalValidBit = 0x80000000u;
 uint packStrandOctNormal(float3 n)
 {

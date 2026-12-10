@@ -362,7 +362,8 @@ public:
                     {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
                     {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
                     {"strands", nlohmann::json::array()}};
-                for (int row = 0; row < 17; ++row) {
+                // Cover the center receiver's light ray for both the tangent and front-lit directions.
+                for (int row = 0; row < 33; ++row) {
                     const double z = 1.36 + 0.005 * row;
                     castAsset["strands"].push_back(
                         {{"id", 5000u + uint32_t(row)},
@@ -396,6 +397,11 @@ public:
                 runtime("Fiber", "shadowMode", "deepOpacityMap");
                 runtime("Fiber", "hairOnOpaqueShadow", 1.0);
                 runtime("Fiber", "hairOnOpaqueShadowFloor", 0.36);
+                const auto tangentImg = floats("Fiber.color");
+                require(tangentImg[center + 3] == 0.0f && std::abs(tangentImg[center] - 1.0f) < 1e-4f,
+                        "A tangent DOM light shadowed the camera-facing opaque plane");
+                runtime("Strands", "lightDirection", {0.0, 1.0, 0.5});
+                runtime("Fiber", "lightDirection", {0.0, 1.0, 0.5});
                 auto castImg = floats("Fiber.color");
                 const float r = castImg[center + 0], g = castImg[center + 1], b = castImg[center + 2], a = castImg[center + 3];
                 require(a == 0.0f && r < 0.95f && r >= 0.34f,
