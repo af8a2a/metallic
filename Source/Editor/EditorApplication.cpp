@@ -515,7 +515,7 @@ std::filesystem::path openSceneFileDialog(
 #endif
 }
 
-enum class AssetFilePurpose { Environment, Decal, IESProfile };
+enum class AssetFilePurpose { Environment, Decal, ShellFurTexture, IESProfile };
 
 std::filesystem::path openAssetFileDialog(
     SDL_Window* window,
@@ -561,6 +561,10 @@ std::filesystem::path openAssetFileDialog(
     case AssetFilePurpose::Decal:
         openFilename.lpstrFilter = L"Decal textures (*.png;*.jpg;*.jpeg;*.tga;*.bmp;*.ktx2)\0*.png;*.jpg;*.jpeg;*.tga;*.bmp;*.ktx2\0";
         openFilename.lpstrTitle = L"Load Decal Texture";
+        break;
+    case AssetFilePurpose::ShellFurTexture:
+        openFilename.lpstrFilter = L"Shell-Fur control maps (*.png;*.jpg;*.jpeg;*.tga;*.bmp)\0*.png;*.jpg;*.jpeg;*.tga;*.bmp\0All Files (*.*)\0*.*\0";
+        openFilename.lpstrTitle = L"Load Shell-Fur Control Map";
         break;
     case AssetFilePurpose::IESProfile:
         openFilename.lpstrFilter = L"IES Profiles (*.ies)\0*.ies\0";
@@ -2497,6 +2501,11 @@ int EditorApplication::run(
             shutdown();
             return passed ? 0 : 1;
         }
+        if (environmentFlagEnabled("METALLIC_SMOKE_TEST_SHELL_FUR_INSPECTOR")) {
+            const bool passed = runShellFurInspectorSmokeTest();
+            shutdown();
+            return passed ? 0 : 1;
+        }
         if (resourceInspectorSmokeOutput || environmentFlagEnabled("METALLIC_SMOKE_TEST_RESOURCE_INSPECTOR")) {
             const bool passed = runResourceInspectorSmokeTest(resourceInspectorSmokeOutput);
             shutdown();
@@ -4403,6 +4412,17 @@ void EditorApplication::drawSceneGraphTab()
     for (const auto& decal : scene_.decals()) {
         attachments[scene_.decalSceneGraphParent(decal.id)].decals.push_back(&decal);
     }
+    for (const auto& fur : scene_.shellFurInstances()) {
+        scene::SceneEntity parentEntity = scene::kNullSceneEntity;
+        if (fur.attachedRenderNode >= 0 &&
+            static_cast<size_t>(fur.attachedRenderNode) < scene_.renderNodes().size()) {
+            const int32_t nodeIdx = scene_.renderNodes()[static_cast<size_t>(fur.attachedRenderNode)].nodeIndex;
+            if (nodeIdx >= 0) {
+                parentEntity = scene_.objectForNode(nodeIdx).entity();
+            }
+        }
+        attachments[parentEntity].shellFurs.push_back(&fur);
+    }
     const auto addWorldItem = [&](scene::WorldItemType type, uint64_t id) {
         const scene::WorldItemId item{type, id};
         attachments[scene_.worldItemSceneGraphParent(item)].worldItems.push_back(item);
@@ -4416,16 +4436,31 @@ void EditorApplication::drawSceneGraphTab()
     }
     for (const auto& light : lighting.rectLights) { addWorldItem(scene::WorldItemType::RectLight, light.stableId); }
     const auto* decal = selectedDecal();
+    const auto* shellFur = selectedShellFur();
     const auto worldItem = selectedWorldItem();
-    const auto selected = decal ? graph.object(scene_.decalSceneGraphParent(decal->id)) :
-        worldItem ? graph.object(scene_.worldItemSceneGraphParent(*worldItem)) : selectedSceneObject();
+    scene::ConstSceneObject selected{};
+    if (decal) {
+        selected = graph.object(scene_.decalSceneGraphParent(decal->id));
+    } else if (shellFur) {
+        if (shellFur->attachedRenderNode >= 0 &&
+            static_cast<size_t>(shellFur->attachedRenderNode) < scene_.renderNodes().size()) {
+            const int32_t nodeIdx = scene_.renderNodes()[static_cast<size_t>(shellFur->attachedRenderNode)].nodeIndex;
+            if (nodeIdx >= 0) {
+                selected = scene_.objectForNode(nodeIdx);
+            }
+        }
+    } else if (worldItem) {
+        selected = graph.object(scene_.worldItemSceneGraphParent(*worldItem));
+    } else {
+        selected = selectedSceneObject();
+    }
     const bool revealSelection = selected && (sceneTreeSelection_ != selected.entity() ||
         sceneTreeSelectionLifetime_ != graph.lifetimeRevision());
     sceneTreeSelection_ = selected.entity();
     sceneTreeSelectionLifetime_ = graph.lifetimeRevision();
     std::vector<scene::SceneEntity> revealPath;
     if (revealSelection) {
-        if (decal || worldItem || selectedRenderNode()) { revealPath.push_back(selected.entity()); }
+        if (decal || shellFur || worldItem || selectedRenderNode()) { revealPath.push_back(selected.entity()); }
         for (auto parent = selected.getComponent<scene::RelationshipComponent>().parent;
             parent != scene::kNullSceneEntity; parent = graph.object(parent).getComponent<scene::RelationshipComponent>().parent) {
             revealPath.push_back(parent);
@@ -4469,6 +4504,7 @@ void EditorApplication::drawSceneGraphTab()
                 }
             };
             drawGroup("Decals", ungrouped->second.decals, [this](const auto* row) { drawSceneDecal(*row); });
+            drawGroup("Shell Furs", ungrouped->second.shellFurs, [this](const auto* row) { drawSceneShellFur(*row); });
             drawGroup("Fog & Lights", ungrouped->second.worldItems, [this](auto row) { drawSceneWorldItem(row); });
         }
         ImGui::TreePop();
@@ -4603,6 +4639,10 @@ void EditorApplication::drawSceneListTab()
         drawDecalControls();
     }
 
+    if (ImGui::CollapsingHeader(("Shell Furs (" + std::to_string(scene_.shellFurInstances().size()) + ")###SceneShellFurs").c_str())) {
+        drawShellFurControls();
+    }
+
     if (ImGui::CollapsingHeader(("Textures (" + std::to_string(scene_.textures().size()) + ")").c_str())) {
         ImGui::BeginChild("TexturesScrollRegion", ImVec2(0, 120.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
         for (size_t index = 0; index < scene_.textures().size(); ++index) {
@@ -4720,6 +4760,11 @@ void EditorApplication::drawInspectorPanel()
         ImGui::End();
         return;
     }
+    if (const auto* fur = selectedShellFur()) {
+        drawShellFurInspector(*fur);
+        ImGui::End();
+        return;
+    }
     const scene::ConstSceneObject selectedObject = currentObject;
     if (sceneSelection_.type == SceneSelectionType::None ||
         (sceneSelection_.index < 0 && !selectedObject)) {
@@ -4731,6 +4776,7 @@ void EditorApplication::drawInspectorPanel()
     }
 
     drawSelectedMaterialInspector();
+    drawSelectedNodeShellFurInspector();
 
     if (instance) {
         ImGui::Text("Local offset: %s", scene::formatVec3(instance->localOffset).c_str());
@@ -4892,6 +4938,7 @@ void EditorApplication::drawInspectorPanel()
     }
     case SceneSelectionType::WorldItem:
     case SceneSelectionType::Decal:
+    case SceneSelectionType::ShellFur:
     case SceneSelectionType::None:
         break;
     }
@@ -6065,6 +6112,29 @@ bool EditorApplication::drawDecalInspector(scene::RenderDecal decal)
     return remove && changed;
 }
 
+std::filesystem::path EditorApplication::browseShellFurTextureFile(const std::filesystem::path& currentPath)
+{
+    std::filesystem::path initialDir = currentPath;
+    if (initialDir.empty()) {
+        initialDir = !scene_.documentPath().empty()
+            ? scene_.documentPath().parent_path()
+            : scene_.sourcePath().parent_path();
+    } else if (initialDir.is_relative()) {
+        const std::filesystem::path baseDir = !scene_.documentPath().empty()
+            ? scene_.documentPath().parent_path()
+            : scene_.sourcePath().parent_path();
+        if (!baseDir.empty()) {
+            initialDir = (baseDir / initialDir).lexically_normal();
+        }
+    }
+    std::string error;
+    std::filesystem::path picked = openAssetFileDialog(window_, initialDir, AssetFilePurpose::ShellFurTexture, error);
+    if (!error.empty()) {
+        sceneStatus_ = std::move(error);
+    }
+    return picked;
+}
+
 void EditorApplication::beginEnvironmentEdit()
 {
     if (environmentEditBaselineValid_) {
@@ -6213,6 +6283,7 @@ void EditorApplication::drawSceneNode(scene::SceneEntity entity, std::span<const
         }
         if (attached != attachments.end()) {
             for (const auto* decal : attached->second.decals) { drawSceneDecal(*decal); }
+            for (const auto* fur : attached->second.shellFurs) { drawSceneShellFur(*fur); }
             for (const auto item : attached->second.worldItems) { drawSceneWorldItem(item); }
         }
         ImGui::TreePop();

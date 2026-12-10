@@ -71,6 +71,7 @@ struct PipelineRecipe {
     PrimitiveTopology topology = PrimitiveTopology::TriangleList;
     RasterizationState rasterization;
     DepthStencilState depthStencil;
+    ColorBlendState colorBlend;
     bool usesBindlessHeap = false;
     bool indirectBindable = false;
     uint32_t bindlessUserPushDataSize = 0;

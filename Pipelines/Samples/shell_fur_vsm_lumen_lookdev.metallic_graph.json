@@ -1,0 +1,284 @@
+{
+    "version": 1,
+    "name": "Shell-Fur LookDev M1 (Bindless Maps + World VSM + Lumen Translucency GI)",
+    "nodes": [
+        {
+            "id": 1,
+            "name": "VBuffer",
+            "type": "VisibilityBufferPass",
+            "position": { "x": 40.0, "y": 240.0 },
+            "properties": {
+                "path": "Asset/LookDev/OpenPbrDefault/ShellFurVsmLumen.metallic_scene.json",
+                "camera": {
+                    "eye": [0.0, 1.05, 3.35],
+                    "center": [-0.04, 1.02, -0.05],
+                    "up": [0.0, 1.0, 0.0],
+                    "fovDegrees": 50.0,
+                    "projection": "perspective",
+                    "znear": 0.05,
+                    "zfar": 100.0
+                },
+                "visualization": "none",
+                "autoLod": false,
+                "lodLevel": 0
+            }
+        },
+        {
+            "id": 2,
+            "name": "Shadows",
+            "type": "VirtualShadowMapLightsPass",
+            "position": { "x": 340.0, "y": -60.0 },
+            "properties": {
+                "enabled": true,
+                "publishWorldShadows": true,
+                "pageSize": 128,
+                "virtualPagesPerAxis": 128,
+                "clipmapCount": 4,
+                "maxWorkItems": 524288,
+                "firstClipmapExtent": 1.5,
+                "shadowBias": 0.002,
+                "cacheEnabled": true,
+                "cacheLayering": false,
+                "lightCapacity": 2,
+                "physicalPageBudget": 1024,
+                "nearPlane": 0.01,
+                "filter": "pcf",
+                "pcfRadius": 1.0,
+                "compactOutputs": true,
+                "debugOutput": false
+            }
+        },
+        {
+            "id": 3,
+            "name": "Deferred",
+            "type": "VisibilityBufferDeferredPass",
+            "position": { "x": 360.0, "y": 240.0 },
+            "properties": {
+                "path": "Asset/LookDev/OpenPbrDefault/ShellFurVsmLumen.metallic_scene.json",
+                "bsdf": "openpbr",
+                "exportUpscalerGuides": true,
+                "outputLinear": true
+            }
+        },
+        {
+            "id": 4,
+            "name": "GlobalDistanceFieldPages",
+            "type": "GlobalDistanceFieldPagesPass",
+            "position": { "x": 40.0, "y": 560.0 },
+            "properties": {
+                "distanceFieldPaths": [],
+                "center": [0.0, 1.0, 0.0],
+                "extent": 3.0,
+                "resolution": 64,
+                "maxPhysicalPages": 1024,
+                "quantized": true,
+                "clipmapCount": 1,
+                "buildObjectGrid": true
+            }
+        },
+        {
+            "id": 5,
+            "name": "SurfaceCache",
+            "type": "LumenSurfaceCachePass",
+            "position": { "x": 340.0, "y": 560.0 },
+            "properties": {
+                "meshCardPaths": [],
+                "atlasSize": 64,
+                "tileResolution": 16,
+                "shadowedLighting": true,
+                "exportDirectIrradiance": true
+            }
+        },
+        {
+            "id": 6,
+            "name": "Radiosity",
+            "type": "LumenRadiosityPass",
+            "position": { "x": 640.0, "y": 560.0 },
+            "properties": {
+                "atlasSize": 64,
+                "tileResolution": 16,
+                "maxTraceDistance": 6.0
+            }
+        },
+        {
+            "id": 7,
+            "name": "TranslucencyVolume",
+            "type": "LumenTranslucencyVolumePass",
+            "position": { "x": 940.0, "y": 560.0 },
+            "properties": {
+                "gridPixelSize": 16,
+                "endDistanceMeters": 10.0,
+                "spatialFilter": true,
+                "jitter": false
+            }
+        },
+        {
+            "id": 8,
+            "name": "FurVis",
+            "type": "ShellFurVisibilityPass",
+            "position": { "x": 740.0, "y": 80.0 },
+            "properties": {
+                "autoAttachPrimaryMesh": true,
+                "overrideParameters": true,
+                "shellCount": 28,
+                "furLength": 0.055,
+                "strandDensity": 260.0,
+                "strandRadius": 0.56,
+                "clumpScale": 32.0,
+                "clumpStrength": 0.25,
+                "combStrength": 0.45,
+                "rootColor": [0.22, 0.14, 0.08],
+                "tipColor": [0.76, 0.58, 0.40],
+                "colorMapStrength": 1.0,
+                "aoRoot": 0.34,
+                "selfShadowDensity": 1.8,
+                "backscatterStrength": 0.65,
+                "microParallaxSteps": 2.0,
+                "shadingModel": "rtxcrFarField"
+            }
+        },
+        {
+            "id": 9,
+            "name": "FurLit",
+            "type": "ShellFurLightingPass",
+            "position": { "x": 1060.0, "y": 80.0 },
+            "properties": {
+                "useSceneLights": true,
+                "useEnvironmentLighting": true,
+                "lumenGiIntensity": 1.0,
+                "fallbackKeyIntensity": 2.6
+            }
+        },
+        {
+            "id": 10,
+            "name": "FurBlend",
+            "type": "ShellFurBlendPass",
+            "position": { "x": 1060.0, "y": 320.0 },
+            "properties": {
+                "autoAttachPrimaryMesh": true,
+                "overrideParameters": true,
+                "shellCount": 28,
+                "furLength": 0.055,
+                "strandDensity": 260.0,
+                "strandRadius": 0.56,
+                "clumpScale": 32.0,
+                "clumpStrength": 0.25,
+                "combStrength": 0.45,
+                "rootColor": [0.22, 0.14, 0.08],
+                "tipColor": [0.76, 0.58, 0.40],
+                "colorMapStrength": 1.0,
+                "aoRoot": 0.34,
+                "selfShadowDensity": 1.8,
+                "backscatterStrength": 0.65,
+                "microParallaxSteps": 2.0,
+                "shadingModel": "rtxcrFarField",
+                "useSceneLights": true,
+                "useEnvironmentLighting": true,
+                "lumenGiIntensity": 1.0,
+                "fallbackKeyIntensity": 2.6
+            }
+        },
+        {
+            "id": 11,
+            "name": "Slider",
+            "type": "SliderDebugPass",
+            "position": { "x": 1380.0, "y": 200.0 },
+            "properties": { "splitPosition": 0.5 }
+        },
+        {
+            "id": 12,
+            "name": "AutoExposure",
+            "type": "AutoExposurePass",
+            "position": { "x": 1660.0, "y": 200.0 },
+            "properties": {}
+        },
+        {
+            "id": 13,
+            "name": "FinalBlit",
+            "type": "FinalBlitPass",
+            "position": { "x": 1940.0, "y": 200.0 },
+            "properties": {}
+        },
+        {
+            "id": 14,
+            "name": "ColorGrading",
+            "type": "ColorGradingLUTPass",
+            "position": { "x": 1940.0, "y": 440.0 },
+            "properties": { "toneCurve": "aces2" }
+        }
+    ],
+    "edges": [
+        { "id": 1, "src": "VBuffer.visibility", "dst": "Deferred.visibility" },
+        { "id": 2, "src": "VBuffer.depth", "dst": "Deferred.depth" },
+        { "id": 3, "src": "VBuffer.rasterInfo", "dst": "Deferred.rasterInfo" },
+        { "id": 4, "src": "VBuffer.domain", "dst": "Deferred.domain" },
+
+        { "id": 5, "src": "VBuffer.visibility", "dst": "Shadows.visibility" },
+        { "id": 6, "src": "VBuffer.depth", "dst": "Shadows.depth" },
+        { "id": 7, "src": "VBuffer.rasterInfo", "dst": "Shadows.rasterInfo" },
+        { "id": 8, "src": "Shadows.shadows", "dst": "Deferred.virtualShadows" },
+        { "id": 9, "src": "Shadows.lights", "dst": "Deferred.virtualShadowLights" },
+
+        { "id": 11, "src": "GlobalDistanceFieldPages.pageTable", "dst": "SurfaceCache.pageTable" },
+        { "id": 12, "src": "GlobalDistanceFieldPages.pageAtlas", "dst": "SurfaceCache.pageAtlas" },
+        { "id": 13, "src": "GlobalDistanceFieldPages.coarseMip", "dst": "SurfaceCache.coarseMip" },
+        { "id": 14, "src": "GlobalDistanceFieldPages.domain", "dst": "SurfaceCache.domain" },
+
+        { "id": 15, "src": "GlobalDistanceFieldPages.pageTable", "dst": "Radiosity.pageTable" },
+        { "id": 16, "src": "GlobalDistanceFieldPages.pageAtlas", "dst": "Radiosity.pageAtlas" },
+        { "id": 17, "src": "GlobalDistanceFieldPages.coarseMip", "dst": "Radiosity.coarseMip" },
+        { "id": 18, "src": "GlobalDistanceFieldPages.domain", "dst": "Radiosity.domain" },
+        { "id": 19, "src": "GlobalDistanceFieldPages.objectGrid", "dst": "Radiosity.objectGrid" },
+        { "id": 20, "src": "GlobalDistanceFieldPages.objectGridScene", "dst": "Radiosity.objectGridScene" },
+        { "id": 21, "src": "SurfaceCache.cards", "dst": "Radiosity.cards" },
+        { "id": 22, "src": "SurfaceCache.scene", "dst": "Radiosity.cardScene" },
+        { "id": 23, "src": "SurfaceCache.depth", "dst": "Radiosity.cardDepth" },
+        { "id": 24, "src": "SurfaceCache.lighting", "dst": "Radiosity.cardLighting" },
+        { "id": 25, "src": "SurfaceCache.normal", "dst": "Radiosity.cardNormal" },
+        { "id": 26, "src": "SurfaceCache.albedo", "dst": "Radiosity.cardAlbedo" },
+        { "id": 27, "src": "SurfaceCache.emissive", "dst": "Radiosity.cardEmissive" },
+        { "id": 28, "src": "SurfaceCache.directIrradiance", "dst": "Radiosity.cardDirectLighting" },
+
+        { "id": 29, "src": "VBuffer.depth", "dst": "TranslucencyVolume.depth" },
+        { "id": 30, "src": "VBuffer.rasterInfo", "dst": "TranslucencyVolume.rasterInfo" },
+        { "id": 31, "src": "GlobalDistanceFieldPages.pageTable", "dst": "TranslucencyVolume.pageTable" },
+        { "id": 32, "src": "GlobalDistanceFieldPages.pageAtlas", "dst": "TranslucencyVolume.pageAtlas" },
+        { "id": 33, "src": "GlobalDistanceFieldPages.coarseMip", "dst": "TranslucencyVolume.coarseMip" },
+        { "id": 34, "src": "GlobalDistanceFieldPages.domain", "dst": "TranslucencyVolume.domain" },
+        { "id": 35, "src": "GlobalDistanceFieldPages.objectGrid", "dst": "TranslucencyVolume.objectGrid" },
+        { "id": 36, "src": "GlobalDistanceFieldPages.objectGridScene", "dst": "TranslucencyVolume.objectGridScene" },
+        { "id": 37, "src": "SurfaceCache.cards", "dst": "TranslucencyVolume.cards" },
+        { "id": 38, "src": "SurfaceCache.scene", "dst": "TranslucencyVolume.cardScene" },
+        { "id": 39, "src": "SurfaceCache.depth", "dst": "TranslucencyVolume.cardDepth" },
+        { "id": 40, "src": "Radiosity.lighting", "dst": "TranslucencyVolume.cardLighting" },
+
+        { "id": 41, "src": "VBuffer.depth", "dst": "FurVis.opaqueDepth" },
+        { "id": 42, "src": "VBuffer.rasterInfo", "dst": "FurVis.rasterInfo" },
+        { "id": 43, "src": "FurVis.furVis0", "dst": "FurLit.furVis0" },
+        { "id": 44, "src": "FurVis.furVis1", "dst": "FurLit.furVis1" },
+        { "id": 45, "src": "FurVis.furDepth", "dst": "FurLit.furDepth" },
+        { "id": 46, "src": "Deferred.color", "dst": "FurLit.opaqueColor" },
+        { "id": 47, "src": "Deferred.deviceDepth", "dst": "FurLit.opaqueDepth" },
+        { "id": 48, "src": "Deferred.motionVectors", "dst": "FurLit.opaqueMotion" },
+        { "id": 49, "src": "VBuffer.rasterInfo", "dst": "FurLit.rasterInfo" },
+        { "id": 50, "src": "Shadows.worldShadowFaces", "dst": "FurLit.worldShadowFaces" },
+        { "id": 51, "src": "TranslucencyVolume.giAmbient", "dst": "FurLit.giAmbient" },
+        { "id": 52, "src": "TranslucencyVolume.giDirectional", "dst": "FurLit.giDirectional" },
+        { "id": 53, "src": "TranslucencyVolume.giGrid", "dst": "FurLit.giGrid" },
+
+        { "id": 54, "src": "Deferred.color", "dst": "FurBlend.opaqueColor" },
+        { "id": 55, "src": "VBuffer.depth", "dst": "FurBlend.opaqueDepth" },
+        { "id": 56, "src": "VBuffer.rasterInfo", "dst": "FurBlend.rasterInfo" },
+        { "id": 57, "src": "Shadows.worldShadowFaces", "dst": "FurBlend.worldShadowFaces" },
+        { "id": 58, "src": "TranslucencyVolume.giAmbient", "dst": "FurBlend.giAmbient" },
+        { "id": 59, "src": "TranslucencyVolume.giDirectional", "dst": "FurBlend.giDirectional" },
+        { "id": 60, "src": "TranslucencyVolume.giGrid", "dst": "FurBlend.giGrid" },
+
+        { "id": 61, "src": "FurLit.color", "dst": "Slider.sourceA" },
+        { "id": 62, "src": "FurBlend.color", "dst": "Slider.sourceB" },
+        { "id": 63, "src": "Slider.color", "dst": "AutoExposure.source" },
+        { "id": 64, "src": "AutoExposure.color", "dst": "FinalBlit.source" },
+        { "id": 65, "src": "ColorGrading.lut", "dst": "FinalBlit.lut" }
+    ],
+    "outputs": []
+}

@@ -233,6 +233,7 @@ void exportRecipe(Device& device, const Desc& desc, uint64_t psoHash, const std:
         recipe.topology = desc.topology;
         recipe.rasterization = desc.rasterization;
         recipe.depthStencil = desc.depthStencil;
+        recipe.colorBlend = desc.colorBlend;
         complete = recipeStage(**state, desc.vertexShader, recipe.vertexShader) &&
             recipeStage(**state, desc.taskShader, recipe.taskShader) &&
             recipeStage(**state, desc.meshShader, recipe.meshShader) &&

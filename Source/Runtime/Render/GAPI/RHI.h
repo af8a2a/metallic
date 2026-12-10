@@ -231,6 +231,59 @@ enum class FrontFace : uint8_t {
     Clockwise,
 };
 
+enum class BlendFactor : uint8_t {
+    Zero,
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    DstColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    ConstantColor,
+    OneMinusConstantColor,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
+    SrcAlphaSaturate,
+};
+
+enum class BlendOp : uint8_t {
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+};
+
+enum class ColorWriteMaskBits : uint8_t {
+    None = 0,
+    R = 1u << 0,
+    G = 1u << 1,
+    B = 1u << 2,
+    A = 1u << 3,
+    RGB = R | G | B,
+    All = R | G | B | A,
+};
+
+constexpr ColorWriteMaskBits operator|(ColorWriteMaskBits lhs, ColorWriteMaskBits rhs)
+{
+    return static_cast<ColorWriteMaskBits>(
+        static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
+
+constexpr ColorWriteMaskBits operator&(ColorWriteMaskBits lhs, ColorWriteMaskBits rhs)
+{
+    return static_cast<ColorWriteMaskBits>(
+        static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs));
+}
+
+constexpr bool hasFlag(ColorWriteMaskBits value, ColorWriteMaskBits flag)
+{
+    return (static_cast<uint8_t>(value) & static_cast<uint8_t>(flag)) != 0;
+}
+
 constexpr PipelineStageBits operator|(PipelineStageBits lhs, PipelineStageBits rhs)
 {
     return static_cast<PipelineStageBits>(
@@ -515,6 +568,7 @@ struct DeviceCapabilities {
     uint32_t maxBindlessBuffers = 0;
     bool textureCompressionBC = false;
     bool pipelineCreationCacheControl = false;
+    bool independentBlend = false;
 };
 
 struct BufferDesc {
@@ -1179,6 +1233,74 @@ struct RasterizationState {
     FrontFace frontFace = FrontFace::CounterClockwise;
 };
 
+struct ColorBlendAttachmentState {
+    bool blendEnable = false;
+    BlendFactor srcColorBlendFactor = BlendFactor::One;
+    BlendFactor dstColorBlendFactor = BlendFactor::Zero;
+    BlendOp colorBlendOp = BlendOp::Add;
+    BlendFactor srcAlphaBlendFactor = BlendFactor::One;
+    BlendFactor dstAlphaBlendFactor = BlendFactor::Zero;
+    BlendOp alphaBlendOp = BlendOp::Add;
+    ColorWriteMaskBits colorWriteMask = ColorWriteMaskBits::All;
+
+    bool operator==(const ColorBlendAttachmentState&) const = default;
+
+    static constexpr ColorBlendAttachmentState disabled() noexcept
+    {
+        return {};
+    }
+
+    static constexpr ColorBlendAttachmentState alphaBlend() noexcept
+    {
+        return {
+            .blendEnable = true,
+            .srcColorBlendFactor = BlendFactor::SrcAlpha,
+            .dstColorBlendFactor = BlendFactor::OneMinusSrcAlpha,
+            .colorBlendOp = BlendOp::Add,
+            .srcAlphaBlendFactor = BlendFactor::One,
+            .dstAlphaBlendFactor = BlendFactor::OneMinusSrcAlpha,
+            .alphaBlendOp = BlendOp::Add,
+            .colorWriteMask = ColorWriteMaskBits::All,
+        };
+    }
+
+    static constexpr ColorBlendAttachmentState premultipliedAlphaBlend() noexcept
+    {
+        return {
+            .blendEnable = true,
+            .srcColorBlendFactor = BlendFactor::One,
+            .dstColorBlendFactor = BlendFactor::OneMinusSrcAlpha,
+            .colorBlendOp = BlendOp::Add,
+            .srcAlphaBlendFactor = BlendFactor::One,
+            .dstAlphaBlendFactor = BlendFactor::OneMinusSrcAlpha,
+            .alphaBlendOp = BlendOp::Add,
+            .colorWriteMask = ColorWriteMaskBits::All,
+        };
+    }
+
+    static constexpr ColorBlendAttachmentState additive() noexcept
+    {
+        return {
+            .blendEnable = true,
+            .srcColorBlendFactor = BlendFactor::One,
+            .dstColorBlendFactor = BlendFactor::One,
+            .colorBlendOp = BlendOp::Add,
+            .srcAlphaBlendFactor = BlendFactor::One,
+            .dstAlphaBlendFactor = BlendFactor::One,
+            .alphaBlendOp = BlendOp::Add,
+            .colorWriteMask = ColorWriteMaskBits::All,
+        };
+    }
+};
+
+struct ColorBlendState {
+    static constexpr uint32_t kMaxAttachments = 8;
+    std::array<ColorBlendAttachmentState, kMaxAttachments> attachments{};
+    std::array<float, 4> blendConstants{0.0f, 0.0f, 0.0f, 0.0f};
+
+    bool operator==(const ColorBlendState&) const = default;
+};
+
 // SPIR-V is supplied in words and copied during creation. The input may then be released.
 struct ShaderModuleDesc {
     std::span<const uint32_t> spirv;
@@ -1284,6 +1406,7 @@ struct GraphicsPipelineDesc {
     PrimitiveTopology topology = PrimitiveTopology::TriangleList;
     RasterizationState rasterization;
     DepthStencilState depthStencil;
+    ColorBlendState colorBlend;
     bool usesBindlessHeap = false;
     class PipelineCache* pipelineCache = nullptr;
     // Required for membership in a DGC indirect execution set.
@@ -1706,6 +1829,7 @@ class PipelineCache {
 struct RasterExecutionState {
     RasterizationState rasterization;
     DepthStencilState depthStencil;
+    ColorBlendState colorBlend;
     uint32_t colorAttachmentCount = 1;
 };
 enum class ExecutionKind : uint8_t { Compute, Raster, RayTracing };

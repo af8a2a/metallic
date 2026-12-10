@@ -1,0 +1,138 @@
+{
+    "version": 1,
+    "name": "Shell-Fur LookDev (Deferred Stochastic + DLAA)",
+    "nodes": [
+        {
+            "id": 1,
+            "name": "VBuffer",
+            "type": "VisibilityBufferPass",
+            "position": { "x": 80.0, "y": 240.0 },
+            "properties": {
+                "path": "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json",
+                "camera": {
+                    "eye": [0.0, 1.05, 3.35],
+                    "center": [-0.04, 1.02, -0.05],
+                    "up": [0.0, 1.0, 0.0],
+                    "fovDegrees": 50.0,
+                    "projection": "perspective",
+                    "znear": 0.05,
+                    "zfar": 100.0
+                },
+                "visualization": "none",
+                "autoLod": false,
+                "lodLevel": 0
+            }
+        },
+        {
+            "id": 2,
+            "name": "Deferred",
+            "type": "VisibilityBufferDeferredPass",
+            "position": { "x": 400.0, "y": 240.0 },
+            "properties": {
+                "path": "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json",
+                "bsdf": "openpbr",
+                "exportUpscalerGuides": true,
+                "outputLinear": true
+            }
+        },
+        {
+            "id": 3,
+            "name": "FurVis",
+            "type": "ShellFurVisibilityPass",
+            "position": { "x": 400.0, "y": 480.0 },
+            "properties": {
+                "autoAttachPrimaryMesh": true,
+                "overrideParameters": true,
+                "shellCount": 28,
+                "furLength": 0.055,
+                "shellDistributionPower": 1.15,
+                "strandDensity": 280.0,
+                "strandRadius": 0.56,
+                "taperPower": 0.80,
+                "clumpScale": 34.0,
+                "clumpStrength": 0.24,
+                "curlAmplitude": 0.004,
+                "curlFrequency": 9.0,
+                "combStrength": 0.42,
+                "combDirection": [0.0, -1.0, 0.0],
+                "gravity": [0.0, -0.018, 0.0],
+                "windStrength": 0.003,
+                "rootColor": [0.24, 0.15, 0.09],
+                "tipColor": [0.76, 0.58, 0.40],
+                "roughness": 0.36,
+                "azimuthalRoughness": 0.42,
+                "aoRoot": 0.34,
+                "selfShadowDensity": 1.8,
+                "backscatterStrength": 0.65,
+                "microParallaxSteps": 2.0,
+                "shadingModel": "rtxcrFarField",
+                "enableAdaptiveLod": true
+            }
+        },
+        {
+            "id": 4,
+            "name": "FurLit",
+            "type": "ShellFurLightingPass",
+            "position": { "x": 740.0, "y": 320.0 },
+            "properties": {
+                "useSceneLights": true,
+                "useEnvironmentLighting": true,
+                "envIntensity": 1.0,
+                "envSpecularScale": 1.0,
+                "fallbackKeyIntensity": 2.6
+            }
+        },
+        {
+            "id": 5,
+            "name": "DLSSSR",
+            "type": "StreamlineDLSSSRPass",
+            "position": { "x": 1060.0, "y": 320.0 },
+            "properties": {
+                "mode": "DLAA",
+                "fallbackToInput": true
+            }
+        },
+        {
+            "id": 6,
+            "name": "AutoExposure",
+            "type": "AutoExposurePass",
+            "position": { "x": 1380.0, "y": 320.0 },
+            "properties": {}
+        },
+        {
+            "id": 7,
+            "name": "FinalBlit",
+            "type": "FinalBlitPass",
+            "position": { "x": 1700.0, "y": 320.0 },
+            "properties": {}
+        },
+        {
+            "id": 8,
+            "name": "ColorGrading",
+            "type": "ColorGradingLUTPass",
+            "position": { "x": 1700.0, "y": 540.0 },
+            "properties": { "toneCurve": "aces2" }
+        }
+    ],
+    "edges": [
+        { "id": 1, "src": "VBuffer.visibility", "dst": "Deferred.visibility" },
+        { "id": 2, "src": "VBuffer.depth", "dst": "Deferred.depth" },
+        { "id": 3, "src": "VBuffer.rasterInfo", "dst": "Deferred.rasterInfo" },
+        { "id": 4, "src": "VBuffer.depth", "dst": "FurVis.opaqueDepth" },
+        { "id": 5, "src": "VBuffer.rasterInfo", "dst": "FurVis.rasterInfo" },
+        { "id": 6, "src": "FurVis.furVis0", "dst": "FurLit.furVis0" },
+        { "id": 7, "src": "FurVis.furVis1", "dst": "FurLit.furVis1" },
+        { "id": 8, "src": "FurVis.furDepth", "dst": "FurLit.furDepth" },
+        { "id": 9, "src": "Deferred.color", "dst": "FurLit.opaqueColor" },
+        { "id": 10, "src": "Deferred.deviceDepth", "dst": "FurLit.opaqueDepth" },
+        { "id": 11, "src": "Deferred.motionVectors", "dst": "FurLit.opaqueMotion" },
+        { "id": 12, "src": "VBuffer.rasterInfo", "dst": "FurLit.rasterInfo" },
+        { "id": 13, "src": "FurLit.color", "dst": "DLSSSR.inputColor" },
+        { "id": 14, "src": "FurLit.deviceDepth", "dst": "DLSSSR.depth" },
+        { "id": 15, "src": "FurLit.motionVectors", "dst": "DLSSSR.motionVectors" },
+        { "id": 16, "src": "DLSSSR.color", "dst": "AutoExposure.source" },
+        { "id": 17, "src": "AutoExposure.color", "dst": "FinalBlit.source" },
+        { "id": 18, "src": "ColorGrading.lut", "dst": "FinalBlit.lut" }
+    ],
+    "outputs": []
+}

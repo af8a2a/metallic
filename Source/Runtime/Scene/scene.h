@@ -262,6 +262,132 @@ struct GroomInstance {
     bool operator==(const GroomInstance&) const = default;
 };
 
+enum class ShellFurRenderMode : uint8_t {
+    DeferredStochastic = 0,
+    ForwardAlphaBlend = 1,
+};
+
+enum class ShellFurShadingModel : uint8_t {
+    KajiyaKayFuzz = 0,
+    RTXCRFarField = 1,
+};
+
+// First-class Shell-Fur instance attached to a scene RenderNode.
+struct ShellFurInstance {
+    uint32_t id = 0;
+    std::string name;
+    int32_t attachedRenderNode = kInvalidSceneIndex;
+    ShellFurRenderMode renderMode = ShellFurRenderMode::DeferredStochastic;
+    ShellFurShadingModel shadingModel = ShellFurShadingModel::RTXCRFarField;
+    uint32_t shellCount = 24;
+    float furLength = 0.045f;
+    float shellDistributionPower = 1.15f;
+    float strandDensity = 140.0f;
+    float strandRadius = 0.48f;
+    float taperPower = 0.85f;
+    float clumpScale = 18.0f;
+    float clumpStrength = 0.35f;
+    float curlAmplitude = 0.008f;
+    float curlFrequency = 10.0f;
+    float combStrength = 0.45f;
+    float3 combDirection{0.0f, -1.0f, 0.0f};
+    float3 gravity{0.0f, -0.018f, 0.0f};
+    float windStrength = 0.004f;
+    float windFrequency = 1.6f;
+    float3 rootColor{0.14f, 0.09f, 0.06f};
+    float3 tipColor{0.58f, 0.44f, 0.30f};
+    float colorCurve = 1.15f;
+    float colorVariation = 0.18f;
+    float roughness = 0.32f;
+    float azimuthalRoughness = 0.38f;
+    float aoRoot = 0.22f;
+    float aoPower = 1.35f;
+    float selfShadowDensity = 2.2f;
+    float backscatterStrength = 0.55f;
+    float microParallaxSteps = 2.0f;
+    // Optional Bindless texture maps driving per-texel grooming and coloration:
+    // - lengthDensityMap (Linear RGBA): R=length scale, G=density/radius scale, B=curl scale, A=coverage mask
+    // - combFlowMap (Linear RGBA): RG=tangent-space flow [0..1]->[-1..1], B=comb strength, A=gravity compliance
+    // - colorTintMap (sRGB RGBA): RGB=fur pattern/albedo tint, A=per-texel tint mask
+    std::filesystem::path lengthDensityMap;
+    std::filesystem::path combFlowMap;
+    std::filesystem::path colorTintMap;
+    float colorMapStrength = 1.0f;
+    // M2 Wind, Inertial Lag Dynamics, Silhouette Fins, and Adaptive Screen-Space LOD:
+    float3 windDirection{1.0f, 0.08f, 0.35f};
+    float windTurbulence = 0.45f;
+    float stiffness = 28.0f;
+    float damping = 6.5f;
+    float inertiaScale = 1.0f;
+    float maxDisplacement = 0.85f;
+    bool enableFins = true;
+    float finGrazingThreshold = 0.42f;
+    float finOpacity = 0.85f;
+    float lodFullScreenPixels = 16.0f;
+    float lodCullScreenPixels = 0.45f;
+    // High-density base-mesh proxy simplification for fur shell/fin geometry:
+    bool enableProxySimplification = true;
+    uint32_t proxyTargetTriangles = 16000u;
+    float proxyMaxError = 0.015f;
+    bool visible = true;
+    bool operator==(const ShellFurInstance& rhs) const
+    {
+        auto eq3 = [](const float3& a, const float3& b) {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        };
+        return id == rhs.id &&
+            name == rhs.name &&
+            attachedRenderNode == rhs.attachedRenderNode &&
+            renderMode == rhs.renderMode &&
+            shadingModel == rhs.shadingModel &&
+            shellCount == rhs.shellCount &&
+            furLength == rhs.furLength &&
+            shellDistributionPower == rhs.shellDistributionPower &&
+            strandDensity == rhs.strandDensity &&
+            strandRadius == rhs.strandRadius &&
+            taperPower == rhs.taperPower &&
+            clumpScale == rhs.clumpScale &&
+            clumpStrength == rhs.clumpStrength &&
+            curlAmplitude == rhs.curlAmplitude &&
+            curlFrequency == rhs.curlFrequency &&
+            combStrength == rhs.combStrength &&
+            eq3(combDirection, rhs.combDirection) &&
+            eq3(gravity, rhs.gravity) &&
+            windStrength == rhs.windStrength &&
+            windFrequency == rhs.windFrequency &&
+            eq3(rootColor, rhs.rootColor) &&
+            eq3(tipColor, rhs.tipColor) &&
+            colorCurve == rhs.colorCurve &&
+            colorVariation == rhs.colorVariation &&
+            roughness == rhs.roughness &&
+            azimuthalRoughness == rhs.azimuthalRoughness &&
+            aoRoot == rhs.aoRoot &&
+            aoPower == rhs.aoPower &&
+            selfShadowDensity == rhs.selfShadowDensity &&
+            backscatterStrength == rhs.backscatterStrength &&
+            microParallaxSteps == rhs.microParallaxSteps &&
+            lengthDensityMap == rhs.lengthDensityMap &&
+            combFlowMap == rhs.combFlowMap &&
+            colorTintMap == rhs.colorTintMap &&
+            colorMapStrength == rhs.colorMapStrength &&
+            eq3(windDirection, rhs.windDirection) &&
+            windTurbulence == rhs.windTurbulence &&
+            stiffness == rhs.stiffness &&
+            damping == rhs.damping &&
+            inertiaScale == rhs.inertiaScale &&
+            maxDisplacement == rhs.maxDisplacement &&
+            enableFins == rhs.enableFins &&
+            finGrazingThreshold == rhs.finGrazingThreshold &&
+            finOpacity == rhs.finOpacity &&
+            lodFullScreenPixels == rhs.lodFullScreenPixels &&
+            lodCullScreenPixels == rhs.lodCullScreenPixels &&
+            enableProxySimplification == rhs.enableProxySimplification &&
+            proxyTargetTriangles == rhs.proxyTargetTriangles &&
+            proxyMaxError == rhs.proxyMaxError &&
+            visible == rhs.visible;
+    }
+};
+
 struct RenderNode {
     SceneEntity object = kNullSceneEntity;
     int32_t nodeIndex = kInvalidSceneIndex;
@@ -521,6 +647,10 @@ public:
     bool removeGroomInstance(uint32_t id);
     bool setGroomInstanceTransform(uint32_t id, const float4x4& localTransform);
     bool setGroomInstanceVisible(uint32_t id, bool visible);
+    // Insert or update a first-class Shell-Fur instance by stable ID (> 0).
+    bool setShellFurInstance(ShellFurInstance instance);
+    bool removeShellFurInstance(uint32_t id);
+    bool setShellFurInstanceVisible(uint32_t id, bool visible);
     // Resolve semantic resources transactionally. New texture bindings invalidate
     // scene resource identity; factor-only changes retain the old upload fast path.
     bool applyMaterialInstance(int32_t materialIndex, const material::ResolvedMaterialInstance& instance,
@@ -576,6 +706,9 @@ public:
     uint64_t groomRevision() const { return groomRevision_; }
     uint64_t groomGeometryRevision() const { return groomGeometryRevision_; }
     uint64_t groomMaterialRevision() const { return groomMaterialRevision_; }
+    const std::vector<ShellFurInstance>& shellFurInstances() const { return shellFurInstances_; }
+    uint64_t shellFurRevision() const { return shellFurRevision_; }
+    uint64_t shellFurGeometryRevision() const { return shellFurGeometryRevision_; }
     // Authored document lights remain available when a render graph resolves
     // this scene independently of the editor's active RenderWorld.
     const LightingSettings& authoredLighting() const { return lighting_; }
@@ -667,6 +800,9 @@ private:
     uint64_t groomRevision_ = 0;
     uint64_t groomGeometryRevision_ = 0;
     uint64_t groomMaterialRevision_ = 0;
+    std::vector<ShellFurInstance> shellFurInstances_;
+    uint64_t shellFurRevision_ = 0;
+    uint64_t shellFurGeometryRevision_ = 0;
     std::vector<SceneSourceDesc> sources_;
     std::vector<SceneEntity> sourceMountObjects_;
     std::vector<SourceRenderNodeRange> sourceRenderNodeRanges_;

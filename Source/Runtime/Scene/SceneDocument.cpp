@@ -1289,6 +1289,216 @@ nlohmann::json serializeDecals(const Scene& scene, const std::filesystem::path& 
     return values;
 }
 
+bool loadShellFurs(Scene& scene, const nlohmann::json& values, const std::filesystem::path& directory, std::string& reason)
+{
+    if (!values.is_array()) { reason = "world.shellFurs must be an array."; return false; }
+    auto readPath = [&directory](const nlohmann::json& obj, const char* key, std::filesystem::path& dst) -> bool {
+        if (!obj.contains(key)) { return true; }
+        if (!obj[key].is_string()) { return false; }
+        const std::string text = obj[key].get<std::string>();
+        if (text.empty()) {
+            dst.clear();
+            return true;
+        }
+        std::filesystem::path rawPath(text);
+        if (rawPath.is_relative()) {
+            std::error_code ec;
+            const auto docRelative = (directory / rawPath).lexically_normal();
+            if (std::filesystem::exists(docRelative, ec)) {
+                rawPath = docRelative;
+            } else {
+                const auto projRelative = (std::filesystem::path(PROJECT_SOURCE_DIR) / rawPath).lexically_normal();
+                rawPath = std::filesystem::exists(projRelative, ec) ? projRelative : docRelative;
+            }
+        }
+        dst = std::move(rawPath);
+        return true;
+    };
+    auto readVec3 = [](const nlohmann::json& obj, const char* key, float3& dst) -> bool {
+        if (!obj.contains(key)) { return true; }
+        const auto& v = obj[key];
+        if (!v.is_array() || v.size() != 3 || !v[0].is_number() || !v[1].is_number() || !v[2].is_number()) {
+            return false;
+        }
+        dst = float3(v[0].get<float>(), v[1].get<float>(), v[2].get<float>());
+        return true;
+    };
+    auto readFloat = [](const nlohmann::json& obj, const char* key, float& dst) -> bool {
+        if (!obj.contains(key)) { return true; }
+        if (!obj[key].is_number()) { return false; }
+        dst = obj[key].get<float>();
+        return true;
+    };
+    std::unordered_set<uint32_t> ids;
+    for (const auto& value : values) {
+        ShellFurInstance fur;
+        if (!value.is_object() || !value.contains("id") || !readInteger(value["id"], fur.id) ||
+            fur.id == 0u || !ids.insert(fur.id).second) {
+            reason = "Each world.shellFurs entry requires a unique non-zero uint32 id.";
+            return false;
+        }
+        reason = "Invalid world.shellFurs entry " + std::to_string(fur.id) + ".";
+        if (value.contains("name")) {
+            if (!value["name"].is_string()) { return false; }
+            fur.name = value["name"].get<std::string>();
+        }
+        if (value.contains("attachedRenderNode") && !readInteger(value["attachedRenderNode"], fur.attachedRenderNode)) {
+            return false;
+        }
+        if (value.contains("renderMode")) {
+            if (!value["renderMode"].is_string()) { return false; }
+            const auto mode = value["renderMode"].get<std::string>();
+            if (mode == "deferredStochastic") { fur.renderMode = ShellFurRenderMode::DeferredStochastic; }
+            else if (mode == "forwardAlphaBlend") { fur.renderMode = ShellFurRenderMode::ForwardAlphaBlend; }
+            else { return false; }
+        }
+        if (value.contains("shadingModel")) {
+            if (!value["shadingModel"].is_string()) { return false; }
+            const auto model = value["shadingModel"].get<std::string>();
+            if (model == "kajiyaKayFuzz") { fur.shadingModel = ShellFurShadingModel::KajiyaKayFuzz; }
+            else if (model == "rtxcrFarField") { fur.shadingModel = ShellFurShadingModel::RTXCRFarField; }
+            else { return false; }
+        }
+        if (value.contains("shellCount") && !readInteger(value["shellCount"], fur.shellCount)) {
+            return false;
+        }
+        if (!readFloat(value, "furLength", fur.furLength) ||
+            !readFloat(value, "shellDistributionPower", fur.shellDistributionPower) ||
+            !readFloat(value, "strandDensity", fur.strandDensity) ||
+            !readFloat(value, "strandRadius", fur.strandRadius) ||
+            !readFloat(value, "taperPower", fur.taperPower) ||
+            !readFloat(value, "clumpScale", fur.clumpScale) ||
+            !readFloat(value, "clumpStrength", fur.clumpStrength) ||
+            !readFloat(value, "curlAmplitude", fur.curlAmplitude) ||
+            !readFloat(value, "curlFrequency", fur.curlFrequency) ||
+            !readFloat(value, "combStrength", fur.combStrength) ||
+            !readVec3(value, "combDirection", fur.combDirection) ||
+            !readVec3(value, "gravity", fur.gravity) ||
+            !readFloat(value, "windStrength", fur.windStrength) ||
+            !readFloat(value, "windFrequency", fur.windFrequency) ||
+            !readVec3(value, "rootColor", fur.rootColor) ||
+            !readVec3(value, "tipColor", fur.tipColor) ||
+            !readFloat(value, "colorCurve", fur.colorCurve) ||
+            !readFloat(value, "colorVariation", fur.colorVariation) ||
+            !readFloat(value, "roughness", fur.roughness) ||
+            !readFloat(value, "azimuthalRoughness", fur.azimuthalRoughness) ||
+            !readFloat(value, "aoRoot", fur.aoRoot) ||
+            !readFloat(value, "aoPower", fur.aoPower) ||
+            !readFloat(value, "selfShadowDensity", fur.selfShadowDensity) ||
+            !readFloat(value, "backscatterStrength", fur.backscatterStrength) ||
+            !readFloat(value, "microParallaxSteps", fur.microParallaxSteps) ||
+            !readFloat(value, "colorMapStrength", fur.colorMapStrength) ||
+            !readVec3(value, "windDirection", fur.windDirection) ||
+            !readFloat(value, "windTurbulence", fur.windTurbulence) ||
+            !readFloat(value, "stiffness", fur.stiffness) ||
+            !readFloat(value, "damping", fur.damping) ||
+            !readFloat(value, "inertiaScale", fur.inertiaScale) ||
+            !readFloat(value, "maxDisplacement", fur.maxDisplacement) ||
+            !readFloat(value, "finGrazingThreshold", fur.finGrazingThreshold) ||
+            !readFloat(value, "finOpacity", fur.finOpacity) ||
+            !readFloat(value, "lodFullScreenPixels", fur.lodFullScreenPixels) ||
+            !readFloat(value, "lodCullScreenPixels", fur.lodCullScreenPixels) ||
+            !readFloat(value, "proxyMaxError", fur.proxyMaxError) ||
+            !readPath(value, "lengthDensityMap", fur.lengthDensityMap) ||
+            !readPath(value, "combFlowMap", fur.combFlowMap) ||
+            !readPath(value, "colorTintMap", fur.colorTintMap)) {
+            return false;
+        }
+        if (value.contains("enableProxySimplification")) {
+            if (!value["enableProxySimplification"].is_boolean()) { return false; }
+            fur.enableProxySimplification = value["enableProxySimplification"].get<bool>();
+        }
+        if (value.contains("proxyTargetTriangles") && !readInteger(value["proxyTargetTriangles"], fur.proxyTargetTriangles)) {
+            return false;
+        }
+        if (value.contains("enableFins")) {
+            if (!value["enableFins"].is_boolean()) { return false; }
+            fur.enableFins = value["enableFins"].get<bool>();
+        }
+        if (value.contains("visible")) {
+            if (!value["visible"].is_boolean()) { return false; }
+            fur.visible = value["visible"].get<bool>();
+        }
+        if (!scene.setShellFurInstance(std::move(fur))) { return false; }
+    }
+    reason.clear();
+    return true;
+}
+
+nlohmann::json serializeShellFurs(const Scene& scene, const std::filesystem::path& directory)
+{
+    auto values = nlohmann::json::array();
+    auto vec3Json = [](const float3& v) { return nlohmann::json::array({v.x, v.y, v.z}); };
+    auto pathString = [&directory](const std::filesystem::path& p) -> std::string {
+        if (p.empty()) { return {}; }
+        std::filesystem::path serialized = p;
+        if (serialized.is_absolute()) {
+            std::error_code error;
+            const auto relative = std::filesystem::relative(serialized, directory, error);
+            if (!error && !relative.empty()) {
+                serialized = relative;
+            }
+        }
+        return serialized.generic_string();
+    };
+    for (const auto& fur : scene.shellFurInstances()) {
+        nlohmann::json value = {
+            {"id", fur.id},
+            {"attachedRenderNode", fur.attachedRenderNode},
+            {"renderMode", fur.renderMode == ShellFurRenderMode::ForwardAlphaBlend ? "forwardAlphaBlend" : "deferredStochastic"},
+            {"shadingModel", fur.shadingModel == ShellFurShadingModel::KajiyaKayFuzz ? "kajiyaKayFuzz" : "rtxcrFarField"},
+            {"shellCount", fur.shellCount},
+            {"furLength", fur.furLength},
+            {"shellDistributionPower", fur.shellDistributionPower},
+            {"strandDensity", fur.strandDensity},
+            {"strandRadius", fur.strandRadius},
+            {"taperPower", fur.taperPower},
+            {"clumpScale", fur.clumpScale},
+            {"clumpStrength", fur.clumpStrength},
+            {"curlAmplitude", fur.curlAmplitude},
+            {"curlFrequency", fur.curlFrequency},
+            {"combStrength", fur.combStrength},
+            {"combDirection", vec3Json(fur.combDirection)},
+            {"gravity", vec3Json(fur.gravity)},
+            {"windStrength", fur.windStrength},
+            {"windFrequency", fur.windFrequency},
+            {"rootColor", vec3Json(fur.rootColor)},
+            {"tipColor", vec3Json(fur.tipColor)},
+            {"colorCurve", fur.colorCurve},
+            {"colorVariation", fur.colorVariation},
+            {"roughness", fur.roughness},
+            {"azimuthalRoughness", fur.azimuthalRoughness},
+            {"aoRoot", fur.aoRoot},
+            {"aoPower", fur.aoPower},
+            {"selfShadowDensity", fur.selfShadowDensity},
+            {"backscatterStrength", fur.backscatterStrength},
+            {"microParallaxSteps", fur.microParallaxSteps},
+            {"colorMapStrength", fur.colorMapStrength},
+            {"windDirection", vec3Json(fur.windDirection)},
+            {"windTurbulence", fur.windTurbulence},
+            {"stiffness", fur.stiffness},
+            {"damping", fur.damping},
+            {"inertiaScale", fur.inertiaScale},
+            {"maxDisplacement", fur.maxDisplacement},
+            {"enableFins", fur.enableFins},
+            {"finGrazingThreshold", fur.finGrazingThreshold},
+            {"finOpacity", fur.finOpacity},
+            {"lodFullScreenPixels", fur.lodFullScreenPixels},
+            {"lodCullScreenPixels", fur.lodCullScreenPixels},
+            {"enableProxySimplification", fur.enableProxySimplification},
+            {"proxyTargetTriangles", fur.proxyTargetTriangles},
+            {"proxyMaxError", fur.proxyMaxError},
+            {"visible", fur.visible},
+        };
+        if (!fur.name.empty()) { value["name"] = fur.name; }
+        if (!fur.lengthDensityMap.empty()) { value["lengthDensityMap"] = pathString(fur.lengthDensityMap); }
+        if (!fur.combFlowMap.empty()) { value["combFlowMap"] = pathString(fur.combFlowMap); }
+        if (!fur.colorTintMap.empty()) { value["colorTintMap"] = pathString(fur.colorTintMap); }
+        values.push_back(std::move(value));
+    }
+    return values;
+}
+
 bool loadGrooms(Scene& scene, const nlohmann::json& values, const std::filesystem::path& directory,
     std::string& reason)
 {
@@ -1949,6 +2159,27 @@ bool SceneDocument::setGroomInstanceTransform(uint32_t id, const float4x4& local
 bool SceneDocument::setGroomInstanceVisible(uint32_t id, bool visible)
 {
     if (!Scene::setGroomInstanceVisible(id, visible)) { return false; }
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::setShellFurInstance(ShellFurInstance instance)
+{
+    if (!Scene::setShellFurInstance(std::move(instance))) { return false; }
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::removeShellFurInstance(uint32_t id)
+{
+    if (!Scene::removeShellFurInstance(id)) { return false; }
+    dirty_ = true;
+    return true;
+}
+
+bool SceneDocument::setShellFurInstanceVisible(uint32_t id, bool visible)
+{
+    if (!Scene::setShellFurInstanceVisible(id, visible)) { return false; }
     dirty_ = true;
     return true;
 }
@@ -2955,6 +3186,13 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
             return false;
         }
     }
+    if (document.contains("world") && document["world"].contains("shellFurs")) {
+        std::string reason;
+        if (!loadShellFurs(*this, document["world"]["shellFurs"], path.parent_path(), reason)) {
+            documentWarning_ = std::move(reason);
+            return false;
+        }
+    }
     if (legacySun) {
         auto& sun = worldEnvironment_.sun;
         sun.direction = legacySun->direction;
@@ -3357,6 +3595,9 @@ bool SceneDocument::save(std::string& message)
     }
     if (!groomInstances().empty()) {
         document["world"]["grooms"] = serializeGrooms(*this, documentPath_.parent_path());
+    }
+    if (!shellFurInstances().empty()) {
+        document["world"]["shellFurs"] = serializeShellFurs(*this, documentPath_.parent_path());
     }
     if (environment_.hasExplicitSourceColorSpace()) {
         document["world"]["environment"]["colorSpace"] = render::colorSpaceName(environment_.sourceColorSpace);

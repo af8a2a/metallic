@@ -5487,6 +5487,98 @@ float4x4 Scene::groomInstanceWorldMatrix(const GroomInstance& instance) const
     return instance.localTransform;
 }
 
+bool Scene::setShellFurInstance(ShellFurInstance instance)
+{
+    auto finiteVec3 = [](const float3& v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    if (instance.id == 0u ||
+        instance.shellCount == 0u || instance.shellCount > 64u ||
+        !std::isfinite(instance.furLength) || instance.furLength < 0.0f ||
+        !std::isfinite(instance.shellDistributionPower) || instance.shellDistributionPower <= 0.0f ||
+        !std::isfinite(instance.strandDensity) || instance.strandDensity <= 0.0f ||
+        !std::isfinite(instance.strandRadius) || instance.strandRadius <= 0.0f || instance.strandRadius > 1.0f ||
+        !std::isfinite(instance.taperPower) || instance.taperPower <= 0.0f ||
+        !std::isfinite(instance.clumpScale) || instance.clumpScale <= 0.0f ||
+        !std::isfinite(instance.clumpStrength) || instance.clumpStrength < 0.0f || instance.clumpStrength > 1.0f ||
+        !std::isfinite(instance.curlAmplitude) || instance.curlAmplitude < 0.0f ||
+        !std::isfinite(instance.curlFrequency) || instance.curlFrequency < 0.0f ||
+        !std::isfinite(instance.combStrength) || instance.combStrength < 0.0f ||
+        !finiteVec3(instance.combDirection) || !finiteVec3(instance.gravity) ||
+        !std::isfinite(instance.windStrength) || instance.windStrength < 0.0f ||
+        !std::isfinite(instance.windFrequency) || instance.windFrequency < 0.0f ||
+        !finiteVec3(instance.rootColor) || !finiteVec3(instance.tipColor) ||
+        !std::isfinite(instance.colorCurve) || instance.colorCurve <= 0.0f ||
+        !std::isfinite(instance.colorVariation) || instance.colorVariation < 0.0f ||
+        !std::isfinite(instance.roughness) || instance.roughness < 0.02f || instance.roughness > 1.0f ||
+        !std::isfinite(instance.azimuthalRoughness) || instance.azimuthalRoughness < 0.02f || instance.azimuthalRoughness > 1.0f ||
+        !std::isfinite(instance.aoRoot) || instance.aoRoot < 0.0f || instance.aoRoot > 1.0f ||
+        !std::isfinite(instance.aoPower) || instance.aoPower <= 0.0f ||
+        !std::isfinite(instance.selfShadowDensity) || instance.selfShadowDensity < 0.0f ||
+        !std::isfinite(instance.backscatterStrength) || instance.backscatterStrength < 0.0f ||
+        !std::isfinite(instance.microParallaxSteps) || instance.microParallaxSteps < 0.0f || instance.microParallaxSteps > 8.0f ||
+        !std::isfinite(instance.colorMapStrength) || instance.colorMapStrength < 0.0f || instance.colorMapStrength > 1.0f ||
+        !finiteVec3(instance.windDirection) ||
+        !std::isfinite(instance.windTurbulence) || instance.windTurbulence < 0.0f || instance.windTurbulence > 4.0f ||
+        !std::isfinite(instance.stiffness) || instance.stiffness <= 0.0f || instance.stiffness > 500.0f ||
+        !std::isfinite(instance.damping) || instance.damping < 0.0f || instance.damping > 100.0f ||
+        !std::isfinite(instance.inertiaScale) || instance.inertiaScale < 0.0f || instance.inertiaScale > 10.0f ||
+        !std::isfinite(instance.maxDisplacement) || instance.maxDisplacement < 0.0f || instance.maxDisplacement > 3.0f ||
+        !std::isfinite(instance.finGrazingThreshold) || instance.finGrazingThreshold <= 0.0f || instance.finGrazingThreshold > 1.0f ||
+        !std::isfinite(instance.finOpacity) || instance.finOpacity < 0.0f || instance.finOpacity > 2.0f ||
+        !std::isfinite(instance.lodFullScreenPixels) || instance.lodFullScreenPixels <= 0.0f ||
+        !std::isfinite(instance.lodCullScreenPixels) || instance.lodCullScreenPixels < 0.0f ||
+        instance.proxyTargetTriangles < 64u ||
+        !std::isfinite(instance.proxyMaxError) || instance.proxyMaxError <= 0.0f || instance.proxyMaxError > 1.0f) {
+        return false;
+    }
+    if (instance.attachedRenderNode != kInvalidSceneIndex &&
+        !validIndex(instance.attachedRenderNode, renderNodes_.size())) {
+        return false;
+    }
+    auto current = std::ranges::find(shellFurInstances_, instance.id, &ShellFurInstance::id);
+    if (current == shellFurInstances_.end()) {
+        shellFurInstances_.push_back(std::move(instance));
+        ++shellFurRevision_;
+        ++shellFurGeometryRevision_;
+        return true;
+    }
+    if (*current == instance) {
+        return true;
+    }
+    const bool geometryChanged =
+        current->attachedRenderNode != instance.attachedRenderNode ||
+        current->visible != instance.visible ||
+        current->enableProxySimplification != instance.enableProxySimplification ||
+        current->proxyTargetTriangles != instance.proxyTargetTriangles ||
+        current->proxyMaxError != instance.proxyMaxError;
+    *current = std::move(instance);
+    ++shellFurRevision_;
+    if (geometryChanged) { ++shellFurGeometryRevision_; }
+    return true;
+}
+
+bool Scene::removeShellFurInstance(uint32_t id)
+{
+    const auto current = std::ranges::find(shellFurInstances_, id, &ShellFurInstance::id);
+    if (current == shellFurInstances_.end()) { return false; }
+    shellFurInstances_.erase(current);
+    ++shellFurRevision_;
+    ++shellFurGeometryRevision_;
+    return true;
+}
+
+bool Scene::setShellFurInstanceVisible(uint32_t id, bool visible)
+{
+    const auto current = std::ranges::find(shellFurInstances_, id, &ShellFurInstance::id);
+    if (current == shellFurInstances_.end()) { return false; }
+    if (current->visible == visible) { return true; }
+    current->visible = visible;
+    ++shellFurRevision_;
+    ++shellFurGeometryRevision_;
+    return true;
+}
+
 bool Scene::applyMaterialInstance(int32_t materialIndex, const material::ResolvedMaterialInstance& instance,
     const material::MaterialAssetLibrary& library, const RenderMaterial& imported, std::string& error,
     bool replaceOwnedValueProgram)
@@ -6041,6 +6133,9 @@ void Scene::clearParsedData()
     groomRevision_ = 0;
     groomGeometryRevision_ = 0;
     groomMaterialRevision_ = 0;
+    shellFurInstances_.clear();
+    shellFurRevision_ = 0;
+    shellFurGeometryRevision_ = 0;
     sources_.clear();
     sourceMountObjects_.clear();
     sourceRenderNodeRanges_.clear();

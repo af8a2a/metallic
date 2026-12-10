@@ -1,0 +1,1012 @@
+#language slang 2026
+implementing ShellFur;
+
+static const float kShellFurPi = 3.14159265359;
+static const float kShellFurInvPi = 0.31830988618;
+static const uint kShellFurEnvFilterLayers = 8u;
+
+float3 sfSafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12 && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
+float3 sfTransformPoint(float4 r0, float4 r1, float4 r2, float3 p)
+{
+    return float3(
+        dot(r0.xyz, p) + r0.w,
+        dot(r1.xyz, p) + r1.w,
+        dot(r2.xyz, p) + r2.w);
+}
+
+float3 sfTransformVector(float4 r0, float4 r1, float4 r2, float3 v)
+{
+    return float3(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
+}
+
+float sfMaxScale3(float4 r0, float4 r1, float4 r2)
+{
+    float sx = length(float3(r0.x, r1.x, r2.x));
+    float sy = length(float3(r0.y, r1.y, r2.y));
+    float sz = length(float3(r0.z, r1.z, r2.z));
+    return max(max(sx, sy), max(sz, 1e-4));
+}
+
+// Reversed-Z Vulkan clip projection matching VisibilityBufferPass / StreamDecode.slang.
+float4 sfProjectClip(float3 worldPos, ShellFurCamera cam, float2 pixelJitter, uint2 extent)
+{
+    float4 clip = float4(
+        dot(cam.viewProjRow0, float4(worldPos, 1.0)),
+        dot(cam.viewProjRow1, float4(worldPos, 1.0)),
+        dot(cam.viewProjRow2, float4(worldPos, 1.0)),
+        dot(cam.viewProjRow3, float4(worldPos, 1.0)));
+    if (extent.x > 0u && extent.y > 0u) {
+        clip.xy -= (2.0 * pixelJitter / float2(extent)) * clip.w;
+    }
+    return clip;
+}
+
+float4 sfProjectPrevClipUnjittered(float3 prevWorldPos, ShellFurCamera cam)
+{
+    return float4(
+        dot(cam.prevViewProjRow0, float4(prevWorldPos, 1.0)),
+        dot(cam.prevViewProjRow1, float4(prevWorldPos, 1.0)),
+        dot(cam.prevViewProjRow2, float4(prevWorldPos, 1.0)),
+        dot(cam.prevViewProjRow3, float4(prevWorldPos, 1.0)));
+}
+
+float2 sfComputeMotionVectorUV(float3 currWorldPos, float3 prevWorldPos, ShellFurCamera cam)
+{
+    float4 currClip = sfProjectClip(currWorldPos, cam, float2(0.0, 0.0), uint2(0u, 0u));
+    float4 prevClip = sfProjectPrevClipUnjittered(prevWorldPos, cam);
+    if (abs(currClip.w) < 1e-6 || abs(prevClip.w) < 1e-6) {
+        return float2(0.0, 0.0);
+    }
+    float2 currUv = (currClip.xy / currClip.w) * 0.5 + 0.5;
+    float2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+    return prevUv - currUv;
+}
+
+// Conservative cluster normal-cone backface culling in world space.
+// Returns true ONLY when every triangle normal in the cluster points strictly away from the camera
+// by more than extraAngleMargin (accounting for perspective bounding-sphere opening angle).
+bool sfIsNormalConeBackfacing(
+    float3 worldCenter,
+    float worldRadius,
+    float3 coneAxisW,
+    float halfAngle,
+    float3 camEye,
+    float extraAngleMargin)
+{
+    if (halfAngle >= 1.45) {
+        return false;
+    }
+    float3 toCluster = worldCenter - camEye;
+    float dist = length(toCluster);
+    if (dist <= worldRadius * 1.05) {
+        return false;
+    }
+    float sphereAngle = asin(min(worldRadius / dist, 1.0));
+    float totalAngle = halfAngle + sphereAngle + extraAngleMargin;
+    if (totalAngle >= 1.50) {
+        return false;
+    }
+    return dot(toCluster / dist, coneAxisW) > sin(totalAngle);
+}
+
+// Conservative previous-frame Reversed-Z min-depth HZB occlusion culling.
+// Projects the 8 corners of the fur-expanded previous-frame bounding box through prevViewProj
+// and rejects the cluster only when its nearest corner depth is strictly behind the farthest HZB depth.
+bool sfIsOccludedByPrevHzb(
+    ShellFurPassParams p,
+    ShellFurCamera cam,
+    float3 prevWorldCenter,
+    float worldRadius)
+{
+    if (p.enableHzbCull == 0u || p.hasPrevHzb == 0u || p.hzbSizeMipCount.z == 0u) {
+        return false;
+    }
+    float zNear = max(cam.eyeNear.w, 1e-4);
+    float2 minUv = float2(1.0, 1.0);
+    float2 maxUv = float2(0.0, 0.0);
+    float maxZ = 0.0; // Reversed-Z: 1.0 = near, 0.0 = far
+
+    [unroll] for (uint c = 0u; c < 8u; ++c) {
+        float3 s = float3(
+            (c & 1u) != 0u ? 1.0 : -1.0,
+            (c & 2u) != 0u ? 1.0 : -1.0,
+            (c & 4u) != 0u ? 1.0 : -1.0);
+        float3 corner = prevWorldCenter + s * worldRadius;
+        float4 clip = sfProjectPrevClipUnjittered(corner, cam);
+        if (clip.w <= zNear) {
+            return false; // Straddles near plane -> conservatively visible
+        }
+        float invW = 1.0 / clip.w;
+        float3 ndc = clip.xyz * invW;
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        minUv = min(minUv, uv);
+        maxUv = max(maxUv, uv);
+        maxZ = max(maxZ, ndc.z);
+    }
+
+    if (maxUv.x < 0.0 || minUv.x > 1.0 || maxUv.y < 0.0 || minUv.y > 1.0) {
+        return false; // Offscreen in previous frame -> conservatively keep
+    }
+    minUv = saturate(minUv);
+    maxUv = saturate(maxUv);
+
+    float2 hzbSize = float2(max(p.hzbSizeMipCount.x, 1u), max(p.hzbSizeMipCount.y, 1u));
+    float2 spanPx = (maxUv - minUv) * hzbSize;
+    float maxSpan = max(spanPx.x, spanPx.y);
+    uint mipCount = p.hzbSizeMipCount.z;
+    uint mip = clamp(uint(ceil(log2(max(maxSpan, 1.0)))), 0u, mipCount - 1u);
+
+    uint mipW = max(p.hzbSizeMipCount.x >> mip, 1u);
+    uint mipH = max(p.hzbSizeMipCount.y >> mip, 1u);
+    int2 tc0 = clamp(int2(floor(minUv * float2(mipW, mipH))), int2(0, 0), int2(int(mipW) - 1, int(mipH) - 1));
+    int2 tc1 = clamp(int2(floor(maxUv * float2(mipW, mipH))), int2(0, 0), int2(int(mipW) - 1, int(mipH) - 1));
+
+    Texture2D<float> hzb = resolveUniform(p.prevHzb);
+    float z00 = hzb.Load(int3(tc0.x, tc0.y, int(mip)));
+    float z10 = hzb.Load(int3(tc1.x, tc0.y, int(mip)));
+    float z01 = hzb.Load(int3(tc0.x, tc1.y, int(mip)));
+    float z11 = hzb.Load(int3(tc1.x, tc1.y, int(mip)));
+    float hzbFarthestZ = min(min(z00, z10), min(z01, z11));
+
+    return (maxZ + 0.00025) < hzbFarthestZ;
+}
+
+// Compute nonlinear normalized shell height h in (0, 1] for layer index [0..activeShells-1].
+float sfShellHeight(uint layerIdx, uint activeShells, float distPower)
+{
+    float u = (float(layerIdx) + 0.5) / max(float(activeShells), 1.0);
+    return clamp(pow(saturate(u), max(distPower, 0.25)), 0.002, 1.0);
+}
+
+// Project comb direction onto the tangent plane of smoothNormal for natural fur grooming.
+float3 sfTangentCombDir(float3 smoothNormalW, float3 combDirW)
+{
+    float3 projected = combDirW - smoothNormalW * dot(combDirW, smoothNormalW);
+    return sfSafeNormalize(projected, float3(0.0, 0.0, 0.0));
+}
+
+// Bindless fur control map sampling helpers.
+float4 sfSampleFurTexture(ShellFurPassParams p, uint slot, float2 uv)
+{
+    if (slot == kShellFurInvalidTextureSlot || slot >= p.furTextureCount) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+    uint handleIndex = p.furTextureHandles.load(slot);
+    Texture2D<float4> tex = resolveNonUniform(ResourceHandle<Texture2D<float4>>(handleIndex));
+    SamplerState samp = resolveUniform(p.furTextureSampler);
+    return tex.SampleLevel(samp, uv, 0.0);
+}
+
+// Returns (lengthScale, densityScale, curlScale, coverageMask).
+float4 sfSampleLengthDensityMap(ShellFurPassParams p, ShellFurInstanceGPU inst, float2 uv)
+{
+    if ((inst.textureSlots.w & kShellFurTexFlagLengthDensity) == 0u) {
+        return float4(1.0, 1.0, 0.5, 1.0);
+    }
+    return sfSampleFurTexture(p, inst.textureSlots.x, uv);
+}
+
+// Evaluates tangent-space comb flow direction & compliance from combFlowMap (or falls back to global combDirection).
+void sfSampleCombFlow(
+    ShellFurPassParams p,
+    ShellFurInstanceGPU inst,
+    float2 uv,
+    float3 smoothNormalW,
+    float3 tangentW,
+    float3 bitangentW,
+    out float3 outCombDirW,
+    out float outCombStrengthScale,
+    out float outGravityScale)
+{
+    if ((inst.textureSlots.w & kShellFurTexFlagCombFlow) == 0u) {
+        outCombDirW = sfTangentCombDir(smoothNormalW, inst.combDirWindFreq.xyz);
+        outCombStrengthScale = 1.0;
+        outGravityScale = 1.0;
+        return;
+    }
+    float4 flow = sfSampleFurTexture(p, inst.textureSlots.y, uv);
+    float2 dirTS = flow.rg * 2.0 - 1.0;
+    float dirLen = length(dirTS);
+    if (dirLen > 1e-3) {
+        float3 worldFlow = tangentW * dirTS.x + bitangentW * dirTS.y;
+        outCombDirW = sfTangentCombDir(smoothNormalW, worldFlow);
+    } else {
+        outCombDirW = sfTangentCombDir(smoothNormalW, inst.combDirWindFreq.xyz);
+    }
+    outCombStrengthScale = saturate(flow.b) * saturate(dirLen);
+    outGravityScale = saturate(flow.a);
+}
+
+// Returns (rgb tint linear, tint mask alpha). Alpha = 0 when unbound.
+float4 sfSampleColorTintMap(ShellFurPassParams p, ShellFurInstanceGPU inst, float2 uv)
+{
+    if ((inst.textureSlots.w & kShellFurTexFlagColorTint) == 0u) {
+        return float4(1.0, 1.0, 1.0, 0.0);
+    }
+    return sfSampleFurTexture(p, inst.textureSlots.z, uv);
+}
+
+// Spatial turbulent wind flutter shared by vertex displacement and lighting motion-vector reconstruction.
+float3 sfEvaluateSpatialWindFlutter(
+    ShellFurInstanceGPU inst,
+    float3 worldPos,
+    float3 smoothNormalW,
+    float3 combDirW,
+    float gravityScale,
+    float timeVal)
+{
+    float windStrength = inst.shellParams2.w * gravityScale;
+    float windTurb = inst.windDirTurbulence.w;
+    if (windStrength <= 1e-6 || windTurb <= 1e-4) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 windDir = sfSafeNormalize(inst.windDirTurbulence.xyz, float3(1.0, 0.0, 0.0));
+    float freq = max(inst.combDirWindFreq.w, 0.0);
+    float phase1 = dot(worldPos, windDir * 4.8 + float3(1.7, 2.3, -1.9)) - timeVal * freq * 2.4;
+    float phase2 = dot(worldPos, float3(-3.1, 5.2, 4.4)) - timeVal * freq * 4.1;
+    float3 flutterDir = sfSafeNormalize(cross(windDir, smoothNormalW), combDirW);
+    return windDir * (sin(phase1) * 0.45 * windStrength * windTurb) +
+           flutterDir * (cos(phase2) * 0.25 * windStrength * windTurb);
+}
+
+// Evaluates displaced world position P(h) and exact analytical hair tangent dP/dh.
+void sfEvaluateShellDisplacement(
+    ShellFurInstanceGPU inst,
+    float3 baseWorldPos,
+    float3 smoothNormalW,
+    float lengthWeight,
+    float3 combDirW,
+    float combStrengthScale,
+    float gravityScale,
+    float h,
+    bool usePrevFrame,
+    out float3 outWorldPos,
+    out float3 outHairTangent)
+{
+    float furLen = inst.shellParams0.x * max(lengthWeight, 0.0);
+    float combStrength = inst.shellParams2.y * combStrengthScale;
+    float3 dynForce = (usePrevFrame ? inst.prevForcePrevTime.xyz : inst.gravityTime.xyz) * gravityScale;
+    float timeVal = usePrevFrame ? inst.prevForcePrevTime.w : inst.gravityTime.w;
+
+    float3 spatialFlutter = sfEvaluateSpatialWindFlutter(
+        inst, baseWorldPos, smoothNormalW, combDirW, gravityScale, timeVal);
+    float3 localForce = dynForce + spatialFlutter;
+
+    // Keep force mostly tangential/outward so fur bends over the skin without sinking into it.
+    float normalPush = max(dot(localForce, smoothNormalW), -furLen * 0.35);
+    float3 tangForce = localForce - smoothNormalW * dot(localForce, smoothNormalW);
+    float3 clampedForce = tangForce + smoothNormalW * normalPush;
+
+    float maxDisp = max(inst.shadingParams1.w * max(furLen, 1e-4), furLen * 0.25);
+    float dispMag = length(clampedForce);
+    if (dispMag > maxDisp) {
+        clampedForce *= (maxDisp / dispMag);
+    }
+
+    float h2 = h * h;
+    float combScale = furLen * combStrength;
+    float3 offset = smoothNormalW * (furLen * h) +
+                    combDirW * (combScale * h2) +
+                    clampedForce * h2;
+    outWorldPos = baseWorldPos + offset;
+
+    // Analytical derivative dP/dh gives the true curved hair strand tangent.
+    float3 dPdh = smoothNormalW * max(furLen, 1e-4) +
+                  combDirW * (2.0 * combScale * h) +
+                  clampedForce * (2.0 * h);
+    outHairTangent = sfSafeNormalize(dPdh, smoothNormalW);
+}
+
+// Optical-depth-preserving alpha compensation when adaptive LOD reduces active shell count.
+float sfCompensateLodAlpha(float baseAlpha, float lodRatio)
+{
+    if (lodRatio <= 1.001) {
+        return saturate(baseAlpha);
+    }
+    return 1.0 - pow(saturate(1.0 - saturate(baseAlpha)), min(lodRatio, 6.0));
+}
+
+// Procedural grazing-angle Silhouette Fin vertical fiber pattern.
+void sfSampleFinDensity(
+    ShellFurPassParams p,
+    ShellFurInstanceGPU inst,
+    float2 uv,
+    float finArcCoord,
+    float h,
+    float arcFootprint,
+    out float outCoverage,
+    out float outVariation)
+{
+    float4 ldMap = sfSampleLengthDensityMap(p, inst, uv);
+    float lenScale = max(ldMap.r, 0.05);
+    float denScale = lerp(0.65, 1.35, ldMap.g);
+    float curlScale = lerp(0.25, 1.75, ldMap.b);
+    float covMask = ldMap.a;
+
+    if (covMask <= 0.02 || h > lenScale) {
+        outCoverage = 0.0;
+        outVariation = 0.5;
+        return;
+    }
+
+    float hLocal = saturate(h / lenScale);
+    float density = max(inst.shellParams0.z, 8.0) * 0.26 * denScale;
+    float strandRadius = clamp(inst.shellParams0.w, 0.08, 0.95) * lerp(0.82, 1.18, ldMap.g);
+    float taperPower = max(inst.shellParams1.x, 0.15);
+    float curlAmp = inst.shellParams1.w * curlScale;
+    float curlFreq = inst.shellParams2.x;
+
+    float s = finArcCoord * density;
+    float aaWidth = clamp(arcFootprint * density * 0.75, 0.035, 0.40);
+    float bestCov = 0.0;
+    float bestVar = 0.5;
+
+    // Two overlapping vertical fiber columns for rich silhouette breakup without periodic gaps.
+    [unroll] for (int layer = 0; layer < 2; ++layer) {
+        float shifted = s + float(layer) * 0.53;
+        int cell = int(floor(shifted));
+        float fracPos = shifted - floor(shifted) - 0.5;
+        float2 rnd = sfHash22(int2(cell, layer * 97 + 13));
+        float strandLen = lerp(0.58, 1.0, rnd.x);
+        if (hLocal <= strandLen) {
+            float hn = saturate(hLocal / max(strandLen, 0.05));
+            float curlOffset = sin(hn * curlFreq + rnd.y * 6.2831853) * (curlAmp * 8.0 * hn);
+            float center = (rnd.y - 0.5) * 0.34 + curlOffset;
+            float dist = abs(fracPos - center);
+            float halfW = strandRadius * 0.46 * pow(saturate(1.0 - hn * 0.96), taperPower);
+            float cov = 1.0 - smoothstep(max(halfW - aaWidth, 0.0), halfW + aaWidth, dist);
+            // Soft root anchor so fins seat invisibly onto the base mesh.
+            cov *= smoothstep(0.0, 0.06, hLocal);
+            if (cov > bestCov) {
+                bestCov = cov;
+                bestVar = rnd.y;
+            }
+        }
+    }
+
+    outCoverage = saturate(bestCov * covMask);
+    outVariation = bestVar;
+}
+
+// Octahedral packing for unit vectors (16+16 bits per uint).
+uint sfPackOctUnit(float3 n)
+{
+    n = sfSafeNormalize(n, float3(0.0, 1.0, 0.0));
+    float invL1 = 1.0 / (abs(n.x) + abs(n.y) + abs(n.z) + 1e-12);
+    float2 p = n.xy * invL1;
+    if (n.z < 0.0) {
+        float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * s;
+    }
+    uint x = uint(round(saturate(p.x * 0.5 + 0.5) * 65535.0));
+    uint y = uint(round(saturate(p.y * 0.5 + 0.5) * 65535.0));
+    return (x & 0xFFFFu) | ((y & 0xFFFFu) << 16u);
+}
+
+float3 sfUnpackOctUnit(uint packed)
+{
+    float2 p = float2(float(packed & 0xFFFFu), float(packed >> 16u)) / 65535.0;
+    p = p * 2.0 - 1.0;
+    float3 n = float3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+    if (n.z < 0.0) {
+        float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return sfSafeNormalize(n, float3(0.0, 1.0, 0.0));
+}
+
+// Deterministic PCG / hash helpers for procedural fur strands & clumps.
+uint sfHashU32(uint x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float2 sfHash22(int2 cell)
+{
+    uint h0 = sfHashU32(asuint(cell.x) * 1664525u + asuint(cell.y) * 1013904223u + 374761393u);
+    uint h1 = sfHashU32(h0 ^ 0x9e3779b9u);
+    return float2(float(h0 & 0xFFFFFFu) / 16777216.0, float(h1 & 0xFFFFFFu) / 16777216.0);
+}
+
+float3 sfHash23(int2 cell)
+{
+    uint h0 = sfHashU32(asuint(cell.x) * 374761393u + asuint(cell.y) * 668265263u + 1442695041u);
+    uint h1 = sfHashU32(h0 ^ 0x9e3779b9u);
+    uint h2 = sfHashU32(h1 ^ 0x85ebca6bu);
+    return float3(
+        float(h0 & 0xFFFFFFu) / 16777216.0,
+        float(h1 & 0xFFFFFFu) / 16777216.0,
+        float(h2 & 0xFFFFFFu) / 16777216.0);
+}
+
+// Spatio-temporal golden-ratio interleaved gradient noise (blue-noise-like temporal distribution).
+float sfTemporalNoise(uint2 pixel, uint frameIndex)
+{
+    float2 p = float2(pixel) + 5.588238 * float(frameIndex & 63u);
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+struct ShellFurDensitySample
+{
+    float coverage;      // [0..1] anti-aliased strand cross-section coverage
+    float strandHeight;  // [0..1] max normalized height of the hit strand
+    float variation;     // [0..1] per-strand + per-clump random variation
+    float clumpDensity;  // [0..1] local clump modulation
+    float2 curlSlope;    // local tangent-plane curl direction perturbation
+};
+
+// Evaluates strand cross-section using mathematically exact 2x2 quadrant Voronoi (jitter in [0.22, 0.78])
+// with pre-evaluated length/density mask and macro-clump offset (reused across micro-parallax sub-steps).
+ShellFurDensitySample sfSampleStrandCrossSection(
+    ShellFurInstanceGPU inst,
+    float2 uv,
+    float h,
+    float uvFootprint,
+    float lenScale,
+    float baseRadius,
+    float curlAmp,
+    float coverageMask,
+    float2 clumpUvOffset,
+    float3 clumpRand,
+    float clumpDensity)
+{
+    ShellFurDensitySample s;
+    s.coverage = 0.0;
+    s.strandHeight = 0.0;
+    s.variation = 0.5;
+    s.clumpDensity = clumpDensity;
+    s.curlSlope = float2(0.0, 0.0);
+
+    if (h > lenScale + 0.02) {
+        return s;
+    }
+
+    float strandDensity = max(inst.shellParams0.z, 1.0);
+    float taperPower = max(inst.shellParams1.x, 0.15);
+    float clumpStrength = saturate(inst.shellParams1.z);
+    float curlFreq = inst.shellParams2.x;
+
+    // 1. Apply pre-computed macro clump pull + helical micro-curl offset along height.
+    float2 clumpedUv = uv + clumpUvOffset * (clumpStrength * (h * h) * 0.24);
+    float curlPhase = h * curlFreq + clumpRand.x * 6.2831853;
+    float sCurl, cCurl;
+    sincos(curlPhase, sCurl, cCurl);
+    float2 strandUv = clumpedUv + float2(cCurl, sCurl) * (curlAmp * 1.35 * h);
+    s.curlSlope = float2(-sCurl, cCurl) * (curlAmp * curlFreq);
+
+    // 2. Exact 2x2 quadrant Voronoi strand cross-section (jitter in [0.22, 0.78] guarantees nearest site in 2x2).
+    float2 grid = strandUv * strandDensity;
+    int2 gBase = int2(floor(grid));
+    float2 gFrac = frac(grid);
+    int2 qDir = int2(gFrac.x < 0.5 ? -1 : 1, gFrac.y < 0.5 ? -1 : 1);
+    int2 offsets[4] = { int2(0, 0), int2(qDir.x, 0), int2(0, qDir.y), qDir };
+
+    float minDist2 = 1e9;
+    int2 bestCell = gBase;
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        int2 nOff = offsets[k];
+        int2 cell = gBase + nOff;
+        float2 cellPos = sfHash22(cell) * 0.56 + 0.22;
+        float2 dVec = float2(nOff) + cellPos - gFrac;
+        float d2 = dot(dVec, dVec);
+        if (d2 < minDist2) {
+            minDist2 = d2;
+            bestCell = cell;
+        }
+    }
+    float3 bestRand = sfHash23(bestCell);
+
+    float dist = sqrt(minDist2);
+    // Natural length distribution modulated by per-texel lengthDensityMap.r.
+    float clumpLenMod = lerp(1.0, 0.72 + 0.28 * clumpRand.y, clumpStrength);
+    float strandH = clamp(lerp(0.35, 1.0, pow(bestRand.x, 0.68)) * clumpLenMod * lenScale, 0.04, 1.0);
+    s.strandHeight = strandH;
+    s.variation = saturate(lerp(bestRand.y, clumpRand.z, 0.45));
+
+    // Dense undercoat base layer scales with local lenScale & coverageMask so bald spots cleanly expose base skin.
+    float undercoatTop = 0.24 * lenScale;
+    float undercoatFill = (lenScale > 0.08) ? smoothstep(undercoatTop, undercoatTop * 0.18, h) * coverageMask : 0.0;
+    if (h >= strandH && undercoatFill <= 0.001) {
+        s.coverage = 0.0;
+        return s;
+    }
+
+    // Tapered conical hair cross-section with derivative-driven AA band.
+    float relH = saturate(h / max(strandH, 1e-4));
+    float radius = baseRadius * pow(saturate(1.0 - relH), taperPower);
+    float aaWidth = clamp(uvFootprint * strandDensity * 0.55, 0.04, 0.26);
+    float strandCov = (h < strandH) ? smoothstep(radius + aaWidth, max(radius - aaWidth, 0.0), dist) * coverageMask : 0.0;
+    s.coverage = max(strandCov, undercoatFill);
+    return s;
+}
+
+void sfEvaluateMacroClump(
+    ShellFurInstanceGPU inst,
+    float2 uv,
+    out float2 outClumpUvOffset,
+    out float3 outClumpRand,
+    out float outClumpDensity)
+{
+    float clumpScale = max(inst.shellParams1.y, 1.0);
+    float2 clumpGrid = uv * clumpScale;
+    int2 cBase = int2(floor(clumpGrid));
+    float2 cFrac = frac(clumpGrid);
+    int2 qDir = int2(cFrac.x < 0.5 ? -1 : 1, cFrac.y < 0.5 ? -1 : 1);
+    int2 offsets[4] = { int2(0, 0), int2(qDir.x, 0), int2(0, qDir.y), qDir };
+
+    float bestClumpDist2 = 1e9;
+    float2 bestClumpDelta = float2(0.0, 0.0);
+    int2 bestClumpCell = cBase;
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        int2 neighbor = offsets[k];
+        int2 cell = cBase + neighbor;
+        float2 jitter = sfHash22(cell) * 0.56 + 0.22;
+        float2 delta = float2(neighbor) + jitter - cFrac;
+        float d2 = dot(delta, delta);
+        if (d2 < bestClumpDist2) {
+            bestClumpDist2 = d2;
+            bestClumpDelta = delta;
+            bestClumpCell = cell;
+        }
+    }
+    outClumpUvOffset = bestClumpDelta / clumpScale;
+    outClumpRand = sfHash23(bestClumpCell);
+    outClumpDensity = saturate(1.0 - sqrt(bestClumpDist2) * 0.45);
+}
+
+// Evaluates dual-scale 2x2 exact Voronoi Clump + Strand cross-section at (uv, h), modulated by Bindless lengthDensityMap.
+ShellFurDensitySample sfSampleFurDensity(ShellFurPassParams p, ShellFurInstanceGPU inst, float2 uv, float h, float uvFootprint)
+{
+    ShellFurDensitySample s;
+    s.coverage = 0.0;
+    s.strandHeight = 0.0;
+    s.variation = 0.5;
+    s.clumpDensity = 1.0;
+    s.curlSlope = float2(0.0, 0.0);
+
+    float4 ldMask = sfSampleLengthDensityMap(p, inst, uv);
+    float lenScale = saturate(ldMask.r);
+    float coverageMask = saturate(ldMask.a);
+    if (coverageMask <= 0.04 || lenScale <= 0.02 || h > lenScale + 0.02) {
+        return s;
+    }
+
+    float densScale = saturate(ldMask.g);
+    float curlScale = lerp(0.25, 1.75, saturate(ldMask.b));
+    float baseRadius = clamp(inst.shellParams0.w * lerp(0.42, 1.28, densScale), 0.05, 0.96);
+    float curlAmp = inst.shellParams1.w * curlScale;
+
+    float2 clumpUvOffset;
+    float3 clumpRand;
+    float clumpDensity;
+    sfEvaluateMacroClump(inst, uv, clumpUvOffset, clumpRand, clumpDensity);
+    return sfSampleStrandCrossSection(
+        inst, uv, h, uvFootprint, lenScale, baseRadius, curlAmp, coverageMask,
+        clumpUvOffset, clumpRand, clumpDensity);
+}
+
+// Grazing-Adaptive Inter-Shell Micro-Parallax: evaluates lengthDensityMap & macro-clump ONCE,
+// and scales parallax sub-steps by grazing angle (0 steps at front-facing N.V >= 0.72, full steps at silhouette).
+ShellFurDensitySample sfSampleFurWithMicroParallax(
+    ShellFurPassParams p,
+    ShellFurInstanceGPU inst,
+    float2 baseUv,
+    float h,
+    float dh,
+    float3 viewDirW,
+    float3 normalW,
+    float3 tangentW,
+    float3 bitangentW,
+    float uvFootprint,
+    out float outHitHeight)
+{
+    outHitHeight = h;
+    ShellFurDensitySample emptySample;
+    emptySample.coverage = 0.0;
+    emptySample.strandHeight = 0.0;
+    emptySample.variation = 0.5;
+    emptySample.clumpDensity = 1.0;
+    emptySample.curlSlope = float2(0.0, 0.0);
+
+    float4 ldMask = sfSampleLengthDensityMap(p, inst, baseUv);
+    float lenScale = saturate(ldMask.r);
+    float coverageMask = saturate(ldMask.a);
+    if (coverageMask <= 0.04 || lenScale <= 0.02 || h > lenScale + dh * 0.5 + 0.02) {
+        return emptySample;
+    }
+
+    float densScale = saturate(ldMask.g);
+    float curlScale = lerp(0.25, 1.75, saturate(ldMask.b));
+    float baseRadius = clamp(inst.shellParams0.w * lerp(0.42, 1.28, densScale), 0.05, 0.96);
+    float curlAmp = inst.shellParams1.w * curlScale;
+
+    float2 clumpUvOffset;
+    float3 clumpRand;
+    float clumpDensity;
+    sfEvaluateMacroClump(inst, baseUv, clumpUvOffset, clumpRand, clumpDensity);
+
+    ShellFurDensitySample best = sfSampleStrandCrossSection(
+        inst, baseUv, h, uvFootprint, lenScale, baseRadius, curlAmp, coverageMask,
+        clumpUvOffset, clumpRand, clumpDensity);
+
+    int maxSteps = clamp(int(round(inst.shellParams2.z)), 0, 4);
+    float absNdv = abs(dot(normalW, viewDirW));
+    int steps = (absNdv >= 0.72) ? 0 : ((absNdv >= 0.45) ? min(maxSteps, 1) : maxSteps);
+    if (steps <= 0 || best.coverage > 0.92) {
+        return best;
+    }
+
+    float ndv = max(absNdv, 0.18);
+    float furLen = max(inst.shellParams0.x, 1e-4);
+    float2 viewTS = float2(dot(tangentW, viewDirW), dot(bitangentW, viewDirW));
+    float2 uvPerUnitH = clamp((viewTS / ndv) * (furLen * 0.65), float2(-0.08, -0.08), float2(0.08, 0.08));
+
+    [unroll] for (int i = 1; i <= 4; ++i) {
+        if (i > steps) { break; }
+        float fracStep = (float(i) / float(steps + 1)) - 0.5;
+        float subH = clamp(h + fracStep * dh, 0.002, 1.0);
+        float2 subUv = baseUv - uvPerUnitH * (fracStep * dh);
+        ShellFurDensitySample cand = sfSampleStrandCrossSection(
+            inst, subUv, subH, uvFootprint, lenScale, baseRadius, curlAmp, coverageMask,
+            clumpUvOffset, clumpRand, clumpDensity);
+        if (cand.coverage > best.coverage) {
+            best = cand;
+            outHitHeight = subH;
+        }
+    }
+    return best;
+}
+
+// Environment IBL helpers matching Metallic's EnvironmentLightingSubsystem equirectangular convention.
+float3 sfRotateEnvDir(float3 dir, float radians)
+{
+    float s = sin(radians);
+    float c = cos(radians);
+    return float3(c * dir.x - s * dir.z, dir.y, s * dir.x + c * dir.z);
+}
+
+float2 sfEnvDirToUv(float3 dir)
+{
+    float3 d = sfSafeNormalize(dir, float3(0.0, 1.0, 0.0));
+    float u = atan2(d.z, d.x) / (2.0 * kShellFurPi) + 0.5;
+    float v = acos(clamp(d.y, -1.0, 1.0)) * kShellFurInvPi;
+    return float2(u, v);
+}
+
+float3 sfEvaluateEnvDiffuseIBL(ShellFurPassParams p, float3 worldNormal)
+{
+    if (p.hasEnvIBL == 0u || p.envParams.x <= 0.0) {
+        return float3(0.0);
+    }
+    float3 localN = sfRotateEnvDir(sfSafeNormalize(worldNormal, float3(0.0, 1.0, 0.0)), p.envParams.y);
+    SH::L2RGB sh;
+    [unroll] for (uint i = 0u; i < 9u; ++i) {
+        sh.c[i] = p.envIrradianceSH.load(i).rgb;
+    }
+    return max(SH::evaluate(sh, localN), float3(0.0)) * p.envParams.x;
+}
+
+float3 sfEvaluateEnvSpecularIBL(ShellFurPassParams p, float3 worldDir, float roughness)
+{
+    if (p.hasEnvIBL == 0u || p.hasEnvPrefilteredTex == 0u || p.envParams.x <= 0.0) {
+        return float3(0.0);
+    }
+    float3 localD = sfRotateEnvDir(sfSafeNormalize(worldDir, float3(0.0, 1.0, 0.0)), p.envParams.y);
+    float2 uv = sfEnvDirToUv(localD);
+    float mipF = clamp(roughness * float(kShellFurEnvFilterLayers - 1u), 0.0, float(kShellFurEnvFilterLayers - 1u));
+    uint mip0 = uint(floor(mipF));
+    uint mip1 = min(mip0 + 1u, kShellFurEnvFilterLayers - 1u);
+    float fracMip = mipF - float(mip0);
+    Texture2DArray<float4> tex = resolveUniform(p.envPrefilteredTex);
+    SamplerState samp = resolveUniform(p.envPrefilteredSampler);
+    float3 c0 = max(tex.SampleLevel(samp, float3(uv, float(mip0)), 0.0).rgb, float3(0.0));
+    float3 c1 = max(tex.SampleLevel(samp, float3(uv, float(mip1)), 0.0).rgb, float3(0.0));
+    return lerp(c0, c1, fracMip) * p.envParams.x * p.envParams.z;
+}
+
+float4 sfLumenSh1Basis(float3 dirMetallic)
+{
+    // LumenTranslucencyVolume stores SH1 on UE axes: Metallic (-Z, X, Y) -> UE (X, Y, Z).
+    float3 dUE = float3(-dirMetallic.z, dirMetallic.x, dirMetallic.y);
+    return float4(0.282095, -0.488603 * dUE.y, 0.488603 * dUE.z, -0.488603 * dUE.x);
+}
+
+float3 sfSampleLumenTranslucencyGI(ShellFurPassParams p, float2 screenUv, float viewDepthM, float3 normalW)
+{
+    float giIntensity = p.lumenGiParams.y;
+    if (p.hasLumenGi == 0u || giIntensity <= 0.0) {
+        return float3(0.0);
+    }
+    float viewDepthCm = max(viewDepthM * 100.0, 0.0);
+    float slice = log2(max(viewDepthCm * p.lumenGiGridZ.x + p.lumenGiGridZ.y, 1.0)) * p.lumenGiGridZ.z;
+    float maxSlice = max(p.lumenGiGridZ.w - 0.5, 0.0);
+    float z = clamp(slice, 0.0, maxSlice) / max(p.lumenGiParams.x, 1.0);
+    float3 volumeUv = float3(saturate(screenUv), z);
+
+    SamplerState giSampler = resolveUniform(p.lumenGiSampler);
+    float3 ambient = max(resolveUniform(p.lumenGiAmbient).SampleLevel(giSampler, volumeUv, 0.0).rgb, float3(0.0));
+    float3 directional = resolveUniform(p.lumenGiDirectional).SampleLevel(giSampler, volumeUv, 0.0).rgb;
+
+    // Reconstruct per-channel SH1 while bounding chroma <= 1.0 to avoid saturated overshoot.
+    float avgAmbient = dot(ambient, float3(1.0 / 3.0)) + 1e-5;
+    float3 chroma = min(ambient / avgAmbient, float3(1.0));
+    float4 shR = float4(ambient.r, directional * chroma.r);
+    float4 shG = float4(ambient.g, directional * chroma.g);
+    float4 shB = float4(ambient.b, directional * chroma.b);
+
+    // Cosine-convolved L1 diffuse transfer (l0 = pi, l1 = 2*pi/3); 4.0 restores physical irradiance.
+    float3 n = sfSafeNormalize(normalW, float3(0.0, 1.0, 0.0));
+    float4 transfer = sfLumenSh1Basis(n) *
+        float4(kShellFurPi, 2.0 * kShellFurPi / 3.0, 2.0 * kShellFurPi / 3.0, 2.0 * kShellFurPi / 3.0);
+    float3 irradiance = max(float3(dot(shR, transfer), dot(shG, transfer), dot(shB, transfer)) * 4.0, float3(0.0));
+    return irradiance * giIntensity;
+}
+
+// Analytical directional self-shadowing through remaining upper fur thickness (1 - h).
+float sfComputeDirectionalSelfShadow(
+    ShellFurInstanceGPU inst,
+    float h,
+    float3 macroNormalW,
+    float3 lightDirW)
+{
+    float density = inst.shadingParams1.x;
+    float ndl = dot(macroNormalW, lightDirW);
+    float cosPath = max(ndl, 0.16);
+    float opticalDepth = density * saturate(1.0 - h) / cosPath;
+    float transmittance = exp(-opticalDepth);
+    // Soft wrap terminator so fur catches grazing light naturally.
+    float wrapNdl = saturate((ndl + 0.35) / 1.35);
+    return transmittance * lerp(0.28, 1.0, wrapNdl);
+}
+
+// Dual-lobe Kajiya-Kay + Estevez-Kulla Charlie sheen approximation for short velvet/animal fur.
+float3 sfEvalKajiyaKayFuzz(
+    float3 albedo,
+    float3 tangentW,
+    float3 normalW,
+    float3 wi,
+    float3 wo,
+    float roughness,
+    float backscatterStrength,
+    float h)
+{
+    float tDotL = dot(tangentW, wi);
+    float tDotV = dot(tangentW, wo);
+    float sinTL = sqrt(max(1.0 - tDotL * tDotL, 0.0));
+    float sinTV = sqrt(max(1.0 - tDotV * tDotV, 0.0));
+
+    // Hair diffuse (Kajiya-Kay cylindrical sine term blended with soft macro wrap).
+    float ndlWrap = saturate((dot(normalW, wi) + 0.45) / 1.45);
+    float3 diffuse = albedo * kShellFurInvPi * lerp(ndlWrap, sinTL, 0.55);
+
+    // Primary specular (cuticle shifted toward root) + secondary tinted specular.
+    float3 t1 = sfSafeNormalize(tangentW + normalW * (-0.06), tangentW);
+    float3 t2 = sfSafeNormalize(tangentW + normalW * (0.09), tangentW);
+    float3 hVec = sfSafeNormalize(wi + wo, normalW);
+    float sinTH1 = sqrt(max(1.0 - dot(t1, hVec) * dot(t1, hVec), 0.0));
+    float sinTH2 = sqrt(max(1.0 - dot(t2, hVec) * dot(t2, hVec), 0.0));
+
+    float exp1 = lerp(96.0, 12.0, roughness);
+    float exp2 = lerp(42.0, 6.0, roughness);
+    float spec1 = pow(sinTH1, exp1) * (0.14 * (1.0 - 0.5 * roughness));
+    float spec2 = pow(sinTH2, exp2) * (0.24 * (1.0 - 0.35 * roughness));
+
+    // Grazing microfiber Charlie-like sheen for velvet rim glow.
+    float ndv = saturate(dot(normalW, wo));
+    float sheen = pow(1.0 - ndv, 3.0) * (0.18 + 0.32 * h) * (0.35 + 0.65 * saturate(dot(normalW, wi) + 0.3));
+
+    // Forward rim / TT backlighting when light comes behind the fur silhouette.
+    float rimBack = pow(saturate(dot(-wo, wi)), 3.0) * (0.25 + 0.75 * h) * backscatterStrength;
+
+    return diffuse + float3(spec1) + albedo * (spec2 + sheen + rimBack * 0.45);
+}
+
+// Physically-based RTXCR Far-Field Marschner BCSDF (Eugene d'Eon 2022 R/TT/TRT + diffuse extension).
+float3 sfEvalRTXCRFarField(
+    float3 albedo,
+    float3 tangentW,
+    float3 normalW,
+    float3 wi,
+    float3 wo,
+    float roughness,
+    float azimuthalRoughness,
+    float backscatterStrength,
+    float h)
+{
+    Metallic.RTXCR.HairInteractionSurface surf;
+    surf.incidentRayDirection = -wo;
+    surf.shadingNormal = normalW;
+    surf.tangent = tangentW;
+
+    Metallic.RTXCR.HairMaterialInteractionBCSDF bcsdf;
+    bcsdf.diffuseReflectionTint = albedo;
+    bcsdf.diffuseReflectionWeight = lerp(0.58, 0.28, h); // Richer undercoat diffuse near root, crisper fiber sheen at tip
+    bcsdf.roughness = clamp(roughness, 0.08, 0.95);
+    bcsdf.absorptionCoefficient = Metallic.RTXCR.absorptionCoefficientFromColor(
+        clamp(albedo, float3(0.015), float3(0.98)),
+        clamp(azimuthalRoughness, 0.1, 0.95));
+    bcsdf.ior = 1.55;
+    bcsdf.cuticleAngle = radians(2.5);
+
+    float3 fiberBsdf = float3(0.0);
+    float3 diffuseBsdf = float3(0.0);
+    float pdf = 0.0;
+    Metallic.RTXCR.hairFarFieldBCSDFEval(surf, bcsdf, wi, wo, fiberBsdf, diffuseBsdf, pdf);
+
+    // Clamp extreme grazing spikes and add smooth fur rim transmission.
+    float3 clampedFiber = min(max(fiberBsdf, float3(0.0)), float3(12.0));
+    float3 clampedDiff = min(max(diffuseBsdf, float3(0.0)), float3(4.0));
+    float rimBack = pow(saturate(dot(-wo, wi)), 3.0) * (0.2 + 0.8 * h) * backscatterStrength;
+    return clampedFiber + clampedDiff + albedo * (rimBack * 0.25);
+}
+
+// Full physically-based Shell-Fur shading shared by Deferred Lighting Compute & Forward Alpha-Blend Fragment.
+float3 sfEvaluateShading(
+    ShellFurPassParams p,
+    ShellFurInstanceGPU inst,
+    float3 worldPos,
+    float3 macroNormalW,
+    float3 hairTangentW,
+    float2 uv,
+    float h,
+    float strandVariation,
+    float2 screenUv,
+    float viewDepthM)
+{
+    ShellFurCamera cam = p.camera.load(0);
+    float3 wo = sfSafeNormalize(cam.eyeNear.xyz - worldPos, float3(0.0, 0.0, 1.0));
+    float3 N = sfSafeNormalize(macroNormalW, float3(0.0, 1.0, 0.0));
+    float3 T = sfSafeNormalize(hairTangentW, N);
+
+    // Root-to-tip color gradient modulated by optional Bindless colorTintMap (fur markings/stripes) + strand variation.
+    float colorT = pow(saturate(h), max(inst.rootColorCurve.w, 0.1));
+    float3 proceduralAlbedo = lerp(inst.rootColorCurve.rgb, inst.tipColorVariation.rgb, colorT);
+    float4 tintSample = sfSampleColorTintMap(p, inst, uv);
+    float tintWeight = saturate(tintSample.a * inst.shadingParams1.z);
+    float3 mappedRoot = tintSample.rgb * 0.38;
+    float3 mappedTip = min(tintSample.rgb * 1.18, float3(0.98));
+    float3 mappedAlbedo = lerp(mappedRoot, mappedTip, colorT);
+    float3 baseAlbedo = lerp(proceduralAlbedo, mappedAlbedo, tintWeight);
+    float varScale = 1.0 + (strandVariation * 2.0 - 1.0) * inst.tipColorVariation.w;
+    float3 albedo = max(baseAlbedo * varScale, float3(0.005));
+
+    float roughness = clamp(inst.shadingParams0.x, 0.06, 0.95);
+    float azRoughness = clamp(inst.shadingParams0.y, 0.08, 0.95);
+    float aoHeight = lerp(inst.shadingParams0.z, 1.0, pow(saturate(h), max(inst.shadingParams0.w, 0.1)));
+    float backscatter = inst.shadingParams1.y;
+    uint shadingModel = inst.modeFlags.z;
+
+    if (p.debugView == 1u) {
+        return float3(h, h * h, 1.0 - h);
+    }
+    if (p.debugView == 2u) {
+        return T * 0.5 + 0.5;
+    }
+
+    float3 directRadiance = float3(0.0);
+    float avgSelfShadow = 0.0;
+    float lightWeightSum = 0.0;
+
+    // 1. Real-time scene lights (Sun/Moon/Point/Spot/Rect) with 3D World VSM + Directional Self-Shadow.
+    uint lightCount = min(p.sceneLightCount, kShellFurMaxSceneLights);
+    for (uint li = 0u; li < lightCount; ++li) {
+        ShellFurSceneLight L = p.sceneLights.load(li);
+        uint lightType = uint(L.directionType.w + 0.5);
+        float3 wi = float3(0.0, 1.0, 0.0);
+        float3 radiance = L.colorShadow.rgb;
+        float shadow = 1.0;
+
+        if (lightType == 0u) {
+            // Directional light (directionType.xyz is emitted direction).
+            wi = sfSafeNormalize(-L.directionType.xyz, float3(0.0, 1.0, 0.0));
+            if (p.hasWorldShadows != 0u && L.colorShadow.w > 0.5) {
+                uint celestialSlot = uint(L.colorShadow.w - 0.5);
+                VirtualShadowMapWorldFace face = getDirectionalWorldShadowFace(p.worldShadowFaces, celestialSlot);
+                // Guard unpublished faces (pageSize == 0) per VirtualShadowMapWorld.h contract.
+                if (face.pageSize != 0u) {
+                    // Bias along normal + toward light so root/inner shells on lit side avoid opaque base-mesh acne.
+                    float3 shadowPos = worldPos + N * 0.006 + wi * 0.012;
+                    shadow = sampleDirectionalVirtualShadowMap(face, shadowPos);
+                }
+            }
+        } else {
+            // Point / Spot / Rect light.
+            float3 toLight = L.positionRange.xyz - worldPos;
+            float dist2 = max(dot(toLight, toLight), 1e-4);
+            float dist = sqrt(dist2);
+            wi = toLight / dist;
+            float atten = 1.0 / dist2;
+            if (L.positionRange.w > 0.0) {
+                float ratio = saturate(dist / L.positionRange.w);
+                float smoothFade = saturate(1.0 - ratio * ratio * ratio * ratio);
+                atten *= smoothFade * smoothFade;
+            }
+            if (lightType == 2u) {
+                float cosAngle = dot(-wi, sfSafeNormalize(L.directionType.xyz, float3(0.0, -1.0, 0.0)));
+                atten *= smoothstep(L.spotOrHalfWidth.y, L.spotOrHalfWidth.x, cosAngle);
+            }
+            radiance *= atten;
+            if (p.hasWorldShadows != 0u && L.colorShadow.w > 0.5) {
+                uint localSlot = uint(L.colorShadow.w - 0.5);
+                bool isSpot = (lightType == 2u);
+                VirtualShadowMapWorldFace face = getLocalWorldShadowFace(
+                    p.worldShadowFaces, localSlot, isSpot, worldPos - L.positionRange.xyz);
+                if (face.pageSize != 0u) {
+                    float3 shadowPos = worldPos + N * 0.006 + wi * 0.012;
+                    shadow = sampleLocalVirtualShadowMap(face, shadowPos);
+                }
+            }
+        }
+
+        if (max(radiance.r, max(radiance.g, radiance.b)) <= 1e-5) {
+            continue;
+        }
+        float selfShadow = sfComputeDirectionalSelfShadow(inst, h, N, wi);
+        float totalVis = shadow * selfShadow;
+        avgSelfShadow += totalVis;
+        lightWeightSum += 1.0;
+
+        float3 bsdf = (shadingModel == 1u)
+            ? sfEvalRTXCRFarField(albedo, T, N, wi, wo, roughness, azRoughness, backscatter, h)
+            : sfEvalKajiyaKayFuzz(albedo, T, N, wi, wo, roughness, backscatter, h);
+        directRadiance += bsdf * radiance * totalVis;
+    }
+
+    // Fallback studio key light when the scene has no authored lights and no HDRI.
+    if (lightCount == 0u && p.keyLightDir.w > 0.0) {
+        float3 wi = sfSafeNormalize(p.keyLightDir.xyz, normalize(float3(0.55, 0.72, 0.42)));
+        float selfShadow = sfComputeDirectionalSelfShadow(inst, h, N, wi);
+        avgSelfShadow = selfShadow;
+        lightWeightSum = 1.0;
+        float3 bsdf = (shadingModel == 1u)
+            ? sfEvalRTXCRFarField(albedo, T, N, wi, wo, roughness, azRoughness, backscatter, h)
+            : sfEvalKajiyaKayFuzz(albedo, T, N, wi, wo, roughness, backscatter, h);
+        directRadiance += bsdf * float3(p.keyLightDir.w) * selfShadow;
+    }
+
+    if (p.debugView == 3u) {
+        float ss = lightWeightSum > 0.0 ? (avgSelfShadow / lightWeightSum) : aoHeight;
+        return float3(ss, ss * aoHeight, aoHeight);
+    }
+
+    // 2. Indirect Diffuse + Dual-Scattering + Anisotropic Specular IBL / Lumen GI.
+    float3 indirectFront = float3(0.0);
+    float3 indirectBack = float3(0.0);
+    if (p.hasLumenGi != 0u && p.lumenGiParams.y > 0.0) {
+        indirectFront = sfSampleLumenTranslucencyGI(p, screenUv, viewDepthM, N);
+        indirectBack = sfSampleLumenTranslucencyGI(p, screenUv, viewDepthM, -N);
+    } else if (p.hasEnvIBL != 0u && p.envParams.x > 0.0) {
+        indirectFront = sfEvaluateEnvDiffuseIBL(p, N);
+        indirectBack = sfEvaluateEnvDiffuseIBL(p, -wo);
+    } else {
+        indirectFront = p.ambientFill.rgb * (0.65 + 0.35 * N.y);
+        indirectBack = p.ambientFill.rgb * 0.45;
+    }
+
+    // Anisotropically bias reflection vector orthogonal to hair tangent T.
+    float3 anisoN = sfSafeNormalize(wo - T * dot(wo, T), N);
+    float3 anisoRefl = reflect(-wo, sfSafeNormalize(lerp(N, anisoN, 0.45), N));
+    float3 envSpec = sfEvaluateEnvSpecularIBL(p, anisoRefl, clamp(roughness * 0.95, 0.14, 0.92));
+    float ndv = saturate(dot(N, wo));
+    float fresnelRim = 0.06 + 0.94 * pow(1.0 - ndv, 3.0);
+
+    // Zinke-inspired multiple-scattering energy boost + grazing microfiber sheen + TT wrap transmission.
+    float3 multiScatterAlbedo = saturate(albedo + albedo * albedo * 0.55);
+    float3 sheenTint = lerp(albedo, float3(1.0), 0.32);
+    float3 indirectRadiance =
+        multiScatterAlbedo * kShellFurInvPi * indirectFront * (1.35 * aoHeight) +
+        albedo * kShellFurInvPi * indirectBack * (0.45 * backscatter * (0.25 + 0.75 * h) * aoHeight) +
+        envSpec * sheenTint * (0.22 + 0.55 * fresnelRim) * lerp(0.5, 1.0, h) * aoHeight;
+
+    return max(directRadiance + indirectRadiance, float3(0.0));
+}

@@ -803,6 +803,124 @@ VkCompareOp toVkCompareOp(CompareOp compareOp)
     return VK_COMPARE_OP_LESS_OR_EQUAL;
 }
 
+bool isValidBlendFactor(BlendFactor factor)
+{
+    return static_cast<uint8_t>(factor) <= static_cast<uint8_t>(BlendFactor::SrcAlphaSaturate);
+}
+
+bool isValidBlendOp(BlendOp op)
+{
+    return static_cast<uint8_t>(op) <= static_cast<uint8_t>(BlendOp::Max);
+}
+
+bool isIntegerColorFormat(Format format)
+{
+    switch (format) {
+    case Format::R8Uint:
+    case Format::R8Sint:
+    case Format::RG8Uint:
+    case Format::RG8Sint:
+    case Format::RGBA8Uint:
+    case Format::RGBA8Sint:
+    case Format::R16Uint:
+    case Format::R16Sint:
+    case Format::RG16Uint:
+    case Format::RG16Sint:
+    case Format::RGBA16Uint:
+    case Format::RGBA16Sint:
+    case Format::R32Uint:
+    case Format::R32Sint:
+    case Format::RG32Uint:
+    case Format::RG32Sint:
+    case Format::RGB32Uint:
+    case Format::RGB32Sint:
+    case Format::RGBA32Uint:
+    case Format::RGBA32Sint:
+    case Format::A2R10G10B10UintPack32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+VkBlendFactor toVkBlendFactor(BlendFactor factor)
+{
+    switch (factor) {
+    case BlendFactor::Zero:
+        return VK_BLEND_FACTOR_ZERO;
+    case BlendFactor::One:
+        return VK_BLEND_FACTOR_ONE;
+    case BlendFactor::SrcColor:
+        return VK_BLEND_FACTOR_SRC_COLOR;
+    case BlendFactor::OneMinusSrcColor:
+        return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case BlendFactor::DstColor:
+        return VK_BLEND_FACTOR_DST_COLOR;
+    case BlendFactor::OneMinusDstColor:
+        return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    case BlendFactor::SrcAlpha:
+        return VK_BLEND_FACTOR_SRC_ALPHA;
+    case BlendFactor::OneMinusSrcAlpha:
+        return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case BlendFactor::DstAlpha:
+        return VK_BLEND_FACTOR_DST_ALPHA;
+    case BlendFactor::OneMinusDstAlpha:
+        return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    case BlendFactor::ConstantColor:
+        return VK_BLEND_FACTOR_CONSTANT_COLOR;
+    case BlendFactor::OneMinusConstantColor:
+        return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case BlendFactor::ConstantAlpha:
+        return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    case BlendFactor::OneMinusConstantAlpha:
+        return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    case BlendFactor::SrcAlphaSaturate:
+        return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    }
+    return VK_BLEND_FACTOR_ONE;
+}
+
+VkBlendOp toVkBlendOp(BlendOp op)
+{
+    switch (op) {
+    case BlendOp::Add:
+        return VK_BLEND_OP_ADD;
+    case BlendOp::Subtract:
+        return VK_BLEND_OP_SUBTRACT;
+    case BlendOp::ReverseSubtract:
+        return VK_BLEND_OP_REVERSE_SUBTRACT;
+    case BlendOp::Min:
+        return VK_BLEND_OP_MIN;
+    case BlendOp::Max:
+        return VK_BLEND_OP_MAX;
+    }
+    return VK_BLEND_OP_ADD;
+}
+
+VkColorComponentFlags toVkColorWriteMask(ColorWriteMaskBits mask)
+{
+    VkColorComponentFlags flags = 0;
+    if (hasFlag(mask, ColorWriteMaskBits::R)) { flags |= VK_COLOR_COMPONENT_R_BIT; }
+    if (hasFlag(mask, ColorWriteMaskBits::G)) { flags |= VK_COLOR_COMPONENT_G_BIT; }
+    if (hasFlag(mask, ColorWriteMaskBits::B)) { flags |= VK_COLOR_COMPONENT_B_BIT; }
+    if (hasFlag(mask, ColorWriteMaskBits::A)) { flags |= VK_COLOR_COMPONENT_A_BIT; }
+    return flags;
+}
+
+VkPipelineColorBlendAttachmentState toVkColorBlendAttachment(const ColorBlendAttachmentState& state)
+{
+    return VkPipelineColorBlendAttachmentState{
+        .blendEnable = state.blendEnable ? VK_TRUE : VK_FALSE,
+        .srcColorBlendFactor = toVkBlendFactor(state.srcColorBlendFactor),
+        .dstColorBlendFactor = toVkBlendFactor(state.dstColorBlendFactor),
+        .colorBlendOp = toVkBlendOp(state.colorBlendOp),
+        .srcAlphaBlendFactor = toVkBlendFactor(state.srcAlphaBlendFactor),
+        .dstAlphaBlendFactor = toVkBlendFactor(state.dstAlphaBlendFactor),
+        .alphaBlendOp = toVkBlendOp(state.alphaBlendOp),
+        .colorWriteMask = toVkColorWriteMask(state.colorWriteMask),
+    };
+}
+
 using vulkan::imageLayout;
 using vulkan::toVkPipelineStages;
 using vulkan::scopeInfo;
@@ -5557,14 +5675,28 @@ Result<> CommandBuffer::bindExecutionImpl(
         setDepthStencilState(execution.raster_.depthStencil);
         impl_->device->functions.vkCmdSetCullModeEXT(impl_->commandBuffer, toVkCullMode(execution.raster_.rasterization.cullMode));
         impl_->device->functions.vkCmdSetFrontFaceEXT(impl_->commandBuffer, toVkFrontFace(execution.raster_.rasterization.frontFace));
+        if (execution.raster_.colorAttachmentCount > ColorBlendState::kMaxAttachments) {
+            return makeError(Error::InvalidArgument);
+        }
         for (uint32_t i = 0; i < execution.raster_.colorAttachmentCount; ++i) {
-            const VkBool32 blend = VK_FALSE;
-            const VkColorBlendEquationEXT equation{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
-                VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
-            const VkColorComponentFlags mask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            const auto& att = execution.raster_.colorBlend.attachments[i];
+            const VkBool32 blend = att.blendEnable ? VK_TRUE : VK_FALSE;
+            const VkColorBlendEquationEXT equation{
+                toVkBlendFactor(att.srcColorBlendFactor),
+                toVkBlendFactor(att.dstColorBlendFactor),
+                toVkBlendOp(att.colorBlendOp),
+                toVkBlendFactor(att.srcAlphaBlendFactor),
+                toVkBlendFactor(att.dstAlphaBlendFactor),
+                toVkBlendOp(att.alphaBlendOp),
+            };
+            const VkColorComponentFlags mask = toVkColorWriteMask(att.colorWriteMask);
             impl_->device->functions.vkCmdSetColorBlendEnableEXT(impl_->commandBuffer, i, 1, &blend);
             impl_->device->functions.vkCmdSetColorBlendEquationEXT(impl_->commandBuffer, i, 1, &equation);
             impl_->device->functions.vkCmdSetColorWriteMaskEXT(impl_->commandBuffer, i, 1, &mask);
+        }
+        if (impl_->device->functions.vkCmdSetBlendConstants != nullptr) {
+            impl_->device->functions.vkCmdSetBlendConstants(
+                impl_->commandBuffer, execution.raster_.colorBlend.blendConstants.data());
         }
 
     }
@@ -9047,6 +9179,22 @@ Result<> Device::validateGraphicsPipelineDesc(const GraphicsPipelineDesc& desc) 
             aspectForFormat(desc.colorFormats[index]) != VK_IMAGE_ASPECT_COLOR_BIT) {
             return makeError(Error::InvalidArgument);
         }
+        const auto& att = desc.colorBlend.attachments[index];
+        if (!isValidBlendFactor(att.srcColorBlendFactor) ||
+            !isValidBlendFactor(att.dstColorBlendFactor) ||
+            !isValidBlendOp(att.colorBlendOp) ||
+            !isValidBlendFactor(att.srcAlphaBlendFactor) ||
+            !isValidBlendFactor(att.dstAlphaBlendFactor) ||
+            !isValidBlendOp(att.alphaBlendOp) ||
+            (static_cast<uint8_t>(att.colorWriteMask) & ~static_cast<uint8_t>(ColorWriteMaskBits::All)) != 0) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (att.blendEnable && isIntegerColorFormat(desc.colorFormats[index])) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (index > 0 && att != desc.colorBlend.attachments[0] && !impl_->capabilities.independentBlend) {
+            return makeError(Error::Unsupported);
+        }
     }
     if (colorCount > impl_->physicalProperties.core.limits.maxColorAttachments) { return makeError(Error::Unsupported); }
     const bool hasColorFormat = colorCount != 0;
@@ -9194,19 +9342,20 @@ Result<std::unique_ptr<GraphicsPipeline>> Device::createGraphicsPipeline(
         .depthWriteEnable = desc.depthStencil.depthWriteEnable ? VK_TRUE : VK_FALSE,
         .depthCompareOp = toVkCompareOp(desc.depthStencil.depthCompareOp),
     };
-    VkPipelineColorBlendAttachmentState colorBlendAttachment{
-        .blendEnable = VK_FALSE,
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
-            VK_COLOR_COMPONENT_G_BIT |
-            VK_COLOR_COMPONENT_B_BIT |
-            VK_COLOR_COMPONENT_A_BIT,
-    };
-    std::array<VkPipelineColorBlendAttachmentState, GraphicsPipelineDesc::kMaxColorAttachments> colorBlendAttachments;
-    colorBlendAttachments.fill(colorBlendAttachment);
+    std::array<VkPipelineColorBlendAttachmentState, GraphicsPipelineDesc::kMaxColorAttachments> colorBlendAttachments{};
+    for (uint32_t index = 0; index < colorCount; ++index) {
+        colorBlendAttachments[index] = toVkColorBlendAttachment(desc.colorBlend.attachments[index]);
+    }
     VkPipelineColorBlendStateCreateInfo colorBlendState{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = colorCount,
         .pAttachments = colorBlendAttachments.data(),
+        .blendConstants = {
+            desc.colorBlend.blendConstants[0],
+            desc.colorBlend.blendConstants[1],
+            desc.colorBlend.blendConstants[2],
+            desc.colorBlend.blendConstants[3],
+        },
     };
     std::array<VkDynamicState, 2> dynamicStates = {
         VK_DYNAMIC_STATE_VIEWPORT,

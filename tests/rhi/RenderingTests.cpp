@@ -1354,10 +1354,290 @@ public:
     }
 };
 
+class ColorBlendStateRenderingTest final : public RHITest {
+public:
+    ColorBlendStateRenderingTest()
+    {
+        type = RHITestType::Rendering;
+        name = "color_blend_state_rendering";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        std::unique_ptr<render::ShaderModule> vertexShader;
+        RHITestResult testResult = createTriangleShaderModule(
+            context.device,
+            kReversedDepthNearVertexEntryPoint,
+            vertexShader);
+        if (!testResult.passed) {
+            return testResult;
+        }
+
+        std::unique_ptr<render::ShaderModule> redFragmentShader;
+        testResult = createTriangleShaderModule(
+            context.device,
+            kSolidRedFragmentEntryPoint,
+            redFragmentShader);
+        if (!testResult.passed) {
+            return testResult;
+        }
+
+        std::unique_ptr<render::ShaderModule> greenFragmentShader;
+        testResult = createTriangleShaderModule(
+            context.device,
+            kSolidGreenFragmentEntryPoint,
+            greenFragmentShader);
+        if (!testResult.passed) {
+            return testResult;
+        }
+
+        // Integer attachments must reject blending at pipeline validation.
+        render::GraphicsPipelineDesc invalidIntBlendDesc{
+            .vertexShader = {vertexShader.get()},
+            .fragmentShader = {redFragmentShader.get()},
+            .colorFormats = {render::Format::R32Uint},
+            .colorAttachmentCount = 1,
+            .colorBlend = {.attachments = {render::ColorBlendAttachmentState::alphaBlend()}},
+        };
+        if (!render::hasError(context.device.createGraphicsPipeline(invalidIntBlendDesc), render::Error::InvalidArgument)) {
+            return RHITestResult::fail("integer color format with blendEnable=true was not rejected");
+        }
+
+        // Default and blended pipelines must produce distinct PSO hashes.
+        std::unique_ptr<render::GraphicsPipeline> defaultPipeline;
+        render::Result<> result = context.device.createGraphicsPipeline(render::GraphicsPipelineDesc{
+            .vertexShader = {vertexShader.get()},
+            .fragmentShader = {redFragmentShader.get()},
+            .colorFormats = {render::Format::RGBA8Unorm},
+            .colorAttachmentCount = 1,
+        }).transform([&](auto rhiValue) { defaultPipeline = std::move(rhiValue); });
+        if (!result || defaultPipeline == nullptr) {
+            return RHITestResult::fail(std::string("createGraphicsPipeline(default) returned ") + toString(result));
+        }
+
+        render::ColorBlendAttachmentState constantHalfBlend{};
+        constantHalfBlend.blendEnable = true;
+        constantHalfBlend.srcColorBlendFactor = render::BlendFactor::ConstantAlpha;
+        constantHalfBlend.dstColorBlendFactor = render::BlendFactor::OneMinusConstantAlpha;
+        constantHalfBlend.colorBlendOp = render::BlendOp::Add;
+        constantHalfBlend.srcAlphaBlendFactor = render::BlendFactor::One;
+        constantHalfBlend.dstAlphaBlendFactor = render::BlendFactor::Zero;
+        constantHalfBlend.alphaBlendOp = render::BlendOp::Add;
+
+        std::unique_ptr<render::GraphicsPipeline> constantBlendPipeline;
+        result = context.device.createGraphicsPipeline(render::GraphicsPipelineDesc{
+            .vertexShader = {vertexShader.get()},
+            .fragmentShader = {redFragmentShader.get()},
+            .colorFormats = {render::Format::RGBA8Unorm},
+            .colorAttachmentCount = 1,
+            .colorBlend = {
+                .attachments = {constantHalfBlend},
+                .blendConstants = {0.0f, 0.0f, 0.0f, 0.5f},
+            },
+        }).transform([&](auto rhiValue) { constantBlendPipeline = std::move(rhiValue); });
+        if (!result || constantBlendPipeline == nullptr) {
+            return RHITestResult::fail(std::string("createGraphicsPipeline(constant blend) returned ") + toString(result));
+        }
+
+        render::ColorBlendAttachmentState additiveGreenOnly = render::ColorBlendAttachmentState::additive();
+        additiveGreenOnly.colorWriteMask = render::ColorWriteMaskBits::G;
+
+        std::unique_ptr<render::GraphicsPipeline> additiveGreenPipeline;
+        result = context.device.createGraphicsPipeline(render::GraphicsPipelineDesc{
+            .vertexShader = {vertexShader.get()},
+            .fragmentShader = {greenFragmentShader.get()},
+            .colorFormats = {render::Format::RGBA8Unorm},
+            .colorAttachmentCount = 1,
+            .colorBlend = {.attachments = {additiveGreenOnly}},
+        }).transform([&](auto rhiValue) { additiveGreenPipeline = std::move(rhiValue); });
+        if (!result || additiveGreenPipeline == nullptr) {
+            return RHITestResult::fail(std::string("createGraphicsPipeline(additive green) returned ") + toString(result));
+        }
+
+        if (defaultPipeline->psoHash() == constantBlendPipeline->psoHash() ||
+            constantBlendPipeline->psoHash() == additiveGreenPipeline->psoHash() ||
+            defaultPipeline->psoHash() == additiveGreenPipeline->psoHash()) {
+            return RHITestResult::fail("distinct color blend states produced colliding PSO hashes");
+        }
+
+        std::unique_ptr<render::Texture> colorTexture;
+        result = context.device.createTexture(render::TextureDesc{
+            .type = render::TextureType::Texture2D,
+            .usage = render::TextureUsageBits::ColorAttachment | render::TextureUsageBits::TransferSource,
+            .format = render::Format::RGBA8Unorm,
+            .width = kWidth,
+            .height = kHeight,
+            .depth = 1,
+            .mipCount = 1,
+            .layerCount = 1,
+            .memoryLocation = render::MemoryLocation::Device,
+        }).transform([&](auto rhiValue) { colorTexture = std::move(rhiValue); });
+        if (!result || colorTexture == nullptr) {
+            return RHITestResult::fail(std::string("createTexture(color) returned ") + toString(result));
+        }
+
+        std::unique_ptr<render::TextureView> colorTextureView;
+        result = context.device.createTextureView(*colorTexture, render::TextureViewDesc{
+            .format = render::Format::RGBA8Unorm,
+            .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+        }).transform([&](auto rhiValue) { colorTextureView = std::move(rhiValue); });
+        if (!result || colorTextureView == nullptr) {
+            return RHITestResult::fail(std::string("createTextureView(color) returned ") + toString(result));
+        }
+
+        std::unique_ptr<render::Buffer> readbackBuffer;
+        result = context.device.createBuffer(render::BufferDesc{
+            .size = static_cast<uint64_t>(kWidth) * static_cast<uint64_t>(kHeight) * 4ull,
+            .usage = render::BufferUsageBits::TransferDestination,
+            .memoryLocation = render::MemoryLocation::HostReadback,
+        }).transform([&](auto rhiValue) { readbackBuffer = std::move(rhiValue); });
+        if (!result || readbackBuffer == nullptr) {
+            return RHITestResult::fail(std::string("createBuffer(readback) returned ") + toString(result));
+        }
+
+        std::unique_ptr<render::CommandPool> commandPool;
+        result = context.device.createCommandPool(context.graphicsQueue).transform([&](auto rhiValue) { commandPool = std::move(rhiValue); });
+        if (!result || commandPool == nullptr) {
+            return RHITestResult::fail(std::string("createCommandPool returned ") + toString(result));
+        }
+
+        std::unique_ptr<render::CommandBuffer> commandBuffer;
+        result = commandPool->createCommandBuffer().transform([&](auto rhiValue) { commandBuffer = std::move(rhiValue); });
+        if (!result || commandBuffer == nullptr) {
+            return RHITestResult::fail(std::string("createCommandBuffer returned ") + toString(result));
+        }
+
+        result = commandBuffer->begin();
+        if (!result) {
+            return RHITestResult::fail(std::string("CommandBuffer::begin returned ") + toString(result));
+        }
+
+        render::TextureBarrierDesc toRender{
+            .texture = colorTexture.get(),
+            .oldLayout = render::TextureLayout::Undefined,
+            .newLayout = render::TextureLayout::ColorAttachment,
+            .before = {},
+            .after = {render::PipelineStageBits::ColorAttachment, render::AccessBits::ColorRead | render::AccessBits::ColorWrite},
+            .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+        };
+        if (auto r = commandBuffer->synchronize(render::BarrierDesc{.textures = {&toRender, 1}}); !r) {
+            return RHITestResult::fail(std::string("synchronize(toRender) failed: ") + render::resultToString(r));
+        }
+
+        const render::Rect renderArea{.x = 0, .y = 0, .width = kWidth, .height = kHeight};
+        render::RenderingAttachmentDesc colorAttachment{
+            .view = colorTextureView.get(),
+            .layout = render::TextureLayout::ColorAttachment,
+            .loadOp = render::LoadOp::Clear,
+            .storeOp = render::StoreOp::Store,
+            .clearColor = render::ColorValue{0.0f, 0.0f, 1.0f, 1.0f},
+        };
+        if (auto r = commandBuffer->beginRendering(render::RenderingDesc{
+            .renderArea = renderArea,
+            .colorAttachments = {&colorAttachment, 1},
+        }); !r) {
+            return RHITestResult::fail(std::string("beginRendering failed: ") + render::resultToString(r));
+        }
+        if (auto r = commandBuffer->setViewport(render::Viewport{
+            .x = 0.0f, .y = 0.0f,
+            .width = static_cast<float>(kWidth), .height = static_cast<float>(kHeight),
+            .minDepth = 0.0f, .maxDepth = 1.0f,
+        }); !r) {
+            return RHITestResult::fail(std::string("setViewport failed: ") + render::resultToString(r));
+        }
+        commandBuffer->setScissor(renderArea);
+        // Step 1: Blue (0,0,1) blended 50/50 with Red (1,0,0) -> (0.5, 0.0, 0.5, 1.0)
+        if (auto r = commandBuffer->bindExecution(constantBlendPipeline->execution()); !r) {
+            return RHITestResult::fail(std::string("bindExecution(constantBlend) failed: ") + render::resultToString(r));
+        }
+        if (auto r = commandBuffer->draw(3); !r) {
+            return RHITestResult::fail(std::string("draw(constantBlend) failed: ") + render::resultToString(r));
+        }
+        // Step 2: Additive green with writeMask=G -> (0.5, 1.0, 0.5, 1.0)
+        if (auto r = commandBuffer->bindExecution(additiveGreenPipeline->execution()); !r) {
+            return RHITestResult::fail(std::string("bindExecution(additiveGreen) failed: ") + render::resultToString(r));
+        }
+        if (auto r = commandBuffer->draw(3); !r) {
+            return RHITestResult::fail(std::string("draw(additiveGreen) failed: ") + render::resultToString(r));
+        }
+        commandBuffer->endRendering();
+
+        render::TextureBarrierDesc toTransfer{
+            .texture = colorTexture.get(),
+            .oldLayout = render::TextureLayout::ColorAttachment,
+            .newLayout = render::TextureLayout::TransferSource,
+            .before = {render::PipelineStageBits::ColorAttachment, render::AccessBits::ColorWrite},
+            .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead},
+            .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+        };
+        if (auto r = commandBuffer->synchronize(render::BarrierDesc{.textures = {&toTransfer, 1}}); !r) {
+            return RHITestResult::fail(std::string("synchronize(toTransfer) failed: ") + render::resultToString(r));
+        }
+        auto readbackSlice = readbackBuffer->slice();
+        if (!readbackSlice) {
+            return RHITestResult::fail(std::string("readbackBuffer->slice failed: ") + render::resultToString(readbackSlice));
+        }
+        if (auto r = commandBuffer->copyTextureToBuffer(render::BufferTextureRegion{
+            .texture = colorTexture.get(),
+            .buffer = *readbackSlice,
+            .width = kWidth,
+            .height = kHeight,
+            .depth = 1,
+            .mipLevel = 0,
+            .baseLayer = 0,
+            .layerCount = 1,
+        }); !r) {
+            return RHITestResult::fail(std::string("copyTextureToBuffer failed: ") + render::resultToString(r));
+        }
+        if (auto r = commandBuffer->end(); !r) {
+            return RHITestResult::fail(std::string("CommandBuffer::end failed: ") + render::resultToString(r));
+        }
+
+        std::unique_ptr<render::Fence> fence;
+        result = context.device.createFence(false).transform([&](auto rhiValue) { fence = std::move(rhiValue); });
+        if (!result || fence == nullptr) {
+            return RHITestResult::fail(std::string("createFence failed: ") + toString(result));
+        }
+        render::CommandBuffer* cmdPtr = commandBuffer.get();
+        if (auto r = context.graphicsQueue.submit(render::QueueSubmitDesc{
+            .commandBuffers = {&cmdPtr, 1},
+            .signalFence = fence.get(),
+        }); !r) {
+            return RHITestResult::fail(std::string("submit failed: ") + render::resultToString(r));
+        }
+        if (auto r = fence->wait(); !r) {
+            return RHITestResult::fail(std::string("fence->wait failed: ") + render::resultToString(r));
+        }
+
+        readbackBuffer->invalidate();
+        const auto* pixels = static_cast<const uint8_t*>(readbackBuffer->map());
+        if (pixels == nullptr) {
+            return RHITestResult::fail("readbackBuffer->map returned nullptr");
+        }
+        const size_t centerOffset = (static_cast<size_t>(kHeight / 2) * kWidth + (kWidth / 2)) * 4u;
+        const uint8_t r = pixels[centerOffset + 0];
+        const uint8_t g = pixels[centerOffset + 1];
+        const uint8_t b = pixels[centerOffset + 2];
+        const uint8_t a = pixels[centerOffset + 3];
+        readbackBuffer->unmap();
+
+        const auto nearByte = [](uint8_t value, int target) { return value >= target - 3 && value <= target + 3; };
+        if (!nearByte(r, 128) || g < 250 || !nearByte(b, 128) || a < 250) {
+            return RHITestResult::fail(
+                "unexpected blended pixel RGBA=(" + std::to_string(r) + "," + std::to_string(g) + "," +
+                std::to_string(b) + "," + std::to_string(a) + "), expected ~(128,255,128,255)");
+        }
+
+        return RHITestResult::pass(
+            "validated color blend validation, PSO hashing, constant-alpha blending, additive blending, and color write mask");
+    }
+};
+
 METALLIC_REGISTER_RHI_TEST(OffscreenTriangleTest);
 METALLIC_REGISTER_RHI_TEST(ReversedZDepthRenderingTest);
 METALLIC_REGISTER_RHI_TEST(ShaderObjectMaterialRenderingTest);
 METALLIC_REGISTER_RHI_TEST(PipelineCachePersistenceTest);
+METALLIC_REGISTER_RHI_TEST(ColorBlendStateRenderingTest);
 
 } // namespace
 } // namespace metallic::tests

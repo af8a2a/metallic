@@ -88,6 +88,7 @@ private:
     bool runVisibilityPreviewSmokeTest();
     bool runMaterialInspectorSmokeTest();
     bool runMaterialGraphSmokeTest();
+    bool runShellFurInspectorSmokeTest();
     bool runResourceInspectorSmokeTest(const char* outputDirectory = nullptr);
     bool runResourceInspectorBenchmark(const std::filesystem::path& output, const char* sample);
     void drawMaterialGraphEditor();
@@ -107,10 +108,14 @@ private:
     bool drawIESProfileControls(scene::PunctualLight& light);
     void drawDecalControls();
     bool drawDecalInspector(scene::RenderDecal decal);
+    void drawShellFurControls();
+    bool drawShellFurInspector(scene::ShellFurInstance fur);
+    void drawSelectedNodeShellFurInspector();
     void drawWorldItemInspector(scene::WorldItemId item);
     void beginEnvironmentEdit();
     struct SceneGraphAttachments {
         std::vector<const scene::RenderDecal*> decals;
+        std::vector<const scene::ShellFurInstance*> shellFurs;
         std::vector<scene::WorldItemId> worldItems;
     };
     using SceneGraphAttachmentMap = std::unordered_map<scene::SceneEntity, SceneGraphAttachments>;
@@ -118,6 +123,7 @@ private:
         const SceneGraphAttachmentMap& attachments);
     void drawScenePrimitive(int32_t renderNodeIndex);
     void drawSceneDecal(const scene::RenderDecal& decal);
+    void drawSceneShellFur(const scene::ShellFurInstance& fur);
     void drawSceneWorldItem(scene::WorldItemId item);
     void drawSceneGraphTab();
     void drawSceneListTab();
@@ -154,6 +160,16 @@ private:
     const scene::RenderNode* selectedRenderNode() const;
     const scene::RenderDecal* findDecal(uint32_t id) const;
     const scene::RenderDecal* selectedDecal() const;
+    const scene::ShellFurInstance* findShellFur(uint32_t id) const;
+    const scene::ShellFurInstance* selectedShellFur() const;
+    uint32_t addShellFurInstance(int32_t attachedRenderNode);
+    void notifyShellFurChanged();
+    bool hasShellFurRenderPasses() const;
+    bool shellFurPassesUseSceneOverride() const;
+    bool setShellFurPassProperty(const char* key, render::RenderGraphProperties value);
+    std::string activeShellFurDebugView() const;
+    void setShellFurDebugView(std::string_view debugView);
+    std::filesystem::path browseShellFurTextureFile(const std::filesystem::path& currentPath);
     std::optional<scene::WorldItemId> selectedWorldItem() const;
     std::optional<size_t> findWorldItemIndex(scene::WorldItemId item) const;
     std::optional<float3> worldItemPosition(scene::WorldItemId item) const;
@@ -294,6 +310,7 @@ private:
         Camera,
         Light,
         Decal,
+        ShellFur,
         WorldItem,
         Texture,
         Image,
@@ -309,6 +326,7 @@ private:
         int32_t primitiveIndex = scene::kInvalidSceneIndex;
         int32_t renderNodeIndex = scene::kInvalidSceneIndex;
         std::optional<uint32_t> decalId;
+        std::optional<uint32_t> shellFurId;
         std::optional<scene::WorldItemId> worldItem;
     };
 

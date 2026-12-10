@@ -468,6 +468,7 @@ add_executable(MetallicRHITests
     rhi/OpenPBRTextureLutTests.cpp
     rhi/FiberMaterialTests.cpp
     rhi/StrandRenderingTests.cpp
+    rhi/ShellFurRenderingTests.cpp
     rhi/MaterialAssetTests.cpp
     rhi/MaterialGraphTests.cpp
     rhi/MaterialBaselineTests.cpp
