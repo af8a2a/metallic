@@ -63,9 +63,9 @@ COLOR_PRESETS: dict[str, list[tuple[float, float, float, float, float]]] = {
         (0.42, 0.30, 0.26, 0.25, 2.8),
     ],
     "obsidian": [
-        (0.86, 0.08, 0.24, 0.24, 2.8),
-        (0.93, 0.05, 0.27, 0.26, 2.8),
-        (0.76, 0.14, 0.22, 0.23, 2.6),
+        (0.78, 0.10, 0.22, 0.23, 2.7),
+        (0.86, 0.07, 0.25, 0.25, 2.8),
+        (0.66, 0.16, 0.20, 0.22, 2.5),
     ],
     "honey_blonde": [
         (0.28, 0.22, 0.27, 0.26, 2.9),
@@ -337,73 +337,112 @@ def synthesize_groom_strands(
     head_n: np.ndarray,
     body_v: np.ndarray,
     body_n: np.ndarray,
-    target_strands: int = 16000,
-    points_per_strand: int = 16,
+    target_strands: int = 26000,
+    points_per_strand: int = 0,
+    max_segments: int = 258000,
     seed: int = 20261209,
-    thickness_scale: float = 0.24,
-    clump_strength: float = 0.42,
-    root_radius_range: tuple[float, float] = (0.00110, 0.00158),
-    flyaway_ratio: float = 0.015,
+    thickness_scale: float = 0.14,
+    clump_strength: float = 0.24,
+    root_radius_range: tuple[float, float] = (0.00056, 0.00080),
+    flyaway_ratio: float = 0.012,
     cheek_flyaway_ratio: float = 0.0,
-    flyaway_opacity_range: tuple[float, float] = (0.78, 0.92),
-    regular_opacity_range: tuple[float, float] = (0.88, 0.98),
+    flyaway_opacity_range: tuple[float, float] = (0.64, 0.82),
+    regular_opacity_range: tuple[float, float] = (0.80, 0.94),
     cheek_tuck: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Synthesize lush 3D volumetric hair strands across all extracted ribbons,
-    transformed into glTF head space with scalp root grounding and anti-penetration.
-    Returns (records_bytes_array, points_array) matching MGRM v1 layout.
+    Synthesize dense, silky, lock-coherent 3D volumetric hair strands across all extracted
+    ribbons, transformed into glTF head space with scalp root grounding, smooth anti-penetration,
+    and post-collision Laplacian relaxation.
+    Returns (records_bytes_array, points_array, strand_ribbon_ids).
     """
     rng = np.random.default_rng(seed)
+
+    def _dir_vec(v_sky: np.ndarray) -> np.ndarray:
+        out = np.empty_like(v_sky, dtype=np.float64)
+        out[:, 0] = -v_sky[:, 0] * scale
+        out[:, 1] = v_sky[:, 2] * scale
+        out[:, 2] = v_sky[:, 1] * scale
+        return out
+
+    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+        s = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+        return s * s * (3.0 - 2.0 * s)
+
+    # Precompute glTF ribbon curves and length-adaptive point counts so short bangs/layers
+    # spend segment budget on higher strand density while long locks remain silky-smooth.
+    ribbon_a0_g: list[np.ndarray] = []
+    ribbon_pcnts = np.zeros(len(ribbons), dtype=np.int32)
+    for ri, r in enumerate(ribbons):
+        a0_g = skyrim_to_gltf_pos(r["a0"].astype(np.float32), eye_center_sky, scale).astype(np.float64)
+        ribbon_a0_g.append(a0_g)
+        if points_per_strand > 0:
+            ribbon_pcnts[ri] = int(points_per_strand)
+        else:
+            arc_len = float(np.sum(np.linalg.norm(np.diff(a0_g, axis=0), axis=1)))
+            if arc_len < 0.34:
+                ribbon_pcnts[ri] = 8
+            elif arc_len < 0.62:
+                ribbon_pcnts[ri] = 10
+            elif arc_len < 0.95:
+                ribbon_pcnts[ri] = 12
+            else:
+                ribbon_pcnts[ri] = 14
 
     # Allocate strand count per ribbon proportionally to ribbon area^0.85
     areas = np.array([r["area"] ** 0.85 for r in ribbons], dtype=np.float64)
     raw_counts = areas / max(areas.sum(), 1e-8) * target_strands
     counts = np.maximum(6, np.round(raw_counts).astype(np.int32))
-    # Cap runaway single giant strip
-    max_per = max(320, int(target_strands * 0.045))
+    max_per = max(360, int(target_strands * 0.045))
     counts = np.minimum(counts, max_per)
+
+    # Fit cleanly inside max_segments (default 258,000 <= 262,144 fast-path budget)
+    est_segs = int(np.sum(counts * (ribbon_pcnts - 1)))
+    if max_segments > 0 and est_segs > max_segments:
+        ratio = (max_segments * 0.995) / float(est_segs)
+        counts = np.maximum(5, np.floor(counts * ratio).astype(np.int32))
+        est_segs = int(np.sum(counts * (ribbon_pcnts - 1)))
+
     total_strands = int(counts.sum())
+    total_points = int(np.sum(counts * ribbon_pcnts))
+    avg_pts = total_points / max(total_strands, 1)
 
     print(
         f"[Synth] {len(ribbons)} valid hair ribbons -> {total_strands:,} strands "
-        f"({total_strands * (points_per_strand - 1):,} segments), "
+        f"({total_points - total_strands:,} segments, avg {avg_pts:.1f} pts/strand), "
         f"strands/ribbon min={counts.min()} med={int(np.median(counts))} max={counts.max()}"
     )
 
-    # Build fast spatial lookup trees on AnniePortrait scalp & head+bust surface
+    # Build fast spatial lookup trees on target head & head+bust surface
     head_tree = cKDTree(head_v)
     body_tree = cKDTree(body_v)
-    # Estimate scalp center in glTF space
     scalp_center_gltf = np.array([0.0, 0.24, -0.02], dtype=np.float32)
 
-    t_base = np.linspace(0.0, 1.0, points_per_strand, dtype=np.float64)
-
-    all_pts = np.zeros((total_strands, points_per_strand, 4), dtype=np.float32)
     all_nrm = np.zeros((total_strands, 3), dtype=np.float32)
     all_mat = np.zeros(total_strands, dtype=np.uint32)
     all_opa = np.zeros(total_strands, dtype=np.float32)
+    all_ribbon_ids = np.zeros(total_strands, dtype=np.int32)
+    all_offsets = np.zeros(total_strands, dtype=np.uint32)
+    all_pcnts = np.zeros(total_strands, dtype=np.uint32)
+    flat_pts = np.zeros((total_points, 4), dtype=np.float32)
 
+    grounded_total = 0
+    tucked_total = 0
+    collided_total = 0
     cursor = 0
+    pt_cursor = 0
+
     for ri, r in enumerate(ribbons):
         n_s = int(counts[ri])
-        # Pre-evaluate ribbon in glTF space on high-res lookup or per-strand Catmull-Rom
-        # Convert station control points to glTF space (linear transform commutes with quadratic fit!)
-        a0_g = skyrim_to_gltf_pos(r["a0"].astype(np.float32), eye_center_sky, scale).astype(np.float64)
-        # a1, a2, n are direction/offset vectors (no translation!)
-        def dir_vec(v_sky: np.ndarray) -> np.ndarray:
-            out = np.empty_like(v_sky, dtype=np.float64)
-            out[:, 0] = -v_sky[:, 0] * scale
-            out[:, 1] = v_sky[:, 2] * scale
-            out[:, 2] = v_sky[:, 1] * scale
-            return out
+        p_cnt = int(ribbon_pcnts[ri])
+        t_base = np.linspace(0.0, 1.0, p_cnt, dtype=np.float64)
 
-        a1_g = dir_vec(r["a1"])
-        a2_g = dir_vec(r["a2"])
-        n_g = dir_vec(r["n"])
+        a0_g = ribbon_a0_g[ri]
+        a1_g = _dir_vec(r["a1"])
+        a2_g = _dir_vec(r["a2"])
+        n_g = _dir_vec(r["n"])
         n_g /= np.maximum(np.linalg.norm(n_g, axis=1, keepdims=True), 1e-8)
 
-        # Evaluate ribbon basis at uniform points_per_strand stations
         c0 = catmull_rom_eval(a0_g, t_base)  # (P, 3)
         c1 = catmull_rom_eval(a1_g, t_base)
         c2 = catmull_rom_eval(a2_g, t_base)
@@ -412,7 +451,7 @@ def synthesize_groom_strands(
 
         # Detect ribbons whose lower portion grazes the facial cheek/temple corridor
         # (strictly outside center forehead bangs |X| < 0.18).
-        lower_c0 = c0[points_per_strand // 3 :]
+        lower_c0 = c0[p_cnt // 3 :]
         is_cheek_ribbon = bool(
             np.any(
                 (np.abs(lower_c0[:, 0]) >= 0.175)
@@ -424,56 +463,60 @@ def synthesize_groom_strands(
         )
         tuck = float(np.clip(cheek_tuck, 0.0, 1.0)) if is_cheek_ribbon else 0.0
 
-        # Compute realistic 3D cylindrical lock thickness proportional to ribbon width
+        # Sleek volumetric lock thickness proportional to ribbon width (avoids puffy tangled tubes)
         mean_w_gltf = r["mean_w"] * scale
-        lock_thick = float(np.clip(mean_w_gltf * thickness_scale, 0.0045, 0.017))
+        lock_thick = float(np.clip(mean_w_gltf * thickness_scale, 0.0024, 0.0085))
         if tuck > 0.0:
-            lock_thick *= 1.0 - 0.28 * tuck
+            lock_thick *= 1.0 - 0.25 * tuck
 
-        # Sub-clump centers across ribbon width (wide ribbons split into 2..5 natural sub-locks!)
-        n_subclumps = max(1, min(6, int(round(mean_w_gltf / 0.032))))
-        sub_centers = np.linspace(-0.72, 0.72, n_subclumps) if n_subclumps > 1 else np.array([0.0])
+        # Sub-clump centers across ribbon width (wide ribbons split into coherent parallel sub-locks)
+        n_subclumps = max(1, min(5, int(round(mean_w_gltf / 0.036))))
+        sub_centers = np.linspace(-0.70, 0.70, n_subclumps) if n_subclumps > 1 else np.array([0.0])
 
         # Stratified lateral coordinates u0 across ribbon width (tighter on cheek-adjacent ribbons)
-        u_span = 0.92 * (1.0 - 0.16 * tuck)
+        u_span = 0.90 * (1.0 - 0.14 * tuck)
         u_strat = (np.arange(n_s, dtype=np.float64) + rng.random(n_s)) / n_s
         u0 = (u_strat * 2.0 - 1.0) * u_span
 
-        # Volumetric depth offset (Gaussian-clamped cylindrical cross-section along card normal)
-        env = np.sqrt(np.maximum(0.08, 1.0 - u0 * u0))
+        # Volumetric depth offset (sleek sheet-like cross-section along card normal)
+        env = np.sqrt(np.maximum(0.10, 1.0 - u0 * u0))
         d_vol = rng.uniform(-1.0, 1.0, size=n_s) * env * lock_thick
 
-        # Controlled flyaway ratio (suppressed in facial cheek corridor to eliminate pale cheek wisps)
+        # Controlled flyaway ratio (suppressed in facial cheek corridor)
         eff_fly_ratio = cheek_flyaway_ratio if is_cheek_ribbon else flyaway_ratio
         is_fly = rng.random(n_s) < float(np.clip(eff_fly_ratio, 0.0, 1.0))
-        fly_mul = np.where(is_fly, rng.uniform(1.45, 2.15, size=n_s), 1.0)
+        fly_mul = np.where(is_fly, rng.uniform(1.30, 1.80, size=n_s), 1.0)
 
-        # Natural strand length variation (prevent single overshooting whiskers across cheekbones)
-        len_hi = 1.02 - 0.07 * tuck
-        len_lo = 0.86 - 0.02 * tuck
+        # Smooth natural strand length layering (feathered ends without isolated overshooting sticks)
+        len_hi = 1.01 - 0.05 * tuck
+        len_lo = 0.88 - 0.02 * tuck
         len_scale = rng.uniform(len_lo, len_hi, size=n_s)
 
-        # Micro-frizz wave parameters (damped in cheek corridor so locks stay sleek against bright skin)
-        frizz_damp = 1.0 - 0.55 * tuck
-        f_freq = rng.uniform(7.5, 14.5, size=n_s)
-        f_phase = rng.uniform(0.0, 2.0 * math.pi, size=n_s)
-        f_amp = rng.uniform(0.0012, 0.0038, size=n_s) * fly_mul * frizz_damp
+        # Assign each strand to its nearest sub-clump center (monotonic non-crossing order)
+        sc_idx = np.argmin(np.abs(u0[:, None] - sub_centers[None, :]), axis=1)
+        nearest_sc = sub_centers[sc_idx]
 
-        # Assign each strand to its nearest sub-clump center for organic tapered lock tips
-        nearest_sc = sub_centers[np.argmin(np.abs(u0[:, None] - sub_centers[None, :]), axis=1)]
+        # Lock-coherent silk wave: strands inside the same sub-clump share 85% of wave phase/frequency
+        # so neighboring strands flow smoothly in parallel instead of crisscrossing into tangled knots.
+        sc_freq = rng.uniform(3.6, 6.2, size=n_subclumps)
+        sc_phase = rng.uniform(0.0, 2.0 * math.pi, size=n_subclumps)
+        sc_amp = rng.uniform(0.0005, 0.0012, size=n_subclumps) * (1.0 - 0.45 * tuck)
 
-        # Tip clumping curve: stays wide at root (full scalp coverage), draws gently into soft lock points at tips
-        local_clump = min(0.68, clump_strength + 0.20 * tuck)
-        clump_curve = local_clump * (t_base ** 1.35) * (1.0 - 0.15 * np.sin(t_base * math.pi))  # (P,)
-        # u(s, t) shape (n_s, P)
+        f_freq = sc_freq[sc_idx] + rng.uniform(-0.25, 0.25, size=n_s)
+        f_phase = sc_phase[sc_idx] + rng.uniform(-0.18, 0.18, size=n_s)
+        f_amp = sc_amp[sc_idx] * fly_mul
+        micro_freq = rng.uniform(6.0, 10.0, size=n_s)
+        micro_phase = rng.uniform(0.0, 2.0 * math.pi, size=n_s)
+        micro_amp = rng.uniform(0.00010, 0.00030, size=n_s) * fly_mul * (1.0 - 0.55 * tuck)
+
+        # Gentle monotonic tip convergence into sleek feathered lock tips
+        local_clump = min(0.50, clump_strength + 0.14 * tuck)
+        clump_curve = local_clump * (t_base ** 1.55)
         u_t = u0[:, None] * (1.0 - clump_curve[None, :]) + nearest_sc[:, None] * clump_curve[None, :]
-        # Slightly attenuate thickness near root & tip
-        thick_env = (0.35 + 0.65 * np.sin(np.clip(t_base * 1.1, 0.0, 1.0) * math.pi * 0.85))  # (P,)
+        thick_env = 0.35 + 0.65 * np.sin(np.clip(t_base * 1.1, 0.0, 1.0) * math.pi * 0.85)
 
-        # Evaluate ribbon surface with per-strand length scaling via linear interpolation on c0/c1/c2/cn
-        # (n_s, P)
-        t_eval = np.clip(t_base[None, :] * len_scale[:, None], 0.0, 1.0) * (points_per_strand - 1)
-        idx0 = np.minimum(np.floor(t_eval).astype(np.int32), points_per_strand - 2)
+        t_eval = np.clip(t_base[None, :] * len_scale[:, None], 0.0, 1.0) * (p_cnt - 1)
+        idx0 = np.minimum(np.floor(t_eval).astype(np.int32), p_cnt - 2)
         frac = (t_eval - idx0)[..., None]
 
         def interp_curve(c: np.ndarray) -> np.ndarray:
@@ -487,28 +530,91 @@ def synthesize_groom_strands(
         pts = p_c0 + u_t[..., None] * p_c1 + (u_t * u_t)[..., None] * p_c2
         pts += (d_vol[:, None] * thick_env[None, :] * fly_mul[:, None])[..., None] * p_cn
 
-        # Micro-frizz along card width & normal directions
+        # Coherent silk wave + subtle micro-variation along card width & normal directions
         w_dir = p_c1 / np.maximum(np.linalg.norm(p_c1, axis=-1, keepdims=True), 1e-6)
-        frizz_lat = np.sin(t_base[None, :] * f_freq[:, None] + f_phase[:, None]) * f_amp[:, None] * (t_base[None, :] ** 0.9)
-        frizz_nrm = np.cos(t_base[None, :] * f_freq[:, None] * 1.17 + f_phase[:, None]) * f_amp[:, None] * 0.75 * (t_base[None, :] ** 0.9)
-        pts += frizz_lat[..., None] * w_dir + frizz_nrm[..., None] * p_cn
+        env_w = t_base[None, :] ** 1.1
+        wave_lat = (
+            np.sin(t_base[None, :] * f_freq[:, None] + f_phase[:, None]) * f_amp[:, None]
+            + np.sin(t_base[None, :] * micro_freq[:, None] + micro_phase[:, None]) * micro_amp[:, None]
+        ) * env_w
+        wave_nrm = (
+            np.cos(t_base[None, :] * f_freq[:, None] * 1.08 + f_phase[:, None]) * f_amp[:, None] * 0.65
+            + np.cos(t_base[None, :] * micro_freq[:, None] + micro_phase[:, None]) * micro_amp[:, None] * 0.65
+        ) * env_w
+        pts += wave_lat[..., None] * w_dir + wave_nrm[..., None] * p_cn
+        pts_f = pts.astype(np.float32)
 
-        # Tapered root -> tip strand radius (avoid ultra-thin sub-pixel greyish tips across cheeks)
-        r_root = rng.uniform(root_radius_range[0], root_radius_range[1], size=n_s) * np.where(is_fly, 0.84, 1.0)
-        tip_ratio = 0.27 + 0.06 * tuck
-        r_tip = r_root * tip_ratio
-        rads = r_root[:, None] * (1.0 - t_base[None, :]) + r_tip[:, None] * t_base[None, :]
+        # 1. Scalp Root Grounding (smooth exponential falloff from root)
+        roots_r = pts_f[:, 0, :]
+        r_dists, r_nn = head_tree.query(roots_r)
+        ground_mask = (r_dists < 0.045) & ((roots_r[:, 1] > 0.14) | (roots_r[:, 2] < 0.16))
+        if np.any(ground_mask):
+            target_root = head_v[r_nn[ground_mask]] - 0.0025 * head_n[r_nn[ground_mask]]
+            delta_root = target_root - roots_r[ground_mask]
+            falloff = np.exp(-((t_base / 0.16) ** 2)).astype(np.float32)
+            pts_f[ground_mask] += delta_root[:, None, :] * falloff[None, :, None]
+            grounded_total += int(ground_mask.sum())
+
+        # 2. Smooth cheekbone bare-skin corridor tuck (preserves center forehead bangs |X| < 0.202)
+        if cheek_tuck > 0.0:
+            ax = np.abs(pts_f[:, :, 0])
+            py_c = pts_f[:, :, 1]
+            pz_c = pts_f[:, :, 2]
+            target_ax = 0.280
+            w_x = _smoothstep(0.202, 0.222, ax) * (1.0 - _smoothstep(0.270, 0.284, ax))
+            w_y = _smoothstep(0.02, 0.06, py_c) * (1.0 - _smoothstep(0.215, 0.248, py_c))
+            w_z = _smoothstep(0.160, 0.205, pz_c)
+            w_t = (t_base.astype(np.float32)[None, :] ** 1.25)
+            tuck_w = np.clip(cheek_tuck, 0.0, 1.0) * w_x * w_y * w_z * w_t
+            need_push = np.maximum(0.0, target_ax - ax) * tuck_w
+            if np.any(need_push > 1e-4):
+                sx = np.where(pts_f[:, :, 0] >= 0.0, 1.0, -1.0).astype(np.float32)
+                pts_f[:, :, 0] += sx * need_push
+                pts_f[:, :, 2] -= 0.35 * need_push
+                tucked_total += int(np.any(need_push > 1e-3, axis=1).sum())
+
+        # 3. Head/Neck/Bust Anti-Penetration + 6-pass root-pinned Laplacian curve relaxation
+        #    eliminates sharp collision elbow kinks so every strand flows as a C2 silk curve.
+        min_clear = 0.0055
+        for relax_it in range(6):
+            if p_cnt > 2:
+                mid_flat = pts_f[:, 2:, :].reshape(-1, 3)
+                b_dists, b_nn = body_tree.query(mid_flat)
+                near = b_dists < 0.040
+                if np.any(near):
+                    near_idx = np.nonzero(near)[0]
+                    p_near = mid_flat[near_idx]
+                    s_p = body_v[b_nn[near_idx]]
+                    s_n = body_n[b_nn[near_idx]]
+                    sd = np.sum((p_near - s_p) * s_n, axis=1)
+                    pen = sd < min_clear
+                    if np.any(pen):
+                        mid_flat[near_idx[pen]] += (min_clear - sd[pen])[:, None] * s_n[pen]
+                        pts_f[:, 2:, :] = mid_flat.reshape(n_s, p_cnt - 2, 3)
+                        if relax_it == 0:
+                            collided_total += int(pen.sum())
+            if relax_it < 5 and p_cnt >= 4:
+                # Smooth interior CVs while keeping root pinned (t=0) and preserving overall silhouette
+                smoothed = pts_f.copy()
+                smoothed[:, 1:-1, :] = 0.22 * pts_f[:, :-2, :] + 0.56 * pts_f[:, 1:-1, :] + 0.22 * pts_f[:, 2:, :]
+                # Gently align tip tangent so tips never hook backward after collision push
+                smoothed[:, -1, :] = 0.80 * pts_f[:, -1, :] + 0.20 * (2.0 * smoothed[:, -2, :] - smoothed[:, -3, :])
+                pts_f = smoothed
+
+        # Silky fine hair radius + body-preserving nonlinear needle-feathered tip taper
+        r_root = rng.uniform(root_radius_range[0], root_radius_range[1], size=n_s) * np.where(is_fly, 0.82, 1.0)
+        taper = (1.0 - 0.28 * (t_base ** 1.15)) * (1.0 - 0.86 * (t_base ** 3.0))
+        rads = (r_root[:, None] * taper[None, :]).astype(np.float32)
 
         # Outward strand normal for stable Marschner/Chiang shading
-        out_n = p_c0[:, 0, :] - scalp_center_gltf[None, :]
+        out_n = pts_f[:, 0, :] - scalp_center_gltf[None, :]
         out_n /= np.maximum(np.linalg.norm(out_n, axis=-1, keepdims=True), 1e-6)
 
         # Rich 3-tone multi-material assignment (deep underlayer, base, sunlit outer highlight)
-        # Outer surface (d_vol > 0.25*thick) favors warm highlight (mat 2); inner/underlayer favors deep (mat 1)
         mat_roll = rng.random(n_s)
         mats = np.zeros(n_s, dtype=np.uint32)
-        mats = np.where((d_vol < -0.15 * lock_thick) | (mat_roll < 0.30), 1, mats)
-        mats = np.where((d_vol > 0.20 * lock_thick) & (mat_roll > 0.65), 2, mats)
+        mats = np.where((d_vol < -0.15 * lock_thick) | (mat_roll < 0.28), 1, mats)
+        mats = np.where((d_vol > 0.18 * lock_thick) & (mat_roll > 0.60), 2, mats)
 
         fly_o0, fly_o1 = float(flyaway_opacity_range[0]), float(flyaway_opacity_range[1])
         reg_o0, reg_o1 = float(regular_opacity_range[0]), float(regular_opacity_range[1])
@@ -518,74 +624,27 @@ def synthesize_groom_strands(
             rng.uniform(reg_o0, reg_o1, size=n_s),
         ).astype(np.float32)
 
-        all_pts[cursor : cursor + n_s, :, :3] = pts.astype(np.float32)
-        all_pts[cursor : cursor + n_s, :, 3] = rads.astype(np.float32)
+        # Pack variable-length strand points cleanly into flat buffer
+        n_pts_ri = n_s * p_cnt
+        packed_ri = np.empty((n_s, p_cnt, 4), dtype=np.float32)
+        packed_ri[:, :, :3] = pts_f
+        packed_ri[:, :, 3] = rads
+        flat_pts[pt_cursor : pt_cursor + n_pts_ri] = packed_ri.reshape(n_pts_ri, 4)
+
         all_nrm[cursor : cursor + n_s] = out_n.astype(np.float32)
         all_mat[cursor : cursor + n_s] = mats
         all_opa[cursor : cursor + n_s] = opas
+        all_ribbon_ids[cursor : cursor + n_s] = ri
+        all_offsets[cursor : cursor + n_s] = np.arange(pt_cursor, pt_cursor + n_pts_ri, p_cnt, dtype=np.uint32)
+        all_pcnts[cursor : cursor + n_s] = p_cnt
         cursor += n_s
+        pt_cursor += n_pts_ri
 
-    # -----------------------------------------------------------------------
-    # Scalp Root Grounding & Head/Neck/Bust Anti-Penetration
-    # -----------------------------------------------------------------------
-    roots = all_pts[:, 0, :3]
-    r_dists, r_nn = head_tree.query(roots)
-    surf_p = head_v[r_nn]
-    surf_n = head_n[r_nn]
-    # Only ground roots that are reasonably near the scalp/head (not detached lower ponytail roots)
-    ground_mask = (r_dists < 0.045) & ((roots[:, 1] > 0.14) | (roots[:, 2] < 0.16))
-    if np.any(ground_mask):
-        target_root = surf_p[ground_mask] - 0.0025 * surf_n[ground_mask]
-        delta_root = target_root - roots[ground_mask]
-        # Smooth falloff from t=0 (100%) to t=0.22 (0%) so locks stay completely smooth
-        falloff = np.exp(-((t_base / 0.11) ** 2)).astype(np.float32)
-        all_pts[ground_mask, :, :3] += delta_root[:, None, :] * falloff[None, :, None]
-        print(f"[Ground] Grounded {int(ground_mask.sum()):,}/{total_strands:,} strand roots cleanly onto scalp")
-
-    # Smooth cheekbone bare-skin corridor tuck: gently sweeps stray outer-eye/cheekbone tips
-    # outward into the side-hair frame without disturbing center forehead bangs (|X| < 0.205).
-    if cheek_tuck > 0.0:
-        def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
-            s = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
-            return s * s * (3.0 - 2.0 * s)
-
-        xyz = all_pts[:, :, :3]
-        ax = np.abs(xyz[:, :, 0])
-        py_c = xyz[:, :, 1]
-        pz_c = xyz[:, :, 2]
-        # Target outer cheek corridor: |X| in [0.205, 0.278], Y in [0.03, 0.245], Z >= 0.165
-        target_ax = 0.280
-        w_x = _smoothstep(0.202, 0.222, ax) * (1.0 - _smoothstep(0.270, 0.284, ax))
-        w_y = _smoothstep(0.02, 0.06, py_c) * (1.0 - _smoothstep(0.215, 0.248, py_c))
-        w_z = _smoothstep(0.160, 0.205, pz_c)
-        w_t = (t_base.astype(np.float32)[None, :] ** 1.25)
-        tuck_w = np.clip(cheek_tuck, 0.0, 1.0) * w_x * w_y * w_z * w_t
-        need_push = np.maximum(0.0, target_ax - ax) * tuck_w
-        if np.any(need_push > 1e-4):
-            sx = np.where(xyz[:, :, 0] >= 0.0, 1.0, -1.0).astype(np.float32)
-            all_pts[:, :, 0] += sx * need_push
-            # Gently curve backward into the side curtain so strands don't float forward off the cheek
-            all_pts[:, :, 2] -= 0.35 * need_push
-            n_tucked = int(np.any(need_push > 1e-3, axis=1).sum())
-            print(f"[CheekTuck] Gently tucked {n_tucked:,} cheekbone-skimming strands cleanly into side curtain")
-
-    # Anti-penetration against full Head + CBBE Bust surface for points t >= 2
-    mid_pts = all_pts[:, 2:, :3].reshape(-1, 3)
-    b_dists, b_nn = body_tree.query(mid_pts)
-    near = b_dists < 0.040
-    if np.any(near):
-        near_idx = np.nonzero(near)[0]
-        p_near = mid_pts[near_idx]
-        s_p = body_v[b_nn[near_idx]]
-        s_n = body_n[b_nn[near_idx]]
-        sd = np.sum((p_near - s_p) * s_n, axis=1)
-        min_clear = 0.0055
-        pen = sd < min_clear
-        if np.any(pen):
-            push = (min_clear - sd[pen])[:, None] * s_n[pen]
-            mid_pts[near_idx[pen]] += push
-            all_pts[:, 2:, :3] = mid_pts.reshape(total_strands, points_per_strand - 2, 3)
-            print(f"[Collide] Pushed {int(pen.sum()):,} penetrating strand CVs cleanly outside head/bust")
+    print(f"[Ground] Grounded {grounded_total:,}/{total_strands:,} strand roots cleanly onto scalp")
+    if tucked_total > 0:
+        print(f"[CheekTuck] Gently tucked {tucked_total:,} cheekbone-skimming strands cleanly into side curtain")
+    if collided_total > 0:
+        print(f"[Collide] Pushed & Laplacian-smoothed {collided_total:,} penetrating strand CVs outside head/bust")
 
     # Pack MGRM v1 records & points
     records = np.zeros(
@@ -609,10 +668,10 @@ def synthesize_groom_strands(
     records["nx"] = all_nrm[:, 0]
     records["ny"] = all_nrm[:, 1]
     records["nz"] = all_nrm[:, 2]
-    records["pointOffset"] = np.arange(0, total_strands * points_per_strand, points_per_strand, dtype=np.uint32)
-    records["pointCount"] = points_per_strand
+    records["pointOffset"] = all_offsets
+    records["pointCount"] = all_pcnts
 
-    return records, all_pts.reshape(-1, 4)
+    return records, flat_pts, all_ribbon_ids
 
 
 def write_hair_materials_and_scene(
@@ -691,17 +750,20 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True, help="Output folder for .mgrm, .strands.json, and Fiber materials")
     parser.add_argument("--name", type=str, required=True, help="Groom asset base name")
     parser.add_argument("--color-preset", choices=sorted(COLOR_PRESETS.keys()), default="chestnut")
-    parser.add_argument("--strands", type=int, default=16000, help="Target total 3D strand count (default 16000)")
-    parser.add_argument("--points", type=int, default=16, help="Control vertices per strand (default 16)")
-    parser.add_argument("--guide-ratio", type=float, default=0.03, help="Guide ratio for CookGroomV2 (default 0.03 -> ~480 guides)")
+    parser.add_argument("--strands", type=int, default=26000, help="Target total 3D strand count (default 26000)")
+    parser.add_argument("--points", type=int, default=0, help="Control vertices per strand (0 = length-adaptive 8..14, default 0)")
+    parser.add_argument("--max-segments", type=int, default=258000, help="Segment cap to stay within 262K real-time fast path (default 258000)")
+    parser.add_argument("--guide-ratio", type=float, default=0.03, help="Fallback guide ratio when ribbon guides are disabled")
     parser.add_argument("--eye-center", type=float, nargs=3, default=[0.0, 6.778, 123.277], help="Skyrim eye center matching AnniePortrait.glb")
     parser.add_argument("--scale", type=float, default=0.05155, help="Skyrim->glTF scale matching AnniePortrait.glb")
-    parser.add_argument("--thickness", type=float, default=0.24, help="Volumetric 3D lock thickness ratio relative to ribbon width")
-    parser.add_argument("--clump", type=float, default=0.42, help="Tip sub-clump attraction strength [0..1]")
-    parser.add_argument("--flyaway-ratio", type=float, default=0.015, help="Global flyaway strand ratio outside facial cheek corridor (default 0.015)")
+    parser.add_argument("--thickness", type=float, default=0.14, help="Volumetric 3D lock thickness ratio relative to ribbon width (default 0.14)")
+    parser.add_argument("--clump", type=float, default=0.24, help="Tip sub-clump attraction strength [0..1] (default 0.24)")
+    parser.add_argument("--root-radius-min", type=float, default=0.00056, help="Minimum strand root radius in glTF units (default 0.00056)")
+    parser.add_argument("--root-radius-max", type=float, default=0.00080, help="Maximum strand root radius in glTF units (default 0.00080)")
+    parser.add_argument("--flyaway-ratio", type=float, default=0.012, help="Global flyaway strand ratio outside facial cheek corridor (default 0.012)")
     parser.add_argument("--cheek-flyaway-ratio", type=float, default=0.0, help="Flyaway strand ratio in facial cheek/temple corridor (default 0.0)")
-    parser.add_argument("--flyaway-opacity-min", type=float, default=0.78, help="Minimum opacity for flyaway strands (default 0.78)")
-    parser.add_argument("--flyaway-opacity-max", type=float, default=0.92, help="Maximum opacity for flyaway strands (default 0.92)")
+    parser.add_argument("--flyaway-opacity-min", type=float, default=0.64, help="Minimum opacity for flyaway strands (default 0.64)")
+    parser.add_argument("--flyaway-opacity-max", type=float, default=0.82, help="Maximum opacity for flyaway strands (default 0.82)")
     parser.add_argument("--cheek-tuck", type=float, default=1.0, help="Cheekbone side-lock clumping & bare-cheek sweep strength [0..1] (default 1.0)")
     args = parser.parse_args()
 
@@ -754,7 +816,7 @@ def main() -> None:
         raise RuntimeError(f"No valid hair ribbons extracted from {args.hair_nif}")
 
     head_v, head_n, body_v, body_n = load_head_glb_surface(head_glb)
-    records, pts = synthesize_groom_strands(
+    records, pts, ribbon_ids = synthesize_groom_strands(
         ribbons=ribbons,
         eye_center_sky=eye_center_sky,
         scale=float(args.scale),
@@ -764,8 +826,10 @@ def main() -> None:
         body_n=body_n,
         target_strands=args.strands,
         points_per_strand=args.points,
+        max_segments=args.max_segments,
         thickness_scale=args.thickness,
         clump_strength=args.clump,
+        root_radius_range=(args.root_radius_min, args.root_radius_max),
         flyaway_ratio=args.flyaway_ratio,
         cheek_flyaway_ratio=args.cheek_flyaway_ratio,
         flyaway_opacity_range=(args.flyaway_opacity_min, args.flyaway_opacity_max),
@@ -777,7 +841,7 @@ def main() -> None:
     mgrm_path.write_bytes(header + records.tobytes() + pts.astype(np.float32).tobytes())
     print(f"[Write] Wrote MGRM v1 -> {mgrm_path} ({mgrm_path.stat().st_size / 1e6:.2f} MB)")
 
-    # Upgrade to MGRM v2 with Guides + ScalpBindings via CookGroomV2
+    # Upgrade to MGRM v2 with Ribbon-Coherent Guides + ScalpBindings via CookGroomV2
     cook_v2(
         mgrm_path=mgrm_path,
         scalp_glb=head_glb,
@@ -785,6 +849,7 @@ def main() -> None:
         guide_ratio=args.guide_ratio,
         eyelash_material=3,
         eyelash_guides=0,
+        strand_group_ids=ribbon_ids,
     )
 
     strands_json, _scene_out = write_hair_materials_and_scene(

@@ -486,9 +486,10 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
                 gsVel[0] = (rootPinned - gsPrevSub[0]) * invSubDt;
             } else {
                 float u = gsRestMeta[i].w;
-                float wave = sin(subTime * 3.1 + float(guideIdx) * 0.73 + u * 4.2);
-                float gust = 1.0 + windTurb * 0.45 * wave;
-                float3 windAcc = windBase * gust * (0.35 + 0.65 * u);
+                float spatialPhase = dot(gsRestPos[0], float3(4.2, 2.0, 3.5));
+                float wave = sin(subTime * 2.4 + spatialPhase + u * 3.0);
+                float gust = 1.0 + windTurb * 0.35 * wave;
+                float3 windAcc = windBase * gust * (0.15 + 0.85 * u * u);
                 float3 v = gsVel[i] * dampFactor + (gravity + windAcc) * subDt;
                 v = groomClampSpeed(v, maxSpeed);
                 gsPos[i] = gsPos[i] + v * subDt;
