@@ -573,14 +573,16 @@ def synthesize_groom_strands(
                 pts_f[:, :, 2] -= 0.35 * need_push
                 tucked_total += int(np.any(need_push > 1e-3, axis=1).sum())
 
-        # 3. Head/Neck/Bust Anti-Penetration + 6-pass root-pinned Laplacian curve relaxation
-        #    eliminates sharp collision elbow kinks so every strand flows as a C2 silk curve.
+        # 3. Head/Neck/Bust Anti-Penetration (including pt[1] so long crown chords never sink
+        #    through the scalp) + curvature-preserving delta-only Laplacian relaxation (smooths
+        #    collision pushes into C2 silk curves without shrinking convex crown arcs inward).
+        pts_pre_collide = pts_f.copy()
         min_clear = 0.0055
         for relax_it in range(6):
-            if p_cnt > 2:
-                mid_flat = pts_f[:, 2:, :].reshape(-1, 3)
+            if p_cnt > 1:
+                mid_flat = pts_f[:, 1:, :].reshape(-1, 3)
                 b_dists, b_nn = body_tree.query(mid_flat)
-                near = b_dists < 0.040
+                near = b_dists < 0.055
                 if np.any(near):
                     near_idx = np.nonzero(near)[0]
                     p_near = mid_flat[near_idx]
@@ -590,16 +592,16 @@ def synthesize_groom_strands(
                     pen = sd < min_clear
                     if np.any(pen):
                         mid_flat[near_idx[pen]] += (min_clear - sd[pen])[:, None] * s_n[pen]
-                        pts_f[:, 2:, :] = mid_flat.reshape(n_s, p_cnt - 2, 3)
+                        pts_f[:, 1:, :] = mid_flat.reshape(n_s, p_cnt - 1, 3)
                         if relax_it == 0:
                             collided_total += int(pen.sum())
             if relax_it < 5 and p_cnt >= 4:
-                # Smooth interior CVs while keeping root pinned (t=0) and preserving overall silhouette
-                smoothed = pts_f.copy()
-                smoothed[:, 1:-1, :] = 0.22 * pts_f[:, :-2, :] + 0.56 * pts_f[:, 1:-1, :] + 0.22 * pts_f[:, 2:, :]
-                # Gently align tip tangent so tips never hook backward after collision push
-                smoothed[:, -1, :] = 0.80 * pts_f[:, -1, :] + 0.20 * (2.0 * smoothed[:, -2, :] - smoothed[:, -3, :])
-                pts_f = smoothed
+                # Smooth ONLY the collision push delta so non-colliding convex crown curves never shrink
+                delta = pts_f - pts_pre_collide
+                d_sm = delta.copy()
+                d_sm[:, 1:-1, :] = 0.25 * delta[:, :-2, :] + 0.50 * delta[:, 1:-1, :] + 0.25 * delta[:, 2:, :]
+                d_sm[:, -1, :] = 0.70 * delta[:, -1, :] + 0.30 * d_sm[:, -2, :]
+                pts_f = pts_pre_collide + d_sm
 
         # Silky fine hair radius + body-preserving nonlinear needle-feathered tip taper
         r_root = rng.uniform(root_radius_range[0], root_radius_range[1], size=n_s) * np.where(is_fly, 0.82, 1.0)
@@ -634,7 +636,12 @@ def synthesize_groom_strands(
         all_nrm[cursor : cursor + n_s] = out_n.astype(np.float32)
         all_mat[cursor : cursor + n_s] = mats
         all_opa[cursor : cursor + n_s] = opas
-        all_ribbon_ids[cursor : cursor + n_s] = ri
+        if mean_w_gltf > 0.12 and n_subclumps > 1:
+            n_g_cols = max(2, min(n_subclumps, int(round(mean_w_gltf / 0.07))))
+            g_col = np.clip((sc_idx * n_g_cols) // n_subclumps, 0, n_g_cols - 1)
+            all_ribbon_ids[cursor : cursor + n_s] = ri * 8 + g_col
+        else:
+            all_ribbon_ids[cursor : cursor + n_s] = ri * 8
         all_offsets[cursor : cursor + n_s] = np.arange(pt_cursor, pt_cursor + n_pts_ri, p_cnt, dtype=np.uint32)
         all_pcnts[cursor : cursor + n_s] = p_cnt
         cursor += n_s
