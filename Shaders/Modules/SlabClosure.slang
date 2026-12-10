@@ -2,6 +2,7 @@
 module SlabClosure;
 
 import MaterialProgram;
+import WorkingColor;
 
 namespace Metallic.Material
 {
@@ -187,7 +188,7 @@ internal float3 applySlabNormalTS(float4 normalTS, float3 baseNormalWS, float4 t
 
 internal float slabLuminance(float3 c)
 {
-    return dot(max(c, float3(0)), float3(0.2126, 0.7152, 0.0722));
+    return Metallic.WorkingColor::luminance(max(c, float3(0)));
 }
 
 internal float2 slabLookupGgxAb(float roughness, float mu)

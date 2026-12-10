@@ -1,10 +1,11 @@
 #language slang 2026
-module VsmPageAlloc;
+module VSMDepthFragment;
 
 import ShaderCore;
+import Material;
+import MaterialProgram;
 import VirtualShadowMapGeometry;
 import VirtualShadowMapCommon;
-import VirtualShadowMapWorld;
 
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
@@ -14,15 +15,8 @@ import VirtualShadowMapWorld;
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapLODInterop.h"
 
 using Metallic;
+using Metallic.Material;
 using Metallic.Shadow;
 
 #include "VirtualShadowMaps/ParametersAndDiagnostics.slang"
-#include "VirtualShadowMaps/BatchExecution.slang"
-#include "VirtualShadowMaps/ProjectionGeometry.slang"
-#include "VirtualShadowMaps/ShadowViewLOD.slang"
-#if VSM_STATIC_PAGE_HZB
-#include "VirtualShadowMapStaticHZB.slang"
-#endif
-#include "VirtualShadowMaps/PageReset.slang"
-#include "VirtualShadowMaps/PageAllocation.slang"
-#include "VirtualShadowMaps/SharedPhysicalPool.slang"
+#include "VirtualShadowMaps/ShadowDepthFragment.slang"

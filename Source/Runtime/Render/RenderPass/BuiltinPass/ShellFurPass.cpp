@@ -463,7 +463,7 @@ Result<> prepareGpuStatsBuffer(
     if (!collectStats || snap == nullptr || !snap->gpuStatsBuffer || !snap->gpuStatsReadbackBuffer) {
         return {};
     }
-    const ShellFurGpuStats zeros{};
+    const ShellFurGPUStats zeros{};
     auto zeroBuf = uploadTransientHostBuffer(device, cmd, &zeros, sizeof(zeros));
     if (!zeroBuf) {
         return makeError(zeroBuf.error());
@@ -500,8 +500,8 @@ Result<> readbackGpuStatsBuffer(
         .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
     };
     if (auto r = cmd.synchronize({.buffers = {&toTransfer, 1}}); !r) { return r; }
-    auto srcSlice = snap->gpuStatsBuffer->slice({.offset = 0u, .size = sizeof(ShellFurGpuStats)});
-    auto dstSlice = snap->gpuStatsReadbackBuffer->slice({.offset = 0u, .size = sizeof(ShellFurGpuStats)});
+    auto srcSlice = snap->gpuStatsBuffer->slice({.offset = 0u, .size = sizeof(ShellFurGPUStats)});
+    auto dstSlice = snap->gpuStatsReadbackBuffer->slice({.offset = 0u, .size = sizeof(ShellFurGPUStats)});
     if (!srcSlice || !dstSlice) {
         return makeError(Error::InvalidArgument);
     }
@@ -510,7 +510,7 @@ Result<> readbackGpuStatsBuffer(
 }
 
 // Persistent previous-frame conservative Reversed-Z min-depth HZB pyramid for Task Shader occlusion culling.
-struct ShellFurHzbHistory {
+struct ShellFurHZBHistory {
     std::shared_ptr<Texture> texture;
     std::shared_ptr<TextureView> fullView;
     std::vector<std::shared_ptr<TextureView>> mipViews;
@@ -663,7 +663,7 @@ struct ShellFurHzbHistory {
             const uint32_t dstH = std::max(1u, hzbHeight >> m);
 
             ParameterWriter writer(device, registry, RenderFrameContext::from(cmd));
-            ShellFurHzbBuildParams hp{};
+            ShellFurHZBBuildParams hp{};
             hp.srcDepth = writer.sampledImageHandle(curSrcView);
             hp.dstMip = writer.storageImageHandle(mipViews[m].get());
             hp.srcWidth = curSrcW;
@@ -1166,7 +1166,7 @@ private:
     std::unique_ptr<GraphicsPipeline> furPipeline_;
     std::unique_ptr<GraphicsPipeline> finPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
-    ShellFurHzbHistory hzbHistory_;
+    ShellFurHZBHistory hzbHistory_;
 };
 
 // ============================================================================
@@ -1687,7 +1687,7 @@ private:
     std::unique_ptr<GraphicsPipeline> blendPipeline_;
     std::unique_ptr<GraphicsPipeline> finBlendPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
-    ShellFurHzbHistory hzbHistory_;
+    ShellFurHZBHistory hzbHistory_;
 };
 
 } // namespace

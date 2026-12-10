@@ -37,11 +37,7 @@ SURFACE_SOURCE = Path("Modules/OpenPBRSurface.slang")
 VERTEX_SOURCE = Path("Modules/OpenPBRPathTracing/OpenPBRPathVertex.slang")
 FEATURE_METHODS = """    public static bool enableSheenAndCoat()
     {
-#if METALLIC_CUSTOM_MATERIALS
-        return true;
-#else
-        return false;
-#endif
+        return kEnableSheenAndCoat;
     }
     public static bool enableDispersion() { return false; }
     public static bool enableTranslucency() { return true; }

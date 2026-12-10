@@ -1,4 +1,4 @@
-module GroomCurveBlas;
+module GroomCurveBLAS;
 
 import ShaderCore;
 import Material;
@@ -15,7 +15,7 @@ import ParameterRoot;
 [numthreads(256, 1, 1)]
 void groomBuildCurveBlasInputMain(uint3 tid : SV_DispatchThreadID)
 {
-    GroomCurveBlasParams p = getParameters<GroomCurveBlasParams>();
+    GroomCurveBLASParams p = getParameters<GroomCurveBLASParams>();
     uint segIdx = tid.x;
     if (segIdx >= p.segmentCount) {
         return;

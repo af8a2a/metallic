@@ -58,13 +58,13 @@ class EvidenceTests(unittest.TestCase):
                 self.inspect(broken)
 
     def test_bad_output_and_nonfinite_duration(self):
-        for field, value in (('maxOutputDifference', .01), ('totalMs', -1)):
+        for field, value, pattern in (('maxOutputDifference', .01, 'Image mismatch'), ('totalMs', -1, 'duration')):
             broken = copy.deepcopy(self.report); broken['samples'][0][field] = value
-            with self.assertRaises(ValueError): self.inspect(broken)
+            with self.assertRaisesRegex(ValueError, pattern): self.inspect(broken)
         self.inspect()
         path = self.directory / 'ClosureScheduling.json'
         path.write_text(path.read_text().replace('"totalMs": 0.3', '"totalMs": NaN', 1))
-        with self.assertRaisesRegex(ValueError, 'duration'): c.inspect(self.directory, 'timing')
+        with self.assertRaisesRegex(ValueError, 'Non-standard JSON constant.*NaN'): c.inspect(self.directory, 'timing')
 
     def test_missing_switch_control(self):
         broken = copy.deepcopy(self.report); broken['switchSamples'][-1] = broken['switchSamples'][-2]

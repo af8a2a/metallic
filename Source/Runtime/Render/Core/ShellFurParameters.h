@@ -247,9 +247,9 @@ struct ShellFurPassParams
 
 // Compact parameter block for previous-frame Reversed-Z min-depth HZB pyramid generation.
 #ifdef __cplusplus
-struct alignas(16) ShellFurHzbBuildParams
+struct alignas(16) ShellFurHZBBuildParams
 #else
-struct ShellFurHzbBuildParams
+struct ShellFurHZBBuildParams
 #endif
 {
     ShellFurSampledDepth srcDepth;

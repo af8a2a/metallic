@@ -277,9 +277,9 @@ public:
     }
 };
 
-class ShellFurTexturedVsmLumenRenderingTest final : public RHITest {
+class ShellFurTexturedVSMLumenRenderingTest final : public RHITest {
 public:
-    ShellFurTexturedVsmLumenRenderingTest()
+    ShellFurTexturedVSMLumenRenderingTest()
     {
         name = "shell_fur_textured_vsm_lumen_rendering";
         type = RHITestType::Rendering;
@@ -599,7 +599,7 @@ public:
             constexpr uint32_t kFinW = 640;
             constexpr uint32_t kFinH = 480;
             auto renderFinsVariant = [&](bool enableFins, const char* debugView, const char* pngName,
-                                         std::vector<uint8_t>& outRgba, ShellFurGpuStats& outStats) {
+                                         std::vector<uint8_t>& outRgba, ShellFurGPUStats& outStats) {
                 std::string log;
                 RenderSampleLoadResult sample;
                 require(loadBuiltInRenderSample("shell-fur-compare-lookdev", sample, log),
@@ -665,7 +665,7 @@ public:
             };
 
             std::vector<uint8_t> finsOnRgba, finsOffRgba, finsOnlyRgba;
-            ShellFurGpuStats finsOnStats{}, finsOffStats{}, finsOnlyStats{};
+            ShellFurGPUStats finsOnStats{}, finsOffStats{}, finsOnlyStats{};
             renderFinsVariant(true, "shaded", "shell_fur_m2_fins_on.png", finsOnRgba, finsOnStats);
             renderFinsVariant(false, "shaded", "shell_fur_m2_fins_off.png", finsOffRgba, finsOffStats);
             renderFinsVariant(true, "finsOnly", "shell_fur_m2_fins_only.png", finsOnlyRgba, finsOnlyStats);
@@ -690,7 +690,7 @@ public:
             constexpr uint32_t kBenchW = 1280;
             constexpr uint32_t kBenchH = 720;
             struct LodPerfSample {
-                ShellFurGpuStats stats{};
+                ShellFurGPUStats stats{};
                 double furVisMs = -1.0;
                 double furLitMs = -1.0;
                 double furBlendMs = -1.0;
@@ -938,7 +938,7 @@ public:
                 uint32_t proxyTris = 0;
                 uint32_t clusterCount = 0;
                 uint32_t finClusterCount = 0;
-                ShellFurGpuStats stats{};
+                ShellFurGPUStats stats{};
                 double furVisMs = -1.0;
                 double furLitMs = -1.0;
                 double furBlendMs = -1.0;
@@ -1212,7 +1212,7 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(ShellFurSmoothNormalAndSceneDocumentTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurDeferredAndBlendRenderingTest);
-METALLIC_REGISTER_RHI_TEST(ShellFurTexturedVsmLumenRenderingTest);
+METALLIC_REGISTER_RHI_TEST(ShellFurTexturedVSMLumenRenderingTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurM2LodFinsDynamicsAndPerfTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurM25CullingProxyBenchmarkTest);
 

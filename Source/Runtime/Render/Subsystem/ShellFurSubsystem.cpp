@@ -318,16 +318,16 @@ const ShellFurDynamicsState* ShellFurSubsystem::dynamicsState(uint32_t instanceI
     return it != dynamicsStates_.end() ? &it->second : nullptr;
 }
 
-ShellFurGpuStats ShellFurSubsystem::readLastGpuStats() const
+ShellFurGPUStats ShellFurSubsystem::readLastGpuStats() const
 {
-    ShellFurGpuStats stats{};
+    ShellFurGPUStats stats{};
     if (!snapshot_.gpuStatsReadbackBuffer) {
         return stats;
     }
-    snapshot_.gpuStatsReadbackBuffer->invalidate({.offset = 0u, .size = sizeof(ShellFurGpuStats)});
+    snapshot_.gpuStatsReadbackBuffer->invalidate({.offset = 0u, .size = sizeof(ShellFurGPUStats)});
     void* mapped = snapshot_.gpuStatsReadbackBuffer->map();
     if (mapped != nullptr) {
-        std::memcpy(&stats, mapped, sizeof(ShellFurGpuStats));
+        std::memcpy(&stats, mapped, sizeof(ShellFurGPUStats));
         snapshot_.gpuStatsReadbackBuffer->unmap();
     }
     return stats;
@@ -1278,7 +1278,7 @@ Result<> ShellFurSubsystem::recordPreGraph(const RenderSubsystemFrameContext& co
         }
         if (!snapshot_.gpuStatsBuffer) {
             auto statsRes = device_->createBuffer(BufferDesc{
-                .size = sizeof(ShellFurGpuStats),
+                .size = sizeof(ShellFurGPUStats),
                 .structureStride = sizeof(uint32_t),
                 .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
                 .memoryLocation = MemoryLocation::Device,
@@ -1292,7 +1292,7 @@ Result<> ShellFurSubsystem::recordPreGraph(const RenderSubsystemFrameContext& co
         }
         if (!snapshot_.gpuStatsReadbackBuffer) {
             auto rbRes = device_->createBuffer(BufferDesc{
-                .size = sizeof(ShellFurGpuStats),
+                .size = sizeof(ShellFurGPUStats),
                 .usage = BufferUsageBits::TransferDestination,
                 .memoryLocation = MemoryLocation::HostReadback,
             });

@@ -13,6 +13,25 @@ IMPORT = re.compile(r'^\s*import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;', re.M)
 BARE_INCLUDE = re.compile(r'^\s*#\s*include\s*["<]([^">]+\.slang)[">]', re.M | re.I)
 MODULE_INCLUDE = re.compile(r'^\s*__include\s+"([^"]+)"\s*;', re.M)
 ALLOWED_HLSLI_PREFIXES = ('Shaders/ThirdParty/', 'Shaders/Interop/Denoising/')
+# Closed multi-stage feature families that share macro-parameterized Slang units
+# across dedicated stage modules where Slang's single-owner __include cannot apply.
+SHARED_STAGE_FAMILIES = {
+    'VirtualShadowMaps': {
+        'owners': frozenset({
+            'VirtualShadowMaps', 'VSMBuild', 'VSMDepthFragment',
+            'VSMMark', 'VSMPageAlloc', 'VSMProject', 'VSMRaster',
+        }),
+        'prefixes': ('Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/',),
+        'files': frozenset({'Shaders/Features/VirtualShadowMaps/VirtualShadowMapStaticHZB.slang'}),
+    },
+}
+
+
+def shared_stage_family(rel: str) -> str | None:
+    for family, spec in SHARED_STAGE_FAMILIES.items():
+        if rel in spec['files'] or rel.startswith(spec['prefixes']):
+            return family
+    return None
 
 
 def code_only(source: str) -> str:
@@ -28,6 +47,9 @@ def check(root: Path) -> list[str]:
                           if folder.exists() for path in folder.rglob('*.hlsli')})
     errors: list[str] = []
     units: dict[Path, tuple[str, str, str]] = {}
+    shared_stage_units: dict[Path, tuple[str, str]] = {}
+    shared_stage_edges: dict[Path, set[Path]] = {}
+    owner_shared_includes: dict[str, set[Path]] = {}
     modules: dict[str, Path] = {}
     feature_modules: set[str] = set()
     included: set[Path] = set()
@@ -44,6 +66,13 @@ def check(root: Path) -> list[str]:
         rel = label(path)
         code = code_only(path.read_text(encoding='utf-8-sig'))
         owners = OWNER.findall(code)
+        family = shared_stage_family(rel)
+        if family is not None:
+            if owners:
+                errors.append(f'{rel}: shared-stage unit for {family} must not declare module or implementing')
+                continue
+            shared_stage_units[path] = family, code
+            continue
         if len(owners) != 1:
             errors.append(f'{rel}: expected exactly one module or implementing declaration, found {len(owners)}')
             continue
@@ -61,8 +90,54 @@ def check(root: Path) -> list[str]:
             modules[owner] = path
             if rel.startswith('Shaders/Features/'):
                 feature_modules.add(owner)
+
+    for path, (kind, owner, code) in units.items():
+        rel = label(path)
+        owner_families = {
+            family for family, spec in SHARED_STAGE_FAMILIES.items()
+            if kind == 'module' and owner in spec['owners']
+        }
         for match in BARE_INCLUDE.finditer(code):
+            target = (path.parent / match[1]).resolve()
+            target_info = shared_stage_units.get(target)
+            if target_info is not None and target_info[0] in owner_families:
+                owner_shared_includes.setdefault(target_info[0], set()).add(target)
+                continue
             errors.append(f'{rel}: bare #include of Slang source {match[1]}; use import or an owned __include unit')
+
+    for path, (family, code) in shared_stage_units.items():
+        rel = label(path)
+        for match in BARE_INCLUDE.finditer(code):
+            target = (path.parent / match[1]).resolve()
+            target_info = shared_stage_units.get(target)
+            if target_info is not None and target_info[0] == family:
+                shared_stage_edges.setdefault(path, set()).add(target)
+                continue
+            errors.append(f'{rel}: bare #include of Slang source {match[1]}; use import or an owned __include unit')
+
+    reached_shared_stage: set[Path] = set()
+    for family, seeds in owner_shared_includes.items():
+        queue = list(seeds)
+        while queue:
+            current = queue.pop()
+            if current in reached_shared_stage:
+                continue
+            reached_shared_stage.add(current)
+            queue.extend(shared_stage_edges.get(current, ()))
+
+    for path, (family, code) in shared_stage_units.items():
+        rel = label(path)
+        if path not in reached_shared_stage:
+            errors.append(f'{rel}: shared-stage unit for {family} is not included by any {family} stage module')
+        imports = set(IMPORT.findall(code))
+        if 'NeuralTextures' in imports:
+            errors.append(f'{rel}: production shaders must not import reserved NeuralTextures module')
+        if 'ThirdParty/RadianceCache' in code:
+            errors.append(f'{rel}: production shaders must not reference legacy ThirdParty/RadianceCache snapshot; import SHARC')
+        if {'InlineComputeRoot', 'ParameterRoot'} <= imports:
+            errors.append(f'{rel}: cannot import both InlineComputeRoot and ParameterRoot in the same shader unit')
+        if re.search(r'\[\s*shader\s*\(\s*"compute"\s*\)\s*\]', code) and not re.search(r'\[\s*numthreads\s*\(', code):
+            errors.append(f'{rel}: [shader("compute")] entrypoint must declare [numthreads(...)]')
 
     for path, (kind, owner, code) in units.items():
         rel = label(path)

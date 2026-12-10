@@ -637,25 +637,25 @@ struct VirtualShadowMapShaderOptions {
 inline const char* virtualShadowMapStageModule(std::string_view entry)
 {
     if (entry == "vsmDepthFragmentMain") {
-        return "Features/VirtualShadowMaps/VsmDepthFragment";
+        return "Features/VirtualShadowMaps/VSMDepthFragment";
     }
     if (entry == "vsmMarkMain" || entry == "vsmMarkViewMain") {
-        return "Features/VirtualShadowMaps/VsmMark";
+        return "Features/VirtualShadowMaps/VSMMark";
     }
     if (entry == "vsmProjectMain" || entry == "vsmProjectOnePassMain") {
-        return "Features/VirtualShadowMaps/VsmProject";
+        return "Features/VirtualShadowMaps/VSMProject";
     }
     if (entry == "vsmResetMain" || entry == "vsmAllocateMain" || entry == "vsmCountMain" ||
         entry == "vsmAdmitMain" || entry == "vsmPhysicalMain" || entry == "vsmAssignMain" ||
         entry == "vsmProjectChangedBoundsMain" || entry == "vsmSharedPoolPrepareMain" ||
         entry == "vsmSharedPoolPhysicalMain" || entry == "vsmSharedPoolPublishMain" ||
         entry == "vsmBatchPrepareMain") {
-        return "Features/VirtualShadowMaps/VsmPageAlloc";
+        return "Features/VirtualShadowMaps/VSMPageAlloc";
     }
     if (entry == "vsmClearMeshMain" || entry == "vsmClearFragmentMain" || entry == "vsmRasterMeshMain" ||
         entry == "vsmRasterPackedMeshMain" || entry == "vsmRasterWindowMeshMain" ||
         entry == "vsmHybridClearMain" || entry == "vsmHybridRasterMain" || entry == "vsmRetestRasterHZBMain") {
-        return "Features/VirtualShadowMaps/VsmRaster";
+        return "Features/VirtualShadowMaps/VSMRaster";
     }
     if (entry == "vsmBuildMain" || entry == "vsmCompactMain" || entry == "vsmFinalizeMain" ||
         entry == "vsmPropagateMappingMain" || entry == "vsmBuildPageHierarchyMain" ||
@@ -664,7 +664,7 @@ inline const char* virtualShadowMapStageModule(std::string_view entry)
         entry == "vsmBuildRasterHZBMain" || entry == "vsmPrepareHierarchyHZBMain" ||
         entry == "vsmResetHierarchyPostMain" || entry == "vsmRetestHierarchyHZBMain" ||
         entry == "vsmFinalizeHierarchyPostMain") {
-        return "Features/VirtualShadowMaps/VsmBuild";
+        return "Features/VirtualShadowMaps/VSMBuild";
     }
     return "Features/VirtualShadowMaps/VirtualShadowMaps";
 }

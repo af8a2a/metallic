@@ -134,18 +134,18 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
             "vsmCountMain", "vsmAdmitMain", "vsmPhysicalMain", "vsmAssignMain", "vsmCompactMain", "vsmPropagateMappingMain",
             "vsmBuildPageHierarchyMain", "vsmBuildStaticPageHZBMain", "vsmCullDynamicClustersHZBMain", "vsmProjectChangedBoundsMain",
             "vsmLODSelectMain"}) ||
-        matches("Features/VirtualShadowMaps/VsmMark", {"vsmMarkMain", "vsmMarkViewMain"}) ||
-        matches("Features/VirtualShadowMaps/VsmProject", {"vsmProjectMain", "vsmProjectOnePassMain"}) ||
-        matches("Features/VirtualShadowMaps/VsmPageAlloc", {
+        matches("Features/VirtualShadowMaps/VSMMark", {"vsmMarkMain", "vsmMarkViewMain"}) ||
+        matches("Features/VirtualShadowMaps/VSMProject", {"vsmProjectMain", "vsmProjectOnePassMain"}) ||
+        matches("Features/VirtualShadowMaps/VSMPageAlloc", {
             "vsmResetMain", "vsmAllocateMain", "vsmCountMain", "vsmAdmitMain", "vsmPhysicalMain",
             "vsmAssignMain", "vsmProjectChangedBoundsMain"}) ||
-        matches("Features/VirtualShadowMaps/VsmBuild", {
+        matches("Features/VirtualShadowMaps/VSMBuild", {
             "vsmBuildMain", "vsmCompactMain", "vsmFinalizeMain", "vsmPropagateMappingMain",
             "vsmBuildPageHierarchyMain", "vsmLODSelectMain", "vsmBuildStaticPageHZBMain",
             "vsmCullDynamicClustersHZBMain", "vsmBuildCoarseWorkMain", "vsmBuildRasterHZBMain",
             "vsmPrepareHierarchyHZBMain", "vsmResetHierarchyPostMain", "vsmRetestHierarchyHZBMain",
             "vsmFinalizeHierarchyPostMain"}) ||
-        matches("Features/VirtualShadowMaps/VsmRaster", {
+        matches("Features/VirtualShadowMaps/VSMRaster", {
             "vsmHybridClearMain", "vsmHybridRasterMain", "vsmRetestRasterHZBMain"})) {
         return static_cast<uint32_t>(sizeof(ShadowPush));
     }

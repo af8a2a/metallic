@@ -6,6 +6,7 @@ import MaterialProgram;
 import RTXCRMaterialParameters;
 import OpenPBR;
 import OpenPBRClosure;
+import WorkingColor;
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
 #endif
@@ -147,8 +148,8 @@ public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
     summary.dielectricReflectance = summary.specularReflectance;
     summary.baseColor = saturate(max(summary.diffuseColor, summary.specularReflectance));
     summary.albedo = summary.diffuseColor;
-    float diffLuma = dot(summary.diffuseColor, float3(0.2126, 0.7152, 0.0722));
-    float specLuma = dot(summary.specularReflectance, float3(0.2126, 0.7152, 0.0722));
+    float diffLuma = Metallic.WorkingColor::luminance(summary.diffuseColor);
+    float specLuma = Metallic.WorkingColor::luminance(summary.specularReflectance);
     summary.conductorFraction = (diffLuma < 0.01 && specLuma > 0.1) ? 1.0 : 0.0;
     summary.diffuseWeight = diffLuma > 0.0 ? 1.0 : 0.0;
     summary.roughness = saturate(rough);

@@ -1,10 +1,12 @@
 #language slang 2026
-module VsmBuild;
+module VSMProject;
 
 import ShaderCore;
 import VirtualShadowMapGeometry;
+import VirtualShadowMapReceiver;
 import VirtualShadowMapCommon;
 import VirtualShadowMapWorld;
+import LightingCore;
 
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
 #include "../../../Source/Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
@@ -15,20 +17,14 @@ import VirtualShadowMapWorld;
 
 using Metallic;
 using Metallic.Shadow;
+using Metallic.Lighting;
 
 #include "VirtualShadowMaps/ParametersAndDiagnostics.slang"
-#include "VirtualShadowMaps/BatchExecution.slang"
 #include "VirtualShadowMaps/ProjectionGeometry.slang"
-#include "VirtualShadowMaps/ShadowViewLOD.slang"
-#if VSM_STATIC_PAGE_HZB
-#include "VirtualShadowMapStaticHZB.slang"
-#endif
-#include "VirtualShadowMaps/ClusterCulling.slang"
-#include "VirtualShadowMaps/BuildWork.slang"
-#include "VirtualShadowMaps/PageFinalize.slang"
-#if VSM_TWO_PASS_HZB
-#include "VirtualShadowMaps/RasterHZB.slang"
-#endif
-#if VSM_HIERARCHY_HZB && VSM_INSTANCE_BUILD && VSM_COMPACT_BUILD
-#include "VirtualShadowMaps/HierarchyHZB.slang"
-#endif
+#include "VirtualShadowMaps/ReceiverReconstruction.slang"
+#include "VirtualShadowMaps/ShadowSampling.slang"
+#include "VirtualShadowMaps/PageLookup.slang"
+#include "VirtualShadowMaps/DirectionalRayLookup.slang"
+#include "VirtualShadowMaps/ShadowFiltering.slang"
+#include "VirtualShadowMaps/LightGridMask.slang"
+#include "VirtualShadowMaps/ShadowProjection.slang"

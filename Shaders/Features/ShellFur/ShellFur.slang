@@ -838,7 +838,7 @@ void shellFurLightingComputeMain(uint3 tid : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void shellFurHzbDownsampleMain(uint3 tid : SV_DispatchThreadID)
 {
-    ShellFurHzbBuildParams p = getParameters<ShellFurHzbBuildParams>();
+    ShellFurHZBBuildParams p = getParameters<ShellFurHZBBuildParams>();
     if (tid.x >= p.dstWidth || tid.y >= p.dstHeight || p.srcWidth == 0u || p.srcHeight == 0u) {
         return;
     }

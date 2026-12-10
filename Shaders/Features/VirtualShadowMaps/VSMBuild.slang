@@ -1,5 +1,5 @@
 #language slang 2026
-module VsmRaster;
+module VSMBuild;
 
 import ShaderCore;
 import VirtualShadowMapGeometry;
@@ -23,10 +23,12 @@ using Metallic.Shadow;
 #if VSM_STATIC_PAGE_HZB
 #include "VirtualShadowMapStaticHZB.slang"
 #endif
-#include "VirtualShadowMaps/ShadowRaster.slang"
+#include "VirtualShadowMaps/ClusterCulling.slang"
+#include "VirtualShadowMaps/BuildWork.slang"
+#include "VirtualShadowMaps/PageFinalize.slang"
 #if VSM_TWO_PASS_HZB
 #include "VirtualShadowMaps/RasterHZB.slang"
 #endif
-#if VSM_CLUSTER_HYBRID_RASTER || VSM_TWO_PASS_HZB
-#include "VirtualShadowMaps/HybridRaster.slang"
+#if VSM_HIERARCHY_HZB && VSM_INSTANCE_BUILD && VSM_COMPACT_BUILD
+#include "VirtualShadowMaps/HierarchyHZB.slang"
 #endif

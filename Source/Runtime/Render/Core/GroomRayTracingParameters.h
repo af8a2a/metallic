@@ -21,9 +21,9 @@ static const GroomRtUInt kGroomRayInstanceIdBit = 0x00800000u;
 static const GroomRtUInt kGroomMaterialIndexBit = 0x80000000u;
 
 #ifdef __cplusplus
-struct alignas(16) GroomCurveBlasParams
+struct alignas(16) GroomCurveBLASParams
 #else
-struct GroomCurveBlasParams
+struct GroomCurveBLASParams
 #endif
 {
     GroomRtHotBuf segmentsHot;
@@ -38,6 +38,6 @@ struct GroomCurveBlasParams
 #ifdef __cplusplus
 inline constexpr uint64_t kGroomCurveBlasABI = 0x47524d424c415331ull; // "GRMBLAS1"
 // 3 GPUBufferSpan (3*12=36) + 4 uint32 (16) = 52 -> padded to 64 bytes (alignas(16)).
-static_assert(sizeof(GroomCurveBlasParams) == 64);
+static_assert(sizeof(GroomCurveBLASParams) == 64);
 #endif
 }

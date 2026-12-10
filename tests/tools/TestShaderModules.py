@@ -102,6 +102,38 @@ class ShaderModuleOwnershipTests(unittest.TestCase):
         files['Source/Runtime/Render/Material/MaterialValueProgram.cpp'] = 'module MaterialCoverageGenerated;'
         self.assertEqual([], self.run_case(files))
 
+    def test_vsm_shared_stage_family_enforces_closed_owners_orphans_and_numthreads(self):
+        valid = {
+            'Shaders/Features/VirtualShadowMaps/VSMBuild.slang':
+                'module VSMBuild;\n#include "VirtualShadowMaps/Shared.slang"\n',
+            'Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/Shared.slang':
+                '#include "Defaults.slang"\n[shader("compute")] [numthreads(64, 1, 1)] void main() {}\n',
+            'Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/Defaults.slang':
+                '#pragma once\n',
+        }
+        self.assertEqual([], self.run_case(valid))
+
+        # Non-member modules cannot include VSM shared-stage units.
+        outsider = dict(valid)
+        outsider['Shaders/Features/Other.slang'] = (
+            'module Other;\n#include "VirtualShadowMaps/VirtualShadowMaps/Shared.slang"\n'
+        )
+        self.assertTrue(any('bare #include' in error for error in self.run_case(outsider)))
+
+        # Unreferenced units inside the VSM family directory are rejected as orphans.
+        orphan = dict(valid)
+        orphan['Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/Orphan.slang'] = '// unused\n'
+        self.assertTrue(any('not included by any VirtualShadowMaps stage module' in error
+                            for error in self.run_case(orphan)))
+
+        # Boundary rules like [numthreads] still apply inside shared-stage units.
+        bad_compute = dict(valid)
+        bad_compute['Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/Shared.slang'] = (
+            '#include "Defaults.slang"\n[shader("compute")] void main() {}\n'
+        )
+        self.assertTrue(any('must declare [numthreads(...)]' in error
+                            for error in self.run_case(bad_compute)))
+
 
 if __name__ == '__main__':
     unittest.main()

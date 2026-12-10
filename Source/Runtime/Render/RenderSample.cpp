@@ -1773,7 +1773,7 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
-class ShellFurVsmLumenLookDevSample final : public RenderSample
+class ShellFurVSMLumenLookDevSample final : public RenderSample
 {
 public:
     std::string_view id() const override { return "shell-fur-vsm-lumen-lookdev"; }
@@ -1971,7 +1971,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const ShellFurDeferredLookDevSample shellFurDeferredLookDev;
     static const ShellFurBlendLookDevSample shellFurBlendLookDev;
     static const ShellFurCompareLookDevSample shellFurCompareLookDev;
-    static const ShellFurVsmLumenLookDevSample shellFurVsmLumenLookDev;
+    static const ShellFurVSMLumenLookDevSample shellFurVsmLumenLookDev;
     static const GroomRealtimeStrandLumenDLSSSample groomRealtimeStrandsLumenDlss;
     static const GroomRealtimeStrandLumenDLSSNRSample groomRealtimeStrandsLumenDlssNr;
     static const GroomPathTracingLssSample groomPathTracingLss;

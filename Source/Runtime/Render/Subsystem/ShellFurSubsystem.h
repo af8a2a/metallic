@@ -13,7 +13,7 @@
 
 namespace metallic::render {
 
-struct ShellFurGpuStats {
+struct ShellFurGPUStats {
     uint32_t emittedShellMeshGroups = 0;
     uint32_t activeShellsSum = 0;
     uint32_t frustumLodCulledClusters = 0;
@@ -106,7 +106,7 @@ public:
     const ShellFurSnapshot& snapshot() const { return snapshot_; }
     const std::string& lastLog() const { return lastLog_; }
     const ShellFurDynamicsState* dynamicsState(uint32_t instanceId) const;
-    ShellFurGpuStats readLastGpuStats() const;
+    ShellFurGPUStats readLastGpuStats() const;
 
     // Helper exposed for tests and standalone builds: welds normals by spatial position.
     static std::vector<float3> computePositionWeldedSmoothNormals(
