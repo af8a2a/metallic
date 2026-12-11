@@ -602,9 +602,14 @@ void CharacterRigSubsystem::clearRigData()
     bRClav_ = bRUArm_ = bRFArm_ = bRHand_ = -1;
     bLThigh_ = bLCalf_ = bLFoot_ = bLToe_ = -1;
     bRThigh_ = bRCalf_ = bRFoot_ = bRToe_ = -1;
-    bLButt_ = bRButt_ = -1;
+    bLButt_ = bRButt_ = bBelly_ = -1;
     leftFingerBones_.clear();
     rightFingerBones_.clear();
+    softBodyNodes_.clear();
+    softBodyBreastBoneCount_ = 0u;
+    softBodyGluteBoneCount_ = 0u;
+    softBodyBellyBoneCount_ = 0u;
+    softBodyResetPending_ = true;
     smpBodyColliders_.clear();
     smpBodySampleVerts_.clear();
     smpBodySampleMorphs_.clear();
@@ -658,12 +663,23 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
     if (controls_.breathingEnabled) {
         return true;
     }
-    return controls_.smpPhysicsEnabled && hasSmpPhysicsBodies();
+    if (controls_.posePreset == CharacterPosePreset::CatwalkWalk) {
+        return true;
+    }
+    if (controls_.idleMicroMotionEnabled && controls_.idleMicroMotionScale > 1e-4f &&
+        controls_.posePreset != CharacterPosePreset::BindAPose) {
+        return true;
+    }
+    if (controls_.smpPhysicsEnabled && hasSmpPhysicsBodies()) {
+        return true;
+    }
+    return controls_.softBodyEnabled && hasSoftBodyBones();
 }
 
 void CharacterRigSubsystem::resetSmpSimulation()
 {
     smpResetPending_ = true;
+    softBodyResetPending_ = true;
     smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
@@ -782,6 +798,9 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.smpLeafBoneCount = static_cast<uint32_t>(smpLeaves_.size());
     st.smpLateralLinkCount = static_cast<uint32_t>(smpLateralLinks_.size());
     st.smpBodyColliderCount = static_cast<uint32_t>(smpBodyColliders_.size());
+    st.softBodyBreastBoneCount = softBodyBreastBoneCount_;
+    st.softBodyGluteBoneCount = softBodyGluteBoneCount_;
+    st.softBodyBellyBoneCount = softBodyBellyBoneCount_;
     st.manifestHighHeelMode = manifestHighHeelMode_;
     st.manifestHighHeelLiftMeters = manifestHighHeelLiftMeters_;
     st.effectiveProceduralLiftMeters = lastProceduralLiftMeters_;
@@ -998,6 +1017,7 @@ bool CharacterRigSubsystem::loadRigManifest(
     bRToe_    = findBone("NPC R Toe0 [RToe]");
     bLButt_   = findBone("NPC L Butt");
     bRButt_   = findBone("NPC R Butt");
+    bBelly_   = findBone("NPC Belly");
 
     // Cache index/middle/ring/pinky finger bones (exclude thumb Finger00..02 from main curl)
     for (const auto& b : bones_) {
@@ -1304,10 +1324,12 @@ bool CharacterRigSubsystem::loadRigManifest(
 
     // M2.3 Build automatic SMP cloth chains, vine/accessory leaf springs, and morph-coupled body colliders
     buildSmpPhysicsSystem(scene);
+    // M2.4 Discover active CBBE 3BA soft-body bones (L/R Breast01..03, NPC L/R Butt, NPC Belly)
+    buildSoftBodyPhysicsSystem();
     smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
 
     spdlog::info(
-        "[CharacterRig] Loaded '{}' ({} XPMSSE + {} custom = {} bones, {} matched / {} unmatched meshes, {} sliders / {} morph entries, SMP={} chains/{} chainBones/{} leaves/{} links/{} colliders, hhMode={}, hhLift={:.4f}m)",
+        "[CharacterRig] Loaded '{}' ({} XPMSSE + {} custom = {} bones, {} matched / {} unmatched meshes, {} sliders / {} morph entries, SMP={} chains/{} chainBones/{} leaves/{} links/{} colliders, SoftBody={}B/{}G/{}Belly, hhMode={}, hhLift={:.4f}m)",
         rigPath.filename().string(),
         xpmsseCount,
         customCount,
@@ -1321,6 +1343,9 @@ bool CharacterRigSubsystem::loadRigManifest(
         smpLeaves_.size(),
         smpLateralLinks_.size(),
         smpBodyColliders_.size(),
+        softBodyBreastBoneCount_,
+        softBodyGluteBoneCount_,
+        softBodyBellyBoneCount_,
         hhStr,
         manifestHighHeelLiftMeters_);
     return true;
@@ -2445,6 +2470,302 @@ void CharacterRigSubsystem::stepSmpPhysics(float dtSeconds, float simTimeSeconds
     smpSimTimeSeconds_ = tCursor;
 }
 
+void CharacterRigSubsystem::buildSoftBodyPhysicsSystem()
+{
+    softBodyNodes_.clear();
+    softBodyBreastBoneCount_ = 0u;
+    softBodyGluteBoneCount_ = 0u;
+    softBodyBellyBoneCount_ = 0u;
+    softBodyResetPending_ = true;
+
+    if (bones_.empty() || meshSkins_.empty()) {
+        return;
+    }
+
+    // Count skinned vertices per bone so we bind strictly to bones that actually deform loaded meshes
+    // (automatically handles 3BA 3-bone L/R Breast01..03 chains AND legacy 1-bone NPC L/R Breast rigs!)
+    std::vector<uint32_t> boneVertCounts(bones_.size(), 0u);
+    for (const auto& ms : meshSkins_) {
+        for (uint32_t vi = 0u; vi < ms.vertexCount; ++vi) {
+            const uint16_t* jp = &ms.joints[size_t(vi) * 4u];
+            const float* wp = &ms.weights[size_t(vi) * 4u];
+            for (int k = 0; k < 4; ++k) {
+                if (jp[k] < bones_.size() && wp[k] > 0.05f) {
+                    ++boneVertCounts[jp[k]];
+                }
+            }
+        }
+    }
+
+    auto findExactBone = [&](std::string_view name) -> int32_t {
+        for (const auto& b : bones_) {
+            if (b.name == name) {
+                return static_cast<int32_t>(b.index);
+            }
+        }
+        return -1;
+    };
+
+    auto makeAnchorLocalRef = [&](int32_t anchorIdx, float3 worldRefPos) -> float3 {
+        float4x4 invAnchor = bones_[anchorIdx].restWorld;
+        invAnchor.Invert();
+        return transformPoint3x4(invAnchor, worldRefPos);
+    };
+
+    // 1. Left & Right Breast Soft-Body Chains (anchor: Spine2)
+    auto addBreastSide = [&](SoftBodyRegion region, bool isLeft) {
+        if (bSpine2_ < 0) { return; }
+        const int32_t b3ba1 = findExactBone(isLeft ? "L Breast01" : "R Breast01");
+        const int32_t b3ba2 = findExactBone(isLeft ? "L Breast02" : "R Breast02");
+        const int32_t b3ba3 = findExactBone(isLeft ? "L Breast03" : "R Breast03");
+        const int32_t bLeg0 = findExactBone(isLeft ? "NPC L Breast" : "NPC R Breast");
+        const int32_t bLeg1 = findExactBone(isLeft ? "NPC L Breast01" : "NPC R Breast01");
+
+        std::vector<SoftBodyBoneTarget> targets;
+        float3 refPos(0.0f);
+        const float yawSign = isLeft ? 1.0f : 1.0f; // +X disp yaws +Y on both sides
+        const bool has3ba = (b3ba1 >= 0 && boneVertCounts[b3ba1] > 0u) ||
+                            (b3ba2 >= 0 && boneVertCounts[b3ba2] > 0u) ||
+                            (b3ba3 >= 0 && boneVertCounts[b3ba3] > 0u);
+        if (has3ba) {
+            if (b3ba1 >= 0 && boneVertCounts[b3ba1] > 0u) {
+                targets.push_back({b3ba1, 0.30f, 0.00f, 3.2f, 2.2f * yawSign});
+                refPos = matrixTranslation(bones_[b3ba1].restWorld);
+            }
+            if (b3ba2 >= 0 && boneVertCounts[b3ba2] > 0u) {
+                targets.push_back({b3ba2, 0.72f, 0.30f, 5.2f, 3.4f * yawSign});
+                refPos = matrixTranslation(bones_[b3ba2].restWorld);
+            }
+            if (b3ba3 >= 0 && boneVertCounts[b3ba3] > 0u) {
+                targets.push_back({b3ba3, 1.00f, 0.70f, 6.8f, 4.2f * yawSign});
+            }
+        } else {
+            if (bLeg0 >= 0 && boneVertCounts[bLeg0] > 0u) {
+                targets.push_back({bLeg0, 0.85f, 0.00f, 4.8f, 3.0f * yawSign});
+                refPos = matrixTranslation(bones_[bLeg0].restWorld);
+            }
+            if (bLeg1 >= 0 && boneVertCounts[bLeg1] > 0u) {
+                targets.push_back({bLeg1, 1.00f, 0.50f, 6.2f, 3.8f * yawSign});
+                if (dot(refPos, refPos) < 1e-6f) {
+                    refPos = matrixTranslation(bones_[bLeg1].restWorld);
+                }
+            }
+        }
+        if (targets.empty()) { return; }
+
+        SoftBodyNode node{};
+        node.region = region;
+        node.anchorBoneIdx = bSpine2_;
+        node.anchorLocalRef = makeAnchorLocalRef(bSpine2_, refPos);
+        node.baseFreqRad = float3(17.5f, 14.5f, 20.5f);
+        node.baseDampingRatio = 0.44f; // Controlled realistic damped settle (~1.5 cycles)
+        node.maxNegMeters = float3(-0.0065f, -0.0115f, -0.0045f);
+        node.maxPosMeters = float3(+0.0065f, +0.0085f, +0.0055f);
+        node.gravitySensitivity = 0.32f;
+        node.inertialGain = 1.05f;
+        node.targets = std::move(targets);
+        softBodyBreastBoneCount_ += static_cast<uint32_t>(node.targets.size());
+        softBodyNodes_.push_back(std::move(node));
+    };
+    addBreastSide(SoftBodyRegion::LeftBreast, true);
+    addBreastSide(SoftBodyRegion::RightBreast, false);
+
+    // 2. Left & Right Glute Soft-Body Nodes (anchor: Pelvis)
+    auto addGluteSide = [&](SoftBodyRegion region, int32_t buttBoneIdx) {
+        if (bPelvis_ < 0 || buttBoneIdx < 0 || static_cast<size_t>(buttBoneIdx) >= bones_.size() ||
+            boneVertCounts[buttBoneIdx] == 0u) {
+            return;
+        }
+        SoftBodyNode node{};
+        node.region = region;
+        node.anchorBoneIdx = bPelvis_;
+        node.anchorLocalRef = makeAnchorLocalRef(bPelvis_, matrixTranslation(bones_[buttBoneIdx].restWorld));
+        node.baseFreqRad = float3(21.0f, 17.5f, 22.0f);
+        node.baseDampingRatio = 0.50f;
+        node.maxNegMeters = float3(-0.0040f, -0.0070f, -0.0045f);
+        node.maxPosMeters = float3(+0.0040f, +0.0055f, +0.0045f);
+        node.gravitySensitivity = 0.22f;
+        node.inertialGain = 0.90f;
+        node.targets.push_back({buttBoneIdx, 1.0f, 0.0f, -3.2f, 2.0f});
+        ++softBodyGluteBoneCount_;
+        softBodyNodes_.push_back(std::move(node));
+    };
+    addGluteSide(SoftBodyRegion::LeftGlute, bLButt_);
+    addGluteSide(SoftBodyRegion::RightGlute, bRButt_);
+
+    // 3. Belly Soft-Body & Diaphragmatic Breathing Node (anchor: Spine1)
+    if (bSpine1_ >= 0 && bBelly_ >= 0 && static_cast<size_t>(bBelly_) < bones_.size() &&
+        boneVertCounts[bBelly_] > 0u) {
+        SoftBodyNode node{};
+        node.region = SoftBodyRegion::Belly;
+        node.anchorBoneIdx = bSpine1_;
+        node.anchorLocalRef = makeAnchorLocalRef(bSpine1_, matrixTranslation(bones_[bBelly_].restWorld));
+        node.baseFreqRad = float3(20.0f, 18.0f, 18.0f);
+        node.baseDampingRatio = 0.55f;
+        node.maxNegMeters = float3(-0.0030f, -0.0040f, -0.0035f);
+        node.maxPosMeters = float3(+0.0030f, +0.0035f, +0.0045f);
+        node.gravitySensitivity = 0.15f;
+        node.inertialGain = 0.65f;
+        node.targets.push_back({bBelly_, 1.0f, 0.0f, 0.0f, 0.0f});
+        softBodyBellyBoneCount_ = 1u;
+        softBodyNodes_.push_back(std::move(node));
+    }
+}
+
+void CharacterRigSubsystem::stepSoftBodyPhysics(float dtSeconds, float breathPhase)
+{
+    if (softBodyNodes_.empty()) {
+        return;
+    }
+
+    // Subtle morph-coupled mass scaling (larger Breasts/BigButt morphs carry slightly more inertia)
+    auto findMorphVal = [&](std::string_view name) -> float {
+        for (const auto& s : morphSliders_) {
+            if (s.name == name && s.index < morphWeights_.size()) {
+                return morphWeights_[s.index];
+            }
+        }
+        return 0.0f;
+    };
+    const float breastMassScale = std::clamp(
+        1.0f + 0.30f * findMorphVal("Breasts") + 0.15f * findMorphVal("BreastsNewSH") - 0.25f * findMorphVal("BreastsSmall"),
+        0.72f, 1.45f);
+    const float gluteMassScale = std::clamp(
+        1.0f + 0.28f * findMorphVal("BigButt") + 0.12f * findMorphVal("Butt") - 0.22f * findMorphVal("ButtSmall"),
+        0.75f, 1.40f);
+
+    const float ampScale = std::clamp(controls_.softBodyAmplitude, 0.0f, 2.0f);
+    const float stiffMult = std::clamp(controls_.softBodyStiffness, 0.35f, 2.5f);
+    const float dampMult = std::clamp(controls_.softBodyDamping, 0.35f, 2.0f);
+    const float clampedDt = std::clamp(dtSeconds, 0.0f, 1.0f / 30.0f);
+    constexpr uint32_t kSubsteps = 4u;
+
+    for (auto& node : softBodyNodes_) {
+        if (node.anchorBoneIdx < 0 || static_cast<size_t>(node.anchorBoneIdx) >= currentWorldMats_.size()) {
+            continue;
+        }
+        const float4x4& anchorW = currentWorldMats_[node.anchorBoneIdx];
+        const float4x4 anchorR = orthonormalize3x3(anchorW);
+        const float4x4 restAnchorR = orthonormalize3x3(bones_[node.anchorBoneIdx].restWorld);
+        // R_delta maps canonical anatomical axes (+X Left, +Y Up, +Z Forward) to live world space
+        const float4x4 rDelta = anchorR * transpose3x3(restAnchorR);
+        const float4x4 rDeltaT = transpose3x3(rDelta);
+
+        const float3 anchorPosW = transformPoint3x4(anchorW, node.anchorLocalRef);
+
+        if (!node.stateValid || softBodyResetPending_) {
+            node.prevAnchorWorldPos = anchorPosW;
+            node.prevAnchorWorldVel = float3(0.0f);
+            node.dispLocal = float3(0.0f);
+            node.velLocal = float3(0.0f);
+            node.tipDispLocal = float3(0.0f);
+            node.tipVelLocal = float3(0.0f);
+            node.stateValid = true;
+        }
+
+        const bool isBreast = (node.region == SoftBodyRegion::LeftBreast || node.region == SoftBodyRegion::RightBreast);
+        const bool isGlute = (node.region == SoftBodyRegion::LeftGlute || node.region == SoftBodyRegion::RightGlute);
+        const float massScale = isBreast ? breastMassScale : (isGlute ? gluteMassScale : 1.0f);
+        const float freqScale = std::sqrt(stiffMult / massScale);
+        const float envScale = ampScale * std::sqrt(massScale);
+
+        if (clampedDt > 1e-5f && ampScale > 1e-4f) {
+            float3 currVelW = (anchorPosW - node.prevAnchorWorldPos) * (1.0f / clampedDt);
+            const float vLen = length(currVelW);
+            if (vLen > 2.8f) { currVelW = currVelW * (2.8f / vLen); }
+
+            float3 accelW = (currVelW - node.prevAnchorWorldVel) * (1.0f / clampedDt);
+            const float aLen = length(accelW);
+            if (aLen > 16.0f) { accelW = accelW * (16.0f / aLen); }
+
+            node.prevAnchorWorldPos = anchorPosW;
+            node.prevAnchorWorldVel = currVelW;
+
+            // Differential tilt gravity (0 in upright neutral rest pose, shifts smoothly on lean/sway)
+            const float3 gWorld(0.0f, -9.81f, 0.0f);
+            const float3 dgAnat = transformVector3x3(rDeltaT, gWorld) - gWorld;
+            const float3 aInertialAnat = transformVector3x3(rDeltaT, -accelW) * (node.inertialGain * ampScale);
+            const float3 aExt = aInertialAnat + dgAnat * (node.gravitySensitivity * ampScale);
+
+            const float3 omega = node.baseFreqRad * freqScale;
+            const float zeta = std::clamp(node.baseDampingRatio * dampMult, 0.18f, 1.35f);
+            const float3 minB = node.maxNegMeters * envScale;
+            const float3 maxB = node.maxPosMeters * envScale;
+            const float subDt = clampedDt / static_cast<float>(kSubsteps);
+
+            for (uint32_t sub = 0u; sub < kSubsteps; ++sub) {
+                const float3 aSpring(
+                    -omega.x * omega.x * node.dispLocal.x - 2.0f * zeta * omega.x * node.velLocal.x,
+                    -omega.y * omega.y * node.dispLocal.y - 2.0f * zeta * omega.y * node.velLocal.y,
+                    -omega.z * omega.z * node.dispLocal.z - 2.0f * zeta * omega.z * node.velLocal.z);
+                node.velLocal += (aSpring + aExt) * subDt;
+                node.dispLocal += node.velLocal * subDt;
+
+                // Strict anatomical bounding clamp with outward velocity absorption
+                auto clampAxis = [](float& x, float& v, float lo, float hi) {
+                    if (x < lo) { x = lo; if (v < 0.0f) { v *= -0.15f; } }
+                    else if (x > hi) { x = hi; if (v > 0.0f) { v *= -0.15f; } }
+                };
+                clampAxis(node.dispLocal.x, node.velLocal.x, minB.x, maxB.x);
+                clampAxis(node.dispLocal.y, node.velLocal.y, minB.y, maxB.y);
+                clampAxis(node.dispLocal.z, node.velLocal.z, minB.z, maxB.z);
+
+                // Subtle secondary follow-through spring for 3BA outer Breast02/03 tip lag
+                if (isBreast) {
+                    const float wTip = 22.0f * freqScale;
+                    const float zTip = std::clamp(0.48f * dampMult, 0.20f, 1.30f);
+                    const float3 aTip = (node.dispLocal - node.tipDispLocal) * (wTip * wTip) -
+                                        node.tipVelLocal * (2.0f * zTip * wTip);
+                    node.tipVelLocal += aTip * subDt;
+                    node.tipDispLocal += node.tipVelLocal * subDt;
+                    clampAxis(node.tipDispLocal.x, node.tipVelLocal.x, minB.x * 1.1f, maxB.x * 1.1f);
+                    clampAxis(node.tipDispLocal.y, node.tipVelLocal.y, minB.y * 1.1f, maxB.y * 1.1f);
+                    clampAxis(node.tipDispLocal.z, node.tipVelLocal.z, minB.z * 1.1f, maxB.z * 1.1f);
+                }
+            }
+        } else {
+            node.prevAnchorWorldPos = anchorPosW;
+        }
+
+        // Diaphragmatic belly forward expansion coupled directly with live thoracic breathing
+        float3 extraBreathAnat(0.0f);
+        if (node.region == SoftBodyRegion::Belly && controls_.breathingEnabled) {
+            extraBreathAnat.z = 0.0026f * breathPhase;
+        }
+
+        // Apply controlled displacement + micro-tilt cleanly to each target bone's world matrix
+        for (const auto& tgt : node.targets) {
+            if (tgt.boneIdx < 0 || static_cast<size_t>(tgt.boneIdx) >= currentWorldMats_.size()) {
+                continue;
+            }
+            const float3 blendedAnat =
+                node.dispLocal * (1.0f - tgt.lagWeight) +
+                node.tipDispLocal * tgt.lagWeight;
+            const float3 dAnat = blendedAnat * tgt.dispWeight + extraBreathAnat;
+            if (dot(dAnat, dAnat) < 1e-11f) {
+                continue;
+            }
+
+            const float3 dWorld = transformVector3x3(rDelta, dAnat);
+            float4x4& curW = currentWorldMats_[tgt.boneIdx];
+            const float3 newPos = matrixTranslation(curW) + dWorld;
+
+            // Gentle anatomically-clamped pitch & yaw micro-rotation (<= 6.5 deg)
+            const float pitchRad = std::clamp(-dAnat.y * tgt.pitchScaleRadPerM, -0.11f, 0.11f);
+            const float yawRad = std::clamp(dAnat.x * tgt.yawScaleRadPerM, -0.09f, 0.09f);
+            float4x4 rTilt = float4x4::Identity();
+            if (std::abs(pitchRad) > 1e-5f || std::abs(yawRad) > 1e-5f) {
+                const float3 axisX = transformVector3x3(rDelta, float3(1.0f, 0.0f, 0.0f));
+                const float3 axisY = transformVector3x3(rDelta, float3(0.0f, 1.0f, 0.0f));
+                rTilt = makeRotationAxisAngle(axisY, yawRad) * makeRotationAxisAngle(axisX, pitchRad);
+            }
+            curW = setMatrixTranslation(rTilt * upper3x3Only(curW), newPos);
+        }
+    }
+
+    softBodyResetPending_ = false;
+}
+
 void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChanged)
 {
     outGeometryChanged = false;
@@ -2461,6 +2782,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     const bool smpActive = controls_.enabled && controls_.smpPhysicsEnabled && hasSmpPhysicsBodies();
+    const bool softBodyActive = controls_.enabled && controls_.softBodyEnabled && hasSoftBodyBones();
+    const bool walkActive = controls_.enabled && controls_.posePreset == CharacterPosePreset::CatwalkWalk;
+    const bool idleMicroActive = controls_.enabled && controls_.idleMicroMotionEnabled &&
+        controls_.idleMicroMotionScale > 1e-4f &&
+        (controls_.posePreset == CharacterPosePreset::RelaxedStudio ||
+         controls_.posePreset == CharacterPosePreset::Runway);
+    const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive || smpActive || softBodyActive;
 
     // Compute exact deterministic pose hash so static captures skip redundant CLAS rebuilds
     struct PoseParamsKey {
@@ -2471,8 +2799,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t dqs;
         uint8_t breathing;
         uint8_t smpEnabled;
+        uint8_t softBodyEnabled;
+        uint8_t idleMicroEnabled;
         float procHeel;
         float breathPhase;
+        float timeKey;
     };
     const float breathPhase = controls_.breathingEnabled
         ? std::sin(2.0f * kPi * controls_.breathingRateHz * t) * controls_.breathingAmplitude
@@ -2485,15 +2816,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.useDualQuaternionSkinning ? 1 : 0),
         uint8_t(controls_.breathingEnabled ? 1 : 0),
         uint8_t(smpActive ? 1 : 0),
+        uint8_t(softBodyActive ? 1 : 0),
+        uint8_t(idleMicroActive ? 1 : 0),
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
+        (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
     };
     uint64_t sig = fnv1aHashBytes(&key, sizeof(key));
     if (!morphWeights_.empty()) {
         sig = fnv1aHashBytes(morphWeights_.data(), morphWeights_.size() * sizeof(float), sig);
     }
-    if (!smpActive && !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
-        if (controls_.fixedTimeSeconds < 0.0f && controls_.breathingEnabled) {
+    if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
+        !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
+        if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
         }
         return;
@@ -2506,6 +2841,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     if (!controls_.enabled) {
         lastProceduralLiftMeters_ = 0.0f;
         smpResetPending_ = true;
+        softBodyResetPending_ = true;
         for (size_t i = 0; i < n; ++i) {
             currentWorldMats_[i] = bones_[i].restWorld;
             currentSkinMats_[i] = float4x4::Identity();
@@ -2551,10 +2887,17 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     // ------------------------------------------------------------------------
     float3 comShift(0.0f, proceduralLift, 0.0f);
     float leftFootFwdOffset = 0.0f;
+    float rightFootFwdOffset = 0.0f;
+    float leftFootLiftOffset = 0.0f;
+    float rightFootLiftOffset = 0.0f;
     float leftFootLatOffset = 0.0f;
     float rightFootLatOffset = 0.0f;
     float leftFootYawDeg = 0.0f;
     float rightFootYawDeg = 0.0f;
+    float leftFootPitchDeg = 0.0f;
+    float rightFootPitchDeg = 0.0f;
+    float leftToePitchDeg = 0.0f;
+    float rightToePitchDeg = 0.0f;
 
     if (controls_.posePreset == CharacterPosePreset::RelaxedStudio) {
         // Gentle contrapposto weight onto right leg (-X), natural lowered arms, warm gaze
@@ -2648,6 +2991,148 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         for (int32_t fb : rightFingerBones_) {
             applyWorldDeltaRotation(localMats, fb, float3(0.0f, 0.0f, 1.0f),  8.5f * kDegToRad);
         }
+    } else if (controls_.posePreset == CharacterPosePreset::CatwalkWalk) {
+        // M2.4 Graceful slow catwalk walk-in-place cycle (double-support + swing arc + figure-8 hip sway)
+        const float cad = std::clamp(controls_.walkCadenceHz, 0.35f, 1.40f);
+        const float stride = std::clamp(controls_.walkStrideScale, 0.40f, 1.40f);
+        const float phi = 2.0f * kPi * cad * t;
+        const float sinPhi = std::sin(phi);
+        const float cosPhi = std::cos(phi);
+
+        struct FootGait { float fwdZ; float liftY; float pitchDeg; float toeDeg; };
+        auto evalFoot = [&](float phaseRad) -> FootGait {
+            float u = std::fmod(phaseRad / (2.0f * kPi), 1.0f);
+            if (u < 0.0f) { u += 1.0f; }
+            const float halfStride = 0.165f * stride;
+            constexpr float kStanceFrac = 0.55f;
+            FootGait fg{};
+            if (u < kStanceFrac) {
+                const float s = u / kStanceFrac; // 0 = heel-strike (+halfStride), 1 = toe-off (-halfStride)
+                fg.fwdZ = halfStride * (1.0f - 2.0f * s);
+                fg.liftY = 0.0f;
+                if (s < 0.18f) {
+                    const float a = 1.0f - s / 0.18f;
+                    fg.pitchDeg = -6.5f * a * stride; // Gentle heel-strike dorsiflexion
+                } else if (s > 0.72f) {
+                    const float a = (s - 0.72f) / 0.28f;
+                    fg.pitchDeg = 13.5f * a * a * stride; // Heel rises into push-off
+                    fg.toeDeg = -13.0f * a * a * stride;  // Forefoot stays planted
+                }
+            } else {
+                const float v = (u - kStanceFrac) / (1.0f - kStanceFrac); // 0..1 swing
+                fg.fwdZ = halfStride * (-std::cos(kPi * v));
+                fg.liftY = 0.070f * stride * std::pow(std::max(0.0f, std::sin(kPi * v)), 1.15f);
+                // Smooth trailing plantarflexion -> mid-swing level -> pre-strike dorsiflexion
+                fg.pitchDeg = std::lerp(11.0f, -6.5f, v) * stride;
+                fg.toeDeg = -5.0f * (1.0f - v) * stride;
+            }
+            return fg;
+        };
+
+        const FootGait rFoot = evalFoot(phi);
+        const FootGait lFoot = evalFoot(phi + kPi);
+        rightFootFwdOffset = rFoot.fwdZ;
+        rightFootLiftOffset = rFoot.liftY;
+        rightFootPitchDeg = rFoot.pitchDeg;
+        rightToePitchDeg = rFoot.toeDeg;
+        leftFootFwdOffset = lFoot.fwdZ;
+        leftFootLiftOffset = lFoot.liftY;
+        leftFootPitchDeg = lFoot.pitchDeg;
+        leftToePitchDeg = lFoot.toeDeg;
+
+        // Narrow catwalk foot track with clean inner-boot clearance (zero knee/boot clipping)
+        leftFootLatOffset = -0.068f;
+        rightFootLatOffset = +0.068f;
+        leftFootYawDeg = 5.0f;
+        rightFootYawDeg = -5.0f;
+
+        // COM double-frequency vertical bounce (peaks at mid-stance, dips at heel-strike) + lateral weight transfer
+        comShift.x = -0.028f * stride * sinPhi;
+        comShift.y += (-0.016f + 0.017f * (-std::cos(2.0f * phi))) * stride;
+        comShift.z = 0.008f;
+
+        // Pelvis catwalk figure-8 hip drop & twist (+Y yaw advances right hip when right foot leads)
+        const float pelvRoll = -4.6f * stride * sinPhi;
+        const float pelvYaw  =  6.5f * stride * cosPhi;
+        applyWorldDeltaRotation(localMats, bPelvis_, float3(0.0f, 0.0f, 1.0f), pelvRoll * kDegToRad);
+        applyWorldDeltaRotation(localMats, bPelvis_, float3(0.0f, 1.0f, 0.0f), pelvYaw  * kDegToRad);
+        applyWorldDeltaRotation(localMats, bPelvis_, float3(1.0f, 0.0f, 0.0f),  1.8f * kDegToRad);
+
+        // Counter-rotating S-curve spine stabilizes shoulders & gaze
+        applyWorldDeltaRotation(localMats, bSpine_,  float3(0.0f, 0.0f, 1.0f), -0.35f * pelvRoll * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine_,  float3(0.0f, 1.0f, 0.0f), -0.35f * pelvYaw  * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine1_, float3(0.0f, 0.0f, 1.0f), -0.38f * pelvRoll * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine1_, float3(0.0f, 1.0f, 0.0f), -0.45f * pelvYaw  * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine1_, float3(1.0f, 0.0f, 0.0f), -2.2f * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine2_, float3(0.0f, 0.0f, 1.0f), -0.22f * pelvRoll * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine2_, float3(0.0f, 1.0f, 0.0f), -0.45f * pelvYaw  * kDegToRad);
+
+        // Composed runway head poise with gentle forward gaze
+        applyWorldDeltaRotation(localMats, bNeck_, float3(0.0f, 1.0f, 0.0f), 0.20f * pelvYaw * kDegToRad);
+        applyWorldDeltaRotation(localMats, bHead_, float3(0.0f, 1.0f, 0.0f), (0.25f * pelvYaw + 2.0f * std::sin(0.5f * phi)) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bHead_, float3(1.0f, 0.0f, 0.0f), (1.2f + 0.8f * std::cos(2.0f * phi)) * kDegToRad);
+
+        // Relaxed lowered shoulders + clean sagittal counter-phase arm swing beside the hips
+        // (-X pitch swings arm forward +Z; slight outward elbow clearance avoids crossing torso)
+        applyWorldDeltaRotation(localMats, bLClav_, float3(0.0f, 0.0f, 1.0f), -2.5f * kDegToRad);
+        applyWorldDeltaRotation(localMats, bRClav_, float3(0.0f, 0.0f, 1.0f),  2.5f * kDegToRad);
+
+        const float lFwd = std::max(0.0f, cosPhi);
+        const float rFwd = std::max(0.0f, -cosPhi);
+        const float lArmSwingDeg = -10.5f * stride * cosPhi;
+        const float rArmSwingDeg =  10.5f * stride * cosPhi;
+        applyWorldDeltaRotation(localMats, bLUArm_, float3(0.0f, 0.0f, 1.0f), (-9.5f + 2.5f * lFwd) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bLUArm_, float3(1.0f, 0.0f, 0.0f), lArmSwingDeg * kDegToRad);
+        applyWorldDeltaRotation(localMats, bLFArm_, float3(1.0f, 0.0f, 0.0f), (-5.5f - 5.0f * lFwd) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bLFArm_, float3(0.0f, 0.0f, 1.0f), ( 2.5f + 3.5f * lFwd) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bLHand_, float3(0.0f, 0.0f, 1.0f), -3.5f * kDegToRad);
+
+        applyWorldDeltaRotation(localMats, bRUArm_, float3(0.0f, 0.0f, 1.0f), ( 9.5f - 2.5f * rFwd) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bRUArm_, float3(1.0f, 0.0f, 0.0f), rArmSwingDeg * kDegToRad);
+        applyWorldDeltaRotation(localMats, bRFArm_, float3(1.0f, 0.0f, 0.0f), (-5.5f - 5.0f * rFwd) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bRFArm_, float3(0.0f, 0.0f, 1.0f), (-2.5f - 3.5f * rFwd) * kDegToRad);
+        applyWorldDeltaRotation(localMats, bRHand_, float3(0.0f, 0.0f, 1.0f),  3.5f * kDegToRad);
+
+        for (int32_t fb : leftFingerBones_) {
+            applyWorldDeltaRotation(localMats, fb, float3(0.0f, 0.0f, 1.0f), -8.0f * kDegToRad);
+        }
+        for (int32_t fb : rightFingerBones_) {
+            applyWorldDeltaRotation(localMats, fb, float3(0.0f, 0.0f, 1.0f),  8.0f * kDegToRad);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 2.5: M2.4 Natural Idle Micro-Motions (Weight-Shift Sway & Gaze Drift)
+    // ------------------------------------------------------------------------
+    if (idleMicroActive) {
+        const float m = std::clamp(controls_.idleMicroMotionScale, 0.0f, 2.0f);
+        // Non-repeating organic multi-harmonic lateral weight transfer (feet remain pinned by Leg IK)
+        const float sway = (0.65f * std::sin(2.0f * kPi * 0.145f * t) +
+                            0.35f * std::sin(2.0f * kPi * 0.089f * t + 1.15f)) * m;
+        const float swayFwd = std::sin(2.0f * kPi * 0.112f * t + 0.6f) * m;
+        comShift.x += 0.015f * sway;
+        comShift.y += -0.0018f * sway * sway;
+        comShift.z += 0.0045f * swayFwd;
+
+        applyWorldDeltaRotation(localMats, bPelvis_, float3(0.0f, 0.0f, 1.0f),  1.65f * sway * kDegToRad);
+        applyWorldDeltaRotation(localMats, bPelvis_, float3(0.0f, 1.0f, 0.0f),  1.40f * sway * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine_,  float3(0.0f, 0.0f, 1.0f), -0.65f * sway * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine1_, float3(0.0f, 0.0f, 1.0f), -0.85f * sway * kDegToRad);
+        applyWorldDeltaRotation(localMats, bSpine2_, float3(0.0f, 1.0f, 0.0f), -1.10f * sway * kDegToRad);
+        applyWorldDeltaRotation(localMats, bLUArm_,  float3(0.0f, 0.0f, 1.0f),  1.15f * sway * kDegToRad);
+        applyWorldDeltaRotation(localMats, bRUArm_,  float3(0.0f, 0.0f, 1.0f),  1.15f * sway * kDegToRad);
+
+        // Lifelike head & gaze micro-motion with soft dwell plateaus (tanh-shaped slow glances)
+        const float gazeYawDeg = 5.4f * std::tanh(
+            1.55f * std::sin(2.0f * kPi * 0.108f * t + 0.35f) +
+            0.70f * std::sin(2.0f * kPi * 0.064f * t + 2.05f)) * m;
+        const float gazePitchDeg = 2.2f * std::sin(2.0f * kPi * 0.165f * t + 0.85f) * m;
+        const float gazeRollDeg = 2.0f * std::sin(2.0f * kPi * 0.128f * t + 1.85f) * m;
+        applyWorldDeltaRotation(localMats, bNeck_, float3(0.0f, 1.0f, 0.0f), 0.35f * gazeYawDeg   * kDegToRad);
+        applyWorldDeltaRotation(localMats, bNeck_, float3(1.0f, 0.0f, 0.0f), 0.35f * gazePitchDeg * kDegToRad);
+        applyWorldDeltaRotation(localMats, bHead_, float3(0.0f, 1.0f, 0.0f), 0.65f * gazeYawDeg   * kDegToRad);
+        applyWorldDeltaRotation(localMats, bHead_, float3(1.0f, 0.0f, 0.0f), 0.65f * gazePitchDeg * kDegToRad);
+        applyWorldDeltaRotation(localMats, bHead_, float3(0.0f, 0.0f, 1.0f),         gazeRollDeg  * kDegToRad);
     }
 
     // ------------------------------------------------------------------------
@@ -2704,33 +3189,34 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
         const float3 targetLFoot(
             restLFoot.x + leftFootLatOffset,
-            restLFoot.y + proceduralLift,
+            restLFoot.y + proceduralLift + leftFootLiftOffset,
             restLFoot.z + leftFootFwdOffset);
         const float3 targetRFoot(
             restRFoot.x + rightFootLatOffset,
-            restRFoot.y + proceduralLift,
-            restRFoot.z);
+            restRFoot.y + proceduralLift + rightFootLiftOffset,
+            restRFoot.z + rightFootFwdOffset);
 
         solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, targetLFoot, +0.10f);
         solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, targetRFoot, -0.10f);
 
-        // Keep both feet flat on floor (+ procedural plantarflexion + optional turnout yaw)
-        auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg) {
+        // Keep both feet flat on floor (+ procedural plantarflexion + walk heel/toe pitch + turnout yaw)
+        auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg) {
             if (footIdx < 0) { return; }
+            const float totalAnklePitch = anklePlantarRad + extraPitchDeg * kDegToRad;
             const float4x4 RdesiredFoot =
                 makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawDeg * kDegToRad) *
-                makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), anklePlantarRad) *
+                makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), totalAnklePitch) *
                 orthonormalize3x3(bones_[footIdx].restWorld);
             const float4x4 Rcur = orthonormalize3x3(currentWorldMats_[footIdx]);
             const float4x4 dLocal = transpose3x3(Rcur) * RdesiredFoot;
             localMats[footIdx] = localMats[footIdx] * dLocal;
-            if (toeIdx >= 0 && anklePlantarRad > 1e-5f) {
-                // Counter-dorsiflex toes so the forefoot stays flush on Y=0!
-                applyWorldDeltaRotation(localMats, toeIdx, float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            const float totalToeRad = -anklePlantarRad * 0.85f + extraToeDeg * kDegToRad;
+            if (toeIdx >= 0 && std::abs(totalToeRad) > 1e-5f) {
+                applyWorldDeltaRotation(localMats, toeIdx, float3(1.0f, 0.0f, 0.0f), totalToeRad);
             }
         };
-        levelFoot(bLFoot_, bLToe_, leftFootYawDeg);
-        levelFoot(bRFoot_, bRToe_, rightFootYawDeg);
+        levelFoot(bLFoot_, bLToe_, leftFootYawDeg, leftFootPitchDeg, leftToePitchDeg);
+        levelFoot(bRFoot_, bRToe_, rightFootYawDeg, rightFootPitchDeg, rightToePitchDeg);
 
         runFk();
     } else if (anklePlantarRad > 1e-5f) {
@@ -2740,6 +3226,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         applyWorldDeltaRotation(localMats, bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
         applyWorldDeltaRotation(localMats, bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
         runFk();
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 4.2: M2.4 CBBE 3BA Controlled Damped Soft-Body Inertial Springs
+    // ------------------------------------------------------------------------
+    if (softBodyActive) {
+        stepSoftBodyPhysics(dtSeconds, breathPhase);
+    } else if (hasSoftBodyBones()) {
+        softBodyResetPending_ = true;
     }
 
     // ------------------------------------------------------------------------
@@ -2760,7 +3255,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         cpuBoneSkinData_[i] = packBoneSkinData(currentSkinMats_[i]);
     }
 
-    if (controls_.fixedTimeSeconds < 0.0f && controls_.breathingEnabled) {
+    if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
         animTimeSeconds_ += dtSeconds;
     }
 }

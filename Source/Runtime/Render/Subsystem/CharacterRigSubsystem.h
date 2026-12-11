@@ -21,6 +21,7 @@ enum class CharacterPosePreset : uint8_t {
     BindAPose = 0,
     RelaxedStudio = 1,
     Runway = 2,
+    CatwalkWalk = 3,
 };
 
 enum class HighHeelPostureMode : uint8_t {
@@ -51,6 +52,9 @@ struct CharacterRigStatus {
     uint32_t smpLeafBoneCount = 0;
     uint32_t smpLateralLinkCount = 0;
     uint32_t smpBodyColliderCount = 0;
+    uint32_t softBodyBreastBoneCount = 0;
+    uint32_t softBodyGluteBoneCount = 0;
+    uint32_t softBodyBellyBoneCount = 0;
     HighHeelPostureMode manifestHighHeelMode = HighHeelPostureMode::Flat;
     float manifestHighHeelLiftMeters = 0.0f;
     float effectiveProceduralLiftMeters = 0.0f;
@@ -64,6 +68,16 @@ struct CharacterRigRuntimeControls {
     bool breathingEnabled = true;
     float breathingRateHz = 0.25f;
     float breathingAmplitude = 1.0f;
+    // M2.4 Natural Idle Micro-Motion & Optional Slow Catwalk Walk Cycle
+    bool idleMicroMotionEnabled = true;
+    float idleMicroMotionScale = 1.0f;   // Weight-shift sway & subtle head/gaze drift [0..2.0]
+    float walkCadenceHz = 0.78f;         // Full stride cycle frequency for CatwalkWalk [0.35..1.40]
+    float walkStrideScale = 1.0f;        // Stride length & arm swing scale [0.4..1.4]
+    // M2.4 CBBE 3BA Controlled Damped Inertial Soft-Body Springs (Breasts / Glutes / Belly)
+    bool softBodyEnabled = true;
+    float softBodyAmplitude = 1.0f;      // Overall inertial response scale [0..2.0]
+    float softBodyStiffness = 1.0f;      // Restoring stiffness multiplier [0.35..2.5]
+    float softBodyDamping = 1.0f;        // Damping ratio multiplier [0.35..2.0]
     bool useDualQuaternionSkinning = true;
     bool legIkEnabled = true;
     // M2.3 Custom Outfit SMP Secondary Dynamics & Anatomical Body Collision
@@ -109,6 +123,7 @@ public:
     bool hasActiveRig() const { return rigLoaded_ && controls_.enabled; }
     bool hasActiveRigForScene(const scene::Scene* scene) const;
     bool hasSmpPhysicsBodies() const { return !smpChains_.empty() || !smpLeaves_.empty(); }
+    bool hasSoftBodyBones() const { return !softBodyNodes_.empty(); }
     bool wantsContinuousAnimation(const scene::Scene* scene) const;
     void resetSmpSimulation();
     float3 effectiveWindVector() const;
@@ -244,12 +259,51 @@ private:
         float3 avgDelta = float3(0.0f);
     };
 
+    enum class SoftBodyRegion : uint8_t {
+        LeftBreast = 0,
+        RightBreast = 1,
+        LeftGlute = 2,
+        RightGlute = 3,
+        Belly = 4,
+    };
+
+    struct SoftBodyBoneTarget {
+        int32_t boneIdx = -1;
+        float dispWeight = 1.0f;      // Progressive amplitude along 3BA chain (0.28 / 0.68 / 1.00)
+        float lagWeight = 0.0f;       // Subtle secondary tip follow-through weight
+        float pitchScaleRadPerM = 0.0f;
+        float yawScaleRadPerM = 0.0f;
+    };
+
+    struct SoftBodyNode {
+        SoftBodyRegion region = SoftBodyRegion::LeftBreast;
+        int32_t anchorBoneIdx = -1;   // Parent rigid anchor (Spine2 / Pelvis / Spine1)
+        float3 anchorLocalRef = float3(0.0f); // Sample point in anchor local space
+        float3 baseFreqRad = float3(18.0f, 15.0f, 21.0f); // Anisotropic natural frequencies (X, Y, Z)
+        float baseDampingRatio = 0.44f;
+        float3 maxNegMeters = float3(-0.007f, -0.012f, -0.005f);
+        float3 maxPosMeters = float3(+0.007f, +0.009f, +0.006f);
+        float gravitySensitivity = 0.35f;
+        float inertialGain = 1.0f;
+        std::vector<SoftBodyBoneTarget> targets;
+        // Live simulation state
+        float3 prevAnchorWorldPos = float3(0.0f);
+        float3 prevAnchorWorldVel = float3(0.0f);
+        float3 dispLocal = float3(0.0f);
+        float3 velLocal = float3(0.0f);
+        float3 tipDispLocal = float3(0.0f);
+        float3 tipVelLocal = float3(0.0f);
+        bool stateValid = false;
+    };
+
     static std::filesystem::path locateRigManifest(const scene::Scene& scene);
     bool loadRigManifest(const scene::Scene& scene, const std::filesystem::path& rigPath, std::string& error);
     void clearRigData();
     void buildSmpPhysicsSystem(const scene::Scene& scene);
+    void buildSoftBodyPhysicsSystem();
     void updateBodyColliderRadiiFromMorphs();
     void updateSmpBodyCollidersWorld();
+    void stepSoftBodyPhysics(float dtSeconds, float breathPhase);
     void stepSmpPhysics(float dtSeconds, float simTimeSeconds);
     void resetSmpStatesToCurrentPose();
     Result<> ensureKernelsCompiled(std::string& log);
@@ -307,9 +361,16 @@ private:
     int32_t bRClav_ = -1, bRUArm_ = -1, bRFArm_ = -1, bRHand_ = -1;
     int32_t bLThigh_ = -1, bLCalf_ = -1, bLFoot_ = -1, bLToe_ = -1;
     int32_t bRThigh_ = -1, bRCalf_ = -1, bRFoot_ = -1, bRToe_ = -1;
-    int32_t bLButt_ = -1, bRButt_ = -1;
+    int32_t bLButt_ = -1, bRButt_ = -1, bBelly_ = -1;
     std::vector<int32_t> leftFingerBones_;
     std::vector<int32_t> rightFingerBones_;
+
+    // M2.4 CBBE 3BA Controlled Damped Soft-Body Nodes (Breasts / Glutes / Belly)
+    std::vector<SoftBodyNode> softBodyNodes_;
+    uint32_t softBodyBreastBoneCount_ = 0u;
+    uint32_t softBodyGluteBoneCount_ = 0u;
+    uint32_t softBodyBellyBoneCount_ = 0u;
+    bool softBodyResetPending_ = true;
 
     // M2.3 Custom Outfit SMP Secondary Dynamics & Morph-Coupled Body Colliders
     std::vector<SmpBodyCollider> smpBodyColliders_;

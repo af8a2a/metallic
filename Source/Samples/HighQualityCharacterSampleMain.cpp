@@ -85,9 +85,13 @@ void printUsage()
         "  --pathtracing-rr             Use hardware LSS Path Tracing + DLSS-RR pipeline\n"
         "  --sample <id>                Override pipeline with any built-in sample ID\n"
         "  --hdri <path>                Override environment HDRI (.exr or .hdr)\n"
-        "  --pose <bind|relaxed|runway> Select M2 runtime character pose preset (default: relaxed)\n"
+        "  --pose <bind|relaxed|runway|walk> Select M2 runtime pose preset (default: relaxed)\n"
         "  --procedural-heel <cm>       Enable procedural ankle plantarflexion high-heel lift in cm (e.g. 8.5)\n"
-        "  --breathing / --no-breathing Toggle live thoracic breathing animation\n"
+        "  --breathing / --no-breathing Toggle live thoracic & belly breathing animation\n"
+        "  --idle-motion / --no-idle-motion Toggle M2.4 natural idle weight-shift sway & gaze drift\n"
+        "  --softbody / --no-softbody   Toggle M2.4 CBBE 3BA damped inertial breast/glute/belly springs\n"
+        "  --softbody-amp <val>         Set M2.4 soft-body inertial amplitude scale [0..2.0]\n"
+        "  --walk-speed <hz>            Set M2.4 CatwalkWalk stride cadence in Hz (default: 0.78)\n"
         "  --no-leg-ik                  Disable analytical 2-bone leg IK ground pinning\n"
         "  --morph <Name=Value>         Apply GPU lock-step body/outfit morph delta (repeatable, e.g. Breasts=0.8)\n"
         "  --morph-preset <name>        Apply curated morph preset (curvier|voluptuous|athletic)\n"
@@ -100,6 +104,8 @@ void printUsage()
         "  --smp-prewarm <frames>       Pre-settle SMP physics by N 60Hz steps on frame 0 (for captures)\n"
         "  --capture-fullbody <dir>     Capture 1080p full-body & neck/wrist/ankle seam views to <dir>\n"
         "  --capture-smp-motion <dir>   Capture 4-step dynamic SMP wind/sway motion timeline to <dir>\n"
+        "  --capture-walk-cycle <dir>   Capture 6-phase M2.4 catwalk stride + 3BA soft-body & SMP motion to <dir>\n"
+        "  --capture-idle-motion <dir>  Capture 4-step M2.4 idle weight-shift sway & head/gaze sequence to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -482,6 +488,167 @@ int runSmpMotionCapture(
     return 0;
 }
 
+int runTimelineCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& rigControls,
+    const std::filesystem::path& outDir,
+    bool walkCycleMode)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[TimelineCapture] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[TimelineCapture] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[TimelineCapture] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls simCtrl = rigControls;
+    simCtrl.smpPrewarmFrames = 1u; // Deterministic 60Hz stepping
+    if (walkCycleMode) {
+        simCtrl.posePreset = CharacterPosePreset::CatwalkWalk;
+    }
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = simCtrl}, log)) {
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[TimelineCapture] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    double liftY = 0.0;
+    if (!document.sources().empty()) {
+        const double ty = static_cast<double>(document.sources().front().mountMatrix.a13);
+        if (std::isfinite(ty) && ty > 0.0 && ty <= 0.35) { liftY = ty; }
+    }
+
+    // 3/4 full-body view for walk stride + skirt + soft-body; portrait-to-hip view for idle micro-motion
+    nlohmann::json cam = walkCycleMode
+        ? nlohmann::json{
+            {"eye", {1.55, 0.96 + liftY * 0.55, 2.25}},
+            {"center", {0.00, 0.88 + liftY * 0.50, 0.00}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 38.0},
+            {"projection", "perspective"},
+            {"znear", 0.03},
+            {"zfar", 100.0},
+          }
+        : nlohmann::json{
+            {"eye", {0.22, 1.32 + liftY * 0.85, 1.35}},
+            {"center", {0.00, 1.24 + liftY * 0.85, 0.00}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 36.0},
+            {"projection", "perspective"},
+            {"znear", 0.03},
+            {"zfar", 100.0},
+          };
+
+    RenderView view;
+    if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+        return 1;
+    }
+    view.setAdaptiveResolution(false);
+    preview.bindRenderView(&view);
+
+    RenderGraph g = sample.graph;
+    if (auto* vb = g.findNode("VBuffer")) {
+        vb->properties["camera"] = cam;
+        vb->properties["temporalJitter"] = true;
+    }
+    if (auto* st = g.findNode("Strands")) {
+        st->properties["camera"] = cam;
+        st->properties["rasterMode"] = "meshShader";
+        st->properties["temporalJitter"] = true;
+    }
+    if (auto* sim = g.findNode("SimGuides")) {
+        const float azRad = simCtrl.smpWindAzimuthDeg * (3.14159265f / 180.0f);
+        const float gWind = std::clamp(simCtrl.smpWindStrength * 0.35f, 0.0f, 3.5f);
+        sim->properties["wind"] = nlohmann::json::array({std::cos(azRad) * gWind, 0.0, std::sin(azRad) * gWind});
+        sim->properties["windTurbulence"] = std::clamp(simCtrl.smpWindTurbulence * 0.45f, 0.05f, 1.2f);
+        sim->properties["resetSerial"] = 1;
+    }
+    g.markDirty();
+
+    std::filesystem::create_directories(outDir);
+    struct Snap { uint32_t frame; std::string name; };
+    std::vector<Snap> snaps;
+    if (walkCycleMode) {
+        // Warm up 24 frames (0.40s) so soft-body & SMP are in steady gait oscillation,
+        // then capture 6 evenly-spaced phases across 1 full stride cycle (60Hz / walkCadenceHz)
+        const float cycleFrames = 60.0f / std::clamp(simCtrl.walkCadenceHz, 0.35f, 1.40f);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            const uint32_t fr = 24u + static_cast<uint32_t>(std::lround(cycleFrames * (static_cast<float>(i) / 6.0f)));
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "Walk_P%02u", i * 17u);
+            snaps.push_back({fr, buf});
+        }
+    } else {
+        // Idle micro-motion spans ~5.5s across sway + gaze plateau shifts (sampled at 0.5s, 2.0s, 3.5s, 5.0s)
+        snaps = {
+            {30u,  "Idle_T0_5s"},
+            {120u, "Idle_T2_0s"},
+            {210u, "Idle_T3_5s"},
+            {300u, "Idle_T5_0s"},
+        };
+    }
+
+    uint32_t snapIdx = 0u;
+    for (uint32_t f = 1u; f <= snaps.back().frame; ++f) {
+        const bool readback = (snapIdx < snaps.size() && f == snaps[snapIdx].frame);
+        if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+            spdlog::error("[TimelineCapture] frame {} failed: {}", f, preview.lastLog());
+            return 1;
+        }
+        if (readback) {
+            const auto ppmPath = outDir / (snaps[snapIdx].name + ".ppm");
+            writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+            spdlog::info("[TimelineCapture] Saved {} (frame {})", ppmPath.filename().string(), f);
+            ++snapIdx;
+        }
+    }
+    preview.bindRenderView(nullptr);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -501,8 +668,11 @@ int main(int argc, char** argv)
     std::string hdriOverride;
     std::string captureFullBodyOutDir;
     std::string captureSmpMotionOutDir;
+    std::string captureWalkCycleOutDir;
+    std::string captureIdleMotionOutDir;
     metallic::render::CharacterRigRuntimeControls rigControls{};
     bool explicitBreathingFlag = false;
+    bool explicitIdleFlag = false;
     bool explicitSmpPrewarmFlag = false;
 
     for (int index = 1; index < argc; ++index) {
@@ -577,6 +747,24 @@ int main(int argc, char** argv)
             explicitBreathingFlag = true;
             continue;
         }
+        if (argument == "--idle-motion") {
+            rigControls.idleMicroMotionEnabled = true;
+            explicitIdleFlag = true;
+            continue;
+        }
+        if (argument == "--no-idle-motion") {
+            rigControls.idleMicroMotionEnabled = false;
+            explicitIdleFlag = true;
+            continue;
+        }
+        if (argument == "--softbody") {
+            rigControls.softBodyEnabled = true;
+            continue;
+        }
+        if (argument == "--no-softbody") {
+            rigControls.softBodyEnabled = false;
+            continue;
+        }
         if (argument == "--no-leg-ik") {
             rigControls.legIkEnabled = false;
             continue;
@@ -591,11 +779,13 @@ int main(int argc, char** argv)
         }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-smp-motion" ||
+            argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
             argument == "--pose" || argument == "--procedural-heel" ||
             argument == "--morph" || argument == "--morph-preset" ||
             argument == "--smp-wind" || argument == "--smp-wind-azimuth" ||
             argument == "--smp-turbulence" || argument == "--smp-stiffness" ||
-            argument == "--smp-prewarm") {
+            argument == "--smp-prewarm" || argument == "--softbody-amp" ||
+            argument == "--walk-speed") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
@@ -620,8 +810,10 @@ int main(int argc, char** argv)
                     rigControls.posePreset = metallic::render::CharacterPosePreset::RelaxedStudio;
                 } else if (pLow == "runway") {
                     rigControls.posePreset = metallic::render::CharacterPosePreset::Runway;
+                } else if (pLow == "walk" || pLow == "catwalk" || pLow == "catwalkwalk") {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::CatwalkWalk;
                 } else {
-                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway", value);
+                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway|walk", value);
                     return 1;
                 }
             } else if (argument == "--procedural-heel") {
@@ -704,6 +896,24 @@ int main(int argc, char** argv)
                     spdlog::error("Invalid --smp-prewarm value '{}'", value);
                     return 1;
                 }
+            } else if (argument == "--softbody-amp") {
+                try {
+                    rigControls.softBodyAmplitude = std::clamp(std::stof(value), 0.0f, 2.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --softbody-amp value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--walk-speed") {
+                try {
+                    rigControls.walkCadenceHz = std::clamp(std::stof(value), 0.35f, 1.40f);
+                } catch (...) {
+                    spdlog::error("Invalid --walk-speed value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--capture-walk-cycle") {
+                captureWalkCycleOutDir = value;
+            } else if (argument == "--capture-idle-motion") {
+                captureIdleMotionOutDir = value;
             } else if (argument == "--capture-smp-motion") {
                 captureSmpMotionOutDir = value;
             } else {
@@ -766,9 +976,37 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureWalkCycleOutDir.empty()) {
+        if (!explicitBreathingFlag) { rigControls.breathingEnabled = true; }
+        spdlog::info("[HighQualityCharacter] Capturing M2.4 walk cycle: sample='{}' cadence={:.2f}Hz softBody={} out='{}'",
+            selectedSampleId, rigControls.walkCadenceHz, rigControls.softBodyEnabled, captureWalkCycleOutDir);
+        return runTimelineCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            captureWalkCycleOutDir,
+            /*walkCycleMode=*/true);
+    }
+    if (!captureIdleMotionOutDir.empty()) {
+        if (!explicitBreathingFlag) { rigControls.breathingEnabled = true; }
+        if (!explicitIdleFlag) { rigControls.idleMicroMotionEnabled = true; }
+        spdlog::info("[HighQualityCharacter] Capturing M2.4 idle micro-motion: sample='{}' out='{}'",
+            selectedSampleId, captureIdleMotionOutDir);
+        return runTimelineCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            captureIdleMotionOutDir,
+            /*walkCycleMode=*/false);
+    }
     if (!captureSmpMotionOutDir.empty()) {
         if (!explicitBreathingFlag) {
             rigControls.breathingEnabled = true;
+        }
+        if (!explicitIdleFlag) {
+            rigControls.idleMicroMotionEnabled = false;
         }
         spdlog::info("[HighQualityCharacter] Capturing SMP motion sequence: sample='{}' scene='{}' wind={:.2f}m/s@{:.0f}deg out='{}'",
             selectedSampleId, selectedScenePath, rigControls.smpWindStrength, rigControls.smpWindAzimuthDeg, captureSmpMotionOutDir);
@@ -782,6 +1020,9 @@ int main(int argc, char** argv)
     if (!captureFullBodyOutDir.empty()) {
         if (!explicitBreathingFlag) {
             rigControls.breathingEnabled = false;
+        }
+        if (!explicitIdleFlag) {
+            rigControls.idleMicroMotionEnabled = false;
         }
         if (!explicitSmpPrewarmFlag && rigControls.smpPhysicsEnabled && rigControls.smpWindStrength > 0.05f) {
             rigControls.smpPrewarmFrames = 36u; // Settle 0.6s wind wave deterministically for static full-body captures

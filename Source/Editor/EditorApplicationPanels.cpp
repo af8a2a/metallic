@@ -616,13 +616,18 @@ void EditorApplication::drawCharacterRigPanel()
         st.matchedMeshCount,
         st.skinnedVertexCount,
         st.morphEntryCount);
-    if (st.smpChainCount > 0u || st.smpLeafBoneCount > 0u) {
+    if (st.smpChainCount > 0u || st.smpLeafBoneCount > 0u ||
+        st.softBodyBreastBoneCount > 0u || st.softBodyGluteBoneCount > 0u) {
         ImGui::TextDisabled("SMP: %u chains (%u bones, %u links) | %u leaves | %u colliders",
             st.smpChainCount,
             st.smpChainBoneCount,
             st.smpLateralLinkCount,
             st.smpLeafBoneCount,
             st.smpBodyColliderCount);
+        ImGui::TextDisabled("3BA SoftBody: %u breast | %u glute | %u belly bones",
+            st.softBodyBreastBoneCount,
+            st.softBodyGluteBoneCount,
+            st.softBodyBellyBoneCount);
     }
 
     render::CharacterRigRuntimeControls ctrl = rig->controls();
@@ -636,12 +641,17 @@ void EditorApplication::drawCharacterRigPanel()
             "Bind A-Pose",
             "Relaxed Studio",
             "Runway",
+            "Catwalk Walk (Loop)",
         };
         int poseIdx = static_cast<int>(ctrl.posePreset);
         ImGui::BeginDisabled(!ctrl.enabled);
         if (ImGui::Combo("Pose Preset", &poseIdx, kPoseLabels, static_cast<int>(std::size(kPoseLabels)))) {
             ctrl.posePreset = static_cast<render::CharacterPosePreset>(poseIdx);
             ctrlChanged = true;
+        }
+        if (ctrl.posePreset == render::CharacterPosePreset::CatwalkWalk) {
+            ctrlChanged |= ImGui::SliderFloat("Walk Cadence", &ctrl.walkCadenceHz, 0.35f, 1.40f, "%.2f Hz");
+            ctrlChanged |= ImGui::SliderFloat("Stride Length", &ctrl.walkStrideScale, 0.40f, 1.40f, "%.2fx");
         }
         ctrlChanged |= ImGui::Checkbox("Dual-Quaternion Skinning (DQS)", &ctrl.useDualQuaternionSkinning);
         if (ImGui::IsItemHovered()) {
@@ -682,12 +692,58 @@ void EditorApplication::drawCharacterRigPanel()
             st.effectiveProceduralLiftMeters * 100.0f);
     }
 
-    if (ImGui::CollapsingHeader("Live Breathing", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ctrlChanged |= ImGui::Checkbox("Thoracic Breathing", &ctrl.breathingEnabled);
+    if (ImGui::CollapsingHeader("Live Idle & Breathing", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ctrlChanged |= ImGui::Checkbox("Thoracic & Belly Breathing", &ctrl.breathingEnabled);
         ImGui::BeginDisabled(!ctrl.breathingEnabled);
-        ctrlChanged |= ImGui::SliderFloat("Rate (Hz)", &ctrl.breathingRateHz, 0.05f, 1.0f, "%.2f Hz");
-        ctrlChanged |= ImGui::SliderFloat("Amplitude", &ctrl.breathingAmplitude, 0.0f, 2.0f, "%.2fx");
+        ctrlChanged |= ImGui::SliderFloat("Breath Rate", &ctrl.breathingRateHz, 0.05f, 1.0f, "%.2f Hz");
+        ctrlChanged |= ImGui::SliderFloat("Breath Amplitude", &ctrl.breathingAmplitude, 0.0f, 2.0f, "%.2fx");
         ImGui::EndDisabled();
+
+        const bool idleSupported = (ctrl.posePreset == render::CharacterPosePreset::RelaxedStudio ||
+                                    ctrl.posePreset == render::CharacterPosePreset::Runway);
+        ImGui::BeginDisabled(!idleSupported);
+        ctrlChanged |= ImGui::Checkbox("Idle Micro-Motion (Sway & Gaze)", &ctrl.idleMicroMotionEnabled);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Gentle contrapposto weight-shift sway (with IK floor-pinned feet) and natural head/gaze drift.");
+        }
+        ImGui::BeginDisabled(!ctrl.idleMicroMotionEnabled);
+        ctrlChanged |= ImGui::SliderFloat("Micro-Motion Scale", &ctrl.idleMicroMotionScale, 0.0f, 2.0f, "%.2fx");
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+    }
+
+    // M2.4 CBBE 3BA Controlled Damped Soft-Body Physics (Breasts / Glutes / Belly)
+    if (ImGui::CollapsingHeader("3BA Soft-Body Physics", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!rig->hasSoftBodyBones()) {
+            ImGui::TextDisabled("No active 3BA breast/glute/belly bones in this rig.");
+        } else {
+            ctrlChanged |= ImGui::Checkbox("Enable 3BA Soft-Body", &ctrl.softBodyEnabled);
+            ImGui::BeginDisabled(!ctrl.softBodyEnabled);
+            if (ImGui::Button("Subtle")) {
+                ctrl.softBodyAmplitude = 0.55f;
+                ctrl.softBodyStiffness = 1.35f;
+                ctrl.softBodyDamping = 1.25f;
+                ctrlChanged = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Natural")) {
+                ctrl.softBodyAmplitude = 1.00f;
+                ctrl.softBodyStiffness = 1.00f;
+                ctrl.softBodyDamping = 1.00f;
+                ctrlChanged = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Dynamic")) {
+                ctrl.softBodyAmplitude = 1.45f;
+                ctrl.softBodyStiffness = 0.78f;
+                ctrl.softBodyDamping = 0.75f;
+                ctrlChanged = true;
+            }
+            ctrlChanged |= ImGui::SliderFloat("Soft-Body Amplitude", &ctrl.softBodyAmplitude, 0.0f, 2.0f, "%.2fx");
+            ctrlChanged |= ImGui::SliderFloat("Soft-Body Stiffness", &ctrl.softBodyStiffness, 0.35f, 2.50f, "%.2fx");
+            ctrlChanged |= ImGui::SliderFloat("Soft-Body Damping", &ctrl.softBodyDamping, 0.35f, 2.00f, "%.2fx");
+            ImGui::EndDisabled();
+        }
     }
 
     // M2.3 Custom Outfit SMP Secondary Dynamics, Body Collision & Wind Controls
@@ -768,7 +824,7 @@ void EditorApplication::drawCharacterRigPanel()
         }
     }
 
-    if (ctrlChanged || (ctrl.enabled && (ctrl.breathingEnabled || (ctrl.smpPhysicsEnabled && rig->hasSmpPhysicsBodies())))) {
+    if (ctrlChanged || (ctrl.enabled && rig->wantsContinuousAnimation(&scene_))) {
         if (ctrlChanged) {
             rig->setControls(ctrl);
         }
