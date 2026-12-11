@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
@@ -24,7 +25,7 @@ public:
     {
         // Match the editor: switch graphs while retaining one Vulkan device.
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation, true);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (!result) {
             return RHITestResult::skip("Ray-query preview is unavailable");
         }

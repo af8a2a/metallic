@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -286,7 +287,7 @@ public:
         scene::SceneDocument document;
         if (!document.load(path)) { return RHITestResult::fail(document.lastLoadResult().error); }
         render::RenderGraphPreviewRenderer preview;
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) {
             return RHITestResult::skip("Scene candidate test requires preview mesh/ray capabilities");
         }
@@ -517,7 +518,7 @@ public:
             return RHITestResult::fail(scene.lastLoadResult().error);
         }
         render::RenderGraphPreviewRenderer preview;
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
         preview.bindRuntimeScene(&scene);
@@ -607,7 +608,7 @@ public:
         view.setTemporalJitter(true);
         render::RenderGraphPreviewRenderer reference, culled;
         for (auto* preview : {&reference, &culled}) {
-            const auto initialized = preview->initialize(context.enableValidation, true);
+            const auto initialized = metallic::tests::initializeSharedPreview(*preview, context.enableValidation, true);
             if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
             if (!initialized) { return RHITestResult::fail("Temporal preview initialization failed"); }
             preview->bindRuntimeScene(&scene);
@@ -666,7 +667,7 @@ public:
         render::RenderView view;
         view.setTemporalJitter(false);
         render::RenderGraphPreviewRenderer preview;
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!initialized) { return RHITestResult::fail("Sponza VSM preview initialization failed"); }
         preview.bindRuntimeScene(&scene);

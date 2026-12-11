@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Material/MaterialExecutable.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
@@ -656,7 +657,7 @@ public:
         graph.addNode("MaterialErrorProbe", "Error"); graph.markOutput("Error.color");
         RenderGraphPreviewRenderer preview;
         preview.setRawReadbackEnabled(true);
-        if (!preview.initialize(context.enableValidation) || !preview.render(graph, 17, 9, "Error.color")) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation) || !preview.render(graph, 17, 9, "Error.color")) {
             return RHITestResult::fail(preview.lastLog());
         }
         if (preview.readbackFormat() != Format::RGBA32Sfloat || preview.readbackBytes().size() != 17 * 9 * 16) {
@@ -707,7 +708,7 @@ public:
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment()); preview.setLighting(document.lighting());
             preview.setRawReadbackEnabled(true);
-            if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Feature device failed"); }
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Feature device failed"); }
             uint64_t builds = 0;
             for (uint32_t frame = 0; frame < 8; ++frame) {
                 if (!preview.render(sample.graph, 256, 256, "Deferred.color")) { return RHITestResult::fail(preview.lastLog()); }
@@ -773,7 +774,7 @@ public:
                     .intensity = environment.intensity, .rotationDegrees = environment.rotationDegrees,
                     .visible = environment.visible});
             }
-            if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("HDR device failed"); }
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("HDR device failed"); }
             for (uint32_t frame = 0; frame < 256; ++frame) {
                 preview.setRawReadbackEnabled(frame == 255);
                 if (!preview.render(sample.graph, 768, fiber ? 432 : 768, outputName)) { return RHITestResult::fail(preview.lastLog()); }

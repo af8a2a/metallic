@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
@@ -65,7 +66,7 @@ public:
                 celestial.moon = celestial.sun;
                 celestial.moon.enabled = (mode & 2u) != 0;
                 preview.setWorldEnvironment(celestial);
-                if (!preview.initialize(context.enableValidation, true, false)) {
+                if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) {
                     return RHITestResult::fail("Celestial preview setup failed");
                 }
                 for (uint32_t frame = 0; frame < 32; ++frame) {

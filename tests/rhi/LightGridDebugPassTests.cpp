@@ -1,5 +1,6 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
@@ -72,7 +73,7 @@ render::RenderGraphProperties debugProperties()
 
 RHITestResult initializePreview(render::RenderGraphPreviewRenderer& preview, RHITestContext& context)
 {
-    const auto result = preview.initialize(context.enableValidation);
+    const auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation);
     if (render::hasError(result, render::Error::Unsupported)) {
         return RHITestResult::skip("LightGrid debug requires bindless compute support");
     }

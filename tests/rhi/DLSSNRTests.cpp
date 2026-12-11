@@ -1,5 +1,6 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDLSSNR.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
@@ -163,7 +164,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation);
         if (!result) { return RHITestResult::skip("Preview device unavailable"); }
         auto graph = fixtureGraph(false, false);
         graph.setNodeRuntimeProperty(graph.findNode("Nr")->id, "sliderDebug", true);

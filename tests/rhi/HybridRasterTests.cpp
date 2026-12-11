@@ -1,5 +1,6 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Task/TaskSystem.h"
 #include "Runtime/Render/VisibilityHybridRasterizer.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
@@ -500,7 +501,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation, false);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!result) { return RHITestResult::fail(preview.lastLog()); }
         render::RenderGraph graph;
@@ -578,7 +579,7 @@ public:
         auto* tasks = task::tryGetTaskSystem();
         if (!tasks || tasks->workerCount() < 2) { return RHITestResult::skip("two preparation workers required"); }
         render::RenderGraphPreviewRenderer preview;
-        auto initialized = preview.initialize(context.enableValidation, false, false);
+        auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("mesh shaders required"); }
         if (!initialized) { return RHITestResult::fail(preview.lastLog()); }
         render::RenderGraph graph;

@@ -1,6 +1,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -128,7 +129,7 @@ public:
                     observer.copies.clear();
                 }
             } readbackLifetime{preview, observer};
-            const Result<> initialized = preview.initialize(context.enableValidation, false, false);
+            const Result<> initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
             if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and bindless heap"); }
             checkDebug(bool(initialized), preview.lastLog());
             preview.bindRenderView(&view); preview.setDebugObserver(&observer);

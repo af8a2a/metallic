@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
@@ -104,7 +105,7 @@ public:
             // Each preset owns its camera; a persistent preview's live view overrides graph defaults.
             RenderGraphPreviewRenderer preview;
             if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 10000}, log) ||
-                !preview.initialize(context.enableValidation, true, false)) {
+                !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) {
                 return RHITestResult::fail("Preview initialization failed: " + log);
             }
             preview.setRawReadbackEnabled(true);

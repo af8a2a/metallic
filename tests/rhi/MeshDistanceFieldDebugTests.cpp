@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "MeshDistanceFieldFixture.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -93,7 +94,7 @@ public:
         RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        const auto setup = preview.initialize(context.enableValidation, false, false);
+        const auto setup = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
         if (!setup) {
             return RHITestResult::fail("Mesh distance field preview setup: " + preview.lastLog());
         }

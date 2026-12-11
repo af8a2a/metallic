@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "ImGuiTestSnapshot.h"
 #include "Editor/EditorProfiler.h"
 #include "Runtime/Render/GAPI/RHIEvents.h"
@@ -1469,7 +1470,7 @@ public:
             const Json original = graph.viewProperties().at("camera");
             checkProfile(view.setCameraProperties(original), "invalid camera");
             RenderGraphPreviewRenderer preview;
-            checkProfile(bool(preview.initialize(context.enableValidation, true, false)), "preview initialization failed");
+            checkProfile(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)), "preview initialization failed");
             preview.bindRenderView(&view);
             EditorProfiler profiler;
             bool sawCompute = false, sawResident = false; uint64_t bytes = 0; uint32_t peakRequests = 0;

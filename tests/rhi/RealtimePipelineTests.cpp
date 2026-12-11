@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "RenderGraphViewerTestUI.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanStreamline.h"
@@ -1075,7 +1076,7 @@ public:
         }
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&scene);
-        auto result = preview.initialize(context.enableValidation, true);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!result) { return realtimeFailure("Initialize realtime shadow preview"); }
         preview.setEnvironment({.enabled = false});

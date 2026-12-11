@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Material/MaterialGraph.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "Runtime/Render/RenderSample.h"
@@ -68,7 +69,7 @@ public:
                 // Restart replays frame zero, including camera/path sample seeds.
                 RenderGraphPreviewRenderer preview;
                 preview.bindRuntimeScene(&document); preview.setWorldEnvironment(celestial); preview.setEnvironment(environment); preview.setLighting(lighting); preview.setRawReadbackEnabled(true);
-                check(preview.initialize(context.enableValidation,true,false),"Initialize preview");
+                check(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false),"Initialize preview");
                 check(preview.render(sample.graph,128,128,output),label+": "+preview.lastLog());
                 check(preview.readbackFormat()==Format::RGBA32Sfloat && preview.readbackBytes().size()==128*128*16,"HDR readback format");
                 const auto& bytes=preview.readbackBytes(); std::vector<float> pixels(bytes.size()/4);

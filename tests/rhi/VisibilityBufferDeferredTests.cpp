@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Scene/SceneDocument.h"
 
@@ -36,7 +37,7 @@ public:
         // Keep normal regression runs uninstrumented; opt in only when collecting a crash dump.
         const char* aftermath = std::getenv("METALLIC_TEST_AFTERMATH");
         const bool enableAftermath = aftermath != nullptr && aftermath[0] == '1' && aftermath[1] == '\0';
-        const auto initialized = preview.initialize(context.enableValidation, true, enableAftermath);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, enableAftermath);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and ray queries"); }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
         preview.setEnvironment({.enabled = false});
@@ -252,7 +253,7 @@ public:
 
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&scene);
-        auto initialized = preview.initialize(context.enableValidation, true, false);
+        auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
         auto lighting = scene.lighting();
@@ -367,7 +368,7 @@ public:
         }
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&scene);
-        const auto initialized = preview.initialize(context.enableValidation, true, false);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and ray queries"); }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
         preview.setEnvironment(scene.environment());
@@ -468,7 +469,7 @@ public:
         preview.bindRuntimeScene(&scene);
         const char* aftermath = std::getenv("METALLIC_TEST_AFTERMATH");
         const bool enableAftermath = aftermath != nullptr && aftermath[0] == '1' && aftermath[1] == '\0';
-        const auto initialized = preview.initialize(context.enableValidation, true, enableAftermath);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, enableAftermath);
         if (render::hasError(initialized, render::Error::Unsupported)) {
             return RHITestResult::skip("Requires mesh shaders and ray queries");
         }
@@ -717,7 +718,7 @@ public:
         scene::SceneDocument document;
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
-        auto result = preview.initialize(context.enableValidation, true, false);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and ray queries"); }
         if (!result) { return RHITestResult::fail("Preview initialization failed"); }
         preview.setEnvironment({.enabled = false});

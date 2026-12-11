@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Debug/DebugHash.h"
 #include "harness/ValidationRecorder.h"
 #include "harness/VulkanDiagnostics.h"
@@ -669,11 +670,31 @@ Json verifyDeferred(const std::filesystem::path& directory, RenderGraphPreviewRe
     return report;
 }
 
-Result<std::unique_ptr<Device>> createSharedVsmPreviewDevice(
+struct ScopedVsmPreviewDevice {
+    std::unique_ptr<Device> owned;
+    Device* pointer = nullptr;
+    Device* get() const { return pointer; }
+    Device& operator*() const { return *pointer; }
+};
+
+Result<ScopedVsmPreviewDevice> acquireVsmPreviewDevice(
     const RHITestContext& context, bench::ValidationRecorder& validation)
 {
-    return createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+    auto shared = acquireSharedPreviewDevice(
+        context.enableValidation, false, false, context.enableValidation, validation.sink());
+    if (!shared) {
+        return std::unexpected(shared.error());
+    }
+    if (*shared != nullptr) {
+        return ScopedVsmPreviewDevice{.owned = nullptr, .pointer = *shared};
+    }
+    auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
         context.enableValidation, false, false, context.enableValidation, validation.sink()));
+    if (!created) {
+        return std::unexpected(created.error());
+    }
+    Device* pointer = created->get();
+    return ScopedVsmPreviewDevice{.owned = std::move(*created), .pointer = pointer};
 }
 
 Json verifyMaskScene(RHITestContext& context, const std::filesystem::path& directory,
@@ -692,7 +713,7 @@ Json verifyMaskScene(RHITestContext& context, const std::filesystem::path& direc
     if (sharedDevice != nullptr) {
         require(preview.initializeWithDevice(*sharedDevice), "MASK preview initialize");
     } else {
-        require(preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink()),
+        require(initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink()),
             "MASK preview initialize");
     }
     preview.setEnvironment({.enabled = false});
@@ -769,7 +790,7 @@ public:
                 {"standardDepthSource", "GPU fullscreen D32 conversion 1-depth from actual VisibilityBuffer depth, with matching camera metadata"},
                 {"rasterGeometry", "Both camera-raster paths use cooked StreamAsset geometry; resident/metadata-only distinguish VSM caster acquisition"}};
             validation.phase("Preview initialize");
-            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            auto createdSharedDevice = acquireVsmPreviewDevice(context, validation);
             if (hasError(createdSharedDevice, Error::Unsupported)) {
                 return RHITestResult::skip("VSM scene requires Vulkan mesh shaders and native bindless descriptors");
             }
@@ -1003,7 +1024,7 @@ void configureCachePreview(RenderGraphPreviewRenderer& preview, scene::SceneDocu
     if (sharedDevice != nullptr) {
         require(preview.initializeWithDevice(*sharedDevice), "Initialize cache preview");
     } else {
-        require(preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink()),
+        require(initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink()),
             "Initialize cache preview");
     }
     preview.setEnvironment({.enabled = false});
@@ -1253,7 +1274,7 @@ public:
             std::string log;
             require(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = cache,
                 .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook cache fixture: " + log);
-            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            auto createdSharedDevice = acquireVsmPreviewDevice(context, validation);
             require(createdSharedDevice, "Create shared VSM cache device");
             auto sharedDevice = std::move(*createdSharedDevice);
             for (bool metadataOnly : {false, true}) {
@@ -2209,7 +2230,7 @@ public:
             const auto floor = writeLocalFixture(directory/"Floor",false);
             const auto room = writeLocalFixture(directory/"Room",true);
             const auto nearFixture = writeLocalFixture(directory/"NearCrossing",false,true);
-            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            auto createdSharedDevice = acquireVsmPreviewDevice(context, validation);
             require(createdSharedDevice, "Create shared VSM local-lights device");
             auto sharedDevice = std::move(*createdSharedDevice);
             for (bool metadataOnly : {false,true}) {
@@ -3706,7 +3727,7 @@ public:
             struct ProfileCase { uint32_t variant, timedArm; };
             constexpr std::array<ProfileCase, 7> cases{{
                 {0, UINT32_MAX}, {1, 1}, {1, 3}, {2, 1}, {2, 3}, {3, UINT32_MAX}, {4, UINT32_MAX}}};
-            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            auto createdSharedDevice = acquireVsmPreviewDevice(context, validation);
             require(createdSharedDevice, "Create shared VSM profiling device");
             auto sharedDevice = std::move(*createdSharedDevice);
             for (const auto profileCase : cases) {
@@ -4017,7 +4038,7 @@ public:
             std::array<uint32_t, 12> clipmapStates{};
             std::array<uint32_t, 8> pageSizeStates{};
             std::array<uint64_t, 2> directionalReceivers{}, localReceivers{}, bitsetWords{};
-            auto createdSharedDevice = createSharedVsmPreviewDevice(context, validation);
+            auto createdSharedDevice = acquireVsmPreviewDevice(context, validation);
             require(createdSharedDevice, "Create shared VSM equivalence device");
             auto sharedDevice = std::move(*createdSharedDevice);
             for (bool streamed : {false, true}) {

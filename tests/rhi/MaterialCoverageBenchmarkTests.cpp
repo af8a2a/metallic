@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -180,7 +181,7 @@ public:
             graph.addNode("CoverageBenchmark", "Coverage"); graph.markOutput("Coverage.color");
             RenderGraphPreviewRenderer preview;
             preview.setEnvironment({.enabled = false});
-            if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Coverage benchmark device failed"); }
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Coverage benchmark device failed"); }
             Json item = {{"id", workload}, {"size", state->size}, {"repeats", state->repeats}, {"materials", materials},
                 {"frames", Json::array()}, {"warmup", Json::array()}};
             for (uint32_t frame = 0; frame < 49; ++frame) {

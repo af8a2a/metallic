@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 
 #include "Runtime/Render/ImportanceSampling.h"
@@ -550,7 +551,7 @@ std::array<uint64_t, 3> rgbEnergy(const render::RenderGraphPreviewRenderer& prev
 RHITestResult renderVirtualLightLifecycle(RHITestContext& context, const char* renderer)
 {
     render::RenderGraphPreviewRenderer preview;
-    auto result = preview.initialize(context.enableValidation, true);
+    auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
     if (render::hasError(result, render::Error::Unsupported)) {
         return RHITestResult::skip("virtual-light transport tests require ray query");
     }

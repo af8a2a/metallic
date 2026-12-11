@@ -3,6 +3,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -443,7 +444,7 @@ public:
         lighting.exposureEV100 = 2.0f;
         lighting.autoExposure.compensation = 1.0f;
         preview.setLighting(lighting);
-        const auto result = preview.initialize(context.enableValidation);
+        const auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation);
         if (render::hasError(result, render::Error::Unsupported)) {
             return RHITestResult::skip("sRGB test requires bindless descriptors");
         }

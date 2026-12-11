@@ -1,4 +1,5 @@
 #include "harness/Fixtures.h"
+#include "SharedPreviewDevice.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/ResourceMember.h"
@@ -304,7 +305,7 @@ public:
                 const auto& environment = sample.desc.environment.value();
                 preview.setEnvironment({.enabled = environment.enabled, .path = environment.path,
                     .intensity = environment.intensity, .rotationDegrees = environment.rotationDegrees, .visible = environment.visible});
-                check(preview.initialize(context.enableValidation, true, false), "Fiber scene device");
+                check(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false), "Fiber scene device");
                 for (uint32_t frame = 0; frame < 64; ++frame) {
                     preview.setRawReadbackEnabled(frame == 63);
                     check(preview.render(sample.graph, 384, 216, "PathTrace.color"), preview.lastLog());

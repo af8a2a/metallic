@@ -2,6 +2,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/MeshletLOD.h"
@@ -532,7 +533,7 @@ RHITestResult MiniZorahRoamingTest::run(RHITestContext& context)
             camera["center"][2] = camera["eye"][2].get<float>() + dx*std::sin(yaw) + dz*std::cos(yaw);
             return camera;
         };
-        checkRoam(bool(preview.initialize(context.enableValidation, false, false)), preview.lastLog());
+        checkRoam(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)), preview.lastLog());
         preview.setDebugObserver(&observer);
         const auto terminalStart = Clock::now();
         uint32_t terminalFrames = 0;

@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "ShaderArtifactFixture.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
@@ -527,7 +528,7 @@ public:
                         artifact->inspectScene(document, Json::parse(serializeRenderGraphToString(graph)));
                     artifact->verifyInputsUnchanged();
                 }
-                if (!preview.initialize(context.enableValidation, true, false, synchronizationValidation)) {
+                if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, synchronizationValidation)) {
                     return fail("Baseline device initialization failed; no baseline produced");
                 }
                 const uint32_t width = spec.at("width"), height = spec.at("height");

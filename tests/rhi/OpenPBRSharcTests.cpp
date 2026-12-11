@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -105,12 +106,6 @@ public:
                 "PathTrace.albedo", "PathTrace.specularAlbedo", "PathTrace.normalRoughness",
                 "PathTrace.linearDepth", "PathTrace.motionVectors", "PathTrace.specularHitDistance",
                 "PathTrace.depth"};
-            std::unique_ptr<Device> sharedDevice;
-            const auto createdDevice = createDevice(
-                RenderGraphPreviewRenderer::defaultDeviceDesc(context.enableValidation, true, false))
-                .transform([&](auto value) { sharedDevice = std::move(value); });
-            if (hasError(createdDevice, Error::Unsupported)) { return RHITestResult::skip("SHaRC requires ray query and bindless"); }
-            requireSharc(bool(createdDevice), "Create shared SHaRC preview device");
             Json report = Json::object();
             for (uint32_t mode = 0; mode < averages.size(); ++mode) {
                 const std::string label = labels[mode];
@@ -172,7 +167,8 @@ public:
                 requireSharc(preview.setWorldEnvironment(world), "Set world");
                 preview.setRawReadbackEnabled(true);
                 preview.setExecutionCaptureEnabled(true);
-                const auto initialized = preview.initializeWithDevice(*sharedDevice, false);
+                const auto initialized = initializeSharedPreview(preview, context.enableValidation, true, false);
+                if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("SHaRC requires ray query and bindless"); }
                 requireSharc(bool(initialized), "Initialize preview");
                 auto& mean = averages[mode];
                 mean.resize(kSize * kSize * 4, 0.0);

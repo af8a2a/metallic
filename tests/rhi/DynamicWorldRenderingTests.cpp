@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -212,7 +213,7 @@ public:
             preview.setEnvironment(document.environment());
             if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                     {.initialDecodeTimeoutMilliseconds = 10000}, log) ||
-                !preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail(log); }
+                !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail(log); }
             for (size_t caseIndex = 0; caseIndex < cases.size(); ++caseIndex) {
                 const auto& testCase = cases[caseIndex];
                 auto lighting = document.lighting();
@@ -317,7 +318,7 @@ public:
             preview.setEnvironment(document.environment());
             auto lighting = document.lighting(); lighting.autoExposure.enabled = false; lighting.exposureEV100 = 14.0f;
             preview.setLighting(lighting);
-            if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail(preview.lastLog()); }
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail(preview.lastLog()); }
             auto world = dynamicWorldCases(authoredDocument)[1].world;
             world.weather.cloudExtinctionPerKm = 2.0f;
             world.weather.windSpeed = 10.0f;

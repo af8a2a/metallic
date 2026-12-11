@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -450,7 +451,7 @@ public:
         if (!scene.load(std::filesystem::path(PROJECT_SOURCE_DIR) / sample.desc.scenePath)) { return RHITestResult::fail(scene.lastLoadResult().error); }
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&scene);
-        auto result = preview.initialize(context.enableValidation, true);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires raster mesh shaders and ray queries"); }
         if (!result) { return RHITestResult::fail("Initialize capture view"); }
         preview.setEnvironment({.enabled = true, .path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/environment.hdr"});

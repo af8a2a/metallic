@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -151,7 +152,7 @@ public:
             preview.setLighting(lighting);
             if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                     {.initialDecodeTimeoutMilliseconds = 10000}, log) ||
-                !preview.initialize(context.enableValidation, true, false)) {
+                !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) {
                 return RHITestResult::fail("Moon seam preview setup: " + log + preview.lastLog());
             }
             for (uint32_t caseIndex = 0; caseIndex < worlds.size(); ++caseIndex) {

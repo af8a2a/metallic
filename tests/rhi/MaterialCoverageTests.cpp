@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Material/MaterialCoverageProgram.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
@@ -253,7 +254,7 @@ public:
         preview.bindRuntimeScene(&scene);
         preview.setEnvironment({.enabled = false});
         preview.setRawReadbackEnabled(true);
-        if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Coverage device failed"); }
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Coverage device failed"); }
         std::ofstream report(context.outputDirectory / "Coverage.txt");
         uint64_t coverageOnlySurfaceKey = 0, coverageOnlyKey = 0;
         for (uint32_t scenario = 0; scenario < (shadowOnly_ ? 4u : 11u); ++scenario) {

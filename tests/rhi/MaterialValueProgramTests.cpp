@@ -1,6 +1,7 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ColorSpace.h"
@@ -110,7 +111,7 @@ public:
         if (samples.size() != 24) { return RHITestResult::fail("Expected all 24 Painter scenes"); }
         std::string log;
         RenderGraphPreviewRenderer preview;
-        if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Device failed"); }
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Device failed"); }
         preview.setRawReadbackEnabled(true);
         scene::SceneDocument document;
         nlohmann::json evidence = nlohmann::json::array();
@@ -188,7 +189,7 @@ public:
             return RHITestResult::fail(log + document.lastLoadResult().error);
         }
         RenderGraphPreviewRenderer preview;
-        if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Device failed"); }
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Device failed"); }
         preview.setRawReadbackEnabled(true);
         preview.bindRuntimeScene(&document);
         preview.setEnvironment(document.environment());
@@ -514,7 +515,7 @@ public:
         preview.bindRuntimeScene(&document);
         preview.setEnvironment(document.environment());
         preview.setLighting(document.lighting());
-        if (!preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Device failed"); }
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Device failed"); }
         preview.setRawReadbackEnabled(true);
         std::array<std::vector<std::byte>, 2> baseline, custom, parameters;
         auto capture = [&](const std::string& label, auto& images) -> bool {
@@ -719,7 +720,7 @@ public:
             sun.direction = float3(-0.4f, -0.6f, -1);
             preview.setWorldEnvironment(celestial);
             preview.setEnvironment(environment); preview.setLighting(lighting); preview.setRawReadbackEnabled(true);
-            check(preview.initialize(context.enableValidation, true, false), "Initialize device");
+            check(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false), "Initialize device");
             const auto capture = [&](const char* output, const std::string& label) {
                 const auto rendered = preview.render(sample.graph, 128, 128, output);
                 check(rendered, "Render " + label + " " + preview.lastLog());
@@ -866,7 +867,7 @@ public:
             preview.setEnvironment(environment); preview.setLighting(lighting);
                 check(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 10000}, log), "Configure environment");
                 preview.setRawReadbackEnabled(true);
-                check(preview.initialize(context.enableValidation, true, false), "Restart deterministic renderer");
+                check(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false), "Restart deterministic renderer");
             };
             restart();
             const auto secondary = capture("Reference.color", "secondary-emission");

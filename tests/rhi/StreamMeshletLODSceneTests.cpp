@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/MeshletLOD.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -54,7 +55,7 @@ public:
 
         RenderDebugRuntime debug;
         RenderGraphPreviewRenderer preview;
-        const auto initialized = preview.initialize(context.enableValidation, false, false);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
         if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!initialized) { return RHITestResult::fail(preview.lastLog()); }
         preview.setDebugObserver(&debug);

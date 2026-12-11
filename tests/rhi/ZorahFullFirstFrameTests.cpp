@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
@@ -85,7 +86,7 @@ public:
             scene::SceneDocument scene;
             RenderGraphPreviewRenderer preview;
             const auto deviceStarted = Clock::now();
-            requireFull(bool(preview.initialize(context.enableValidation, true, false)), preview.lastLog());
+            requireFull(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)), preview.lastLog());
             RenderGraph warmup;
             warmup.addNode("FinalBlitPass", "Warmup"); warmup.markOutput("Warmup.color");
             requireFull(bool(preview.render(warmup, 32, 32, "Warmup.color")), preview.lastLog());

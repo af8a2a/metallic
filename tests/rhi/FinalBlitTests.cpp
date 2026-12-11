@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/RenderView.h"
@@ -248,7 +249,7 @@ public:
             return RHITestResult::fail(log);
         }
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation, false, false);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
         if (!result) { return RHITestResult::fail(std::string("Preview initialization: ") + toString(result)); }
         for (uint32_t frame = 0; frame < 12; ++frame) {
             preview.setRecordingWorkerLimit(frame < 6 ? 1 : 4);
@@ -286,7 +287,7 @@ public:
         render::registerRenderGraphPassType("FinalBlitTestSource", "Test source",
             [] { return std::make_unique<FinalBlitTestSource>(); });
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(context.enableValidation);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, context.enableValidation);
         if (!result) {
             return RHITestResult::skip("Preview device unavailable: " + std::string(toString(result)));
         }

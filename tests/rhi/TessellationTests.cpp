@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/TessellationPatterns.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -217,7 +218,7 @@ public:
         scene::SceneDocument document;
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and bindless"); }
         if (!initialized) { return RHITestResult::fail(preview.lastLog()); }
         preview.setEnvironment({.enabled = false});

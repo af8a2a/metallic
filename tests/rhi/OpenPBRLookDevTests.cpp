@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -49,7 +50,7 @@ public:
         preview.bindRuntimeScene(&document);
         preview.setEnvironment(document.environment());
         if (!preview.setLighting(lighting)) { return RHITestResult::fail("Invalid LookDev lighting"); }
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) {
             return RHITestResult::skip("LookDev capture requires ray queries and bindless descriptors");
         }
@@ -126,7 +127,7 @@ public:
         preview.bindRuntimeScene(&document);
         preview.setEnvironment(document.environment());
         if (!preview.setLighting(document.lighting())) { return RHITestResult::fail("Invalid LookDev lighting"); }
-        auto result = preview.initialize(context.enableValidation, true);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires ray queries and bindless"); }
         if (!result) { return RHITestResult::fail("Preview initialization failed"); }
         const auto display = sample.graph.findNode("ColorGrading")->id;
@@ -167,7 +168,7 @@ public:
         preview.bindRuntimeScene(&document);
         preview.setEnvironment(document.environment());
         if (!preview.setLighting(document.lighting())) { return RHITestResult::fail("Invalid capture lighting"); }
-        if (!preview.initialize(context.enableValidation, true)) { return RHITestResult::fail("Initialize linear capture"); }
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true)) { return RHITestResult::fail("Initialize linear capture"); }
         preview.setRawReadbackEnabled(true);
         sample.graph.findNode("PathTrace")->properties["samples"] = 4;
         sample.graph.findNode("PathTrace")->properties["accumulate"] = true;

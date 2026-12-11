@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Scene/SceneDocument.h"
 
@@ -42,7 +43,7 @@ public:
             scene.materials()[7].transmissionFactor != 1.0f) { return RHITestResult::fail("Unexpected ABeautifulGame materials"); }
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&scene);
-        auto result = preview.initialize(context.enableValidation, true, false);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and ray queries"); }
         if (!result) { return RHITestResult::fail("Preview initialization failed"); }
         preview.setEnvironment({.enabled = true,

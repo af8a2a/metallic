@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
@@ -298,7 +299,7 @@ RHITestResult runStreamStartup(RHITestContext& context, bool miniZorah, bool uni
             }
         }
         report["metadataCheckSeconds"] = seconds();
-        const auto initialized = preview.initialize(context.enableValidation, false, false);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
         if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and descriptor heaps"); }
         require(bool(initialized), preview.lastLog());
         preview.setDebugObserver(&observer);
@@ -672,7 +673,7 @@ public:
             require(viewport.setCameraProperties(camera), "Invalid ground camera");
             StreamStartupObserver observer;
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)), preview.lastLog());
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)), preview.lastLog());
             preview.bindRenderView(&viewport);
             preview.setDebugObserver(&observer);
             graph.setNodeRuntimeProperty(node, "visualization", "meshlet");
@@ -748,7 +749,7 @@ public:
             scene::Scene source;
             require(source.loadStreamMetadata(path), source.lastLoadResult().error);
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)), preview.lastLog());
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)), preview.lastLog());
             preview.bindRuntimeScene(&source);
             RenderGraph graph;
             Json camera = {{"eye", {0, 0, 5}}, {"center", {0, 0, 0}}, {"up", {0, 1, 0}},
@@ -1023,7 +1024,7 @@ public:
             require(source.loadStreamMetadata(path), source.lastLoadResult().error);
             RenderGraphPreviewRenderer preview;
             preview.bindRuntimeScene(&source);
-            require(bool(preview.initialize(context.enableValidation, false, false)), preview.lastLog());
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)), preview.lastLog());
             RenderGraph graph;
             graph.addNode("VisibilityBufferPass", "Raster", {{"path", path.generic_string()}, {"streamAssetPath", cache.generic_string()},
                 {"maxResidentPages", 4}, {"maxLockedFallbackPages", 4},

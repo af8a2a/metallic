@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/HZBSPD.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -240,7 +241,7 @@ public:
             return RHITestResult::fail(scene.lastLoadResult().error);
         }
         render::RenderGraphPreviewRenderer preview;
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
         if (!initialized) { return RHITestResult::fail("SPD preview initialization failed"); }
         preview.bindRuntimeScene(&scene);

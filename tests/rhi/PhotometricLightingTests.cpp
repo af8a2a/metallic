@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/SceneLightResources.h"
@@ -290,7 +291,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation, true);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("requires ray query"); }
         if (!result) { return RHITestResult::fail("preview initialization failed"); }
         preview.setEnvironment({.enabled = false});
@@ -427,7 +428,7 @@ public:
         scene::SceneDocument document;
         if (!document.load(path)) { return RHITestResult::fail(document.lastLoadResult().error); }
         render::RenderGraphPreviewRenderer preview;
-        const auto supported = preview.initialize(context.enableValidation, true, false);
+        const auto supported = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
         if (render::hasError(supported, render::Error::Unsupported)) { return RHITestResult::skip("requires ray query"); }
         if (!supported) { return RHITestResult::fail("Rect Light preview initialization failed"); }
         preview.bindRuntimeScene(&document);

@@ -1,5 +1,6 @@
 #include "MeshDistanceFieldFixture.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -374,7 +375,7 @@ public:
         auto& inspector = capturePreview.inspector;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false)) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)) {
             return RHITestResult::fail("GDF preview setup: " + preview.lastLog());
         }
         preview.setRawReadbackEnabled(true);
@@ -637,7 +638,7 @@ public:
         auto& inspector = capturePreview.inspector;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false)) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)) {
             return RHITestResult::fail("Sparse GDF preview setup: " + preview.lastLog());
         }
         preview.setRawReadbackEnabled(true);
@@ -986,7 +987,7 @@ public:
         auto& inspector = capturePreview.inspector;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("R8 GDF preview setup: " + preview.lastLog());
         }
         preview.setRawReadbackEnabled(true);
@@ -1279,7 +1280,7 @@ public:
         auto& inspector = capturePreview.inspector;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("Clipmap GDF preview setup: " + preview.lastLog());
         }
         preview.setRawReadbackEnabled(true);

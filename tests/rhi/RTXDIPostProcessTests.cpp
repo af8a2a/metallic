@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 
 #include <algorithm>
@@ -60,7 +61,7 @@ public:
             graph.addEdge(edge.first, edge.second);
         }
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation, false, false);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
         if (!result) { return RHITestResult::fail(toString(result)); }
         preview.setRawReadbackEnabled(true);
         preview.setEnvironment({.enabled = false});
@@ -140,7 +141,7 @@ public:
                     graph.addEdge(edge.first, edge.second);
                 }
                 render::RenderGraphPreviewRenderer preview;
-                auto result = preview.initialize(context.enableValidation, false, false);
+                auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
                 if (!result) { return RHITestResult::fail(toString(result)); }
                 preview.setRawReadbackEnabled(true);
                 RTXDIPostProcessSource::inverseScale = exposureCase == 0 ? 1.0f : 1024.0f;

@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/RenderSample.h"
@@ -173,7 +174,7 @@ public:
         preview.bindRuntimeScene(&document);
         preview.setEnvironment(document.environment());
         preview.setLighting(document.lighting());
-        const auto initialized = preview.initialize(context.enableValidation, true);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires ray queries"); }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
         constexpr uint32_t kSize = 768;

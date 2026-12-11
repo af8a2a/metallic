@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -150,7 +151,7 @@ public:
                     "Masked fixture material assignment was lost");
                 RenderGraphPreviewRenderer preview;
                 preview.bindRuntimeScene(&scene);
-                require(bool(preview.initialize(context.enableValidation, true, false)), preview.lastLog());
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)), preview.lastLog());
                 preview.setEnvironment({.enabled=false});
                 auto lighting = scene.lighting(); lighting.autoExposure.enabled=false; lighting.exposureEV100=0;
                 environment::WorldEnvironment celestial;
@@ -315,7 +316,7 @@ public:
             require(scene.loadStreamMetadata(path),scene.lastLoadResult().error);
             RenderGraphPreviewRenderer preview;
             preview.bindRuntimeScene(&scene);
-            require(bool(preview.initialize(context.enableValidation,true,false)),preview.lastLog());
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false)),preview.lastLog());
             preview.setEnvironment({.enabled=false});
             auto lighting=scene.lighting(); lighting.lights.clear(); lighting.autoExposure.enabled=false;
             preview.setLighting(lighting);
@@ -388,7 +389,7 @@ public:
                 require(metadataOnly ? scene.loadStreamMetadata(path) : scene.load(path),scene.lastLoadResult().error);
                 RenderGraphPreviewRenderer preview;
                 preview.bindRuntimeScene(&scene);
-                require(bool(preview.initialize(context.enableValidation,true,false)),preview.lastLog());
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false)),preview.lastLog());
                 preview.setEnvironment({.enabled=false});
                 auto lighting=scene.lighting(); lighting.autoExposure.enabled=false;
                 environment::WorldEnvironment celestial;
@@ -539,7 +540,7 @@ public:
                     require(metadataOnly ? scene.loadStreamMetadata(source) : scene.load(referencePath),scene.lastLoadResult().error);
                     RenderGraphPreviewRenderer preview;
                     preview.bindRuntimeScene(&scene);
-                    require(bool(preview.initialize(context.enableValidation,true,false)),preview.lastLog());
+                    require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false)),preview.lastLog());
                     preview.setEnvironment({.enabled=false});
                     auto lighting=scene.lighting(); lighting.autoExposure.enabled=false;
                     environment::WorldEnvironment celestial;

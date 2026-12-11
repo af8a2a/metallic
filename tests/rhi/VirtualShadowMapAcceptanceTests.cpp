@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Debug/DebugHash.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
@@ -1210,7 +1211,7 @@ public:
                     }
                 };
                 loadScene(); setLighting();
-                requireAcceptance(preview.initialize(context.enableValidation, false, false, synchronizationValidation,
+                requireAcceptance(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, synchronizationValidation,
                     validation.sink(), enableStreamline), "Initialize acceptance preview");
                 if (fixedEnvironmentStep != spec.end()) {
                     preview.subsystemHost()->setFixedEnvironmentStepSeconds(fixedEnvironmentStep->get<double>());

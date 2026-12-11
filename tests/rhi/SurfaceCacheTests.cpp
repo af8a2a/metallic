@@ -1,5 +1,6 @@
 #include "MeshDistanceFieldFixture.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderView.h"
@@ -341,7 +342,7 @@ public:
         auto& preview = capturePreview.preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("Surface Cache preview setup: " + preview.lastLog());
         }
         environment::WorldEnvironment world;
@@ -637,7 +638,7 @@ public:
         auto& preview = capturePreview.preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("Lumen global tracing preview setup: " + preview.lastLog());
         }
         environment::WorldEnvironment world;
@@ -950,7 +951,7 @@ public:
         RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        const auto initialized = preview.initialize(context.enableValidation, false, false,
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false,
             context.enableValidation, validation.sink());
         if (!initialized) { return RHITestResult::fail("Single-bounce preview setup: " + preview.lastLog()); }
         preview.setEnvironment({.enabled = false, .visible = false});
@@ -1230,7 +1231,7 @@ public:
         RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("Active-probe preview setup: " + preview.lastLog());
         }
         preview.setEnvironment({.enabled = false, .visible = false});
@@ -2112,7 +2113,7 @@ public:
         RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("WRC refresh preview setup: " + preview.lastLog());
         }
         preview.setEnvironment({.enabled = false, .visible = false});
@@ -2405,7 +2406,7 @@ public:
         RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("WRC continuation preview setup: " + preview.lastLog());
         }
         preview.setEnvironment({.enabled = false, .visible = false});
@@ -4563,7 +4564,7 @@ public:
         RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
         preview.bindRenderView(&view);
-        if (!preview.initialize(context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
             return RHITestResult::fail("Moving Gather preview setup: " + preview.lastLog());
         }
         preview.setEnvironment({.enabled = false, .visible = false});

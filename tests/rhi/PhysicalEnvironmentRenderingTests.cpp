@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Core/SamplePipelineCache.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
@@ -231,7 +232,7 @@ public:
             preview.setLighting(lighting);
             if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                     {.initialDecodeTimeoutMilliseconds = 10000}, log) ||
-                !preview.initialize(context.enableValidation, true, false)) {
+                !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) {
                 return RHITestResult::fail("Physical preview setup failed: " + log);
             }
             for (const auto& testCase : cases) {
@@ -381,7 +382,7 @@ public:
             preview.setLighting(document.lighting());
             if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                     {.initialDecodeTimeoutMilliseconds = 10000}, log) ||
-                !preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail(log); }
+                !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail(log); }
             auto world = document.worldEnvironment();
             world.sun.enabled = true;
             world.sun.direction = float3(0.0f, -1.0f, 0.0f);
@@ -601,7 +602,7 @@ public:
         preview.setEnvironment(document.environment());
         if (!preview.setLighting(document.lighting())) { return RHITestResult::fail("Invalid daylight exposure settings"); }
         const bool enableStreamline = vulkan::streamlineSdkAvailable();
-        const auto initialized = preview.initialize(context.enableValidation, false, false, false, {}, enableStreamline);
+        const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, false, {}, enableStreamline);
         if (!initialized) { return RHITestResult::fail("Initialize daylight renderer: " + std::string(toString(initialized))); }
         auto pipelineCapture = std::getenv("METALLIC_SAMPLE_PSO_DIRECTORY") ?
             SamplePipelineCache::open(*preview.device(), sample.desc.id, graph, sample.desc.scenePath) : nullptr;

@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/RenderGraph/RenderGraphGPULabels.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
@@ -152,7 +153,7 @@ public:
             return RHITestResult::skip("timestamp queries unavailable");
         }
         render::RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation);
         if (!result) { return RHITestResult::fail(toString(result)); }
         auto graph = render::RenderGraph::createDefaultTriangleGraph();
         graph.addNode("CopyColorPass", "Copy");

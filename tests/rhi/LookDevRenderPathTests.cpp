@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
@@ -102,7 +103,7 @@ public:
                 preview.setLighting(document.lighting());
                 if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 10000}, log) ||
-                    !preview.initialize(context.enableValidation, true, false)) { return RHITestResult::fail("Preview setup failed: " + log); }
+                    !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Preview setup failed: " + log); }
                 for (uint32_t frame = 0; frame < 32; ++frame) {
                     preview.setRawReadbackEnabled(frame == 31);
                     if (!preview.render(graph, kSize, kSize, output, frame == 31)) { return RHITestResult::fail(preview.lastLog()); }
