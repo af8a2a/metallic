@@ -67,6 +67,9 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/VisibilityHybridRasterizer.cpp
     Runtime/Render/Shadow/VirtualShadowMapPrototype.cpp
     Runtime/Render/Shadow/VirtualShadowMaps.cpp
+    Runtime/Render/Shadow/VirtualShadowMapsBatched.cpp
+    Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp
+    Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp
     Runtime/Render/Shadow/VirtualShadowMapTemporal.cpp
     Runtime/Render/Shadow/VirtualShadowMapCasters.cpp
     Runtime/Render/Shadow/VirtualShadowMapLOD.cpp
@@ -119,6 +122,10 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderGraph/RenderGraphTextureAliasPlan.cpp
     Runtime/Render/RenderGraph/RenderGraphComputeStages.cpp
     Runtime/Render/RenderGraph/RenderGraphExecutor.cpp
+    Runtime/Render/RenderGraph/RenderGraphExecutorPlanning.cpp
+    Runtime/Render/RenderGraph/RenderGraphExecutorRecording.cpp
+    Runtime/Render/RenderGraph/RenderGraphExecutorExecution.cpp
+    Runtime/Render/RenderGraph/RenderGraphPreviewRenderer.cpp
     Runtime/Render/Streamer/StreamingUploads.cpp
     Runtime/Render/Streamer/StreamerSubsystem.cpp
     Runtime/Render/RenderGraph/NRDRuntime.cpp
@@ -164,6 +171,8 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderPass/BuiltinPass/SceneMaterialShaderObjectPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/SceneMaterialVisualizationPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePass.cpp
+    Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassExecute.cpp
+    Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp
     Runtime/Render/RenderPass/BuiltinPass/RTXDIConfidencePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/RTXDICompositePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/RTXCRMaterialSamplePass.cpp
@@ -197,6 +206,10 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/GAPI/Vulkan/VulkanNvPerf.cpp
     Runtime/Render/GAPI/Vulkan/VulkanNsightCapture.cpp
     Runtime/Render/GAPI/Vulkan/VulkanRHI.cpp
+    Runtime/Render/GAPI/Vulkan/VulkanRHIResources.cpp
+    Runtime/Render/GAPI/Vulkan/VulkanRHICommandBuffer.cpp
+    Runtime/Render/GAPI/Vulkan/VulkanRHIRayTracing.cpp
+    Runtime/Render/GAPI/Vulkan/VulkanRHIPipelines.cpp
     Runtime/Render/GAPI/Vulkan/VulkanResult.cpp
     Runtime/Render/GAPI/Vulkan/VulkanDeviceProperties.cpp
     Runtime/Render/GAPI/Vulkan/VulkanShaderPrintf.cpp

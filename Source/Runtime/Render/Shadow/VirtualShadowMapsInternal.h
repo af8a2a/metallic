@@ -1,0 +1,554 @@
+#pragma once
+
+#include "Runtime/Render/Shadow/VirtualShadowMaps.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapBatchInterop.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapPhysicalPoolInterop.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapProjectionGrid.h"
+#include "Runtime/Render/ClusterLightGrid.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Scene/Scene.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <ranges>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace metallic::render {
+
+namespace virtual_shadow_map_detail {
+
+constexpr uint32_t kDrawBatchSize = kVSMDrawBatchSize;
+inline std::atomic<uint64_t> nextWorldShadowSnapshotToken{1};
+
+uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize);
+
+struct ShadowProjectionJob
+{
+    uint32_t pages, statistics, projections, atlas;
+    uint32_t filterMode, shadow, debug, physicalPagesX;
+    uint32_t clipmapCount, enabled, lightType, projectionFace;
+    uint32_t pointFaces, projectionFlags, samplePhase;
+    float lightRange, sourceRadius, angularRadius, lodScreenRayLength;
+    uint32_t receiverGeometry, receiverLOD;
+};
+static_assert(sizeof(ShadowProjectionJob) == 84);
+
+struct ShadowReceiverGeometry
+{
+    uint32_t visibility, records, groups, pages;
+    uint32_t pageTable, params, recordCapacity, flags;
+};
+static_assert(sizeof(ShadowReceiverGeometry) == 32);
+
+struct ShadowFace
+{
+    uint32_t atlas, pages, projections, statistics;
+    uint32_t physicalPagesX, clipmapCount, pageSize, reserved;
+};
+static_assert(sizeof(ShadowFace) == 32);
+
+struct ShadowProjection
+{
+    std::array<float, 4> rowX, rowY, rowZ, rowW, metric;
+    std::array<uint32_t, 4> page;
+    std::array<float, 4> originNear;
+};
+static_assert(sizeof(ShadowProjection) == 112);
+
+struct ShadowMaterial
+{
+    std::array<float, 4> alpha;
+    std::array<uint32_t, 4> resources;
+    std::array<float, 4> uvX, uvY;
+};
+static_assert(sizeof(ShadowMaterial) == 64);
+
+using Vector = std::array<float, 3>;
+float dot(const Vector& a, const Vector& b);
+Vector cross(const Vector& a, const Vector& b);
+Vector normalized(Vector value);
+bool validProjectionSettings(const VirtualShadowMapSettings& settings);
+Result<> validateProjectionLight(const VirtualShadowMapLight& light, std::string& log);
+std::vector<ShadowProjection> makeProjections(const scene::Bounds& bounds, const ViewConstants& view,
+    Vector direction, const VirtualShadowMapSettings& settings);
+std::pair<Vector, Vector> projectedBounds(const scene::Bounds& bounds, const ShadowProjection& projection);
+float localFarExtent(const scene::Bounds& bounds, const VirtualShadowMapLight& light);
+bool useDistantLightSinglePage(const ViewConstants& view, const VirtualShadowMapLight& light,
+    const VirtualShadowMapSettings& settings);
+std::vector<ShadowProjection> makeLocalProjections(const VirtualShadowMapLight& light,
+    float farPlane, const VirtualShadowMapSettings& settings);
+bool compatibleLight(const VirtualShadowMapLight& a, const VirtualShadowMapLight& b);
+bool compatibleSettings(const VirtualShadowMapSettings& a, const VirtualShadowMapSettings& b);
+
+struct ShadowAtlas
+{
+    std::shared_ptr<Texture> texture;
+    std::shared_ptr<TextureView> view;
+};
+
+struct SharedShadowPoolStorage
+{
+    Device* device = nullptr;
+    uint32_t capacity = 0, pageSize = 0, pagesX = 0, pagesY = 0, layers = 0;
+    std::shared_ptr<ShadowAtlas> atlas, staticAtlas;
+    std::vector<std::shared_ptr<Buffer>> hzbBanks;
+    std::shared_ptr<Buffer> hzbTable;
+    std::shared_ptr<Buffer> hybridDepth, rasterHZB;
+    std::vector<ResourceLease> leases;
+};
+
+struct SharedShadowPoolFrame
+{
+    std::shared_ptr<SharedShadowPoolStorage> storage;
+    std::shared_ptr<const std::vector<VirtualShadowMapCasterState>> casters;
+    std::weak_ptr<void> casterOwner;
+    std::shared_ptr<Buffer> metadata, history, jobs;
+    std::shared_ptr<Buffer> batchJobs, batchArguments;
+    std::shared_ptr<Buffer> publicationFaces;
+    std::shared_ptr<Buffer> markGrid;
+    std::vector<std::shared_ptr<void>> pipelineOwners;
+    std::vector<ResourceLease> leases;
+    std::shared_ptr<SubmissionTransaction> submission;
+    GPUCompletionPoint completion;
+    ViewCameraConstants receiverCamera{};
+    uint32_t receiverCutSerial = 0;
+    uint32_t faceCount = 0, frameIndex = 0;
+    uint64_t allocationSerial = 0;
+};
+
+struct ShadowBatchBin
+{
+    uint64_t pipelineHash = 0;
+    PreparedExecution execution;
+    std::vector<ShadowBatchJob> jobs;
+    uint32_t firstJob = 0, argumentWord = 0, upperBound = 0;
+    bool indirect = false;
+    bool compactRows = false;
+};
+
+class ShadowBatchStage
+{
+public:
+    bool empty() const { return activeCount_ == 0; }
+    std::span<ShadowBatchBin> bins() { return std::span(bins_).first(activeCount_); }
+    std::span<const ShadowBatchBin> bins() const { return std::span(bins_).first(activeCount_); }
+
+    ShadowBatchBin& bin(const auto& pipeline)
+    {
+        const uint64_t pipelineHash = pipeline.psoHash();
+        const auto active = bins();
+        const auto found = std::ranges::lower_bound(active, pipelineHash, {}, &ShadowBatchBin::pipelineHash);
+        if (found != active.end() && found->pipelineHash == pipelineHash) { return *found; }
+        const size_t index = found - active.begin();
+        if (activeCount_ == bins_.size()) { bins_.emplace_back(); }
+        bins_[activeCount_].pipelineHash = pipelineHash;
+        bins_[activeCount_].execution = pipeline.execution();
+        // Keep PSO traversal sorted as new bins enter the active prefix.
+        std::rotate(bins_.begin() + index, bins_.begin() + activeCount_, bins_.begin() + activeCount_ + 1);
+        ++activeCount_;
+        return bins_[index];
+    }
+
+    void clear()
+    {
+        for (auto& bin : bins()) {
+            bin.execution = {};
+            bin.jobs.clear();
+            bin.upperBound = 0;
+            bin.indirect = false;
+        }
+        activeCount_ = 0;
+    }
+
+private:
+    std::vector<ShadowBatchBin> bins_;
+    size_t activeCount_ = 0;
+};
+
+struct ShadowBatchRecordingScratch
+{
+    std::array<ShadowBatchStage, 16> stages;
+    std::array<std::array<ShadowBatchStage, 2>, 6> layerStages;
+
+    void clear()
+    {
+        for (auto& stage : stages) { stage.clear(); }
+        for (auto& group : layerStages) {
+            for (auto& stage : group) { stage.clear(); }
+        }
+    }
+};
+
+void setGridJobs(VirtualShadowMapProjectionGrid& grid, uint32_t slot, uint32_t first, uint32_t count);
+Result<> bindGridBuffer(ResourceRegistry& registry, std::vector<ResourceLease>& leases, Buffer& buffer, uint32_t& index);
+Result<> bindLightGrid(ResourceRegistry& registry, std::vector<ResourceLease>& leases,
+    const ClusterLightGridSnapshot& snapshot, VirtualShadowMapProjectionGrid& grid);
+
+} // namespace virtual_shadow_map_detail
+
+struct VirtualShadowMaps::CasterChangeContext
+{
+    static constexpr size_t kMissingCaster = std::numeric_limits<size_t>::max();
+    struct Change
+    {
+        size_t previous, current;
+        bool content = false, transform = false, material = false;
+        bool lod = false, texture = false, tessellation = false;
+    };
+    struct Diff
+    {
+        std::vector<Change> changes;
+        std::vector<scene::Bounds> dirtyBounds;
+        std::vector<size_t> currentForPrevious;
+
+        Diff(std::span<const VirtualShadowMapCasterState> previous, std::span<const VirtualShadowMapCasterState> current,
+            bool layered)
+        {
+            if (layered) { currentForPrevious.resize(previous.size(), kMissingCaster); }
+            size_t oldIndex = 0, newIndex = 0;
+            while (oldIndex < previous.size() || newIndex < current.size()) {
+                if (newIndex == current.size() || (oldIndex < previous.size() && previous[oldIndex].id < current[newIndex].id)) {
+                    dirtyBounds.push_back(previous[oldIndex].bounds);
+                    changes.push_back({oldIndex++, kMissingCaster});
+                    continue;
+                }
+                if (oldIndex == previous.size() || current[newIndex].id < previous[oldIndex].id) {
+                    dirtyBounds.push_back(current[newIndex].bounds);
+                    changes.push_back({kMissingCaster, newIndex++});
+                    continue;
+                }
+                const auto& old = previous[oldIndex];
+                const auto& next = current[newIndex];
+                if (layered) { currentForPrevious[oldIndex] = newIndex; }
+                const bool displacement = (old.tessellationKey != 0 || next.tessellationKey != 0) &&
+                    old.displacementMaterialKey != next.displacementMaterialKey;
+                const bool content = old.contentKey != next.contentKey || displacement;
+                const bool lod = old.lodKey != next.lodKey;
+                const bool texture = old.textureKey != next.textureKey;
+                const bool tessellation = old.tessellationKey != next.tessellationKey;
+                if (content || lod || texture || tessellation) {
+                    changes.push_back({oldIndex, newIndex, content, old.transformKey != next.transformKey,
+                        old.materialKey != next.materialKey || displacement, lod, texture, tessellation});
+                    dirtyBounds.push_back(old.bounds);
+                    dirtyBounds.push_back(next.bounds);
+                }
+                ++oldIndex;
+                ++newIndex;
+            }
+        }
+    };
+    std::unordered_map<const std::vector<VirtualShadowMapCasterState>*, Diff> diffs;
+};
+
+struct VirtualShadowMapPhysicalPool::Impl
+{
+    struct MarkPermutation
+    {
+        int pageShift;
+        bool lightGrid, receiverMask, gpuWork, localFiltered, celestial;
+        bool operator==(const MarkPermutation&) const = default;
+    };
+    struct MarkPipeline
+    {
+        MarkPermutation permutation;
+        std::unique_ptr<ShaderModule> shader;
+        std::unique_ptr<ComputePipeline> pipeline;
+    };
+    struct ResetPermutation
+    {
+        bool clusterPageRaster, dirtyPageHierarchy, compactBuild, instanceBuild;
+        bool operator==(const ResetPermutation&) const = default;
+    };
+    struct ResetPipeline
+    {
+        ResetPermutation permutation;
+        std::shared_ptr<ShaderModule> shader;
+        std::shared_ptr<ComputePipeline> pipeline;
+    };
+    Device* device = nullptr;
+    std::shared_ptr<virtual_shadow_map_detail::SharedShadowPoolFrame> committed, pending, recording;
+    std::array<std::shared_ptr<ShaderModule>, 10> shaders;
+    std::array<std::shared_ptr<ComputePipeline>, 10> pipelines;
+    std::shared_ptr<ResetPipeline> batchedReset;
+    std::vector<std::shared_ptr<virtual_shadow_map_detail::SharedShadowPoolFrame>> frames;
+    std::shared_ptr<MarkPipeline> viewMark;
+    virtual_shadow_map_detail::ShadowBatchRecordingScratch batchScratch;
+    std::vector<BufferBarrierDesc> barriers, activeViewBarriers;
+    Result<> recordViewMark(CommandBuffer& commands, ResourceRegistry& registry, ShadowPush common, uint32_t jobTable,
+        std::span<const VirtualShadowMapFaceRequest> faces, const VirtualShadowMapSettings& settings,
+        const ClusterLightGridSnapshot* grid, const ViewConstants& view, bool localFiltered, bool includeCelestial,
+        std::string& log, CPUProfileRecorder* profiler);
+};
+
+struct VirtualShadowMaps::Programs
+{
+    Device* device = nullptr;
+    uint64_t coverageKey = 0;
+    bool collectReceiverCoverage = false;
+    bool collectGPUWork = false;
+    bool optimizeProjectionStatistics = false;
+    bool groupProjectionStatistics = false;
+    bool directional = false;
+    uint32_t projectionFilterMode = UINT32_MAX;
+    bool adaptiveRayCount = false;
+    bool localSMRTStateReuse = false;
+    uint32_t markCacheLevels = 12;
+    int markPageShift = -1;
+    bool compactBuild = false;
+    bool pageWindowRaster = false;
+    bool clusterPageRaster = false;
+    bool packedRasterWork = false;
+    bool coarseInteriorClip = false;
+    bool coarseTicketLOD = false;
+    bool fineTicketLOD = false;
+    bool packedHardwareClip = false;
+    bool streamCandidateCache = false;
+    bool singleScanStreamLOD = false;
+    bool parallelStreamLOD = false;
+    bool directBuildGroupLOD = false;
+    bool clusterHybridRaster = false;
+    bool twoPassHZB = false;
+    bool hierarchyHZB = false;
+    bool instanceBuild = false;
+    bool dirtyPageHierarchy = false;
+    bool receiverMask = false;
+    bool staticPageHZB = false;
+    bool refinedReceiver = false;
+    bool sharedPhysicalPool = false;
+    bool batchBuildRaster = false;
+    bool compactShadowViews = false;
+    bool gpuLOD = false;
+    std::array<std::unique_ptr<ShaderModule>, 30> shaders;
+    std::array<std::unique_ptr<ComputePipeline>, 16> compute;
+    std::unique_ptr<ComputePipeline> selectLOD;
+    std::unique_ptr<ComputePipeline> hybridClear, hybridRaster;
+    std::unique_ptr<ComputePipeline> buildRasterHZB, retestRasterHZB;
+    std::unique_ptr<ComputePipeline> prepareHierarchyHZB, resetHierarchyPost, retestHierarchyHZB, finalizeHierarchyPost;
+    int onePassPageShift = -1;
+    bool onePassLocalFiltered = false;
+    int onePassDirFilterMode = -2;
+    std::array<std::unique_ptr<ShaderModule>, 2> onePassShaders;
+    std::array<std::unique_ptr<ComputePipeline>, 2> onePassComputes;
+    int onePassDirComputeFilterMode = -2;
+    std::unique_ptr<ShaderModule> onePassDirShader;
+    std::unique_ptr<ComputePipeline> onePassDirCompute;
+    std::unique_ptr<GraphicsPipeline> raster;
+    std::unique_ptr<GraphicsPipeline> packedRaster;
+    std::unique_ptr<ShaderModule> coarseWorkShader, coarseRasterShader, packedCoarseFinalizeShader;
+    std::unique_ptr<ComputePipeline> buildCoarseWork, packedCoarseFinalize;
+    std::unique_ptr<GraphicsPipeline> packedCoarseRaster;
+    std::unique_ptr<GraphicsPipeline> clear;
+};
+
+struct VirtualShadowMaps::Cache
+{
+    Device* device = nullptr;
+    std::shared_ptr<virtual_shadow_map_detail::ShadowAtlas> atlas;
+    std::shared_ptr<virtual_shadow_map_detail::ShadowAtlas> staticAtlas;
+    std::shared_ptr<Buffer> staticHZB;
+    struct DynamicCaster { size_t index; uint64_t lastChanged; };
+    std::vector<DynamicCaster> dynamic; // Sorted indices into this submitted snapshot.
+    uint64_t cacheFrame = 0, recordedFrame = 0;
+    uint64_t worldSnapshotToken = 0;
+    std::shared_ptr<Buffer> pages;
+    std::shared_ptr<Buffer> lodSelection;
+    std::shared_ptr<Buffer> lodStatistics;
+    std::shared_ptr<Buffer> lodZeroChanges;
+    std::shared_ptr<void> lodPageRequestsOwner;
+    Buffer* lodPageRequests = nullptr;
+    uint32_t lodPageTableSerial = 0;
+    uint32_t lodPageCount = 0;
+    bool lodRequestsEnabled = false;
+    uint64_t lodLayoutKey = 0;
+    std::vector<virtual_shadow_map_detail::ShadowProjection> projections;
+    std::vector<std::array<int64_t, 2>> origins;
+    std::weak_ptr<void> casterOwner;
+    std::shared_ptr<const std::vector<VirtualShadowMapCasterState>> casters;
+    VirtualShadowMapSettings settings;
+    VirtualShadowMapLight light;
+    float farPlane = 0;
+    uint64_t sceneIdentity = 0, dependencyKey = 0;
+    uint64_t geometryRevision = 0, texturePublicationRevision = 0, tessellationKey = 0;
+    uint32_t epoch = 0;
+    bool enabled = false;
+    bool receiverMask = false;
+    GPUCompletionPoint completion;
+    std::shared_ptr<SubmissionTransaction> submission;
+    std::weak_ptr<virtual_shadow_map_detail::SharedShadowPoolStorage> physicalPoolStorage;
+    uint64_t poolSerial = 0;
+};
+
+struct VirtualShadowMaps::ResourcePool
+{
+    static constexpr size_t kCasterLayerBufferFirst = 25;
+    static constexpr size_t kCoarseRasterQueue = kCasterLayerBufferFirst + 2 * VirtualShadowMapCasterLayerBindings::kBufferCount;
+    struct BufferEntry
+    {
+        std::shared_ptr<Buffer> buffer;
+        GPUCompletionPoint completion;
+    };
+    struct TextureEntry
+    {
+        virtual_shadow_map_detail::ShadowAtlas resource;
+        GPUCompletionPoint completion;
+        uint32_t pageSize = 0;
+    };
+    Device* device = nullptr;
+    std::array<std::vector<BufferEntry>, kCoarseRasterQueue + 1> buffers;
+    std::array<std::vector<TextureEntry>, 4> textures;
+    std::array<std::shared_ptr<TextureView>, 2> externalViews;
+    std::array<VirtualShadowMapCasterLayerCache, 2> casterLayerCaches;
+    VirtualShadowMapResourcePoolStats stats;
+
+    Result<std::shared_ptr<Buffer>> buffer(size_t slot, const BufferDesc& desc, const GPUCompletionPoint& completion)
+    {
+        BufferEntry* vacant = nullptr;
+        if (completion.valid()) {
+            for (auto& entry : buffers[slot]) {
+                // Descriptor leases retain allocations, not wrappers. Completion
+                // covers those GPU users; wrapper owners protect cache readers
+                // and deferred projection results independently of that point.
+                if (entry.buffer.use_count() != 1 || !entry.completion.isComplete()) { continue; }
+                const auto& existing = entry.buffer->desc();
+                if (existing.size >= desc.size && existing.structureStride == desc.structureStride &&
+                    existing.usage == desc.usage && existing.memoryLocation == desc.memoryLocation) {
+                    entry.completion = completion;
+                    ++stats.bufferReuses;
+                    return entry.buffer;
+                }
+                vacant = &entry;
+            }
+        }
+        if (vacant) { vacant->buffer.reset(); ++stats.bufferEvictions; }
+        auto created = device->createBuffer(desc);
+        if (!created) {
+            if (vacant) {
+                std::erase_if(buffers[slot], [](const auto& entry) { return !entry.buffer; });
+            }
+            return std::unexpected(created.error());
+        }
+        ++stats.bufferCreates;
+        std::shared_ptr<Buffer> result = std::move(*created);
+        if (completion.valid()) {
+            if (vacant) { *vacant = {result, completion}; }
+            else { buffers[slot].push_back({result, completion}); }
+        }
+        return result;
+    }
+
+    Result<virtual_shadow_map_detail::ShadowAtlas> texture(size_t slot, const TextureDesc& desc, const GPUCompletionPoint& completion, uint32_t pageSize)
+    {
+        TextureEntry* vacant = nullptr;
+        if (completion.valid()) {
+            for (auto& entry : textures[slot]) {
+                if (entry.resource.texture.use_count() != 1 || !entry.completion.isComplete()) { continue; }
+                const auto& existing = entry.resource.texture->desc();
+                if (existing.width == desc.width && existing.height == desc.height && existing.format == desc.format &&
+                    existing.usage == desc.usage) {
+                    entry.completion = completion;
+                    entry.pageSize = pageSize;
+                    ++stats.textureReuses;
+                    return entry.resource;
+                }
+                vacant = &entry;
+            }
+        }
+        if (vacant) { vacant->resource = {}; ++stats.textureEvictions; }
+        auto created = device->createTexture(desc);
+        if (!created) {
+            if (vacant) {
+                std::erase_if(textures[slot], [](const auto& entry) { return !entry.resource.texture; });
+            }
+            return std::unexpected(created.error());
+        }
+        ++stats.textureCreates;
+        auto view = device->createTextureView(**created, {.format = desc.format});
+        if (!view) {
+            if (vacant) {
+                std::erase_if(textures[slot], [](const auto& entry) { return !entry.resource.texture; });
+            }
+            return std::unexpected(view.error());
+        }
+        ++stats.viewCreates;
+        virtual_shadow_map_detail::ShadowAtlas result{std::move(*created), std::move(*view)};
+        if (completion.valid()) {
+            if (vacant) { *vacant = {result, completion, pageSize}; }
+            else { textures[slot].push_back({result, completion, pageSize}); }
+        }
+        return result;
+    }
+};
+
+struct VirtualShadowMaps::State
+{
+    // Backing owners contain no State/cache links. Results and projection
+    // commands may retain these across faces without forming frame chains.
+    struct Resources
+    {
+        // materials, page table, coverage, work, statistics, projections, view, indirect, reuse, owners.
+        std::array<std::shared_ptr<Buffer>, 10> buffers;
+        std::shared_ptr<Buffer> pointFaces;
+        std::shared_ptr<Buffer> projectionJobs;
+        std::shared_ptr<Buffer> projectionGrid;
+        std::shared_ptr<Buffer> receiverGeometry;
+        std::shared_ptr<Buffer> cacheDiagnostics;
+        std::shared_ptr<Buffer> coarseRasterQueue;
+        std::shared_ptr<Buffer> hybridDepth, rasterHZB, hierarchyHZBQueue;
+        std::shared_ptr<virtual_shadow_map_detail::ShadowAtlas> staticAtlas;
+        std::shared_ptr<Buffer> staticHZB, staticHZBJobs, clusterVisibility;
+        std::shared_ptr<Buffer> lodContext, lodGroupStates, lodSelection, lodChanges, lodStatistics;
+        std::shared_ptr<void> lodPageRequestsOwner;
+        Buffer* lodPageRequests = nullptr;
+        uint32_t lodPageCount = 0;
+        bool lodSelectionReused = false;
+        std::shared_ptr<VirtualShadowMapGPUHierarchy> gpuLOD;
+        std::shared_ptr<virtual_shadow_map_detail::SharedShadowPoolStorage> physicalPoolStorage;
+        std::array<std::shared_ptr<const VirtualShadowMapCasterLayerBindings>, 2> casterLayers;
+        std::array<std::shared_ptr<Texture>, 3> textures; // atlas, shadow, debug
+        std::array<std::shared_ptr<TextureView>, 3> views;
+    };
+    std::shared_ptr<Resources> resources = std::make_shared<Resources>();
+    std::shared_ptr<ResourcePool> pool;
+    ShadowPush push{};
+    ViewConstants receiverView{};
+    std::array<float, 3> projectionOrigin{};
+    bool pointLightFaceSelection = false;
+    std::shared_ptr<ResourceRegistry> registry;
+    std::shared_ptr<Programs> programs;
+    std::vector<ResourceLease> leases;
+    std::array<Texture*, 2> outputTextures{};
+    bool externalOutput = false;
+    std::shared_ptr<Cache> previous;
+    std::shared_ptr<Cache> next;
+    uint64_t previousWorldSnapshotToken = 0;
+    bool projectionPending = true;
+    struct BatchWork
+    {
+        uint32_t hierarchyGroups = 0, buildGroups = 0, compactBatches = 0;
+        uint32_t hierarchyHZBBatches = 0;
+        uint32_t visibilityBatches = 0, mergeDrawOffset = 0, hybridDrawOffset = 0;
+        uint32_t staticGeometry = 0, dynamicGeometry = 0, hzbJobs = UINT32_MAX;
+        bool mergeStatic = false;
+    } batch;
+    struct PendingReset
+    {
+        bool valid = false, groupedFineRaster = false, staticPageHZB = false, reuse = false;
+        uint32_t rectangleCapacity = 0, remapLevelCount = 0, boundsLayers = 0, resetGroups = 0;
+        Buffer* previousPages = nullptr;
+    } pendingReset;
+    std::function<Result<>()> finish;
+};
+
+} // namespace metallic::render
