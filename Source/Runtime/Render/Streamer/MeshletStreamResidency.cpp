@@ -1976,6 +1976,7 @@ bool MeshletStreamResidencyManager::allocatePageStorage(uint32_t pageIndex)
             evictionCandidateCursor_ = evictionCandidates_.size();
             ++stats_.frameResidentBudgetFailureCount;
             ++stats_.totalResidentBudgetFailureCount;
+            ++stats_.frameAllocationEvictionSchedulingFailureCount;
             ++stats_.frameAllocationFailureCount;
             ++stats_.totalAllocationFailureCount;
             return false;
@@ -1987,6 +1988,7 @@ bool MeshletStreamResidencyManager::allocatePageStorage(uint32_t pageIndex)
     if (!allocation.valid()) {
         ++stats_.frameResidentBudgetFailureCount;
         ++stats_.totalResidentBudgetFailureCount;
+        ++stats_.frameAllocationStorageFailureCount;
         ++stats_.frameAllocationFailureCount;
         ++stats_.totalAllocationFailureCount;
         return false;
@@ -1995,6 +1997,7 @@ bool MeshletStreamResidencyManager::allocatePageStorage(uint32_t pageIndex)
     if (allocation.offset > std::numeric_limits<uint32_t>::max() ||
         allocation.allocatedSize > std::numeric_limits<uint32_t>::max()) {
         storage_.release(allocation);
+        ++stats_.frameAllocationAddressRangeOverflowCount;
         ++stats_.frameAllocationFailureCount;
         ++stats_.totalAllocationFailureCount;
         return false;
@@ -2357,6 +2360,9 @@ void MeshletStreamResidencyManager::resetFrameStats()
     stats_.frameEvictedPrefetchPages = 0;
     stats_.frameAllocationFailureCount = 0;
     stats_.frameAllocationBudgetDeferralCount = 0;
+    stats_.frameAllocationEvictionSchedulingFailureCount = 0;
+    stats_.frameAllocationStorageFailureCount = 0;
+    stats_.frameAllocationAddressRangeOverflowCount = 0;
     stats_.frameEvictionScanCount = 0;
     stats_.frameEvictionCandidateTests = 0;
     stats_.cpuWork = {};

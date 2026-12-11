@@ -3588,11 +3588,19 @@ public:
         const std::array<float, 2> priorities{1e9f, 1.0f};
         (void)residency.consumeGpuRequests({.loadPageIds = requests, .loadPriorities = priorities});
         for (uint32_t retry = 0; retry < 100; ++retry) { (void)residency.requestPage(large); }
+        const auto attributedFailures = [](const MeshletStreamResidencyStats& stats) {
+            return uint64_t(stats.frameAllocationBudgetDeferralCount) + stats.frameAllocationEvictionSchedulingFailureCount +
+                stats.frameAllocationStorageFailureCount + stats.frameAllocationAddressRangeOverflowCount;
+        };
         const auto stats = residency.stats();
         if (!residency.pageAllocated(small) || residency.pageAllocated(large) ||
             stats.cpuWork.allocationAttempts != 2 || stats.cpuWork.budgetRetrySuppressed != 100 ||
             stats.frameAllocationFailureCount != 1 || stats.usedResidentBytes > stats.maxResidentBytes) {
             return RHITestResult::fail("Budget gate blocked a smaller fit or repeated impossible allocations");
+        }
+        if (attributedFailures(stats) != stats.frameAllocationFailureCount ||
+            stats.frameAllocationBudgetDeferralCount != 1 || stats.totalAllocationFailureCount != 1) {
+            return RHITestResult::fail("No-candidate allocation failure was not attributed exactly once");
         }
         for (uint32_t root : roots) {
             if (!residency.pageAllocated(root) || residency.unloadPage(root)) {
@@ -3600,6 +3608,11 @@ public:
             }
         }
         residency.beginFrame();
+        const auto nextFrame = residency.stats();
+        if (nextFrame.frameAllocationFailureCount != 0 || attributedFailures(nextFrame) != 0 ||
+            nextFrame.totalAllocationFailureCount != stats.totalAllocationFailureCount) {
+            return RHITestResult::fail("Frame rollover did not clear the allocation failure breakdown while preserving the lifetime total");
+        }
         (void)residency.requestPage(large);
         if (residency.stats().cpuWork.allocationAttempts != 1) {
             return RHITestResult::fail("New frame did not refresh admission eligibility");

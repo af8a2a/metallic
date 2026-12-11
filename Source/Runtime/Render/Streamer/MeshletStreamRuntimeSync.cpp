@@ -602,6 +602,9 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.requestOverflows = stats.frameGpuRequestOverflowCount;
     result.allocationFailures = stats.frameAllocationFailureCount;
     result.allocationBudgetDeferrals = stats.frameAllocationBudgetDeferralCount;
+    result.allocationEvictionSchedulingFailures = stats.frameAllocationEvictionSchedulingFailureCount;
+    result.allocationStorageFailures = stats.frameAllocationStorageFailureCount;
+    result.allocationAddressRangeOverflows = stats.frameAllocationAddressRangeOverflowCount;
     result.uploadBytes = stats.frameUploadBytes;
     result.totalUploadBytes = stats.totalUploadBytes;
     result.storedUploadBytes = stats.frameStoredUploadBytes;
@@ -814,6 +817,10 @@ nlohmann::json MeshletStreamRuntime::debugSnapshot(bool includePages) const
             {"pendingPatchCount", stats.pendingPatchCount}, {"frameGpuRequestCount", stats.frameGpuRequestCount},
             {"frameGpuRequestOverflowCount", stats.frameGpuRequestOverflowCount}, {"frameGpuInvalidRequestCount", stats.frameGpuInvalidRequestCount},
             {"frameEvictedPageCount", stats.frameEvictedPageCount}, {"frameAllocationFailureCount", stats.frameAllocationFailureCount},
+            {"frameAllocationBudgetDeferralCount", stats.frameAllocationBudgetDeferralCount},
+            {"frameAllocationEvictionSchedulingFailureCount", stats.frameAllocationEvictionSchedulingFailureCount},
+            {"frameAllocationStorageFailureCount", stats.frameAllocationStorageFailureCount},
+            {"frameAllocationAddressRangeOverflowCount", stats.frameAllocationAddressRangeOverflowCount},
             {"frameEvictionScanCount", stats.frameEvictionScanCount}, {"frameEvictionCandidateTests", stats.frameEvictionCandidateTests},
             {"frameAllocationDeferredCount", stats.frameAllocationDeferredCount}, {"frameAdmissionDeferredCount", stats.frameAdmissionDeferredCount},
             {"frameCachedUnusedPageCount", stats.frameCachedUnusedPageCount}, {"frameResidentDemandTransitionCount", stats.frameResidentDemandTransitionCount},
