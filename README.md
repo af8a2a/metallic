@@ -1,25 +1,108 @@
 # Metallic
 
-Metallic 是一个以 **C++23 + Slang + Vulkan** 为核心的实验性实时渲染框架。仓库包含可视化编辑器、数据驱动的 RenderGraph、面向 Bindless / 动态渲染 / Mesh Shader / Ray Query 的 RHI，以及路径追踪、实时 OpenPBR 光照、RTXDI、NRD 去噪、GPU-driven 可见性缓冲等内置渲染样例。
+![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=cplusplus)
+![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20%2B%20Shader%20Object-AC162C?style=flat-square&logo=vulkan)
+![Slang](https://img.shields.io/badge/Shaders-Slang-4B32C3?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)
 
-## 特性一览
+**Metallic** 是一个以 **C++23 + Slang + Vulkan 1.3** 为核心的现代实时渲染与离线参考统一实验框架。引擎围绕数据驱动的 **RenderGraph**、Bindless / `VK_EXT_shader_object` RHI 与 Meshlet 流送架构构建，集成了 **GPU-Driven Visibility Buffer、Lumen 风格实时 GI、Virtual Shadow Maps、OpenPBR 路径追踪、16.8M PPLL / 硬件 LSS 实时毛发、Separable Burley 次表面散射、Task/Mesh Shell-Fur、PCG 动态云影地形**，以及完整的 **GPU 角色蒙皮 / 稀疏形变 / SMP 布料物理与 3BA 软体动力学**管线。
 
-| 领域 | 内容 |
-| --- | --- |
-| 编辑器 | SDL3 + Dear ImGui（docking）+ ImNodes；Viewport、Scene Browser、Inspector、Assets、Console、Profiler、NVML Monitor、Statistics 及独立 RenderGraph 编辑窗口 |
-| RenderGraph | `.metallic_graph.json` 可序列化图资产、Pass 反射、活动子图裁剪、拓扑排序、自动屏障与 Bindless 描述符绑定 |
-| RHI 与 Vulkan 后端 | RAII 设备与资源抽象；Volk、VMA、动态渲染、`VK_EXT_shader_object`、Timeline Semaphore 与版本化 Pipeline Cache |
-| 场景与流送 | glTF/GLB 与 OpenUSD 导入；meshlet / LOD / cluster 离线构建（`MeshletStreamAsset`）与运行时异步分页驻留 |
-| 光追与 GPU-driven | BLAS/TLAS、PTLAS、CLAS、Ray Query；两阶段 HZB 剔除、Visibility Buffer、材质分箱与 Mesh Shader 绘制 |
-| 光照、降噪与超分 | 物理光照单位（lux/cd）、Cluster Light Grid、自动曝光、Lumen 风格 GI / SHaRC、VSM、NRD、Streamline DLSS |
-| 性能分析与诊断 | Tracy CPU/GPU 时序、Nsight NVTX 标记、Nsight Graphics Capture、Aftermath GPU 崩溃转储 |
+<p align="center">
+  <img src="Documentation/Showcase/hero_banner.jpg" alt="Metallic Renderer Showcase Hero Banner" width="100%">
+</p>
+
+---
+
+## 渲染 Showcase
+
+> 以下展示图均在 **NVIDIA GeForce RTX 5070 Ti** 上以 **1920×1080** 原生分辨率离线捕获自仓库内置样例，可通过对应命令在本地直接复现。
+
+### 1. 旗舰肖像毛发、皮肤次表面散射与硬件 LSS 光追对比
+
+<p align="center">
+  <img src="Documentation/Showcase/01_groom_skinsss_vs_lss_pt.jpg" alt="Groom Real-Time Flagship vs Hardware LSS Path Tracing" width="96%">
+</p>
+
+- **左侧实时管线（`groom-realtime-strands-lumen-dlss`）**：`GroomSubsystem`（`.mgrm` v2）+ Task/Mesh Shader 16.8M 零拷贝 PPLL + DOM 自阴影与 Zinke Dual-Scattering 多散射 + XPBD 发丝物理与 7 原语解剖学防穿模 + **Separable Burley SkinSSS**（OpenPBR 双叶高光 / 绒毛 / 湿角膜 / 发际线暖红渗色 / 耳廓背光透射）+ Lumen 双向 GI + **DLSS-DLAA Post-Fringe**（`16.34 ms / 61.2 fps`，ROI 较 64 spp 硬件 LSS 光追参考达到 `23.04 dB` PSNR）。
+- **右侧光追管线（`groom-pathtracing-lss-dlss-rr`）**：动态硬件 **Linear Swept Spheres (LSS)** BLAS 原地 Refit + OpenPBR/Chiang 6-Bounce 路径追踪 + **NVIDIA DLSS Ray Reconstruction**。
+
+### 2. 内置技术展台画廊
+
+| Sponza 实时 Lumen GI + VSM | 6 类 Chiang 2016 物理发质库 |
+| :---: | :---: |
+| ![Sponza Realtime GI and VSM](Documentation/Showcase/02_sponza_lumen_gi_vsm.jpg) | ![Groom 6-Archetype Hair Library](Documentation/Showcase/03_groom_hair_library.jpg) |
+| **Lumen GI + VSM**（`sponza-gi-realtime` · `9.20 ms`）<br>Mesh Cards Surface Cache + Global Distance Field + Radiance Cache + 虚拟阴影贴图 | **Groom Hair Library**（`groom-hair-library` · `9.62 ms`）<br>23,040 根发丝同屏对比乌黑 / 栗棕 / 金发 / 铜红 / 银白 / 湿发物理吸收与双散射 |
+
+| 4×4 km PCG 峡谷地形与动态体积云 | OpenPBR 路径追踪 + DLSS-RR |
+| :---: | :---: |
+| ![Ancient Rift Valley PCG Terrain and Volumetric Clouds](Documentation/Showcase/04_rift_valley_pcg_clouds.jpg) | ![ABeautifulGame OpenPBR Path Tracing + DLSS-RR](Documentation/Showcase/05_abeautifulgame_pt_dlss_rr.jpg) |
+| **Ancient Rift Valley 4×4**（`gpu-driven-ancient-rift-valley-4x4-daylight` · `6.36 ms`）<br>GPU-Driven 异步 Meshlet 流送、Virtual Texturing、动态体积云与地面云影 | **ABeautifulGame OpenPBR**（`pathtracing-sample-dlss-rr` · `10.26 ms`）<br>多弹射玻璃折射、金属/石材 OpenPBR 材质与 Streamline DLSS-RR 实时降噪 |
+
+| Task/Mesh Shader 实时 Shell-Fur 毛皮 | OpenPBR 物理织物与材质展台 |
+| :---: | :---: |
+| ![Shell-Fur VSM + Lumen GI](Documentation/Showcase/06_shell_fur_vsm_lumen.jpg) | ![OpenPBR Cloth & Fabric Library](Documentation/Showcase/07_openpbr_cloth_library.jpg) |
+| **Shell-Fur VSM + Lumen**（`shell-fur-vsm-lumen-lookdev` · `12.86 ms`）<br>位置焊接平滑法线、层间微视差、随机早剔除 V-Buffer、World VSM 与 Lumen 间接光 | **OpenPBR Cloth Library**（`lookdev-cloth-library` · `15.29 ms`）<br>8 类织物绒毛（Fuzz）、丝绒、亚麻、镂空蕾丝、涂层面料与金属丝织锦对比 |
+
+---
+
+### 3. 运行时角色驱动、GPU 实时身材滑块与 SMP 软体物理（本地角色管线）
+
+> [!NOTE]
+> 仓库内置完整的 `CharacterRigSubsystem` 运行时、GPU DQS + 单 Pass 稀疏形变内核、编辑器 **`Character Rig`** 控制面板以及 `Tools/` 下的角色/服装/毛发转换工具链。下列对比图基于本地外部角色与服装资产在 RTX 5070 Ti 旗舰管线（Lumen GI + SkinSSS + 3D Groom 发丝/眉睫 + DLSS-DLAA）上实时渲染验证，**第三方角色与服装资产遵循 `.gitignore` 策略保留在本地，不随仓库分发，CI 自动跳过**。
+
+| GPU 实时身材 + 服装锁步滑块（M2.2） | 定制 SMP 服装链与 13 组形态耦合防穿透（M2.3） |
+| :---: | :---: |
+| ![GPU Lock-Step Body and Outfit Morphs](Documentation/Showcase/char_m22_morph_lockstep.jpg) | ![SMP Cloth 13-Capsule Anti-Penetration A/B](Documentation/Showcase/char_m23_smp_collision_ab.jpg) |
+| **单 Pass 稀疏位置 + 有限差分法线形变**（`.mcmorph.bin`）<br>`Athletic / Baseline / Voluptuous` 28 项滑块实时同步驱动素体与全部服装槽位，零额外 Pass，精确维持逐顶点运动矢量与动态 CLAS | **子步 XPBD 弹簧-阻尼布料/藤蔓动力学 A/B 对比**<br>上：关闭身体碰撞（强背风下长裙穿入双腿）；下：开启 13 组形态耦合躯干/大腿/前臂胶囊体，零穿模且随身材滑块自动缩放 |
+
+| Catwalk 原地慢走循环与 2-Bone Leg IK（M2.4） | CBBE 3BA 软体骨骼阻尼惯性弹簧（M2.4） |
+| :---: | :---: |
+| ![Catwalk Walk Loop with Leg IK and SMP](Documentation/Showcase/char_m24_walk_cycle.jpg) | ![3BA Soft-Body 5x Inertial Delta Heatmap](Documentation/Showcase/char_m24_softbody_heatmap.jpg) |
+| **6 相位 CatwalkWalk 步态 + 高跟双模式**<br>解析双骨腿部 IK 脚掌贴地、8 字摆胯、待机重心与视线微动、3D Groom 头皮零回读随动及迈步裙摆防穿模 | **3BA 渐进胸链 + 臀/腹受控阻尼惯性（5× 差分热力图）**<br>自动识别 `L/R Breast01..03` / `NPC L/R Butt` / `NPC Belly`，与服装胸衣 100% 锁步，带解剖学包络限幅与腹式呼吸联动 |
+
+---
+
+## 性能实测参考（RTX 5070 Ti · 1920×1080）
+
+| 管线样例（Built-in Sample） | 渲染特性 | GPU 帧时 | 等效帧率 |
+| :--- | :--- | ---: | ---: |
+| `gpu-driven-ancient-rift-valley-4x4-daylight` | 4×4 km PCG 地形流送 + VSM + 动态体积云与云影 | `6.36 ms` | `157 fps` |
+| `sponza-gi-realtime` | Visibility Buffer + Lumen 风格实时 GI + VSM | `9.20 ms` | `109 fps` |
+| `groom-hair-library` | 6 类 Chiang 发质库（23,040 根发丝 / 253K 线段） | `9.62 ms` | `104 fps` |
+| `pathtracing-sample-dlss-rr` | `ABeautifulGame` OpenPBR 路径追踪 + DLSS-RR | `10.26 ms` | `97 fps` |
+| `groom-realtime-strands-dlss` | 15K Groom 16.8M PPLL + SkinSSS + DLSS-DLAA | `11.45 ms` | `87 fps` |
+| `shell-fur-vsm-lumen-lookdev` | Task/Mesh Shell-Fur + World VSM + Lumen GI | `12.86 ms` | `78 fps` |
+| `lookdev-cloth-library` | OpenPBR 8 类物理织物 LookDev 展台 | `15.29 ms` | `65 fps` |
+| `groom-realtime-strands-lumen-dlss` | **旗舰合体**：Lumen 双向 GI + SkinSSS + 16.8M PPLL + DLSS-DLAA | `16.34 ms` | `61 fps` |
+| `groom-pathtracing-lss-dlss-rr` | 动态硬件 LSS BLAS Refit + 6-Bounce 光追 + DLSS-RR | `44.71 ms` | `22 fps` |
+
+---
+
+## 系统架构与特性一览
+
+| 领域 | 核心能力 |
+| :--- | :--- |
+| **编辑器与交互工具** | SDL3 + Dear ImGui（docking）+ ImNodes；内置 Viewport、Scene Browser、Inspector、Material Graph、RenderGraph 独立编辑器、**Character Rig 控制面板**、Profiler、NVML Monitor、Console 与 `metallicctl` 远程调试协议 |
+| **RenderGraph 与着色器** | `.metallic_graph.json` 声明式图资产、Pass 反射、活动子图裁剪、拓扑排序、自动同步屏障、Bindless 描述符绑定；**ShaderCacheV3** 磁盘+内存级联缓存与 Slang 后台热重载 |
+| **RHI 与 Vulkan 1.3 后端** | RAII 设备与资源抽象；Volk、VMA、Dynamic Rendering、`VK_EXT_shader_object`、Timeline Semaphore、独立异步计算队列与版本化 Pipeline Cache |
+| **GPU-Driven 与资产流送** | glTF/GLB 与 OpenUSD 导入；离线 Meshlet / LOD / Cluster 烘焙（`MeshletStreamAsset`）与运行时异步分页驻留；两阶段 HZB 剔除、Visibility Buffer、材质分箱、Mesh Shader 绘制、动态 CLAS/PTLAS/BLAS 与递归细分 |
+| **实时 GI、阴影与大气** | 物理光照单位（lux/cd）、Cluster Light Grid、自动曝光与 ACES2 色调映射；Lumen 风格 GI（Mesh Cards Surface Cache / Mesh & Global Distance Fields / Radiance Cache / ScreenTrace / ShortRangeAO）、Virtual Shadow Maps（VSM）、物理大气、体积雾与动态体积云 |
+| **毛发、毛皮与次表面散射** | `GroomSubsystem`（`.mgrm` v2）、Task+Mesh+PPLL 零拷贝发丝、DOM 自阴影 + Zinke Dual-Scattering、XPBD 发丝模拟与 7 原语头肩防穿模、动态硬件 LSS 光追；**Separable Burley SkinSSS**（发际线渗色 / 背光透射 / 湿角膜）；Deferred Stochastic & Alpha-Blend **Shell-Fur** |
+| **角色驱动与实时物理** | `CharacterRigSubsystem`：GPU DQS/LBS 驻留流式页原地回写 + 增量 CLAS 更新 + 逐顶点运动矢量；单 Pass 稀疏位置/有限差分法线形变（`.mcmorph.bin`）；解析 2-Bone Leg IK、高跟双模式、自然待机微动与 `CatwalkWalk` 循环；定制 SMP 布料/藤蔓 XPBD + 13 组形态耦合碰撞体与 CBBE 3BA 软体阻尼弹簧 |
+| **路径追踪、降噪与超分** | OpenPBR 统一材质闭合、SHaRC 辐射缓存、RTXDI / ReSTIR DI、NRD 去噪；NVIDIA Streamline **DLSS-SR / DLAA / DLSS-RR / DLSS-NR** 与 Reflex 低延迟 |
+| **性能分析与诊断** | Tracy CPU/GPU 时序、Nsight NVTX 标记、一键 Nsight Graphics Capture + Replay GPU Trace、Nsight Aftermath 崩溃转储 |
+
+---
 
 ## 环境要求
 
-- **操作系统与编译器**：Windows x64 + Visual Studio MSVC（在 x64 Developer PowerShell 中运行）
-- **GPU 与图形 API**：支持 **Vulkan 1.3** 与 `VK_EXT_shader_object` 的显卡及驱动
+- **操作系统与编译器**：Windows x64 + Visual Studio MSVC（建议在 x64 Developer PowerShell 中执行构建）
+- **GPU 与图形 API**：支持 **Vulkan 1.3** 与 `VK_EXT_shader_object` 的显卡与驱动（硬件光追 / DLSS / LSS 特性需 NVIDIA RTX 系列 GPU）
 - **构建工具**：CMake ≥ 3.27、Ninja、Git（含 submodule）
 - **Shader 编译器**：Slang（默认位于 `External/slang`，或通过 `-DSLANG_ROOT=<path>` 指定）
+
+---
 
 ## 快速开始
 
@@ -34,21 +117,19 @@ git submodule update --init --recursive
 
 ### 2. 配置与构建
 
-日常开发配置（`metallic-dev`，默认启用 glTF、DLSS 与 SHaRC）：
+使用仓库自带的 CMake Presets（默认支持 Ninja + `/Z7` 调试信息 + 可选 `sccache`）：
 
 ```powershell
+# 日常开发配置（glTF + DLSS + SHaRC）
 cmake --preset metallic-dev
 cmake --build --preset metallic-dev
-```
 
-带调试符号的优化构建（支持 Nsight Graphics Capture）：
-
-```powershell
+# 带调试符号的优化构建（推荐用于体验 Showcase 与 Nsight Graphics Capture）
 cmake --preset metallic-relwithdebinfo
 cmake --build --preset metallic-relwithdebinfo
 ```
 
-包含 OpenUSD、NRD 与测试目标的完整构建（首次需先构建预编译依赖包）：
+包含 OpenUSD、NRD 与完整测试目标的构建（首次需先编译预编译依赖包）：
 
 ```powershell
 cmake --preset metallic-deps-debug
@@ -57,24 +138,51 @@ cmake --preset metallic-full
 cmake --build --preset metallic-full
 ```
 
-### 3. 运行编辑器与样例
+### 3. 运行编辑器与内置 Showcase
+
+推荐直接使用封装脚本 `./scripts/RunMetallic.ps1`（自动激活 x64 MSVC 环境并增量编译指定目标）：
 
 ```powershell
-# 启动编辑器（默认打开 Sponza GI / 物理大气样例）
-build-dev\Source\Metallic.exe
+# 启动主编辑器（默认加载 Sponza 实时 GI / 物理大气）
+.\scripts\RunMetallic.ps1 -Target Metallic -Preset metallic-relwithdebinfo
 
-# 指定场景或冒烟运行一帧后退出
-build-dev\Source\Metallic.exe --scene Asset/Sponza/glTF/Sponza.gltf
-build-dev\Source\Metallic.exe --smoke-test
+# 启动旗舰肖像毛发 + SkinSSS + Lumen GI + DLSS-DLAA 展台
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'groom-realtime-strands-lumen-dlss')
+
+# 启动 6 类 Chiang 物理发质库
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'groom-hair-library')
+
+# 启动 Sponza 实时 GI vs 路径追踪对比展台
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'sponza-gi-compare')
+
+# 启动 ABeautifulGame OpenPBR 路径追踪 + DLSS-RR
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'pathtracing-sample-dlss-rr')
+
+# 启动 Shell-Fur World VSM + Lumen GI 展台
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'shell-fur-vsm-lumen-lookdev')
+
+# 启动 4x4 km Ancient Rift Valley PCG 峡谷与动态云影（可在 Runtime Settings -> CloudView 调节风速风向）
+.\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -Preset metallic-relwithdebinfo -ExecutablePath 'Source/LookDev.exe' -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight')
 ```
 
-编辑器内置多组渲染样例（路径追踪、OpenPBR LookDev、RTXDI、GPU-Driven Visibility Buffer / Terrain 等），可在顶部菜单 **Built-in Sample** 中切换，也支持直接将 `.gltf` / `.glb` / `.usd` 场景或 `.metallic_graph.json` 管线资产拖入窗口加载。
+无界面离线复现 1080p Showcase 截图或查询全部内置样例：
 
-构建 `MetallicPCGWorld` 后，在编辑器的 **File → Open Scene** 打开构建目录下的 `Asset/MeshletCache/AncientRiftValley4x4/ancient_rift_valley_4x4_wind_cloud.metallic_scene.json`，可观察局部云团和地面云影一起移动。在 **Runtime Settings → CloudView → Scene cloud settings** 中可调整风速和风向。
+```powershell
+# 查看全部内置 Sample ID
+.\build-relwithdebinfo\Source\LookDev.exe --list-samples
+
+# 无边框 1920x1080 离线渲染任意内置样例为 PPM
+.\build-relwithdebinfo\Source\LookDev.exe --sample sponza-gi-realtime --frames 48 --capture out.ppm
+
+# 运行 Groom 旗舰实时 vs 硬件 LSS 路径追踪基准对比
+.\build-relwithdebinfo\Source\MetallicGroomSample.exe --compare-flagship Captures\GroomFlagship
+```
+
+编辑器内也可通过顶部菜单 **Built-in Sample** 随时切换全部样例，或直接将 `.gltf` / `.glb` / `.usd` 场景与 `.metallic_graph.json` 管线资产拖入视口加载。
 
 ### 4. 运行测试
 
-CPU 与工具链基础验证（无需可选闭源 SDK）：
+CPU、场景、任务系统与工具链基础回归验证（无需可选闭源 SDK）：
 
 ```powershell
 cmake --preset metallic-ci
@@ -82,6 +190,8 @@ cmake --build --preset metallic-ci
 ctest --preset metallic-ci
 ```
 
+---
+
 ## 许可证
 
-Metallic 本体基于 [MIT License](LICENSE) 发布。`External/` 下的第三方依赖以及 `Shaders/Licenses/`、`Asset/` 中随附的着色器与模型资产受各自原始许可证约束，再分发或商用前请查阅对应目录下的版权与许可声明。
+Metallic 本体基于 [MIT License](LICENSE) 发布。`External/` 下的第三方依赖以及 `Shaders/Licenses/`、`Asset/` 中随附的着色器与模型资产受各自原始许可证约束，再分发或商用前请查阅对应目录下的版权与许可声明。`Documentation/Showcase/char_m2*.jpg` 仅用于展示引擎角色驱动与物理管线的实机渲染效果，所涉外部角色及服装资产不随本仓库分发。
