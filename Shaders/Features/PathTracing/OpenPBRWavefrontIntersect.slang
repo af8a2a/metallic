@@ -42,7 +42,7 @@ void openPbrWavefrontIntersectMain(uint3 id : SV_DispatchThreadID)
         ScenePathTracePush push = withTextureFeedbackSampling(basePush, pixel);
 
         HitInfo hit;
-        bool found = traceClosestWithRawHit(rayRec.ray, push, hit, rawHit);
+        bool found = traceClosestWithRawHit(rayRec.ray, 1.0e-5, sceneView().current.clipOrtho.y, push, hit, rawHit);
         if (!found) {
             WavefrontPathState state = loadWavefrontPathState(pixel, push.width);
             if (push.debugView != kOpenPBRDebugViewFinal) {

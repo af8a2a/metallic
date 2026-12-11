@@ -99,7 +99,7 @@ void openPbrWavefrontShadeComplexMain(uint3 id : SV_DispatchThreadID)
                     }
                     ray.origin = offsetRay(hit.position, openPbrRayOffsetNormal(ray.direction, hit.geometryNormal));
                     if (depth == 0u) { primarySurface = false; }
-                    found = traceClosest(ray, push, hit);
+                    found = traceClosest(ray, 1.0e-5, sceneView().current.clipOrtho.y, push, hit);
                 }
             }
 

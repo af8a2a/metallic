@@ -393,7 +393,7 @@ public bool traceClosestImpl(Ray ray, float tMin, float tMax, ScenePathTracePush
     hit = (HitInfo)0;
     return false;
 #else
-    return traceStreamClosest(ray, max(tMin, 0.0001), max(tMax, 0.001),
+    return traceStreamClosest(ray, max(tMin, 1.0e-5), max(tMax, 0.001),
         push, hit, opaqueShadow, classifyShadow);
 #endif
 }
@@ -410,7 +410,7 @@ public bool traceClosest(Ray ray, ScenePathTracePush push, out HitInfo hit)
     return traceClosest(ray, camera.clipOrtho.x, camera.clipOrtho.y, push, hit);
 }
 
-public bool traceClosestWithRawHit(Ray ray, ScenePathTracePush push, out HitInfo hit, out StreamRawHit rawHit)
+public bool traceClosestWithRawHit(Ray ray, float tMin, float tMax, ScenePathTracePush push, out HitInfo hit, out StreamRawHit rawHit)
 {
     bool unusedOpaqueShadow = false;
 #if METALLIC_REALTIME_DEFERRED
@@ -418,10 +418,15 @@ public bool traceClosestWithRawHit(Ray ray, ScenePathTracePush push, out HitInfo
     rawHit = (StreamRawHit)0;
     return false;
 #else
-    ViewCameraConstants camera = sceneView().current;
-    return traceStreamClosest(ray, max(camera.clipOrtho.x, 0.0001), max(camera.clipOrtho.y, 0.001),
+    return traceStreamClosest(ray, max(tMin, 1.0e-5), max(tMax, 0.001),
         push, hit, unusedOpaqueShadow, false, false, rawHit);
 #endif
+}
+
+public bool traceClosestWithRawHit(Ray ray, ScenePathTracePush push, out HitInfo hit, out StreamRawHit rawHit)
+{
+    ViewCameraConstants camera = sceneView().current;
+    return traceClosestWithRawHit(ray, camera.clipOrtho.x, camera.clipOrtho.y, push, hit, rawHit);
 }
 
 public bool traceClosestShadow(Ray ray, float tMin, float tMax, ScenePathTracePush push, out bool opaqueShadow, out HitInfo hit)

@@ -173,7 +173,7 @@ public float3 openPbrShadowTransmittance(
     return traceStrictOpaqueShadow(ray, 0.001, remainingDistance) ? float3(0.0) : float3(1.0);
 #else
     if ((push.deferredSettings & kScenePathTraceStrictOpaqueShadows) != 0u) {
-        return traceStrictOpaqueShadow(ray, 0.001, remainingDistance) ? float3(0.0) : float3(1.0);
+        return traceStrictOpaqueShadow(ray, 1.0e-4, remainingDistance) ? float3(0.0) : float3(1.0);
     }
 #endif
 #endif
@@ -183,7 +183,7 @@ public float3 openPbrShadowTransmittance(
     for (uint hitIndex = 0u; hitIndex < kOpenPBRShadowTransmissionMaxHits; ++hitIndex) {
         HitInfo shadowHit;
         bool opaqueShadow;
-        if (!traceClosestShadow(ray, 0.001, remainingDistance, push, opaqueShadow, shadowHit) || shadowHit.t >= remainingDistance) {
+        if (!traceClosestShadow(ray, 1.0e-4, remainingDistance, push, opaqueShadow, shadowHit) || shadowHit.t >= remainingDistance) {
             return transmittance;
         }
         if (opaqueShadow) { return float3(0.0); }
@@ -198,7 +198,7 @@ public float3 openPbrShadowTransmittance(
             transmittance *= 1.0 - alpha;
             remainingDistance -= shadowHit.t;
             ray.origin = offsetRay(shadowHit.position, openPbrRayOffsetNormal(ray.direction, shadowHit.geometryNormal));
-            if (remainingDistance <= 0.001 || luminanceMax(transmittance) <= 0.0001) { return transmittance; }
+            if (remainingDistance <= 1.0e-4 || luminanceMax(transmittance) <= 0.0001) { return transmittance; }
             continue;
         }
 #endif

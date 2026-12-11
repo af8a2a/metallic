@@ -163,7 +163,11 @@ internal float3 pathTraceOpenPBRCore(
             }
         }
         if (needsTrace) {
-            found = traceClosest(ray, push, hit);
+            if (depth == 0u && alphaLayers == 0u) {
+                found = traceClosest(ray, push, hit);
+            } else {
+                found = traceClosest(ray, 1.0e-5, sceneView().current.clipOrtho.y, push, hit);
+            }
             if (recordPrimaryQuery) {
                 primaryQuery.hit = hit;
                 primaryQuery.found = found;

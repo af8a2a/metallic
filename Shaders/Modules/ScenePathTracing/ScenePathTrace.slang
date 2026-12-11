@@ -106,7 +106,10 @@ public float3 pathTrace(
 
     for (uint depth = 0u; depth < maxDepth; ++depth) {
         HitInfo hit;
-        if (!traceClosest(ray, push, hit)) {
+        bool found = depth == 0u
+            ? traceClosest(ray, push, hit)
+            : traceClosest(ray, 1.0e-5, sceneView().current.clipOrtho.y, push, hit);
+        if (!found) {
             if (captureSpecularHitDistance) {
                 specularHitDistance = 65504.0;
                 captureSpecularHitDistance = false;

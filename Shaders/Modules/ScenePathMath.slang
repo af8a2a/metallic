@@ -101,7 +101,8 @@ public RayCone primaryRayConeFromPixel(float2 pixel, ViewConstants view)
 
 public float3 offsetRay(float3 position, float3 normal)
 {
-    return position + normal * 0.001;
+    float scale = max(1.0, max(abs(position.x), max(abs(position.y), abs(position.z))));
+    return position + normal * (1.0e-4 * scale);
 }
 
 public float3 cameraForwardFrom(float4 eye, float4 center)
