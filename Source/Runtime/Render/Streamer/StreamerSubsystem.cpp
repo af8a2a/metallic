@@ -509,10 +509,13 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork);
         if (!result) { return result; }
         preparePhase.next("Stream GPUScene binding");
-        preparePhase.work("descriptorBindings", 1);
+        Buffer* gpuSceneInstances = gpuScene->globalBufferViews().instances.buffer;
+        preparePhase.work("descriptorBindings", gpuSceneInstances != nullptr ? 1u : 0u);
         // recordPreGraph publishes GPUScene instance uploads with an AllCommands
         // shader-read barrier, including this stream TLAS input compute pass.
-        result = stream.bindGPUSceneInstances(*gpuScene->globalBufferViews().instances.buffer);
+        // Standalone path-resolved graphs may not publish GPUScene buffers;
+        // passing nullptr clears the handle so TLAS generation uses software coverage.
+        result = stream.bindGPUSceneInstances(gpuSceneInstances);
         if (!result) { return result; }
         preparePhase.end();
         if (!prepareRecorder.sections.empty()) { context.publishCpuProfile(prepareRecorder.sections); }

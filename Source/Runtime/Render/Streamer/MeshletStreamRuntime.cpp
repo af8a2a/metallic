@@ -4555,9 +4555,13 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
     return {};
 }
 
-Result<> MeshletStreamRuntime::bindGPUSceneInstances(Buffer& instances)
+Result<> MeshletStreamRuntime::bindGPUSceneInstances(Buffer* instances)
 {
-    return registry_->storageBuffer(instances).transform([&](auto handle) {
+    if (instances == nullptr) {
+        gpuSceneInstanceHandle_ = {};
+        return {};
+    }
+    return registry_->storageBuffer(*instances).transform([&](auto handle) {
         gpuSceneInstanceHandle_ = std::move(handle);
     });
 }
