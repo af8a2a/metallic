@@ -795,8 +795,12 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
                         instScalpVertBase = uint32_t(scalpRestVertices.size());
                         instScalpIdxBase = uint32_t(scalpIndices.size());
                         instScalpTriCount = uint32_t(triCnt);
-                        // Transform scalp vertices by instance worldMatrix so crowd offsets stay aligned.
-                        const float4x4 scalpMat = worldMatrix * renderNodes[scalpNodeIdx].worldMatrix;
+                        // When attachedRenderNode is bound, worldMatrix already includes
+                        // renderNodes[scalpNodeIdx].worldMatrix (e.g. high-heel mountMatrix lift);
+                        // only compose with the node matrix for detached crowd offsets.
+                        const float4x4 scalpMat = (inst.attachedRenderNode >= 0)
+                            ? worldMatrix
+                            : (worldMatrix * renderNodes[scalpNodeIdx].worldMatrix);
                         scalpRestVertices.reserve(scalpRestVertices.size() + prim.positions.size());
                         for (const float3& vp : prim.positions) {
                             const float4 wv = scalpMat * float4(vp.x, vp.y, vp.z, 1.0f);

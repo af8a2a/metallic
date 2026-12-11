@@ -1,15 +1,22 @@
 #include "Runtime/Render/Profiling/RHIProfiling.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
+#include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/Task/TaskSystem.h"
 #include "Editor/EditorApplication.h"
 #include "Editor/NsightLaunchOptions.h"
 #include "Runtime/Render/RenderSample.h"
 
+#include <SDL3/SDL.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,6 +83,7 @@ void printUsage()
         "  --pathtracing-rr             Use hardware LSS Path Tracing + DLSS-RR pipeline\n"
         "  --sample <id>                Override pipeline with any built-in sample ID\n"
         "  --hdri <path>                Override environment HDRI (.exr or .hdr)\n"
+        "  --capture-fullbody <dir>     Capture 1080p full-body & neck/wrist/ankle seam views to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -118,6 +126,193 @@ const metallic::render::RenderSampleDesc* findLocalCharacter(
     return partialMatch;
 }
 
+bool writeRgba8Ppm(const std::filesystem::path& path, const std::vector<uint32_t>& rgba, uint32_t width, uint32_t height)
+{
+    if (rgba.size() < size_t(width) * size_t(height)) { return false; }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.good()) { return false; }
+    const std::string header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
+    out.write(header.data(), std::streamsize(header.size()));
+    std::vector<uint8_t> rgb(size_t(width) * size_t(height) * 3u);
+    const auto* src = reinterpret_cast<const uint8_t*>(rgba.data());
+    for (size_t i = 0; i < size_t(width) * size_t(height); ++i) {
+        rgb[i * 3u + 0u] = src[i * 4u + 0u];
+        rgb[i * 3u + 1u] = src[i * 4u + 1u];
+        rgb[i * 3u + 2u] = src[i * 4u + 2u];
+    }
+    out.write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+    return out.good();
+}
+
+int runFullBodyCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const std::filesystem::path& outDir)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[FullBodyCapture] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[FullBodyCapture] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[FullBodyCapture] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!document.documentWarning().empty()) {
+        spdlog::warn("[FullBodyCapture] Scene warning: {}", document.documentWarning());
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr uint32_t kFrames = 12u;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[FullBodyCapture] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    const bool needStreamline = sample.desc.requiresStreamline;
+    if (!preview.initialize(false, true, false, false, {}, needStreamline)) {
+        spdlog::error("[FullBodyCapture] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    struct CaptureShot {
+        const char* name;
+        std::array<double, 3> eye;
+        std::array<double, 3> center;
+        double fovDeg;
+    };
+    // Detect vertical high-heel mountMatrix lift from primary source so head/wrist shots stay centered
+    double liftY = 0.0;
+    if (!document.sources().empty()) {
+        const double ty = static_cast<double>(document.sources().front().mountMatrix.a13);
+        if (std::isfinite(ty) && ty > 0.0 && ty <= 0.35) {
+            liftY = ty;
+        }
+    }
+    spdlog::info("[FullBodyCapture] Auto vertical lift offset = {:+.4f} m", liftY);
+
+    // Metric 1:1m standing character shots (feet soles Y=0.0m, height ~1.70m + liftY, eyes Y~1.59m + liftY,
+    // neck Y~1.44m + liftY, L/R wrists X~+-0.35m Y~0.99m + liftY, L/R ankles/heels Y~0.00..0.26m)
+    const std::array<CaptureShot, 6> shots{{
+        {"FullBody_Front",        {0.00, 0.94 + liftY * 0.55,  2.82}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
+        {"FullBody_ThreeQuarter", {1.55, 0.98 + liftY * 0.55,  2.30}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
+        {"FullBody_Back",         {0.00, 0.96 + liftY * 0.55, -2.82}, {0.00, 0.90 + liftY * 0.50,  0.00}, 38.0},
+        {"Seam_FaceNeck",         {0.00, 1.54 + liftY,         0.56}, {0.00, 1.50 + liftY,         0.02}, 36.0},
+        {"Seam_WristHands",       {0.35, 0.99 + liftY,         0.42}, {0.35, 0.97 + liftY,         0.02}, 34.0},
+        {"Seam_AnkleFeet",        {0.00, 0.16 + liftY * 0.25,  0.68}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
+    }};
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json report = nlohmann::json::array();
+
+    for (size_t idx = 0; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        nlohmann::json cam{
+            {"eye", shot.eye},
+            {"center", shot.center},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", shot.fovDeg},
+            {"projection", "perspective"},
+            {"znear", 0.03},
+            {"zfar", 100.0},
+        };
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[FullBodyCapture] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({0.25, 0.0, 0.08});
+            sim->properties["windTurbulence"] = 0.15;
+            sim->properties["resetSerial"] = int(idx + 1);
+        }
+        g.markDirty();
+
+        double vbufferMs = 0.0, deferredMs = 0.0, skinSssMs = 0.0;
+        double strandsMs = 0.0, fiberMs = 0.0, dlssSrMs = 0.0, totalMs = 0.0;
+        for (uint32_t f = 0; f < kFrames; ++f) {
+            const bool readback = (f == kFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[FullBodyCapture] {} render failed: {}", shot.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                const auto& st = stats.back();
+                totalMs = st.gpuMilliseconds;
+                for (const auto& n : st.nodes) {
+                    if (n.name == "VBuffer") { vbufferMs = n.gpuMilliseconds; }
+                    else if (n.name == "Deferred") { deferredMs = n.gpuMilliseconds; }
+                    else if (n.name == "SkinSSS") { skinSssMs = n.gpuMilliseconds; }
+                    else if (n.name == "Strands") { strandsMs = n.gpuMilliseconds; }
+                    else if (n.name == "Fiber") { fiberMs = n.gpuMilliseconds; }
+                    else if (n.name == "DLSSSR") { dlssSrMs = n.gpuMilliseconds; }
+                }
+            }
+        }
+        const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        spdlog::info("[FullBodyCapture] Saved {} ({:.2f} ms total: VBuf={:.2f} Def={:.2f} SSS={:.2f} Str={:.2f} Fib={:.2f} DLSS={:.2f})",
+            ppmPath.filename().string(), totalMs, vbufferMs, deferredMs, skinSssMs, strandsMs, fiberMs, dlssSrMs);
+        report.push_back({
+            {"shot", shot.name},
+            {"vbufferMs", vbufferMs},
+            {"deferredMs", deferredMs},
+            {"skinSssMs", skinSssMs},
+            {"strandsMs", strandsMs},
+            {"fiberMs", fiberMs},
+            {"dlssSrMs", dlssSrMs},
+            {"totalMs", totalMs},
+        });
+    }
+    preview.bindRenderView(nullptr);
+    std::ofstream(outDir / "FullBodyReport.json") << report.dump(2) << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -135,6 +330,7 @@ int main(int argc, char** argv)
     std::string characterQuery;
     std::string sceneOverride;
     std::string hdriOverride;
+    std::string captureFullBodyOutDir;
 
     for (int index = 1; index < argc; ++index) {
         if (warmupOptions.consume(argv[index])) { continue; }
@@ -198,7 +394,8 @@ int main(int argc, char** argv)
             waitForGraphicsDebugger = true;
             continue;
         }
-        if (argument == "--character" || argument == "--scene" || argument == "--sample" || argument == "--hdri") {
+        if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
+            argument == "--hdri" || argument == "--capture-fullbody") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
@@ -213,8 +410,10 @@ int main(int argc, char** argv)
             } else if (argument == "--sample") {
                 pipelineSampleId = value;
                 explicitPipeline = true;
-            } else {
+            } else if (argument == "--hdri") {
                 hdriOverride = value;
+            } else {
+                captureFullBodyOutDir = value;
             }
             continue;
         }
@@ -273,6 +472,15 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureFullBodyOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing full-body views: sample='{}' scene='{}' out='{}'",
+            selectedSampleId, selectedScenePath, captureFullBodyOutDir);
+        return runFullBodyCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            captureFullBodyOutDir);
+    }
     spdlog::info("[HighQualityCharacter] Launching sample='{}' scene='{}'", selectedSampleId, selectedScenePath);
 
     metallic::EditorApplication app;

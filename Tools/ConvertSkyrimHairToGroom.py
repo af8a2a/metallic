@@ -104,7 +104,7 @@ def load_head_glb_surface(glb_path: Path) -> tuple[np.ndarray, np.ndarray, np.nd
     all_n = [head_n]
     for mi in range(1, len(gltf["meshes"])):
         mname = gltf["meshes"][mi].get("name", "").lower()
-        if "bust" in mname and "cap" not in mname:
+        if ("bust" in mname or "body" in mname) and "cap" not in mname:
             bv, bn = read_mesh(mi)
             all_v.append(bv)
             all_n.append(bn)
@@ -788,6 +788,8 @@ def main() -> None:
     parser.add_argument("--flyaway-opacity-min", type=float, default=0.64, help="Minimum opacity for flyaway strands (default 0.64)")
     parser.add_argument("--flyaway-opacity-max", type=float, default=0.82, help="Maximum opacity for flyaway strands (default 0.82)")
     parser.add_argument("--cheek-tuck", type=float, default=1.0, help="Cheekbone side-lock clumping & bare-cheek sweep strength [0..1] (default 1.0)")
+    parser.add_argument("--mcchar", type=Path, default=None, help="Optional canonical metric .mcchar.json; synthesizes at calibrated portrait scale against full-body surface then maps exactly to metric meters")
+    parser.add_argument("--scene-out", type=Path, default=None, help="Optional explicit output .metallic_scene.json path")
     args = parser.parse_args()
 
     out_dir = args.output_dir if args.output_dir.is_absolute() else (REPO_ROOT / args.output_dir)
@@ -839,6 +841,30 @@ def main() -> None:
         raise RuntimeError(f"No valid hair ribbons extracted from {args.hair_nif}")
 
     head_v, head_n, body_v, body_n = load_head_glb_surface(head_glb)
+
+    # If targeting a canonical metric character (.mcchar.json), map the full-body
+    # collision surface into calibrated portrait-normalized units for synthesis,
+    # then apply the exact inverse similarity transform to points & radii so
+    # full-body shoulder/back collision and metric scale are both exact.
+    metric_ratio = 1.0
+    portrait_eye_ref = np.array([0.0, 0.1762, 0.3180], dtype=np.float64)
+    metric_eye_ref = None
+    if args.mcchar is not None:
+        mc_path = args.mcchar if args.mcchar.is_absolute() else (REPO_ROOT / args.mcchar)
+        mc = json.loads(mc_path.read_text(encoding="utf-8"))
+        s_m = float(mc["coordinateSystem"]["skyrimToMeters"])
+        g_z = float(mc["coordinateSystem"]["groundZSky"])
+        s_p = float(args.scale)
+        metric_ratio = s_m / s_p
+        # Exact image of eye_center_sky in metric space: (-ex*s_m, (ez - g_z)*s_m, ey*s_m)
+        metric_eye_ref = np.array(
+            [-float(eye_center_sky[0]) * s_m, (float(eye_center_sky[2]) - g_z) * s_m, float(eye_center_sky[1]) * s_m],
+            dtype=np.float64,
+        )
+        head_v = ((head_v.astype(np.float64) - metric_eye_ref) / metric_ratio + portrait_eye_ref).astype(np.float32)
+        body_v = ((body_v.astype(np.float64) - metric_eye_ref) / metric_ratio + portrait_eye_ref).astype(np.float32)
+        print(f"[MetricMode] mcchar={mc_path.name} s_m={s_m:.6f} ratio={metric_ratio:.5f} eye_m={metric_eye_ref.round(4)}")
+
     records, pts, ribbon_ids = synthesize_groom_strands(
         ribbons=ribbons,
         eye_center_sky=eye_center_sky,
@@ -859,6 +885,12 @@ def main() -> None:
         cheek_tuck=args.cheek_tuck,
     )
 
+    if metric_eye_ref is not None:
+        pts = pts.astype(np.float64)
+        pts[:, :3] = (pts[:, :3] - portrait_eye_ref[None, :]) * metric_ratio + metric_eye_ref[None, :]
+        pts[:, 3] *= metric_ratio
+        pts = pts.astype(np.float32)
+
     mgrm_path = out_dir / f"{args.name}.mgrm"
     header = struct.pack("<IIII", MGRM_MAGIC, MGRM_V1, len(records), len(pts))
     mgrm_path.write_bytes(header + records.tobytes() + pts.astype(np.float32).tobytes())
@@ -875,12 +907,25 @@ def main() -> None:
         strand_group_ids=ribbon_ids,
     )
 
-    strands_json, _scene_out = write_hair_materials_and_scene(
+    strands_json, scene_out = write_hair_materials_and_scene(
         out_dir=out_dir,
         name=args.name,
         color_preset=args.color_preset,
-        head_scene_path=head_scene,
+        head_scene_path=head_scene if args.scene_out is None else None,
     )
+    if args.scene_out is not None and head_scene.exists():
+        sc_dst = args.scene_out if args.scene_out.is_absolute() else (REPO_ROOT / args.scene_out)
+        sc = json.loads(head_scene.read_text(encoding="utf-8"))
+        import os
+
+        rel_groom = Path(os.path.relpath(strands_json, sc_dst.parent)).as_posix()
+        companions = [g for g in sc.get("world", {}).get("grooms", []) if int(g.get("id", 1)) != 1]
+        sc["world"]["grooms"] = [
+            {"id": 1, "name": args.name, "assetPath": rel_groom, "visible": True},
+            *companions,
+        ]
+        sc_dst.write_text(json.dumps(sc, indent=4) + "\n", encoding="utf-8")
+        print(f"[Scene] Wrote Groom LookDev scene: {sc_dst}")
     print(f"[Done] Groom ready: {strands_json}")
 
 

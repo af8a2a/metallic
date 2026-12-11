@@ -1960,10 +1960,14 @@ std::vector<LocalHighQualityCharacterSample> loadLocalHighQualityCharacterSample
 {
     std::vector<LocalHighQualityCharacterSample> result;
     const std::string flagshipGraph = "Pipelines/Samples/groom_realtime_strands_lumen_dlss.metallic_graph.json";
+    const std::string metricGraphCandidate = "Pipelines/Samples/character_metric_lumen_dlss.metallic_graph.json";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(projectPath(flagshipGraph), ec)) { return result; }
+    const std::string metricFlagshipGraph =
+        std::filesystem::is_regular_file(projectPath(metricGraphCandidate), ec) ? metricGraphCandidate : flagshipGraph;
 
-    auto addIfPresent = [&](std::string id, std::string name, std::string description, std::string scenePath) {
+    auto addIfPresent = [&](std::string id, std::string name, std::string description, std::string scenePath,
+                            const std::string& graphPath) {
         std::error_code fileEc;
         const std::filesystem::path absScene = projectPath(scenePath);
         if (!std::filesystem::is_regular_file(absScene, fileEc)) { return; }
@@ -1974,7 +1978,7 @@ std::vector<LocalHighQualityCharacterSample> loadLocalHighQualityCharacterSample
         });
         if (duplicate) { return; }
         result.emplace_back(std::move(id), std::move(name), std::move(description),
-            std::move(scenePath), flagshipGraph);
+            std::move(scenePath), graphPath);
     };
 
     // Curated local Annie reconstructed character & groom presets (ignored in git, absent in CI).
@@ -1982,22 +1986,38 @@ std::vector<LocalHighQualityCharacterSample> loadLocalHighQualityCharacterSample
         kDefaultHighQualityCharacterSampleId,
         "HighQualityCharacter / Annie (KoralinaWolfCut)",
         "Local reconstructed Annie portrait with KoralinaWolfCut obsidian 3D groom on the flagship Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
-        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_KoralinaWolfCut.metallic_scene.json");
+        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_KoralinaWolfCut.metallic_scene.json",
+        flagshipGraph);
+    addIfPresent(
+        "high-quality-character-annie-fullbody",
+        "HighQualityCharacter / Annie FullBody 3BA (Metric 1:1m)",
+        "Local canonical metric 1:1m Annie full body (CBBE 3BA + Hands Redone + CBBE Feet + XPMSSE rig/morph sidecar + metric KoralinaWolfCut/Lashes/Brows) on the metric Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
+        "Asset/LookDev/GroomShowcase/LocalCharacters/AnnieFullBody_KoralinaWolfCut.metallic_scene.json",
+        metricFlagshipGraph);
+    addIfPresent(
+        "high-quality-character-annie-fullbody-base",
+        "HighQualityCharacter / Annie FullBody 3BA Base (Metric 1:1m)",
+        "Local canonical metric 1:1m Annie full body base (Head + 3BA Body + Hands Redone + CBBE Feet) without hair groom.",
+        "Asset/LookDev/GroomShowcase/LocalCharacters/AnnieFullBody.metallic_scene.json",
+        metricFlagshipGraph);
     addIfPresent(
         "high-quality-character-annie-coven",
         "HighQualityCharacter / Annie (AnnieCoven)",
         "Local reconstructed Annie portrait with AnnieCoven 3D groom on the flagship Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
-        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_AnnieCoven.metallic_scene.json");
+        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_AnnieCoven.metallic_scene.json",
+        flagshipGraph);
     addIfPresent(
         "high-quality-character-annie-bae",
         "HighQualityCharacter / Annie (KoralinaBae)",
         "Local reconstructed Annie portrait with KoralinaBae 3D groom on the flagship Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
-        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_KoralinaBae.metallic_scene.json");
+        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_KoralinaBae.metallic_scene.json",
+        flagshipGraph);
     addIfPresent(
         "high-quality-character-annie-portrait",
         "HighQualityCharacter / Annie (Portrait Base)",
         "Local reconstructed Annie head/bust portrait (OpenPBR skin, wet cornea, alpha-masked lashes) without hair groom.",
-        "Asset/LookDev/GroomShowcase/GroomLookDev_AnniePortrait.metallic_scene.json");
+        "Asset/LookDev/GroomShowcase/GroomLookDev_AnniePortrait.metallic_scene.json",
+        flagshipGraph);
 
     // Auto-discover additional local reconstructed character scenes under GroomShowcase/LocalCharacters/
     // and any extra GroomLookDev_Annie*.metallic_scene.json files kept locally.
@@ -2025,11 +2045,14 @@ std::vector<LocalHighQualityCharacterSample> loadLocalHighQualityCharacterSample
             if (stem.starts_with("GroomLookDev_")) { stem.erase(0, std::string_view("GroomLookDev_").size()); }
             const std::string slug = slugifyCharacterToken(stem);
             if (slug.empty()) { continue; }
+            const bool isMetricFullBody = slug.find("fullbody") != std::string::npos ||
+                slug.find("metric") != std::string::npos;
             addIfPresent(
                 "high-quality-character-" + slug,
                 "HighQualityCharacter / " + stem,
                 "Auto-discovered local reconstructed character LookDev scene.",
-                std::move(rel));
+                std::move(rel),
+                isMetricFullBody ? metricFlagshipGraph : flagshipGraph);
         }
     };
     collectLocalScenes(projectPath("Asset/LookDev/GroomShowcase"), true);
