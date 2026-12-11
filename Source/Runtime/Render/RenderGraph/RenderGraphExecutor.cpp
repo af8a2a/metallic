@@ -1179,7 +1179,7 @@ struct RenderGraphExecutor::Impl {
             } else {
                 const scene::Scene* source = nullptr;
                 // Only an explicit asset binding or an absent world may resolve path.
-                Result<> result = resources->manager().resolveScene(properties, nullptr, log).transform([&](auto value) { source = std::move(value); });
+                Result<> result = resources->manager().resolveScene(properties, nullptr, log, dependency.requireCpuGeometry).transform([&](auto value) { source = std::move(value); });
                 if (!result) { log = "Pass '" + node.name + "' scene resolution failed: " + log; return result; }
                 bindings[index] = captureSceneBinding(source);
             }

@@ -730,6 +730,9 @@ struct RenderGraphSceneDependency {
     // Passes that read current transforms during execution can reuse compiled
     // state across transform edits. Prepared scene resources still synchronize.
     bool recompileOnTransform = true;
+    // Passes that read CPU primitive positions/indices directly (rather than
+    // streaming through StreamerSubsystem) require full CPU geometry import.
+    bool requireCpuGeometry = false;
     bool operator==(const RenderGraphSceneDependency&) const = default;
 };
 

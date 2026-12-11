@@ -7,7 +7,10 @@ namespace {
 
 class BunnyWireframePass final : public RasterPass {
 public:
-    RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
+    RenderGraphSceneDependency sceneDependency() const override
+    {
+        return {.source = RenderGraphSceneSource::World, .requireCpuGeometry = true};
+    }
 
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {

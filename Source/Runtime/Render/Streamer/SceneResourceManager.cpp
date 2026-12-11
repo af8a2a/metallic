@@ -80,7 +80,8 @@ struct SceneResourceManager::Impl {
 Result<const scene::Scene*> SceneResourceManager::resolveScene(
     const RenderGraphProperties& properties,
     const scene::Scene* runtimeScene,
-    std::string& log)
+    std::string& log,
+    bool requireCpuGeometry)
 {
     const scene::Scene* outScene{};
     if (impl_ == nullptr) {
@@ -94,22 +95,37 @@ Result<const scene::Scene*> SceneResourceManager::resolveScene(
         return outScene;
     }
 
-    const std::string key = normalizedScenePath(scenePath).generic_string();
+    const std::filesystem::path resolvedPath = normalizedScenePath(scenePath);
+    const std::string baseKey = resolvedPath.generic_string();
+    const std::string key = requireCpuGeometry ? (baseKey + "|cpu") : baseKey;
     const auto found = impl_->scenes.find(key);
     if (found != impl_->scenes.end()) {
         outScene = found->second.get();
         return outScene;
     }
+    if (!requireCpuGeometry) {
+        if (const auto fullFound = impl_->scenes.find(baseKey + "|cpu"); fullFound != impl_->scenes.end()) {
+            outScene = fullFound->second.get();
+            return outScene;
+        }
+    }
 
     auto loadedScene = std::make_shared<scene::SceneDocument>();
-    const std::filesystem::path resolvedPath = normalizedScenePath(scenePath);
     auto assetPath = propertyPath(properties, "streamAssetPath");
     assetPath = assetPath.empty() ? scene::meshletStreamAssetPathFor(resolvedPath) : normalizedScenePath(assetPath);
     scene::MeshletStreamAsset asset;
     std::string cacheReason;
-    const bool metadataImport = (resolvedPath.extension() == ".gltf" || resolvedPath.extension() == ".glb") &&
+    const bool metadataImport = !requireCpuGeometry &&
+        (resolvedPath.extension() == ".gltf" || resolvedPath.extension() == ".glb") &&
         asset.open(assetPath, cacheReason) && asset.isRuntimeCompatibleForSource(resolvedPath, cacheReason);
-    if (!(metadataImport ? loadedScene->loadStreamMetadata(resolvedPath) : loadedScene->load(resolvedPath))) {
+    bool loaded = false;
+    if (metadataImport) {
+        loaded = loadedScene->loadStreamMetadata(resolvedPath);
+    }
+    if (!loaded) {
+        loaded = loadedScene->load(resolvedPath);
+    }
+    if (!loaded) {
         const std::string& detail = loadedScene->documentWarning().empty()
             ? loadedScene->lastLoadResult().error
             : loadedScene->documentWarning();

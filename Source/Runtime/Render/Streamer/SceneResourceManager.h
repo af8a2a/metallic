@@ -21,7 +21,8 @@ public:
     [[nodiscard]] Result<const scene::Scene*> resolveScene(
         const RenderGraphProperties& properties,
         const scene::Scene* runtimeScene,
-        std::string& log);
+        std::string& log,
+        bool requireCpuGeometry = false);
     [[nodiscard]] Result<std::shared_ptr<SceneResourceSnapshot>> beginAcquireAsync(
         Device& device,
         Queue& graphicsQueue,
