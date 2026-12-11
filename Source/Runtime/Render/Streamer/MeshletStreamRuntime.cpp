@@ -1302,6 +1302,7 @@ MeshletStreamRuntime::~MeshletStreamRuntime()
 Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRuntimeDesc& desc, std::string& log,
     PipelineCache* pipelineCache)
 {
+    SlangShaderValidationScope shaderValidationScope;
     profiling::CPUPhase phase("streamInit.reset");
     reset();
     device_ = &device;

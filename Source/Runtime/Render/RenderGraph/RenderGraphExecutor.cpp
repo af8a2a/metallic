@@ -4021,6 +4021,7 @@ Result<> RenderGraphExecutor::compile(
     impl_->capturedExternalSubmission.reset();
     RenderGraphLogScope compileScope(
         "compile graph '" + graph.name() + "' " + std::to_string(width) + "x" + std::to_string(height));
+    SlangShaderValidationScope shaderValidationScope;
     spdlog::info(
         "[RenderGraph] Compile inputs graphNodes={} graphEdges={} markedOutputs={} extraOutputs={}",
         graph.nodes().size(),
@@ -4409,7 +4410,8 @@ Result<> RenderGraphExecutor::compile(
             compileGraph.addTask({
                 .name = "Compile " + work.node->name,
                 .category = "Render compilation",
-            }, [&work] {
+            }, [&work, &shaderValidationScope] {
+                SlangShaderValidationScope::ThreadBinding validationBinding(shaderValidationScope);
                 RenderGraphLogScope scope(
                     "compile pass '" + work.node->name + "' (" + work.node->type + ")");
                 ScopedShaderDependencyCapture passCapture(work.node->shaderDependencies.get());

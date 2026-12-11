@@ -3628,6 +3628,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         const std::string markPageShiftDefine = std::to_string(markPageShift);
         const std::string projectionFilterModeDefine = std::to_string(push.filterMode);
         auto cacheSaveDeferral = ShaderRegistry::instance().deferPipelineCacheSaves(device);
+        SlangShaderValidationScope shaderValidationScope;
         enum class VSMShaderKind : uint8_t { Standard, PackedCoarseFinalize, CoarseWork, CoarseRaster };
         struct VSMShaderJob {
             VSMShaderKind kind = VSMShaderKind::Standard;
@@ -3818,6 +3819,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
         {
             const auto runShaderJob = [&](VSMShaderJob& job) {
+                SlangShaderValidationScope::ThreadBinding validationBinding(shaderValidationScope);
                 ScopedPreparedHotReloadShaders preparedScope(inheritedPreparedShaders);
                 ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
                 SlangShaderDesc shaderDesc{

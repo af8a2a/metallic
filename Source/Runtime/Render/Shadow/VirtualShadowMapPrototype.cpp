@@ -209,6 +209,7 @@ Result<> VirtualShadowMapPrototype::initialize(Device& device, const VirtualShad
     const std::array paths{directory.c_str()};
     const std::array capabilities{"spvMeshShadingEXT"};
     const std::array macros{SlangMacroDefine{"METALLIC_CUSTOM_COVERAGE", coverage->coverageProgramCount() ? "1" : "0"}};
+    SlangShaderValidationScope shaderValidationScope;
     for (size_t index = 0; index < state->shaders.size(); ++index) {
         auto compiled = ShaderRegistry::instance().getShader({
             .moduleName = "Features/VirtualShadowMaps/VirtualShadowMapPrototype",

@@ -1206,6 +1206,136 @@ std::vector<std::string> dependencyReadKeys(std::span<const ShaderDependencySnap
     return keys;
 }
 
+struct SlangShaderValidationScope::State {
+    struct EpochValidationState {
+        bool producerValidated = false;
+        std::unordered_set<std::string> validatedReadKeys;
+    };
+
+    std::mutex mutex;
+    std::map<std::vector<std::string>, std::shared_ptr<SlangSourceEpochPool::Epoch>> epochBySearchPaths;
+    std::unordered_map<const SlangSourceEpochPool::Epoch*, EpochValidationState> validatedByEpoch;
+
+    std::shared_ptr<SlangSourceEpochPool::Epoch> findEpoch(const std::vector<std::string>& key)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = epochBySearchPaths.find(key);
+        return found != epochBySearchPaths.end() ? found->second : nullptr;
+    }
+
+    void storeEpoch(std::vector<std::string> key, std::shared_ptr<SlangSourceEpochPool::Epoch> epoch)
+    {
+        if (!epoch) { return; }
+        std::lock_guard lock(mutex);
+        epochBySearchPaths[std::move(key)] = std::move(epoch);
+    }
+
+    void invalidateEpoch(const SlangSourceEpochPool::Epoch* epoch)
+    {
+        if (!epoch) { return; }
+        std::lock_guard lock(mutex);
+        validatedByEpoch.erase(epoch);
+        for (auto it = epochBySearchPaths.begin(); it != epochBySearchPaths.end();) {
+            if (it->second.get() == epoch) {
+                it = epochBySearchPaths.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool isProducerValidated(const SlangSourceEpochPool::Epoch* epoch)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = validatedByEpoch.find(epoch);
+        return found != validatedByEpoch.end() && found->second.producerValidated;
+    }
+
+    void markProducerValidated(const SlangSourceEpochPool::Epoch* epoch)
+    {
+        std::lock_guard lock(mutex);
+        validatedByEpoch[epoch].producerValidated = true;
+    }
+
+    std::vector<std::string> filterUnvalidatedReadKeys(
+        const SlangSourceEpochPool::Epoch* epoch,
+        std::span<const std::string> readKeys)
+    {
+        std::vector<std::string> unvalidated;
+        std::lock_guard lock(mutex);
+        const auto found = validatedByEpoch.find(epoch);
+        if (found == validatedByEpoch.end() || found->second.validatedReadKeys.empty()) {
+            unvalidated.assign(readKeys.begin(), readKeys.end());
+            return unvalidated;
+        }
+        const auto& known = found->second.validatedReadKeys;
+        for (const auto& key : readKeys) {
+            if (!known.contains(key)) {
+                unvalidated.push_back(key);
+            }
+        }
+        return unvalidated;
+    }
+
+    void markReadKeysValidated(
+        const SlangSourceEpochPool::Epoch* epoch,
+        std::span<const std::string> readKeys,
+        bool markProducer = false)
+    {
+        std::lock_guard lock(mutex);
+        auto& entry = validatedByEpoch[epoch];
+        if (markProducer) {
+            entry.producerValidated = true;
+        }
+        for (const auto& key : readKeys) {
+            entry.validatedReadKeys.insert(key);
+        }
+    }
+};
+
+thread_local SlangShaderValidationScope::State* gShaderValidationScope = nullptr;
+
+std::vector<std::string> buildValidationSearchKey(
+    const std::vector<std::filesystem::path>& normalizedSearchPaths,
+    uint64_t producerIdentity)
+{
+    std::vector<std::string> key;
+    key.reserve(normalizedSearchPaths.size() + 2);
+    key.push_back(hex(producerIdentity));
+    std::error_code cwdError;
+    const std::filesystem::path cwd = std::filesystem::current_path(cwdError);
+    key.push_back(cwdError ? std::string{} : pathKey(cwd));
+    for (const auto& path : normalizedSearchPaths) {
+        key.push_back(pathKey(path));
+    }
+    return key;
+}
+
+SlangShaderValidationScope::SlangShaderValidationScope()
+    : previous_(gShaderValidationScope)
+{
+    if (!previous_) {
+        state_ = std::make_shared<State>();
+        gShaderValidationScope = state_.get();
+    }
+}
+
+SlangShaderValidationScope::~SlangShaderValidationScope() noexcept
+{
+    gShaderValidationScope = previous_;
+}
+
+SlangShaderValidationScope::ThreadBinding::ThreadBinding(const SlangShaderValidationScope& scope) noexcept
+    : previous_(gShaderValidationScope)
+{
+    gShaderValidationScope = scope.target();
+}
+
+SlangShaderValidationScope::ThreadBinding::~ThreadBinding() noexcept
+{
+    gShaderValidationScope = previous_;
+}
+
 Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     const SlangShaderDesc& desc,
     const SlangShaderCacheOptions& cacheOptions,
@@ -1248,7 +1378,31 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
             auto planningConfig = OwnedSlangSessionConfig::create(nullptr, prepared->owned.descriptor,
                 prepared->sessionPolicy(cacheOptions), nullptr, log);
             if (seal && planningConfig) {
-                ordinaryLease = SlangSourceEpochPool::acquire(planningConfig->normalizedSearchPaths(), seal, log);
+                auto* validationScope = gShaderValidationScope;
+                if (validationScope) {
+                    const auto epochAcquireStarted = Clock::now();
+                    const auto searchKey = buildValidationSearchKey(planningConfig->normalizedSearchPaths(), seal->identity());
+                    if (auto scopedEpoch = validationScope->findEpoch(searchKey)) {
+                        std::string notifyReason;
+                        if (scopedEpoch->snapshot &&
+                            scopedEpoch->snapshot->validateNotifications(notifyReason) &&
+                            !scopedEpoch->snapshot->hasUnqualifiedLookups()) {
+                            ordinaryLease.epoch = std::move(scopedEpoch);
+                            ordinaryLease.reused = true;
+                            ordinaryLease.acquireTimeNanoseconds = elapsed(epochAcquireStarted);
+                        } else {
+                            validationScope->invalidateEpoch(scopedEpoch.get());
+                        }
+                    }
+                    if (!ordinaryLease.epoch) {
+                        ordinaryLease = SlangSourceEpochPool::acquire(planningConfig->normalizedSearchPaths(), seal, log);
+                        if (ordinaryLease.epoch) {
+                            validationScope->storeEpoch(searchKey, ordinaryLease.epoch);
+                        }
+                    }
+                } else {
+                    ordinaryLease = SlangSourceEpochPool::acquire(planningConfig->normalizedSearchPaths(), seal, log);
+                }
                 metrics.sourceEpochAcquireTimeNanoseconds = ordinaryLease.acquireTimeNanoseconds;
                 metrics.sourceEpochCaptureTimeNanoseconds = ordinaryLease.captureTimeNanoseconds;
                 metrics.sourceEpochReused = ordinaryLease.reused;
@@ -1291,13 +1445,38 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
                 validated = isWellFormedNamespaceProof(cachedEntry->proof) &&
                     snapshotContext->guard(log, SnapshotValidation::Notifications);
             } else {
+                auto* validationScope = gShaderValidationScope;
                 const auto producerStarted = Clock::now();
-                const bool producerValid = memoryEpoch->producer->validate(log, false);
+                bool producerValid = validationScope && validationScope->isProducerValidated(memoryEpoch.get());
+                if (!producerValid) {
+                    producerValid = memoryEpoch->producer->validate(log, false);
+                    if (producerValid && validationScope) {
+                        validationScope->markProducerValidated(memoryEpoch.get());
+                    }
+                }
                 metrics.producerValidationTimeNanoseconds += elapsed(producerStarted);
                 if (producerValid) {
                     const auto sourceStarted = Clock::now();
-                    validated = memoryEpoch->snapshot->validateDependencyReads(cachedEntry->readKeys, sourceReason);
+                    if (validationScope) {
+                        const auto unvalidatedKeys = validationScope->filterUnvalidatedReadKeys(
+                            memoryEpoch.get(), cachedEntry->readKeys);
+                        if (unvalidatedKeys.empty()) {
+                            validated = memoryEpoch->snapshot->validateNotifications(sourceReason);
+                        } else {
+                            validated = memoryEpoch->snapshot->validateDependencyReads(unvalidatedKeys, sourceReason);
+                            if (validated) {
+                                validationScope->markReadKeysValidated(memoryEpoch.get(), unvalidatedKeys);
+                            }
+                        }
+                        if (!validated) {
+                            validationScope->invalidateEpoch(memoryEpoch.get());
+                        }
+                    } else {
+                        validated = memoryEpoch->snapshot->validateDependencyReads(cachedEntry->readKeys, sourceReason);
+                    }
                     metrics.sourceValidationTimeNanoseconds += elapsed(sourceStarted);
+                } else if (validationScope) {
+                    validationScope->invalidateEpoch(memoryEpoch.get());
                 }
             }
             if (validated) {
@@ -1376,6 +1555,9 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
                 entry->readKeys = dependencyReadKeys(cachedDependencies);
                 entry->proof = std::move(cachedProof);
                 entry->cacheFileStamp = stamp;
+                if (gShaderValidationScope) {
+                    gShaderValidationScope->markReadKeysValidated(memoryEpoch.get(), entry->readKeys, true);
+                }
                 memoryEpoch->storeMemoryCache(memoryCacheKey, std::move(entry));
             }
         }

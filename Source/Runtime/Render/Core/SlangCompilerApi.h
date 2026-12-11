@@ -10,6 +10,7 @@
 #include <functional>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -209,6 +210,41 @@ struct SlangWarmupBatchResult {
 // resolver namespaces are validated before the complete batch is published.
 [[nodiscard]] Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(
     std::span<const SlangShaderDesc> requests, const SlangWarmupBatchOptions& options, std::string& log);
+
+// Scoped ShaderCacheV3 validation batch for multi-shader compilation phases
+// (e.g., RenderGraphExecutor::compile or runtime pipeline initialization).
+// Within one active scope, repeated memory-cache hits against the same live
+// source epoch reuse that epoch (after verifying zero OS directory-change
+// notifications) and deduplicate byte-level dependency reads so each source
+// file is byte-verified at most once per scope instead of once per shader.
+// Nested scopes reuse the active outer scope; use ThreadBinding to attach
+// worker threads launched inside the scope.
+class SlangShaderValidationScope {
+public:
+    struct State;
+
+    class ThreadBinding {
+    public:
+        explicit ThreadBinding(const SlangShaderValidationScope& scope) noexcept;
+        ~ThreadBinding() noexcept;
+        ThreadBinding(const ThreadBinding&) = delete;
+        ThreadBinding& operator=(const ThreadBinding&) = delete;
+
+    private:
+        State* previous_ = nullptr;
+    };
+
+    SlangShaderValidationScope();
+    ~SlangShaderValidationScope() noexcept;
+    SlangShaderValidationScope(const SlangShaderValidationScope&) = delete;
+    SlangShaderValidationScope& operator=(const SlangShaderValidationScope&) = delete;
+
+private:
+    State* target() const noexcept { return state_ ? state_.get() : previous_; }
+
+    std::shared_ptr<State> state_;
+    State* previous_ = nullptr;
+};
 
 // Process-global compilation policy. Configure it before shader compilation begins.
 void setSlangShaderDebugMode(SlangShaderDebugMode mode) noexcept;
