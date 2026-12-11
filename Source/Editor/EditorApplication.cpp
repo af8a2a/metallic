@@ -887,6 +887,7 @@ int EditorApplication::run(
         if (const char* count = std::getenv("METALLIC_SMOKE_TEST_FRAMES")) {
             smokeFrameCount = static_cast<uint32_t>(std::clamp(std::strtoul(count, nullptr, 10), 1ul, 256ul));
         }
+        spdlog::info("[Smoke] Starting editor frame sequence");
         for (uint32_t index = 0; index < smokeFrameCount; ++index) {
             if (environmentFlagEnabled("METALLIC_SMOKE_TEST_OUTPUT_PROFILES") && index % 4 == 0) {
                 constexpr render::DisplayOutputMode profiles[] = {render::DisplayOutputMode::HDR_scRGB,
