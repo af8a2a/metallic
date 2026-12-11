@@ -23,8 +23,6 @@ REQUIRED_CHILDREN = {
     "VSM mark": ("VSM mark dispatch", "VSM mark publish"),
     "VSM allocator": ("VSM allocator count", "VSM allocator allocate", "VSM allocator admit",
                       "VSM allocator physical", "VSM allocator assign"),
-    "VSM projection": ("VSM projection prepare", "VSM projection dispatch", "VSM projection publish"),
-    "VSM one-pass projection": ("VSM projection prepare", "VSM projection dispatch", "VSM projection publish"),
     "VSM static raster": ("VSM raster prepare", "VSM raster publish"),
     "VSM dynamic raster and restore": ("VSM raster prepare", "VSM raster publish"),
 }
@@ -38,7 +36,7 @@ def duration(value, label):
 
 def marker_frame(frame):
     """Validate individual instances before aggregating repeated face paths."""
-    stage = profile.profile_frame(frame)
+    stage = profile.profile_frame(frame, require_projection_details=True)
     node = next(n for n in frame["nodes"] if n["name"] == "Shadows")
     sections = node["sections"]
     paths, children, times = [], collections.defaultdict(list), {}

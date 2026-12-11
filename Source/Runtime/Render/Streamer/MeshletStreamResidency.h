@@ -285,7 +285,11 @@ struct MeshletStreamResidencyStats {
     uint64_t frameEvictedGeometryBytes = 0;
     uint32_t frameEvictedPrefetchPages = 0;
     uint32_t frameAllocationFailureCount = 0;
-    uint32_t frameAllocationBudgetDeferralCount = 0;
+    // The four counters below partition frameAllocationFailureCount.
+    uint32_t frameAllocationBudgetDeferralCount = 0; // Under pressure, no eviction candidate was selected.
+    uint32_t frameAllocationEvictionSchedulingFailureCount = 0;
+    uint32_t frameAllocationStorageFailureCount = 0;
+    uint32_t frameAllocationAddressRangeOverflowCount = 0;
     uint32_t frameEvictionScanCount = 0;
     uint32_t frameEvictionCandidateTests = 0;
     uint32_t frameAllocationDeferredCount = 0;

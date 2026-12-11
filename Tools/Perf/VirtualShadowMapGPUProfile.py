@@ -22,6 +22,7 @@ STAGES = ("reset", "mark", "allocator", "build", "raster", "projection")
 SECTION_NAMES = {f"VSM {stage}": stage for stage in STAGES}
 ONE_PASS_PROJECTION_SECTION = "VSM one-pass projection"
 SECTION_NAMES[ONE_PASS_PROJECTION_SECTION] = "projection"
+PROJECTION_SUBSTAGES = frozenset(("VSM projection prepare", "VSM projection dispatch", "VSM projection publish"))
 BUILD_SUBSTAGES = {
     "VSM build page hierarchy": "hierarchyMs",
     "VSM build direct": "directMs",
@@ -172,7 +173,9 @@ def describe(values):
             "p95": percentile(.95), "p99": percentile(.99), "minimum": ordered[0], "maximum": ordered[-1]}
 
 
-def profile_frame(frame, allow_disabled=False):
+def profile_frame(frame, allow_disabled=False, *, require_projection_details=False):
+    if frame.get("profilingOverflow", False):
+        raise ValueError(f"GPU timestamp frame {frame['frame']}: profilingOverflow is set")
     nodes = [node for node in frame["nodes"] if node["name"] == "Shadows"]
     if len(nodes) != 1 or nodes[0]["type"] != "VirtualShadowMapLightsPass":
         raise ValueError("Expected exactly one production Shadows VSM Lights pass")
@@ -181,11 +184,16 @@ def profile_frame(frame, allow_disabled=False):
     spans = {stage: [] for stage in STAGES}
     one_pass_count = 0
     selected = set()
+    projection_children = {}
     for index, section in enumerate(sections):
         parent = section["parent"]
         if parent != ROOT_PARENT and (isinstance(parent, bool) or not isinstance(parent, int) or parent < 0 or parent >= index):
             raise ValueError("Invalid GPU section parent ordering")
-        stage = SECTION_NAMES.get(section["name"])
+        name = section["name"]
+        if parent in projection_children and name in PROJECTION_SUBSTAGES and not section.get("cpuOnly", False):
+            duration(section.get("gpuMs"), f"frame {frame['frame']}, section {index}: {name}")
+            projection_children[parent].add(name)
+        stage = SECTION_NAMES.get(name)
         if stage is None:
             continue
         if section.get("cpuOnly", False):
@@ -196,8 +204,15 @@ def profile_frame(frame, allow_disabled=False):
                 raise ValueError("Nested VSM stage spans would double count GPU work")
             ancestor = sections[ancestor]["parent"]
         selected.add(index)
-        spans[stage].append(duration(section["gpuMs"], section["name"]))
-        one_pass_count += section["name"] == ONE_PASS_PROJECTION_SECTION
+        spans[stage].append(duration(section["gpuMs"], name))
+        one_pass_count += name == ONE_PASS_PROJECTION_SECTION
+        if require_projection_details and stage == "projection":
+            projection_children[index] = set()
+    for index, present in projection_children.items():
+        missing = PROJECTION_SUBSTAGES - present
+        if missing:
+            raise ValueError(f"GPU timestamp frame {frame['frame']}, section {index} ({sections[index]['name']}): "
+                             f"missing detailed children {sorted(missing)}")
     counts = {stage: len(values) for stage, values in spans.items()}
     face_counts = {counts[stage] for stage in ("reset", "mark", "allocator")}
     if len(face_counts) != 1:
@@ -434,7 +449,8 @@ def summarize_package(source):
         for case in data["cases"]:
             if case.get("gpuWorkDiagnostics", False) and data["mode"] != "diagnostic":
                 raise ValueError("GPU work instrumentation cannot enter ordinary timing evidence")
-            frames = [profile_frame(frame) for frame in case["frames"]]
+            detailed = case.get("gpuProfileDiagnostics", data.get("gpuProfileDiagnostics", False))
+            frames = [profile_frame(frame, require_projection_details=detailed) for frame in case["frames"]]
             work = [work_frame(frame, data["mode"]) for frame in case["frames"]]
             build = [build_frame(frame, data["mode"]) for frame in case["frames"]]
             present = ["gpuBuildDiagnostics" in frame.get("shadow", {}) for frame in case["frames"]]

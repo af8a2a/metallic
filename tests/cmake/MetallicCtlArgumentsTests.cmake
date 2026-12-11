@@ -4,6 +4,15 @@ if(NOT EXISTS "${METALLIC_CTL_EXECUTABLE}")
     message(FATAL_ERROR "Build MetallicCtl before running its argument tests")
 endif()
 
+execute_process(COMMAND "${METALLIC_CTL_EXECUTABLE}" --help
+    RESULT_VARIABLE result OUTPUT_VARIABLE help ERROR_VARIABLE error TIMEOUT 5)
+if(NOT result STREQUAL "0" OR NOT error STREQUAL "" OR
+        NOT help MATCHES "Use rg graph to find active passes and declared checkpoint names" OR
+        NOT help MATCHES "checkpointAvailability distinguishes declared, inactive, and notDeclared" OR
+        NOT help MATCHES "Capture/probe can be unknown")
+    message(FATAL_ERROR "CLI help did not advertise checkpoint discovery: ${help}${error}")
+endif()
+
 set(case_count 0)
 set(failures "")
 function(check_arguments expected option value)

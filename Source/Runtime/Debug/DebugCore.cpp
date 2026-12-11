@@ -20,6 +20,12 @@ bool terminal(std::string_view state)
     return state == "Ready" || state == "Cancelled" || state == "Failed";
 }
 
+const DebugValue* declaredCheckpoints(const DebugValue& node)
+{
+    const auto points = node.find("checkpoints");
+    return points != node.end() && !points->empty() ? &*points : nullptr;
+}
+
 DebugValue page(DebugValue value, const DebugValue& params)
 {
     if (!value.is_array()) { return value; }
@@ -121,6 +127,19 @@ void DebugCore::setSchema(std::string name, DebugValue schema)
 
 void DebugCore::setGraph(DebugValue graph)
 {
+    // Publish the registration gate, not a resource capability: actual bindings,
+    // initialized resource state and queue capabilities are checked at recording.
+    for (const char* group : {"passes", "subsystems"}) {
+        const auto nodes = graph.find(group);
+        if (nodes == graph.end()) { continue; }
+        for (auto& node : *nodes) {
+            const bool active = node.value("active", false);
+            const bool declared = active && declaredCheckpoints(node);
+            const char* support = declared ? "unknown" : "unsupported";
+            node["checkpointAvailability"] = {{"status", !active ? "inactive" : declared ? "declared" : "notDeclared"},
+                {"capture", support}, {"probe", support}};
+        }
+    }
     std::lock_guard lock(mutex_);
     graph_ = std::move(graph);
     for (auto& [id, job] : jobs_) {
@@ -318,7 +337,8 @@ DebugValue DebugCore::enqueueCaptureLocked(const DebugValue& params, bool probe)
         for (const char* group : {"passes", "subsystems"}) {
             for (const auto& node : graph_.value(group, DebugValue::array())) {
                 if (node.at("name") != pass || !node.value("active", false)) { continue; }
-                for (const auto& point : node.value("checkpoints", DebugValue::array())) { if (point == checkpoint) { valid = true; } }
+                const auto* points = declaredCheckpoints(node);
+                if (points && std::find(points->begin(), points->end(), checkpoint) != points->end()) { valid = true; }
             }
         }
         if (!valid) { reject("Unsupported", "Pass/checkpoint is not registered in the active graph"); }

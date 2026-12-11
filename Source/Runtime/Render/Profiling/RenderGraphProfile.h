@@ -244,7 +244,11 @@ struct SceneStreamingProfile {
     uint32_t evictions = 0;
     uint32_t requestOverflows = 0;
     uint32_t allocationFailures = 0;
-    uint32_t allocationBudgetDeferrals = 0; // Subset of allocationFailures from a full budget with no eligible eviction.
+    // Per-frame breakdown of allocationFailures.
+    uint32_t allocationBudgetDeferrals = 0; // Under pressure, no eviction candidate was selected.
+    uint32_t allocationEvictionSchedulingFailures = 0;
+    uint32_t allocationStorageFailures = 0;
+    uint32_t allocationAddressRangeOverflows = 0;
     uint64_t uploadBytes = 0;
     uint64_t totalUploadBytes = 0;
     // Host-staged envelope bytes (includes CPU-only sideband), not PCIe traffic.

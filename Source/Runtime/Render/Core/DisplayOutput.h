@@ -2,7 +2,9 @@
 
 #include "Runtime/Render/GAPI/RHITypes.h"
 
+#include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace metallic::render {
 
@@ -15,6 +17,9 @@ enum class DisplayColorEncoding : uint8_t {
     DisplayLinearRec709, // Display-referred Rec.709/D65; bypass scene exposure and grading.
 };
 
+inline constexpr float kScRGBReferenceWhiteNits = 80.0f;
+inline constexpr float kMaximumDisplayNits = 10000.0f;
+
 struct DisplayOutputParameters {
     DisplayOutputMode mode = DisplayOutputMode::SDR;
     float paperWhiteNits = 203.0f;
@@ -25,12 +30,58 @@ struct DisplayOutputParameters {
     bool valid() const
     {
         return (mode == DisplayOutputMode::SDR_sRGB || isHDROutput(mode)) &&
-            std::isfinite(paperWhiteNits) && paperWhiteNits >= 80.0f && paperWhiteNits <= 10000.0f &&
-            std::isfinite(peakNits) && peakNits >= paperWhiteNits && peakNits <= 10000.0f &&
+            std::isfinite(paperWhiteNits) && paperWhiteNits >= kScRGBReferenceWhiteNits && paperWhiteNits <= kMaximumDisplayNits &&
+            std::isfinite(peakNits) && peakNits >= paperWhiteNits && peakNits <= kMaximumDisplayNits &&
             std::isfinite(exposureEV) && exposureEV >= -20.0f && exposureEV <= 20.0f;
     }
 
     bool operator==(const DisplayOutputParameters&) const = default;
 };
+
+struct DisplayLuminanceCapabilities {
+    bool hdrEnabled = false;
+    std::optional<float> sdrWhiteNits = std::nullopt;
+    std::optional<float> reportedPeakNits = std::nullopt;
+
+    bool exceedsReportedPeak(float nits) const
+    {
+        return reportedPeakNits && nits > *reportedPeakNits;
+    }
+};
+
+// Windows SDL reports SDR white in scRGB units and headroom relative to that white.
+inline DisplayLuminanceCapabilities displayLuminanceFromScRGB(
+    bool hdrEnabled, float sdrWhiteLevel, float hdrHeadroom)
+{
+    DisplayLuminanceCapabilities display{.hdrEnabled = hdrEnabled};
+    const float sdrWhiteNits = sdrWhiteLevel * kScRGBReferenceWhiteNits;
+    if (std::isfinite(sdrWhiteNits) && sdrWhiteNits > 0.0f) {
+        display.sdrWhiteNits = sdrWhiteNits;
+        if (hdrEnabled && std::isfinite(hdrHeadroom) && hdrHeadroom > 1.0f) {
+            const float peakNits = sdrWhiteNits * hdrHeadroom;
+            if (std::isfinite(peakNits)) { display.reportedPeakNits = peakNits; }
+        }
+    }
+    return display;
+}
+
+inline DisplayOutputParameters withSystemPaperWhite(
+    DisplayOutputParameters output, const DisplayLuminanceCapabilities& display)
+{
+    if (display.sdrWhiteNits && *display.sdrWhiteNits >= kScRGBReferenceWhiteNits &&
+        *display.sdrWhiteNits <= kMaximumDisplayNits) {
+        output.paperWhiteNits = *display.sdrWhiteNits;
+        output.peakNits = std::max(output.peakNits, output.paperWhiteNits);
+    }
+    return output;
+}
+
+inline std::optional<float> usableReportedDisplayPeak(
+    DisplayOutputParameters output, const DisplayLuminanceCapabilities& display)
+{
+    if (!display.reportedPeakNits) { return std::nullopt; }
+    output.peakNits = *display.reportedPeakNits;
+    return output.valid() ? display.reportedPeakNits : std::nullopt;
+}
 
 } // namespace metallic::render

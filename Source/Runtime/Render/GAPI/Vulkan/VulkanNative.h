@@ -101,7 +101,8 @@ private:
 
 // Read-only device identity, with no recording handle export.
 VkDevice nativeCommandBufferDevice(CommandBuffer& commandBuffer);
-VkFormat nativeSwapchainFormat(Swapchain& swapchain);
+VkFormat nativeSwapchainFormat(const Swapchain& swapchain);
+VkColorSpaceKHR nativeSwapchainColorSpace(const Swapchain& swapchain);
 // Exporters use the backend policy, rather than hard-coding an optimal layout.
 VkImageLayout nativeImageLayout(TextureView& view, TextureLayout layout);
 // Backend diagnostic query; does not materialize a view.

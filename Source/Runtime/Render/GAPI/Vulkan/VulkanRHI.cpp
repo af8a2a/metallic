@@ -1283,6 +1283,7 @@ Result<> SwapchainImpl::initialize(const SwapchainDesc& desc)
     device->functions.vkGetSwapchainImagesKHR(device->device, swapchain, &actualImageCount, images.data());
 
     vkFormat = selectedFormat.format;
+    vkColorSpace = selectedFormat.colorSpace;
     format = fromVkFormat(selectedFormat.format);
     width = extent.width;
     height = extent.height;
@@ -3151,9 +3152,14 @@ struct VulkanNativeAccess {
     }
 
 
-    static VkFormat nativeSwapchainFormat(Swapchain& swapchain)
+    static VkFormat nativeSwapchainFormat(const Swapchain& swapchain)
     {
         return swapchain.impl_ != nullptr ? swapchain.impl_->vkFormat : VK_FORMAT_UNDEFINED;
+    }
+
+    static VkColorSpaceKHR nativeSwapchainColorSpace(const Swapchain& swapchain)
+    {
+        return swapchain.impl_ != nullptr ? swapchain.impl_->vkColorSpace : VK_COLOR_SPACE_MAX_ENUM_KHR;
     }
 
     static VkImageLayout nativeImageLayout(TextureView& view, TextureLayout layout)
@@ -3334,9 +3340,14 @@ VkDevice nativeCommandBufferDevice(CommandBuffer& commands)
     return detail::VulkanNativeAccess::nativeCommandBufferDevice(commands);
 }
 
-VkFormat nativeSwapchainFormat(Swapchain& swapchain)
+VkFormat nativeSwapchainFormat(const Swapchain& swapchain)
 {
     return detail::VulkanNativeAccess::nativeSwapchainFormat(swapchain);
+}
+
+VkColorSpaceKHR nativeSwapchainColorSpace(const Swapchain& swapchain)
+{
+    return detail::VulkanNativeAccess::nativeSwapchainColorSpace(swapchain);
 }
 
 VkImageLayout nativeImageLayout(TextureView& view, TextureLayout layout)

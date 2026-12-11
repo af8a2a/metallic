@@ -196,6 +196,8 @@ public:
             runtimeBoolSetting("benchmarkCoarseRasterTiming", "Time Packed Coarse Raster", false),
             runtimeBoolSetting("benchmarkFineRasterTiming", "Time Packed Fine Raster", false),
             runtimeBoolSetting("benchmarkBuildSubstages", "Profile Build Substages", false),
+            runtimeBoolSetting("benchmarkProjectionStatistics", "Projection Stats (Regressed; Repro Only)",
+                VirtualShadowMapSettings{}.optimizeProjectionStatistics),
             runtimeBoolSetting("cacheEnabled", "Cache Shadow Pages", true),
             runtimeBoolSetting("cacheLayering", "Separate Static and Dynamic Depth", false),
             runtimeIntSetting("framesStaticThreshold", "Frames Before Caster Becomes Static (0 Off)", 100, 0, 65535),

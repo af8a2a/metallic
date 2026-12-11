@@ -20,8 +20,21 @@ function Invoke-DebugCli([string[]]$Arguments) {
 $hello = Invoke-DebugCli @('--pid', "$EnginePid", 'hello')
 $session = $hello.result.session
 $connection = @('--pid', "$EnginePid", '--session', $session)
+$graph = (Invoke-DebugCli ($connection + @('rg', 'graph'))).result
+$gpuDriven = @($graph.passes | Where-Object { $_.name -ceq 'GPUDriven' })
+if ($gpuDriven.Count -ne 1 -or -not $gpuDriven[0].active -or
+    $gpuDriven[0].checkpointAvailability.status -cne 'declared' -or
+    $gpuDriven[0].checkpointAvailability.capture -cne 'unknown' -or
+    $gpuDriven[0].checkpointAvailability.probe -cne 'unknown') {
+    throw 'rg graph did not describe the active GPUDriven checkpoint declaration'
+}
+$helloPass = @($hello.result.graph.passes | Where-Object { $_.name -ceq 'GPUDriven' })
+if ($helloPass.Count -ne 1 -or $helloPass[0].checkpointAvailability.status -cne 'declared') {
+    throw 'hello did not describe the active GPUDriven checkpoint declaration'
+}
 $before = Invoke-DebugCli ($connection + @('eval', 'streaming.instances[0].stats.pendingPageCount'))
 $batches = foreach ($point in @('AfterEarlyCull', 'AfterLateCull', 'AfterPass')) {
+    if ($gpuDriven[0].checkpoints -cnotcontains $point) { throw "rg graph did not list GPUDriven/$point" }
     $resources = @(@{ id = 'gpuScene.GPUDriven.visibleInstanceCounter'; count = 1 })
     if ($point -eq 'AfterPass') {
         $resources += @(

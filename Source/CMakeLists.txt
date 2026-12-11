@@ -531,6 +531,7 @@ set(METALLIC_EDITOR_SOURCES
     Editor/EditorMaterialGraphSmoke.cpp
     Editor/EditorSliderDebug.cpp
     Editor/EditorStreamlineDebug.cpp
+    Editor/EditorDebugControlPanel.cpp
     Editor/EditorProfiler.cpp
     Editor/EditorRenderGraphViewer.cpp
     Editor/EditorResourceInspector.cpp

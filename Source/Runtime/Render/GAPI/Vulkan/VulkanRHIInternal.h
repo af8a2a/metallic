@@ -1228,6 +1228,7 @@ struct SwapchainImpl {
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR vkColorSpace = VK_COLOR_SPACE_MAX_ENUM_KHR;
     Format format = Format::Unknown;
     DisplayOutputMode outputMode = DisplayOutputMode::SDR;
     uint32_t width = 0;

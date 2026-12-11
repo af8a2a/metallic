@@ -1,5 +1,5 @@
 """Cold-cache, complete-catalog and evidence qualification boundaries; no compiler runs."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import argparse
 import io
 import json
@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools/Perf"))
+import CompareShaderWarmup as compare
 import MeasureShaderWarmup as measure
 
 CATALOG = """[1/2] Features/First.firstMain
@@ -226,6 +227,178 @@ class ShaderWarmupEvidenceTests(unittest.TestCase):
         for value in ("nan", "inf", "0", "-1"):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 measure.positive_finite(value)
+
+
+class ShaderWarmupComparisonTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        executable = root / "MetallicShaderCompiler.exe"
+        executable.write_bytes(b"compiler")
+        (root / "slang.dll").write_bytes(b"slang")
+        (root / "Shaders").mkdir()
+        (root / "Shaders/Fixture.slang").write_text("module Fixture;", encoding="utf-8")
+        catalog = "".join(f"[{index}/12] Fixture.Main{index} VALUE={index}\n" for index in range(1, 13))
+        footer = "Shader warmup: 12 requests, 0 existing cache hits, 0 failures"
+        self.paths = []
+        input_identity = measure.input_identity
+        def fixture_inventory(exe, _root=None, exclude=None):
+            return input_identity(exe, root, exclude)
+
+        for jobs, walls in ((4, (13.0, 11.0, 12.0)), (8, (8.0, 10.0, 9.0)), (12, (8.0, 6.0, 7.0))):
+            warmup = f"Shader warmup workers: {jobs}\n" + "".join(
+                f"  Processing {index}/12: Fixture.Main{index}\n"
+                f"  Request {index} timing: total=1.0s, setup=0.1s, module=0.4s, codegen=0.5s\n"
+                for index in range(1, 13)) + footer + "\n" + (
+                "Shader warmup elapsed: 5.0s; summed request time: 12.0s (module=4.8s, codegen=6.0s)\n")
+            output = root / f"workers-{jobs}"
+            times = iter(walls)
+
+            def fake_process(command, environment, destination, timeout):
+                destination.mkdir()
+                stdout = destination / "stdout.log"
+                listing = "--list" in command
+                stdout.write_text(catalog + footer + " (list only)\n" if listing else warmup, encoding="utf-8")
+                return dict(command=command, cwd=str(root), exit_code=0, timed_out=False,
+                            process_wall_seconds=0.5 if listing else next(times), stdout=str(stdout))
+
+            args = argparse.Namespace(executable=executable, output_dir=output, jobs=jobs, repeats=3,
+                                      threshold_seconds=10, timeout=600)
+            with patch.object(measure.os, "environ", {"METALLIC_SHADER_WARMUP_JOBS": str(jobs)}), \
+                 patch.object(measure, "input_identity", side_effect=fixture_inventory), \
+                 patch.object(measure, "run_process", side_effect=fake_process):
+                summary, _ = measure.run(args)
+            self.assertEqual(summary["status"], "passed", summary.get("error"))
+            self.paths.append(output / "summary.json")
+
+    def test_complete_comparison_keeps_goal_miss_and_uses_wall_times(self):
+        # Recorded cache and log paths do not exist after archiving.
+        summaries = []
+        for path in self.paths:
+            archived = path.parent.rename(path.parent.with_name(f"archived-{path.parent.name}"))
+            summaries.append(str(archived / "summary.json"))
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(compare.main(summaries[::-1]), 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["requests"], 12)
+        self.assertIn("do not establish same-host", report["host_scope"])
+        four, eight, twelve = report["comparisons"]
+        self.assertEqual([row["jobs"] for row in (four, eight, twelve)], [4, 8, 12])
+        self.assertEqual(eight["status"], "passed")
+        self.assertFalse(eight["goal_reached"])  # Exactly at threshold is not below it.
+        self.assertTrue(twelve["goal_reached"])
+        self.assertEqual([run["process_wall_seconds"] for run in four["runs"]], [13.0, 11.0, 12.0])
+        self.assertEqual([four["process_wall_seconds"][key] for key in ("min_seconds", "median_seconds", "max_seconds")],
+                         [11.0, 12.0, 13.0])
+        self.assertNotIn("summed_phases_seconds", stdout.getvalue())
+
+    def test_optional_memory_aggregates_only_reported_values(self):
+        summary = self.summary(0)
+        summary["runs"][0]["process"]["memory"] = dict(provider="Windows GetProcessMemoryInfo",
+            peak_working_set_bytes=0, peak_private_usage_bytes=16)
+        summary["runs"][2]["process"]["memory"] = dict(provider="Windows GetProcessMemoryInfo",
+            peak_working_set_bytes=4096, peak_commit_bytes=8192)
+        measure.save(self.paths[0], summary)
+        four, eight, _ = compare.compare(self.paths)["comparisons"]
+        self.assertEqual([run["memory"]["peak_working_set_bytes"] for run in four["runs"]], [0, None, 4096])
+        self.assertEqual(four["observed_memory_peaks"]["peak_working_set_bytes"], dict(recorded_runs=2, max_bytes=4096))
+        self.assertEqual(four["observed_memory_peaks"]["peak_commit_bytes"], dict(recorded_runs=1, max_bytes=8192))
+        self.assertEqual(eight["observed_memory_peaks"]["peak_working_set_bytes"], dict(recorded_runs=0, max_bytes=None))
+
+    def summary(self, index):
+        return json.loads(self.paths[index].read_text(encoding="utf-8"))
+
+    def test_mixed_input_hashes_catalog_environment_and_host_metadata_are_rejected(self):
+        original = self.summary(0)
+        for field in ("executable", "source_paths", "slang_binaries", "catalog", "PATH", "platform"):
+            with self.subTest(field=field):
+                summary = self.summary(0)
+                if field in ("executable", "source_paths", "slang_binaries"):
+                    path = summary["executable"] if field == "executable" else summary["inputs"][field][0]
+                    summary["inputs"]["files"][path] = "0" * 64
+                    diagnostic = "input_inventory"
+                elif field == "catalog":
+                    summary["catalog"][0]["define_text"] = "VALUE=other"
+                    diagnostic = "catalog"
+                elif field == "PATH":
+                    summary["environment"][field] = "another loader path"
+                    diagnostic = "compiler_environment"
+                else:
+                    summary["host"][field] = "another platform"
+                    diagnostic = "recorded_host_metadata"
+                measure.save(self.paths[0], summary)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    compare.compare(self.paths)
+                # Restore from the unchanged fixture at the end of each mutation.
+                measure.save(self.paths[0], original)
+
+    def test_measurement_status_and_runs_must_be_complete(self):
+        mutations = (
+            ("status=passed", lambda summary, run: summary.update(status="running")),
+            ("status=passed", lambda summary, run: summary.update(status="failed")),
+            ("Incomplete repeat set", lambda summary, run: summary["runs"].pop()),
+            ("reordered repeats", lambda summary, run: run.update(repeat=1)),
+            ("timed out", lambda summary, run: run["process"].update(timed_out=True)),
+            ("existing_cache_hits", lambda summary, run: run.update(existing_cache_hits=1)),
+            ("workers", lambda summary, run: run.update(workers=2)),
+            ("failures", lambda summary, run: run.update(failures=1)),
+            ("Unexpected compiler command", lambda summary, run: run["process"]["command"].extend(["--filter", "Main1"])),
+            ("Invalid complete-process wall time", lambda summary, run: run["process"].update(process_wall_seconds=0)),
+            ("Recorded aggregate", lambda summary, run: summary.update(goal_reached=True)),
+            ("Slang inventory", lambda summary, run: summary["inputs"].update(slang_binaries=[])),
+        )
+        original = self.summary(0)
+        for diagnostic, mutate in mutations:
+            with self.subTest(diagnostic=diagnostic):
+                summary = json.loads(json.dumps(original))
+                mutate(summary, summary["runs"][0])
+                measure.save(self.paths[0], summary)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    compare.compare(self.paths)
+
+    def test_reused_cache_is_rejected_even_across_worker_groups(self):
+        summary = self.summary(1)
+        other = self.summary(0)
+        summary["inputs"]["excluded_output_directory"] = other["inputs"]["excluded_output_directory"]
+        for run, previous in zip(summary["runs"], other["runs"]):
+            run["cache_directory"] = previous["cache_directory"]
+            run["process"]["command"][2] = run["cache_directory"]
+        measure.save(self.paths[1], summary)
+        with self.assertRaisesRegex(ValueError, "distinct recorded cold cache"):
+            compare.compare(self.paths)
+
+    def test_different_threshold_or_repeat_count_is_incomparable(self):
+        for field, value in (("threshold_seconds", 15), ("repeats", 2)):
+            with self.subTest(field=field):
+                summary = self.summary(1)
+                summary[field] = value
+                summary["runs"] = summary["runs"][:summary["repeats"]]
+                summary["aggregate"] = measure.aggregate(summary["runs"], summary["threshold_seconds"])
+                summary["goal_reached"] = summary["aggregate"]["goal_reached"]
+                measure.save(self.paths[1], summary)
+                with self.assertRaisesRegex(ValueError, field):
+                    compare.compare(self.paths)
+
+    def test_duplicate_worker_group_is_rejected(self):
+        summary = self.summary(1)
+        summary["jobs"] = 4
+        for run in summary["runs"]:
+            run["workers"] = 4
+            run["process"]["command"][4] = "4"
+        measure.save(self.paths[1], summary)
+        with self.assertRaisesRegex(ValueError, "Duplicate 4-worker summary"):
+            compare.compare(self.paths)
+
+    def test_cli_reports_invalid_input_without_partial_report(self):
+        self.paths[2].write_text("{ truncated", encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(compare.main([str(path) for path in self.paths]), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn(str(self.paths[2]), stderr.getvalue())
 
 
 if __name__ == "__main__":

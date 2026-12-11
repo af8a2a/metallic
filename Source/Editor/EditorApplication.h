@@ -91,6 +91,7 @@ private:
     bool runMaterialGraphSmokeTest();
     bool runShellFurInspectorSmokeTest();
     bool runResourceInspectorSmokeTest(const char* outputDirectory = nullptr);
+    bool runDebugControlPanelSmokeTest(bool expectEnabled);
     bool runResourceInspectorBenchmark(const std::filesystem::path& output, const char* sample);
     void drawMaterialGraphEditor();
     bool applyMaterialGraph(int32_t materialIndex, const material::CompiledMaterialFrontend& compiled);
@@ -103,6 +104,7 @@ private:
     void drawInspectorPanel();
     void drawStatisticsPanel();
     void drawStreamlineDebugPanel();
+    void drawDebugControlPanel();
     void drawCameraControls();
     void drawEnvironmentControls();
     void applyWorldEnvironmentEdit(environment::WorldEnvironment world);
@@ -289,6 +291,7 @@ private:
     bool bindViewportPreviewOutput(std::string_view outputName);
     bool initializeRhi(const std::function<void()>& onDeviceCreated = {});
     bool createOrResizeSwapchain(uint32_t width, uint32_t height);
+    void logDisplayOutput() const;
     void destroySwapchainResources();
     bool initializeImGuiBackends();
     void destroyViewportDescriptor();
@@ -365,7 +368,7 @@ private:
     render::DisplayOutputParameters displayOutput_;
     render::DisplayOutputMode requestedOutput_ = render::DisplayOutputMode::HDR_scRGB;
     bool followSystemPaperWhite_ = false;
-    bool displayHdrEnabled_ = false;
+    render::DisplayLuminanceCapabilities displayLuminance_;
     std::vector<std::unique_ptr<render::TextureView>> swapchainImageViews_;
     std::vector<render::ResourceState> swapchainImageStates_;
     struct DisplayComposition {
@@ -393,6 +396,11 @@ private:
     int customRenderResolution_[2] = {1920, 1080};
     std::unique_ptr<render::RenderGraphExecutor> graphExecutor_;
     std::unique_ptr<render::RenderDebugRuntime> debugRuntime_;
+    bool debugControlOpen_ = false;
+    double debugControlNextRefresh_ = 0.0;
+    debug::DebugValue debugControlWatchList_;
+    std::string debugControlSelectedWatch_;
+    std::string debugControlJobStatus_;
     std::unique_ptr<render::WorkControlShaderTrace> shaderTrace_;
     render::HistoryResourceManager historyResources_;
     EditorProfiler profiler_;

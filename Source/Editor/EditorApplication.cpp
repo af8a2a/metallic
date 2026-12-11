@@ -1,5 +1,6 @@
 #include "Editor/EditorApplicationInternal.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
+#include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <future>
 #include <limits>
 #include <system_error>
@@ -773,6 +775,13 @@ int EditorApplication::run(
         }
     }
 
+    // This panel's smoke uses ImGui and the actual runtime's query path, not a GPU or scene.
+    if (smokeTest && environmentFlagEnabled("METALLIC_SMOKE_TEST_DEBUG_CONTROL_PANEL")) {
+        const bool passed = runDebugControlPanelSmokeTest(enableDebugControl);
+        debugRuntime_.reset();
+        return passed ? 0 : 1;
+    }
+
     if (!initialize()) {
         shutdown();
         return 1;
@@ -885,6 +894,7 @@ int EditorApplication::run(
         if (const char* count = std::getenv("METALLIC_SMOKE_TEST_FRAMES")) {
             smokeFrameCount = static_cast<uint32_t>(std::clamp(std::strtoul(count, nullptr, 10), 1ul, 256ul));
         }
+        spdlog::info("[Smoke] Starting editor frame sequence");
         for (uint32_t index = 0; index < smokeFrameCount; ++index) {
             if (environmentFlagEnabled("METALLIC_SMOKE_TEST_OUTPUT_PROFILES") && index % 4 == 0) {
                 constexpr render::DisplayOutputMode profiles[] = {render::DisplayOutputMode::HDR_scRGB,
@@ -1631,11 +1641,12 @@ bool EditorApplication::createOrResizeSwapchain(uint32_t width, uint32_t height)
     (void)device_->waitIdle();
     const auto previousOutput = displayOutput_;
     const SDL_PropertiesID windowProperties = SDL_GetWindowProperties(window_);
-    displayHdrEnabled_ = SDL_GetBooleanProperty(windowProperties, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    displayLuminance_ = render::displayLuminanceFromScRGB(
+        SDL_GetBooleanProperty(windowProperties, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false),
+        SDL_GetFloatProperty(windowProperties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 0.0f),
+        SDL_GetFloatProperty(windowProperties, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f));
     if (followSystemPaperWhite_) {
-        const float white = SDL_GetFloatProperty(windowProperties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f) * 80.0f;
-        displayOutput_.paperWhiteNits = std::isfinite(white) ? std::clamp(white, 80.0f, 10000.0f) : 203.0f;
-        displayOutput_.peakNits = std::max(displayOutput_.peakNits, displayOutput_.paperWhiteNits);
+        displayOutput_ = render::withSystemPaperWhite(displayOutput_, displayLuminance_);
     }
     destroySwapchainResources();
 
@@ -1653,7 +1664,7 @@ bool EditorApplication::createOrResizeSwapchain(uint32_t width, uint32_t height)
                     std::getenv("METALLIC_CPU_JOB_BENCH_OUTPUT") != nullptr) &&
                 std::getenv("METALLIC_FULL_ROAM_NO_VSYNC") != nullptr &&
                 std::string_view(std::getenv("METALLIC_FULL_ROAM_NO_VSYNC")) == "1"),
-            .outputMode = displayHdrEnabled_ ? requestedOutput_ : render::DisplayOutputMode::SDR_sRGB,
+            .outputMode = displayLuminance_.hdrEnabled ? requestedOutput_ : render::DisplayOutputMode::SDR_sRGB,
             .peakNits = displayOutput_.peakNits,
         }).transform([&](auto rhiValue) { swapchain_ = std::move(rhiValue); });
     if (!result || swapchain_ == nullptr) {
@@ -1716,7 +1727,22 @@ bool EditorApplication::createOrResizeSwapchain(uint32_t width, uint32_t height)
     if (imguiRendererInitialized_ && !imguiBackend_.configure(*swapchain_, displayOutput_.paperWhiteNits)) {
         return false;
     }
+    logDisplayOutput();
     return true;
+}
+
+void EditorApplication::logDisplayOutput() const
+{
+    const auto nits = [](std::optional<float> value) {
+        return value ? std::format("{:.1f}", *value) : "unavailable";
+    };
+    spdlog::info("[DisplayOutput] requested={} active={} vkFormat={} vkColorSpace={} windowHDR={} "
+        "paperWhiteNits={:.1f} masteringPeakNits={:.1f} systemSdrWhiteNits={} reportedPeakNits={}",
+        render::displayOutputName(requestedOutput_), render::displayOutputName(displayOutput_.mode),
+        static_cast<int>(render::vulkan::nativeSwapchainFormat(*swapchain_)),
+        static_cast<int>(render::vulkan::nativeSwapchainColorSpace(*swapchain_)), displayLuminance_.hdrEnabled,
+        displayOutput_.paperWhiteNits, displayOutput_.peakNits,
+        nits(displayLuminance_.sdrWhiteNits), nits(displayLuminance_.reportedPeakNits));
 }
 
 void EditorApplication::destroySwapchainResources()
@@ -2330,31 +2356,65 @@ void EditorApplication::drawDockspace()
                     swapchainOutOfDate_ = true;
                 }
             }
+            ImGui::Text("Requested: %s", render::displayOutputName(requestedOutput_));
             ImGui::Text("Active: %s", render::displayOutputName(displayOutput_.mode));
-            ImGui::TextDisabled("Renderer: scene-linear working RGB (ACEScg default); Windows HDR default: scRGB");
-            if (!displayHdrEnabled_) { ImGui::TextDisabled("Enable HDR in Windows display settings to use HDR output"); }
-            else if (requestedOutput_ != displayOutput_.mode) {
-                ImGui::TextDisabled("Requested surface profile unavailable; using SDR fallback");
+            if (swapchain_) {
+                ImGui::Text("Vulkan surface: format %d / color space %d",
+                    static_cast<int>(render::vulkan::nativeSwapchainFormat(*swapchain_)),
+                    static_cast<int>(render::vulkan::nativeSwapchainColorSpace(*swapchain_)));
+            }
+            if (requestedOutput_ != displayOutput_.mode) {
+                if (!displayLuminance_.hdrEnabled) {
+                    ImGui::TextDisabled("SDR fallback: HDR is disabled for this window in Windows");
+                } else {
+                    ImGui::TextDisabled("SDR fallback: requested Vulkan surface pair is unavailable");
+                }
             }
             ImGui::TextDisabled("SDR reference white: 100 nits (calibrate the display)");
+            if (displayLuminance_.sdrWhiteNits) {
+                ImGui::Text("System SDR white: %.1f nits", *displayLuminance_.sdrWhiteNits);
+            } else {
+                ImGui::TextDisabled("System SDR white: unavailable");
+            }
+            if (displayLuminance_.reportedPeakNits) {
+                ImGui::Text("OS-reported HDR peak: %.1f nits", *displayLuminance_.reportedPeakNits);
+            } else {
+                ImGui::TextDisabled("HDR peak unavailable; use a manual target and the calibration pattern");
+            }
             if (ImGui::Checkbox("Follow system SDR white", &followSystemPaperWhite_)) { swapchainOutOfDate_ = true; }
             ImGui::BeginDisabled(followSystemPaperWhite_);
-            if (ImGui::SliderFloat("Paper white (nits)", &displayOutput_.paperWhiteNits, 80.0f, 500.0f)) {
+            if (ImGui::SliderFloat("Paper white (nits)", &displayOutput_.paperWhiteNits, render::kScRGBReferenceWhiteNits, 500.0f)) {
                 displayOutput_.peakNits = std::max(displayOutput_.peakNits, displayOutput_.paperWhiteNits);
                 swapchainOutOfDate_ = true;
                 renderGraph_.markDirty();
             }
             ImGui::EndDisabled();
-            bool displayChanged = ImGui::SliderFloat("Peak (nits)", &displayOutput_.peakNits,
-                displayOutput_.paperWhiteNits, 10000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+            bool displayChanged = ImGui::SliderFloat("Mastering peak (nits)", &displayOutput_.peakNits,
+                displayOutput_.paperWhiteNits, render::kMaximumDisplayNits, "%.0f", ImGuiSliderFlags_Logarithmic);
+            bool logPeakChange = ImGui::IsItemDeactivatedAfterEdit();
+            if (const auto peak = render::usableReportedDisplayPeak(displayOutput_, displayLuminance_)) {
+                if (ImGui::Button("Use OS-reported peak") && *peak != displayOutput_.peakNits) {
+                    displayOutput_.peakNits = *peak;
+                    displayChanged = true;
+                    logPeakChange = true;
+                }
+            }
+            const bool paperWhiteExceedsPeak = displayLuminance_.exceedsReportedPeak(displayOutput_.paperWhiteNits);
+            if (paperWhiteExceedsPeak || displayLuminance_.exceedsReportedPeak(displayOutput_.peakNits)) {
+                ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.25f, 1.0f), "%s exceeds the OS-reported peak",
+                    paperWhiteExceedsPeak ? "HDR paper white" : "HDR mastering target");
+            }
             displayChanged |= ImGui::SliderFloat("Display exposure (EV)", &displayOutput_.exposureEV, -10.0f, 10.0f);
             displayChanged |= ImGui::Checkbox("Calibration pattern", &displayOutput_.calibrationPattern);
             if (displayChanged) {
                 renderGraph_.markDirty();
                 if (displayOutput_.mode == render::DisplayOutputMode::HDR10_PQ) { swapchainOutOfDate_ = true; }
             }
+            if (logPeakChange && swapchain_ && !swapchainOutOfDate_ && displayOutput_.mode != render::DisplayOutputMode::HDR10_PQ) {
+                logDisplayOutput();
+            }
             ImGui::TextDisabled("Pattern: 80 / 203 / 400 / 1000 nits, then gray / RGB ramps");
-            ImGui::TextDisabled("Detached windows use SDR preview");
+            ImGui::TextDisabled("Detached windows: SDR only; HDR highlights above paper white are clipped");
             ImGui::EndMenu();
         }
 
@@ -2411,6 +2471,7 @@ void EditorApplication::drawDockspace()
             ImGui::MenuItem("Profiler", nullptr, &profilerOpen_);
             ImGui::MenuItem("NVML Monitor", nullptr, &nvmlMonitorOpen_);
             ImGui::MenuItem("Streamline Debug", nullptr, &streamlineDebugOpen_);
+            ImGui::MenuItem("Debug Control", nullptr, &debugControlOpen_);
             ImGui::EndMenu();
         }
 
@@ -2452,6 +2513,7 @@ void EditorApplication::drawPanels()
         auto profileScope = profiler_.editorScope("Streamline Debug Panel");
         drawStreamlineDebugPanel();
     }
+    drawDebugControlPanel();
     {
         auto profileScope = profiler_.editorScope("Scene Panel");
         drawScenePanel();
