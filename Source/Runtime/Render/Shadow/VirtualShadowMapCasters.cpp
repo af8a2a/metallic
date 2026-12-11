@@ -227,9 +227,9 @@ Result<std::vector<ShadowMaterialKeys>> gatherMaterialKeys(const scene::Scene& s
             ShadowMaterialKeys key;
             ContentHash hash;
             hash.append(material.doubleSided);
-            const bool masked = material.alphaMode == "MASK";
-            hash.append(masked);
-            if (masked) {
+            const bool alphaCoverage = material.alphaMode == "MASK" || material.alphaMode == "BLEND";
+            hash.append(material.alphaMode);
+            if (alphaCoverage) {
                 hash.append(material.alphaCutoff);
                 bool usesBaseAlpha = true;
                 if (!material.valueProgram.empty()) {
@@ -599,7 +599,7 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
             const scene::RenderMaterial defaultMaterial;
             const auto& material = scene.materials().empty() ? defaultMaterial : scene.materials()[std::max(node.materialIndex, 0)];
             const float displacement = resources.displacedGeometry ? displacementBound(material) : 0.0f;
-            const bool maskAlpha = material.alphaMode == "MASK";
+            const bool maskAlpha = material.alphaMode == "MASK" || material.alphaMode == "BLEND";
             const uint32_t firstTriangle = static_cast<uint32_t>(candidates.size()) * kStreamTrianglesPerCluster;
             if (node.visible) {
                 ContentHash transform;
@@ -852,7 +852,7 @@ static Result<VirtualShadowMapCasterResources> selectShadowLOD(
             auto& selection = selections[nodeIndex];
             const scene::RenderMaterial defaultMaterial;
             const auto& material = scene.materials().empty() ? defaultMaterial : scene.materials()[std::max(node.materialIndex, 0)];
-            if (material.alphaMode == "MASK" || displacementBound(material) != 0) {
+            if (material.alphaMode == "MASK" || material.alphaMode == "BLEND" || displacementBound(material) != 0) {
                 ++diagnostics.protectedCasters;
                 for (const uint32_t globalGroup : asset.primitiveTerminalGroups(sourceInstance.primitiveIndex)) {
                     const auto& group = asset.groups()[globalGroup];
@@ -936,7 +936,7 @@ static Result<VirtualShadowMapCasterResources> selectShadowLOD(
             const auto& primitive = scene.renderPrimitives()[node.renderPrimitiveIndex];
             const scene::RenderMaterial defaultMaterial;
             const auto& material = scene.materials().empty() ? defaultMaterial : scene.materials()[std::max(node.materialIndex, 0)];
-            if (material.alphaMode == "MASK" || displacementBound(material) != 0) {
+            if (material.alphaMode == "MASK" || material.alphaMode == "BLEND" || displacementBound(material) != 0) {
                 ++diagnostics.protectedCasters;
                 continue;
             }
@@ -1066,7 +1066,7 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
         const auto& node = scene.renderNodes()[state.id];
         const scene::RenderMaterial defaultMaterial;
         const auto& material = scene.materials().empty() ? defaultMaterial : scene.materials()[std::max(node.materialIndex, 0)];
-        const bool protectedCaster = material.alphaMode == "MASK" || displacementBound(material) != 0;
+        const bool protectedCaster = material.alphaMode == "MASK" || material.alphaMode == "BLEND" || displacementBound(material) != 0;
         protectedCasters.push_back(protectedCaster);
         if (protectedCaster) {
             ++diagnostics.protectedCasters;

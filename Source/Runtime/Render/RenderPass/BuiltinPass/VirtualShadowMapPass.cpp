@@ -347,7 +347,7 @@ public:
         for (size_t materialIndex = 0; materialIndex < scene->materials().size(); ++materialIndex) {
             const auto& material = scene->materials()[materialIndex];
             const auto logical = material.baseColorTexture.textureIndex;
-            if (material.alphaMode == "MASK" && logical >= 0 && size_t(logical) < logicalTextures.size()) {
+            if ((material.alphaMode == "MASK" || material.alphaMode == "BLEND") && logical >= 0 && size_t(logical) < logicalTextures.size()) {
                 const uint32_t slot = logicalTextures[logical];
                 if (slot < textures->views.size()) {
                     alphaTextures[materialIndex] = textures->views[slot].get();

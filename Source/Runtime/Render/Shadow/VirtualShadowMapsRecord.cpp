@@ -141,9 +141,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const auto direction = light.direction;
     for (size_t index = 0; index < materials.size(); ++index) {
         const auto& material = materials[index];
-        if ((material.alphaMode != "OPAQUE" && material.alphaMode != "MASK") ||
+        if ((material.alphaMode != "OPAQUE" && material.alphaMode != "MASK" && material.alphaMode != "BLEND") ||
             (!alphaTextures.empty() && alphaTextures[index] && material.baseColorTexture.texCoord != 0)) {
-            log += "VSM supports opaque/MASK caster Coverage with UV0 alpha textures.\n";
+            log += "VSM supports opaque/MASK/BLEND caster Coverage with UV0 alpha textures.\n";
             return makeError(Error::Unsupported);
         }
     }
@@ -544,7 +544,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             alpha = lease->shaderIndex(); state->leases.push_back(*lease);
         }
         const auto& transform = material.baseColorTexture.uvTransform;
-        gpuMaterials.push_back({{material.baseColorFactor.w, material.alphaCutoff, material.alphaMode == "MASK" ? 1.f : 0.f, 0},
+        const float alphaModeCode = material.alphaMode == "BLEND" ? 2.f : (material.alphaMode == "MASK" ? 1.f : 0.f);
+        gpuMaterials.push_back({{material.baseColorFactor.w, material.alphaCutoff, alphaModeCode, 0},
             {alpha, material.doubleSided ? 1u : 0u, 0, 0},
             {transform[0], transform[1], transform[2], 0}, {transform[3], transform[4], transform[5], 0}});
     }

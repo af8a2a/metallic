@@ -116,8 +116,8 @@ Result<> VirtualShadowMapPrototype::initialize(Device& device, const VirtualShad
             [](float value) { return std::isfinite(value); })) { return makeError(Error::InvalidArgument); }
     }
     for (const auto& material : scene.materials) {
-        if ((material.alphaMode != "OPAQUE" && material.alphaMode != "MASK") || material.displacementMagnitude != 0) {
-            log += "VSM P0 accepts opaque/MASK geometry with displacement already applied to input vertices.\n";
+        if ((material.alphaMode != "OPAQUE" && material.alphaMode != "MASK" && material.alphaMode != "BLEND") || material.displacementMagnitude != 0) {
+            log += "VSM P0 accepts opaque/MASK/BLEND geometry with displacement already applied to input vertices.\n";
             return makeError(Error::Unsupported);
         }
     }
@@ -154,7 +154,8 @@ Result<> VirtualShadowMapPrototype::initialize(Device& device, const VirtualShad
             textureIndex = lease->shaderIndex();
             state->leases.push_back(*lease);
         }
-        materials.push_back({{material.baseColorFactor.w, material.alphaCutoff, material.alphaMode == "MASK" ? 1.f : 0.f, 0.f},
+        const float alphaModeCode = material.alphaMode == "BLEND" ? 2.f : (material.alphaMode == "MASK" ? 1.f : 0.f);
+        materials.push_back({{material.baseColorFactor.w, material.alphaCutoff, alphaModeCode, 0.f},
             {textureIndex, material.doubleSided ? 1u : 0u, 0, 0}});
     }
     const uint32_t pageCount = desc.virtualPagesX * desc.virtualPagesY;

@@ -294,7 +294,13 @@ void vsmPrototypeDepthFragmentMain(VSMPrototypeRasterVertex input, bool frontFac
         SamplerState alphaSampler = resolveUniform(SamplerHandle(push.sampler));
         context.baseAlpha *= alphaTexture.Sample(alphaSampler, input.uv).a;
     }
-    if (!program.evaluateCoverage(context, instance).accepted) { discard; }
+    CoverageResult coverage = program.evaluateCoverage(context, instance);
+    if (context.alphaMode > 1.5) {
+        uint layerSeed = (input.materialIndex << 1u) | (frontFace ? 1u : 0u);
+        if (!coverageFromOpacityStochastic(context, coverage.opacity, uint2(input.position.xy), 0u, layerSeed).accepted) { discard; }
+    } else if (!coverage.accepted) {
+        discard;
+    }
 }
 
 [shader("compute")]

@@ -109,7 +109,7 @@ uint gpuDrivenStreamAssetFragmentMain(GPUDrivenStreamAssetVertexOutput input, ui
     uniform GPUDrivenStreamAssetPush push) : SV_Target0
 {
     if (!frontFace && (input.doubleSided & kStreamVertexFlagDoubleSided) == 0u) { discard; }
-    if ((input.doubleSided & kStreamVertexFlagAlphaCoverage) != 0u && !streamAlphaAccepts(input.instanceIndex, input.texcoord, push)) { discard; }
+    if ((input.doubleSided & kStreamVertexFlagAlphaCoverage) != 0u && !streamAlphaAccepts(input.instanceIndex, input.texcoord, uint2(input.position.xy), frontFace, push)) { discard; }
     return visibilityId;
 }
 

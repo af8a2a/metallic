@@ -22,5 +22,11 @@ void vsmDepthFragmentMain(ShadowRasterVertex input, bool frontFace : SV_IsFrontF
         float2 textureUV = float2(dot(material.uvX.xyz, uv), dot(material.uvY.xyz, uv));
         context.baseAlpha *= texture.Sample(sampler, textureUV).a;
     }
-    if (!program.evaluateCoverage(context, instance).accepted) { discard; }
+    CoverageResult coverage = program.evaluateCoverage(context, instance);
+    if (context.alphaMode > 1.5) {
+        uint layerSeed = (input.materialIndex << 1u) | (frontFace ? 1u : 0u);
+        if (!coverageFromOpacityStochastic(context, coverage.opacity, uint2(input.position.xy), 0u, layerSeed).accepted) { discard; }
+    } else if (!coverage.accepted) {
+        discard;
+    }
 }

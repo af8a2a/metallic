@@ -544,7 +544,7 @@ float2 streamClusterUv(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetP
 
 // Alpha is evaluated before depth/visibility writes. Masked and blended
 // clusters bypass the software queue, which has no material coverage stage.
-bool streamAlphaAccepts(uint instanceIndex, float2 uv, GPUDrivenStreamAssetPush push)
+bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFace, GPUDrivenStreamAssetPush push)
 {
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     GPUDrivenStreamAssetRasterBindings bindings = rh[0];
@@ -573,13 +573,23 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, GPUDrivenStreamAssetPush 
         alpha *= sampleAlphaCoverage(texture, transformMaterialUv(info, uv));
     }
     context.baseAlpha = alpha;
+    CoverageResult coverage;
     if (bindings.coverageInputs != 0xffffffffu && material.identity.z != 0xffffffffu) {
         // Resolve inside the branch; never merge a buffer with an undefined arm.
         CoverageProgram program;
         program.inputs = resolveUniform(ResourceHandle<ByteAddressBuffer>(bindings.coverageInputs));
-        return program.evaluateCoverage(context, reference).accepted;
+        coverage = program.evaluateCoverage(context, reference);
+    } else {
+        coverage = coverageFromOpacity(context, context.baseAlpha);
     }
-    return coverageFromOpacity(context, context.baseAlpha).accepted;
+    if (context.alphaMode > 1.5) {
+        StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuf =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
+        uint frameIndex = paramsBuf[0].frameIndex;
+        uint layerSeed = (instanceIndex << 1u) | (frontFace ? 1u : 0u);
+        return coverageFromOpacityStochastic(context, coverage.opacity, pixel, frameIndex, layerSeed).accepted;
+    }
+    return coverage.accepted;
 }
 
 // Used by the bounded-queue HW fallback as well as tessellation task shaders.
