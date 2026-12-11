@@ -357,13 +357,48 @@ public:
         // these dependencies and any source already delivered to this view.
         // Forwarding to the owner here would discard per-invocation provenance.
         try {
-            std::set<std::string> reads;
+            std::vector<std::string> reads;
             {
                 std::scoped_lock provenanceLock(provenanceMutex_);
-                reads = served_;
-                reads.insert(qualifiedCacheReads_.begin(), qualifiedCacheReads_.end());
+                reads.reserve(served_.size() + qualifiedCacheReads_.size());
+                reads.insert(reads.end(), served_.begin(), served_.end());
+                reads.insert(reads.end(), qualifiedCacheReads_.begin(), qualifiedCacheReads_.end());
             }
-            return validateSource(reason, &reads);
+            std::sort(reads.begin(), reads.end());
+            reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
+            return validateDependencyReads(reads, reason);
+        } catch (const std::exception& error) { reason = error.what(); return false; }
+    }
+    bool validateDependencyReads(std::span<const std::string> readKeys, std::string& reason) const
+    {
+        if (epochOwner_) { return epochOwner_->validateDependencyReads(readKeys, reason); }
+        try {
+            if (!validateNotifications(reason)) { return false; }
+#ifdef _WIN32
+            // Active ReadDirectoryChangesW watchers on every mapping root and its
+            // parent detect file/directory creation, deletion, rename, attribute,
+            // and reparse changes without re-walking >1,000 unrelated entries on
+            // every hit. Re-verify root reparse attributes and every actual
+            // dependency's bytes to catch in-place MapViewOfFile edits.
+            for (const auto& mapping : mappings_) {
+                rejectReparse(mapping.physical);
+                if (mapping.monitorOriginal && pathKey(mapping.logical) != pathKey(mapping.physical)) {
+                    rejectReparse(mapping.logical);
+                }
+            }
+            for (const auto& key : readKeys) {
+                const auto found = files_.find(key);
+                if (found == files_.end()) {
+                    reason = "cached dependency missing in epoch: " + key;
+                    return false;
+                }
+                if (!validateFile(key, found->second, reason)) { return false; }
+            }
+            return validateNotifications(reason);
+#else
+            std::set<std::string> readSet(readKeys.begin(), readKeys.end());
+            return validateSource(reason, &readSet);
+#endif
         } catch (const std::exception& error) { reason = error.what(); return false; }
     }
     Json provenance() const
@@ -588,6 +623,18 @@ private:
         return kind == "file" ? metallic::render::ShaderNamespaceEntryKind::File :
             metallic::render::ShaderNamespaceEntryKind::Directory;
     }
+    bool validateFile(const std::string& key, const FileImage& file, std::string& reason) const
+    {
+        if (read(file.physical) != file.bytes) {
+            reason = "physical bytes changed: " + file.logical; return false;
+        }
+        for (const auto& mapping : mappings_) {
+            if (mapping.monitorOriginal && childOf(key, pathKey(mapping.logical)) && read(fs::u8path(file.logical)) != file.bytes) {
+                reason = "original bytes changed: " + file.logical; return false;
+            }
+        }
+        return true;
+    }
     bool validateSource(std::string& reason, const std::set<std::string>* reads) const
     {
         try {
@@ -601,24 +648,13 @@ private:
                     reason = "original namespace changed: " + pathText(mapping.logical); return false;
                 }
             }
-            const auto validateFile = [&](const std::string& key, const FileImage& file) {
-                if (read(file.physical) != file.bytes) {
-                    reason = "physical bytes changed: " + file.logical; return false;
-                }
-                for (const auto& mapping : mappings_) {
-                    if (mapping.monitorOriginal && childOf(key, pathKey(mapping.logical)) && read(fs::u8path(file.logical)) != file.bytes) {
-                        reason = "original bytes changed: " + file.logical; return false;
-                    }
-                }
-                return true;
-            };
             if (reads) {
                 for (const auto& key : *reads) {
-                    if (!validateFile(key, files_.at(key))) { return false; }
+                    if (!validateFile(key, files_.at(key), reason)) { return false; }
                 }
             } else {
                 for (const auto& [key, file] : files_) {
-                    if (!validateFile(key, file)) { return false; }
+                    if (!validateFile(key, file, reason)) { return false; }
                 }
             }
             return validateNotifications(reason);

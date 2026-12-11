@@ -2,9 +2,56 @@
 class SlangSourceEpochPool
 {
 public:
+    struct DiskFileStamp {
+        uint64_t byteSize = 0;
+        uint64_t writeTime = 0;
+        bool operator==(const DiskFileStamp&) const = default;
+    };
+    struct MemoryCacheKey {
+        uint64_t requestHash = 0;
+        std::string cachePathKey;
+        bool operator==(const MemoryCacheKey&) const = default;
+    };
+    struct MemoryCacheKeyHash {
+        size_t operator()(const MemoryCacheKey& key) const noexcept
+        {
+            return std::hash<uint64_t>{}(key.requestHash) ^
+                (std::hash<std::string>{}(key.cachePathKey) * 1099511628211ull);
+        }
+    };
+    struct MemoryCacheEntry {
+        std::vector<uint32_t> spirv;
+        std::vector<ShaderDependencySnapshot> dependencies;
+        std::vector<std::string> readKeys;
+        DiskFileStamp cacheFileStamp{};
+    };
     struct Epoch {
         std::unique_ptr<SlangSnapshotFileSystem> snapshot;
         std::shared_ptr<CompilerProducerSeal> producer;
+        mutable std::mutex memoryCacheMutex;
+        std::unordered_map<MemoryCacheKey, std::shared_ptr<const MemoryCacheEntry>, MemoryCacheKeyHash> memoryCache;
+
+        std::shared_ptr<const MemoryCacheEntry> findMemoryCache(const MemoryCacheKey& key) const
+        {
+            std::lock_guard lock(memoryCacheMutex);
+            const auto found = memoryCache.find(key);
+            return found != memoryCache.end() ? found->second : nullptr;
+        }
+        void storeMemoryCache(MemoryCacheKey key, std::shared_ptr<const MemoryCacheEntry> entry)
+        {
+            if (!entry) { return; }
+            std::lock_guard lock(memoryCacheMutex);
+            constexpr size_t kMaximumMemoryCacheEntries = 2048;
+            if (memoryCache.size() >= kMaximumMemoryCacheEntries && !memoryCache.contains(key)) {
+                memoryCache.erase(memoryCache.begin());
+            }
+            memoryCache[std::move(key)] = std::move(entry);
+        }
+        void eraseMemoryCache(const MemoryCacheKey& key)
+        {
+            std::lock_guard lock(memoryCacheMutex);
+            memoryCache.erase(key);
+        }
     };
     struct Lease {
         std::shared_ptr<Epoch> epoch;
