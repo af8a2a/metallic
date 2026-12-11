@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ImGuiDisplayShaders.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
@@ -18,7 +19,34 @@ public:
     EditorHDRCompositeTest() { type = RHITestType::Rendering; name = "hdr_editor_imgui_composite"; }
     RHITestResult run(RHITestContext& context) override
     {
-        auto& device = context.device;
+        std::unique_ptr<render::Device> ownedDevice;
+        render::Device* devicePtr = nullptr;
+        auto shared = metallic::tests::acquireSharedPreviewDevice(context.enableValidation, false);
+        if (!shared) {
+            return RHITestResult::skip(std::string("Bindless preview device unavailable: ") + render::resultToString(shared));
+        }
+        if (*shared != nullptr) {
+            devicePtr = *shared;
+        } else {
+            auto created = render::createDevice(render::DeviceDesc{
+                .applicationName = "EditorHDRCompositeTest",
+                .enableValidation = context.enableValidation,
+                .enableBindlessDescriptorHeap = true,
+            });
+            if (!created) {
+                return render::hasError(created, render::Error::Unsupported)
+                    ? RHITestResult::skip("Bindless descriptor heap is unsupported for HDR ImGui composite")
+                    : RHITestResult::fail(std::string("Bindless device creation failed: ") + render::resultToString(created));
+            }
+            ownedDevice = std::move(*created);
+            devicePtr = ownedDevice.get();
+        }
+        auto& device = *devicePtr;
+        auto* graphicsQueuePtr = device.getQueue(render::QueueType::Graphics);
+        if (graphicsQueuePtr == nullptr) {
+            return RHITestResult::fail("Bindless device has no graphics queue");
+        }
+        auto& graphicsQueue = *graphicsQueuePtr;
         ImGui::CreateContext();
         struct UIScope {
             render::Device& device;
@@ -37,11 +65,11 @@ public:
         const render::vulkan::ImGuiDisplayDesc displayDesc{
             .colorFormat = render::Format::RGBA16Sfloat,
             .pqOutputFormat = render::Format::A2B10G10R10UnormPack32};
-        if (!ui.display.init(device, context.graphicsQueue, displayDesc, render::imGuiDisplayShaders())) {
+        if (!ui.display.init(device, graphicsQueue, displayDesc, render::imGuiDisplayShaders())) {
             return RHITestResult::fail("HDR ImGui initialization failed");
         }
         ui.display.shutdown();
-        if (!ui.display.init(device, context.graphicsQueue, displayDesc, render::imGuiDisplayShaders())) {
+        if (!ui.display.init(device, graphicsQueue, displayDesc, render::imGuiDisplayShaders())) {
             return RHITestResult::fail("HDR ImGui cached initialization failed");
         }
         if (!render::ShaderRegistry::instance().flushPipelineCaches(device)) {
@@ -73,7 +101,7 @@ public:
             !device.createTextureView(*output, {}).transform([&](auto rhiValue) { outputView = std::move(rhiValue); }) || !device.createTextureView(*source, {}).transform([&](auto rhiValue) { sourceView = std::move(rhiValue); }) ||
             !device.createBuffer({.size = 32 * 32 * 8, .usage = render::BufferUsageBits::TransferDestination,
                 .memoryLocation = render::MemoryLocation::HostReadback}).transform([&](auto rhiValue) { readback = std::move(rhiValue); }) ||
-            !device.createCommandPool(context.graphicsQueue).transform([&](auto rhiValue) { pool = std::move(rhiValue); }) || !pool->createCommandBuffer().transform([&](auto rhiValue) { commands = std::move(rhiValue); }) ||
+            !device.createCommandPool(graphicsQueue).transform([&](auto rhiValue) { pool = std::move(rhiValue); }) || !pool->createCommandBuffer().transform([&](auto rhiValue) { commands = std::move(rhiValue); }) ||
             !device.createFence(false).transform([&](auto rhiValue) { fence = std::move(rhiValue); }) || !commands->begin()) {
             return RHITestResult::fail("HDR ImGui fixture allocation failed");
         }
@@ -141,7 +169,7 @@ public:
         if (auto commandResult = commands->synchronize({.textures = {&toReadback, 1}}); !commandResult) { return RHITestResult::fail(std::string("synchronize failed: ") + render::resultToString(commandResult)); }
         if (auto commandResult = (readback.get())->slice().and_then([&](const auto& bufferSlice) { return commands->copyTextureToBuffer({.texture = output.get(), .buffer = bufferSlice, .width = 32, .height = 32}); }); !commandResult) { return RHITestResult::fail(std::string("copyTextureToBuffer failed: ") + render::resultToString(commandResult)); }
         render::CommandBuffer* command = commands.get();
-        if (!commands->end() || !context.graphicsQueue.submit({
+        if (!commands->end() || !graphicsQueue.submit({
             .commandBuffers = {&command, 1},
             .signalFence = fence.get(),
         }) || !fence->wait()) { return RHITestResult::fail("HDR ImGui submit failed"); }
@@ -193,7 +221,7 @@ public:
         toReadback.texture = pq.get();
         if (!commands->synchronize({.textures = {&toReadback, 1}})) { return RHITestResult::fail("PQ readback barrier failed"); }
         if (auto commandResult = (readback.get())->slice().and_then([&](const auto& bufferSlice) { return commands->copyTextureToBuffer({.texture = pq.get(), .buffer = bufferSlice, .width = 32, .height = 32}); }); !commandResult) { return RHITestResult::fail(std::string("copyTextureToBuffer failed: ") + render::resultToString(commandResult)); }
-        if (!commands->end() || !context.graphicsQueue.submit({.commandBuffers = {&command, 1},
+        if (!commands->end() || !graphicsQueue.submit({.commandBuffers = {&command, 1},
                 .signalFence = fence.get()}) || !fence->wait()) { return RHITestResult::fail("PQ submit failed"); }
         readback->invalidate();
         const auto* packed = static_cast<const uint32_t*>(readback->map());

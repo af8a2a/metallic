@@ -582,7 +582,7 @@ public:
             if (edge.dstPass == "Display" && edge.dstField == "lut") { graph.removeEdge(edge.id); break; }
         }
         graph.addEdge("Source.color", "Display.lut");
-        if (graph.validate(log) || log.find("dimension/depth mismatch") == std::string::npos) {
+        if (graph.validate(log) || log.find("dimension/depth/layers mismatch") == std::string::npos) {
             return RHITestResult::fail("A 2D texture was accepted as a 3D LUT");
         }
         if (validationErrors != 0) { return RHITestResult::fail("Color grading emitted Vulkan VUID diagnostics"); }

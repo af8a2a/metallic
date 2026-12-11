@@ -71,16 +71,23 @@ constexpr uint16_t kSPIRVOpRayQueryGetIntersectionClusterIdNv = 5345u;
 constexpr uint32_t kSPIRVRayTracingClusterAccelerationStructureNv = 5437u;
 
 // Native DescriptorHandle shaders expose only Slang's unbounded heap arrays.
-// ParameterRoot now loads BufferSpan<uint> through DR; physical storage-buffer
-// pointers are forbidden. The AS address is converted directly to an AS, not
-// dereferenced as a physical storage buffer.
+// ParameterRoot loads BufferSpan<uint> through DR; PushConstant blocks must not
+// contain physical storage-buffer pointers. Non-RayQuery shaders forbid
+// PhysicalStorageBufferAddresses entirely, while CLAS RayQuery shaders may use
+// physical storage-buffer addresses solely for CLAS tessellation sidecar reads.
 // A scalar/fixed-array descriptor here would silently restore a per-pass Vulkan
 // binding, even if its binding number happened to match a heap's number.
-bool hasNativeComputeResourceInterface(const std::vector<uint32_t>& words)
+bool hasNativeComputeResourceInterface(
+    const std::vector<uint32_t>& words,
+    bool allowTessellationDeviceAddresses = false)
 {
     if (words.size() < 5 || words[0] != kSPIRVMagic) { return false; }
     bool heapCapability = false, heapBuiltin = false, deviceAddresses = false;
     uint32_t pushBlocks = 0;
+    std::unordered_set<uint32_t> physicalStoragePointerTypes;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> structMembers;
+    std::unordered_map<uint32_t, uint32_t> pushConstantPointees;
+    std::vector<uint32_t> pushConstantVarTypes;
     for (size_t offset = 5; offset < words.size();) {
         const uint32_t count = words[offset] >> 16;
         const uint32_t opcode = words[offset] & 0xffff;
@@ -90,16 +97,46 @@ bool hasNativeComputeResourceInterface(const std::vector<uint32_t>& words)
             heapCapability |= instruction[1] == 5128; // DescriptorHeapEXT
             deviceAddresses |= instruction[1] == 5347; // PhysicalStorageBufferAddresses
         }
+        if (opcode == 30 && count >= 2) { // OpTypeStruct
+            structMembers[instruction[1]].assign(instruction + 2, instruction + count);
+        }
+        if (opcode == 32 && count == 4) { // OpTypePointer
+            if (instruction[2] == 5349) { // PhysicalStorageBuffer
+                physicalStoragePointerTypes.insert(instruction[1]);
+            } else if (instruction[2] == 9) { // PushConstant
+                pushConstantPointees[instruction[1]] = instruction[3];
+            }
+        }
         if (opcode == 71 && count >= 4) {
             if (instruction[2] == 33 || instruction[2] == 34) { return false; }
             if (instruction[2] == 11 && (instruction[3] == 5122 || instruction[3] == 5123)) {
                 heapBuiltin = true; // SamplerHeapEXT / ResourceHeapEXT
             }
         }
-        if (opcode == 59 && count >= 4 && instruction[3] == 9) { ++pushBlocks; }
+        if (opcode == 59 && count >= 4 && instruction[3] == 9) {
+            ++pushBlocks;
+            pushConstantVarTypes.push_back(instruction[1]);
+        }
         offset += count;
     }
-    return heapCapability && heapBuiltin && !deviceAddresses && pushBlocks == 1;
+    if (!heapCapability || !heapBuiltin || pushBlocks != 1) { return false; }
+    if (!allowTessellationDeviceAddresses && deviceAddresses) { return false; }
+    // Ensure the PushConstant parameter root never embeds a physical storage-buffer pointer.
+    std::vector<uint32_t> stack;
+    for (uint32_t varType : pushConstantVarTypes) {
+        if (auto it = pushConstantPointees.find(varType); it != pushConstantPointees.end()) {
+            stack.push_back(it->second);
+        }
+    }
+    while (!stack.empty()) {
+        const uint32_t typeId = stack.back();
+        stack.pop_back();
+        if (physicalStoragePointerTypes.contains(typeId)) { return false; }
+        if (auto it = structMembers.find(typeId); it != structMembers.end()) {
+            stack.insert(stack.end(), it->second.begin(), it->second.end());
+        }
+    }
+    return true;
 }
 
 render::EnvironmentSettings sampleEnvironmentSettings(const render::RenderSampleDesc& desc)
@@ -1093,7 +1130,8 @@ bool writeAlphaMaskScene(
     const std::filesystem::path& directory,
     std::filesystem::path& outPath,
     std::string& outMessage,
-    bool maskedDoubleSided = true)
+    bool maskedDoubleSided = true,
+    float backBlendAlpha = 1.0f)
 {
     std::error_code error;
     std::filesystem::create_directories(directory, error);
@@ -1217,7 +1255,9 @@ bool writeAlphaMaskScene(
       "alphaMode": "BLEND",
       "emissiveFactor": [0.0, 0.0, 1.0],
       "pbrMetallicRoughness": {
-        "baseColorFactor": [0.0, 0.0, 1.0, 1.0],
+        "baseColorFactor": [0.0, 0.0, 1.0, )json"
+         << backBlendAlpha
+         << R"json(],
         "metallicFactor": 0.0,
         "roughnessFactor": 1.0
       }
@@ -4275,7 +4315,7 @@ public:
                 ": " +
                 compileResult.diagnostics);
         }
-        if (!hasNativeComputeResourceInterface(compileResult.spirv)) {
+        if (!hasNativeComputeResourceInterface(compileResult.spirv, true)) {
             return RHITestResult::fail("OpenPBR shader must use native heaps and a DR parameter root without physical storage-buffer pointers");
         }
         return RHITestResult::pass(
@@ -5916,7 +5956,7 @@ public:
                     ": " +
                     compileResult.diagnostics);
             }
-            if (!hasNativeComputeResourceInterface(compileResult.spirv)) {
+            if (!hasNativeComputeResourceInterface(compileResult.spirv, entry.rayQuery)) {
                 return RHITestResult::fail(std::string(entry.moduleName) + " retained a fixed descriptor binding or invalid compute resource ABI");
             }
         }
@@ -5962,7 +6002,7 @@ public:
                         entry.moduleName + "." + entry.entryPointName + ": " +
                         toString(result) + " " + compileResult.diagnostics);
                 }
-                if (!hasNativeComputeResourceInterface(compileResult.spirv)) {
+                if (!hasNativeComputeResourceInterface(compileResult.spirv, true)) {
                     return RHITestResult::fail(std::string(entry.moduleName) + " must use native compute resources on the CLAS path");
                 }
                 if (!spirvContainsExtension(compileResult.spirv, "SPV_NV_cluster_acceleration_structure") ||
@@ -10360,7 +10400,9 @@ public:
         if (!writeAlphaMaskScene(
                 context.outputDirectory / "gpu-driven-alpha-mask-scene",
                 scenePath,
-                message)) {
+                message,
+                true,
+                0.0f)) {
             return RHITestResult::fail(message);
         }
         std::filesystem::path singleSidedScenePath;
@@ -10368,7 +10410,8 @@ public:
                 context.outputDirectory / "gpu-driven-alpha-mask-single-sided-scene",
                 singleSidedScenePath,
                 message,
-                false)) {
+                false,
+                0.0f)) {
             return RHITestResult::fail(message);
         }
 
