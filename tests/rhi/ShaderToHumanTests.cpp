@@ -12,54 +12,6 @@
 namespace metallic::tests {
 namespace {
 
-class ShaderToHumanShaderCompileTest final : public RHITest {
-public:
-    ShaderToHumanShaderCompileTest()
-    {
-        type = RHITestType::Resource;
-        name = "shader_to_human_shader_compile";
-    }
-
-    RHITestResult run(RHITestContext&) override
-    {
-        struct ShaderEntry {
-            const char* module;
-            const char* entry;
-        };
-        constexpr ShaderEntry entries[] = {
-            {"Features/Debug/ShaderToHumanExample", "shaderToHumanExampleMain"},
-            {"Features/Debug/ShaderToHumanExample", "shaderToHumanExampleFragmentMain"},
-            {"Features/Debug/ShaderToHumanScatterExample", "shaderToHumanScatterExampleMain"},
-        };
-        for (const ShaderEntry& entry : entries) {
-            render::ShaderCompileResult shader;
-            const auto result = render::compileSlangShaderToSpirv({
-                .moduleName = entry.module,
-                .entryPointName = entry.entry,
-                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-            }, shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
-            if (!result || shader.spirv.empty()) {
-                return RHITestResult::fail(std::string(entry.entry) + ": " + shader.diagnostics);
-            }
-            for (const char* dependency : {"/Modules/ShaderToHuman.slang",
-                    "/ShaderToHuman/Font.slang", "/ShaderToHuman/Gather.slang",
-                    "/ShaderToHuman/Geometry.slang", "/ShaderToHuman/Scatter.slang"}) {
-                if (std::count_if(shader.dependencies.begin(), shader.dependencies.end(),
-                        [&](const std::string& path) { return path.ends_with(dependency); }) != 1) {
-                    return RHITestResult::fail(std::string("Missing or duplicate module dependency: ") + dependency);
-                }
-            }
-            if (std::any_of(shader.dependencies.begin(), shader.dependencies.end(),
-                    [](const std::string& path) { return path.find("/ShaderToHuman/include/") != std::string::npos; })) {
-                return RHITestResult::fail("Production module still depends on upstream HLSL");
-            }
-        }
-        return RHITestResult::pass("ShaderToHuman module: compute/fragment gather, generic scatter, unique Slang dependencies");
-    }
-};
-
-METALLIC_REGISTER_RHI_TEST(ShaderToHumanShaderCompileTest);
-
 class ShaderToHumanGPUBehaviorTest final : public RHITest {
 public:
     ShaderToHumanGPUBehaviorTest()

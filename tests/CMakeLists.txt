@@ -1198,6 +1198,7 @@ add_executable(MetallicRHICPUTests
     rhi/CPUThreadProfileTests.cpp
     rhi/MeshletLODTests.cpp
     rhi/ShaderModuleTests.cpp
+    rhi/OfflineShaderCompileTests.cpp
     "${CMAKE_SOURCE_DIR}/Source/Editor/EditorProfiler.cpp"
 )
 target_include_directories(MetallicRHICPUTests PRIVATE
@@ -1227,7 +1228,7 @@ if(WIN32)
 endif()
 metallic_copy_spdlog_runtime(MetallicRHICPUTests)
 add_test(NAME MetallicRHICPUTests COMMAND MetallicRHICPUTests --gtest_color=no)
-set_tests_properties(MetallicRHICPUTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;rhi-fast;cpu" TIMEOUT 60)
+set_tests_properties(MetallicRHICPUTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;rhi-fast;cpu" TIMEOUT 120)
 
 # CPU-only contracts for optional RHI instrumentation and nested captures.
 add_executable(MetallicRHIObserverTests rhi/RHIObserverTests.cpp)
