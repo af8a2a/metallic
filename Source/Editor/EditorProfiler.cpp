@@ -792,6 +792,11 @@ void drawStreaming(const std::vector<EditorProfiler::StreamingHistory>& sources,
         ImGui::TextColored(ImVec4(1, .65f, .2f, 1), "Request overflow %u | Allocation failures %u | Total I/O failures %llu",
             last.requestOverflows, last.allocationFailures, static_cast<unsigned long long>(last.loadFailures));
     }
+    if (last.allocationFailures) {
+        ImGui::TextWrapped("No eviction candidate selected: %u | Eviction scheduling rejected: %u | Storage allocation failed: %u | Address range overflow: %u",
+            last.allocationBudgetDeferrals, last.allocationEvictionSchedulingFailures,
+            last.allocationStorageFailures, last.allocationAddressRangeOverflows);
+    }
     ImGui::TextDisabled("CPU-visible counters; requests refer to completed GPU feedback. Upload pipeline includes I/O.");
     if (last.lodTransitionTelemetryEnabled && ImGui::CollapsingHeader("LOD Transition Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Demanded %u | Own page blocked %u | Dependency blocked %u", last.lodDemandedGroups,
