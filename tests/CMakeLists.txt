@@ -417,9 +417,10 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rhi/harness/HtmlReport.html" METALLIC_REP
 string(REPLACE "\n" "\n)METALLIC_REPORT\"\nR\"METALLIC_REPORT(" METALLIC_REPORT_HTML "${METALLIC_REPORT_HTML}")
 configure_file(rhi/harness/HtmlReportTemplate.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/HtmlReportTemplate.h" @ONLY)
 
-add_executable(MetallicRHITests
-    rhi/GeneratedCommandsTests.cpp
-    rhi/DebugControlTests.cpp
+# Shared RHI test harness (Main, Testbench runner, HTML reporting, PNG/STB helpers).
+# Compiled once and linked by every subsystem RHI test executable as well as the
+# aggregate MetallicRHITests executable.
+add_library(MetallicRHITestHarness STATIC
     rhi/Main.cpp
     rhi/RHITest.h
     rhi/harness/Requirements.cpp
@@ -432,52 +433,98 @@ add_executable(MetallicRHITests
     rhi/harness/ProcessRunner.cpp
     rhi/harness/BufferSequence.cpp
     rhi/harness/SequenceShrinker.cpp
-    rhi/harness/DiagnosticCases.cpp
     rhi/harness/TraceRecorder.cpp
     rhi/harness/Runner.cpp
+    rhi/harness/HarnessTests.cpp
+    rhi/harness/SampleCases.cpp
+    rhi/TestOutput.cpp
+    rhi/stb/Stb.cpp
+    "${CMAKE_SOURCE_DIR}/Source/Editor/EditorProfiler.cpp"
+    "${CMAKE_SOURCE_DIR}/Source/Editor/EditorRenderGraphViewer.cpp"
+)
+
+target_include_directories(MetallicRHITestHarness PUBLIC
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/Source"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rhi"
+)
+
+target_link_libraries(MetallicRHITestHarness PUBLIC
+    libzstd_static
+    imgui
+    metallic::sdl3
+    MetallicRuntimeRender
+    GTest::gtest
+)
+
+target_compile_definitions(MetallicRHITestHarness PUBLIC
+    PROJECT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE _testbench_revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+target_compile_definitions(MetallicRHITestHarness PUBLIC
+    METALLIC_TESTBENCH_REVISION="${_testbench_revision}"
+    METALLIC_TESTBENCH_COMPILER="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
+)
+
+if(WIN32)
+    target_link_libraries(MetallicRHITestHarness PUBLIC dxgi shell32)
+    target_compile_definitions(MetallicRHITestHarness PUBLIC NOMINMAX)
+    target_compile_options(MetallicRHITestHarness PUBLIC /EHsc)
+endif()
+set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+metallic_enable_stable_pch(MetallicRHITestHarness)
+
+function(metallic_deploy_rhi_test_runtime target_name)
+    if(WIN32)
+        metallic_copy_test_slang_runtime(${target_name})
+        metallic_copy_streamline_runtime(${target_name})
+        metallic_copy_dlss_nr_runtime(${target_name})
+        metallic_copy_aftermath_runtime(${target_name})
+    endif()
+    metallic_copy_openusd_runtime(${target_name})
+    metallic_copy_spdlog_runtime(${target_name})
+endfunction()
+
+set(METALLIC_RHI_SUBSYSTEM_OBJECT_TARGETS "")
+set(METALLIC_RHI_SUBSYSTEM_EXECUTABLES "")
+
+# Each subsystem compiles its test sources once into an OBJECT library reusing
+# MetallicRHITestHarness's PCH, links its own fast standalone executable, and
+# contributes its objects to the aggregate MetallicRHITests executable without
+# recompiling.
+function(add_metallic_rhi_subsystem_tests target_name)
+    set(object_target "${target_name}Objects")
+    add_library(${object_target} OBJECT ${ARGN})
+    target_link_libraries(${object_target} PRIVATE MetallicRHITestHarness)
+    if(METALLIC_USE_PCH)
+        target_precompile_headers(${object_target} REUSE_FROM MetallicRHITestHarness)
+    endif()
+
+    add_executable(${target_name} $<TARGET_OBJECTS:${object_target}>)
+    set_target_properties(${target_name} PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(${target_name} PRIVATE MetallicRHITestHarness)
+    metallic_deploy_rhi_test_runtime(${target_name})
+
+    set(_objects ${METALLIC_RHI_SUBSYSTEM_OBJECT_TARGETS})
+    list(APPEND _objects "${object_target}")
+    set(METALLIC_RHI_SUBSYSTEM_OBJECT_TARGETS "${_objects}" PARENT_SCOPE)
+    set(_executables ${METALLIC_RHI_SUBSYSTEM_EXECUTABLES})
+    list(APPEND _executables "${target_name}")
+    set(METALLIC_RHI_SUBSYSTEM_EXECUTABLES "${_executables}" PARENT_SCOPE)
+endfunction()
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsCore
+    rhi/GeneratedCommandsTests.cpp
+    rhi/DebugControlTests.cpp
+    rhi/harness/DiagnosticCases.cpp
     rhi/harness/ExtensionCases.cpp
     rhi/harness/CoreCases.cpp
-    rhi/harness/SampleCases.cpp
-    rhi/harness/HarnessTests.cpp
     rhi/NativeDescriptorHeapTests.cpp
     rhi/BindlessBufferTests.cpp
     rhi/BindlessHeapConcurrencyTests.cpp
     rhi/DescriptorHeapCodePatternTests.cpp
-    rhi/DLSSMotionVectorTests.cpp
-    rhi/TextureFootprintTests.cpp
-    rhi/DLSSNRTests.cpp
-    rhi/AutoExposureTests.cpp
-    rhi/OpenPBRLookDevTests.cpp
-    rhi/OpenPBRSharcTests.cpp
-    rhi/SliderDebugTests.cpp
-    rhi/VisibilityBufferDeferredTests.cpp
-    rhi/StreamMaterialTests.cpp
-    rhi/ZorahFullFirstFrameTests.cpp
-    rhi/MaterialBinningTests.cpp
-    rhi/MaterialRuntimeTests.cpp
-    rhi/MaterialProgramTests.cpp
-    rhi/RayMaterialTests.cpp
-    rhi/MaterialClosureTests.cpp
-    rhi/MaterialSlabTests.cpp
-    rhi/MaterialClosureSchedulingTests.cpp
-    rhi/OpenPBRClosureTests.cpp
-    rhi/EnvironmentImportanceTests.cpp
-    rhi/OpenPBRFresnelTests.cpp
-    rhi/TextureFeedbackSamplingTests.cpp
-    rhi/TextureLodMetadataTests.cpp
-    rhi/TextureFeedbackWaveTests.cpp
-    rhi/OpenPBRTextureLutTests.cpp
-    rhi/FiberMaterialTests.cpp
-    rhi/StrandRenderingTests.cpp
-    rhi/ShellFurRenderingTests.cpp
-    rhi/MaterialAssetTests.cpp
-    rhi/MaterialGraphTests.cpp
-    rhi/MaterialBaselineTests.cpp
-    rhi/MaterialValueProgramTests.cpp
-    rhi/StudioLookDevTests.cpp
-    rhi/MaterialValueIRTests.cpp
-    rhi/MaterialCoverageTests.cpp
-    rhi/MaterialCoverageBenchmarkTests.cpp
     rhi/ResourceRegistryTests.cpp
     rhi/ComputeResourceRootTransportTests.cpp
     rhi/InlineComputeRootShaderTests.cpp
@@ -491,15 +538,23 @@ add_executable(MetallicRHITests
     rhi/ComputeCreationExperimentTests.cpp
     rhi/ShaderObjectBinaryTests.cpp
     rhi/ResourceMemoryInfoTests.cpp
-    rhi/DeferredTransmissionTests.cpp
-    rhi/ClusterLightGridTests.cpp
     rhi/CommandSubmissionTests.cpp
     rhi/RHIRefinementTests.cpp
+    rhi/ShaderToHumanTests.cpp
+    rhi/TextureAliasingTests.cpp
+    rhi/BufferAliasingTests.cpp
+    rhi/ResourceTests.cpp
+    rhi/MemoryBudgetTests.cpp
+    rhi/ValidationTests.cpp
+)
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsRenderGraph
+    rhi/DLSSMotionVectorTests.cpp
+    rhi/DLSSNRTests.cpp
+    rhi/AutoExposureTests.cpp
     rhi/GPUProfilingTests.cpp
     rhi/EditorProfilerTests.cpp
     rhi/RenderGraphViewerTests.cpp
-    "${CMAKE_SOURCE_DIR}/Source/Editor/EditorProfiler.cpp"
-    "${CMAKE_SOURCE_DIR}/Source/Editor/EditorRenderGraphViewer.cpp"
     rhi/FrameContextTests.cpp
     rhi/ParallelRecordingTests.cpp
     rhi/JoinedSubmissionTests.cpp
@@ -509,19 +564,58 @@ add_executable(MetallicRHITests
     rhi/DisplayOutputTests.cpp
     rhi/ColorSpaceTests.cpp
     rhi/EditorDisplayTests.cpp
-    rhi/GPUSceneSubsystemTests.cpp
-    rhi/StreamMeshletLODTests.cpp
-    rhi/StreamCLASCutTests.cpp
-    rhi/WaveWorkDistributionTests.cpp
-    rhi/TessellationTests.cpp
-    rhi/TessellationSplitTests.cpp
-    rhi/StreamMeshletLODSceneTests.cpp
-    rhi/MiniZorahStreamAssetTests.cpp
-    rhi/MiniZorahRoamingTests.cpp
-    rhi/MiniZorahQualityTests.cpp
     rhi/HistoryResourcesTests.cpp
-    rhi/ImportedVirtualLightTests.cpp
     rhi/LightGridDebugPassTests.cpp
+    rhi/RenderViewTests.cpp
+    rhi/ShaderHotReloadTests.cpp
+    rhi/RenderGraphTests.cpp
+    rhi/RenderGraphReadySetTests.cpp
+    rhi/RenderGraphAccessPlanTests.cpp
+    rhi/RenderGraphTextureAliasPlanTests.cpp
+    rhi/RenderPassTransientTests.cpp
+    rhi/RenderGraphTextureAliasingTests.cpp
+    rhi/RenderGraphBufferAliasingTests.cpp
+    rhi/RenderGraphAccelerationStructureTests.cpp
+    rhi/SceneAccelerationStructurePassTests.cpp
+    rhi/RenderGraphComputeStageTests.cpp
+    rhi/RenderingTests.cpp
+)
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsMaterial
+    rhi/TextureFootprintTests.cpp
+    rhi/OpenPBRLookDevTests.cpp
+    rhi/OpenPBRSharcTests.cpp
+    rhi/SliderDebugTests.cpp
+    rhi/MaterialBinningTests.cpp
+    rhi/MaterialRuntimeTests.cpp
+    rhi/MaterialProgramTests.cpp
+    rhi/RayMaterialTests.cpp
+    rhi/MaterialClosureTests.cpp
+    rhi/MaterialSlabTests.cpp
+    rhi/MaterialClosureSchedulingTests.cpp
+    rhi/OpenPBRClosureTests.cpp
+    rhi/OpenPBRFresnelTests.cpp
+    rhi/TextureFeedbackSamplingTests.cpp
+    rhi/TextureLodMetadataTests.cpp
+    rhi/TextureFeedbackWaveTests.cpp
+    rhi/OpenPBRTextureLutTests.cpp
+    rhi/FiberMaterialTests.cpp
+    rhi/MaterialAssetTests.cpp
+    rhi/MaterialGraphTests.cpp
+    rhi/MaterialBaselineTests.cpp
+    rhi/MaterialValueProgramTests.cpp
+    rhi/StudioLookDevTests.cpp
+    rhi/MaterialValueIRTests.cpp
+    rhi/MaterialCoverageTests.cpp
+    rhi/MaterialCoverageBenchmarkTests.cpp
+    rhi/DeferredTransmissionTests.cpp
+    rhi/LookDevRenderPathTests.cpp
+)
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsLightingEnv
+    rhi/EnvironmentImportanceTests.cpp
+    rhi/ClusterLightGridTests.cpp
+    rhi/ImportedVirtualLightTests.cpp
     rhi/PhotometricLightingTests.cpp
     rhi/PathTraceMathTests.cpp
     rhi/CelestialLightingTests.cpp
@@ -537,12 +631,69 @@ add_executable(MetallicRHITests
     rhi/CloudsTests.cpp
     rhi/VolumetricCloudViewTests.cpp
     rhi/FiniteCelestialTests.cpp
-    rhi/RealtimePipelineTests.cpp
     rhi/EnvironmentPrefilterTests.cpp
-    rhi/HybridRasterTests.cpp
     rhi/MeshDistanceFieldDebugTests.cpp
     rhi/GlobalDistanceFieldTests.cpp
     rhi/SurfaceCacheTests.cpp
+    rhi/SphericalHarmonicsTests.cpp
+    rhi/ReGIRVirtualLightTests.cpp
+    rhi/RadianceCacheTests.cpp
+)
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsStreamingRT
+    rhi/VisibilityBufferDeferredTests.cpp
+    rhi/StreamMaterialTests.cpp
+    rhi/ZorahFullFirstFrameTests.cpp
+    rhi/GPUSceneSubsystemTests.cpp
+    rhi/StreamMeshletLODTests.cpp
+    rhi/StreamCLASCutTests.cpp
+    rhi/WaveWorkDistributionTests.cpp
+    rhi/TessellationTests.cpp
+    rhi/TessellationSplitTests.cpp
+    rhi/StreamMeshletLODSceneTests.cpp
+    rhi/MiniZorahStreamAssetTests.cpp
+    rhi/MiniZorahRoamingTests.cpp
+    rhi/MiniZorahQualityTests.cpp
+    rhi/RealtimePipelineTests.cpp
+    rhi/HybridRasterTests.cpp
+    rhi/StreamClusterCandidateTests.cpp
+    rhi/StreamClusterClassificationTests.cpp
+    rhi/StreamGroupRasterTests.cpp
+    rhi/StreamIndexedMeshTests.cpp
+    rhi/VisibilityDebugStabilityTests.cpp
+    rhi/MiniZorahDebugStabilityTests.cpp
+    rhi/GPUDrivenCullingTests.cpp
+    rhi/HZBSPDTests.cpp
+    rhi/SceneBindingTests.cpp
+    rhi/SceneUploadTests.cpp
+    rhi/Ktx2TextureTests.cpp
+    rhi/RayTracingAccelerationStructureTests.cpp
+    rhi/UnifiedTopLevelTests.cpp
+    rhi/CLASCompactionTests.cpp
+    rhi/ClusterBLASMoveTests.cpp
+    rhi/SparseBufferTests.cpp
+    rhi/GPUCLASAllocatorTests.cpp
+    rhi/SceneCLASAttributesTests.cpp
+    rhi/CLASTessellationTests.cpp
+    rhi/IndirectCLASBuildTests.cpp
+    rhi/TemplateCLASBuildTests.cpp
+    rhi/CLASTemplateEncodingTests.cpp
+    rhi/StreamTriangleDecodeTests.cpp
+    rhi/StreamerTests.cpp
+    rhi/StreamerConcurrencyTests.cpp
+    rhi/StreamBLASAllocatorTests.cpp
+    rhi/StreamRTRepresentationTests.cpp
+    rhi/StreamRTRepresentationAdmissionTests.cpp
+    rhi/StreamRTRepresentationImportanceTests.cpp
+    rhi/GPUDecompressionTests.cpp
+)
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsGroomFur
+    rhi/StrandRenderingTests.cpp
+    rhi/ShellFurRenderingTests.cpp
+)
+
+add_metallic_rhi_subsystem_tests(MetallicRHITestsVSM
     rhi/VirtualShadowMapTests.cpp
     rhi/VirtualShadowMapSceneTests.cpp
     rhi/VirtualShadowMapCompactBuildTests.cpp
@@ -558,94 +709,33 @@ add_executable(MetallicRHITests
     rhi/VirtualShadowMapPropagatedMappingTests.cpp
     rhi/VirtualShadowMapLODTests.cpp
     rhi/VirtualShadowMapAcceptanceTests.cpp
-    rhi/StreamClusterCandidateTests.cpp
-    rhi/StreamClusterClassificationTests.cpp
-    rhi/StreamGroupRasterTests.cpp
-    rhi/StreamIndexedMeshTests.cpp
-    rhi/VisibilityDebugStabilityTests.cpp
-    rhi/MiniZorahDebugStabilityTests.cpp
-    rhi/GPUDrivenCullingTests.cpp
-    rhi/HZBSPDTests.cpp
-    rhi/RenderViewTests.cpp
-    rhi/ShaderToHumanTests.cpp
-    rhi/ShaderHotReloadTests.cpp
-    rhi/SphericalHarmonicsTests.cpp
-    rhi/ReGIRVirtualLightTests.cpp
-    rhi/RenderGraphTests.cpp
-    rhi/RenderGraphReadySetTests.cpp
-    rhi/LookDevRenderPathTests.cpp
-    rhi/RenderGraphAccessPlanTests.cpp
-    rhi/RenderGraphTextureAliasPlanTests.cpp
-    rhi/RenderPassTransientTests.cpp
-    rhi/TextureAliasingTests.cpp
-    rhi/RenderGraphTextureAliasingTests.cpp
-    rhi/BufferAliasingTests.cpp
-    rhi/RenderGraphBufferAliasingTests.cpp
-    rhi/RenderGraphAccelerationStructureTests.cpp
-    rhi/SceneAccelerationStructurePassTests.cpp
-    rhi/RenderGraphComputeStageTests.cpp
-    rhi/SceneBindingTests.cpp
-    rhi/SceneUploadTests.cpp
-    rhi/RadianceCacheTests.cpp
-    rhi/RenderingTests.cpp
-    rhi/ResourceTests.cpp
-    rhi/Ktx2TextureTests.cpp
-    rhi/MemoryBudgetTests.cpp
-    rhi/RayTracingAccelerationStructureTests.cpp
-    rhi/UnifiedTopLevelTests.cpp
-        rhi/CLASCompactionTests.cpp
-        rhi/ClusterBLASMoveTests.cpp
-        rhi/SparseBufferTests.cpp
-        rhi/GPUCLASAllocatorTests.cpp
-    rhi/SceneCLASAttributesTests.cpp
-    rhi/CLASTessellationTests.cpp
-    rhi/IndirectCLASBuildTests.cpp
-    rhi/TemplateCLASBuildTests.cpp
-    rhi/CLASTemplateEncodingTests.cpp
-    rhi/StreamTriangleDecodeTests.cpp
-    rhi/StreamerTests.cpp
-    rhi/StreamerConcurrencyTests.cpp
-    rhi/StreamBLASAllocatorTests.cpp
-    rhi/StreamRTRepresentationTests.cpp
-    rhi/StreamRTRepresentationAdmissionTests.cpp
-    rhi/StreamRTRepresentationImportanceTests.cpp
-    rhi/GPUDecompressionTests.cpp
-    rhi/TestOutput.cpp
-    rhi/ValidationTests.cpp
-    rhi/stb/Stb.cpp
 )
 
-target_include_directories(MetallicRHITests PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    "${CMAKE_SOURCE_DIR}/Source"
-    "${CMAKE_CURRENT_SOURCE_DIR}/rhi"
+# Aggregate full-suite executable reusing all subsystem OBJECT libraries (zero
+# duplicate compilation) for full-matrix runs, cross-subsystem testbench/Zorah/
+# SHaRC suites, and existing scripts referencing MetallicRHITests.exe.
+set(_metallic_rhi_all_objects "")
+foreach(_obj_target IN LISTS METALLIC_RHI_SUBSYSTEM_OBJECT_TARGETS)
+    list(APPEND _metallic_rhi_all_objects "$<TARGET_OBJECTS:${_obj_target}>")
+endforeach()
+add_executable(MetallicRHITests ${_metallic_rhi_all_objects})
+set_target_properties(MetallicRHITests PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(MetallicRHITests PRIVATE MetallicRHITestHarness)
+metallic_deploy_rhi_test_runtime(MetallicRHITests)
+
+# Aggregate meta-target that builds all split subsystem test executables and the
+# full MetallicRHITests executable in one command.
+add_custom_target(MetallicRHITestsAll
+    DEPENDS ${METALLIC_RHI_SUBSYSTEM_EXECUTABLES} MetallicRHITests
 )
 
-target_link_libraries(MetallicRHITests PRIVATE
-    libzstd_static
-    imgui
-    metallic::sdl3
-    MetallicRuntimeRender
-    GTest::gtest
-)
-
-target_compile_definitions(MetallicRHITests PRIVATE
-    PROJECT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-)
-
-execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    OUTPUT_VARIABLE _testbench_revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-target_compile_definitions(MetallicRHITests PRIVATE
-    METALLIC_TESTBENCH_REVISION="${_testbench_revision}"
-    METALLIC_TESTBENCH_COMPILER="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
-)
 if(WIN32)
     set(METALLIC_TESTBENCH_LAYER_PATH "" CACHE PATH "Optional explicit Vulkan layer directory for isolated testbench processes")
     set(_testbench_layer_arguments)
     if(METALLIC_TESTBENCH_LAYER_PATH)
         list(APPEND _testbench_layer_arguments --tb-layer-path "${METALLIC_TESTBENCH_LAYER_PATH}")
     endif()
-    add_test(NAME MetallicTestbench.Harness COMMAND MetallicRHITests --tb-self-test)
+    add_test(NAME MetallicTestbench.Harness COMMAND MetallicRHITestsCore --tb-self-test)
     add_test(NAME MetallicTestbench.Contract COMMAND MetallicRHITests --tb-run --tb-suite contract --tb-require-all)
     add_test(NAME MetallicTestbench.Core COMMAND MetallicRHITests --tb-run --tb-suite core --tb-require-all ${_testbench_layer_arguments})
     add_test(NAME MetallicTestbench.Binding COMMAND MetallicRHITests --tb-run --tb-suite binding ${_testbench_layer_arguments})
@@ -667,20 +757,6 @@ if(WIN32)
     set_tests_properties(MetallicTestbench.Extensions PROPERTIES TIMEOUT 600)
     set_tests_properties(MetallicTestbench.Core MetallicTestbench.Async MetallicTestbench.Binding MetallicTestbench.Sync MetallicTestbench.SyncActivation MetallicTestbench.Extensions PROPERTIES RESOURCE_LOCK MetallicGPU)
 endif()
-
-if(WIN32)
-    target_link_libraries(MetallicRHITests PRIVATE dxgi shell32)
-    target_compile_definitions(MetallicRHITests PRIVATE NOMINMAX)
-    target_compile_options(MetallicRHITests PRIVATE /EHsc)
-    metallic_copy_test_slang_runtime(MetallicRHITests)
-    metallic_copy_streamline_runtime(MetallicRHITests)
-    metallic_copy_dlss_nr_runtime(MetallicRHITests)
-    metallic_copy_aftermath_runtime(MetallicRHITests)
-endif()
-set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-metallic_enable_stable_pch(MetallicRHITests)
-metallic_copy_openusd_runtime(MetallicRHITests)
-metallic_copy_spdlog_runtime(MetallicRHITests)
 
 if(WIN32)
     set(METALLIC_TEST_SDL_RUNTIME_TARGET "")
@@ -708,6 +784,9 @@ if(WIN32)
         )
         add_dependencies(MetallicTaskTests MetallicTestSDLRuntime)
         add_dependencies(MetallicSceneTests MetallicTestSDLRuntime)
+        foreach(_rhi_test_exe IN LISTS METALLIC_RHI_SUBSYSTEM_EXECUTABLES)
+            add_dependencies(${_rhi_test_exe} MetallicTestSDLRuntime)
+        endforeach()
         add_dependencies(MetallicRHITests MetallicTestSDLRuntime)
         add_dependencies(MetallicNsightCaptureLauncherTests MetallicTestSDLRuntime)
         if(TARGET MetallicNRDTests)
@@ -730,15 +809,15 @@ set_tests_properties(MetallicRHITests PROPERTIES
     SKIP_RETURN_CODE 77
 )
 
-function(add_metallic_rhi_lane name filter labels timeout)
+function(add_metallic_rhi_lane name executable filter labels timeout)
     add_test(
         NAME "${name}"
-        COMMAND MetallicRHITests
+        COMMAND ${executable}
             --rhi-no-validation
             --rhi-no-html-report
             --gtest_fail_if_no_test_selected
             "--gtest_filter=${filter}"
-            --output-dir "$<TARGET_FILE_DIR:MetallicRHITests>/rhi-test-output/${name}"
+            --output-dir "$<TARGET_FILE_DIR:${executable}>/rhi-test-output/${name}"
             --gtest_color=no
     )
     set_tests_properties("${name}" PROPERTIES
@@ -749,54 +828,83 @@ function(add_metallic_rhi_lane name filter labels timeout)
     )
 endfunction()
 
+# Shared fast/full filter building blocks for disjoint subsystem executables.
+# Because each subsystem executable contains a disjoint slice of test sources,
+# applying the canonical fast/full filter preserves 100% of rhi-fast/rhi-full
+# coverage with zero cross-lane overlap while letting each lane build/link only
+# its own subsystem executable.
+set(_metallic_rhi_fast_positive
+    "RHIValidation.*:RHIResource.*:RHICommand.*:DeviceGeneratedCommands.*:PipelineRecipe.*:ColorSpace.*:ShaderArtifactFixture.*:RHIRendering.*render_graph*:RHIRendering.*render_pass*:RHIRendering.*final_blit*:RHIRendering.*rtxdi*:RHIRendering.*auto_exposure*:RHIRendering.*color_*:RHIRendering.*display_*:RHIRendering.*editor_*:RHIRendering.*frame_context*:RHIRendering.*material*:RHIRendering.*openpbr*:RHIRendering.*fiber*:RHIRendering.*lookdev*:RHIRendering.*slider_debug*:RHIRendering.*volumetric*:RHIRendering.*atmosphere*:RHIRendering.*cloud*:RHIRendering.*celestial*:RHIRendering.*environment*:RHIRendering.*dynamic_world*:RHIRendering.*photometric*:RHIRendering.*surface_cache*:RHIRendering.*distance_field*:RHIRendering.*radiance_cache*:RHIRendering.*regir*:RHIRendering.*spherical_harmonics*:RHIRendering.*stream_*:RHIRendering.*meshlet*:RHIRendering.*clas*:RHIRendering.*cluster_*:RHIRendering.*tessellation*:RHIRendering.*gpu_driven*:RHIRendering.*hzb*:RHIRendering.*hybrid_raster*:RHIRendering.*visibility*:RHIRendering.*unified_top*:RHIRendering.*ray_tracing*:RHIRendering.*ray_*:RHIRendering.*sparse_buffer*:RHIRendering.*native_strand*:RHIRendering.*groom*:RHIRendering.*shell_fur*")
+set(_metallic_rhi_fast_heavy_exclude
+    "*virtual_shadow_map*:*sharc*:*benchmark*:*minizorah*:*zorah*:RHIResource.material_program_guide_compile:*render_graph_openpbr_pathtracing_debug_views*:*render_graph_openpbr_pathtracing_sample_preview*:*render_graph_streamed_async_acceleration_structure*:*render_graph_gpu_driven_streamasset_pass_smoke*:*render_graph_visibility_hzb_second_frame_aliasing*:*render_graph_gpu_driven_composed_stream_render*:*render_graph_scene_path_trace_material_textures_preview*:*material_graph_scene*:*material_closure_openpbr_stages*:*material_program_binning_single_foreground*:*material_coverage_winner_shadow_ray*:*material_coverage_slab_winner_shadow_ray*:*material_program_binning_sparse*:*material_fiber_asset_rendering*:*material_closure_fused_split_ab*:*material_openpbr_native_equivalence*:*material_runtime_hdr_capture*:*material_value_closure_scene*:*material_value_lookdev*:*material_slab_furnace_sample_render*:*material_phase0_baseline*:*material_asset_phase0_equivalence*:*material_feature_policy_rendering*:*slider_debug_lookdev_capture*:*openpbr_lookdev_reference_capture*:*color_grading_lookdev_capture*:*lookdev_render_paths*:*physical_environment_raster_pt_cases*:*physical_environment_source_and_history*:*cloud_transport_weather_shadow_domains*:*atmosphere_actual_primary_ray_origin*:*celestial_raster_pt_fixed_slots*:*atmosphere_moon_longitude_seam*:*environment_importance_mip_dimensions*:*lumen_surface_cache_rect_diffuse*:*lumen_surface_cache_rect_regir*:*atmosphere_orbital_limb_lookup_reference*:*atmosphere_spectral_transport_limits*:*lumen_surface_cache_hardware_rect*:*dynamic_world_raster_pt_cases*:*volumetric_fog_homogeneous_transport*:*lumen_surface_cache_hardware_punctual*:*lumen_surface_cache_capture*:*stream_closest_shadow_hit*:*lumen_classified_reflections*:*stream_cluster_cull_classify_equivalence*:*stream_group_raster_boundaries*:RHIRendering.gpu_driven_sponza_*:*gpu_driven_temporal_occlusion_equivalence*:*hzb_spd_conservative_reduction*:*hzb_spd_visibility_equivalence_timing*:*visibility_buffer_bindless_decals*:*visibility_buffer_abeautiful_game_transmission*:*stream_indexed_mesh_raster_equivalence*:*tessellation_recursive_render*:*tessellation_displacement_render*:*composed_stream_raster_legacy*:*composed_stream_raster_plane*:*composed_stream_raster_cooperative*:*composed_stream_raster_work_bins*:*scene_clas_tessellation_templates_c*:*unified_top_level_partitioned*:*unified_top_level_standard_native*:*scene_clas_attributes_authored_tangents*:*scene_clas_attributes_native*:*stream_rt_representation_parallel_admission*:*stream_rt_representation_importance*:*hybrid_raster_depth_coverage_and_overflow*:*meshlet_lod_stream_scene_runtime_cut*:*stream_cluster_candidates_stable_parallel*:*groom_ray_tracing_lss_and_aabb_parity*:*groom_lumen_translucency_volume_cornell_compare*:*groom_portrait_lumen_skin_bounce_compare*:*groom_lumen_radiance_cache_cornell_compare*:*native_strand_visibility*:*shell_fur_textured_vsm_lumen_rendering*:*shell_fur_m2_lod_fins_dynamics_and_perf*:*groom_mesh_shader_lumen_l2_l3_parity*:*groom_pathtracing_lss_sample_smoke*:*groom_raster_vs_pathtrace_lss_compare*:*groom_lumen_screen_trace_hair_bounce_compare*:*groom_portrait_lumen_hair_taa_compat*")
+set(_metallic_rhi_harness_core_tests
+    "RHICommand.buffer_sequence:RHIValidation.buffer_range_cpu_contract:RHICommand.buffer_copy_offset_readback")
+set(_metallic_rhi_full_positive "${_metallic_rhi_fast_positive}:RHIRendering.lumen_classified_reflections")
+set(_metallic_rhi_full_exclude "*virtual_shadow_map*:*sharc*:*benchmark*:*minizorah*:*zorah*:${_metallic_rhi_harness_core_tests}")
+
 # Disjoint Fast iteration CTest lanes (ctest -L rhi-fast, target <= 5 min, zero cross-lane overlap).
-# Core owns non-rendering suites; subsystem lanes own disjoint slices of RHIRendering.* with heavy
-# multi-scene / matrix / equivalence cases placed in companion *.Full lanes (ctest -L rhi-full).
+# Each subsystem lane invokes its own independent subsystem executable; tests registered
+# directly inside MetallicRHITestHarness run exclusively in MetallicRHITests.Core.
 add_metallic_rhi_lane(MetallicRHITests.Core
-    "RHIValidation.*:RHIResource.*:RHICommand.*:DeviceGeneratedCommands.*:PipelineRecipe.*:ColorSpace.*-*virtual_shadow_map*:*sharc*:*groom*:*shell_fur*:*minizorah*:*zorah*:*benchmark*:RHIResource.material_program_guide_compile"
+    MetallicRHITestsCore
+    "${_metallic_rhi_fast_positive}-${_metallic_rhi_fast_heavy_exclude}"
     "rhi;rhi-fast;rhi-core" 300)
 add_metallic_rhi_lane(MetallicRHITests.RenderGraph
-    "RHIRendering.*render_graph*:RHIRendering.*render_pass*:RHIRendering.*final_blit*:RHIRendering.*rtxdi*:RHIRendering.*auto_exposure*:RHIRendering.*color_*:RHIRendering.*display_*:RHIRendering.*editor_*:RHIRendering.*frame_context*-*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*lookdev*:*render_graph_openpbr_pathtracing_debug_views*:*render_graph_openpbr_pathtracing_sample_preview*:*render_graph_streamed_async_acceleration_structure*:*render_graph_gpu_driven_streamasset_pass_smoke*:*render_graph_visibility_hzb_second_frame_aliasing*:*render_graph_gpu_driven_composed_stream_render*:*render_graph_scene_path_trace_material_textures_preview*"
+    MetallicRHITestsRenderGraph
+    "${_metallic_rhi_fast_positive}-${_metallic_rhi_fast_heavy_exclude}:${_metallic_rhi_harness_core_tests}"
     "rhi;rhi-fast;rhi-render-graph" 300)
 add_metallic_rhi_lane(MetallicRHITests.Material
-    "RHIRendering.*material*:RHIRendering.*openpbr*:RHIRendering.*fiber*:RHIRendering.*lookdev*:RHIRendering.*slider_debug*:ShaderArtifactFixture.*-*render_graph*:*rtxdi*:*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*visibility_buffer*:*stream_material*:*material_graph_scene*:*material_closure_openpbr_stages*:*material_program_binning_single_foreground*:*material_coverage_winner_shadow_ray*:*material_coverage_slab_winner_shadow_ray*:*material_program_binning_sparse*:*material_fiber_asset_rendering*:*material_closure_fused_split_ab*:*material_openpbr_native_equivalence*:*material_runtime_hdr_capture*:*material_value_closure_scene*:*material_value_lookdev*:*material_slab_furnace_sample_render*:*material_phase0_baseline*:*material_asset_phase0_equivalence*:*material_feature_policy_rendering*:*slider_debug_lookdev_capture*:*openpbr_lookdev_reference_capture*:*color_grading_lookdev_capture*:*lookdev_render_paths*"
+    MetallicRHITestsMaterial
+    "${_metallic_rhi_fast_positive}-${_metallic_rhi_fast_heavy_exclude}:${_metallic_rhi_harness_core_tests}"
     "rhi;rhi-fast;rhi-material" 300)
 add_metallic_rhi_lane(MetallicRHITests.LightingEnv
-    "RHIRendering.*volumetric*:RHIRendering.*atmosphere*:RHIRendering.*cloud*:RHIRendering.*celestial*:RHIRendering.*environment*:RHIRendering.*dynamic_world*:RHIRendering.*photometric*:RHIRendering.*surface_cache*:RHIRendering.*distance_field*:RHIRendering.*radiance_cache*:RHIRendering.*regir*:RHIRendering.*spherical_harmonics*-*render_graph*:*rtxdi*:*color_*:*groom*:*shell_fur*:*material*:*openpbr*:*virtual_shadow_map*:*sharc*:*benchmark*:*minizorah*:*zorah*:*physical_environment_raster_pt_cases*:*physical_environment_source_and_history*:*cloud_transport_weather_shadow_domains*:*atmosphere_actual_primary_ray_origin*:*celestial_raster_pt_fixed_slots*:*atmosphere_moon_longitude_seam*:*environment_importance_mip_dimensions*:*lumen_surface_cache_rect_diffuse*:*lumen_surface_cache_rect_regir*:*atmosphere_orbital_limb_lookup_reference*:*atmosphere_spectral_transport_limits*:*lumen_surface_cache_hardware_rect*:*dynamic_world_raster_pt_cases*:*volumetric_fog_homogeneous_transport*:*lumen_surface_cache_hardware_punctual*:*lumen_surface_cache_capture*"
+    MetallicRHITestsLightingEnv
+    "${_metallic_rhi_fast_positive}-${_metallic_rhi_fast_heavy_exclude}:${_metallic_rhi_harness_core_tests}"
     "rhi;rhi-fast;rhi-lighting" 300)
 add_metallic_rhi_lane(MetallicRHITests.StreamingRT
-    "RHIRendering.*stream_*:RHIRendering.*meshlet*:RHIRendering.*clas*:RHIRendering.*cluster_*:RHIRendering.*tessellation*:RHIRendering.*gpu_driven*:RHIRendering.*hzb*:RHIRendering.*hybrid_raster*:RHIRendering.*visibility*:RHIRendering.*unified_top*:RHIRendering.*ray_tracing*:RHIRendering.*ray_*:RHIRendering.*sparse_buffer*-*render_graph*:*display_*:*ray_material_*:*volumetric_*:*groom*:*native_strand*:*shell_fur*:*minizorah*:*zorah*:*virtual_shadow_map*:*benchmark*:*stream_closest_shadow_hit*:*lumen_classified_reflections*:*stream_cluster_cull_classify_equivalence*:*stream_group_raster_boundaries*:*gpu_driven_sponza_*:*gpu_driven_temporal_occlusion_equivalence*:*hzb_spd_conservative_reduction*:*hzb_spd_visibility_equivalence_timing*:*visibility_buffer_bindless_decals*:*visibility_buffer_abeautiful_game_transmission*:*stream_indexed_mesh_raster_equivalence*:*tessellation_recursive_render*:*tessellation_displacement_render*:*composed_stream_raster_legacy*:*composed_stream_raster_plane*:*composed_stream_raster_cooperative*:*composed_stream_raster_work_bins*:*scene_clas_tessellation_templates_c*:*unified_top_level_partitioned*:*unified_top_level_standard_native*:*scene_clas_attributes_authored_tangents*:*scene_clas_attributes_native*:*stream_rt_representation_parallel_admission*:*stream_rt_representation_importance*:*hybrid_raster_depth_coverage_and_overflow*:*meshlet_lod_stream_scene_runtime_cut*:*stream_cluster_candidates_stable_parallel*"
+    MetallicRHITestsStreamingRT
+    "${_metallic_rhi_fast_positive}-${_metallic_rhi_fast_heavy_exclude}:${_metallic_rhi_harness_core_tests}"
     "rhi;rhi-fast;rhi-streaming" 300)
 add_metallic_rhi_lane(MetallicRHITests.GroomFur
+    MetallicRHITestsGroomFur
     "RHIRendering.*native_strand*:RHIRendering.*groom*:RHIRendering.*shell_fur*:RHIResource.*groom*:RHIResource.*shell_fur*-*benchmark*:*groom_ray_tracing_lss_and_aabb_parity*:*groom_lumen_translucency_volume_cornell_compare*:*groom_portrait_lumen_skin_bounce_compare*:*groom_lumen_radiance_cache_cornell_compare*:*native_strand_visibility*:*shell_fur_textured_vsm_lumen_rendering*:*shell_fur_m2_lod_fins_dynamics_and_perf*:*groom_mesh_shader_lumen_l2_l3_parity*:*groom_pathtracing_lss_sample_smoke*:*groom_raster_vs_pathtrace_lss_compare*:*groom_lumen_screen_trace_hair_bounce_compare*:*groom_portrait_lumen_hair_taa_compat*"
     "rhi;rhi-fast;rhi-groom" 300)
 add_metallic_rhi_lane(MetallicRHITests.VSM.Fast
+    MetallicRHITestsVSM
     "RHIResource.*virtual_shadow_map*:RHIRendering.virtual_shadow_map_temporal_lifecycle:RHIRendering.virtual_shadow_map_temporal_jitter:RHIRendering.virtual_shadow_map_clean_direct_build:RHIRendering.virtual_shadow_map_physical_hzb:RHIRendering.virtual_shadow_map_demand_feedback_lifecycle:RHIRendering.virtual_shadow_map_atomic_micro_raster:RHIRendering.virtual_shadow_map_physical_pool:RHIRendering.virtual_shadow_map_filter_demand:RHIRendering.virtual_shadow_map_compact_build_arguments:RHIRendering.virtual_shadow_map_page_hierarchy:RHIRendering.virtual_shadow_map_directional_basis:RHIRendering.virtual_shadow_map_remap:RHIRendering.virtual_shadow_map_scroll_precision"
     "rhi;rhi-fast;rhi-vsm" 300)
 
 # Companion Full subsystem lanes (heavy scenes, equivalence matrices, and extended coverage).
 add_metallic_rhi_lane(MetallicRHITests.RenderGraph.Full
-    "RHIRendering.*render_graph*:RHIRendering.*render_pass*:RHIRendering.*final_blit*:RHIRendering.*rtxdi*:RHIRendering.*auto_exposure*:RHIRendering.*color_*:RHIRendering.*display_*:RHIRendering.*editor_*:RHIRendering.*frame_context*-*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*lookdev*"
+    MetallicRHITestsRenderGraph
+    "${_metallic_rhi_full_positive}-${_metallic_rhi_full_exclude}"
     "rhi;rhi-full;rhi-render-graph" 300)
 add_metallic_rhi_lane(MetallicRHITests.Material.Full
-    "RHIRendering.*material*:RHIRendering.*openpbr*:RHIRendering.*fiber*:RHIRendering.*lookdev*:RHIRendering.*slider_debug*:ShaderArtifactFixture.*:RHIResource.material_program_guide_compile-*render_graph*:*rtxdi*:*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*visibility_buffer*:*stream_material*"
+    MetallicRHITestsMaterial
+    "${_metallic_rhi_full_positive}-${_metallic_rhi_full_exclude}"
     "rhi;rhi-full;rhi-material" 600)
 add_metallic_rhi_lane(MetallicRHITests.LightingEnv.Full
-    "RHIRendering.*volumetric*:RHIRendering.*atmosphere*:RHIRendering.*cloud*:RHIRendering.*celestial*:RHIRendering.*environment*:RHIRendering.*dynamic_world*:RHIRendering.*photometric*:RHIRendering.*surface_cache*:RHIRendering.*distance_field*:RHIRendering.*radiance_cache*:RHIRendering.*regir*:RHIRendering.*spherical_harmonics*-*render_graph*:*rtxdi*:*color_*:*groom*:*shell_fur*:*material*:*openpbr*:*virtual_shadow_map*:*benchmark*:*minizorah*:*zorah*"
+    MetallicRHITestsLightingEnv
+    "${_metallic_rhi_full_positive}-${_metallic_rhi_full_exclude}"
     "rhi;rhi-full;rhi-lighting" 420)
 add_metallic_rhi_lane(MetallicRHITests.StreamingRT.Full
-    "RHIRendering.*stream_*:RHIRendering.*meshlet*:RHIRendering.*clas*:RHIRendering.*cluster_*:RHIRendering.*tessellation*:RHIRendering.*gpu_driven*:RHIRendering.*hzb*:RHIRendering.*hybrid_raster*:RHIRendering.*visibility*:RHIRendering.*unified_top*:RHIRendering.*ray_tracing*:RHIRendering.*ray_*:RHIRendering.*sparse_buffer*:RHIRendering.lumen_classified_reflections-*render_graph*:*display_*:*ray_material_*:*volumetric_*:*groom*:*native_strand*:*shell_fur*:*minizorah*:*zorah*:*virtual_shadow_map*:*benchmark*"
+    MetallicRHITestsStreamingRT
+    "${_metallic_rhi_full_positive}-${_metallic_rhi_full_exclude}"
     "rhi;rhi-full;rhi-streaming" 600)
 add_metallic_rhi_lane(MetallicRHITests.GroomFur.Full
+    MetallicRHITestsGroomFur
     "RHIRendering.*native_strand*:RHIRendering.*groom*:RHIRendering.*shell_fur*:RHIResource.*groom*:RHIResource.*shell_fur*-*benchmark*"
     "rhi;rhi-full;rhi-groom" 480)
 add_metallic_rhi_lane(MetallicRHITests.VSM.Full
+    MetallicRHITestsVSM
     "*virtual_shadow_map*"
     "rhi;rhi-full;rhi-vsm" 900)
 add_metallic_rhi_lane(MetallicRHITests.SHaRC
+    MetallicRHITests
     "*sharc*"
     "rhi;rhi-full;rhi-sharc" 300)
 add_metallic_rhi_lane(MetallicRHITests.Zorah
+    MetallicRHITests
     "*minizorah*:*zorah*"
     "rhi;rhi-full;rhi-zorah" 600)
 
@@ -813,9 +921,9 @@ set_tests_properties(MetallicResourceInspectorSmoke PROPERTIES
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "editor;rhi;resource-inspector" TIMEOUT 120)
 
 if(METALLIC_HAS_DLSS_NR)
-    add_test(NAME MetallicDLSSNRRuntimeTests COMMAND MetallicRHITests
+    add_test(NAME MetallicDLSSNRRuntimeTests COMMAND MetallicRHITestsRenderGraph
         --rhi-streamline --filter dlss_nr_runtime --rhi-no-validation --rhi-no-html-report
-        --output-dir "$<TARGET_FILE_DIR:MetallicRHITests>/dlss-nr-output")
+        --output-dir "$<TARGET_FILE_DIR:MetallicRHITestsRenderGraph>/dlss-nr-output")
     set_tests_properties(MetallicDLSSNRRuntimeTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;dlss-nr" SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
@@ -885,7 +993,7 @@ add_test(NAME MetallicNativePipelineCacheTests COMMAND MetallicNativePipelineCac
 set_tests_properties(MetallicNativePipelineCacheTests PROPERTIES LABELS "shader;cache;cpu" TIMEOUT 30)
 
 add_test(NAME MetallicShaderObjectBinaryProcessSmoke COMMAND ${CMAKE_COMMAND}
-    "-DRHI_EXECUTABLE=$<TARGET_FILE:MetallicRHITests>"
+    "-DRHI_EXECUTABLE=$<TARGET_FILE:MetallicRHITestsCore>"
     "-DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/shader-object-binary-process"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/rhi/RunShaderObjectBinarySmoke.cmake")
 set_tests_properties(MetallicShaderObjectBinaryProcessSmoke PROPERTIES LABELS "rhi;shader;cache"
