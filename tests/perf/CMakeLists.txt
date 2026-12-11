@@ -32,6 +32,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME MetallicShaderWarmupEvidenceTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/TestMeasureShaderWarmup.py")
     set_tests_properties(MetallicShaderWarmupEvidenceTests PROPERTIES LABELS "tools;shader;perf" TIMEOUT 30)
+    add_test(NAME MetallicFirstFrameGraphicsPSOTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/TestReportFirstFrameGraphicsPSO.py")
+    set_tests_properties(MetallicFirstFrameGraphicsPSOTests PROPERTIES LABELS "tools;shader;perf;cpu" TIMEOUT 30)
     add_test(NAME MetallicSlangLinkTimeSpecializationTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/TestSlangLinkTimeSpecialization.py")
     set_tests_properties(MetallicSlangLinkTimeSpecializationTests PROPERTIES LABELS "tools;shader;perf" TIMEOUT 30)

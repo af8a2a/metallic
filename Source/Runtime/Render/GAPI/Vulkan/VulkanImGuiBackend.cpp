@@ -315,8 +315,21 @@ struct VulkanImGuiBackend::Impl {
         check(result);
         return result;
     }
+    static VKAPI_ATTR VkResult VKAPI_CALL createGraphicsPipelines(VkDevice device, VkPipelineCache cache,
+        uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
+        VkPipeline* pipelines)
+    {
+        if (!active) { return VK_ERROR_UNKNOWN; }
+        const auto native = nativeDevice(*active->device);
+        if (native.device != device) { return VK_ERROR_UNKNOWN; }
+        spdlog::info("[ImGuiPipelineCreate] Begin count={}", count);
+        const auto result = native.functions->vkCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+        spdlog::info("[ImGuiPipelineCreate] End count={} result={}", count, static_cast<int>(result));
+        return result;
+    }
     static PFN_vkVoidFunction load(const char* name, void* context)
     {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) { return reinterpret_cast<PFN_vkVoidFunction>(createGraphicsPipelines); }
         if (std::strcmp(name, "vkQueueSubmit") == 0) { return reinterpret_cast<PFN_vkVoidFunction>(submit); }
         if (std::strcmp(name, "vkQueuePresentKHR") == 0) { return reinterpret_cast<PFN_vkVoidFunction>(present); }
         if (std::strcmp(name, "vkQueueWaitIdle") == 0) { return reinterpret_cast<PFN_vkVoidFunction>(waitQueue); }
