@@ -155,6 +155,14 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.27)
         set_tests_properties(MetallicDependencyCache.${dependency_case} PROPERTIES LABELS "build")
     endforeach()
 endif()
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.25)
+    add_test(NAME MetallicCompilerLauncherTests
+        COMMAND ${CMAKE_COMMAND}
+            "-DSOURCE_DIRECTORY=${CMAKE_SOURCE_DIR}"
+            "-DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/compiler-launcher-tests"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompilerLauncherTests.cmake")
+    set_tests_properties(MetallicCompilerLauncherTests PROPERTIES LABELS "build;cpu" TIMEOUT 60)
+endif()
 
 if(WIN32)
     add_test(NAME MetallicLookDevPathTracePipelineCacheSmoke

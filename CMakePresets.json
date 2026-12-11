@@ -8,7 +8,16 @@
       "generator": "Ninja",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": true
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>",
+        "METALLIC_USE_SCCACHE": "OFF"
+      }
+    },
+    {
+      "name": "metallic-sccache",
+      "hidden": true,
+      "cacheVariables": {
+        "METALLIC_USE_SCCACHE": "AUTO"
       }
     },
     {

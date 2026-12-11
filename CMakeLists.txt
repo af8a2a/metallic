@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 if(POLICY CMP0141)
     cmake_policy(SET CMP0141 NEW)
+    set(CMAKE_POLICY_DEFAULT_CMP0141 NEW)
 endif()
 project(Metallic LANGUAGES C CXX)
 
@@ -57,7 +58,7 @@ option(METALLIC_USE_PCH "Precompile stable STL and third-party headers for major
 set(METALLIC_STABLE_PCH_HEADER "${CMAKE_SOURCE_DIR}/cmake/MetallicStablePCH.hpp")
 
 function(metallic_enable_stable_pch target_name)
-    if(NOT METALLIC_USE_PCH OR NOT TARGET "${target_name}")
+    if(NOT METALLIC_USE_PCH OR CMAKE_DISABLE_PRECOMPILE_HEADERS OR NOT TARGET "${target_name}")
         return()
     endif()
     # Keep PCH C++-only so mixed C/C++ targets (such as OpenEXRDecode.c) are unaffected.
