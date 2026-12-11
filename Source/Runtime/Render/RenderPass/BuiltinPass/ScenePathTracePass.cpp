@@ -1588,8 +1588,8 @@ public:
             if (!closurePrograms_.empty()) {
                 const ComputeKernel* oldBegin = closurePrograms_.data();
                 const ComputeKernel* oldEnd = oldBegin + closurePrograms_.size();
-                std::erase_if(materialExecutableKeys_, [&](const auto& entry) {
-                    return entry.first >= oldBegin && entry.first < oldEnd;
+                std::erase_if(materialExecutables_, [&](const auto& entry) {
+                    return entry.kernel >= oldBegin && entry.kernel < oldEnd;
                 });
             }
             materialProgramBinGeneration_ = 0;
@@ -1601,7 +1601,7 @@ public:
                     if (const auto cached = closureProgramCache_.find(manifest.programKey);
                         cached != closureProgramCache_.end() && cached->second.kernel.valid()) {
                         closurePrograms_[manifest.programId] = cached->second.kernel;
-                        materialExecutableKeys_.push_back({&closurePrograms_[manifest.programId], cached->second.artifact->programKey});
+                        registerMaterialExecutable(&closurePrograms_[manifest.programId], cached->second.artifact);
                         ++closureCacheHits;
                     }
                 }
@@ -2017,16 +2017,14 @@ public:
                     }
                     return job.result;
                 }
-                const auto programKey = job.artifact->programKey;
                 if (job.closureProgramKey != 0) {
                     closureProgramCache_[job.closureProgramKey] = {*job.target, job.artifact};
                 }
-                materialExecutableKeys_.push_back({job.target, programKey});
-                materialArtifacts_.push_back(std::move(job.artifact));
+                const auto artifact = std::move(job.artifact);
+                registerMaterialExecutable(job.target, artifact);
                 if (job.isBaseJob && aliasClassifiedTransmissionFromBase) {
                     classifiedPrograms_[4] = *job.target;
-                    materialExecutableKeys_.push_back({&classifiedPrograms_[4], programKey});
-                    materialArtifacts_.push_back(materialArtifacts_.back());
+                    registerMaterialExecutable(&classifiedPrograms_[4], artifact);
                 }
             }
         }
@@ -2053,8 +2051,7 @@ public:
                 compiledShaderKey_.clear();
                 return result;
             }
-            materialExecutableKeys_.push_back({&primaryGuidesProgram_, artifact->programKey});
-            materialArtifacts_.push_back(std::move(artifact));
+            registerMaterialExecutable(&primaryGuidesProgram_, std::move(artifact));
         }
 
         if (cacheMode_ == kScenePathTraceCacheModeSharc) {
@@ -3907,10 +3904,24 @@ private:
         }
     };
 
+    void registerMaterialExecutable(ComputeKernel* kernel, std::shared_ptr<const MaterialExecutableArtifact> artifact)
+    {
+        if (kernel == nullptr || artifact == nullptr) { return; }
+        const MaterialProgramKey key = artifact->programKey;
+        for (auto& entry : materialExecutables_) {
+            if (entry.kernel == kernel) {
+                entry.key = key;
+                entry.artifact = std::move(artifact);
+                return;
+            }
+        }
+        materialExecutables_.push_back({kernel, key, std::move(artifact)});
+    }
+
     const ComputeResourceEncoder& encoderFor(const ComputeKernel& kernel) const
     {
-        for (size_t i = 0; i < materialExecutableKeys_.size(); ++i) {
-            if (materialExecutableKeys_[i].first == &kernel) { return materialArtifacts_[i]->encoder; }
+        for (const auto& entry : materialExecutables_) {
+            if (entry.kernel == &kernel) { return entry.artifact->encoder; }
         }
         // An unregistered executable fails resource encoding without recording work.
         static const ComputeResourceEncoder invalid;
@@ -4571,14 +4582,13 @@ private:
 
     void clearPrograms()
     {
-        materialExecutableKeys_.clear();
+        materialExecutables_.clear();
         materialProgramBins_.clear();
         materialInstanceProgramBins_.clear();
         materialClosureClassification_ = {};
         materialProgramBinGeneration_ = 0;
         errorProgram_.clear();
         errorEncoder_.clear();
-        materialArtifacts_.clear();
         for (ComputeKernel& program : classifiedPrograms_) { program.clear(); }
         for (ComputeKernel& program : fastPathClassifiedPrograms_) { program.clear(); }
         terrainFastPathProgram_.clear();
@@ -5062,8 +5072,8 @@ private:
         // Binning/dispatch use their complete compiled ProgramKey and handle,
         // not a BSDF class or a source instance number.
         const auto executableKey = [&](ComputeKernel* program) {
-            return std::find_if(materialExecutableKeys_.begin(), materialExecutableKeys_.end(),
-                [program](const auto& entry) { return entry.first == program; })->second;
+            return std::find_if(materialExecutables_.begin(), materialExecutables_.end(),
+                [program](const auto& entry) { return entry.kernel == program; })->key;
         };
         materialProgramBins_.clear();
         materialProgramBins_.push_back({executableKey(&classifiedPrograms_[0]), &classifiedPrograms_[0], std::nullopt});
@@ -5386,7 +5396,13 @@ private:
     ComputeResourceEncoder terrainVTFeedbackEncoder_;
     std::shared_ptr<TerrainVirtualTextureCache> terrainVT_;
     float terrainVTBitangentFlip_ = 0.0f;
-    std::vector<std::shared_ptr<const MaterialExecutableArtifact>> materialArtifacts_;
+    struct RegisteredMaterialExecutable
+    {
+        ComputeKernel* kernel = nullptr;
+        MaterialProgramKey key{};
+        std::shared_ptr<const MaterialExecutableArtifact> artifact;
+    };
+    std::vector<RegisteredMaterialExecutable> materialExecutables_;
     bool realtime_ = false;
     bool visibilityDeferred_ = false;
     MaterialBinning materialBinning_;
@@ -5397,7 +5413,6 @@ private:
         std::optional<MaterialClosureFamily> family;
     };
     MaterialClosureClassification materialClosureClassification_;
-    std::vector<std::pair<ComputeKernel*, MaterialProgramKey>> materialExecutableKeys_;
     std::vector<ActiveMaterialProgramBin> materialProgramBins_;
     std::vector<uint32_t> materialInstanceProgramBins_;
     uint64_t materialProgramBinGeneration_ = 0;
@@ -5449,7 +5464,7 @@ private:
             deferredDebugProgram_, artifact, diagnostics,
             {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
         if (!diagnostics.empty()) { log += diagnostics + '\n'; }
-        if (compiled && artifact) { materialArtifacts_.push_back(std::move(artifact)); }
+        if (compiled && artifact) { registerMaterialExecutable(&deferredDebugProgram_, std::move(artifact)); }
         return compiled;
     }
 
