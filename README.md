@@ -1,5 +1,9 @@
 # Metallic
 
+<p align="left">
+  <strong>简体中文</strong> | <a href="README_EN.md">English</a>
+</p>
+
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=cplusplus)
 ![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20%2B%20Shader%20Object-AC162C?style=flat-square&logo=vulkan)
 ![Slang](https://img.shields.io/badge/Shaders-Slang-4B32C3?style=flat-square)
