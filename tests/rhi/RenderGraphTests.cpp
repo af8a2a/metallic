@@ -1610,6 +1610,18 @@ public:
             streamlineDlssRr == nullptr) {
             return RHITestResult::fail("failed to create passes for runtime settings declaration test");
         }
+        for (const char* type : {"VirtualShadowMapPass", "VirtualShadowMapLightsPass"}) {
+            auto pass = render::createRenderGraphPass(type);
+            if (!pass) { return RHITestResult::fail(std::string("Missing VSM pass: ") + type); }
+            const auto settings = pass->runtimeSettings();
+            const auto control = std::find_if(settings.begin(), settings.end(), [](const auto& setting) {
+                return setting.key == "benchmarkProjectionStatistics";
+            });
+            if (control == settings.end() || control->type != render::RenderGraphRuntimeSettingType::Bool ||
+                control->defaultValue != false || !control->label.contains("Regressed; Repro Only")) {
+                return RHITestResult::fail(std::string(type) + " must label Projection statistics as a default-off reproduction control");
+            }
+        }
         if (!hasBoolRuntimeSetting(*pathTrace, "flipBitangent")) {
             return RHITestResult::fail("ScenePathTracePass missing Bool runtime setting flipBitangent");
         }
