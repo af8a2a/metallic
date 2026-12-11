@@ -61,6 +61,50 @@ static DebugValue request(DebugCore& core, std::string method, DebugValue params
     return core.dispatch({{"id", "test"}, {"method", method}, {"params", params}});
 }
 
+TEST(DebugCore, CheckpointDiscoveryReflectsRegistrationNotResourceSupport)
+{
+    DebugCore core;
+    auto snapshot = graph();
+    snapshot["passes"].push_back({{"name", "Specialized"}, {"active", true}, {"checkpoints", {"Early", "Late", "AfterPass"}}});
+    snapshot["passes"].push_back({{"name", "Inactive"}, {"active", false}});
+    snapshot["passes"].push_back({{"name", "NoCheckpoints"}, {"active", true}, {"checkpoints", DebugValue::array()}});
+    core.setGraph(snapshot);
+
+    const auto description = request(core, "rg.describe");
+    const auto hello = request(core, "hello");
+    ASSERT_EQ(description.at("status"), "ok");
+    ASSERT_EQ(hello.at("status"), "ok");
+    auto result = description.at("result");
+    EXPECT_EQ(hello.at("result").at("graph"), result);
+    const auto& passes = result.at("passes");
+    ASSERT_EQ(passes.size(), 4u);
+    const DebugValue declared{{"status", "declared"}, {"capture", "unknown"}, {"probe", "unknown"}};
+    const DebugValue inactive{{"status", "inactive"}, {"capture", "unsupported"}, {"probe", "unsupported"}};
+    const DebugValue notDeclared{{"status", "notDeclared"}, {"capture", "unsupported"}, {"probe", "unsupported"}};
+    EXPECT_EQ(passes.at(0).at("checkpointAvailability"), declared);
+    EXPECT_EQ(passes.at(1).at("checkpointAvailability"), declared);
+    EXPECT_EQ(passes.at(2).at("checkpointAvailability"), inactive);
+    EXPECT_EQ(passes.at(3).at("checkpointAvailability"), notDeclared);
+    for (auto& pass : result.at("passes")) { pass.erase("checkpointAvailability"); }
+    EXPECT_EQ(result, snapshot); // Existing fields, order, and the absent inactive list are unchanged.
+
+    const auto captureAt = [&](const char* pass, const char* checkpoint) {
+        return request(core, "capture.batch", {{"pass", pass}, {"checkpoint", checkpoint}, {"resources", {{{"id", "ids"}}}}});
+    };
+    EXPECT_EQ(captureAt("Cull", "AfterPass").at("status"), "ok");
+    EXPECT_EQ(captureAt("Specialized", "Early").at("status"), "ok");
+    EXPECT_EQ(captureAt("Cull", "Early")["error"]["code"], "Unsupported");
+    EXPECT_EQ(captureAt("Inactive", "AfterPass")["error"]["code"], "Unsupported");
+    EXPECT_EQ(captureAt("NoCheckpoints", "AfterPass")["error"]["code"], "Unsupported");
+
+    const auto probeAt = [&](const char* pass, const char* checkpoint) {
+        return request(core, "gpu.probe", {{"pass", pass}, {"checkpoint", checkpoint},
+            {"probes", {{{"id", "ids"}, {"name", "bounds"}, {"operation", "outOfBounds"}, {"upper", 4}, {"count", 4}}}}});
+    };
+    EXPECT_EQ(probeAt("Specialized", "Late").at("status"), "ok");
+    EXPECT_EQ(probeAt("Inactive", "AfterPass")["error"]["code"], "Unsupported");
+}
+
 TEST(DebugCore, InspectorBorrowsOnlyCompletedImmutableEvidence)
 {
     DebugLimits limits;

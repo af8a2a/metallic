@@ -280,7 +280,11 @@ int main(int argc, char** argv)
                     "  inspect buffer ID --pass PASS --checkpoint POINT --count N [--offset N --layout TYPE]\n"
                     "  inspect texture ID --pass PASS --roi X,Y,W,H [--stats --wait]\n"
                     "  jobs get|cancel ID | call METHOD JSON | repl\n"
-                    "  --capture DIRECTORY eval EXPR | stats | shader verify (offline)\n";
+                    "  --capture DIRECTORY eval EXPR | stats | shader verify (offline)\n"
+                    "\n"
+                    "  Use rg graph to find active passes and declared checkpoint names.\n"
+                    "  When present, checkpointAvailability distinguishes declared, inactive, and notDeclared.\n"
+                    "  Capture/probe can be unknown at a declared checkpoint: resource support is checked at runtime.\n";
                 return 0;
             } else if (arg == "--json") { options.json = true; }
             else if (arg == "--wait") { options.wait = true; }
