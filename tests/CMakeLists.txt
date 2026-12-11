@@ -1300,6 +1300,7 @@ endif()
 
 # Pure-CPU RHI unit tests; no SDL_Init, Vulkan device, or MetallicGPU lock required.
 add_executable(MetallicRHICPUTests
+    rhi/DisplayLuminanceTests.cpp
     rhi/RHIHandleTests.cpp
     rhi/NativeDescriptorHeapSPIRVTests.cpp
     rhi/ShaderSpecializationTests.cpp

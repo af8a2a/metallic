@@ -288,6 +288,7 @@ private:
     bool bindViewportPreviewOutput(std::string_view outputName);
     bool initializeRhi(const std::function<void()>& onDeviceCreated = {});
     bool createOrResizeSwapchain(uint32_t width, uint32_t height);
+    void logDisplayOutput() const;
     void destroySwapchainResources();
     bool initializeImGuiBackends();
     void destroyViewportDescriptor();
@@ -364,7 +365,7 @@ private:
     render::DisplayOutputParameters displayOutput_;
     render::DisplayOutputMode requestedOutput_ = render::DisplayOutputMode::HDR_scRGB;
     bool followSystemPaperWhite_ = false;
-    bool displayHdrEnabled_ = false;
+    render::DisplayLuminanceCapabilities displayLuminance_;
     std::vector<std::unique_ptr<render::TextureView>> swapchainImageViews_;
     std::vector<render::ResourceState> swapchainImageStates_;
     struct DisplayComposition {
