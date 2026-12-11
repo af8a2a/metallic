@@ -576,6 +576,13 @@ void EditorApplication::drawRuntimeSettingsPanel()
 
 void EditorApplication::drawCharacterRigPanel()
 {
+    auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+    // Keep live viewport animating continuously while breathing or SMP cloth physics is running,
+    // even if the Character Rig panel is closed or docked in a background tab.
+    if (rig != nullptr && rig->wantsContinuousAnimation(&scene_)) {
+        viewportPreviewNeedsRender_ = true;
+    }
+
     if (!characterRigOpen_) {
         return;
     }
@@ -594,10 +601,9 @@ void EditorApplication::drawCharacterRigPanel()
         return;
     }
 
-    auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
     if (rig == nullptr || !rig->hasActiveRigForScene(&scene_)) {
         ImGui::TextDisabled("No character rig (.mcrig.json) loaded for this scene.");
-        ImGui::TextWrapped("Load a canonical metric character or outfit scene (e.g. AnnieFullBody_FawniaPBR) to control live posing, high-heel posture, and GPU body/outfit morph sliders.");
+        ImGui::TextWrapped("Load a canonical metric character or outfit scene (e.g. AnnieFullBody_FawniaPBR) to control live posing, high-heel posture, SMP cloth/wind physics, and GPU body/outfit morph sliders.");
         ImGui::End();
         return;
     }
@@ -610,6 +616,14 @@ void EditorApplication::drawCharacterRigPanel()
         st.matchedMeshCount,
         st.skinnedVertexCount,
         st.morphEntryCount);
+    if (st.smpChainCount > 0u || st.smpLeafBoneCount > 0u) {
+        ImGui::TextDisabled("SMP: %u chains (%u bones, %u links) | %u leaves | %u colliders",
+            st.smpChainCount,
+            st.smpChainBoneCount,
+            st.smpLateralLinkCount,
+            st.smpLeafBoneCount,
+            st.smpBodyColliderCount);
+    }
 
     render::CharacterRigRuntimeControls ctrl = rig->controls();
     bool ctrlChanged = false;
@@ -676,7 +690,85 @@ void EditorApplication::drawCharacterRigPanel()
         ImGui::EndDisabled();
     }
 
-    if (ctrlChanged || (ctrl.enabled && ctrl.breathingEnabled)) {
+    // M2.3 Custom Outfit SMP Secondary Dynamics, Body Collision & Wind Controls
+    if (ImGui::CollapsingHeader("SMP Cloth & Wind Physics", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!rig->hasSmpPhysicsBodies()) {
+            ImGui::TextDisabled("No custom SMP cloth/vine bones in this rig.");
+        } else {
+            ctrlChanged |= ImGui::Checkbox("Enable SMP Physics", &ctrl.smpPhysicsEnabled);
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Physics")) {
+                rig->resetSmpSimulation();
+                viewportPreviewNeedsRender_ = true;
+            }
+
+            ImGui::BeginDisabled(!ctrl.smpPhysicsEnabled);
+            ctrlChanged |= ImGui::Checkbox("Body Collision (Morph-Coupled)", &ctrl.smpBodyCollisionEnabled);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Prevents skirts & loincloths from penetrating pelvis, glutes, thighs, and calves (auto-expands with morph sliders).");
+            }
+            if (st.smpLeafBoneCount > 0u) {
+                ctrlChanged |= ImGui::Checkbox("Vine & Collar Leaf Flutter", &ctrl.smpLeafFlutterEnabled);
+            }
+
+            // Quick Wind Presets
+            if (ImGui::Button("Calm")) {
+                ctrl.smpWindStrength = 0.0f;
+                ctrl.smpWindTurbulence = 0.20f;
+                ctrlChanged = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Studio")) {
+                ctrl.smpWindStrength = 0.65f;
+                ctrl.smpWindTurbulence = 0.45f;
+                ctrlChanged = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Breeze")) {
+                ctrl.smpWindStrength = 2.4f;
+                ctrl.smpWindTurbulence = 0.55f;
+                ctrlChanged = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Gust")) {
+                ctrl.smpWindStrength = 4.5f;
+                ctrl.smpWindTurbulence = 0.75f;
+                ctrlChanged = true;
+            }
+            if (auto* simNode = renderGraph_.findNode("SimGuides")) {
+                ImGui::SameLine();
+                if (ImGui::Button("Sync Hair Wind")) {
+                    const float az = ctrl.smpWindAzimuthDeg * (3.14159265f / 180.0f);
+                    const float gWind = std::clamp(ctrl.smpWindStrength * 0.40f, 0.0f, 4.0f);
+                    (void)renderGraph_.setNodeRuntimeProperty(
+                        simNode->id,
+                        "wind",
+                        nlohmann::json::array({std::cos(az) * gWind, 0.0f, std::sin(az) * gWind}));
+                    (void)renderGraph_.setNodeRuntimeProperty(
+                        simNode->id,
+                        "windTurbulence",
+                        std::clamp(ctrl.smpWindTurbulence * 0.45f, 0.0f, 1.5f));
+                    viewportPreviewNeedsRender_ = true;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Apply the current SMP wind vector & turbulence to Groom SimGuides hair physics.");
+                }
+            }
+
+            ctrlChanged |= ImGui::SliderFloat("Wind Strength", &ctrl.smpWindStrength, 0.0f, 8.0f, "%.2f m/s");
+            ctrlChanged |= ImGui::SliderFloat("Wind Azimuth", &ctrl.smpWindAzimuthDeg, -180.0f, 180.0f, "%.0f deg");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Horizontal wind direction: 0=+X (Char Left), 90=+Z (Front), -90=-Z (Back).");
+            }
+            ctrlChanged |= ImGui::SliderFloat("Wind Turbulence", &ctrl.smpWindTurbulence, 0.0f, 1.5f, "%.2f");
+            ctrlChanged |= ImGui::SliderFloat("Cloth Stiffness", &ctrl.smpStiffness, 0.10f, 2.50f, "%.2fx");
+            ctrlChanged |= ImGui::SliderFloat("Damping", &ctrl.smpDamping, 0.5f, 12.0f, "%.1f");
+            ctrlChanged |= ImGui::SliderFloat("Gravity Scale", &ctrl.smpGravityScale, 0.0f, 2.0f, "%.2fx");
+            ImGui::EndDisabled();
+        }
+    }
+
+    if (ctrlChanged || (ctrl.enabled && (ctrl.breathingEnabled || (ctrl.smpPhysicsEnabled && rig->hasSmpPhysicsBodies())))) {
         if (ctrlChanged) {
             rig->setControls(ctrl);
         }

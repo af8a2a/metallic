@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -57,6 +59,66 @@ bool readRowMajorJsonMatrix(const nlohmann::json& j, float4x4& out)
 float3 matrixTranslation(const float4x4& m)
 {
     return float3(m.a03, m.a13, m.a23);
+}
+
+float3 transformPoint3x4(const float4x4& m, float3 p)
+{
+    return float3(
+        m.a00 * p.x + m.a01 * p.y + m.a02 * p.z + m.a03,
+        m.a10 * p.x + m.a11 * p.y + m.a12 * p.z + m.a13,
+        m.a20 * p.x + m.a21 * p.y + m.a22 * p.z + m.a23);
+}
+
+float3 transformVector3x3(const float4x4& m, float3 v)
+{
+    return float3(
+        m.a00 * v.x + m.a01 * v.y + m.a02 * v.z,
+        m.a10 * v.x + m.a11 * v.y + m.a12 * v.z,
+        m.a20 * v.x + m.a21 * v.y + m.a22 * v.z);
+}
+
+float3 closestPointOnSegment(float3 p, float3 a, float3 b, float* outT = nullptr)
+{
+    const float3 ab = b - a;
+    const float len2 = dot(ab, ab);
+    if (len2 < 1e-10f) {
+        if (outT) { *outT = 0.0f; }
+        return a;
+    }
+    const float t = std::clamp(dot(p - a, ab) / len2, 0.0f, 1.0f);
+    if (outT) { *outT = t; }
+    return a + ab * t;
+}
+
+float4x4 setMatrixTranslation(const float4x4& rotPart, float3 t)
+{
+    return float4x4(
+        rotPart.a00, rotPart.a01, rotPart.a02, t.x,
+        rotPart.a10, rotPart.a11, rotPart.a12, t.y,
+        rotPart.a20, rotPart.a21, rotPart.a22, t.z,
+        0.0f,        0.0f,        0.0f,        1.0f);
+}
+
+bool containsCaseInsensitive(std::string_view hay, std::string_view needle)
+{
+    if (needle.empty() || needle.size() > hay.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            const unsigned char a = static_cast<unsigned char>(hay[i + j]);
+            const unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(a) != std::tolower(b)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
 }
 
 float4x4 makeRotationAxisAngle(float3 axis, float angleRad)
@@ -540,8 +602,23 @@ void CharacterRigSubsystem::clearRigData()
     bRClav_ = bRUArm_ = bRFArm_ = bRHand_ = -1;
     bLThigh_ = bLCalf_ = bLFoot_ = bLToe_ = -1;
     bRThigh_ = bRCalf_ = bRFoot_ = bRToe_ = -1;
+    bLButt_ = bRButt_ = -1;
     leftFingerBones_.clear();
     rightFingerBones_.clear();
+    smpBodyColliders_.clear();
+    smpBodySampleVerts_.clear();
+    smpBodySampleMorphs_.clear();
+    smpChains_.clear();
+    smpLateralLinks_.clear();
+    smpLeaves_.clear();
+    smpBoneMorphSummaries_.clear();
+    smpMorphRadiusHash_ = 0;
+    smpInitialized_ = false;
+    smpResetPending_ = true;
+    smpChainBoneTotal_ = 0u;
+    smpPrewarmRemaining_ = 0u;
+    smpSimTimeSeconds_ = 0.0f;
+    lastWallClockNs_ = 0;
     boundStreamRuntime_ = nullptr;
     boundStreamPageCount_ = 0;
     boundSkinnedVertexCount_ = 0;
@@ -571,6 +648,32 @@ void CharacterRigSubsystem::shutdown()
 bool CharacterRigSubsystem::hasActiveRigForScene(const scene::Scene* scene) const
 {
     return rigLoaded_ && scene != nullptr && scene == observedScene_;
+}
+
+bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) const
+{
+    if (!hasActiveRigForScene(scene) || !controls_.enabled) {
+        return false;
+    }
+    if (controls_.breathingEnabled) {
+        return true;
+    }
+    return controls_.smpPhysicsEnabled && hasSmpPhysicsBodies();
+}
+
+void CharacterRigSubsystem::resetSmpSimulation()
+{
+    smpResetPending_ = true;
+    smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+}
+
+float3 CharacterRigSubsystem::effectiveWindVector() const
+{
+    const float az = controls_.smpWindAzimuthDeg * kDegToRad;
+    const float mag = std::max(0.0f, controls_.smpWindStrength);
+    return float3(std::cos(az) * mag, 0.0f, std::sin(az) * mag);
 }
 
 Buffer* CharacterRigSubsystem::prevStreamPositionsBuffer(const scene::Scene* scene) const
@@ -674,6 +777,11 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.matchedMeshCount = static_cast<uint32_t>(meshSkins_.size());
     st.skinnedVertexCount = boundSkinnedVertexCount_;
     st.morphEntryCount = boundMorphEntryCount_;
+    st.smpChainCount = static_cast<uint32_t>(smpChains_.size());
+    st.smpChainBoneCount = smpChainBoneTotal_;
+    st.smpLeafBoneCount = static_cast<uint32_t>(smpLeaves_.size());
+    st.smpLateralLinkCount = static_cast<uint32_t>(smpLateralLinks_.size());
+    st.smpBodyColliderCount = static_cast<uint32_t>(smpBodyColliders_.size());
     st.manifestHighHeelMode = manifestHighHeelMode_;
     st.manifestHighHeelLiftMeters = manifestHighHeelLiftMeters_;
     st.effectiveProceduralLiftMeters = lastProceduralLiftMeters_;
@@ -888,6 +996,8 @@ bool CharacterRigSubsystem::loadRigManifest(
     bRCalf_   = findBone("NPC R Calf [RClf]");
     bRFoot_   = findBone("NPC R Foot [Rft ]");
     bRToe_    = findBone("NPC R Toe0 [RToe]");
+    bLButt_   = findBone("NPC L Butt");
+    bRButt_   = findBone("NPC R Butt");
 
     // Cache index/middle/ring/pinky finger bones (exclude thumb Finger00..02 from main curl)
     for (const auto& b : bones_) {
@@ -1192,8 +1302,12 @@ bool CharacterRigSubsystem::loadRigManifest(
     currentSkinMats_.assign(bones_.size(), float4x4::Identity());
     cpuBoneSkinData_.assign(bones_.size(), packBoneSkinData(float4x4::Identity()));
 
+    // M2.3 Build automatic SMP cloth chains, vine/accessory leaf springs, and morph-coupled body colliders
+    buildSmpPhysicsSystem(scene);
+    smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
+
     spdlog::info(
-        "[CharacterRig] Loaded '{}' ({} XPMSSE + {} custom = {} bones, {} matched / {} unmatched meshes, {} sliders / {} morph entries, hhMode={}, hhLift={:.4f}m)",
+        "[CharacterRig] Loaded '{}' ({} XPMSSE + {} custom = {} bones, {} matched / {} unmatched meshes, {} sliders / {} morph entries, SMP={} chains/{} chainBones/{} leaves/{} links/{} colliders, hhMode={}, hhLift={:.4f}m)",
         rigPath.filename().string(),
         xpmsseCount,
         customCount,
@@ -1202,6 +1316,11 @@ bool CharacterRigSubsystem::loadRigManifest(
         unmatchedMeshes,
         morphSliders_.size(),
         totalLoadedMorphEntries,
+        smpChains_.size(),
+        smpChainBoneTotal_,
+        smpLeaves_.size(),
+        smpLateralLinks_.size(),
+        smpBodyColliders_.size(),
         hhStr,
         manifestHighHeelLiftMeters_);
     return true;
@@ -1370,6 +1489,962 @@ void CharacterRigSubsystem::solveTwoBoneLegIk(
     (void)toeIdx;
 }
 
+void CharacterRigSubsystem::buildSmpPhysicsSystem(const scene::Scene& scene)
+{
+    smpBodyColliders_.clear();
+    smpBodySampleVerts_.clear();
+    smpBodySampleMorphs_.clear();
+    smpChains_.clear();
+    smpLateralLinks_.clear();
+    smpLeaves_.clear();
+    smpBoneMorphSummaries_.clear();
+    smpMorphRadiusHash_ = 0;
+    smpInitialized_ = false;
+    smpResetPending_ = true;
+    smpChainBoneTotal_ = 0u;
+
+    const size_t totalBones = bones_.size();
+    if (totalBones <= xpmsseBoneCount_ || xpmsseBoneCount_ == 0u) {
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. Gather per-custom-bone skinned vertex centroids, radii & morph summaries
+    // ------------------------------------------------------------------------
+    std::vector<float3> boneVertCentroidSum(totalBones, float3(0.0f));
+    std::vector<float> boneVertWeightSum(totalBones, 0.0f);
+    std::vector<float> boneVertMaxR(totalBones, 0.0f);
+    std::vector<uint32_t> boneVertCount(totalBones, 0u);
+    smpBoneMorphSummaries_.resize(totalBones);
+
+    // Per custom bone: sliderIdx -> (sumWeight * delta, sumWeight)
+    std::vector<std::unordered_map<uint32_t, std::pair<float3, float>>> customMorphAccum(totalBones);
+    std::vector<bool> meshIsInnerBody(meshSkins_.size(), false);
+
+    for (size_t mi = 0; mi < meshSkins_.size(); ++mi) {
+        const auto& ms = meshSkins_[mi];
+        if (ms.renderPrimitiveIndex < 0 ||
+            static_cast<size_t>(ms.renderPrimitiveIndex) >= scene.renderPrimitives().size()) {
+            continue;
+        }
+        const auto& rp = scene.renderPrimitives()[ms.renderPrimitiveIndex];
+        if (rp.positions.size() != ms.vertexCount || ms.vertexCount == 0u) {
+            continue;
+        }
+
+        uint32_t customInfluencedVerts = 0u;
+        for (uint32_t vi = 0u; vi < ms.vertexCount; ++vi) {
+            const float3 p = rp.positions[vi];
+            const uint16_t* jp = &ms.joints[size_t(vi) * 4u];
+            const float* wp = &ms.weights[size_t(vi) * 4u];
+            bool vertHasCustom = false;
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t bi = jp[k];
+                const float w = wp[k];
+                if (bi >= xpmsseBoneCount_ && bi < totalBones && w > 0.05f) {
+                    vertHasCustom = true;
+                    boneVertCentroidSum[bi] += p * w;
+                    boneVertWeightSum[bi] += w;
+                    boneVertCount[bi] += 1u;
+                    const float3 bp = matrixTranslation(bones_[bi].restWorld);
+                    boneVertMaxR[bi] = std::max(boneVertMaxR[bi], length(p - bp));
+
+                    if (vi + 1u < ms.morphOffsets.size()) {
+                        const uint32_t mBeg = ms.morphOffsets[vi];
+                        const uint32_t mEnd = ms.morphOffsets[vi + 1u];
+                        auto& accMap = customMorphAccum[bi];
+                        for (uint32_t ei = mBeg; ei < mEnd && ei < ms.morphEntries.size(); ++ei) {
+                            const auto& me = ms.morphEntries[ei];
+                            const uint32_t sIdx = me.sliderAndNormal & 0xffu;
+                            auto& pairVal = accMap[sIdx];
+                            pairVal.first += float3(me.dx, me.dy, me.dz) * w;
+                            pairVal.second += w;
+                        }
+                    }
+                }
+            }
+            if (vertHasCustom) {
+                ++customInfluencedVerts;
+            }
+        }
+
+        // Non-SMP inner body / tight garment meshes fit anatomical body capsules cleanly
+        const bool isHeadOrEye = containsCaseInsensitive(ms.meshName, "head") ||
+            containsCaseInsensitive(ms.meshName, "eye") ||
+            containsCaseInsensitive(ms.meshName, "lash") ||
+            containsCaseInsensitive(ms.meshName, "brow") ||
+            containsCaseInsensitive(ms.meshName, "hair") ||
+            containsCaseInsensitive(ms.meshName, "mouth") ||
+            containsCaseInsensitive(ms.meshName, "teeth") ||
+            containsCaseInsensitive(ms.meshName, "hand") ||
+            containsCaseInsensitive(ms.meshName, "glove");
+        if (!isHeadOrEye && customInfluencedVerts * 20u < ms.vertexCount) {
+            meshIsInnerBody[mi] = true;
+        }
+    }
+
+    for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+        if (boneVertWeightSum[bi] <= 1e-4f) { continue; }
+        auto& outList = smpBoneMorphSummaries_[bi];
+        for (const auto& [sIdx, pairVal] : customMorphAccum[bi]) {
+            if (pairVal.second > 1e-4f) {
+                const float3 avg = pairVal.first * (1.0f / pairVal.second);
+                if (dot(avg, avg) > 1e-8f) {
+                    outList.push_back(SmpBoneMorphSummary{sIdx, avg});
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Build 11 Anatomical Lower/Mid-Body Collision Capsules on XPMSSE Bones
+    // ------------------------------------------------------------------------
+    auto addCollider = [&](int32_t boneIdx, float3 worldP0, float3 worldP1,
+                           float defaultR, float minR, float maxR, float margin) {
+        if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= totalBones ||
+            smpBodyColliders_.size() >= kMaxSmpBodyColliders) {
+            return;
+        }
+        float4x4 invRest = bones_[boneIdx].restWorld;
+        invRest.Invert();
+        SmpBodyCollider col{};
+        col.boneIdx = boneIdx;
+        col.localP0 = transformPoint3x4(invRest, worldP0);
+        col.localP1 = transformPoint3x4(invRest, worldP1);
+        col.baseRadius = defaultR;
+        col.liveRadius = defaultR;
+        col.minRadius = minR;
+        col.maxRadius = maxR;
+        col.margin = margin;
+        col.worldP0 = worldP0;
+        col.worldP1 = worldP1;
+        smpBodyColliders_.push_back(col);
+    };
+
+    auto restPosOf = [&](int32_t idx) -> float3 {
+        return matrixTranslation(bones_[idx].restWorld);
+    };
+
+    if (bPelvis_ >= 0) {
+        const float3 pPelv = restPosOf(bPelvis_);
+        addCollider(bPelvis_, pPelv + float3(0.0f, -0.045f, -0.010f), pPelv + float3(0.0f, +0.055f, -0.015f),
+            0.105f, 0.065f, 0.175f, 0.011f);
+        const float3 pLButt = (bLButt_ >= 0) ? restPosOf(bLButt_) : (pPelv + float3(+0.062f, +0.045f, -0.110f));
+        const float3 pRButt = (bRButt_ >= 0) ? restPosOf(bRButt_) : (pPelv + float3(-0.062f, +0.045f, -0.110f));
+        // Glute capsules extend slightly down-forward toward upper hip/pelvis
+        addCollider(bPelvis_, pLButt + float3(0.0f, -0.055f, +0.030f), pLButt + float3(0.0f, +0.015f, +0.025f),
+            0.095f, 0.055f, 0.175f, 0.011f);
+        addCollider(bPelvis_, pRButt + float3(0.0f, -0.055f, +0.030f), pRButt + float3(0.0f, +0.015f, +0.025f),
+            0.095f, 0.055f, 0.175f, 0.011f);
+    }
+    if (bSpine_ >= 0 && bSpine1_ >= 0) {
+        addCollider(bSpine_, restPosOf(bSpine_), restPosOf(bSpine1_), 0.105f, 0.065f, 0.185f, 0.010f);
+    }
+    if (bSpine1_ >= 0 && bSpine2_ >= 0) {
+        addCollider(bSpine1_, restPosOf(bSpine1_), restPosOf(bSpine2_), 0.115f, 0.070f, 0.195f, 0.010f);
+    }
+    if (bLThigh_ >= 0 && bLCalf_ >= 0) {
+        const float3 a = restPosOf(bLThigh_);
+        const float3 b = restPosOf(bLCalf_);
+        const float3 mid = a * 0.50f + b * 0.50f;
+        addCollider(bLThigh_, a, mid, 0.092f, 0.055f, 0.165f, 0.012f);
+        addCollider(bLThigh_, mid, b, 0.064f, 0.042f, 0.125f, 0.012f);
+    }
+    if (bRThigh_ >= 0 && bRCalf_ >= 0) {
+        const float3 a = restPosOf(bRThigh_);
+        const float3 b = restPosOf(bRCalf_);
+        const float3 mid = a * 0.50f + b * 0.50f;
+        addCollider(bRThigh_, a, mid, 0.092f, 0.055f, 0.165f, 0.012f);
+        addCollider(bRThigh_, mid, b, 0.064f, 0.042f, 0.125f, 0.012f);
+    }
+    if (bLCalf_ >= 0 && bLFoot_ >= 0) {
+        addCollider(bLCalf_, restPosOf(bLCalf_), restPosOf(bLFoot_), 0.056f, 0.036f, 0.105f, 0.011f);
+    }
+    if (bRCalf_ >= 0 && bRFoot_ >= 0) {
+        addCollider(bRCalf_, restPosOf(bRCalf_), restPosOf(bRFoot_), 0.056f, 0.036f, 0.105f, 0.011f);
+    }
+    // Forearm + Hand capsules prevent side-blown skirts from clipping through lowered hands/wrists
+    if (bLFArm_ >= 0 && bLHand_ >= 0) {
+        const float3 a = restPosOf(bLFArm_);
+        const float3 b = restPosOf(bLHand_);
+        const float3 dir = normalize(b - a);
+        addCollider(bLFArm_, a, b + dir * 0.085f, 0.042f, 0.034f, 0.068f, 0.012f);
+    }
+    if (bRFArm_ >= 0 && bRHand_ >= 0) {
+        const float3 a = restPosOf(bRFArm_);
+        const float3 b = restPosOf(bRHand_);
+        const float3 dir = normalize(b - a);
+        addCollider(bRFArm_, a, b + dir * 0.085f, 0.042f, 0.034f, 0.068f, 0.012f);
+    }
+
+    // Build bone-affinity bitmask so each sampled body vertex fits ONLY its anatomical collider(s)
+    // (prevents hanging arms/hands or opposite thigh from inflating thigh/pelvis radii!)
+    std::vector<uint16_t> boneColliderAffinity(xpmsseBoneCount_, 0u);
+    for (uint32_t bi = 0u; bi < xpmsseBoneCount_; ++bi) {
+        const std::string& bn = bones_[bi].name;
+        for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+            const int32_t cb = smpBodyColliders_[ci].boneIdx;
+            bool match = (static_cast<int32_t>(bi) == cb);
+            if (!match) {
+                if (cb == bPelvis_ && (containsCaseInsensitive(bn, "pelvis") || containsCaseInsensitive(bn, "butt") ||
+                                       containsCaseInsensitive(bn, "belly"))) {
+                    match = true;
+                } else if (cb == bSpine_ && (containsCaseInsensitive(bn, "spine [") || containsCaseInsensitive(bn, "belly") ||
+                                             containsCaseInsensitive(bn, "pelvis"))) {
+                    match = true;
+                } else if (cb == bSpine1_ && (containsCaseInsensitive(bn, "spine1") || containsCaseInsensitive(bn, "spine2"))) {
+                    match = true;
+                } else if (cb == bLThigh_ && containsCaseInsensitive(bn, "l ") && containsCaseInsensitive(bn, "thigh")) {
+                    match = true;
+                } else if (cb == bRThigh_ && containsCaseInsensitive(bn, "r ") && containsCaseInsensitive(bn, "thigh")) {
+                    match = true;
+                } else if (cb == bLCalf_ && containsCaseInsensitive(bn, "l ") && containsCaseInsensitive(bn, "calf")) {
+                    match = true;
+                } else if (cb == bRCalf_ && containsCaseInsensitive(bn, "r ") && containsCaseInsensitive(bn, "calf")) {
+                    match = true;
+                }
+            }
+            if (match) {
+                boneColliderAffinity[bi] |= static_cast<uint16_t>(1u << ci);
+            }
+        }
+    }
+
+    // Subsample inner-body vertices (~3,600 max) for fast exact rest & live morph radius fitting
+    uint64_t totalInnerVerts = 0u;
+    for (size_t mi = 0; mi < meshSkins_.size(); ++mi) {
+        if (meshIsInnerBody[mi]) {
+            totalInnerVerts += meshSkins_[mi].vertexCount;
+        }
+    }
+    const uint32_t sampleStride = std::max<uint32_t>(1u, static_cast<uint32_t>(totalInnerVerts / 3600u));
+    for (size_t mi = 0; mi < meshSkins_.size(); ++mi) {
+        if (!meshIsInnerBody[mi]) { continue; }
+        const auto& ms = meshSkins_[mi];
+        const auto& rp = scene.renderPrimitives()[ms.renderPrimitiveIndex];
+        for (uint32_t vi = 0u; vi < ms.vertexCount; vi += sampleStride) {
+            const uint16_t primaryBone = ms.joints[size_t(vi) * 4u];
+            if (primaryBone >= xpmsseBoneCount_) { continue; }
+            const uint16_t aff = boneColliderAffinity[primaryBone];
+            if (aff == 0u) { continue; }
+            const float3 p = rp.positions[vi];
+            uint16_t mask = 0u;
+            for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+                if ((aff & (1u << ci)) == 0u) { continue; }
+                const auto& col = smpBodyColliders_[ci];
+                float segT = 0.0f;
+                const float3 cl = closestPointOnSegment(p, col.worldP0, col.worldP1, &segT);
+                const float d = length(p - cl);
+                if (d < col.maxRadius * 1.15f) {
+                    mask |= static_cast<uint16_t>(1u << ci);
+                }
+            }
+            if (mask == 0u) { continue; }
+            SmpBodySampleVertex sv{};
+            sv.restPos = p;
+            sv.colliderMask = mask;
+            if (vi + 1u < ms.morphOffsets.size()) {
+                const uint32_t mBeg = ms.morphOffsets[vi];
+                const uint32_t mEnd = ms.morphOffsets[vi + 1u];
+                if (mEnd > mBeg && mEnd <= ms.morphEntries.size()) {
+                    sv.morphOffset = static_cast<uint32_t>(smpBodySampleMorphs_.size());
+                    sv.morphCount = mEnd - mBeg;
+                    smpBodySampleMorphs_.insert(
+                        smpBodySampleMorphs_.end(),
+                        ms.morphEntries.begin() + mBeg,
+                        ms.morphEntries.begin() + mEnd);
+                }
+            }
+            smpBodySampleVerts_.push_back(sv);
+        }
+    }
+
+    // Fit exact baseRadius from unmorphed rest inner-body surface
+    {
+        std::array<std::vector<float>, kMaxSmpBodyColliders> dists;
+        for (const auto& sv : smpBodySampleVerts_) {
+            for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+                if ((sv.colliderMask & (1u << ci)) == 0u) { continue; }
+                const auto& col = smpBodyColliders_[ci];
+                const float d = length(sv.restPos - closestPointOnSegment(sv.restPos, col.worldP0, col.worldP1));
+                dists[ci].push_back(d);
+            }
+        }
+        for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+            auto& dv = dists[ci];
+            if (dv.size() >= 12u) {
+                const size_t kIdx = std::min(dv.size() - 1u, (dv.size() * 88u) / 100u);
+                std::nth_element(dv.begin(), dv.begin() + kIdx, dv.end());
+                smpBodyColliders_[ci].baseRadius = std::clamp(
+                    dv[kIdx], smpBodyColliders_[ci].minRadius, smpBodyColliders_[ci].maxRadius);
+                smpBodyColliders_[ci].liveRadius = smpBodyColliders_[ci].baseRadius;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Automatic Topology Classification: Multi-Joint Chains vs Leaf Springs
+    // ------------------------------------------------------------------------
+    std::vector<std::vector<int32_t>> customChildren(totalBones);
+    for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+        const int32_t p = bones_[bi].parent;
+        if (p >= static_cast<int32_t>(xpmsseBoneCount_) && static_cast<size_t>(p) < totalBones) {
+            customChildren[p].push_back(static_cast<int32_t>(bi));
+        }
+    }
+
+    // Compute subtree depth through custom children
+    std::vector<uint32_t> subtreeDepth(totalBones, 0u);
+    for (int pass = 0; pass < 16; ++pass) {
+        bool changed = false;
+        for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+            uint32_t best = 0u;
+            for (int32_t ch : customChildren[bi]) {
+                best = std::max(best, subtreeDepth[ch] + 1u);
+            }
+            if (best > subtreeDepth[bi]) {
+                subtreeDepth[bi] = best;
+                changed = true;
+            }
+        }
+        if (!changed) { break; }
+    }
+
+    std::vector<uint8_t> assignedToChain(totalBones, 0u);
+
+    // 3a. Extract all multi-joint articulated chains (depth >= 2 from a custom root)
+    for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+        const int32_t p = bones_[bi].parent;
+        if (p >= static_cast<int32_t>(xpmsseBoneCount_)) { continue; } // Not a custom root
+        if (subtreeDepth[bi] < 2u) { continue; } // Depth 0/1 star accessories handled as leaf springs
+
+        // Walk linear/branching chain via depth-first linear extraction
+        std::vector<int32_t> chainBones;
+        int32_t cur = static_cast<int32_t>(bi);
+        while (cur >= 0 && static_cast<size_t>(cur) < totalBones && !assignedToChain[cur]) {
+            chainBones.push_back(cur);
+            assignedToChain[cur] = 1u;
+            if (customChildren[cur].empty()) {
+                break;
+            }
+            // Pick deepest child as primary continuation
+            int32_t next = -1;
+            uint32_t bestD = 0u;
+            for (int32_t ch : customChildren[cur]) {
+                if (!assignedToChain[ch] && (next < 0 || subtreeDepth[ch] > bestD)) {
+                    next = ch;
+                    bestD = subtreeDepth[ch];
+                }
+            }
+            cur = next;
+        }
+        if (chainBones.size() < 3u) {
+            for (int32_t cb : chainBones) { assignedToChain[cb] = 0u; }
+            continue;
+        }
+
+        SmpChain ch{};
+        ch.parentXpmsseBone = p;
+        ch.rootHasSkinnedVerts = (boneVertCount[chainBones.front()] > 0u);
+        const float3 rootPos = matrixTranslation(bones_[chainBones.front()].restWorld);
+        ch.phaseOffset = std::atan2(rootPos.z, rootPos.x) * 1.7f + static_cast<float>(smpChains_.size()) * 0.41f;
+
+        const size_t numReal = chainBones.size();
+        ch.nodes.resize(numReal + 1u); // +1 virtual hem tip particle
+
+        for (size_t k = 0; k < numReal; ++k) {
+            SmpChainNode& nd = ch.nodes[k];
+            nd.boneIdx = chainBones[k];
+            const float3 wPos = matrixTranslation(bones_[nd.boneIdx].restWorld);
+            nd.pos = wPos;
+            nd.prevPos = wPos;
+            nd.targetPos = wPos;
+            nd.restColliderCap.fill(1e6f);
+
+            const float u = static_cast<float>(k) / static_cast<float>(numReal);
+            if (k == 0u) {
+                nd.segmentLength = 0.0f;
+                nd.invMass = 0.0f; // Kinematic waist/pelvis anchor
+                nd.stiffnessWeight = 0.0f;
+                nd.windWeight = 0.0f;
+                nd.maxConeRad = 0.0f;
+                nd.colliderBlend = 0.0f;
+            } else {
+                const float3 prevWPos = matrixTranslation(bones_[chainBones[k - 1u]].restWorld);
+                nd.segmentLength = std::max(length(wPos - prevWPos), 0.005f);
+                nd.invMass = 1.0f;
+                // Waist hinge stays crisp & tailored; lower skirt hem becomes progressively softer
+                nd.stiffnessWeight = (k == 1u) ? 2.60f : std::lerp(1.50f, 0.40f, std::pow(u, 0.85f));
+                nd.windWeight = (k == 1u) ? 0.18f : std::pow(u, 1.10f);
+                nd.maxConeRad = (k == 1u ? 16.0f : std::lerp(28.0f, 54.0f, u)) * kDegToRad;
+                nd.colliderBlend = (k == 1u) ? 0.55f : 1.0f;
+            }
+        }
+
+        // Virtual hem tip particle extending beyond the terminal real bone
+        {
+            const int32_t lastBone = chainBones.back();
+            const float3 lastPos = matrixTranslation(bones_[lastBone].restWorld);
+            const float3 prevPos = matrixTranslation(bones_[chainBones[numReal - 2u]].restWorld);
+            float3 tipDir = lastPos - prevPos;
+            float tipLen = std::clamp(length(tipDir), 0.035f, 0.075f);
+            if (boneVertWeightSum[lastBone] > 1e-4f) {
+                const float3 cent = boneVertCentroidSum[lastBone] * (1.0f / boneVertWeightSum[lastBone]);
+                const float3 toCent = cent - lastPos;
+                if (length(toCent) > 0.012f) {
+                    tipDir = toCent;
+                    tipLen = std::clamp(length(toCent) * 1.15f, 0.035f, 0.080f);
+                }
+            }
+            const float tdLen = length(tipDir);
+            const float3 tipWorld = lastPos + (tdLen > 1e-5f ? (tipDir * (tipLen / tdLen)) : float3(0.0f, -tipLen, 0.0f));
+            float4x4 invLast = bones_[lastBone].restWorld;
+            invLast.Invert();
+
+            SmpChainNode& tip = ch.nodes[numReal];
+            tip.boneIdx = -1;
+            tip.segmentLength = tipLen;
+            tip.restTipOffsetLocal = transformPoint3x4(invLast, tipWorld);
+            tip.invMass = 1.0f;
+            tip.stiffnessWeight = 0.35f;
+            tip.windWeight = 1.0f;
+            tip.maxConeRad = 58.0f * kDegToRad;
+            tip.colliderBlend = 1.0f;
+            tip.pos = tipWorld;
+            tip.prevPos = tipWorld;
+            tip.targetPos = tipWorld;
+            tip.restColliderCap.fill(1e6f);
+        }
+
+        // Record exact rest-pose collider clearance caps (prevents rest-pose bulging!)
+        for (size_t k = 1u; k < ch.nodes.size(); ++k) {
+            SmpChainNode& nd = ch.nodes[k];
+            for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+                const auto& col = smpBodyColliders_[ci];
+                const float d = length(nd.pos - closestPointOnSegment(nd.pos, col.worldP0, col.worldP1));
+                if (d < col.baseRadius + col.margin) {
+                    nd.restColliderCap[ci] = std::max(0.0f, d - 0.002f);
+                } else {
+                    nd.restColliderCap[ci] = 1e6f;
+                }
+            }
+        }
+
+        smpChainBoneTotal_ += static_cast<uint32_t>(numReal);
+        smpChains_.push_back(std::move(ch));
+    }
+
+    // 3b. Automatically build lateral cloth ring/panel links between adjacent chains at matching depth
+    for (size_t ci = 0; ci < smpChains_.size(); ++ci) {
+        const auto& cA = smpChains_[ci];
+        for (size_t k = 1u; k < cA.nodes.size(); ++k) {
+            const float3 pA = cA.nodes[k].pos;
+            struct Cand { uint16_t cj; float d; };
+            std::vector<Cand> cands;
+            for (size_t cj = ci + 1u; cj < smpChains_.size(); ++cj) {
+                const auto& cB = smpChains_[cj];
+                if (k >= cB.nodes.size()) { continue; }
+                const float3 pB = cB.nodes[k].pos;
+                const float d = length(pB - pA);
+                if (d > 0.020f && d < 0.165f && std::abs(pB.y - pA.y) < 0.065f) {
+                    cands.push_back(Cand{static_cast<uint16_t>(cj), d});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d < b.d; });
+            const size_t maxLinks = std::min<size_t>(cands.size(), 2u);
+            for (size_t li = 0; li < maxLinks; ++li) {
+                SmpLateralLink lk{};
+                lk.chainA = static_cast<uint16_t>(ci);
+                lk.nodeA = static_cast<uint16_t>(k);
+                lk.chainB = cands[li].cj;
+                lk.nodeB = static_cast<uint16_t>(k);
+                lk.restDist = cands[li].d;
+                lk.compliance = 0.0012f;
+                smpLateralLinks_.push_back(lk);
+            }
+        }
+    }
+
+    // 3c. Extract single-joint flutter leaves / collar & vine pendants
+    for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+        if (assignedToChain[bi]) { continue; }
+        if (!customChildren[bi].empty()) { continue; } // Unused star root (e.g. CollarL_00) stays kinematic
+        if (boneVertCount[bi] == 0u || boneVertWeightSum[bi] <= 1e-4f) { continue; }
+
+        const float3 bp = matrixTranslation(bones_[bi].restWorld);
+        const float3 cent = boneVertCentroidSum[bi] * (1.0f / boneVertWeightSum[bi]);
+        float3 dir = cent - bp;
+        float dLen = length(dir);
+        if (dLen < 0.006f) {
+            const int32_t p = bones_[bi].parent;
+            dir = (p >= 0) ? (bp - matrixTranslation(bones_[p].restWorld)) : float3(0.0f, -1.0f, 0.0f);
+            dLen = length(dir);
+        }
+        const float tipLen = std::clamp(std::max(dLen * 1.15f, boneVertMaxR[bi] * 0.55f), 0.025f, 0.065f);
+        const float3 tipWorld = bp + (dLen > 1e-5f ? (dir * (tipLen / dLen)) : float3(0.0f, -tipLen, 0.0f));
+        float4x4 invB = bones_[bi].restWorld;
+        invB.Invert();
+
+        SmpLeafSpring lf{};
+        lf.boneIdx = static_cast<int32_t>(bi);
+        lf.parentBoneIdx = bones_[bi].parent;
+        lf.tipOffsetLocal = transformPoint3x4(invB, tipWorld);
+        lf.tipLength = tipLen;
+        lf.phaseOffset = dot(bp, float3(13.7f, 7.3f, 11.1f)) + static_cast<float>(smpLeaves_.size()) * 0.63f;
+        lf.maxSwingRad = 22.0f * kDegToRad;
+        lf.tipPos = tipWorld;
+        lf.tipVel = float3(0.0f);
+        lf.prevPivotPos = bp;
+        smpLeaves_.push_back(lf);
+    }
+
+    // Apply initial morph radii (e.g. if initialMorphOverrides were passed via CLI)
+    updateBodyColliderRadiiFromMorphs();
+    smpInitialized_ = true;
+    smpResetPending_ = true;
+}
+
+void CharacterRigSubsystem::updateBodyColliderRadiiFromMorphs()
+{
+    if (smpBodyColliders_.empty() && smpChains_.empty()) {
+        return;
+    }
+    const uint64_t mHash = morphWeights_.empty()
+        ? 0ull
+        : fnv1aHashBytes(morphWeights_.data(), morphWeights_.size() * sizeof(float));
+    if (mHash == smpMorphRadiusHash_ && smpInitialized_) {
+        return;
+    }
+    smpMorphRadiusHash_ = mHash;
+
+    // 1. Update morph-coupled anatomical body capsule radii in rest space
+    if (!smpBodySampleVerts_.empty() && !smpBodyColliders_.empty()) {
+        // Compute rest-world endpoints of each collider from bones_.restWorld
+        std::array<float3, kMaxSmpBodyColliders> rP0{};
+        std::array<float3, kMaxSmpBodyColliders> rP1{};
+        for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+            const auto& col = smpBodyColliders_[ci];
+            rP0[ci] = transformPoint3x4(bones_[col.boneIdx].restWorld, col.localP0);
+            rP1[ci] = transformPoint3x4(bones_[col.boneIdx].restWorld, col.localP1);
+        }
+
+        std::array<std::vector<float>, kMaxSmpBodyColliders> dists;
+        for (const auto& sv : smpBodySampleVerts_) {
+            float3 p = sv.restPos;
+            for (uint32_t k = 0u; k < sv.morphCount; ++k) {
+                const auto& me = smpBodySampleMorphs_[sv.morphOffset + k];
+                const uint32_t sIdx = me.sliderAndNormal & 0xffu;
+                if (sIdx < morphWeights_.size()) {
+                    const float w = morphWeights_[sIdx];
+                    if (std::abs(w) > 1e-5f) {
+                        p += float3(me.dx, me.dy, me.dz) * w;
+                    }
+                }
+            }
+            for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+                if ((sv.colliderMask & (1u << ci)) == 0u) { continue; }
+                const float d = length(p - closestPointOnSegment(p, rP0[ci], rP1[ci]));
+                dists[ci].push_back(d);
+            }
+        }
+        for (size_t ci = 0; ci < smpBodyColliders_.size(); ++ci) {
+            auto& dv = dists[ci];
+            if (dv.size() >= 12u) {
+                const size_t kIdx = std::min(dv.size() - 1u, (dv.size() * 88u) / 100u);
+                std::nth_element(dv.begin(), dv.begin() + kIdx, dv.end());
+                smpBodyColliders_[ci].liveRadius = std::clamp(
+                    dv[kIdx], smpBodyColliders_[ci].minRadius, smpBodyColliders_[ci].maxRadius);
+            } else {
+                smpBodyColliders_[ci].liveRadius = smpBodyColliders_[ci].baseRadius;
+            }
+        }
+    }
+
+    // 2. Update per-chain-node average morph delta (prevents double-counting morph growth on lock-step skirts)
+    for (auto& ch : smpChains_) {
+        for (size_t k = 0; k < ch.nodes.size(); ++k) {
+            auto& nd = ch.nodes[k];
+            const int32_t srcBone = (nd.boneIdx >= 0)
+                ? nd.boneIdx
+                : (k > 0u ? ch.nodes[k - 1u].boneIdx : -1);
+            float3 avgDelta(0.0f);
+            if (srcBone >= 0 && static_cast<size_t>(srcBone) < smpBoneMorphSummaries_.size()) {
+                for (const auto& ms : smpBoneMorphSummaries_[srcBone]) {
+                    if (ms.sliderIdx < morphWeights_.size()) {
+                        avgDelta += ms.avgDelta * morphWeights_[ms.sliderIdx];
+                    }
+                }
+            }
+            nd.restMorphOffsetLocal = avgDelta;
+        }
+    }
+}
+
+void CharacterRigSubsystem::updateSmpBodyCollidersWorld()
+{
+    for (auto& col : smpBodyColliders_) {
+        if (col.boneIdx >= 0 && static_cast<size_t>(col.boneIdx) < currentWorldMats_.size()) {
+            const float4x4& w = currentWorldMats_[col.boneIdx];
+            col.worldP0 = transformPoint3x4(w, col.localP0);
+            col.worldP1 = transformPoint3x4(w, col.localP1);
+        }
+    }
+}
+
+void CharacterRigSubsystem::resetSmpStatesToCurrentPose()
+{
+    updateSmpBodyCollidersWorld();
+    for (auto& ch : smpChains_) {
+        for (size_t k = 0; k < ch.nodes.size(); ++k) {
+            auto& nd = ch.nodes[k];
+            float3 p(0.0f);
+            if (nd.boneIdx >= 0) {
+                p = matrixTranslation(currentWorldMats_[nd.boneIdx]);
+            } else if (k > 0u && ch.nodes[k - 1u].boneIdx >= 0) {
+                p = transformPoint3x4(currentWorldMats_[ch.nodes[k - 1u].boneIdx], nd.restTipOffsetLocal);
+            }
+            nd.pos = p;
+            nd.prevPos = p;
+            nd.targetPos = p;
+            nd.vel = float3(0.0f);
+        }
+    }
+    for (auto& lf : smpLeaves_) {
+        if (lf.boneIdx < 0 || static_cast<size_t>(lf.boneIdx) >= currentWorldMats_.size()) { continue; }
+        const float4x4& w = currentWorldMats_[lf.boneIdx];
+        lf.prevPivotPos = matrixTranslation(w);
+        lf.tipPos = transformPoint3x4(w, lf.tipOffsetLocal);
+        lf.tipVel = float3(0.0f);
+    }
+    smpResetPending_ = false;
+}
+
+void CharacterRigSubsystem::stepSmpPhysics(float dtSeconds, float simTimeSeconds)
+{
+    if (!hasSmpPhysicsBodies()) {
+        return;
+    }
+
+    updateBodyColliderRadiiFromMorphs();
+    updateSmpBodyCollidersWorld();
+
+    // Snapshot kinematic animated rest transforms of every SMP bone before physics override
+    std::vector<std::vector<float4x4>> chainTargetWorlds(smpChains_.size());
+    std::vector<float4x4> chainParentDeltaRot(smpChains_.size(), float4x4::Identity());
+    for (size_t ci = 0; ci < smpChains_.size(); ++ci) {
+        auto& ch = smpChains_[ci];
+        auto& tw = chainTargetWorlds[ci];
+        tw.resize(ch.nodes.size(), float4x4::Identity());
+        if (ch.parentXpmsseBone >= 0 && static_cast<size_t>(ch.parentXpmsseBone) < currentWorldMats_.size()) {
+            const float4x4 rCurr = orthonormalize3x3(currentWorldMats_[ch.parentXpmsseBone]);
+            const float4x4 rRest = orthonormalize3x3(bones_[ch.parentXpmsseBone].restWorld);
+            chainParentDeltaRot[ci] = rCurr * transpose3x3(rRest);
+        }
+        for (size_t k = 0; k < ch.nodes.size(); ++k) {
+            auto& nd = ch.nodes[k];
+            if (nd.boneIdx >= 0) {
+                tw[k] = currentWorldMats_[nd.boneIdx];
+                nd.targetPos = matrixTranslation(tw[k]);
+            } else if (k > 0u) {
+                nd.targetPos = transformPoint3x4(tw[k - 1u], nd.restTipOffsetLocal);
+            }
+        }
+    }
+
+    if (smpResetPending_) {
+        resetSmpStatesToCurrentPose();
+    }
+
+    const float clampedDt = std::clamp(dtSeconds, 0.0f, 1.0f / 30.0f);
+    const uint32_t totalSteps = (smpPrewarmRemaining_ > 0u)
+        ? (smpPrewarmRemaining_ + (clampedDt > 1e-5f ? 1u : 0u))
+        : (clampedDt > 1e-5f ? 1u : 0u);
+    smpPrewarmRemaining_ = 0u;
+
+    const float3 baseWind = effectiveWindVector();
+    const float windMag = length(baseWind);
+    const float3 windDir = (windMag > 1e-4f) ? (baseWind * (1.0f / windMag)) : float3(1.0f, 0.0f, 0.0f);
+    const float3 windPerp(-windDir.z, 0.0f, windDir.x);
+
+    const float stiffScale = std::clamp(controls_.smpStiffness, 0.05f, 3.0f);
+    const float dampRate = std::clamp(controls_.smpDamping, 0.5f, 15.0f);
+    const float gravScale = std::clamp(controls_.smpGravityScale, 0.0f, 2.5f);
+    const float turb = std::clamp(controls_.smpWindTurbulence, 0.0f, 1.5f);
+    const bool useCollision = controls_.smpBodyCollisionEnabled && !smpBodyColliders_.empty();
+
+    constexpr uint32_t kSubsteps = 4u;
+    constexpr uint32_t kConstraintIters = 4u;
+
+    float tCursor = simTimeSeconds;
+    for (uint32_t stepIdx = 0u; stepIdx < totalSteps; ++stepIdx) {
+        const float stepDt = (stepIdx + 1u == totalSteps && clampedDt > 1e-5f) ? clampedDt : (1.0f / 60.0f);
+        const float subDt = stepDt / static_cast<float>(kSubsteps);
+        const float dampFactor = std::exp(-dampRate * subDt);
+
+        for (uint32_t sub = 0u; sub < kSubsteps; ++sub) {
+            tCursor += subDt;
+
+            // 1. Predict dynamic chain particle positions under spring + gravity + gusty wind
+            for (size_t ci = 0; ci < smpChains_.size(); ++ci) {
+                auto& ch = smpChains_[ci];
+                if (ch.nodes.empty()) { continue; }
+                ch.nodes[0].pos = ch.nodes[0].targetPos;
+                ch.nodes[0].prevPos = ch.nodes[0].targetPos;
+                ch.nodes[0].vel = float3(0.0f);
+
+                for (size_t k = 1u; k < ch.nodes.size(); ++k) {
+                    auto& nd = ch.nodes[k];
+                    const float kSpring = 75.0f * stiffScale * nd.stiffnessWeight;
+                    const float3 aSpring = (nd.targetPos - nd.pos) * kSpring;
+                    const float3 aGrav(0.0f, -2.4f * gravScale * nd.windWeight, 0.0f);
+
+                    float3 aWind(0.0f);
+                    if (windMag > 1e-4f) {
+                        const float sp = dot(nd.pos, float3(5.5f, 3.2f, 4.7f)) + ch.phaseOffset;
+                        const float gust = 1.0f + turb * (
+                            0.55f * std::sin(2.4f * tCursor + sp * 0.70f) +
+                            0.30f * std::sin(5.3f * tCursor + sp * 1.40f + float(k) * 0.65f) +
+                            0.15f * std::sin(9.1f * tCursor + float(k) * 1.30f + ch.phaseOffset * 2.0f));
+                        const float flutter = turb * 0.35f *
+                            std::sin(4.1f * tCursor + sp * 1.10f + float(k) * 0.90f);
+                        const float lift = 0.24f * std::max(0.0f, gust);
+                        const float drag = (0.70f * windMag + 0.24f * windMag * windMag) * nd.windWeight;
+                        aWind = (windDir * std::max(0.0f, gust) + windPerp * flutter + float3(0.0f, lift, 0.0f)) * drag;
+                    }
+
+                    nd.vel += (aSpring + aGrav + aWind) * subDt;
+                    nd.vel *= dampFactor;
+                    nd.prevPos = nd.pos;
+                    nd.pos += nd.vel * subDt;
+                }
+            }
+
+            // 2. XPBD Constraint Projection (length + cone + lateral pleats + anatomical body collision)
+            auto projectBodyCollisions = [&]() {
+                if (!useCollision) { return; }
+                for (size_t ci = 0; ci < smpChains_.size(); ++ci) {
+                    auto& ch = smpChains_[ci];
+                    const float4x4& pDeltaR = chainParentDeltaRot[ci];
+                    for (size_t k = 1u; k < ch.nodes.size(); ++k) {
+                        auto& nd = ch.nodes[k];
+                        const float3 morphShiftW = transformVector3x3(pDeltaR, nd.restMorphOffsetLocal);
+                        for (size_t colIdx = 0; colIdx < smpBodyColliders_.size(); ++colIdx) {
+                            const auto& col = smpBodyColliders_[colIdx];
+                            const float morphGrowth = std::max(0.0f, col.liveRadius - col.baseRadius);
+                            const float rEff = std::min(col.liveRadius + col.margin, nd.restColliderCap[colIdx] + morphGrowth);
+                            if (rEff <= 1e-4f) { continue; }
+                            const float3 effPos = nd.pos + morphShiftW;
+                            const float3 cl = closestPointOnSegment(effPos, col.worldP0, col.worldP1);
+                            const float3 diff = effPos - cl;
+                            const float dist2 = dot(diff, diff);
+                            if (dist2 < rEff * rEff) {
+                                float3 pushDir(0.0f, 0.0f, 1.0f);
+                                float dist = std::sqrt(std::max(dist2, 0.0f));
+                                if (dist > 1e-5f) {
+                                    pushDir = diff * (1.0f / dist);
+                                } else {
+                                    const float3 fb = nd.targetPos - cl;
+                                    const float fbl = length(fb);
+                                    if (fbl > 1e-5f) { pushDir = fb * (1.0f / fbl); }
+                                }
+                                nd.pos += pushDir * ((rEff - dist) * nd.colliderBlend);
+                            }
+                        }
+                        if (nd.pos.y < 0.015f) {
+                            nd.pos.y = 0.015f;
+                        }
+                    }
+                }
+            };
+
+            for (uint32_t iter = 0u; iter < kConstraintIters; ++iter) {
+                // 2a. Segment inextensibility & cone swing limit
+                for (auto& ch : smpChains_) {
+                    if (ch.nodes.size() < 2u) { continue; }
+                    ch.nodes[0].pos = ch.nodes[0].targetPos;
+                    for (size_t k = 1u; k < ch.nodes.size(); ++k) {
+                        auto& prev = ch.nodes[k - 1u];
+                        auto& curr = ch.nodes[k];
+                        float3 seg = curr.pos - prev.pos;
+                        float segLen = length(seg);
+                        const float3 restSeg = curr.targetPos - prev.targetPos;
+                        const float restLen = std::max(length(restSeg), 1e-5f);
+                        const float3 restDir = restSeg * (1.0f / restLen);
+
+                        float3 dir = (segLen > 1e-5f) ? (seg * (1.0f / segLen)) : restDir;
+                        const float cosMax = std::cos(curr.maxConeRad);
+                        const float cosAng = dot(dir, restDir);
+                        if (cosAng < cosMax) {
+                            // Project dir onto cone boundary around restDir
+                            float3 tang = dir - restDir * cosAng;
+                            const float tLen = length(tang);
+                            if (tLen > 1e-5f) {
+                                tang = tang * (1.0f / tLen);
+                                const float sinMax = std::sqrt(std::max(0.0f, 1.0f - cosMax * cosMax));
+                                dir = normalize(restDir * cosMax + tang * sinMax);
+                            } else {
+                                dir = restDir;
+                            }
+                            curr.pos = prev.pos + dir * curr.segmentLength;
+                            segLen = curr.segmentLength;
+                        }
+
+                        const float err = segLen - curr.segmentLength;
+                        const float w0 = (k == 1u) ? 0.0f : 0.18f;
+                        const float w1 = 1.0f - w0;
+                        prev.pos += dir * (err * w0);
+                        curr.pos -= dir * (err * w1);
+                    }
+                }
+
+                // 2b. Soft lateral cloth panel / pleat links
+                const float invSubDt2 = 1.0f / std::max(subDt * subDt, 1e-8f);
+                for (const auto& lk : smpLateralLinks_) {
+                    auto& nA = smpChains_[lk.chainA].nodes[lk.nodeA];
+                    auto& nB = smpChains_[lk.chainB].nodes[lk.nodeB];
+                    const float3 d = nB.pos - nA.pos;
+                    const float len = length(d);
+                    if (len < 1e-5f) { continue; }
+                    const float minD = lk.restDist * 0.86f;
+                    const float maxD = lk.restDist * 1.16f;
+                    float C = 0.0f;
+                    if (len < minD) { C = len - minD; }
+                    else if (len > maxD) { C = len - maxD; }
+                    else { continue; }
+                    const float alpha = lk.compliance * invSubDt2;
+                    const float corr = C / (2.0f + alpha);
+                    const float3 dir = d * (1.0f / len);
+                    nA.pos += dir * corr;
+                    nB.pos -= dir * corr;
+                }
+
+                // 2c. Anatomical body capsules + floor
+                projectBodyCollisions();
+            }
+
+            // Final strict top-down length lock + collision re-check (zero stretch, zero clipping)
+            for (auto& ch : smpChains_) {
+                if (ch.nodes.size() < 2u) { continue; }
+                ch.nodes[0].pos = ch.nodes[0].targetPos;
+                for (size_t k = 1u; k < ch.nodes.size(); ++k) {
+                    const float3 seg = ch.nodes[k].pos - ch.nodes[k - 1u].pos;
+                    const float sl = length(seg);
+                    if (sl > 1e-5f) {
+                        ch.nodes[k].pos = ch.nodes[k - 1u].pos + seg * (ch.nodes[k].segmentLength / sl);
+                    }
+                }
+            }
+            projectBodyCollisions();
+
+            // 3. Derive XPBD velocities with speed clamp
+            const float invSubDt = 1.0f / std::max(subDt, 1e-5f);
+            for (auto& ch : smpChains_) {
+                for (size_t k = 1u; k < ch.nodes.size(); ++k) {
+                    auto& nd = ch.nodes[k];
+                    nd.vel = (nd.pos - nd.prevPos) * invSubDt;
+                    const float spd = length(nd.vel);
+                    if (spd > 4.5f) {
+                        nd.vel = nd.vel * (4.5f / spd);
+                    }
+                }
+            }
+
+            // 4. Single-joint leaf / vine / collar accessory rotational flutter springs
+            if (controls_.smpLeafFlutterEnabled && !smpLeaves_.empty()) {
+                const float kLeaf = 145.0f * stiffScale;
+                const float leafDamp = std::exp(-std::max(2.0f, dampRate * 1.35f) * subDt);
+                for (auto& lf : smpLeaves_) {
+                    if (lf.boneIdx < 0 || static_cast<size_t>(lf.boneIdx) >= currentWorldMats_.size()) { continue; }
+                    const float4x4& baseW = currentWorldMats_[lf.boneIdx];
+                    const float3 pivot = matrixTranslation(baseW);
+                    const float3 targetTip = transformPoint3x4(baseW, lf.tipOffsetLocal);
+
+                    // Carry tip along with kinematic pivot shift + subtle inertial drag
+                    const float3 pivotDelta = pivot - lf.prevPivotPos;
+                    lf.tipPos += pivotDelta * 0.72f;
+                    lf.prevPivotPos = pivot;
+
+                    float3 aWind(0.0f);
+                    if (windMag > 1e-4f) {
+                        const float ph = lf.phaseOffset;
+                        const float gust = 0.65f + turb * (
+                            0.55f * std::sin(5.2f * tCursor + ph) +
+                            0.45f * std::sin(11.7f * tCursor + ph * 1.9f));
+                        const float flutter = (0.45f + 0.55f * turb) * std::sin(8.9f * tCursor + ph * 1.3f);
+                        const float drag = 0.85f * windMag + 0.25f * windMag * windMag;
+                        aWind = (windDir * gust + windPerp * flutter + float3(0.0f, 0.25f * flutter, 0.0f)) * drag;
+                    }
+                    const float3 aSpring = (targetTip - lf.tipPos) * kLeaf;
+                    lf.tipVel += (aSpring + aWind) * subDt;
+                    lf.tipVel *= leafDamp;
+                    lf.tipPos += lf.tipVel * subDt;
+
+                    // Lock stem length & angular flutter cone around pivot
+                    const float3 restDir = normalize(targetTip - pivot);
+                    float3 curVec = lf.tipPos - pivot;
+                    const float curLen = length(curVec);
+                    float3 curDir = (curLen > 1e-5f) ? (curVec * (1.0f / curLen)) : restDir;
+                    const float cosMax = std::cos(lf.maxSwingRad);
+                    const float cosAng = dot(curDir, restDir);
+                    if (cosAng < cosMax) {
+                        float3 tang = curDir - restDir * cosAng;
+                        const float tLen = length(tang);
+                        if (tLen > 1e-5f) {
+                            const float sinMax = std::sqrt(std::max(0.0f, 1.0f - cosMax * cosMax));
+                            curDir = normalize(restDir * cosMax + (tang * (1.0f / tLen)) * sinMax);
+                        } else {
+                            curDir = restDir;
+                        }
+                    }
+                    lf.tipPos = pivot + curDir * lf.tipLength;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Parallel-Transport Twist-Free Bone World Matrix Reconstruction
+    // ------------------------------------------------------------------------
+    for (size_t ci = 0; ci < smpChains_.size(); ++ci) {
+        const auto& ch = smpChains_[ci];
+        const auto& tw = chainTargetWorlds[ci];
+        if (ch.nodes.size() < 2u) { continue; }
+
+        float4x4 rAccum = float4x4::Identity();
+        if (ch.rootHasSkinnedVerts && ch.nodes[0].boneIdx >= 0) {
+            const float3 restSeg0 = ch.nodes[1].targetPos - ch.nodes[0].targetPos;
+            const float3 currSeg0 = ch.nodes[1].pos - ch.nodes[0].pos;
+            rAccum = makeRotationFromTo(restSeg0, currSeg0);
+            currentWorldMats_[ch.nodes[0].boneIdx] = setMatrixTranslation(
+                rAccum * upper3x3Only(tw[0]), ch.nodes[0].pos);
+        }
+
+        for (size_t k = 1u; k + 1u < ch.nodes.size(); ++k) {
+            const int32_t bIdx = ch.nodes[k].boneIdx;
+            if (bIdx < 0) { continue; }
+            const float3 restSeg = ch.nodes[k + 1u].targetPos - ch.nodes[k].targetPos;
+            const float3 predSeg = transformVector3x3(rAccum, restSeg);
+            const float3 currSeg = ch.nodes[k + 1u].pos - ch.nodes[k].pos;
+            const float4x4 rDelta = makeRotationFromTo(predSeg, currSeg);
+            rAccum = orthonormalize3x3(rDelta * rAccum);
+            currentWorldMats_[bIdx] = setMatrixTranslation(rAccum * upper3x3Only(tw[k]), ch.nodes[k].pos);
+        }
+    }
+
+    if (controls_.smpLeafFlutterEnabled) {
+        for (const auto& lf : smpLeaves_) {
+            if (lf.boneIdx < 0 || static_cast<size_t>(lf.boneIdx) >= currentWorldMats_.size()) { continue; }
+            const float4x4& baseW = currentWorldMats_[lf.boneIdx];
+            const float3 pivot = matrixTranslation(baseW);
+            const float3 targetTip = transformPoint3x4(baseW, lf.tipOffsetLocal);
+            const float4x4 rSwing = makeRotationFromTo(targetTip - pivot, lf.tipPos - pivot);
+            currentWorldMats_[lf.boneIdx] = setMatrixTranslation(rSwing * upper3x3Only(baseW), pivot);
+        }
+    }
+
+    smpSimTimeSeconds_ = tCursor;
+}
+
 void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChanged)
 {
     outGeometryChanged = false;
@@ -1385,6 +2460,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         hhMode = manifestHighHeelMode_;
     }
 
+    const bool smpActive = controls_.enabled && controls_.smpPhysicsEnabled && hasSmpPhysicsBodies();
+
     // Compute exact deterministic pose hash so static captures skip redundant CLAS rebuilds
     struct PoseParamsKey {
         uint8_t enabled;
@@ -1393,6 +2470,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t legIk;
         uint8_t dqs;
         uint8_t breathing;
+        uint8_t smpEnabled;
         float procHeel;
         float breathPhase;
     };
@@ -1406,6 +2484,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.legIkEnabled ? 1 : 0),
         uint8_t(controls_.useDualQuaternionSkinning ? 1 : 0),
         uint8_t(controls_.breathingEnabled ? 1 : 0),
+        uint8_t(smpActive ? 1 : 0),
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
     };
@@ -1413,7 +2492,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     if (!morphWeights_.empty()) {
         sig = fnv1aHashBytes(morphWeights_.data(), morphWeights_.size() * sizeof(float), sig);
     }
-    if (!poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
+    if (!smpActive && !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && controls_.breathingEnabled) {
             animTimeSeconds_ += dtSeconds;
         }
@@ -1426,6 +2505,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     const size_t n = bones_.size();
     if (!controls_.enabled) {
         lastProceduralLiftMeters_ = 0.0f;
+        smpResetPending_ = true;
         for (size_t i = 0; i < n; ++i) {
             currentWorldMats_[i] = bones_[i].restWorld;
             currentSkinMats_[i] = float4x4::Identity();
@@ -1663,6 +2743,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
+    // Stage 4.5: M2.3 Custom Outfit SMP Secondary Dynamics & Body Collision
+    // ------------------------------------------------------------------------
+    if (smpActive) {
+        stepSmpPhysics(dtSeconds, smpSimTimeSeconds_);
+    } else if (hasSmpPhysicsBodies()) {
+        // Keep SMP state cleanly synced to kinematic pose when paused/disabled so re-enabling never pops
+        smpResetPending_ = true;
+    }
+
+    // ------------------------------------------------------------------------
     // Stage 5: Compute Skinning Palette W_curr * IBM + Pack Dual Quaternions
     // ------------------------------------------------------------------------
     for (size_t i = 0; i < n; ++i) {
@@ -1716,6 +2806,15 @@ Result<> CharacterRigSubsystem::beginFrame(
     float dt = 1.0f / 60.0f;
     if (context.frameIndex == lastFrameIndex_) {
         dt = 0.0f;
+    } else if (controls_.fixedTimeSeconds < 0.0f && controls_.smpPrewarmFrames == 0u) {
+        const uint64_t nowNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (lastWallClockNs_ != 0u && nowNs > lastWallClockNs_) {
+            const float wallDt = static_cast<float>(nowNs - lastWallClockNs_) * 1e-9f;
+            dt = std::clamp(wallDt, 1.0f / 240.0f, 1.0f / 30.0f);
+        }
+        lastWallClockNs_ = nowNs;
     }
     lastFrameIndex_ = context.frameIndex;
 

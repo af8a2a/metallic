@@ -46,6 +46,11 @@ struct CharacterRigStatus {
     uint32_t matchedMeshCount = 0;
     uint32_t skinnedVertexCount = 0;
     uint32_t morphEntryCount = 0;
+    uint32_t smpChainCount = 0;
+    uint32_t smpChainBoneCount = 0;
+    uint32_t smpLeafBoneCount = 0;
+    uint32_t smpLateralLinkCount = 0;
+    uint32_t smpBodyColliderCount = 0;
     HighHeelPostureMode manifestHighHeelMode = HighHeelPostureMode::Flat;
     float manifestHighHeelLiftMeters = 0.0f;
     float effectiveProceduralLiftMeters = 0.0f;
@@ -61,7 +66,18 @@ struct CharacterRigRuntimeControls {
     float breathingAmplitude = 1.0f;
     bool useDualQuaternionSkinning = true;
     bool legIkEnabled = true;
-    float fixedTimeSeconds = -1.0f; // >= 0 overrides continuous clock (deterministic captures)
+    // M2.3 Custom Outfit SMP Secondary Dynamics & Anatomical Body Collision
+    bool smpPhysicsEnabled = true;
+    bool smpBodyCollisionEnabled = true;
+    bool smpLeafFlutterEnabled = true;
+    float smpStiffness = 0.65f;       // Restoring spring stiffness scale [0.05..3.0]
+    float smpDamping = 4.5f;          // Exponential velocity damping [0.5..15.0]
+    float smpGravityScale = 1.0f;     // Dynamic gravity droop scale [0.0..2.5]
+    float smpWindStrength = 0.65f;    // Aerodynamic wind strength (m/s) [0.0..10.0]
+    float smpWindAzimuthDeg = 35.0f;  // XZ wind direction in degrees (0=+X, 90=+Z)
+    float smpWindTurbulence = 0.45f;  // Multi-octave traveling gust turbulence [0.0..1.5]
+    uint32_t smpPrewarmFrames = 0u;   // Optional initial settle steps for deterministic captures
+    float fixedTimeSeconds = -1.0f;   // >= 0 overrides continuous clock (deterministic captures)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
 
@@ -92,6 +108,10 @@ public:
 
     bool hasActiveRig() const { return rigLoaded_ && controls_.enabled; }
     bool hasActiveRigForScene(const scene::Scene* scene) const;
+    bool hasSmpPhysicsBodies() const { return !smpChains_.empty() || !smpLeaves_.empty(); }
+    bool wantsContinuousAnimation(const scene::Scene* scene) const;
+    void resetSmpSimulation();
+    float3 effectiveWindVector() const;
 
     // Invoked by StreamerSubsystem::recordSceneTraversal right before cmdPreTraversal
     // so deformed streamPages + refitted clusters + dynamic CLAS/BLAS are ready on the same frame!
@@ -152,9 +172,86 @@ private:
         std::vector<CharacterMorphEntry> morphEntries;
     };
 
+    static constexpr uint32_t kMaxSmpBodyColliders = 16u;
+
+    struct SmpBodyCollider {
+        int32_t boneIdx = -1;
+        float3 localP0 = float3(0.0f);
+        float3 localP1 = float3(0.0f);
+        float baseRadius = 0.05f;
+        float liveRadius = 0.05f;
+        float minRadius = 0.03f;
+        float maxRadius = 0.22f;
+        float margin = 0.008f;
+        float3 worldP0 = float3(0.0f);
+        float3 worldP1 = float3(0.0f);
+    };
+
+    struct SmpBodySampleVertex {
+        float3 restPos = float3(0.0f);
+        uint32_t morphOffset = 0u;
+        uint32_t morphCount = 0u;
+        uint16_t colliderMask = 0u;
+    };
+
+    struct SmpChainNode {
+        int32_t boneIdx = -1; // -1 for virtual hem tip particle
+        float segmentLength = 0.0f;
+        float3 restTipOffsetLocal = float3(0.0f); // For virtual tip: offset from last bone in local space
+        float3 restMorphOffsetLocal = float3(0.0f); // Average live morph delta of this bone's skinned verts
+        float invMass = 1.0f; // 0 for kinematic anchor
+        float stiffnessWeight = 1.0f;
+        float windWeight = 1.0f;
+        float maxConeRad = 0.70f;
+        float colliderBlend = 1.0f;
+        std::array<float, kMaxSmpBodyColliders> restColliderCap{};
+        float3 pos = float3(0.0f);
+        float3 prevPos = float3(0.0f);
+        float3 vel = float3(0.0f);
+        float3 targetPos = float3(0.0f);
+    };
+
+    struct SmpChain {
+        int32_t parentXpmsseBone = -1;
+        float phaseOffset = 0.0f;
+        bool rootHasSkinnedVerts = false;
+        std::vector<SmpChainNode> nodes; // [0]=anchor, [1..M-1]=dynamic bones, [M]=virtual tip
+    };
+
+    struct SmpLateralLink {
+        uint16_t chainA = 0u;
+        uint16_t nodeA = 0u;
+        uint16_t chainB = 0u;
+        uint16_t nodeB = 0u;
+        float restDist = 0.0f;
+        float compliance = 0.0015f;
+    };
+
+    struct SmpLeafSpring {
+        int32_t boneIdx = -1;
+        int32_t parentBoneIdx = -1;
+        float3 tipOffsetLocal = float3(0.0f);
+        float tipLength = 0.04f;
+        float phaseOffset = 0.0f;
+        float maxSwingRad = 0.38f;
+        float3 tipPos = float3(0.0f);
+        float3 tipVel = float3(0.0f);
+        float3 prevPivotPos = float3(0.0f);
+    };
+
+    struct SmpBoneMorphSummary {
+        uint32_t sliderIdx = 0u;
+        float3 avgDelta = float3(0.0f);
+    };
+
     static std::filesystem::path locateRigManifest(const scene::Scene& scene);
     bool loadRigManifest(const scene::Scene& scene, const std::filesystem::path& rigPath, std::string& error);
     void clearRigData();
+    void buildSmpPhysicsSystem(const scene::Scene& scene);
+    void updateBodyColliderRadiiFromMorphs();
+    void updateSmpBodyCollidersWorld();
+    void stepSmpPhysics(float dtSeconds, float simTimeSeconds);
+    void resetSmpStatesToCurrentPose();
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
     Result<> ensureScalpBridgeBuilt(CommandBuffer& commandBuffer, const scene::Scene& scene);
@@ -210,8 +307,25 @@ private:
     int32_t bRClav_ = -1, bRUArm_ = -1, bRFArm_ = -1, bRHand_ = -1;
     int32_t bLThigh_ = -1, bLCalf_ = -1, bLFoot_ = -1, bLToe_ = -1;
     int32_t bRThigh_ = -1, bRCalf_ = -1, bRFoot_ = -1, bRToe_ = -1;
+    int32_t bLButt_ = -1, bRButt_ = -1;
     std::vector<int32_t> leftFingerBones_;
     std::vector<int32_t> rightFingerBones_;
+
+    // M2.3 Custom Outfit SMP Secondary Dynamics & Morph-Coupled Body Colliders
+    std::vector<SmpBodyCollider> smpBodyColliders_;
+    std::vector<SmpBodySampleVertex> smpBodySampleVerts_;
+    std::vector<CharacterMorphEntry> smpBodySampleMorphs_;
+    std::vector<SmpChain> smpChains_;
+    std::vector<SmpLateralLink> smpLateralLinks_;
+    std::vector<SmpLeafSpring> smpLeaves_;
+    std::vector<std::vector<SmpBoneMorphSummary>> smpBoneMorphSummaries_; // indexed by boneIdx (custom bones)
+    uint64_t smpMorphRadiusHash_ = 0;
+    bool smpInitialized_ = false;
+    bool smpResetPending_ = true;
+    uint32_t smpChainBoneTotal_ = 0u;
+    uint32_t smpPrewarmRemaining_ = 0u;
+    float smpSimTimeSeconds_ = 0.0f;
+    uint64_t lastWallClockNs_ = 0;
 
     // GPU Kernels
     bool kernelsCompiled_ = false;

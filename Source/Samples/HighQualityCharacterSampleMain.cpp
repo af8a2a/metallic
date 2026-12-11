@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -90,7 +91,15 @@ void printUsage()
         "  --no-leg-ik                  Disable analytical 2-bone leg IK ground pinning\n"
         "  --morph <Name=Value>         Apply GPU lock-step body/outfit morph delta (repeatable, e.g. Breasts=0.8)\n"
         "  --morph-preset <name>        Apply curated morph preset (curvier|voluptuous|athletic)\n"
+        "  --no-smp-physics             Disable M2.3 custom outfit SMP cloth/vine secondary dynamics\n"
+        "  --no-smp-collision           Disable M2.3 anatomical body collision constraints (for A/B checks)\n"
+        "  --smp-wind <m/s>             Set M2.3 aerodynamic wind strength in m/s (e.g. 0.0, 2.5, 4.5)\n"
+        "  --smp-wind-azimuth <deg>     Set M2.3 horizontal wind direction in degrees (0=+X, 90=+Z, -90=-Z)\n"
+        "  --smp-turbulence <val>       Set M2.3 wind gust turbulence [0..1.5]\n"
+        "  --smp-stiffness <val>        Set M2.3 cloth restoring stiffness scale [0.05..3.0]\n"
+        "  --smp-prewarm <frames>       Pre-settle SMP physics by N 60Hz steps on frame 0 (for captures)\n"
         "  --capture-fullbody <dir>     Capture 1080p full-body & neck/wrist/ankle seam views to <dir>\n"
+        "  --capture-smp-motion <dir>   Capture 4-step dynamic SMP wind/sway motion timeline to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -290,8 +299,11 @@ int runFullBodyCapture(
             st->properties["temporalJitter"] = true;
         }
         if (auto* sim = g.findNode("SimGuides")) {
-            sim->properties["wind"] = nlohmann::json::array({0.25, 0.0, 0.08});
-            sim->properties["windTurbulence"] = 0.15;
+            const float azRad = rigControls.smpWindAzimuthDeg * (3.14159265f / 180.0f);
+            const float gWind = std::clamp(rigControls.smpWindStrength * 0.35f, 0.0f, 3.5f);
+            sim->properties["wind"] = nlohmann::json::array({
+                std::cos(azRad) * gWind, 0.0, std::sin(azRad) * gWind});
+            sim->properties["windTurbulence"] = std::clamp(rigControls.smpWindTurbulence * 0.45f, 0.05f, 1.2f);
             sim->properties["resetSerial"] = int(idx + 1);
         }
         g.markDirty();
@@ -338,6 +350,138 @@ int runFullBodyCapture(
     return 0;
 }
 
+int runSmpMotionCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& rigControls,
+    const std::filesystem::path& outDir)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[SmpMotionCapture] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[SmpMotionCapture] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[SmpMotionCapture] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls simCtrl = rigControls;
+    simCtrl.smpPrewarmFrames = 1u; // Use deterministic 60Hz stepping across timeline
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = simCtrl}, log)) {
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[SmpMotionCapture] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    double liftY = 0.0;
+    if (!document.sources().empty()) {
+        const double ty = static_cast<double>(document.sources().front().mountMatrix.a13);
+        if (std::isfinite(ty) && ty > 0.0 && ty <= 0.35) { liftY = ty; }
+    }
+
+    // 3/4 lower-to-full-body framing showing skirt/loincloth drape, thighs/knees collision, and vine leaves
+    nlohmann::json cam{
+        {"eye", {1.20, 0.88 + liftY * 0.55, 1.95}},
+        {"center", {0.00, 0.84 + liftY * 0.50, 0.00}},
+        {"up", {0.0, 1.0, 0.0}},
+        {"fovDegrees", 38.0},
+        {"projection", "perspective"},
+        {"znear", 0.03},
+        {"zfar", 100.0},
+    };
+    RenderView view;
+    if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+        return 1;
+    }
+    view.setAdaptiveResolution(false);
+    preview.bindRenderView(&view);
+
+    RenderGraph g = sample.graph;
+    if (auto* vb = g.findNode("VBuffer")) {
+        vb->properties["camera"] = cam;
+        vb->properties["temporalJitter"] = true;
+    }
+    if (auto* st = g.findNode("Strands")) {
+        st->properties["camera"] = cam;
+        st->properties["rasterMode"] = "meshShader";
+        st->properties["temporalJitter"] = true;
+    }
+    if (auto* sim = g.findNode("SimGuides")) {
+        const float azRad = simCtrl.smpWindAzimuthDeg * (3.14159265f / 180.0f);
+        const float gWind = std::clamp(simCtrl.smpWindStrength * 0.35f, 0.0f, 3.5f);
+        sim->properties["wind"] = nlohmann::json::array({std::cos(azRad) * gWind, 0.0, std::sin(azRad) * gWind});
+        sim->properties["windTurbulence"] = std::clamp(simCtrl.smpWindTurbulence * 0.45f, 0.05f, 1.2f);
+        sim->properties["resetSerial"] = 1;
+    }
+    g.markDirty();
+
+    std::filesystem::create_directories(outDir);
+    // Capture 4 snapshots at 60Hz frames: 12 (0.20s), 36 (0.60s), 60 (1.00s), 84 (1.40s)
+    struct Snap { uint32_t frame; const char* name; };
+    const std::array<Snap, 4> snaps{{
+        {12u, "SMP_T0_20s"},
+        {36u, "SMP_T0_60s"},
+        {60u, "SMP_T1_00s"},
+        {84u, "SMP_T1_40s"},
+    }};
+    uint32_t snapIdx = 0u;
+    for (uint32_t f = 1u; f <= snaps.back().frame; ++f) {
+        const bool readback = (snapIdx < snaps.size() && f == snaps[snapIdx].frame);
+        if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+            spdlog::error("[SmpMotionCapture] frame {} failed: {}", f, preview.lastLog());
+            return 1;
+        }
+        if (readback) {
+            const auto ppmPath = outDir / (std::string(snaps[snapIdx].name) + ".ppm");
+            writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+            spdlog::info("[SmpMotionCapture] Saved {} (frame {})", ppmPath.filename().string(), f);
+            ++snapIdx;
+        }
+    }
+    preview.bindRenderView(nullptr);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -356,8 +500,10 @@ int main(int argc, char** argv)
     std::string sceneOverride;
     std::string hdriOverride;
     std::string captureFullBodyOutDir;
+    std::string captureSmpMotionOutDir;
     metallic::render::CharacterRigRuntimeControls rigControls{};
     bool explicitBreathingFlag = false;
+    bool explicitSmpPrewarmFlag = false;
 
     for (int index = 1; index < argc; ++index) {
         if (warmupOptions.consume(argv[index])) { continue; }
@@ -435,10 +581,21 @@ int main(int argc, char** argv)
             rigControls.legIkEnabled = false;
             continue;
         }
+        if (argument == "--no-smp-physics") {
+            rigControls.smpPhysicsEnabled = false;
+            continue;
+        }
+        if (argument == "--no-smp-collision") {
+            rigControls.smpBodyCollisionEnabled = false;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
-            argument == "--hdri" || argument == "--capture-fullbody" ||
+            argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-smp-motion" ||
             argument == "--pose" || argument == "--procedural-heel" ||
-            argument == "--morph" || argument == "--morph-preset") {
+            argument == "--morph" || argument == "--morph-preset" ||
+            argument == "--smp-wind" || argument == "--smp-wind-azimuth" ||
+            argument == "--smp-turbulence" || argument == "--smp-stiffness" ||
+            argument == "--smp-prewarm") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
@@ -511,6 +668,44 @@ int main(int argc, char** argv)
                     spdlog::error("Unknown --morph-preset '{}'; expected curvier|voluptuous|athletic", value);
                     return 1;
                 }
+            } else if (argument == "--smp-wind") {
+                try {
+                    rigControls.smpWindStrength = std::clamp(std::stof(value), 0.0f, 10.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --smp-wind value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--smp-wind-azimuth") {
+                try {
+                    rigControls.smpWindAzimuthDeg = std::stof(value);
+                } catch (...) {
+                    spdlog::error("Invalid --smp-wind-azimuth value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--smp-turbulence") {
+                try {
+                    rigControls.smpWindTurbulence = std::clamp(std::stof(value), 0.0f, 1.5f);
+                } catch (...) {
+                    spdlog::error("Invalid --smp-turbulence value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--smp-stiffness") {
+                try {
+                    rigControls.smpStiffness = std::clamp(std::stof(value), 0.05f, 3.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --smp-stiffness value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--smp-prewarm") {
+                try {
+                    rigControls.smpPrewarmFrames = static_cast<uint32_t>(std::max(0, std::stoi(value)));
+                    explicitSmpPrewarmFlag = true;
+                } catch (...) {
+                    spdlog::error("Invalid --smp-prewarm value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--capture-smp-motion") {
+                captureSmpMotionOutDir = value;
             } else {
                 captureFullBodyOutDir = value;
             }
@@ -571,9 +766,25 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureSmpMotionOutDir.empty()) {
+        if (!explicitBreathingFlag) {
+            rigControls.breathingEnabled = true;
+        }
+        spdlog::info("[HighQualityCharacter] Capturing SMP motion sequence: sample='{}' scene='{}' wind={:.2f}m/s@{:.0f}deg out='{}'",
+            selectedSampleId, selectedScenePath, rigControls.smpWindStrength, rigControls.smpWindAzimuthDeg, captureSmpMotionOutDir);
+        return runSmpMotionCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            captureSmpMotionOutDir);
+    }
     if (!captureFullBodyOutDir.empty()) {
         if (!explicitBreathingFlag) {
             rigControls.breathingEnabled = false;
+        }
+        if (!explicitSmpPrewarmFlag && rigControls.smpPhysicsEnabled && rigControls.smpWindStrength > 0.05f) {
+            rigControls.smpPrewarmFrames = 36u; // Settle 0.6s wind wave deterministically for static full-body captures
         }
         spdlog::info("[HighQualityCharacter] Capturing full-body views: sample='{}' scene='{}' out='{}'",
             selectedSampleId, selectedScenePath, captureFullBodyOutDir);
