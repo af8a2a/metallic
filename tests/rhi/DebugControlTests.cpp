@@ -6,6 +6,7 @@
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 
+#include <algorithm>
 #include <cstring>
 #include <bit>
 #include <limits>
@@ -338,6 +339,48 @@ public:
     }
 };
 
+class DebugControlCheckpointDiscoveryTest final : public RHITest {
+public:
+    DebugControlCheckpointDiscoveryTest() { name = "DebugControl checkpoint discovery from a compiled graph"; type = RHITestType::Command; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        registerRenderGraphPassType("DebugDiscoveryDefaultPass", "Default checkpoint fixture", [] { return std::make_unique<DebugPackedTexturePass>(); });
+        registerRenderGraphPassType("DebugDiscoverySpecializedPass", "Specialized checkpoint fixture", [] { return std::make_unique<DebugCheckpointPass>(); });
+        RenderGraph graph;
+        graph.addNode("DebugDiscoveryDefaultPass", "Default");
+        graph.addNode("DebugDiscoverySpecializedPass", "Specialized");
+        graph.addNode("DebugDiscoverySpecializedPass", "Inactive");
+        graph.markOutput("Default.color");
+        graph.markOutput("Specialized.values");
+        RenderDebugRuntime runtime;
+        RenderGraphExecutor executor;
+        executor.setDebugObserver(&runtime);
+        std::string log;
+        DEBUG_REQUIRE(executor.compile(context.device, graph, 4, 4, log));
+
+        const auto description = call(runtime, "rg.describe");
+        if (description.value("status", "") != "ok") { return RHITestResult::fail(description.dump()); }
+        const auto& passes = description.at("result").at("passes");
+        const auto findPass = [&](const char* name) {
+            return std::find_if(passes.begin(), passes.end(), [&](const auto& node) { return node.at("name") == name; });
+        };
+        const auto defaultPass = findPass("Default");
+        const auto specialized = findPass("Specialized");
+        const auto inactive = findPass("Inactive");
+        const DebugValue declared{{"status", "declared"}, {"capture", "unknown"}, {"probe", "unknown"}};
+        const DebugValue unsupported{{"status", "inactive"}, {"capture", "unsupported"}, {"probe", "unsupported"}};
+        if (defaultPass == passes.end() || !defaultPass->at("active").get<bool>() ||
+            defaultPass->at("checkpoints") != DebugValue::array({"AfterPass"}) || defaultPass->at("checkpointAvailability") != declared ||
+            specialized == passes.end() || !specialized->at("active").get<bool>() ||
+            specialized->at("checkpoints") != DebugValue::array({"Early", "Late", "AfterPass"}) || specialized->at("checkpointAvailability") != declared ||
+            inactive == passes.end() || inactive->at("active").get<bool>() || inactive->contains("checkpoints") ||
+            inactive->at("checkpointAvailability") != unsupported) {
+            return RHITestResult::fail("Unexpected checkpoint discovery from compiled graph: " + passes.dump());
+        }
+        return RHITestResult::pass("Default and specialized declarations and a culled pass are distinguishable before execution");
+    }
+};
+
 class DebugControlTextureTest final : public RHITest {
 public:
     DebugControlTextureTest() { name = "DebugControl texture ROI and validation events"; type = RHITestType::Rendering; }
@@ -619,6 +662,7 @@ public:
 METALLIC_REGISTER_RHI_TEST(DebugControlGPUProbeTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlCaptureTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlObserverLifecycleTest);
+METALLIC_REGISTER_RHI_TEST(DebugControlCheckpointDiscoveryTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlTextureTest);
 } // namespace
 } // namespace metallic::tests
