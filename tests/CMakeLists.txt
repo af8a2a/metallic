@@ -1199,6 +1199,10 @@ add_executable(MetallicRHICPUTests
     rhi/MeshletLODTests.cpp
     rhi/ShaderModuleTests.cpp
     rhi/OfflineShaderCompileTests.cpp
+    rhi/ShaderHotReloadCPUTests.cpp
+    rhi/EditorProfilerCPUTests.cpp
+    rhi/TestOutput.cpp
+    rhi/stb/Stb.cpp
     "${CMAKE_SOURCE_DIR}/Source/Editor/EditorProfiler.cpp"
 )
 target_include_directories(MetallicRHICPUTests PRIVATE

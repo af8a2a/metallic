@@ -174,13 +174,22 @@ RHITestResult runSharcModuleOwnershipAndModeIsolation()
 {
         // Maintenance imports SHARC both directly and through its parameter ABI.
         // Pass-mode defines must not change the library's types or resolve code.
+        const std::filesystem::path isolatedCacheDir = std::filesystem::absolute(
+            std::filesystem::path(TEST_BINARY_DIR) / "rhi-cpu-offline-shader-cache");
+        std::error_code ec;
+        std::filesystem::create_directories(isolatedCacheDir, ec);
+        const std::string isolatedCacheDirString = isolatedCacheDir.string();
+        const render::SlangShaderCacheOptions cacheOptions{
+            .cacheDirectory = isolatedCacheDirString.c_str(),
+            .enableDiskCache = true,
+        };
         const render::SlangShaderDesc desc{
             .moduleName = "Features/PathTracing/SceneSharcMaintenance",
             .entryPointName = "sharcResolveMain",
             .searchPath = PROJECT_SOURCE_DIR "/Shaders",
         };
         std::string diagnostics;
-        auto baseline = render::compileSlangShaderToSpirv(desc, diagnostics);
+        auto baseline = render::compileSlangShaderToSpirv(desc, cacheOptions, diagnostics);
         if (!baseline) { return RHITestResult::fail(diagnostics); }
         for (const char* file : {"SHARC.slang", "SHARC/Config.slang", "SHARC/Types.slang",
                  "SHARC/HashGrid.slang", "SHARC/Cache.slang"}) {
@@ -199,7 +208,7 @@ RHITestResult runSharcModuleOwnershipAndModeIsolation()
             const render::SlangMacroDefine define{mode, "1"};
             auto variantDesc = desc;
             variantDesc.macroDefines = {&define, 1};
-            auto variant = render::compileSlangShaderToSpirv(variantDesc, diagnostics);
+            auto variant = render::compileSlangShaderToSpirv(variantDesc, cacheOptions, diagnostics);
             if (!variant) { return RHITestResult::fail(diagnostics); }
             if (variant->spirv != baseline->spirv || variant->dependencies != baseline->dependencies) {
                 return RHITestResult::fail("pass-mode define changed SHARC module resolve code");

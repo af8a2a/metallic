@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,10 +19,33 @@
 #define PROJECT_SOURCE_DIR "."
 #endif
 
+#ifndef TEST_BINARY_DIR
+#define TEST_BINARY_DIR "."
+#endif
+
 namespace metallic::tests {
 namespace {
 
 constexpr const char* kShaderSearchPath = PROJECT_SOURCE_DIR "/Shaders";
+
+// Keep MetallicRHICPUTests' persistent SPIR-V cache separate from MetallicRHITests'
+// project-local .cache/shaders/spirv so the two executables never invalidate each
+// other's host seal across consecutive rhi-fast runs.
+const render::SlangShaderCacheOptions& offlineCpuShaderCacheOptions()
+{
+    static const std::string kCacheDir = [] {
+        const std::filesystem::path dir = std::filesystem::absolute(
+            std::filesystem::path(TEST_BINARY_DIR) / "rhi-cpu-offline-shader-cache");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir.string();
+    }();
+    static const render::SlangShaderCacheOptions kOptions{
+        .cacheDirectory = kCacheDir.c_str(),
+        .enableDiskCache = true,
+    };
+    return kOptions;
+}
 // Offline shader compile tests never create modules or submit these binaries.
 // This test ABI is independent of production device descriptor sizes.
 constexpr render::DescriptorHeapShaderStrides kOfflineNativeShaderStrides{64, 32};
@@ -168,7 +192,7 @@ TEST(RHICPU, render_graph_openpbr_pathtracing_shader_compile)
         .capabilities = {capabilities, static_cast<uint32_t>(std::size(capabilities))},
         .descriptorHeapMode = render::SlangDescriptorHeapMode::Native,
         .descriptorHeapStrides = kOfflineNativeShaderStrides,
-    }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+    }, offlineCpuShaderCacheOptions(), compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
     ASSERT_TRUE(result) << "OpenPBR RayQuery path tracing shader compile returned "
                         << render::resultToString(result) << ": " << compileResult.diagnostics;
     EXPECT_TRUE(hasNativeComputeResourceInterface(compileResult.spirv, true))
@@ -200,7 +224,7 @@ TEST(RHICPU, render_graph_gpu_driven_preview_shader_compile)
                 .searchPath = kShaderSearchPath,
                 .capabilities = {entry.mesh ? capabilities : nullptr, entry.mesh ? 2u : 0u},
                 .macroDefines = {&define, 1u},
-            }, compiled.diagnostics).transform([&](auto value) { compiled = std::move(value); });
+            }, offlineCpuShaderCacheOptions(), compiled.diagnostics).transform([&](auto value) { compiled = std::move(value); });
             ASSERT_TRUE(result && !compiled.spirv.empty())
                 << entry.entry << " wave=" << wave << ": " << compiled.diagnostics;
         }
@@ -216,7 +240,7 @@ TEST(RHICPU, render_graph_gpu_driven_streamasset_shader_compile)
         .entryPointName = "gpuDrivenStreamAssetMeshMain",
         .searchPath = kShaderSearchPath,
         .capabilities = {capabilities, static_cast<uint32_t>(std::size(capabilities))},
-    }, meshCompile.diagnostics).transform([&](auto value) { meshCompile = std::move(value); });
+    }, offlineCpuShaderCacheOptions(), meshCompile.diagnostics).transform([&](auto value) { meshCompile = std::move(value); });
     ASSERT_TRUE(result) << "GPUDrivenStreamAsset mesh shader compile returned "
                         << render::resultToString(result) << ": " << meshCompile.diagnostics;
     ASSERT_FALSE(meshCompile.spirv.empty()) << "GPUDrivenStreamAsset mesh shader produced empty SPIR-V";
@@ -226,7 +250,7 @@ TEST(RHICPU, render_graph_gpu_driven_streamasset_shader_compile)
         .moduleName = "Features/GPUDriven/GPUDrivenStreamAsset",
         .entryPointName = "gpuDrivenStreamAssetFragmentMain",
         .searchPath = kShaderSearchPath,
-    }, fragmentCompile.diagnostics).transform([&](auto value) { fragmentCompile = std::move(value); });
+    }, offlineCpuShaderCacheOptions(), fragmentCompile.diagnostics).transform([&](auto value) { fragmentCompile = std::move(value); });
     ASSERT_TRUE(result) << "GPUDrivenStreamAsset fragment shader compile returned "
                         << render::resultToString(result) << ": " << fragmentCompile.diagnostics;
     ASSERT_FALSE(fragmentCompile.spirv.empty()) << "GPUDrivenStreamAsset fragment shader produced empty SPIR-V";
@@ -245,7 +269,7 @@ TEST(RHICPU, render_graph_gpu_driven_streamasset_shader_compile)
             .moduleName = "Features/GPUDriven/GPUDrivenStreamAsset",
             .entryPointName = entryPoint,
             .searchPath = kShaderSearchPath,
-        }, rasterCompile.diagnostics).transform([&](auto value) { rasterCompile = std::move(value); });
+        }, offlineCpuShaderCacheOptions(), rasterCompile.diagnostics).transform([&](auto value) { rasterCompile = std::move(value); });
         ASSERT_TRUE(result) << "GPUDrivenStreamAsset shader compile returned "
                             << render::resultToString(result) << " for " << entryPoint << ": " << rasterCompile.diagnostics;
         ASSERT_FALSE(rasterCompile.spirv.empty())
@@ -261,7 +285,7 @@ TEST(RHICPU, render_graph_gpu_driven_streamasset_shader_compile)
             .moduleName = "Features/GPUDriven/GPUDrivenStreamAsset",
             .entryPointName = entryPoint,
             .searchPath = kShaderSearchPath,
-        }, compile.diagnostics).transform([&](auto value) { compile = std::move(value); });
+        }, offlineCpuShaderCacheOptions(), compile.diagnostics).transform([&](auto value) { compile = std::move(value); });
         ASSERT_TRUE(result) << "GPUDrivenStreamAsset " << entryPoint << " compile returned "
                             << render::resultToString(result) << ": " << compile.diagnostics;
         ASSERT_FALSE(compile.spirv.empty()) << "GPUDrivenStreamAsset " << entryPoint << " produced empty SPIR-V";
@@ -278,7 +302,7 @@ TEST(RHICPU, render_graph_rtxcr_material_shader_compile)
         .entryPointName = "rtxcrMaterialSampleMain",
         .searchPath = kShaderSearchPath,
         .additionalSearchPaths = {additionalSearchPaths, static_cast<uint32_t>(std::size(additionalSearchPaths))},
-    }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+    }, offlineCpuShaderCacheOptions(), compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
     ASSERT_TRUE(result && !compileResult.spirv.empty())
         << "RTXCR material shader compile returned " << render::resultToString(result) << ": " << compileResult.diagnostics;
 }
@@ -308,7 +332,7 @@ TEST(RHICPU, render_graph_rtxdi_shader_compile)
                 entry.rayQuery ? static_cast<uint32_t>(std::size(capabilities)) : 0u},
             .descriptorHeapMode = render::SlangDescriptorHeapMode::Native,
             .descriptorHeapStrides = kOfflineNativeShaderStrides,
-        }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+        }, offlineCpuShaderCacheOptions(), compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
         ASSERT_TRUE(result) << "RTXDI shader compile returned " << render::resultToString(result)
                             << ": " << compileResult.diagnostics;
         EXPECT_TRUE(hasNativeComputeResourceInterface(compileResult.spirv, entry.rayQuery))
@@ -341,7 +365,7 @@ TEST(RHICPU, render_graph_pathtracing_guides_shader_compile)
             .capabilities = capabilities,
             .descriptorHeapMode = render::SlangDescriptorHeapMode::Native,
             .descriptorHeapStrides = kOfflineNativeShaderStrides,
-        }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+        }, offlineCpuShaderCacheOptions(), compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
         ASSERT_TRUE(result && !compileResult.spirv.empty())
             << "Path tracing guide shader compile failed for "
             << entry.moduleName << "." << entry.entryPointName << ": "
@@ -367,7 +391,7 @@ TEST(RHICPU, render_graph_streamline_dlss_support_shader_compile)
             .moduleName = "Features/PostProcess/StreamlineDLSSSupport",
             .entryPointName = entryPoint,
             .searchPath = kShaderSearchPath,
-        }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+        }, offlineCpuShaderCacheOptions(), compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
         ASSERT_TRUE(result) << "Streamline DLSS support shader compile returned "
                             << render::resultToString(result) << " for " << entryPoint << ": " << compileResult.diagnostics;
         ASSERT_FALSE(compileResult.spirv.empty())
@@ -395,7 +419,7 @@ TEST(RHICPU, render_graph_scene_rayquery_cluster_shader_compile)
         .searchPath = kShaderSearchPath,
         .capabilities = {capabilities, static_cast<uint32_t>(std::size(capabilities))},
         .macroDefines = {macros, static_cast<uint32_t>(std::size(macros))},
-    }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
+    }, offlineCpuShaderCacheOptions(), compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
     ASSERT_TRUE(result) << "Cluster ray-query shader compile returned "
                         << render::resultToString(result) << ": " << compileResult.diagnostics;
     ASSERT_TRUE(compileResult.spirv.size() >= 5 &&
@@ -427,7 +451,7 @@ TEST(RHICPU, shader_to_human_shader_compile)
             .moduleName = entry.module,
             .entryPointName = entry.entry,
             .searchPath = kShaderSearchPath,
-        }, shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
+        }, offlineCpuShaderCacheOptions(), shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
         ASSERT_TRUE(result && !shader.spirv.empty()) << entry.entry << ": " << shader.diagnostics;
         for (const char* dependency : {"/Modules/ShaderToHuman.slang",
                 "/ShaderToHuman/Font.slang", "/ShaderToHuman/Gather.slang",
