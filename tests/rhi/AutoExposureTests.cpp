@@ -4,6 +4,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
@@ -285,8 +286,8 @@ public:
     AutoExposureGPUTest() { type = RHITestType::Rendering; name = "auto_exposure_histogram_adaptation"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        auto deviceResult = render::createDevice({.applicationName = "Auto exposure GPU test",
+        bench::TestDevice device;
+        auto deviceResult = bench::createTestDevice(context, {.applicationName = "Auto exposure GPU test",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(deviceResult, render::Error::Unsupported)) {
             return RHITestResult::skip("requires bindless descriptors");

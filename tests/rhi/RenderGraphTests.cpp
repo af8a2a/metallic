@@ -3,6 +3,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Editor/StreamSceneOpen.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -3852,8 +3853,8 @@ public:
             sizeof(render::StreamRequestBufferHeader) +
             (static_cast<uint64_t>(kMaxLoadRequests) + kMaxUnloadRequests) * sizeof(uint32_t);
 
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic GPUDrivenStreamAsset traversal demand test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -6753,8 +6754,8 @@ public:
         constexpr uint32_t kHeight = 16;
         constexpr uint64_t kReadbackByteSize = static_cast<uint64_t>(kWidth) * kHeight * 4ull;
 
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic RenderGraph Bindless Texture Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -6953,8 +6954,8 @@ public:
             0xCAFEBABEu,
         };
 
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic RenderGraph Buffer Workflow Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -7125,8 +7126,8 @@ public:
         (void)registeredCompute;
         (void)registeredCopy;
 
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic RenderGraph Multi Queue Submit Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -7290,8 +7291,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic RenderGraph Timing Overflow Recovery Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -7594,8 +7595,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic RenderGraph Shader Object Smoke Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -7658,8 +7659,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic VisibilityBufferPass Smoke Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -7734,8 +7735,8 @@ public:
         constexpr uint32_t kHeight = 96;
         constexpr uint64_t kReadbackByteSize = static_cast<uint64_t>(kWidth) * kHeight * 4u;
 
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic GPUDrivenStreamAssetPass Smoke Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -8552,8 +8553,8 @@ public:
                 "composed-stream fixture has an invalid stream record capacity");
         }
 
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic GPUDriven composed-stream render test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -10563,11 +10564,11 @@ public:
         }
 
         // 2. Explicit aliasing OFF vs ON comparison across frame 0, frame 1 (HZB active), and frame 2 (camera motion).
-        std::unique_ptr<render::Device> device;
+        bench::TestDevice device;
         render::DeviceDesc deviceDesc = render::RenderGraphPreviewRenderer::defaultDeviceDesc(context.enableValidation);
         deviceDesc.applicationName = "Metallic Visibility HZB Aliasing Test";
         deviceDesc.enableAsyncCompute = true;
-        render::Result<> result = render::createDevice(deviceDesc)
+        render::Result<> result = bench::createTestDevice(context, deviceDesc)
             .transform([&](auto value) { device = std::move(value); });
         if (!result) {
             if (render::hasError(result, render::Error::Unsupported)) {

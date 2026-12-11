@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 
@@ -71,8 +72,8 @@ public:
     {
         render::registerRenderGraphPassType("DLSSMotionVectorProbe", "DLSS motion probe",
             [] { return std::make_unique<DLSSMotionVectorProbePass>(); });
-        std::unique_ptr<render::Device> device;
-        const auto initialized = render::createDevice({.applicationName = "DLSS motion vectors",
+        bench::TestDevice device;
+        const auto initialized = bench::createTestDevice(context, {.applicationName = "DLSS motion vectors",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(initialized, render::Error::Unsupported)) {
             return RHITestResult::skip("Requires bindless descriptors");

@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/MaterialBinning.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -319,8 +320,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        auto result = render::createDevice({.applicationName = "Material binning probe",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Material binning probe",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
         if (!result) { return RHITestResult::fail("Device creation failed"); }
@@ -536,7 +537,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        auto created = createDevice({.applicationName = "Sparse Program binning", .enableValidation = context.enableValidation,
+        auto created = bench::createTestDevice(context, {.applicationName = "Sparse Program binning", .enableValidation = context.enableValidation,
             .enableBindlessDescriptorHeap = true});
         if (!created) { return RHITestResult::fail("Program binning device failed"); }
         auto device = std::move(*created);
@@ -656,7 +657,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        auto created = createDevice({.applicationName = "Two-bin program binning",
+        auto created = bench::createTestDevice(context, {.applicationName = "Two-bin program binning",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true});
         if (!created) { return RHITestResult::fail("Two-bin program binning device failed"); }
         auto device = std::move(*created);

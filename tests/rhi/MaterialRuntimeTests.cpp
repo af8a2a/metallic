@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Material/MaterialExecutable.h"
@@ -312,8 +313,8 @@ public:
         using namespace render;
         registerRenderGraphPassType("MaterialRuntimeProbe", "Material runtime ABI",
             [] { return std::make_unique<MaterialRuntimeProbePass>(); });
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "Material ABI", .enableValidation = context.enableValidation,
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Material ABI", .enableValidation = context.enableValidation,
             .enableBindlessDescriptorHeap = true}).transform([&](auto value) { device = std::move(value); });
         if (hasError(result, Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
         if (!result) { return RHITestResult::fail("Device initialization failed"); }
@@ -351,8 +352,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        auto initialized = createDevice({.applicationName = "Material scene publication",
+        bench::TestDevice device;
+        auto initialized = bench::createTestDevice(context, {.applicationName = "Material scene publication",
             .enableValidation = context.enableValidation, .enableRayTracingAccelerationStructure = true})
             .transform([&](auto value) { device = std::move(value); });
         if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires ray tracing"); }
@@ -453,8 +454,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "Material retirement",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Material retirement",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
             .transform([&](auto value) { device = std::move(value); });
         if (!result) { return RHITestResult::fail("Device creation failed"); }

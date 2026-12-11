@@ -4,6 +4,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "RenderGraphViewerTestUI.h"
 #include "Editor/EditorRenderGraphViewer.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -777,7 +778,7 @@ public:
             [] { return std::make_unique<ViewerRealEnvProviderConsumerPass>(); });
         (void)registered;
 
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc desc{
             .applicationName = "Viewer real provider and memory scopes",
             .enableValidation = context.enableValidation,
@@ -785,7 +786,7 @@ public:
             .enableAsyncCompute = true,
         };
         vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false;
-        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, desc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) {
             return RHITestResult::skip("requires bindless descriptor heap");
         }

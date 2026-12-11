@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
@@ -91,8 +92,8 @@ public:
         material::MaterialAssetLibrary library(root);
         std::string log;
         const auto path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/LookDev/OpenPBRDefault/OpenPbrDefault.gltf";
-        std::unique_ptr<Device> device;
-        if (!createDevice({.applicationName = "Material asset upload equivalence", .enableValidation = context.enableValidation,
+        bench::TestDevice device;
+        if (!bench::createTestDevice(context, {.applicationName = "Material asset upload equivalence", .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true})
                 .transform([&](auto value) { device = std::move(value); })) {
             return RHITestResult::fail("Material asset device failed");

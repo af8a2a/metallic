@@ -1,6 +1,7 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -422,8 +423,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        const auto initialized = render::createDevice({.applicationName = "LightGrid debug reload test",
+        bench::TestDevice device;
+        const auto initialized = bench::createTestDevice(context, {.applicationName = "LightGrid debug reload test",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(initialized, render::Error::Unsupported)) {
             return RHITestResult::skip("LightGrid debug reload requires bindless compute support");

@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanSurfaceFormat.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -193,8 +194,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        auto created = createDevice({.applicationName = "Dynamic display encoding regression",
+        bench::TestDevice device;
+        auto created = bench::createTestDevice(context, {.applicationName = "Dynamic display encoding regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
             .transform([&](auto value) { device = std::move(value); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Bindless device unavailable"); }
@@ -301,8 +302,8 @@ public:
     DisplayOutputGPUTest() { type = RHITestType::Rendering; name = "hdr_display_output_pixels"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        const auto result = render::createDevice({.applicationName = "HDR output GPU test",
+        bench::TestDevice device;
+        const auto result = bench::createTestDevice(context, {.applicationName = "HDR output GPU test",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Bindless device unavailable"); }
         if (!result) { return RHITestResult::fail(toString(result)); }

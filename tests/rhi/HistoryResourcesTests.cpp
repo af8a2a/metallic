@@ -7,6 +7,7 @@
 
 #include "RHITest.h"
 #include "harness/Fixtures.h"
+#include "harness/Fixtures.h"
 
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
@@ -294,8 +295,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic History Buffer View Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,

@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/RenderView.h"
@@ -202,8 +203,8 @@ public:
             restored.findNode("A")->properties.at("camera").contains("reversedZ")) {
             return RHITestResult::fail("Legacy view serialization: " + log);
         }
-        std::unique_ptr<render::Device> device;
-        auto created = render::createDevice({.applicationName = "Shared RenderView test",
+        bench::TestDevice device;
+        auto created = bench::createTestDevice(context, {.applicationName = "Shared RenderView test",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(created, render::Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
         if (!created) { return RHITestResult::fail("Create view test device"); }

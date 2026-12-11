@@ -479,8 +479,8 @@ public:
     FrameDescriptorSnapshotTest() { type = RHITestType::Rendering; name = "frame_descriptor_snapshots"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> setup = render::createDevice({.applicationName = "Frame descriptors",
+        bench::TestDevice device;
+        render::Result<> setup = bench::createTestDevice(context, {.applicationName = "Frame descriptors",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (!setup && render::hasError(setup, render::Error::Unsupported)) { return RHITestResult::skip("descriptor heap unsupported"); }
         FRAME_REQUIRE(setup);
@@ -546,8 +546,8 @@ public:
     FrameSampledImageCacheTest() { type = RHITestType::Rendering; name = "frame_sampled_image_cache"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        auto setup = render::createDevice({.applicationName = "Sampled image cache",
+        bench::TestDevice device;
+        auto setup = bench::createTestDevice(context, {.applicationName = "Sampled image cache",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (!setup && render::hasError(setup, render::Error::Unsupported)) { return RHITestResult::skip("descriptor heap unsupported"); }
         FRAME_REQUIRE(setup);
@@ -813,8 +813,8 @@ public:
     FrameHistoryDependencyTest() { type = RHITestType::Rendering; name = "frame_history_dependencies"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> setup = render::createDevice({.applicationName = "Frame history",
+        bench::TestDevice device;
+        render::Result<> setup = bench::createTestDevice(context, {.applicationName = "Frame history",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (!setup && render::hasError(setup, render::Error::Unsupported)) { return RHITestResult::skip("descriptor heap unsupported"); }
         FRAME_REQUIRE(setup);
@@ -1372,8 +1372,8 @@ public:
     FrameOutputConsumerOverlapTest() { type = RHITestType::Rendering; name = "frame_output_consumer_gpu_dependencies"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        FRAME_REQUIRE(render::createDevice({.applicationName = "Graph output consumer overlap",
+        bench::TestDevice device;
+        FRAME_REQUIRE(bench::createTestDevice(context, {.applicationName = "Graph output consumer overlap",
             .enableValidation = context.enableValidation, .enableAsyncCompute = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
         auto* graphics = device->getQueue(render::QueueType::Graphics);
         auto* compute = device->getQueue(render::QueueType::Compute);
@@ -2057,8 +2057,8 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        const auto result = render::createDevice({.applicationName = "Environment submission recovery",
+        bench::TestDevice device;
+        const auto result = bench::createTestDevice(context, {.applicationName = "Environment submission recovery",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptors"); }
         FRAME_REQUIRE(result);
@@ -2224,8 +2224,8 @@ public:
         }();
         (void)registered;
 
-        std::unique_ptr<Device> device;
-        auto created = createDevice({.applicationName = "Cross-frame overlap and hazards",
+        bench::TestDevice device;
+        auto created = bench::createTestDevice(context, {.applicationName = "Cross-frame overlap and hazards",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
             .enableAsyncCompute = true}).transform([&](auto v) { device = std::move(v); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptor heap"); }
@@ -2707,8 +2707,8 @@ public:
         }();
         (void)registered;
 
-        std::unique_ptr<Device> device;
-        auto created = createDevice({.applicationName = "Cross-frame policy benchmark",
+        bench::TestDevice device;
+        auto created = bench::createTestDevice(context, {.applicationName = "Cross-frame policy benchmark",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
             .enableAsyncCompute = true}).transform([&](auto v) { device = std::move(v); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptor heap"); }
@@ -3148,14 +3148,14 @@ public:
         }();
         (void)registered;
 
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc devDesc{
             .applicationName = "Cross-queue completed timeline visibility",
             .enableValidation = context.enableValidation,
             .enableAsyncCompute = true,
         };
         vulkan::deviceExtensions(devDesc).preferUnifiedImageLayouts = false;
-        FRAME_REQUIRE(createDevice(devDesc).transform([&](auto d) { device = std::move(d); }));
+        FRAME_REQUIRE(bench::createTestDevice(context, devDesc).transform([&](auto d) { device = std::move(d); }));
         Queue* graphics = device->getQueue(QueueType::Graphics);
         Queue* compute = device->getQueue(QueueType::Compute);
         if (!graphics || !compute || graphics->sameQueue(*compute)) {
@@ -3326,14 +3326,14 @@ public:
             [] { return std::make_unique<ExclusiveComputeConsumerPass>(); });
         (void)registered;
 
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc devDesc{
             .applicationName = "Exclusive queue ownership boundary (#60)",
             .enableValidation = context.enableValidation,
             .enableAsyncCompute = true,
         };
         vulkan::deviceExtensions(devDesc).preferUnifiedImageLayouts = false;
-        FRAME_REQUIRE(createDevice(devDesc).transform([&](auto d) { device = std::move(d); }));
+        FRAME_REQUIRE(bench::createTestDevice(context, devDesc).transform([&](auto d) { device = std::move(d); }));
         Queue* graphics = device->getQueue(QueueType::Graphics);
         Queue* compute = device->getQueue(QueueType::Compute);
         if (!graphics || !compute || graphics->sameQueue(*compute)) {
@@ -3434,11 +3434,11 @@ public:
         (void)registered;
 
         // Explicitly disable unified image layouts to enforce Vulkan optimal layouts.
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc deviceDesc{.applicationName = "Pooled texture external layout (optimal)",
             .enableValidation = context.enableValidation};
         vulkan::deviceExtensions(deviceDesc).preferUnifiedImageLayouts = false;
-        FRAME_REQUIRE(createDevice(deviceDesc).transform([&](auto d) { device = std::move(d); }));
+        FRAME_REQUIRE(bench::createTestDevice(context, deviceDesc).transform([&](auto d) { device = std::move(d); }));
         Queue* graphics = device->getQueue(QueueType::Graphics);
         if (!graphics) { return RHITestResult::fail("missing graphics queue"); }
 
@@ -3758,11 +3758,11 @@ public:
         (void)registered;
 
         for (bool optimalLayouts : {false, true}) {
-            std::unique_ptr<Device> device;
+            bench::TestDevice device;
             DeviceDesc deviceDesc{.applicationName = "#58 same-layout read fan-out GPU visibility",
                 .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true};
             vulkan::deviceExtensions(deviceDesc).preferUnifiedImageLayouts = !optimalLayouts;
-            auto created = createDevice(deviceDesc).transform([&](auto d) { device = std::move(d); });
+            auto created = bench::createTestDevice(context, deviceDesc).transform([&](auto d) { device = std::move(d); });
             if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptor heap"); }
             FRAME_REQUIRE(created);
             Queue* graphics = device->getQueue(QueueType::Graphics);
@@ -4256,11 +4256,11 @@ public:
         (void)registered;
 
         // Part A: SampledRead + ColorWrite merged per logical key under optimal layouts!
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc deviceDesc{.applicationName = "Temporal merged usage (optimal layouts)",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true};
         vulkan::deviceExtensions(deviceDesc).preferUnifiedImageLayouts = false;
-        auto created = createDevice(deviceDesc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, deviceDesc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptor heap"); }
         FRAME_REQUIRE(created);
         Queue* graphics = device->getQueue(QueueType::Graphics);
@@ -4638,7 +4638,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc desc{
             .applicationName = "PathTrace conditional history allocation",
             .enableValidation = context.enableValidation,
@@ -4650,7 +4650,7 @@ public:
             .enableClusterAccelerationStructure = true,
         };
         vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false;
-        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, desc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) {
             return RHITestResult::skip("requires ray query, CLAS, and bindless descriptor heap");
         }
@@ -5104,7 +5104,7 @@ public:
         }();
         (void)registered;
 
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc desc{
             .applicationName = "Batch 3 multi-frame timeline gate & retirement",
             .enableValidation = context.enableValidation,
@@ -5112,7 +5112,7 @@ public:
             .enableAsyncCompute = true,
         };
         vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false; // Force optimal layouts!
-        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, desc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptor heap"); }
         FRAME_REQUIRE(created);
         Queue* graphics = device->getQueue(QueueType::Graphics);
@@ -5558,7 +5558,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc desc{
             .applicationName = "Production graph lifecycle stress (Batch 3)",
             .enableValidation = context.enableValidation,
@@ -5570,7 +5570,7 @@ public:
             .enableClusterAccelerationStructure = true,
         };
         vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false; // Optimal layouts!
-        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, desc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) {
             return RHITestResult::skip("requires ray query, CLAS, and bindless descriptor heap");
         }
@@ -5848,7 +5848,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc desc{
             .applicationName = "Production post-process policy benchmark (Batch 3)",
             .enableValidation = context.enableValidation,
@@ -5856,7 +5856,7 @@ public:
             .enableAsyncCompute = true,
         };
         vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false;
-        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, desc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) {
             return RHITestResult::skip("requires bindless descriptor heap");
         }
@@ -6073,7 +6073,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
+        bench::TestDevice device;
         DeviceDesc desc{
             .applicationName = "Migrated Lumen Radiance Cache + VSM + Streamer domains (Batch 3)",
             .enableValidation = context.enableValidation,
@@ -6088,7 +6088,7 @@ public:
             .preferredTaskSubgroupSize = 32,
         };
         vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false; // Optimal layouts!
-        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        auto created = bench::createTestDevice(context, desc).transform([&](auto d) { device = std::move(d); });
         if (hasError(created, Error::Unsupported)) {
             return RHITestResult::skip("requires bindless descriptor heap and mesh shaders");
         }

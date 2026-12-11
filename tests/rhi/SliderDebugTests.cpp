@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -84,8 +85,8 @@ public:
     {
         render::registerRenderGraphPassType("SliderFixture", "Test color", [] { return std::make_unique<SliderFixturePass>(); });
         render::registerRenderGraphPassType("SliderReadback", "Read pixels", [] { return std::make_unique<SliderFixturePass>(true); });
-        std::unique_ptr<render::Device> device;
-        const auto initialized = render::createDevice({.applicationName = "SliderDebug GPU test",
+        bench::TestDevice device;
+        const auto initialized = bench::createTestDevice(context, {.applicationName = "SliderDebug GPU test",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
         if (!initialized) { return RHITestResult::fail("Device initialization failed"); }

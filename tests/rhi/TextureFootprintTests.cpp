@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 
@@ -127,8 +128,8 @@ public:
     {
         render::registerRenderGraphPassType("TextureFootprintProbe", "Pixel cone projection probe",
             [] { return std::make_unique<TextureFootprintProbePass>(); });
-        std::unique_ptr<render::Device> device;
-        const auto initialized = render::createDevice({.applicationName = "Texture footprint",
+        bench::TestDevice device;
+        const auto initialized = bench::createTestDevice(context, {.applicationName = "Texture footprint",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
             .transform([&](auto value) { device = std::move(value); });
         if (render::hasError(initialized, render::Error::Unsupported)) {

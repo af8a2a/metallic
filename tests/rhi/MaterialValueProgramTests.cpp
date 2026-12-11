@@ -2,6 +2,7 @@
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "TestComputeProgram.h"
@@ -315,8 +316,8 @@ public:
         scene::SceneDocument reloaded;
         if (!reloaded.load(scenePath) || reloaded.materials()[0].valueProgram != material.valueProgram ||
             reloaded.materials()[0].valueParameters != material.valueParameters) { return RHITestResult::fail("Value source/parameters did not roundtrip"); }
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "Material Value publication",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Material Value publication",
             .enableValidation = context.enableValidation, .enableRayTracingAccelerationStructure = true})
             .transform([&](auto value) { device = std::move(value); });
         if (hasError(result, Error::Unsupported)) { return RHITestResult::skip("Requires ray tracing"); }
@@ -441,8 +442,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         registerRenderGraphPassType("MaterialValueProbe", "Value ABI", [] { return std::make_unique<MaterialValueProbePass>(); });
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "Value GPU ABI", .enableValidation = context.enableValidation,
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Value GPU ABI", .enableValidation = context.enableValidation,
             .enableBindlessDescriptorHeap = true}).transform([&](auto value) { device = std::move(value); });
         if (hasError(result, Error::Unsupported)) { return RHITestResult::skip("Requires bindless"); }
         if (!result) { return RHITestResult::fail("Device failed"); }

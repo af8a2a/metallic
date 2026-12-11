@@ -397,7 +397,15 @@ public:
         if (desc.enableValidation && desc.validationSink.callback != nullptr) {
             return nullptr;
         }
-        if (desc.backendExtensions.has_value() || !isDefaultMemoryBudget(desc.memoryBudget)) {
+        bool preferUnifiedImageLayouts = true;
+        if (desc.backendExtensions.has_value()) {
+            const auto* vkExt = std::any_cast<render::vulkan::VulkanDeviceExtensions>(&desc.backendExtensions);
+            if (vkExt == nullptr || vkExt->shaderPrintf != nullptr) {
+                return nullptr;
+            }
+            preferUnifiedImageLayouts = vkExt->preferUnifiedImageLayouts;
+        }
+        if (!isDefaultMemoryBudget(desc.memoryBudget)) {
             return nullptr;
         }
         const SharedTestDeviceKey key{
@@ -422,6 +430,7 @@ public:
             .enableDeviceGeneratedCommands = desc.enableDeviceGeneratedCommands,
             .enableAftermath = desc.enableAftermath,
             .enablePipelineBinary = desc.enablePipelineBinary,
+            .preferUnifiedImageLayouts = preferUnifiedImageLayouts,
         };
         std::lock_guard lock(sharedPreviewMutex_);
         for (const auto& entry : sharedTestDevices_) {
@@ -601,6 +610,7 @@ private:
         bool enableDeviceGeneratedCommands = true;
         bool enableAftermath = false;
         bool enablePipelineBinary = false;
+        bool preferUnifiedImageLayouts = true;
         bool operator==(const SharedTestDeviceKey&) const = default;
     };
     struct SharedTestDeviceEntry {

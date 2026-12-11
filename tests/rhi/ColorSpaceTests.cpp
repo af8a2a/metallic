@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "TestResourceParameters.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
@@ -53,8 +54,8 @@ public:
     WorkingColorGPUTest() { type = RHITestType::Rendering; name = "working_color_cpu_gpu_texture_contract"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Working color probe",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Working color probe",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
             .transform([&](auto value) { device = std::move(value); });
         if (!created) { return RHITestResult::fail("Cannot initialize bindless color-probe device"); }

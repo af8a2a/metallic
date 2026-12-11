@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
@@ -98,8 +99,8 @@ public:
         for (const auto& [source, destination] : edges) {
             if (!graph.addEdge(source, destination)) { return RHITestResult::fail(std::string("Failed to connect ") + destination); }
         }
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Solar Flare Extents Test",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Solar Flare Extents Test",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
             .transform([&](auto value) { device = std::move(value); });
         if (!created) {
@@ -150,8 +151,8 @@ public:
         graph.addNode("ClearColorPass", "Source");
         graph.addEdge("Source.color", "FinalBlit.source");
         // No extraOutputs: the executor itself must retain the presentation root.
-        std::unique_ptr<render::Device> device;
-        const render::Result<> deviceResult = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        const render::Result<> deviceResult = bench::createTestDevice(context, render::DeviceDesc{
             .applicationName = "FinalBlit Test",
             .enableValidation = context.enableValidation,
             .enableBindlessDescriptorHeap = true,
