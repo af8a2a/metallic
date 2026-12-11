@@ -2,7 +2,7 @@ module MaterialAssetProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 [shader("compute")]
 [numthreads(64, 1, 1)]

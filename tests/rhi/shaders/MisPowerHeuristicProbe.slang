@@ -3,7 +3,7 @@ module MisPowerHeuristicProbe;
 import Core;
 using Metallic;
 
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import SceneSurface;
 import ScenePathTypes;
 using Metallic.SceneSurface;

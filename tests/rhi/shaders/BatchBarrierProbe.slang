@@ -2,7 +2,7 @@ module BatchBarrierProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 #define gOutput resolveBuffer<RWStructuredBuffer<uint>>(getResourceParameters<BatchBarrierProbeResources>().output)
 
 [shader("compute")]

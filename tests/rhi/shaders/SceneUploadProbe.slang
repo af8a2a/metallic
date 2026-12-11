@@ -2,7 +2,7 @@ module SceneUploadProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 struct Params { uint outputOffset; };
 

@@ -2,7 +2,7 @@ module ShaderSpecializationProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 [SpecializationConstant]
 const int kProbeFixedMetalness = -1;

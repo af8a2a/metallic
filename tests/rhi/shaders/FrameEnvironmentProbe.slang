@@ -2,7 +2,7 @@ module FrameEnvironmentProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 #define environmentTexture resolveUniform(getResourceParameters<FrameEnvironmentProbeResources>().environment)
 #define result resolveBuffer<RWStructuredBuffer<float4>>(getResourceParameters<FrameEnvironmentProbeResources>().output)

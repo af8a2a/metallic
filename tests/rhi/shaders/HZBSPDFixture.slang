@@ -2,7 +2,7 @@ module HZBSPDFixture;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 struct FixturePush { uint width; uint height; uint seed; };
 [shader("compute")]

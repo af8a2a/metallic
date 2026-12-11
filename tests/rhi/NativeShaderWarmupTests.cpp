@@ -192,6 +192,30 @@ private:
     std::optional<std::string> previous_;
 };
 
+class WarmupQuietPeriodEnvironment {
+public:
+    explicit WarmupQuietPeriodEnvironment(const char* value)
+    {
+        if (const char* previous = std::getenv("METALLIC_PSO_CACHE_QUIET_MS")) { previous_ = previous; }
+        set(value);
+    }
+
+    ~WarmupQuietPeriodEnvironment() { set(previous_ ? previous_->c_str() : nullptr); }
+
+private:
+    static void set(const char* value)
+    {
+#ifdef _WIN32
+        _putenv_s("METALLIC_PSO_CACHE_QUIET_MS", value ? value : "");
+#else
+        if (value) { setenv("METALLIC_PSO_CACHE_QUIET_MS", value, 1); }
+        else { unsetenv("METALLIC_PSO_CACHE_QUIET_MS"); }
+#endif
+    }
+
+    std::optional<std::string> previous_;
+};
+
 ShaderRequest bufferRequest(const char* entry)
 {
     return {.module = builtin_pass::kRenderGraphBufferShaderModuleName, .entry = entry,
@@ -434,8 +458,9 @@ public:
     {
         using namespace std::chrono_literals;
         // One worker ensures the first PSO has queued a revision before the
-        // second callback pauses beyond the writer's 750 ms quiet period.
+        // second callback pauses beyond the writer's configured quiet period.
         WarmupJobsEnvironment environment("1");
+        WarmupQuietPeriodEnvironment quietPeriod("80");
         for (const bool failSecond : {false, true}) {
             WarmupCacheDirectoryEnvironment cacheDirectory;
             auto device = warmupTestDevice(context);
@@ -449,7 +474,7 @@ public:
             uint32_t extractionsDuringWarmup = 0;
             calls.beforeCompute = [&](uint32_t call) {
                 if (call == 2) {
-                    std::this_thread::sleep_for(1500ms);
+                    std::this_thread::sleep_for(200ms);
                     extractionsDuringWarmup = saves.extractionCalls.load();
                 }
             };
@@ -674,9 +699,6 @@ public:
             ShaderRequest{.module = "Features/Samples/Triangle", .entry = "triangleVertexMain",
                 .descriptorHeapMode = SlangDescriptorHeapMode::Mapped},
             ShaderRequest{.module = "ShaderSpecializationProbe", .entry = "specializationProbeMain",
-                // The immutable batch must also capture the parent directory
-                // containing the fixture's ../TestResourceParameters.h include.
-                .searchPaths = {PROJECT_SOURCE_DIR "/tests/rhi"},
                 .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
                 .descriptorHeapMode = SlangDescriptorHeapMode::Mapped}};
         std::string log;

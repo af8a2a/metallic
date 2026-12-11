@@ -124,13 +124,12 @@ RHITestResult exerciseScalarSpecialization(RHITestContext& context, ComputePipel
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(directory);
     const auto nativeDirectory = (directory / "native").string();
-    const auto codeCache = (directory / "spirv").string();
     auto& registry = ShaderRegistry::instance();
     std::string log;
     const SlangShaderDesc source{.moduleName = "ShaderSpecializationProbe", .entryPointName = "specializationProbeMain",
         .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders", .optimizationLevel = SlangShaderOptimizationLevel::O1,
         .postprocessMode = SlangShaderPostprocessMode::None};
-    auto code = registry.getShader(source, {.cacheDirectory = codeCache.c_str()}, log);
+    auto code = registry.getShader(source, log);
     if (!code) { return RHITestResult::fail("specialization runtime compiler/link failed: " + log); }
     // Do not assume Slang's automatically assigned IDs or infer them from names.
     // The two actual declarations must uniquely validate as Int32 and Bool32.

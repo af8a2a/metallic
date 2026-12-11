@@ -2,7 +2,7 @@ module GPUDrivenConeProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import GPUDriven;
 using Metallic.GPUDriven;
 import GPUDrivenStreamAsset;

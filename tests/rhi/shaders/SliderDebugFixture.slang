@@ -2,7 +2,7 @@ module SliderDebugFixture;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 #define gOutput resolveUniform(getResourceParameters<SliderDebugFixtureResources>().output)
 #define gInput resolveUniform(getResourceParameters<SliderDebugFixtureResources>().input)

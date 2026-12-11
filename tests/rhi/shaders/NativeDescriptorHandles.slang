@@ -2,7 +2,7 @@ module NativeDescriptorHandles;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 struct NestedChild { uint4 first; uint4 second; };
 struct NestedRecord { uint4 prefix; NestedChild children[2]; uint4 suffix; };

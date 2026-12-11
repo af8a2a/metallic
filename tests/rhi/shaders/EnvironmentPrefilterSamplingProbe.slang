@@ -2,7 +2,7 @@ module EnvironmentPrefilterSamplingProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import Lighting;
 using Metallic.Lighting;
 

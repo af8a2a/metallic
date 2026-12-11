@@ -2,7 +2,7 @@ module ViewConstantsProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 [shader("compute")]
 [numthreads(1, 1, 1)]

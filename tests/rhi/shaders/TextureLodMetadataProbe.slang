@@ -4,7 +4,7 @@ import Material;
 import SceneSurface;
 import ScenePathMath;
 import StreamTextureSampling;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 using Metallic;
 using Metallic.Material;
 using Metallic.SceneSurface;

@@ -2,7 +2,7 @@ module SphericalHarmonicsProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 #define gOutput resolveBuffer<RWStructuredBuffer<float4>>(getResourceParameters<SphericalHarmonicsProbeResources>().output)
 #define gInput resolveBuffer<StructuredBuffer<float4>>(getResourceParameters<SphericalHarmonicsProbeResources>().input)

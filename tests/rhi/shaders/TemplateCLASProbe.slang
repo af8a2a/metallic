@@ -2,7 +2,7 @@ module TemplateCLASProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 struct TemplateProbeConstants
 {

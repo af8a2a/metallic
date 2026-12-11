@@ -2,7 +2,7 @@ module CoverageBuildPlanProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 struct RayObservation
 {

@@ -2,7 +2,7 @@
 module DLSSMotionVectorProbe;
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 import Material;
 import MaterialProgram;

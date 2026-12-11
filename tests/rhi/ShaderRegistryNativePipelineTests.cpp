@@ -116,26 +116,38 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         auto& registry = ShaderRegistry::instance();
-        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-        const auto root = std::filesystem::absolute(context.outputDirectory / "native-pipeline-registry" / std::to_string(nonce));
-        std::filesystem::create_directories(root);
-        {
-            std::ofstream source(root / "NativeCacheProbe.slang");
-            source << "[shader(\"compute\")] [numthreads(PROBE_THREADS, 1, 1)]\n"
-                      "void computeMain(uint3 id : SV_DispatchThreadID) {}\n";
-            if (!source) { return RHITestResult::fail("could not write native cache fixture"); }
+        const auto root = std::filesystem::absolute(context.outputDirectory / "native-pipeline-registry");
+        const auto sourceDir = root / "source";
+        const auto spirvDir = root / "spirv";
+        std::filesystem::create_directories(spirvDir);
+        std::filesystem::create_directories(sourceDir);
+        const auto writeFixtureIfChanged = [](const std::filesystem::path& path, std::string_view content) -> bool {
+            if (std::ifstream existing(path, std::ios::binary); existing) {
+                std::string current((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+                if (current == content) {
+                    return true;
+                }
+            }
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+            return static_cast<bool>(out);
+        };
+        if (!writeFixtureIfChanged(
+                sourceDir / "NativeCacheProbe.slang",
+                "[shader(\"compute\")] [numthreads(PROBE_THREADS, 1, 1)]\n"
+                "void computeMain(uint3 id : SV_DispatchThreadID) {}\n")) {
+            return RHITestResult::fail("could not write native cache fixture");
         }
-        {
-            std::ofstream source(root / "NativeCacheGraphicsProbe.slang");
-            source << "[shader(\"vertex\")] float4 vertexMain(uint id : SV_VertexID) : SV_Position {\n"
-                   << "return float4(float(id & 1u), asfloat(" << (0x3f000000u | uint32_t(nonce & 0x007fffffu))
-                   << "u), 0.0, 1.0); }\n"
-                      "[shader(\"fragment\")] float4 fragmentMain() : SV_Target0 { return float4(1,0,0,1); }\n"
-                      "[shader(\"fragment\")] float4 greenMain() : SV_Target0 { return float4(0,1,0,1); }\n";
-            if (!source) { return RHITestResult::fail("could not write native graphics fixture"); }
+        if (!writeFixtureIfChanged(
+                sourceDir / "NativeCacheGraphicsProbe.slang",
+                "[shader(\"vertex\")] float4 vertexMain(uint id : SV_VertexID) : SV_Position {\n"
+                "return float4(float(id & 1u), asfloat(0x3f2a5a5au), 0.0, 1.0); }\n"
+                "[shader(\"fragment\")] float4 fragmentMain() : SV_Target0 { return float4(1,0,0,1); }\n"
+                "[shader(\"fragment\")] float4 greenMain() : SV_Target0 { return float4(0,1,0,1); }\n")) {
+            return RHITestResult::fail("could not write native graphics fixture");
         }
-        const std::string sourceRoot = root.string();
-        const std::string spirvRoot = (root / "spirv").string();
+        const std::string sourceRoot = sourceDir.string();
+        const std::string spirvRoot = spirvDir.string();
         std::array<ShaderCompileResult, 6> code;
         std::array<std::unique_ptr<ShaderModule>, 6> modules;
         for (uint32_t variant = 0; variant < modules.size(); ++variant) {

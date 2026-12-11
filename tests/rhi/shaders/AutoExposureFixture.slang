@@ -2,7 +2,7 @@ module AutoExposureFixture;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 
 #define gOutput resolveUniform(getResourceParameters<AutoExposureFixtureResources>().output)
 struct FixturePush { uint width; uint height; float luminance; uint outliers; };

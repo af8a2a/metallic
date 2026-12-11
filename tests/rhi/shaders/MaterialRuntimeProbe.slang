@@ -2,7 +2,7 @@ module MaterialRuntimeProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import Material;
 using Metallic.Material;
 

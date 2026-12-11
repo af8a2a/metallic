@@ -3,7 +3,7 @@ module TextureFootprintProbe;
 import Core;
 import Material;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 using Metallic.Material;
 
 struct TextureFootprintProbePush

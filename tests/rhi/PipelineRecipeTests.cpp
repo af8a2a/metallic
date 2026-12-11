@@ -57,22 +57,38 @@ public:
         std::filesystem::create_directories(directory);
         const RecipeCaptureScope capture(directory);
         auto& registry = ShaderRegistry::instance();
-        {
-            std::ofstream fixture(directory / "RecipeCompute.slang");
-            fixture << "module RecipeCompute;\n[shader(\"compute\")] [numthreads(1, 1, 1)] void recipeMain(uint3 id : SV_DispatchThreadID) {}\n";
-            if (!fixture) { return RHITestResult::fail("could not write recipe compute fixture"); }
+        const auto fixtureRoot = std::filesystem::absolute(context.outputDirectory / "pipeline-recipes-fixtures");
+        const auto fixtureSourceDir = fixtureRoot / "source";
+        const auto fixtureCacheDir = fixtureRoot / "spirv-cache";
+        std::filesystem::create_directories(fixtureCacheDir);
+        std::filesystem::create_directories(fixtureSourceDir);
+        const auto writeFixtureIfChanged = [](const std::filesystem::path& path, std::string_view content) -> bool {
+            if (std::ifstream existing(path, std::ios::binary); existing) {
+                std::string current((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+                if (current == content) {
+                    return true;
+                }
+            }
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+            return static_cast<bool>(out);
+        };
+        if (!writeFixtureIfChanged(
+                fixtureSourceDir / "RecipeCompute.slang",
+                "module RecipeCompute;\n[shader(\"compute\")] [numthreads(1, 1, 1)] void recipeMain(uint3 id : SV_DispatchThreadID) {}\n")) {
+            return RHITestResult::fail("could not write recipe compute fixture");
         }
-        const auto sourceDirectory = directory.string();
-        const auto codeCache = (directory / "spirv-cache").string();
+        const auto sourceDirectory = fixtureSourceDir.string();
+        const auto codeCache = fixtureCacheDir.string();
         const SlangShaderCacheOptions shaderOptions{.cacheDirectory = codeCache.c_str()};
         std::string log;
         const SlangShaderDesc computeSource{.moduleName = "RecipeCompute", .entryPointName = "recipeMain",
             .searchPath = sourceDirectory.c_str()};
         auto computeCode = registry.getShader(computeSource, shaderOptions, log);
         auto vertexCode = registry.getShader({.moduleName = "Features/Samples/Triangle", .entryPointName = "triangleVertexMain",
-            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, shaderOptions, log);
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, SlangShaderCacheOptions{}, log);
         auto fragmentCode = registry.getShader({.moduleName = "Features/Samples/Triangle", .entryPointName = "triangleFragmentMain",
-            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, shaderOptions, log);
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, SlangShaderCacheOptions{}, log);
         if (!computeCode || !vertexCode || !fragmentCode) { return RHITestResult::fail("recipe shader compilation failed: " + log); }
         auto compute = registry.getShaderModule(context.device, {.spirv = computeCode->spirv});
         auto vertex = registry.getShaderModule(context.device, {.spirv = vertexCode->spirv});
@@ -207,11 +223,11 @@ public:
             // Two single-entry modules emit the same main function. An unusual,
             // valid workgroup shape keeps this fixture distinct from other empty shaders.
             for (const char* moduleName : {"RecipeIdentityFirst", "RecipeIdentitySecond"}) {
-                std::ofstream fixture(directory / (std::string(moduleName) + ".slang"));
-                fixture << "module " << moduleName << ";\n"
-                    << "[shader(\"compute\")] [numthreads(7, 3, 1)] void recipeMain(uint3 id : SV_DispatchThreadID) {}\n";
-                fixture.close();
-                if (!fixture) { return RHITestResult::fail("could not write source identity conflict fixture"); }
+                const std::string content = std::string("module ") + moduleName + ";\n"
+                    + "[shader(\"compute\")] [numthreads(7, 3, 1)] void recipeMain(uint3 id : SV_DispatchThreadID) {}\n";
+                if (!writeFixtureIfChanged(fixtureSourceDir / (std::string(moduleName) + ".slang"), content)) {
+                    return RHITestResult::fail("could not write source identity conflict fixture");
+                }
             }
             SlangShaderDesc firstSource{.moduleName = "RecipeIdentityFirst", .entryPointName = "recipeMain",
                 .searchPath = sourceDirectory.c_str(), .descriptorHeapMode = SlangDescriptorHeapMode::Mapped,

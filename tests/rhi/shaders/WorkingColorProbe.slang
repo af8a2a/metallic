@@ -4,7 +4,7 @@ import MaterialTextureDecode;
 import Core;
 import NRDEncoding;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import SceneSurface;
 import ScenePathTypes;
 using Metallic.SceneSurface;

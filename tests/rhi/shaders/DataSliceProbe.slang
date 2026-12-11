@@ -2,7 +2,7 @@ module DataSliceProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import ParameterRoot;
 
 struct DataProbeParams

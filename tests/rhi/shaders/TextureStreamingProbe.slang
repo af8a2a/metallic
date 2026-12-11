@@ -2,7 +2,7 @@ module TextureStreamingProbe;
 
 import Core;
 using Metallic;
-#include "../TestResourceParameters.h"
+#include "TestResourceParameters.h"
 import Material;
 import StreamTextureSampling;
 using Metallic.Material;
