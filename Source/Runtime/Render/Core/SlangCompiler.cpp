@@ -1267,29 +1267,40 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     }
     const std::filesystem::path cachePath = shaderCachePath(cacheOptions, requestHash);
     const SlangSourceEpochPool::MemoryCacheKey memoryCacheKey{requestHash, pathKey(cachePath)};
-    if (cacheOptions.enableDiskCache && ordinaryLease.epoch && ordinaryLease.epoch->snapshot && ordinaryLease.epoch->producer) {
+    const std::shared_ptr<SlangSourceEpochPool::Epoch> memoryEpoch = ordinaryLease.epoch
+        ? ordinaryLease.epoch
+        : (snapshotContext ? snapshotContext->sharedEpoch : nullptr);
+    if (cacheOptions.enableDiskCache && memoryEpoch && memoryEpoch->snapshot && memoryEpoch->producer) {
         const auto memoryLookupStart = Clock::now();
-        auto cachedEntry = ordinaryLease.epoch->findMemoryCache(memoryCacheKey);
+        auto cachedEntry = memoryEpoch->findMemoryCache(memoryCacheKey);
         SlangSourceEpochPool::DiskFileStamp currentStamp{};
         const bool stampMatches = cachedEntry && queryShaderCacheFileStamp(cachePath, currentStamp) &&
             currentStamp == cachedEntry->cacheFileStamp;
         const uint64_t memoryLookupNs = elapsed(memoryLookupStart);
         if (cachedEntry && !stampMatches) {
-            ordinaryLease.epoch->eraseMemoryCache(memoryCacheKey);
+            memoryEpoch->eraseMemoryCache(memoryCacheKey);
             cachedEntry.reset();
         }
         if (cachedEntry) {
-            const auto producerStarted = Clock::now();
-            const bool producerValid = ordinaryLease.epoch->producer->validate(log, false);
-            metrics.producerValidationTimeNanoseconds += elapsed(producerStarted);
+            const bool deferredWarmup = snapshotContext && snapshotContext->deferPublication;
+            bool validated = false;
             std::string sourceReason;
-            bool sourceValid = false;
-            if (producerValid) {
-                const auto sourceStarted = Clock::now();
-                sourceValid = ordinaryLease.epoch->snapshot->validateDependencyReads(cachedEntry->readKeys, sourceReason);
-                metrics.sourceValidationTimeNanoseconds += elapsed(sourceStarted);
+            if (deferredWarmup) {
+                // Warmup batch boundary validates producer + deduplicated union
+                // of actual dependency reads once for the entire batch.
+                validated = isWellFormedNamespaceProof(cachedEntry->proof) &&
+                    snapshotContext->guard(log, SnapshotValidation::Notifications);
+            } else {
+                const auto producerStarted = Clock::now();
+                const bool producerValid = memoryEpoch->producer->validate(log, false);
+                metrics.producerValidationTimeNanoseconds += elapsed(producerStarted);
+                if (producerValid) {
+                    const auto sourceStarted = Clock::now();
+                    validated = memoryEpoch->snapshot->validateDependencyReads(cachedEntry->readKeys, sourceReason);
+                    metrics.sourceValidationTimeNanoseconds += elapsed(sourceStarted);
+                }
             }
-            if (producerValid && sourceValid) {
+            if (validated) {
                 metrics.cacheLookupTimeNanoseconds = memoryLookupNs;
                 metrics.cacheHit = true;
                 outResult.spirv = cachedEntry->spirv;
@@ -1300,6 +1311,16 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
                 const auto dependencyTrackingStart = Clock::now();
                 publishShaderDependencies(cachedEntry->dependencies, outResult);
                 metrics.dependencyTrackingTimeNanoseconds = elapsed(dependencyTrackingStart);
+                if (deferredWarmup) {
+                    snapshotContext->stagedProof = &cachedEntry->proof;
+                    const bool staged = completeSnapshotInvocation(*snapshotContext, cacheOptions,
+                        requestHash, cachePath, outResult, log);
+                    snapshotContext->stagedProof = nullptr;
+                    if (!staged) {
+                        if (cacheOptions.outCacheHit) { *cacheOptions.outCacheHit = false; }
+                        return makeError(Error::Failure);
+                    }
+                }
                 outResult.diagnostics = log;
                 metrics.totalTimeNanoseconds = elapsed(requestStart);
                 const auto cacheHitLogLevel = cacheOptions.logCacheHitsAtInfo ? spdlog::level::info : spdlog::level::debug;
@@ -1315,10 +1336,10 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
                 }
                 return outResult;
             }
-            ordinaryLease.epoch->eraseMemoryCache(memoryCacheKey);
+            memoryEpoch->eraseMemoryCache(memoryCacheKey);
             if (!sourceReason.empty()) {
                 log += sourceReason + '\n';
-                ordinaryLease.epoch->snapshot->validateNotifications(retry.notificationFailure);
+                memoryEpoch->snapshot->validateNotifications(retry.notificationFailure);
                 if (!retry.notificationFailure.empty()) {
                     return makeError(Error::Failure);
                 }
@@ -1327,9 +1348,10 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     }
     if (snapshotContext && !snapshotContext->guard(log, SnapshotValidation::Notifications)) { return makeError(Error::Failure); }
     std::vector<ShaderDependencySnapshot> cachedDependencies;
+    ShaderNamespaceProof cachedProof;
     const auto cacheLookupStart = Clock::now();
     const bool cacheHit = cacheOptions.enableDiskCache &&
-        snapshotContext && loadSnapshotCachedShader(*snapshotContext, cachePath, requestHash, outResult.spirv, cachedDependencies, log);
+        snapshotContext && loadSnapshotCachedShader(*snapshotContext, cachePath, requestHash, outResult.spirv, cachedDependencies, log, &cachedProof);
     metrics.cacheLookupTimeNanoseconds = cacheOptions.enableDiskCache ? elapsed(cacheLookupStart) : 0;
     metrics.cacheHit = cacheHit;
     if (cacheHit) {
@@ -1345,15 +1367,16 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
             if (cacheOptions.outCacheHit) { *cacheOptions.outCacheHit = false; }
             return makeError(Error::Failure);
         }
-        if (ordinaryLease.epoch) {
+        if (memoryEpoch && isWellFormedNamespaceProof(cachedProof)) {
             SlangSourceEpochPool::DiskFileStamp stamp{};
             if (queryShaderCacheFileStamp(cachePath, stamp)) {
                 auto entry = std::make_shared<SlangSourceEpochPool::MemoryCacheEntry>();
                 entry->spirv = outResult.spirv;
                 entry->dependencies = cachedDependencies;
                 entry->readKeys = dependencyReadKeys(cachedDependencies);
+                entry->proof = std::move(cachedProof);
                 entry->cacheFileStamp = stamp;
-                ordinaryLease.epoch->storeMemoryCache(memoryCacheKey, std::move(entry));
+                memoryEpoch->storeMemoryCache(memoryCacheKey, std::move(entry));
             }
         }
         outResult.diagnostics = log;
@@ -1558,17 +1581,19 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     metrics.dependencyValidationTimeNanoseconds = elapsed(dependencyValidationStart);
     if (cacheOptions.enableDiskCache && snapshotContext) {
         const auto cacheWriteStart = Clock::now();
-        if (!completeSnapshotInvocation(*snapshotContext, cacheOptions, requestHash, cachePath, outResult, log)) {
+        ShaderNamespaceProof persistedProof;
+        if (!completeSnapshotInvocation(*snapshotContext, cacheOptions, requestHash, cachePath, outResult, log, &persistedProof)) {
             return makeError(Error::Failure);
         }
         metrics.cacheWriteTimeNanoseconds = snapshotContext->deferPublication ? 0 : elapsed(cacheWriteStart);
-        if (ordinaryLease.epoch && !snapshotContext->deferPublication) {
+        if (ordinaryLease.epoch && !snapshotContext->deferPublication && isWellFormedNamespaceProof(persistedProof)) {
             SlangSourceEpochPool::DiskFileStamp stamp{};
             if (queryShaderCacheFileStamp(cachePath, stamp)) {
                 auto entry = std::make_shared<SlangSourceEpochPool::MemoryCacheEntry>();
                 entry->spirv = outResult.spirv;
                 entry->dependencies = dependencySnapshots;
                 entry->readKeys = dependencyReadKeys(dependencySnapshots);
+                entry->proof = std::move(persistedProof);
                 entry->cacheFileStamp = stamp;
                 ordinaryLease.epoch->storeMemoryCache(memoryCacheKey, std::move(entry));
             }

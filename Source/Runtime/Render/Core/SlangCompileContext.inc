@@ -271,9 +271,10 @@ struct OrdinarySnapshotRetry {
 };
 enum class SnapshotValidation { Notifications, CacheHit, Complete };
 struct SnapshotCompileContext {
-    SnapshotCompileContext(SlangSnapshotFileSystem& source, std::shared_ptr<CompilerProducerSeal> seal, bool share, bool defer = false)
+    SnapshotCompileContext(SlangSnapshotFileSystem& source, std::shared_ptr<CompilerProducerSeal> seal, bool share, bool defer = false,
+        std::shared_ptr<SlangSourceEpochPool::Epoch> epoch = {})
         : snapshot(source), provenance(source.createProvenanceView()), producer(std::move(seal)),
-          shareSession(share), deferPublication(defer) {}
+          sharedEpoch(std::move(epoch)), shareSession(share), deferPublication(defer) {}
     ~SnapshotCompileContext()
     {
         if (!ordinaryRetry) { return; }
@@ -284,6 +285,8 @@ struct SnapshotCompileContext {
     SlangSnapshotFileSystem& snapshot;
     std::unique_ptr<SlangSnapshotFileSystem> provenance;
     std::shared_ptr<CompilerProducerSeal> producer;
+    std::shared_ptr<SlangSourceEpochPool::Epoch> sharedEpoch;
+    const ShaderNamespaceProof* stagedProof = nullptr;
     bool shareSession = false, deferPublication = false;
     // Correct destruction order: modules, ISession, then descriptor/string storage.
     std::unique_ptr<OwnedSlangSessionConfig> ownedSession;
@@ -396,9 +399,11 @@ bool snapshotModuleDependencies(SnapshotCompileContext& context, slang::IModule&
 }
 
 bool loadSnapshotCachedShader(SnapshotCompileContext& context, const fs::path& path, uint64_t request,
-    std::vector<uint32_t>& words, std::vector<ShaderDependencySnapshot>& dependencies, std::string& log)
+    std::vector<uint32_t>& words, std::vector<ShaderDependencySnapshot>& dependencies, std::string& log,
+    ShaderNamespaceProof* outProof = nullptr)
 {
     words.clear(); dependencies.clear();
+    if (outProof) { *outProof = {}; }
     try {
         if (!context.guard(log, SnapshotValidation::Notifications)) { return false; }
         const auto bytes = read(path); slang_shader_cache::CachedPayload output;
@@ -406,13 +411,16 @@ bool loadSnapshotCachedShader(SnapshotCompileContext& context, const fs::path& p
         std::vector<fs::path> paths;
         for (const auto& item : output.proof.actualReads) { paths.push_back(fs::u8path(item.canonicalPath)); }
         if (!snapshotActualDependencies(context, paths, dependencies)) { return false; }
+        if (outProof) { *outProof = std::move(output.proof); }
         words = std::move(output.spirv); return true;
     } catch (...) { return false; }
 }
 
 bool completeSnapshotInvocation(SnapshotCompileContext& context, const SlangShaderCacheOptions& options,
-    uint64_t request, const fs::path& path, const ShaderCompileResult& result, std::string& log)
+    uint64_t request, const fs::path& path, const ShaderCompileResult& result, std::string& log,
+    ShaderNamespaceProof* outProof = nullptr)
 {
+    if (outProof) { *outProof = {}; }
     try {
     if (context.deferPublication) { return context.guard(log, SnapshotValidation::Notifications) && context.stage && context.stage(request, path, result); }
     // A decoded hit validates all resolver namespaces and its actual source
@@ -437,7 +445,9 @@ bool completeSnapshotInvocation(SnapshotCompileContext& context, const SlangShad
         log += "[ShaderCacheV3] Actual persistence readback failed; returning validated compiled code\n";
         return context.guard(log, SnapshotValidation::Complete);
     }
-    return context.guard(log, SnapshotValidation::Complete);
+    if (!context.guard(log, SnapshotValidation::Complete)) { return false; }
+    if (outProof) { *outProof = std::move(output.proof); }
+    return true;
     } catch (const std::exception& error) {
         log += std::string("[ShaderCacheV3] Ordinary persistence bypassed: ") + error.what() + '\n';
         return !context.deferPublication && !context.provenance->hasUnqualifiedLookups() && context.guard(log, SnapshotValidation::Complete);

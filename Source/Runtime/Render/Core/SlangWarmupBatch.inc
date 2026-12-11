@@ -141,11 +141,19 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
         estimateAndSortWarmupGroups(ownedDescriptors, groups);
         std::shared_ptr<CompilerProducerSeal> producer;
         const auto captureStart = BatchClock::now();
-        std::unique_ptr<SlangSnapshotFileSystem> snapshot;
+        SlangSourceEpochPool::Lease reusedEpochLease;
+        std::unique_ptr<SlangSnapshotFileSystem> ownedSnapshot;
+        SlangSnapshotFileSystem* snapshot = nullptr;
         reportSlangWarmupProgress(options, {.phase = "capturing"});
         try {
             producer = compilerProducerSeal();
-            snapshot = captureSourceEpoch(paths, log);
+            reusedEpochLease = SlangSourceEpochPool::acquireExisting(paths, producer, log);
+            if (reusedEpochLease.epoch && reusedEpochLease.epoch->snapshot) {
+                snapshot = reusedEpochLease.epoch->snapshot.get();
+            } else {
+                ownedSnapshot = captureSourceEpoch(paths, log);
+                snapshot = ownedSnapshot.get();
+            }
         } catch (const std::exception& error) {
             log += std::string("Source snapshot reuse unavailable: ") + error.what() + '\n';
             return compileFreshSlangWarmupBatch(requests, options, log);
@@ -170,7 +178,7 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
                         const auto& group = groups[next];
                         // Each worker uses the ordinary TLS IGlobalSession.
                         // No ISession is accessed concurrently by two entries.
-                        SnapshotCompileContext context(*snapshot, producer, options.shareSessions, true);
+                        SnapshotCompileContext context(*snapshot, producer, options.shareSessions, true, reusedEpochLease.epoch);
                         struct ContextScope {
                             SnapshotCompileContext* previous = gWarmupSnapshotCompileContext;
                             explicit ContextScope(SnapshotCompileContext& value) { gWarmupSnapshotCompileContext = &value; }
@@ -182,7 +190,9 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
                                 context.stage = [&](uint64_t requestHash, const fs::path&, const ShaderCompileResult& shader) {
                                     if (pending[index] || requestHash != planned[index].prepared->requestHash) { return false; }
                                     pending[index] = SlangWarmupCacheTransaction<SlangSnapshotFileSystem>::Item{
-                                        index, requestHash, shader.spirv, context.sourceProof(), shader.metrics.cacheHit}; return true;
+                                        index, requestHash, shader.spirv,
+                                        context.stagedProof ? *context.stagedProof : context.sourceProof(),
+                                        shader.metrics.cacheHit}; return true;
                                 };
                                 std::string diagnostics;
                                 auto shader = compileSlangShaderToSpirv(ownedDescriptors[index], options.cache, diagnostics);
@@ -209,9 +219,13 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
             }
             return makeError(Error::Failure);
         }
-        const auto validationStart = BatchClock::now();
-        reportSlangWarmupProgress(options, {.phase = "validating"});
-        if (!producer->validate(log, true) || !snapshot->validate(log)) { return makeError(Error::Failure); }
+        for (size_t index = 0; index < requests.size(); ++index) {
+            if (!pending[index] || result.shaders[index].spirv.empty()) { log += "Incomplete warmup result set\n"; return makeError(Error::Failure); }
+            result.compilerExecutions += result.shaders[index].metrics.compilerExecuted ? 1 : 0;
+            result.existingCacheHits += result.shaders[index].metrics.cacheHit ? 1 : 0;
+        }
+        const bool allCacheHits = options.cache.enableDiskCache &&
+            result.compilerExecutions == 0 && result.existingCacheHits == requests.size();
         const auto policiesUnchanged = [&] {
             for (size_t index = 0; index < planned.size(); ++index) {
                 auto current = prepareSlangRequest(ownedDescriptors[index], log);
@@ -221,31 +235,80 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
             }
             return true;
         };
-        if (!policiesUnchanged()) { return makeError(Error::Failure); }
-        result.boundaryValidationTimeNanoseconds = elapsedBatch(validationStart);
-        for (size_t index = 0; index < requests.size(); ++index) {
-            if (!pending[index] || result.shaders[index].spirv.empty()) { log += "Incomplete warmup result set\n"; return makeError(Error::Failure); }
-            result.compilerExecutions += result.shaders[index].metrics.compilerExecuted ? 1 : 0;
-            result.existingCacheHits += result.shaders[index].metrics.cacheHit ? 1 : 0;
-        }
-        const auto publicationStart = BatchClock::now();
-        reportSlangWarmupProgress(options, {.phase = "publishing"});
-        if (options.cache.enableDiskCache) {
+        const auto validationStart = BatchClock::now();
+        reportSlangWarmupProgress(options, {.phase = "validating"});
+        if (allCacheHits) {
+            // Zero-write all-hit batch: every item was already qualified against
+            // this immutable epoch (via disk V3 proof decode or epoch memory cache).
+            // Validate producer + notifications + deduplicated dependency bytes once
+            // instead of walking the full 1,000+ file source tree three times.
+            std::vector<std::string> batchReadKeys;
+            for (const auto& item : pending) {
+                for (const auto& read : item->sourceProof.actualReads) {
+                    batchReadKeys.push_back(pathKey(fs::u8path(read.canonicalPath)));
+                }
+            }
+            std::sort(batchReadKeys.begin(), batchReadKeys.end());
+            batchReadKeys.erase(std::unique(batchReadKeys.begin(), batchReadKeys.end()), batchReadKeys.end());
             const auto directory = shaderCachePath(options.cache, 0).parent_path();
             if (snapshot->covers(directory)) { log += "Warmup cache/source namespace overlap\n"; return makeError(Error::Failure); }
-            SlangWarmupCacheTransaction<SlangSnapshotFileSystem> transaction(*snapshot, producer->identity(), directory);
-            for (auto& item : pending) { if (!transaction.stage(std::move(*item), log)) { return makeError(Error::Failure); } }
-            // Registry identities are registered by the normal batch wrapper,
-            // only after this complete actual persistence/readback succeeds.
-            if (!transaction.publish(requests.size(), writeEncodedShaderCache, [](size_t) {}, log)) { return makeError(Error::Failure); }
-            const auto& phases = transaction.timings();
-            result.cacheProofEncodeTimeNanoseconds = phases.proofEncodeNanoseconds;
-            result.cacheAtomicWriteTimeNanoseconds = phases.atomicWriteNanoseconds;
-            result.cacheFileReadDecodeTimeNanoseconds = phases.fileReadDecodeNanoseconds;
-            result.cacheFullSourceValidationTimeNanoseconds = phases.fullSourceValidationNanoseconds;
-        } else if (!snapshot->validate(log)) { return makeError(Error::Failure); }
-        if (!producer->validate(log, true) || !snapshot->validate(log) || !policiesUnchanged()) { return makeError(Error::Failure); }
-        result.cachePublicationTimeNanoseconds = elapsedBatch(publicationStart);
+            if (!producer->validate(log, true) || !snapshot->validateDependencyReads(batchReadKeys, log) || !policiesUnchanged()) {
+                return makeError(Error::Failure);
+            }
+            result.boundaryValidationTimeNanoseconds = elapsedBatch(validationStart);
+            reportSlangWarmupProgress(options, {.phase = "publishing"});
+            result.cachePublicationTimeNanoseconds = 0;
+        } else {
+            if (!producer->validate(log, true) || !snapshot->validate(log)) { return makeError(Error::Failure); }
+            if (!policiesUnchanged()) { return makeError(Error::Failure); }
+            result.boundaryValidationTimeNanoseconds = elapsedBatch(validationStart);
+            const auto publicationStart = BatchClock::now();
+            reportSlangWarmupProgress(options, {.phase = "publishing"});
+            if (options.cache.enableDiskCache) {
+                const auto directory = shaderCachePath(options.cache, 0).parent_path();
+                if (snapshot->covers(directory)) { log += "Warmup cache/source namespace overlap\n"; return makeError(Error::Failure); }
+                SlangWarmupCacheTransaction<SlangSnapshotFileSystem> transaction(*snapshot, producer->identity(), directory);
+                std::vector<ShaderNamespaceProof> stagedProofs;
+                if (reusedEpochLease.epoch) {
+                    stagedProofs.reserve(pending.size());
+                    for (const auto& item : pending) { stagedProofs.push_back(item->sourceProof); }
+                }
+                for (auto& item : pending) { if (!transaction.stage(std::move(*item), log)) { return makeError(Error::Failure); } }
+                // Registry identities are registered by the normal batch wrapper,
+                // only after this complete actual persistence/readback succeeds.
+                if (!transaction.publish(requests.size(), writeEncodedShaderCache, [](size_t) {}, log)) { return makeError(Error::Failure); }
+                const auto& phases = transaction.timings();
+                result.cacheProofEncodeTimeNanoseconds = phases.proofEncodeNanoseconds;
+                result.cacheAtomicWriteTimeNanoseconds = phases.atomicWriteNanoseconds;
+                result.cacheFileReadDecodeTimeNanoseconds = phases.fileReadDecodeNanoseconds;
+                result.cacheFullSourceValidationTimeNanoseconds = phases.fullSourceValidationNanoseconds;
+                if (reusedEpochLease.epoch) {
+                    for (size_t index = 0; index < requests.size(); ++index) {
+                        if (result.shaders[index].metrics.cacheHit || !isWellFormedNamespaceProof(stagedProofs[index])) { continue; }
+                        const auto requestHash = planned[index].prepared->requestHash;
+                        const auto cachePath = shaderCachePath(options.cache, requestHash);
+                        SlangSourceEpochPool::DiskFileStamp stamp{};
+                        if (!queryShaderCacheFileStamp(cachePath, stamp)) { continue; }
+                        std::vector<ShaderDependencySnapshot> deps;
+                        std::vector<fs::path> depPaths;
+                        depPaths.reserve(stagedProofs[index].actualReads.size());
+                        for (const auto& r : stagedProofs[index].actualReads) { depPaths.push_back(fs::u8path(r.canonicalPath)); }
+                        SnapshotCompileContext depCtx(*snapshot, producer, false, false);
+                        if (!snapshotActualDependencies(depCtx, depPaths, deps)) { continue; }
+                        auto entry = std::make_shared<SlangSourceEpochPool::MemoryCacheEntry>();
+                        entry->spirv = result.shaders[index].spirv;
+                        entry->dependencies = deps;
+                        entry->readKeys = dependencyReadKeys(deps);
+                        entry->proof = std::move(stagedProofs[index]);
+                        entry->cacheFileStamp = stamp;
+                        reusedEpochLease.epoch->storeMemoryCache(
+                            {requestHash, pathKey(cachePath)}, std::move(entry));
+                    }
+                }
+            } else if (!snapshot->validate(log)) { return makeError(Error::Failure); }
+            if (!producer->validate(log, true) || !snapshot->validate(log) || !policiesUnchanged()) { return makeError(Error::Failure); }
+            result.cachePublicationTimeNanoseconds = elapsedBatch(publicationStart);
+        }
         result.completeSourceEpochValidated = true;
         result.completedAllRequests = true;
         result.totalTimeNanoseconds = elapsedBatch(start);

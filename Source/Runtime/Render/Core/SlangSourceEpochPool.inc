@@ -23,6 +23,7 @@ public:
         std::vector<uint32_t> spirv;
         std::vector<ShaderDependencySnapshot> dependencies;
         std::vector<std::string> readKeys;
+        ShaderNamespaceProof proof;
         DiskFileStamp cacheFileStamp{};
     };
     struct Epoch {
@@ -63,13 +64,28 @@ public:
     static Lease acquire(const std::vector<fs::path>& orderedSearchPaths,
         const std::shared_ptr<CompilerProducerSeal>& producer, std::string& log)
     {
+        return acquireImpl(std::vector<std::vector<fs::path>>{orderedSearchPaths}, producer, true, log);
+    }
+
+    // Read-only pool lookup for explicit warmup batches: reuses an already-live
+    // ordinary epoch covering the exact capture footprint without populating the
+    // pool when absent (preserving preparation-contract isolation).
+    static Lease acquireExisting(const std::vector<std::vector<fs::path>>& searchRoots,
+        const std::shared_ptr<CompilerProducerSeal>& producer, std::string& log)
+    {
+        return acquireImpl(searchRoots, producer, false, log);
+    }
+
+private:
+    static Lease acquireImpl(const std::vector<std::vector<fs::path>>& searchRoots,
+        const std::shared_ptr<CompilerProducerSeal>& producer, bool allowCapture, std::string& log)
+    {
         const auto started = Clock::now();
         const auto elapsed = [](const auto& start) {
             return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
         };
         Lease lease;
         if (!producer || !producer->validate(log, false)) { return lease; }
-        const std::vector<std::vector<fs::path>> searchRoots{orderedSearchPaths};
         const auto plan = planSourceEpoch(searchRoots);
         // Source images share only the exact capture footprint. Search order
         // still belongs to each request/session's independent identity.
@@ -101,6 +117,10 @@ public:
             // their own source/producer boundary before returning.
             log += "[ShaderCacheV3] Source epoch discarded: " + reason + '\n';
             epochs.erase(found);
+        }
+        if (!allowCapture) {
+            lease.acquireTimeNanoseconds = elapsed(started);
+            return lease;
         }
         const auto captureStarted = Clock::now();
         auto snapshot = captureSourceEpoch(plan, searchRoots, log);
