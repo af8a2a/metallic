@@ -107,6 +107,9 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/MeshletStreamPageLoader.cpp
     Runtime/Render/Streamer/MeshletStreamResidency.cpp
     Runtime/Render/Streamer/MeshletStreamRuntime.cpp
+    Runtime/Render/Streamer/MeshletStreamRuntimePasses.cpp
+    Runtime/Render/Streamer/MeshletStreamRuntimeCommands.cpp
+    Runtime/Render/Streamer/MeshletStreamRuntimeSync.cpp
     Runtime/Render/GAPI/PipelineCacheFile.cpp
     Runtime/Render/GAPI/ShaderObjectCacheFile.cpp
     Runtime/Render/GAPI/NativeBinaryCacheFile.cpp
@@ -512,6 +515,10 @@ set_property(SOURCE Editor/EditorApplication.cpp APPEND PROPERTY COMPILE_DEFINIT
 
 set(METALLIC_EDITOR_SOURCES
     Editor/EditorApplication.cpp
+    Editor/EditorApplicationPanels.cpp
+    Editor/EditorApplicationScene.cpp
+    Editor/EditorApplicationViewport.cpp
+    Editor/EditorApplicationRenderGraph.cpp
     Editor/EditorApplicationSmokeTests.cpp
     Editor/EditorFullRoamBenchmark.cpp
     Editor/EditorCPUJobBenchmark.cpp

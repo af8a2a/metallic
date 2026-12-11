@@ -1,0 +1,2613 @@
+#include "Editor/EditorApplicationInternal.h"
+#include "Runtime/Render/Core/ShaderWarmup.h"
+#include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
+#include "Runtime/Render/ScreenSpaceShadows.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Scene/IESProfile.h"
+#include "imgui_internal.h"
+#include "ImGuizmo.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+
+namespace metallic {
+
+using namespace editor_app_detail;
+
+namespace editor_app_detail {
+
+bool drawCloudControls(environment::WeatherState& weather, const environment::AtmosphereState& atmosphere)
+{
+    bool changed = false;
+    changed |= ImGui::Checkbox("Volumetric clouds", &weather.cloudEnabled);
+    const float maximumCloudAltitude = atmosphere.topRadiusKm - atmosphere.bottomRadiusKm;
+    const float maximumCloudBase = std::nextafter(maximumCloudAltitude, 0.0f);
+    changed |= ImGui::SliderFloat("Coverage", &weather.cloudCoverage, 0.0f, 1.0f, "%.3f");
+    changed |= ImGui::DragFloat("Cloud density", &weather.cloudDensity, 0.01f,
+        0.0f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::DragFloat("Cloud base (km)", &weather.cloudBaseAltitudeKm,
+            0.01f, 0.0f, maximumCloudBase, "%.3f", ImGuiSliderFlags_AlwaysClamp)) {
+        weather.cloudTopAltitudeKm = std::clamp(weather.cloudTopAltitudeKm,
+            std::nextafter(weather.cloudBaseAltitudeKm, maximumCloudAltitude), maximumCloudAltitude);
+        changed = true;
+    }
+    const float minimumCloudTop = std::nextafter(
+        std::clamp(weather.cloudBaseAltitudeKm, 0.0f, maximumCloudBase), maximumCloudAltitude);
+    changed |= ImGui::DragFloat("Cloud top (km)", &weather.cloudTopAltitudeKm,
+        0.01f, minimumCloudTop, maximumCloudAltitude,
+        "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::Text("Atmosphere height: %.3f km; active clouds must fit inside it.", maximumCloudAltitude);
+    changed |= ImGui::DragFloat("Cloud extinction (km^-1)", &weather.cloudExtinctionPerKm,
+        0.1f, 0.0f, 1000.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Horizontal cloud pattern size (km)", &weather.cloudPatternWorldSizeKm,
+        0.01f, environment::kMinCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Vertical cloud noise size (km)", &weather.cloudVerticalNoiseWorldSizeKm,
+        std::max(0.001f, weather.cloudVerticalNoiseWorldSizeKm * 0.005f),
+        environment::kMinCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::SmallButton("Match horizontal size")) {
+        weather.cloudVerticalNoiseWorldSizeKm = weather.cloudPatternWorldSizeKm;
+        changed = true;
+    }
+    bool separateCloudDetail = weather.cloudDetailWorldSizeKm > 0.0f;
+    if (ImGui::Checkbox("Separate cloud detail", &separateCloudDetail)) {
+        // Start at the horizontal fine-noise period of the original material.
+        weather.cloudDetailWorldSizeKm = separateCloudDetail
+            ? std::max(environment::kMinCloudLayoutKm, weather.cloudPatternWorldSizeKm / 60.0f)
+            : 0.0f;
+        changed = true;
+    }
+    if (separateCloudDetail) {
+        changed |= ImGui::DragFloat("Cloud detail period (km)", &weather.cloudDetailWorldSizeKm,
+            std::max(0.001f, weather.cloudDetailWorldSizeKm * 0.005f),
+            environment::kMinCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Cloud detail erosion", &weather.cloudDetailErosion,
+            0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    } else {
+        changed |= ImGui::SliderFloat("Cloud warp strength", &weather.cloudWarpStrength,
+            0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Cloud warp detail scale", &weather.cloudWarpDetailScale,
+            0.01f, 0.25f, 8.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+    }
+    changed |= ImGui::DragFloat2("Cloud position offset X/Z (km)", &weather.cloudPatternOffsetKm.x,
+        0.001f, -environment::kMaxCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Cloud shadow half-width (km)", &weather.cloudShadowExtentKm,
+        0.01f, environment::kMinCloudLayoutKm, environment::kMaxCloudLayoutKm, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Wind (m/real second)", &weather.windSpeed,
+        0.1f, 0.0f, 1000.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    float windDirection[] = {weather.windDirection.x, weather.windDirection.y};
+    if (ImGui::DragFloat2("Wind direction (east/north)", windDirection, 0.01f)) {
+        weather.windDirection = float2(windDirection[0], windDirection[1]);
+        changed = true;
+    }
+    changed |= ImGui::InputScalar("Cloud noise seed", ImGuiDataType_U32, &weather.noiseSeed);
+    ImGui::TextUnformatted("Clock pause freezes astronomy; zero wind freezes cloud drift.");
+    return changed;
+}
+
+bool drawFogVolumeProperties(environment::LocalFogVolume& volume)
+{
+    bool changed = false;
+    changed |= ImGui::Checkbox("Enabled", &volume.enabled);
+    changed |= ImGui::DragFloat3("Center (m)", volume.centerMeters.data(), 0.1f);
+    changed |= ImGui::DragFloat3("Rotation XYZ (deg)", volume.rotationDegrees.data(), 0.5f);
+    changed |= ImGui::InputFloat("Radius (m)", &volume.radiusMeters);
+    changed |= ImGui::InputFloat("Radial extinction", &volume.radialExtinction);
+    changed |= ImGui::InputFloat("Height extinction", &volume.heightExtinction);
+    changed |= ImGui::InputFloat("Height falloff", &volume.heightFalloff);
+    changed |= ImGui::InputFloat("Unit-sphere height offset", &volume.heightOffset);
+    changed |= ImGui::ColorEdit3("Albedo", volume.albedo.data(), ImGuiColorEditFlags_Float);
+    changed |= ImGui::ColorEdit3("Emissive", volume.emissive.data(), ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+    changed |= ImGui::SliderInt("Sort priority", &volume.sortPriority, -127, 127);
+    return changed;
+}
+
+bool drawPunctualLightProperties(scene::PunctualLight& light)
+{
+    bool changed = false;
+    auto& p = light.properties;
+    if (light.imported.has_value()) {
+        ImGui::TextDisabled("Imported source: %s / node %d",
+            light.imported->sourceId.empty() ? "<scene>" : light.imported->sourceId.c_str(),
+            light.imported->sourceNodeIndex);
+        ImGui::TextWrapped("Pose follows the source hierarchy. World-space edits are stored as local offsets.");
+    }
+    changed |= ImGui::Checkbox("Enabled", &light.enabled);
+    float color[] = {p.color.x, p.color.y, p.color.z};
+    if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
+        p.color = float3(color[0], color[1], color[2]);
+        changed = true;
+    }
+    const bool spot = p.type == "spot";
+    ImGui::BeginDisabled(light.iesProfile && light.useIESIntensity);
+    scene::LightUnit unit = p.intensityUnit;
+    if (ImGui::BeginCombo("Unit", scene::lightUnitName(unit))) {
+        for (scene::LightUnit candidate : {scene::LightUnit::Lux, scene::LightUnit::Candela,
+                 scene::LightUnit::Lumens, scene::LightUnit::EV100}) {
+            if (!scene::validLightUnit(p.type, candidate)) { continue; }
+            if (ImGui::Selectable(scene::lightUnitName(candidate), candidate == unit)) {
+                double si = scene::lightIntensitySI(p.type, unit, p.intensity, p.innerConeAngle, p.outerConeAngle);
+                // Zero cannot be represented logarithmically; keep an off light off.
+                if (candidate != scene::LightUnit::EV100 || si > 0.0) {
+                    p.intensity = scene::lightIntensityFromSI(p.type, candidate, si, p.innerConeAngle, p.outerConeAngle);
+                    p.intensityUnit = candidate;
+                    changed = true;
+                }
+            }
+        }
+        ImGui::EndCombo();
+    }
+    const double minIntensity = p.intensityUnit == scene::LightUnit::EV100 ? -32.0 : 0.0;
+    const double maxIntensity = p.intensityUnit == scene::LightUnit::EV100 ? 38.0 : 1e12;
+    changed |= ImGui::DragScalar("Intensity", ImGuiDataType_Double, &p.intensity,
+        0.1f, &minIntensity, &maxIntensity, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::EndDisabled();
+    {
+        float position[] = {light.position.x, light.position.y, light.position.z};
+        if (ImGui::DragFloat3("Position (m)", position, 0.01f)) {
+            light.position = float3(position[0], position[1], position[2]);
+            changed = true;
+        }
+        const double minRange = 0.0;
+        changed |= ImGui::DragScalar("Range (m; 0 = infinite)", ImGuiDataType_Double,
+            &p.range, 0.1f, &minRange, nullptr, "%.2f");
+        const double maxSourceRadius = 10000.0;
+        changed |= ImGui::DragScalar("Shadow source radius (m)", ImGuiDataType_Double,
+            &p.sourceRadius, 0.01f, &minRange, &maxSourceRadius, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        const double maxScattering = 65504.0;
+        changed |= ImGui::DragScalar("Volumetric scattering intensity", ImGuiDataType_Double,
+            &p.volumetricScatteringIntensity, 0.02f, &minRange, &maxScattering, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::Checkbox("Cast volumetric shadow", &p.castVolumetricShadow);
+    }
+    if (spot || light.iesProfile) {
+        float direction[] = {light.direction.x, light.direction.y, light.direction.z};
+        if (ImGui::DragFloat3("Emission direction", direction, 0.01f)) {
+            light.direction = float3(direction[0], direction[1], direction[2]);
+            changed = true;
+        }
+    }
+    if (spot) {
+        float outer = static_cast<float>(p.outerConeAngle * 57.295779513);
+        float inner = static_cast<float>(p.innerConeAngle * 57.295779513);
+        if (ImGui::SliderFloat("Outer cone (deg)", &outer, 0.1f, 90.0f)) {
+            p.outerConeAngle = double(outer) / 57.295779513;
+            p.innerConeAngle = std::min(p.innerConeAngle, p.outerConeAngle - 1e-5);
+            changed = true;
+        }
+        if (ImGui::SliderFloat("Inner cone (deg)", &inner, 0.0f, outer - 0.001f)) {
+            p.innerConeAngle = double(inner) / 57.295779513;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool drawRectLightProperties(scene::RectLight& light)
+{
+    bool changed = false;
+    changed |= ImGui::Checkbox("Enabled", &light.enabled);
+    float color[]{light.color.x, light.color.y, light.color.z};
+    if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
+        light.color = float3(color[0], color[1], color[2]);
+        changed = true;
+    }
+    float position[]{light.position.x, light.position.y, light.position.z};
+    if (ImGui::DragFloat3("Position (m)", position, 0.01f)) {
+        light.position = float3(position[0], position[1], position[2]);
+        changed = true;
+    }
+    float direction[]{light.direction.x, light.direction.y, light.direction.z};
+    if (ImGui::DragFloat3("Emission direction", direction, 0.01f)) {
+        light.direction = float3(direction[0], direction[1], direction[2]);
+        changed = true;
+    }
+    changed |= ImGui::DragFloat("Width (m)", &light.width, 0.01f, 0.001f, 1e6f,
+        "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Height (m)", &light.height, 0.01f, 0.001f, 1e6f,
+        "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Roll (deg)", &light.rollDegrees, 0.5f);
+    changed |= ImGui::DragFloat("Luminance (cd/m²)", &light.luminance, 1.0f, 0.0f, 1e12f,
+        "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::DragFloat("Range (m; 0 = infinite)", &light.range, 0.1f, 0.0f, 1e6f,
+        "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    return changed;
+}
+
+const char* worldItemTypeLabel(scene::WorldItemType type)
+{
+    switch (type) {
+    case scene::WorldItemType::LocalFogVolume: return "Fog Volume";
+    case scene::WorldItemType::PunctualLight: return "Light";
+    case scene::WorldItemType::RectLight: return "Rect Light";
+    }
+    return "";
+}
+
+
+bool isCameraRuntimeSetting(const render::RenderGraphRuntimeSetting& setting)
+{
+    return setting.key == "camera" || setting.key.rfind("camera.", 0) == 0;
+}
+
+bool hasVisibleRuntimeSettings(
+    const std::vector<render::RenderGraphRuntimeSetting>& settings,
+    bool hideCameraSettings)
+{
+    for (const render::RenderGraphRuntimeSetting& setting : settings) {
+        if (hideCameraSettings && isCameraRuntimeSetting(setting)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+const render::RenderGraphProperties* nestedProperty(
+    const render::RenderGraphProperties& properties,
+    std::string_view key)
+{
+    const render::RenderGraphProperties* current = &properties;
+    size_t begin = 0;
+    while (begin < key.size()) {
+        const size_t dot = key.find('.', begin);
+        const std::string part(key.substr(begin, dot == std::string_view::npos ? key.size() - begin : dot - begin));
+        if (part.empty() || !current->is_object()) {
+            return nullptr;
+        }
+        const auto iter = current->find(part);
+        if (iter == current->end()) {
+            return nullptr;
+        }
+        if (dot == std::string_view::npos) {
+            return &(*iter);
+        }
+        current = &(*iter);
+        begin = dot + 1;
+    }
+    return nullptr;
+}
+
+void setNestedProperty(
+    render::RenderGraphProperties& properties,
+    std::string_view key,
+    render::RenderGraphProperties value)
+{
+    if (!properties.is_object()) {
+        properties = render::RenderGraphProperties::object();
+    }
+
+    render::RenderGraphProperties* current = &properties;
+    size_t begin = 0;
+    while (begin < key.size()) {
+        const size_t dot = key.find('.', begin);
+        const std::string part(key.substr(begin, dot == std::string_view::npos ? key.size() - begin : dot - begin));
+        if (part.empty()) {
+            return;
+        }
+        if (dot == std::string_view::npos) {
+            (*current)[part] = std::move(value);
+            return;
+        }
+        render::RenderGraphProperties& child = (*current)[part];
+        if (!child.is_object()) {
+            child = render::RenderGraphProperties::object();
+        }
+        current = &child;
+        begin = dot + 1;
+    }
+}
+
+void mergeRuntimeProperties(
+    render::RenderGraphProperties& destination,
+    const render::RenderGraphProperties& source)
+{
+    if (!source.is_object()) {
+        return;
+    }
+    if (!destination.is_object()) {
+        destination = render::RenderGraphProperties::object();
+    }
+    for (auto iter = source.begin(); iter != source.end(); ++iter) {
+        if (iter.value().is_object() && destination.contains(iter.key()) && destination[iter.key()].is_object()) {
+            mergeRuntimeProperties(destination[iter.key()], iter.value());
+            continue;
+        }
+        destination[iter.key()] = iter.value();
+    }
+}
+
+render::RenderGraphProperties effectiveNodeProperties(const render::RenderGraphNode& node)
+{
+    render::RenderGraphProperties properties = node.properties.is_object()
+        ? node.properties
+        : render::RenderGraphProperties::object();
+    mergeRuntimeProperties(properties, node.runtimeProperties);
+    return properties;
+}
+
+render::RenderGraphProperties runtimeSettingValue(
+    const render::RenderGraphNode& node,
+    const render::RenderGraphRuntimeSetting& setting)
+{
+    if (const render::RenderGraphProperties* value = nestedProperty(node.runtimeProperties, setting.key)) {
+        return *value;
+    }
+    if (const render::RenderGraphProperties* value = nestedProperty(node.properties, setting.key)) {
+        return *value;
+    }
+    return setting.defaultValue;
+}
+
+float floatValueOr(const render::RenderGraphProperties& value, float fallback)
+{
+    if (!value.is_number()) {
+        return fallback;
+    }
+    const float result = value.get<float>();
+    return std::isfinite(result) ? result : fallback;
+}
+
+int intValueOr(const render::RenderGraphProperties& value, int fallback)
+{
+    if (!value.is_number_integer() && !value.is_number_unsigned()) {
+        return fallback;
+    }
+    return value.get<int>();
+}
+
+bool boolValueOr(const render::RenderGraphProperties& value, bool fallback)
+{
+    return value.is_boolean() ? value.get<bool>() : fallback;
+}
+
+std::string stringValueOr(const render::RenderGraphProperties& value, std::string fallback)
+{
+    return value.is_string() ? value.get<std::string>() : std::move(fallback);
+}
+
+void floatArrayValueOr(
+    const render::RenderGraphProperties& value,
+    float* outValues,
+    size_t count,
+    const render::RenderGraphProperties& fallback)
+{
+    for (size_t index = 0; index < count; ++index) {
+        outValues[index] = 0.0f;
+        if (fallback.is_array() && fallback.size() > index && fallback[index].is_number()) {
+            outValues[index] = fallback[index].get<float>();
+        }
+        if (value.is_array() && value.size() > index && value[index].is_number()) {
+            outValues[index] = value[index].get<float>();
+        }
+    }
+}
+
+bool drawRuntimeSettingControl(
+    const render::RenderGraphRuntimeSetting& setting,
+    const render::RenderGraphProperties& currentValue,
+    render::RenderGraphProperties& outValue)
+{
+    const char* label = setting.label.empty() ? setting.key.c_str() : setting.label.c_str();
+    if (setting.type != render::RenderGraphRuntimeSettingType::Bool &&
+        setting.type != render::RenderGraphRuntimeSettingType::ActionCounter) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(label);
+        ImGui::PopTextWrapPos();
+        ImGui::SetNextItemWidth(-std::numeric_limits<float>::min());
+    }
+    switch (setting.type) {
+    case render::RenderGraphRuntimeSettingType::Bool: {
+        bool value = boolValueOr(currentValue, boolValueOr(setting.defaultValue, false));
+        bool changed = ImGui::Checkbox("##value", &value);
+        ImGui::SameLine();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(label);
+        ImGui::PopTextWrapPos();
+        if (ImGui::IsItemClicked()) {
+            value = !value;
+            changed = true;
+        }
+        if (changed) {
+            outValue = value;
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::Int: {
+        int value = intValueOr(currentValue, intValueOr(setting.defaultValue, 0));
+        const int minValue = intValueOr(setting.minValue, 0);
+        const int maxValue = std::max(intValueOr(setting.maxValue, 100), minValue);
+        if (ImGui::SliderInt("##value", &value, minValue, maxValue)) {
+            outValue = std::clamp(value, minValue, maxValue);
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::Float: {
+        float value = floatValueOr(currentValue, floatValueOr(setting.defaultValue, 0.0f));
+        const float minValue = floatValueOr(setting.minValue, 0.0f);
+        const float maxValue = std::max(floatValueOr(setting.maxValue, 1.0f), minValue);
+        if (ImGui::SliderFloat("##value", &value, minValue, maxValue, "%.3f")) {
+            outValue = std::clamp(value, minValue, maxValue);
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::Float3: {
+        float values[3] = {};
+        floatArrayValueOr(currentValue, values, 3, setting.defaultValue);
+        if (ImGui::InputFloat3("##value", values, "%.6f")) {
+            outValue = {values[0], values[1], values[2]};
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::Float4: {
+        float values[4] = {};
+        floatArrayValueOr(currentValue, values, 4, setting.defaultValue);
+        if (ImGui::InputFloat4("##value", values, "%.4f")) {
+            outValue = {values[0], values[1], values[2], values[3]};
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::String: {
+        const std::string value = currentValue.is_string() ? currentValue.get<std::string>() :
+            (setting.defaultValue.is_string() ? setting.defaultValue.get<std::string>() : std::string{});
+        std::array<char, 4096> text{};
+        std::copy_n(value.data(), std::min(value.size(), text.size() - 1), text.data());
+        if (ImGui::InputText("##value", text.data(), text.size(), ImGuiInputTextFlags_EnterReturnsTrue)) {
+            outValue = std::string(text.data());
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::Color4: {
+        float values[4] = {};
+        floatArrayValueOr(currentValue, values, 4, setting.defaultValue);
+        if (ImGui::ColorEdit4("##value", values)) {
+            outValue = {values[0], values[1], values[2], values[3]};
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::Enum: {
+        if (setting.options.empty()) {
+            return false;
+        }
+        int selectedIndex = 0;
+        for (int index = 0; index < static_cast<int>(setting.options.size()); ++index) {
+            if (setting.options[static_cast<size_t>(index)].value == currentValue) {
+                selectedIndex = index;
+                break;
+            }
+        }
+        const char* preview = setting.options[static_cast<size_t>(selectedIndex)].label.c_str();
+        bool changed = false;
+        if (ImGui::BeginCombo("##value", preview)) {
+            for (int index = 0; index < static_cast<int>(setting.options.size()); ++index) {
+                const bool selected = index == selectedIndex;
+                if (ImGui::Selectable(setting.options[static_cast<size_t>(index)].label.c_str(), selected)) {
+                    selectedIndex = index;
+                    changed = true;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (changed) {
+            outValue = setting.options[static_cast<size_t>(selectedIndex)].value;
+            return true;
+        }
+        return false;
+    }
+    case render::RenderGraphRuntimeSettingType::ActionCounter: {
+        const bool wrapLabel = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f >
+            ImGui::GetContentRegionAvail().x;
+        if (wrapLabel) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(label);
+            ImGui::PopTextWrapPos();
+        }
+        if (ImGui::Button(wrapLabel ? "Apply##value" : label)) {
+            const int value = std::max(intValueOr(currentValue, intValueOr(setting.defaultValue, 0)), 0);
+            outValue = value + 1;
+            return true;
+        }
+        return false;
+    }
+    }
+
+    return false;
+}
+
+} // namespace editor_app_detail
+
+void EditorApplication::drawRuntimeSettingsPanel()
+{
+    if (!runtimeSettingsOpen_) {
+        return;
+    }
+
+    // Place the new tab alongside Scene Browser when loading an older saved layout.
+    if (const ImGuiWindow* sceneWindow = ImGui::FindWindowByName("Scene Browser");
+        sceneWindow != nullptr && sceneWindow->DockId != 0) {
+        ImGui::SetNextWindowDockID(sceneWindow->DockId, ImGuiCond_FirstUseEver);
+    }
+    if (!ImGui::Begin("Runtime Settings", &runtimeSettingsOpen_)) {
+        ImGui::End();
+        return;
+    }
+
+    ImGui::PushID("RenderPassRuntimeSettings");
+    ImGui::PushID(renderGraph_.name().c_str());
+    bool hasSettings = false;
+    for (const auto& graphNode : renderGraph_.nodes()) {
+        auto pass = render::createRenderGraphPass(graphNode.type);
+        if (pass == nullptr) { continue; }
+        pass->setProperties(effectiveNodeProperties(graphNode));
+        if (!hasVisibleRuntimeSettings(pass->runtimeSettings(), true)) { continue; }
+        hasSettings = true;
+        ImGui::PushID(static_cast<int>(graphNode.id));
+        if (ImGui::CollapsingHeader(graphNode.name.c_str())) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("%s", graphNode.type.c_str());
+            ImGui::PopTextWrapPos();
+            if (auto* node = renderGraph_.findNode(graphNode.id)) {
+                drawRuntimeSettingsForNode(*node, true, false);
+            }
+            ImGui::Spacing();
+        }
+        ImGui::PopID();
+    }
+    if (!hasSettings) {
+        ImGui::TextDisabled("No runtime settings in this graph.");
+    }
+    ImGui::PopID();
+    ImGui::PopID();
+    ImGui::End();
+}
+
+void EditorApplication::drawScenePanel()
+{
+    ImGui::Begin("Scene Browser");
+
+    ImGui::TextUnformatted(scene_.sources().size() > 1u ? "Composite Scene" : "3D Scene");
+    if (scene_.valid()) {
+        ImGui::TextWrapped("Path: %s", scene_.sourcePath().string().c_str());
+        ImGui::Text("Document: %s%s", scene_.documentPath().string().c_str(), scene_.dirty() ? " *" : "");
+    } else {
+        ImGui::TextDisabled("No scene loaded.");
+    }
+
+    if (ImGui::Button("Clear")) {
+        requestPendingSceneAction(PendingSceneAction::Clear);
+    }
+    if (pendingSceneLoad_.valid() || pendingSceneResourcePreparation_) {
+        const scene::SceneLoadProgress progress = pendingSceneResourcePreparation_
+            ? pendingSceneResourceProgress_
+            : pendingSceneLoad_.progress();
+        const double elapsedSeconds = std::chrono::duration<double>(progress.elapsed).count();
+        ImGui::Separator();
+        ImGui::Text(
+            "Loading: %s (%.1fs)",
+            scene::sceneLoadPhaseName(progress.phase),
+            elapsedSeconds);
+        ImGui::ProgressBar(progress.fraction, ImVec2(-1.0f, 0.0f));
+        if (!progress.currentItem.empty()) {
+            ImGui::TextWrapped("%s", progress.currentItem.c_str());
+        }
+        if (progress.status == scene::SceneLoadStatus::Running && ImGui::Button("Cancel Load")) {
+            cancelSceneLoad();
+            sceneStatus_ = "Scene load cancellation requested.";
+        }
+    }
+
+    if (!sceneStatus_.empty()) {
+        ImGui::TextWrapped("%s", sceneStatus_.c_str());
+    }
+    ImGui::TextDisabled("Ray tracing uses streamed CLAS, maintained automatically.");
+    const scene::LoadResult& loadResult = scene_.lastLoadResult();
+    if (!loadResult.warning.empty()) {
+        ImGui::TextWrapped("Warning: %s", loadResult.warning.c_str());
+    }
+    if (!loadResult.error.empty() && !loadResult.success) {
+        ImGui::TextWrapped("Error: %s", loadResult.error.c_str());
+    }
+
+    ImGui::Separator();
+    drawCameraControls();
+
+    if (!scene_.valid()) {
+        ImGui::Separator();
+        ImGui::TextDisabled(
+            "Load a glTF, USD, or .metallic_scene.json file to inspect its scene graph.");
+        ImGui::End();
+        return;
+    }
+
+    ImGui::Separator();
+    if (scene_.sources().size() > 1u &&
+        ImGui::CollapsingHeader(
+            ("Sources (" + std::to_string(scene_.sources().size()) + ")").c_str(),
+            ImGuiTreeNodeFlags_DefaultOpen)) {
+        for (size_t sourceIndex = 0; sourceIndex < scene_.sources().size(); ++sourceIndex) {
+            const scene::SceneSourceDesc& source = scene_.sources()[sourceIndex];
+            ImGui::PushID(static_cast<int>(sourceIndex));
+            bool enabled = source.enabled;
+            if (ImGui::Checkbox("##SourceEnabled", &enabled) &&
+                scene_.setSourceEnabled(source.id, enabled)) {
+                sceneNonTransformDirty_ = true;
+                updateSceneDirtyState();
+                notifyScenePropertiesChanged();
+                sceneStatus_ = enabled
+                    ? "Enabled scene source: " + source.id
+                    : "Disabled scene source: " + source.id;
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(source.id.c_str());
+            ImGui::Indent();
+            ImGui::TextWrapped("%s", source.path.string().c_str());
+            ImGui::TextDisabled(
+                "Mount translation: %.3f, %.3f, %.3f",
+                source.mountMatrix.a03,
+                source.mountMatrix.a13,
+                source.mountMatrix.a23);
+            ImGui::Unindent();
+            ImGui::PopID();
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Asset Info")) {
+        const scene::SceneAssetInfo& asset = scene_.assetInfo();
+        ImGui::Text("Path: %s", scene_.sourcePath().string().c_str());
+        ImGui::Text("Format Version: %s", asset.version.empty() ? "-" : asset.version.c_str());
+        if (!asset.generator.empty()) {
+            ImGui::TextWrapped("Generator: %s", asset.generator.c_str());
+        }
+        if (!asset.copyright.empty()) {
+            ImGui::TextWrapped("Copyright: %s", asset.copyright.c_str());
+        }
+        if (!asset.minVersion.empty()) {
+            ImGui::Text("Min Version: %s", asset.minVersion.c_str());
+        }
+    }
+
+    if (ImGui::BeginTabBar("SceneBrowserTabs")) {
+        if (ImGui::BeginTabItem("Scene Graph")) {
+            drawSceneGraphTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Scene List")) {
+            drawSceneListTab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+
+    ImGui::End();
+}
+
+void EditorApplication::drawSceneGraphTab()
+{
+    if (!scene_.valid()) {
+        ImGui::TextDisabled("No scene loaded.");
+        return;
+    }
+
+    constexpr ImGuiTableFlags tableFlags =
+        ImGuiTableFlags_RowBg |
+        ImGuiTableFlags_BordersOuter |
+        ImGuiTableFlags_BordersV |
+        ImGuiTableFlags_ScrollY |
+        ImGuiTableFlags_Resizable;
+    if (!ImGui::BeginTable("SceneGraphTable", 2, tableFlags, ImVec2(0.0f, 360.0f * mainScale_))) {
+        return;
+    }
+
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Tags", ImGuiTableColumnFlags_WidthFixed, 112.0f * mainScale_);
+    ImGui::TableHeadersRow();
+
+    const auto& graph = scene_.sceneGraph();
+    SceneGraphAttachmentMap attachments;
+    for (const auto& decal : scene_.decals()) {
+        attachments[scene_.decalSceneGraphParent(decal.id)].decals.push_back(&decal);
+    }
+    for (const auto& fur : scene_.shellFurInstances()) {
+        scene::SceneEntity parentEntity = scene::kNullSceneEntity;
+        if (fur.attachedRenderNode >= 0 &&
+            static_cast<size_t>(fur.attachedRenderNode) < scene_.renderNodes().size()) {
+            const int32_t nodeIdx = scene_.renderNodes()[static_cast<size_t>(fur.attachedRenderNode)].nodeIndex;
+            if (nodeIdx >= 0) {
+                parentEntity = scene_.objectForNode(nodeIdx).entity();
+            }
+        }
+        attachments[parentEntity].shellFurs.push_back(&fur);
+    }
+    const auto addWorldItem = [&](scene::WorldItemType type, uint64_t id) {
+        const scene::WorldItemId item{type, id};
+        attachments[scene_.worldItemSceneGraphParent(item)].worldItems.push_back(item);
+    };
+    for (const auto& volume : scene_.worldEnvironment().volumetricFog.localVolumes) {
+        addWorldItem(scene::WorldItemType::LocalFogVolume, volume.stableId);
+    }
+    const auto& lighting = scene_.lighting();
+    for (const auto& light : lighting.lights) {
+        if (!light.imported) { addWorldItem(scene::WorldItemType::PunctualLight, light.stableId); }
+    }
+    for (const auto& light : lighting.rectLights) { addWorldItem(scene::WorldItemType::RectLight, light.stableId); }
+    const auto* decal = selectedDecal();
+    const auto* shellFur = selectedShellFur();
+    const auto worldItem = selectedWorldItem();
+    scene::ConstSceneObject selected{};
+    if (decal) {
+        selected = graph.object(scene_.decalSceneGraphParent(decal->id));
+    } else if (shellFur) {
+        if (shellFur->attachedRenderNode >= 0 &&
+            static_cast<size_t>(shellFur->attachedRenderNode) < scene_.renderNodes().size()) {
+            const int32_t nodeIdx = scene_.renderNodes()[static_cast<size_t>(shellFur->attachedRenderNode)].nodeIndex;
+            if (nodeIdx >= 0) {
+                selected = scene_.objectForNode(nodeIdx);
+            }
+        }
+    } else if (worldItem) {
+        selected = graph.object(scene_.worldItemSceneGraphParent(*worldItem));
+    } else {
+        selected = selectedSceneObject();
+    }
+    const bool revealSelection = selected && (sceneTreeSelection_ != selected.entity() ||
+        sceneTreeSelectionLifetime_ != graph.lifetimeRevision());
+    sceneTreeSelection_ = selected.entity();
+    sceneTreeSelectionLifetime_ = graph.lifetimeRevision();
+    std::vector<scene::SceneEntity> revealPath;
+    if (revealSelection) {
+        if (decal || shellFur || worldItem || selectedRenderNode()) { revealPath.push_back(selected.entity()); }
+        for (auto parent = selected.getComponent<scene::RelationshipComponent>().parent;
+            parent != scene::kNullSceneEntity; parent = graph.object(parent).getComponent<scene::RelationshipComponent>().parent) {
+            revealPath.push_back(parent);
+        }
+    }
+
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    const std::string sceneLabel = scene_.sources().size() > 1u
+        ? scene_.sceneName()
+        : "Scene-" + std::to_string(scene_.sceneIndex()) + " " + scene_.sceneName();
+    if (revealSelection) { ImGui::SetNextItemOpen(true); }
+    const bool sceneOpen = ImGui::TreeNodeEx(
+        "SceneRoot",
+        ImGuiTreeNodeFlags_DefaultOpen |
+            ImGuiTreeNodeFlags_OpenOnArrow |
+            ImGuiTreeNodeFlags_SpanAvailWidth,
+        "%s",
+        sceneLabel.c_str());
+    ImGui::TableNextColumn();
+    if (scene_.isComposed()) {
+        ImGui::Text("%zu sources", scene_.sources().size());
+    } else {
+        ImGui::Text("%zu roots", scene_.rootNodeIndices().size());
+    }
+    if (sceneOpen) {
+        for (const scene::SceneEntity root : graph.roots()) {
+            drawSceneNode(root, revealPath, attachments);
+        }
+        if (const auto ungrouped = attachments.find(scene::kNullSceneEntity); ungrouped != attachments.end()) {
+            const auto drawGroup = [](const char* label, const auto& rows, const auto& draw) {
+                if (rows.empty()) { return; }
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                const bool open = ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth);
+                ImGui::TableNextColumn();
+                ImGui::Text("%zu items", rows.size());
+                if (open) {
+                    for (const auto& row : rows) { draw(row); }
+                    ImGui::TreePop();
+                }
+            };
+            drawGroup("Decals", ungrouped->second.decals, [this](const auto* row) { drawSceneDecal(*row); });
+            drawGroup("Shell Furs", ungrouped->second.shellFurs, [this](const auto* row) { drawSceneShellFur(*row); });
+            drawGroup("Fog & Lights", ungrouped->second.worldItems, [this](auto row) { drawSceneWorldItem(row); });
+        }
+        ImGui::TreePop();
+    }
+
+    ImGui::EndTable();
+}
+
+void EditorApplication::drawSceneListSelectable(const char* label, int32_t index, int32_t type)
+{
+    const SceneSelectionType selectionType = static_cast<SceneSelectionType>(type);
+    const bool selected = sceneSelection_.type == selectionType && sceneSelection_.index == index;
+    if (ImGui::Selectable(label, selected)) {
+        SceneSelection selection{
+            .type = selectionType,
+            .index = index,
+        };
+        if (selectionType == SceneSelectionType::Node) {
+            selection.nodeIndex = index;
+            selection.object = scene_.objectForNode(index).entity();
+        } else if (selectionType == SceneSelectionType::Camera &&
+            index >= 0 && static_cast<size_t>(index) < scene_.cameras().size()) {
+            const scene::RenderCamera& camera = scene_.cameras()[static_cast<size_t>(index)];
+            selection.nodeIndex = camera.nodeIndex;
+            selection.object = camera.object;
+        } else if (selectionType == SceneSelectionType::Light &&
+            index >= 0 && static_cast<size_t>(index) < scene_.lights().size()) {
+            const scene::RenderLight& light = scene_.lights()[static_cast<size_t>(index)];
+            selection.nodeIndex = light.nodeIndex;
+            selection.object = light.object;
+        }
+        if (scene_.sceneGraph().object(selection.object)) {
+            selection.sceneLifetimeRevision = scene_.sceneGraph().lifetimeRevision();
+        }
+        sceneSelection_ = selection;
+    }
+}
+
+void EditorApplication::drawSceneListTab()
+{
+    if (!scene_.valid()) {
+        ImGui::TextDisabled("No scene loaded.");
+        return;
+    }
+
+    if (ImGui::CollapsingHeader(("Nodes (" + std::to_string(scene_.nodes().size()) + ")").c_str())) {
+        ImGui::BeginChild("NodesScrollRegion", ImVec2(0, 160.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.nodes().size(); ++index) {
+            const scene::SceneNode& node = scene_.nodes()[index];
+            const std::string label = "[" + std::to_string(index) + "] " + node.name;
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Node));
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Meshes (" + std::to_string(scene_.meshes().size()) + ")").c_str())) {
+        ImGui::BeginChild("MeshesScrollRegion", ImVec2(0, 140.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.meshes().size(); ++index) {
+            const scene::SceneMesh& mesh = scene_.meshes()[index];
+            const std::string label = "[" + std::to_string(index) + "] " + mesh.name +
+                " (" + std::to_string(mesh.primitiveCount) + " primitives)";
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Mesh));
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Render Primitives (" + std::to_string(scene_.renderPrimitives().size()) + ")").c_str())) {
+        ImGui::BeginChild(
+            "RenderPrimitivesScrollRegion",
+            ImVec2(0, 180.0f * mainScale_),
+            false,
+            ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.renderPrimitives().size(); ++index) {
+            const scene::RenderPrimitive& primitive = scene_.renderPrimitives()[index];
+            const bool selected =
+                sceneSelection_.type == SceneSelectionType::RenderPrimitive &&
+                sceneSelection_.index == static_cast<int32_t>(index);
+            const std::string label = "[" + std::to_string(index) + "] " + primitive.name +
+                " / prim " + std::to_string(primitive.primitiveIndex) +
+                " / mat " + std::to_string(primitive.materialIndex);
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                sceneSelection_ = SceneSelection{
+                    .type = SceneSelectionType::RenderPrimitive,
+                    .index = static_cast<int32_t>(index),
+                    .meshIndex = primitive.meshIndex,
+                    .primitiveIndex = primitive.primitiveIndex,
+                };
+            }
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Materials (" + std::to_string(scene_.materials().size()) + ")").c_str())) {
+        ImGui::BeginChild("MaterialsScrollRegion", ImVec2(0, 160.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.materials().size(); ++index) {
+            const scene::RenderMaterial& material = scene_.materials()[index];
+            const std::string label = "[" + std::to_string(index) + "] " + material.name;
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Material));
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Cameras (" + std::to_string(scene_.cameras().size()) + ")").c_str())) {
+        ImGui::BeginChild("CamerasScrollRegion", ImVec2(0, 120.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.cameras().size(); ++index) {
+            const scene::RenderCamera& camera = scene_.cameras()[index];
+            const std::string label = "[" + std::to_string(index) + "] " + camera.name +
+                " (" + scene::cameraTypeName(camera.type) + ")";
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Camera));
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Lights (" + std::to_string(scene_.lights().size()) + ")").c_str())) {
+        drawEnvironmentControls();
+        ImGui::Separator();
+        drawLightingControls();
+        ImGui::Separator();
+        ImGui::BeginChild("LightsScrollRegion", ImVec2(0, 120.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.lights().size(); ++index) {
+            const scene::RenderLight& light = scene_.lights()[index];
+            const std::string label = "[" + std::to_string(index) + "] " + light.name + " (" + light.type + ")";
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Light));
+        }
+        if (scene_.lights().empty()) {
+            ImGui::TextDisabled("No punctual lights.");
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Decals (" + std::to_string(scene_.decals().size()) + ")###SceneDecals").c_str())) {
+        drawDecalControls();
+    }
+
+    if (ImGui::CollapsingHeader(("Shell Furs (" + std::to_string(scene_.shellFurInstances().size()) + ")###SceneShellFurs").c_str())) {
+        drawShellFurControls();
+    }
+
+    if (ImGui::CollapsingHeader(("Textures (" + std::to_string(scene_.textures().size()) + ")").c_str())) {
+        ImGui::BeginChild("TexturesScrollRegion", ImVec2(0, 120.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.textures().size(); ++index) {
+            const scene::RenderTexture& texture = scene_.textures()[index];
+            const std::string label = "[" + std::to_string(index) + "] " + texture.name +
+                " -> image " + std::to_string(texture.imageIndex);
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Texture));
+        }
+        ImGui::EndChild();
+    }
+
+    if (ImGui::CollapsingHeader(("Images (" + std::to_string(scene_.images().size()) + ")").c_str())) {
+        ImGui::BeginChild("ImagesScrollRegion", ImVec2(0, 120.0f * mainScale_), false, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t index = 0; index < scene_.images().size(); ++index) {
+            const scene::RenderImage& image = scene_.images()[index];
+            const std::string source = image.uri.empty() ? image.name : image.uri;
+            const std::string label = "[" + std::to_string(index) + "] " + source;
+            drawSceneListSelectable(label.c_str(), static_cast<int32_t>(index), static_cast<int32_t>(SceneSelectionType::Image));
+        }
+        ImGui::EndChild();
+    }
+}
+
+void EditorApplication::drawInspectorPanel()
+{
+    const scene::ConstSceneObject currentObject = selectedSceneObject();
+    const auto* instance = selectedRenderNode();
+    const auto* materialEdit = std::get_if<MaterialEditValue>(&inspectorPropertyStartValue_);
+    const auto selectedMaterials = selectedMaterialIndices();
+    const bool editedTargetSelected = materialEdit != nullptr
+        ? std::find(selectedMaterials.begin(), selectedMaterials.end(), materialEdit->materialIndex) != selectedMaterials.end()
+        : !instance && currentObject && inspectorPropertyEditingObject_ == currentObject.entity();
+    if (inspectorPropertyEditing_ &&
+        (!inspectorOpen_ || !editedTargetSelected ||
+            inspectorPropertyEditingSceneLifetime_ != scene_.sceneGraph().lifetimeRevision())) {
+        finishActiveInspectorPropertyTransaction();
+    }
+    if (inspectorTransformEditing_ &&
+        (!inspectorOpen_ || instance || !currentObject ||
+            inspectorEditingObject_ != currentObject.entity() ||
+            inspectorEditingSceneLifetime_ != scene_.sceneGraph().lifetimeRevision())) {
+        const scene::ConstSceneObject editedObject =
+            inspectorEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()
+            ? scene_.sceneGraph().object(inspectorEditingObject_)
+            : scene::ConstSceneObject{};
+        if (const scene::TransformComponent* editedTransform =
+                editedObject.tryGetComponent<scene::TransformComponent>()) {
+            pushTransformCommand(
+                inspectorEditingObject_,
+                inspectorEditingSceneLifetime_,
+                inspectorStartLocalMatrix_,
+                editedTransform->localMatrix);
+        }
+        inspectorTransformEditing_ = false;
+        inspectorEditingObject_ = scene::kNullSceneEntity;
+        inspectorEditingSceneLifetime_ = 0;
+    }
+    if (!inspectorOpen_) {
+        return;
+    }
+    if (!ImGui::Begin("Inspector", &inspectorOpen_)) {
+        finishActiveInspectorPropertyTransaction();
+        if (inspectorTransformEditing_) {
+            const scene::ConstSceneObject editedObject =
+                inspectorEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()
+                ? scene_.sceneGraph().object(inspectorEditingObject_)
+                : scene::ConstSceneObject{};
+            if (const scene::TransformComponent* editedTransform =
+                    editedObject.tryGetComponent<scene::TransformComponent>()) {
+                pushTransformCommand(
+                    inspectorEditingObject_,
+                    inspectorEditingSceneLifetime_,
+                    inspectorStartLocalMatrix_,
+                    editedTransform->localMatrix);
+            }
+            inspectorTransformEditing_ = false;
+            inspectorEditingObject_ = scene::kNullSceneEntity;
+            inspectorEditingSceneLifetime_ = 0;
+        }
+        ImGui::End();
+        return;
+    }
+
+    if (ImGui::CollapsingHeader("Viewport Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PushItemWidth(-1.0f);
+        ImGui::DragFloat(
+            "Movement Speed",
+            &viewportCameraSpeed_,
+            0.05f,
+            kMinViewportCameraSpeed,
+            kMaxViewportCameraSpeed,
+            "%.2fx",
+            ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopItemWidth();
+        ImGui::TextDisabled("Hold RMB and scroll to adjust speed quickly.");
+    }
+    ImGui::Separator();
+
+    if (!scene_.valid()) {
+        ImGui::TextDisabled("No scene loaded");
+        ImGui::End();
+        return;
+    }
+    if (const auto item = selectedWorldItem()) {
+        drawWorldItemInspector(*item);
+        ImGui::End();
+        return;
+    }
+    if (const auto* decal = selectedDecal()) {
+        const auto name = scene_.decalName(decal->id);
+        if (name.empty()) { ImGui::Text("Decal #%u", decal->id); }
+        else { ImGui::TextUnformatted(name.data(), name.data() + name.size()); }
+        ImGui::Separator();
+        drawDecalInspector(*decal);
+        ImGui::End();
+        return;
+    }
+    if (const auto* fur = selectedShellFur()) {
+        drawShellFurInspector(*fur);
+        ImGui::End();
+        return;
+    }
+    const scene::ConstSceneObject selectedObject = currentObject;
+    if (sceneSelection_.type == SceneSelectionType::None ||
+        (sceneSelection_.index < 0 && !selectedObject)) {
+        ImGui::TextDisabled("No selection");
+        ImGui::Separator();
+        ImGui::TextWrapped("Select an element in the Scene Browser to view its properties.");
+        ImGui::End();
+        return;
+    }
+
+    drawSelectedMaterialInspector();
+    drawSelectedNodeShellFurInspector();
+
+    if (instance) {
+        ImGui::Text("Local offset: %s", scene::formatVec3(instance->localOffset).c_str());
+        const auto& local = instance->localTransform;
+        if (affineDeterminant(local) > 0.0f && !matrixHasShear(local)) {
+            float position[3], rotation[3], scale[3];
+            ImGuizmo::DecomposeMatrixToComponents(local.a, position, rotation, scale);
+            ImGui::Text("Local rotation (deg): %s", scene::formatVec3(float3(rotation[0], rotation[1], rotation[2])).c_str());
+            ImGui::Text("Local scale: %s", scene::formatVec3(float3(scale[0], scale[1], scale[2])).c_str());
+        }
+        ImGui::Separator();
+    } else if (selectedObject) {
+        drawSelectedNodeTransformInspector();
+        ImGui::Separator();
+
+        bool drewComponentInspector = false;
+        if (selectedObject.hasComponent<scene::CameraComponent>()) {
+            drawSelectedCameraComponentInspector();
+            drewComponentInspector = true;
+        }
+        if (selectedObject.hasComponent<scene::LightComponent>()) {
+            if (drewComponentInspector) {
+                ImGui::Separator();
+            }
+            drawSelectedLightComponentInspector();
+            drewComponentInspector = true;
+        }
+        if (drewComponentInspector) {
+            ImGui::Separator();
+        }
+    }
+
+    switch (sceneSelection_.type) {
+    case SceneSelectionType::Node: {
+        if (sceneSelection_.index < 0 ||
+            static_cast<size_t>(sceneSelection_.index) >= scene_.nodes().size()) {
+            if (const scene::TagComponent* tag =
+                    selectedObject.tryGetComponent<scene::TagComponent>()) {
+                ImGui::Text("Object: %s", tag->name.c_str());
+            } else {
+                ImGui::Text("Object: %u", static_cast<uint32_t>(sceneSelection_.object));
+            }
+            ImGui::TextDisabled("Runtime object (no source node)");
+            break;
+        }
+        const scene::SceneNode& node = scene_.nodes()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::Text("Node: %s", node.name.c_str());
+        ImGui::Separator();
+        ImGui::Text("Index: %d", sceneSelection_.index);
+        ImGui::Text("Parent: %d", node.parent);
+        ImGui::Text("Mesh: %d", node.meshIndex);
+        ImGui::Text("Camera: %d", node.cameraIndex);
+        ImGui::Text("Light: %d", node.lightIndex);
+        ImGui::Text("Visible: %s", node.visible ? "true" : "false");
+        const float3 translation(node.worldMatrix.a03, node.worldMatrix.a13, node.worldMatrix.a23);
+        ImGui::Text("World translation: %s", scene::formatVec3(translation).c_str());
+        break;
+    }
+    case SceneSelectionType::Mesh: {
+        if (static_cast<size_t>(sceneSelection_.index) >= scene_.meshes().size()) {
+            break;
+        }
+        const scene::SceneMesh& mesh = scene_.meshes()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::Text("Mesh: %s", mesh.name.c_str());
+        ImGui::Separator();
+        ImGui::Text("Index: %d", sceneSelection_.index);
+        ImGui::Text("Primitives: %llu", static_cast<unsigned long long>(mesh.primitiveCount));
+        break;
+    }
+    case SceneSelectionType::RenderPrimitive: {
+        if (static_cast<size_t>(sceneSelection_.index) >= scene_.renderPrimitives().size()) {
+            break;
+        }
+        const scene::RenderPrimitive& primitive = scene_.renderPrimitives()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::Text("Primitive: %s", primitive.name.c_str());
+        ImGui::Separator();
+        ImGui::Text("Mesh: %d", primitive.meshIndex);
+        ImGui::Text("Primitive: %d", primitive.primitiveIndex);
+        ImGui::Text("Material: %d", instance ? instance->materialIndex : primitive.materialIndex);
+        ImGui::Text("Vertices: %llu", static_cast<unsigned long long>(primitive.vertexCount));
+        ImGui::Text("Indices: %llu", static_cast<unsigned long long>(primitive.indexCount));
+        ImGui::Text("Triangles: %llu", static_cast<unsigned long long>(primitive.triangleCount));
+        ImGui::Text("Meshlet Clusters: %zu", primitive.meshletClusters.size());
+        ImGui::Text("Meshlet Vertex References: %zu", primitive.meshletVertices.size());
+        ImGui::Text("Meshlet Triangle Indices: %zu", primitive.meshletTriangles.size());
+        ImGui::Text("Meshlet LOD Levels: %zu", primitive.meshletLodLevels.size());
+        ImGui::Text("Meshlet LOD Groups: %zu", primitive.meshletLodGroups.size());
+        ImGui::Text("Meshlet LOD Clusters: %zu", primitive.meshletLodClusters.size());
+        ImGui::Text("Meshlet LOD Vertex References: %zu", primitive.meshletLodVertices.size());
+        ImGui::Text("Meshlet LOD Triangle Indices: %zu", primitive.meshletLodTriangles.size());
+        if (primitive.localBounds.valid) {
+            ImGui::Text("Bounds min: %s", scene::formatVec3(primitive.localBounds.min).c_str());
+            ImGui::Text("Bounds max: %s", scene::formatVec3(primitive.localBounds.max).c_str());
+        }
+        break;
+    }
+    case SceneSelectionType::Material: {
+        // The editable material section is shared with node/mesh selection above.
+        break;
+    }
+    case SceneSelectionType::Camera: {
+        if (static_cast<size_t>(sceneSelection_.index) >= scene_.cameras().size()) {
+            ImGui::TextDisabled("Camera render snapshot is unavailable; properties are read-only.");
+            break;
+        }
+        const scene::RenderCamera& camera = scene_.cameras()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::TextUnformatted("Derived camera pose (read-only)");
+        ImGui::Text("Eye: %s", scene::formatVec3(camera.eye).c_str());
+        ImGui::Text("Center: %s", scene::formatVec3(camera.center).c_str());
+        ImGui::Text("Up: %s", scene::formatVec3(camera.up).c_str());
+        if (ImGui::Button("Use as Viewport Camera")) {
+            applySceneCamera(camera);
+        }
+        if (!selectedObject || !selectedObject.hasComponent<scene::CameraComponent>()) {
+            ImGui::TextDisabled("The render snapshot has no editable CameraComponent owner.");
+        }
+        break;
+    }
+    case SceneSelectionType::Light: {
+        if (static_cast<size_t>(sceneSelection_.index) >= scene_.lights().size()) {
+            ImGui::TextDisabled("Light render snapshot is unavailable; properties are read-only.");
+            break;
+        }
+        const scene::RenderLight& light = scene_.lights()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::TextUnformatted("Derived light pose (read-only)");
+        ImGui::Text(
+            "World position: %.3f, %.3f, %.3f",
+            light.worldMatrix.a03,
+            light.worldMatrix.a13,
+            light.worldMatrix.a23);
+        if (!selectedObject || !selectedObject.hasComponent<scene::LightComponent>()) {
+            ImGui::TextDisabled("The render snapshot has no editable LightComponent owner.");
+        }
+        break;
+    }
+    case SceneSelectionType::Texture: {
+        if (static_cast<size_t>(sceneSelection_.index) >= scene_.textures().size()) {
+            break;
+        }
+        const scene::RenderTexture& texture = scene_.textures()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::Text("Texture: %s", texture.name.c_str());
+        ImGui::Separator();
+        ImGui::Text("Image: %d", texture.imageIndex);
+        ImGui::Text("Sampler: %d", texture.samplerIndex);
+        break;
+    }
+    case SceneSelectionType::Image: {
+        if (static_cast<size_t>(sceneSelection_.index) >= scene_.images().size()) {
+            break;
+        }
+        const scene::RenderImage& image = scene_.images()[static_cast<size_t>(sceneSelection_.index)];
+        ImGui::Text("Image: %s", image.name.c_str());
+        ImGui::Separator();
+        ImGui::TextWrapped("URI: %s", image.uri.empty() ? "-" : image.uri.c_str());
+        ImGui::Text("MIME: %s", image.mimeType.empty() ? "-" : image.mimeType.c_str());
+        ImGui::Text("Buffer View: %d", image.bufferView);
+        ImGui::Text("Embedded bytes: %zu", image.encodedData.size());
+        break;
+    }
+    case SceneSelectionType::WorldItem:
+    case SceneSelectionType::Decal:
+    case SceneSelectionType::ShellFur:
+    case SceneSelectionType::None:
+        break;
+    }
+
+    ImGui::End();
+}
+
+void EditorApplication::drawStatisticsPanel()
+{
+    if (!statisticsOpen_) {
+        return;
+    }
+    if (!ImGui::Begin("Statistics", &statisticsOpen_)) {
+        ImGui::End();
+        return;
+    }
+
+    const bool hasGraphMemoryStats = graphExecutor_ != nullptr && graphExecutor_->compiled();
+    if (hasGraphMemoryStats) {
+        const auto& textureMemory = graphExecutor_->textureMemoryStats();
+        drawGraphMemoryStats(textureMemory, "texture", "textures", textureMemory.textureCount,
+            textureMemory.transientTextureCount, textureMemory.pinnedTextureCount, textureMemory.eligibleTextureCount,
+            textureMemory.aliasedTextureCount, textureMemory.unknownTextureCount);
+        const auto& bufferMemory = graphExecutor_->bufferMemoryStats();
+        drawGraphMemoryStats(bufferMemory, "buffer", "buffers", bufferMemory.bufferCount,
+            bufferMemory.transientBufferCount, bufferMemory.pinnedBufferCount, bufferMemory.eligibleBufferCount,
+            bufferMemory.aliasedBufferCount, bufferMemory.unknownBufferCount);
+    }
+
+    const scene::Scene* statisticsScene = &scene_;
+    if (!statisticsScene->valid()) {
+        if (const auto* gpuScene = subsystemHost_.get<render::GPUSceneSubsystem>();
+            gpuScene && gpuScene->sourceOverride()) {
+            statisticsScene = gpuScene->sourceOverride();
+        }
+    }
+    if (!statisticsScene->valid()) {
+        ImGui::TextDisabled("No scene loaded");
+        ImGui::End();
+        return;
+    }
+
+    ImGui::TextDisabled("Geometry streaming details: Profiler / Streaming");
+    const scene::SceneStats& stats = statisticsScene->stats();
+    if (ImGui::BeginTable("SceneStatisticsTable", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 96.0f * mainScale_);
+        ImGui::TableHeadersRow();
+
+        auto addStat = [](const char* label, uint64_t value) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%llu", static_cast<unsigned long long>(value));
+        };
+        addStat("Nodes", statisticsScene->nodes().size());
+        addStat("Meshes", stats.meshCount);
+        addStat("Render Nodes", stats.renderNodeCount);
+        addStat("Render Primitives", stats.primitiveCount);
+        addStat("Materials", stats.materialCount);
+        addStat("Triangles", stats.triangleCount);
+        addStat("Meshlet Clusters", stats.meshletClusterCount);
+        addStat("Meshlet Vertex References", stats.meshletVertexReferenceCount);
+        addStat("Meshlet Triangle Indices", stats.meshletTriangleIndexCount);
+        addStat("Meshlet LOD Levels", stats.meshletLodLevelCount);
+        addStat("Meshlet LOD Groups", stats.meshletLodGroupCount);
+        addStat("Meshlet LOD Clusters", stats.meshletLodClusterCount);
+        addStat("Meshlet LOD Vertex References", stats.meshletLodVertexReferenceCount);
+        addStat("Meshlet LOD Triangle Indices", stats.meshletLodTriangleIndexCount);
+        addStat("Lights", statisticsScene->lights().size());
+        addStat("Textures", stats.textureCount);
+        addStat("Images", stats.imageCount);
+        ImGui::EndTable();
+    }
+
+    const scene::Bounds& bounds = statisticsScene->bounds();
+    ImGui::Separator();
+    if (bounds.valid) {
+        ImGui::Text("Bounds min: %s", scene::formatVec3(bounds.min).c_str());
+        ImGui::Text("Bounds max: %s", scene::formatVec3(bounds.max).c_str());
+    } else {
+        ImGui::TextDisabled("Bounds: unavailable");
+    }
+
+    if (ImGui::Button("Copy to Clipboard")) {
+        ImGui::LogToClipboard();
+        ImGui::LogText("Scene Statistics:\n");
+        ImGui::LogText("Nodes: %zu\n", statisticsScene->nodes().size());
+        ImGui::LogText("Meshes: %llu\n", static_cast<unsigned long long>(stats.meshCount));
+        ImGui::LogText("Render Nodes: %llu\n", static_cast<unsigned long long>(stats.renderNodeCount));
+        ImGui::LogText("Render Primitives: %llu\n", static_cast<unsigned long long>(stats.primitiveCount));
+        ImGui::LogText("Materials: %llu\n", static_cast<unsigned long long>(stats.materialCount));
+        ImGui::LogText("Triangles: %llu\n", static_cast<unsigned long long>(stats.triangleCount));
+        ImGui::LogText("Meshlet Clusters: %llu\n", static_cast<unsigned long long>(stats.meshletClusterCount));
+        ImGui::LogText(
+            "Meshlet Vertex References: %llu\n",
+            static_cast<unsigned long long>(stats.meshletVertexReferenceCount));
+        ImGui::LogText(
+            "Meshlet Triangle Indices: %llu\n",
+            static_cast<unsigned long long>(stats.meshletTriangleIndexCount));
+        ImGui::LogText("Meshlet LOD Levels: %llu\n", static_cast<unsigned long long>(stats.meshletLodLevelCount));
+        ImGui::LogText("Meshlet LOD Groups: %llu\n", static_cast<unsigned long long>(stats.meshletLodGroupCount));
+        ImGui::LogText("Meshlet LOD Clusters: %llu\n", static_cast<unsigned long long>(stats.meshletLodClusterCount));
+        ImGui::LogText(
+            "Meshlet LOD Vertex References: %llu\n",
+            static_cast<unsigned long long>(stats.meshletLodVertexReferenceCount));
+        ImGui::LogText(
+            "Meshlet LOD Triangle Indices: %llu\n",
+            static_cast<unsigned long long>(stats.meshletLodTriangleIndexCount));
+        ImGui::LogText("Lights: %zu\n", statisticsScene->lights().size());
+        ImGui::LogText("Textures: %llu\n", static_cast<unsigned long long>(stats.textureCount));
+        ImGui::LogText("Images: %llu\n", static_cast<unsigned long long>(stats.imageCount));
+        if (hasGraphMemoryStats) {
+            const auto& textureMemory = graphExecutor_->textureMemoryStats();
+            logGraphMemoryStats(textureMemory, "texture", "textures", textureMemory.textureCount,
+                textureMemory.transientTextureCount, textureMemory.pinnedTextureCount, textureMemory.eligibleTextureCount,
+                textureMemory.aliasedTextureCount, textureMemory.unknownTextureCount);
+            const auto& bufferMemory = graphExecutor_->bufferMemoryStats();
+            logGraphMemoryStats(bufferMemory, "buffer", "buffers", bufferMemory.bufferCount,
+                bufferMemory.transientBufferCount, bufferMemory.pinnedBufferCount, bufferMemory.eligibleBufferCount,
+                bufferMemory.aliasedBufferCount, bufferMemory.unknownBufferCount);
+        }
+
+        ImGui::LogFinish();
+    }
+
+    ImGui::End();
+}
+
+
+bool EditorApplication::drawRuntimeSettingsForNode(
+    render::RenderGraphNode& node,
+    bool hideCameraSettings,
+    bool showEmptyMessage)
+{
+    std::unique_ptr<render::RenderGraphPass> pass = render::createRenderGraphPass(node.type);
+    if (pass == nullptr) {
+        if (showEmptyMessage) {
+            ImGui::TextDisabled("No runtime settings for this pass.");
+        }
+        return false;
+    }
+
+    const auto effective = effectiveNodeProperties(node);
+    pass->setProperties(effective);
+    std::vector<render::RenderGraphRuntimeSetting> settings = pass->runtimeSettings();
+    if (node.type == "VisibilityBufferDeferredPass") {
+        for (const auto& edge : renderGraph_.edges()) {
+            if (edge.dstPass != node.name || edge.dstField != "shadow") { continue; }
+            const auto* source = renderGraph_.findNode(edge.srcPass);
+            if (source != nullptr && (source->type == "RayTracedShadowPass" || source->type == "ScreenSpaceShadowPass")) {
+                auto shadowPass = render::createRenderGraphPass(source->type);
+                const auto shadowSettings = shadowPass->runtimeSettings();
+                std::erase_if(settings, [&](const auto& setting) {
+                    return std::any_of(shadowSettings.begin(), shadowSettings.end(),
+                        [&](const auto& shadowSetting) { return setting.key == shadowSetting.key; });
+                });
+                ImGui::TextWrapped("Shadow controls: %s", source->name.c_str());
+            }
+            break;
+        }
+    }
+    hideCameraSettings = hideCameraSettings || !render::renderGraphUsesLocalView(effective);
+    if (!hasVisibleRuntimeSettings(settings, hideCameraSettings)) {
+        if (showEmptyMessage) {
+            ImGui::TextDisabled("No runtime settings for this pass.");
+        }
+        return false;
+    }
+
+    std::string shadowLightStatus;
+    for (auto& setting : settings) {
+        if (setting.key != "shadowLightIndex") { continue; }
+        const scene::Scene* source = renderWorld_.scene();
+        if (graphExecutor_ != nullptr && graphExecutor_->subsystemHost() != nullptr) {
+            const auto* gpuScene = graphExecutor_->subsystemHost()->get<render::GPUSceneSubsystem>();
+            if (gpuScene != nullptr && gpuScene->sourceOverride() != nullptr) { source = gpuScene->sourceOverride(); }
+        }
+        const auto lighting = render::resolveSceneLighting(source, &renderWorld_);
+        const auto lights = render::buildScreenSpaceShadowLightRecords(source, lighting,
+            render::resolveWorldEnvironment(source, &renderWorld_));
+        const auto slotLabel = [&](uint32_t slot) {
+            const auto& light = lights[slot];
+            if (light.isCelestial) { return std::string(slot == 0 ? "Sun" : "Moon"); }
+            std::string label = "Local slot " + std::to_string(slot - environment::kCelestialLightCount) + " - " +
+                (light.local.directionType[3] < 1.5f ? "Point" : "Spot");
+            const size_t nativeCount = source != nullptr ? source->lights().size() : 0;
+            const size_t localSlot = slot - environment::kCelestialLightCount;
+            if (localSlot >= nativeCount && localSlot - nativeCount < lighting.lights.size()) {
+                label += " - " + lighting.lights[localSlot - nativeCount].name;
+            }
+            return label;
+        };
+        const uint32_t automatic = render::selectScreenSpaceShadowLight(lights, -1);
+        const int requested = intValueOr(runtimeSettingValue(node, setting), -1);
+        const uint32_t selected = render::selectScreenSpaceShadowLight(lights, requested);
+        setting.type = render::RenderGraphRuntimeSettingType::Enum;
+        setting.label = "Shadow Light";
+        setting.options = {{automatic == UINT32_MAX ? "Auto (-1): no active light"
+            : "Auto (-1): " + slotLabel(automatic), -1}};
+        for (uint32_t i = 0; i < lights.size(); ++i) {
+            if (lights[i].enabled) { setting.options.push_back({slotLabel(i), i}); }
+        }
+        shadowLightStatus = selected == UINT32_MAX ? "No active shadow light." : "Resolved: " + slotLabel(selected);
+        if (requested >= 0 && selected != static_cast<uint32_t>(requested)) {
+            shadowLightStatus = "Slot " + std::to_string(requested) + " is unavailable; using Auto. " + shadowLightStatus;
+        }
+    }
+
+    render::RenderGraphProperties runtimeProperties = node.runtimeProperties.is_object()
+        ? node.runtimeProperties
+        : render::RenderGraphProperties::object();
+    bool changed = false;
+    bool invalidateHistory = false;
+    bool rebuildGraph = false;
+    bool cameraChanged = false;
+    bool visibilityChanged = false;
+    ImGui::PushID(static_cast<int>(node.id));
+    for (const render::RenderGraphRuntimeSetting& setting : settings) {
+        if (hideCameraSettings && isCameraRuntimeSetting(setting)) {
+            continue;
+        }
+
+        ImGui::PushID(setting.key.c_str());
+        render::RenderGraphProperties newValue;
+        if (drawRuntimeSettingControl(setting, runtimeSettingValue(node, setting), newValue)) {
+            setNestedProperty(runtimeProperties, setting.key, std::move(newValue));
+            changed = true;
+            visibilityChanged = visibilityChanged || (node.type == "VisibilityBufferPass" && setting.key == "visualization");
+            invalidateHistory = invalidateHistory || setting.invalidateHistory;
+            rebuildGraph = rebuildGraph || setting.rebuildGraph;
+            cameraChanged = cameraChanged || isCameraRuntimeSetting(setting);
+        }
+        if (setting.key == "shadowLightIndex" && !shadowLightStatus.empty()) {
+            ImGui::TextWrapped("%s", shadowLightStatus.c_str());
+        }
+        ImGui::PopID();
+    }
+    if (node.type == "VolumetricCloudViewPass" && scene_.valid() &&
+        scene_.worldEnvironment().source == environment::EnvironmentSource::PhysicalAtmosphere &&
+        ImGui::TreeNodeEx("Scene cloud settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const auto& current = scene_.worldEnvironment();
+        auto weather = current.weather;
+        if (drawCloudControls(weather, current.atmosphere)) {
+            auto world = current;
+            world.weather = weather;
+            applyWorldEnvironmentEdit(std::move(world));
+        }
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
+
+    if (changed) {
+        renderGraph_.setNodeRuntimeProperties(node.id, std::move(runtimeProperties));
+        if (cameraChanged) {
+            // Explicit local views retain their legacy per-node settings.
+            invalidateHistory = true;
+        }
+        if (invalidateHistory) {
+            historyResources_.invalidateAll();
+        }
+        if (rebuildGraph) {
+            renderGraph_.markDirty();
+            viewportPreviewValid_ = false;
+        }
+        if (graphExecutor_ != nullptr && !renderGraph_.dirty()) {
+            graphExecutor_->syncRuntimeProperties(renderGraph_);
+        }
+        viewportPreviewNeedsRender_ = true;
+        renderGraphStatus_ = "Updated runtime setting";
+        if (visibilityChanged) { pendingVisibilityPreviewNodeId_ = node.id; }
+    }
+
+    return true;
+}
+
+void EditorApplication::drawCameraControls()
+{
+    render::RenderGraphProperties properties = viewportCameraProperties();
+    ensureCameraProperties(properties, scene_.bounds());
+    render::RenderGraphProperties& camera = properties["camera"];
+
+    bool changed = false;
+    const float labelWidth = 64.0f * mainScale_;
+
+    if (ImGui::CollapsingHeader("Projection", ImGuiTreeNodeFlags_DefaultOpen)) {
+        std::string projection = camera["projection"].get<std::string>();
+        int projectionType = projection == "orthographic" ? 1 : 0;
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Type");
+        ImGui::SameLine(labelWidth);
+        if (ImGui::RadioButton("Perspective", projectionType == 0)) {
+            projectionType = 0;
+            changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Orthographic", projectionType == 1)) {
+            projectionType = 1;
+            changed = true;
+        }
+
+        float fovDegrees = camera["fovDegrees"].get<float>();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("FOV");
+        ImGui::SameLine(labelWidth);
+        ImGui::PushItemWidth(-1.0f);
+        if (ImGui::SliderFloat("##CameraFOV", &fovDegrees, 1.0f, 120.0f, "%.1f")) {
+            camera["fovDegrees"] = std::clamp(fovDegrees, 1.0f, 120.0f);
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+
+        float zClip[2] = {
+            camera["znear"].get<float>(),
+            camera["zfar"].get<float>(),
+        };
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Z-Clip");
+        ImGui::SameLine(labelWidth);
+        ImGui::PushItemWidth(-1.0f);
+        if (ImGui::InputFloat2("##CameraZClip", zClip, "%.6f")) {
+            zClip[0] = std::max(zClip[0], 0.0001f);
+            zClip[1] = std::max(zClip[1], zClip[0] + 0.0001f);
+            camera["znear"] = zClip[0];
+            camera["zfar"] = zClip[1];
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+
+        camera["projection"] = projectionType == 1 ? "orthographic" : "perspective";
+    }
+
+    if (ImGui::CollapsingHeader("Position", ImGuiTreeNodeFlags_DefaultOpen)) {
+        float eye[3] = {};
+        float center[3] = {};
+        float up[3] = {};
+        readVec3Property(camera, "eye", eye);
+        readVec3Property(camera, "center", center);
+        readVec3Property(camera, "up", up);
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Eye");
+        ImGui::SameLine(labelWidth);
+        ImGui::PushItemWidth(-1.0f);
+        if (ImGui::InputFloat3("##CameraEye", eye, "%.6f")) {
+            storeVec3Property(camera, "eye", eye);
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Center");
+        ImGui::SameLine(labelWidth);
+        ImGui::PushItemWidth(-1.0f);
+        if (ImGui::InputFloat3("##CameraCenter", center, "%.6f")) {
+            storeVec3Property(camera, "center", center);
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Up");
+        ImGui::SameLine(labelWidth);
+        ImGui::PushItemWidth(-1.0f);
+        if (ImGui::InputFloat3("##CameraUp", up, "%.6f")) {
+            storeVec3Property(camera, "up", up);
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+    }
+
+    if (changed) {
+        applyViewportCameraProperties(std::move(properties), "Updated render camera");
+    }
+}
+
+void EditorApplication::applyWorldEnvironmentEdit(environment::WorldEnvironment world)
+{
+    const bool removedVolume = world.volumetricFog.localVolumes.size() <
+        scene_.worldEnvironment().volumetricFog.localVolumes.size();
+    if (!environment::validWorldEnvironment(world)) {
+        renderGraphStatus_ = "World environment edit rejected: invalid clock, location, medium or weather; "
+            "active clouds must fit inside the atmosphere. Previous values were preserved.";
+    } else if (scene_.setWorldEnvironment(std::move(world))) {
+        if (removedVolume) { discardRemovedWorldItemEdits(); }
+        renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+        sceneNonTransformDirty_ = true;
+        updateSceneDirtyState();
+        viewportPreviewNeedsRender_ = true;
+        renderGraphStatus_ = "Updated world environment";
+    }
+}
+
+void EditorApplication::drawEnvironmentControls()
+{
+    render::EnvironmentSettings environment = renderWorld_.environment();
+    bool changed = false;
+    ImGui::TextUnformatted("Environment");
+    ImGui::PushID("SceneEnvironment");
+
+    auto celestialEnvironment = scene_.worldEnvironment();
+    bool celestialChanged = false;
+    int sourceIndex = celestialEnvironment.source == environment::EnvironmentSource::PhysicalAtmosphere ? 1 : 0;
+    ImGui::BeginDisabled(!scene_.valid());
+    if (ImGui::Combo("Source", &sourceIndex, "HDRI\0Physical atmosphere\0")) {
+        celestialEnvironment.source = sourceIndex == 1
+            ? environment::EnvironmentSource::PhysicalAtmosphere : environment::EnvironmentSource::HDRI;
+        auto& weather = celestialEnvironment.weather;
+        const float atmosphereHeight = celestialEnvironment.atmosphere.topRadiusKm -
+            celestialEnvironment.atmosphere.bottomRadiusKm;
+        if (sourceIndex == 1 && weather.cloudEnabled && weather.cloudCoverage > 0.0f &&
+            weather.cloudDensity > 0.0f && weather.cloudExtinctionPerKm > 0.0f &&
+            weather.cloudTopAltitudeKm > atmosphereHeight) {
+            weather.cloudTopAltitudeKm = atmosphereHeight;
+            weather.cloudBaseAltitudeKm = std::min(weather.cloudBaseAltitudeKm,
+                std::nextafter(atmosphereHeight, 0.0f));
+        }
+        celestialChanged = true;
+    }
+    ImGui::EndDisabled();
+    const bool physicalAtmosphere = celestialEnvironment.source == environment::EnvironmentSource::PhysicalAtmosphere;
+
+    if (!physicalAtmosphere) {
+        if (ImGui::Checkbox("HDRI lighting enabled", &environment.enabled)) {
+            changed = true;
+        }
+        ImGui::SameLine();
+    }
+    if (ImGui::Checkbox("Background visible", &environment.visible)) {
+        changed = true;
+    }
+
+    if (!physicalAtmosphere) {
+        ensureDiscoveredEnvironmentPaths();
+        if (environmentPathBufferSynced_ != environment.path) {
+            const std::string displayPath = environment.path.empty()
+                ? std::string()
+                : displayPathForProperty(environment.path);
+            copyToBuffer(displayPath, environmentPathBuffer_, sizeof(environmentPathBuffer_));
+            environmentPathBufferSynced_ = environment.path;
+        }
+
+        const std::string presetPreview = environment.path.empty()
+            ? std::string("(Procedural sky)")
+            : environment.path.filename().string();
+        if (ImGui::BeginCombo("HDRI preset", presetPreview.c_str())) {
+            if (ImGui::Selectable("(Procedural sky)", environment.path.empty())) {
+                clearEnvironmentPath();
+                ImGui::EndCombo();
+                ImGui::PopID();
+                return;
+            }
+            for (const std::filesystem::path& candidate : discoveredEnvironmentPaths_) {
+                const std::string label = displayPathForProperty(candidate);
+                std::error_code eqError;
+                const bool selected = !environment.path.empty() &&
+                    (candidate == environment.path ||
+                        std::filesystem::equivalent(candidate, environment.path, eqError));
+                if (ImGui::Selectable(label.c_str(), selected)) {
+                    setEnvironmentPath(candidate);
+                    ImGui::EndCombo();
+                    ImGui::PopID();
+                    return;
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::PushItemWidth(-1.0f);
+        const bool submittedPath = ImGui::InputTextWithHint(
+            "##HDRIPathInput",
+            "Drop or enter .exr / .hdr path...",
+            environmentPathBuffer_,
+            sizeof(environmentPathBuffer_),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::PopItemWidth();
+        if (submittedPath) {
+            const std::string entered(environmentPathBuffer_);
+            if (entered.empty()) {
+                clearEnvironmentPath();
+            } else {
+                setEnvironmentPath(std::filesystem::path(entered));
+            }
+            ImGui::PopID();
+            return;
+        }
+        if (ImGui::Button("Browse...")) {
+            chooseEnvironmentFile();
+            ImGui::PopID();
+            return;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load")) {
+            const std::string entered(environmentPathBuffer_);
+            if (entered.empty()) {
+                clearEnvironmentPath();
+            } else {
+                setEnvironmentPath(std::filesystem::path(entered));
+            }
+            ImGui::PopID();
+            return;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(environment.path.empty());
+        if (ImGui::Button("Reload")) {
+            reloadEnvironmentMap();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) {
+            clearEnvironmentPath();
+            ImGui::EndDisabled();
+            ImGui::PopID();
+            return;
+        }
+        ImGui::EndDisabled();
+
+        if (const auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>()) {
+            const auto& snap = envSubsystem->snapshot();
+            if (snap.status == render::EnvironmentLightingStatus::Loading) {
+                ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.30f, 1.0f), "Status: Loading HDRI...");
+            } else if (snap.status == render::EnvironmentLightingStatus::Degraded && !snap.error.empty()) {
+                ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "Error: %s", snap.error.c_str());
+            } else if (snap.mapAvailable) {
+                ImGui::TextDisabled("Status: Ready (%ux%u)", snap.width, snap.height);
+            } else {
+                ImGui::TextDisabled("Status: Procedural sky");
+            }
+        }
+
+        static constexpr std::array<std::pair<const char*, render::ColorSpaceDesc>, 5> kEnvironmentColorSpaces{{
+            {"Linear Rec.709 (D65)", render::kLinearRec709},
+            {"ACEScg (AP1 D60)", render::kACEScg},
+            {"sRGB (LDR)", render::ksRGB},
+            {"Linear Rec.2020 (D65)", {render::ColorPrimaries::Rec2020, render::WhitePoint::D65, render::TransferFunction::Linear}},
+            {"Linear AP0 (ACES)", {render::ColorPrimaries::ACESAP0, render::WhitePoint::ACESD60, render::TransferFunction::Linear}},
+        }};
+        int colorSpaceIndex = 0;
+        for (size_t i = 0; i < kEnvironmentColorSpaces.size(); ++i) {
+            if (environment.sourceColorSpace == kEnvironmentColorSpaces[i].second) {
+                colorSpaceIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (ImGui::BeginCombo("Color space", kEnvironmentColorSpaces[colorSpaceIndex].first)) {
+            for (size_t i = 0; i < kEnvironmentColorSpaces.size(); ++i) {
+                const bool selected = static_cast<int>(i) == colorSpaceIndex;
+                if (ImGui::Selectable(kEnvironmentColorSpaces[i].first, selected)) {
+                    environment.sourceColorSpace = kEnvironmentColorSpaces[i].second;
+                    environment.sourceColorSpaceExplicit = true;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::PushItemWidth(-1.0f);
+        const float dragSpeed = std::max(environment.intensity * 0.01f, 0.01f);
+        if (ImGui::DragFloat("HDRI intensity", &environment.intensity, dragSpeed, 0.0f, 100000.0f, "%.3f",
+                ImGuiSliderFlags_AlwaysClamp)) {
+            environment.intensity = std::max(environment.intensity, 0.0f);
+            changed = true;
+        }
+        float rotationWrapped = std::fmod(environment.rotationDegrees, 360.0f);
+        if (rotationWrapped < 0.0f) { rotationWrapped += 360.0f; }
+        if (ImGui::SliderFloat("HDRI rotation", &rotationWrapped, 0.0f, 360.0f, "%.1f deg")) {
+            environment.rotationDegrees = rotationWrapped;
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+    }
+    ImGui::BeginDisabled(!scene_.valid());
+    if (ImGui::TreeNode("Astronomy and clock")) {
+        int astronomyMode = static_cast<int>(celestialEnvironment.astronomy.mode);
+        if (ImGui::Combo("Celestial mode", &astronomyMode, "Manual\0Simplified day cycle\0Astronomical\0")) {
+            celestialEnvironment.astronomy.mode = static_cast<environment::AstronomyMode>(astronomyMode);
+            celestialChanged = true;
+        }
+        celestialChanged |= ImGui::InputDouble("Start UTC Julian date", &celestialEnvironment.time.julianDateUTC,
+            0.01, 1.0, "%.8f");
+        celestialChanged |= ImGui::Checkbox("Clock paused", &celestialEnvironment.time.paused);
+        const double minimumTimeScale = -1e9, maximumTimeScale = 1e9;
+        celestialChanged |= ImGui::DragScalar("Sim seconds / real second", ImGuiDataType_Double,
+            &celestialEnvironment.time.timeScale, 1.0f, &minimumTimeScale, &maximumTimeScale, "%.3f",
+            ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::InputDouble("Latitude (north degrees)", &celestialEnvironment.astronomy.latitudeDegrees,
+            0.1, 1.0, "%.6f");
+        celestialChanged |= ImGui::InputDouble("Longitude (east degrees)", &celestialEnvironment.astronomy.longitudeDegrees,
+            0.1, 1.0, "%.6f");
+        celestialChanged |= ImGui::SliderFloat("Lunar albedo", &celestialEnvironment.astronomy.moonAlbedo,
+            0.0f, 1.0f, "%.3f");
+        const auto evaluated = renderWorld_.environmentSnapshot();
+        ImGui::Text("Runtime UTC JD: %.8f", evaluated.evaluatedAstronomy.julianDateUTC);
+        if (ImGui::Button("Use runtime UTC as start")) {
+            celestialEnvironment.time.julianDateUTC = evaluated.evaluatedAstronomy.julianDateUTC;
+            celestialChanged = true;
+        }
+        if (evaluated.evaluatedAstronomy.automatic) {
+            ImGui::Text("Moon illuminated: %.1f%%; phase angle: %.2f deg",
+                100.0f * evaluated.evaluatedAstronomy.moonIlluminatedFraction,
+                57.295779513f * evaluated.evaluatedAstronomy.moonPhaseAngleRadians);
+            ImGui::Text("Moon distance: %.1f km; integrated phase: %.4f",
+                evaluated.evaluatedAstronomy.moonDistanceKm, evaluated.evaluatedAstronomy.moonLambertPhase);
+        }
+        ImGui::TextUnformatted("World frame: X east, Y up, Z north. UTC date range: 1900-2100.");
+        ImGui::TreePop();
+    }
+    const bool automaticCelestial = celestialEnvironment.astronomy.mode != environment::AstronomyMode::Manual;
+    for (auto entry : {std::pair{"Sun", &celestialEnvironment.sun},
+                      std::pair{"Moon", &celestialEnvironment.moon}}) {
+        auto& light = *entry.second;
+        if (ImGui::TreeNode(entry.first)) {
+            celestialChanged |= ImGui::Checkbox("Enabled", &light.enabled);
+            if (physicalAtmosphere) {
+                celestialChanged |= ImGui::Checkbox("Cast shadows on atmosphere", &light.castShadowsOnAtmosphere);
+            }
+            const bool automaticMoon = automaticCelestial && entry.second == &celestialEnvironment.moon;
+            if (automaticMoon) {
+                ImGui::TextUnformatted("Moon spectrum and flux follow solar irradiance, lunar albedo and phase.");
+            } else if (physicalAtmosphere) {
+                float irradiance[] = {light.topOfAtmosphereIrradiance.x,
+                    light.topOfAtmosphereIrradiance.y, light.topOfAtmosphereIrradiance.z};
+                if (ImGui::DragFloat3("TOA irradiance (W/m2/nm)", irradiance, 0.01f,
+                        0.0f, 100.0f, "%.5f", ImGuiSliderFlags_AlwaysClamp)) {
+                    light.topOfAtmosphereIrradiance = float3(irradiance[0], irradiance[1], irradiance[2]);
+                    celestialChanged = true;
+                }
+                ImGui::TextUnformatted("Spectral samples: 680, 550, 440 nm");
+            } else {
+                float color[] = {light.color.x, light.color.y, light.color.z};
+                if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
+                    light.color = float3(color[0], color[1], color[2]);
+                    celestialChanged = true;
+                }
+                celestialChanged |= ImGui::DragFloat("Illuminance (lux)", &light.illuminance,
+                    0.1f, 0.0f, 1e12f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            }
+            ImGui::BeginDisabled(automaticCelestial);
+            float direction[] = {light.direction.x, light.direction.y, light.direction.z};
+            if (ImGui::DragFloat3("Emission direction", direction, 0.01f)) {
+                light.direction = float3(direction[0], direction[1], direction[2]);
+                celestialChanged = true;
+            }
+            float radiusDegrees = light.angularRadius * 57.295779513f;
+            if (ImGui::SliderFloat("Angular radius (deg)", &radiusDegrees, 0.0f, 10.0f)) {
+                light.angularRadius = radiusDegrees / 57.295779513f;
+                celestialChanged = true;
+            }
+            ImGui::EndDisabled();
+            if (automaticCelestial) {
+                const auto evaluated = renderWorld_.environmentSnapshot();
+                const auto& evaluatedLight = evaluated.celestial[entry.second == &celestialEnvironment.sun ? 0 : 1];
+                ImGui::Text("Evaluated direction: %.4f, %.4f, %.4f", evaluatedLight.direction.x,
+                    evaluatedLight.direction.y, evaluatedLight.direction.z);
+                ImGui::Text("Evaluated radius: %.4f deg", evaluatedLight.angularRadius * 57.295779513f);
+            }
+            ImGui::TreePop();
+        }
+    }
+    if (physicalAtmosphere && ImGui::TreeNode("Weather and clouds")) {
+        auto& weather = celestialEnvironment.weather;
+        celestialChanged |= drawCloudControls(celestialEnvironment.weather, celestialEnvironment.atmosphere);
+        celestialChanged |= ImGui::DragFloat("Aerosol density", &weather.aerosolDensity,
+            0.01f, 0.0f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::SliderFloat("Humidity", &weather.humidity, 0.0f, 1.0f, "%.3f");
+        celestialChanged |= ImGui::SliderFloat("Precipitation state", &weather.precipitation, 0.0f, 1.0f, "%.3f");
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNode("Volumetric fog")) {
+        auto& fog = celestialEnvironment.volumetricFog;
+        celestialChanged |= ImGui::Checkbox("Enabled", &fog.enabled);
+        celestialChanged |= ImGui::DragFloat("Fog height (m)", &fog.heightMeters, 0.1f);
+        celestialChanged |= ImGui::DragFloat("Density", &fog.density, 0.005f, 0.0f, 10.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::DragFloat("Height falloff", &fog.heightFalloff, 0.005f, 0.0f, 2.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::TreeNode("Second height layer")) {
+            celestialChanged |= ImGui::DragFloat("Height offset (m)", &fog.secondHeightOffsetMeters, 0.1f);
+            celestialChanged |= ImGui::DragFloat("Density", &fog.secondDensity, 0.005f, 0.0f, 10.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+            celestialChanged |= ImGui::DragFloat("Height falloff", &fog.secondHeightFalloff, 0.005f, 0.0f, 2.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::TreePop();
+        }
+        celestialChanged |= ImGui::ColorEdit3("Albedo", &fog.albedo.x, ImGuiColorEditFlags_Float);
+        celestialChanged |= ImGui::ColorEdit3("Emissive", &fog.emissive.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+        celestialChanged |= ImGui::InputFloat("Extinction scale", &fog.extinctionScale);
+        celestialChanged |= ImGui::SliderFloat("Scattering distribution", &fog.scatteringDistribution, -0.99f, 0.99f);
+        celestialChanged |= ImGui::InputFloat("Sun scattering intensity", &fog.directionalScatteringIntensity);
+        celestialChanged |= ImGui::InputFloat("Sky scattering intensity (without Lumen)", &fog.skyLightVolumetricScatteringIntensity);
+        celestialChanged |= ImGui::DragFloat("Sky occlusion distance (m)", &fog.skyOcclusionMaxDistanceMeters,
+            0.1f, 0.02f, 30.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::InputFloat("View distance (m)", &fog.distanceMeters);
+        celestialChanged |= ImGui::InputFloat("Start distance (m)", &fog.startDistanceMeters);
+        celestialChanged |= ImGui::InputFloat("Near fade distance (m)", &fog.nearFadeInDistanceMeters);
+        if (ImGui::TreeNode("Local fog volumes")) {
+            ImGui::TextWrapped("Enable local fog volumes on the Volumetric Fog render pass to inject these spheres.");
+            if (ImGui::Button("Add volume")) {
+                fog.localVolumes.emplace_back();
+                celestialChanged = true;
+            }
+            for (size_t index = 0; index < fog.localVolumes.size(); ++index) {
+                auto& volume = fog.localVolumes[index];
+                ImGui::PushID(static_cast<int>(index));
+                const bool open = ImGui::TreeNode("volume", "Volume %zu", index + 1);
+                if (open) {
+                    celestialChanged |= drawFogVolumeProperties(volume);
+                    const bool remove = ImGui::Button("Remove volume");
+                    ImGui::TreePop();
+                    if (remove) {
+                        fog.localVolumes.erase(fog.localVolumes.begin() + index);
+                        celestialChanged = true;
+                        ImGui::PopID();
+                        break;
+                    }
+                }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+        ImGui::TreePop();
+    }
+    if (physicalAtmosphere && ImGui::TreeNode("Atmosphere")) {
+        auto& atmosphere = celestialEnvironment.atmosphere;
+        const auto editSpectrum = [&](const char* label, float3& value, float maximum) {
+            float components[] = {value.x, value.y, value.z};
+            if (ImGui::DragFloat3(label, components, 0.0001f, 0.0f, maximum,
+                    "%.6f", ImGuiSliderFlags_AlwaysClamp)) {
+                value = float3(components[0], components[1], components[2]);
+                celestialChanged = true;
+            }
+        };
+        celestialChanged |= ImGui::InputScalarN("Planet center (m)", ImGuiDataType_Double,
+            atmosphere.planetCenter.data(), 3, nullptr, nullptr, "%.3f");
+        celestialChanged |= ImGui::DragFloat("Ground radius (km)", &atmosphere.bottomRadiusKm,
+            1.0f, 1.0f, 1e8f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::DragFloat("Atmosphere top radius (km)", &atmosphere.topRadiusKm,
+            1.0f, 1.0f, 1e8f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::DragFloat("Rayleigh scale height (km)", &atmosphere.rayleighScaleHeightKm,
+            0.1f, 0.001f, 1e5f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::DragFloat("Mie scale height (km)", &atmosphere.mieScaleHeightKm,
+            0.01f, 0.001f, 1e5f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::SliderFloat("Mie anisotropy", &atmosphere.mieAnisotropy, -0.99f, 0.99f, "%.3f");
+        editSpectrum("Ground albedo", atmosphere.groundAlbedo, 1.0f);
+        celestialChanged |= ImGui::DragFloat("Aerial perspective start depth (km)", &atmosphere.aerialPerspectiveStartDepthKm,
+            0.001f, 0.0f, 1e6f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        celestialChanged |= ImGui::DragFloat("Aerial LUT range (km)", &atmosphere.maxAerialDistanceKm,
+            1.0f, 0.001f, 1e6f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::TreeNode("Spectral coefficients")) {
+            ImGui::TextUnformatted("680, 550, 440 nm; coefficients in km^-1");
+            editSpectrum("Rayleigh scattering", atmosphere.rayleighScattering, 1000.0f);
+            editSpectrum("Mie scattering", atmosphere.mieScattering, 1000.0f);
+            editSpectrum("Mie extinction", atmosphere.mieExtinction, 1000.0f);
+            editSpectrum("Ozone absorption", atmosphere.ozoneAbsorption, 1000.0f);
+            celestialChanged |= ImGui::DragFloat("Ozone center (km)", &atmosphere.ozoneCenterAltitudeKm,
+                0.1f, 0.0f, 1e5f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            celestialChanged |= ImGui::DragFloat("Ozone half width (km)", &atmosphere.ozoneWidthKm,
+                0.1f, 0.001f, 1e5f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::TreePop();
+        }
+        ImGui::TreePop();
+    }
+    if (celestialChanged) { applyWorldEnvironmentEdit(std::move(celestialEnvironment)); }
+    if (renderGraphStatus_.starts_with("World environment edit rejected:")) {
+        ImGui::TextWrapped("%s", renderGraphStatus_.c_str());
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+
+    if (!changed) {
+        return;
+    }
+    beginEnvironmentEdit();
+    renderWorld_.setEnvironment(environment);
+    if (scene_.valid()) {
+        if (scene_.setEnvironment(environment)) {
+            sceneNonTransformDirty_ = true;
+            updateSceneDirtyState();
+        }
+    }
+    environmentUserEdited_ = true;
+    environmentFromSample_ = false;
+    preserveSampleEnvironmentForNextSceneLoad_ = false;
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Updated scene environment";
+}
+
+bool EditorApplication::drawIESProfileControls(scene::PunctualLight& light)
+{
+    ImGui::PushID("IESProfile");
+    ImGui::TextUnformatted("IES Profile");
+    bool changed = false;
+    if (ImGui::Button("Load .ies...")) {
+        std::string error;
+        const auto initialPath = light.iesProfile ? light.iesProfile->sourcePath : scene_.documentPath().parent_path();
+        const auto path = openAssetFileDialog(window_, initialPath, AssetFilePurpose::IESProfile, error);
+        if (!path.empty()) {
+            if (auto profile = scene::loadIESProfile(path, error)) {
+                light.iesProfile = std::move(profile);
+                if (light.properties.type == "point" && length(light.direction) < 0.000001f) {
+                    light.direction = float3(0.0f, -1.0f, 0.0f);
+                }
+                changed = true;
+            }
+        }
+        if (!error.empty()) { sceneStatus_ = std::move(error); }
+    }
+    if (light.iesProfile) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear profile")) {
+            light.iesProfile.reset();
+            light.useIESIntensity = false;
+            light.iesRollDegrees = 0.0f;
+            changed = true;
+        }
+    }
+    if (light.iesProfile) {
+        const auto& path = light.iesProfile->sourcePath;
+        const auto filename = path.filename().u8string();
+        const auto sourcePath = path.u8string();
+        ImGui::TextWrapped("%s", reinterpret_cast<const char*>(filename.c_str()));
+        ImGui::SetItemTooltip("%s", reinterpret_cast<const char*>(sourcePath.c_str()));
+        ImGui::Text("Measured peak: %.3g cd", light.iesProfile->peakCandela);
+        changed |= ImGui::Checkbox("Use measured peak", &light.useIESIntensity);
+        ImGui::SetItemTooltip("Use the peak candela from the IES file. The spot cone still limits the beam.");
+        changed |= ImGui::DragFloat("Profile roll (deg)", &light.iesRollDegrees, 0.5f);
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+void EditorApplication::drawLightingControls()
+{
+    ImGui::TextUnformatted("Physical Lighting (metres)");
+    ImGui::BeginDisabled(!scene_.valid());
+    ImGui::PushID("WorldLighting");
+    const auto& originalLighting = scene_.lighting();
+    auto lighting = originalLighting;
+    auto& exposure = lighting.autoExposure;
+    const bool hasExposurePass = std::any_of(renderGraph_.nodes().begin(), renderGraph_.nodes().end(),
+        [](const auto& node) { return node.type == "AutoExposurePass"; });
+    ImGui::BeginDisabled(!hasExposurePass);
+    bool changed = ImGui::Checkbox("Auto Exposure (Histogram)", &exposure.enabled);
+    ImGui::EndDisabled();
+    if (!hasExposurePass) { ImGui::TextDisabled("Add AutoExposurePass after HDR lighting to enable eye adaptation."); }
+    ImGui::BeginDisabled(hasExposurePass && exposure.enabled);
+    changed |= ImGui::DragFloat("Manual EV100", &lighting.exposureEV100,
+        0.1f, -32.0f, 32.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!hasExposurePass);
+    changed |= ImGui::DragFloat("Exposure Compensation (stops)", &exposure.compensation,
+        0.1f, -16.0f, 16.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    if (exposure.enabled && ImGui::TreeNode("Eye Adaptation")) {
+        changed |= ImGui::DragFloat("Min EV100", &exposure.minEV100,
+            0.1f, -32.0f, exposure.maxEV100, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Max EV100", &exposure.maxEV100,
+            0.1f, exposure.minEV100, 32.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Speed Up (stops/s)", &exposure.speedUp,
+            0.1f, 0.0f, 64.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Speed Down (stops/s)", &exposure.speedDown,
+            0.1f, 0.0f, 64.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Transition Distance (stops)", &exposure.transitionDistance,
+            0.1f, 0.0f, 16.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Low Percent", &exposure.lowPercent,
+            0.1f, 0.0f, exposure.highPercent - 0.1f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("High Percent", &exposure.highPercent,
+            0.1f, exposure.lowPercent + 0.1f, 100.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Histogram Min EV100", &exposure.histogramMinEV100,
+            0.1f, -32.0f, exposure.histogramMaxEV100 - 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::DragFloat("Histogram Max EV100", &exposure.histogramMaxEV100,
+            0.1f, exposure.histogramMinEV100 + 1.0f, 32.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::TreePop();
+    }
+    ImGui::EndDisabled();
+    for (const char* type : {"point", "spot"}) {
+        const std::string label = std::string("Add ") + type;
+        if (ImGui::Button(label.c_str())) {
+            scene::PunctualLight light;
+            light.name = type;
+            light.properties.type = type;
+            light.properties.intensityUnit = scene::LightUnit::Candela;
+            lighting.lights.push_back(std::move(light));
+            changed = true;
+        }
+    }
+    for (size_t i = 0; i < lighting.lights.size();) {
+        auto& light = lighting.lights[i];
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::TreeNode("Light", "%s #%zu", light.name.c_str(), i + 1)) {
+            changed |= drawPunctualLightProperties(light);
+            changed |= drawIESProfileControls(light);
+            const bool remove = ImGui::Button("Remove light");
+            ImGui::TreePop();
+            if (remove) {
+                lighting.lights.erase(lighting.lights.begin() + static_cast<std::ptrdiff_t>(i));
+                changed = true;
+                ImGui::PopID();
+                continue;
+            }
+        }
+        ImGui::PopID();
+        ++i;
+    }
+    if (ImGui::Button("Add rect light")) {
+        lighting.rectLights.emplace_back();
+        changed = true;
+    }
+    if (!lighting.rectLights.empty()) {
+        ImGui::PushID("RectLights");
+        for (size_t i = 0; i < lighting.rectLights.size();) {
+            auto& light = lighting.rectLights[i];
+            ImGui::PushID(static_cast<int>(i));
+            bool remove = false;
+            if (ImGui::TreeNode("RectLight", "%s #%zu", light.name.c_str(), i + 1)) {
+                changed |= drawRectLightProperties(light);
+                remove = ImGui::Button("Remove light");
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+            if (remove) {
+                lighting.rectLights.erase(lighting.rectLights.begin() + static_cast<std::ptrdiff_t>(i));
+                changed = true;
+            } else {
+                ++i;
+            }
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    ImGui::EndDisabled();
+    const bool removedLight = lighting.lights.size() < originalLighting.lights.size() ||
+        lighting.rectLights.size() < originalLighting.rectLights.size();
+    if (changed && scene_.setLighting(lighting)) {
+        if (removedLight) { discardRemovedWorldItemEdits(); }
+        renderWorld_.setLighting(scene_.lighting());
+        renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+        sceneNonTransformDirty_ = true;
+        updateSceneDirtyState();
+        viewportPreviewNeedsRender_ = true;
+    }
+}
+
+void EditorApplication::drawWorldItemInspector(scene::WorldItemId item)
+{
+    const size_t index = *findWorldItemIndex(item);
+    const auto name = scene_.worldItemName(item);
+    if (name.empty()) { ImGui::TextUnformatted(worldItemTypeLabel(item.type)); }
+    else { ImGui::TextUnformatted(name.data(), name.data() + name.size()); }
+    ImGui::Separator();
+
+    if (item.type == scene::WorldItemType::LocalFogVolume) {
+        auto environment = scene_.worldEnvironment();
+        if (!drawFogVolumeProperties(environment.volumetricFog.localVolumes[index])) { return; }
+        if (!scene_.setWorldEnvironment(std::move(environment))) {
+            sceneStatus_ = "Local fog volume edit rejected.";
+            return;
+        }
+    } else {
+        auto lighting = scene_.lighting();
+        bool edited;
+        if (item.type == scene::WorldItemType::PunctualLight) {
+            auto& light = lighting.lights[index];
+            edited = drawPunctualLightProperties(light);
+            edited |= drawIESProfileControls(light);
+        } else {
+            edited = drawRectLightProperties(lighting.rectLights[index]);
+        }
+        if (!edited) { return; }
+        if (!scene_.setLighting(std::move(lighting))) {
+            sceneStatus_ = "Light edit rejected.";
+            return;
+        }
+        renderWorld_.setLighting(scene_.lighting());
+    }
+    renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+    sceneNonTransformDirty_ = true;
+    updateSceneDirtyState();
+    viewportPreviewNeedsRender_ = true;
+}
+
+void EditorApplication::drawDecalControls()
+{
+    ImGui::PushID("SceneDecals");
+    if (ImGui::Button("Add decal")) {
+        scene::RenderDecal decal;
+        decal.id = 1;
+        while (std::ranges::find(scene_.decals(), decal.id, &scene::RenderDecal::id) != scene_.decals().end()) {
+            ++decal.id;
+        }
+        auto position = scene_.bounds().center();
+        if (const auto* selected = selectedSceneObject().tryGetComponent<scene::TransformComponent>()) {
+            position = float3(selected->worldMatrix.a03, selected->worldMatrix.a13, selected->worldMatrix.a23);
+        }
+        decal.worldFromDecal.a03 = position.x;
+        decal.worldFromDecal.a13 = position.y;
+        decal.worldFromDecal.a23 = position.z;
+        if (scene_.setDecal(decal)) {
+            sceneNonTransformDirty_ = true;
+            updateSceneDirtyState();
+            notifyDecalsChanged();
+        }
+    }
+    for (size_t i = 0; i < scene_.decals().size(); ++i) {
+        const auto& decal = scene_.decals()[i];
+        ImGui::PushID(static_cast<int>(decal.id));
+        bool removed = false;
+        if (ImGui::TreeNode("Projector", "Decal #%u", decal.id)) {
+            removed = drawDecalInspector(decal);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        if (removed) { break; }
+    }
+    ImGui::PopID();
+}
+
+bool EditorApplication::drawDecalInspector(scene::RenderDecal decal)
+{
+    const auto drawTexture = [&](const char* label, int32_t& index, std::filesystem::path& file) {
+        const auto textureName = [&](int32_t slot) {
+            return slot < 0 ? std::string("None") :
+                "[" + std::to_string(slot) + "] " + scene_.textures()[slot].name;
+        };
+        bool selected = false;
+        if (ImGui::BeginCombo(label, textureName(index).c_str())) {
+            if (ImGui::Selectable("Load texture file...")) {
+                std::string error;
+                file = openAssetFileDialog(window_, scene_.documentPath().parent_path(), AssetFilePurpose::Decal, error);
+                if (!error.empty()) { sceneStatus_ = std::move(error); }
+                selected = !file.empty();
+            }
+            for (int32_t i = -1; i < static_cast<int32_t>(scene_.textures().size()); ++i) {
+                if (ImGui::Selectable(textureName(i).c_str(), i == index)) {
+                    index = i;
+                    selected = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        return selected;
+    };
+    bool edited = ImGui::Checkbox("Enabled", &decal.enabled);
+    float position[3], rotation[3], size[3];
+    ImGuizmo::DecomposeMatrixToComponents(decal.worldFromDecal.a, position, rotation, size);
+    if (ImGui::DragFloat3("Position (m)", position, 0.01f)) {
+        decal.worldFromDecal.a03 = position[0];
+        decal.worldFromDecal.a13 = position[1];
+        decal.worldFromDecal.a23 = position[2];
+        edited = true;
+    }
+    const bool shearedOrReflected = matrixHasShear(decal.worldFromDecal) || affineDeterminant(decal.worldFromDecal) < 0.0f;
+    ImGui::BeginDisabled(shearedOrReflected);
+    bool shapeChanged = ImGui::DragFloat3("Rotation (deg)", rotation, 0.25f);
+    shapeChanged |= ImGui::DragFloat3("Size (m)", size, 0.01f, 0.0001f, 1e6f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::EndDisabled();
+    if (shearedOrReflected) { ImGui::TextDisabled("Rotation and size require an unreflected TRS transform."); }
+    if (shapeChanged) {
+        ImGuizmo::RecomposeMatrixFromComponents(position, rotation, size, decal.worldFromDecal.a);
+        edited = true;
+    }
+    edited |= ImGui::InputInt("Priority", &decal.priority);
+    edited |= ImGui::InputScalar("Receiver mask", ImGuiDataType_U32, &decal.receiverMask);
+    edited |= ImGui::ColorEdit4("Color and opacity", decal.baseColor.a, ImGuiColorEditFlags_Float);
+    std::filesystem::path colorFile, roughnessFile;
+    edited |= drawTexture("Color texture", decal.baseColorTexture, colorFile);
+    edited |= ImGui::SliderFloat("Roughness", &decal.roughness, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    edited |= ImGui::SliderFloat("Roughness opacity", &decal.roughnessOpacity, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    edited |= drawTexture("Roughness texture (R)", decal.roughnessTexture, roughnessFile);
+    const bool remove = ImGui::Button("Remove decal");
+    bool changed = false;
+    if (remove) {
+        if (gizmoWasUsing_) { finishViewportGizmoTransaction(); }
+        changed = scene_.removeDecal(decal.id);
+        if (changed) {
+            if (sceneSelection_.decalId == decal.id) { sceneSelection_ = {}; }
+            for (size_t i = transformCommands_.size(); i > 0; --i) {
+                const auto* edit = std::get_if<DecalTransformEditValue>(&transformCommands_[i - 1].before);
+                if (edit == nullptr || edit->id != decal.id) { continue; }
+                transformCommands_.erase(transformCommands_.begin() + static_cast<ptrdiff_t>(i - 1));
+                if (i <= transformCommandCursor_) { --transformCommandCursor_; }
+                if (static_cast<int64_t>(i) <= savedTransformCommandCursor_) { --savedTransformCommandCursor_; }
+            }
+        }
+    } else if (edited) {
+        changed = scene_.setDecal(decal, colorFile, roughnessFile);
+        if (!changed && (!colorFile.empty() || !roughnessFile.empty())) {
+            sceneStatus_ = "Could not bind decal texture " + (colorFile.empty() ? roughnessFile : colorFile).string();
+        }
+    }
+    if (changed) {
+        sceneNonTransformDirty_ = true;
+        updateSceneDirtyState();
+        notifyDecalsChanged();
+    }
+    return remove && changed;
+}
+
+std::filesystem::path EditorApplication::browseShellFurTextureFile(const std::filesystem::path& currentPath)
+{
+    std::filesystem::path initialDir = currentPath;
+    if (initialDir.empty()) {
+        initialDir = !scene_.documentPath().empty()
+            ? scene_.documentPath().parent_path()
+            : scene_.sourcePath().parent_path();
+    } else if (initialDir.is_relative()) {
+        const std::filesystem::path baseDir = !scene_.documentPath().empty()
+            ? scene_.documentPath().parent_path()
+            : scene_.sourcePath().parent_path();
+        if (!baseDir.empty()) {
+            initialDir = (baseDir / initialDir).lexically_normal();
+        }
+    }
+    std::string error;
+    std::filesystem::path picked = openAssetFileDialog(window_, initialDir, AssetFilePurpose::ShellFurTexture, error);
+    if (!error.empty()) {
+        sceneStatus_ = std::move(error);
+    }
+    return picked;
+}
+
+void EditorApplication::beginEnvironmentEdit()
+{
+    if (environmentEditBaselineValid_) {
+        return;
+    }
+    environmentEditBaseline_ = renderWorld_.environment();
+    environmentEditBaselineValid_ = true;
+    environmentEditBaselineUserEdited_ = environmentUserEdited_;
+    environmentEditBaselineFromSample_ = environmentFromSample_;
+}
+
+
+void EditorApplication::drawSceneNode(scene::SceneEntity entity, std::span<const scene::SceneEntity> revealPath,
+    const SceneGraphAttachmentMap& attachments)
+{
+    const auto& graph = scene_.sceneGraph();
+    const auto object = graph.object(entity);
+    const auto* sourceNode = object.tryGetComponent<scene::SourceNodeComponent>();
+    const bool sourceMount = object.hasComponent<scene::SceneSourceComponent>();
+    if (sourceNode == nullptr && !sourceMount) { return; }
+    const auto* placement = scene_.terrainPlacementForObject(entity);
+    if (placement && !placement->enabled) { return; }
+
+    const auto& name = object.getComponent<scene::TagComponent>().name;
+    const auto& relationship = object.getComponent<scene::RelationshipComponent>();
+    const auto* mesh = object.tryGetComponent<scene::MeshComponent>();
+    const std::string label = sourceMount || placement ? name : "[" + std::to_string(sourceNode->nodeIndex) + "] " + name;
+    std::string tags;
+    if (sourceMount) {
+        tags = "Source ";
+    } else if (placement) {
+        tags = "Terrain Anchor ";
+    }
+    if (mesh != nullptr && mesh->meshIndex >= 0) {
+        tags += "M";
+        tags += std::to_string(mesh->meshIndex);
+        tags += " ";
+    }
+    if (const auto* camera = object.tryGetComponent<scene::CameraComponent>(); camera != nullptr && camera->cameraIndex >= 0) {
+        tags += "C";
+        tags += std::to_string(camera->cameraIndex);
+        tags += " ";
+    }
+    if (const auto* light = object.tryGetComponent<scene::LightComponent>(); light != nullptr && light->lightIndex >= 0) {
+        tags += "L";
+        tags += std::to_string(light->lightIndex);
+        tags += " ";
+    }
+    if (!object.getComponent<scene::VisibilityComponent>().worldVisible) {
+        tags += "hidden";
+    }
+
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+
+    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth |
+        (sourceMount ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_OpenOnArrow);
+    const bool hasPrimitives = !placement && mesh != nullptr && !mesh->renderNodeIndices.empty();
+    const auto attached = attachments.find(entity);
+    const bool leaf = relationship.children.empty() && !hasPrimitives && attached == attachments.end();
+    if (leaf) {
+        flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    }
+    if (sceneSelection_.object == entity && sceneSelection_.sceneLifetimeRevision == graph.lifetimeRevision() &&
+        sceneSelection_.renderNodeIndex == scene::kInvalidSceneIndex) {
+        flags |= ImGuiTreeNodeFlags_Selected;
+    }
+
+    const bool reveal = !revealPath.empty() && revealPath.back() == entity;
+    if (reveal) { ImGui::SetNextItemOpen(true); }
+    const bool probeRow = gizmoSmokeInput_ && gizmoSmokeInput_->sceneTreeProbe == entity &&
+        gizmoSmokeInput_->sceneTreePrimitiveProbe == scene::kInvalidSceneIndex &&
+        !gizmoSmokeInput_->sceneTreeDecalProbe && !gizmoSmokeInput_->sceneTreeWorldItemProbe;
+    if (probeRow) { gizmoSmokeInput_->sceneTreeDepth = ImGui::GetCurrentWindow()->DC.TreeDepth; }
+    const bool open = ImGui::TreeNodeEx(
+        reinterpret_cast<void*>(static_cast<intptr_t>(entity)),
+        flags,
+        "%s",
+        label.c_str());
+    if (probeRow) {
+        const auto min = ImGui::GetItemRectMin();
+        const auto max = ImGui::GetItemRectMax();
+        gizmoSmokeInput_->sceneTreeRow = std::array{
+            min.x + ImGui::GetTreeNodeToLabelSpacing() + 2.0f, (min.y + max.y) * 0.5f};
+    }
+    if (sourceNode != nullptr && ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+        sceneSelection_ = SceneSelection{
+            .type = SceneSelectionType::Node,
+            .object = entity,
+            .sceneLifetimeRevision = graph.lifetimeRevision(),
+            .index = sourceNode->nodeIndex,
+            .nodeIndex = sourceNode->nodeIndex,
+            .meshIndex = mesh != nullptr ? mesh->meshIndex : scene::kInvalidSceneIndex,
+        };
+    }
+    if (ImGui::IsItemHovered()) {
+        const auto& world = object.getComponent<scene::TransformComponent>().worldMatrix;
+        const float3 translation(world.a03, world.a13, world.a23);
+        const char* parentName = relationship.parent != scene::kNullSceneEntity
+            ? graph.object(relationship.parent).getComponent<scene::TagComponent>().name.c_str()
+            : "Scene";
+        ImGui::SetTooltip(
+            "Parent: %s\nWorld translation: %s",
+            parentName,
+            scene::formatVec3(translation).c_str());
+    }
+    ImGui::TableNextColumn();
+    if (tags.empty()) {
+        ImGui::TextDisabled("-");
+    } else {
+        ImGui::TextUnformatted(tags.c_str());
+    }
+
+    if (open && !leaf) {
+        const auto childRevealPath = reveal ? revealPath.first(revealPath.size() - 1) : std::span<const scene::SceneEntity>{};
+        if (hasPrimitives) {
+            for (const int32_t renderNodeIndex : mesh->renderNodeIndices) {
+                drawScenePrimitive(renderNodeIndex);
+            }
+        }
+        for (const scene::SceneEntity child : relationship.children) {
+            drawSceneNode(child, childRevealPath, attachments);
+        }
+        if (attached != attachments.end()) {
+            for (const auto* decal : attached->second.decals) { drawSceneDecal(*decal); }
+            for (const auto* fur : attached->second.shellFurs) { drawSceneShellFur(*fur); }
+            for (const auto item : attached->second.worldItems) { drawSceneWorldItem(item); }
+        }
+        ImGui::TreePop();
+    }
+}
+
+void EditorApplication::drawScenePrimitive(int32_t renderNodeIndex)
+{
+    const auto& instance = scene_.renderNodes()[renderNodeIndex];
+    const auto& primitive = scene_.renderPrimitives()[instance.renderPrimitiveIndex];
+    const std::string label = "Primitive " + std::to_string(primitive.primitiveIndex);
+    const auto lifetime = scene_.sceneGraph().lifetimeRevision();
+    ImGui::PushID(renderNodeIndex);
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    const bool selected = sceneSelection_.sceneLifetimeRevision == lifetime &&
+        sceneSelection_.renderNodeIndex == renderNodeIndex;
+    const auto flags = ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen |
+        ImGuiTreeNodeFlags_SpanAvailWidth | (selected ? ImGuiTreeNodeFlags_Selected : 0);
+    ImGui::TreeNodeEx("PrimitiveInstance", flags, "%s", label.c_str());
+    if (gizmoSmokeInput_ && gizmoSmokeInput_->sceneTreePrimitiveProbe == renderNodeIndex) {
+        const auto min = ImGui::GetItemRectMin();
+        const auto max = ImGui::GetItemRectMax();
+        gizmoSmokeInput_->sceneTreeDepth = ImGui::GetCurrentWindow()->DC.TreeDepth;
+        gizmoSmokeInput_->sceneTreeRow = std::array{
+            min.x + ImGui::GetTreeNodeToLabelSpacing() + 2.0f, (min.y + max.y) * 0.5f};
+    }
+    if (ImGui::IsItemClicked()) {
+        sceneSelection_ = SceneSelection{
+            .type = SceneSelectionType::RenderPrimitive,
+            .object = instance.object,
+            .sceneLifetimeRevision = lifetime,
+            .index = instance.renderPrimitiveIndex,
+            .nodeIndex = instance.nodeIndex,
+            .meshIndex = primitive.meshIndex,
+            .primitiveIndex = primitive.primitiveIndex,
+            .renderNodeIndex = renderNodeIndex,
+        };
+        gizmoOperation_ = GizmoOperation::Translate;
+    }
+    ImGui::SetItemTooltip("%s", primitive.name.c_str());
+    ImGui::TableNextColumn();
+    if (instance.materialIndex >= 0) {
+        const auto& material = scene_.materials()[instance.materialIndex].name;
+        ImGui::TextUnformatted(material.c_str());
+        ImGui::SetItemTooltip("%s", material.c_str());
+    }
+    ImGui::PopID();
+}
+
+void EditorApplication::drawSceneDecal(const scene::RenderDecal& decal)
+{
+    const auto lifetime = scene_.sceneGraph().lifetimeRevision();
+    const auto name = scene_.decalName(decal.id);
+    const auto label = name.empty() ? "Decal #" + std::to_string(decal.id) : std::string(name);
+    const bool selected = sceneSelection_.sceneLifetimeRevision == lifetime && sceneSelection_.decalId == decal.id;
+    const auto flags = ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen |
+        ImGuiTreeNodeFlags_SpanAvailWidth | (selected ? ImGuiTreeNodeFlags_Selected : 0);
+    ImGui::PushID("SceneDecal");
+    ImGui::PushID(static_cast<int>(decal.id));
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TreeNodeEx("Projector", flags, "%s", label.c_str());
+    if (gizmoSmokeInput_ && gizmoSmokeInput_->sceneTreeDecalProbe == decal.id) {
+        const auto min = ImGui::GetItemRectMin();
+        const auto max = ImGui::GetItemRectMax();
+        gizmoSmokeInput_->sceneTreeDepth = ImGui::GetCurrentWindow()->DC.TreeDepth;
+        gizmoSmokeInput_->sceneTreeRow = std::array{
+            min.x + ImGui::GetTreeNodeToLabelSpacing() + 2.0f, (min.y + max.y) * 0.5f};
+    }
+    if (ImGui::IsItemClicked()) {
+        sceneSelection_ = SceneSelection{
+            .type = SceneSelectionType::Decal,
+            .sceneLifetimeRevision = lifetime,
+            .decalId = decal.id,
+        };
+        gizmoOperation_ = GizmoOperation::Translate;
+    }
+    ImGui::TableNextColumn();
+    ImGui::TextUnformatted(decal.enabled ? "Decal" : "Decal (disabled)");
+    ImGui::PopID();
+    ImGui::PopID();
+}
+
+void EditorApplication::drawSceneWorldItem(scene::WorldItemId item)
+{
+    const auto lifetime = scene_.sceneGraph().lifetimeRevision();
+    const auto name = scene_.worldItemName(item);
+    const char* tag = worldItemTypeLabel(item.type);
+    const auto label = name.empty() ? std::string(tag) + " " + std::to_string(*findWorldItemIndex(item) + 1) : std::string(name);
+    const bool selected = sceneSelection_.sceneLifetimeRevision == lifetime && sceneSelection_.worldItem == item;
+    const auto flags = ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen |
+        ImGuiTreeNodeFlags_SpanAvailWidth | (selected ? ImGuiTreeNodeFlags_Selected : 0);
+    ImGui::PushID(tag);
+    ImGui::PushID(reinterpret_cast<const void*>(static_cast<uintptr_t>(item.id)));
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TreeNodeEx("WorldItem", flags, "%s", label.c_str());
+    if (gizmoSmokeInput_ && gizmoSmokeInput_->sceneTreeWorldItemProbe == item) {
+        const auto min = ImGui::GetItemRectMin();
+        const auto max = ImGui::GetItemRectMax();
+        gizmoSmokeInput_->sceneTreeDepth = ImGui::GetCurrentWindow()->DC.TreeDepth;
+        gizmoSmokeInput_->sceneTreeRow = std::array{
+            min.x + ImGui::GetTreeNodeToLabelSpacing() + 2.0f, (min.y + max.y) * 0.5f};
+    }
+    if (ImGui::IsItemClicked()) {
+        sceneSelection_ = SceneSelection{
+            .type = SceneSelectionType::WorldItem,
+            .sceneLifetimeRevision = lifetime,
+            .worldItem = item,
+        };
+        gizmoOperation_ = GizmoOperation::Translate;
+    }
+    ImGui::TableNextColumn();
+    ImGui::TextUnformatted(tag);
+    ImGui::PopID();
+    ImGui::PopID();
+}
+
+
+} // namespace metallic

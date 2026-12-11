@@ -1,0 +1,2376 @@
+#include "Editor/EditorApplicationInternal.h"
+#include "Editor/StreamSceneOpen.h"
+#include "Editor/WorldItemBounds.h"
+#include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
+#include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
+#include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Scene/IESProfile.h"
+#include "Runtime/Task/TaskSystem.h"
+#include "imgui_internal.h"
+#include "ImGuizmo.h"
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <future>
+#include <limits>
+#include <system_error>
+
+namespace metallic {
+
+using namespace editor_app_detail;
+
+scene::ConstSceneObject EditorApplication::selectedSceneObject() const
+{
+    if (!scene_.valid() || sceneSelection_.object == scene::kNullSceneEntity ||
+        sceneSelection_.sceneLifetimeRevision != scene_.sceneGraph().lifetimeRevision()) {
+        return {};
+    }
+    const scene::ConstSceneObject object =
+        scene_.sceneGraph().object(sceneSelection_.object);
+    return object && object.hasComponent<scene::ActiveSceneComponent>()
+        ? object
+        : scene::ConstSceneObject{};
+}
+
+const scene::RenderNode* EditorApplication::selectedRenderNode() const
+{
+    const auto index = sceneSelection_.renderNodeIndex;
+    if (index < 0 || static_cast<size_t>(index) >= scene_.renderNodes().size() ||
+        sceneSelection_.sceneLifetimeRevision != scene_.sceneGraph().lifetimeRevision()) {
+        return nullptr;
+    }
+    return &scene_.renderNodes()[index];
+}
+
+const scene::RenderDecal* EditorApplication::findDecal(uint32_t id) const
+{
+    const auto& decals = scene_.decals();
+    const auto found = std::ranges::find(decals, id, &scene::RenderDecal::id);
+    return found != decals.end() ? &*found : nullptr;
+}
+
+const scene::RenderDecal* EditorApplication::selectedDecal() const
+{
+    return sceneSelection_.decalId && sceneSelection_.sceneLifetimeRevision == scene_.sceneGraph().lifetimeRevision()
+        ? findDecal(*sceneSelection_.decalId) : nullptr;
+}
+
+std::optional<size_t> EditorApplication::findWorldItemIndex(scene::WorldItemId item) const
+{
+    const auto find = [item](const auto& items) -> std::optional<size_t> {
+        const auto it = std::ranges::find_if(items, [item](const auto& value) { return value.stableId == item.id; });
+        if (it == items.end()) { return std::nullopt; }
+        return static_cast<size_t>(it - items.begin());
+    };
+    switch (item.type) {
+    case scene::WorldItemType::LocalFogVolume: return find(scene_.worldEnvironment().volumetricFog.localVolumes);
+    case scene::WorldItemType::PunctualLight: return find(scene_.lighting().lights);
+    case scene::WorldItemType::RectLight: return find(scene_.lighting().rectLights);
+    }
+    return std::nullopt;
+}
+
+std::optional<scene::WorldItemId> EditorApplication::selectedWorldItem() const
+{
+    const auto item = sceneSelection_.worldItem;
+    if (item && sceneSelection_.sceneLifetimeRevision == scene_.sceneGraph().lifetimeRevision() && findWorldItemIndex(*item)) {
+        return item;
+    }
+    return std::nullopt;
+}
+
+std::optional<float3> EditorApplication::worldItemPosition(scene::WorldItemId item) const
+{
+    const auto transform = worldItemTransform(item);
+    if (!transform) { return std::nullopt; }
+    return std::visit([](const auto& value) { return value.position; }, *transform);
+}
+
+std::optional<editor::WorldItemGizmoTransform> EditorApplication::worldItemTransform(scene::WorldItemId item) const
+{
+    const auto index = findWorldItemIndex(item);
+    if (!index) { return std::nullopt; }
+    switch (item.type) {
+    case scene::WorldItemType::LocalFogVolume:
+        return editor::captureWorldItemGizmoTransform(scene_.worldEnvironment().volumetricFog.localVolumes[*index]);
+    case scene::WorldItemType::PunctualLight:
+        return editor::captureWorldItemGizmoTransform(scene_.lighting().lights[*index]);
+    case scene::WorldItemType::RectLight:
+        return editor::captureWorldItemGizmoTransform(scene_.lighting().rectLights[*index]);
+    }
+    return std::nullopt;
+}
+
+bool EditorApplication::setWorldItemTransform(scene::WorldItemId item, const editor::WorldItemGizmoTransform& transform,
+    GizmoOperation operation)
+{
+    const auto index = findWorldItemIndex(item);
+    if (!index) { return false; }
+    if (item.type == scene::WorldItemType::LocalFogVolume) {
+        auto environment = scene_.worldEnvironment();
+        editor::applyWorldItemGizmoTransform(environment.volumetricFog.localVolumes[*index], transform, operation);
+        if (!scene_.setWorldEnvironment(std::move(environment))) { return false; }
+    } else {
+        auto lighting = scene_.lighting();
+        if (item.type == scene::WorldItemType::PunctualLight) {
+            editor::applyWorldItemGizmoTransform(lighting.lights[*index], transform, operation);
+        } else {
+            editor::applyWorldItemGizmoTransform(lighting.rectLights[*index], transform, operation);
+        }
+        if (!scene_.setLighting(std::move(lighting))) { return false; }
+        renderWorld_.setLighting(scene_.lighting());
+    }
+    renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+    viewportPreviewNeedsRender_ = true;
+    return true;
+}
+
+void EditorApplication::discardRemovedWorldItemEdits()
+{
+    if (sceneSelection_.worldItem && !findWorldItemIndex(*sceneSelection_.worldItem)) { sceneSelection_ = {}; }
+    for (size_t i = transformCommands_.size(); i > 0; --i) {
+        const auto* edit = std::get_if<WorldItemTransformEditValue>(&transformCommands_[i - 1].before);
+        if (edit == nullptr || findWorldItemIndex(edit->item)) { continue; }
+        transformCommands_.erase(transformCommands_.begin() + static_cast<ptrdiff_t>(i - 1));
+        if (i <= transformCommandCursor_) { --transformCommandCursor_; }
+        if (static_cast<int64_t>(i) <= savedTransformCommandCursor_) { --savedTransformCommandCursor_; }
+    }
+}
+
+int32_t EditorApplication::selectedNodeIndex() const
+{
+    if (sceneSelection_.object != scene::kNullSceneEntity) {
+        const scene::ConstSceneObject object = selectedSceneObject();
+        if (!object) {
+            return scene::kInvalidSceneIndex;
+        }
+        if (const scene::SourceNodeComponent* source =
+                object.tryGetComponent<scene::SourceNodeComponent>()) {
+            return source->nodeIndex >= 0 &&
+                    static_cast<size_t>(source->nodeIndex) < scene_.nodes().size()
+                ? source->nodeIndex
+                : scene::kInvalidSceneIndex;
+        }
+        return scene::kInvalidSceneIndex;
+    }
+    int32_t nodeIndex = sceneSelection_.nodeIndex;
+    if (nodeIndex == scene::kInvalidSceneIndex && sceneSelection_.type == SceneSelectionType::Node) {
+        nodeIndex = sceneSelection_.index;
+    }
+    return nodeIndex >= 0 && static_cast<size_t>(nodeIndex) < scene_.nodes().size()
+        ? nodeIndex
+        : scene::kInvalidSceneIndex;
+}
+
+void EditorApplication::notifySceneTransformChanged(bool geometryChanged)
+{
+    renderWorld_.notifySceneTransformChanged(geometryChanged);
+    historyResources_.invalidateAll(geometryChanged ? render::HistoryInvalidationReason::GeometryMotion :
+        render::HistoryInvalidationReason::Discontinuity);
+    historyFrameIndex_ = 0;
+    if (graphExecutor_ == nullptr || !graphExecutor_->compiled()) {
+        viewportPreviewValid_ = false;
+    }
+    viewportPreviewNeedsRender_ = true;
+
+}
+
+void EditorApplication::notifyScenePropertiesChanged()
+{
+    renderWorld_.notifySceneChanged();
+    historyResources_.invalidateAll();
+    historyFrameIndex_ = 0;
+    if (graphExecutor_ == nullptr || !graphExecutor_->compiled()) {
+        viewportPreviewValid_ = false;
+    }
+    viewportPreviewNeedsRender_ = true;
+}
+
+void EditorApplication::notifyDecalsChanged()
+{
+    renderWorld_.notifySceneChanged(render::RenderChangeBits::InvalidateTemporalHistory);
+    historyResources_.invalidateAll();
+    historyFrameIndex_ = 0;
+    viewportPreviewNeedsRender_ = true;
+}
+
+bool EditorApplication::setDecalWorldMatrix(const scene::RenderDecal& decal, const float4x4& worldMatrix)
+{
+    if (scene::matrixNearlyEqual(decal.worldFromDecal, worldMatrix)) { return true; }
+    auto edited = decal;
+    edited.worldFromDecal = worldMatrix;
+    if (!scene_.setDecal(edited)) { return false; }
+    notifyDecalsChanged();
+    return true;
+}
+
+bool EditorApplication::canAlignSelectedObjectToView() const
+{
+    if (!scene_.valid() || pendingSceneLoad_.valid() || pendingSceneResourcePreparation_ || fullRoamActive_) {
+        return false;
+    }
+    if (selectedDecal() || selectedWorldItem()) { return true; }
+    const auto object = selectedSceneObject();
+    return object.hasComponent<scene::TransformComponent>() && object.hasComponent<scene::SourceNodeComponent>() &&
+        !object.hasComponent<scene::GeneratedComponent>() && !scene_.terrainPlacementForObject(object.entity());
+}
+
+void EditorApplication::alignSelectedObjectToView()
+{
+    const auto item = selectedWorldItem();
+    const auto* decal = selectedDecal();
+    const auto* instance = selectedRenderNode();
+    const auto object = selectedSceneObject();
+    const auto* transform = object.tryGetComponent<scene::TransformComponent>();
+    const auto* currentWorld = decal ? &decal->worldFromDecal : instance ? &instance->worldMatrix :
+        transform ? &transform->worldMatrix : nullptr;
+    if (!item && !currentWorld) { return; }
+
+    const auto camera = cameraFrameFrom(viewportView_.cameraProperties());
+    // Cameras, decal projectors and directional local lights all look along local -Z.
+    float4x4 world(float4(camera.right, 0.0f), float4(camera.viewUp, 0.0f),
+        float4(-camera.forward, 0.0f), float4(camera.eye, 1.0f));
+    if (currentWorld) {
+        const float determinant = affineDeterminant(*currentWorld);
+        if (!std::isfinite(determinant) || determinant == 0.0f) {
+            sceneStatus_ = "The selected transform is singular.";
+            return;
+        }
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto& column = (*currentWorld)[axis];
+            const float scale = std::hypot(column.x, column.y, column.z);
+            world[axis] = world[axis] * (axis == 0 && determinant < 0.0f ? -scale : scale);
+        }
+    }
+
+    constexpr auto operation = GizmoOperation::AlignPose;
+    const auto capture = [&]() -> SceneEditValue {
+        if (item) { return WorldItemTransformEditValue{*item, *worldItemTransform(*item), operation}; }
+        if (const auto* selected = selectedDecal()) {
+            return DecalTransformEditValue{selected->id, selected->worldFromDecal};
+        }
+        if (instance) { return PrimitiveTransformEditValue{sceneSelection_.renderNodeIndex, instance->localTransform}; }
+        return transform->localMatrix;
+    };
+    finishActiveTransformTransactions();
+    auto before = capture();
+    std::string reason;
+    if (!setSelectedObjectWorldMatrix(world, operation, reason)) {
+        sceneStatus_ = std::move(reason);
+        return;
+    }
+    pushSceneEditCommand(object.entity(), scene_.sceneGraph().lifetimeRevision(), std::move(before), capture());
+    sceneStatus_ = "Aligned selection to the viewport camera.";
+}
+
+bool EditorApplication::setSelectedObjectWorldMatrix(
+    const float4x4& worldMatrix,
+    GizmoOperation operation,
+    std::string& reason)
+{
+    if (const auto item = selectedWorldItem()) {
+        const auto current = *worldItemTransform(*item);
+        const auto* start = std::get_if<WorldItemTransformEditValue>(&gizmoStartValue_);
+        // ImGuizmo reports the scale relative to the beginning of the drag.
+        const auto& base = operation == GizmoOperation::Scale && start && start->item == *item
+            ? start->transform : current;
+        const auto edited = editor::editWorldItemGizmoTransform(base, worldMatrix, operation);
+        if (edited && (editor::worldItemGizmoTransformsEqual(current, *edited, operation) ||
+                setWorldItemTransform(*item, *edited, operation))) { return true; }
+        reason = "The fog or light transform edit was rejected.";
+        return false;
+    }
+    if (const auto* decal = selectedDecal()) {
+        if (setDecalWorldMatrix(*decal, worldMatrix)) { return true; }
+        reason = "The decal requires a finite, invertible projector transform.";
+        return false;
+    }
+    const scene::ConstSceneObject object = selectedSceneObject();
+    if (!object || !matrixIsFinite(worldMatrix)) {
+        reason = "Selected transform is invalid.";
+        return false;
+    }
+    if (object.hasComponent<scene::GeneratedComponent>()) {
+        reason = "Generated scene objects are read-only.";
+        return false;
+    }
+    if (!object.hasComponent<scene::SourceNodeComponent>()) {
+        reason = "Runtime-only scene objects are read-only until document serialization is available.";
+        return false;
+    }
+    if (const auto* instance = selectedRenderNode()) {
+        if (scene::matrixNearlyEqual(instance->worldMatrix, worldMatrix)) { return true; }
+        const auto index = sceneSelection_.renderNodeIndex;
+        const bool applied = operation == GizmoOperation::Translate
+            ? scene_.setRenderNodeWorldPosition(index, float3(worldMatrix.a03, worldMatrix.a13, worldMatrix.a23))
+            : scene_.setRenderNodeWorldTransform(index, worldMatrix);
+        if (!applied) {
+            reason = "The primitive transform could not be converted through its owning node.";
+            return false;
+        }
+        notifySceneTransformChanged(true);
+        return true;
+    }
+    const scene::TransformComponent* transform =
+        object.tryGetComponent<scene::TransformComponent>();
+    if (transform == nullptr) {
+        reason = "The selected object has no transform component.";
+        return false;
+    }
+    const float currentDeterminant = affineDeterminant(transform->worldMatrix);
+    const float editedDeterminant = affineDeterminant(worldMatrix);
+    if (!std::isfinite(editedDeterminant) || std::abs(editedDeterminant) <= 0.0000001f ||
+        (std::isfinite(currentDeterminant) && currentDeterminant * editedDeterminant < 0.0f)) {
+        reason = "The transform edit would become singular or change handedness.";
+        return false;
+    }
+    if (scene::matrixNearlyEqual(transform->worldMatrix, worldMatrix)) {
+        return true;
+    }
+
+    const uint64_t previousGeometryTransformRevision = scene_.geometryTransformRevision();
+    if (!scene_.setObjectWorldMatrix(object.entity(), worldMatrix)) {
+        reason = scene_.terrainPlacementForObject(object.entity()) ? "The terrain anchor is outside the heightfield." :
+            "The world transform could not be converted through the current parent hierarchy.";
+        return false;
+    }
+    notifySceneTransformChanged(
+        previousGeometryTransformRevision != scene_.geometryTransformRevision());
+    return true;
+}
+
+void EditorApplication::pushSceneEditCommand(
+    scene::SceneEntity object,
+    uint64_t sceneLifetimeRevision,
+    SceneEditValue before,
+    SceneEditValue after)
+{
+    bool valuesEqual = false;
+    if (const float4x4* beforeMatrix = std::get_if<float4x4>(&before)) {
+        const float4x4* afterMatrix = std::get_if<float4x4>(&after);
+        valuesEqual = afterMatrix != nullptr && scene::matrixNearlyEqual(*beforeMatrix, *afterMatrix);
+    } else if (const scene::CameraProperties* beforeCamera =
+                   std::get_if<scene::CameraProperties>(&before)) {
+        const scene::CameraProperties* afterCamera =
+            std::get_if<scene::CameraProperties>(&after);
+        valuesEqual = afterCamera != nullptr &&
+            scene::cameraPropertiesNearlyEqual(*beforeCamera, *afterCamera);
+    } else if (const scene::LightProperties* beforeLight =
+                   std::get_if<scene::LightProperties>(&before)) {
+        const scene::LightProperties* afterLight =
+            std::get_if<scene::LightProperties>(&after);
+        valuesEqual = afterLight != nullptr &&
+            scene::lightPropertiesNearlyEqual(*beforeLight, *afterLight);
+    } else if (const MaterialEditValue* beforeMaterial = std::get_if<MaterialEditValue>(&before)) {
+        const auto* afterMaterial = std::get_if<MaterialEditValue>(&after);
+        valuesEqual = afterMaterial != nullptr && beforeMaterial->materialIndex == afterMaterial->materialIndex &&
+            scene::materialPropertiesEqual(beforeMaterial->properties, afterMaterial->properties);
+    } else if (const auto* beforePrimitive = std::get_if<PrimitiveTransformEditValue>(&before)) {
+        const auto* afterPrimitive = std::get_if<PrimitiveTransformEditValue>(&after);
+        valuesEqual = afterPrimitive && beforePrimitive->renderNodeIndex == afterPrimitive->renderNodeIndex &&
+            scene::matrixNearlyEqual(beforePrimitive->localTransform, afterPrimitive->localTransform);
+    } else if (const auto* beforeDecal = std::get_if<DecalTransformEditValue>(&before)) {
+        const auto* afterDecal = std::get_if<DecalTransformEditValue>(&after);
+        valuesEqual = afterDecal != nullptr && beforeDecal->id == afterDecal->id &&
+            scene::matrixNearlyEqual(beforeDecal->worldMatrix, afterDecal->worldMatrix);
+    } else if (const auto* beforeItem = std::get_if<WorldItemTransformEditValue>(&before)) {
+        const auto* afterItem = std::get_if<WorldItemTransformEditValue>(&after);
+        valuesEqual = afterItem && beforeItem->item == afterItem->item &&
+            editor::worldItemGizmoTransformsEqual(beforeItem->transform, afterItem->transform, beforeItem->operation);
+    } else if (const auto* beforePlacement = std::get_if<TerrainPlacementEditValue>(&before)) {
+        const auto* afterPlacement = std::get_if<TerrainPlacementEditValue>(&after);
+        valuesEqual = afterPlacement && beforePlacement->id == afterPlacement->id &&
+            beforePlacement->enabled == afterPlacement->enabled;
+    }
+    const auto* beforeMaterial = std::get_if<MaterialEditValue>(&before);
+    const auto* afterMaterial = std::get_if<MaterialEditValue>(&after);
+    bool validTarget;
+    if (beforeMaterial) {
+        validTarget = afterMaterial != nullptr && beforeMaterial->materialIndex == afterMaterial->materialIndex &&
+            beforeMaterial->materialIndex >= 0 &&
+            static_cast<size_t>(beforeMaterial->materialIndex) < scene_.materials().size();
+    } else if (const auto* beforeDecal = std::get_if<DecalTransformEditValue>(&before)) {
+        const auto* afterDecal = std::get_if<DecalTransformEditValue>(&after);
+        validTarget = afterDecal && afterDecal->id == beforeDecal->id && findDecal(beforeDecal->id);
+    } else if (const auto* beforeItem = std::get_if<WorldItemTransformEditValue>(&before)) {
+        const auto* afterItem = std::get_if<WorldItemTransformEditValue>(&after);
+        validTarget = afterItem && beforeItem->item == afterItem->item && findWorldItemIndex(beforeItem->item);
+    } else if (const auto* beforePlacement = std::get_if<TerrainPlacementEditValue>(&before)) {
+        const auto* afterPlacement = std::get_if<TerrainPlacementEditValue>(&after);
+        validTarget = afterPlacement && afterPlacement->id == beforePlacement->id &&
+            scene_.terrainPlacementObject(beforePlacement->id) != scene::kNullSceneEntity;
+    } else {
+        validTarget = object != scene::kNullSceneEntity && scene_.sceneGraph().object(object);
+    }
+    if (!validTarget ||
+        sceneLifetimeRevision != scene_.sceneGraph().lifetimeRevision() ||
+        valuesEqual) {
+        updateSceneDirtyState();
+        return;
+    }
+    if (transformCommandCursor_ < transformCommands_.size()) {
+        transformCommands_.erase(
+            transformCommands_.begin() + static_cast<ptrdiff_t>(transformCommandCursor_),
+            transformCommands_.end());
+        if (savedTransformCommandCursor_ > static_cast<int64_t>(transformCommandCursor_)) {
+            savedTransformCommandCursor_ = -1;
+        }
+    }
+    transformCommands_.push_back(SceneEditCommand{
+        .object = object,
+        .sceneLifetimeRevision = sceneLifetimeRevision,
+        .before = std::move(before),
+        .after = std::move(after),
+    });
+    ++transformCommandCursor_;
+    constexpr size_t kTransformCommandCapacity = 256;
+    if (transformCommands_.size() > kTransformCommandCapacity) {
+        transformCommands_.erase(transformCommands_.begin());
+        --transformCommandCursor_;
+        if (savedTransformCommandCursor_ > 0) {
+            --savedTransformCommandCursor_;
+        } else if (savedTransformCommandCursor_ == 0) {
+            savedTransformCommandCursor_ = -1;
+        }
+    }
+    updateSceneDirtyState();
+}
+
+void EditorApplication::pushTransformCommand(
+    scene::SceneEntity object,
+    uint64_t sceneLifetimeRevision,
+    const float4x4& before,
+    const float4x4& after)
+{
+    pushSceneEditCommand(object, sceneLifetimeRevision, before, after);
+}
+
+void EditorApplication::beginInspectorPropertyEdit(
+    scene::SceneEntity object,
+    uint64_t sceneLifetimeRevision,
+    SceneEditValue before)
+{
+    const auto* previousMaterial = std::get_if<MaterialEditValue>(&inspectorPropertyStartValue_);
+    const auto* nextMaterial = std::get_if<MaterialEditValue>(&before);
+    const bool materialTargetChanged = previousMaterial != nullptr && nextMaterial != nullptr &&
+        previousMaterial->materialIndex != nextMaterial->materialIndex;
+    if (inspectorPropertyEditing_ &&
+        (inspectorPropertyEditingObject_ != object ||
+            inspectorPropertyEditingSceneLifetime_ != sceneLifetimeRevision ||
+            inspectorPropertyStartValue_.index() != before.index() || materialTargetChanged)) {
+        finishActiveInspectorPropertyTransaction();
+    }
+    if (inspectorPropertyEditing_) {
+        return;
+    }
+    inspectorPropertyEditing_ = true;
+    inspectorPropertyEditingObject_ = object;
+    inspectorPropertyEditingSceneLifetime_ = sceneLifetimeRevision;
+    inspectorPropertyStartValue_ = std::move(before);
+}
+
+void EditorApplication::finishActiveInspectorPropertyTransaction()
+{
+    if (!inspectorPropertyEditing_) {
+        return;
+    }
+
+    SceneEditValue after = inspectorPropertyStartValue_;
+    const scene::ConstSceneObject object =
+        inspectorPropertyEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()
+        ? scene_.sceneGraph().object(inspectorPropertyEditingObject_)
+        : scene::ConstSceneObject{};
+    bool hasAfter = false;
+    if (const auto* material = std::get_if<MaterialEditValue>(&inspectorPropertyStartValue_)) {
+        if (inspectorPropertyEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision() &&
+            material->materialIndex >= 0 &&
+            static_cast<size_t>(material->materialIndex) < scene_.materials().size()) {
+            after = MaterialEditValue{material->materialIndex, scene_.materials()[material->materialIndex]};
+            hasAfter = true;
+        }
+    } else if (std::holds_alternative<scene::CameraProperties>(inspectorPropertyStartValue_)) {
+        if (const scene::CameraComponent* camera =
+                object.tryGetComponent<scene::CameraComponent>()) {
+            after = camera->properties;
+            hasAfter = true;
+        }
+    } else if (std::holds_alternative<scene::LightProperties>(inspectorPropertyStartValue_)) {
+        if (const scene::LightComponent* light =
+                object.tryGetComponent<scene::LightComponent>()) {
+            after = light->properties;
+            hasAfter = true;
+        }
+    }
+
+    if (hasAfter) {
+        pushSceneEditCommand(
+            inspectorPropertyEditingObject_,
+            inspectorPropertyEditingSceneLifetime_,
+            inspectorPropertyStartValue_,
+            std::move(after));
+    }
+    inspectorPropertyEditing_ = false;
+    inspectorPropertyEditingObject_ = scene::kNullSceneEntity;
+    inspectorPropertyEditingSceneLifetime_ = 0;
+    inspectorPropertyStartValue_ = float4x4::Identity();
+}
+
+bool EditorApplication::applySceneEditValue(
+    scene::SceneEntity object,
+    const SceneEditValue& value)
+{
+    if (const auto* placement = std::get_if<TerrainPlacementEditValue>(&value)) {
+        const auto previousObject = scene_.terrainPlacementObject(placement->id);
+        std::string error;
+        if (!scene_.setTerrainPlacementEnabled(placement->id, placement->enabled, error)) {
+            sceneStatus_ = std::move(error);
+            return false;
+        }
+        if (!placement->enabled && sceneSelection_.object == previousObject) { sceneSelection_ = {}; }
+        notifyScenePropertiesChanged();
+        return true;
+    }
+    if (const auto* transform = std::get_if<WorldItemTransformEditValue>(&value)) {
+        const auto current = worldItemTransform(transform->item);
+        return current && (editor::worldItemGizmoTransformsEqual(*current, transform->transform, transform->operation) ||
+            setWorldItemTransform(transform->item, transform->transform, transform->operation));
+    }
+    if (const auto* transform = std::get_if<DecalTransformEditValue>(&value)) {
+        const auto* decal = findDecal(transform->id);
+        return decal && setDecalWorldMatrix(*decal, transform->worldMatrix);
+    }
+    if (const auto* transform = std::get_if<PrimitiveTransformEditValue>(&value)) {
+        if (!scene_.setRenderNodeLocalTransform(transform->renderNodeIndex, transform->localTransform)) { return false; }
+        notifySceneTransformChanged(true);
+        return true;
+    }
+    if (const auto* material = std::get_if<MaterialEditValue>(&value)) {
+        if (material->materialIndex < 0 ||
+            static_cast<size_t>(material->materialIndex) >= scene_.materials().size()) {
+            return false;
+        }
+        const auto& current = scene_.materials()[material->materialIndex];
+        const bool alphaMaskChanged = (current.alphaMode == "MASK") != (material->properties.alphaMode == "MASK");
+        if (scene::materialPropertiesEqual(current, material->properties)) {
+            return true;
+        }
+        if (!scene_.setMaterialProperties(material->materialIndex, material->properties)) {
+            return false;
+        }
+        notifySceneMaterialsChanged(alphaMaskChanged);
+        return true;
+    }
+    if (const float4x4* matrix = std::get_if<float4x4>(&value)) {
+        const uint64_t previousGeometryTransformRevision = scene_.geometryTransformRevision();
+        if (!scene_.setObjectLocalMatrix(object, *matrix)) {
+            return false;
+        }
+        notifySceneTransformChanged(
+            previousGeometryTransformRevision != scene_.geometryTransformRevision());
+        return true;
+    }
+    if (const scene::CameraProperties* camera =
+            std::get_if<scene::CameraProperties>(&value)) {
+        if (!scene_.setObjectCameraProperties(object, *camera)) {
+            return false;
+        }
+        notifyScenePropertiesChanged();
+        return true;
+    }
+    const scene::LightProperties* light = std::get_if<scene::LightProperties>(&value);
+    if (light == nullptr || !scene_.setObjectLightProperties(object, *light)) {
+        return false;
+    }
+    renderWorld_.setLighting(scene_.lighting());
+    renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+    notifyScenePropertiesChanged();
+    return true;
+}
+
+void EditorApplication::updateSceneDirtyState()
+{
+    const bool transformDirty = savedTransformCommandCursor_ < 0 ||
+        static_cast<int64_t>(transformCommandCursor_) != savedTransformCommandCursor_;
+    scene_.setDirty(sceneNonTransformDirty_ || transformDirty);
+}
+
+void EditorApplication::finishViewportGizmoTransaction()
+{
+    if (gizmoWasUsing_ && gizmoEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()) {
+        const auto editedObject = scene_.sceneGraph().object(gizmoEditingObject_);
+        if (const auto* primitive = std::get_if<PrimitiveTransformEditValue>(&gizmoStartValue_)) {
+            const auto& instance = scene_.renderNodes()[primitive->renderNodeIndex];
+            pushSceneEditCommand(gizmoEditingObject_, gizmoEditingSceneLifetime_, gizmoStartValue_,
+                PrimitiveTransformEditValue{primitive->renderNodeIndex, instance.localTransform});
+        } else if (const auto* before = std::get_if<DecalTransformEditValue>(&gizmoStartValue_)) {
+            if (const auto* decal = findDecal(before->id)) {
+                pushSceneEditCommand(scene::kNullSceneEntity, gizmoEditingSceneLifetime_, gizmoStartValue_,
+                    DecalTransformEditValue{decal->id, decal->worldFromDecal});
+            }
+        } else if (const auto* before = std::get_if<WorldItemTransformEditValue>(&gizmoStartValue_)) {
+            if (const auto after = worldItemTransform(before->item)) {
+                pushSceneEditCommand(scene::kNullSceneEntity, gizmoEditingSceneLifetime_, gizmoStartValue_,
+                    WorldItemTransformEditValue{before->item, *after, before->operation});
+            }
+        } else if (const auto* transform = editedObject.tryGetComponent<scene::TransformComponent>()) {
+            pushSceneEditCommand(gizmoEditingObject_, gizmoEditingSceneLifetime_, gizmoStartValue_, transform->localMatrix);
+        }
+    }
+    if (ImGuizmo::IsUsingAny()) {
+        ImGuizmo::Enable(false);
+        ImGuizmo::Enable(true);
+    }
+    gizmoWasUsing_ = false;
+    gizmoStartValue_ = float4x4::Identity();
+    gizmoEditingObject_ = scene::kNullSceneEntity;
+    gizmoEditingSceneLifetime_ = 0;
+    viewportGizmoCapturingMouse_ = false;
+}
+
+void EditorApplication::finishActiveTransformTransactions()
+{
+    if (gizmoWasUsing_) { finishViewportGizmoTransaction(); }
+    if (inspectorTransformEditing_) {
+        const scene::ConstSceneObject editedObject =
+            inspectorEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()
+            ? scene_.sceneGraph().object(inspectorEditingObject_)
+            : scene::ConstSceneObject{};
+        if (const scene::TransformComponent* transform =
+                editedObject.tryGetComponent<scene::TransformComponent>()) {
+            pushTransformCommand(
+                inspectorEditingObject_,
+                inspectorEditingSceneLifetime_,
+                inspectorStartLocalMatrix_,
+                transform->localMatrix);
+        }
+        inspectorTransformEditing_ = false;
+        inspectorEditingObject_ = scene::kNullSceneEntity;
+        inspectorEditingSceneLifetime_ = 0;
+    }
+    finishActiveInspectorPropertyTransaction();
+}
+
+void EditorApplication::undoTransform()
+{
+    finishActiveTransformTransactions();
+    if (transformCommandCursor_ == 0) {
+        return;
+    }
+    --transformCommandCursor_;
+    const SceneEditCommand& command = transformCommands_[transformCommandCursor_];
+    if (command.sceneLifetimeRevision != scene_.sceneGraph().lifetimeRevision() ||
+        !applySceneEditValue(command.object, command.before)) {
+        ++transformCommandCursor_;
+        return;
+    }
+    updateSceneDirtyState();
+}
+
+void EditorApplication::redoTransform()
+{
+    finishActiveTransformTransactions();
+    if (transformCommandCursor_ >= transformCommands_.size()) {
+        return;
+    }
+    const SceneEditCommand& command = transformCommands_[transformCommandCursor_];
+    if (command.sceneLifetimeRevision != scene_.sceneGraph().lifetimeRevision() ||
+        !applySceneEditValue(command.object, command.after)) {
+        return;
+    }
+    ++transformCommandCursor_;
+    updateSceneDirtyState();
+}
+
+void EditorApplication::resetTransformHistory()
+{
+    terrainPlacementKind_.reset();
+    transformCommands_.clear();
+    transformCommandCursor_ = 0;
+    savedTransformCommandCursor_ = 0;
+    gizmoWasUsing_ = false;
+    gizmoEditingObject_ = scene::kNullSceneEntity;
+    gizmoEditingSceneLifetime_ = 0;
+    inspectorTransformEditing_ = false;
+    inspectorEditingObject_ = scene::kNullSceneEntity;
+    inspectorEditingSceneLifetime_ = 0;
+    inspectorPropertyEditing_ = false;
+    inspectorPropertyEditingObject_ = scene::kNullSceneEntity;
+    inspectorPropertyEditingSceneLifetime_ = 0;
+    inspectorPropertyStartValue_ = float4x4::Identity();
+    sceneNonTransformDirty_ = false;
+    environmentEditBaselineValid_ = false;
+    environmentEditBaselineUserEdited_ = false;
+    environmentEditBaselineFromSample_ = false;
+    scenePicker_.clear();
+    scene_.setDirty(false);
+}
+
+void EditorApplication::saveScene()
+{
+    finishActiveTransformTransactions();
+    if (!scene_.valid()) {
+        sceneStatus_ = "No scene is open.";
+        return;
+    }
+    std::string message;
+    if (!scene_.save(message)) {
+        sceneStatus_ = message.empty() ? "Failed to save scene document." : message;
+        return;
+    }
+    const bool persistedEnvironmentEdit = sceneNonTransformDirty_ &&
+        environmentEditBaselineValid_;
+    savedTransformCommandCursor_ = static_cast<int64_t>(transformCommandCursor_);
+    sceneNonTransformDirty_ = false;
+    if (persistedEnvironmentEdit) {
+        environmentUserEdited_ = false;
+    }
+    environmentEditBaselineValid_ = false;
+    environmentEditBaselineUserEdited_ = false;
+    environmentEditBaselineFromSample_ = false;
+    scene_.setDirty(false);
+    sceneStatus_ = "Saved scene overrides: " + scene_.documentPath().string();
+}
+
+void EditorApplication::requestPendingSceneAction(
+    PendingSceneAction action,
+    std::filesystem::path path,
+    std::string value)
+{
+    finishActiveTransformTransactions();
+    pendingSceneAction_ = action;
+    pendingScenePath_ = std::move(path);
+    pendingSceneValue_ = std::move(value);
+    if (!scene_.dirty()) {
+        executePendingSceneAction();
+    }
+}
+
+void EditorApplication::executePendingSceneAction()
+{
+    const PendingSceneAction action = pendingSceneAction_;
+    const std::filesystem::path path = std::move(pendingScenePath_);
+    const std::string value = std::move(pendingSceneValue_);
+    pendingSceneAction_ = PendingSceneAction::None;
+    pendingScenePath_.clear();
+    pendingSceneValue_.clear();
+
+    switch (action) {
+    case PendingSceneAction::Clear:
+        cancelSceneLoad();
+        samplePipelineCache_.reset();
+        scene_.clear();
+        renderWorld_.setLighting({});
+        renderWorld_.setWorldEnvironment({});
+        renderWorld_.notifySceneChanged();
+        resetTransformHistory();
+        sceneSelection_ = SceneSelection{};
+        historyResources_.invalidateAll();
+        viewportPreviewValid_ = false;
+        sceneStatus_ = "No scene loaded.";
+        break;
+    case PendingSceneAction::Exit:
+        running_ = false;
+        break;
+    case PendingSceneAction::LoadScene:
+        copyToBuffer(path.string(), sceneFilePath_, sizeof(sceneFilePath_));
+        loadScene();
+        break;
+    case PendingSceneAction::LoadRenderGraph:
+        copyToBuffer(path.string(), graphFilePath_, sizeof(graphFilePath_));
+        loadRenderGraph();
+        break;
+    case PendingSceneAction::LoadSample:
+        loadBuiltInSample(value.c_str());
+        break;
+    case PendingSceneAction::CommitLoadedScene:
+        if (readySceneLoad_ != nullptr) {
+            commitLoadedScene(std::move(readySceneLoad_));
+        }
+        break;
+    case PendingSceneAction::None:
+        break;
+    }
+}
+
+void EditorApplication::drawUnsavedSceneModal()
+{
+    if (pendingSceneAction_ == PendingSceneAction::None || !scene_.dirty()) {
+        return;
+    }
+    ImGui::OpenPopup("Unsaved Scene Changes");
+    if (!ImGui::BeginPopupModal(
+            "Unsaved Scene Changes",
+            nullptr,
+            ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    ImGui::TextWrapped(
+        "Save changes to %s before continuing?",
+        scene_.documentPath().string().c_str());
+    ImGui::Spacing();
+    if (ImGui::Button("Save", ImVec2(100.0f * mainScale_, 0.0f))) {
+        saveScene();
+        if (!scene_.dirty()) {
+            ImGui::CloseCurrentPopup();
+            executePendingSceneAction();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Discard", ImVec2(100.0f * mainScale_, 0.0f))) {
+        if (pendingSceneAction_ == PendingSceneAction::Exit) {
+            ImGui::CloseCurrentPopup();
+            executePendingSceneAction();
+            ImGui::EndPopup();
+            return;
+        }
+        std::string message;
+        if (!scene_.revert(message)) {
+            sceneStatus_ = message.empty()
+                ? "Failed to discard scene changes."
+                : "Failed to discard scene changes: " + message;
+        } else {
+            renderWorld_.setLighting(scene_.lighting());
+            renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+            sceneSelection_ = SceneSelection{};
+            renderWorld_.notifySceneChanged();
+            if (environmentEditBaselineValid_) {
+                renderWorld_.setEnvironment(environmentEditBaseline_);
+                environmentUserEdited_ = environmentEditBaselineUserEdited_;
+                environmentFromSample_ = environmentEditBaselineFromSample_;
+                preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
+            }
+            resetTransformHistory();
+            historyResources_.invalidateAll();
+            historyFrameIndex_ = 0;
+            viewportPreviewValid_ = false;
+            viewportPreviewNeedsRender_ = true;
+            sceneStatus_ = std::move(message);
+            ImGui::CloseCurrentPopup();
+            executePendingSceneAction();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(100.0f * mainScale_, 0.0f))) {
+        if (pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) {
+            if (graphExecutor_ != nullptr) {
+                graphExecutor_->cancelSceneResourcePreparation();
+            }
+            readySceneLoad_.reset();
+            pendingSceneLoad_ = {};
+            pendingSceneLoadPath_.clear();
+            sceneStatus_ = "Loaded scene switch cancelled.";
+        }
+        pendingSceneAction_ = PendingSceneAction::None;
+        pendingScenePath_.clear();
+        pendingSceneValue_.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void EditorApplication::drawSelectedNodeTransformInspector()
+{
+    const scene::ConstSceneObject object = selectedSceneObject();
+    if (!object) {
+        return;
+    }
+    if (object.hasComponent<scene::GeneratedComponent>()) {
+        ImGui::TextDisabled("Generated scene objects are read-only.");
+        return;
+    }
+    if (!object.hasComponent<scene::SourceNodeComponent>()) {
+        ImGui::TextDisabled("Runtime-only object transforms are not serialized and are read-only.");
+        return;
+    }
+    if (inspectorPropertyEditing_) {
+        ImGui::TextDisabled("Finish the component property edit before using transform controls.");
+        return;
+    }
+    if (gizmoWasUsing_ || ImGuizmo::IsUsingAny()) {
+        ImGui::TextDisabled("Finish the viewport gizmo edit before using Inspector controls.");
+        return;
+    }
+    if (inspectorTransformEditing_ &&
+        (inspectorEditingObject_ != object.entity() ||
+            inspectorEditingSceneLifetime_ != scene_.sceneGraph().lifetimeRevision())) {
+        const scene::ConstSceneObject editedObject =
+            inspectorEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()
+            ? scene_.sceneGraph().object(inspectorEditingObject_)
+            : scene::ConstSceneObject{};
+        if (const scene::TransformComponent* editedTransform =
+                editedObject.tryGetComponent<scene::TransformComponent>()) {
+            pushTransformCommand(
+                inspectorEditingObject_,
+                inspectorEditingSceneLifetime_,
+                inspectorStartLocalMatrix_,
+                editedTransform->localMatrix);
+        }
+        inspectorTransformEditing_ = false;
+        inspectorEditingObject_ = scene::kNullSceneEntity;
+        inspectorEditingSceneLifetime_ = 0;
+    }
+    const scene::TransformComponent* transform =
+        object.tryGetComponent<scene::TransformComponent>();
+    if (transform == nullptr) {
+        return;
+    }
+
+    const float4x4 originalLocal = transform->localMatrix;
+    const bool finite = matrixIsFinite(originalLocal);
+    const float determinant = affineDeterminant(originalLocal);
+    const bool singular = !finite ||
+        !std::isfinite(determinant) || std::abs(determinant) <= 0.0000001f;
+    const bool shear = !singular && matrixHasShear(originalLocal);
+    const bool reflection = !singular && determinant < 0.0f;
+    float translation[3] = {
+        originalLocal.a03,
+        originalLocal.a13,
+        originalLocal.a23,
+    };
+    float rotation[3] = {};
+    float scale[3] = {1.0f, 1.0f, 1.0f};
+    if (!singular) {
+        ImGuizmo::DecomposeMatrixToComponents(originalLocal.a, translation, rotation, scale);
+        translation[0] = originalLocal.a03;
+        translation[1] = originalLocal.a13;
+        translation[2] = originalLocal.a23;
+    }
+
+    const bool terrainAnchor = scene_.terrainPlacementForObject(object.entity()) != nullptr;
+    ImGui::TextUnformatted(terrainAnchor ? "Terrain Anchor" : "Local Transform");
+    if (!finite) {
+        ImGui::TextDisabled("Read-only: the local matrix contains non-finite values.");
+    } else if (singular) {
+        ImGui::TextDisabled("Singular transform: only translation can be edited safely.");
+    } else if (shear) {
+        ImGui::TextDisabled("Shear detected: only translation can be edited safely.");
+    } else if (reflection) {
+        ImGui::TextDisabled("Reflected transform: rotation and scale are read-only.");
+    }
+
+    const auto applyEdit = [&](bool changed, bool translationOnly) {
+        if (ImGui::IsItemActivated()) {
+            inspectorStartLocalMatrix_ = originalLocal;
+            inspectorTransformEditing_ = true;
+            inspectorEditingObject_ = object.entity();
+            inspectorEditingSceneLifetime_ = scene_.sceneGraph().lifetimeRevision();
+        }
+        if (changed) {
+            float4x4 edited = originalLocal;
+            bool validEdit = true;
+            if (translationOnly) {
+                edited.a03 = translation[0];
+                edited.a13 = translation[1];
+                edited.a23 = translation[2];
+            } else {
+                constexpr float kMinimumEditableScale = 0.0001f;
+                if (scale[0] <= kMinimumEditableScale ||
+                    scale[1] <= kMinimumEditableScale ||
+                    scale[2] <= kMinimumEditableScale) {
+                    sceneStatus_ = "Scale edit rejected: scale components must remain positive and non-zero.";
+                    validEdit = false;
+                } else {
+                    ImGuizmo::RecomposeMatrixFromComponents(translation, rotation, scale, edited.a);
+                    const float editedDeterminant = affineDeterminant(edited);
+                    if (!matrixIsFinite(edited) || !std::isfinite(editedDeterminant) ||
+                        editedDeterminant <= 0.0000001f) {
+                        sceneStatus_ = "Transform edit rejected: the result would be singular or reflected.";
+                        validEdit = false;
+                    }
+                }
+            }
+            if (validEdit) {
+                const uint64_t previousGeometryTransformRevision = scene_.geometryTransformRevision();
+                if (scene_.setObjectLocalMatrix(object.entity(), edited)) {
+                    notifySceneTransformChanged(
+                        previousGeometryTransformRevision != scene_.geometryTransformRevision());
+                }
+            }
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit() && inspectorTransformEditing_) {
+            const scene::ConstSceneObject editedObject =
+                inspectorEditingSceneLifetime_ == scene_.sceneGraph().lifetimeRevision()
+                ? scene_.sceneGraph().object(inspectorEditingObject_)
+                : scene::ConstSceneObject{};
+            if (const scene::TransformComponent* editedTransform =
+                    editedObject.tryGetComponent<scene::TransformComponent>()) {
+                pushTransformCommand(
+                    inspectorEditingObject_,
+                    inspectorEditingSceneLifetime_,
+                    inspectorStartLocalMatrix_,
+                    editedTransform->localMatrix);
+            }
+            inspectorTransformEditing_ = false;
+            inspectorEditingObject_ = scene::kNullSceneEntity;
+            inspectorEditingSceneLifetime_ = 0;
+        }
+    };
+
+    if (terrainAnchor) {
+        ImGui::BeginDisabled(!finite);
+        float worldXZ[] = {translation[0], translation[2]};
+        const bool changed = ImGui::DragFloat2("World X / Z", worldXZ, 0.01f);
+        translation[0] = worldXZ[0];
+        translation[2] = worldXZ[1];
+        applyEdit(changed, true);
+        ImGui::EndDisabled();
+        const auto& world = transform->worldMatrix;
+        ImGui::TextDisabled("Height %.3f", world.a13);
+        ImGui::TextDisabled("Surface normal (%.3f, %.3f, %.3f)", world.a01, world.a11, world.a21);
+        return;
+    }
+
+    ImGui::BeginDisabled(!finite);
+    const bool translationChanged = ImGui::DragFloat3("Position", translation, 0.01f);
+    applyEdit(translationChanged, true);
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(singular || shear || reflection);
+    const bool rotationChanged = ImGui::DragFloat3("Rotation", rotation, 0.25f);
+    applyEdit(rotationChanged, false);
+    const bool scaleChanged = ImGui::DragFloat3("Scale", scale, 0.01f);
+    applyEdit(scaleChanged, false);
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("World Transform (read-only)");
+    for (uint32_t row = 0; row < 4; ++row) {
+        const float4 values = transform->worldMatrix.Row(row);
+        ImGui::TextDisabled("% .5f  % .5f  % .5f  % .5f", values.x, values.y, values.z, values.w);
+    }
+}
+
+void EditorApplication::drawSelectedCameraComponentInspector()
+{
+    const scene::ConstSceneObject object = selectedSceneObject();
+    const scene::CameraComponent* component =
+        object.tryGetComponent<scene::CameraComponent>();
+    if (component == nullptr) {
+        ImGui::TextDisabled("CameraComponent is unavailable; properties are read-only.");
+        return;
+    }
+
+    const scene::RenderCamera* snapshot = nullptr;
+    if (component->renderCameraIndex >= 0 &&
+        static_cast<size_t>(component->renderCameraIndex) < scene_.cameras().size()) {
+        const scene::RenderCamera& candidate =
+            scene_.cameras()[static_cast<size_t>(component->renderCameraIndex)];
+        if (candidate.object == object.entity()) {
+            snapshot = &candidate;
+        }
+    }
+
+    const scene::CameraProperties& properties = component->properties;
+    const bool supportedType = properties.type == scene::CameraType::Perspective ||
+        properties.type == scene::CameraType::Orthographic;
+    const char* readOnlyReason = nullptr;
+    if (object.hasComponent<scene::GeneratedComponent>()) {
+        readOnlyReason = "Generated cameras are runtime-owned and cannot be saved.";
+    } else if (!object.hasComponent<scene::SourceNodeComponent>()) {
+        readOnlyReason = "Runtime-only cameras are read-only until document serialization is available.";
+    } else if (!scene::validCameraProperties(properties)) {
+        readOnlyReason = "The source camera contains values unsupported by the editor and is read-only.";
+    } else if (snapshot == nullptr) {
+        readOnlyReason = "Camera render snapshot mapping is unavailable; properties are read-only.";
+    } else if (!supportedType) {
+        readOnlyReason = "This camera projection type is not supported by the Inspector.";
+    } else if (gizmoWasUsing_ || inspectorTransformEditing_ || ImGuizmo::IsUsingAny()) {
+        readOnlyReason = "Finish the active transform edit before changing camera properties.";
+    } else if (inspectorPropertyEditing_ &&
+        (inspectorPropertyEditingObject_ != object.entity() ||
+            inspectorPropertyEditingSceneLifetime_ != scene_.sceneGraph().lifetimeRevision() ||
+            !std::holds_alternative<scene::CameraProperties>(inspectorPropertyStartValue_))) {
+        readOnlyReason = "Finish the active component edit before changing camera properties.";
+    }
+
+    ImGui::PushID("CameraComponentInspector");
+    ImGui::TextUnformatted("CameraComponent");
+    if (snapshot != nullptr) {
+        ImGui::Text("Name: %s", snapshot->name.c_str());
+    }
+    ImGui::Text("Type: %s (read-only)", scene::cameraTypeName(properties.type));
+    if (readOnlyReason != nullptr) {
+        ImGui::TextDisabled("%s", readOnlyReason);
+    }
+
+    scene::CameraProperties edited = properties;
+    bool changed = false;
+    bool editDeactivated = false;
+    const auto trackEditItem = [this, &object, &properties, &editDeactivated]() {
+        if (ImGui::IsItemActivated()) {
+            beginInspectorPropertyEdit(
+                object.entity(),
+                scene_.sceneGraph().lifetimeRevision(),
+                properties);
+        }
+        editDeactivated = ImGui::IsItemDeactivated() || editDeactivated;
+    };
+    constexpr double kRadiansToDegrees = 57.2957795130823208768;
+    constexpr double kDegreesToRadians = 0.01745329251994329577;
+    constexpr float kSmallStep = 0.01f;
+    constexpr float kAngleStep = 0.1f;
+    constexpr double kPositiveMinimum = 0.000001;
+    constexpr double kMaximumValue = 1000000000000.0;
+    constexpr double kMinimumFovDegrees = 1.0;
+    constexpr double kMaximumFovDegrees = 179.0;
+    constexpr double kMaximumAspectRatio = 100.0;
+    constexpr double kAutomaticValue = 0.0;
+
+    ImGui::BeginDisabled(readOnlyReason != nullptr);
+    if (properties.type == scene::CameraType::Perspective) {
+        double fovDegrees = edited.yfov * kRadiansToDegrees;
+        if (ImGui::DragScalar(
+                "Vertical FOV (deg)",
+                ImGuiDataType_Double,
+                &fovDegrees,
+                kAngleStep,
+                &kMinimumFovDegrees,
+                &kMaximumFovDegrees,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp)) {
+            edited.yfov = fovDegrees * kDegreesToRadians;
+            changed = true;
+        }
+        trackEditItem();
+        const bool aspectChanged = ImGui::DragScalar(
+            "Aspect Ratio",
+            ImGuiDataType_Double,
+            &edited.aspectRatio,
+            kSmallStep,
+            &kAutomaticValue,
+            &kMaximumAspectRatio,
+            "%.6f",
+            ImGuiSliderFlags_AlwaysClamp);
+        trackEditItem();
+        changed = aspectChanged || changed;
+        if (edited.aspectRatio == 0.0) {
+            ImGui::TextDisabled("Aspect: auto (uses the render target aspect)");
+        } else {
+            ImGui::TextDisabled("Set Aspect Ratio to 0 for auto.");
+        }
+    } else if (properties.type == scene::CameraType::Orthographic) {
+        const bool xmagChanged = ImGui::DragScalar(
+            "X Magnification",
+            ImGuiDataType_Double,
+            &edited.xmag,
+            kSmallStep,
+            &kPositiveMinimum,
+            &kMaximumValue,
+            "%.6f",
+            ImGuiSliderFlags_AlwaysClamp);
+        trackEditItem();
+        changed = xmagChanged || changed;
+        const bool ymagChanged = ImGui::DragScalar(
+            "Y Magnification",
+            ImGuiDataType_Double,
+            &edited.ymag,
+            kSmallStep,
+            &kPositiveMinimum,
+            &kMaximumValue,
+            "%.6f",
+            ImGuiSliderFlags_AlwaysClamp);
+        trackEditItem();
+        changed = ymagChanged || changed;
+    }
+
+    const double nearMinimum = properties.type == scene::CameraType::Perspective
+        ? kPositiveMinimum
+        : kAutomaticValue;
+    const bool nearChanged = ImGui::DragScalar(
+        "Z Near",
+        ImGuiDataType_Double,
+        &edited.znear,
+        kSmallStep,
+        &nearMinimum,
+        &kMaximumValue,
+        "%.6f",
+        ImGuiSliderFlags_AlwaysClamp);
+    trackEditItem();
+    changed = nearChanged || changed;
+    const double farMinimum = properties.type == scene::CameraType::Perspective
+        ? kAutomaticValue
+        : std::min(edited.znear + kPositiveMinimum, kMaximumValue);
+    const bool farChanged = ImGui::DragScalar(
+        "Z Far",
+        ImGuiDataType_Double,
+        &edited.zfar,
+        kSmallStep,
+        &farMinimum,
+        &kMaximumValue,
+        "%.6f",
+        ImGuiSliderFlags_AlwaysClamp);
+    trackEditItem();
+    changed = farChanged || changed;
+    if (properties.type == scene::CameraType::Perspective) {
+        if (edited.zfar == 0.0) {
+            ImGui::TextDisabled("Z Far: infinite");
+        } else {
+            ImGui::TextDisabled("Set Z Far to 0 for an infinite far plane.");
+        }
+    }
+    ImGui::EndDisabled();
+
+    if (changed) {
+        if (!inspectorPropertyEditing_) {
+            beginInspectorPropertyEdit(
+                object.entity(),
+                scene_.sceneGraph().lifetimeRevision(),
+                properties);
+        }
+        if (scene_.setObjectCameraProperties(object.entity(), edited)) {
+            notifyScenePropertiesChanged();
+            sceneStatus_ = "Updated CameraComponent properties.";
+        } else {
+            sceneStatus_ = "Camera property edit rejected; the previous values were preserved.";
+        }
+    }
+    if (editDeactivated) {
+        finishActiveInspectorPropertyTransaction();
+    }
+    ImGui::PopID();
+}
+
+void EditorApplication::drawSelectedLightComponentInspector()
+{
+    const scene::ConstSceneObject object = selectedSceneObject();
+    const scene::LightComponent* component =
+        object.tryGetComponent<scene::LightComponent>();
+    if (component == nullptr) {
+        ImGui::TextDisabled("LightComponent is unavailable; properties are read-only.");
+        return;
+    }
+
+    const scene::RenderLight* snapshot = nullptr;
+    if (component->renderLightIndex >= 0 &&
+        static_cast<size_t>(component->renderLightIndex) < scene_.lights().size()) {
+        const scene::RenderLight& candidate =
+            scene_.lights()[static_cast<size_t>(component->renderLightIndex)];
+        if (candidate.object == object.entity()) {
+            snapshot = &candidate;
+        }
+    }
+
+    const scene::LightProperties& properties = component->properties;
+    const bool directional = properties.type == "directional";
+    const bool point = properties.type == "point";
+    const bool spot = properties.type == "spot";
+    const bool supportedType = point || spot;
+    const auto& nativeLights = scene_.lighting().lights;
+    const auto nativeLight = std::find_if(nativeLights.begin(), nativeLights.end(),
+        [&object](const scene::PunctualLight& candidate) {
+            return candidate.imported.has_value() && candidate.imported->object == object.entity();
+        });
+    const bool hasNativeLight = nativeLight != nativeLights.end();
+    const auto nativeLightIndex = static_cast<size_t>(nativeLight - nativeLights.begin());
+    const char* readOnlyReason = nullptr;
+    if (object.hasComponent<scene::GeneratedComponent>()) {
+        readOnlyReason = "Generated lights are runtime-owned and cannot be saved.";
+    } else if (!object.hasComponent<scene::SourceNodeComponent>()) {
+        readOnlyReason = "Runtime-only lights are read-only until document serialization is available.";
+    } else if (!scene::validLightProperties(properties)) {
+        readOnlyReason = "The source light contains values unsupported by the editor and is read-only.";
+    } else if (snapshot == nullptr) {
+        readOnlyReason = "Light render snapshot mapping is unavailable; properties are read-only.";
+    } else if (!supportedType) {
+        readOnlyReason = "This light type is not supported by the Inspector.";
+    } else if (snapshot->virtualLightSceneIdentity != 0 && !hasNativeLight) {
+        readOnlyReason = "The imported virtual light was removed. Its source metadata is read-only.";
+    } else if (gizmoWasUsing_ || inspectorTransformEditing_ || ImGuizmo::IsUsingAny()) {
+        readOnlyReason = "Finish the active transform edit before changing light properties.";
+    } else if (inspectorPropertyEditing_ &&
+        (inspectorPropertyEditingObject_ != object.entity() ||
+            inspectorPropertyEditingSceneLifetime_ != scene_.sceneGraph().lifetimeRevision() ||
+            !std::holds_alternative<scene::LightProperties>(inspectorPropertyStartValue_))) {
+        readOnlyReason = "Finish the active component edit before changing light properties.";
+    }
+
+    ImGui::PushID("LightComponentInspector");
+    ImGui::TextUnformatted("LightComponent");
+    if (snapshot != nullptr) {
+        ImGui::Text("Name: %s", snapshot->name.c_str());
+    }
+    ImGui::Text("Type: %s (read-only)", properties.type.c_str());
+    if (readOnlyReason != nullptr) {
+        ImGui::TextDisabled("%s", readOnlyReason);
+    }
+
+    scene::LightProperties edited = properties;
+    bool changed = false;
+    bool editDeactivated = false;
+    const auto trackEditItem = [this, &object, &properties, &editDeactivated]() {
+        if (ImGui::IsItemActivated()) {
+            beginInspectorPropertyEdit(
+                object.entity(),
+                scene_.sceneGraph().lifetimeRevision(),
+                properties);
+        }
+        editDeactivated = ImGui::IsItemDeactivated() || editDeactivated;
+    };
+    float color[3] = {edited.color.x, edited.color.y, edited.color.z};
+    constexpr double kRadiansToDegrees = 57.2957795130823208768;
+    constexpr double kDegreesToRadians = 0.01745329251994329577;
+    constexpr float kSmallStep = 0.01f;
+    constexpr float kIntensityStep = 0.1f;
+    constexpr float kAngleStep = 0.1f;
+    constexpr double kMinimumValue = 0.0;
+    constexpr double kMaximumValue = 1000000000000.0;
+    constexpr double kMaximumConeDegrees = 90.0;
+
+    ImGui::BeginDisabled(readOnlyReason != nullptr);
+    if (ImGui::ColorEdit3("Color", color, ImGuiColorEditFlags_Float)) {
+        edited.color = float3(color[0], color[1], color[2]);
+        changed = true;
+    }
+    trackEditItem();
+    ImGui::BeginDisabled(hasNativeLight && nativeLight->iesProfile && nativeLight->useIESIntensity);
+    if (ImGui::BeginCombo("Intensity unit", scene::lightUnitName(edited.intensityUnit))) {
+        for (scene::LightUnit unit : {scene::LightUnit::Lux, scene::LightUnit::Candela,
+                 scene::LightUnit::Lumens, scene::LightUnit::EV100}) {
+            if (!scene::validLightUnit(edited.type, unit)) { continue; }
+            if (ImGui::Selectable(scene::lightUnitName(unit), edited.intensityUnit == unit)) {
+                const double si = scene::lightIntensitySI(edited.type, edited.intensityUnit,
+                    edited.intensity, edited.innerConeAngle, edited.outerConeAngle);
+                if (unit != scene::LightUnit::EV100 || si > 0.0) {
+                    beginInspectorPropertyEdit(object.entity(), scene_.sceneGraph().lifetimeRevision(), properties);
+                    edited.intensity = scene::lightIntensityFromSI(edited.type, unit, si,
+                        edited.innerConeAngle, edited.outerConeAngle);
+                    edited.intensityUnit = unit;
+                    changed = true;
+                    editDeactivated = true;
+                }
+            }
+        }
+        ImGui::EndCombo();
+    }
+    const double minimumIntensity = edited.intensityUnit == scene::LightUnit::EV100 ? -32.0 : 0.0;
+    const double maximumIntensity = edited.intensityUnit == scene::LightUnit::EV100 ? 38.0 : kMaximumValue;
+    const bool intensityChanged = ImGui::DragScalar(
+        "Intensity",
+        ImGuiDataType_Double,
+        &edited.intensity,
+        kIntensityStep,
+        &minimumIntensity,
+        &maximumIntensity,
+        "%.3f",
+        ImGuiSliderFlags_AlwaysClamp);
+    trackEditItem();
+    changed = intensityChanged || changed;
+    ImGui::EndDisabled();
+
+    if (point || spot) {
+        const double maxSourceRadius = 10000.0;
+        const bool radiusChanged = ImGui::DragScalar("Shadow source radius (m)", ImGuiDataType_Double,
+            &edited.sourceRadius, kSmallStep, &kMinimumValue, &maxSourceRadius, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        trackEditItem();
+        changed = radiusChanged || changed;
+        const double maxScattering = 65504.0;
+        changed |= ImGui::DragScalar("Volumetric scattering intensity", ImGuiDataType_Double,
+            &edited.volumetricScatteringIntensity, 0.02f, &kMinimumValue, &maxScattering, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        trackEditItem();
+        changed |= ImGui::Checkbox("Cast volumetric shadow", &edited.castVolumetricShadow);
+        trackEditItem();
+        const bool rangeChanged = ImGui::DragScalar(
+            "Range",
+            ImGuiDataType_Double,
+            &edited.range,
+            kSmallStep,
+            &kMinimumValue,
+            &kMaximumValue,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp);
+        trackEditItem();
+        changed = rangeChanged || changed;
+        if (edited.range == 0.0) {
+            ImGui::TextDisabled("Range: unbounded");
+        } else {
+            ImGui::TextDisabled("Set Range to 0 for an unbounded light.");
+        }
+    } else if (directional) {
+        ImGui::TextDisabled("Range is not supported by directional lights.");
+    }
+
+    if (spot) {
+        double innerDegrees = edited.innerConeAngle * kRadiansToDegrees;
+        double outerDegrees = edited.outerConeAngle * kRadiansToDegrees;
+        if (ImGui::DragScalar(
+                "Inner Cone (deg)",
+                ImGuiDataType_Double,
+                &innerDegrees,
+                kAngleStep,
+                &kMinimumValue,
+                &kMaximumConeDegrees,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp)) {
+            edited.innerConeAngle = innerDegrees * kDegreesToRadians;
+            changed = true;
+        }
+        trackEditItem();
+        if (ImGui::DragScalar(
+                "Outer Cone (deg)",
+                ImGuiDataType_Double,
+                &outerDegrees,
+                kAngleStep,
+                &kMinimumValue,
+                &kMaximumConeDegrees,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp)) {
+            edited.outerConeAngle = outerDegrees * kDegreesToRadians;
+            changed = true;
+        }
+        trackEditItem();
+    } else if (point) {
+        ImGui::TextDisabled("Cone angles are not supported by point lights.");
+    } else if (directional) {
+        ImGui::TextDisabled("Cone angles are not supported by directional lights.");
+    }
+    ImGui::EndDisabled();
+
+    if (changed) {
+        if (!inspectorPropertyEditing_) {
+            beginInspectorPropertyEdit(
+                object.entity(),
+                scene_.sceneGraph().lifetimeRevision(),
+                properties);
+        }
+        if (scene_.setObjectLightProperties(object.entity(), edited)) {
+            renderWorld_.setLighting(scene_.lighting());
+            renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+            notifyScenePropertiesChanged();
+            sceneStatus_ = "Updated LightComponent properties.";
+        } else {
+            sceneStatus_ = "Light property edit rejected; the previous values were preserved.";
+        }
+    }
+    if (editDeactivated) {
+        finishActiveInspectorPropertyTransaction();
+    }
+    if (hasNativeLight) {
+        auto profileLight = scene_.lighting().lights[nativeLightIndex];
+        ImGui::Separator();
+        ImGui::BeginDisabled(readOnlyReason != nullptr || inspectorPropertyEditing_);
+        const bool profileChanged = drawIESProfileControls(profileLight);
+        ImGui::EndDisabled();
+        if (profileChanged) {
+            auto lighting = scene_.lighting();
+            lighting.lights[nativeLightIndex] = std::move(profileLight);
+            if (scene_.setLighting(std::move(lighting))) {
+                renderWorld_.setLighting(scene_.lighting());
+                sceneNonTransformDirty_ = true;
+                updateSceneDirtyState();
+                notifyScenePropertiesChanged();
+            } else {
+                sceneStatus_ = "IES Profile edit rejected.";
+            }
+        }
+    }
+    ImGui::PopID();
+}
+
+
+bool EditorApplication::prepareBuiltInSample(const char* sampleId, render::RenderSampleLoadResult& sample)
+{
+    std::string message;
+    if (!render::loadBuiltInRenderSample(sampleId, sample, message)) {
+        renderGraphStatus_ = message;
+        spdlog::warn("[Startup] Built-in sample load failed: {}", message);
+        return false;
+    }
+    if (!sample.desc.id.starts_with("painter-") && !sample.desc.id.starts_with("studio-white-") && !startupScenePath_.empty() &&
+        !render::setRenderSampleScenePath(sample, startupScenePath_, message)) {
+        renderGraphStatus_ = message;
+        spdlog::warn("[Startup] Built-in sample scene override failed: {}", message);
+        return false;
+    }
+    if (!startupStreamAssetPath_.empty() &&
+        (!gpuDrivenScenesOnly_ || sample.desc.id == startupSampleId_)) {
+        bool applied = false;
+        for (const std::string& target : sample.desc.scenePathTargets) {
+            render::RenderGraphNode* node = sample.graph.findNode(target);
+            if (node == nullptr || (node->type != "GPUDrivenStreamAssetPass" && node->type != "VisibilityBufferPass")) {
+                continue;
+            }
+            render::RenderGraphProperties properties = node->properties.is_object()
+                ? node->properties
+                : render::RenderGraphProperties::object();
+            properties["streamAssetPath"] = startupStreamAssetPath_;
+            if (!sample.graph.setNodeProperties(node->id, std::move(properties))) {
+                renderGraphStatus_ = "Failed to apply StreamAsset path override to: " + target;
+                spdlog::warn("[Startup] {}", renderGraphStatus_);
+                return false;
+            }
+            applied = true;
+        }
+        if (!applied) {
+            renderGraphStatus_ = "StreamAsset path override requires a streaming raster producer";
+            spdlog::warn("[Startup] {}", renderGraphStatus_);
+            return false;
+        }
+        sample.graph.clearDirty();
+    }
+    return true;
+}
+
+void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& sample,
+    bool sceneAlreadyScheduled, bool sampleCacheAlreadyOpened)
+{
+    spdlog::info(
+        "[Startup] Loaded sample '{}' graph='{}' scene='{}' previewOutput='{}'",
+        sample.desc.name,
+        sample.desc.graphPath,
+        sample.desc.scenePath,
+        sample.desc.previewOutput);
+
+    if (sample.desc.category == "Studio LookDev") {
+        environmentUserEdited_ = false;
+        environmentFromSample_ = false;
+    }
+    if (!environmentUserEdited_) {
+        if (sample.desc.environment.has_value()) {
+            const render::RenderSampleEnvironmentDesc& sourceEnvironment =
+                *sample.desc.environment;
+            environmentFromSample_ = true;
+            render::EnvironmentSettings environment{
+                .enabled = sourceEnvironment.enabled,
+                .path = sourceEnvironment.path,
+                .intensity = sourceEnvironment.intensity,
+                .rotationDegrees = sourceEnvironment.rotationDegrees,
+                .visible = sourceEnvironment.visible,
+            };
+            if (!environment.path.empty() && environment.path.is_relative()) {
+                environment.path = std::filesystem::path(PROJECT_SOURCE_DIR) / environment.path;
+            }
+            renderWorld_.setEnvironment(std::move(environment));
+        } else {
+            environmentFromSample_ = false;
+        }
+    }
+    preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
+
+    if (!sampleCacheAlreadyOpened) {
+        samplePipelineCache_.reset();
+    }
+    renderGraph_ = std::move(sample.graph);
+    initializeLookDevRenderPath();
+    viewportCompileFailed_ = false;
+    initializeViewportView();
+    graphEditorPositionsInitialized_ = false;
+    selectedGraphNodeId_ = -1;
+    selectedGraphLinkId_ = -1;
+    viewportPreviewValid_ = false;
+    historyResources_.invalidateAll();
+    copyToBuffer(sample.desc.graphPath, graphFilePath_, sizeof(graphFilePath_));
+    copyToBuffer(sample.desc.scenePath, sceneFilePath_, sizeof(sceneFilePath_));
+    copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
+    activePreviewOutput_ = sample.desc.previewOutput;
+    copyToBuffer(activePreviewOutput_, previewOutputBuffer_, sizeof(previewOutputBuffer_));
+    renderGraphStatus_ = "Loaded Sample: " + sample.desc.name;
+    // Schedule async CPU scene loading before sample PSO warmup so disk/glTF
+    // parsing overlaps with shader/PSO warmup instead of waiting behind it.
+    if (sample.desc.loadSceneInEditor) {
+        if (!sceneAlreadyScheduled) {
+            loadScene(true);
+        } else if (preserveSampleEnvironmentForNextSceneLoad_) {
+            preserveSampleEnvironmentForNextSceneLoad_ = false;
+        }
+    }
+    if (!sampleCacheAlreadyOpened && prewarmSamplePipelines_ && !sample.desc.id.empty()) {
+        const auto& cacheGraph = lookDevComparisonGraph_ ? *lookDevComparisonGraph_ : renderGraph_;
+        samplePipelineCache_ = render::SamplePipelineCache::open(*device_, sample.desc.id,
+            cacheGraph, sample.desc.scenePath);
+    }
+    if (sample.desc.loadSceneInEditor) {
+        return;
+    }
+
+    scene_.clear();
+    renderWorld_.setLighting({});
+    renderWorld_.setWorldEnvironment({});
+    renderWorld_.notifySceneChanged();
+    if (!startupEnvironmentPath_.empty()) {
+        const std::filesystem::path startupHdri = std::move(startupEnvironmentPath_);
+        startupEnvironmentPath_.clear();
+        setEnvironmentPath(startupHdri);
+    }
+    resetTransformHistory();
+    sceneSelection_ = SceneSelection{};
+    sceneStatus_ = "Sample uses no editor scene: " + sample.desc.name;
+    spdlog::info(
+        "[Startup] Skipped editor scene and static RTAS loading for sample '{}'",
+        sample.desc.name);
+}
+
+void EditorApplication::loadBuiltInSample(const char* sampleId)
+{
+    if (gpuDrivenScenesOnly_ && (!sampleId || !render::isGPUDrivenSceneSample(sampleId))) {
+        renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah and ZorahFull.";
+        return;
+    }
+    if (scene_.dirty()) {
+        requestPendingSceneAction(
+            PendingSceneAction::LoadSample,
+            {},
+            sampleId != nullptr ? sampleId : render::kDefaultEditorSampleId);
+        return;
+    }
+    StartupLogScope scope(std::string("Load built-in sample '") + (sampleId != nullptr ? sampleId : "") + "'");
+
+    render::RenderSampleLoadResult sample;
+    if (!prepareBuiltInSample(sampleId, sample)) {
+        return;
+    }
+    applyBuiltInSample(std::move(sample), false, false);
+}
+
+void EditorApplication::initializeLookDevRenderPath()
+{
+    lookDevComparisonGraph_.reset();
+    if (!render::supportsLookDevRenderPaths(renderGraph_)) { return; }
+    lookDevComparisonGraph_ = renderGraph_;
+    std::string message;
+    if (!render::makeLookDevRenderGraph(*lookDevComparisonGraph_, lookDevRenderPath_, renderGraph_, message)) {
+        lookDevRenderPath_ = render::LookDevRenderPath::Comparison;
+        spdlog::warn("LookDev render path: {}", message);
+    }
+}
+
+void EditorApplication::setLookDevRenderPath(render::LookDevRenderPath path)
+{
+    if (!lookDevComparisonGraph_ || path == lookDevRenderPath_) { return; }
+    auto comparison = *lookDevComparisonGraph_;
+    if (lookDevRenderPath_ == render::LookDevRenderPath::Comparison) {
+        comparison = renderGraph_;
+    } else {
+        // Retain edits to active pass settings while keeping the inactive branch available.
+        for (const auto& node : renderGraph_.nodes()) {
+            if (auto* original = comparison.findNode(node.name); original && original->type == node.type) {
+                original->properties = node.properties;
+                original->runtimeProperties = node.runtimeProperties;
+                original->uiX = node.uiX;
+                original->uiY = node.uiY;
+            }
+        }
+    }
+    comparison.setViewProperties({{"camera", viewportView_.cameraProperties()},
+        {"renderResolution", viewportView_.renderResolutionProperties()},
+        {"temporalJitter", viewportView_.temporalJitter()}});
+    std::string message;
+    if (!render::makeLookDevRenderGraph(comparison, path, renderGraph_, message)) {
+        renderGraphStatus_ = message;
+        return;
+    }
+    lookDevComparisonGraph_ = std::move(comparison);
+    lookDevRenderPath_ = path;
+    pendingVisibilityPreviewNodeId_ = 0;
+    visibilityPreviewOutput_.clear();
+    visibilityPreviewReturnOutput_.clear();
+    viewportCompileFailed_ = false;
+    viewportPreviewValid_ = false;
+    graphEditorPositionsInitialized_ = false;
+    selectedGraphNodeId_ = -1;
+    selectedGraphLinkId_ = -1;
+    historyResources_.invalidateAll();
+    copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
+    setActivePreviewOutput(renderGraph_.presentationOutputName());
+    renderGraphStatus_ = "LookDev render path changed; inactive passes removed from the graph.";
+}
+
+void EditorApplication::resetDefaultRenderGraph()
+{
+    if (gpuDrivenScenesOnly_) {
+        const char* id = render::gpuDrivenSceneSampleIdForPath(firstScenePathFromGraph(renderGraph_));
+        loadBuiltInSample(id ? id : render::kDefaultGPUDrivenSampleId);
+        return;
+    }
+    if (!startupScenePath_.empty()) {
+        // Keep the general-purpose path tracing preset for explicit startup scene overrides.
+        loadBuiltInSample(render::vulkan::deviceCapabilities(*device_).streamlineDlssRr
+            ? render::kDefaultPathTracingSampleId : "pathtracing-sample");
+        return;
+    }
+    loadBuiltInSample(render::kDefaultEditorSampleId);
+}
+
+void EditorApplication::saveRenderGraph()
+{
+    std::string message;
+    const std::filesystem::path path = resolveGraphAssetPath(graphFilePath_);
+    renderGraph_.setViewProperties({{"camera", viewportView_.cameraProperties()},
+        {"renderResolution", viewportView_.renderResolutionProperties()},
+        {"temporalJitter", viewportView_.temporalJitter()}});
+    if (!render::saveRenderGraphToFile(renderGraph_, path, message)) {
+        renderGraphStatus_ = message;
+        return;
+    }
+    renderGraphStatus_ = message;
+}
+
+void EditorApplication::loadRenderGraph()
+{
+    if (gpuDrivenScenesOnly_) {
+        renderGraphStatus_ = "Select MiniZorah or ZorahFull to load its render graph.";
+        return;
+    }
+    if (scene_.dirty()) {
+        requestPendingSceneAction(
+            PendingSceneAction::LoadRenderGraph,
+            resolveGraphAssetPath(graphFilePath_));
+        return;
+    }
+    StartupLogScope scope(std::string("Load render graph '") + graphFilePath_ + "'");
+
+    render::RenderGraph loadedGraph;
+    std::string message;
+    const std::filesystem::path path = resolveGraphAssetPath(graphFilePath_);
+    if (!render::loadRenderGraphFromFile(path, loadedGraph, message)) {
+        renderGraphStatus_ = message;
+        spdlog::warn("[Startup] Render graph load failed: {}", message);
+        return;
+    }
+    environmentFromSample_ = false;
+    if (!environmentUserEdited_) {
+        if (scene_.hasEnvironmentSettings()) {
+            renderWorld_.setEnvironment(scene_.environment());
+        } else {
+            renderWorld_.setEnvironment(render::EnvironmentSettings{});
+        }
+    }
+    samplePipelineCache_.reset();
+    renderGraph_ = std::move(loadedGraph);
+    initializeLookDevRenderPath();
+    viewportCompileFailed_ = false;
+    initializeViewportView();
+    graphEditorPositionsInitialized_ = false;
+    selectedGraphNodeId_ = -1;
+    selectedGraphLinkId_ = -1;
+    viewportPreviewValid_ = false;
+    historyResources_.invalidateAll();
+    copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
+    activePreviewOutput_ = renderGraph_.firstOutputName();
+    copyToBuffer(activePreviewOutput_, previewOutputBuffer_, sizeof(previewOutputBuffer_));
+    renderGraphStatus_ = message;
+
+    const std::string scenePath = firstScenePathFromGraph(renderGraph_);
+    if (!scenePath.empty()) {
+        copyToBuffer(scenePath, sceneFilePath_, sizeof(sceneFilePath_));
+        loadScene();
+    }
+}
+
+void EditorApplication::loadDroppedScene(const std::filesystem::path& path)
+{
+    requestPendingSceneAction(PendingSceneAction::LoadScene, path);
+}
+
+void EditorApplication::loadDroppedRenderGraph(const std::filesystem::path& path)
+{
+    requestPendingSceneAction(PendingSceneAction::LoadRenderGraph, path);
+}
+
+void EditorApplication::chooseSceneFile()
+{
+    const std::filesystem::path currentPath = resolveSceneAssetPath(sceneFilePath_);
+    std::string dialogError;
+    const std::filesystem::path selectedPath = openSceneFileDialog(window_, currentPath, dialogError);
+    if (selectedPath.empty()) {
+        if (!dialogError.empty()) {
+            sceneStatus_ = dialogError;
+        }
+        return;
+    }
+
+    loadDroppedScene(selectedPath);
+}
+
+void EditorApplication::chooseEnvironmentFile()
+{
+    const std::filesystem::path currentEnvironmentPath = renderWorld_.environment().path;
+    std::filesystem::path initialPath = currentEnvironmentPath.empty()
+        ? std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset"
+        : currentEnvironmentPath;
+    std::string dialogError;
+    const std::filesystem::path selectedPath = openAssetFileDialog(window_, initialPath, AssetFilePurpose::Environment, dialogError);
+    if (selectedPath.empty()) {
+        if (!dialogError.empty()) {
+            renderGraphStatus_ = dialogError;
+        }
+        return;
+    }
+
+    setEnvironmentPath(selectedPath);
+}
+
+void EditorApplication::addRecentScenePath(const std::filesystem::path& path)
+{
+    if (path.empty()) {
+        return;
+    }
+    std::error_code error;
+    std::filesystem::path absolutePath = std::filesystem::weakly_canonical(path, error);
+    if (error) {
+        absolutePath = std::filesystem::absolute(path, error);
+    }
+    if (error) {
+        absolutePath = path;
+    }
+    const std::string normalizedPath = absolutePath.string();
+    recentScenePaths_.erase(
+        std::remove_if(
+            recentScenePaths_.begin(),
+            recentScenePaths_.end(),
+            [&](const std::filesystem::path& existing) {
+                std::error_code existingError;
+                std::filesystem::path normalizedExisting = std::filesystem::weakly_canonical(existing, existingError);
+                if (existingError) {
+                    normalizedExisting = std::filesystem::absolute(existing, existingError);
+                }
+                if (existingError) {
+                    normalizedExisting = existing;
+                }
+                return normalizedExisting.string() == normalizedPath;
+            }),
+        recentScenePaths_.end());
+    recentScenePaths_.insert(recentScenePaths_.begin(), absolutePath);
+    constexpr size_t kMaxRecentScenePaths = 16;
+    if (recentScenePaths_.size() > kMaxRecentScenePaths) {
+        recentScenePaths_.resize(kMaxRecentScenePaths);
+    }
+}
+
+void EditorApplication::applyLoadedSceneToRenderGraph(const std::filesystem::path& path)
+{
+    StartupLogScope scope("Synchronize loaded scene path into RenderGraph");
+
+    const std::string graphScenePath = displayPathForProperty(path);
+    if (lookDevComparisonGraph_) {
+        for (const auto& source : lookDevComparisonGraph_->nodes()) {
+            if (isSceneAwareRenderPass(source)) {
+                lookDevComparisonGraph_->setNodeRuntimeProperty(source.id, "path", graphScenePath);
+            }
+        }
+    }
+    bool changed = editor::applyStreamSceneOpen(renderGraph_, path, pendingSceneStreamAssetPath_);
+
+    std::vector<uint32_t> sceneNodeIds;
+    for (const render::RenderGraphNode& node : renderGraph_.nodes()) {
+        if (isSceneAwareRenderPass(node)) {
+            sceneNodeIds.push_back(node.id);
+        }
+    }
+
+    for (const uint32_t nodeId : sceneNodeIds) {
+        render::RenderGraphNode* node = renderGraph_.findNode(nodeId);
+        if (node == nullptr) {
+            continue;
+        }
+        render::RenderGraphProperties properties = node->runtimeProperties.is_object()
+            ? node->runtimeProperties
+            : render::RenderGraphProperties::object();
+        if (!properties.contains("path") || !properties["path"].is_string() || properties["path"] != graphScenePath) {
+            properties["path"] = graphScenePath;
+            changed = renderGraph_.setNodeRuntimeProperties(node->id, std::move(properties)) || changed;
+        }
+    }
+
+    if (!changed) {
+        return;
+    }
+
+    historyResources_.invalidateAll();
+    if (graphExecutor_ != nullptr && graphExecutor_->compiled()) {
+        graphExecutor_->syncRuntimeProperties(renderGraph_);
+    }
+    viewportPreviewValid_ = false;
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Synchronized RenderGraph scene path: " + graphScenePath;
+}
+
+void EditorApplication::applyLoadedSceneCamera()
+{
+    StartupLogScope scope("Apply loaded scene camera to RenderGraph");
+
+    if (!scene_.valid() || scene_.cameras().empty()) {
+        return;
+    }
+
+    const scene::RenderCamera* selectedCamera = nullptr;
+    for (const scene::RenderCamera& camera : scene_.cameras()) {
+        if (!camera.fallback && camera.visible) {
+            selectedCamera = &camera;
+            break;
+        }
+    }
+    if (selectedCamera == nullptr) {
+        for (const scene::RenderCamera& camera : scene_.cameras()) {
+            if (camera.fallback || camera.visible) {
+                selectedCamera = &camera;
+                break;
+            }
+        }
+        if (selectedCamera == nullptr) {
+            return;
+        }
+    }
+
+    applySceneCamera(*selectedCamera);
+}
+
+void EditorApplication::applySceneCamera(const scene::RenderCamera& camera)
+{
+    constexpr double kPi = 3.14159265358979323846;
+    auto cameraProperties = viewportView_.cameraProperties();
+    cameraProperties["projection"] =
+        camera.type == scene::CameraType::Orthographic ? "orthographic" : "perspective";
+    const double yfov = camera.yfov > 0.0 ? camera.yfov : 0.7853981633974483;
+    const double radius = std::max(static_cast<double>(scene_.bounds().radius()), 1.0);
+    const double znear = std::max(camera.znear, radius * 0.001);
+    const double zfar = camera.zfar > znear
+        ? camera.zfar
+        : std::max(znear + 0.001, radius * 100.0);
+    cameraProperties["fovDegrees"] = static_cast<float>(std::clamp(yfov * 180.0 / kPi, 1.0, 179.0));
+    cameraProperties["znear"] = static_cast<float>(znear);
+    cameraProperties["zfar"] = static_cast<float>(zfar);
+    if (camera.type == scene::CameraType::Orthographic) {
+        cameraProperties["orthoHeight"] =
+            static_cast<float>(std::max(camera.ymag * 2.0, 0.0001));
+    }
+    storeVec3Property(cameraProperties, "eye", camera.eye);
+    storeVec3Property(cameraProperties, "center", camera.center);
+    storeVec3Property(cameraProperties, "up", camera.up);
+
+    if (!viewportView_.setCameraProperties(cameraProperties)) { return; }
+    viewportView_.cameraCut();
+    historyResources_.invalidateAll();
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Applied scene camera: " + camera.name;
+}
+
+void EditorApplication::ensureDiscoveredEnvironmentPaths()
+{
+    if (environmentPathsDiscovered_) { return; }
+    environmentPathsDiscovered_ = true;
+    const std::filesystem::path projectRoot(PROJECT_SOURCE_DIR);
+    const std::array<std::filesystem::path, 4> roots{
+        projectRoot / "Asset/LookDev",
+        projectRoot / "build/MaterialValidation/WhiteStudio02",
+        projectRoot / "Asset/ABeautifulGame",
+        projectRoot / "External/RTXCR-Assets/EnvironmentMaps",
+    };
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec)) { continue; }
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (!it->is_regular_file(ec)) { continue; }
+            const auto candidate = it->path();
+            if (!isEnvironmentFilePath(candidate)) { continue; }
+            std::string lowerName = candidate.filename().string();
+            std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (lowerName.find("colorchart") != std::string::npos) { continue; }
+            rememberEnvironmentPath(candidate);
+            if (discoveredEnvironmentPaths_.size() >= 32) { return; }
+        }
+    }
+}
+
+void EditorApplication::rememberEnvironmentPath(const std::filesystem::path& path)
+{
+    if (path.empty()) { return; }
+    std::error_code ec;
+    const auto normalized = path.is_relative()
+        ? (std::filesystem::path(PROJECT_SOURCE_DIR) / path).lexically_normal()
+        : path.lexically_normal();
+    for (const auto& existing : discoveredEnvironmentPaths_) {
+        if (existing == normalized || std::filesystem::equivalent(existing, normalized, ec)) {
+            return;
+        }
+    }
+    discoveredEnvironmentPaths_.push_back(normalized);
+}
+
+void EditorApplication::drawEnvironmentQuickControls()
+{
+    ensureDiscoveredEnvironmentPaths();
+    const render::EnvironmentSettings currentEnv = renderWorld_.environment();
+    const std::string preview = currentEnv.path.empty()
+        ? std::string("(Procedural sky)")
+        : currentEnv.path.filename().string();
+    if (ImGui::BeginCombo("HDRI Environment", preview.c_str())) {
+        if (ImGui::Selectable("(Procedural sky)", currentEnv.path.empty())) {
+            clearEnvironmentPath();
+        }
+        for (const std::filesystem::path& candidate : discoveredEnvironmentPaths_) {
+            const std::string label = displayPathForProperty(candidate);
+            std::error_code eqError;
+            const bool selected = !currentEnv.path.empty() &&
+                (candidate == currentEnv.path ||
+                    std::filesystem::equivalent(candidate, currentEnv.path, eqError));
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                setEnvironmentPath(candidate);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::Button("Browse HDRI...")) {
+        chooseEnvironmentFile();
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(currentEnv.path.empty());
+    if (ImGui::Button("Reload HDRI")) {
+        reloadEnvironmentMap();
+    }
+    ImGui::EndDisabled();
+}
+
+void EditorApplication::clearEnvironmentPath()
+{
+    render::EnvironmentSettings environment = renderWorld_.environment();
+    environment.path.clear();
+    beginEnvironmentEdit();
+    renderWorld_.setEnvironment(environment);
+    if (scene_.valid()) {
+        if (scene_.setEnvironment(environment)) {
+            sceneNonTransformDirty_ = true;
+            updateSceneDirtyState();
+        }
+    }
+    environmentPathBuffer_[0] = '\0';
+    environmentPathBufferSynced_.clear();
+    environmentUserEdited_ = true;
+    environmentFromSample_ = false;
+    preserveSampleEnvironmentForNextSceneLoad_ = false;
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Cleared HDRI environment (procedural sky active)";
+}
+
+void EditorApplication::reloadEnvironmentMap()
+{
+    if (auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>()) {
+        envSubsystem->reloadEnvironment();
+    }
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Reloading HDRI environment from disk";
+}
+
+void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
+{
+    if (path.empty()) {
+        renderGraphStatus_ = "Environment path is empty.";
+        return;
+    }
+
+    std::filesystem::path resolvedPath = path;
+    std::error_code ec;
+    if (resolvedPath.is_relative() && !std::filesystem::is_regular_file(resolvedPath, ec)) {
+        const auto projectCandidate = std::filesystem::path(PROJECT_SOURCE_DIR) / resolvedPath;
+        if (std::filesystem::is_regular_file(projectCandidate, ec)) {
+            resolvedPath = projectCandidate;
+        }
+    }
+
+    const render::EnvironmentSettings previous = renderWorld_.environment();
+    const bool samePath = !previous.path.empty() &&
+        (previous.path == resolvedPath || std::filesystem::equivalent(previous.path, resolvedPath, ec));
+
+    render::EnvironmentSettings environment = previous;
+    environment.enabled = true;
+    environment.path = resolvedPath;
+    if (isEnvironmentFilePath(resolvedPath)) {
+        environment.sourceColorSpace = render::kLinearRec709;
+        environment.sourceColorSpaceExplicit = true;
+    }
+    beginEnvironmentEdit();
+    if (scene_.valid() && scene_.worldEnvironment().source == environment::EnvironmentSource::PhysicalAtmosphere) {
+        auto worldEnv = scene_.worldEnvironment();
+        worldEnv.source = environment::EnvironmentSource::HDRI;
+        applyWorldEnvironmentEdit(std::move(worldEnv));
+    }
+    renderWorld_.setEnvironment(environment);
+    if (scene_.valid()) {
+        if (scene_.setEnvironment(environment)) {
+            sceneNonTransformDirty_ = true;
+            updateSceneDirtyState();
+        }
+    }
+    if (samePath) {
+        if (auto* envSubsystem = subsystemHost_.get<render::EnvironmentLightingSubsystem>()) {
+            envSubsystem->reloadEnvironment();
+        }
+    }
+    rememberEnvironmentPath(resolvedPath);
+    copyToBuffer(displayPathForProperty(resolvedPath), environmentPathBuffer_, sizeof(environmentPathBuffer_));
+    environmentPathBufferSynced_ = resolvedPath;
+    environmentUserEdited_ = true;
+    environmentFromSample_ = false;
+    preserveSampleEnvironmentForNextSceneLoad_ = false;
+    viewportPreviewNeedsRender_ = true;
+    renderGraphStatus_ = "Loaded environment: " + displayPathForProperty(resolvedPath);
+}
+
+void EditorApplication::loadScene(bool fromSample)
+{
+    if (gpuDrivenScenesOnly_) {
+        const char* id = render::gpuDrivenSceneSampleIdForPath(resolveSceneAssetPath(sceneFilePath_));
+        if (!id) {
+            sceneStatus_ = "GPUDrivenSample supports only the MiniZorah and ZorahFull scene files.";
+            return;
+        }
+        // Switch the entire preset so Full receives its own camera, compact
+        // attribute upload and root-page/CLAS budgets, not Mini's old settings.
+        loadBuiltInSample(id);
+        return;
+    }
+    StartupLogScope scope(std::string("Editor scene load '") + sceneFilePath_ + "'");
+
+    const std::filesystem::path path = resolveSceneAssetPath(sceneFilePath_);
+    if (scene_.dirty()) {
+        requestPendingSceneAction(PendingSceneAction::LoadScene, path);
+        return;
+    }
+
+    if (preserveSampleEnvironmentForNextSceneLoad_) {
+        preserveSampleEnvironmentForNextSceneLoad_ = false;
+    } else {
+        environmentFromSample_ = false;
+    }
+
+    if (path.empty()) {
+        sceneStatus_ = "Scene path is empty.";
+        return;
+    }
+
+    cancelSceneLoad();
+    if (!fromSample) { samplePipelineCache_.reset(); }
+    ++sceneLoadGeneration_;
+    pendingSceneLoadPath_ = path;
+    const auto options = editor::streamSceneLoadOptions(renderGraph_, path, PROJECT_SOURCE_DIR);
+    pendingSceneStreamAssetPath_ = options.streamAssetPath;
+    pendingSceneLoad_ = sceneLoader_.request(path, options);
+    if (!pendingSceneLoad_.valid()) {
+        sceneStatus_ = "Failed to schedule scene load.";
+        return;
+    }
+    sceneStatus_ = "Loading scene: " + path.string();
+    spdlog::info(
+        "[Startup] Scheduled asynchronous editor scene load generation={} path='{}'",
+        sceneLoadGeneration_,
+        path.string());
+}
+
+void EditorApplication::pollSceneLoad()
+{
+    if (pendingSceneResourcePreparation_) {
+        bool resourcesComplete = false;
+        std::string log;
+        // During initial startup (before any scene is live), spend a larger slice
+        // per frame on GPU texture upload preparation instead of throttling to 2 ms/frame.
+        const double pumpBudgetMs = scene_.valid() ? 2.0 : 50.0;
+        const render::Result<> result = graphExecutor_->pumpSceneResourcePreparation(*readySceneLoad_, pumpBudgetMs, pendingSceneResourceProgress_, log).transform([&](auto value) { resourcesComplete = std::move(value); });
+        if (!result) {
+            pendingSceneResourcePreparation_ = false;
+            graphExecutor_->cancelSceneResourcePreparation();
+            readySceneLoad_.reset();
+            pendingSceneLoadPath_.clear();
+            sceneStatus_ = log.empty()
+                ? "Failed to prepare scene GPU resources."
+                : "Failed to prepare scene GPU resources: " + log;
+            return;
+        }
+        if (!resourcesComplete) {
+            return;
+        }
+        pendingSceneResourcePreparation_ = false;
+        pendingSceneResourceProgress_.phase = scene::SceneLoadPhase::Finalizing;
+        pendingSceneResourceProgress_.fraction = 0.97f;
+        finishActiveTransformTransactions();
+        if (scene_.dirty()) {
+            pendingSceneAction_ = PendingSceneAction::CommitLoadedScene;
+            sceneStatus_ = "New scene is ready; resolve unsaved changes before switching.";
+            return;
+        }
+        commitLoadedScene(std::move(readySceneLoad_));
+        return;
+    }
+
+    if (!pendingSceneLoad_.valid() || !pendingSceneLoad_.complete()) {
+        return;
+    }
+
+    const scene::SceneLoadProgress progress = pendingSceneLoad_.progress();
+    if (progress.status == scene::SceneLoadStatus::Cancelled) {
+        sceneStatus_ = "Scene load cancelled.";
+        pendingSceneLoad_ = {};
+        pendingSceneLoadPath_.clear();
+        return;
+    }
+    if (progress.status == scene::SceneLoadStatus::Failed) {
+        sceneStatus_ = progress.error.empty()
+            ? "Failed to load scene."
+            : "Failed to load scene: " + progress.error;
+        spdlog::warn("[Startup] Scene load failed: {}", sceneStatus_);
+        pendingSceneLoad_ = {};
+        pendingSceneLoadPath_.clear();
+        return;
+    }
+    if (progress.status != scene::SceneLoadStatus::Succeeded) {
+        return;
+    }
+
+    readySceneLoad_ = pendingSceneLoad_.takeResult();
+    if (readySceneLoad_ == nullptr) {
+        sceneStatus_ = "Scene load completed without a scene result.";
+        pendingSceneLoad_ = {};
+        pendingSceneLoadPath_.clear();
+        return;
+    }
+    pendingSceneLoad_ = {};
+
+    if (device_ != nullptr && graphExecutor_ != nullptr) {
+        render::RenderGraphProperties properties = render::RenderGraphProperties::object();
+        properties["path"] = displayPathForProperty(readySceneLoad_->sourcePath());
+        std::string log;
+        const render::Result<> result = graphExecutor_->beginSceneResourcePreparation(
+            *device_,
+            properties,
+            *readySceneLoad_,
+            log,
+            &renderGraph_);
+        if (!result) {
+            readySceneLoad_.reset();
+            pendingSceneLoadPath_.clear();
+            sceneStatus_ = log.empty()
+                ? "Failed to begin scene GPU resource preparation."
+                : "Failed to begin scene GPU resource preparation: " + log;
+            return;
+        }
+        pendingSceneResourcePreparation_ = true;
+        pendingSceneResourceProgress_ = progress;
+        pendingSceneResourceProgress_.status = scene::SceneLoadStatus::Running;
+        pendingSceneResourceProgress_.phase = scene::SceneLoadPhase::GPUUpload;
+        pendingSceneResourceProgress_.fraction = 0.65f;
+        sceneStatus_ = "Preparing scene GPU resources while the current scene remains active.";
+        return;
+    }
+    finishActiveTransformTransactions();
+    if (scene_.dirty()) {
+        pendingSceneAction_ = PendingSceneAction::CommitLoadedScene;
+        sceneStatus_ = "New scene is ready; resolve unsaved changes before switching.";
+        return;
+    }
+    commitLoadedScene(std::move(readySceneLoad_));
+}
+
+void EditorApplication::cancelSceneLoad()
+{
+    if (pendingSceneLoad_.valid() && !pendingSceneLoad_.complete()) {
+        (void)pendingSceneLoad_.cancel();
+    }
+    pendingSceneLoad_ = {};
+    if (pendingSceneResourcePreparation_ && graphExecutor_ != nullptr) {
+        graphExecutor_->cancelSceneResourcePreparation();
+    }
+    pendingSceneResourcePreparation_ = false;
+    pendingSceneResourceProgress_ = {};
+    readySceneLoad_.reset();
+    pendingSceneLoadPath_.clear();
+    pendingSceneStreamAssetPath_.clear();
+    if (pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) {
+        pendingSceneAction_ = PendingSceneAction::None;
+    }
+}
+
+bool EditorApplication::waitForPendingSceneLoad(uint32_t timeoutMilliseconds)
+{
+    if (!pendingSceneLoad_.valid() && !pendingSceneResourcePreparation_) {
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeoutMilliseconds);
+    while ((pendingSceneLoad_.valid() || pendingSceneResourcePreparation_) &&
+           std::chrono::steady_clock::now() < deadline) {
+        pollSceneLoad();
+        if (!pendingSceneLoad_.valid() && !pendingSceneResourcePreparation_) {
+            return scene_.valid();
+        }
+        SDL_Delay(1);
+    }
+    return !pendingSceneLoad_.valid() && !pendingSceneResourcePreparation_ && scene_.valid();
+}
+
+void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> loadedScene)
+{
+    if (loadedScene == nullptr || !loadedScene->valid()) {
+        sceneStatus_ = "Cannot commit an invalid loaded scene.";
+        return;
+    }
+
+    if (graphExecutor_ != nullptr) {
+        graphExecutor_->acceptSceneResourcePreparation();
+    }
+    historyResources_.invalidateAll();
+    scene_ = std::move(*loadedScene);
+    renderWorld_.setScene(&scene_);
+    renderWorld_.setLighting(scene_.lighting());
+    if (graphExecutor_ != nullptr) {
+        graphExecutor_->bindRuntimeScene(&scene_);
+    }
+    if (scene_.realtimeGI() && render::detail::usesSceneRealtimeGI(renderGraph_)) {
+        environmentFromSample_ = false;
+    }
+    if (!environmentUserEdited_ && !environmentFromSample_) {
+        if (scene_.hasEnvironmentSettings()) {
+            renderWorld_.setEnvironment(scene_.environment());
+        } else {
+            renderWorld_.setEnvironment(render::EnvironmentSettings{});
+        }
+    }
+    if (!startupEnvironmentPath_.empty()) {
+        const std::filesystem::path startupHdri = std::move(startupEnvironmentPath_);
+        startupEnvironmentPath_.clear();
+        setEnvironmentPath(startupHdri);
+    }
+    pendingSceneLoad_ = {};
+    pendingSceneResourcePreparation_ = false;
+    pendingSceneResourceProgress_ = {};
+    const auto openedPath = std::move(pendingSceneLoadPath_);
+    pendingSceneLoadPath_.clear();
+
+    sceneSelection_ = SceneSelection{};
+    resetTransformHistory();
+    const auto& sourcePath = scene_.sourcePath();
+    const auto& scenePath = openedPath.empty() ? sourcePath : openedPath;
+    copyToBuffer(displayPathForProperty(scenePath), sceneFilePath_, sizeof(sceneFilePath_));
+    addRecentScenePath(scenePath);
+    // A same-path reload still replaces the runtime scene identity and may change
+    // resident geometry. Force the preview passes to compile against the new scene
+    // even when no RenderGraph property needs to change.
+    viewportPreviewValid_ = false;
+    viewportPreviewNeedsRender_ = true;
+    applyLoadedSceneToRenderGraph(sourcePath);
+    pendingSceneStreamAssetPath_.clear();
+    applyLoadedSceneCamera();
+
+    const scene::SceneStats& stats = scene_.stats();
+    sceneStatus_ = "Loaded " + scenePath.string() + " (" + std::to_string(stats.renderNodeCount) +
+        " render nodes, " + std::to_string(scene_.nodes().size()) + " scene nodes).";
+    if (!scene_.documentWarning().empty()) {
+        sceneStatus_ += " Warning: " + scene_.documentWarning();
+    }
+    spdlog::info(
+        "[Startup] Editor scene loaded nodes={} renderNodes={} primitives={} triangles={} images={} textures={}",
+        scene_.nodes().size(),
+        stats.renderNodeCount,
+        stats.primitiveCount,
+        stats.triangleCount,
+        stats.imageCount,
+        stats.textureCount);
+}
+
+
+} // namespace metallic
