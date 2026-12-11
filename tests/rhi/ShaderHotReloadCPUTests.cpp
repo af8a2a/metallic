@@ -516,5 +516,193 @@ TEST(RHICPU, slang_shader_disk_cache_and_source_invalidation)
         << "resetSlangShaderHotReloadTracking did not clear registered dependencies";
 }
 
+TEST(RHICPU, slang_shader_validation_scope_dedup_and_invalidation)
+{
+    TempDirGuard tempDir("rhi-cpu-validation-scope", "slang_shader_validation_scope_dedup_and_invalidation");
+
+    struct ShaderDebugModeGuard {
+        render::SlangShaderDebugMode previousMode = render::slangShaderDebugMode();
+        ~ShaderDebugModeGuard() { render::setSlangShaderDebugMode(previousMode); }
+    } shaderDebugModeGuard;
+    render::setSlangShaderDebugMode(render::SlangShaderDebugMode::Disabled);
+
+    struct ShaderHotReloadTrackingGuard {
+        ShaderHotReloadTrackingGuard() { render::resetSlangShaderHotReloadTracking(); }
+        ~ShaderHotReloadTrackingGuard() { render::resetSlangShaderHotReloadTracking(); }
+    } shaderHotReloadTrackingGuard;
+
+    const std::filesystem::path sourceDirectory = tempDir.root / "source";
+    const std::filesystem::path cacheDirectory = tempDir.root / "cache";
+    const std::filesystem::path shaderAPath = sourceDirectory / "Features/Cache/ScopeShaderA.slang";
+    const std::filesystem::path shaderBPath = sourceDirectory / "Features/Cache/ScopeShaderB.slang";
+    const std::filesystem::path dependencyPath = sourceDirectory / "Libraries/Math/ScopeSharedValue.slang";
+
+    std::error_code fileError;
+    std::filesystem::create_directories(cacheDirectory, fileError);
+    ASSERT_FALSE(fileError) << "failed to create validation scope cache dir: " << fileError.message();
+    std::filesystem::create_directories(shaderAPath.parent_path(), fileError);
+    ASSERT_FALSE(fileError) << "failed to create validation scope shader dir: " << fileError.message();
+    std::filesystem::create_directories(dependencyPath.parent_path(), fileError);
+    ASSERT_FALSE(fileError) << "failed to create validation scope dependency dir: " << fileError.message();
+
+    const auto writeShader = [](const std::filesystem::path& path, const char* moduleName, const char* entry, uint32_t offset) {
+        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+        stream << "module " << moduleName << ";\n"
+               << "import Libraries.Math.ScopeSharedValue;\n"
+               << "RWStructuredBuffer<uint> outputBuffer;\n"
+               << "[shader(\"compute\")]\n"
+               << "[numthreads(1, 1, 1)]\n"
+               << "void " << entry << "(uint3 dispatchId : SV_DispatchThreadID)\n"
+               << "{\n"
+               << "    outputBuffer[dispatchId.x] = kScopeValue + " << offset << "u;\n"
+               << "}\n";
+        return static_cast<bool>(stream);
+    };
+    const auto writeDependency = [&](uint32_t value) {
+        std::ofstream stream(dependencyPath, std::ios::binary | std::ios::trunc);
+        stream << "module ScopeSharedValue;\n"
+               << "public static const uint kScopeValue = " << value << "u;\n";
+        return static_cast<bool>(stream);
+    };
+    ASSERT_TRUE(writeShader(shaderAPath, "ScopeShaderA", "scopeMainA", 1u));
+    ASSERT_TRUE(writeShader(shaderBPath, "ScopeShaderB", "scopeMainB", 2u));
+    ASSERT_TRUE(writeDependency(111111u));
+
+    const std::string sourceDirectoryString = sourceDirectory.string();
+    const std::string cacheDirectoryString = cacheDirectory.string();
+    const render::SlangShaderDesc descA{
+        .moduleName = "Features/Cache/ScopeShaderA",
+        .entryPointName = "scopeMainA",
+        .searchPath = sourceDirectoryString.c_str(),
+    };
+    const render::SlangShaderDesc descB{
+        .moduleName = "Features/Cache/ScopeShaderB",
+        .entryPointName = "scopeMainB",
+        .searchPath = sourceDirectoryString.c_str(),
+    };
+
+    constexpr std::string_view kUnstableCapture = "[ShaderCacheV3] Bypass reuse: Unstable snapshot capture:";
+    const auto compileStable = [&](const render::SlangShaderDesc& desc, bool& outHit, render::ShaderCompileResult& outResult) {
+        outHit = false;
+        const render::SlangShaderCacheOptions options{
+            .cacheDirectory = cacheDirectoryString.c_str(),
+            .outCacheHit = &outHit,
+        };
+        render::Result<> res;
+        for (size_t attempt = 0; attempt < 3; ++attempt) {
+            outResult = {};
+            outHit = false;
+            res = render::compileSlangShaderToSpirv(desc, options, outResult.diagnostics)
+                .transform([&](auto value) { outResult = std::move(value); });
+            if (!res || !outResult.diagnostics.contains(kUnstableCapture)) {
+                break;
+            }
+        }
+        return res;
+    };
+
+    // 1. Seed disk & epoch memory caches outside any validation scope.
+    bool cacheHit = false;
+    render::ShaderCompileResult initialA;
+    render::ShaderCompileResult initialB;
+    ASSERT_TRUE(compileStable(descA, cacheHit, initialA)) << initialA.diagnostics;
+    ASSERT_FALSE(initialA.spirv.empty());
+    ASSERT_FALSE(cacheHit);
+    ASSERT_TRUE(compileStable(descB, cacheHit, initialB)) << initialB.diagnostics;
+    ASSERT_FALSE(initialB.spirv.empty());
+    ASSERT_FALSE(cacheHit);
+
+    // Populate the live epoch's memory cache via one ordinary disk-cache hit each.
+    render::ShaderCompileResult warmA;
+    render::ShaderCompileResult warmB;
+    ASSERT_TRUE(compileStable(descA, cacheHit, warmA)) << warmA.diagnostics;
+    ASSERT_TRUE(cacheHit && warmA.spirv == initialA.spirv);
+    ASSERT_TRUE(compileStable(descB, cacheHit, warmB)) << warmB.diagnostics;
+    ASSERT_TRUE(cacheHit && warmB.spirv == initialB.spirv);
+
+    // 2. Inside one SlangShaderValidationScope (including nested scope and worker ThreadBinding),
+    //    repeated hits reuse the live epoch and deduplicate dependency byte validation.
+    render::ShaderCompileResult updatedA;
+    render::ShaderCompileResult updatedB;
+    {
+        render::SlangShaderValidationScope outerScope;
+
+        render::ShaderCompileResult scopedA;
+        ASSERT_TRUE(compileStable(descA, cacheHit, scopedA)) << scopedA.diagnostics;
+        ASSERT_TRUE(cacheHit && scopedA.spirv == initialA.spirv);
+        ASSERT_TRUE(scopedA.metrics.sourceEpochReused);
+
+        {
+            render::SlangShaderValidationScope nestedScope;
+            render::ShaderCompileResult scopedB;
+            ASSERT_TRUE(compileStable(descB, cacheHit, scopedB)) << scopedB.diagnostics;
+            ASSERT_TRUE(cacheHit && scopedB.spirv == initialB.spirv);
+            ASSERT_TRUE(scopedB.metrics.sourceEpochReused);
+        }
+
+        bool workerHit = false;
+        render::Result<> workerResult;
+        render::ShaderCompileResult workerA;
+        std::thread worker([&] {
+            render::SlangShaderValidationScope::ThreadBinding binding(outerScope);
+            workerResult = compileStable(descA, workerHit, workerA);
+        });
+        worker.join();
+        ASSERT_TRUE(workerResult) << workerA.diagnostics;
+        ASSERT_TRUE(workerHit && workerA.spirv == initialA.spirv);
+        ASSERT_TRUE(workerA.metrics.sourceEpochReused);
+
+        // 3. Editing the shared dependency mid-scope must trigger notification-based
+        //    invalidation immediately within the same scope and recompile both shaders.
+        ASSERT_TRUE(writeDependency(222222u));
+
+        ASSERT_TRUE(compileStable(descA, cacheHit, updatedA)) << updatedA.diagnostics;
+        ASSERT_FALSE(cacheHit) << "mid-scope dependency edit did not invalidate ShaderA";
+        ASSERT_NE(updatedA.spirv, initialA.spirv);
+
+        ASSERT_TRUE(compileStable(descB, cacheHit, updatedB)) << updatedB.diagnostics;
+        ASSERT_FALSE(cacheHit) << "mid-scope dependency edit did not invalidate ShaderB";
+        ASSERT_NE(updatedB.spirv, initialB.spirv);
+
+        // Once rebuilt, subsequent calls in the same scope hit cache cleanly.
+        render::ShaderCompileResult updatedCachedA;
+        ASSERT_TRUE(compileStable(descA, cacheHit, updatedCachedA)) << updatedCachedA.diagnostics;
+        ASSERT_TRUE(cacheHit && updatedCachedA.spirv == updatedA.spirv);
+    }
+
+    // 4. Across scope boundaries, a same-size content-only edit with restored timestamp
+    //    must be detected by the new scope's fresh byte-level dependency validation.
+    std::error_code stampError;
+    const uintmax_t originalSize = std::filesystem::file_size(dependencyPath, stampError);
+    ASSERT_FALSE(stampError);
+    const auto originalWriteTime = std::filesystem::last_write_time(dependencyPath, stampError);
+    ASSERT_FALSE(stampError);
+
+    ASSERT_TRUE(writeDependency(333333u));
+    const uintmax_t rewrittenSize = std::filesystem::file_size(dependencyPath, stampError);
+    ASSERT_TRUE(!stampError && rewrittenSize == originalSize)
+        << "same-size content edit did not preserve dependency file size";
+    std::filesystem::last_write_time(dependencyPath, originalWriteTime, stampError);
+    ASSERT_FALSE(stampError);
+
+    {
+        render::SlangShaderValidationScope nextScope;
+
+        render::ShaderCompileResult thirdA;
+        ASSERT_TRUE(compileStable(descA, cacheHit, thirdA)) << thirdA.diagnostics;
+        ASSERT_FALSE(cacheHit) << "new validation scope failed to detect same-size/same-timestamp dependency edit";
+        ASSERT_NE(thirdA.spirv, updatedA.spirv);
+
+        render::ShaderCompileResult thirdB;
+        ASSERT_TRUE(compileStable(descB, cacheHit, thirdB)) << thirdB.diagnostics;
+        ASSERT_FALSE(cacheHit) << "new validation scope failed to invalidate second shader after dependency edit";
+        ASSERT_NE(thirdB.spirv, updatedB.spirv);
+
+        render::ShaderCompileResult thirdCachedA;
+        ASSERT_TRUE(compileStable(descA, cacheHit, thirdCachedA)) << thirdCachedA.diagnostics;
+        ASSERT_TRUE(cacheHit && thirdCachedA.spirv == thirdA.spirv);
+    }
+}
+
 } // namespace
 } // namespace metallic::tests
