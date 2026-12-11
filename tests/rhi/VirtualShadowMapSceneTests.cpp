@@ -671,14 +671,14 @@ Json verifyDeferred(const std::filesystem::path& directory, RenderGraphPreviewRe
     return report;
 }
 
-struct ScopedVsmPreviewDevice {
+struct ScopedVSMPreviewDevice {
     std::unique_ptr<Device> owned;
     Device* pointer = nullptr;
     Device* get() const { return pointer; }
     Device& operator*() const { return *pointer; }
 };
 
-Result<ScopedVsmPreviewDevice> acquireVsmPreviewDevice(
+Result<ScopedVSMPreviewDevice> acquireVsmPreviewDevice(
     const RHITestContext& context, bench::ValidationRecorder& validation)
 {
     auto shared = acquireSharedPreviewDevice(
@@ -687,7 +687,7 @@ Result<ScopedVsmPreviewDevice> acquireVsmPreviewDevice(
         return std::unexpected(shared.error());
     }
     if (*shared != nullptr) {
-        return ScopedVsmPreviewDevice{.owned = nullptr, .pointer = *shared};
+        return ScopedVSMPreviewDevice{.owned = nullptr, .pointer = *shared};
     }
     auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
         context.enableValidation, false, false, context.enableValidation, validation.sink()));
@@ -695,7 +695,7 @@ Result<ScopedVsmPreviewDevice> acquireVsmPreviewDevice(
         return std::unexpected(created.error());
     }
     Device* pointer = created->get();
-    return ScopedVsmPreviewDevice{.owned = std::move(*created), .pointer = pointer};
+    return ScopedVSMPreviewDevice{.owned = std::move(*created), .pointer = pointer};
 }
 
 Json verifyMaskScene(RHITestContext& context, const std::filesystem::path& directory,
