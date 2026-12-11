@@ -25,6 +25,86 @@
 
 namespace metallic {
 
+bool EditorApplication::runDebugControlPanelSmokeTest(bool expectEnabled)
+{
+    const auto expect = [](bool condition, const char* message) {
+        if (!condition) { spdlog::error("[Smoke Debug Control] {}", message); }
+        return condition;
+    };
+    if (!expect(bool(debugRuntime_) == expectEnabled, "Runtime follows the startup opt-in")) { return false; }
+
+    struct ScopedImGuiContext {
+        ImGuiContext* context = ImGui::CreateContext();
+        ~ScopedImGuiContext() { ImGui::DestroyContext(context); }
+    } imgui;
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(800.0f, 600.0f);
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    const auto drawFrame = [&] {
+        io.DeltaTime = 1.0f; // Advance the panel's refresh clock without sleeping.
+        ImGui::NewFrame();
+        drawDebugControlPanel();
+        ImGui::Render();
+    };
+    debugControlOpen_ = true;
+    drawFrame();
+    if (!expectEnabled) {
+        if (!expect(!debugRuntime_ && debugControlWatchList_.is_null(), "Drawing the disabled panel does not enable or query the runtime")) {
+            return false;
+        }
+        spdlog::info("[Smoke Debug Control] Passed disabled startup");
+        return true;
+    }
+
+    auto& core = debugRuntime_->core();
+    if (!expect(debugControlWatchList_.at("result") == debug::DebugValue::array(), "Enabled runtime starts with an empty watch list")) {
+        return false;
+    }
+    // Feed the real query path with a bounded fixture; no probe is submitted to a GPU.
+    core.setGraph({{"id", "fixture"}, {"generation", 1},
+        {"passes", {{{"name", "Cull"}, {"active", true}, {"checkpoints", {"AfterPass"}}}}}});
+    const debug::DebugValue config{
+        {"probe", {{"pass", "Cull"}, {"probes", {{{"id", "indices"}, {"name", "bounds"},
+            {"operation", "outOfBounds"}, {"upper", 4}, {"count", 8}}}}}},
+        {"everyExecutions", 3}, {"maxSamples", 2},
+        {"trigger", {{"probe", "bounds"}, {"op", "gt"}, {"value", 0}}}};
+    const auto created = core.dispatch({{"method", "watch.create"}, {"params", config}});
+    if (!expect(created.at("status") == "ok", "Fixture watch is created")) { return false; }
+    const auto& watch = created.at("result");
+    const auto id = watch.at("watch").get<std::string>();
+    const auto job = watch.at("job").get<std::string>();
+    debugControlSelectedWatch_ = id;
+    drawFrame();
+    if (!expect(debugControlWatchList_.at("result") == debug::DebugValue::array({watch}) &&
+            watch.at("state") == "Active" && watch.at("samples") == 0 &&
+            watch.at("everyExecutions") == 3 && watch.at("maxSamples") == 2 &&
+            debugControlJobStatus_ == "Queued", "Panel shows the watch.list row and the selected watch's queued job")) {
+        return false;
+    }
+
+    const auto pending = core.takeRequests("fixture", 1);
+    if (!expect(pending.size() == 1 && pending.front().id == job, "Only the fixture job was queued")) { return false; }
+    auto capture = std::make_shared<debug::DebugCapture>();
+    capture->snapshot.values["probes"]["bounds"] = {{"matchedCount", 1}};
+    core.complete(job, capture);
+    drawFrame();
+    const auto& result = debugControlWatchList_.at("result").at(0);
+    if (!expect(result.at("watch") == id && result.at("job") == job && result.at("state") == "Triggered" &&
+            result.at("samples") == 1 && debugControlJobStatus_ == "Ready", "Refresh shows the trigger and completed job")) {
+        return false;
+    }
+
+    core.dispatch({{"method", "watch.delete"}, {"params", {{"watch", id}}}});
+    drawFrame();
+    if (!expect(debugControlWatchList_.at("result") == debug::DebugValue::array() &&
+            debugControlSelectedWatch_.empty() && debugControlJobStatus_.empty(), "Deleted watches clear selection and job details")) {
+        return false;
+    }
+    spdlog::info("[Smoke Debug Control] Passed empty, queued, triggered, and deleted watch states");
+    return true;
+}
+
 bool EditorApplication::runTerrainRoamSmokeTest()
 {
     const auto* heightField = scene_.terrainHeightField();
