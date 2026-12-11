@@ -1,7 +1,10 @@
 #pragma once
 
 #include "../RHITest.h"
+#include "../SharedPreviewDevice.h"
 #include "Evidence.h"
+
+#include <utility>
 
 namespace metallic::tests::bench {
 
@@ -12,6 +15,29 @@ public:
     TestDevice() = default;
     explicit TestDevice(render::Device& device) : borrowed_(&device) {}
     explicit TestDevice(std::unique_ptr<render::Device> device) : owned_(std::move(device)) {}
+    ~TestDevice()
+    {
+        if (borrowed_ != nullptr) {
+            (void)borrowed_->waitIdle();
+        }
+    }
+    TestDevice(const TestDevice&) = delete;
+    TestDevice& operator=(const TestDevice&) = delete;
+    TestDevice(TestDevice&& other) noexcept
+        : owned_(std::move(other.owned_)), borrowed_(std::exchange(other.borrowed_, nullptr))
+    {
+    }
+    TestDevice& operator=(TestDevice&& other) noexcept
+    {
+        if (this != &other) {
+            if (borrowed_ != nullptr) {
+                (void)borrowed_->waitIdle();
+            }
+            owned_ = std::move(other.owned_);
+            borrowed_ = std::exchange(other.borrowed_, nullptr);
+        }
+        return *this;
+    }
     render::Device* get() const { return owned_ ? owned_.get() : borrowed_; }
     render::Device* operator->() const { return get(); }
     render::Device& operator*() const { return *get(); }
@@ -26,6 +52,11 @@ inline render::Result<TestDevice> createTestDevice(RHITestContext& context,
 {
     if (context.evidence && !additionalDevice) { return TestDevice(context.device); }
     if (context.deviceDesc) { legacyDesc = *context.deviceDesc; }
+    if (!additionalDevice) {
+        auto shared = acquireSharedTestDevice(legacyDesc);
+        if (!shared) { return std::unexpected(shared.error()); }
+        if (*shared != nullptr) { return TestDevice(**shared); }
+    }
     return render::createDevice(legacyDesc).transform([](auto device) { return TestDevice(std::move(device)); });
 }
 

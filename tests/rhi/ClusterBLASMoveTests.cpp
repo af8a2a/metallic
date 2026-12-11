@@ -60,7 +60,7 @@ public:
     {
         try {
             std::atomic_uint validationErrors = 0;
-            auto created = createDevice({.applicationName = "Cluster BLAS move regression",
+            auto created = bench::createTestDevice(context, {.applicationName = "Cluster BLAS move regression",
                 .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
                 .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
                 .enableClusterAccelerationStructure = true,

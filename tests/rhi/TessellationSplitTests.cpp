@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 
 #include <algorithm>
@@ -20,8 +21,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Recursive tessellation topology",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Recursive tessellation topology",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless compute"); }
         TESS_REQUIRE(created);

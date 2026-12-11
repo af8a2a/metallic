@@ -2,6 +2,7 @@
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 
 #include "Runtime/Render/Subsystem/BuiltinRenderSubsystems.h"
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
@@ -909,8 +910,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic GPUScene GPU Resources Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -1402,8 +1403,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic GPUScene View GPU Resources Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
@@ -1764,8 +1765,8 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        const auto result = render::createDevice({.applicationName = "GPUScene submission recovery",
+        bench::TestDevice device;
+        const auto result = bench::createTestDevice(context, {.applicationName = "GPUScene submission recovery",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("requires bindless buffers"); }
         SUBMISSION_CHECK(result);

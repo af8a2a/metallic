@@ -1,5 +1,6 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Task/TaskSystem.h"
 #include "Runtime/Render/VisibilityHybridRasterizer.h"
@@ -25,8 +26,8 @@ public:
     {
         using namespace render;
         std::string log;
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Hybrid raster regression",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Hybrid raster regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
             .enableMeshShader = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and bindless heap"); }
@@ -370,8 +371,8 @@ public:
     {
         using namespace render;
         std::string log;
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Hybrid cluster bin regression",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Hybrid cluster bin regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless heap"); }
         HYBRID_REQUIRE(created);

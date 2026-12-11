@@ -1,6 +1,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/MeshletLOD.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
@@ -799,8 +800,8 @@ public:
             kRequestWords * 4, kGroupCount * sizeof(MeshletStreamGPUActiveGroup), strides[Header],
             kMeshletStreamDrawIndirectCommandCount * strides[Arguments], 64,
             (kMeshletStreamDemandStatsWords + (kGroupCount + tiles.size() + 31) / 32) * 4, demandRoots.size() * sizeof(MeshletStreamGPUTraversalWorkItem)};
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Stream LOD frontier regression",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Stream LOD frontier regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless compute"); }
         STREAM_LOD_REQUIRE(created);
@@ -1944,8 +1945,8 @@ public:
     StreamLODCapacityTest() { type = RHITestType::Rendering; name = "meshlet_lod_stream_per_instance_budget"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Stream capacity regression",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Stream capacity regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless compute"); }
         STREAM_LOD_REQUIRE(created);

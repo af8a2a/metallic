@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include <cstring>
 #include <stdexcept>
@@ -16,8 +17,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "Sparse buffer regression", .enableValidation = context.enableValidation})
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Sparse buffer regression", .enableValidation = context.enableValidation})
             .transform([&](auto value) { device = std::move(value); });
         if (hasError(result, Error::Unsupported)) { return RHITestResult::skip("Required device features unavailable"); }
         const auto require = [](bool success, const char* message) {

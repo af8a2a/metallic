@@ -314,6 +314,13 @@ public:
                 }
             }
             sharedPreviewDevices_.clear();
+            for (auto& entry : sharedTestDevices_) {
+                if (entry.device != nullptr) {
+                    (void)entry.device->waitIdle();
+                    entry.device.reset();
+                }
+            }
+            sharedTestDevices_.clear();
         }
         if (device_ != nullptr) {
             (void)device_->waitIdle();
@@ -382,10 +389,80 @@ public:
         return pointer;
     }
 
+    render::Result<render::Device*> acquireSharedTestDevice(const render::DeviceDesc& desc)
+    {
+        if (!sdlInitialized_ || desc.enableStreamline || !desc.enableShaderObject) {
+            return nullptr;
+        }
+        if (desc.enableValidation && desc.validationSink.callback != nullptr) {
+            return nullptr;
+        }
+        if (desc.backendExtensions.has_value() || !isDefaultMemoryBudget(desc.memoryBudget)) {
+            return nullptr;
+        }
+        const SharedTestDeviceKey key{
+            .enableValidation = desc.enableValidation,
+            .enableSynchronizationValidation = desc.enableValidation && desc.enableSynchronizationValidation,
+            .enableBindlessDescriptorHeap = desc.enableBindlessDescriptorHeap,
+            .enableShaderObject = desc.enableShaderObject,
+            .enableMeshShader = desc.enableMeshShader,
+            .enableTaskShader = desc.enableTaskShader,
+            .enableTaskShaderSubgroupBallot = desc.enableTaskShaderSubgroupBallot,
+            .enableGeometryShader = desc.enableGeometryShader,
+            .enableSubgroupSizeControl = desc.enableSubgroupSizeControl,
+            .enableComputeFullSubgroups = desc.enableComputeFullSubgroups,
+            .preferredTaskSubgroupSize = desc.preferredTaskSubgroupSize,
+            .enableRayTracingAccelerationStructure = desc.enableRayTracingAccelerationStructure,
+            .enableRayQuery = desc.enableRayQuery,
+            .enableRayTracingPipeline = desc.enableRayTracingPipeline,
+            .enableRayTracingInvocationReorder = desc.enableRayTracingInvocationReorder,
+            .enableClusterAccelerationStructure = desc.enableClusterAccelerationStructure,
+            .enablePartitionedAccelerationStructure = desc.enablePartitionedAccelerationStructure,
+            .enableAsyncCompute = desc.enableAsyncCompute,
+            .enableDeviceGeneratedCommands = desc.enableDeviceGeneratedCommands,
+            .enableAftermath = desc.enableAftermath,
+            .enablePipelineBinary = desc.enablePipelineBinary,
+        };
+        std::lock_guard lock(sharedPreviewMutex_);
+        for (const auto& entry : sharedTestDevices_) {
+            if (entry.key == key) {
+                if (entry.unsupportedError.has_value()) {
+                    return std::unexpected(*entry.unsupportedError);
+                }
+                recordTouchedTestLocked(key);
+                return entry.device.get();
+            }
+        }
+        render::DeviceDesc normalizedDesc = desc;
+        normalizedDesc.applicationName = "Metallic Shared Test Device";
+        normalizedDesc.enableSynchronizationValidation = key.enableSynchronizationValidation;
+        normalizedDesc.validationSink = {};
+        auto created = render::createDevice(normalizedDesc);
+        if (!created) {
+            if (render::hasError(created, render::Error::Unsupported)) {
+                sharedTestDevices_.push_back(SharedTestDeviceEntry{
+                    .key = key,
+                    .device = nullptr,
+                    .unsupportedError = created.error(),
+                });
+            }
+            return std::unexpected(created.error());
+        }
+        render::Device* pointer = created->get();
+        sharedTestDevices_.push_back(SharedTestDeviceEntry{
+            .key = key,
+            .device = std::move(*created),
+            .unsupportedError = std::nullopt,
+        });
+        recordTouchedTestLocked(key);
+        return pointer;
+    }
+
     void onTestStart()
     {
         std::lock_guard lock(sharedPreviewMutex_);
         touchedSharedPreviewKeys_.clear();
+        touchedSharedTestKeys_.clear();
         rhiAdapterEntered_ = false;
         rhiAdapterCompleted_ = false;
     }
@@ -434,7 +511,8 @@ public:
         if (abortedBeforeCleanup && resetReason == nullptr) {
             resetReason = "aborted test body";
         }
-        if ((abortedBeforeCleanup || sehOrDeviceResourceFailure) && !touchedSharedPreviewKeys_.empty()) {
+        if ((abortedBeforeCleanup || sehOrDeviceResourceFailure) &&
+            (!touchedSharedPreviewKeys_.empty() || !touchedSharedTestKeys_.empty())) {
             size_t resetCount = 0;
             for (const SharedPreviewDeviceKey& key : touchedSharedPreviewKeys_) {
                 for (auto it = sharedPreviewDevices_.begin(); it != sharedPreviewDevices_.end(); ++it) {
@@ -447,9 +525,20 @@ public:
                     }
                 }
             }
+            for (const SharedTestDeviceKey& key : touchedSharedTestKeys_) {
+                for (auto it = sharedTestDevices_.begin(); it != sharedTestDevices_.end(); ++it) {
+                    if (it->key == key && it->device != nullptr) {
+                        (void)it->device->waitIdle();
+                        it->device.reset();
+                        sharedTestDevices_.erase(it);
+                        ++resetCount;
+                        break;
+                    }
+                }
+            }
             if (resetCount > 0) {
                 spdlog::info(
-                    "[SharedPreviewDevice] Reset {} shared preview device(s) after {} in {}.{}",
+                    "[SharedPreviewDevice] Reset {} shared device(s) after {} in {}.{}",
                     resetCount,
                     resetReason != nullptr ? resetReason : "abnormal failure",
                     testInfo.test_suite_name(),
@@ -457,6 +546,7 @@ public:
             }
         }
         touchedSharedPreviewKeys_.clear();
+        touchedSharedTestKeys_.clear();
         rhiAdapterEntered_ = false;
         rhiAdapterCompleted_ = false;
     }
@@ -489,12 +579,60 @@ private:
         std::unique_ptr<render::Device> device;
         std::optional<render::Error> unsupportedError;
     };
+    struct SharedTestDeviceKey {
+        bool enableValidation = false;
+        bool enableSynchronizationValidation = false;
+        bool enableBindlessDescriptorHeap = false;
+        bool enableShaderObject = true;
+        bool enableMeshShader = false;
+        bool enableTaskShader = false;
+        bool enableTaskShaderSubgroupBallot = false;
+        bool enableGeometryShader = false;
+        bool enableSubgroupSizeControl = false;
+        bool enableComputeFullSubgroups = false;
+        uint32_t preferredTaskSubgroupSize = 0;
+        bool enableRayTracingAccelerationStructure = false;
+        bool enableRayQuery = false;
+        bool enableRayTracingPipeline = false;
+        bool enableRayTracingInvocationReorder = false;
+        bool enableClusterAccelerationStructure = false;
+        bool enablePartitionedAccelerationStructure = false;
+        bool enableAsyncCompute = false;
+        bool enableDeviceGeneratedCommands = true;
+        bool enableAftermath = false;
+        bool enablePipelineBinary = false;
+        bool operator==(const SharedTestDeviceKey&) const = default;
+    };
+    struct SharedTestDeviceEntry {
+        SharedTestDeviceKey key;
+        std::unique_ptr<render::Device> device;
+        std::optional<render::Error> unsupportedError;
+    };
+
+    static bool isDefaultMemoryBudget(const render::MemoryBudgetPolicy& policy) noexcept
+    {
+        const render::MemoryBudgetPolicy defaults{};
+        return policy.enabled == defaults.enabled &&
+            policy.safetyBytes == defaults.safetyBytes &&
+            policy.graphReserveBytes == defaults.graphReserveBytes &&
+            policy.externalFeatureReserveBytes == defaults.externalFeatureReserveBytes &&
+            policy.materialImageOverheadBytes == defaults.materialImageOverheadBytes &&
+            policy.deviceLocalHeapLimitBytes == defaults.deviceLocalHeapLimitBytes;
+    }
 
     void recordTouchedLocked(const SharedPreviewDeviceKey& key)
     {
         if (std::find(touchedSharedPreviewKeys_.begin(), touchedSharedPreviewKeys_.end(), key) ==
             touchedSharedPreviewKeys_.end()) {
             touchedSharedPreviewKeys_.push_back(key);
+        }
+    }
+
+    void recordTouchedTestLocked(const SharedTestDeviceKey& key)
+    {
+        if (std::find(touchedSharedTestKeys_.begin(), touchedSharedTestKeys_.end(), key) ==
+            touchedSharedTestKeys_.end()) {
+            touchedSharedTestKeys_.push_back(key);
         }
     }
 
@@ -508,6 +646,8 @@ private:
     std::mutex sharedPreviewMutex_;
     std::vector<SharedPreviewDeviceEntry> sharedPreviewDevices_;
     std::vector<SharedPreviewDeviceKey> touchedSharedPreviewKeys_;
+    std::vector<SharedTestDeviceEntry> sharedTestDevices_;
+    std::vector<SharedTestDeviceKey> touchedSharedTestKeys_;
     bool rhiAdapterEntered_ = false;
     bool rhiAdapterCompleted_ = false;
     std::string skipReason_;
@@ -654,6 +794,14 @@ render::Result<render::Device*> acquireSharedPreviewDevice(
         enableSynchronizationValidation,
         validationSink,
         enableStreamline);
+}
+
+render::Result<render::Device*> acquireSharedTestDevice(const render::DeviceDesc& desc)
+{
+    if (gEnvironment == nullptr) {
+        return nullptr;
+    }
+    return gEnvironment->acquireSharedTestDevice(desc);
 }
 
 } // namespace metallic::tests

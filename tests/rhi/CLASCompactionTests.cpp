@@ -1,6 +1,7 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/Streamer/MeshletStreamCompactCLASPool.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Scene/Scene.h"
@@ -53,8 +54,8 @@ class CLASSizeMoveTest final : public RHITest {
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "CLAS size/move regression",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "CLAS size/move regression",
                                     .enableValidation = context.enableValidation,
                                     .enableClusterAccelerationStructure = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(result, Error::Unsupported)) {
@@ -250,8 +251,8 @@ class CompactCLASLifecycleTest final : public RHITest {
     {
         using namespace render;
         std::filesystem::create_directories(context.outputDirectory);
-        std::unique_ptr<Device> device;
-        auto result = createDevice({.applicationName = "Compact CLAS lifecycle",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "Compact CLAS lifecycle",
                                     .enableValidation = context.enableValidation,
                                     .enableClusterAccelerationStructure = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(result, Error::Unsupported)) {
@@ -722,8 +723,8 @@ class MiniZorahCLASInFlightTest final : public RHITest {
         desc.enableRayQuery = true;
         desc.enableClusterAccelerationStructure = true;
         desc.enableAftermath = true;
-        std::unique_ptr<Device> device;
-        auto result = createDevice(desc).transform([&](auto rhiValue) { device = std::move(rhiValue); });
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, desc).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(result, Error::Unsupported)) { return RHITestResult::skip("CLAS unavailable"); }
         if (!result) { return RHITestResult::fail(toString(result)); }
         std::string log;

@@ -302,7 +302,7 @@ public:
         using namespace render;
         bench::TestDevice device;
         REG_REQUIRE(bench::createTestDevice(context, {.applicationName = "SHaRC typed stages",
-            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}, true)
             .transform([&](auto value) { device = std::move(value); }));
         auto& queue = *device->getQueue(QueueType::Graphics);
         auto registry = metallic::render::ResourceRegistry::forDevice(*device);
@@ -529,7 +529,7 @@ public:
     {
         bench::TestDevice device;
         REG_REQUIRE(bench::createTestDevice(context, {.applicationName = "Registry lifetime", .enableValidation = context.enableValidation,
-            .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
+            .enableBindlessDescriptorHeap = true}, true).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
         auto& queue = *device->getQueue(render::QueueType::Graphics);
         std::shared_ptr<render::ResourceRegistry> registry, sameRegistry;
         REG_REQUIRE(metallic::render::ResourceRegistry::forDevice(*device).transform([&](auto rhiValue) { registry = std::move(rhiValue); }));
@@ -936,7 +936,7 @@ public:
     {
         bench::TestDevice device;
         REG_REQUIRE(bench::createTestDevice(context, {.applicationName = "Registry texture array",
-            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}, true).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
         auto& queue = *device->getQueue(render::QueueType::Graphics);
         std::shared_ptr<render::ResourceRegistry> registry;
         REG_REQUIRE(metallic::render::ResourceRegistry::forDevice(*device).transform([&](auto rhiValue) { registry = std::move(rhiValue); }));
@@ -1022,7 +1022,7 @@ public:
     {
         bench::TestDevice device, other;
         REG_REQUIRE(bench::createTestDevice(context, {.applicationName = "Buffer slice ranges",
-            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}, true).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
         REG_REQUIRE(bench::createTestDevice(context, {.applicationName = "Buffer slice foreign source",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}, true).transform([&](auto rhiValue) { other = std::move(rhiValue); }));
         std::unique_ptr<render::Buffer> buffer;
@@ -1105,7 +1105,7 @@ public:
     {
         bench::TestDevice device;
         REG_REQUIRE(bench::createTestDevice(context, {.applicationName = "Buffer slice data chain",
-            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}, true).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
         auto& queue = *device->getQueue(render::QueueType::Graphics);
         std::shared_ptr<render::ResourceRegistry> registry;
         REG_REQUIRE(metallic::render::ResourceRegistry::forDevice(*device).transform([&](auto rhiValue) { registry = std::move(rhiValue); }));

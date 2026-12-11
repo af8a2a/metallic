@@ -3,6 +3,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderSample.h"
@@ -146,7 +147,7 @@ public:
         if (!stbi_write_hdr(path.string().c_str(), kWidth, kHeight, 3, source.data())) {
             return RHITestResult::fail("Write prefilter sampling HDR fixture");
         }
-        auto created = render::createDevice({.applicationName = "Environment texture sampling regression",
+        auto created = bench::createTestDevice(context, {.applicationName = "Environment texture sampling regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true});
         if (render::hasError(created, render::Error::Unsupported)) { return RHITestResult::skip("Requires native bindless resources"); }
         if (!created) { return RHITestResult::fail("Create prefilter sampling device"); }
@@ -267,8 +268,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         std::filesystem::create_directories(context.outputDirectory);
-        std::unique_ptr<render::Device> device;
-        auto result = render::createDevice({.applicationName = "HDR prefilter regression",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "HDR prefilter regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires native bindless resources"); }
         if (!result) { return RHITestResult::fail("Create prefilter device"); }
@@ -372,8 +373,8 @@ public:
         if (!stbi_write_png(path.string().c_str(), 16, 8, 3, image.data(), 16 * 3)) {
             return RHITestResult::fail("Write LDR environment fixture");
         }
-        std::unique_ptr<render::Device> device;
-        auto result = render::createDevice({.applicationName = "LDR environment color regression",
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {.applicationName = "LDR environment color regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto value) { device = std::move(value); });
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires native bindless resources"); }
         if (!result) { return RHITestResult::fail("Create environment color device"); }

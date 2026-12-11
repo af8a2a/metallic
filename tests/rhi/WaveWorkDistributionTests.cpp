@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 
 #include <algorithm>
@@ -18,8 +19,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "Wave work distribution",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "Wave work distribution",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless compute"); }
         WAVE_WORK_REQUIRE(created);

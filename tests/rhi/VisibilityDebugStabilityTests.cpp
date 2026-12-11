@@ -1,6 +1,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
@@ -26,8 +27,8 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         std::string log;
-        std::unique_ptr<Device> device;
-        const Result<> created = createDevice({.applicationName = "Visibility debug stability",
+        bench::TestDevice device;
+        const Result<> created = bench::createTestDevice(context, {.applicationName = "Visibility debug stability",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless heap"); }
         DEBUG_REQUIRE(created);

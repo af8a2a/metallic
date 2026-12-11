@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "TestComputeProgram.h"
 #include "TestResourceParameters.h"
 #include "Runtime/Render/Core/ResourceMember.h"
@@ -79,8 +80,8 @@ public:
             if (!result) { throw std::runtime_error(std::string(operation) + ": " + resultToString(result)); }
         };
         std::atomic_uint validationErrors = 0;
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "RT representation lifecycle",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "RT representation lifecycle",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
             .enableShaderObject = true, .enableRayTracingAccelerationStructure = true,
             .enableRayQuery = true, .enableClusterAccelerationStructure = true,

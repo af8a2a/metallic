@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -749,7 +750,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         std::atomic_uint validationErrors = 0;
-        auto created = createDevice({.applicationName = "Persistent BLAS allocation",
+        auto created = bench::createTestDevice(context, {.applicationName = "Persistent BLAS allocation",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
             .validationSink = {.callback = [](void* data, const ValidationMessage& message) noexcept {
                 if (message.messageIdName && std::strstr(message.messageIdName, "VUID-")) {

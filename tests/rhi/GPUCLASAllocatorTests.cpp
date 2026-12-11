@@ -137,7 +137,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         std::atomic_uint validationErrors = 0;
-        auto created = createDevice({.applicationName = "GPU CLAS allocator lifecycle",
+        auto created = bench::createTestDevice(context, {.applicationName = "GPU CLAS allocator lifecycle",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
             .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
             .enableClusterAccelerationStructure = true,

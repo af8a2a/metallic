@@ -1,6 +1,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
@@ -290,8 +291,8 @@ public:
             require(scene.materialIndexForSource("shared", 257) == 258,
                 "Composed fixture did not rebase material bindings");
             {
-                std::unique_ptr<Device> device;
-                require(bool(createDevice({.applicationName="Shared material binding regression",
+                bench::TestDevice device;
+                require(bool(bench::createTestDevice(context, {.applicationName="Shared material binding regression",
                     .enableValidation=context.enableValidation, .enableBindlessDescriptorHeap=true,
                     .enableShaderObject=true}).transform([&](auto value) { device=std::move(value); })),
                     "Cannot create material binding test device");

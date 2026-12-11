@@ -17,6 +17,13 @@ render::Result<render::Device*> acquireSharedPreviewDevice(
     render::ValidationSink validationSink = {},
     bool enableStreamline = false);
 
+// Acquire a process-wide shared Test Device owned by RHITestEnvironment, keyed
+// by the full capability/policy fields of DeviceDesc. Returns nullptr when
+// process-wide sharing is inactive or when the request requires a dedicated
+// device (Streamline, active custom ValidationSink, disabled ShaderObject,
+// custom MemoryBudgetPolicy, or custom backendExtensions).
+render::Result<render::Device*> acquireSharedTestDevice(const render::DeviceDesc& desc);
+
 // Initialize a RenderGraphPreviewRenderer from the process-wide shared Preview
 // Device pool when eligible, falling back to preview.initialize(...) otherwise.
 inline render::Result<> initializeSharedPreview(

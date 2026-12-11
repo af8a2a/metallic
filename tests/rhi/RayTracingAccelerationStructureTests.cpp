@@ -1,5 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 
 #include "Runtime/Render/Streamer/MeshletStreamCLAS.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
@@ -31,7 +32,7 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        auto deviceResult = render::createDevice(render::DeviceDesc{
+        auto deviceResult = bench::createTestDevice(context, render::DeviceDesc{
             .applicationName = "Metallic AS Barrier Test",
             .enableValidation = context.enableValidation,
             .enableRayTracingAccelerationStructure = true,
@@ -107,8 +108,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        auto result = render::createDevice({
+        bench::TestDevice device;
+        auto result = bench::createTestDevice(context, {
             .applicationName = "Non-geometry transform sync test",
             .enableValidation = context.enableValidation,
             .enableRayTracingAccelerationStructure = true,
@@ -208,8 +209,8 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        render::Result<> result = render::createDevice(render::DeviceDesc{
+        bench::TestDevice device;
+        render::Result<> result = bench::createTestDevice(context, render::DeviceDesc{
                 .applicationName = "Metallic Meshlet Stream CLAS Pool Test",
                 .enableValidation = context.enableValidation,
                 .enableClusterAccelerationStructure = true,

@@ -2,6 +2,7 @@
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/RenderView.h"
@@ -35,8 +36,8 @@ public:
         std::string log;
 #define INSTANCE_REQUIRE(expr) do { const auto result = (expr); if (!result) { \
     return RHITestResult::fail(std::string(#expr) + ": " + resultToString(result) + " " + log); } } while (false)
-        std::unique_ptr<Device> device;
-        const auto created = createDevice({.applicationName = "CPU instance candidate regression",
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {.applicationName = "CPU instance candidate regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
             .transform([&](auto value) { device = std::move(value); });
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
@@ -392,8 +393,8 @@ public:
     GPUDrivenConeScaleTest() { type = RHITestType::Rendering; name = "gpu_driven_cone_scale_invariance"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        const auto initialized = render::createDevice({.applicationName = "Cone scale regression",
+        bench::TestDevice device;
+        const auto initialized = bench::createTestDevice(context, {.applicationName = "Cone scale regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
         if (!initialized) { return RHITestResult::fail("Cone probe device creation failed"); }
@@ -468,8 +469,8 @@ public:
     GPUDrivenTwoPassOcclusionTest() { type = RHITestType::Rendering; name = "gpu_driven_two_pass_occlusion"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::unique_ptr<render::Device> device;
-        const auto initialized = render::createDevice({.applicationName = "Two-pass occlusion regression",
+        bench::TestDevice device;
+        const auto initialized = bench::createTestDevice(context, {.applicationName = "Two-pass occlusion regression",
             .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true}).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
         if (!initialized) { return RHITestResult::fail("Occlusion probe device creation failed"); }
