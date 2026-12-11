@@ -3000,6 +3000,48 @@ RenderCamera makeFallbackCamera(const Bounds& bounds)
     return camera;
 }
 
+nlohmann::json parseGltfMetadataJson(const std::filesystem::path& filename)
+{
+    const std::string ext = lowerExtension(filename);
+    if (ext == ".gltf") {
+        std::ifstream input(filename, std::ios::binary);
+        if (!input) {
+            throw std::runtime_error("Cannot open glTF scene: " + filename.string());
+        }
+        return nlohmann::json::parse(input);
+    }
+    if (ext == ".glb") {
+        std::ifstream input(filename, std::ios::binary);
+        if (!input) {
+            throw std::runtime_error("Cannot open GLB scene: " + filename.string());
+        }
+        std::error_code sizeError;
+        const uint64_t fileSize = std::filesystem::file_size(filename, sizeError);
+        if (sizeError || fileSize < 20u) {
+            throw std::runtime_error("Invalid GLB header in " + filename.string());
+        }
+        uint32_t header[5]{};
+        if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) {
+            throw std::runtime_error("Failed to read GLB header in " + filename.string());
+        }
+        constexpr uint32_t kGlbMagic = 0x46546C67u;     // "glTF"
+        constexpr uint32_t kGlbVersion = 2u;
+        constexpr uint32_t kGlbChunkJson = 0x4E4F534Au; // "JSON"
+        if (header[0] != kGlbMagic || header[1] != kGlbVersion ||
+            header[2] < 20u || static_cast<uint64_t>(header[2]) > fileSize ||
+            header[4] != kGlbChunkJson || header[3] == 0u ||
+            static_cast<uint64_t>(header[3]) > static_cast<uint64_t>(header[2]) - 20u) {
+            throw std::runtime_error("Invalid GLB JSON chunk header in " + filename.string());
+        }
+        std::string jsonBytes(header[3], '\0');
+        if (!input.read(jsonBytes.data(), static_cast<std::streamsize>(header[3]))) {
+            throw std::runtime_error("Failed to read GLB JSON chunk in " + filename.string());
+        }
+        return nlohmann::json::parse(jsonBytes);
+    }
+    throw std::runtime_error("Stream metadata requires a .gltf or .glb scene");
+}
+
 bool loadModel(
     const std::filesystem::path& filename,
     tinygltf::Model& model,
@@ -3018,11 +3060,7 @@ bool loadModel(
         // Only instance accessor ranges may be read. External image descriptors
         // are preserved by TINYGLTF_NO_EXTERNAL_IMAGE in TinyGLTFImpl.cpp.
         try {
-            if (lowerExtension(filename) != ".gltf") {
-                throw std::runtime_error("Stream metadata requires an external .gltf scene");
-            }
-            std::ifstream input(filename);
-            auto metadata = nlohmann::json::parse(input);
+            auto metadata = parseGltfMetadataJson(filename);
             for (const char* field : {"skins", "animations"}) {
                 if (metadata.contains(field) && !metadata[field].empty()) {
                     throw std::runtime_error(std::string("Stream metadata does not yet support ") + field);
