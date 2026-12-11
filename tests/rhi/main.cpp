@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <exception>
 #include <cstring>
 #include <filesystem>
@@ -350,6 +351,7 @@ public:
                 if (entry.unsupportedError.has_value()) {
                     return std::unexpected(*entry.unsupportedError);
                 }
+                recordTouchedLocked(key);
                 return entry.device.get();
             }
         }
@@ -376,7 +378,87 @@ public:
             .device = std::move(*created),
             .unsupportedError = std::nullopt,
         });
+        recordTouchedLocked(key);
         return pointer;
+    }
+
+    void onTestStart()
+    {
+        std::lock_guard lock(sharedPreviewMutex_);
+        touchedSharedPreviewKeys_.clear();
+        rhiAdapterEntered_ = false;
+        rhiAdapterCompleted_ = false;
+    }
+
+    void markRhiAdapterEntered()
+    {
+        std::lock_guard lock(sharedPreviewMutex_);
+        rhiAdapterEntered_ = true;
+    }
+
+    void markRhiAdapterCompleted()
+    {
+        std::lock_guard lock(sharedPreviewMutex_);
+        rhiAdapterCompleted_ = true;
+    }
+
+    void onTestEnd(const ::testing::TestInfo& testInfo)
+    {
+        const ::testing::TestResult* testResult = testInfo.result();
+        bool sehOrDeviceResourceFailure = false;
+        const char* resetReason = nullptr;
+        if (testResult != nullptr && testResult->Failed()) {
+            const int partCount = testResult->total_part_count();
+            for (int index = 0; index < partCount; ++index) {
+                const ::testing::TestPartResult& part = testResult->GetTestPartResult(index);
+                if (!part.failed()) {
+                    continue;
+                }
+                const std::string_view message = part.message() != nullptr ? part.message() : "";
+                if (message.find("SEH exception") != std::string_view::npos) {
+                    sehOrDeviceResourceFailure = true;
+                    resetReason = "SEH exception";
+                    break;
+                }
+                if (message.find("OutOfMemory") != std::string_view::npos ||
+                    message.find("DeviceLost") != std::string_view::npos) {
+                    sehOrDeviceResourceFailure = true;
+                    resetReason = "OutOfMemory/DeviceLost";
+                    break;
+                }
+            }
+        }
+
+        std::lock_guard lock(sharedPreviewMutex_);
+        const bool abortedBeforeCleanup = rhiAdapterEntered_ && !rhiAdapterCompleted_;
+        if (abortedBeforeCleanup && resetReason == nullptr) {
+            resetReason = "aborted test body";
+        }
+        if ((abortedBeforeCleanup || sehOrDeviceResourceFailure) && !touchedSharedPreviewKeys_.empty()) {
+            size_t resetCount = 0;
+            for (const SharedPreviewDeviceKey& key : touchedSharedPreviewKeys_) {
+                for (auto it = sharedPreviewDevices_.begin(); it != sharedPreviewDevices_.end(); ++it) {
+                    if (it->key == key && it->device != nullptr) {
+                        (void)it->device->waitIdle();
+                        it->device.reset();
+                        sharedPreviewDevices_.erase(it);
+                        ++resetCount;
+                        break;
+                    }
+                }
+            }
+            if (resetCount > 0) {
+                spdlog::info(
+                    "[SharedPreviewDevice] Reset {} shared preview device(s) after {} in {}.{}",
+                    resetCount,
+                    resetReason != nullptr ? resetReason : "abnormal failure",
+                    testInfo.test_suite_name(),
+                    testInfo.name());
+            }
+        }
+        touchedSharedPreviewKeys_.clear();
+        rhiAdapterEntered_ = false;
+        rhiAdapterCompleted_ = false;
     }
 
     metallic::tests::RHITestContext* context() const
@@ -408,6 +490,14 @@ private:
         std::optional<render::Error> unsupportedError;
     };
 
+    void recordTouchedLocked(const SharedPreviewDeviceKey& key)
+    {
+        if (std::find(touchedSharedPreviewKeys_.begin(), touchedSharedPreviewKeys_.end(), key) ==
+            touchedSharedPreviewKeys_.end()) {
+            touchedSharedPreviewKeys_.push_back(key);
+        }
+    }
+
     Options options_;
     render::profiling::NsightGraphicsCapture* nsightCapture_ = nullptr;
     bool sdlInitialized_ = false;
@@ -417,8 +507,36 @@ private:
     std::unique_ptr<metallic::tests::RHITestContext> context_;
     std::mutex sharedPreviewMutex_;
     std::vector<SharedPreviewDeviceEntry> sharedPreviewDevices_;
+    std::vector<SharedPreviewDeviceKey> touchedSharedPreviewKeys_;
+    bool rhiAdapterEntered_ = false;
+    bool rhiAdapterCompleted_ = false;
     std::string skipReason_;
     std::string setupFailure_;
+};
+
+class SharedPreviewDeviceRecoveryListener : public ::testing::EmptyTestEventListener {
+public:
+    explicit SharedPreviewDeviceRecoveryListener(RHITestEnvironment* environment)
+        : environment_(environment)
+    {
+    }
+
+    void OnTestStart(const ::testing::TestInfo&) override
+    {
+        if (environment_ != nullptr) {
+            environment_->onTestStart();
+        }
+    }
+
+    void OnTestEnd(const ::testing::TestInfo& testInfo) override
+    {
+        if (environment_ != nullptr) {
+            environment_->onTestEnd(testInfo);
+        }
+    }
+
+private:
+    RHITestEnvironment* environment_ = nullptr;
 };
 
 RHITestEnvironment* gEnvironment = nullptr;
@@ -452,6 +570,7 @@ protected:
         }
 
         metallic::tests::RHITestResult result;
+        gEnvironment->markRhiAdapterEntered();
         try {
             test_->init(*context);
             result = test_->run(*context);
@@ -473,6 +592,7 @@ protected:
                 result = metallic::tests::RHITestResult::fail("cleanup failed with unknown exception");
             }
         }
+        gEnvironment->markRhiAdapterCompleted();
 
         if (result.skipped) {
             GTEST_SKIP() << result.message;
@@ -568,6 +688,9 @@ int main(int argc, char** argv)
     auto* environment = new RHITestEnvironment(options, options.exportNsightCapture ? &nsightCapture : nullptr);
     gEnvironment = environment;
     ::testing::AddGlobalTestEnvironment(environment);
+    if (!GTEST_FLAG_GET(list_tests)) {
+        ::testing::UnitTest::GetInstance()->listeners().Append(new SharedPreviewDeviceRecoveryListener(environment));
+    }
 
     const auto taskInitialization = metallic::task::initializeTaskSystem();
     if (!taskInitialization) {

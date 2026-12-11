@@ -734,6 +734,7 @@ add_test(
         --gtest_color=no
 )
 set_tests_properties(MetallicRHITests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     LABELS "rhi;rhi-full"
     SKIP_RETURN_CODE 77
 )
@@ -750,6 +751,7 @@ function(add_metallic_rhi_lane name filter labels timeout)
             --gtest_color=no
     )
     set_tests_properties("${name}" PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         LABELS "${labels}"
         SKIP_RETURN_CODE 77
         TIMEOUT "${timeout}"
@@ -804,7 +806,7 @@ if(METALLIC_HAS_DLSS_NR)
     add_test(NAME MetallicDLSSNRRuntimeTests COMMAND MetallicRHITests
         --rhi-streamline --filter dlss_nr_runtime --rhi-no-validation --rhi-no-html-report
         --output-dir "$<TARGET_FILE_DIR:MetallicRHITests>/dlss-nr-output")
-    set_tests_properties(MetallicDLSSNRRuntimeTests PROPERTIES LABELS "rhi;dlss-nr" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(MetallicDLSSNRRuntimeTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;dlss-nr" SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 # Pure feature negotiation and property snapshot tests; no Vulkan loader, GPU, or optional SDK required.
@@ -1206,7 +1208,7 @@ if(WIN32)
 endif()
 metallic_copy_spdlog_runtime(MetallicRHICPUTests)
 add_test(NAME MetallicRHICPUTests COMMAND MetallicRHICPUTests --gtest_color=no)
-set_tests_properties(MetallicRHICPUTests PROPERTIES LABELS "rhi;rhi-fast;cpu" TIMEOUT 60)
+set_tests_properties(MetallicRHICPUTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;rhi-fast;cpu" TIMEOUT 60)
 
 # CPU-only contracts for optional RHI instrumentation and nested captures.
 add_executable(MetallicRHIObserverTests rhi/RHIObserverTests.cpp)
