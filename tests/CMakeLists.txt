@@ -758,28 +758,47 @@ function(add_metallic_rhi_lane name filter labels timeout)
     )
 endfunction()
 
-# Subsystem and Fast/Full CTest lanes for rapid local iteration (ctest -L rhi-fast / rhi-full / rhi-<subsystem>).
+# Disjoint Fast iteration CTest lanes (ctest -L rhi-fast, target <= 5 min, zero cross-lane overlap).
+# Core owns non-rendering suites; subsystem lanes own disjoint slices of RHIRendering.* with heavy
+# multi-scene / matrix / equivalence cases placed in companion *.Full lanes (ctest -L rhi-full).
 add_metallic_rhi_lane(MetallicRHITests.Core
-    "RHIValidation.*:RHIResource.*:RHICommand.*:DeviceGeneratedCommands.*:PipelineRecipe.*:ColorSpace.*-*virtual_shadow_map*:*sharc*:*groom*:*shell_fur*:*minizorah*:*zorah*:*benchmark*"
+    "RHIValidation.*:RHIResource.*:RHICommand.*:DeviceGeneratedCommands.*:PipelineRecipe.*:ColorSpace.*-*virtual_shadow_map*:*sharc*:*groom*:*shell_fur*:*minizorah*:*zorah*:*benchmark*:RHIResource.material_program_guide_compile"
     "rhi;rhi-fast;rhi-core" 300)
 add_metallic_rhi_lane(MetallicRHITests.RenderGraph
-    "*render_graph*:*render_pass*:*final_blit*:*rtxdi*:*auto_exposure*:*color_*:*display_*:*editor_*:*frame_context*-*sharc*:*benchmark*:*minizorah*:*zorah*"
+    "RHIRendering.*render_graph*:RHIRendering.*render_pass*:RHIRendering.*final_blit*:RHIRendering.*rtxdi*:RHIRendering.*auto_exposure*:RHIRendering.*color_*:RHIRendering.*display_*:RHIRendering.*editor_*:RHIRendering.*frame_context*-*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*lookdev*:*render_graph_openpbr_pathtracing_debug_views*:*render_graph_openpbr_pathtracing_sample_preview*:*render_graph_streamed_async_acceleration_structure*:*render_graph_gpu_driven_streamasset_pass_smoke*:*render_graph_visibility_hzb_second_frame_aliasing*:*render_graph_gpu_driven_composed_stream_render*:*render_graph_scene_path_trace_material_textures_preview*"
     "rhi;rhi-fast;rhi-render-graph" 300)
 add_metallic_rhi_lane(MetallicRHITests.Material
-    "*material*:*openpbr*:*fiber*:*lookdev*:*slider_debug*-*sharc*:*benchmark*"
+    "RHIRendering.*material*:RHIRendering.*openpbr*:RHIRendering.*fiber*:RHIRendering.*lookdev*:RHIRendering.*slider_debug*:ShaderArtifactFixture.*-*render_graph*:*rtxdi*:*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*visibility_buffer*:*stream_material*:*material_graph_scene*:*material_closure_openpbr_stages*:*material_program_binning_single_foreground*:*material_coverage_winner_shadow_ray*:*material_program_binning_sparse*:*material_fiber_asset_rendering*:*material_closure_fused_split_ab*:*material_openpbr_native_equivalence*:*material_runtime_hdr_capture*:*material_value_closure_scene*:*material_slab_furnace_sample_render*:*material_phase0_baseline*:*material_asset_phase0_equivalence*:*material_feature_policy_rendering*:*slider_debug_lookdev_capture*:*openpbr_lookdev_reference_capture*:*color_grading_lookdev_capture*:*lookdev_render_paths*"
     "rhi;rhi-fast;rhi-material" 300)
 add_metallic_rhi_lane(MetallicRHITests.LightingEnv
-    "*volumetric*:*atmosphere*:*cloud*:*celestial*:*environment*:*dynamic_world*:*photometric*:*surface_cache*:*distance_field*:*radiance_cache*:*regir*:*spherical_harmonics*-*benchmark*"
+    "RHIRendering.*volumetric*:RHIRendering.*atmosphere*:RHIRendering.*cloud*:RHIRendering.*celestial*:RHIRendering.*environment*:RHIRendering.*dynamic_world*:RHIRendering.*photometric*:RHIRendering.*surface_cache*:RHIRendering.*distance_field*:RHIRendering.*radiance_cache*:RHIRendering.*regir*:RHIRendering.*spherical_harmonics*-*render_graph*:*rtxdi*:*color_*:*groom*:*shell_fur*:*material*:*openpbr*:*virtual_shadow_map*:*sharc*:*benchmark*:*minizorah*:*zorah*:*physical_environment_raster_pt_cases*:*physical_environment_source_and_history*:*cloud_transport_weather_shadow_domains*:*atmosphere_actual_primary_ray_origin*:*celestial_raster_pt_fixed_slots*:*atmosphere_moon_longitude_seam*:*environment_importance_mip_dimensions*:*lumen_surface_cache_rect_diffuse*:*lumen_surface_cache_rect_regir*:*atmosphere_orbital_limb_lookup_reference*:*atmosphere_spectral_transport_limits*:*lumen_surface_cache_hardware_rect*:*dynamic_world_raster_pt_cases*:*volumetric_fog_homogeneous_transport*:*lumen_surface_cache_hardware_punctual*:*lumen_surface_cache_capture*"
     "rhi;rhi-fast;rhi-lighting" 300)
 add_metallic_rhi_lane(MetallicRHITests.StreamingRT
-    "*stream_*:*meshlet*:*clas*:*cluster_*:*tessellation*:*gpu_driven*:*hzb*:*hybrid_raster*:*visibility*:*unified_top*:*ray_tracing*:*ray_*:*sparse_buffer*-*minizorah*:*zorah*:*virtual_shadow_map*:*benchmark*"
+    "RHIRendering.*stream_*:RHIRendering.*meshlet*:RHIRendering.*clas*:RHIRendering.*cluster_*:RHIRendering.*tessellation*:RHIRendering.*gpu_driven*:RHIRendering.*hzb*:RHIRendering.*hybrid_raster*:RHIRendering.*visibility*:RHIRendering.*unified_top*:RHIRendering.*ray_tracing*:RHIRendering.*ray_*:RHIRendering.*sparse_buffer*-*render_graph*:*display_*:*ray_material_*:*volumetric_*:*groom*:*native_strand*:*shell_fur*:*minizorah*:*zorah*:*virtual_shadow_map*:*benchmark*:*stream_closest_shadow_hit*:*lumen_classified_reflections*:*stream_cluster_cull_classify_equivalence*:*stream_group_raster_boundaries*:*gpu_driven_sponza_*:*gpu_driven_temporal_occlusion_equivalence*:*hzb_spd_conservative_reduction*:*hzb_spd_visibility_equivalence_timing*:*visibility_buffer_bindless_decals*:*visibility_buffer_abeautiful_game_transmission*:*stream_indexed_mesh_raster_equivalence*:*composed_stream_raster_legacy*:*composed_stream_raster_plane*:*composed_stream_raster_cooperative*:*composed_stream_raster_work_bins*:*scene_clas_tessellation_templates_c*:*unified_top_level_partitioned*:*unified_top_level_standard_native*:*scene_clas_attributes_authored_tangents*:*scene_clas_attributes_native*:*stream_rt_representation_parallel_admission*:*stream_rt_representation_importance*:*hybrid_raster_depth_coverage_and_overflow*:*meshlet_lod_stream_scene_runtime_cut*:*stream_cluster_candidates_stable_parallel*"
     "rhi;rhi-fast;rhi-streaming" 300)
 add_metallic_rhi_lane(MetallicRHITests.GroomFur
-    "*native_strand*:*groom*:*shell_fur*-*benchmark*"
+    "RHIRendering.*native_strand*:RHIRendering.*groom*:RHIRendering.*shell_fur*:RHIResource.*groom*:RHIResource.*shell_fur*-*benchmark*:*groom_ray_tracing_lss_and_aabb_parity*:*groom_lumen_translucency_volume_cornell_compare*:*groom_portrait_lumen_skin_bounce_compare*:*groom_lumen_radiance_cache_cornell_compare*:*native_strand_visibility*:*shell_fur_textured_vsm_lumen_rendering*:*shell_fur_m2_lod_fins_dynamics_and_perf*:*groom_mesh_shader_lumen_l2_l3_parity*:*groom_pathtracing_lss_sample_smoke*:*groom_raster_vs_pathtrace_lss_compare*:*groom_lumen_screen_trace_hair_bounce_compare*:*groom_portrait_lumen_hair_taa_compat*"
     "rhi;rhi-fast;rhi-groom" 300)
 add_metallic_rhi_lane(MetallicRHITests.VSM.Fast
-    "*virtual_shadow_map*-*production_coverage*:*compact_build_equivalence*:*projection_equivalence*:*local_lights*:*smrt_temporal*:*demand_budget*:*acceptance*"
+    "RHIResource.*virtual_shadow_map*:RHIRendering.virtual_shadow_map_temporal_lifecycle:RHIRendering.virtual_shadow_map_temporal_jitter:RHIRendering.virtual_shadow_map_clean_direct_build:RHIRendering.virtual_shadow_map_physical_hzb:RHIRendering.virtual_shadow_map_demand_feedback_lifecycle:RHIRendering.virtual_shadow_map_atomic_micro_raster:RHIRendering.virtual_shadow_map_physical_pool:RHIRendering.virtual_shadow_map_filter_demand:RHIRendering.virtual_shadow_map_compact_build_arguments:RHIRendering.virtual_shadow_map_page_hierarchy:RHIRendering.virtual_shadow_map_directional_basis:RHIRendering.virtual_shadow_map_remap:RHIRendering.virtual_shadow_map_scroll_precision"
     "rhi;rhi-fast;rhi-vsm" 300)
+
+# Companion Full subsystem lanes (heavy scenes, equivalence matrices, and extended coverage).
+add_metallic_rhi_lane(MetallicRHITests.RenderGraph.Full
+    "RHIRendering.*render_graph*:RHIRendering.*render_pass*:RHIRendering.*final_blit*:RHIRendering.*rtxdi*:RHIRendering.*auto_exposure*:RHIRendering.*color_*:RHIRendering.*display_*:RHIRendering.*editor_*:RHIRendering.*frame_context*-*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*lookdev*"
+    "rhi;rhi-full;rhi-render-graph" 300)
+add_metallic_rhi_lane(MetallicRHITests.Material.Full
+    "RHIRendering.*material*:RHIRendering.*openpbr*:RHIRendering.*fiber*:RHIRendering.*lookdev*:RHIRendering.*slider_debug*:ShaderArtifactFixture.*:RHIResource.material_program_guide_compile-*render_graph*:*rtxdi*:*sharc*:*benchmark*:*minizorah*:*zorah*:*groom*:*shell_fur*:*virtual_shadow_map*:*visibility_buffer*:*stream_material*"
+    "rhi;rhi-full;rhi-material" 600)
+add_metallic_rhi_lane(MetallicRHITests.LightingEnv.Full
+    "RHIRendering.*volumetric*:RHIRendering.*atmosphere*:RHIRendering.*cloud*:RHIRendering.*celestial*:RHIRendering.*environment*:RHIRendering.*dynamic_world*:RHIRendering.*photometric*:RHIRendering.*surface_cache*:RHIRendering.*distance_field*:RHIRendering.*radiance_cache*:RHIRendering.*regir*:RHIRendering.*spherical_harmonics*-*render_graph*:*rtxdi*:*color_*:*groom*:*shell_fur*:*material*:*openpbr*:*virtual_shadow_map*:*benchmark*:*minizorah*:*zorah*"
+    "rhi;rhi-full;rhi-lighting" 420)
+add_metallic_rhi_lane(MetallicRHITests.StreamingRT.Full
+    "RHIRendering.*stream_*:RHIRendering.*meshlet*:RHIRendering.*clas*:RHIRendering.*cluster_*:RHIRendering.*tessellation*:RHIRendering.*gpu_driven*:RHIRendering.*hzb*:RHIRendering.*hybrid_raster*:RHIRendering.*visibility*:RHIRendering.*unified_top*:RHIRendering.*ray_tracing*:RHIRendering.*ray_*:RHIRendering.*sparse_buffer*:RHIRendering.lumen_classified_reflections-*render_graph*:*display_*:*ray_material_*:*volumetric_*:*groom*:*native_strand*:*shell_fur*:*minizorah*:*zorah*:*virtual_shadow_map*:*benchmark*"
+    "rhi;rhi-full;rhi-streaming" 600)
+add_metallic_rhi_lane(MetallicRHITests.GroomFur.Full
+    "RHIRendering.*native_strand*:RHIRendering.*groom*:RHIRendering.*shell_fur*:RHIResource.*groom*:RHIResource.*shell_fur*-*benchmark*"
+    "rhi;rhi-full;rhi-groom" 480)
 add_metallic_rhi_lane(MetallicRHITests.VSM.Full
     "*virtual_shadow_map*"
     "rhi;rhi-full;rhi-vsm" 900)
