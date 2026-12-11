@@ -110,6 +110,16 @@ icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target HighQualityCharacter"
 
 [[actions]]
+name = "HighQualityCharacter - Annie FullBody Fawnia PBR"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--character', 'anniefullbody-fawniapbr')\""
+
+[[actions]]
+name = "HighQualityCharacter - Annie FullBody Sherwood Huntress"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--character', 'anniefullbody-sherwoodhuntress')\""
+
+[[actions]]
 name = "Metallic Smoke Test"
 icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target Metallic -ProgramArguments '--smoke-test'"
