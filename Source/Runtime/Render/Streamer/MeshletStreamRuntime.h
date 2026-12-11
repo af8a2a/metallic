@@ -1046,6 +1046,9 @@ private:
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> pendingClasPlans_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
     std::vector<uint32_t> pendingDynamicClasPages_;
+    bool hasDynamicGeometry_ = false;
+    bool pendingDynamicBlasRebuild_ = false;
+    bool pendingDynamicFallbackBlasRebuild_ = false;
     std::deque<uint32_t> pendingClasPages_;
     std::unordered_set<uint32_t> queuedClasPages_;
     uint32_t maxClasBuildClusters_ = 0;

@@ -843,7 +843,16 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
             referenceLimit = std::max(referenceLimit / 2u, 1u);
         }
         if (blasSizes.accelerationStructureSize > UINT32_MAX) { return makeError(Error::OutOfMemory); }
-        uint64_t persistentBytes = blasSizes.accelerationStructureSize;
+        const uint64_t blasAlign = std::max<uint64_t>(clusterProperties.bottomLevelStorageAlignment, 1u);
+        const uint64_t minPersistentBytes = std::min<uint64_t>(
+            desc.maxBlasBytes,
+            std::max<uint64_t>(blasSizes.accelerationStructureSize * 4u, 16ull * 1024ull * 1024ull));
+        uint64_t persistentBytes = std::min<uint64_t>(
+            desc.maxBlasBytes,
+            ((minPersistentBytes + blasAlign - 1u) / blasAlign) * blasAlign);
+        if (persistentBytes > UINT32_MAX) {
+            persistentBytes = (uint64_t(UINT32_MAX) / blasAlign) * blasAlign;
+        }
         if (blasSizes.accelerationStructureSize > desc.maxBlasStagingBytes) {
             log = "Dirty BLAS implicit build arena exceeds maxBlasStagingBytes";
             return makeError(Error::OutOfMemory);

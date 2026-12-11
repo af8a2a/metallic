@@ -28,7 +28,9 @@ groupshared uint outputIndex;
 void streamFallbackBLASMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform FallbackPush push)
 {
     RWStructuredBuffer<uint> count = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.count));
-    if (push.phase == 0u) {
+    bool forceRebuild = (push.phase & 0x80000000u) != 0u;
+    uint phase = push.phase & 0x7fffffffu;
+    if (phase == 0u) {
         if (lane == 0u) { count[0] = 0u; }
         return;
     }
@@ -37,7 +39,7 @@ void streamFallbackBLASMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     StructuredBuffer<uint4> metadata = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.metadata));
     RWStructuredBuffer<uint> selected = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.selected));
     RWStructuredBuffer<uint2> published = resolveUniform(ResourceHandle<RWStructuredBuffer<uint2>>(push.published));
-    if (push.phase == 2u) {
+    if (phase == 2u) {
         if (lane == 0u && index < count[0]) {
             uint source = selected[index];
             uint4 a = metadata[source * 2u];
@@ -53,7 +55,7 @@ void streamFallbackBLASMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     StructuredBuffer<uint2> clasPages = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(push.clasPages));
     if (lane == 0u) {
         outputIndex = 0xffffffffu;
-        bool ready = all(published[a.x] == uint2(0u, 0u));
+        bool ready = forceRebuild || all(published[a.x] == uint2(0u, 0u));
         for (uint i = 0u; i < b.w && ready; ++i) {
             ready = (clasPages[pages[b.z + i].x].x >> 30u) == 1u;
         }

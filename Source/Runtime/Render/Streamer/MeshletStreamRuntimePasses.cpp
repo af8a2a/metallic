@@ -672,15 +672,19 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::initialize(MeshletStreamRuntime&
 
 Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& runtime, CommandBuffer& commands)
 {
-    if (std::all_of(runtime.fallbackBlasPrimitives_.begin(), runtime.fallbackBlasPrimitives_.end(),
+    const bool forceDynamicRebuild = runtime.pendingDynamicFallbackBlasRebuild_;
+    if (!forceDynamicRebuild && std::all_of(runtime.fallbackBlasPrimitives_.begin(), runtime.fallbackBlasPrimitives_.end(),
             [](const auto& fallback) { return fallback.recorded(); })) {
-        if (metadata_ && std::all_of(runtime.fallbackBlasPrimitives_.begin(), runtime.fallbackBlasPrimitives_.end(),
+        if (metadata_ && !runtime.hasDynamicGeometry_ && std::all_of(runtime.fallbackBlasPrimitives_.begin(), runtime.fallbackBlasPrimitives_.end(),
                 [](const auto& fallback) { return fallback.submitted(); })) {
-            // Terminal roots are immutable for this runtime. Submitted commands
+            // Terminal roots are immutable for static runtimes. Submitted commands
             // retain these allocations until the last GPU consumer completes.
             metadata_.reset(); pages_.reset(); infos_.reset(); destinations_.reset();
             count_.reset(); selected_.reset(); scratch_.reset();
         }
+        return {};
+    }
+    if (!metadata_ || !pages_ || !infos_ || !destinations_ || !count_ || !selected_ || !scratch_) {
         return {};
     }
     ParameterWriter writer(*device_, *runtime.registry_, RenderFrameContext::from(commands));
@@ -707,7 +711,7 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& run
     commands.hostWriteBarrier();
     if (auto r = commands.synchronize({.memory = {&barrier, 1}}); !r) { return r; }
     if (auto r = dispatch(0u, 1u); !r) { return r; }
-    if (auto r = dispatch(1u, primitiveCount_); !r) { return r; }
+    if (auto r = dispatch(1u | (forceDynamicRebuild ? 0x80000000u : 0u), primitiveCount_); !r) { return r; }
     const auto infos = infos_->slice();
     const auto destinations = destinations_->slice();
     const auto count = count_->slice();
@@ -739,6 +743,7 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& run
             fallback.buildTransaction = publication;
         }
     }
+    runtime.pendingDynamicFallbackBlasRebuild_ = false;
     runtime.sceneReadinessCache_->valid = false;
     return {};
 }
@@ -915,6 +920,9 @@ void MeshletStreamRuntime::reset()
     pendingClasPlans_.clear();
     dynamicClasPlanCache_.clear();
     pendingDynamicClasPages_.clear();
+    hasDynamicGeometry_ = false;
+    pendingDynamicBlasRebuild_ = false;
+    pendingDynamicFallbackBlasRebuild_ = false;
     pendingClasPages_.clear();
     queuedClasPages_.clear();
     maxClasBuildClusters_ = 0;

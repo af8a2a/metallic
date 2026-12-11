@@ -394,14 +394,21 @@ private:
     ComputeKernel refitClustersKernel_;
     ComputeKernel publishScalpKernel_;
 
-    // GPU Buffers bound to a specific MeshletStreamRuntime lifetime
-    const MeshletStreamRuntime* boundStreamRuntime_ = nullptr;
+    // GPU Buffers bound to a specific scene's MeshletStreamAsset layout (shared across VBuffer/SceneAS/PathTrace runtimes)
+    struct PerStreamRuntimeState {
+        const Buffer* pageBufferPtr = nullptr;
+        std::vector<uint64_t> lastResidentPageOffset;
+        bool needsInitialSkin = true;
+        bool prevFrameMoved = false;
+        uint64_t lastPoseVersionSkinned = UINT64_MAX;
+    };
     uint32_t boundStreamPageCount_ = 0;
     uint32_t boundSkinnedVertexCount_ = 0;
     uint32_t boundSkinnedClusterCount_ = 0;
     uint32_t boundTotalPrevSlots_ = 0;
     std::vector<uint32_t> dynamicPages_;
-    std::vector<uint64_t> lastResidentPageOffset_;
+    std::unordered_map<const MeshletStreamRuntime*, PerStreamRuntimeState> streamRuntimeStates_;
+    uint64_t poseVersion_ = 1;
     bool geometryChangedThisFrame_ = true;
     bool prevFrameMoved_ = false;
     bool bonePaletteUploadedThisFrame_ = false;

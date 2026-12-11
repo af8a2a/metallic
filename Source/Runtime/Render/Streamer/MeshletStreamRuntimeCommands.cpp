@@ -585,6 +585,14 @@ Result<> MeshletStreamRuntime::cmdBuildPendingClas(CommandBuffer& commandBuffer,
                 spdlog::error("[MeshletStreamRuntime] Dynamic CLAS rebuild failed: {}", dynLog);
                 return result;
             }
+            pendingDynamicBlasRebuild_ = true;
+            pendingDynamicFallbackBlasRebuild_ = true;
+            if (!gpuFallbackPass_) {
+                for (auto& fallback : fallbackBlasPrimitives_) {
+                    fallback.built = false;
+                    fallback.buildTransaction.reset();
+                }
+            }
         }
     }
     if (checkpoint) { checkpoint("AfterStreamClasBuild"); }
@@ -1531,7 +1539,8 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
     // A 32-bit page-generation wrap rebuilds physical references, while keeping
     // the prior semantic cut. Commit the epoch only when the recording is accepted.
     const auto publicationEpoch = static_cast<uint32_t>(clasPool_->publicationRevision() >> 32u);
-    const bool publicationWrapped = publicationEpoch != *blasPublicationEpoch_;
+    const bool publicationWrapped = publicationEpoch != *blasPublicationEpoch_ || pendingDynamicBlasRebuild_;
+    pendingDynamicBlasRebuild_ = false;
     commandBuffer.hostWriteBarrier();
     if (auto r = transitionBuffer(commandBuffer, *blasAddressBuffer_, blasAddressBufferState_, ResourceState::General, true); !r) { return r; }
 
@@ -1912,8 +1921,13 @@ Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
     }
     (void)commandBuffer;
     pageBufferState_ = ResourceState::General;
-    if (geometryChanged && quiescentCutState_) {
-        quiescentCutState_->valid = false;
+    if (geometryChanged) {
+        hasDynamicGeometry_ = true;
+        pendingDynamicBlasRebuild_ = true;
+        pendingDynamicFallbackBlasRebuild_ = true;
+        if (quiescentCutState_) {
+            quiescentCutState_->valid = false;
+        }
     }
     for (uint32_t page : deformedPages) {
         if (page >= asset_.pageCount()) { continue; }

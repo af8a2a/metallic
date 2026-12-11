@@ -624,14 +624,14 @@ void CharacterRigSubsystem::clearRigData()
     smpPrewarmRemaining_ = 0u;
     smpSimTimeSeconds_ = 0.0f;
     lastWallClockNs_ = 0;
-    boundStreamRuntime_ = nullptr;
     boundStreamPageCount_ = 0;
     boundSkinnedVertexCount_ = 0;
     boundSkinnedClusterCount_ = 0;
     boundMorphEntryCount_ = 0;
     boundTotalPrevSlots_ = 0;
     dynamicPages_.clear();
-    lastResidentPageOffset_.clear();
+    streamRuntimeStates_.clear();
+    poseVersion_ = 1;
     scalpVertexCount_ = 0;
     headNodeWorldMatrix_ = float4x4::Identity();
     headNodeWorldMatrixInv_ = float4x4::Identity();
@@ -3316,6 +3316,7 @@ Result<> CharacterRigSubsystem::beginFrame(
     bool geomChanged = false;
     evaluatePose(dt, geomChanged);
     if (geomChanged) {
+        ++poseVersion_;
         geometryChangedThisFrame_ = true;
         changes = changes | RenderChangeBits::Geometry;
     }
@@ -3508,9 +3509,8 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         return r;
     }
 
-    // Lazily build stream-page vertex/cluster binding + GPU buffers on first encounter of this streamRuntime
-    if (boundStreamRuntime_ != &streamRuntime ||
-        boundStreamPageCount_ != streamRuntime.asset().pageCount() ||
+    // Lazily build stream-page vertex/cluster binding + GPU buffers once per asset page layout
+    if (boundStreamPageCount_ != streamRuntime.asset().pageCount() ||
         !skinnedVerticesBuffer_) {
         if (host_) {
             if (skinnedVerticesBuffer_) { host_->retire(skinnedVerticesBuffer_); }
@@ -3526,7 +3526,7 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         prevStreamPositionsBuffer_.reset();
         prevStreamPageTableBuffer_.reset();
         dynamicPages_.clear();
-        lastResidentPageOffset_.clear();
+        streamRuntimeStates_.clear();
 
         const auto& asset = streamRuntime.asset();
         const uint32_t pageCount = asset.pageCount();
@@ -3728,7 +3728,6 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         }
 
         if (cpuVerts.empty()) {
-            boundStreamRuntime_ = &streamRuntime;
             boundStreamPageCount_ = pageCount;
             return {};
         }
@@ -3792,12 +3791,11 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
             return r;
         }
 
-        boundStreamRuntime_ = &streamRuntime;
         boundStreamPageCount_ = pageCount;
         boundSkinnedVertexCount_ = static_cast<uint32_t>(cpuVerts.size());
         boundSkinnedClusterCount_ = static_cast<uint32_t>(cpuClusters.size());
         boundTotalPrevSlots_ = totalPrevSlots;
-        lastResidentPageOffset_.assign(pageCount, UINT64_MAX);
+        streamRuntimeStates_.clear();
         resetHistoryNextFrame_ = true;
         geometryChangedThisFrame_ = true;
 
@@ -3816,7 +3814,16 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         return {};
     }
 
-    // Check which dynamic pages are currently resident & whether any newly streamed in!
+    // Check which dynamic pages are currently resident & whether any newly streamed in for THIS streamRuntime!
+    auto& rtState = streamRuntimeStates_[&streamRuntime];
+    if (rtState.pageBufferPtr != pageBuffer || rtState.lastResidentPageOffset.size() != boundStreamPageCount_) {
+        rtState.pageBufferPtr = pageBuffer;
+        rtState.lastResidentPageOffset.assign(boundStreamPageCount_, UINT64_MAX);
+        rtState.needsInitialSkin = true;
+        rtState.prevFrameMoved = false;
+        rtState.lastPoseVersionSkinned = UINT64_MAX;
+    }
+
     const auto& residency = streamRuntime.residency();
     std::vector<uint32_t> residentDynamicPages;
     std::vector<uint32_t> newlyResidentDynamicPages;
@@ -3827,19 +3834,21 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         if (residency.pageResident(p)) {
             residentDynamicPages.push_back(p);
             const uint64_t off = residency.deviceOffsetForPage(p);
-            if (p < lastResidentPageOffset_.size() && lastResidentPageOffset_[p] != off) {
-                lastResidentPageOffset_[p] = off;
+            if (p < rtState.lastResidentPageOffset.size() && rtState.lastResidentPageOffset[p] != off) {
+                rtState.lastResidentPageOffset[p] = off;
                 newlyResidentDynamicPages.push_back(p);
                 anyNewlyResident = true;
             }
-        } else if (p < lastResidentPageOffset_.size()) {
-            lastResidentPageOffset_[p] = UINT64_MAX;
+        } else if (p < rtState.lastResidentPageOffset.size()) {
+            rtState.lastResidentPageOffset[p] = UINT64_MAX;
         }
     }
 
-    const bool needPoseSkin = geometryChangedThisFrame_ || resetHistoryNextFrame_;
+    const bool needPoseSkin = rtState.needsInitialSkin ||
+        (rtState.lastPoseVersionSkinned != poseVersion_) ||
+        resetHistoryNextFrame_;
     const bool needStreamDispatch = !residentDynamicPages.empty() &&
-        (needPoseSkin || anyNewlyResident || prevFrameMoved_);
+        (needPoseSkin || anyNewlyResident || rtState.prevFrameMoved);
 
     if (!needStreamDispatch) {
         return {};
@@ -3939,6 +3948,9 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         return r;
     }
 
+    rtState.prevFrameMoved = needPoseSkin;
+    rtState.needsInitialSkin = false;
+    rtState.lastPoseVersionSkinned = poseVersion_;
     prevFrameMoved_ = needPoseSkin;
     geometryChangedThisFrame_ = false;
     resetHistoryNextFrame_ = false;
