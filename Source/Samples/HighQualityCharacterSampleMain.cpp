@@ -263,13 +263,15 @@ int runFullBodyCapture(
 
     // Metric 1:1m standing character shots (feet soles Y=0.0m, height ~1.70m + liftY, eyes Y~1.59m + liftY,
     // neck Y~1.44m + liftY, L/R wrists adapted for BindAPose vs Relaxed/Runway, ankles/heels Y~0.00..0.26m)
-    const std::array<CaptureShot, 6> shots{{
-        {"FullBody_Front",        {0.00, 0.94 + liftY * 0.55,  2.82}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
-        {"FullBody_ThreeQuarter", {1.55, 0.98 + liftY * 0.55,  2.30}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
-        {"FullBody_Back",         {0.00, 0.96 + liftY * 0.55, -2.82}, {0.00, 0.90 + liftY * 0.50,  0.00}, 38.0},
-        {"Seam_FaceNeck",         {0.00, 1.54 + liftY,         0.56}, {0.00, 1.50 + liftY,         0.02}, 36.0},
-        {"Seam_WristHands",       {wristX, wristY + liftY,     0.46}, {wristX, wristY - 0.02 + liftY, 0.02}, 36.0},
-        {"Seam_AnkleFeet",        {0.00, 0.16 + liftY * 0.25,  0.72}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
+    const std::array<CaptureShot, 8> shots{{
+        {"FullBody_Front",            {0.00, 0.94 + liftY * 0.55,  2.82}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
+        {"FullBody_ThreeQuarter",     {1.55, 0.98 + liftY * 0.55,  2.30}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
+        {"FullBody_Back",             {0.00, 0.96 + liftY * 0.55, -2.82}, {0.00, 0.90 + liftY * 0.50,  0.00}, 38.0},
+        {"Seam_FaceNeck",             {0.00, 1.54 + liftY,         0.56}, {0.00, 1.50 + liftY,         0.02}, 36.0},
+        {"Seam_WristHands",           {wristX, wristY + liftY,     0.46}, {wristX, wristY - 0.02 + liftY, 0.02}, 36.0},
+        {"Seam_AnkleFeet",            {0.00, 0.16 + liftY * 0.25,  0.72}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
+        {"Material_StockingsCloseup", {0.38, 0.56 + liftY * 0.45,  1.02}, {0.00, 0.52 + liftY * 0.45,  0.00}, 35.0},
+        {"Material_TorsoFurGem",      {0.24, 1.30 + liftY * 0.80,  0.90}, {0.00, 1.24 + liftY * 0.80,  0.00}, 35.0},
     }};
 
     std::filesystem::create_directories(outDir);
@@ -295,6 +297,9 @@ int runFullBodyCapture(
         preview.bindRenderView(&view);
 
         RenderGraph g = sample.graph;
+        const bool hasPathTrace = (g.findNode("PathTrace") != nullptr);
+        const bool hasDlssRr = (g.findNode("DLSSRR") != nullptr);
+        const bool isPathTraceRef = hasPathTrace && !hasDlssRr;
         if (auto* vb = g.findNode("VBuffer")) {
             vb->properties["camera"] = cam;
             vb->properties["temporalJitter"] = true;
@@ -304,6 +309,20 @@ int runFullBodyCapture(
             st->properties["rasterMode"] = "meshShader";
             st->properties["temporalJitter"] = true;
         }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* pt = g.findNode("PathTrace")) {
+            pt->properties["camera"] = cam;
+            pt->properties["samples"] = 1;
+            pt->properties["maxDepth"] = isPathTraceRef ? 8 : 6;
+            pt->properties["accumulate"] = false;
+        }
+        if (auto* rr = g.findNode("DLSSRR")) {
+            rr->properties["camera"] = cam;
+            rr->properties["mode"] = "DLAA";
+            rr->properties["resetSerial"] = int(idx + 1);
+        }
         if (auto* sim = g.findNode("SimGuides")) {
             const float azRad = rigControls.smpWindAzimuthDeg * (3.14159265f / 180.0f);
             const float gWind = std::clamp(rigControls.smpWindStrength * 0.35f, 0.0f, 3.5f);
@@ -312,13 +331,23 @@ int runFullBodyCapture(
             sim->properties["windTurbulence"] = std::clamp(rigControls.smpWindTurbulence * 0.45f, 0.05f, 1.2f);
             sim->properties["resetSerial"] = int(idx + 1);
         }
+        if (auto* res = g.findNode("Resolve")) {
+            res->properties["resetSerial"] = int(idx + 1);
+        }
+        if (auto* fc = g.findNode("FringeComposite")) {
+            fc->properties["resetSerial"] = int(idx + 1);
+        }
         g.markDirty();
 
+        const bool hasDlssNr = (g.findNode("DLSSNR") != nullptr);
+        const char* outputPort = hasDlssNr ? "DLSSNR.color" : "FinalBlit.color";
+
         double vbufferMs = 0.0, deferredMs = 0.0, skinSssMs = 0.0;
-        double strandsMs = 0.0, fiberMs = 0.0, dlssSrMs = 0.0, totalMs = 0.0;
-        for (uint32_t f = 0; f < kFrames; ++f) {
-            const bool readback = (f == kFrames - 1u);
-            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+        double strandsMs = 0.0, fiberMs = 0.0, dlssSrMs = 0.0, dlssNrMs = 0.0, pathTraceMs = 0.0, totalMs = 0.0;
+        const uint32_t warmupFrames = isPathTraceRef ? 8u : ((g.findNode("DLSSSR") != nullptr || hasDlssNr) ? 24u : kFrames);
+        for (uint32_t f = 0; f < warmupFrames; ++f) {
+            const bool readback = !isPathTraceRef && (f == warmupFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, outputPort, readback)) {
                 spdlog::error("[FullBodyCapture] {} render failed: {}", shot.name, preview.lastLog());
                 return 1;
             }
@@ -332,14 +361,27 @@ int runFullBodyCapture(
                     else if (n.name == "SkinSSS") { skinSssMs = n.gpuMilliseconds; }
                     else if (n.name == "Strands") { strandsMs = n.gpuMilliseconds; }
                     else if (n.name == "Fiber") { fiberMs = n.gpuMilliseconds; }
-                    else if (n.name == "DLSSSR") { dlssSrMs = n.gpuMilliseconds; }
+                    else if (n.name == "DLSSSR" || n.name == "DLSSRR") { dlssSrMs = n.gpuMilliseconds; }
+                    else if (n.name == "DLSSNR") { dlssNrMs = n.gpuMilliseconds; }
+                    else if (n.name == "PathTrace") { pathTraceMs = n.gpuMilliseconds; }
                 }
+            }
+        }
+        if (isPathTraceRef) {
+            constexpr int kPtRefSamples = 64;
+            if (auto* pt = g.findNode("PathTrace")) {
+                pt->runtimeProperties["samples"] = kPtRefSamples;
+            }
+            if (!preview.render(g, kWidth, kHeight, outputPort, true)) {
+                spdlog::error("[FullBodyCapture] {} {}spp PathTrace reference render failed: {}",
+                    shot.name, kPtRefSamples, preview.lastLog());
+                return 1;
             }
         }
         const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
         writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
-        spdlog::info("[FullBodyCapture] Saved {} ({:.2f} ms total: VBuf={:.2f} Def={:.2f} SSS={:.2f} Str={:.2f} Fib={:.2f} DLSS={:.2f})",
-            ppmPath.filename().string(), totalMs, vbufferMs, deferredMs, skinSssMs, strandsMs, fiberMs, dlssSrMs);
+        spdlog::info("[FullBodyCapture] Saved {} ({:.2f} ms total: VBuf={:.2f} Def={:.2f} SSS={:.2f} Str={:.2f} Fib={:.2f} PT={:.2f} DLSS={:.2f} NR={:.2f})",
+            ppmPath.filename().string(), totalMs, vbufferMs, deferredMs, skinSssMs, strandsMs, fiberMs, pathTraceMs, dlssSrMs, dlssNrMs);
         report.push_back({
             {"shot", shot.name},
             {"vbufferMs", vbufferMs},
@@ -347,7 +389,9 @@ int runFullBodyCapture(
             {"skinSssMs", skinSssMs},
             {"strandsMs", strandsMs},
             {"fiberMs", fiberMs},
+            {"pathTrace1sppMs", pathTraceMs},
             {"dlssSrMs", dlssSrMs},
+            {"dlssNrMs", dlssNrMs},
             {"totalMs", totalMs},
         });
     }

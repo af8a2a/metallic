@@ -279,6 +279,8 @@ VIRTUAL_PROXY_KEYWORDS = (
     "femcol",
     "hdtsmp",
     "smpcol",
+    "boxs",
+    "collider",
 )
 
 EMBEDDED_BODY_EXACT_NAMES = {
@@ -311,7 +313,11 @@ def classify_outfit_shape(shape: NifRichShape, hh_offset: float = 0.0) -> str:
     # 1. Virtual collision proxies (always invisible in Skyrim)
     if any(k in nm for k in VIRTUAL_PROXY_KEYWORDS):
         return "virtual_proxy"
-    if not t0 and (len(shape.tris) <= 8 or any(bp == 52 for _, bp in shape.dismember_partitions)):
+    if not t0 and (
+        len(shape.tris) <= 8
+        or any(bp == 52 for _, bp in shape.dismember_partitions)
+        or shape.shader.emissive_mult <= 1e-4
+    ):
         return "virtual_proxy"
 
     # 2. High-heel replacement feet (open-toe high heels like Fawnia Shoes)
@@ -394,6 +400,21 @@ class SkyrimOutfitMaterialResolver:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _open_dds_pil(src: Path | bytes) -> Image.Image:
+        """Open DDS via Pillow, transparently remapping DX10 sRGB BCn formats (72/75/78/99) if needed."""
+        try:
+            return Image.open(src if isinstance(src, Path) else io.BytesIO(src))
+        except Exception:
+            raw = bytearray(src.read_bytes() if isinstance(src, Path) else src)
+            if len(raw) >= 132 and raw[84:88] == b"DX10":
+                fmt = int.from_bytes(raw[128:132], "little")
+                srgb_to_unorm = {72: 71, 75: 74, 78: 77, 99: 98}
+                if fmt in srgb_to_unorm:
+                    raw[128:132] = srgb_to_unorm[fmt].to_bytes(4, "little")
+                    return Image.open(io.BytesIO(raw))
+            raise
+
     def _open_dds(self, rel_path: str) -> Image.Image | None:
         norm = rel_path.strip().replace("/", "\\").lstrip("\\")
         if not norm:
@@ -405,19 +426,19 @@ class SkyrimOutfitMaterialResolver:
         for md in self.search_mod_dirs:
             p = md / norm
             if p.exists():
-                return Image.open(p)
+                return self._open_dds_pil(p)
             # Case-insensitive fallback inside mod textures folder
             p_low = norm.lower()
             if (md / "textures").exists():
                 for cand in (md / "textures").rglob(Path(norm).name):
                     if str(cand.relative_to(md)).lower() == p_low:
-                        return Image.open(cand)
+                        return self._open_dds_pil(cand)
 
         # 2. Search BSA archives
         for bsa in self._bsas:
             if bsa.has(norm):
                 try:
-                    return Image.open(io.BytesIO(bsa.read_bytes(norm)))
+                    return self._open_dds_pil(bsa.read_bytes(norm))
                 except Exception:
                     pass
         return None
@@ -435,19 +456,28 @@ class SkyrimOutfitMaterialResolver:
     def _determine_alpha(self, shader: NifShaderInfo, base_im: Image.Image) -> tuple[str, float, bool]:
         if not shader.has_alpha_prop:
             return "OPAQUE", 0.5, False
-        # NiAlphaProperty flags: bit 0 = alpha blend, bit 9 (0x200) = alpha test
+        # NiAlphaProperty flags: bit 0 (0x001) = alpha blend, bit 9 (0x200) = alpha test.
+        # In Skyrim, 0x12ed sets BOTH blend=1 and test=1 with low threshold (e.g. thr=11)
+        # for true continuous semi-transparency (sheer stockings, chiffon, lace, fur shells)
+        # while discarding near-zero cutout holes! Check true BLEND *before* MASK.
         has_test = bool(shader.alpha_flags & 0x200)
         has_blend = bool(shader.alpha_flags & 0x001)
-        cutoff = float(np.clip(shader.alpha_threshold / 255.0, 0.05, 0.90))
-        if has_test:
-            # Prefer crisp MASK for visibility-buffer deferred compatibility (e.g. leaves, sheer mesh!)
-            return "MASK", max(cutoff, 0.25 if cutoff < 0.15 else cutoff), True
+        raw_cutoff = float(np.clip(shader.alpha_threshold / 255.0, 0.0, 0.95))
         if has_blend:
-            # Check if alpha channel actually has partial transparency
+            if shader.alpha < 0.98:
+                return "BLEND", raw_cutoff, True
             if "A" in base_im.getbands():
                 a_arr = np.asarray(base_im.getchannel("A"), dtype=np.float32) / 255.0
+                visible = a_arr > max(raw_cutoff, 0.04)
+                if np.any(visible):
+                    semi_frac = float(np.mean((a_arr[visible] > 0.04) & (a_arr[visible] < 0.96)))
+                    if semi_frac >= 0.025:
+                        return "BLEND", raw_cutoff, True
+                # Pure binary mask with blend flag set (e.g. crisp leaves/cutouts)
                 if float(np.percentile(a_arr, 5)) < 0.95:
-                    return "MASK", 0.35, True
+                    return "MASK", max(raw_cutoff, 0.35), True
+        if has_test:
+            return "MASK", max(raw_cutoff, 0.25 if raw_cutoff < 0.15 else raw_cutoff), True
         return "OPAQUE", 0.5, False
 
     def resolve(self, shader: NifShaderInfo, fallback_name: str) -> ResolvedOutfitMaterial:
@@ -481,17 +511,22 @@ class SkyrimOutfitMaterialResolver:
             pbr_em = pbr_mod / "textures" / "PBR" / (stem_key + "_e.dds")
 
             if pbr_base.exists() and pbr_rmaos.exists():
-                base_im = self._resize(Image.open(pbr_base))
+                base_im = self._resize(self._open_dds_pil(pbr_base))
                 alpha_mode, alpha_cutoff, is_cutout = self._determine_alpha(shader, base_im)
                 if alpha_mode != "OPAQUE":
                     base_arr = np.asarray(base_im.convert("RGBA"), dtype=np.float32) / 255.0
+                    if alpha_mode == "BLEND":
+                        if shader.alpha < 0.999:
+                            base_arr[..., 3] = np.clip(base_arr[..., 3] * float(shader.alpha), 0.0, 1.0)
+                        if bool(shader.alpha_flags & 0x200) and alpha_cutoff > 0.0:
+                            base_arr[..., 3] = np.where(base_arr[..., 3] < alpha_cutoff, 0.0, base_arr[..., 3])
                     base_png = png_bytes_from_array(base_arr, "RGBA")
                 else:
                     base_arr = np.asarray(base_im.convert("RGB"), dtype=np.float32) / 255.0
                     base_png = png_bytes_from_array(base_arr, "RGB")
 
                 # Swizzle CS RMAOS (R=Roughness, G=Metallic, B=AO, A=Spec) -> glTF ORM (R=AO, G=Roughness, B=Metallic)
-                rmaos_im = self._resize(Image.open(pbr_rmaos).convert("RGBA"))
+                rmaos_im = self._resize(self._open_dds_pil(pbr_rmaos).convert("RGBA"))
                 rmaos = np.asarray(rmaos_im, dtype=np.float32) / 255.0
                 r_scale = float(pbr_meta.get("roughness_scale", 1.0))
                 ao = np.clip(rmaos[..., 2], 0.15, 1.0)
@@ -501,19 +536,19 @@ class SkyrimOutfitMaterialResolver:
 
                 nrm_png = None
                 if pbr_nrm.exists():
-                    nim = self._resize(Image.open(pbr_nrm).convert("RGB"))
+                    nim = self._resize(self._open_dds_pil(pbr_nrm).convert("RGB"))
                     narr = np.asarray(nim, dtype=np.float32) / 255.0
                     nrm_png = png_bytes_from_array(narr, "RGB")
 
                 em_png = None
                 em_fac = (0.0, 0.0, 0.0)
                 if pbr_meta.get("emissive", False) and pbr_em.exists():
-                    eim = self._resize(Image.open(pbr_em).convert("RGB"))
+                    eim = self._resize(self._open_dds_pil(pbr_em).convert("RGB"))
                     em_png = png_bytes_from_array(np.asarray(eim, dtype=np.float32) / 255.0, "RGB")
                     em_fac = (1.0, 1.0, 1.0)
 
                 res = ResolvedOutfitMaterial(
-                    name=f"PBR_{mat_label}",
+                    name=f"PBR_{mat_label}" if alpha_mode == "OPAQUE" else f"PBR_{mat_label}_{alpha_mode}",
                     track="cs_pbr",
                     base_color_png=base_png,
                     normal_png=nrm_png,
@@ -537,6 +572,11 @@ class SkyrimOutfitMaterialResolver:
 
         if alpha_mode != "OPAQUE":
             base_arr = np.asarray(base_im.convert("RGBA"), dtype=np.float32) / 255.0
+            if alpha_mode == "BLEND":
+                if shader.alpha < 0.999:
+                    base_arr[..., 3] = np.clip(base_arr[..., 3] * float(shader.alpha), 0.0, 1.0)
+                if bool(shader.alpha_flags & 0x200) and alpha_cutoff > 0.0:
+                    base_arr[..., 3] = np.where(base_arr[..., 3] < alpha_cutoff, 0.0, base_arr[..., 3])
             base_png = png_bytes_from_array(base_arr, "RGBA")
         else:
             base_arr = np.asarray(base_im.convert("RGB"), dtype=np.float32) / 255.0
@@ -586,15 +626,16 @@ class SkyrimOutfitMaterialResolver:
         # Glow / Emissive (_g.dds in slot 2)
         em_png = None
         em_fac = (0.0, 0.0, 0.0)
-        if t2_raw and shader.emissive_mult > 0.05:
+        if t2_raw and shader.emissive_mult > 0.05 and any(c > 1e-4 for c in shader.emissive_color):
             gim = self._open_dds(t2_raw)
             if gim is not None:
                 gim = self._resize(gim.convert("RGB"))
                 em_png = png_bytes_from_array(np.asarray(gim, dtype=np.float32) / 255.0, "RGB")
-                em_fac = tuple(float(c * shader.emissive_mult) for c in shader.emissive_color)
+                em_scale = min(float(shader.emissive_mult), 3.5)
+                em_fac = tuple(float(c * em_scale) for c in shader.emissive_color)
 
         res = ResolvedOutfitMaterial(
-            name=f"Leg_{mat_label}",
+            name=f"Leg_{mat_label}" if alpha_mode == "OPAQUE" else f"Leg_{mat_label}_{alpha_mode}",
             track="legacy",
             base_color_png=base_png,
             normal_png=nrm_png,
