@@ -294,6 +294,18 @@ if(WIN32)
     set_tests_properties(MetallicLookDevSliderSmoke PROPERTIES
         LABELS "editor" TIMEOUT 90 RESOURCE_LOCK MetallicEditor
     )
+    foreach(mode IN ITEMS Disabled Enabled)
+        set(debug_control_args)
+        if(mode STREQUAL "Enabled")
+            list(APPEND debug_control_args --debug-control)
+        endif()
+        add_test(NAME MetallicEditorDebugControlPanel${mode}Smoke
+            COMMAND ${CMAKE_COMMAND} -E env
+                --unset=METALLIC_DEBUG_CONTROL --unset=METALLIC_DEBUG_LIMITS --unset=METALLIC_SHADER_TRACE
+                METALLIC_SMOKE_TEST_DEBUG_CONTROL_PANEL=1
+                "$<TARGET_FILE:Metallic>" --smoke-test ${debug_control_args})
+        set_tests_properties(MetallicEditorDebugControlPanel${mode}Smoke PROPERTIES LABELS "editor" TIMEOUT 30)
+    endforeach()
     add_test(NAME MetallicEditorFinalBlitSmoke
         COMMAND ${CMAKE_COMMAND}
             "-DEDITOR_EXECUTABLE=$<TARGET_FILE:Metallic>"

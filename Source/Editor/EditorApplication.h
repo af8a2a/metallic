@@ -91,6 +91,7 @@ private:
     bool runMaterialGraphSmokeTest();
     bool runShellFurInspectorSmokeTest();
     bool runResourceInspectorSmokeTest(const char* outputDirectory = nullptr);
+    bool runDebugControlPanelSmokeTest(bool expectEnabled);
     bool runResourceInspectorBenchmark(const std::filesystem::path& output, const char* sample);
     void drawMaterialGraphEditor();
     bool applyMaterialGraph(int32_t materialIndex, const material::CompiledMaterialFrontend& compiled);
@@ -102,6 +103,7 @@ private:
     void drawInspectorPanel();
     void drawStatisticsPanel();
     void drawStreamlineDebugPanel();
+    void drawDebugControlPanel();
     void drawCameraControls();
     void drawEnvironmentControls();
     void applyWorldEnvironmentEdit(environment::WorldEnvironment world);
@@ -393,6 +395,11 @@ private:
     int customRenderResolution_[2] = {1920, 1080};
     std::unique_ptr<render::RenderGraphExecutor> graphExecutor_;
     std::unique_ptr<render::RenderDebugRuntime> debugRuntime_;
+    bool debugControlOpen_ = false;
+    double debugControlNextRefresh_ = 0.0;
+    debug::DebugValue debugControlWatchList_;
+    std::string debugControlSelectedWatch_;
+    std::string debugControlJobStatus_;
     std::unique_ptr<render::WorkControlShaderTrace> shaderTrace_;
     render::HistoryResourceManager historyResources_;
     EditorProfiler profiler_;

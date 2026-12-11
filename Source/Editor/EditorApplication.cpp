@@ -775,6 +775,13 @@ int EditorApplication::run(
         }
     }
 
+    // This panel's smoke uses ImGui and the actual runtime's query path, not a GPU or scene.
+    if (smokeTest && environmentFlagEnabled("METALLIC_SMOKE_TEST_DEBUG_CONTROL_PANEL")) {
+        const bool passed = runDebugControlPanelSmokeTest(enableDebugControl);
+        debugRuntime_.reset();
+        return passed ? 0 : 1;
+    }
+
     if (!initialize()) {
         shutdown();
         return 1;
@@ -2462,6 +2469,7 @@ void EditorApplication::drawDockspace()
             ImGui::MenuItem("Profiler", nullptr, &profilerOpen_);
             ImGui::MenuItem("NVML Monitor", nullptr, &nvmlMonitorOpen_);
             ImGui::MenuItem("Streamline Debug", nullptr, &streamlineDebugOpen_);
+            ImGui::MenuItem("Debug Control", nullptr, &debugControlOpen_);
             ImGui::EndMenu();
         }
 
@@ -2503,6 +2511,7 @@ void EditorApplication::drawPanels()
         auto profileScope = profiler_.editorScope("Streamline Debug Panel");
         drawStreamlineDebugPanel();
     }
+    drawDebugControlPanel();
     {
         auto profileScope = profiler_.editorScope("Scene Panel");
         drawScenePanel();
