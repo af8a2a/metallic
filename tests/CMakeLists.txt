@@ -415,7 +415,6 @@ string(REPLACE "\n" "\n)METALLIC_REPORT\"\nR\"METALLIC_REPORT(" METALLIC_REPORT_
 configure_file(rhi/harness/HtmlReportTemplate.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/HtmlReportTemplate.h" @ONLY)
 
 add_executable(MetallicRHITests
-    rhi/RHIHandleTests.cpp
     rhi/GeneratedCommandsTests.cpp
     rhi/DebugControlTests.cpp
     rhi/Main.cpp
@@ -438,7 +437,6 @@ add_executable(MetallicRHITests
     rhi/harness/SampleCases.cpp
     rhi/harness/HarnessTests.cpp
     rhi/NativeDescriptorHeapTests.cpp
-    rhi/NativeDescriptorHeapSPIRVTests.cpp
     rhi/BindlessBufferTests.cpp
     rhi/BindlessHeapConcurrencyTests.cpp
     rhi/DescriptorHeapCodePatternTests.cpp
@@ -482,7 +480,6 @@ add_executable(MetallicRHITests
     rhi/InlineComputeRootShaderTests.cpp
     rhi/TrustedSceneResourceTests.cpp
     rhi/ShaderRegistryTests.cpp
-    rhi/ShaderSpecializationTests.cpp
     rhi/ShaderRegistryNativePipelineTests.cpp
     rhi/NativeShaderWarmupTests.cpp
     rhi/PipelineRecipeTests.cpp
@@ -493,12 +490,10 @@ add_executable(MetallicRHITests
     rhi/ResourceMemoryInfoTests.cpp
     rhi/DeferredTransmissionTests.cpp
     rhi/ClusterLightGridTests.cpp
-    rhi/RealtimeDecalTests.cpp
     rhi/CommandSubmissionTests.cpp
     rhi/RHIRefinementTests.cpp
     rhi/GPUProfilingTests.cpp
     rhi/EditorProfilerTests.cpp
-    rhi/CPUThreadProfileTests.cpp
     rhi/RenderGraphViewerTests.cpp
     "${CMAKE_SOURCE_DIR}/Source/Editor/EditorProfiler.cpp"
     "${CMAKE_SOURCE_DIR}/Source/Editor/EditorRenderGraphViewer.cpp"
@@ -512,7 +507,6 @@ add_executable(MetallicRHITests
     rhi/ColorSpaceTests.cpp
     rhi/EditorDisplayTests.cpp
     rhi/GPUSceneSubsystemTests.cpp
-    rhi/MeshletLODTests.cpp
     rhi/StreamMeshletLODTests.cpp
     rhi/StreamCLASCutTests.cpp
     rhi/WaveWorkDistributionTests.cpp
@@ -572,7 +566,6 @@ add_executable(MetallicRHITests
     rhi/RenderViewTests.cpp
     rhi/ShaderToHumanTests.cpp
     rhi/ShaderHotReloadTests.cpp
-    rhi/ShaderModuleTests.cpp
     rhi/SphericalHarmonicsTests.cpp
     rhi/ReGIRVirtualLightTests.cpp
     rhi/RenderGraphTests.cpp
@@ -736,13 +729,65 @@ add_test(
     NAME MetallicRHITests
     COMMAND MetallicRHITests
         --rhi-no-validation
+        --rhi-no-html-report
         --output-dir "$<TARGET_FILE_DIR:MetallicRHITests>/rhi-test-output"
         --gtest_color=no
 )
 set_tests_properties(MetallicRHITests PROPERTIES
-    LABELS "rhi"
+    LABELS "rhi;rhi-full"
     SKIP_RETURN_CODE 77
 )
+
+function(add_metallic_rhi_lane name filter labels timeout)
+    add_test(
+        NAME "${name}"
+        COMMAND MetallicRHITests
+            --rhi-no-validation
+            --rhi-no-html-report
+            --gtest_fail_if_no_test_selected
+            "--gtest_filter=${filter}"
+            --output-dir "$<TARGET_FILE_DIR:MetallicRHITests>/rhi-test-output/${name}"
+            --gtest_color=no
+    )
+    set_tests_properties("${name}" PROPERTIES
+        LABELS "${labels}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT "${timeout}"
+    )
+endfunction()
+
+# Subsystem and Fast/Full CTest lanes for rapid local iteration (ctest -L rhi-fast / rhi-full / rhi-<subsystem>).
+add_metallic_rhi_lane(MetallicRHITests.Core
+    "RHIValidation.*:RHIResource.*:RHICommand.*:DeviceGeneratedCommands.*:PipelineRecipe.*:ColorSpace.*-*virtual_shadow_map*:*sharc*:*groom*:*shell_fur*:*minizorah*:*zorah*:*benchmark*"
+    "rhi;rhi-fast;rhi-core" 300)
+add_metallic_rhi_lane(MetallicRHITests.RenderGraph
+    "*render_graph*:*render_pass*:*final_blit*:*rtxdi*:*auto_exposure*:*color_*:*display_*:*editor_*:*frame_context*-*sharc*:*benchmark*:*minizorah*:*zorah*"
+    "rhi;rhi-fast;rhi-render-graph" 300)
+add_metallic_rhi_lane(MetallicRHITests.Material
+    "*material*:*openpbr*:*fiber*:*lookdev*:*slider_debug*-*sharc*:*benchmark*"
+    "rhi;rhi-fast;rhi-material" 300)
+add_metallic_rhi_lane(MetallicRHITests.LightingEnv
+    "*volumetric*:*atmosphere*:*cloud*:*celestial*:*environment*:*dynamic_world*:*photometric*:*surface_cache*:*distance_field*:*radiance_cache*:*regir*:*spherical_harmonics*-*benchmark*"
+    "rhi;rhi-fast;rhi-lighting" 300)
+add_metallic_rhi_lane(MetallicRHITests.StreamingRT
+    "*stream_*:*meshlet*:*clas*:*cluster_*:*tessellation*:*gpu_driven*:*hzb*:*hybrid_raster*:*visibility*:*unified_top*:*ray_tracing*:*ray_*:*sparse_buffer*-*minizorah*:*zorah*:*virtual_shadow_map*:*benchmark*"
+    "rhi;rhi-fast;rhi-streaming" 300)
+add_metallic_rhi_lane(MetallicRHITests.GroomFur
+    "*native_strand*:*groom*:*shell_fur*-*benchmark*"
+    "rhi;rhi-fast;rhi-groom" 300)
+add_metallic_rhi_lane(MetallicRHITests.VSM.Fast
+    "*virtual_shadow_map*-*production_coverage*:*compact_build_equivalence*:*projection_equivalence*:*local_lights*:*smrt_temporal*:*demand_budget*:*acceptance*"
+    "rhi;rhi-fast;rhi-vsm" 300)
+add_metallic_rhi_lane(MetallicRHITests.VSM.Full
+    "*virtual_shadow_map*"
+    "rhi;rhi-full;rhi-vsm" 900)
+add_metallic_rhi_lane(MetallicRHITests.SHaRC
+    "*sharc*"
+    "rhi;rhi-full;rhi-sharc" 300)
+add_metallic_rhi_lane(MetallicRHITests.Zorah
+    "*minizorah*:*zorah*"
+    "rhi;rhi-full;rhi-zorah" 600)
+
 add_test(NAME MetallicRHIFilterSelectionTests COMMAND ${CMAKE_COMMAND}
     "-DRHI_EXECUTABLE=$<TARGET_FILE:MetallicRHITests>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RHIFilterSelectionTests.cmake")
@@ -757,7 +802,7 @@ set_tests_properties(MetallicResourceInspectorSmoke PROPERTIES
 
 if(METALLIC_HAS_DLSS_NR)
     add_test(NAME MetallicDLSSNRRuntimeTests COMMAND MetallicRHITests
-        --rhi-streamline --filter dlss_nr_runtime --rhi-no-validation
+        --rhi-streamline --filter dlss_nr_runtime --rhi-no-validation --rhi-no-html-report
         --output-dir "$<TARGET_FILE_DIR:MetallicRHITests>/dlss-nr-output")
     set_tests_properties(MetallicDLSSNRRuntimeTests PROPERTIES LABELS "rhi;dlss-nr" SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
@@ -1096,10 +1141,11 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # Testbench and existing GPU/editor jobs must not contend under ctest -j.
+# Pure CPU tests labeled "cpu" remain free to run in parallel without MetallicGPU.
 get_property(_metallic_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(_test IN LISTS _metallic_registered_tests)
     get_property(_labels TEST "${_test}" PROPERTY LABELS)
-    if(_labels MATCHES "(^|;)(rhi|editor)(;|$)")
+    if(_labels MATCHES "(^|;)(rhi|editor)(;|$)" AND NOT _labels MATCHES "(^|;)cpu(;|$)")
         set_property(TEST "${_test}" APPEND PROPERTY RESOURCE_LOCK MetallicGPU)
     endif()
 endforeach()
@@ -1121,6 +1167,46 @@ if(WIN32)
             LABELS "testbench" RESOURCE_LOCK MetallicGPU TIMEOUT 300)
     endif()
 endif()
+
+# Pure-CPU RHI unit tests; no SDL_Init, Vulkan device, or MetallicGPU lock required.
+add_executable(MetallicRHICPUTests
+    rhi/RHIHandleTests.cpp
+    rhi/NativeDescriptorHeapSPIRVTests.cpp
+    rhi/ShaderSpecializationTests.cpp
+    rhi/RealtimeDecalTests.cpp
+    rhi/CPUThreadProfileTests.cpp
+    rhi/MeshletLODTests.cpp
+    rhi/ShaderModuleTests.cpp
+    "${CMAKE_SOURCE_DIR}/Source/Editor/EditorProfiler.cpp"
+)
+target_include_directories(MetallicRHICPUTests PRIVATE
+    "${CMAKE_SOURCE_DIR}/Source"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rhi"
+)
+target_link_libraries(MetallicRHICPUTests PRIVATE imgui MetallicRuntimeRender GTest::gtest_main)
+target_compile_definitions(MetallicRHICPUTests PRIVATE
+    PROJECT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    TEST_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+)
+if(WIN32)
+    target_compile_definitions(MetallicRHICPUTests PRIVATE NOMINMAX)
+    target_compile_options(MetallicRHICPUTests PRIVATE /EHsc /utf-8)
+    set(_rhi_cpu_slang_root "${CMAKE_SOURCE_DIR}/External/slang")
+    if(DEFINED SLANG_ROOT)
+        set(_rhi_cpu_slang_root "${SLANG_ROOT}")
+    endif()
+    file(GLOB _rhi_cpu_slang_dlls "${_rhi_cpu_slang_root}/bin/*.dll")
+    foreach(_dll IN LISTS _rhi_cpu_slang_dlls)
+        add_custom_command(TARGET MetallicRHICPUTests POST_BUILD COMMAND ${CMAKE_COMMAND} -E
+            copy_if_different "${_dll}" "$<TARGET_FILE_DIR:MetallicRHICPUTests>")
+    endforeach()
+    if(TARGET MetallicTestSDLRuntime)
+        add_dependencies(MetallicRHICPUTests MetallicTestSDLRuntime)
+    endif()
+endif()
+metallic_copy_spdlog_runtime(MetallicRHICPUTests)
+add_test(NAME MetallicRHICPUTests COMMAND MetallicRHICPUTests --gtest_color=no)
+set_tests_properties(MetallicRHICPUTests PROPERTIES LABELS "rhi;rhi-fast;cpu" TIMEOUT 60)
 
 # CPU-only contracts for optional RHI instrumentation and nested captures.
 add_executable(MetallicRHIObserverTests rhi/RHIObserverTests.cpp)

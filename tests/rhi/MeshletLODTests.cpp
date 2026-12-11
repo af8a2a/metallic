@@ -1,5 +1,6 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "RHITest.h"
+#include <gtest/gtest.h>
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
@@ -65,11 +66,8 @@ LODFixture makeLodFixture()
     return f;
 }
 
-class MeshletLODReferenceTest final : public RHITest {
-public:
-    MeshletLODReferenceTest() { type = RHITestType::Validation; name = "meshlet_lod_reference_cut_and_metadata"; }
-    RHITestResult run(RHITestContext&) override
-    {
+RHITestResult runMeshletLodReferenceCutAndMetadata()
+{
         auto f = makeLodFixture();
         std::string reason;
         if (!buildMeshletLodMetadata(f.primitive, f.groups, reason)) { return RHITestResult::fail(reason); }
@@ -109,20 +107,16 @@ public:
             return RHITestResult::fail("cyclic metadata was accepted");
         }
         return RHITestResult::pass("mixed-depth roots, many-to-one refinement, pixel threshold, manual cuts, shear and invalid DAG");
-    }
-};
-METALLIC_REGISTER_RHI_TEST(MeshletLODReferenceTest);
+}
 
-class MeshletLODDisplayPixelThresholdTest final : public RHITest {
-public:
-    MeshletLODDisplayPixelThresholdTest()
-    {
-        type = RHITestType::Validation;
-        name = "meshlet_lod_display_pixel_threshold";
-    }
+TEST(RHICPU, meshlet_lod_reference_cut_and_metadata)
+{
+    const RHITestResult result = runMeshletLodReferenceCutAndMetadata();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 
-    RHITestResult run(RHITestContext&) override
-    {
+RHITestResult runMeshletLodDisplayPixelThreshold()
+{
         auto fixture = makeLodFixture();
         std::string reason;
         if (!buildMeshletLodMetadata(fixture.primitive, fixture.groups, reason)) {
@@ -194,20 +188,16 @@ public:
             }
         }
         return RHITestResult::pass("Perspective/orthographic streaming cuts remain stable across native, Quality, Performance and supersampling; missing sizes are safe");
-    }
-};
-METALLIC_REGISTER_RHI_TEST(MeshletLODDisplayPixelThresholdTest);
+}
 
-class StreamRayQualityViewTest final : public RHITest {
-public:
-    StreamRayQualityViewTest()
-    {
-        type = RHITestType::Validation;
-        name = "stream_ray_quality_view_parameters";
-    }
+TEST(RHICPU, meshlet_lod_display_pixel_threshold)
+{
+    const RHITestResult result = runMeshletLodDisplayPixelThreshold();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 
-    RHITestResult run(RHITestContext&) override
-    {
+RHITestResult runStreamRayQualityViewParameters()
+{
         using namespace builtin_pass;
         ViewCameraConstants camera{};
         camera.eye[0] = 2.f;
@@ -267,20 +257,16 @@ public:
             }
         }
         return RHITestResult::pass("ViewCameraConstants preserves camera, display-scale invariant quality, overrides and defaults");
-    }
-};
-METALLIC_REGISTER_RHI_TEST(StreamRayQualityViewTest);
+}
 
-class MeshletLODRayMetricTest final : public RHITest {
-public:
-    MeshletLODRayMetricTest()
-    {
-        type = RHITestType::Validation;
-        name = "meshlet_lod_ray_distance_and_hysteresis";
-    }
+TEST(RHICPU, stream_ray_quality_view_parameters)
+{
+    const RHITestResult result = runStreamRayQualityViewParameters();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 
-    RHITestResult run(RHITestContext&) override
-    {
+RHITestResult runMeshletLodRayDistanceAndHysteresis()
+{
         GPUSceneGPUInstanceRecord instance;
         instance.worldMatrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         MeshletLODGroupRecord group{.sphere = {0, 0, 0, 1}, .error = .25f};
@@ -348,9 +334,13 @@ public:
             return RHITestResult::fail("Offscreen error scaling or disabled hysteresis changed threshold semantics");
         }
         return RHITestResult::pass("RT distance is rotation-stable, conservative under shear and near spheres, with reversible dual thresholds");
-    }
-};
-METALLIC_REGISTER_RHI_TEST(MeshletLODRayMetricTest);
+}
+
+TEST(RHICPU, meshlet_lod_ray_distance_and_hysteresis)
+{
+    const RHITestResult result = runMeshletLodRayDistanceAndHysteresis();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 
 } // namespace
 } // namespace metallic::tests

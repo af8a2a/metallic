@@ -2,6 +2,8 @@
 #include "Editor/EditorProfiler.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -14,11 +16,8 @@ void requireThreadProfile(bool condition, const char* message)
     if (!condition) { throw std::runtime_error(message); }
 }
 
-class CPUThreadProfileTest final : public RHITest {
-public:
-    CPUThreadProfileTest() { type = RHITestType::Command; name = "cpu_thread_profile_evidence"; }
-    RHITestResult run(RHITestContext&) override
-    {
+RHITestResult runCpuThreadProfileEvidence()
+{
         CPUThreadSample begin{.supported = true, .cyclesAvailable = true, .timesAvailable = true,
             .threadId = 7, .processor = 2, .cycles = 100, .user100ns = 20, .kernel100ns = 30,
             .qpc = 1000, .qpcFrequency = 10000};
@@ -94,8 +93,12 @@ public:
         requireThreadProfile(editor.capturedFrames().front().nodes.back().cpuThreadProfile == native,
             "Delayed GPU result replaced CPU diagnostic attribution");
         return RHITestResult::pass("Raw thread deltas, failures, migration endpoints, opt-in scopes, work counters and capture propagation verified; cycles are not elapsed time");
-    }
-};
-METALLIC_REGISTER_RHI_TEST(CPUThreadProfileTest);
+}
+
+TEST(RHICPU, cpu_thread_profile_evidence)
+{
+    const RHITestResult result = runCpuThreadProfileEvidence();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 } // namespace
 } // namespace metallic::tests

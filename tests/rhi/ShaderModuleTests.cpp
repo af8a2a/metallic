@@ -1,7 +1,10 @@
 #include "RHITest.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -11,16 +14,8 @@
 namespace metallic::tests {
 namespace {
 
-class SlangShaderModuleTest : public RHITest {
-public:
-    SlangShaderModuleTest()
-    {
-        type = RHITestType::Resource;
-        name = "slang_shader_modules_and_vendor_interop";
-    }
-
-    RHITestResult run(RHITestContext& context) override
-    {
+RHITestResult runSlangShaderModulesAndVendorInterop()
+{
         std::string invalidDiagnostics = "stale diagnostics";
         const auto invalid = render::compileSlangShaderToSpirv({}, invalidDiagnostics);
         if (!render::hasError(invalid, render::Error::InvalidArgument) || !invalidDiagnostics.empty()) {
@@ -36,7 +31,17 @@ public:
                 render::resetSlangShaderHotReloadTracking();
             }
         } tracking;
-        const auto root = std::filesystem::absolute(context.outputDirectory / name);
+        const auto root = std::filesystem::absolute(
+            std::filesystem::path(TEST_BINARY_DIR) / "rhi-cpu-shader-modules" /
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        struct TempRootCleanup {
+            std::filesystem::path path;
+            ~TempRootCleanup()
+            {
+                std::error_code cleanupError;
+                std::filesystem::remove_all(path, cleanupError);
+            }
+        } tempRootCleanup{root};
         const auto write = [&](const char* path, const std::string& text) {
             std::error_code error;
             std::filesystem::create_directories((root / path).parent_path(), error);
@@ -155,22 +160,16 @@ public:
             return RHITestResult::fail("Core implementation detail escaped its module boundary");
         }
         return RHITestResult::pass("validated module ownership, visibility, SDK macro isolation, cache and hot reload");
-    }
-};
+}
 
-METALLIC_REGISTER_RHI_TEST(SlangShaderModuleTest);
-
-class SHARCModuleTest final : public RHITest
+TEST(RHICPU, slang_shader_modules_and_vendor_interop)
 {
-public:
-    SHARCModuleTest()
-    {
-        type = RHITestType::Resource;
-        name = "sharc_module_ownership_and_mode_isolation";
-    }
+    const RHITestResult result = runSlangShaderModulesAndVendorInterop();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 
-    RHITestResult run(RHITestContext&) override
-    {
+RHITestResult runSharcModuleOwnershipAndModeIsolation()
+{
         // Maintenance imports SHARC both directly and through its parameter ABI.
         // Pass-mode defines must not change the library's types or resolve code.
         const render::SlangShaderDesc desc{
@@ -205,10 +204,13 @@ public:
             }
         }
         return RHITestResult::pass("SHARC module ownership, transitive dependencies and mode isolation");
-    }
-};
+}
 
-METALLIC_REGISTER_RHI_TEST(SHARCModuleTest);
+TEST(RHICPU, sharc_module_ownership_and_mode_isolation)
+{
+    const RHITestResult result = runSharcModuleOwnershipAndModeIsolation();
+    EXPECT_TRUE(result.passed) << result.message;
+}
 
 } // namespace
 } // namespace metallic::tests
