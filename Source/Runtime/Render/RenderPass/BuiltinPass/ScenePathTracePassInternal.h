@@ -28,6 +28,7 @@
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLights.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
@@ -536,11 +537,12 @@ public:
     {
         static constexpr std::array required{
             EnvironmentLightingSubsystem::kSubsystemId, GPUSceneSubsystem::kSubsystemId,
-            GroomSubsystem::kSubsystemId,
+            GroomSubsystem::kSubsystemId, CharacterRigSubsystem::kSubsystemId,
         };
         static constexpr std::array terrainRequired{
             EnvironmentLightingSubsystem::kSubsystemId, GPUSceneSubsystem::kSubsystemId,
-            GroomSubsystem::kSubsystemId, TerrainVirtualTextureSubsystem::kSubsystemId,
+            GroomSubsystem::kSubsystemId, CharacterRigSubsystem::kSubsystemId,
+            TerrainVirtualTextureSubsystem::kSubsystemId,
         };
         if (usesTerrainVirtualTexture()) { return terrainRequired; }
         return required;

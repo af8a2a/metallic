@@ -172,6 +172,14 @@ public:
         std::string& log,
         Buffer* sizeOutput = nullptr,
         const std::function<void(std::string_view)>& checkpoint = {});
+    // Rebuild CLAS triangles for already-resident dynamic pages (e.g. GPU-skinned
+    // characters/outfits) in-place into a frame-ringed dynamic storage buffer and
+    // publish updated cluster addresses + bumped publicationRevision so BLAS/TLAS refresh.
+    Result<> cmdRebuildDynamicPages(
+        CommandBuffer& commandBuffer,
+        Buffer& pageBuffer,
+        std::span<const MeshletStreamCLASPageBuild> pages,
+        std::string& log);
     void retirePages(std::span<const uint32_t> pageIndices);
     // Empty span denotes a whole-pool clear. Called before destructive changes.
     void setInvalidationObserver(std::function<void(std::span<const uint32_t>)> observer)

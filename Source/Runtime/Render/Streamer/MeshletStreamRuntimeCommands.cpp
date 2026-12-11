@@ -552,6 +552,41 @@ Result<> MeshletStreamRuntime::cmdBuildPendingClas(CommandBuffer& commandBuffer,
             }
         }
     }
+    if (!pendingDynamicClasPages_.empty()) {
+        std::vector<MeshletStreamCLASPageBuild> dynamicBuilds;
+        dynamicBuilds.reserve(pendingDynamicClasPages_.size());
+        for (uint32_t page : pendingDynamicClasPages_) {
+            if (!residency_.pageResident(page) || !clasPool_->pageHasClas(page) || clasPool_->pageBuildPending(page)) {
+                continue;
+            }
+            auto it = dynamicClasPlanCache_.find(page);
+            if (it == dynamicClasPlanCache_.end()) {
+                MeshletStreamCLASPagePlan plan;
+                std::string planErr;
+                const bool built = buildMeshletStreamClasPagePlan(
+                    asset_, page, page * asset_.maxPageClusters(), plan, planErr);
+                if (!built) {
+                    spdlog::warn("[MeshletStreamRuntime] Skipping dynamic CLAS plan for page {}: {}", page, planErr);
+                    continue;
+                }
+                it = dynamicClasPlanCache_.emplace(page, std::move(plan)).first;
+            }
+            dynamicBuilds.push_back({
+                .pageIndex = page,
+                .deviceOffsetBytes = residency_.deviceOffsetForPage(page),
+                .plan = &it->second,
+            });
+        }
+        pendingDynamicClasPages_.clear();
+        if (!dynamicBuilds.empty()) {
+            std::string dynLog;
+            result = clasPool_->cmdRebuildDynamicPages(commandBuffer, *pageBuffer_, dynamicBuilds, dynLog);
+            if (!result) {
+                spdlog::error("[MeshletStreamRuntime] Dynamic CLAS rebuild failed: {}", dynLog);
+                return result;
+            }
+        }
+    }
     if (checkpoint) { checkpoint("AfterStreamClasBuild"); }
     if (!clusterRtxEnabled_) { return {}; }
     if (checkpoint) { checkpoint("BeforeFallbackBlas"); }
@@ -1843,6 +1878,54 @@ Result<> MeshletStreamRuntime::cmdBuildTlas(CommandBuffer& commandBuffer)
         return result;
     }
     tlasBuilt_ = true;
+    return {};
+}
+
+Result<> MeshletStreamRuntime::cmdBeginDynamicPageWrite(CommandBuffer& commandBuffer)
+{
+    if (!ready() || pageBuffer_ == nullptr) {
+        return makeError(Error::InvalidArgument);
+    }
+    const PipelineStageBits beforeStages = streamShaderStages() |
+        (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None) |
+        PipelineStageBits::Transfer;
+    const BufferBarrierDesc barrier{
+        .buffer = pageBuffer_.get(),
+        .before = pageBufferState_ == ResourceState::General
+            ? SyncScope{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}
+            : narrowStateScope(pageBufferState_, beforeStages),
+        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        .range = {.offset = 0, .size = pageBuffer_->desc().size},
+    };
+    if (auto r = commandBuffer.synchronize({.buffers = {&barrier, 1}}); !r) { return r; }
+    pageBufferState_ = ResourceState::General;
+    return {};
+}
+
+Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
+    CommandBuffer& commandBuffer,
+    std::span<const uint32_t> deformedPages,
+    bool geometryChanged)
+{
+    if (!ready() || pageBuffer_ == nullptr) {
+        return makeError(Error::InvalidArgument);
+    }
+    (void)commandBuffer;
+    pageBufferState_ = ResourceState::General;
+    if (geometryChanged && quiescentCutState_) {
+        quiescentCutState_->valid = false;
+    }
+    for (uint32_t page : deformedPages) {
+        if (page >= asset_.pageCount()) { continue; }
+        if (!std::ranges::binary_search(lockedFallbackPages_, page)) {
+            (void)residency_.tryPinFallbackPage(page);
+        }
+        if (geometryChanged && clasPool_ != nullptr && residency_.pageResident(page)) {
+            if (clasPool_->pageHasClas(page) && !clasPool_->pageBuildPending(page)) {
+                pendingDynamicClasPages_.push_back(page);
+            }
+        }
+    }
     return {};
 }
 

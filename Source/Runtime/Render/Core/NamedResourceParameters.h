@@ -342,6 +342,8 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_BUFFER terrainVTFeedbackReadback;
     DR_PUBLIC DR_SAMPLED(3D<float4>) cameraAerialVolume;
     DR_PUBLIC DR_SAMPLER cameraAerialSampler;
+    DR_PUBLIC DR_BUFFER streamPrevPositions;
+    DR_PUBLIC DR_BUFFER streamPrevPageTable;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -365,7 +367,9 @@ static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 49
 static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedbackReadback) == 500);
 static_assert(offsetof(SceneRealtimeResourceParameters, cameraAerialVolume) == 504);
 static_assert(offsetof(SceneRealtimeResourceParameters, cameraAerialSampler) == 508);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 512);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamPrevPositions) == 512);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamPrevPageTable) == 516);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 520);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -382,6 +386,8 @@ public static const uint kSceneTerrainVTFeedbackOffset = 496;
 public static const uint kSceneTerrainVTFeedbackReadbackOffset = 500;
 public static const uint kSceneCameraAerialVolumeOffset = 504;
 public static const uint kSceneCameraAerialSamplerOffset = 508;
+public static const uint kSceneStreamPrevPositionsOffset = 512;
+public static const uint kSceneStreamPrevPageTableOffset = 516;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

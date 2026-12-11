@@ -33,10 +33,12 @@ from SkyrimBodyCore import (
     NifRichShape,
     NifShaderInfo,
     OspSliderSet,
+    _get_str,
     apply_weight_and_trip,
     evaluate_osp_preset_on_shape,
     parse_bodyslide_preset,
     parse_nif_full,
+    parse_nif_header,
     parse_osp,
     parse_trip_tri,
 )
@@ -773,6 +775,7 @@ class LoadedOutfitShape:
     normals_m: np.ndarray        # (V, 3) float32
     tris: np.ndarray             # (T, 3) uint32
     hh_offset_sky: float
+    source_nif: Path | None = None
 
 
 def load_outfit_piece_osp(
@@ -850,6 +853,7 @@ def load_outfit_piece_osp(
                 normals_m=n_m,
                 tris=tris,
                 hh_offset_sky=hh_offset,
+                source_nif=src_nif,
             )
         )
         if role == "highheel_feet":
@@ -911,6 +915,7 @@ def load_outfit_piece_trip(
                 normals_m=n_m,
                 tris=s0.tris.copy(),
                 hh_offset_sky=hh_offset,
+                source_nif=nif_0_path,
             )
         )
         if role == "highheel_feet":
@@ -919,3 +924,224 @@ def load_outfit_piece_trip(
             stats["kept_garment"] += 1
 
     return loaded, hh_offset, stats
+
+
+# ---------------------------------------------------------------------------
+# M2 Shared-Skeleton + Custom HDT-SMP Bone Chain Extractor & Rig Manifest
+# ---------------------------------------------------------------------------
+
+def extract_nif_node_hierarchy(
+    nif_path: Path,
+    metric_space: CanonicalMetricSpace,
+) -> dict[str, dict[str, Any]]:
+    """
+    Parse every NiNode/BSFadeNode inside an outfit NIF to recover custom HDT-SMP
+    cloth/skirt/leaf bone parent chains and canonical metric world transforms.
+    Returns {node_name: {"parentName": str | None, "worldMatrix": (4,4) float64}}.
+    """
+    b, _ver, _uv, _uv2, strings, blocks = parse_nif_header(nif_path)
+    raw_nodes: dict[int, dict[str, Any]] = {}
+    child_to_parent: dict[int, int] = {}
+
+    for bi, bt, cur, sz in blocks:
+        if bt not in ("NiNode", "BSFadeNode", "BSFlattenedBoneTree"):
+            continue
+        p = cur
+        if p + 68 > cur + sz:
+            continue
+        nidx = struct.unpack_from("<i", b, p)[0]
+        p += 4
+        nextra = struct.unpack_from("<I", b, p)[0]
+        p += 4 + 4 * nextra
+        p += 8  # ctrl, flags
+        trans = np.array(struct.unpack_from("<3f", b, p), dtype=np.float64)
+        p += 12
+        rot = np.array(struct.unpack_from("<9f", b, p), dtype=np.float64).reshape(3, 3)
+        p += 36
+        scale = float(struct.unpack_from("<f", b, p)[0])
+        p += 4
+        p += 4  # collision
+        nchild = struct.unpack_from("<I", b, p)[0]
+        p += 4
+        children = [c for c in struct.unpack_from(f"<{nchild}i", b, p) if c >= 0] if nchild > 0 else []
+        name = _get_str(strings, nidx, f"Node_{bi}")
+        raw_nodes[bi] = {"name": name, "rot": rot, "trans": trans, "scale": scale, "children": children}
+        for c in children:
+            child_to_parent[c] = bi
+
+    roots = [bi for bi in raw_nodes if bi not in child_to_parent]
+    world_sky: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+
+    def dfs(bi: int, pr: np.ndarray, pt: np.ndarray, ps: float) -> None:
+        nd = raw_nodes[bi]
+        wr = pr @ nd["rot"]
+        wt = pt + (pr @ nd["trans"]) * ps
+        ws = ps * nd["scale"]
+        world_sky[bi] = (wr, wt, ws)
+        for c in nd["children"]:
+            if c in raw_nodes:
+                dfs(c, wr, wt, ws)
+
+    for r in roots:
+        dfs(r, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), 1.0)
+
+    out: dict[str, dict[str, Any]] = {}
+    for bi, nd in raw_nodes.items():
+        if bi not in world_sky:
+            continue
+        wr, wt, ws = world_sky[bi]
+        w_mat = metric_space.mat_sky_to_gltf(wr, wt, ws, is_world=True)
+        p_bi = child_to_parent.get(bi)
+        p_name = raw_nodes[p_bi]["name"] if p_bi in raw_nodes else None
+        out[nd["name"]] = {"parentName": p_name, "worldMatrix": w_mat}
+    return out
+
+
+def remap_shape_skin_with_custom_bones(
+    shape: NifRichShape,
+    verts_m: np.ndarray,
+    nif_nodes: dict[str, dict[str, Any]],
+    xp_name_to_idx: dict[str, int],
+    xp_world_mats: list[np.ndarray],
+    custom_bone_registry: dict[str, dict[str, Any]],
+    custom_bone_list: list[dict[str, Any]],
+    body_ref_tree: cKDTree,
+    body_ref_joints: np.ndarray,
+    body_ref_weights: np.ndarray,
+    slot_id: str,
+) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+    """
+    Remap one outfit shape's per-vertex top-4 skin weights onto the unified
+    bone space [0..N_xp-1] (XPMSSE) + [N_xp..N_xp+K-1] (custom HDT-SMP chains).
+    - Preserves multi-bone SMP skirt/cloak chains (e.g. vv1 2..8 -> NPC Pelvis).
+    - Smartly reparents limb-mounted SMP leaf/vine cards (whose NIF dummy root
+      sits on Spine2/Pelvis) onto the nearest limb XPMSSE bone so arm/leg leaves
+      follow posed limbs cleanly instead of floating in A-pose!
+    - Guarantees 100% normalized weights (zero-weight fallback binds to nearest
+      body vertex).
+    """
+    nverts = int(len(verts_m))
+    base_xp_count = len(xp_world_mats)
+    pelvis_idx = xp_name_to_idx.get("NPC Pelvis [Pelv]", xp_name_to_idx.get("NPC COM [COM ]", 0))
+    generic_trunk_names = {
+        "NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]",
+        "NPC Pelvis [Pelv]", "NPC COM [COM ]", "NPC Root [Root]", "NPC", "Scene Root",
+    }
+    limb_keywords = ("upperarm", "forearm", "hand", "wrist", "thigh", "calf", "foot", "toe")
+
+    # Precompute vertex centroids per local bone name in this shape for smart leaf reparenting
+    local_bone_centroids: dict[str, np.ndarray] = {}
+    if shape.skin_joints is not None and shape.skin_weights is not None and shape.bone_names:
+        for li, bname in enumerate(shape.bone_names):
+            if bname in xp_name_to_idx:
+                continue
+            mask = np.any((shape.skin_joints == li) & (shape.skin_weights > 0.05), axis=1)
+            if np.any(mask):
+                local_bone_centroids[bname] = verts_m[mask].mean(axis=0).astype(np.float64)
+
+    def ensure_custom_bone(bname: str, slot_prefix: str) -> int:
+        # Namespace custom bones per slot when names could collide (e.g. generic Bone01),
+        # while reusing identical chain bones within the same slot!
+        key = f"{slot_prefix}::{bname}"
+        if key in custom_bone_registry:
+            return int(custom_bone_registry[key]["index"])
+
+        nd = nif_nodes.get(bname)
+        w_mat = nd["worldMatrix"].copy() if nd is not None else np.eye(4, dtype=np.float64)
+        if not np.all(np.isfinite(w_mat)) or abs(float(np.linalg.det(w_mat[:3, :3]))) < 1e-6:
+            w_mat = np.eye(4, dtype=np.float64)
+            if bname in local_bone_centroids:
+                w_mat[:3, 3] = local_bone_centroids[bname]
+
+        p_name = nd["parentName"] if nd is not None else None
+        # Detect HDT-SMP limb leaf/vine cards whose NIF dummy root sits on Spine2/Pelvis
+        # (e.g. EllxeBoneLeavesLeft_01 -> EllxeBoneLeavesLeft_00 -> NPC Spine2)
+        b_low = bname.lower()
+        p_low = (p_name or "").lower()
+        grand_name = nif_nodes[p_name]["parentName"] if (p_name in nif_nodes) else None
+        is_dummy_root_child = (
+            p_name in generic_trunk_names
+            or (p_name is not None and p_name not in xp_name_to_idx and (p_low.endswith("_00") or p_low.endswith("00")) and grand_name in generic_trunk_names)
+        )
+        is_limb_decor = any(k in b_low for k in ("leaf", "leaves", "vine")) or any(k in slot_prefix.lower() for k in ("arm_vine", "leg_vine"))
+
+        parent_idx: int
+        if is_dummy_root_child and is_limb_decor and bname in local_bone_centroids:
+            cpos = local_bone_centroids[bname]
+            dist, bvi = body_ref_tree.query(cpos)
+            cand_bi = int(body_ref_joints[bvi, 0])
+            # Check whether nearest body vertex is on a limb and far from trunk bone
+            # (or simply trust nearest body vertex bone when within 8 cm!)
+            if dist < 0.08:
+                parent_idx = cand_bi
+            else:
+                parent_idx = xp_name_to_idx.get(p_name or "", xp_name_to_idx.get(grand_name or "", pelvis_idx))
+        elif p_name is not None and p_name in xp_name_to_idx:
+            parent_idx = xp_name_to_idx[p_name]
+        elif p_name is not None and p_name in nif_nodes and p_name != bname:
+            # Recursive topological registration of parent custom bone first!
+            parent_idx = ensure_custom_bone(p_name, slot_prefix)
+        else:
+            # Fallback: bind to nearest body vertex dominant bone if close, else pelvis
+            if bname in local_bone_centroids:
+                dist, bvi = body_ref_tree.query(local_bone_centroids[bname])
+                parent_idx = int(body_ref_joints[bvi, 0]) if dist < 0.12 else pelvis_idx
+            else:
+                parent_idx = pelvis_idx
+
+        # Compute exact localMatrix = inv(parentWorld) @ w_mat and invBindMatrix = inv(w_mat)
+        if parent_idx < base_xp_count:
+            p_world = xp_world_mats[parent_idx]
+        else:
+            p_world = custom_bone_list[parent_idx - base_xp_count]["_worldMatrix"]
+        l_mat = np.linalg.inv(p_world) @ w_mat
+        inv_bind = np.linalg.inv(w_mat)
+
+        new_idx = base_xp_count + len(custom_bone_list)
+        rec = {
+            "index": new_idx,
+            "name": bname,
+            "slot": slot_prefix,
+            "parent": parent_idx,
+            "category": "CustomSMP",
+            "restWorldPosMeters": [round(float(x), 6) for x in w_mat[:3, 3]],
+            "restLocalMatrix": [round(float(x), 6) for x in l_mat.reshape(-1)],
+            "invBindMatrix": [round(float(x), 6) for x in inv_bind.reshape(-1)],
+            "_worldMatrix": w_mat,
+        }
+        custom_bone_registry[key] = rec
+        custom_bone_list.append(rec)
+        return new_idx
+
+    joints = np.zeros((nverts, 4), dtype=np.uint16)
+    weights = np.zeros((nverts, 4), dtype=np.float32)
+    stats = {"xpmsseBones": 0, "customBones": 0, "nearestFallbackVerts": 0}
+
+    if shape.skin_joints is not None and shape.skin_weights is not None and shape.bone_names and len(shape.skin_joints) == nverts:
+        remap = np.zeros(len(shape.bone_names), dtype=np.uint16)
+        for li, bname in enumerate(shape.bone_names):
+            if bname in xp_name_to_idx:
+                remap[li] = xp_name_to_idx[bname]
+                stats["xpmsseBones"] += 1
+            else:
+                remap[li] = ensure_custom_bone(bname, slot_id)
+                stats["customBones"] += 1
+        joints = remap[np.clip(shape.skin_joints, 0, len(remap) - 1)]
+        weights = np.maximum(shape.skin_weights.astype(np.float32), 0.0)
+        wsum = weights.sum(axis=1)
+        valid = wsum > 1e-5
+        weights[valid] /= wsum[valid, None]
+        if not np.all(valid):
+            bad_idx = np.where(~valid)[0]
+            _, nn = body_ref_tree.query(verts_m[bad_idx].astype(np.float64))
+            joints[bad_idx] = body_ref_joints[nn]
+            weights[bad_idx] = body_ref_weights[nn]
+            stats["nearestFallbackVerts"] = int(len(bad_idx))
+    else:
+        # Unskinned rigid accessory (e.g. gem/brooch): bind each vertex to nearest body vertex skinning
+        _, nn = body_ref_tree.query(verts_m.astype(np.float64))
+        joints = body_ref_joints[nn].copy()
+        weights = body_ref_weights[nn].copy()
+        stats["nearestFallbackVerts"] = nverts
+
+    return joints, weights, stats

@@ -103,9 +103,10 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
     bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition);
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = gVisibilityDepth.Load(int3(pixel, 0));
-        // Upscaler guides retain the standard-depth contract.
+        // Upscaler guides retain the standard-depth contract and use previousPosition
+        // so both rigid-moving and GPU-skinned meshes emit accurate temporal motion vectors.
         gUpscalerDepth[pixel] = 1.0 - deviceDepth;
-        gUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(hit.position, samplePixel, view)
+        gUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(previousPosition, samplePixel, view)
             : skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
     if (!hasSurface) {

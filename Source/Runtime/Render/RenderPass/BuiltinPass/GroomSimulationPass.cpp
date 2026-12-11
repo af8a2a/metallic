@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 
@@ -58,6 +59,8 @@ void readSimFloat3(const RenderGraphProperties& p, const char* key, std::array<f
 uint32_t parseColliders(
     const RenderGraphProperties& p,
     const GroomSnapshot& snap,
+    const CharacterRigSubsystem* rigSub,
+    const scene::Scene* scene,
     GroomSimColliderCapsule (&out)[kGroomMaxColliders])
 {
     uint32_t count = 0u;
@@ -121,8 +124,19 @@ uint32_t parseColliders(
     }
     if (p.value("autoHeadColliders", true) && snap.autoColliderCount > 0u) {
         const uint32_t autoCount = std::min(snap.autoColliderCount, kGroomMaxColliders);
-        for (uint32_t i = 0u; i < autoCount && count < kGroomMaxColliders; ++i) {
-            out[count++] = snap.autoColliders[i];
+        if (rigSub != nullptr && rigSub->hasActiveRigForScene(scene)) {
+            GroomSimColliderCapsule transformed[kGroomMaxColliders]{};
+            const uint32_t xCount = rigSub->transformGroomAutoColliders(
+                scene,
+                std::span<const GroomSimColliderCapsule>(snap.autoColliders.data(), autoCount),
+                transformed);
+            for (uint32_t i = 0u; i < xCount && count < kGroomMaxColliders; ++i) {
+                out[count++] = transformed[i];
+            }
+        } else {
+            for (uint32_t i = 0u; i < autoCount && count < kGroomMaxColliders; ++i) {
+                out[count++] = snap.autoColliders[i];
+            }
         }
     }
     return count;
@@ -135,7 +149,10 @@ public:
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
-        static constexpr std::array required{GroomSubsystem::kSubsystemId};
+        static constexpr std::array required{
+            GroomSubsystem::kSubsystemId,
+            CharacterRigSubsystem::kSubsystemId,
+        };
         return required;
     }
 
@@ -212,11 +229,46 @@ public:
             return makeError(Error::InvalidArgument);
         }
 
+        CommandBuffer& commands = context.commandBuffer();
+
+        // Zero-readback GPU bridge: if CharacterRigSubsystem published skinned Head world vertices
+        // in recordPreGraph, forward them directly to GroomSimulateGuides & GroomInterpolateStrands!
+        // Note: GroomSubsystem concatenates one Head scalp block per bound GroomInstance
+        // (e.g., Hair + Eyelashes + Eyebrows => snap.scalpVertexCount == 3 * rigScalpVerts).
+        const scene::Scene* scene =
+            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+        if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+            rigSub != nullptr && rigSub->hasActiveRigForScene(scene)) {
+            uint32_t rigScalpVerts = 0u;
+            if (Buffer* rigScalpBuf = rigSub->groomScalpCurrPrevBuffer(scene, rigScalpVerts);
+                rigScalpBuf != nullptr && rigScalpVerts > 0u &&
+                snap.scalpVertexCount >= rigScalpVerts &&
+                (snap.scalpVertexCount % rigScalpVerts) == 0u) {
+                const uint32_t copies = snap.scalpVertexCount / rigScalpVerts;
+                const uint64_t chunkBytes = uint64_t(rigScalpVerts) * sizeof(float[4]);
+                const uint64_t prevDstBase = uint64_t(snap.scalpVertexCount) * sizeof(float[4]);
+                const auto srcCurr = rigScalpBuf->slice({0u, chunkBytes});
+                const auto srcPrev = rigScalpBuf->slice({chunkBytes, chunkBytes});
+                if (!srcCurr || !srcPrev) {
+                    return makeError(Error::InvalidArgument);
+                }
+                for (uint32_t c = 0u; c < copies; ++c) {
+                    const auto dstCurr = outScalp.buffer()->slice({uint64_t(c) * chunkBytes, chunkBytes});
+                    const auto dstPrev = outScalp.buffer()->slice({prevDstBase + uint64_t(c) * chunkBytes, chunkBytes});
+                    if (!dstCurr || !dstPrev) {
+                        return makeError(Error::InvalidArgument);
+                    }
+                    if (auto r = commands.copyBuffer(*srcCurr, *dstCurr); !r) { return r; }
+                    if (auto r = commands.copyBuffer(*srcPrev, *dstPrev); !r) { return r; }
+                }
+                return {};
+            }
+        }
+
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) {
             return makeError(registry.error());
         }
-        CommandBuffer& commands = context.commandBuffer();
 
         const int resetSerial = context.properties().value("resetSerial", 0);
         bool needReset = !persistentScalp_ ||
@@ -332,7 +384,10 @@ public:
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
-        static constexpr std::array required{GroomSubsystem::kSubsystemId};
+        static constexpr std::array required{
+            GroomSubsystem::kSubsystemId,
+            CharacterRigSubsystem::kSubsystemId,
+        };
         return required;
     }
 
@@ -481,7 +536,10 @@ public:
         p.substeps = uint32_t(std::clamp(context.properties().value("substeps", 4), 1, 16));
         p.constraintIters = uint32_t(std::clamp(context.properties().value("constraintIters", 2), 1, 8));
         p.resetState = needReset ? 1u : 0u;
-        p.colliderCount = parseColliders(context.properties(), snap, p.colliders);
+        const scene::Scene* scene =
+            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+        const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+        p.colliderCount = parseColliders(context.properties(), snap, rigSub, scene, p.colliders);
         p.gravityDt[0] = gravity[0];
         p.gravityDt[1] = gravity[1];
         p.gravityDt[2] = gravity[2];
@@ -563,7 +621,10 @@ class GroomInterpolateStrandsPass final : public ComputePass
 public:
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
-        static constexpr std::array required{GroomSubsystem::kSubsystemId};
+        static constexpr std::array required{
+            GroomSubsystem::kSubsystemId,
+            CharacterRigSubsystem::kSubsystemId,
+        };
         return required;
     }
 
@@ -745,7 +806,10 @@ public:
         p.interpParams[0] = simClampFloat(context.properties(), "clumpScale", 1.0f, 0.0f, 1.0f);
         p.interpParams[1] = 1.0f;
         p.interpParams[2] = simClampFloat(context.properties(), "collisionMargin", 0.006f, 0.0f, 0.05f);
-        p.colliderCount = parseColliders(context.properties(), snap, p.colliders);
+        const scene::Scene* scene =
+            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+        const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+        p.colliderCount = parseColliders(context.properties(), snap, rigSub, scene, p.colliders);
         p.guidePointCount = hasSim ? snap.guidePointCount : 0u;
 
         auto encoded = writer.encode(p, kGroomInterpolateStrandsABI);

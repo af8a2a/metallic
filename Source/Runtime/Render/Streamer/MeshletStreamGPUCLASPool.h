@@ -14,6 +14,7 @@ public:
     void beginFrame(CPUProfileRecorder* profiler = nullptr);
     Result<> cmdBuildPages(CommandBuffer&, Buffer&, std::span<const MeshletStreamCLASPageBuild>, std::string&,
         const std::function<void(std::string_view)>& checkpoint = {});
+    Result<> cmdRebuildDynamicPages(CommandBuffer&, Buffer&, std::span<const MeshletStreamCLASPageBuild>, std::string&);
     void retirePages(std::span<const uint32_t>);
     bool ready() const;
     bool pageHasClas(uint32_t) const;

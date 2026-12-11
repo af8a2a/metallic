@@ -100,6 +100,18 @@ struct MeshletStreamGPUCLASPool::Impl {
     uint64_t requestedCapacity = 0, retryGrowthFrame = 0, reservedBytes = 0;
     uint32_t maxBuild = 0, maxOperations = 0, queuedFrames = 0, nodeCapacity = 0;
     bool initialized = false, sparse = false, allocationPressure = false;
+    struct DynamicRingSlot {
+        std::unique_ptr<Buffer> storage;
+        std::unique_ptr<Buffer> scratch;
+        std::unique_ptr<Buffer> buildInfos;
+        std::unique_ptr<Buffer> dstAddresses;
+        uint32_t clusterCapacity = 0;
+        uint64_t scratchOffset = 0;
+    };
+    std::array<DynamicRingSlot, 3> dynamicSlots;
+    uint32_t dynamicSlotCursor = 0;
+    uint64_t triangleBuildInfoSize = 0;
+    uint64_t scratchAlignment = 256;
     std::string error;
 
     Result<> buffer(uint64_t bytes, MemoryLocation memory, std::unique_ptr<Buffer>& out,
@@ -264,7 +276,9 @@ Result<> MeshletStreamGPUCLASPool::initialize(Device& device, const MeshletStrea
     auto properties = device.queryClusterAccelerationStructureProperties();
     if (!properties) { return std::unexpected(properties.error()); }
     p.alignment = properties->clusterStorageAlignment;
-    if (!p.alignment || !properties->scratchAlignment) { return makeError(Error::Unsupported); }
+    p.triangleBuildInfoSize = properties->triangleBuildInfoSize;
+    p.scratchAlignment = properties->scratchAlignment;
+    if (!p.alignment || !properties->scratchAlignment || !p.triangleBuildInfoSize) { return makeError(Error::Unsupported); }
     auto single = device.queryClusterAccelerationStructureTriangleBuildSizes({
         .maxClusterTriangleCount = p.asset->maxClusterTriangles(), .maxClusterVertexCount = p.asset->maxClusterVertices(),
         .maxTotalTriangleCount = p.asset->maxClusterTriangles(), .maxTotalVertexCount = p.asset->maxClusterVertices()});
@@ -582,6 +596,198 @@ Result<> MeshletStreamGPUCLASPool::cmdBuildPages(CommandBuffer& cmd, Buffer& geo
         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
         .after = {PipelineStageBits::Host, AccessBits::HostRead}};
     return cmd.synchronize({.buffers = {&observationBarrier, 1}});
+}
+
+Result<> MeshletStreamGPUCLASPool::cmdRebuildDynamicPages(
+    CommandBuffer& cmd,
+    Buffer& geometry,
+    std::span<const MeshletStreamCLASPageBuild> requests,
+    std::string& log)
+{
+    auto& p = *impl_;
+    log.clear();
+    if (!p.initialized || requests.empty()) { return {}; }
+
+    struct PageWork {
+        uint32_t pageIndex = UINT32_MAX;
+        uint32_t addressOffset = 0;
+        uint32_t firstCluster = 0;
+        uint32_t clusterCount = 0;
+    };
+    std::vector<PageWork> pageWorks;
+    std::vector<ClusterAccelerationStructureTriangleBuildInfo> buildInfos;
+    std::vector<uint64_t> newClusterAddresses;
+    std::unordered_set<uint32_t> seen;
+
+    // 1. Collect ready resident dynamic pages to rebuild
+    uint32_t totalClusters = 0;
+    for (const auto& req : requests) {
+        if (!req.plan || !seen.insert(req.pageIndex).second) { continue; }
+        auto it = p.pages.find(req.pageIndex);
+        if (it == p.pages.end() || !it->second.ready || it->second.freeing || !it->second.wanted) { continue; }
+        const uint32_t cnt = uint32_t(req.plan->clusters.size());
+        if (cnt == 0 || cnt != it->second.count) { continue; }
+        pageWorks.push_back({req.pageIndex, uint32_t(it->second.addresses.offset), totalClusters, cnt});
+        totalClusters += cnt;
+    }
+    if (totalClusters == 0) { return {}; }
+
+    // 2. Ensure a 3-frame ring slot has sufficient dynamic CLAS storage & scratch
+    auto& slot = p.dynamicSlots[p.dynamicSlotCursor % p.dynamicSlots.size()];
+    ++p.dynamicSlotCursor;
+    if (slot.clusterCapacity < totalClusters || !slot.storage || !slot.scratch || !slot.buildInfos || !slot.dstAddresses) {
+        const uint32_t newCap = std::max(totalClusters, std::max(slot.clusterCapacity * 2u, 256u));
+        const uint64_t storageBytes = aligned(uint64_t(newCap) * p.stride, std::max<uint64_t>(p.alignment, 256u));
+        auto sizes = p.device->queryClusterAccelerationStructureTriangleBuildSizes(ClusterAccelerationStructureTriangleBuildSizesDesc{
+            .maxClusterTriangleCount = p.asset->maxClusterTriangles(),
+            .maxClusterVertexCount = p.asset->maxClusterVertices(),
+            .maxClusterUniqueGeometryCount = 1,
+            .maxGeometryIndexValue = 0,
+            .minPositionTruncateBitCount = 0,
+            .maxTotalTriangleCount = newCap * p.asset->maxClusterTriangles(),
+            .maxTotalVertexCount = newCap * p.asset->maxClusterVertices(),
+            .vertexFormat = Format::RGB32Sfloat,
+            .maxAccelerationStructureCount = newCap,
+        });
+        if (!sizes) {
+            log = "Dynamic CLAS build size query failed";
+            return std::unexpected(sizes.error());
+        }
+        const uint64_t scratchBytes = sizes->buildScratchSize + p.scratchAlignment;
+        auto createResult = p.buffer(storageBytes, MemoryLocation::Device, slot.storage, kArenaUsage, MemoryBudgetDomain::CLAS);
+        if (createResult) {
+            createResult = p.buffer(scratchBytes, MemoryLocation::Device, slot.scratch,
+                BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress, MemoryBudgetDomain::CLASScratch);
+        }
+        if (createResult) {
+            createResult = p.buffer(uint64_t(newCap) * p.triangleBuildInfoSize, MemoryLocation::HostUpload, slot.buildInfos,
+                BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::Storage,
+                MemoryBudgetDomain::CLASScratch);
+        }
+        if (createResult) {
+            createResult = p.buffer(uint64_t(newCap) * sizeof(uint64_t), MemoryLocation::Device, slot.dstAddresses,
+                BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::TransferSource,
+                MemoryBudgetDomain::CLASScratch);
+        }
+        if (!createResult) {
+            log = "Dynamic CLAS ring buffer allocation failed";
+            return createResult;
+        }
+        const uint64_t rawAddr = slot.scratch->deviceAddress();
+        slot.scratchOffset = aligned(rawAddr, p.scratchAlignment) - rawAddr;
+        slot.clusterCapacity = newCap;
+    }
+
+    // 3. Build ClusterAccelerationStructureTriangleBuildInfo array pointing into slot.storage
+    buildInfos.reserve(totalClusters);
+    newClusterAddresses.reserve(totalClusters);
+    const uint64_t storageBaseAddr = slot.storage->deviceAddress();
+    uint32_t workIdx = 0;
+    for (const auto& req : requests) {
+        if (workIdx >= pageWorks.size()) { break; }
+        if (req.pageIndex != pageWorks[workIdx].pageIndex) { continue; }
+        const PageWork& pw = pageWorks[workIdx++];
+        for (uint32_t ci = 0; ci < pw.clusterCount; ++ci) {
+            const MeshletStreamCLASClusterInput& cl = req.plan->clusters[ci];
+            const uint64_t dstOffset = uint64_t(pw.firstCluster + ci) * p.stride;
+            auto indices = geometry.slice({req.deviceOffsetBytes + cl.triangleOffsetBytes, uint64_t(cl.triangleCount) * 3u});
+            auto vertices = geometry.slice({req.deviceOffsetBytes + cl.vertexOffsetBytes, uint64_t(cl.vertexCount) * cl.vertexStrideBytes});
+            auto destination = slot.storage->slice({dstOffset, p.stride});
+            if (!indices || !vertices || !destination) {
+                log = "Dynamic CLAS geometry slice out of range";
+                return makeError(Error::InvalidArgument);
+            }
+            buildInfos.push_back(ClusterAccelerationStructureTriangleBuildInfo{
+                .clusterId = cl.clusterId,
+                .triangleCount = cl.triangleCount,
+                .vertexCount = cl.vertexCount,
+                .positionTruncateBitCount = 0,
+                .geometryIndex = 0,
+                .indexFormat = ClusterAccelerationStructureIndexFormat::Uint8,
+                .indexBufferStride = 1,
+                .vertexBufferStride = static_cast<uint16_t>(cl.vertexStrideBytes),
+                .indexBuffer = *indices,
+                .vertexBuffer = *vertices,
+                .destinationBuffer = *destination,
+                .opaque = true,
+            });
+            newClusterAddresses.push_back(storageBaseAddr + dstOffset);
+        }
+    }
+
+    // 4. Retain resources & record triangle CLAS rebuild directly into slot.storage
+    if (auto r = p.retain(cmd); !r) { return r; }
+    for (Buffer* buf : {slot.storage.get(), slot.scratch.get(), slot.buildInfos.get(), slot.dstAddresses.get(), &geometry}) {
+        if (auto r = cmd.retainResource(buf->retainAllocation()); !r) { return r; }
+    }
+    auto scratchSlice = slot.scratch->slice({slot.scratchOffset});
+    auto infosSlice = slot.buildInfos->slice();
+    auto dstAddrSlice = slot.dstAddresses->slice();
+    if (!scratchSlice || !infosSlice || !dstAddrSlice) { return makeError(Error::InvalidArgument); }
+
+    auto result = cmd.buildClusterAccelerationStructureTriangles(ClusterAccelerationStructureTriangleBuildDesc{
+        .clusters = buildInfos,
+        .maxClusterTriangleCount = p.asset->maxClusterTriangles(),
+        .maxClusterVertexCount = p.asset->maxClusterVertices(),
+        .maxClusterUniqueGeometryCount = 1,
+        .maxGeometryIndexValue = 0,
+        .minPositionTruncateBitCount = 0,
+        .vertexFormat = Format::RGB32Sfloat,
+        .scratchBuffer = *scratchSlice,
+        .buildInfoBuffer = *infosSlice,
+        .destinationAddressBuffer = *dstAddrSlice,
+    });
+    if (!result) {
+        log = std::string("Dynamic CLAS triangle build failed: ") + resultToString(result);
+        return result;
+    }
+
+    // 5. Publish updated cluster addresses & bumped pageTable generations so BLAS/TLAS refresh this frame
+    ++p.counters.publicationRevision;
+    const uint32_t gen = static_cast<uint32_t>(p.counters.publicationRevision);
+    const uint64_t addrBytes = uint64_t(totalClusters) * sizeof(uint64_t);
+    const uint64_t tableBytes = uint64_t(pageWorks.size()) * sizeof(MeshletStreamCLASPageEntry);
+    std::unique_ptr<Buffer> uploadBuf;
+    result = p.device->createBuffer({
+        .size = std::max<uint64_t>(addrBytes + tableBytes, 16u),
+        .usage = BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::HostUpload,
+        .memoryDomain = MemoryBudgetDomain::Upload,
+    }).transform([&](auto value) { uploadBuf = std::move(value); });
+    if (!result) { return result; }
+    auto upload = std::shared_ptr<Buffer>(std::move(uploadBuf));
+    auto* mapped = static_cast<uint8_t*>(upload->map());
+    if (!mapped) { return makeError(Error::Failure); }
+    std::memcpy(mapped, newClusterAddresses.data(), addrBytes);
+    auto* entryOut = reinterpret_cast<MeshletStreamCLASPageEntry*>(mapped + addrBytes);
+    for (size_t i = 0; i < pageWorks.size(); ++i) {
+        entryOut[i] = MeshletStreamCLASPageEntry{
+            .addressOffsetAndState = packMeshletStreamClasPageEntry(pageWorks[i].addressOffset, MeshletStreamCLASPageState::Active),
+            .publicationGeneration = gen,
+        };
+    }
+    upload->flush();
+    upload->unmap();
+    if (!(result = cmd.retainResource(upload))) { return result; }
+
+    for (Buffer* target : {p.addresses.get(), p.table.get()}) {
+        if (!(result = barrier(cmd, *target, ResourceState::General, ResourceState::TransferDestination))) { return result; }
+    }
+    if (!(result = barrier(cmd, *upload, ResourceState::Undefined, ResourceState::TransferSource))) { return result; }
+    for (size_t i = 0; i < pageWorks.size(); ++i) {
+        const PageWork& pw = pageWorks[i];
+        auto srcA = upload->slice({uint64_t(pw.firstCluster) * sizeof(uint64_t), uint64_t(pw.clusterCount) * sizeof(uint64_t)});
+        auto dstA = p.addresses->slice({uint64_t(pw.addressOffset) * sizeof(uint64_t), uint64_t(pw.clusterCount) * sizeof(uint64_t)});
+        auto srcT = upload->slice({addrBytes + uint64_t(i) * sizeof(MeshletStreamCLASPageEntry), sizeof(MeshletStreamCLASPageEntry)});
+        auto dstT = p.table->slice({uint64_t(pw.pageIndex) * sizeof(MeshletStreamCLASPageEntry), sizeof(MeshletStreamCLASPageEntry)});
+        if (!srcA || !dstA || !srcT || !dstT) { return makeError(Error::InvalidArgument); }
+        if (!(result = cmd.copyBuffer(*srcA, *dstA))) { return result; }
+        if (!(result = cmd.copyBuffer(*srcT, *dstT))) { return result; }
+    }
+    for (Buffer* target : {slot.storage.get(), p.addresses.get(), p.table.get()}) {
+        if (!(result = barrier(cmd, *target, ResourceState::General, ResourceState::General))) { return result; }
+    }
+    return {};
 }
 
 void MeshletStreamGPUCLASPool::retirePages(std::span<const uint32_t> ids)

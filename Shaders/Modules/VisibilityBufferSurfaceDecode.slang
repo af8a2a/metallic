@@ -107,16 +107,39 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         bary = float3(1.0 - yz.x - yz.y, yz);
     }
 
-#if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-    // Add rigid mesh motion to the actual current raster hit, preserving its
-    // depth and jitter convention when the two instance transforms match.
+    // Compute accurate previous-frame world position for both rigid-transform motion
+    // and GPU-skinned per-vertex deformation, preserving raster depth/jitter when static.
     float3 localPosition = a * bary.x + b * bary.y + c * bary.z;
-    previousPosition = hit.position + (
-        (instance.previousWorld0.xyz - instance.world0.xyz) * localPosition.x +
-        (instance.previousWorld1.xyz - instance.world1.xyz) * localPosition.y +
-        (instance.previousWorld2.xyz - instance.world2.xyz) * localPosition.z +
-        (instance.previousWorld3.xyz - instance.world3.xyz));
+    float3 prevLocalPosition = localPosition;
+#if METALLIC_REALTIME_DEFERRED
+    {
+        let prevTableHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPageTableOffset);
+        let prevPosHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPositionsOffset);
+        if (prevTableHandle.index != 0xffffffffu && prevPosHandle.index != 0xffffffffu) {
+            uint pageIndex = gVisDecodeStreamGroups[record.dataIndex].pageIndex;
+            let prevPageTable = resolveBuffer<StructuredBuffer<uint>>(prevTableHandle);
+            uint prevTableCount, prevTableStride;
+            prevPageTable.GetDimensions(prevTableCount, prevTableStride);
+            if (pageIndex < prevTableCount) {
+                uint prevBase = prevPageTable[pageIndex];
+                if (prevBase != 0xffffffffu) {
+                    let prevPositions = resolveBuffer<StructuredBuffer<float4>>(prevPosHandle);
+                    float3 pa = prevPositions[prevBase + decodeContext.vertices.x].xyz;
+                    float3 pb = prevPositions[prevBase + decodeContext.vertices.y].xyz;
+                    float3 pc = prevPositions[prevBase + decodeContext.vertices.z].xyz;
+                    prevLocalPosition = pa * bary.x + pb * bary.y + pc * bary.z;
+                }
+            }
+        }
+    }
 #endif
+    float3 currWorldFromLocal = rasterWorldPosition(instance, localPosition);
+    float3 prevWorldFromLocal =
+        instance.previousWorld0.xyz * prevLocalPosition.x +
+        instance.previousWorld1.xyz * prevLocalPosition.y +
+        instance.previousWorld2.xyz * prevLocalPosition.z +
+        instance.previousWorld3.xyz;
+    previousPosition = hit.position + (prevWorldFromLocal - currWorldFromLocal);
     float3 normals[3]; float2 uv[3]; float4 tangents[3];
     uint attributes = decodeStreamAttributes(streamPages, decodeContext, normals, uv, tangents, !hasDomain);
     if (!hasDomain) {

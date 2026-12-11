@@ -913,6 +913,8 @@ void MeshletStreamRuntime::reset()
     tlasInputPass_.reset();
     clasPool_.reset();
     pendingClasPlans_.clear();
+    dynamicClasPlanCache_.clear();
+    pendingDynamicClasPages_.clear();
     pendingClasPages_.clear();
     queuedClasPages_.clear();
     maxClasBuildClusters_ = 0;

@@ -1,6 +1,7 @@
 #include "Runtime/Render/Profiling/RHIProfiling.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Task/TaskSystem.h"
@@ -83,6 +84,10 @@ void printUsage()
         "  --pathtracing-rr             Use hardware LSS Path Tracing + DLSS-RR pipeline\n"
         "  --sample <id>                Override pipeline with any built-in sample ID\n"
         "  --hdri <path>                Override environment HDRI (.exr or .hdr)\n"
+        "  --pose <bind|relaxed|runway> Select M2 runtime character pose preset (default: relaxed)\n"
+        "  --procedural-heel <cm>       Enable procedural ankle plantarflexion high-heel lift in cm (e.g. 8.5)\n"
+        "  --breathing / --no-breathing Toggle live thoracic breathing animation\n"
+        "  --no-leg-ik                  Disable analytical 2-bone leg IK ground pinning\n"
         "  --capture-fullbody <dir>     Capture 1080p full-body & neck/wrist/ankle seam views to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -148,6 +153,7 @@ int runFullBodyCapture(
     const std::string& sampleId,
     const std::string& scenePath,
     const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& rigControls,
     const std::filesystem::path& outDir)
 {
     using namespace metallic;
@@ -196,6 +202,11 @@ int runFullBodyCapture(
         spdlog::error("[FullBodyCapture] Configure EnvironmentLightingSubsystem failed: {}", log);
         return 1;
     }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = rigControls}, log)) {
+        spdlog::error("[FullBodyCapture] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
     const bool needStreamline = sample.desc.requiresStreamline;
     if (!preview.initialize(false, true, false, false, {}, needStreamline)) {
         spdlog::error("[FullBodyCapture] Preview init failed: {}", preview.lastLog());
@@ -211,7 +222,7 @@ int runFullBodyCapture(
         std::array<double, 3> center;
         double fovDeg;
     };
-    // Detect vertical high-heel mountMatrix lift from primary source so head/wrist shots stay centered
+    // Detect vertical high-heel mountMatrix lift from primary source (+ procedural heel lift if requested)
     double liftY = 0.0;
     if (!document.sources().empty()) {
         const double ty = static_cast<double>(document.sources().front().mountMatrix.a13);
@@ -219,17 +230,29 @@ int runFullBodyCapture(
             liftY = ty;
         }
     }
-    spdlog::info("[FullBodyCapture] Auto vertical lift offset = {:+.4f} m", liftY);
+    if (rigControls.highHeelMode == HighHeelPostureMode::ProceduralAnklePose &&
+        rigControls.proceduralHeelHeightMeters > 0.0f) {
+        liftY += static_cast<double>(rigControls.proceduralHeelHeightMeters) * 0.85;
+    }
+    spdlog::info("[FullBodyCapture] Auto vertical lift offset = {:+.4f} m (pose={}, procHeel={:.1f}cm, breath={})",
+        liftY,
+        static_cast<int>(rigControls.posePreset),
+        rigControls.proceduralHeelHeightMeters * 100.0f,
+        rigControls.breathingEnabled);
+
+    const bool posedArms = rigControls.enabled && rigControls.posePreset != CharacterPosePreset::BindAPose;
+    const double wristX = posedArms ? 0.25 : 0.35;
+    const double wristY = posedArms ? 0.90 : 0.98;
 
     // Metric 1:1m standing character shots (feet soles Y=0.0m, height ~1.70m + liftY, eyes Y~1.59m + liftY,
-    // neck Y~1.44m + liftY, L/R wrists X~+-0.35m Y~0.99m + liftY, L/R ankles/heels Y~0.00..0.26m)
+    // neck Y~1.44m + liftY, L/R wrists adapted for BindAPose vs Relaxed/Runway, ankles/heels Y~0.00..0.26m)
     const std::array<CaptureShot, 6> shots{{
         {"FullBody_Front",        {0.00, 0.94 + liftY * 0.55,  2.82}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
         {"FullBody_ThreeQuarter", {1.55, 0.98 + liftY * 0.55,  2.30}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
         {"FullBody_Back",         {0.00, 0.96 + liftY * 0.55, -2.82}, {0.00, 0.90 + liftY * 0.50,  0.00}, 38.0},
         {"Seam_FaceNeck",         {0.00, 1.54 + liftY,         0.56}, {0.00, 1.50 + liftY,         0.02}, 36.0},
-        {"Seam_WristHands",       {0.35, 0.99 + liftY,         0.42}, {0.35, 0.97 + liftY,         0.02}, 34.0},
-        {"Seam_AnkleFeet",        {0.00, 0.16 + liftY * 0.25,  0.68}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
+        {"Seam_WristHands",       {wristX, wristY + liftY,     0.46}, {wristX, wristY - 0.02 + liftY, 0.02}, 36.0},
+        {"Seam_AnkleFeet",        {0.00, 0.16 + liftY * 0.25,  0.72}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
     }};
 
     std::filesystem::create_directories(outDir);
@@ -331,6 +354,8 @@ int main(int argc, char** argv)
     std::string sceneOverride;
     std::string hdriOverride;
     std::string captureFullBodyOutDir;
+    metallic::render::CharacterRigRuntimeControls rigControls{};
+    bool explicitBreathingFlag = false;
 
     for (int index = 1; index < argc; ++index) {
         if (warmupOptions.consume(argv[index])) { continue; }
@@ -394,8 +419,23 @@ int main(int argc, char** argv)
             waitForGraphicsDebugger = true;
             continue;
         }
+        if (argument == "--breathing") {
+            rigControls.breathingEnabled = true;
+            explicitBreathingFlag = true;
+            continue;
+        }
+        if (argument == "--no-breathing") {
+            rigControls.breathingEnabled = false;
+            explicitBreathingFlag = true;
+            continue;
+        }
+        if (argument == "--no-leg-ik") {
+            rigControls.legIkEnabled = false;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
-            argument == "--hdri" || argument == "--capture-fullbody") {
+            argument == "--hdri" || argument == "--capture-fullbody" ||
+            argument == "--pose" || argument == "--procedural-heel") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
@@ -412,6 +452,27 @@ int main(int argc, char** argv)
                 explicitPipeline = true;
             } else if (argument == "--hdri") {
                 hdriOverride = value;
+            } else if (argument == "--pose") {
+                const std::string pLow = toLowerAscii(value);
+                if (pLow == "bind" || pLow == "apose" || pLow == "bindapose") {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::BindAPose;
+                } else if (pLow == "relaxed" || pLow == "studio" || pLow == "relaxedstudio") {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::RelaxedStudio;
+                } else if (pLow == "runway") {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::Runway;
+                } else {
+                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway", value);
+                    return 1;
+                }
+            } else if (argument == "--procedural-heel") {
+                try {
+                    const float cm = std::stof(value);
+                    rigControls.highHeelMode = metallic::render::HighHeelPostureMode::ProceduralAnklePose;
+                    rigControls.proceduralHeelHeightMeters = std::clamp(cm * 0.01f, 0.0f, 0.115f);
+                } catch (...) {
+                    spdlog::error("Invalid --procedural-heel value '{}'", value);
+                    return 1;
+                }
             } else {
                 captureFullBodyOutDir = value;
             }
@@ -473,12 +534,16 @@ int main(int argc, char** argv)
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
     if (!captureFullBodyOutDir.empty()) {
+        if (!explicitBreathingFlag) {
+            rigControls.breathingEnabled = false;
+        }
         spdlog::info("[HighQualityCharacter] Capturing full-body views: sample='{}' scene='{}' out='{}'",
             selectedSampleId, selectedScenePath, captureFullBodyOutDir);
         return runFullBodyCapture(
             selectedSampleId,
             useExplicitSceneOverride ? selectedScenePath : std::string(),
             hdriOverride,
+            rigControls,
             captureFullBodyOutDir);
     }
     spdlog::info("[HighQualityCharacter] Launching sample='{}' scene='{}'", selectedSampleId, selectedScenePath);

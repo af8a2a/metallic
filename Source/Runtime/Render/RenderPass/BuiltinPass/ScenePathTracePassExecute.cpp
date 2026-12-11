@@ -838,6 +838,15 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         for (uint32_t i = 0; i < streamBuffers.size(); ++i) {
             bindings.push_back({.binding = kStreamGeometryMembers[i], .buffer = streamBuffers[i]});
         }
+        if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+            rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
+            if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {
+                if (Buffer* prevPageTbl = rigSub->prevStreamPageTableBuffer(lightScene); prevPageTbl != nullptr) {
+                    bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamPrevPositions), .buffer = prevPos});
+                    bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamPrevPageTable), .buffer = prevPageTbl});
+                }
+            }
+        }
         if (materialBinningEnabled(context.properties())) {
             CPUProfileScope binningProfile(profiler, "Record material binning");
             auto classificationProfile = context.profileScope("Material classification");

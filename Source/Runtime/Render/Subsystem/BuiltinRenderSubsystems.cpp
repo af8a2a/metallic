@@ -1,4 +1,5 @@
 #include "Runtime/Render/Subsystem/BuiltinRenderSubsystems.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
@@ -26,6 +27,11 @@ bool registerBuiltInRenderSubsystems(RenderSubsystemHost& host, std::string& log
     }
     if (!host.isRegistered(GroomSubsystem::kSubsystemId) &&
         !host.registerSubsystem<GroomSubsystem>(log)) {
+        return false;
+    }
+    constexpr std::array rigDependencies{StreamerSubsystem::kSubsystemId, GPUSceneSubsystem::kSubsystemId};
+    if (!host.isRegistered(CharacterRigSubsystem::kSubsystemId) &&
+        !host.registerSubsystem<CharacterRigSubsystem>(rigDependencies, log)) {
         return false;
     }
     if (!host.isRegistered(ShellFurSubsystem::kSubsystemId) &&

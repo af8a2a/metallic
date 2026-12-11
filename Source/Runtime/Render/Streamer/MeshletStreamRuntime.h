@@ -837,6 +837,11 @@ public:
     const scene::Bounds& bounds() const { return drawBounds_; }
     const scene::MeshletStreamAsset& asset() const { return asset_; }
     const MeshletStreamResidencyManager& residency() const { return residency_; }
+    Buffer* pageBuffer() const { return pageBuffer_.get(); }
+    Buffer* pageTableBuffer() const { return pageTableBuffer_.get(); }
+    Result<> cmdBeginDynamicPageWrite(CommandBuffer& commandBuffer);
+    Result<> cmdEndDynamicPageWrite(CommandBuffer& commandBuffer,
+        std::span<const uint32_t> deformedPages, bool geometryChanged);
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1039,6 +1044,8 @@ private:
     std::unique_ptr<MeshletStreamCLASPool> clasPool_;
     std::shared_ptr<StreamCLASTessellation> tessellation_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> pendingClasPlans_;
+    std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
+    std::vector<uint32_t> pendingDynamicClasPages_;
     std::deque<uint32_t> pendingClasPages_;
     std::unordered_set<uint32_t> queuedClasPages_;
     uint32_t maxClasBuildClusters_ = 0;

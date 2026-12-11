@@ -796,6 +796,78 @@ Result<> MeshletStreamCLASPool::cmdBuildPages(
     return impl_->flushPublications(commandBuffer, log);
 }
 
+Result<> MeshletStreamCLASPool::cmdRebuildDynamicPages(
+    CommandBuffer& commandBuffer,
+    Buffer& pageBuffer,
+    std::span<const MeshletStreamCLASPageBuild> pages,
+    std::string& log)
+{
+    if (gpu_) { return gpu_->cmdRebuildDynamicPages(commandBuffer, pageBuffer, pages, log); }
+    if (compact_ || !ready() || pages.empty()) { return {}; }
+    log.clear();
+    std::vector<ClusterAccelerationStructureTriangleBuildInfo> buildInfos;
+    std::vector<uint32_t> rebuiltPages;
+    for (const auto& request : pages) {
+        if (!request.plan) { continue; }
+        auto it = impl_->pages.find(request.pageIndex);
+        if (it == impl_->pages.end() || it->second.state != Impl::PageState::Built) { continue; }
+        const auto& plan = *request.plan;
+        if (plan.clusters.size() != it->second.clusterCount) { continue; }
+        if (buildInfos.size() + plan.clusters.size() > impl_->maxBuildClusters) { break; }
+        for (uint32_t ci = 0; ci < plan.clusters.size(); ++ci) {
+            const MeshletStreamCLASClusterInput& cl = plan.clusters[ci];
+            const uint64_t dstOff = it->second.allocation.offset + uint64_t(ci) * impl_->clusterStride;
+            auto indices = pageBuffer.slice({request.deviceOffsetBytes + cl.triangleOffsetBytes, uint64_t(cl.triangleCount) * 3u});
+            auto vertices = pageBuffer.slice({request.deviceOffsetBytes + cl.vertexOffsetBytes, uint64_t(cl.vertexCount) * cl.vertexStrideBytes});
+            auto destination = impl_->storageBuffer->slice({dstOff, impl_->clusterStride});
+            if (!indices || !vertices || !destination) { return makeError(Error::InvalidArgument); }
+            buildInfos.push_back(ClusterAccelerationStructureTriangleBuildInfo{
+                .clusterId = cl.clusterId,
+                .triangleCount = cl.triangleCount,
+                .vertexCount = cl.vertexCount,
+                .positionTruncateBitCount = 0,
+                .geometryIndex = 0,
+                .indexFormat = ClusterAccelerationStructureIndexFormat::Uint8,
+                .indexBufferStride = 1,
+                .vertexBufferStride = static_cast<uint16_t>(cl.vertexStrideBytes),
+                .indexBuffer = *indices,
+                .vertexBuffer = *vertices,
+                .destinationBuffer = *destination,
+                .opaque = true,
+            });
+        }
+        rebuiltPages.push_back(request.pageIndex);
+    }
+    if (buildInfos.empty()) { return {}; }
+    Impl::FrameResources& frame = impl_->frames[impl_->frameIndex % impl_->frames.size()];
+    for (Buffer* buffer : {impl_->storageBuffer.get(), impl_->scratchBuffer.get(),
+             frame.buildInfoBuffer.get(), frame.destinationAddressBuffer.get(), &pageBuffer}) {
+        if (auto r = commandBuffer.retainResource(buffer->retainAllocation()); !r) { return r; }
+    }
+    auto scratch = impl_->scratchBuffer->slice({impl_->scratchOffset});
+    auto infos = frame.buildInfoBuffer->slice();
+    auto addresses = frame.destinationAddressBuffer->slice();
+    if (!scratch || !infos || !addresses) { return makeError(Error::InvalidArgument); }
+    auto result = commandBuffer.buildClusterAccelerationStructureTriangles(ClusterAccelerationStructureTriangleBuildDesc{
+        .clusters = buildInfos,
+        .maxClusterTriangleCount = impl_->asset->maxClusterTriangles(),
+        .maxClusterVertexCount = impl_->asset->maxClusterVertices(),
+        .maxClusterUniqueGeometryCount = 1,
+        .maxGeometryIndexValue = 0,
+        .minPositionTruncateBitCount = 0,
+        .vertexFormat = Format::RGB32Sfloat,
+        .scratchBuffer = *scratch,
+        .buildInfoBuffer = *infos,
+        .destinationAddressBuffer = *addresses,
+    });
+    if (!result) { log = std::string("Dynamic CLAS rebuild failed: ") + resultToString(result); return result; }
+    for (uint32_t pageIndex : rebuiltPages) {
+        ++impl_->pages[pageIndex].generation;
+        impl_->writePageEntry(pageIndex);
+    }
+    return impl_->flushPublications(commandBuffer, log);
+}
+
 void MeshletStreamCLASPool::retirePages(std::span<const uint32_t> pageIndices)
 {
     if (!pageIndices.empty() && invalidationObserver_) { invalidationObserver_(pageIndices); }

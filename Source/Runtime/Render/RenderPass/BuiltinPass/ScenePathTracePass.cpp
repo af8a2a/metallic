@@ -428,6 +428,10 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         for (const auto binding : kStreamGeometryMembers) {
             baseBindings.push_back({.binding = binding, .kind = ComputeResourceBindingKind::StorageBuffer});
         }
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamPrevPositions),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamPrevPageTable),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
         if (materialBinningEnabled(properties())) {
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialBins), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialTiles), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});

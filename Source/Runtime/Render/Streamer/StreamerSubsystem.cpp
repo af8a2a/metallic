@@ -17,6 +17,7 @@
 #include "Runtime/Render/Streamer/MeshletStreamInitialLoader.h"
 #include "Runtime/Render/Streamer/StreamedImage.h"
 #include "Runtime/Render/Streamer/SceneStreamingConfig.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
@@ -582,6 +583,17 @@ Result<> StreamerSubsystem::recordSceneTraversal(PreparedSceneResources& prepare
     const MeshletStreamRuntime::TraversalCheckpoint& checkpoint)
 {
     if (!prepared.geometry) { return {}; }
+    if (auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+        rigSub != nullptr && prepared.sourceScene != nullptr &&
+        rigSub->hasActiveRigForScene(prepared.sourceScene)) {
+        auto rigProfile = context.profileScope("Character GPU skinning");
+        std::string rigLog;
+        if (auto r = rigSub->recordGpuDeform(
+                context.commandBuffer(), *prepared.sourceScene, *prepared.geometry, rigLog); !r) {
+            spdlog::error("[StreamerSubsystem] Character GPU deform failed: {}", rigLog);
+            return r;
+        }
+    }
     auto traversalProfile = context.profileScope("Stream traversal");
     auto phaseProfile = context.profileScope("Traversal setup");
     RenderGraphExecutionContext::ProfileScope clasProfile;

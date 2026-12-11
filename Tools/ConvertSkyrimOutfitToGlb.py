@@ -58,9 +58,11 @@ from SkyrimOutfitCore import (  # noqa: E402
     PbrGlbPart,
     SkyrimOutfitMaterialResolver,
     compute_body_visibility_mask,
+    extract_nif_node_hierarchy,
     fit_garment_layer_to_surface,
     load_outfit_piece_osp,
     load_outfit_piece_trip,
+    remap_shape_skin_with_custom_bones,
     write_pbr_glb,
 )
 
@@ -705,6 +707,183 @@ def main() -> None:
     scene_out.parent.mkdir(parents=True, exist_ok=True)
     scene_out.write_text(json.dumps(comp_doc, indent=4) + "\n", encoding="utf-8")
     print(f"[Scene v4] Wrote multi-source scene: {scene_out} ({len(scene_sources)} sources)")
+
+    # 10b. Export M2 Shared-Skeleton + Custom HDT-SMP Skin Sidecars (.mcskin.bin + .mcrig.json)
+    xp_bones = mc["skeleton"]["bones"]
+    xp_name_to_idx = {b["name"]: int(b["index"]) for b in xp_bones}
+    char_skin_bin_bytes = (char_dir / mc["skinBinaryFile"]).read_bytes()
+    ib_desc = mc["skeleton"]["inverseBindMatrices"]
+    xp_ibms = np.frombuffer(
+        char_skin_bin_bytes, dtype=np.float32, count=len(xp_bones) * 16, offset=int(ib_desc["byteOffset"])
+    ).reshape(len(xp_bones), 4, 4)
+    xp_world_mats = [np.linalg.inv(ibm.astype(np.float64)) for ibm in xp_ibms]
+
+    # Load canonical character part skin weights (used both for MaskedSkin.mcskin.bin & nearest-body fallback)
+    char_part_by_node = {p["nodeName"]: p for p in mc["parts"]}
+    body_ref_verts_list: list[np.ndarray] = []
+    body_ref_joints_list: list[np.ndarray] = []
+    body_ref_weights_list: list[np.ndarray] = []
+
+    def read_char_part_skin(node_name: str) -> tuple[np.ndarray, np.ndarray]:
+        pm = char_part_by_node[node_name]
+        nv = int(pm["vertexCount"])
+        j = np.frombuffer(
+            char_skin_bin_bytes, dtype=np.uint16, count=nv * 4, offset=int(pm["joints"]["byteOffset"])
+        ).reshape(nv, 4).copy()
+        w = np.frombuffer(
+            char_skin_bin_bytes, dtype=np.float32, count=nv * 4, offset=int(pm["weights"]["byteOffset"])
+        ).reshape(nv, 4).copy()
+        return j, w
+
+    for cm in char_meshes:
+        if cm["name"] in char_part_by_node:
+            j, w = read_char_part_skin(cm["name"])
+            if cm["name"].lower().endswith(("_body", "_hands", "_feet")):
+                body_ref_verts_list.append(cm["verts"].astype(np.float64))
+                body_ref_joints_list.append(j)
+                body_ref_weights_list.append(w)
+
+    body_ref_tree = cKDTree(np.vstack(body_ref_verts_list))
+    body_ref_joints = np.vstack(body_ref_joints_list)
+    body_ref_weights = np.vstack(body_ref_weights_list)
+
+    custom_bone_registry: dict[str, dict[str, Any]] = {}
+    custom_bone_list: list[dict[str, Any]] = []
+    nif_hier_cache: dict[Path, dict[str, dict[str, Any]]] = {}
+
+    def get_nif_hier(nif_p: Path | None) -> dict[str, dict[str, Any]]:
+        if nif_p is None or not nif_p.exists():
+            return {}
+        if nif_p not in nif_hier_cache:
+            nif_hier_cache[nif_p] = extract_nif_node_hierarchy(nif_p, metric_space)
+        return nif_hier_cache[nif_p]
+
+    def write_skin_bin_for_source(
+        skin_bin_path: Path,
+        mesh_entries: list[tuple[str, np.ndarray, np.ndarray]],
+    ) -> list[dict[str, Any]]:
+        buf = bytearray()
+        meta: list[dict[str, Any]] = []
+        for mesh_name, j_arr, w_arr in mesh_entries:
+            pad = (16 - (len(buf) % 16)) % 16
+            if pad:
+                buf.extend(b"\x00" * pad)
+            j_off = len(buf)
+            j_raw = np.ascontiguousarray(j_arr.astype(np.uint16)).tobytes()
+            buf.extend(j_raw)
+            pad = (16 - (len(buf) % 16)) % 16
+            if pad:
+                buf.extend(b"\x00" * pad)
+            w_off = len(buf)
+            w_raw = np.ascontiguousarray(w_arr.astype(np.float32)).tobytes()
+            buf.extend(w_raw)
+            meta.append(
+                {
+                    "meshName": mesh_name,
+                    "vertexCount": int(len(j_arr)),
+                    "jointsByteOffset": j_off,
+                    "jointsByteLength": len(j_raw),
+                    "weightsByteOffset": w_off,
+                    "weightsByteLength": len(w_raw),
+                }
+            )
+        skin_bin_path.write_bytes(buf)
+        return meta
+
+    # Pack MaskedSkin.mcskin.bin (matching exact mesh order in AnnieFullBody_MaskedSkin.glb)
+    char_skin_entries: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for part in masked_char_parts:
+        if part.node_name in char_part_by_node:
+            j, w = read_char_part_skin(part.node_name)
+            char_skin_entries.append((part.node_name, j, w))
+        elif part.node_name == f"{char_name}_HighHeelFeet" and hh_feet_shapes:
+            hhf = hh_feet_shapes[0]
+            j, w, _ = remap_shape_skin_with_custom_bones(
+                hhf.shape,
+                part.verts,
+                get_nif_hier(hhf.source_nif),
+                xp_name_to_idx,
+                xp_world_mats,
+                custom_bone_registry,
+                custom_bone_list,
+                body_ref_tree,
+                body_ref_joints,
+                body_ref_weights,
+                "hh_feet",
+            )
+            char_skin_entries.append((part.node_name, j, w))
+        else:
+            _, nn = body_ref_tree.query(part.verts.astype(np.float64))
+            char_skin_entries.append((part.node_name, body_ref_joints[nn].copy(), body_ref_weights[nn].copy()))
+
+    masked_skin_bin = out_dir / f"{char_name}_MaskedSkin.mcskin.bin"
+    masked_skin_meta = write_skin_bin_for_source(masked_skin_bin, char_skin_entries)
+    rig_sources: list[dict[str, Any]] = [
+        {
+            "sourceId": "character",
+            "skinBinary": Path(os.path.relpath(masked_skin_bin, scene_out.parent)).as_posix(),
+            "meshes": masked_skin_meta,
+        }
+    ]
+
+    total_fallback_verts = 0
+    for slot_id, idxs in slot_groups.items():
+        slot_entries: list[tuple[str, np.ndarray, np.ndarray]] = []
+        for idx in idxs:
+            gs = garment_shapes[idx]
+            node_name = f"{args.outfit_name}_{slot_id}_{gs.shape.name}"
+            j, w, sstats = remap_shape_skin_with_custom_bones(
+                gs.shape,
+                gs.verts_m,
+                get_nif_hier(gs.source_nif),
+                xp_name_to_idx,
+                xp_world_mats,
+                custom_bone_registry,
+                custom_bone_list,
+                body_ref_tree,
+                body_ref_joints,
+                body_ref_weights,
+                slot_id,
+            )
+            total_fallback_verts += sstats["nearestFallbackVerts"]
+            slot_entries.append((node_name, j, w))
+        slot_skin_bin = slots_dir / f"{args.outfit_name}_{slot_id}.mcskin.bin"
+        slot_skin_meta = write_skin_bin_for_source(slot_skin_bin, slot_entries)
+        rig_sources.append(
+            {
+                "sourceId": f"outfit_{slot_id}",
+                "skinBinary": Path(os.path.relpath(slot_skin_bin, scene_out.parent)).as_posix(),
+                "meshes": slot_skin_meta,
+            }
+        )
+
+    # Strip temporary _worldMatrix before JSON serialization
+    custom_bones_json = [
+        {k: v for k, v in rec.items() if not k.startswith("_")}
+        for rec in custom_bone_list
+    ]
+    hh_mode = "PrePosedBaked" if (max_hh_offset_sky > 0.5 or lift_y_m > 0.015) else "Flat"
+    rig_manifest = {
+        "schema": "Metallic.CharacterRig",
+        "version": 1,
+        "character": char_name,
+        "outfitName": args.outfit_name,
+        "mcchar": Path(os.path.relpath(mc_path, scene_out.parent)).as_posix(),
+        "highHeelMode": hh_mode,
+        "highHeelOffsetSky": round(max_hh_offset_sky, 4),
+        "highHeelLiftMeters": round(lift_y_m, 5),
+        "defaultPose": "RelaxedStudio",
+        "xpmsseBoneCount": len(xp_bones),
+        "customBoneCount": len(custom_bones_json),
+        "customBones": custom_bones_json,
+        "sources": rig_sources,
+    }
+    rig_out = scene_out.with_name(scene_out.name.removesuffix(".metallic_scene.json") + ".mcrig.json")
+    rig_out.write_text(json.dumps(rig_manifest, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"[Rig M2] Wrote {rig_out.name}: xpmsse={len(xp_bones)}, customSMP={len(custom_bones_json)}, "
+        f"sources={len(rig_sources)}, fallbackVerts={total_fallback_verts}, hhMode={hh_mode}"
+    )
 
     # 11. Save Fit Audit Report
     report = {

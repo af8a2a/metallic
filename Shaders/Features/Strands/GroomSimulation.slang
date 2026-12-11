@@ -421,7 +421,7 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
         // while free-hanging cheek/jaw/neck/shoulder strands strictly enforce full radius + margin clearance.
         float uFade = smoothstep(0.0, 0.16, rp.restMeta.w);
         float targetClear = rp.restMeta.z + colMarginInit * uFade;
-        float restMinSdf = (colCountInit > 0u) ? groomMinColliderSdf(rawRest, colCountInit, p.colliders) : 1e6;
+        float restMinSdf = (colCountInit > 0u) ? groomMinColliderSdf(targetRest, colCountInit, p.colliders) : 1e6;
         gsRestClearance[i] = min(targetClear, restMinSdf - 0.0005);
 
         GroomSimGuideState st = p.guideState.load(baseOff + i);
@@ -854,8 +854,8 @@ void groomInterpolateStrandsMain(uint3 tid : SV_DispatchThreadID)
         uint colCount = min(p.colliderCount, kGroomMaxColliders);
         if (colCount > 0u) {
             float colMargin = max(p.interpParams.z, 0.0);
-            groomProjectStrandEndpointPair(simA, prevA, rawRestA, hot.a.w, uA, colMargin, colCount, p.colliders);
-            groomProjectStrandEndpointPair(simB, prevB, rawRestB, hot.b.w, uB, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpointPair(simA, prevA, baseCurrA, hot.a.w, uA, colMargin, colCount, p.colliders);
+            groomProjectStrandEndpointPair(simB, prevB, baseCurrB, hot.b.w, uB, colMargin, colCount, p.colliders);
         }
 
         float3 newNormal = rotateNormalForTangentChange(baseNormal, baseCurrB - baseCurrA, simB - simA);
