@@ -9,6 +9,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools/Perf"))
 import VirtualShadowMapGPUProfile as profile
+import VirtualShadowMapMarkerProfile as marker_profile
 
 
 def frame(index, faces=2, scale=1.):
@@ -43,6 +44,21 @@ def add_substages(row, compact=False):
                 sections.append({"name": names[key], "parent": index, "cpuOnly": False,
                                  "gpuMs": section["gpuMs"] / (len(pattern) + 1)})
     return row
+
+
+def add_detailed_markers(row, one_pass=False):
+    sections = row["nodes"][0]["sections"]
+    if one_pass:
+        sections[:] = [part for part in sections if part["name"] != "VSM projection"]
+        sections.append({"name": "VSM one-pass projection", "parent": 0, "cpuOnly": False, "gpuMs": 2.})
+    projection = ("VSM projection prepare", "VSM projection dispatch", "VSM projection publish")
+    required = {**marker_profile.REQUIRED_CHILDREN, "VSM projection": projection, "VSM one-pass projection": projection,
+                "VSM raster": ("VSM raster prepare", "VSM raster publish", "VSM raster diagnostics publish")}
+    for index, section in list(enumerate(sections)):
+        names = required.get(section["name"], ())
+        for name in names:
+            sections.append({"name": name, "parent": index, "cpuOnly": False,
+                             "gpuMs": section["gpuMs"] / (len(names) + 1)})
 
 
 def batched_frame(index, faces=8):
@@ -276,6 +292,64 @@ class GPUProfileTests(unittest.TestCase):
         row["nodes"][0]["gpuMs"] = 5.
         with self.assertRaisesRegex(ValueError, "exceed"):
             profile.profile_frame(row)
+
+    def test_reports_reject_explicit_profiling_overflow(self):
+        package = self.package(scales=(1.,))
+
+        def mutate(data):
+            data["gpuProfileDiagnostics"] = True
+            data["cases"][0]["frames"][0]["profilingOverflow"] = True
+
+        self.mutate_capture(package, mutate)
+        for summarize in (profile.summarize_package, lambda source: marker_profile.report(source, self.root / "report")):
+            with self.assertRaisesRegex(ValueError, "frame 0.*profilingOverflow"):
+                summarize(package)
+
+    def test_reports_require_projection_children_for_every_detailed_scope(self):
+        for one_pass, parent in ((False, "VSM projection"), (True, "VSM one-pass projection")):
+            with self.subTest(one_pass=one_pass):
+                mode = "diagnostic" if one_pass else "timing"
+                package = self.package(mode=mode, scales=(1.,))
+
+                def mutate(data):
+                    case = data["cases"][0]
+                    if one_pass:
+                        case["gpuProfileDiagnostics"] = True
+                    else:
+                        data["gpuProfileDiagnostics"] = True
+                    for row in case["frames"]:
+                        add_detailed_markers(row, one_pass)
+                    sections = case["frames"][1]["nodes"][0]["sections"]
+                    sections.pop(next(i for i, part in enumerate(sections) if part["name"] == "VSM projection dispatch"))
+
+                self.mutate_capture(package, mutate)
+                for summarize in (profile.summarize_package, lambda source: marker_profile.report(source, self.root / "report")):
+                    with self.assertRaisesRegex(ValueError, f"frame 1.*{parent}.*VSM projection dispatch"):
+                        summarize(package)
+
+    def test_summary_accepts_complete_projection_details_and_case_opt_out(self):
+        package = self.package(scales=(1., 1.))
+
+        def mutate(data):
+            data["gpuProfileDiagnostics"] = True
+            case = data["cases"][0]
+            for row in case["frames"]:
+                add_detailed_markers(row)
+                row["profilingOverflow"] = False
+                self.assertEqual(marker_profile.marker_frame(row)[0]["projectionCount"], 2)
+
+        self.mutate_capture(package, mutate)
+        result = profile.summarize_package(package)
+        self.assertEqual(len(result["processes"]), 2)
+        self.assertEqual(result["frames"][1]["projectionMs"], 2.)
+
+        def opt_out(data):
+            case = data["cases"][0]
+            case["gpuProfileDiagnostics"] = False
+            case["frames"] = [frame(index) for index in range(4)]
+
+        self.mutate_capture(package, opt_out)
+        self.assertEqual(profile.summarize_package(package)["frames"], result["frames"])
 
     def test_verified_process_medians_are_independent_units(self):
         package = self.package(scales=(1., 3.))
