@@ -384,7 +384,6 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
 
                 uint domViews = max(min(f.domViewCount, kStrandMaxDomViews), 1u);
                 uint domRes = f.domResolution;
-                float4 domWeights = f.domViewWeights;
 
                 float hairShadowStrength = saturate(p.hairShadowParams.x);
                 float shadowDensity = p.hairShadowParams.y;
@@ -416,36 +415,34 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                 float3 backlitAccum = float3(0.0);
 
                 for (uint v = 0u; v < domViews; ++v) {
-                    float w = (v == 0u) ? domWeights.x : ((v == 1u) ? domWeights.y : ((v == 2u) ? domWeights.z : domWeights.w));
-                    if (w <= 1e-4 && domViews > 1u) { continue; }
-                    float useW = (domViews == 1u) ? 1.0 : w;
+                    float lightWeight = f.domViewWeights[v];
+                    if (lightWeight <= 1e-4) { continue; }
                     StrandDomView dv = gsSSSDomViews[v];
                     float3 lDir = sssSafeNormalize(-dv.fwdHalfZ.xyz, float3(0.0, 0.0, 1.0));
                     float NoL = dot(normalWS, lDir);
 
-                    float surfaceLitVis = (domViews > 1u) ? smoothstep(0.0, 0.35, NoL) : 1.0;
-                    float effW = useW * surfaceLitVis;
+                    float shadowWeight = strandOpaqueShadowWeight(lightWeight, NoL);
                     float hairVisV = 1.0;
                     float headVisV = 1.0;
 
                     // 1. Hair -> Opaque Head DOM shadow (applied to skin diffuse BEFORE Burley SSSS blur!)
-                    if (hasHairDom && hairShadowStrength > 0.0 && effW > 1e-4) {
+                    if (hasHairDom && hairShadowStrength > 0.0 && shadowWeight > 1e-4) {
                         float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
                         float hairTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, posWS - lDir * hairCastNudge, v == 0u);
                         hairVisV = exp(-hairTau * shadowDensity * 0.72);
-                        hairOcclusion += effW * (1.0 - hairVisV);
+                        hairOcclusion += shadowWeight * (1.0 - hairVisV);
                     }
 
                     // 2. Opaque Head -> Head soft self-shadow (nose on cheek, chin on neck, brow on eye socket)
-                    if (hasOpaqueDom && headSelfShadowStrength > 0.0 && effW > 1e-4 && NoL > 0.02) {
+                    if (hasOpaqueDom && headSelfShadowStrength > 0.0 && shadowWeight > 1e-4 && NoL > 0.02) {
                         headVisV = sssSampleHeadSelfShadow(p, domRes, dv, v, posWS, normalWS, NoL, v == 0u);
                     }
                     float contactV = (v == 0u) ? contactVis0 : 1.0;
                     float headAndContactV = lerp(1.0, headVisV, headSelfShadowStrength) * contactV;
-                    if (effW > 1e-4) {
-                        headOcclusion += effW * (1.0 - headAndContactV);
+                    if (shadowWeight > 1e-4) {
+                        headOcclusion += shadowWeight * (1.0 - headAndContactV);
                         float hairTermV = lerp(1.0, hairVisV, hairShadowStrength);
-                        combinedOcclusion += effW * (1.0 - hairTermV * headAndContactV);
+                        combinedOcclusion += shadowWeight * (1.0 - hairTermV * headAndContactV);
                     }
 
                     // 3. Zero-cost backlit thin-tissue translucency (ears, nostril wings, lips) from opaqueDomDepth
@@ -467,7 +464,7 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                                 }
 
                                 float phase = 0.28 + 0.72 * pow(saturate(dot(viewDir, -lDir + normalWS * 0.35)), backlitPower);
-                                backlitAccum += transmit * (phase * backMask * hairBackTrans * useW);
+                                backlitAccum += transmit * (phase * backMask * hairBackTrans * lightWeight);
                             }
                         }
                     }

@@ -4,6 +4,7 @@
 #include "Runtime/Scene/MeshletStreamAsset.h"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -1907,6 +1908,141 @@ std::vector<LocalLookDevSample> loadLocalLookDevSamples(const char* path, const 
     return result;
 }
 
+class LocalHighQualityCharacterSample final : public RenderSample {
+public:
+    LocalHighQualityCharacterSample(std::string id, std::string name, std::string description,
+        std::string scenePath, std::string graphPath)
+        : id_(std::move(id))
+        , name_(std::move(name))
+        , description_(std::move(description))
+        , scenePath_(std::move(scenePath))
+        , graphPath_(std::move(graphPath))
+    {
+    }
+
+    std::string_view id() const override { return id_; }
+    std::string_view name() const override { return name_; }
+    std::string_view category() const override { return "HighQualityCharacter"; }
+    std::string_view description() const override { return description_; }
+    std::string scenePath() const override { return scenePath_; }
+    std::string graphPath() const override { return graphPath_; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+    bool requiresStreamline() const override { return true; }
+
+private:
+    std::string id_;
+    std::string name_;
+    std::string description_;
+    std::string scenePath_;
+    std::string graphPath_;
+};
+
+std::string slugifyCharacterToken(std::string_view text)
+{
+    std::string slug;
+    slug.reserve(text.size());
+    bool lastDash = false;
+    for (const unsigned char ch : text) {
+        if (std::isalnum(ch)) {
+            slug.push_back(static_cast<char>(std::tolower(ch)));
+            lastDash = false;
+        } else if (!slug.empty() && !lastDash) {
+            slug.push_back('-');
+            lastDash = true;
+        }
+    }
+    while (!slug.empty() && slug.back() == '-') { slug.pop_back(); }
+    return slug;
+}
+
+std::vector<LocalHighQualityCharacterSample> loadLocalHighQualityCharacterSamples()
+{
+    std::vector<LocalHighQualityCharacterSample> result;
+    const std::string flagshipGraph = "Pipelines/Samples/groom_realtime_strands_lumen_dlss.metallic_graph.json";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(projectPath(flagshipGraph), ec)) { return result; }
+
+    auto addIfPresent = [&](std::string id, std::string name, std::string description, std::string scenePath) {
+        std::error_code fileEc;
+        const std::filesystem::path absScene = projectPath(scenePath);
+        if (!std::filesystem::is_regular_file(absScene, fileEc)) { return; }
+        const bool duplicate = std::any_of(result.begin(), result.end(), [&](const auto& existing) {
+            if (existing.id() == id) { return true; }
+            std::error_code eqEc;
+            return std::filesystem::equivalent(projectPath(existing.scenePath()), absScene, eqEc);
+        });
+        if (duplicate) { return; }
+        result.emplace_back(std::move(id), std::move(name), std::move(description),
+            std::move(scenePath), flagshipGraph);
+    };
+
+    // Curated local Annie reconstructed character & groom presets (ignored in git, absent in CI).
+    addIfPresent(
+        kDefaultHighQualityCharacterSampleId,
+        "HighQualityCharacter / Annie (KoralinaWolfCut)",
+        "Local reconstructed Annie portrait with KoralinaWolfCut obsidian 3D groom on the flagship Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
+        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_KoralinaWolfCut.metallic_scene.json");
+    addIfPresent(
+        "high-quality-character-annie-coven",
+        "HighQualityCharacter / Annie (AnnieCoven)",
+        "Local reconstructed Annie portrait with AnnieCoven 3D groom on the flagship Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
+        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_AnnieCoven.metallic_scene.json");
+    addIfPresent(
+        "high-quality-character-annie-bae",
+        "HighQualityCharacter / Annie (KoralinaBae)",
+        "Local reconstructed Annie portrait with KoralinaBae 3D groom on the flagship Lumen GI + SkinSSS + DLSS-DLAA pipeline.",
+        "Asset/LookDev/GroomShowcase/GroomLookDev_Annie_KoralinaBae.metallic_scene.json");
+    addIfPresent(
+        "high-quality-character-annie-portrait",
+        "HighQualityCharacter / Annie (Portrait Base)",
+        "Local reconstructed Annie head/bust portrait (OpenPBR skin, wet cornea, alpha-masked lashes) without hair groom.",
+        "Asset/LookDev/GroomShowcase/GroomLookDev_AnniePortrait.metallic_scene.json");
+
+    // Auto-discover additional local reconstructed character scenes under GroomShowcase/LocalCharacters/
+    // and any extra GroomLookDev_Annie*.metallic_scene.json files kept locally.
+    const auto collectLocalScenes = [&](const std::filesystem::path& dir, bool anniePrefixOnly) {
+        std::error_code dirEc;
+        if (!std::filesystem::is_directory(dir, dirEc)) { return; }
+        std::vector<std::filesystem::path> found;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, dirEc)) {
+            if (!entry.is_regular_file(dirEc)) { continue; }
+            const std::string filename = entry.path().filename().string();
+            constexpr std::string_view kSuffix = ".metallic_scene.json";
+            if (!filename.ends_with(kSuffix)) { continue; }
+            if (anniePrefixOnly && !filename.starts_with("GroomLookDev_Annie")) { continue; }
+            found.push_back(entry.path());
+        }
+        std::sort(found.begin(), found.end());
+        const std::filesystem::path rootPath = projectPath(".");
+        for (const auto& path : found) {
+            std::error_code relEc;
+            std::string rel = std::filesystem::relative(path, rootPath, relEc).generic_string();
+            if (relEc || rel.empty()) { rel = path.generic_string(); }
+            std::string stem = path.filename().string();
+            constexpr std::string_view kSuffix = ".metallic_scene.json";
+            stem.resize(stem.size() - kSuffix.size());
+            if (stem.starts_with("GroomLookDev_")) { stem.erase(0, std::string_view("GroomLookDev_").size()); }
+            const std::string slug = slugifyCharacterToken(stem);
+            if (slug.empty()) { continue; }
+            addIfPresent(
+                "high-quality-character-" + slug,
+                "HighQualityCharacter / " + stem,
+                "Auto-discovered local reconstructed character LookDev scene.",
+                std::move(rel));
+        }
+    };
+    collectLocalScenes(projectPath("Asset/LookDev/GroomShowcase"), true);
+    collectLocalScenes(projectPath("Asset/LookDev/GroomShowcase/LocalCharacters"), false);
+    return result;
+}
+
+const std::vector<LocalHighQualityCharacterSample>& localHighQualityCharacterSamples()
+{
+    static const auto samples = loadLocalHighQualityCharacterSamples();
+    return samples;
+}
+
 std::vector<const RenderSample*> builtInRenderSamples()
 {
     static const MeshDistanceFieldSample meshDistanceField;
@@ -2111,6 +2247,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const auto studio = loadLocalLookDevSamples("build/MaterialValidation/WhiteStudio02/Catalog.json", "Studio LookDev", "studio-white-");
     for (const auto& sample : painter) { samples.push_back(&sample); }
     for (const auto& sample : studio) { samples.push_back(&sample); }
+    for (const auto& sample : localHighQualityCharacterSamples()) { samples.push_back(&sample); }
     return samples;
 }
 
@@ -2258,6 +2395,15 @@ std::vector<RenderSampleDesc> listBuiltInRenderSamples()
     std::vector<RenderSampleDesc> samples;
     for (const RenderSample* sample : builtInRenderSamples()) {
         samples.push_back(sample->desc());
+    }
+    return samples;
+}
+
+std::vector<RenderSampleDesc> listLocalHighQualityCharacterSamples()
+{
+    std::vector<RenderSampleDesc> samples;
+    for (const LocalHighQualityCharacterSample& sample : localHighQualityCharacterSamples()) {
+        samples.push_back(sample.desc());
     }
     return samples;
 }

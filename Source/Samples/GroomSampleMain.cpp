@@ -48,6 +48,7 @@ void printUsage()
         "  --lumen-dlss                 Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + Post-Fringe pipeline\n"
         "  --lumen-dlss-nr              Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + DLSS-NR pipeline\n"
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
+        "  --scene <path>               Override the lookdev scene (.metallic_scene.json or .glb)\n"
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
         "  --benchmark-p1 <dir>         Run 1080p P1 DLSS-DLAA Post-Fringe & GPU scalpBindings deformation benchmark\n"
@@ -995,7 +996,10 @@ int runCloseupTest(const std::filesystem::path& outDir, bool enableValidation)
     return allPassed ? 0 : 1;
 }
 
-int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableValidation)
+int runPortraitLookDevCapture(
+    const std::filesystem::path& outDir,
+    bool enableValidation,
+    const std::string& sceneOverride = {})
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -1007,9 +1011,11 @@ int runPortraitLookDevCapture(const std::filesystem::path& outDir, bool enableVa
         return 1;
     }
 
+    const std::filesystem::path targetScenePath =
+        sceneOverride.empty() ? sample.desc.scenePath : std::filesystem::path(sceneOverride);
     scene::SceneDocument document;
-    if (!document.load(sample.desc.scenePath)) {
-        spdlog::error("[PortraitCapture] Failed to load scene: {}", sample.desc.scenePath);
+    if (!document.load(targetScenePath)) {
+        spdlog::error("[PortraitCapture] Failed to load scene: {}", targetScenePath.string());
         return 1;
     }
     const auto taskInit = task::initializeTaskSystem({});
@@ -1698,6 +1704,7 @@ int main(int argc, char** argv)
     metallic::NsightLaunchOptions nsightOptions;
     metallic::render::ShaderWarmupLaunchOptions warmupOptions;
     const char* sampleId = kDefaultGroomSampleId;
+    std::string scenePath;
     std::string hdriPath;
     std::filesystem::path benchmarkOutDir;
     std::filesystem::path benchmarkP1OutDir;
@@ -1739,6 +1746,15 @@ int main(int argc, char** argv)
         }
         if (argument == "--gallery") {
             sampleId = kGalleryGroomSampleId;
+            continue;
+        }
+        if (argument == "--scene") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing path after --scene");
+                printUsage();
+                return 1;
+            }
+            scenePath = argv[++index];
             continue;
         }
         if (argument == "--hdri") {
@@ -1832,7 +1848,7 @@ int main(int argc, char** argv)
         return runCloseupTest(testCloseupOutDir, benchmarkValidation);
     }
     if (!capturePortraitOutDir.empty()) {
-        return runPortraitLookDevCapture(capturePortraitOutDir, benchmarkValidation);
+        return runPortraitLookDevCapture(capturePortraitOutDir, benchmarkValidation, scenePath);
     }
     if (!compareFlagshipOutDir.empty()) {
         return runFlagshipLumenVsPtCompare(compareFlagshipOutDir, benchmarkValidation);
@@ -1846,7 +1862,7 @@ int main(int argc, char** argv)
         smokeTest,
         waitForGraphicsDebugger,
         sampleId,
-        nullptr,
+        scenePath.empty() ? nullptr : scenePath.c_str(),
         nullptr,
         nsightOptions.mode,
         false,

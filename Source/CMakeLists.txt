@@ -726,6 +726,18 @@ add_executable(MetallicGroomSample
 )
 configure_metallic_editor_sample(MetallicGroomSample)
 
+# Local-only reconstructed character LookDev/test entry; excluded from default and CI builds.
+add_executable(HighQualityCharacter EXCLUDE_FROM_ALL
+    Samples/HighQualityCharacterSampleMain.cpp
+    ${METALLIC_EDITOR_SOURCES}
+)
+configure_metallic_editor_sample(HighQualityCharacter)
+if(WIN32)
+    target_compile_options(HighQualityCharacter PRIVATE /EHsc)
+endif()
+set_target_properties(HighQualityCharacter PROPERTIES
+    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # Manual diagnostics only; never a dependency of editor/sample/default builds.
 add_executable(MetallicShaderPrintfProbe EXCLUDE_FROM_ALL Tools/ShaderPrintfProbe.cpp)
 target_link_libraries(MetallicShaderPrintfProbe PRIVATE MetallicRuntimeRender)
