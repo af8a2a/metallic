@@ -42,10 +42,12 @@ RHITestResult runSlangShaderModulesAndVendorInterop()
                 std::filesystem::remove_all(path, cleanupError);
             }
         } tempRootCleanup{root};
+        const auto sourceDir = root / "src";
+        const auto cacheDir = root / "cache";
         const auto write = [&](const char* path, const std::string& text) {
             std::error_code error;
-            std::filesystem::create_directories((root / path).parent_path(), error);
-            std::ofstream stream(root / path, std::ios::binary | std::ios::trunc);
+            std::filesystem::create_directories((sourceDir / path).parent_path(), error);
+            std::ofstream stream(sourceDir / path, std::ios::binary | std::ios::trunc);
             stream << text;
             return !error && static_cast<bool>(stream);
         };
@@ -82,8 +84,8 @@ RHITestResult runSlangShaderModulesAndVendorInterop()
             return RHITestResult::fail("could not create shader module fixtures");
         }
 
-        const std::string sourceRoot = root.string();
-        const std::string cacheRoot = (root / "cache").string();
+        const std::string sourceRoot = sourceDir.string();
+        const std::string cacheRoot = cacheDir.string();
         const render::SlangShaderDesc desc{
             .moduleName = "Program",
             .entryPointName = "main",
@@ -101,7 +103,7 @@ RHITestResult runSlangShaderModulesAndVendorInterop()
         for (const char* dependency : {"Modules/ModuleMath.slang", "Modules/Math/Value.slang",
                  "Modules/ModuleLeft.slang", "Modules/ModuleRight.slang",
                  "Interop/VendorAdapter.slang", "Interop/Vendor/Value.hlsli", "Program.slang"}) {
-            const std::string path = (root / dependency).lexically_normal().generic_string();
+            const std::string path = (sourceDir / dependency).lexically_normal().generic_string();
             if (std::count(first.dependencies.begin(), first.dependencies.end(), path) != 1) {
                 return RHITestResult::fail("missing or duplicate transitive dependency: " + path);
             }
@@ -120,7 +122,7 @@ RHITestResult runSlangShaderModulesAndVendorInterop()
                 return RHITestResult::fail("could not edit module dependency");
             }
             const auto changes = render::pollSlangShaderChanges(0, 0);
-            if (changes != std::vector<std::string>{(root / file).lexically_normal().generic_string()}) {
+            if (changes != std::vector<std::string>{(sourceDir / file).lexically_normal().generic_string()}) {
                 return RHITestResult::fail("module or vendor edit was not tracked precisely");
             }
             render::ShaderCompileResult changed;
