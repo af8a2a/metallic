@@ -1,9 +1,11 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
+#include "Runtime/Render/GAPI/ShaderSpecialization.h"
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace metallic::render {
 
@@ -65,7 +67,7 @@ struct PipelineRecipe {
     bool enableInvocationReorder = false;
     uint32_t taskRequiredSubgroupSize = 0;
     bool taskRequireFullSubgroups = false;
-    std::array<Format, GraphicsPipelineDesc::kMaxColorAttachments> colorFormats{};
+    std::array<Format, kMaxGraphicsColorAttachments> colorFormats{};
     uint32_t colorAttachmentCount = 0;
     Format depthStencilFormat = Format::Unknown;
     PrimitiveTopology topology = PrimitiveTopology::TriangleList;

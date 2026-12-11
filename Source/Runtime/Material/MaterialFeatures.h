@@ -4,7 +4,7 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <json.hpp>
+#include <json_fwd.hpp>
 
 namespace metallic::scene { struct RenderMaterial; }
 

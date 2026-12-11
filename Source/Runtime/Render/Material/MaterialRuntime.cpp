@@ -1,4 +1,5 @@
 #include "Runtime/Render/Material/MaterialRuntime.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Scene/Scene.h"
 #include "Runtime/Material/MaterialValueIR.h"
 

@@ -16,6 +16,13 @@
 #include <utility>
 
 namespace metallic::render {
+
+bool renderGraphUsesLocalView(const RenderGraphProperties& properties)
+{
+    return properties.value("viewBinding",
+        properties.value("sceneBinding", "world") == "asset" ? "local" : "global") == "local";
+}
+
 namespace {
 
 struct RenderGraphPassRegistryEntry {

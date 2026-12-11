@@ -1,4 +1,6 @@
 #include "Runtime/Render/Core/ResourceState.h"
+#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/ScreenSpaceShadowPassCommon.h"

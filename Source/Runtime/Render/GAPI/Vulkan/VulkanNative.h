@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
+#include <vector>
 
 #include "VulkanDeviceProperties.h"
 

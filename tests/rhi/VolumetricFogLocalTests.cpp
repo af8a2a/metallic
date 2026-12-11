@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "harness/Fixtures.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/GPUDrivenRaster.h"

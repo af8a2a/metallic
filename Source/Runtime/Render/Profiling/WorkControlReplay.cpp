@@ -1,4 +1,5 @@
 #include "WorkControlReplay.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/GAPI/QueueSubmissionIsolation.h"
 #include "NvPerf.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanReplayEvidence.h"

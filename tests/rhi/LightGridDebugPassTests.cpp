@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
 

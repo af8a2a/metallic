@@ -1,4 +1,5 @@
 #include "TestResourceParameters.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"

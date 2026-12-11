@@ -7,9 +7,11 @@
  */
 
 #include "Runtime/Scene/Scene.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Material/MaterialAssetFields.h"
 #include "Runtime/Scene/GeometryAttributes.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Scene/glTFGPUInstancing.h"
 #include "Runtime/Scene/MeshletBuildParallel.h"
 #include "Runtime/Scene/DeferredMeshletBuild.h"
@@ -3274,8 +3276,30 @@ float Bounds::radius() const
 }
 
 Scene::Scene()
-    : resourceIdentity_(nextSceneResourceIdentity())
+    : lighting_(std::make_unique<LightingSettings>())
+    , worldEnvironment_(std::make_unique<environment::WorldEnvironment>())
+    , resourceIdentity_(nextSceneResourceIdentity())
 {
+}
+
+Scene::~Scene() = default;
+Scene::Scene(Scene&&) noexcept = default;
+Scene& Scene::operator=(Scene&&) noexcept = default;
+
+const LightingSettings& Scene::authoredLighting() const
+{
+    return *lighting_;
+}
+
+const environment::WorldEnvironment& Scene::worldEnvironment() const
+{
+    return *worldEnvironment_;
+}
+
+environment::EnvironmentSnapshot Scene::environmentSnapshot() const
+{
+    return worldEnvironment_->snapshot(celestialRevision_, environmentLightingRevision_, atmosphereRevision_,
+        weatherRevision_, astronomyRevision_);
 }
 
 void Scene::clear()
@@ -6140,9 +6164,9 @@ void Scene::syncSceneNodeProjection()
 void Scene::clearParsedData()
 {
     streamGeometry_ = false;
-    lighting_ = LightingSettings{};
+    *lighting_ = LightingSettings{};
     realtimeGI_.reset();
-    worldEnvironment_ = environment::WorldEnvironment{};
+    *worldEnvironment_ = environment::WorldEnvironment{};
     celestialRevision_ = 1;
     atmosphereRevision_ = 0;
     weatherRevision_ = 0;

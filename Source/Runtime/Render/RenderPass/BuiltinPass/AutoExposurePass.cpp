@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/PostProcessParameters.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"

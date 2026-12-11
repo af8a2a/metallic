@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Core/LightingKernelParameters.h"

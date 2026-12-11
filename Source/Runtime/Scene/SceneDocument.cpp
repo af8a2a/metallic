@@ -1,4 +1,5 @@
 #include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Material/MaterialAssetFields.h"
 
@@ -1958,7 +1959,7 @@ void SceneDocument::clear()
     terrainSourceNodeCount_ = 0;
     documentWarning_.clear();
     environment_ = EnvironmentSettings{};
-    lighting_ = LightingSettings{};
+    (*lighting_) = LightingSettings{};
     importedLightSources_.clear();
     importedMaterials_.clear();
     materialAssets_.clear();
@@ -2209,8 +2210,8 @@ std::string_view SceneDocument::worldItemName(WorldItemId item) const
         return found == lights.end() ? std::string_view{} : found->name;
     };
     switch (item.type) {
-    case WorldItemType::PunctualLight: return findName(lighting_.lights);
-    case WorldItemType::RectLight: return findName(lighting_.rectLights);
+    case WorldItemType::PunctualLight: return findName(lighting_->lights);
+    case WorldItemType::RectLight: return findName(lighting_->rectLights);
     case WorldItemType::LocalFogVolume: {
         const auto presentation = worldItemPresentations_.find({item.type, item.id});
         return presentation == worldItemPresentations_.end() ? std::string_view{} : presentation->second.name;
@@ -2227,9 +2228,9 @@ void SceneDocument::pruneWorldItemPresentations()
             return std::ranges::find(items, id, &std::ranges::range_value_t<decltype(items)>::stableId) == items.end();
         };
         switch (type) {
-        case WorldItemType::LocalFogVolume: return missing(worldEnvironment_.volumetricFog.localVolumes);
-        case WorldItemType::PunctualLight: return missing(lighting_.lights);
-        case WorldItemType::RectLight: return missing(lighting_.rectLights);
+        case WorldItemType::LocalFogVolume: return missing(worldEnvironment_->volumetricFog.localVolumes);
+        case WorldItemType::PunctualLight: return missing(lighting_->lights);
+        case WorldItemType::RectLight: return missing(lighting_->rectLights);
         }
         return false;
     });
@@ -2308,15 +2309,15 @@ bool SceneDocument::setObjectLightProperties(
     const bool virtualized = component != nullptr && component->renderLightIndex >= 0 &&
         static_cast<size_t>(component->renderLightIndex) < lights().size() &&
         lights()[static_cast<size_t>(component->renderLightIndex)].virtualLightSceneIdentity != 0;
-    auto native = std::find_if(lighting_.lights.begin(), lighting_.lights.end(), [object](const auto& light) {
+    auto native = std::find_if(lighting_->lights.begin(), lighting_->lights.end(), [object](const auto& light) {
         return light.imported && light.imported->object == object;
     });
-    if (virtualized && native == lighting_.lights.end()) { return false; }
+    if (virtualized && native == lighting_->lights.end()) { return false; }
     if (!sceneObject || !sceneObject.hasComponent<SourceNodeComponent>() ||
         !Scene::setObjectLightProperties(object, properties)) {
         return false;
     }
-    if (native != lighting_.lights.end()) { native->properties = properties; }
+    if (native != lighting_->lights.end()) { native->properties = properties; }
     dirty_ = true;
     return true;
 }
@@ -2366,25 +2367,25 @@ bool SceneDocument::setWorldEnvironment(environment::WorldEnvironment environmen
     }
     auto& volumes = environment.volumetricFog.localVolumes;
     normalizeWorldItemIdentities(volumes);
-    if (worldEnvironment_ == environment && std::ranges::equal(worldEnvironment_.volumetricFog.localVolumes, volumes,
+    if ((*worldEnvironment_) == environment && std::ranges::equal(worldEnvironment_->volumetricFog.localVolumes, volumes,
             std::ranges::equal_to{}, &LocalFogVolume::stableId, &LocalFogVolume::stableId)) {
         return false;
     }
-    const auto previous = worldEnvironment_.snapshot();
+    const auto previous = worldEnvironment_->snapshot();
     const auto next = environment.snapshot();
-    if (!(worldEnvironment_.sun == environment.sun) || !(worldEnvironment_.moon == environment.moon) ||
+    if (!(worldEnvironment_->sun == environment.sun) || !(worldEnvironment_->moon == environment.moon) ||
         previous.celestial != next.celestial) {
         ++celestialRevision_;
     }
-    if (worldEnvironment_.source != environment.source || !(worldEnvironment_.atmosphere == environment.atmosphere) ||
+    if (worldEnvironment_->source != environment.source || !(worldEnvironment_->atmosphere == environment.atmosphere) ||
         !(previous.atmosphere == next.atmosphere)) {
         ++atmosphereRevision_;
     }
-    if (!(worldEnvironment_.time == environment.time) || !(worldEnvironment_.astronomy == environment.astronomy)) {
+    if (!(worldEnvironment_->time == environment.time) || !(worldEnvironment_->astronomy == environment.astronomy)) {
         ++astronomyRevision_;
     }
-    if (!(worldEnvironment_.weather == environment.weather)) { ++weatherRevision_; }
-    worldEnvironment_ = std::move(environment);
+    if (!(worldEnvironment_->weather == environment.weather)) { ++weatherRevision_; }
+    (*worldEnvironment_) = std::move(environment);
     pruneWorldItemPresentations();
     ++environmentLightingRevision_;
     dirty_ = true;
@@ -2444,7 +2445,7 @@ bool SceneDocument::setLighting(LightingSettings lighting)
             (void)Scene::setObjectLightProperties(light.imported->object, light.properties);
         }
     }
-    lighting_ = std::move(lighting);
+    (*lighting_) = std::move(lighting);
     pruneWorldItemPresentations();
     ++environmentLightingRevision_;
     dirty_ = true;
@@ -2453,14 +2454,14 @@ bool SceneDocument::setLighting(LightingSettings lighting)
 
 const LightingSettings& SceneDocument::lighting() const
 {
-    for (auto& light : lighting_.lights) {
+    for (auto& light : lighting_->lights) {
         if (!light.imported || light.imported->sceneIdentity == 0) { continue; }
         const auto* source = importedLightSource(*this, *light.imported);
         if (source == nullptr) { continue; }
         light.position = lightPosition(source->worldMatrix, light.imported->localPosition);
         light.direction = lightDirection(lightVector(source->worldMatrix, light.imported->localDirection));
     }
-    return lighting_;
+    return (*lighting_);
 }
 
 void SceneDocument::importVirtualLights()
@@ -2484,7 +2485,7 @@ void SceneDocument::importVirtualLights()
         const bool known = std::any_of(importedLightSources_.begin(), importedLightSources_.end(), [&](const auto& value) {
             return sameImportedSource(value, binding);
         });
-        const bool exists = std::any_of(lighting_.lights.begin(), lighting_.lights.end(), [&](const auto& value) {
+        const bool exists = std::any_of(lighting_->lights.begin(), lighting_->lights.end(), [&](const auto& value) {
             return value.imported && sameImportedSource(*value.imported, binding);
         });
         if (!known && exists) { importedLightSources_.push_back(binding); }
@@ -2499,9 +2500,9 @@ void SceneDocument::importVirtualLights()
         light.name = source.name;
         light.properties = component->properties;
         light.imported = std::move(binding);
-        lighting_.lights.push_back(std::move(light));
+        lighting_->lights.push_back(std::move(light));
     }
-    for (auto& light : lighting_.lights) {
+    for (auto& light : lighting_->lights) {
         if (!light.imported) { continue; }
         auto& binding = *light.imported;
         const auto* source = importedLightSource(*this, binding);
@@ -2578,8 +2579,8 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
     }
 
     environment_ = EnvironmentSettings{};
-    lighting_ = LightingSettings{};
-    worldEnvironment_ = environment::WorldEnvironment{};
+    (*lighting_) = LightingSettings{};
+    (*worldEnvironment_) = environment::WorldEnvironment{};
     if (version >= 2 && document.contains("world")) {
         if (!document["world"].is_object()) {
             appendWarning(documentWarning_, "Ignored a non-object world setting.");
@@ -2623,10 +2624,10 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     documentWarning_ = "Invalid world.lighting settings.";
                     return false;
                 }
-                lighting_.exposureEV100 = lighting.value("exposureEV100", 0.0f);
+                lighting_->exposureEV100 = lighting.value("exposureEV100", 0.0f);
                 if (lighting.contains("autoExposure")) {
                     const auto& value = lighting["autoExposure"];
-                    auto& exposure = lighting_.autoExposure;
+                    auto& exposure = lighting_->autoExposure;
                     if (!value.is_object() || (value.contains("enabled") && !value["enabled"].is_boolean())) {
                         documentWarning_ = "Invalid world.lighting.autoExposure settings.";
                         return false;
@@ -2653,7 +2654,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     }
                 } else {
                     // Sidecars written before auto exposure preserve their manual appearance.
-                    lighting_.autoExposure.enabled = false;
+                    lighting_->autoExposure.enabled = false;
                 }
                 if (lighting.contains("importedSources")) {
                     if (!lighting["importedSources"].is_array()) {
@@ -2707,7 +2708,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                         if (value.contains("source")) {
                             ImportedLightBinding binding;
                             if (!parseImportedSource(value["source"], binding) ||
-                                std::any_of(lighting_.lights.begin(), lighting_.lights.end(), [&](const auto& prior) {
+                                std::any_of(lighting_->lights.begin(), lighting_->lights.end(), [&](const auto& prior) {
                                     return prior.imported && sameImportedSource(*prior.imported, binding);
                                 })) {
                                 documentWarning_ = "Invalid or duplicate virtual light source binding.";
@@ -2736,7 +2737,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                             if (!light.imported) {
                                 readPresentation(value, {WorldItemType::PunctualLight, light.stableId}, "punctual light");
                             }
-                            lighting_.lights.push_back(std::move(light));
+                            lighting_->lights.push_back(std::move(light));
                         }
                     }
                 }
@@ -2748,16 +2749,16 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                             documentWarning_ = "Invalid world.lighting rect light: " + reason;
                             return false;
                         }
-                        lighting_.rectLights.push_back(std::move(light));
+                        lighting_->rectLights.push_back(std::move(light));
                     }
-                    normalizeWorldItemIdentities(lighting_.rectLights);
-                    for (size_t index = 0; index < lighting_.rectLights.size(); ++index) {
+                    normalizeWorldItemIdentities(lighting_->rectLights);
+                    for (size_t index = 0; index < lighting_->rectLights.size(); ++index) {
                         readPresentation(lighting["rectLights"][index],
-                            {WorldItemType::RectLight, lighting_.rectLights[index].stableId}, "rect light");
+                            {WorldItemType::RectLight, lighting_->rectLights[index].stableId}, "rect light");
                     }
                 }
-                normalizePunctualLightIdentities(lighting_);
-                if (!validLightingSettings(lighting_)) {
+                normalizePunctualLightIdentities((*lighting_));
+                if (!validLightingSettings((*lighting_))) {
                     documentWarning_ = "Invalid world.lighting physical values or light direction.";
                     return false;
                 }
@@ -2774,9 +2775,9 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                         }
                         const auto source = environment["source"].get<std::string>();
                         if (source == "hdri") {
-                            worldEnvironment_.source = environment::EnvironmentSource::HDRI;
+                            worldEnvironment_->source = environment::EnvironmentSource::HDRI;
                         } else if (source == "physicalAtmosphere") {
-                            worldEnvironment_.source = environment::EnvironmentSource::PhysicalAtmosphere;
+                            worldEnvironment_->source = environment::EnvironmentSource::PhysicalAtmosphere;
                         } else {
                             documentWarning_ = "world.environment.source must be hdri or physicalAtmosphere.";
                             return false;
@@ -2784,7 +2785,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     }
                     if (environment.contains("atmosphere")) {
                         std::string reason;
-                        if (!parseAtmosphere(environment["atmosphere"], worldEnvironment_.atmosphere, reason)) {
+                        if (!parseAtmosphere(environment["atmosphere"], worldEnvironment_->atmosphere, reason)) {
                             documentWarning_ = "Invalid world.environment.atmosphere: " + reason;
                             return false;
                         }
@@ -2792,11 +2793,11 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     if (environment.contains("volumetricFog")) {
                         std::string reason;
                         const auto& value = environment["volumetricFog"];
-                        if (!parseVolumetricFog(value, worldEnvironment_.volumetricFog, reason)) {
+                        if (!parseVolumetricFog(value, worldEnvironment_->volumetricFog, reason)) {
                             documentWarning_ = "Invalid world.environment.volumetricFog: " + reason;
                             return false;
                         }
-                        auto& volumes = worldEnvironment_.volumetricFog.localVolumes;
+                        auto& volumes = worldEnvironment_->volumetricFog.localVolumes;
                         normalizeWorldItemIdentities(volumes);
                         for (size_t index = 0; index < volumes.size(); ++index) {
                             readPresentation(value["localVolumes"][index],
@@ -2805,27 +2806,27 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     }
                     if (environment.contains("time")) {
                         std::string reason;
-                        if (!parseEnvironmentTime(environment["time"], worldEnvironment_.time, reason)) {
+                        if (!parseEnvironmentTime(environment["time"], worldEnvironment_->time, reason)) {
                             documentWarning_ = "Invalid world.environment.time: " + reason;
                             return false;
                         }
                     }
                     if (environment.contains("astronomy")) {
                         std::string reason;
-                        if (!parseAstronomy(environment["astronomy"], worldEnvironment_.astronomy, reason)) {
+                        if (!parseAstronomy(environment["astronomy"], worldEnvironment_->astronomy, reason)) {
                             documentWarning_ = "Invalid world.environment.astronomy: " + reason;
                             return false;
                         }
                     }
                     if (environment.contains("weather")) {
                         std::string reason;
-                        if (!parseWeather(environment["weather"], worldEnvironment_.weather, reason)) {
+                        if (!parseWeather(environment["weather"], worldEnvironment_->weather, reason)) {
                             documentWarning_ = "Invalid world.environment.weather: " + reason;
                             return false;
                         }
                     }
                     for (const auto& [name, destination] : {
-                            std::pair{"sun", &worldEnvironment_.sun}, std::pair{"moon", &worldEnvironment_.moon}}) {
+                            std::pair{"sun", &worldEnvironment_->sun}, std::pair{"moon", &worldEnvironment_->moon}}) {
                         if (!environment.contains(name)) { continue; }
                         if (legacySun && std::string_view(name) == "sun") {
                             documentWarning_ = "Legacy directional light conflicts with world.environment.sun; explicit migration required.";
@@ -3194,7 +3195,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
         }
     }
     if (legacySun) {
-        auto& sun = worldEnvironment_.sun;
+        auto& sun = worldEnvironment_->sun;
         sun.direction = legacySun->direction;
         sun.color = legacySun->properties.color;
         sun.illuminance = static_cast<float>(lightIntensitySI("directional", legacySun->properties.intensityUnit,
@@ -3218,7 +3219,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
         appendWarning(documentWarning_, "Migrated legacy directional light '" + legacySun->name +
             "' to world.environment.sun; save the document to persist this migration.");
     }
-    if (!environment::validWorldEnvironment(worldEnvironment_)) {
+    if (!environment::validWorldEnvironment((*worldEnvironment_))) {
         documentWarning_ = "Invalid world.environment: active physical clouds must fit inside the atmosphere shell and voxel bounds inside the cloud layer.";
         return false;
     }
@@ -3541,30 +3542,30 @@ bool SceneDocument::save(std::string& message)
     }
     document["world"] = {
         {"lighting", {
-            {"exposureEV100", lighting_.exposureEV100},
+            {"exposureEV100", lighting_->exposureEV100},
             {"autoExposure", {
-                {"enabled", lighting_.autoExposure.enabled},
-                {"minEV100", lighting_.autoExposure.minEV100}, {"maxEV100", lighting_.autoExposure.maxEV100},
-                {"compensation", lighting_.autoExposure.compensation},
-                {"lowPercent", lighting_.autoExposure.lowPercent}, {"highPercent", lighting_.autoExposure.highPercent},
-                {"histogramMinEV100", lighting_.autoExposure.histogramMinEV100},
-                {"histogramMaxEV100", lighting_.autoExposure.histogramMaxEV100},
-                {"speedUp", lighting_.autoExposure.speedUp}, {"speedDown", lighting_.autoExposure.speedDown},
-                {"transitionDistance", lighting_.autoExposure.transitionDistance},
+                {"enabled", lighting_->autoExposure.enabled},
+                {"minEV100", lighting_->autoExposure.minEV100}, {"maxEV100", lighting_->autoExposure.maxEV100},
+                {"compensation", lighting_->autoExposure.compensation},
+                {"lowPercent", lighting_->autoExposure.lowPercent}, {"highPercent", lighting_->autoExposure.highPercent},
+                {"histogramMinEV100", lighting_->autoExposure.histogramMinEV100},
+                {"histogramMaxEV100", lighting_->autoExposure.histogramMaxEV100},
+                {"speedUp", lighting_->autoExposure.speedUp}, {"speedDown", lighting_->autoExposure.speedDown},
+                {"transitionDistance", lighting_->autoExposure.transitionDistance},
             }},
             {"lights", std::move(serializedLights)},
             {"rectLights", std::move(serializedRectLights)},
             {"importedSources", std::move(serializedImportedSources)},
         }},
         {"environment", {
-            {"source", worldEnvironment_.source == environment::EnvironmentSource::PhysicalAtmosphere
+            {"source", worldEnvironment_->source == environment::EnvironmentSource::PhysicalAtmosphere
                 ? "physicalAtmosphere" : "hdri"},
-            {"atmosphere", serializeAtmosphere(worldEnvironment_.atmosphere)},
-            {"time", serializeEnvironmentTime(worldEnvironment_.time)},
-            {"astronomy", serializeAstronomy(worldEnvironment_.astronomy)},
-            {"weather", serializeWeather(worldEnvironment_.weather)},
-            {"sun", serializeCelestialLight(worldEnvironment_.sun)},
-            {"moon", serializeCelestialLight(worldEnvironment_.moon)},
+            {"atmosphere", serializeAtmosphere(worldEnvironment_->atmosphere)},
+            {"time", serializeEnvironmentTime(worldEnvironment_->time)},
+            {"astronomy", serializeAstronomy(worldEnvironment_->astronomy)},
+            {"weather", serializeWeather(worldEnvironment_->weather)},
+            {"sun", serializeCelestialLight(worldEnvironment_->sun)},
+            {"moon", serializeCelestialLight(worldEnvironment_->moon)},
             {"enabled", environment_.enabled},
             {"path", serializedEnvironmentPath.generic_string()},
             {"intensity", environment_.intensity},
@@ -3572,8 +3573,8 @@ bool SceneDocument::save(std::string& message)
             {"visible", environment_.visible},
         }},
     };
-    if (!(worldEnvironment_.volumetricFog == environment::VolumetricFogState{})) {
-        const auto& fog = worldEnvironment_.volumetricFog;
+    if (!(worldEnvironment_->volumetricFog == environment::VolumetricFogState{})) {
+        const auto& fog = worldEnvironment_->volumetricFog;
         auto value = serializeVolumetricFog(fog);
         for (size_t index = 0; index < fog.localVolumes.size(); ++index) {
             writePresentation(value["localVolumes"][index], {WorldItemType::LocalFogVolume, fog.localVolumes[index].stableId});

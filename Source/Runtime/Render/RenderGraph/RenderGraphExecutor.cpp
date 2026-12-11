@@ -1,4 +1,7 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -4584,6 +4587,11 @@ ShaderHotReloadPlan RenderGraphExecutor::planShaderHotReload(std::span<const std
     }
     return plan;
 }
+
+PreparedHotReloadArtifacts::PreparedHotReloadArtifacts() = default;
+PreparedHotReloadArtifacts::~PreparedHotReloadArtifacts() = default;
+PreparedHotReloadArtifacts::PreparedHotReloadArtifacts(PreparedHotReloadArtifacts&&) noexcept = default;
+PreparedHotReloadArtifacts& PreparedHotReloadArtifacts::operator=(PreparedHotReloadArtifacts&&) noexcept = default;
 
 Result<PreparedHotReloadArtifacts> RenderGraphExecutor::precompileShaderHotReload(
     Device& device, const ShaderHotReloadPlan& plan, std::string& log)

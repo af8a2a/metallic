@@ -3,12 +3,18 @@
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Render/ReGIR.h"
 #include "Runtime/Scene/Scene.h"
-#include "Runtime/Scene/SceneLighting.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
+
+namespace metallic::scene {
+struct IESProfile;
+struct LightingSettings;
+struct PunctualLight;
+struct RectLight;
+}
 
 namespace metallic::render {
 

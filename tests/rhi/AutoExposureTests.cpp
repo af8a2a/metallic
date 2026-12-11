@@ -1,4 +1,5 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "TestResourceParameters.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"

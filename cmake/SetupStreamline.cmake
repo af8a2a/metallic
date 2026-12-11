@@ -24,15 +24,20 @@ function(metallic_copy_streamline_runtime target_name)
         return()
     endif()
 
+    set(METALLIC_STREAMLINE_EXISTING_FILES "")
     foreach(METALLIC_STREAMLINE_RUNTIME_FILE IN LISTS METALLIC_STREAMLINE_RUNTIME_FILES)
         if(EXISTS "${METALLIC_STREAMLINE_RUNTIME_FILE}")
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${METALLIC_STREAMLINE_RUNTIME_FILE}"
-                    "$<TARGET_FILE_DIR:${target_name}>"
-            )
+            list(APPEND METALLIC_STREAMLINE_EXISTING_FILES "${METALLIC_STREAMLINE_RUNTIME_FILE}")
         endif()
     endforeach()
+    if(METALLIC_STREAMLINE_EXISTING_FILES)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${METALLIC_STREAMLINE_EXISTING_FILES}
+                "$<TARGET_FILE_DIR:${target_name}>"
+            VERBATIM
+        )
+    endif()
 
     # Remove Streamline files that older builds deployed next to this
     # executable; Streamline enumerates every sl.*.dll there, so leaving them

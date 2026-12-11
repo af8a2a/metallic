@@ -1,12 +1,47 @@
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Scene/Scene.h"
+#include "Runtime/Scene/SceneLighting.h"
 
 #include <utility>
 #include <cmath>
 #include <algorithm>
 
 namespace metallic::render {
+
+struct RenderWorld::State {
+    scene::LightingSettings lighting;
+    environment::WorldEnvironment worldEnvironment;
+    environment::EnvironmentSnapshot evaluatedEnvironment = worldEnvironment.snapshot();
+};
+
+RenderWorld::RenderWorld()
+    : state_(std::make_unique<State>())
+    , environmentJulianDateUTC_(state_->worldEnvironment.time.julianDateUTC)
+{
+}
+
+RenderWorld::~RenderWorld() = default;
+RenderWorld::RenderWorld(RenderWorld&&) noexcept = default;
+RenderWorld& RenderWorld::operator=(RenderWorld&&) noexcept = default;
+
+const environment::WorldEnvironment& RenderWorld::worldEnvironment() const
+{
+    return state_->worldEnvironment;
+}
+
+environment::EnvironmentSnapshot RenderWorld::environmentSnapshot() const
+{
+    auto snapshot = state_->evaluatedEnvironment;
+    snapshot.lightingRevision = lightingRevision_;
+    return snapshot;
+}
+
+const scene::LightingSettings& RenderWorld::lighting() const
+{
+    return state_->lighting;
+}
 
 void RenderWorld::setScene(const scene::Scene* scene)
 {
@@ -109,7 +144,7 @@ bool RenderWorld::setLighting(scene::LightingSettings lighting)
         return false;
     }
     scene::normalizePunctualLightIdentities(lighting);
-    lighting_ = std::move(lighting);
+    state_->lighting = std::move(lighting);
     markLightingChanged();
     return true;
 }
@@ -121,22 +156,22 @@ bool RenderWorld::setWorldEnvironment(environment::WorldEnvironment environment)
     }
     const bool firstOverride = !worldEnvironmentOverride_;
     worldEnvironmentOverride_ = true;
-    if (worldEnvironment_ == environment) {
+    if (state_->worldEnvironment == environment) {
         if (firstOverride) {
-            updateEvaluatedEnvironment(&evaluatedEnvironment_, true);
+            updateEvaluatedEnvironment(&state_->evaluatedEnvironment, true);
         }
         return firstOverride;
     }
-    if (worldEnvironment_.time.julianDateUTC != environment.time.julianDateUTC) {
+    if (state_->worldEnvironment.time.julianDateUTC != environment.time.julianDateUTC) {
         environmentJulianDateUTC_ = environment.time.julianDateUTC;
     }
-    auto previousWithNewSun = worldEnvironment_;
+    auto previousWithNewSun = state_->worldEnvironment;
     previousWithNewSun.sun = environment.sun;
     const bool sunOnly = !environment_.enabled && environment.source == environment::EnvironmentSource::HDRI &&
         environment.astronomy.mode == environment::AstronomyMode::Manual && !environment.moon.enabled &&
         previousWithNewSun == environment;
-    worldEnvironment_ = std::move(environment);
-    updateEvaluatedEnvironment(&evaluatedEnvironment_, true, sunOnly);
+    state_->worldEnvironment = std::move(environment);
+    updateEvaluatedEnvironment(&state_->evaluatedEnvironment, true, sunOnly);
     return true;
 }
 
@@ -146,15 +181,15 @@ void RenderWorld::advanceWorldEnvironment(double deltaSeconds)
     const double elapsed = environmentElapsedSeconds_ + deltaSeconds;
     if (!std::isfinite(elapsed) || elapsed > 1e12) { return; }
     environmentElapsedSeconds_ = elapsed;
-    if (!worldEnvironment_.time.paused) {
-        auto runtimeTime = worldEnvironment_.time;
+    if (!state_->worldEnvironment.time.paused) {
+        auto runtimeTime = state_->worldEnvironment.time;
         runtimeTime.julianDateUTC = environmentJulianDateUTC_ + deltaSeconds * runtimeTime.timeScale / 86400.0;
         if (std::isfinite(runtimeTime.julianDateUTC)) {
             environmentJulianDateUTC_ = std::clamp(runtimeTime.julianDateUTC,
                 environment::kMinimumJulianDateUTC, environment::kMaximumJulianDateUTC);
         }
     }
-    updateEvaluatedEnvironment(&evaluatedEnvironment_);
+    updateEvaluatedEnvironment(&state_->evaluatedEnvironment);
 }
 
 bool RenderWorld::setEnvironmentElapsedSeconds(double elapsedSeconds)
@@ -170,21 +205,21 @@ bool RenderWorld::setEnvironmentElapsedSeconds(double elapsedSeconds)
 void RenderWorld::updateEvaluatedEnvironment(const environment::EnvironmentSnapshot* previous, bool authoredChange,
     bool sunOnly)
 {
-    auto next = worldEnvironment_.snapshot(celestialRevision_, lightingRevision_, atmosphereRevision_,
+    auto next = state_->worldEnvironment.snapshot(celestialRevision_, lightingRevision_, atmosphereRevision_,
         weatherRevision_, astronomyRevision_, environmentElapsedSeconds_, environmentJulianDateUTC_, previous);
-    const bool celestialChanged = next.celestial != evaluatedEnvironment_.celestial ||
-        next.authoredCelestial != evaluatedEnvironment_.authoredCelestial;
-    const bool atmosphereChanged = next.source != evaluatedEnvironment_.source ||
-        !(next.authoredAtmosphere == evaluatedEnvironment_.authoredAtmosphere) ||
-        !(next.atmosphere == evaluatedEnvironment_.atmosphere);
-    const bool astronomyChanged = !(next.time == evaluatedEnvironment_.time) ||
-        !(next.astronomy == evaluatedEnvironment_.astronomy) ||
+    const bool celestialChanged = next.celestial != state_->evaluatedEnvironment.celestial ||
+        next.authoredCelestial != state_->evaluatedEnvironment.authoredCelestial;
+    const bool atmosphereChanged = next.source != state_->evaluatedEnvironment.source ||
+        !(next.authoredAtmosphere == state_->evaluatedEnvironment.authoredAtmosphere) ||
+        !(next.atmosphere == state_->evaluatedEnvironment.atmosphere);
+    const bool astronomyChanged = !(next.time == state_->evaluatedEnvironment.time) ||
+        !(next.astronomy == state_->evaluatedEnvironment.astronomy) ||
         (next.astronomy.mode != environment::AstronomyMode::Manual &&
-         next.evaluatedAstronomy.julianDateUTC != evaluatedEnvironment_.evaluatedAstronomy.julianDateUTC);
-    const bool weatherMotion = next.elapsedSeconds != evaluatedEnvironment_.elapsedSeconds &&
+         next.evaluatedAstronomy.julianDateUTC != state_->evaluatedEnvironment.evaluatedAstronomy.julianDateUTC);
+    const bool weatherMotion = next.elapsedSeconds != state_->evaluatedEnvironment.elapsedSeconds &&
         environment::weatherMovesClouds(next.source, next.weather);
-    const bool weatherChanged = !(next.weather == evaluatedEnvironment_.weather) || weatherMotion ||
-        next.voxelCloudWindOffsetMetres != evaluatedEnvironment_.voxelCloudWindOffsetMetres;
+    const bool weatherChanged = !(next.weather == state_->evaluatedEnvironment.weather) || weatherMotion ||
+        next.voxelCloudWindOffsetMetres != state_->evaluatedEnvironment.voxelCloudWindOffsetMetres;
     if (celestialChanged) { ++celestialRevision_; }
     if (atmosphereChanged) { ++atmosphereRevision_; }
     if (astronomyChanged) { ++astronomyRevision_; }
@@ -203,7 +238,7 @@ void RenderWorld::updateEvaluatedEnvironment(const environment::EnvironmentSnaps
     next.astronomyRevision = astronomyRevision_;
     next.weatherRevision = weatherRevision_;
     next.lightingRevision = lightingRevision_;
-    evaluatedEnvironment_ = std::move(next);
+    state_->evaluatedEnvironment = std::move(next);
 }
 
 } // namespace metallic::render

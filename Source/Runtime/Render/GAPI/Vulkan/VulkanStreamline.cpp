@@ -1,4 +1,5 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanStreamline.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/GAPI/RHIEvents.h"
 
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"

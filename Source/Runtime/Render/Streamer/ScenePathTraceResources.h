@@ -3,7 +3,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Streamer/Ktx2Texture.h"
 #include "Runtime/Render/Streamer/TextureStreamingResources.h"
-#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 #include "Runtime/Scene/Scene.h"
 
 #include "Runtime/Render/Profiling/CPUProfile.h"

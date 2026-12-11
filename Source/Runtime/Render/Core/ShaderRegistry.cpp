@@ -1,4 +1,6 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/DeferredShaderCacheWriter.h"
 #include "Runtime/Render/Core/PipelineCreationHistory.h"
@@ -7,6 +9,7 @@
 #include "Runtime/Render/GAPI/PipelineStateHash.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +29,18 @@ struct CacheSlot {
     std::atomic<PipelineCache*> ready{nullptr};
 };
 
+std::chrono::milliseconds pipelineCacheQuietPeriod()
+{
+    if (const auto* configured = std::getenv("METALLIC_PSO_CACHE_QUIET_MS"); configured && configured[0]) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(configured, &end, 10);
+        if (end != configured && *end == '\0' && parsed > 0 && parsed <= 60'000ul) {
+            return std::chrono::milliseconds(parsed);
+        }
+    }
+    return std::chrono::milliseconds(750);
+}
+
 struct DeviceShaders {
     std::mutex mutex;
     std::map<std::string, std::shared_ptr<CacheSlot>> caches;
@@ -35,7 +50,7 @@ struct DeviceShaders {
     detail::NativePipelineCache nativePipelines;
     std::unique_ptr<detail::PipelineCreationHistory> creationHistory;
     // Reverse member destruction drains/joins the writer before cache handles.
-    DeferredShaderCacheWriter writer;
+    DeferredShaderCacheWriter writer{pipelineCacheQuietPeriod()};
 };
 
 std::filesystem::path pipelineCacheDirectory()

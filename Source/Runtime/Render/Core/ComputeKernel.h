@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/GAPI/ShaderSpecialization.h"
 
 #include <memory>
 #include <span>

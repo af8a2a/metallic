@@ -1,8 +1,12 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Core/LightingKernelParameters.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
+
+#include <spdlog/spdlog.h>
 #include "Runtime/Render/ClusterLightGrid.h"
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
 

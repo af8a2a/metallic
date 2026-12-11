@@ -17,6 +17,7 @@
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/SceneLoader.h"
 #include "Runtime/Scene/ScenePicker.h"

@@ -11,6 +11,10 @@
 #include <map>
 #include <utility>
 
+namespace metallic::environment {
+struct WorldEnvironment;
+}
+
 namespace metallic::scene {
 
 enum class WorldItemType : uint8_t { LocalFogVolume, PunctualLight, RectLight };

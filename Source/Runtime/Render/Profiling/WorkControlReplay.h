@@ -1,6 +1,9 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
+#include <memory>
+#include <string>
+#include <string_view>
 #include <filesystem>
 #include <json.hpp>
 #include <span>

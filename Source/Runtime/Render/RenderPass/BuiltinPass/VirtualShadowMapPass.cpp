@@ -1,8 +1,11 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+
+#include <spdlog/spdlog.h>
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"

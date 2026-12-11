@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "SharedPreviewDevice.h"
 
 #include "Runtime/Render/RenderGraph/RenderGraph.h"

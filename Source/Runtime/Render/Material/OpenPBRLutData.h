@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include <cstdint>
 #include <string_view>
 

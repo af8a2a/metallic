@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Streamer/UploadStreamer.h"
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Profiling/RenderGraphProfile.h"
 #include "Runtime/Render/Streamer/MeshletStreamLatency.h"

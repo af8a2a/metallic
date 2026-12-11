@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
@@ -8,10 +9,20 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Profiling/SchedulingDiagnostics.h"
 #include "Runtime/Render/Streamer/StreamingUploads.h"
+#include "Runtime/Scene/SceneEnvironment.h"
 #include "Runtime/Scene/SceneLoad.h"
-#include "Runtime/Scene/SceneLighting.h"
+
+namespace metallic::scene {
+struct LightingSettings;
+}
+
+namespace metallic::environment {
+struct WorldEnvironment;
+}
 
 namespace metallic::render {
+
+using EnvironmentSettings = scene::EnvironmentSettings;
 struct RenderGraphSubmitDesc {
     Queue* graphicsQueue = nullptr;
     Queue* computeQueue = nullptr;

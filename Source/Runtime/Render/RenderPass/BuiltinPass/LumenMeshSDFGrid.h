@@ -4,7 +4,7 @@
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/DistanceField/MeshDistanceFieldGPU.h"
-#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/Scene.h"

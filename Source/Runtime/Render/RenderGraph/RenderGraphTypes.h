@@ -1,12 +1,11 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceState.h"
-#include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Profiling/RenderGraphProfile.h"
 #include <chrono>
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include "Runtime/Render/Core/DisplayOutput.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/RenderGraph/RenderGraphResourceLifecycle.h"
@@ -35,6 +34,7 @@ class Scene;
 namespace metallic::render {
 
 class IRenderDebugObserver;
+struct DebugResourceBinding;
 struct RenderGraphExecutionPassSnapshot;
 struct RenderGraphExecutionResourceSnapshot;
 
@@ -45,11 +45,7 @@ using RenderGraphProperties = nlohmann::json;
 
 // Asset scenes retain their legacy local camera unless they explicitly opt in
 // to the shared viewport. Scene ownership and camera ownership are independent.
-inline bool renderGraphUsesLocalView(const RenderGraphProperties& properties)
-{
-    return properties.value("viewBinding",
-        properties.value("sceneBinding", "world") == "asset" ? "local" : "global") == "local";
-}
+bool renderGraphUsesLocalView(const RenderGraphProperties& properties);
 
 enum class RenderGraphFieldVisibility : uint8_t {
     Input,

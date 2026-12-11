@@ -1,4 +1,5 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Editor/EditorApplication.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Profiling/PacingTrace.h"

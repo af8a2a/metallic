@@ -1,4 +1,5 @@
 #include "Editor/EditorResourceInspector.h"
+#include "Runtime/Render/GAPI/RHI.h"
 
 #include <imgui.h>
 #include <algorithm>

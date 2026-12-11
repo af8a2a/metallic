@@ -1,4 +1,5 @@
 #include "Editor/EditorProfiler.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Editor/NsightCaptureLauncher.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Render/Profiling/TracyProfiler.h"

@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/MaterialCoverageShader.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "StreamRayTracingBindings.h"
 #include "TerrainVirtualTextureCache.h"
 #include "Runtime/Render/GAPI/TextureFormat.h"
@@ -17,6 +18,9 @@
 #include "Runtime/Render/GAPI/CommandSubmission.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
+
+#include <spdlog/spdlog.h>
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/MaterialBinning.h"

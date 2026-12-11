@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include <volk.h>
 #include <algorithm>
 #include <limits>

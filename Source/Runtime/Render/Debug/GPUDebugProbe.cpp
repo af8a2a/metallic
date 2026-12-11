@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/NamedComputeParameters.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Debug/GPUDebugProbe.h"

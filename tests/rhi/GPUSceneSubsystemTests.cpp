@@ -1,4 +1,6 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "RHITest.h"
 
 #include "Runtime/Render/Subsystem/BuiltinRenderSubsystems.h"

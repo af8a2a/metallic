@@ -1,4 +1,5 @@
 #include "ShaderRegistry.h"
+#include "ShaderHotReloadCapture.h"
 #include "ShaderRequests.h"
 
 #include <atomic>

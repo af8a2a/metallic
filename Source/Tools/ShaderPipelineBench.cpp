@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/PipelineRecipe.h"
 #include "Runtime/Render/Core/ShaderResourceABI.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"

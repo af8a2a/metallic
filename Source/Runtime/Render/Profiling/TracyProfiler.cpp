@@ -1,4 +1,5 @@
 #include "Runtime/Render/Profiling/TracyProfiler.h"
+#include "Runtime/Render/GAPI/RHI.h"
 
 #if METALLIC_HAS_TRACY
 #include <tracy/TracyC.h>

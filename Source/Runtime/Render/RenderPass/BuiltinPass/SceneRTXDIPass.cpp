@@ -1,4 +1,6 @@
 #include "Runtime/Render/Core/MaterialCoverageShader.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "StreamRayTracingBindings.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
@@ -7,6 +9,8 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+
+#include <spdlog/spdlog.h>
 #include "Runtime/Render/RenderGraph/NRDRuntime.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"

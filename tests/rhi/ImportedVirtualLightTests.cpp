@@ -1,4 +1,5 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "RHITest.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/Streamer/SceneResourceManager.h"

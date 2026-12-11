@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceState.h"
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 
 #include <cstdint>
 #include <memory>

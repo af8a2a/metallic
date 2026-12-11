@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanSurfaceFormat.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"

@@ -148,15 +148,24 @@ def check_source_files(root: Path) -> list[str]:
 
 def check_rhi_and_streamer_contracts(root: Path) -> list[str]:
     errors: list[str] = []
-    rhi_path = root / 'Source/Runtime/Render/GAPI/RHI.h'
-    if rhi_path.exists():
-        rhi_code = strip_comments_keep_strings(rhi_path.read_text(encoding='utf-8-sig'))
-        for inc in INCLUDE_RE.findall(rhi_code):
+    rhi_headers = (
+        'Source/Runtime/Render/GAPI/RHITypes.h',
+        'Source/Runtime/Render/GAPI/RHI.h',
+    )
+    rhi_sources: list[tuple[str, str]] = []
+    for rel in rhi_headers:
+        path = root / rel
+        if not path.exists():
+            continue
+        code = strip_comments_keep_strings(path.read_text(encoding='utf-8-sig'))
+        for inc in INCLUDE_RE.findall(code):
             if 'vulkan' in inc.lower() or 'volk' in inc.lower():
-                errors.append(f'Source/Runtime/Render/GAPI/RHI.h: public RHI header must not include "{inc}"')
-        if re.search(r'\bShaderPrintf\b', strip_comments_and_strings(rhi_code)):
-            errors.append('Source/Runtime/Render/GAPI/RHI.h: public RHI header must not declare backend-only ShaderPrintf')
-        errors.extend(_check_nodiscard_methods(rhi_code, 'Source/Runtime/Render/GAPI/RHI.h', REQUIRED_NODISCARD_RHI_METHODS))
+                errors.append(f'{rel}: public RHI header must not include "{inc}"')
+        if re.search(r'\bShaderPrintf\b', strip_comments_and_strings(code)):
+            errors.append(f'{rel}: public RHI header must not declare backend-only ShaderPrintf')
+        rhi_sources.append((rel, code))
+    if rhi_sources:
+        errors.extend(_check_nodiscard_methods_across(rhi_sources, 'Source/Runtime/Render/GAPI/RHI.h', REQUIRED_NODISCARD_RHI_METHODS))
 
     streamer_path = root / 'Source/Runtime/Render/Streamer/UploadStreamer.h'
     if streamer_path.exists():
@@ -165,23 +174,32 @@ def check_rhi_and_streamer_contracts(root: Path) -> list[str]:
     return errors
 
 
-def _check_nodiscard_methods(code: str, label: str, methods: tuple[str, ...]) -> list[str]:
+def _check_nodiscard_methods_across(
+    sources: list[tuple[str, str]],
+    summary_label: str,
+    methods: tuple[str, ...],
+) -> list[str]:
     errors: list[str] = []
-    lines = code.splitlines()
     for method in methods:
         pattern = re.compile(rf'\bResult<(?:[^<>]|<[^<>]*>)*>\s+{re.escape(method)}\s*\(')
         matched = False
-        for idx, line in enumerate(lines):
-            if line.lstrip().startswith('friend '):
-                continue
-            if pattern.search(line):
-                matched = True
-                prev = lines[idx - 1].strip() if idx > 0 else ''
-                if '[[nodiscard]]' not in line and prev != '[[nodiscard]]':
-                    errors.append(f'{label}:{idx + 1}: Result-returning "{method}" must be marked [[nodiscard]]')
+        for label, code in sources:
+            lines = code.splitlines()
+            for idx, line in enumerate(lines):
+                if line.lstrip().startswith('friend '):
+                    continue
+                if pattern.search(line):
+                    matched = True
+                    prev = lines[idx - 1].strip() if idx > 0 else ''
+                    if '[[nodiscard]]' not in line and prev != '[[nodiscard]]':
+                        errors.append(f'{label}:{idx + 1}: Result-returning "{method}" must be marked [[nodiscard]]')
         if not matched:
-            errors.append(f'{label}: expected Result-returning declaration for "{method}"')
+            errors.append(f'{summary_label}: expected Result-returning declaration for "{method}"')
     return errors
+
+
+def _check_nodiscard_methods(code: str, label: str, methods: tuple[str, ...]) -> list[str]:
+    return _check_nodiscard_methods_across([(label, code)], label, methods)
 
 
 def check_clang_format(root: Path) -> list[str]:

@@ -47,6 +47,15 @@ uint64_t textureCopyByteSize(const BufferTextureRegion& copy)
 
 } // namespace
 
+bool StreamUploadCompletion::isRecordedBefore(const CommandBuffer& commands) const
+{
+    auto* frame = RenderFrameContext::from(commands);
+    const auto& state = commands.submissionState();
+    return !isCancelled() && commands.recording() && state &&
+        state->canSubmit() && frame && completion_.sameSubmission(frame->completion()) &&
+        std::find(state->transactions.begin(), state->transactions.end(), submission_) != state->transactions.end();
+}
+
 namespace detail {
 
 struct StreamerImpl {

@@ -2,6 +2,8 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 
+#include <spdlog/spdlog.h>
+
 namespace metallic::render::builtin_pass {
 namespace {
 

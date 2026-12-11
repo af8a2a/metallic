@@ -1,4 +1,5 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Streamer/MeshletStreamCLAS.h"
 #include "Runtime/Render/Streamer/MeshletStreamCompactCLASPool.h"
 #include "Runtime/Render/Streamer/MeshletStreamGPUCLASPool.h"

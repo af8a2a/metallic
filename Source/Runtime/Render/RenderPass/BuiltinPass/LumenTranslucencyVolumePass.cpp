@@ -1,4 +1,5 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenTranslucencyVolumeParameters.h"
 #include "Runtime/Render/GPUDrivenRaster.h"

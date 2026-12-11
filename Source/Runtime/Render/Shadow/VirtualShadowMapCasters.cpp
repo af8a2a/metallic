@@ -1,4 +1,5 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 
 #include "Runtime/Render/Core/RenderFrameContext.h"

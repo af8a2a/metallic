@@ -4,7 +4,6 @@
 #include "Runtime/Render/Core/DeferredShaderCacheWriter.h"
 #include "Runtime/Render/Core/PipelineRecipe.h"
 #include "Runtime/Render/Core/NativePipelineCache.h"
-#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 
 #include <memory>
 #include <mutex>

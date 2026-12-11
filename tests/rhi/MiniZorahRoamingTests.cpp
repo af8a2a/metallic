@@ -1,4 +1,6 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"

@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/RayTracingKernel.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 
 #include <array>

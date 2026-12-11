@@ -1,4 +1,5 @@
 #include "ImGuiDisplayShaders.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "ShaderRegistry.h"
 #include "ShaderRequests.h"
 #include "ResourceRegistry.h"

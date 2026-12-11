@@ -1,4 +1,5 @@
 #include "Runtime/Scene/Scene.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/SceneLoader.h"
 #include "Runtime/Scene/ScenePicker.h"

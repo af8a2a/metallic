@@ -1,53 +1,34 @@
 #pragma once
 
+#include "Runtime/Render/Subsystem/RenderChangeBits.h"
 #include "Runtime/Scene/SceneEnvironment.h"
-#include "Runtime/Scene/SceneLighting.h"
-#include "Runtime/Environment/WorldEnvironment.h"
 
 #include <cstdint>
+#include <memory>
 
 namespace metallic::scene {
 class Scene;
+struct LightingSettings;
+}
+
+namespace metallic::environment {
+struct WorldEnvironment;
+struct EnvironmentSnapshot;
 }
 
 namespace metallic::render {
-
-enum class RenderChangeBits : uint32_t {
-    None = 0,
-    Lighting = 1u << 0,
-    Geometry = 1u << 1,
-    Material = 1u << 2,
-    Residency = 1u << 3,
-    InvalidateTemporalHistory = 1u << 4,
-};
-
-constexpr RenderChangeBits operator|(RenderChangeBits lhs, RenderChangeBits rhs)
-{
-    return static_cast<RenderChangeBits>(
-        static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
-}
-
-constexpr RenderChangeBits operator&(RenderChangeBits lhs, RenderChangeBits rhs)
-{
-    return static_cast<RenderChangeBits>(
-        static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
-}
-
-constexpr RenderChangeBits& operator|=(RenderChangeBits& lhs, RenderChangeBits rhs)
-{
-    lhs = lhs | rhs;
-    return lhs;
-}
-
-constexpr bool hasRenderChange(RenderChangeBits value, RenderChangeBits bit)
-{
-    return (value & bit) != RenderChangeBits::None;
-}
 
 using EnvironmentSettings = scene::EnvironmentSettings;
 
 class RenderWorld {
 public:
+    RenderWorld();
+    ~RenderWorld();
+    RenderWorld(RenderWorld&&) noexcept;
+    RenderWorld& operator=(RenderWorld&&) noexcept;
+    RenderWorld(const RenderWorld&) = delete;
+    RenderWorld& operator=(const RenderWorld&) = delete;
+
     void setScene(const scene::Scene* scene);
     void notifySceneChanged(RenderChangeBits changes = RenderChangeBits::Lighting |
         RenderChangeBits::Geometry | RenderChangeBits::Material |
@@ -59,21 +40,16 @@ public:
     const EnvironmentSettings& environment() const { return environment_; }
     bool setWorldEnvironment(environment::WorldEnvironment environment);
     bool hasWorldEnvironmentOverride() const { return worldEnvironmentOverride_; }
-    const environment::WorldEnvironment& worldEnvironment() const { return worldEnvironment_; }
+    const environment::WorldEnvironment& worldEnvironment() const;
     // Runtime time never writes back to the authored document. The host advances
     // it once per frame, before consumers acquire this immutable evaluation.
     void advanceWorldEnvironment(double deltaSeconds);
     bool setEnvironmentElapsedSeconds(double elapsedSeconds);
     double environmentElapsedSeconds() const { return environmentElapsedSeconds_; }
     double environmentJulianDateUTC() const { return environmentJulianDateUTC_; }
-    environment::EnvironmentSnapshot environmentSnapshot() const
-    {
-        auto snapshot = evaluatedEnvironment_;
-        snapshot.lightingRevision = lightingRevision_;
-        return snapshot;
-    }
+    environment::EnvironmentSnapshot environmentSnapshot() const;
     bool setLighting(scene::LightingSettings lighting);
-    const scene::LightingSettings& lighting() const { return lighting_; }
+    const scene::LightingSettings& lighting() const;
     uint64_t lightingRevision() const { return lightingRevision_; }
     uint64_t nonSunLightingRevision() const { return nonSunLightingRevision_; }
     float sunIrradianceMax() const { return sunIrradianceMax_; }
@@ -86,6 +62,8 @@ public:
     RenderChangeBits consumeChanges(bool* sunLightingOnly = nullptr);
 
 private:
+    struct State;
+
     void publishSceneChange(RenderChangeBits changes, bool contentChanged);
     void markLightingChanged(bool sunOnly = false);
     void updateEvaluatedEnvironment(const environment::EnvironmentSnapshot* previous, bool authoredChange = false,
@@ -94,11 +72,9 @@ private:
     uint64_t sceneResourceIdentity_ = 0;
     uint64_t sceneGraphLifetimeRevision_ = 0;
     EnvironmentSettings environment_;
-    scene::LightingSettings lighting_;
-    environment::WorldEnvironment worldEnvironment_;
-    environment::EnvironmentSnapshot evaluatedEnvironment_ = worldEnvironment_.snapshot();
+    std::unique_ptr<State> state_;
     double environmentElapsedSeconds_ = 0.0;
-    double environmentJulianDateUTC_ = worldEnvironment_.time.julianDateUTC;
+    double environmentJulianDateUTC_ = 0.0;
     bool worldEnvironmentOverride_ = false;
     uint64_t celestialRevision_ = 1;
     uint64_t atmosphereRevision_ = 0;

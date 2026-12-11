@@ -1,10 +1,8 @@
 #pragma once
 
-#include "Runtime/Render/Streamer/UploadStreamer.h"
-#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
-#include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Render/Subsystem/RenderChangeBits.h"
 
 #include <any>
 #include <chrono>
@@ -15,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace metallic::render {
@@ -22,8 +21,11 @@ namespace metallic::render {
 struct CPUProfileRecorder;
 class HistoryResourceManager;
 class RenderSubsystemHost;
+class RenderWorld;
+class Streamer;
 class IRenderDebugObserver;
 struct DebugResourceBinding;
+struct ShaderHotReloadDependencyTracker;
 
 using RenderSubsystemId = std::string_view;
 

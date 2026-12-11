@@ -1,4 +1,6 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "RHITest.h"
 #include "harness/Fixtures.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"

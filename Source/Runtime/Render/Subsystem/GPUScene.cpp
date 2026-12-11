@@ -1,4 +1,6 @@
 #include "Runtime/Render/Subsystem/GPUScene.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Render/GAPI/RHI.h"
 
 #include <algorithm>
 #include <bit>

@@ -1,4 +1,5 @@
 #include "Runtime/Render/RenderGraph/RenderGraphResourceLifecycle.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 
 #include <algorithm>

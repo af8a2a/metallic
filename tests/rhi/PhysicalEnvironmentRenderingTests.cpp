@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Core/SamplePipelineCache.h"

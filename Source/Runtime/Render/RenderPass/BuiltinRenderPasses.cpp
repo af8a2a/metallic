@@ -1,4 +1,4 @@
-#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 
 namespace metallic::render {

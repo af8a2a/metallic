@@ -1,5 +1,7 @@
 #include "Runtime/Render/Profiling/CPUThreadProfile.h"
 
+#include <json.hpp>
+
 #if defined(_WIN32)
 #include <Windows.h>
 #endif
@@ -57,6 +59,26 @@ CPUThreadProfile cpuThreadProfile(const CPUThreadSample& begin, const CPUThreadS
         result.kernel100ns = end.kernel100ns - begin.kernel100ns;
     }
     return result;
+}
+
+void to_json(nlohmann::json& value, const CPUThreadProfile& profile)
+{
+    using Json = nlohmann::json;
+    value = {{"supported", profile.supported}, {"sameThread", profile.sameThread},
+        {"cyclesAvailable", profile.cyclesAvailable}, {"timesAvailable", profile.timesAvailable},
+        {"qpcAvailable", profile.qpcAvailable},
+        {"beginThreadId", profile.supported ? Json(profile.beginThreadId) : Json(nullptr)},
+        {"endThreadId", profile.supported ? Json(profile.endThreadId) : Json(nullptr)},
+        {"beginProcessor", profile.supported ? Json(profile.beginProcessor) : Json(nullptr)},
+        {"endProcessor", profile.supported ? Json(profile.endProcessor) : Json(nullptr)},
+        {"beginCyclesError", profile.beginCyclesError}, {"endCyclesError", profile.endCyclesError},
+        {"beginTimesError", profile.beginTimesError}, {"endTimesError", profile.endTimesError},
+        {"cycles", profile.cyclesAvailable ? Json(profile.cycles) : Json(nullptr)},
+        {"user100ns", profile.timesAvailable ? Json(profile.user100ns) : Json(nullptr)},
+        {"kernel100ns", profile.timesAvailable ? Json(profile.kernel100ns) : Json(nullptr)},
+        {"beginQpc", profile.qpcAvailable ? Json(profile.beginQpc) : Json(nullptr)},
+        {"endQpc", profile.qpcAvailable ? Json(profile.endQpc) : Json(nullptr)},
+        {"qpcFrequency", profile.qpcAvailable ? Json(profile.qpcFrequency) : Json(nullptr)}};
 }
 
 } // namespace metallic::render

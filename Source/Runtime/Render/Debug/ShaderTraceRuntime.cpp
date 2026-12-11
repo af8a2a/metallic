@@ -1,4 +1,5 @@
 #include "ShaderTraceRuntime.h"
+#include "Runtime/Render/GAPI/RHI.h"
 
 namespace metallic::render {
 debug::DebugResult<void> ShaderTraceRuntime::begin(debug::DebugCaptureRequest request,

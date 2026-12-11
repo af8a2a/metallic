@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/RHISmokeTests.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 

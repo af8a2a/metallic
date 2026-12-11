@@ -5,6 +5,8 @@
 #include "Runtime/Render/Core/PostProcessParameters.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+
+#include <spdlog/spdlog.h>
 #include "Runtime/Render/GAPI/Vulkan/VulkanDLSSNR.h"
 #include "Runtime/Render/RenderGraph/RenderGraphAccessPlan.h"
 

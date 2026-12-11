@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "SharedPreviewDevice.h"
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Debug/DebugHash.h"

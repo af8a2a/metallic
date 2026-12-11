@@ -1,4 +1,6 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"

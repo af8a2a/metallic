@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/ResourceState.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Editor/EditorRenderGraphViewer.h"
 
 #include <imgui.h>

@@ -124,6 +124,7 @@ Result<> addCommandDependency(CommandBuffer& commands, const GPUCompletionPoint&
 // record() rejects overlapping ownership; reset never waits implicitly.
 class CommandRecordingContext {
 public:
+    CommandRecordingContext();
     ~CommandRecordingContext();
     Result<> initialize(Device& device, Queue& queue);
     Result<CommandBuffer*> prepare(RenderFrameContext& frame);

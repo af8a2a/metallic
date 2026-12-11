@@ -1,9 +1,10 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 
 #include <source_location>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if METALLIC_HAS_TRACY

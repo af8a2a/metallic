@@ -29,6 +29,7 @@ find_package(Threads REQUIRED)
 add_executable(MetallicShaderWarmupStartupTests
     editor/ShaderWarmupStartupTests.cpp
     "${CMAKE_SOURCE_DIR}/Tools/ShaderWarmup.cpp"
+    "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Core/ShaderHotReloadCapture.cpp"
     "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Core/ShaderRegistryCompiler.cpp"
     "${CMAKE_SOURCE_DIR}/Tools/MaterialShaderWarmupRequests.cpp")
 target_include_directories(MetallicShaderWarmupStartupTests PRIVATE
@@ -58,17 +59,26 @@ target_link_libraries(MetallicShaderRequestsTests PRIVATE MetallicShaderCompiler
 if(MSVC)
     target_compile_options(MetallicShaderRequestsTests PRIVATE /EHsc /utf-8)
 endif()
-if(WIN32)
-    set(_shader_request_test_slang_root "${CMAKE_SOURCE_DIR}/External/slang")
-    if(DEFINED SLANG_ROOT)
-        set(_shader_request_test_slang_root "${SLANG_ROOT}")
+function(metallic_copy_test_slang_runtime target_name)
+    if(NOT WIN32)
+        return()
     endif()
-    file(GLOB _shader_request_test_slang_dlls "${_shader_request_test_slang_root}/bin/*.dll")
-    foreach(_dll IN LISTS _shader_request_test_slang_dlls)
-        add_custom_command(TARGET MetallicShaderRequestsTests POST_BUILD COMMAND ${CMAKE_COMMAND} -E
-            copy_if_different "${_dll}" "$<TARGET_FILE_DIR:MetallicShaderRequestsTests>")
-    endforeach()
-endif()
+    set(_slang_root "${CMAKE_SOURCE_DIR}/External/slang")
+    if(DEFINED SLANG_ROOT)
+        set(_slang_root "${SLANG_ROOT}")
+    endif()
+    file(GLOB _slang_dlls "${_slang_root}/bin/*.dll")
+    if(_slang_dlls)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${_slang_dlls}
+                "$<TARGET_FILE_DIR:${target_name}>"
+            VERBATIM
+        )
+    endif()
+endfunction()
+
+metallic_copy_test_slang_runtime(MetallicShaderRequestsTests)
 metallic_copy_spdlog_runtime(MetallicShaderRequestsTests)
 add_test(NAME MetallicShaderRequestsTests COMMAND MetallicShaderRequestsTests)
 set_tests_properties(MetallicShaderRequestsTests PROPERTIES LABELS "editor;shader" TIMEOUT 300)
@@ -84,15 +94,7 @@ if(METALLIC_ENABLE_NRD)
     target_compile_definitions(MetallicNRDTests PRIVATE PROJECT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     if(WIN32)
         target_compile_definitions(MetallicNRDTests PRIVATE NOMINMAX)
-        set(_nrd_test_slang_root "${CMAKE_SOURCE_DIR}/External/slang")
-        if(DEFINED SLANG_ROOT)
-            set(_nrd_test_slang_root "${SLANG_ROOT}")
-        endif()
-        file(GLOB _nrd_test_slang_dlls "${_nrd_test_slang_root}/bin/*.dll")
-        foreach(_dll IN LISTS _nrd_test_slang_dlls)
-            add_custom_command(TARGET MetallicNRDTests POST_BUILD COMMAND ${CMAKE_COMMAND} -E
-                copy_if_different "${_dll}" "$<TARGET_FILE_DIR:MetallicNRDTests>")
-        endforeach()
+        metallic_copy_test_slang_runtime(MetallicNRDTests)
         metallic_copy_spdlog_runtime(MetallicNRDTests)
         metallic_copy_streamline_runtime(MetallicNRDTests)
     endif()
@@ -382,6 +384,7 @@ target_compile_definitions(MetallicSceneTests PRIVATE
 if(WIN32)
     target_compile_definitions(MetallicSceneTests PRIVATE NOMINMAX)
 endif()
+metallic_enable_stable_pch(MetallicSceneTests)
 metallic_copy_openusd_runtime(MetallicSceneTests)
 metallic_copy_spdlog_runtime(MetallicSceneTests)
 
@@ -669,25 +672,13 @@ if(WIN32)
     target_link_libraries(MetallicRHITests PRIVATE dxgi shell32)
     target_compile_definitions(MetallicRHITests PRIVATE NOMINMAX)
     target_compile_options(MetallicRHITests PRIVATE /EHsc)
-
-    set(METALLIC_TEST_SLANG_ROOT "${CMAKE_SOURCE_DIR}/External/slang")
-    if(DEFINED SLANG_ROOT)
-        set(METALLIC_TEST_SLANG_ROOT "${SLANG_ROOT}")
-    endif()
-
-    file(GLOB METALLIC_TEST_SLANG_RUNTIME_DLLS "${METALLIC_TEST_SLANG_ROOT}/bin/*.dll")
-    foreach(METALLIC_TEST_SLANG_RUNTIME_DLL IN LISTS METALLIC_TEST_SLANG_RUNTIME_DLLS)
-        add_custom_command(TARGET MetallicRHITests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${METALLIC_TEST_SLANG_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:MetallicRHITests>"
-        )
-    endforeach()
-
+    metallic_copy_test_slang_runtime(MetallicRHITests)
     metallic_copy_streamline_runtime(MetallicRHITests)
     metallic_copy_dlss_nr_runtime(MetallicRHITests)
     metallic_copy_aftermath_runtime(MetallicRHITests)
 endif()
+set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+metallic_enable_stable_pch(MetallicRHITests)
 metallic_copy_openusd_runtime(MetallicRHITests)
 metallic_copy_spdlog_runtime(MetallicRHITests)
 
@@ -882,7 +873,9 @@ add_executable(MetallicNativePipelineCacheTests
     rhi/PipelineCreationHistoryTests.cpp
     rhi/NativeShaderWarmupScheduleTests.cpp
     "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Core/PipelineCreationHistory.cpp"
-    "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Core/NativePipelineCache.cpp")
+    "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Core/NativePipelineCache.cpp"
+    "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Core/ShaderHotReloadCapture.cpp"
+    "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/GAPI/ShaderSpecialization.cpp")
 target_include_directories(MetallicNativePipelineCacheTests PRIVATE "${CMAKE_SOURCE_DIR}/Source")
 target_link_libraries(MetallicNativePipelineCacheTests PRIVATE GTest::gtest_main Threads::Threads nlohmann_json)
 if(MSVC)
@@ -1217,15 +1210,7 @@ target_compile_definitions(MetallicRHICPUTests PRIVATE
 if(WIN32)
     target_compile_definitions(MetallicRHICPUTests PRIVATE NOMINMAX)
     target_compile_options(MetallicRHICPUTests PRIVATE /EHsc /utf-8)
-    set(_rhi_cpu_slang_root "${CMAKE_SOURCE_DIR}/External/slang")
-    if(DEFINED SLANG_ROOT)
-        set(_rhi_cpu_slang_root "${SLANG_ROOT}")
-    endif()
-    file(GLOB _rhi_cpu_slang_dlls "${_rhi_cpu_slang_root}/bin/*.dll")
-    foreach(_dll IN LISTS _rhi_cpu_slang_dlls)
-        add_custom_command(TARGET MetallicRHICPUTests POST_BUILD COMMAND ${CMAKE_COMMAND} -E
-            copy_if_different "${_dll}" "$<TARGET_FILE_DIR:MetallicRHICPUTests>")
-    endforeach()
+    metallic_copy_test_slang_runtime(MetallicRHICPUTests)
     if(TARGET MetallicTestSDLRuntime)
         add_dependencies(MetallicRHICPUTests MetallicTestSDLRuntime)
     endif()

@@ -108,6 +108,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/GAPI/ShaderObjectCacheFile.cpp
     Runtime/Render/GAPI/NativeBinaryCacheFile.cpp
     Runtime/Render/GAPI/PipelineStateHash.cpp
+    Runtime/Render/GAPI/ShaderSpecialization.cpp
     Runtime/Render/Streamer/UploadStreamer.cpp
     Runtime/Render/RenderSample.cpp
     Runtime/Render/RenderGraph/RenderGraph.cpp
@@ -123,6 +124,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderGraph/NRDRuntime.cpp
     Runtime/Render/ScreenSpaceShadows.cpp
     Runtime/Render/RenderPass/BuiltinRenderPasses.cpp
+    Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.cpp
     Runtime/Render/RenderPass/BuiltinPass/BunnyWireframePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/ClearColorPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/LightGridDebugPass.cpp
@@ -421,6 +423,9 @@ target_link_libraries(MetallicRuntimeRender PUBLIC
     MetallicRuntimeScene
 )
 
+metallic_enable_stable_pch(MetallicRuntimeScene)
+metallic_enable_stable_pch(MetallicRuntimeRender)
+
 # CPU-only offline cooker. Avoids editor/Vulkan/RTAS startup and can be built
 # independently while processing assets larger than resident scene memory.
 add_executable(MetallicMeshletCook Tools/MeshletCookMain.cpp)
@@ -512,6 +517,64 @@ set(METALLIC_EDITOR_SOURCES
     Editor/NVMLMonitor.cpp
 )
 
+add_library(MetallicEditor STATIC
+    ${METALLIC_EDITOR_SOURCES}
+)
+
+target_include_directories(MetallicEditor PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+target_link_libraries(MetallicEditor PUBLIC
+    imgui
+    imguizmo::imguizmo
+    imnodes
+    metallic::sdl3
+    MetallicRuntimeRender
+    MetallicRuntimeScene
+)
+
+target_compile_definitions(MetallicEditor PRIVATE
+    PROJECT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+if(WIN32)
+    target_compile_definitions(MetallicEditor PRIVATE NOMINMAX)
+    target_compile_options(MetallicEditor PRIVATE /EHsc)
+    target_link_libraries(MetallicEditor PRIVATE Comdlg32)
+endif()
+
+metallic_enable_stable_pch(MetallicEditor)
+
+if(WIN32)
+    file(GLOB METALLIC_SLANG_RUNTIME_DLLS "${METALLIC_SLANG_ROOT}/bin/*.dll")
+endif()
+
+function(metallic_copy_win32_render_runtime target_name)
+    if(NOT WIN32)
+        return()
+    endif()
+
+    set(_runtime_files ${METALLIC_SLANG_RUNTIME_DLLS})
+    if(TARGET SDL3-shared)
+        list(APPEND _runtime_files "$<TARGET_FILE:SDL3-shared>")
+    elseif(TARGET SDL3::SDL3-shared)
+        list(APPEND _runtime_files "$<TARGET_FILE:SDL3::SDL3-shared>")
+    endif()
+    if(_runtime_files)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${_runtime_files}
+                "$<TARGET_FILE_DIR:${target_name}>"
+            VERBATIM
+        )
+    endif()
+
+    metallic_copy_streamline_runtime(${target_name})
+    metallic_copy_dlss_nr_runtime(${target_name})
+    metallic_copy_aftermath_runtime(${target_name})
+endfunction()
+
 if(WIN32 AND METALLIC_HAS_NSIGHT_GRAPHICS_CAPTURE)
     add_executable(MetallicNsightReplay Tools/NsightReplayMain.cpp)
     target_include_directories(MetallicNsightReplay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -520,7 +583,6 @@ endif()
 
 add_executable(Metallic
     Main.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
 
 target_include_directories(Metallic PRIVATE
@@ -528,12 +590,7 @@ target_include_directories(Metallic PRIVATE
 )
 
 target_link_libraries(Metallic PRIVATE
-    imgui
-    imguizmo::imguizmo
-    imnodes
-    metallic::sdl3
-    MetallicRuntimeRender
-    MetallicRuntimeScene
+    MetallicEditor
 )
 
 target_compile_definitions(Metallic PRIVATE
@@ -543,34 +600,7 @@ target_compile_definitions(Metallic PRIVATE
 if(WIN32)
     target_compile_definitions(Metallic PRIVATE NOMINMAX)
     target_compile_options(Metallic PRIVATE /EHsc)
-    target_link_libraries(Metallic PRIVATE Comdlg32)
-
-    file(GLOB METALLIC_SLANG_RUNTIME_DLLS "${METALLIC_SLANG_ROOT}/bin/*.dll")
-    foreach(METALLIC_SLANG_RUNTIME_DLL IN LISTS METALLIC_SLANG_RUNTIME_DLLS)
-        add_custom_command(TARGET Metallic POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${METALLIC_SLANG_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:Metallic>"
-        )
-    endforeach()
-
-    if(TARGET SDL3-shared)
-        add_custom_command(TARGET Metallic POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3-shared>"
-                "$<TARGET_FILE_DIR:Metallic>"
-        )
-    elseif(TARGET SDL3::SDL3-shared)
-        add_custom_command(TARGET Metallic POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3::SDL3-shared>"
-                "$<TARGET_FILE_DIR:Metallic>"
-        )
-    endif()
-
-    metallic_copy_streamline_runtime(Metallic)
-    metallic_copy_dlss_nr_runtime(Metallic)
-    metallic_copy_aftermath_runtime(Metallic)
+    metallic_copy_win32_render_runtime(Metallic)
 endif()
 metallic_copy_openusd_runtime(Metallic)
 metallic_copy_spdlog_runtime(Metallic)
@@ -606,32 +636,7 @@ function(configure_metallic_editor_sample target_name)
     if(WIN32)
         target_compile_definitions(${target_name} PRIVATE NOMINMAX)
         target_link_libraries(${target_name} PRIVATE Comdlg32)
-
-        foreach(METALLIC_SLANG_RUNTIME_DLL IN LISTS METALLIC_SLANG_RUNTIME_DLLS)
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${METALLIC_SLANG_RUNTIME_DLL}"
-                    "$<TARGET_FILE_DIR:${target_name}>"
-            )
-        endforeach()
-
-        if(TARGET SDL3-shared)
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "$<TARGET_FILE:SDL3-shared>"
-                    "$<TARGET_FILE_DIR:${target_name}>"
-            )
-        elseif(TARGET SDL3::SDL3-shared)
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "$<TARGET_FILE:SDL3::SDL3-shared>"
-                    "$<TARGET_FILE_DIR:${target_name}>"
-            )
-        endif()
-
-        metallic_copy_streamline_runtime(${target_name})
-        metallic_copy_dlss_nr_runtime(${target_name})
-        metallic_copy_aftermath_runtime(${target_name})
+        metallic_copy_win32_render_runtime(${target_name})
     endif()
     metallic_copy_openusd_runtime(${target_name})
     metallic_copy_spdlog_runtime(${target_name})
@@ -646,8 +651,9 @@ endif()
 
 option(METALLIC_BUILD_CPU_JOB_PRODUCTION_BENCHMARKS "Build the legacy-adapter production editor A/B control" OFF)
 if(METALLIC_BUILD_CPU_JOB_PRODUCTION_BENCHMARKS)
-    add_executable(MetallicCPUJobsLegacy EXCLUDE_FROM_ALL Main.cpp ${METALLIC_EDITOR_SOURCES}
+    add_executable(MetallicCPUJobsLegacy EXCLUDE_FROM_ALL Main.cpp
         "${CMAKE_SOURCE_DIR}/Tools/CPUJobs/LegacyMeshletSceneAdapter.cpp")
+    target_link_libraries(MetallicCPUJobsLegacy PRIVATE MetallicEditor)
     configure_metallic_editor_sample(MetallicCPUJobsLegacy)
     target_compile_options(MetallicCPUJobsLegacy PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>)
     add_executable(MetallicMeshletCookLegacy EXCLUDE_FROM_ALL Tools/MeshletCookMain.cpp
@@ -664,14 +670,14 @@ endif()
 
 add_executable(MetallicMaterialVisualizationSample
     Samples/MaterialVisualizationSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicMaterialVisualizationSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicMaterialVisualizationSample)
 
 add_executable(LookDev
     LookDev/LookDevMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(LookDev PRIVATE MetallicEditor)
 configure_metallic_editor_sample(LookDev)
 if(WIN32)
     target_compile_options(LookDev PRIVATE /EHsc)
@@ -680,8 +686,8 @@ endif()
 if(Python3_Interpreter_FOUND)
     add_executable(MetallicPCGWorld EXCLUDE_FROM_ALL
         LookDev/LookDevMain.cpp
-        ${METALLIC_EDITOR_SOURCES}
     )
+    target_link_libraries(MetallicPCGWorld PRIVATE MetallicEditor)
     configure_metallic_editor_sample(MetallicPCGWorld)
     target_compile_definitions(MetallicPCGWorld PRIVATE
         METALLIC_LOOKDEV_DEFAULT_SAMPLE="gpu-driven-ancient-rift-valley-4x4-daylight")
@@ -692,45 +698,45 @@ endif()
 
 add_executable(MetallicPathTracingSample
     Samples/PathTracingSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicPathTracingSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicPathTracingSample)
 
 add_executable(MetallicRTXDISample
     Samples/RTXDISampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicRTXDISample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicRTXDISample)
 
 add_executable(MetallicGPUDrivenSample
     Samples/GPUDrivenSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicGPUDrivenSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicGPUDrivenSample)
 
 add_executable(MetallicVSMSample
     Samples/VSMSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicVSMSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicVSMSample)
 
 add_executable(MetallicRTXCRSample
     Samples/RTXCRSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicRTXCRSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicRTXCRSample)
 
 add_executable(MetallicGroomSample
     Samples/GroomSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(MetallicGroomSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicGroomSample)
 
 # Local-only reconstructed character LookDev/test entry; excluded from default and CI builds.
 add_executable(HighQualityCharacter EXCLUDE_FROM_ALL
     Samples/HighQualityCharacterSampleMain.cpp
-    ${METALLIC_EDITOR_SOURCES}
 )
+target_link_libraries(HighQualityCharacter PRIVATE MetallicEditor)
 configure_metallic_editor_sample(HighQualityCharacter)
 if(WIN32)
     target_compile_options(HighQualityCharacter PRIVATE /EHsc)
@@ -746,20 +752,7 @@ target_compile_definitions(MetallicShaderPrintfProbe PRIVATE PROJECT_SOURCE_DIR=
 if(WIN32)
     target_compile_definitions(MetallicShaderPrintfProbe PRIVATE NOMINMAX)
     target_compile_options(MetallicShaderPrintfProbe PRIVATE /EHsc /utf-8)
-    foreach(_dll IN LISTS METALLIC_SLANG_RUNTIME_DLLS)
-        add_custom_command(TARGET MetallicShaderPrintfProbe POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:MetallicShaderPrintfProbe>")
-    endforeach()
-    if(TARGET SDL3-shared)
-        set(_printf_sdl SDL3-shared)
-    else()
-        set(_printf_sdl SDL3::SDL3-shared)
-    endif()
-    add_custom_command(TARGET MetallicShaderPrintfProbe POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_printf_sdl}>" "$<TARGET_FILE_DIR:MetallicShaderPrintfProbe>")
-    metallic_copy_streamline_runtime(MetallicShaderPrintfProbe)
-    metallic_copy_dlss_nr_runtime(MetallicShaderPrintfProbe)
-    metallic_copy_aftermath_runtime(MetallicShaderPrintfProbe)
+    metallic_copy_win32_render_runtime(MetallicShaderPrintfProbe)
 endif()
 metallic_copy_spdlog_runtime(MetallicShaderPrintfProbe)
 
@@ -778,20 +771,7 @@ target_compile_definitions(MetallicShaderPipelineBench PRIVATE
 if(WIN32)
     target_compile_definitions(MetallicShaderPipelineBench PRIVATE NOMINMAX)
     target_compile_options(MetallicShaderPipelineBench PRIVATE /EHsc /utf-8)
-    foreach(_dll IN LISTS METALLIC_SLANG_RUNTIME_DLLS)
-        add_custom_command(TARGET MetallicShaderPipelineBench POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:MetallicShaderPipelineBench>")
-    endforeach()
-    if(TARGET SDL3-shared)
-        set(_bench_sdl SDL3-shared)
-    else()
-        set(_bench_sdl SDL3::SDL3-shared)
-    endif()
-    add_custom_command(TARGET MetallicShaderPipelineBench POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_bench_sdl}>" "$<TARGET_FILE_DIR:MetallicShaderPipelineBench>")
-    metallic_copy_streamline_runtime(MetallicShaderPipelineBench)
-    metallic_copy_dlss_nr_runtime(MetallicShaderPipelineBench)
-    metallic_copy_aftermath_runtime(MetallicShaderPipelineBench)
+    metallic_copy_win32_render_runtime(MetallicShaderPipelineBench)
 endif()
 metallic_copy_spdlog_runtime(MetallicShaderPipelineBench)
 

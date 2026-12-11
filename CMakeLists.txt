@@ -52,6 +52,20 @@ option(METALLIC_CLUSTER_LOD_TOPOLOGY_NYX
 option(METALLIC_RHI_DIAGNOSTICS "Compile optional Vulkan barrier/submit observation hooks" OFF)
 option(METALLIC_BUILD_TESTS "Build Metallic test targets" ON)
 option(METALLIC_ENABLE_TRACY "Enable Tracy CPU/GPU profiling" ON)
+option(METALLIC_USE_PCH "Precompile stable STL and third-party headers for major Metallic targets" ON)
+
+set(METALLIC_STABLE_PCH_HEADER "${CMAKE_SOURCE_DIR}/cmake/MetallicStablePCH.hpp")
+
+function(metallic_enable_stable_pch target_name)
+    if(NOT METALLIC_USE_PCH OR NOT TARGET "${target_name}")
+        return()
+    endif()
+    # Keep PCH C++-only so mixed C/C++ targets (such as OpenEXRDecode.c) are unaffected.
+    # Never apply to MetallicShaderCodegen so ShaderCompilerBuildIdentity remains invariant.
+    target_precompile_headers(${target_name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:${METALLIC_STABLE_PCH_HEADER}>"
+    )
+endfunction()
 
 foreach(METALLIC_SETUP_MODULE IN ITEMS
     SetupSlang

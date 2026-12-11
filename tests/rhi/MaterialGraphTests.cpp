@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Material/MaterialGraph.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"

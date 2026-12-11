@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/ResourceMember.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"

@@ -2,7 +2,7 @@
 
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Streamer/MeshletStreamPageLoader.h"
-#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 
 #include <algorithm>
 #include <cstdint>

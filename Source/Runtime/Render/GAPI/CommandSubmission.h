@@ -1,9 +1,16 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include <atomic>
+#include <functional>
+#include <memory>
+#include <vector>
 
 namespace metallic::render {
+
+namespace detail {
+struct CommandSubmissionState;
+}
 
 // A CPU publication made while recording. Submission means the queue accepted
 // the commands, not that the GPU finished. Callbacks must not throw or reenter

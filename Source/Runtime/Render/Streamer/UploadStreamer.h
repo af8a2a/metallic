@@ -1,6 +1,10 @@
 #pragma once
 
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
+#include "Runtime/Render/GAPI/RHIHandle.h"
+
+#include <functional>
+#include <memory>
 
 namespace metallic::render {
 class RenderFrameContext;

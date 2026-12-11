@@ -1,4 +1,6 @@
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
+#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 
 #include "Runtime/Material/MaterialAsset.h"
 #include "json.hpp"

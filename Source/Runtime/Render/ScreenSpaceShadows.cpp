@@ -1,4 +1,7 @@
 #include "Runtime/Render/Core/ShaderRequests.h"
+#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"

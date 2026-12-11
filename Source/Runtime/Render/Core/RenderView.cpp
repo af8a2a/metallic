@@ -1,5 +1,7 @@
 #include "Runtime/Render/Core/RenderView.h"
 
+#include <json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

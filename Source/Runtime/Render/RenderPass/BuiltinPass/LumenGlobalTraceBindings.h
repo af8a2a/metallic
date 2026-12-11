@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceRegistry.h"
-#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 
 #include <optional>
 #include <spdlog/spdlog.h>

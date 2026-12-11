@@ -1,4 +1,7 @@
 #include "Runtime/Render/Core/ResourceState.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/RenderGraph/RenderGraphAccessPlan.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"

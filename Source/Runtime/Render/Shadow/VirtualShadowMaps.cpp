@@ -1,4 +1,5 @@
 #include "Runtime/Render/Shadow/VirtualShadowMaps.h"
+#include "Runtime/Render/GAPI/RHI.h"
 
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
@@ -12,6 +13,7 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"

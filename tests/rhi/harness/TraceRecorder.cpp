@@ -1,4 +1,5 @@
 #include "TraceRecorder.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 
 namespace metallic::tests::bench {

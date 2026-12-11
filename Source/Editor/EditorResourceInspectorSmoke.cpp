@@ -1,4 +1,6 @@
 #include "Editor/EditorApplication.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"

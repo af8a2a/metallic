@@ -5,6 +5,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphResourceLifecycle.h"
 #include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
+#include "Runtime/Scene/SceneEnvironment.h"
 
 #include <cstdint>
 #include <array>
@@ -18,6 +19,8 @@
 #include <vector>
 
 namespace metallic::render {
+
+using EnvironmentSettings = scene::EnvironmentSettings;
 
 class AtmospherePrecomputeKernels;
 struct GPUAtmosphereParameters;

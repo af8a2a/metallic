@@ -4,6 +4,8 @@
 #include "Runtime/Render/GAPI/CommandSubmission.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+
+#include <spdlog/spdlog.h>
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"

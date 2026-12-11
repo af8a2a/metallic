@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Profiling/CPUPhaseTrace.h"
 #include "Runtime/Render/Profiling/SchedulingDiagnostics.h"
 
@@ -205,6 +206,8 @@ bool RenderFrameContext::recordingsFinished() const
         return !state || state->finished.load(std::memory_order_acquire);
     });
 }
+
+CommandRecordingContext::CommandRecordingContext() = default;
 
 CommandRecordingContext::~CommandRecordingContext()
 {

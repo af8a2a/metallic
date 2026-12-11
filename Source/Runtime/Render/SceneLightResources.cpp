@@ -1,4 +1,6 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"

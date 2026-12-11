@@ -1,14 +1,13 @@
 #pragma once
 
-#include "Runtime/Render/Streamer/UploadStreamer.h"
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include "Runtime/Render/Streamer/MeshletStreamThroughput.h"
 #include "Runtime/Render/Profiling/CPUThreadProfile.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
-#include <json.hpp>
+#include <json_fwd.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,25 +31,7 @@ struct CPUProfileWorkCounter {
     uint64_t value = 0;
 };
 
-inline void to_json(nlohmann::json& value, const CPUThreadProfile& profile)
-{
-    using Json = nlohmann::json;
-    value = {{"supported", profile.supported}, {"sameThread", profile.sameThread},
-        {"cyclesAvailable", profile.cyclesAvailable}, {"timesAvailable", profile.timesAvailable},
-        {"qpcAvailable", profile.qpcAvailable},
-        {"beginThreadId", profile.supported ? Json(profile.beginThreadId) : Json(nullptr)},
-        {"endThreadId", profile.supported ? Json(profile.endThreadId) : Json(nullptr)},
-        {"beginProcessor", profile.supported ? Json(profile.beginProcessor) : Json(nullptr)},
-        {"endProcessor", profile.supported ? Json(profile.endProcessor) : Json(nullptr)},
-        {"beginCyclesError", profile.beginCyclesError}, {"endCyclesError", profile.endCyclesError},
-        {"beginTimesError", profile.beginTimesError}, {"endTimesError", profile.endTimesError},
-        {"cycles", profile.cyclesAvailable ? Json(profile.cycles) : Json(nullptr)},
-        {"user100ns", profile.timesAvailable ? Json(profile.user100ns) : Json(nullptr)},
-        {"kernel100ns", profile.timesAvailable ? Json(profile.kernel100ns) : Json(nullptr)},
-        {"beginQpc", profile.qpcAvailable ? Json(profile.beginQpc) : Json(nullptr)},
-        {"endQpc", profile.qpcAvailable ? Json(profile.endQpc) : Json(nullptr)},
-        {"qpcFrequency", profile.qpcAvailable ? Json(profile.qpcFrequency) : Json(nullptr)}};
-}
+void to_json(nlohmann::json& value, const CPUThreadProfile& profile);
 
 struct RenderGraphProfileSection {
     std::string name;

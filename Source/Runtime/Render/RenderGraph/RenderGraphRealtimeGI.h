@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/RenderGraph/RenderGraphNode.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/scene.h"

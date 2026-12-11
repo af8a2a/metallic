@@ -1,4 +1,6 @@
 #include "TestResourceParameters.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"

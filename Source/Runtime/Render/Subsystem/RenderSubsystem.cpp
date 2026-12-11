@@ -1,5 +1,8 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
+#include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Profiling/CPUPhaseTrace.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"

@@ -2,6 +2,7 @@
 
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/GAPI/ShaderSpecialization.h"
 
 #include <algorithm>
 #include <bit>

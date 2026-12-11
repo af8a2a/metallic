@@ -1,4 +1,5 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanGeneratedCommands.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "VulkanTrace.h"
 #include "VulkanResult.h"
 

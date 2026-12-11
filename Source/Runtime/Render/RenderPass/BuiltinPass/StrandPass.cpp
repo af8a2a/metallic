@@ -1,4 +1,5 @@
 #include "Runtime/Material/MaterialAsset.h"
+#include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"

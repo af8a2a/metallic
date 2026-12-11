@@ -1,4 +1,5 @@
 #include "VulkanNvPerf.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "VulkanNvPerfExtensions.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "VulkanNsightCapture.h"

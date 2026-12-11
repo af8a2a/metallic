@@ -12,16 +12,19 @@
 #include "ml.h"
 #include "Runtime/Scene/SceneLoad.h"
 #include "Runtime/Scene/SceneGraph.h"
-#include "Runtime/Scene/SceneLighting.h"
-#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Material/MaterialFeatures.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 
 namespace metallic::material { struct ResolvedMaterialInstance; class MaterialAssetLibrary; }
+namespace metallic::environment {
+struct WorldEnvironment;
+struct EnvironmentSnapshot;
+}
 
 namespace metallic::scene {
 
 class DeferredMeshletBuild;
+struct LightingSettings;
 
 inline constexpr int32_t kInvalidSceneIndex = -1;
 
@@ -598,10 +601,11 @@ struct RealtimeGISettings {
 class Scene {
 public:
     Scene();
+    ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
-    Scene(Scene&&) noexcept = default;
-    Scene& operator=(Scene&&) noexcept = default;
+    Scene(Scene&&) noexcept;
+    Scene& operator=(Scene&&) noexcept;
 
     bool load(const std::filesystem::path& filename);
     bool load(
@@ -711,14 +715,10 @@ public:
     uint64_t shellFurGeometryRevision() const { return shellFurGeometryRevision_; }
     // Authored document lights remain available when a render graph resolves
     // this scene independently of the editor's active RenderWorld.
-    const LightingSettings& authoredLighting() const { return lighting_; }
+    const LightingSettings& authoredLighting() const;
     const std::optional<RealtimeGISettings>& realtimeGI() const { return realtimeGI_; }
-    const environment::WorldEnvironment& worldEnvironment() const { return worldEnvironment_; }
-    environment::EnvironmentSnapshot environmentSnapshot() const
-    {
-        return worldEnvironment_.snapshot(celestialRevision_, environmentLightingRevision_, atmosphereRevision_,
-            weatherRevision_, astronomyRevision_);
-    }
+    const environment::WorldEnvironment& worldEnvironment() const;
+    environment::EnvironmentSnapshot environmentSnapshot() const;
     uint64_t transformRevision() const { return sceneGraph_.transformRevision(); }
     // Only mesh-instance world transforms contribute. Track resource identity
     // and visibility separately; moving a light or camera alone is not geometry.
@@ -730,9 +730,9 @@ public:
 
 protected:
     SceneEntity instantiateMesh(SceneEntity prototype, std::string name, const float4x4& worldMatrix);
-    mutable LightingSettings lighting_;
+    std::unique_ptr<LightingSettings> lighting_;
     std::optional<RealtimeGISettings> realtimeGI_;
-    environment::WorldEnvironment worldEnvironment_;
+    std::unique_ptr<environment::WorldEnvironment> worldEnvironment_;
     uint64_t celestialRevision_ = 1;
     uint64_t atmosphereRevision_ = 0;
     uint64_t weatherRevision_ = 0;

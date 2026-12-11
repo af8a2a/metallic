@@ -1,4 +1,5 @@
 #include "Runtime/Render/Streamer/StreamCLASTessellation.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Streamer/StreamCLASTemplateBounds.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"

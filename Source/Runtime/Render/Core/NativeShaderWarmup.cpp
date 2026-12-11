@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/NativeShaderWarmup.h"
+#include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/NativeShaderWarmupRequests.h"
 #include "Runtime/Render/Core/NativeShaderWarmupSchedule.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"

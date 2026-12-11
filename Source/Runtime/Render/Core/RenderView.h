@@ -2,7 +2,7 @@
 
 #include <array>
 #include <cstdint>
-#include "json.hpp"
+#include <json_fwd.hpp>
 
 namespace metallic::render {
 

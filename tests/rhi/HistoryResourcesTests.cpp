@@ -1,4 +1,7 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Scene/SceneLighting.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include <stdexcept>
 #include <string>
 

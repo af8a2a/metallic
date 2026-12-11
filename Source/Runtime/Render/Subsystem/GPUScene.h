@@ -3,7 +3,7 @@
 #include "Runtime/Render/MeshletLOD.h"
 
 #include "Runtime/Render/GPUDrivenRaster.h"
-#include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/GAPI/RHITypes.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Material/SceneMaterialData.h"
 #include "Runtime/Render/SceneLightResources.h"
