@@ -3,6 +3,7 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Editor/StreamSceneOpen.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/HistoryResources.h"
@@ -3330,7 +3331,7 @@ public:
     RHITestResult run(RHITestContext&) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -3371,7 +3372,7 @@ public:
     RHITestResult run(RHITestContext&) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -3409,7 +3410,7 @@ public:
     RHITestResult run(RHITestContext&) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -3467,7 +3468,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -3589,7 +3590,7 @@ public:
         }
 
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -3685,7 +3686,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -5719,7 +5720,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(true, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, true, true);
         if (!result) {
             return RHITestResult::skip(
                 std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
@@ -5839,7 +5840,7 @@ public:
 
         render::RenderGraphPreviewRenderer preview;
         preview.setEnvironment(sampleEnvironmentSettings(sample.desc));
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(
                 std::string("RenderGraphPreviewRenderer::initialize returned ") +
@@ -6110,7 +6111,7 @@ public:
 
         render::RenderGraphPreviewRenderer preview;
         preview.setEnvironment(sampleEnvironmentSettings(sample.desc));
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -6184,7 +6185,7 @@ public:
 
         render::RenderGraphPreviewRenderer preview;
         preview.setEnvironment(sampleEnvironmentSettings(sample.desc));
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -6497,7 +6498,7 @@ public:
         render::EnvironmentSettings environment = sampleEnvironmentSettings(sample.desc);
         environment.rotationDegrees = 0.0f;
         preview.setEnvironment(environment);
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -6548,7 +6549,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -6613,7 +6614,7 @@ public:
         }
 
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -6694,7 +6695,7 @@ public:
         }
 
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false, true);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, true);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -6938,7 +6939,7 @@ public:
         }
 
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false);
         if (!result) {
             return RHITestResult::skip(
                 std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
@@ -7616,7 +7617,7 @@ public:
     RHITestResult run(RHITestContext&) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -8197,7 +8198,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         render::RenderGraphPreviewRenderer preview;
-        render::Result<> result = preview.initialize(false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false);
         if (!result) {
             return RHITestResult::skip(std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));
         }
@@ -9830,7 +9831,7 @@ public:
             .rotationDegrees = 0.0f,
             .visible = true,
         });
-        render::Result<> result = preview.initialize(context.enableValidation, false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false);
         if (!result) {
             if (render::hasError(result, render::Error::Unsupported)) {
                 return RHITestResult::skip("RenderGraphPreviewRenderer is unsupported");
@@ -10111,7 +10112,7 @@ public:
             .intensity = 0.0f,
             .visible = false,
         });
-        render::Result<> result = preview.initialize(context.enableValidation, false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false);
         if (!result) {
             return render::hasError(result, render::Error::Unsupported)
                 ? RHITestResult::skip("GPUDriven alpha-mask preview is unsupported")
@@ -10271,7 +10272,7 @@ public:
             .visible = true,
         };
         preview.setEnvironment(environment);
-        render::Result<> result = preview.initialize(context.enableValidation, false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false);
         if (!result) {
             if (render::hasError(result, render::Error::Unsupported)) {
                 return RHITestResult::skip("RenderGraphPreviewRenderer is unsupported");
@@ -10503,7 +10504,7 @@ public:
         sun.direction = float3(.6f, -1, -.3f);
 
         RenderGraphPreviewRenderer preview;
-        auto result = preview.initialize(context.enableValidation, true, false);
+        auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
         if (!result) {
             return hasError(result, Error::Unsupported) ? RHITestResult::skip("streamed RTAS features unavailable") :
                 RHITestResult::fail(std::string("preview initialize returned ") + toString(result));
@@ -10690,7 +10691,7 @@ public:
 
         render::RenderGraphPreviewRenderer preview;
         preview.setEnvironment(render::EnvironmentSettings{});
-        render::Result<> result = preview.initialize(false, false);
+        render::Result<> result = metallic::tests::initializeSharedPreview(preview, false, false);
         if (!result) {
             return RHITestResult::skip(
                 std::string("RenderGraphPreviewRenderer::initialize returned ") + toString(result));

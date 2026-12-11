@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "stb/stb_image_write.h"
 
 #include "Runtime/Render/Core/ShellFurParameters.h"
@@ -201,7 +202,7 @@ public:
                 const bool configuredEnv = preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                     {.initialDecodeTimeoutMilliseconds = 15000}, log);
                 require(configuredEnv, log);
-                require(bool(preview.initialize(context.enableValidation, allowStreamline, false)),
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, allowStreamline, false)),
                         std::string("Initialize preview for ") + sampleId);
                 preview.setRawReadbackEnabled(true);
                 preview.bindRuntimeScene(&doc);
@@ -421,7 +422,7 @@ public:
                 require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                             {.initialDecodeTimeoutMilliseconds = 15000}, log),
                         log);
-                require(bool(preview.initialize(context.enableValidation, false, false)),
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                         "Initialize preview for shell-fur-vsm-lumen-lookdev failed");
                 preview.setRawReadbackEnabled(true);
                 preview.bindRuntimeScene(&doc);
@@ -630,7 +631,7 @@ public:
                 RenderGraphPreviewRenderer preview;
                 require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                             {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
-                require(bool(preview.initialize(context.enableValidation, false, false)),
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                         "Initialize preview for M2 Fins test failed");
                 preview.setRawReadbackEnabled(true);
                 preview.bindRuntimeScene(&doc);
@@ -721,7 +722,7 @@ public:
                 RenderGraphPreviewRenderer preview;
                 require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                             {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
-                require(bool(preview.initialize(context.enableValidation, false, false)),
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                         "Initialize preview for LOD benchmark failed");
                 preview.setRawReadbackEnabled(pngName != nullptr);
                 preview.bindRuntimeScene(&doc);
@@ -821,7 +822,7 @@ public:
                 RenderGraphPreviewRenderer preview;
                 require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                             {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
-                require(bool(preview.initialize(context.enableValidation, false, false)),
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                         "Initialize preview for dynamics test failed");
                 preview.setRawReadbackEnabled(true);
                 preview.bindRuntimeScene(&doc);
@@ -1005,7 +1006,7 @@ public:
                 RenderGraphPreviewRenderer preview;
                 require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                             {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
-                require(bool(preview.initialize(context.enableValidation, false, false)),
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                         "Initialize preview for M2.5 benchmark failed");
                 preview.setRawReadbackEnabled(pngName != nullptr);
                 preview.bindRuntimeScene(&doc);

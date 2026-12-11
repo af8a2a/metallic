@@ -3,6 +3,7 @@
 #include "harness/GTestHtmlReport.h"
 #include "harness/VulkanDiagnostics.h"
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "harness/Runner.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Task/TaskSystem.h"
@@ -15,6 +16,8 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -276,6 +279,16 @@ public:
             return;
         }
 
+        std::error_code outputDirError;
+        if (!options_.outputDirectory.empty()) {
+            std::filesystem::create_directories(options_.outputDirectory, outputDirError);
+            if (outputDirError) {
+                setupFailure_ = std::string("failed to create output directory '") +
+                    options_.outputDirectory.string() + "': " + outputDirError.message();
+                return;
+            }
+        }
+
         context_ = std::make_unique<metallic::tests::RHITestContext>(
             metallic::tests::RHITestContext{
                 .device = *device_,
@@ -291,6 +304,16 @@ public:
     {
         context_.reset();
         graphicsQueue_ = nullptr;
+        {
+            std::lock_guard lock(sharedPreviewMutex_);
+            for (auto& entry : sharedPreviewDevices_) {
+                if (entry.device != nullptr) {
+                    (void)entry.device->waitIdle();
+                    entry.device.reset();
+                }
+            }
+            sharedPreviewDevices_.clear();
+        }
         if (device_ != nullptr) {
             (void)device_->waitIdle();
             device_.reset();
@@ -299,6 +322,61 @@ public:
             SDL_Quit();
             sdlInitialized_ = false;
         }
+    }
+
+    render::Result<render::Device*> acquireSharedPreviewDevice(
+        bool enableValidation,
+        bool enableRayQuery,
+        bool enableAftermath,
+        bool enableSynchronizationValidation,
+        render::ValidationSink validationSink,
+        bool enableStreamline)
+    {
+        if (!sdlInitialized_ || enableStreamline) {
+            return nullptr;
+        }
+        if (enableValidation && validationSink.callback != nullptr) {
+            return nullptr;
+        }
+        const SharedPreviewDeviceKey key{
+            .enableValidation = enableValidation,
+            .enableRayQuery = enableRayQuery,
+            .enableAftermath = enableAftermath,
+            .enableSynchronizationValidation = enableValidation && enableSynchronizationValidation,
+        };
+        std::lock_guard lock(sharedPreviewMutex_);
+        for (const auto& entry : sharedPreviewDevices_) {
+            if (entry.key == key) {
+                if (entry.unsupportedError.has_value()) {
+                    return std::unexpected(*entry.unsupportedError);
+                }
+                return entry.device.get();
+            }
+        }
+        auto created = render::createDevice(render::RenderGraphPreviewRenderer::defaultDeviceDesc(
+            key.enableValidation,
+            key.enableRayQuery,
+            key.enableAftermath,
+            key.enableSynchronizationValidation,
+            {},
+            false));
+        if (!created) {
+            if (render::hasError(created, render::Error::Unsupported)) {
+                sharedPreviewDevices_.push_back(SharedPreviewDeviceEntry{
+                    .key = key,
+                    .device = nullptr,
+                    .unsupportedError = created.error(),
+                });
+            }
+            return std::unexpected(created.error());
+        }
+        render::Device* pointer = created->get();
+        sharedPreviewDevices_.push_back(SharedPreviewDeviceEntry{
+            .key = key,
+            .device = std::move(*created),
+            .unsupportedError = std::nullopt,
+        });
+        return pointer;
     }
 
     metallic::tests::RHITestContext* context() const
@@ -317,6 +395,19 @@ public:
     }
 
 private:
+    struct SharedPreviewDeviceKey {
+        bool enableValidation = false;
+        bool enableRayQuery = false;
+        bool enableAftermath = false;
+        bool enableSynchronizationValidation = false;
+        bool operator==(const SharedPreviewDeviceKey&) const = default;
+    };
+    struct SharedPreviewDeviceEntry {
+        SharedPreviewDeviceKey key;
+        std::unique_ptr<render::Device> device;
+        std::optional<render::Error> unsupportedError;
+    };
+
     Options options_;
     render::profiling::NsightGraphicsCapture* nsightCapture_ = nullptr;
     bool sdlInitialized_ = false;
@@ -324,6 +415,8 @@ private:
     std::unique_ptr<render::Device> device_;
     render::Queue* graphicsQueue_ = nullptr;
     std::unique_ptr<metallic::tests::RHITestContext> context_;
+    std::mutex sharedPreviewMutex_;
+    std::vector<SharedPreviewDeviceEntry> sharedPreviewDevices_;
     std::string skipReason_;
     std::string setupFailure_;
 };
@@ -420,6 +513,30 @@ void registerRhiTests()
 }
 
 } // namespace
+
+namespace metallic::tests {
+
+render::Result<render::Device*> acquireSharedPreviewDevice(
+    bool enableValidation,
+    bool enableRayQuery,
+    bool enableAftermath,
+    bool enableSynchronizationValidation,
+    render::ValidationSink validationSink,
+    bool enableStreamline)
+{
+    if (gEnvironment == nullptr) {
+        return nullptr;
+    }
+    return gEnvironment->acquireSharedPreviewDevice(
+        enableValidation,
+        enableRayQuery,
+        enableAftermath,
+        enableSynchronizationValidation,
+        validationSink,
+        enableStreamline);
+}
+
+} // namespace metallic::tests
 
 int main(int argc, char** argv)
 {

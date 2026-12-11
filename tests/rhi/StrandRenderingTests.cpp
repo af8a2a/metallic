@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
@@ -74,7 +75,7 @@ public:
             sample.graph.findNode("Fiber")->properties["shadows"] = false;
             sample.graph.markDirty();
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)), "Initialize strand renderer");
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)), "Initialize strand renderer");
             preview.setRawReadbackEnabled(true);
             constexpr uint32_t w = 129, h = 97;
             const size_t center = (size_t(h / 2) * w + w / 2) * 4;
@@ -779,7 +780,7 @@ public:
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
             // Disable validation during GPU timing collection for accurate release timings.
-            require(bool(preview.initialize(false, false, false)), "Initialize Groom benchmark preview");
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, false, false)), "Initialize Groom benchmark preview");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
             preview.setLighting(document.lighting());
@@ -1027,7 +1028,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, false, false)), "Initialize Groom LOD benchmark preview");
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, false, false)), "Initialize Groom LOD benchmark preview");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
             preview.setLighting(document.lighting());
@@ -1327,7 +1328,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, false, false)), "Initialize Groom Multi-DOM benchmark preview");
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, false, false)), "Initialize Groom Multi-DOM benchmark preview");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
             preview.setLighting(document.lighting());
@@ -1695,7 +1696,7 @@ public:
             sample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize hardware opaque shadow test renderer");
             preview.bindRuntimeScene(&blockerScene);
             preview.setRawReadbackEnabled(true);
@@ -1875,7 +1876,7 @@ public:
             sample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize temporal layered AA preview");
             preview.setRawReadbackEnabled(true);
 
@@ -2234,7 +2235,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, false, false, false, {}, true)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, false, false, false, {}, true)),
                     "Initialize Groom Temporal AA benchmark preview with Streamline");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -2636,7 +2637,7 @@ public:
             sample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize multi-instance groom preview");
             preview.bindRuntimeScene(&document);
             preview.setRawReadbackEnabled(true);
@@ -2926,7 +2927,7 @@ public:
             sample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize USD/.mgrm v2 groom preview");
             preview.bindRuntimeScene(&document);
             preview.setRawReadbackEnabled(true);
@@ -3068,7 +3069,7 @@ public:
             sample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize XPBD simulation preview");
             preview.bindRuntimeScene(&document);
             preview.setRawReadbackEnabled(true);
@@ -3274,7 +3275,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, false, false)), "Initialize 15K XPBD benchmark preview");
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, false, false)), "Initialize 15K XPBD benchmark preview");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
             preview.setLighting(document.lighting());
@@ -3383,7 +3384,7 @@ public:
             meshSample.graph.markDirty();
 
             RenderGraphPreviewRenderer preview;
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize Mesh Shader PPLL parity preview");
             preview.setRawReadbackEnabled(true);
 
@@ -3484,7 +3485,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, false, false)), "Initialize Mesh Shader 1M benchmark preview");
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, false, false)), "Initialize Mesh Shader 1M benchmark preview");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
             preview.setLighting(document.lighting());
@@ -3786,7 +3787,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
                     "Initialize ray-query preview for Groom RT test");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -3956,7 +3957,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, true, false)), "Initialize ray-query preview for 15K PT benchmark");
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, true, false)), "Initialize ray-query preview for 15K PT benchmark");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
             preview.setLighting(document.lighting());
@@ -4204,7 +4205,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
                     "Initialize ray-query preview for dynamic Groom LSS PT test");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -4463,7 +4464,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, true, false)),
                     "Initialize ray-query preview for 15K dynamic LSS benchmark");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -4701,7 +4702,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
                     "Initialize ray-query preview for groom-pathtracing-lss smoke test");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -4799,7 +4800,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(false, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, false, true, false)),
                     "Initialize ray-query preview for raster-vs-PT comparison");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -5032,7 +5033,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            if (!preview.initialize(context.enableValidation, true, false, false, {}, true)) {
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false, {}, true)) {
                 return RHITestResult::skip("Streamline DLSS-RR runtime unavailable: " + preview.lastLog());
             }
             preview.bindRuntimeScene(&document);
@@ -5308,7 +5309,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
                     "Initialize ray-query preview for CornellBox Lumen-Strand test");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -5737,7 +5738,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
                     "Initialize ray-query preview for CornellBox Phase L2 RadianceCache test");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -6197,7 +6198,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, true, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
                     "Initialize ray-query preview for CornellBox Phase L3 ScreenTrace feedback test");
             preview.bindRuntimeScene(&document);
             preview.setEnvironment(document.environment());
@@ -6682,7 +6683,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize preview for MeshShader Lumen L2/L3 parity test");
             if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
                 return RHITestResult::skip("GPU does not support Mesh Shaders");
@@ -7194,7 +7195,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize preview for portrait Lumen skin bounce comparison");
             if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
                 return RHITestResult::skip("GPU does not support Mesh Shaders");
@@ -7580,7 +7581,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize preview for portrait Lumen + Hair-TAA compatibility test");
             if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
                 return RHITestResult::skip("GPU does not support Mesh Shaders");
@@ -8011,7 +8012,7 @@ public:
             require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 15000}, log),
                     log);
-            require(bool(preview.initialize(context.enableValidation, false, false)),
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
                     "Initialize preview for eye refraction parallax verification");
             if (preview.device() == nullptr || !preview.device()->capabilities().meshShader) {
                 return RHITestResult::skip("GPU does not support Mesh Shaders");

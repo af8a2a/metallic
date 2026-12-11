@@ -1,4 +1,5 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Debug/DebugHash.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
@@ -557,7 +558,7 @@ void configurePreview(RenderGraphPreviewRenderer& preview, scene::SceneDocument&
     require(view.setCamera({.eye={0,5,7},.center={0,0,0},.fovDegrees=52,
         .nearPlane=.1f,.farPlane=100,.orthoHeight=7}),"Set quality camera");
     preview.bindRenderView(&view);
-    require(preview.initialize(context.enableValidation,false,false,context.enableValidation,validation.sink()),
+    require(initializeSharedPreview(preview,context.enableValidation,false,false,context.enableValidation,validation.sink()),
         "Initialize quality preview without ray query");
     preview.setEnvironment({.enabled=false});
 }
