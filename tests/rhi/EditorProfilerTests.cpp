@@ -1597,5 +1597,114 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(MiniZorahProfilerTest);
 
+class EditorProfilerLiveGPUTimingTest final : public RHITest {
+public:
+    EditorProfilerLiveGPUTimingTest() { type = RHITestType::Rendering; name = "editor_profiler_live_gpu_timing_column"; }
+    RHITestResult run(RHITestContext& testContext) override
+    {
+        auto* previous = ImGui::GetCurrentContext();
+        auto* context = ImGui::CreateContext();
+        struct Cleanup {
+            ImGuiContext* context;
+            ImGuiContext* previous;
+            ~Cleanup() { ImGui::DestroyContext(context); ImGui::SetCurrentContext(previous); }
+        } cleanup{context, previous};
+        try {
+            auto& io = ImGui::GetIO(); io.IniFilename = nullptr; io.LogFilename = nullptr;
+            io.DisplaySize = ImVec2(1500, 1000); io.DeltaTime = 1.f / 60;
+            unsigned char* pixels = nullptr; int width = 0, height = 0;
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height); io.Fonts->SetTexID(ImTextureID(1));
+
+            RenderGraphPreviewRenderer preview;
+            auto initResult = metallic::tests::initializeSharedPreview(preview, testContext.enableValidation, false, false);
+            if (!initResult) {
+                if (hasError(initResult, Error::Unsupported)) {
+                    return RHITestResult::skip("RenderGraphPreviewRenderer is unsupported");
+                }
+                return RHITestResult::fail("initializeSharedPreview failed");
+            }
+            if (!preview.device() || !preview.device()->capabilities().timestampQueries) {
+                return RHITestResult::skip("Device does not support GPU timestamp queries");
+            }
+
+            RenderGraph graph;
+            graph.setName("EditorProfilerLiveGPUTiming");
+            graph.addNode("TriangleRasterPass", "Triangle");
+            graph.addNode("RenderGraphBufferWritePass", "Write");
+            graph.markOutput("Triangle.color");
+            graph.markOutput("Write.data");
+
+            EditorProfiler profiler;
+            {
+                auto frame = profiler.beginFrame();
+                auto renderScope = profiler.scope("Render");
+                checkProfile(bool(preview.render(graph, 64, 64, "Triangle.color", false)), preview.lastLog());
+                profiler.addRenderGraphStats(preview.executionStats());
+            }
+            std::vector<RenderGraphExecutionStats> completed;
+            checkProfile(bool(preview.collectCompletedGpuExecutionStats()
+                .transform([&](auto value) { completed = std::move(value); })) && completed.size() == 1u,
+                "missing completed live GPU execution stats");
+            const auto& stats = completed.front();
+            checkProfile(stats.gpuTimingAvailable && stats.gpuMilliseconds > 0.0 && !stats.profilingOverflow,
+                "live self-submitted GPU envelope unavailable, non-positive, or overflowed");
+            profiler.updateRenderGraphGpuStats(stats);
+
+            const auto& display = profiler.displayFrame();
+            const size_t renderIndex = profilerChild(display, 0, "Render");
+            const size_t envelopeIndex = profilerChild(display, renderIndex, "RenderGraph GPU envelope");
+            const size_t triangleIndex = profilerChild(display, envelopeIndex, "Triangle (TriangleRasterPass)");
+            const size_t writeIndex = profilerChild(display, envelopeIndex, "Write (RenderGraphBufferWritePass)");
+            checkProfile(display.nodes[envelopeIndex].gpuTimingAvailable && display.nodes[envelopeIndex].gpuMilliseconds > 0.0,
+                "EditorProfiler displayFrame missing positive GPU envelope timing");
+            checkProfile(display.nodes[triangleIndex].gpuTimingAvailable && display.nodes[triangleIndex].gpuMilliseconds > 0.0,
+                "EditorProfiler displayFrame missing positive GPU timing for Triangle pass");
+            checkProfile(display.nodes[writeIndex].gpuTimingAvailable && display.nodes[writeIndex].gpuMilliseconds > 0.0,
+                "EditorProfiler displayFrame missing positive GPU timing for Write pass");
+
+            // Render Profiler panel via headless ImGui and verify non-empty GPU column output.
+            const auto draw = [&]() {
+                ImGui::NewFrame();
+                if (ImGui::FindWindowByName("Profiler")) { ImGui::SetWindowSize("Profiler", io.DisplaySize); }
+                ImGui::SetNextWindowPos(ImVec2(0, 0));
+                ImGui::LogToBuffer(16);
+                bool open = true;
+                profiler.drawWindow(&open, {});
+                std::string text = context->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                return text;
+            };
+            draw();
+            const std::string panelText = draw();
+            const auto checkRowHasNonZeroGpu = [&](std::string_view label) {
+                const size_t pos = panelText.find(label);
+                checkProfile(pos != std::string::npos, "Profiler panel missing row: " + std::string(label) + "\n" + panelText);
+                const size_t lineEnd = panelText.find('\n', pos);
+                const std::string line = panelText.substr(pos, lineEnd == std::string::npos ? std::string::npos : lineEnd - pos);
+                // Table columns are formatted as: "<label> | <GPU ms> | <CPU ms> | <Queue> |"
+                const size_t firstSep = line.find('|');
+                const size_t secondSep = firstSep == std::string::npos ? std::string::npos : line.find('|', firstSep + 1);
+                checkProfile(firstSep != std::string::npos && secondSep != std::string::npos,
+                    "Profiler row missing GPU column separator: " + line);
+                std::string gpuCell = line.substr(firstSep + 1, secondSep - firstSep - 1);
+                const auto firstDigit = gpuCell.find_first_of("0123456789.");
+                checkProfile(firstDigit != std::string::npos,
+                    "Profiler GPU column did not render a numeric timing for " + std::string(label) + ": " + line);
+                const double shownMs = std::stod(gpuCell.substr(firstDigit));
+                checkProfile(shownMs > 0.0, "Profiler GPU column rendered non-positive value for " + std::string(label) + ": " + line);
+            };
+            checkRowHasNonZeroGpu("RenderGraph GPU envelope");
+            checkRowHasNonZeroGpu("Triangle (TriangleRasterPass)");
+            checkRowHasNonZeroGpu("Write (RenderGraphBufferWritePass)");
+
+            return RHITestResult::pass("Live self-submitted GPU timings populated non-zero GPU columns in EditorProfiler");
+        } catch (const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(EditorProfilerLiveGPUTimingTest);
+
 } // namespace
 } // namespace metallic::tests

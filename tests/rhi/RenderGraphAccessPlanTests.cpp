@@ -1,5 +1,8 @@
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/Core/SlangCompiler.h"
 #include "RHITest.h"
 #include "harness/Fixtures.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -10,7 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <queue>
+#include <string>
 #include <tuple>
+#include <unordered_map>
 
 namespace metallic::tests {
 namespace {
@@ -1154,6 +1161,695 @@ METALLIC_REGISTER_RHI_TEST(AccessPlanRawVisibilityWriterGenerationTest);
 METALLIC_REGISTER_RHI_TEST(AccessPlanRawVisibilityLayoutGenerationTest);
 METALLIC_REGISTER_RHI_TEST(AccessPlanRawVisibilityInitialQueueTest);
 METALLIC_REGISTER_RHI_TEST(AccessPlanGPUFanoutTest);
+struct AccessPlanVisibilityPush {
+    uint32_t inputResource = 0;
+    uint32_t outputResource = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+constexpr const char* kAccessPlanVisibilityProbeModule = "AccessPlanVisibilityProbe";
+constexpr const char* kAccessPlanVisibilityProbeSearchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders";
+
+render::Result<> compileProbeShaderModule(
+    render::Device& device,
+    const char* entryPoint,
+    std::unique_ptr<render::ShaderModule>& outModule,
+    std::string& log)
+{
+    render::ShaderCompileResult compiled;
+    auto result = render::ShaderRegistry::instance().getShader(render::SlangShaderDesc{
+        .moduleName = kAccessPlanVisibilityProbeModule,
+        .entryPointName = entryPoint,
+        .searchPath = kAccessPlanVisibilityProbeSearchPath,
+    }, compiled.diagnostics).transform([&](auto value) { compiled = std::move(value); });
+    if (!result) {
+        log += std::string("getShader(") + entryPoint + "): " + compiled.diagnostics;
+        return result;
+    }
+    const std::string debugName = std::string(kAccessPlanVisibilityProbeModule) + "." + entryPoint;
+    return render::ShaderRegistry::instance().getShaderModule(device, render::ShaderModuleDesc{
+        .spirv = compiled.spirv,
+        .debugName = debugName.c_str(),
+    }).transform([&](auto value) { outModule = std::move(value); });
+}
+
+class AccessPlanComputeWriteTexturePass final : public render::ComputePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureOutput("image", "Compute-written RGBA8 texture")
+            .storageWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite)
+            .format = render::Format::RGBA8Unorm;
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = render::ResourceRegistry::forDevice(*context.device)
+                .transform([&](auto value) { registry_ = std::move(value); }); !r) {
+            return r;
+        }
+        auto result = compileProbeShaderModule(*context.device, "accessPlanWriteTextureMain", shader_, log);
+        if (!result) { return result; }
+        return render::ShaderRegistry::instance().getComputePipeline(*context.device, render::ComputePipelineDesc{
+            .computeShader = {shader_.get(), "main"},
+            .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(AccessPlanVisibilityPush),
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle image = context.outputTexture("image");
+        if (!image.valid() || !image.view() || !registry_ || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        render::ResourceLease imageLease;
+        if (auto r = registry_->storageImage(*image.view())
+                .transform([&](auto value) { imageLease = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = registry_->bind(context.commandBuffer(), std::array{imageLease}); !r) { return r; }
+        const AccessPlanVisibilityPush push{
+            .inputResource = 0,
+            .outputResource = imageLease.shaderIndex(),
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().pushBindlessData(&push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution()); !r) { return r; }
+        return context.commandBuffer().dispatch((context.width() + 7u) / 8u, (context.height() + 7u) / 8u, 1u);
+    }
+
+private:
+    std::shared_ptr<render::ResourceRegistry> registry_;
+    std::unique_ptr<render::ShaderModule> shader_;
+    std::unique_ptr<render::ComputePipeline> pipeline_;
+};
+
+class AccessPlanComputeReadTexturePass final : public render::ComputePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("source", "Texture read by compute")
+            .sampledRead()
+            .format = render::Format::RGBA8Unorm;
+        reflection.addBufferOutput("pixel", "Captured RGBA8 word")
+            .buffer(16)
+            .storageWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite);
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = render::ResourceRegistry::forDevice(*context.device)
+                .transform([&](auto value) { registry_ = std::move(value); }); !r) {
+            return r;
+        }
+        auto result = compileProbeShaderModule(*context.device, "accessPlanComputeReadTextureMain", shader_, log);
+        if (!result) { return result; }
+        return render::ShaderRegistry::instance().getComputePipeline(*context.device, render::ComputePipelineDesc{
+            .computeShader = {shader_.get(), "main"},
+            .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(AccessPlanVisibilityPush),
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle source = context.inputTexture("source");
+        const render::BufferHandle pixel = context.outputBuffer("pixel");
+        if (!source.valid() || !source.view() || !pixel.valid() || !pixel.buffer() || !registry_ || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        render::ResourceLease sourceLease;
+        render::ResourceLease pixelLease;
+        if (auto r = registry_->sampledImage(*source.view(), render::TextureLayout::ShaderRead)
+                .transform([&](auto value) { sourceLease = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = registry_->storageBuffer(*pixel.buffer())
+                .transform([&](auto value) { pixelLease = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = registry_->bind(context.commandBuffer(), std::array{sourceLease, pixelLease}); !r) { return r; }
+        const AccessPlanVisibilityPush push{
+            .inputResource = sourceLease.shaderIndex(),
+            .outputResource = pixelLease.shaderIndex(),
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().pushBindlessData(&push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution()); !r) { return r; }
+        return context.commandBuffer().dispatch(1u, 1u, 1u);
+    }
+
+private:
+    std::shared_ptr<render::ResourceRegistry> registry_;
+    std::unique_ptr<render::ShaderModule> shader_;
+    std::unique_ptr<render::ComputePipeline> pipeline_;
+};
+
+class AccessPlanFragmentReadTexturePass final : public render::RasterPass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("source", "Same-state ShaderRead texture read in fragment stage")
+            .sampledRead()
+            .format = render::Format::RGBA8Unorm;
+        reflection.addTextureOutput("color", "Fragment output")
+            .colorWrite()
+            .transient(render::RenderGraphInitialization::Clear)
+            .format = render::Format::RGBA8Unorm;
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = render::ResourceRegistry::forDevice(*context.device)
+                .transform([&](auto value) { registry_ = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = compileProbeShaderModule(*context.device, "accessPlanFullscreenVertexMain", vertexShader_, log); !r) { return r; }
+        if (auto r = compileProbeShaderModule(*context.device, "accessPlanFragmentReadTextureMain", fragmentShader_, log); !r) { return r; }
+        return render::ShaderRegistry::instance().getGraphicsPipeline(*context.device, render::GraphicsPipelineDesc{
+            .vertexShader = {vertexShader_.get()},
+            .fragmentShader = {fragmentShader_.get()},
+            .colorFormats = {render::Format::RGBA8Unorm},
+            .colorAttachmentCount = 1,
+            .topology = render::PrimitiveTopology::TriangleList,
+            .usesBindlessHeap = true,
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle source = context.inputTexture("source");
+        const render::TextureHandle color = context.outputTexture("color");
+        if (!source.valid() || !source.view() || !color.valid() || !registry_ || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        render::ResourceLease sourceLease;
+        if (auto r = registry_->sampledImage(*source.view(), render::TextureLayout::ShaderRead)
+                .transform([&](auto value) { sourceLease = std::move(value); }); !r) {
+            return r;
+        }
+        const render::Rect area{.x = 0, .y = 0, .width = context.width(), .height = context.height()};
+        render::RenderingAttachmentDesc attachment{
+            .view = color.view(),
+            .layout = render::TextureLayout::ColorAttachment,
+            .loadOp = render::LoadOp::Clear,
+            .storeOp = render::StoreOp::Store,
+            .clearColor = render::ColorValue{0.0f, 0.0f, 0.0f, 1.0f},
+        };
+        if (auto r = context.commandBuffer().beginRendering({.renderArea = area, .colorAttachments = {&attachment, 1}}); !r) { return r; }
+        if (auto r = context.commandBuffer().setViewport({.width = float(context.width()), .height = float(context.height()), .maxDepth = 1.0f}); !r) { return r; }
+        context.commandBuffer().setScissor(area);
+        if (auto r = registry_->bind(context.commandBuffer(), std::array{sourceLease}); !r) { return r; }
+        const AccessPlanVisibilityPush push{
+            .inputResource = sourceLease.shaderIndex(),
+            .outputResource = 0,
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution(), &push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().draw(3); !r) { return r; }
+        context.commandBuffer().endRendering();
+        return {};
+    }
+
+private:
+    std::shared_ptr<render::ResourceRegistry> registry_;
+    std::unique_ptr<render::ShaderModule> vertexShader_;
+    std::unique_ptr<render::ShaderModule> fragmentShader_;
+    std::unique_ptr<render::GraphicsPipeline> pipeline_;
+};
+
+class AccessPlanFragmentReadBufferPass final : public render::RasterPass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("source", "Same-state General buffer read in fragment stage")
+            .buffer(16)
+            .storageRead()
+            .bindlessBuffer();
+        reflection.addTextureOutput("color", "Fragment output")
+            .colorWrite()
+            .transient(render::RenderGraphInitialization::Clear)
+            .format = render::Format::RGBA8Unorm;
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = compileProbeShaderModule(*context.device, "accessPlanFullscreenVertexMain", vertexShader_, log); !r) { return r; }
+        if (auto r = compileProbeShaderModule(*context.device, "accessPlanFragmentReadBufferMain", fragmentShader_, log); !r) { return r; }
+        return render::ShaderRegistry::instance().getGraphicsPipeline(*context.device, render::GraphicsPipelineDesc{
+            .vertexShader = {vertexShader_.get()},
+            .fragmentShader = {fragmentShader_.get()},
+            .colorFormats = {render::Format::RGBA8Unorm},
+            .colorAttachmentCount = 1,
+            .topology = render::PrimitiveTopology::TriangleList,
+            .usesBindlessHeap = true,
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::BufferHandle source = context.inputBuffer("source");
+        const render::TextureHandle color = context.outputTexture("color");
+        if (!source.valid() || !source.bindlessHandle().valid() || !color.valid() || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        const render::Rect area{.x = 0, .y = 0, .width = context.width(), .height = context.height()};
+        render::RenderingAttachmentDesc attachment{
+            .view = color.view(),
+            .layout = render::TextureLayout::ColorAttachment,
+            .loadOp = render::LoadOp::Clear,
+            .storeOp = render::StoreOp::Store,
+            .clearColor = render::ColorValue{0.0f, 0.0f, 0.0f, 1.0f},
+        };
+        if (auto r = context.commandBuffer().beginRendering({.renderArea = area, .colorAttachments = {&attachment, 1}}); !r) { return r; }
+        if (auto r = context.commandBuffer().setViewport({.width = float(context.width()), .height = float(context.height()), .maxDepth = 1.0f}); !r) { return r; }
+        context.commandBuffer().setScissor(area);
+        const AccessPlanVisibilityPush push{
+            .inputResource = source.bindlessHandle().shaderIndex,
+            .outputResource = 0,
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution(), &push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().draw(3); !r) { return r; }
+        context.commandBuffer().endRendering();
+        return {};
+    }
+
+private:
+    std::unique_ptr<render::ShaderModule> vertexShader_;
+    std::unique_ptr<render::ShaderModule> fragmentShader_;
+    std::unique_ptr<render::GraphicsPipeline> pipeline_;
+};
+
+class AccessPlanGraphicsBufferWritePass final : public render::ComputePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override { return pass_->reflect(context); }
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override { return pass_->compile(context, log); }
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override { return pass_->execute(context); }
+private:
+    std::unique_ptr<render::RenderGraphPass> pass_ = render::builtin_pass::createRenderGraphBufferWritePass();
+};
+
+class AccessPlanGPUReadVisibilityFrontierTest final : public RHITest {
+public:
+    AccessPlanGPUReadVisibilityFrontierTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_access_plan_gpu_read_visibility_frontier";
+    }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "sync", .profile = "sync", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = true, .validation = bench::Validation::Synchronization, .queues = {}},
+            .coverage = {"graph.plan.gpu.compute_write_compute_read_fragment_read.buffer",
+                "graph.plan.gpu.compute_write_compute_read_fragment_read.texture"}};
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        static const bool reg1 = render::registerRenderGraphPassType("AccessPlanGraphicsBufferWritePass",
+            "Graphics-queue compute buffer write", [] { return std::make_unique<AccessPlanGraphicsBufferWritePass>(); });
+        static const bool reg2 = render::registerRenderGraphPassType("AccessPlanGraphicsCopyPass",
+            "Access-plan queue fanout regression", [] { return std::make_unique<AccessPlanGraphicsCopyPass>(); });
+        static const bool reg3 = render::registerRenderGraphPassType("AccessPlanComputeWriteTexturePass",
+            "Compute texture write", [] { return std::make_unique<AccessPlanComputeWriteTexturePass>(); });
+        static const bool reg4 = render::registerRenderGraphPassType("AccessPlanComputeReadTexturePass",
+            "Compute texture read", [] { return std::make_unique<AccessPlanComputeReadTexturePass>(); });
+        static const bool reg5 = render::registerRenderGraphPassType("AccessPlanFragmentReadTexturePass",
+            "Fragment texture read", [] { return std::make_unique<AccessPlanFragmentReadTexturePass>(); });
+        static const bool reg6 = render::registerRenderGraphPassType("AccessPlanFragmentReadBufferPass",
+            "Fragment buffer read", [] { return std::make_unique<AccessPlanFragmentReadBufferPass>(); });
+        (void)reg1; (void)reg2; (void)reg3; (void)reg4; (void)reg5; (void)reg6;
+
+        constexpr uint32_t kDim = 16;
+        constexpr uint64_t kImageBytes = uint64_t(kDim) * kDim * 4ull;
+        constexpr uint32_t kExpectedTexturePixel = 0xFFC08040u;
+        constexpr uint32_t kExpectedBufferPixel = 0xBEEFDD44u;
+        constexpr std::array<uint32_t, 4> kExpectedWords{0x11223344u, 0xAABBCCDDu, 0xDEADBEEFu, 0xCAFEBABEu};
+
+        auto created = bench::createTestDevice(context, {
+            .applicationName = "AccessPlan GPU Read Visibility Frontier",
+            .enableValidation = context.enableValidation,
+            .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+            .enableAsyncCompute = true,
+        });
+        if (!created) {
+            if (render::hasError(created, render::Error::Unsupported)) {
+                return RHITestResult::skip("bindless/sync device unsupported");
+            }
+            return RHITestResult::fail("createTestDevice failed");
+        }
+        auto device = std::move(*created);
+        auto* graphics = device->getQueue(render::QueueType::Graphics);
+        auto* compute = device->getQueue(render::QueueType::Compute);
+        ACCESS_CHECK(graphics != nullptr);
+
+        std::unique_ptr<render::Buffer> readback;
+        ACCESS_REQUIRE(device->createBuffer(render::BufferDesc{
+            .size = kImageBytes,
+            .usage = render::BufferUsageBits::TransferDestination,
+            .memoryLocation = render::MemoryLocation::HostReadback,
+        }).transform([&](auto value) { readback = std::move(value); }));
+
+        std::unique_ptr<render::CommandPool> pool;
+        ACCESS_REQUIRE(device->createCommandPool(*graphics).transform([&](auto value) { pool = std::move(value); }));
+        std::unique_ptr<render::CommandBuffer> cmd;
+        ACCESS_REQUIRE(pool->createCommandBuffer().transform([&](auto value) { cmd = std::move(value); }));
+        render::QueueSubmissionTracker tracker;
+        ACCESS_REQUIRE(tracker.initialize(*device, *graphics));
+
+        const auto readbackPixels = [&](render::RenderGraphExecutor& executor, std::string_view outputName,
+            std::vector<uint32_t>& outPixels) -> render::Result<> {
+            auto* res = executor.outputResource(outputName);
+            if (!res || !res->texture) { return render::makeError(render::Error::InvalidArgument); }
+            render::RenderFrameContext frame(0);
+            if (auto r = frame.begin(0); !r) { return r; }
+            if (auto r = pool->reset(); !r) { return r; }
+            if (auto r = cmd->begin(frame.submissionContext()); !r) { return r; }
+            if (auto r = executor.transitionOutput(*cmd, outputName, ResourceState::TransferSource); !r) { return r; }
+            auto slice = readback->slice({0, kImageBytes});
+            if (!slice) { return render::makeError(slice.error()); }
+            if (auto r = cmd->copyTextureToBuffer({
+                .texture = res->texture, .buffer = *slice,
+                .width = kDim, .height = kDim, .depth = 1, .mipLevel = 0, .baseLayer = 0}); !r) { return r; }
+            if (auto r = cmd->end(); !r) { return r; }
+            render::CommandBuffer* raw = cmd.get();
+            if (auto r = tracker.submit({.commandBuffers = {&raw, 1}}, frame); !r) { return r; }
+            if (auto r = frame.wait(5'000'000'000ull); !r) { return r; }
+            readback->invalidate();
+            const void* mapped = readback->map();
+            if (!mapped) { return render::makeError(render::Error::Failure); }
+            outPixels.resize(size_t(kDim) * kDim);
+            std::memcpy(outPixels.data(), mapped, kImageBytes);
+            readback->unmap();
+            return {};
+        };
+
+        const auto verifyFragmentVisibilityBarrier = [](const render::RenderGraphExecutionSnapshot& snapshot,
+            std::string_view fragmentPassName, AccessBits requiredSourceAccess) -> bool {
+            for (const auto& pass : snapshot.passes) {
+                if (pass.name != fragmentPassName) { continue; }
+                for (const auto& barrier : pass.barriers) {
+                    if (!barrier.executionOnly &&
+                        containsBits(barrier.beforeScope.access, requiredSourceAccess) &&
+                        containsBits(barrier.afterScope.stages, PipelineStageBits::FragmentShader) &&
+                        containsBits(barrier.afterScope.access, AccessBits::ShaderRead)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        // Case A: Buffer ComputeWrite(General) -> ComputeRead(General) -> FragmentRead(General) on same queue.
+        {
+            render::RenderGraph graph;
+            graph.setName("ReadVisibilityBufferSameQueue");
+            graph.addNode("AccessPlanGraphicsBufferWritePass", "Writer");
+            graph.addNode("AccessPlanGraphicsCopyPass", "ComputeReader");
+            graph.addNode("AccessPlanFragmentReadBufferPass", "FragmentReader");
+            graph.addEdge("Writer.data", "ComputeReader.source");
+            graph.addEdge("Writer.data", "FragmentReader.source");
+            graph.markOutput("ComputeReader.data");
+            graph.markOutput("FragmentReader.color");
+
+            render::RenderGraphExecutor executor;
+            executor.setExecutionCaptureEnabled(true);
+            std::string log;
+            render::RenderGraphCompileOptions options{.extraOutputs = {"FragmentReader.color"}, .enablePreviewOutputAccess = true};
+            ACCESS_REQUIRE(executor.compile(*device, graph, kDim, kDim, options, log));
+            ACCESS_REQUIRE(executor.execute({.graphicsQueue = graphics, .computeQueue = graphics}));
+            ACCESS_REQUIRE(executor.waitForSubmittedWork(5'000'000'000ull));
+
+            auto snapshot = executor.executionSnapshot();
+            ACCESS_CHECK(snapshot != nullptr);
+            ACCESS_CHECK(verifyFragmentVisibilityBarrier(*snapshot, "FragmentReader", AccessBits::ShaderWrite));
+
+            auto* compOut = executor.outputResource("ComputeReader.data");
+            ACCESS_CHECK(compOut && compOut->buffer);
+            compOut->buffer->invalidate();
+            const void* mapped = compOut->buffer->map();
+            ACCESS_CHECK(mapped != nullptr);
+            std::array<uint32_t, 4> actualWords{};
+            std::memcpy(actualWords.data(), mapped, sizeof(actualWords));
+            compOut->buffer->unmap();
+            ACCESS_CHECK(actualWords == kExpectedWords);
+
+            std::vector<uint32_t> pixels;
+            ACCESS_REQUIRE(readbackPixels(executor, "FragmentReader.color", pixels));
+            for (uint32_t pixel : pixels) {
+                ACCESS_CHECK(pixel == kExpectedBufferPixel);
+            }
+        }
+
+        // Case B: Texture ComputeWrite(General) -> ComputeRead(ShaderRead, layout transition) -> FragmentRead(ShaderRead).
+        {
+            render::RenderGraph graph;
+            graph.setName("ReadVisibilityTextureSameQueue");
+            graph.addNode("AccessPlanComputeWriteTexturePass", "WriteTex");
+            graph.addNode("AccessPlanComputeReadTexturePass", "ComputeReadTex");
+            graph.addNode("AccessPlanFragmentReadTexturePass", "FragmentReadTex");
+            graph.addEdge("WriteTex.image", "ComputeReadTex.source");
+            graph.addEdge("WriteTex.image", "FragmentReadTex.source");
+            graph.markOutput("ComputeReadTex.pixel");
+            graph.markOutput("FragmentReadTex.color");
+
+            render::RenderGraphExecutor executor;
+            executor.setExecutionCaptureEnabled(true);
+            std::string log;
+            render::RenderGraphCompileOptions options{.extraOutputs = {"FragmentReadTex.color"}, .enablePreviewOutputAccess = true};
+            ACCESS_REQUIRE(executor.compile(*device, graph, kDim, kDim, options, log));
+            ACCESS_REQUIRE(executor.execute({.graphicsQueue = graphics, .computeQueue = graphics}));
+            ACCESS_REQUIRE(executor.waitForSubmittedWork(5'000'000'000ull));
+
+            auto snapshot = executor.executionSnapshot();
+            ACCESS_CHECK(snapshot != nullptr);
+            ACCESS_CHECK(verifyFragmentVisibilityBarrier(*snapshot, "FragmentReadTex",
+                AccessBits::ShaderWrite | AccessBits::MemoryWrite));
+
+            auto* compOut = executor.outputResource("ComputeReadTex.pixel");
+            ACCESS_CHECK(compOut && compOut->buffer);
+            compOut->buffer->invalidate();
+            const void* mapped = compOut->buffer->map();
+            ACCESS_CHECK(mapped != nullptr);
+            uint32_t computePixel = 0;
+            std::memcpy(&computePixel, mapped, sizeof(computePixel));
+            compOut->buffer->unmap();
+            ACCESS_CHECK(computePixel == kExpectedTexturePixel);
+
+            std::vector<uint32_t> pixels;
+            ACCESS_REQUIRE(readbackPixels(executor, "FragmentReadTex.color", pixels));
+            for (uint32_t pixel : pixels) {
+                ACCESS_CHECK(pixel == kExpectedTexturePixel);
+            }
+        }
+
+        ACCESS_REQUIRE(device->waitIdle());
+        return RHITestResult::pass("Buffer and Texture compute-write -> compute-read -> fragment-read chains preserve writer/layout visibility");
+    }
+};
+
+class AccessPlanProductionGraphAuditTest final : public RHITest {
+public:
+    AccessPlanProductionGraphAuditTest()
+    {
+        name = "render_graph_access_plan_production_graph_audit";
+    }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.production_three_stage_read_audit"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        render::registerBuiltInRenderGraphPasses();
+        const std::array<const char*, 4> graphPaths{
+            "Pipelines/Samples/gpu_driven_minizorah_vbuffer.metallic_graph.json",
+            "Pipelines/Samples/gpu_driven_realtime.metallic_graph.json",
+            "Pipelines/Samples/sponza_gi_realtime.metallic_graph.json",
+            "Pipelines/Samples/gpu_driven_sponza.metallic_graph.json",
+        };
+        size_t graphsAudited = 0;
+        size_t totalThreeStageChains = 0;
+        size_t totalCoveredChains = 0;
+
+        for (const char* relativePath : graphPaths) {
+            const auto fullPath = std::filesystem::path(PROJECT_SOURCE_DIR) / relativePath;
+            render::RenderGraph graph;
+            std::string loadMessage;
+            ACCESS_CHECK(render::loadRenderGraphFromFile(fullPath, graph, loadMessage));
+
+            // Topological sort of nodes from declared edges.
+            const auto& nodes = graph.nodes();
+            std::unordered_map<std::string, size_t> nodeIndexByName;
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                nodeIndexByName[nodes[i].name] = i;
+            }
+            std::vector<std::vector<size_t>> adj(nodes.size());
+            std::vector<size_t> indegree(nodes.size(), 0);
+            std::unordered_map<std::string, std::string> inputSourceMap;
+            for (const auto& edge : graph.edges()) {
+                const std::string srcFull = render::makeRenderGraphFieldName(edge.srcPass, edge.srcField);
+                const std::string dstFull = render::makeRenderGraphFieldName(edge.dstPass, edge.dstField);
+                inputSourceMap[dstFull] = srcFull;
+                const auto srcIt = nodeIndexByName.find(edge.srcPass);
+                const auto dstIt = nodeIndexByName.find(edge.dstPass);
+                if (srcIt != nodeIndexByName.end() && dstIt != nodeIndexByName.end() && srcIt->second != dstIt->second) {
+                    adj[srcIt->second].push_back(dstIt->second);
+                    ++indegree[dstIt->second];
+                }
+            }
+            std::queue<size_t> ready;
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (indegree[i] == 0) { ready.push(i); }
+            }
+            std::vector<size_t> order;
+            while (!ready.empty()) {
+                const size_t u = ready.front();
+                ready.pop();
+                order.push_back(u);
+                for (size_t v : adj[u]) {
+                    if (--indegree[v] == 0) { ready.push(v); }
+                }
+            }
+            ACCESS_CHECK(order.size() == nodes.size());
+
+            // Build GraphAccessResource and GraphAccessPass on a unified single-queue schedule
+            // (worst-case for equal-state read/read visibility loss).
+            std::vector<GraphAccessResource> resources;
+            std::unordered_map<std::string, size_t> resourceIdByField;
+            std::vector<GraphAccessPass> accessPasses(order.size());
+
+            for (size_t passIdx = 0; passIdx < order.size(); ++passIdx) {
+                const auto& node = nodes[order[passIdx]];
+                auto pass = render::createRenderGraphPass(node.type);
+                ACCESS_CHECK(pass != nullptr);
+                pass->setProperties(node.properties);
+                render::RenderGraphCompileContext compileCtx{};
+                compileCtx.width = 1280;
+                compileCtx.height = 720;
+                const auto reflection = pass->reflect(compileCtx);
+                const auto kind = pass->kind();
+                for (const auto& field : reflection.fields()) {
+                    if (field.isTemporal()) { continue; }
+                    const std::string fullName = render::makeRenderGraphFieldName(node.name, field.name);
+                    size_t resIdx = SIZE_MAX;
+                    if (field.visibility == render::RenderGraphFieldVisibility::Output) {
+                        resIdx = resources.size();
+                        resources.push_back(GraphAccessResource{.type = field.resourceType});
+                        resourceIdByField[fullName] = resIdx;
+                    } else {
+                        const auto srcIt = inputSourceMap.find(fullName);
+                        if (srcIt == inputSourceMap.end()) { continue; }
+                        const auto resIt = resourceIdByField.find(srcIt->second);
+                        if (resIt == resourceIdByField.end()) { continue; }
+                        resIdx = resIt->second;
+                    }
+                    accessPasses[passIdx].uses.push_back(
+                        render::detail::declaredGraphAccess(resIdx, field.access, kind));
+                }
+            }
+
+            auto plan = buildGraphAccessPlan(resources, accessPasses);
+            ACCESS_CHECK(plan.has_value());
+
+            // Audit every writer -> reader1 -> reader2(distinct stage) chain on each resource.
+            for (size_t resIdx = 0; resIdx < resources.size(); ++resIdx) {
+                size_t lastWriterPass = SIZE_MAX;
+                SyncScope lastWriterScope{};
+                bool hadFirstReader = false;
+                SyncScope firstReaderScope{};
+                for (size_t passIdx = 0; passIdx < plan->passes.size(); ++passIdx) {
+                    const auto& planned = plan->passes[passIdx];
+                    for (const auto& use : planned.uses) {
+                        if (use.resource != resIdx) { continue; }
+                        if (use.writes) {
+                            lastWriterPass = passIdx;
+                            lastWriterScope = use.scope;
+                            hadFirstReader = false;
+                        } else if (lastWriterPass != SIZE_MAX) {
+                            if (!hadFirstReader) {
+                                hadFirstReader = true;
+                                firstReaderScope = use.scope;
+                            } else if (!containsBits(firstReaderScope.stages, use.scope.stages) ||
+                                       !containsBits(firstReaderScope.access, use.scope.access)) {
+                                ++totalThreeStageChains;
+                                const bool covered = hasVisibilityBarrier(*plan, lastWriterPass + 1, passIdx,
+                                    lastWriterScope.stages, lastWriterScope.access, use.scope.stages);
+                                ACCESS_CHECK(covered);
+                                ++totalCoveredChains;
+                            }
+                        }
+                    }
+                }
+            }
+            ++graphsAudited;
+        }
+
+        return RHITestResult::pass(
+            "Audited " + std::to_string(graphsAudited) + " production graphs: " +
+            std::to_string(totalCoveredChains) + "/" + std::to_string(totalThreeStageChains) +
+            " multi-stage write->read->distinct-stage-read chains have explicit visibility barriers");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(AccessPlanGPUReadVisibilityFrontierTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanProductionGraphAuditTest);
 METALLIC_REGISTER_RHI_TEST(ResourceLifecycleContractTest);
 METALLIC_REGISTER_RHI_TEST(CrossFrameTrackerAndVersionPoolTest);
 

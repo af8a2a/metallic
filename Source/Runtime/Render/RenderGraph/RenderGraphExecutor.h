@@ -78,6 +78,8 @@ struct RenderGraphExecutionStats {
     std::vector<RenderGraphNodeExecutionStat> nodes;
     std::vector<SceneStreamingProfile> streaming;
     bool profilingOverflow = false;
+    // Resolved GPU timestamp intervals per queue (0=Graphics, 1=Compute, 2=Copy).
+    std::array<uint32_t, 3> gpuTimingIntervalsUsed{};
     std::vector<RenderGraphProfileSection> preparation;
     std::vector<RenderGraphProfileSection> recordingBoundaries;
     std::vector<RenderGraphProfileSection> subsystems;

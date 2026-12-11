@@ -2366,11 +2366,15 @@ struct RenderGraphExecutor::Impl {
                 for (auto timer : sections) { ready &= intervalReady(timer); }
             }
             if (!ready) { break; }
+            slot.stats.gpuTimingIntervalsUsed = {};
             const auto resolve = [&](TimerRef timer, double& ms, bool& available) {
                 if (timer.queue == UINT32_MAX) { return; }
                 const auto& data = values[timer.queue];
                 ms = slot.queryPools[timer.queue]->durationMilliseconds(data[timer.begin].value, data[timer.begin + 1].value);
                 available = true;
+                if (timer.queue < slot.stats.gpuTimingIntervalsUsed.size()) {
+                    ++slot.stats.gpuTimingIntervalsUsed[timer.queue];
+                }
             };
             resolve(slot.frameTimer, slot.stats.gpuMilliseconds, slot.stats.gpuTimingAvailable);
             for (size_t n = 0; n < slot.stats.nodes.size(); ++n) {
@@ -2421,9 +2425,11 @@ struct RenderGraphExecutor::Impl {
             !metallic::render::RenderFrameContext::from(commands)->completion().valid()) { return; }
         const auto resolved = resolveGpuTimings();
         if (!resolved) { return; }
+        bool hasGraphicsPool = false;
         for (uint32_t offset = 0; offset < kGPUTimingSlotCount; ++offset) {
             const uint32_t index = (nextGpuTimingSlot + offset) % kGPUTimingSlotCount;
             auto& slot = gpuTimingSlots[index];
+            hasGraphicsPool |= slot.queryPools[0] != nullptr;
             // Invalid samples can still belong to accepted GPU work. Pending
             // only describes result collection, never permission to reset.
             if (slot.pending || !slot.completion.isComplete() || !slot.queryPools[0]) { continue; }
@@ -2442,6 +2448,13 @@ struct RenderGraphExecutor::Impl {
             if (auto* queue = device->getQueue(QueueType::Graphics)) { tracyGpuProfiler.beginFrame(*queue, slot.profile); }
             nextGpuTimingSlot = (index + 1) % kGPUTimingSlotCount;
             return;
+        }
+        if (hasGraphicsPool) {
+            lastExecutionStats.profilingOverflow = true;
+            spdlog::warn(
+                "[RenderGraph] All {} GPU timing slots are busy; omitting GPU timestamps for execution {}",
+                kGPUTimingSlotCount,
+                lastExecutionStats.executionId);
         }
     }
 

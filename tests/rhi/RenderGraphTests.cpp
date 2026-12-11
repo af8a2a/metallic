@@ -7947,6 +7947,71 @@ public:
     }
 };
 
+class MultiQueueTimedComputePass final : public render::ComputePass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::CPURecordingPolicy cpuRecordingPolicy() const override { return render::CPURecordingPolicy::ParallelJoined; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override
+    {
+        return inner_->reflect(context);
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        return inner_->compile(context, log);
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        auto scope = context.profileScope("Compute buffer write");
+        return inner_->execute(context);
+    }
+
+private:
+    std::unique_ptr<render::RenderGraphPass> inner_ = render::createRenderGraphPass("RenderGraphBufferWritePass");
+};
+
+class MultiQueueTimedCopyPass final : public render::RenderGraphPass {
+public:
+    render::RenderGraphPassKind kind() const override { return render::RenderGraphPassKind::Unsafe; }
+    render::QueueType queueType() const override { return render::QueueType::Copy; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::CPURecordingPolicy cpuRecordingPolicy() const override { return render::CPURecordingPolicy::ParallelJoined; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("source", "Compute-written buffer")
+            .buffer(16)
+            .transferRead();
+        reflection.addBufferOutput("data", "Copy-queue readback buffer")
+            .buffer(16)
+            .transferWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite);
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        auto scope = context.profileScope("Copy buffer readback");
+        const render::BufferHandle source = context.inputBuffer("source");
+        const render::BufferHandle destination = context.outputBuffer("data");
+        if (!source.valid() || !destination.valid()) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        auto srcSlice = source.buffer()->slice({0, 16});
+        if (!srcSlice) { return render::makeError(srcSlice.error()); }
+        auto dstSlice = destination.buffer()->slice({0, 16});
+        if (!dstSlice) { return render::makeError(dstSlice.error()); }
+        return context.commandBuffer().copyBuffer(*srcSlice, *dstSlice);
+    }
+};
+
 class RenderGraphMultiQueueSubmitTest : public RHITest {
 public:
     RenderGraphMultiQueueSubmitTest()
@@ -7965,11 +8030,23 @@ public:
             0xCAFEBABEu,
         };
 
+        static const bool registeredCompute = render::registerRenderGraphPassType(
+            "MultiQueueTimedComputePass",
+            "Timed async compute write pass",
+            [] { return std::make_unique<MultiQueueTimedComputePass>(); });
+        static const bool registeredCopy = render::registerRenderGraphPassType(
+            "MultiQueueTimedCopyPass",
+            "Timed copy pass",
+            [] { return std::make_unique<MultiQueueTimedCopyPass>(); });
+        (void)registeredCompute;
+        (void)registeredCopy;
+
         std::unique_ptr<render::Device> device;
         render::Result<> result = render::createDevice(render::DeviceDesc{
                 .applicationName = "Metallic RenderGraph Multi Queue Submit Test",
                 .enableValidation = context.enableValidation,
                 .enableBindlessDescriptorHeap = true,
+                .enableAsyncCompute = true,
             }).transform([&](auto rhiValue) { device = std::move(rhiValue); });
         if (!result) {
             if (render::hasError(result, render::Error::Unsupported)) {
@@ -7983,6 +8060,7 @@ public:
 
         render::Queue* graphicsQueue = device->getQueue(render::QueueType::Graphics);
         render::Queue* computeQueue = device->getQueue(render::QueueType::Compute);
+        render::Queue* copyQueue = device->getQueue(render::QueueType::Copy);
         if (graphicsQueue == nullptr) {
             return RHITestResult::fail("multi queue submit device has no graphics queue");
         }
@@ -7993,13 +8071,15 @@ public:
         render::RenderGraph graph;
         graph.setName("MultiQueueSubmit");
         graph.addNode("TriangleRasterPass", "Triangle");
-        graph.addNode("RenderGraphBufferWritePass", "Write");
+        graph.addNode("MultiQueueTimedComputePass", "Write");
+        graph.addNode("MultiQueueTimedCopyPass", "Copy");
+        graph.addEdge("Write.data", "Copy.source");
         graph.markOutput("Triangle.color");
-        graph.markOutput("Write.data");
+        graph.markOutput("Copy.data");
 
         render::RenderGraphExecutor executor;
         std::string log;
-        result = executor.compile(*device, graph, 32, 32, log);
+        result = executor.compile(*device, graph, 64, 64, log);
         if (!result) {
             if (render::hasError(result, render::Error::Unsupported)) {
                 return RHITestResult::skip(log);
@@ -8010,6 +8090,7 @@ public:
         result = executor.execute(render::RenderGraphSubmitDesc{
             .graphicsQueue = graphicsQueue,
             .computeQueue = computeQueue,
+            .copyQueue = copyQueue,
         });
         if (!result) {
             return RHITestResult::fail(std::string("RenderGraphExecutor::execute(RenderGraphSubmitDesc) returned ") + toString(result));
@@ -8020,7 +8101,7 @@ public:
             return RHITestResult::fail(std::string("RenderGraphExecutor::waitForSubmittedWork returned ") + toString(result));
         }
 
-        render::RenderGraphResource* output = executor.outputResource("Write.data");
+        render::RenderGraphResource* output = executor.outputResource("Copy.data");
         if (output == nullptr ||
             output->type != render::RenderGraphResourceType::Buffer ||
             output->buffer == nullptr ||
@@ -8043,8 +8124,193 @@ public:
             return RHITestResult::fail("multi queue buffer graph output bytes did not match expected pattern");
         }
 
+        if (device->capabilities().timestampQueries && graphicsQueue->timestampValidBits() > 0) {
+            std::vector<render::RenderGraphExecutionStats> completed;
+            result = executor.collectCompletedGpuExecutionStats()
+                .transform([&](auto value) { completed = std::move(value); });
+            if (!result) {
+                return RHITestResult::fail(std::string("collectCompletedGpuExecutionStats returned ") + toString(result));
+            }
+            if (completed.size() != 1u) {
+                return RHITestResult::fail("expected 1 completed GPU execution stats sample, got " + std::to_string(completed.size()));
+            }
+            const auto& stats = completed.front();
+            if (stats.profilingOverflow || !stats.gpuTimingAvailable || !(stats.gpuMilliseconds > 0.0)) {
+                return RHITestResult::fail("frame GPU timing unavailable, non-positive, or overflowed");
+            }
+            const auto queueIndexFor = [](render::QueueType type) -> uint32_t {
+                return type == render::QueueType::Compute ? 1u : type == render::QueueType::Copy ? 2u : 0u;
+            };
+            const auto queueSupportsTimestamps = [&](render::QueueType type) -> bool {
+                render::Queue* selected = type == render::QueueType::Compute
+                    ? (computeQueue ? computeQueue : graphicsQueue)
+                    : type == render::QueueType::Copy
+                        ? (copyQueue ? copyQueue : graphicsQueue)
+                        : graphicsQueue;
+                return selected != nullptr && selected->timestampValidBits() > 0;
+            };
+            std::array<uint32_t, 3> expectedIntervals{1u, 0u, 0u}; // Graphics frame interval.
+            bool sawComputeNode = false;
+            bool sawCopyNode = false;
+            for (const auto& node : stats.nodes) {
+                const uint32_t q = queueIndexFor(node.queue);
+                const bool supports = queueSupportsTimestamps(node.queue);
+                if (node.name == "Write") { sawComputeNode = true; }
+                if (node.name == "Copy") { sawCopyNode = true; }
+                if (supports) {
+                    if (!node.gpuTimingAvailable || !(node.gpuMilliseconds > 0.0)) {
+                        return RHITestResult::fail("node '" + node.name + "' missing positive GPU timing");
+                    }
+                    ++expectedIntervals[q];
+                    for (const auto& section : node.sections) {
+                        if (section.cpuOnly) {
+                            if (section.gpuTimingAvailable) {
+                                return RHITestResult::fail("CPU-only section unexpectedly reported GPU timing: " + section.name);
+                            }
+                        } else {
+                            if (!section.gpuTimingAvailable || !(section.gpuMilliseconds >= 0.0)) {
+                                return RHITestResult::fail("section '" + section.name + "' missing GPU timing");
+                            }
+                            ++expectedIntervals[q];
+                        }
+                    }
+                }
+            }
+            if (!sawComputeNode || !sawCopyNode) {
+                return RHITestResult::fail("completed GPU timing stats missing Write or Copy node");
+            }
+            if (stats.gpuTimingIntervalsUsed != expectedIntervals) {
+                return RHITestResult::fail(
+                    "GPU timing interval count mismatch: actual=[" +
+                    std::to_string(stats.gpuTimingIntervalsUsed[0]) + "," +
+                    std::to_string(stats.gpuTimingIntervalsUsed[1]) + "," +
+                    std::to_string(stats.gpuTimingIntervalsUsed[2]) + "] expected=[" +
+                    std::to_string(expectedIntervals[0]) + "," +
+                    std::to_string(expectedIntervals[1]) + "," +
+                    std::to_string(expectedIntervals[2]) + "]");
+            }
+        }
+
         (void)device->waitIdle();
         return RHITestResult::pass();
+    }
+};
+
+class RenderGraphMultiQueueSubmitTimingOverflowRecoveryTest final : public RHITest {
+public:
+    RenderGraphMultiQueueSubmitTimingOverflowRecoveryTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_multi_queue_submit_timing_overflow_recovery";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        std::unique_ptr<render::Device> device;
+        render::Result<> result = render::createDevice(render::DeviceDesc{
+                .applicationName = "Metallic RenderGraph Timing Overflow Recovery Test",
+                .enableValidation = context.enableValidation,
+                .enableBindlessDescriptorHeap = true,
+                .enableAsyncCompute = true,
+            }).transform([&](auto rhiValue) { device = std::move(rhiValue); });
+        if (!result) {
+            if (render::hasError(result, render::Error::Unsupported)) {
+                return RHITestResult::skip(std::string("createDevice returned ") + toString(result));
+            }
+            return RHITestResult::fail(std::string("createDevice returned ") + toString(result));
+        }
+        render::Queue* graphicsQueue = device->getQueue(render::QueueType::Graphics);
+        if (!graphicsQueue || !device->capabilities().timestampQueries || graphicsQueue->timestampValidBits() == 0) {
+            return RHITestResult::skip("Graphics timestamp queries are unsupported on this device");
+        }
+
+        render::RenderGraph graph;
+        graph.setName("TimingOverflowRecovery");
+        graph.addNode("ClearColorPass", "Clear", {{"color", {0.2f, 0.4f, 0.6f, 1.0f}}});
+        graph.markOutput("Clear.color");
+
+        render::RenderGraphExecutor executor;
+        std::string log;
+        result = executor.compile(*device, graph, 32, 32, log);
+        if (!result) {
+            return RHITestResult::fail("compile failed: " + log);
+        }
+
+        render::QueueSubmissionTracker tracker;
+        result = tracker.initialize(*device, *graphicsQueue);
+        if (!result) { return RHITestResult::fail("QueueSubmissionTracker::initialize failed"); }
+
+        std::unique_ptr<render::CommandPool> pool;
+        result = device->createCommandPool(*graphicsQueue)
+            .transform([&](auto value) { pool = std::move(value); });
+        if (!result) { return RHITestResult::fail("createCommandPool failed"); }
+
+        // Record 4 back-to-back graph executions within one frame submission to
+        // deterministically occupy all 3 GPU timing slots and trigger overflow on the 4th.
+        render::RenderFrameContext frame(0);
+        result = frame.begin(0);
+        if (!result) { return RHITestResult::fail("frame.begin failed"); }
+
+        std::array<std::unique_ptr<render::CommandBuffer>, 4> cmds;
+        std::array<render::CommandBuffer*, 4> rawCmds{};
+        for (uint32_t i = 0; i < 4u; ++i) {
+            result = pool->createCommandBuffer().transform([&](auto value) { cmds[i] = std::move(value); });
+            if (!result) { return RHITestResult::fail("createCommandBuffer failed"); }
+            result = cmds[i]->begin(frame.submissionContext());
+            if (!result) { return RHITestResult::fail("cmd.begin failed"); }
+            result = executor.execute(*cmds[i]);
+            if (!result) { return RHITestResult::fail("executor.execute failed at execution " + std::to_string(i)); }
+            const bool overflowed = executor.executionStats().profilingOverflow;
+            if (i < 3u && overflowed) {
+                return RHITestResult::fail("unexpected profilingOverflow before all 3 timing slots were exhausted");
+            }
+            if (i == 3u && !overflowed) {
+                return RHITestResult::fail("4th concurrent execution did not report profilingOverflow when all 3 GPU timing slots were busy");
+            }
+            result = cmds[i]->end();
+            if (!result) { return RHITestResult::fail("cmd.end failed"); }
+            rawCmds[i] = cmds[i].get();
+        }
+
+        result = tracker.submit(render::QueueSubmitDesc{.commandBuffers = rawCmds}, frame);
+        if (!result) { return RHITestResult::fail("tracker.submit failed"); }
+        result = frame.wait(5'000'000'000ull);
+        if (!result) { return RHITestResult::fail("frame.wait failed"); }
+
+        std::vector<render::RenderGraphExecutionStats> completed;
+        result = executor.collectCompletedGpuExecutionStats()
+            .transform([&](auto value) { completed = std::move(value); });
+        if (!result) { return RHITestResult::fail("collectCompletedGpuExecutionStats failed after submit"); }
+        if (completed.size() != 3u) {
+            return RHITestResult::fail("expected 3 resolved timing samples from the 3 busy slots, got " + std::to_string(completed.size()));
+        }
+        for (const auto& stats : completed) {
+            if (!stats.gpuTimingAvailable || !(stats.gpuMilliseconds > 0.0) || stats.profilingOverflow) {
+                return RHITestResult::fail("resolved timing slot sample invalid after completion");
+            }
+        }
+
+        // Recovery: once slots retire, a subsequent self-submitted execution must time cleanly without overflow.
+        result = executor.execute(render::RenderGraphSubmitDesc{
+            .graphicsQueue = graphicsQueue,
+            .computeQueue = device->getQueue(render::QueueType::Compute),
+        });
+        if (!result) { return RHITestResult::fail("recovery execute failed"); }
+        result = executor.waitForSubmittedWork(5'000'000'000ull);
+        if (!result) { return RHITestResult::fail("recovery waitForSubmittedWork failed"); }
+        if (executor.executionStats().profilingOverflow) {
+            return RHITestResult::fail("profilingOverflow persisted after timing slots retired");
+        }
+        completed.clear();
+        result = executor.collectCompletedGpuExecutionStats()
+            .transform([&](auto value) { completed = std::move(value); });
+        if (!result || completed.size() != 1u ||
+            !completed.front().gpuTimingAvailable || !(completed.front().gpuMilliseconds > 0.0)) {
+            return RHITestResult::fail("GPU timing did not recover after timing slot exhaustion");
+        }
+
+        (void)device->waitIdle();
+        return RHITestResult::pass("GPU timing slot exhaustion reported profilingOverflow and recovered cleanly after retirement");
     }
 };
 
@@ -11159,6 +11425,241 @@ METALLIC_REGISTER_RHI_TEST(RenderGraphStreamedAsyncAccelerationStructureTest);
 METALLIC_REGISTER_RHI_TEST(ImportancePdfSizeTest);
 METALLIC_REGISTER_RHI_TEST(ReGIRGridLayoutTest);
 METALLIC_REGISTER_RHI_TEST(EnvironmentSubsystemAsyncSnapshotTest);
+class RenderGraphVisibilityHZBSecondFrameAliasingTest final : public RHITest {
+public:
+    RenderGraphVisibilityHZBSecondFrameAliasingTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_visibility_hzb_second_frame_aliasing";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        constexpr uint32_t kWidth = 192;
+        constexpr uint32_t kHeight = 192;
+        constexpr uint64_t kReadbackBytes = uint64_t(kWidth) * kHeight * 4ull;
+
+        const auto makeVisibilityProps = []() -> render::RenderGraphProperties {
+            return render::RenderGraphProperties{
+                {"path", "Asset/StandfordBunny/scene.gltf"},
+                {"mode", "meshlet"},
+                {"camera", {
+                    {"projection", "perspective"},
+                    {"fovDegrees", 60.0f},
+                    {"znear", 0.1f},
+                    {"zfar", 10000.0f},
+                    {"reversedZ", true},
+                    {"eye", {-0.0168404f, 0.110154f, 0.22f}},
+                    {"center", {-0.0168404f, 0.110154f, -0.00153695f}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                }},
+            };
+        };
+
+        // 1. Direct RenderGraphPreviewRenderer second-frame HZB check.
+        {
+            render::RenderGraphPreviewRenderer preview;
+            render::Result<> result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false);
+            if (!result) {
+                if (render::hasError(result, render::Error::Unsupported)) {
+                    return RHITestResult::skip("RenderGraphPreviewRenderer is unsupported");
+                }
+                return RHITestResult::fail(std::string("initializeSharedPreview returned ") + toString(result));
+            }
+            render::RenderGraph graph;
+            graph.setName("VisibilityHZBPreview");
+            graph.addNode("VisibilityBufferPass", "GPUDriven", makeVisibilityProps());
+            graph.markOutput("GPUDriven.color");
+            for (uint32_t frame = 0; frame < 2u; ++frame) {
+                result = preview.render(graph, kWidth, kHeight);
+                if (!result) {
+                    if (render::hasError(result, render::Error::Unsupported)) {
+                        return RHITestResult::skip("VisibilityBufferPass is unsupported: " + preview.lastLog());
+                    }
+                    return RHITestResult::fail(
+                        "Preview frame " + std::to_string(frame) + " returned " + toString(result) + ": " + preview.lastLog());
+                }
+            }
+            if (countVisiblePixels(preview.pixels()) < 512u) {
+                return RHITestResult::fail("VisibilityBufferPass preview second-frame HZB produced too few visible pixels");
+            }
+        }
+
+        // 2. Explicit aliasing OFF vs ON comparison across frame 0, frame 1 (HZB active), and frame 2 (camera motion).
+        std::unique_ptr<render::Device> device;
+        render::DeviceDesc deviceDesc = render::RenderGraphPreviewRenderer::defaultDeviceDesc(context.enableValidation);
+        deviceDesc.applicationName = "Metallic Visibility HZB Aliasing Test";
+        deviceDesc.enableAsyncCompute = true;
+        render::Result<> result = render::createDevice(deviceDesc)
+            .transform([&](auto value) { device = std::move(value); });
+        if (!result) {
+            if (render::hasError(result, render::Error::Unsupported)) {
+                return RHITestResult::skip(std::string("createDevice returned ") + toString(result));
+            }
+            return RHITestResult::fail(std::string("createDevice returned ") + toString(result));
+        }
+        if (!device->capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("DeviceCapabilities::bindlessDescriptorHeap is false");
+        }
+        render::Queue* graphicsQueue = device->getQueue(render::QueueType::Graphics);
+        render::Queue* computeQueue = device->getQueue(render::QueueType::Compute);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Graphics queue unavailable");
+        }
+
+        std::unique_ptr<render::Buffer> readbackBuffer;
+        result = device->createBuffer(render::BufferDesc{
+                .size = kReadbackBytes,
+                .usage = render::BufferUsageBits::TransferDestination,
+                .memoryLocation = render::MemoryLocation::HostReadback,
+            }).transform([&](auto value) { readbackBuffer = std::move(value); });
+        if (!result) { return RHITestResult::fail("createBuffer(readback) failed"); }
+
+        std::unique_ptr<render::CommandPool> pool;
+        result = device->createCommandPool(*graphicsQueue)
+            .transform([&](auto value) { pool = std::move(value); });
+        if (!result) { return RHITestResult::fail("createCommandPool failed"); }
+
+        std::unique_ptr<render::CommandBuffer> cmd;
+        result = pool->createCommandBuffer().transform([&](auto value) { cmd = std::move(value); });
+        if (!result) { return RHITestResult::fail("createCommandBuffer failed"); }
+
+        render::QueueSubmissionTracker tracker;
+        result = tracker.initialize(*device, *graphicsQueue);
+        if (!result) { return RHITestResult::fail("QueueSubmissionTracker::initialize failed"); }
+
+        std::array<std::vector<uint32_t>, 3> baselineFrames;
+        std::array<std::vector<uint32_t>, 3> aliasedFrames;
+
+        for (bool enableAliasing : {false, true}) {
+            render::RenderGraph graph;
+            graph.setName(enableAliasing ? "VisibilityHZBAliasingOn" : "VisibilityHZBAliasingOff");
+            graph.addNode("VisibilityBufferPass", "GPUDriven", makeVisibilityProps());
+            graph.addNode("CopyColorPass", "Copy1");
+            graph.addNode("CopyColorPass", "Copy2");
+            graph.addNode("CopyColorPass", "Copy3");
+            graph.addNode("CopyColorPass", "Copy4");
+            graph.addEdge("GPUDriven.color", "Copy1.source");
+            graph.addEdge("Copy1.color", "Copy2.source");
+            graph.addEdge("Copy2.color", "Copy3.source");
+            graph.addEdge("Copy3.color", "Copy4.source");
+            graph.markOutput("Copy4.color");
+
+            render::HistoryResourceManager history;
+            result = history.initialize(*device);
+            if (!result) { return RHITestResult::fail("HistoryResourceManager::initialize failed"); }
+
+            render::RenderGraphExecutor executor;
+            render::RenderGraphCompileOptions options{
+                .extraOutputs = {"Copy4.color"},
+                .enablePreviewOutputAccess = true,
+                .enableTextureAliasing = enableAliasing,
+                .enableBufferAliasing = enableAliasing,
+            };
+            std::string log;
+            result = executor.compile(*device, graph, kWidth, kHeight, options, log);
+            if (!result) {
+                if (render::hasError(result, render::Error::Unsupported)) {
+                    return RHITestResult::skip(log);
+                }
+                return RHITestResult::fail(std::string("compile(aliasing=") + (enableAliasing ? "on" : "off") + ") failed: " + log);
+            }
+            const auto& mem = executor.textureMemoryStats();
+            if (mem.aliasingEnabled != enableAliasing || !mem.complete) {
+                return RHITestResult::fail("textureMemoryStats mismatch for VisibilityBufferPass aliasing graph");
+            }
+            if (enableAliasing && mem.aliasedTextureCount == 0u) {
+                return RHITestResult::fail("expected transient CopyColorPass textures to alias when enableTextureAliasing=true");
+            }
+
+            auto& targetFrames = enableAliasing ? aliasedFrames : baselineFrames;
+            for (uint32_t frame = 0; frame < 3u; ++frame) {
+                if (frame == 2u) {
+                    render::RenderGraphNode* node = graph.findNode("GPUDriven");
+                    if (!node || !graph.setNodeRuntimeProperty(node->id, "camera.fovDegrees", 20.0f)) {
+                        return RHITestResult::fail("failed to update camera.fovDegrees for frame 2");
+                    }
+                    executor.syncRuntimeProperties(graph);
+                }
+                result = executor.execute(render::RenderGraphSubmitDesc{
+                    .graphicsQueue = graphicsQueue,
+                    .computeQueue = computeQueue,
+                    .historyResources = &history,
+                });
+                if (!result) {
+                    return RHITestResult::fail(
+                        std::string("execute(aliasing=") + (enableAliasing ? "on" : "off") +
+                        ", frame=" + std::to_string(frame) + ") returned " + toString(result));
+                }
+                result = executor.waitForSubmittedWork(5'000'000'000ull);
+                if (!result) { return RHITestResult::fail("waitForSubmittedWork failed"); }
+
+                render::RenderGraphResource* output = executor.outputResource("Copy4.color");
+                if (!output || !output->texture) {
+                    return RHITestResult::fail("Copy4.color output missing");
+                }
+                render::RenderFrameContext copyFrame(frame);
+                result = copyFrame.begin(frame);
+                if (!result) { return RHITestResult::fail("copyFrame.begin failed"); }
+                result = pool->reset();
+                if (!result) { return RHITestResult::fail("pool->reset failed"); }
+                result = cmd->begin(copyFrame.submissionContext());
+                if (!result) { return RHITestResult::fail("cmd->begin failed"); }
+                result = executor.transitionOutput(*cmd, "Copy4.color", render::ResourceState::TransferSource);
+                if (!result) { return RHITestResult::fail("transitionOutput failed"); }
+                auto slice = readbackBuffer->slice({0, kReadbackBytes});
+                if (!slice) { return RHITestResult::fail("readbackBuffer->slice failed"); }
+                result = cmd->copyTextureToBuffer(render::BufferTextureRegion{
+                    .texture = output->texture,
+                    .buffer = *slice,
+                    .width = kWidth,
+                    .height = kHeight,
+                    .depth = 1,
+                    .mipLevel = 0,
+                    .baseLayer = 0,
+                });
+                if (!result) { return RHITestResult::fail("copyTextureToBuffer failed"); }
+                result = cmd->end();
+                if (!result) { return RHITestResult::fail("cmd->end failed"); }
+                render::CommandBuffer* raw = cmd.get();
+                result = tracker.submit(render::QueueSubmitDesc{.commandBuffers = {&raw, 1}}, copyFrame);
+                if (!result) { return RHITestResult::fail("readback submit failed"); }
+                result = copyFrame.wait(5'000'000'000ull);
+                if (!result) { return RHITestResult::fail("readback wait failed"); }
+
+                readbackBuffer->invalidate();
+                const void* mapped = readbackBuffer->map();
+                if (!mapped) { return RHITestResult::fail("readbackBuffer->map failed"); }
+                targetFrames[frame].resize(size_t(kWidth) * kHeight);
+                std::memcpy(targetFrames[frame].data(), mapped, kReadbackBytes);
+                readbackBuffer->unmap();
+
+                const uint32_t visible = countVisiblePixels(targetFrames[frame]);
+                if (visible < 512u) {
+                    return RHITestResult::fail(
+                        std::string("too few visible pixels (") + std::to_string(visible) +
+                        ") for aliasing=" + (enableAliasing ? "on" : "off") + " frame=" + std::to_string(frame));
+                }
+            }
+            if (targetFrames[0] != targetFrames[1]) {
+                return RHITestResult::fail(
+                    std::string("stationary second-frame HZB diverged from frame 0 with aliasing=") +
+                    (enableAliasing ? "on" : "off"));
+            }
+            (void)device->waitIdle();
+        }
+
+        for (uint32_t frame = 0; frame < 3u; ++frame) {
+            if (baselineFrames[frame] != aliasedFrames[frame]) {
+                return RHITestResult::fail("aliasing OFF vs ON pixels differed at frame " + std::to_string(frame));
+            }
+        }
+        return RHITestResult::pass("VisibilityBufferPass second-frame HZB succeeds and matches pixel-for-pixel with aliasing OFF and ON");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(RenderGraphMultiQueueSubmitTimingOverflowRecoveryTest);
+METALLIC_REGISTER_RHI_TEST(RenderGraphVisibilityHZBSecondFrameAliasingTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphMissingSubsystemDiagnosticTest);
 METALLIC_REGISTER_RHI_TEST(RenderSubsystemHostLifecycleTest);
 
