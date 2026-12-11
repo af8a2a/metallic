@@ -30,6 +30,27 @@ enum class HighHeelPostureMode : uint8_t {
     ProceduralAnklePose = 3,// Live ankle plantarflexion + toe dorsiflexion + COM lift
 };
 
+struct CharacterMorphSliderDesc {
+    uint32_t index = 0;
+    std::string name;
+    std::string group;
+    float minValue = -1.0f;
+    float maxValue = 1.5f;
+};
+
+struct CharacterRigStatus {
+    bool loaded = false;
+    std::string rigName;
+    uint32_t xpmsseBoneCount = 0;
+    uint32_t customBoneCount = 0;
+    uint32_t matchedMeshCount = 0;
+    uint32_t skinnedVertexCount = 0;
+    uint32_t morphEntryCount = 0;
+    HighHeelPostureMode manifestHighHeelMode = HighHeelPostureMode::Flat;
+    float manifestHighHeelLiftMeters = 0.0f;
+    float effectiveProceduralLiftMeters = 0.0f;
+};
+
 struct CharacterRigRuntimeControls {
     bool enabled = true;
     CharacterPosePreset posePreset = CharacterPosePreset::RelaxedStudio;
@@ -41,6 +62,7 @@ struct CharacterRigRuntimeControls {
     bool useDualQuaternionSkinning = true;
     bool legIkEnabled = true;
     float fixedTimeSeconds = -1.0f; // >= 0 overrides continuous clock (deterministic captures)
+    std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
 
 class CharacterRigSubsystem final : public IRenderSubsystem {
@@ -95,6 +117,16 @@ public:
     // Effective vertical height lift above rest soles (for capture camera framing).
     float effectiveVerticalLiftMeters() const;
 
+    // M2.2 Live Body & Outfit Lock-Step Morph Sliders
+    const std::vector<CharacterMorphSliderDesc>& morphSliders() const { return morphSliders_; }
+    std::span<const float> morphWeights() const { return morphWeights_; }
+    bool setMorphWeight(uint32_t sliderIndex, float weight);
+    bool setMorphWeightByName(std::string_view name, float weight);
+    void resetAllMorphWeights();
+    void applyMorphPreset(std::span<const std::pair<std::string_view, float>> overrides);
+    bool hasActiveMorphs() const;
+    CharacterRigStatus status() const;
+
     const std::string& lastLog() const { return lastLog_; }
 
 private:
@@ -115,6 +147,9 @@ private:
         uint32_t vertexCount = 0;
         std::vector<uint16_t> joints; // 4 * vertexCount
         std::vector<float> weights;   // 4 * vertexCount
+        // M2.2 Per-canonical-vertex sparse morph CSR table (size vertexCount + 1)
+        std::vector<uint32_t> morphOffsets;
+        std::vector<CharacterMorphEntry> morphEntries;
     };
 
     static std::filesystem::path locateRigManifest(const scene::Scene& scene);
@@ -158,8 +193,12 @@ private:
     float lastProceduralLiftMeters_ = 0.0f;
     uint64_t poseSignatureHash_ = 0;
 
+    std::string loadedRigName_;
+    uint32_t xpmsseBoneCount_ = 0;
     std::vector<BoneDef> bones_;
     std::vector<RigMeshSkin> meshSkins_;
+    std::vector<CharacterMorphSliderDesc> morphSliders_;
+    std::vector<float> morphWeights_;
     std::vector<float4x4> currentWorldMats_;
     std::vector<float4x4> currentSkinMats_;
     std::vector<CharacterBoneSkinData> cpuBoneSkinData_;
@@ -194,9 +233,12 @@ private:
     bool scalpResetPending_ = true;
     uint64_t lastFrameIndex_ = UINT64_MAX;
     std::shared_ptr<Buffer> boneDataUploadRing_[3];
+    std::shared_ptr<Buffer> morphWeightsUploadRing_[3];
     uint32_t boneRingCursor_ = 0;
     std::shared_ptr<Buffer> skinnedVerticesBuffer_;
     std::shared_ptr<Buffer> skinnedClustersBuffer_;
+    std::shared_ptr<Buffer> morphEntriesBuffer_;
+    uint32_t boundMorphEntryCount_ = 0;
     std::shared_ptr<Buffer> prevStreamPositionsBuffer_;
     std::shared_ptr<Buffer> prevStreamPageTableBuffer_;
 

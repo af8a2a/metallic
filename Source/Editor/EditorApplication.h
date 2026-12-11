@@ -99,6 +99,7 @@ private:
     void drawPanels();
     void drawScenePanel();
     void drawRuntimeSettingsPanel();
+    void drawCharacterRigPanel();
     void drawInspectorPanel();
     void drawStatisticsPanel();
     void drawStreamlineDebugPanel();
@@ -478,6 +479,7 @@ private:
     bool streamlineDebugOpen_ = false;
     bool inspectorOpen_ = true;
     bool runtimeSettingsOpen_ = true;
+    bool characterRigOpen_ = true;
     bool statisticsOpen_ = true;
     bool graphEditorPositionsInitialized_ = false;
     bool snapEnabled_ = false;
@@ -526,6 +528,7 @@ private:
     char sceneFilePath_[260] = "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
     char graphNodeNameBuffer_[128] = {};
     char renderPassSearch_[128] = {};
+    char characterMorphFilter_[128] = {};
     char graphOutputBuffer_[128] = "Bunny.color";
     char previewOutputBuffer_[128] = "Bunny.color";
     std::string activePreviewOutput_ = "Bunny.color";

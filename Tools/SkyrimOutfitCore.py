@@ -33,15 +33,50 @@ from SkyrimBodyCore import (
     NifRichShape,
     NifShaderInfo,
     OspSliderSet,
+    SparseMorph,
     _get_str,
     apply_weight_and_trip,
     evaluate_osp_preset_on_shape,
     parse_bodyslide_preset,
     parse_nif_full,
     parse_nif_header,
+    parse_osd,
     parse_osp,
     parse_trip_tri,
 )
+
+# Curated 28 CBBE 3BA anatomical sliders exported for M2.2 GPU real-time lock-step body+outfit morphing.
+CURATED_MORPH_SLIDERS: list[tuple[str, str]] = [
+    ("Chest", "Breasts"),
+    ("Chest", "BreastsSmall"),
+    ("Chest", "BreastsNewSH"),
+    ("Chest", "BreastsFantasy"),
+    ("Chest", "BreastHeight"),
+    ("Chest", "BreastCleavage"),
+    ("Chest", "BreastGravity2"),
+    ("Torso", "Waist"),
+    ("Torso", "WideWaistLine"),
+    ("Torso", "BigTorso"),
+    ("Torso", "ShoulderWidth"),
+    ("Torso", "Belly"),
+    ("Torso", "TummyTuck"),
+    ("Torso", "ChubbyWaist"),
+    ("Hips", "Hips"),
+    ("Hips", "BigButt"),
+    ("Hips", "Butt"),
+    ("Hips", "ButtSmall"),
+    ("Hips", "AppleCheeks"),
+    ("Hips", "HipBone"),
+    ("Limbs", "Thighs"),
+    ("Limbs", "SlimThighs"),
+    ("Limbs", "ChubbyLegs"),
+    ("Limbs", "CalfSize"),
+    ("Limbs", "Arms"),
+    ("Limbs", "ChubbyArms"),
+    ("Limbs", "WristSize"),
+    ("Limbs", "AnkleSize"),
+]
+CURATED_MORPH_NAMES: set[str] = {name for _, name in CURATED_MORPH_SLIDERS}
 
 
 # ---------------------------------------------------------------------------
@@ -776,6 +811,96 @@ class LoadedOutfitShape:
     tris: np.ndarray             # (T, 3) uint32
     hh_offset_sky: float
     source_nif: Path | None = None
+    morphs_m: dict[str, SparseMorph] = field(default_factory=dict)
+
+
+def extract_osp_metric_morphs(
+    nverts: int,
+    slider_set: OspSliderSet,
+    shape_target: str,
+    shapedata_roots: list[Path],
+    metric_space: CanonicalMetricSpace,
+    allowed_names: set[str] = CURATED_MORPH_NAMES,
+    osd_cache: dict[Path, dict[str, SparseMorph]] | None = None,
+    min_delta_m: float = 5e-5,
+) -> dict[str, SparseMorph]:
+    """
+    Extract sparse canonical-metric morph deltas (relative to baked baseline) for one OSP shape.
+    Honors slider.invert so +dw produces the exact same direction as TRIP / .mcmorph.bin.
+    """
+    cache = osd_cache if osd_cache is not None else {}
+
+    def resolve_osd_block(file_rel: str, fallback_name: str) -> SparseMorph | None:
+        norm = file_rel.replace("/", "\\")
+        if ".osd\\" not in norm.lower():
+            return None
+        idx = norm.lower().index(".osd\\")
+        osd_rel = norm[: idx + 4]
+        block_name = norm[idx + 5 :]
+        for root in shapedata_roots:
+            for c in (root / slider_set.data_folder / osd_rel, root / osd_rel):
+                if c.exists():
+                    if c not in cache:
+                        cache[c] = parse_osd(c)
+                    blocks = cache[c]
+                    return blocks.get(block_name) or blocks.get(fallback_name)
+        return None
+
+    out: dict[str, SparseMorph] = {}
+    for sl in slider_set.sliders:
+        if sl.is_uv or sl.zap or sl.name not in allowed_names:
+            continue
+        sign = -1.0 if sl.invert else 1.0
+        accum: np.ndarray | None = None
+        for ref in sl.data_refs:
+            if ref.target != shape_target:
+                continue
+            m = resolve_osd_block(ref.file_rel, ref.name)
+            if m is None or len(m.indices) == 0:
+                continue
+            if accum is None:
+                accum = np.zeros((nverts, 3), dtype=np.float32)
+            valid = m.indices < nverts
+            if np.any(valid):
+                accum[m.indices[valid]] += m.deltas[valid] * np.float32(sign)
+        if accum is None:
+            continue
+        deltas_m = metric_space.delta_to_gltf(accum).astype(np.float32)
+        mag = np.linalg.norm(deltas_m, axis=1)
+        keep = np.nonzero(mag > min_delta_m)[0].astype(np.uint32)
+        if len(keep) > 0:
+            out[sl.name] = SparseMorph(name=sl.name, indices=keep, deltas=np.ascontiguousarray(deltas_m[keep]))
+    return out
+
+
+def extract_trip_metric_morphs(
+    nverts: int,
+    trip_morphs: dict[str, SparseMorph] | None,
+    metric_space: CanonicalMetricSpace,
+    allowed_names: set[str] = CURATED_MORPH_NAMES,
+    min_delta_m: float = 5e-5,
+) -> dict[str, SparseMorph]:
+    """Convert TRIP sparse morphs for one shape into canonical metric space."""
+    if not trip_morphs:
+        return {}
+    out: dict[str, SparseMorph] = {}
+    for name, m in trip_morphs.items():
+        if name not in allowed_names or len(m.indices) == 0:
+            continue
+        valid = m.indices < nverts
+        if not np.any(valid):
+            continue
+        idx = m.indices[valid].astype(np.uint32)
+        deltas_m = metric_space.delta_to_gltf(m.deltas[valid]).astype(np.float32)
+        mag = np.linalg.norm(deltas_m, axis=1)
+        keep = mag > min_delta_m
+        if np.any(keep):
+            out[name] = SparseMorph(
+                name=name,
+                indices=np.ascontiguousarray(idx[keep]),
+                deltas=np.ascontiguousarray(deltas_m[keep]),
+            )
+    return out
 
 
 def load_outfit_piece_osp(
@@ -818,6 +943,7 @@ def load_outfit_piece_osp(
 
     loaded: list[LoadedOutfitShape] = []
     stats = {"kept_garment": 0, "kept_hh_feet": 0, "dropped_body": 0, "dropped_proxy": 0}
+    osd_cache: dict[Path, dict[str, SparseMorph]] = {}
 
     for s in shapes:
         role = classify_outfit_shape(s, hh_offset)
@@ -841,6 +967,9 @@ def load_outfit_piece_osp(
 
         v_m = metric_space.pos_to_gltf(v_sky)
         n_m = compute_smooth_normals(v_m, tris)
+        morphs_m = extract_osp_metric_morphs(
+            len(s.verts), matched, tgt, shapedata_roots, metric_space, osd_cache=osd_cache
+        )
         loaded.append(
             LoadedOutfitShape(
                 piece_name=slider_set_name,
@@ -854,6 +983,7 @@ def load_outfit_piece_osp(
                 tris=tris,
                 hh_offset_sky=hh_offset,
                 source_nif=src_nif,
+                morphs_m=morphs_m,
             )
         )
         if role == "highheel_feet":
@@ -903,6 +1033,7 @@ def load_outfit_piece_trip(
         )
         v_m = metric_space.pos_to_gltf(v_sky)
         n_m = compute_smooth_normals(v_m, s0.tris)
+        morphs_m = extract_trip_metric_morphs(len(s0.verts), smorphs, metric_space)
         loaded.append(
             LoadedOutfitShape(
                 piece_name=nif_0_path.stem.removesuffix("_0"),
@@ -916,6 +1047,7 @@ def load_outfit_piece_trip(
                 tris=s0.tris.copy(),
                 hh_offset_sky=hh_offset,
                 source_nif=nif_0_path,
+                morphs_m=morphs_m,
             )
         )
         if role == "highheel_feet":

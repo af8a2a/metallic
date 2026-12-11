@@ -2,6 +2,7 @@
 #include "Runtime/Render/Core/ShaderWarmup.h"
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
@@ -570,6 +571,218 @@ void EditorApplication::drawRuntimeSettingsPanel()
     }
     ImGui::PopID();
     ImGui::PopID();
+    ImGui::End();
+}
+
+void EditorApplication::drawCharacterRigPanel()
+{
+    if (!characterRigOpen_) {
+        return;
+    }
+
+    // Dock alongside Runtime Settings / Scene Browser by default.
+    if (const ImGuiWindow* dockRef = ImGui::FindWindowByName("Runtime Settings");
+        dockRef != nullptr && dockRef->DockId != 0) {
+        ImGui::SetNextWindowDockID(dockRef->DockId, ImGuiCond_FirstUseEver);
+    } else if (const ImGuiWindow* sceneWindow = ImGui::FindWindowByName("Scene Browser");
+               sceneWindow != nullptr && sceneWindow->DockId != 0) {
+        ImGui::SetNextWindowDockID(sceneWindow->DockId, ImGuiCond_FirstUseEver);
+    }
+
+    if (!ImGui::Begin("Character Rig", &characterRigOpen_)) {
+        ImGui::End();
+        return;
+    }
+
+    auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+    if (rig == nullptr || !rig->hasActiveRigForScene(&scene_)) {
+        ImGui::TextDisabled("No character rig (.mcrig.json) loaded for this scene.");
+        ImGui::TextWrapped("Load a canonical metric character or outfit scene (e.g. AnnieFullBody_FawniaPBR) to control live posing, high-heel posture, and GPU body/outfit morph sliders.");
+        ImGui::End();
+        return;
+    }
+
+    const render::CharacterRigStatus st = rig->status();
+    ImGui::Text("Rig: %s", st.rigName.c_str());
+    ImGui::TextDisabled("%u XPMSSE + %u SMP bones | %u meshes | %u verts | %u morphs",
+        st.xpmsseBoneCount,
+        st.customBoneCount,
+        st.matchedMeshCount,
+        st.skinnedVertexCount,
+        st.morphEntryCount);
+
+    render::CharacterRigRuntimeControls ctrl = rig->controls();
+    bool ctrlChanged = false;
+
+    ImGui::Separator();
+    if (ImGui::CollapsingHeader("Rig & Pose", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ctrlChanged |= ImGui::Checkbox("Enable Character Rig", &ctrl.enabled);
+
+        static constexpr const char* kPoseLabels[] = {
+            "Bind A-Pose",
+            "Relaxed Studio",
+            "Runway",
+        };
+        int poseIdx = static_cast<int>(ctrl.posePreset);
+        ImGui::BeginDisabled(!ctrl.enabled);
+        if (ImGui::Combo("Pose Preset", &poseIdx, kPoseLabels, static_cast<int>(std::size(kPoseLabels)))) {
+            ctrl.posePreset = static_cast<render::CharacterPosePreset>(poseIdx);
+            ctrlChanged = true;
+        }
+        ctrlChanged |= ImGui::Checkbox("Dual-Quaternion Skinning (DQS)", &ctrl.useDualQuaternionSkinning);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Checked: artifact-free DQS on elbows/wrists/knees/ankles. Unchecked: LBS.");
+        }
+        ctrlChanged |= ImGui::Checkbox("Analytical 2-Bone Leg IK", &ctrl.legIkEnabled);
+        ImGui::EndDisabled();
+    }
+
+    ImGui::BeginDisabled(!ctrl.enabled);
+    if (ImGui::CollapsingHeader("High-Heel Posture", ImGuiTreeNodeFlags_DefaultOpen)) {
+        static constexpr const char* kHeelModes[] = {
+            "Auto (Manifest)",
+            "Flat",
+            "Pre-Posed Baked",
+            "Procedural Ankle Pose",
+        };
+        int hhIdx = static_cast<int>(ctrl.highHeelMode);
+        if (ImGui::Combo("Heel Mode", &hhIdx, kHeelModes, static_cast<int>(std::size(kHeelModes)))) {
+            ctrl.highHeelMode = static_cast<render::HighHeelPostureMode>(hhIdx);
+            if (ctrl.highHeelMode == render::HighHeelPostureMode::ProceduralAnklePose &&
+                ctrl.proceduralHeelHeightMeters < 0.005f) {
+                ctrl.proceduralHeelHeightMeters = 0.085f;
+            }
+            ctrlChanged = true;
+        }
+        const bool procHeelActive = (ctrl.highHeelMode == render::HighHeelPostureMode::ProceduralAnklePose);
+        ImGui::BeginDisabled(!procHeelActive);
+        float heelCm = ctrl.proceduralHeelHeightMeters * 100.0f;
+        if (ImGui::SliderFloat("Procedural Heel (cm)", &heelCm, 0.0f, 11.5f, "%.1f cm")) {
+            ctrl.proceduralHeelHeightMeters = std::clamp(heelCm * 0.01f, 0.0f, 0.115f);
+            ctrlChanged = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Manifest: %s (+%.2f cm) | Live Proc Lift: +%.2f cm",
+            st.manifestHighHeelMode == render::HighHeelPostureMode::PrePosedBaked ? "PrePosedBaked" : "Flat",
+            st.manifestHighHeelLiftMeters * 100.0f,
+            st.effectiveProceduralLiftMeters * 100.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Live Breathing", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ctrlChanged |= ImGui::Checkbox("Thoracic Breathing", &ctrl.breathingEnabled);
+        ImGui::BeginDisabled(!ctrl.breathingEnabled);
+        ctrlChanged |= ImGui::SliderFloat("Rate (Hz)", &ctrl.breathingRateHz, 0.05f, 1.0f, "%.2f Hz");
+        ctrlChanged |= ImGui::SliderFloat("Amplitude", &ctrl.breathingAmplitude, 0.0f, 2.0f, "%.2fx");
+        ImGui::EndDisabled();
+    }
+
+    if (ctrlChanged || (ctrl.enabled && ctrl.breathingEnabled)) {
+        if (ctrlChanged) {
+            rig->setControls(ctrl);
+        }
+        viewportPreviewNeedsRender_ = true;
+    }
+
+    // M2.2 GPU Real-Time Body & Outfit Lock-Step Morph Sliders
+    const auto& sliders = rig->morphSliders();
+    if (!sliders.empty() && ImGui::CollapsingHeader("Body & Outfit Morphs (GPU Lock-Step)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool morphChanged = false;
+        if (ImGui::Button("Reset (0)")) {
+            rig->resetAllMorphWeights();
+            morphChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Curvier")) {
+            static constexpr std::pair<std::string_view, float> kCurvier[] = {
+                {"Breasts", 0.55f}, {"BreastCleavage", 0.35f}, {"Waist", -0.35f},
+                {"Hips", 0.45f}, {"BigButt", 0.55f}, {"Thighs", 0.30f},
+            };
+            rig->applyMorphPreset(kCurvier);
+            morphChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Voluptuous")) {
+            static constexpr std::pair<std::string_view, float> kVoluptuous[] = {
+                {"Breasts", 0.95f}, {"BreastsNewSH", 0.45f}, {"BreastCleavage", 0.55f},
+                {"Waist", -0.50f}, {"Hips", 0.70f}, {"BigButt", 0.85f}, {"Thighs", 0.50f},
+            };
+            rig->applyMorphPreset(kVoluptuous);
+            morphChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Athletic")) {
+            static constexpr std::pair<std::string_view, float> kAthletic[] = {
+                {"BreastsSmall", 0.45f}, {"Waist", -0.25f}, {"SlimThighs", 0.45f},
+                {"ShoulderWidth", 0.25f}, {"TummyTuck", 0.35f}, {"ButtSmall", 0.25f},
+            };
+            rig->applyMorphPreset(kAthletic);
+            morphChanged = true;
+        }
+
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##MorphFilter", "Filter sliders...", characterMorphFilter_, sizeof(characterMorphFilter_));
+
+        auto matchesFilter = [&](const std::string& text) -> bool {
+            if (characterMorphFilter_[0] == '\0') { return true; }
+            std::string hay = text;
+            std::string needle = characterMorphFilter_;
+            std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            std::transform(needle.begin(), needle.end(), needle.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            return hay.find(needle) != std::string::npos;
+        };
+
+        // Collect unique groups in display order
+        std::vector<std::string> groups;
+        for (const auto& s : sliders) {
+            if (std::find(groups.begin(), groups.end(), s.group) == groups.end()) {
+                groups.push_back(s.group);
+            }
+        }
+
+        const auto weights = rig->morphWeights();
+        for (const std::string& grp : groups) {
+            bool anyVisible = false;
+            for (const auto& s : sliders) {
+                if (s.group == grp && matchesFilter(s.name)) {
+                    anyVisible = true;
+                    break;
+                }
+            }
+            if (!anyVisible) { continue; }
+
+            const ImGuiTreeNodeFlags flags = (characterMorphFilter_[0] != '\0' || grp == "Chest" || grp == "Torso" || grp == "Hips")
+                ? ImGuiTreeNodeFlags_DefaultOpen
+                : ImGuiTreeNodeFlags_None;
+            if (ImGui::TreeNodeEx(grp.c_str(), flags)) {
+                for (const auto& s : sliders) {
+                    if (s.group != grp || !matchesFilter(s.name)) { continue; }
+                    float val = (s.index < weights.size()) ? weights[s.index] : 0.0f;
+                    ImGui::PushID(static_cast<int>(s.index));
+                    if (ImGui::SliderFloat(s.name.c_str(), &val, s.minValue, s.maxValue, "%+.2f")) {
+                        if (rig->setMorphWeight(s.index, val)) {
+                            morphChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                        if (rig->setMorphWeight(s.index, 0.0f)) {
+                            morphChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Right-click to reset '%s' to 0.00 (baked baseline)", s.name.c_str());
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+        }
+
+        if (morphChanged) {
+            viewportPreviewNeedsRender_ = true;
+        }
+    }
+    ImGui::EndDisabled();
+
     ImGui::End();
 }
 

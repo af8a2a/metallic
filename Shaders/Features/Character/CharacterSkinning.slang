@@ -174,10 +174,39 @@ void characterSkinStreamPagesMain(uint3 tid : SV_DispatchThreadID)
         v.meta0.y & 0xffffu,
         (v.meta0.y >> 16u) & 0xffffu);
 
+    // Fused M2.2 GPU sparse morph target evaluation (0 overhead when morphActive == 0)
+    float3 basePos = v.restPos.xyz;
+    float3 baseNrm = v.restNormal.xyz;
+    float3 baseTan = v.restTangent.xyz;
+    if (p.morphActive != 0u) {
+        uint mOff = v.meta1.y;
+        uint mCnt = v.meta1.z;
+        if (mCnt > 0u) {
+            float3 dPos = float3(0.0);
+            float3 dNrm = float3(0.0);
+            for (uint mi = 0u; mi < mCnt; ++mi) {
+                CharacterMorphEntry me = p.morphEntries.load(mOff + mi);
+                uint sIdx = me.sliderAndNormal & 0xffu;
+                if (sIdx < p.morphSliderCount) {
+                    float sw = p.morphWeights.load(sIdx);
+                    if (abs(sw) > 1e-5) {
+                        dPos += float3(me.dx, me.dy, me.dz) * sw;
+                        int dnx = int(me.sliderAndNormal << 16u) >> 24;
+                        int dny = int(me.sliderAndNormal << 8u) >> 24;
+                        int dnz = int(me.sliderAndNormal) >> 24;
+                        dNrm += (float3(float(dnx), float(dny), float(dnz)) * (1.0 / 127.0)) * sw;
+                    }
+                }
+            }
+            basePos += dPos;
+            baseNrm = charSafeNormalize(baseNrm + dNrm, baseNrm);
+        }
+    }
+
     float3 skinnedPos, skinnedNrm, skinnedTan;
     charEvaluateSkin(
         p.bones, p.boneCount, joints, v.weights, p.useDualQuaternion,
-        v.restPos.xyz, v.restNormal.xyz, v.restTangent.xyz,
+        basePos, baseNrm, baseTan,
         skinnedPos, skinnedNrm, skinnedTan);
 
     // Save previous-frame local position (on reset/first-resident frame, prev == curr for zero-spike start)

@@ -88,6 +88,8 @@ void printUsage()
         "  --procedural-heel <cm>       Enable procedural ankle plantarflexion high-heel lift in cm (e.g. 8.5)\n"
         "  --breathing / --no-breathing Toggle live thoracic breathing animation\n"
         "  --no-leg-ik                  Disable analytical 2-bone leg IK ground pinning\n"
+        "  --morph <Name=Value>         Apply GPU lock-step body/outfit morph delta (repeatable, e.g. Breasts=0.8)\n"
+        "  --morph-preset <name>        Apply curated morph preset (curvier|voluptuous|athletic)\n"
         "  --capture-fullbody <dir>     Capture 1080p full-body & neck/wrist/ankle seam views to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -435,7 +437,8 @@ int main(int argc, char** argv)
         }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" ||
-            argument == "--pose" || argument == "--procedural-heel") {
+            argument == "--pose" || argument == "--procedural-heel" ||
+            argument == "--morph" || argument == "--morph-preset") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
@@ -471,6 +474,41 @@ int main(int argc, char** argv)
                     rigControls.proceduralHeelHeightMeters = std::clamp(cm * 0.01f, 0.0f, 0.115f);
                 } catch (...) {
                     spdlog::error("Invalid --procedural-heel value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--morph") {
+                const size_t eq = value.find('=');
+                if (eq == std::string::npos || eq == 0u || eq + 1u >= value.size()) {
+                    spdlog::error("Invalid --morph '{}'; expected Name=Value (e.g. Breasts=0.8)", value);
+                    return 1;
+                }
+                try {
+                    const std::string mName = value.substr(0u, eq);
+                    const float mVal = std::stof(value.substr(eq + 1u));
+                    rigControls.initialMorphOverrides.emplace_back(mName, mVal);
+                } catch (...) {
+                    spdlog::error("Invalid numeric value in --morph '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--morph-preset") {
+                const std::string pLow = toLowerAscii(value);
+                if (pLow == "curvier") {
+                    rigControls.initialMorphOverrides = {
+                        {"Breasts", 0.55f}, {"BreastCleavage", 0.35f}, {"Waist", -0.35f},
+                        {"Hips", 0.45f}, {"BigButt", 0.55f}, {"Thighs", 0.30f},
+                    };
+                } else if (pLow == "voluptuous") {
+                    rigControls.initialMorphOverrides = {
+                        {"Breasts", 0.95f}, {"BreastsNewSH", 0.45f}, {"BreastCleavage", 0.55f},
+                        {"Waist", -0.50f}, {"Hips", 0.70f}, {"BigButt", 0.85f}, {"Thighs", 0.50f},
+                    };
+                } else if (pLow == "athletic") {
+                    rigControls.initialMorphOverrides = {
+                        {"BreastsSmall", 0.45f}, {"Waist", -0.25f}, {"SlimThighs", 0.45f},
+                        {"ShoulderWidth", 0.25f}, {"TummyTuck", 0.35f}, {"ButtSmall", 0.25f},
+                    };
+                } else {
+                    spdlog::error("Unknown --morph-preset '{}'; expected curvier|voluptuous|athletic", value);
                     return 1;
                 }
             } else {

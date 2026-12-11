@@ -51,9 +51,11 @@ from ConvertSkyrimPresetToHeadGlb import (  # noqa: E402
 from SkyrimBodyCore import (  # noqa: E402
     BodySlidePreset,
     CanonicalMetricSpace,
+    SparseMorph,
     parse_bodyslide_preset,
 )
 from SkyrimOutfitCore import (  # noqa: E402
+    CURATED_MORPH_SLIDERS,
     LoadedOutfitShape,
     PbrGlbPart,
     SkyrimOutfitMaterialResolver,
@@ -816,19 +818,105 @@ def main() -> None:
             _, nn = body_ref_tree.query(part.verts.astype(np.float64))
             char_skin_entries.append((part.node_name, body_ref_joints[nn].copy(), body_ref_weights[nn].copy()))
 
+    # 10c. M2.2 Lock-Step Morph Sidecar Export (.mcmorph.bin per source + morphSliders catalog)
+    slider_name_to_idx = {name: i for i, (_, name) in enumerate(CURATED_MORPH_SLIDERS)}
+    morph_sliders_json = [
+        {"index": i, "name": name, "group": grp}
+        for i, (grp, name) in enumerate(CURATED_MORPH_SLIDERS)
+    ]
+
+    char_morph_bin_path = char_dir / mc.get("morphBinaryFile", "")
+    char_morph_bytes = char_morph_bin_path.read_bytes() if char_morph_bin_path.is_file() else b""
+    mc_morph_catalog = mc.get("morphCatalog", {})
+
+    def load_char_part_morphs(part_key: str) -> dict[str, SparseMorph]:
+        out_m: dict[str, SparseMorph] = {}
+        if not char_morph_bytes or part_key not in mc_morph_catalog:
+            return out_m
+        for entry in mc_morph_catalog[part_key]:
+            mname = entry["name"]
+            if mname not in slider_name_to_idx:
+                continue
+            cnt = int(entry["count"])
+            if cnt <= 0:
+                continue
+            idx_off = int(entry["indicesByteOffset"])
+            del_off = int(entry["deltasByteOffset"])
+            indices = np.frombuffer(char_morph_bytes, dtype=np.uint32, count=cnt, offset=idx_off).copy()
+            deltas = np.frombuffer(char_morph_bytes, dtype=np.float32, count=cnt * 3, offset=del_off).reshape(cnt, 3).copy()
+            out_m[mname] = SparseMorph(name=mname, indices=indices, deltas=deltas)
+        return out_m
+
+    def write_morph_bin_for_source(
+        morph_bin_path: Path,
+        mesh_metas: list[dict[str, Any]],
+        mesh_morph_dicts: list[dict[str, SparseMorph]],
+    ) -> int:
+        buf = bytearray()
+        total_entries = 0
+        for meta, mdict in zip(mesh_metas, mesh_morph_dicts):
+            m_list: list[dict[str, Any]] = []
+            for _, sname in CURATED_MORPH_SLIDERS:
+                sm = mdict.get(sname)
+                if sm is None or len(sm.indices) == 0:
+                    continue
+                pad = (4 - (len(buf) % 4)) % 4
+                if pad:
+                    buf.extend(b"\x00" * pad)
+                idx_off = len(buf)
+                idx_raw = np.ascontiguousarray(sm.indices.astype(np.uint32)).tobytes()
+                buf.extend(idx_raw)
+                del_off = len(buf)
+                del_raw = np.ascontiguousarray(sm.deltas.astype(np.float32)).tobytes()
+                buf.extend(del_raw)
+                m_list.append(
+                    {
+                        "sliderIndex": slider_name_to_idx[sname],
+                        "count": int(len(sm.indices)),
+                        "indicesByteOffset": idx_off,
+                        "deltasByteOffset": del_off,
+                    }
+                )
+                total_entries += int(len(sm.indices))
+            if m_list:
+                meta["morphs"] = m_list
+        if buf:
+            morph_bin_path.write_bytes(buf)
+        return total_entries
+
+    # Pack MaskedSkin.mcmorph.bin (Body + Hands + Feet from canonical mcchar + HighHeelFeet from outfit)
+    char_mesh_morphs: list[dict[str, SparseMorph]] = []
+    for part in masked_char_parts:
+        nm_low = part.node_name.lower()
+        if nm_low.endswith("_body"):
+            char_mesh_morphs.append(load_char_part_morphs("body"))
+        elif nm_low.endswith("_hands"):
+            char_mesh_morphs.append(load_char_part_morphs("hands"))
+        elif nm_low.endswith("_feet"):
+            char_mesh_morphs.append(load_char_part_morphs("feet"))
+        elif part.node_name == f"{char_name}_HighHeelFeet" and hh_feet_shapes:
+            char_mesh_morphs.append(hh_feet_shapes[0].morphs_m)
+        else:
+            char_mesh_morphs.append({})
+
     masked_skin_bin = out_dir / f"{char_name}_MaskedSkin.mcskin.bin"
     masked_skin_meta = write_skin_bin_for_source(masked_skin_bin, char_skin_entries)
-    rig_sources: list[dict[str, Any]] = [
-        {
-            "sourceId": "character",
-            "skinBinary": Path(os.path.relpath(masked_skin_bin, scene_out.parent)).as_posix(),
-            "meshes": masked_skin_meta,
-        }
-    ]
+    masked_morph_bin = out_dir / f"{char_name}_MaskedSkin.mcmorph.bin"
+    total_morph_entries = write_morph_bin_for_source(masked_morph_bin, masked_skin_meta, char_mesh_morphs)
+
+    char_rig_src: dict[str, Any] = {
+        "sourceId": "character",
+        "skinBinary": Path(os.path.relpath(masked_skin_bin, scene_out.parent)).as_posix(),
+        "meshes": masked_skin_meta,
+    }
+    if masked_morph_bin.is_file():
+        char_rig_src["morphBinary"] = Path(os.path.relpath(masked_morph_bin, scene_out.parent)).as_posix()
+    rig_sources: list[dict[str, Any]] = [char_rig_src]
 
     total_fallback_verts = 0
     for slot_id, idxs in slot_groups.items():
         slot_entries: list[tuple[str, np.ndarray, np.ndarray]] = []
+        slot_morph_dicts: list[dict[str, SparseMorph]] = []
         for idx in idxs:
             gs = garment_shapes[idx]
             node_name = f"{args.outfit_name}_{slot_id}_{gs.shape.name}"
@@ -847,15 +935,20 @@ def main() -> None:
             )
             total_fallback_verts += sstats["nearestFallbackVerts"]
             slot_entries.append((node_name, j, w))
+            slot_morph_dicts.append(gs.morphs_m)
         slot_skin_bin = slots_dir / f"{args.outfit_name}_{slot_id}.mcskin.bin"
         slot_skin_meta = write_skin_bin_for_source(slot_skin_bin, slot_entries)
-        rig_sources.append(
-            {
-                "sourceId": f"outfit_{slot_id}",
-                "skinBinary": Path(os.path.relpath(slot_skin_bin, scene_out.parent)).as_posix(),
-                "meshes": slot_skin_meta,
-            }
-        )
+        slot_morph_bin = slots_dir / f"{args.outfit_name}_{slot_id}.mcmorph.bin"
+        slot_m_cnt = write_morph_bin_for_source(slot_morph_bin, slot_skin_meta, slot_morph_dicts)
+        total_morph_entries += slot_m_cnt
+        slot_rig_src: dict[str, Any] = {
+            "sourceId": f"outfit_{slot_id}",
+            "skinBinary": Path(os.path.relpath(slot_skin_bin, scene_out.parent)).as_posix(),
+            "meshes": slot_skin_meta,
+        }
+        if slot_m_cnt > 0 and slot_morph_bin.is_file():
+            slot_rig_src["morphBinary"] = Path(os.path.relpath(slot_morph_bin, scene_out.parent)).as_posix()
+        rig_sources.append(slot_rig_src)
 
     # Strip temporary _worldMatrix before JSON serialization
     custom_bones_json = [
@@ -865,7 +958,7 @@ def main() -> None:
     hh_mode = "PrePosedBaked" if (max_hh_offset_sky > 0.5 or lift_y_m > 0.015) else "Flat"
     rig_manifest = {
         "schema": "Metallic.CharacterRig",
-        "version": 1,
+        "version": 2,
         "character": char_name,
         "outfitName": args.outfit_name,
         "mcchar": Path(os.path.relpath(mc_path, scene_out.parent)).as_posix(),
@@ -876,13 +969,14 @@ def main() -> None:
         "xpmsseBoneCount": len(xp_bones),
         "customBoneCount": len(custom_bones_json),
         "customBones": custom_bones_json,
+        "morphSliders": morph_sliders_json,
         "sources": rig_sources,
     }
     rig_out = scene_out.with_name(scene_out.name.removesuffix(".metallic_scene.json") + ".mcrig.json")
     rig_out.write_text(json.dumps(rig_manifest, indent=2) + "\n", encoding="utf-8")
     print(
         f"[Rig M2] Wrote {rig_out.name}: xpmsse={len(xp_bones)}, customSMP={len(custom_bones_json)}, "
-        f"sources={len(rig_sources)}, fallbackVerts={total_fallback_verts}, hhMode={hh_mode}"
+        f"sources={len(rig_sources)}, fallbackVerts={total_fallback_verts}, morphEntries={total_morph_entries}, hhMode={hh_mode}"
     )
 
     # 11. Save Fit Audit Report

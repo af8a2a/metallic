@@ -25,7 +25,7 @@ struct CharacterBoneSkinData
     CHAR_SKIN_FLOAT4(dqDual); // dual part (x, y, z, w)
 };
 
-// One bound stream-page vertex to be skinned directly into MeshletStreamRuntime::pageBuffer_.
+// One bound stream-page vertex to be morphed + skinned directly into MeshletStreamRuntime::pageBuffer_.
 struct CharacterSkinnedStreamVertex
 {
     CHAR_SKIN_FLOAT4(restPos);     // xyz: local rest position, w: unused
@@ -33,7 +33,16 @@ struct CharacterSkinnedStreamVertex
     CHAR_SKIN_FLOAT4(restTangent); // xyz: local rest tangent,  w: handedness sign
     CHAR_SKIN_FLOAT4(weights);     // 4 normalized bone weights (sum = 1)
     CHAR_SKIN_UINT4(meta0);        // x: j0 | (j1<<16), y: j2 | (j3<<16), z: pageIndex, w: pageVertexIndex
-    CHAR_SKIN_UINT4(meta1);        // x: prevSlotIndex, y: flags, z: reserved, w: reserved
+    CHAR_SKIN_UINT4(meta1);        // x: prevSlotIndex, y: morphOffset, z: morphCount, w: reserved
+};
+
+// One sparse vertex morph delta entry (16B): FP32 metric position delta + packed sliderIndex & int8 normal delta.
+struct CharacterMorphEntry
+{
+    float dx;
+    float dy;
+    float dz;
+    CharSkinUInt sliderAndNormal; // bits 0..7: sliderIdx, 8..15: int8 dnx, 16..23: int8 dny, 24..31: int8 dnz
 };
 
 // One dynamic cluster whose boundingSphere + backface cone are refitted in-place after skinning.
@@ -62,6 +71,8 @@ using CharSkinUIntROBuf = GPUBufferSpan;
 using CharSkinUIntRWBuf = GPUBufferSpan;
 using CharSkinUInt2ROBuf = GPUBufferSpan;
 using CharSkinFloat4RWBuf = GPUBufferSpan;
+using CharSkinMorphROBuf = GPUBufferSpan;
+using CharSkinFloatROBuf = GPUBufferSpan;
 #else
 typealias CharSkinBoneROBuf = BufferSpan<CharacterBoneSkinData>;
 typealias CharSkinVertROBuf = BufferSpan<CharacterSkinnedStreamVertex>;
@@ -71,6 +82,8 @@ typealias CharSkinUIntROBuf = BufferSpan<uint>;
 typealias CharSkinUIntRWBuf = RWBufferSpan<uint>;
 typealias CharSkinUInt2ROBuf = BufferSpan<uint2>;
 typealias CharSkinFloat4RWBuf = RWBufferSpan<float4>;
+typealias CharSkinMorphROBuf = BufferSpan<CharacterMorphEntry>;
+typealias CharSkinFloatROBuf = BufferSpan<float>;
 #endif
 
 #ifdef __cplusplus
@@ -84,12 +97,16 @@ struct CharacterSkinStreamParams
     CharSkinUInt2ROBuf streamPageTable;
     CharSkinUIntRWBuf streamPages;
     CharSkinFloat4RWBuf prevPositions;
+    CharSkinMorphROBuf morphEntries;
+    CharSkinFloatROBuf morphWeights;
     CharSkinUInt vertexCount;
     CharSkinUInt boneCount;
     CharSkinUInt pageCount;
     CharSkinUInt pageWordCount;
     CharSkinUInt resetHistory;
     CharSkinUInt useDualQuaternion;
+    CharSkinUInt morphActive;
+    CharSkinUInt morphSliderCount;
     CharSkinUInt pad0;
     CharSkinUInt pad1;
     CharSkinUInt pad2;
@@ -135,14 +152,15 @@ struct CharacterPublishScalpParams
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kCharacterSkinStreamABI = 0x43484152534b494eull;   // "CHARSKIN"
+inline constexpr uint64_t kCharacterSkinStreamABI = 0x43484152534b4932ull;   // "CHARSKI2"
 inline constexpr uint64_t kCharacterRefitClustersABI = 0x4348415252454654ull; // "CHARREFT"
 inline constexpr uint64_t kCharacterPublishScalpABI = 0x4348415253434c50ull;  // "CHARSCLP"
 static_assert(sizeof(CharacterBoneSkinData) == 80);
 static_assert(sizeof(CharacterSkinnedStreamVertex) == 96);
+static_assert(sizeof(CharacterMorphEntry) == 16);
 static_assert(sizeof(CharacterSkinnedCluster) == 16);
 static_assert(sizeof(CharacterSkinnedScalpVertex) == 48);
-static_assert(sizeof(CharacterSkinStreamParams) == 96);
+static_assert(sizeof(CharacterSkinStreamParams) == 128);
 static_assert(sizeof(CharacterRefitClustersParams) == 64);
 static_assert(sizeof(CharacterPublishScalpParams) == 112 && offsetof(CharacterPublishScalpParams, headWorldRow0) == 64);
 #endif

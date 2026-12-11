@@ -310,6 +310,139 @@ uint64_t fnv1aHashBytes(const void* data, size_t size, uint64_t seed = 146959810
     return h;
 }
 
+uint32_t packMorphSliderAndNormal(uint32_t sliderIdx, float3 dn)
+{
+    auto packI8 = [](float v) -> uint32_t {
+        const int32_t q = std::clamp(static_cast<int32_t>(std::lround(v * 127.0f)), -127, 127);
+        return static_cast<uint32_t>(static_cast<int8_t>(q)) & 0xffu;
+    };
+    return (sliderIdx & 0xffu) | (packI8(dn.x) << 8u) | (packI8(dn.y) << 16u) | (packI8(dn.z) << 24u);
+}
+
+struct CuratedMorphEntryDef {
+    const char* group;
+    const char* name;
+};
+
+constexpr std::array<CuratedMorphEntryDef, 28> kDefaultCuratedMorphs{{
+    {"Chest", "Breasts"},        {"Chest", "BreastsSmall"},  {"Chest", "BreastsNewSH"},
+    {"Chest", "BreastsFantasy"}, {"Chest", "BreastHeight"},  {"Chest", "BreastCleavage"},
+    {"Chest", "BreastGravity2"},
+    {"Torso", "Waist"},          {"Torso", "WideWaistLine"}, {"Torso", "BigTorso"},
+    {"Torso", "ShoulderWidth"},  {"Torso", "Belly"},         {"Torso", "TummyTuck"},
+    {"Torso", "ChubbyWaist"},
+    {"Hips",  "Hips"},           {"Hips",  "BigButt"},       {"Hips",  "Butt"},
+    {"Hips",  "ButtSmall"},      {"Hips",  "AppleCheeks"},   {"Hips",  "HipBone"},
+    {"Limbs", "Thighs"},         {"Limbs", "SlimThighs"},    {"Limbs", "ChubbyLegs"},
+    {"Limbs", "CalfSize"},       {"Limbs", "Arms"},          {"Limbs", "ChubbyArms"},
+    {"Limbs", "WristSize"},      {"Limbs", "AnkleSize"},
+}};
+
+void buildMeshMorphCsrWithNormalDeltas(
+    const scene::RenderPrimitive& prim,
+    const std::vector<std::pair<uint32_t, std::vector<std::pair<uint32_t, float3>>>>& sliderDeltas,
+    std::vector<uint32_t>& outOffsets,
+    std::vector<CharacterMorphEntry>& outEntries)
+{
+    const uint32_t nv = static_cast<uint32_t>(prim.positions.size());
+    outOffsets.assign(size_t(nv) + 1u, 0u);
+    outEntries.clear();
+    if (nv == 0u || sliderDeltas.empty()) {
+        return;
+    }
+
+    // Build vertex -> incident triangle list once for fast exact finite-difference smooth normal deltas
+    const uint32_t nTris = static_cast<uint32_t>(prim.indices.size() / 3u);
+    std::vector<std::vector<uint32_t>> vertTris;
+    if (nTris > 0u) {
+        vertTris.resize(nv);
+        for (uint32_t ti = 0u; ti < nTris; ++ti) {
+            const uint32_t i0 = prim.indices[size_t(ti) * 3u + 0u];
+            const uint32_t i1 = prim.indices[size_t(ti) * 3u + 1u];
+            const uint32_t i2 = prim.indices[size_t(ti) * 3u + 2u];
+            if (i0 < nv) { vertTris[i0].push_back(ti); }
+            if (i1 < nv) { vertTris[i1].push_back(ti); }
+            if (i2 < nv) { vertTris[i2].push_back(ti); }
+        }
+    }
+
+    std::vector<std::vector<CharacterMorphEntry>> perVert(nv);
+    std::vector<float3> deltaScratch(nv, float3(0.0f));
+    std::vector<uint32_t> vertMark(nv, 0u);
+    std::vector<uint32_t> triMark(nTris, 0u);
+    std::vector<float3> nOrig(nv, float3(0.0f));
+    std::vector<float3> nMorph(nv, float3(0.0f));
+    std::vector<uint32_t> touchedTris;
+    uint32_t stamp = 0u;
+
+    for (const auto& [sliderIdx, sparseList] : sliderDeltas) {
+        if (sparseList.empty() || sliderIdx >= 256u) { continue; }
+        ++stamp;
+        touchedTris.clear();
+
+        for (const auto& [vi, dp] : sparseList) {
+            if (vi >= nv) { continue; }
+            vertMark[vi] = stamp;
+            deltaScratch[vi] = dp;
+            nOrig[vi] = float3(0.0f);
+            nMorph[vi] = float3(0.0f);
+            if (!vertTris.empty()) {
+                for (uint32_t ti : vertTris[vi]) {
+                    if (triMark[ti] != stamp) {
+                        triMark[ti] = stamp;
+                        touchedTris.push_back(ti);
+                    }
+                }
+            }
+        }
+
+        for (uint32_t ti : touchedTris) {
+            const uint32_t i0 = prim.indices[size_t(ti) * 3u + 0u];
+            const uint32_t i1 = prim.indices[size_t(ti) * 3u + 1u];
+            const uint32_t i2 = prim.indices[size_t(ti) * 3u + 2u];
+            if (i0 >= nv || i1 >= nv || i2 >= nv) { continue; }
+            const float3 p0 = prim.positions[i0];
+            const float3 p1 = prim.positions[i1];
+            const float3 p2 = prim.positions[i2];
+            const float3 fn0 = cross(p1 - p0, p2 - p0);
+            const float3 m0 = p0 + (vertMark[i0] == stamp ? deltaScratch[i0] : float3(0.0f));
+            const float3 m1 = p1 + (vertMark[i1] == stamp ? deltaScratch[i1] : float3(0.0f));
+            const float3 m2 = p2 + (vertMark[i2] == stamp ? deltaScratch[i2] : float3(0.0f));
+            const float3 fn1 = cross(m1 - m0, m2 - m0);
+            if (vertMark[i0] == stamp) { nOrig[i0] += fn0; nMorph[i0] += fn1; }
+            if (vertMark[i1] == stamp) { nOrig[i1] += fn0; nMorph[i1] += fn1; }
+            if (vertMark[i2] == stamp) { nOrig[i2] += fn0; nMorph[i2] += fn1; }
+        }
+
+        for (const auto& [vi, dp] : sparseList) {
+            if (vi >= nv) { continue; }
+            float3 dn(0.0f);
+            const float l0 = dot(nOrig[vi], nOrig[vi]);
+            const float l1 = dot(nMorph[vi], nMorph[vi]);
+            if (l0 > 1e-14f && l1 > 1e-14f) {
+                dn = (nMorph[vi] * (1.0f / std::sqrt(l1))) - (nOrig[vi] * (1.0f / std::sqrt(l0)));
+            }
+            CharacterMorphEntry me{};
+            me.dx = dp.x;
+            me.dy = dp.y;
+            me.dz = dp.z;
+            me.sliderAndNormal = packMorphSliderAndNormal(sliderIdx, dn);
+            perVert[vi].push_back(me);
+        }
+    }
+
+    size_t total = 0u;
+    for (uint32_t vi = 0u; vi < nv; ++vi) {
+        outOffsets[vi] = static_cast<uint32_t>(total);
+        total += perVert[vi].size();
+    }
+    outOffsets[nv] = static_cast<uint32_t>(total);
+    outEntries.reserve(total);
+    for (uint32_t vi = 0u; vi < nv; ++vi) {
+        outEntries.insert(outEntries.end(), perVert[vi].begin(), perVert[vi].end());
+    }
+}
+
 bool readFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& out)
 {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -357,16 +490,22 @@ void CharacterRigSubsystem::clearRigData()
         for (auto& b : boneDataUploadRing_) {
             if (b) { host_->retire(b); b.reset(); }
         }
+        for (auto& b : morphWeightsUploadRing_) {
+            if (b) { host_->retire(b); b.reset(); }
+        }
         if (skinnedVerticesBuffer_) { host_->retire(skinnedVerticesBuffer_); skinnedVerticesBuffer_.reset(); }
         if (skinnedClustersBuffer_) { host_->retire(skinnedClustersBuffer_); skinnedClustersBuffer_.reset(); }
+        if (morphEntriesBuffer_) { host_->retire(morphEntriesBuffer_); morphEntriesBuffer_.reset(); }
         if (prevStreamPositionsBuffer_) { host_->retire(prevStreamPositionsBuffer_); prevStreamPositionsBuffer_.reset(); }
         if (prevStreamPageTableBuffer_) { host_->retire(prevStreamPageTableBuffer_); prevStreamPageTableBuffer_.reset(); }
         if (scalpRestSkinBuffer_) { host_->retire(scalpRestSkinBuffer_); scalpRestSkinBuffer_.reset(); }
         if (scalpCurrPrevBuffer_) { host_->retire(scalpCurrPrevBuffer_); scalpCurrPrevBuffer_.reset(); }
     } else {
         for (auto& b : boneDataUploadRing_) { b.reset(); }
+        for (auto& b : morphWeightsUploadRing_) { b.reset(); }
         skinnedVerticesBuffer_.reset();
         skinnedClustersBuffer_.reset();
+        morphEntriesBuffer_.reset();
         prevStreamPositionsBuffer_.reset();
         prevStreamPageTableBuffer_.reset();
         scalpRestSkinBuffer_.reset();
@@ -375,6 +514,8 @@ void CharacterRigSubsystem::clearRigData()
     observedScene_ = nullptr;
     observedSceneIdentity_ = 0;
     rigLoaded_ = false;
+    loadedRigName_.clear();
+    xpmsseBoneCount_ = 0u;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
     geometryChangedThisFrame_ = true;
@@ -388,6 +529,8 @@ void CharacterRigSubsystem::clearRigData()
     poseSignatureHash_ = 0;
     bones_.clear();
     meshSkins_.clear();
+    morphSliders_.clear();
+    morphWeights_.clear();
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -403,6 +546,7 @@ void CharacterRigSubsystem::clearRigData()
     boundStreamPageCount_ = 0;
     boundSkinnedVertexCount_ = 0;
     boundSkinnedClusterCount_ = 0;
+    boundMorphEntryCount_ = 0;
     boundTotalPrevSlots_ = 0;
     dynamicPages_.clear();
     lastResidentPageOffset_.clear();
@@ -426,7 +570,7 @@ void CharacterRigSubsystem::shutdown()
 
 bool CharacterRigSubsystem::hasActiveRigForScene(const scene::Scene* scene) const
 {
-    return rigLoaded_ && controls_.enabled && scene != nullptr && scene == observedScene_;
+    return rigLoaded_ && scene != nullptr && scene == observedScene_;
 }
 
 Buffer* CharacterRigSubsystem::prevStreamPositionsBuffer(const scene::Scene* scene) const
@@ -455,6 +599,85 @@ float CharacterRigSubsystem::effectiveVerticalLiftMeters() const
         return 0.0f;
     }
     return lastProceduralLiftMeters_;
+}
+
+bool CharacterRigSubsystem::setMorphWeight(uint32_t sliderIndex, float weight)
+{
+    if (sliderIndex >= morphWeights_.size() || !std::isfinite(weight)) {
+        return false;
+    }
+    const auto& desc = morphSliders_[sliderIndex];
+    const float clamped = std::clamp(weight, desc.minValue, desc.maxValue);
+    if (std::abs(morphWeights_[sliderIndex] - clamped) < 1e-6f) {
+        return false;
+    }
+    morphWeights_[sliderIndex] = clamped;
+    poseDirty_ = true;
+    return true;
+}
+
+bool CharacterRigSubsystem::setMorphWeightByName(std::string_view name, float weight)
+{
+    for (const auto& s : morphSliders_) {
+        if (s.name == name) {
+            return setMorphWeight(s.index, weight);
+        }
+    }
+    return false;
+}
+
+void CharacterRigSubsystem::resetAllMorphWeights()
+{
+    bool changed = false;
+    for (float& w : morphWeights_) {
+        if (std::abs(w) > 1e-6f) {
+            w = 0.0f;
+            changed = true;
+        }
+    }
+    if (changed) {
+        poseDirty_ = true;
+    }
+}
+
+void CharacterRigSubsystem::applyMorphPreset(std::span<const std::pair<std::string_view, float>> overrides)
+{
+    std::fill(morphWeights_.begin(), morphWeights_.end(), 0.0f);
+    for (const auto& [name, val] : overrides) {
+        for (const auto& s : morphSliders_) {
+            if (s.name == name) {
+                morphWeights_[s.index] = std::clamp(val, s.minValue, s.maxValue);
+                break;
+            }
+        }
+    }
+    poseDirty_ = true;
+}
+
+bool CharacterRigSubsystem::hasActiveMorphs() const
+{
+    for (float w : morphWeights_) {
+        if (std::abs(w) > 1e-5f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CharacterRigStatus CharacterRigSubsystem::status() const
+{
+    CharacterRigStatus st{};
+    st.loaded = rigLoaded_;
+    st.rigName = loadedRigName_;
+    st.xpmsseBoneCount = xpmsseBoneCount_;
+    st.customBoneCount = bones_.size() > xpmsseBoneCount_ ? static_cast<uint32_t>(bones_.size() - xpmsseBoneCount_) : 0u;
+    st.matchedMeshCount = static_cast<uint32_t>(meshSkins_.size());
+    st.skinnedVertexCount = boundSkinnedVertexCount_;
+    st.morphEntryCount = boundMorphEntryCount_;
+    st.manifestHighHeelMode = manifestHighHeelMode_;
+    st.manifestHighHeelLiftMeters = manifestHighHeelLiftMeters_;
+    st.effectiveProceduralLiftMeters = lastProceduralLiftMeters_;
+    return st;
 }
 
 std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scene& scene)
@@ -709,10 +932,46 @@ bool CharacterRigSubsystem::loadRigManifest(
         scenePrims.push_back(std::move(e));
     }
 
-    // 6. Load per-source skinning weights from .mcskin.bin files
+    // 6. Load per-source skinning weights & M2.2 lock-step sparse morphs
+    std::unordered_map<std::string, uint32_t> sliderNameToIdx;
+    if (rigJson.contains("morphSliders") && rigJson["morphSliders"].is_array() && !rigJson["morphSliders"].empty()) {
+        for (const auto& sj : rigJson["morphSliders"]) {
+            CharacterMorphSliderDesc d{};
+            d.index = sj.value("index", static_cast<uint32_t>(morphSliders_.size()));
+            d.name = sj.value("name", std::string{});
+            d.group = sj.value("group", std::string("Body"));
+            d.minValue = sj.value("min", -1.0f);
+            d.maxValue = sj.value("max", 1.5f);
+            if (!d.name.empty() && d.index < 256u) {
+                sliderNameToIdx.emplace(d.name, d.index);
+                morphSliders_.push_back(std::move(d));
+            }
+        }
+    } else if (mcJson.contains("morphCatalog") && mcJson["morphCatalog"].is_object()) {
+        // Fallback for v1 / bare-character .mcrig.json: expose curated 28 CBBE 3BA sliders from mcchar.json
+        for (const auto& def : kDefaultCuratedMorphs) {
+            CharacterMorphSliderDesc d{};
+            d.index = static_cast<uint32_t>(morphSliders_.size());
+            d.name = def.name;
+            d.group = def.group;
+            sliderNameToIdx.emplace(d.name, d.index);
+            morphSliders_.push_back(std::move(d));
+        }
+    }
+    morphWeights_.assign(morphSliders_.size(), 0.0f);
+
+    // Optional canonical .mcmorph.bin fallback for bare-character v1 manifests
+    std::vector<uint8_t> mcMorphBytes;
+    const std::string mcMorphRel = mcJson.value("morphBinaryFile", std::string{});
+    if (!mcMorphRel.empty()) {
+        (void)readFileBytes(mcDir / mcMorphRel, mcMorphBytes);
+    }
+
     std::unordered_map<std::string, std::vector<uint8_t>> skinFileCache;
+    std::unordered_map<std::string, std::vector<uint8_t>> morphFileCache;
     uint32_t matchedMeshes = 0;
     uint32_t unmatchedMeshes = 0;
+    uint32_t totalLoadedMorphEntries = 0;
 
     if (rigJson.contains("sources") && rigJson["sources"].is_array()) {
         for (const auto& srcJson : rigJson["sources"]) {
@@ -733,6 +992,28 @@ bool CharacterRigSubsystem::loadRigManifest(
                 itBuf = skinFileCache.emplace(cacheKey, std::move(bytes)).first;
             }
             const auto& binBytes = itBuf->second;
+
+            // Load per-source morph binary if present in .mcrig.json v2
+            const std::vector<uint8_t>* srcMorphBytes = nullptr;
+            if (srcJson.contains("morphBinary") && srcJson["morphBinary"].is_string()) {
+                const std::string morphRel = srcJson["morphBinary"].get<std::string>();
+                if (!morphRel.empty()) {
+                    const std::filesystem::path morphPath = std::filesystem::path(morphRel).is_absolute()
+                        ? std::filesystem::path(morphRel)
+                        : (rigDir / morphRel);
+                    const std::string mKey = morphPath.lexically_normal().string();
+                    auto itM = morphFileCache.find(mKey);
+                    if (itM == morphFileCache.end()) {
+                        std::vector<uint8_t> mb;
+                        if (readFileBytes(morphPath, mb)) {
+                            itM = morphFileCache.emplace(mKey, std::move(mb)).first;
+                        }
+                    }
+                    if (itM != morphFileCache.end()) {
+                        srcMorphBytes = &itM->second;
+                    }
+                }
+            }
 
             if (!srcJson.contains("meshes") || !srcJson["meshes"].is_array()) {
                 continue;
@@ -787,10 +1068,91 @@ bool CharacterRigSubsystem::loadRigManifest(
                 rms.weights.resize(size_t(vertCount) * 4u);
                 std::memcpy(rms.joints.data(), binBytes.data() + jOff, size_t(vertCount) * 4u * sizeof(uint16_t));
                 std::memcpy(rms.weights.data(), binBytes.data() + wOff, size_t(vertCount) * 4u * sizeof(float));
+
+                // Parse sparse morph deltas for this mesh (from .mcrig.json v2 OR mcchar morphCatalog fallback)
+                std::vector<std::pair<uint32_t, std::vector<std::pair<uint32_t, float3>>>> sliderDeltas;
+                if (srcMorphBytes != nullptr && mJson.contains("morphs") && mJson["morphs"].is_array()) {
+                    for (const auto& mj : mJson["morphs"]) {
+                        const uint32_t sIdx = mj.value("sliderIndex", UINT32_MAX);
+                        const uint32_t cnt = mj.value("count", 0u);
+                        const size_t iOff = mj.value("indicesByteOffset", size_t{0});
+                        const size_t dOff = mj.value("deltasByteOffset", size_t{0});
+                        if (sIdx >= morphSliders_.size() || cnt == 0u ||
+                            iOff + size_t(cnt) * sizeof(uint32_t) > srcMorphBytes->size() ||
+                            dOff + size_t(cnt) * 3u * sizeof(float) > srcMorphBytes->size()) {
+                            continue;
+                        }
+                        const auto* idxPtr = reinterpret_cast<const uint32_t*>(srcMorphBytes->data() + iOff);
+                        const auto* delPtr = reinterpret_cast<const float*>(srcMorphBytes->data() + dOff);
+                        std::vector<std::pair<uint32_t, float3>> list;
+                        list.reserve(cnt);
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            const uint32_t vi = idxPtr[k];
+                            if (vi < vertCount) {
+                                list.emplace_back(vi, float3(delPtr[k * 3u], delPtr[k * 3u + 1u], delPtr[k * 3u + 2u]));
+                            }
+                        }
+                        if (!list.empty()) {
+                            sliderDeltas.emplace_back(sIdx, std::move(list));
+                        }
+                    }
+                } else if (!mcMorphBytes.empty() && mcJson.contains("morphCatalog") && mcJson["morphCatalog"].is_object()) {
+                    // Bare-character fallback: map _Body / _Hands / _Feet directly to mcchar morphCatalog
+                    std::string partKey;
+                    if (meshName.ends_with("_Body")) { partKey = "body"; }
+                    else if (meshName.ends_with("_Hands")) { partKey = "hands"; }
+                    else if (meshName.ends_with("_Feet")) { partKey = "feet"; }
+                    if (!partKey.empty() && mcJson["morphCatalog"].contains(partKey) &&
+                        mcJson["morphCatalog"][partKey].is_array()) {
+                        for (const auto& mj : mcJson["morphCatalog"][partKey]) {
+                            const std::string mName = mj.value("name", std::string{});
+                            auto itS = sliderNameToIdx.find(mName);
+                            if (itS == sliderNameToIdx.end()) { continue; }
+                            const uint32_t cnt = mj.value("count", 0u);
+                            const size_t iOff = mj.value("indicesByteOffset", size_t{0});
+                            const size_t dOff = mj.value("deltasByteOffset", size_t{0});
+                            if (cnt == 0u ||
+                                iOff + size_t(cnt) * sizeof(uint32_t) > mcMorphBytes.size() ||
+                                dOff + size_t(cnt) * 3u * sizeof(float) > mcMorphBytes.size()) {
+                                continue;
+                            }
+                            const auto* idxPtr = reinterpret_cast<const uint32_t*>(mcMorphBytes.data() + iOff);
+                            const auto* delPtr = reinterpret_cast<const float*>(mcMorphBytes.data() + dOff);
+                            std::vector<std::pair<uint32_t, float3>> list;
+                            list.reserve(cnt);
+                            for (uint32_t k = 0u; k < cnt; ++k) {
+                                const uint32_t vi = idxPtr[k];
+                                if (vi < vertCount) {
+                                    list.emplace_back(vi, float3(delPtr[k * 3u], delPtr[k * 3u + 1u], delPtr[k * 3u + 2u]));
+                                }
+                            }
+                            if (!list.empty()) {
+                                sliderDeltas.emplace_back(itS->second, std::move(list));
+                            }
+                        }
+                    }
+                }
+
+                if (!sliderDeltas.empty() &&
+                    static_cast<size_t>(matchedPrim) < scene.renderPrimitives().size() &&
+                    scene.renderPrimitives()[matchedPrim].positions.size() == vertCount) {
+                    buildMeshMorphCsrWithNormalDeltas(
+                        scene.renderPrimitives()[matchedPrim],
+                        sliderDeltas,
+                        rms.morphOffsets,
+                        rms.morphEntries);
+                    totalLoadedMorphEntries += static_cast<uint32_t>(rms.morphEntries.size());
+                }
+
                 meshSkins_.push_back(std::move(rms));
                 ++matchedMeshes;
             }
         }
+    }
+
+    // Apply any configured initial morph overrides (e.g. CLI --morph flags)
+    for (const auto& [mName, mVal] : controls_.initialMorphOverrides) {
+        (void)setMorphWeightByName(mName, mVal);
     }
 
     if (meshSkins_.empty()) {
@@ -818,6 +1180,8 @@ bool CharacterRigSubsystem::loadRigManifest(
     observedScene_ = &scene;
     observedSceneIdentity_ = scene.resourceIdentity();
     rigLoaded_ = true;
+    loadedRigName_ = rigPath.stem().string();
+    xpmsseBoneCount_ = xpmsseCount;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
     geometryChangedThisFrame_ = true;
@@ -829,13 +1193,15 @@ bool CharacterRigSubsystem::loadRigManifest(
     cpuBoneSkinData_.assign(bones_.size(), packBoneSkinData(float4x4::Identity()));
 
     spdlog::info(
-        "[CharacterRig] Loaded '{}' ({} XPMSSE + {} custom = {} bones, {} matched / {} unmatched meshes, hhMode={}, hhLift={:.4f}m)",
+        "[CharacterRig] Loaded '{}' ({} XPMSSE + {} custom = {} bones, {} matched / {} unmatched meshes, {} sliders / {} morph entries, hhMode={}, hhLift={:.4f}m)",
         rigPath.filename().string(),
         xpmsseCount,
         customCount,
         bones_.size(),
         matchedMeshes,
         unmatchedMeshes,
+        morphSliders_.size(),
+        totalLoadedMorphEntries,
         hhStr,
         manifestHighHeelLiftMeters_);
     return true;
@@ -1043,7 +1409,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
     };
-    const uint64_t sig = fnv1aHashBytes(&key, sizeof(key));
+    uint64_t sig = fnv1aHashBytes(&key, sizeof(key));
+    if (!morphWeights_.empty()) {
+        sig = fnv1aHashBytes(morphWeights_.data(), morphWeights_.size() * sizeof(float), sig);
+    }
     if (!poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && controls_.breathingEnabled) {
             animTimeSeconds_ += dtSeconds;
@@ -1055,6 +1424,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     outGeometryChanged = true;
 
     const size_t n = bones_.size();
+    if (!controls_.enabled) {
+        lastProceduralLiftMeters_ = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            currentWorldMats_[i] = bones_[i].restWorld;
+            currentSkinMats_[i] = float4x4::Identity();
+            cpuBoneSkinData_[i] = packBoneSkinData(float4x4::Identity());
+        }
+        return;
+    }
+
     std::vector<float4x4> localMats(n);
     for (size_t i = 0; i < n; ++i) {
         localMats[i] = bones_[i].restLocal;
@@ -1542,11 +1921,14 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         if (host_) {
             if (skinnedVerticesBuffer_) { host_->retire(skinnedVerticesBuffer_); }
             if (skinnedClustersBuffer_) { host_->retire(skinnedClustersBuffer_); }
+            if (morphEntriesBuffer_) { host_->retire(morphEntriesBuffer_); }
             if (prevStreamPositionsBuffer_) { host_->retire(prevStreamPositionsBuffer_); }
             if (prevStreamPageTableBuffer_) { host_->retire(prevStreamPageTableBuffer_); }
         }
         skinnedVerticesBuffer_.reset();
         skinnedClustersBuffer_.reset();
+        morphEntriesBuffer_.reset();
+        boundMorphEntryCount_ = 0u;
         prevStreamPositionsBuffer_.reset();
         prevStreamPageTableBuffer_.reset();
         dynamicPages_.clear();
@@ -1590,6 +1972,7 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
 
         std::vector<CharacterSkinnedStreamVertex> cpuVerts;
         std::vector<CharacterSkinnedCluster> cpuClusters;
+        std::vector<CharacterMorphEntry> cpuMorphEntries;
         std::vector<uint32_t> prevPageTable(std::max(pageCount, 1u), 0xffffffffu);
         uint32_t totalPrevSlots = 0u;
         std::vector<uint8_t> scratchPayload;
@@ -1732,6 +2115,20 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
                 sv.meta0[3] = vi;
                 sv.meta1[0] = pagePrevBase + vi;
                 sv.meta1[1] = 0u;
+                sv.meta1[2] = 0u;
+                sv.meta1[3] = 0u;
+                if (bestCanon + 1u < lk.skin->morphOffsets.size()) {
+                    const uint32_t cOff = lk.skin->morphOffsets[bestCanon];
+                    const uint32_t cEnd = lk.skin->morphOffsets[bestCanon + 1u];
+                    if (cEnd > cOff && cEnd <= lk.skin->morphEntries.size()) {
+                        sv.meta1[1] = static_cast<uint32_t>(cpuMorphEntries.size());
+                        sv.meta1[2] = cEnd - cOff;
+                        cpuMorphEntries.insert(
+                            cpuMorphEntries.end(),
+                            lk.skin->morphEntries.begin() + cOff,
+                            lk.skin->morphEntries.begin() + cEnd);
+                    }
+                }
                 cpuVerts.push_back(sv);
             }
         }
@@ -1754,6 +2151,31 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
             BufferUsageBits::None);
         if (!cBuf) { return makeError(cBuf.error()); }
         skinnedClustersBuffer_ = std::move(*cBuf);
+
+        const CharacterMorphEntry dummyMorph{};
+        auto mBuf = createUploadDeviceBuffer(
+            *device_,
+            commandBuffer,
+            cpuMorphEntries.empty() ? &dummyMorph : cpuMorphEntries.data(),
+            cpuMorphEntries.empty() ? sizeof(CharacterMorphEntry) : cpuMorphEntries.size() * sizeof(CharacterMorphEntry),
+            BufferUsageBits::None);
+        if (!mBuf) { return makeError(mBuf.error()); }
+        morphEntriesBuffer_ = std::move(*mBuf);
+        boundMorphEntryCount_ = static_cast<uint32_t>(cpuMorphEntries.size());
+
+        const size_t weightBytes = std::max<size_t>(morphSliders_.size() * sizeof(float), 16u);
+        for (auto& slot : morphWeightsUploadRing_) {
+            if (!slot || slot->desc().size < weightBytes) {
+                auto wRes = device_->createBuffer(BufferDesc{
+                    .size = weightBytes,
+                    .usage = BufferUsageBits::Storage,
+                    .memoryLocation = MemoryLocation::HostUpload,
+                });
+                if (!wRes || !*wRes) { return makeError(wRes ? Error::Failure : wRes.error()); }
+                if (slot && host_) { host_->retire(slot); }
+                slot = std::shared_ptr<Buffer>(std::move(*wRes));
+            }
+        }
 
         auto ptBuf = createUploadDeviceBuffer(
             *device_, commandBuffer, prevPageTable.data(), prevPageTable.size() * sizeof(uint32_t),
@@ -1786,11 +2208,12 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         geometryChangedThisFrame_ = true;
 
         spdlog::info(
-            "[CharacterRig] Bound {} stream vertices ({} exact / {} coarse-LOD), {} clusters across {} pages (scalpVerts={})",
+            "[CharacterRig] Bound {} stream vertices ({} exact / {} coarse-LOD), {} clusters, {} GPU morph entries across {} pages (scalpVerts={})",
             boundSkinnedVertexCount_,
             exactMatches,
             nearestMatches,
             boundSkinnedClusterCount_,
+            boundMorphEntryCount_,
             dynamicPages_.size(),
             scalpVertexCount_);
     }
@@ -1831,6 +2254,17 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
     // Reuse bone palette uploaded in recordPreGraph (or upload now if invoked directly)
     if (auto r = ensureBonePaletteUploaded(commandBuffer); !r) { return r; }
     std::shared_ptr<Buffer> boneBuf = boneDataUploadRing_[boneRingCursor_];
+    std::shared_ptr<Buffer> morphWeightBuf = morphWeightsUploadRing_[boneRingCursor_];
+    const float zeroWeight = 0.0f;
+    if (!uploadHostBuffer(
+            morphWeightBuf.get(),
+            morphWeights_.empty() ? &zeroWeight : morphWeights_.data(),
+            morphWeights_.empty() ? sizeof(float) : morphWeights_.size() * sizeof(float))) {
+        return makeError(Error::Failure);
+    }
+    commandBuffer.hostWriteBarrier();
+    if (auto r = commandBuffer.retainResource(morphWeightBuf); !r) { return r; }
+    if (auto r = commandBuffer.retainResource(morphEntriesBuffer_); !r) { return r; }
     if (auto r = commandBuffer.retainResource(skinnedVerticesBuffer_); !r) { return r; }
     if (auto r = commandBuffer.retainResource(skinnedClustersBuffer_); !r) { return r; }
     if (auto r = commandBuffer.retainResource(prevStreamPositionsBuffer_); !r) { return r; }
@@ -1845,9 +2279,10 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
     const uint32_t pageWordCount = static_cast<uint32_t>(pageBuffer->desc().size / sizeof(uint32_t));
     const uint32_t useDqs = controls_.useDualQuaternionSkinning ? 1u : 0u;
     const uint32_t resetHist = resetHistoryNextFrame_ ? 1u : 0u;
+    const uint32_t morphActive = (controls_.enabled && boundMorphEntryCount_ > 0u && hasActiveMorphs()) ? 1u : 0u;
 
     // ------------------------------------------------------------------------
-    // Stage A+B: In-place GPU Stream Page Skinning + Cluster Sphere/Cone Refit
+    // Stage A+B: In-place GPU Sparse Morph + DQS Skinning + Cluster Sphere/Cone Refit
     // ------------------------------------------------------------------------
     if (auto r = streamRuntime.cmdBeginDynamicPageWrite(commandBuffer); !r) {
         return r;
@@ -1859,12 +2294,16 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
     sp.streamPageTable = writer.bufferSpan<uint32_t[2]>(pageTableBuffer);
     sp.streamPages = writer.bufferSpan<uint32_t>(pageBuffer);
     sp.prevPositions = writer.bufferSpan<float[4]>(prevStreamPositionsBuffer_.get());
+    sp.morphEntries = writer.bufferSpan<CharacterMorphEntry>(morphEntriesBuffer_.get());
+    sp.morphWeights = writer.bufferSpan<float>(morphWeightBuf.get());
     sp.vertexCount = boundSkinnedVertexCount_;
     sp.boneCount = static_cast<uint32_t>(bones_.size());
     sp.pageCount = boundStreamPageCount_;
     sp.pageWordCount = pageWordCount;
     sp.resetHistory = resetHist;
     sp.useDualQuaternion = useDqs;
+    sp.morphActive = morphActive;
+    sp.morphSliderCount = static_cast<uint32_t>(morphSliders_.size());
 
     auto encSkin = writer.encode(sp, kCharacterSkinStreamABI);
     if (!encSkin) { return makeError(encSkin.error()); }

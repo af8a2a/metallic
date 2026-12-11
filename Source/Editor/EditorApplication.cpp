@@ -2402,6 +2402,7 @@ void EditorApplication::drawDockspace()
             ImGui::Separator();
             ImGui::MenuItem("Scene Browser");
             ImGui::MenuItem("Runtime Settings", nullptr, &runtimeSettingsOpen_);
+            ImGui::MenuItem("Character Rig", nullptr, &characterRigOpen_);
             ImGui::MenuItem("Inspector", nullptr, &inspectorOpen_);
             ImGui::MenuItem("Statistics", nullptr, &statisticsOpen_);
             ImGui::MenuItem("Viewport");
@@ -2466,6 +2467,10 @@ void EditorApplication::drawPanels()
     {
         auto profileScope = profiler_.editorScope("Runtime Settings Panel");
         drawRuntimeSettingsPanel();
+    }
+    {
+        auto profileScope = profiler_.editorScope("Character Rig Panel");
+        drawCharacterRigPanel();
     }
     {
         auto profileScope = profiler_.editorScope("Inspector Panel");
