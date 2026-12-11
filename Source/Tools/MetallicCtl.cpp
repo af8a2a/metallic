@@ -97,7 +97,16 @@ DebugValue run(Options& options)
         if (index >= words.size()) { throw std::runtime_error("Missing command argument"); }
         return words[index];
     };
-    if (word(0) == "list") {
+    std::string method = word(0);
+    if (method == "perf") {
+        if (words.size() == 1) { throw std::runtime_error("Expected perf capabilities"); }
+        if (word(1) != "capabilities") { throw DebugError{"Unsupported", "Only perf capabilities is implemented"}; }
+        if (words.size() != 2 || !options.params.empty() || options.wait || !options.capture.empty()) {
+            throw std::runtime_error("perf capabilities takes no command arguments and requires a live debug service");
+        }
+        method = "perf.capabilities";
+    }
+    if (method == "list") {
         DebugValue processes = DebugValue::array();
         for (uint32_t pid : debugProcesses()) {
             auto response = debugRequest(pid, {{"method", "hello"}}, 1000);
@@ -175,7 +184,6 @@ DebugValue run(Options& options)
         if (!output) { throw std::runtime_error("Could not write manifest"); }
         return {{"status", "ok"}, {"result", {{"directory", std::filesystem::absolute(directory).string()}}}};
     }
-    std::string method = word(0);
     DebugValue params = options.params;
     if (method == "schema") { if (words.size() > 1) { params["name"] = word(1); } }
     else if (method == "eval") { params["expression"] = word(1); }
@@ -276,6 +284,7 @@ int main(int argc, char** argv)
                     "  capture batch --spec FILE [--wait] | capture export JOB --out NEW_DIRECTORY\n"
                     "  probe --spec FILE [--wait] | watch create --spec FILE\n"
                     "  shader capabilities | shader sites | shader watch --spec FILE [--wait]\n"
+                    "  perf capabilities   (read-only; external tools are not probed)\n"
                     "  watch list | watch get/cancel/delete ID\n"
                     "  inspect buffer ID --pass PASS --checkpoint POINT --count N [--offset N --layout TYPE]\n"
                     "  inspect texture ID --pass PASS --roi X,Y,W,H [--stats --wait]\n"

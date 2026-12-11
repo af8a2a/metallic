@@ -3,6 +3,7 @@
 #include "Runtime/Debug/DebugProbe.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <thread>
@@ -103,6 +104,54 @@ TEST(DebugCore, CheckpointDiscoveryReflectsRegistrationNotResourceSupport)
     };
     EXPECT_EQ(probeAt("Specialized", "Late").at("status"), "ok");
     EXPECT_EQ(probeAt("Inactive", "AfterPass")["error"]["code"], "Unsupported");
+}
+
+TEST(DebugCore, PerfCapabilitiesKeepsLiveVerificationSeparateFromRepositorySupport)
+{
+    DebugCore core;
+    const auto hello = request(core, "hello");
+    ASSERT_EQ(hello.at("status"), "ok");
+    const auto& methods = hello.at("result").at("methods");
+    EXPECT_NE(std::find(methods.begin(), methods.end(), "perf.capabilities"), methods.end());
+
+    const auto response = request(core, "perf.capabilities");
+    ASSERT_EQ(response.at("status"), "ok");
+    const auto& result = response.at("result");
+    EXPECT_EQ(result.at("schemaVersion"), 1);
+    EXPECT_EQ(result.at("scope"), "target-debug-service");
+    const auto& capabilities = result.at("capabilities");
+    ASSERT_TRUE(capabilities.is_object());
+    for (const auto& [id, capability] : capabilities.items()) {
+        SCOPED_TRACE(id);
+        EXPECT_NE(capability.at("status"), "verified");
+        EXPECT_FALSE(capability.at("reason").get<std::string>().empty());
+        EXPECT_TRUE(capability.at("toolVersion").is_null());
+        EXPECT_TRUE(capability.at("verificationArtifact").is_null());
+    }
+    for (const auto* id : {"graphics_capture", "gpu_trace_metrics_export", "shader_summary_export",
+             "source_hotspots", "dependencies", "full_disassembly", "nvperf_range_counters"}) {
+        EXPECT_EQ(capabilities.at(id).at("status"), "blocked") << id;
+        EXPECT_EQ(capabilities.at(id).at("provider"), "external") << id;
+    }
+    EXPECT_EQ(capabilities.at("render_graph_checkpoint_capture").at("status"), "supported-unverified");
+    EXPECT_EQ(capabilities.at("render_graph_checkpoint_capture").at("provider"), "debug-control");
+    for (const auto* id : {"native_source_csv_parse", "workload_case", "experiment"}) {
+        EXPECT_EQ(capabilities.at(id).at("status"), "supported-unverified") << id;
+        EXPECT_EQ(capabilities.at(id).at("provider"), "repository-script") << id;
+        EXPECT_TRUE(capabilities.at(id).at("repositoryScript").is_string()) << id;
+    }
+    EXPECT_EQ(capabilities.at("engine_case_registry").at("status"), "unsupported");
+}
+
+TEST(DebugCore, PerfCapabilitiesRejectsParametersAndDoesNotRegisterOtherMethods)
+{
+    DebugCore core;
+    EXPECT_EQ(request(core, "perf.capabilities", {{"workload", "example"}})["error"]["code"], "InvalidArgument");
+    EXPECT_EQ(request(core, "perf.capabilities", DebugValue::array())["error"]["code"], "InvalidArgument");
+    EXPECT_EQ(core.dispatch({{"method", "perf.capabilities"}, {"session", "wrong"}})["error"]["code"], "StaleSession");
+    for (const auto* method : {"perf.import", "perf.case.create", "perf.case.list", "perf.collect", "perf.analyze", "perf.experiment"}) {
+        EXPECT_EQ(request(core, method)["error"]["code"], "Unsupported") << method;
+    }
 }
 
 TEST(DebugCore, InspectorBorrowsOnlyCompletedImmutableEvidence)
@@ -257,6 +306,10 @@ TEST(DebugTransport, RoundTripSessionAndShutdown)
     ASSERT_TRUE(reply) << reply.error().message;
     ASSERT_EQ((*reply)["status"], "ok");
     EXPECT_EQ((*reply)["result"]["session"], core.session());
+    reply = debugRequest(GetCurrentProcessId(), {{"method", "perf.capabilities"}, {"session", core.session()}});
+    ASSERT_TRUE(reply) << reply.error().message;
+    EXPECT_EQ((*reply).at("status"), "ok");
+    EXPECT_EQ((*reply).at("result"), request(core, "perf.capabilities").at("result"));
     reply = debugRequest(GetCurrentProcessId(), {{"method", "hello"}, {"session", "wrong"}});
     ASSERT_TRUE(reply); EXPECT_EQ((*reply)["error"]["code"], "StaleSession");
     EXPECT_EQ(debugRequest(GetCurrentProcessId(), {{"method", "eval"}, {"padding", std::string(1u << 20, 'x')}}).error().code, "ProtocolError");
