@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -477,6 +479,321 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(NativeDescriptorAtomicsTest);
+
+class MeshImageReadbackTest final : public RHITest {
+    struct Image {
+        uint32_t width, height;
+        std::vector<uint32_t> pixels;
+        std::unique_ptr<render::Texture> texture;
+        std::unique_ptr<render::TextureView> view;
+
+        float expectedHeight(uint32_t index) const
+        {
+            const auto red = [&](uint32_t i) { return float(pixels[i] & 255u) / 255.0f; };
+            // At UV zero the repeat seam is halfway between all four corners.
+            float h = index ? red(index) : 0.25f * (red(0) + red(width - 1) +
+                red(width * (height - 1)) + red(width * height - 1));
+            return (h - 0.5f) * 0.4f;
+        }
+    };
+    struct Pixel { uint32_t width, height, rgba; float displacement; };
+    struct Push { uint32_t table, output, sizes[2], base, selection; };
+    static_assert(sizeof(Pixel) == 16 && sizeof(Push) == 24);
+
+    static bool hasImageReads(std::span<const uint32_t> words, bool native)
+    {
+        // Catch a mode override or optimized-away probe even when the two
+        // resulting binaries would both agree on all pixel values.
+        enum : uint32_t {
+            Capability = 17, Decorate = 71, ImageFetch = 95, ImageQuerySizeLod = 103,
+            BuiltIn = 11, ResourceHeapEXT = 5123, DescriptorHeapEXT = 5128,
+        };
+        const render::vulkan::SpirvWalker walker(words);
+        if (!walker.valid()) { return false; }
+        bool heap = false, resource = false, fetch = false, query = false;
+        for (const auto& op : walker.instructions()) {
+            if (op.opcode == Capability && op.wordCount == 2) {
+                heap |= words[op.offset + 1] == DescriptorHeapEXT;
+            }
+            if (op.opcode == Decorate && op.wordCount == 4 && words[op.offset + 2] == BuiltIn) {
+                resource |= words[op.offset + 3] == ResourceHeapEXT;
+            }
+            fetch |= op.opcode == ImageFetch;
+            query |= op.opcode == ImageQuerySizeLod;
+        }
+        return fetch && query && heap == native && resource == native;
+    }
+
+    static RHITestResult upload(render::Device& device, Image& image)
+    {
+        using namespace render;
+        std::string log;
+        for (uint32_t y = 0; y < image.height; ++y) {
+            for (uint32_t x = 0; x < image.width; ++x) {
+                const uint32_t red = (17 * x + 31 * y + image.width) & 255u;
+                image.pixels.push_back(red | (x << 8) | (y << 16) | ((255u - red) << 24));
+            }
+        }
+        const auto bytes = image.pixels.size() * sizeof(uint32_t);
+        std::unique_ptr<Buffer> staging;
+        NATIVE_REQUIRE(device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::HostUpload}).transform([&](auto value) { staging = std::move(value); }));
+        void* data = staging->map();
+        if (!data) { return RHITestResult::fail("Height image upload map failed"); }
+        std::memcpy(data, image.pixels.data(), bytes);
+        staging->flush();
+        staging->unmap();
+        NATIVE_REQUIRE(device.createTexture({.usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination,
+            .format = Format::RGBA8Unorm, .width = image.width, .height = image.height})
+            .transform([&](auto value) { image.texture = std::move(value); }));
+        NATIVE_REQUIRE(device.createTextureView(*image.texture, {.format = Format::RGBA8Unorm})
+            .transform([&](auto value) { image.view = std::move(value); }));
+
+        bench::GPUCommands transfer(*device.getQueue(QueueType::Graphics));
+        NATIVE_REQUIRE(transfer.initialize(device));
+        const TextureBarrierDesc destination{.texture = image.texture.get(),
+            .newLayout = TextureLayout::TransferDestination,
+            .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite}};
+        NATIVE_REQUIRE(transfer.commands->synchronize({.textures = {&destination, 1}}));
+        NATIVE_REQUIRE(staging->slice().and_then([&](const auto& slice) {
+            return transfer.commands->copyBufferToTexture({.texture = image.texture.get(), .buffer = slice,
+                .width = image.width, .height = image.height});
+        }));
+        const TextureBarrierDesc sampled{.texture = image.texture.get(),
+            .oldLayout = TextureLayout::TransferDestination, .newLayout = TextureLayout::ShaderRead,
+            .before = destination.after,
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead}};
+        NATIVE_REQUIRE(transfer.commands->synchronize({.textures = {&sampled, 1}}));
+        NATIVE_REQUIRE(transfer.submitAndWait());
+        return RHITestResult::pass();
+    }
+
+    static RHITestResult checkLayout(render::Device& device, render::ComputePipeline& compute,
+        render::GraphicsPipeline& mesh, const std::array<Image, 2>& images, uint32_t capacity, uint32_t swap,
+        const std::filesystem::path& output, std::ofstream& report, uint32_t& tableIndex)
+    {
+        using namespace render;
+        std::string log;
+        std::unique_ptr<BindlessHeap> heap;
+        NATIVE_REQUIRE(device.createBindlessHeap({.maxSampledImages = capacity, .maxBuffers = 2})
+            .transform([&](auto value) { heap = std::move(value); }));
+        // Exercise the production table lookup and final shader indices. Both
+        // sizes visit both slots independently of the buffer partition.
+        std::array<uint32_t, 16 + 2 * 16> table{};
+        table[1] = 2;
+        Push push{};
+        uint32_t count = 0;
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            const auto& image = images[slot ^ swap];
+            BindlessHandle handle;
+            NATIVE_REQUIRE(heap->allocate(BindlessHandleKind::SampledImage).transform([&](auto value) { handle = value; }));
+            if (handle.shaderIndex != slot) { return RHITestResult::fail("Expected image shader indices 0 and 1"); }
+            NATIVE_REQUIRE(heap->writeSampledImage(handle, *image.view));
+            auto* record = table.data() + 16 + 16 * slot;
+            record[0] = handle.shaderIndex;
+            record[1] = std::bit_cast<uint32_t>(0.4f);
+            record[2] = std::bit_cast<uint32_t>(0.5f);
+            record[3] = 1;
+            record[4] = record[9] = std::bit_cast<uint32_t>(1.0f);
+            push.sizes[slot] = image.width | (image.height << 16);
+            count += image.width * image.height;
+        }
+        // Four disjoint spans per heap: each stage reads both slots first
+        // uniformly, then with alternating descriptor indices in one wave.
+        std::vector<Pixel> pixels(4 * count);
+        const auto bytes = pixels.size() * sizeof(Pixel);
+        std::unique_ptr<Buffer> input, readback;
+        NATIVE_REQUIRE(device.createBuffer({.size = sizeof(table), .structureStride = 4,
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload})
+            .transform([&](auto value) { input = std::move(value); }));
+        NATIVE_REQUIRE(device.createBuffer({.size = bytes, .structureStride = sizeof(Pixel),
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback})
+            .transform([&](auto value) { readback = std::move(value); }));
+        void* data = input->map();
+        if (!data) { return RHITestResult::fail("Height material table map failed"); }
+        std::memcpy(data, table.data(), sizeof(table));
+        input->flush();
+        input->unmap();
+        data = readback->map();
+        if (!data) { return RHITestResult::fail("Height readback initialization failed"); }
+        std::memset(data, 0xcd, bytes);
+        readback->flush();
+        readback->unmap();
+        auto bindBuffer = [&](Buffer& buffer, uint32_t& index) -> Result<> {
+            auto handle = heap->allocate(BindlessHandleKind::Buffer);
+            if (!handle) { return std::unexpected(handle.error()); }
+            index = handle->shaderIndex;
+            return buffer.slice().and_then([&](const auto& slice) { return heap->writeStorageBuffer(*handle, slice); });
+        };
+        NATIVE_REQUIRE(bindBuffer(*input, push.table));
+        NATIVE_REQUIRE(bindBuffer(*readback, push.output));
+
+        tableIndex = push.table;
+
+        // The RHI requires a render target. No primitives are emitted, so all
+        // observed values come directly from mesh-stage storage writes.
+        std::unique_ptr<Texture> target;
+        std::unique_ptr<TextureView> targetView;
+        NATIVE_REQUIRE(device.createTexture({.usage = TextureUsageBits::ColorAttachment, .format = Format::R32Uint})
+            .transform([&](auto value) { target = std::move(value); }));
+        NATIVE_REQUIRE(device.createTextureView(*target, {.format = Format::R32Uint})
+            .transform([&](auto value) { targetView = std::move(value); }));
+        bench::GPUCommands recording(*device.getQueue(QueueType::Graphics));
+        NATIVE_REQUIRE(recording.initialize(device));
+        auto& commands = *recording.commands;
+        NATIVE_REQUIRE(commands.bindBindlessHeap(*heap));
+        for (uint32_t stage = 0; stage < 2; ++stage) {
+            if (stage) {
+                const TextureBarrierDesc colorWrite{.texture = target.get(), .newLayout = TextureLayout::ColorAttachment,
+                    .after = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite}};
+                NATIVE_REQUIRE(commands.synchronize({.textures = {&colorWrite, 1}}));
+                const RenderingAttachmentDesc color{.view = targetView.get(), .loadOp = LoadOp::Clear};
+                NATIVE_REQUIRE(commands.beginRendering({.renderArea = {.width = 1, .height = 1}, .colorAttachments = {&color, 1}}));
+                NATIVE_REQUIRE(commands.setViewport({.width = 1.f, .height = 1.f, .maxDepth = 1.f}));
+                commands.setScissor({.width = 1, .height = 1});
+                NATIVE_REQUIRE(commands.bindExecution(mesh.execution()));
+            } else {
+                NATIVE_REQUIRE(commands.bindExecution(compute.execution()));
+            }
+            for (uint32_t selection = 0; selection < 3; ++selection) {
+                const bool mixed = selection == 2;
+                const auto& image = images[(selection & 1u) ^ swap];
+                const auto lanes = mixed ? 2 * std::max(images[0].pixels.size(), images[1].pixels.size()) : image.pixels.size();
+                const auto groups = static_cast<uint32_t>((lanes + 63) / 64);
+                push.selection = selection;
+                push.base = count * (stage * 2 + uint32_t(mixed));
+                NATIVE_REQUIRE(commands.pushBindlessData(&push, sizeof(push)));
+                NATIVE_REQUIRE(stage ? commands.drawMeshTasks(groups) : commands.dispatch(groups, 1, 1));
+            }
+            if (stage) { commands.endRendering(); }
+        }
+        const BufferBarrierDesc hostRead{.buffer = readback.get(),
+            .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+        NATIVE_REQUIRE(commands.synchronize({.buffers = {&hostRead, 1}}));
+        NATIVE_REQUIRE(recording.submitAndWait());
+        data = readback->map();
+        if (!data) { return RHITestResult::fail("Height readback map failed"); }
+        readback->invalidate();
+        std::memcpy(pixels.data(), data, bytes);
+        readback->unmap();
+        std::ofstream binary(output, std::ios::binary);
+        binary.write(reinterpret_cast<const char*>(pixels.data()), bytes);
+        binary.close();
+        if (!binary) { return RHITestResult::fail("Cannot write " + output.string()); }
+
+        for (uint32_t span = 0; span < 4; ++span) {
+            const auto stage = span < 2 ? "compute" : "mesh";
+            uint32_t offset = span * count;
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                const auto& image = images[slot ^ swap];
+                float maxError = 0.0f;
+                for (uint32_t i = 0; i < image.pixels.size(); ++i) {
+                    const auto& actual = pixels[offset++];
+                    const float error = std::abs(actual.displacement - image.expectedHeight(i));
+                    if (actual.width != image.width || actual.height != image.height || actual.rgba != image.pixels[i] ||
+                        !std::isfinite(error) || error > 1e-5f) {
+                        return RHITestResult::fail(output.filename().string() + " " + stage + " mixed=" +
+                            std::to_string(span % 2) + " slot=" + std::to_string(slot) + " texel=" + std::to_string(i) +
+                            " expected " + std::to_string(image.width) + "x" + std::to_string(image.height) +
+                            " rgba=" + std::to_string(image.pixels[i]) + " got " + std::to_string(actual.width) +
+                            "x" + std::to_string(actual.height) + " rgba=" + std::to_string(actual.rgba) +
+                            " height error=" + std::to_string(error));
+                    }
+                    maxError = std::max(maxError, error);
+                }
+                report << output.filename().string() << ',' << stage << ',' << span % 2 << ',' << capacity << ','
+                       << push.table << ',' << push.output << ',' << slot << ',' << image.width << ',' << image.height
+                       << ',' << image.pixels.size() << ',' << maxError << '\n';
+            }
+        }
+        return RHITestResult::pass();
+    }
+
+public:
+    MeshImageReadbackTest() { type = RHITestType::Rendering; name = "mesh_image_descriptor_readback"; }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        std::string log;
+        bench::TestDevice device;
+        auto setup = bench::createTestDevice(context, {.applicationName = "Mesh image descriptor readback",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true, .enableMeshShader = true})
+            .transform([&](auto value) { device = std::move(value); });
+        if (hasError(setup, Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and descriptor heaps"); }
+        NATIVE_REQUIRE(setup);
+        if (!device->capabilities().meshShader || !device->capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Requires mesh shaders and descriptor heaps");
+        }
+
+        const auto root = context.outputDirectory / name;
+        std::error_code error;
+        std::filesystem::create_directories(root, error);
+        if (error) { return RHITestResult::fail(error.message()); }
+        std::ofstream report(root / "readback.csv");
+        if (!report) { return RHITestResult::fail("Cannot create image readback report"); }
+        report << "file,stage,mixed,image_capacity,table_descriptor,output_descriptor,image_descriptor,width,height,texels,max_height_error\n";
+        std::array<Image, 2> images{{{65, 65}, {17, 9}}};
+        for (auto& image : images) {
+            const auto result = upload(*device, image);
+            if (!result.passed) { return result; }
+        }
+        for (const auto mode : {SlangDescriptorHeapMode::Mapped, SlangDescriptorHeapMode::Native}) {
+            const std::string label = mode == SlangDescriptorHeapMode::Mapped ? "mapped" : "native";
+            std::array<std::unique_ptr<ShaderModule>, 3> shaders;
+            constexpr const char* entries[]{"probeCompute", "probeMesh", "probeFragment"};
+            constexpr const char* capabilities[]{"spvMeshShadingEXT"};
+            constexpr SlangMacroDefine defines[]{{"GPU_DRIVEN_AMPLIFICATION_WAVE_OPS", "0"}};
+            for (size_t i = 0; i < shaders.size(); ++i) {
+                ShaderCompileResult compiled;
+                NATIVE_REQUIRE(compileSlangShaderToSpirv({.moduleName = "MeshImageReadback", .entryPointName = entries[i],
+                    .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders", .capabilities = capabilities,
+                    .macroDefines = defines, .descriptorHeapMode = mode},
+                    {.enableDiskCache = false}, log).transform([&](auto value) { compiled = std::move(value); }));
+                const bool native = mode == SlangDescriptorHeapMode::Native;
+                if (i < 2 && !hasImageReads(compiled.spirv, native)) {
+                    return RHITestResult::fail("Missing image reads or unexpected descriptor mode in " + label + "-" + entries[i]);
+                }
+                if (native && hasOpaqueDescriptorSizes(compiled.spirv)) {
+                    return RHITestResult::fail("Unresolved descriptor sizes in " + std::string(entries[i]));
+                }
+                const auto path = root / (label + "-" + entries[i] + ".spv");
+                std::ofstream binary(path, std::ios::binary);
+                binary.write(reinterpret_cast<const char*>(compiled.spirv.data()), compiled.spirv.size() * sizeof(uint32_t));
+                binary.close();
+                if (!binary) { return RHITestResult::fail("Cannot write " + path.string()); }
+                auto module = device->createShaderModule({.spirv = compiled.spirv});
+                if (hasError(module, Error::Unsupported)) { return RHITestResult::skip("Unsupported descriptor shader module: " + label); }
+                if (!module) { return RHITestResult::fail(resultToString(module)); }
+                shaders[i] = std::move(*module);
+            }
+            std::unique_ptr<ComputePipeline> compute;
+            std::unique_ptr<GraphicsPipeline> mesh;
+            NATIVE_REQUIRE(device->createComputePipeline({.computeShader = {shaders[0].get()}, .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = sizeof(Push)}).transform([&](auto value) { compute = std::move(value); }));
+            NATIVE_REQUIRE(device->createGraphicsPipeline({.meshShader = {shaders[1].get()},
+                .fragmentShader = {shaders[2].get()}, .colorFormats = {Format::R32Uint},
+                .colorAttachmentCount = 1, .usesBindlessHeap = true})
+                .transform([&](auto value) { mesh = std::move(value); }));
+            for (uint32_t swap : {0u, 1u}) {
+                uint32_t firstTable = 0;
+                for (uint32_t capacity : {2u, 13u}) {
+                    const auto output = root / (label + "-" + std::to_string(capacity) + "-" + std::to_string(swap) + ".bin");
+                    uint32_t tableIndex = 0;
+                    const auto result = checkLayout(*device, *compute, *mesh, images, capacity, swap, output, report, tableIndex);
+                    if (!result.passed) { return result; }
+                    if (capacity == 2) { firstTable = tableIndex; }
+                    else if (firstTable == tableIndex) { return RHITestResult::fail("Buffer partition did not move"); }
+                }
+            }
+        }
+        report.close();
+        if (!report) { return RHITestResult::fail("Cannot write image readback report"); }
+        return RHITestResult::pass("Mapped/native mesh and compute agree with CPU dimensions, RGBA8 and tessellation displacements");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MeshImageReadbackTest);
 
 #undef NATIVE_REQUIRE
 } // namespace
