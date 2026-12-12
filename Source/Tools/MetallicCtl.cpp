@@ -1,5 +1,8 @@
 #include "Runtime/Debug/DebugTransport.h"
+#include "Runtime/Debug/DebugHash.h"
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <charconv>
 #include <fstream>
@@ -89,6 +92,71 @@ DebugCapture loadCapture(const std::filesystem::path& directory)
     return capture;
 }
 
+// Local-only reduction of a validated WorkloadCase's aligned time series.
+// Identity, frame selection, instrumentation and A/A decisions stay in the runner.
+DebugValue analyzeWorkloadTimings(const DebugValue& spec)
+{
+    if (spec.size() != 6 || spec.at("protocol") != "metallic-workload-timings-v1") {
+        throw std::runtime_error("Expected the six fields of metallic-workload-timings-v1");
+    }
+    const auto frames = debugUnsigned(spec.at("sampleFrames"));
+    const auto rounds = debugUnsigned(spec.at("rounds"));
+    if (frames < 8 || frames > 512 || !rounds || rounds > 3) {
+        throw DebugError{"BudgetExceeded", "Expected 8..512 frames per round and 1..3 rounds"};
+    }
+    const size_t count = frames * rounds;
+    const auto samples = [&](const char* key) {
+        const auto& series = spec.at(key);
+        if (!series.is_array() || series.size() != count) { throw std::runtime_error("Mismatched timing lengths"); }
+        std::vector<double> data;
+        data.reserve(count);
+        for (const auto& item : series) {
+            if (!item.is_number() || !std::isfinite(item.get<double>()) || item.get<double>() < 0.0) {
+                throw std::runtime_error("Each GPU duration must be finite and nonnegative");
+            }
+            data.push_back(item.get<double>());
+        }
+        return data;
+    };
+    auto graph = samples("graphGpuMs");
+    auto early = samples("softwareEarlyMs");
+    auto late = samples("softwareLateMs");
+    std::vector<double> total(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!graph[i]) { throw std::runtime_error("Zero GPU timing"); }
+        total[i] = early[i] + late[i];
+        if (!std::isfinite(total[i])) { throw std::runtime_error("Software time overflow"); }
+    }
+    const auto reduce = [count](auto& series) {
+        std::sort(series.begin(), series.end());
+        const size_t middle = count / 2;
+        const auto median = count % 2 ? series[middle] : (series[middle - 1] + series[middle]) * 0.5;
+        if (!std::isfinite(median)) { throw std::runtime_error("Median overflow"); }
+        return DebugValue{{"median", median}, {"samples", count}};
+    };
+    const auto software = reduce(total);
+    if (software.at("median") == 0) { throw std::runtime_error("Zero software GPU timing"); }
+    return {{"graphGpuMs", reduce(graph)}, {"softwareEarlyMs", reduce(early)},
+        {"softwareLateMs", reduce(late)}, {"softwareTotalMs", software}};
+}
+
+// The client owns the file. Only a locally checked digest can supply
+// the default filename. A repeated export cannot replace a prior manifest.
+void savePerfCase(DebugValue manifest, const DebugValue& params)
+{
+    const auto id = manifest.at("id").get<std::string>();
+    manifest.erase("id");
+    if (manifest.at("protocol") != "metallic-perf-case-v1" || debugSha256(manifest.dump()) != id) {
+        throw std::runtime_error("Invalid perf case identity");
+    }
+    manifest["id"] = id;
+    const auto path = params.value("out", "perf-case-" + id + ".json");
+    std::ofstream output(path, std::ios::binary | std::ios::noreplace);
+    output << encodeLossless(manifest).dump(2) << '\n';
+    output.close();
+    if (!output) { throw std::runtime_error("Could not create new case manifest " + path); }
+}
+
 DebugValue run(Options& options)
 {
     const auto& words = options.words;
@@ -99,12 +167,45 @@ DebugValue run(Options& options)
     };
     std::string method = word(0);
     if (method == "perf") {
-        if (words.size() == 1) { throw std::runtime_error("Expected perf capabilities"); }
-        if (word(1) != "capabilities") { throw DebugError{"Unsupported", "Only perf capabilities is implemented"}; }
-        if (words.size() != 2 || !options.params.empty() || options.wait || !options.capture.empty()) {
-            throw std::runtime_error("perf capabilities takes no command arguments and requires a live debug service");
+        if (!options.capture.empty()) { throw std::runtime_error("perf cannot open a debug capture"); }
+        const auto& op = word(1);
+        if (op == "case") {
+            const auto& action = word(2);
+            if (action != "create" && action != "list") { throw DebugError{"Unsupported", "Unknown perf case action"}; }
+            method = "perf.case." + action;
+        } else if (op == "capabilities" || op == "collect" || op == "analyze") {
+            method = "perf." + op;
+        } else { throw DebugError{"Unsupported", "Unknown perf command"}; }
+        if (words.size() != (op == "case" ? 3 : 2) || (options.wait && method != "perf.collect")) {
+            throw std::runtime_error("Unexpected perf arguments");
         }
-        method = "perf.capabilities";
+        const auto check = [&](std::initializer_list<std::string_view> required,
+                               std::initializer_list<std::string_view> allowed) {
+            for (const auto key : required) {
+                if (options.params.at(key).get_ref<const std::string&>().empty()) {
+                    throw std::runtime_error("Missing --" + std::string(key));
+                }
+            }
+            for (const auto& [key, _] : options.params.items()) {
+                if (std::find(required.begin(), required.end(), key) == required.end() &&
+                    std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
+                    throw std::runtime_error("Unknown perf option --" + key);
+                }
+            }
+        };
+        if (method == "perf.analyze" && options.params.contains("spec")) {
+            check({"spec"}, {});
+            if (options.pid || !options.session.empty()) { throw std::runtime_error("Timing reduction runs offline"); }
+            const auto spec = readJson(options.params.at("spec").get<std::string>());
+            return {{"status", "ok"}, {"result", analyzeWorkloadTimings(spec)}};
+        }
+        if (method == "perf.case.create") {
+            check({"workload", "state"}, {"pass", "generation", "out"});
+        } else if (method == "perf.collect") {
+            check({"case"}, {"backend", "level", "generation", "count"});
+        } else if (method == "perf.analyze") {
+            check({"case", "job"}, {"generation"});
+        } else { check({}, {}); }
     }
     if (method == "list") {
         DebugValue processes = DebugValue::array();
@@ -185,6 +286,8 @@ DebugValue run(Options& options)
         return {{"status", "ok"}, {"result", {{"directory", std::filesystem::absolute(directory).string()}}}};
     }
     DebugValue params = options.params;
+    if (method == "perf.case.create") { params.erase("out"); }
+    if (method == "perf.collect") { params["timeoutMs"] = options.timeoutMs; }
     if (method == "schema") { if (words.size() > 1) { params["name"] = word(1); } }
     else if (method == "eval") { params["expression"] = word(1); }
     else if (method == "object.get") { params["path"] = word(1); }
@@ -227,7 +330,10 @@ DebugValue run(Options& options)
         if (words.size() > 2) { params = decodeLossless(DebugValue::parse(word(2))); }
     }
     auto response = invoke(options, method, params);
-    if ((method == "capture.batch" || method == "gpu.probe" || method == "shader.watch") && options.wait && response["status"] == "ok") {
+    if (word(0) == "perf" && method == "perf.case.create" && response.at("status") == "ok") {
+        savePerfCase(response.at("result"), options.params);
+    }
+    if ((method == "perf.collect" || method == "capture.batch" || method == "gpu.probe" || method == "shader.watch") && options.wait && response["status"] == "ok") {
         const auto waitForJob = [&](const DebugValue& job) -> DebugValue {
             DebugValue response;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.timeoutMs);
@@ -284,7 +390,10 @@ int main(int argc, char** argv)
                     "  capture batch --spec FILE [--wait] | capture export JOB --out NEW_DIRECTORY\n"
                     "  probe --spec FILE [--wait] | watch create --spec FILE\n"
                     "  shader capabilities | shader sites | shader watch --spec FILE [--wait]\n"
-                    "  perf capabilities   (read-only; external tools are not probed)\n"
+                    "  perf capabilities | perf case list\n"
+                    "  perf case create --workload NAME --state frozen [--pass NAME] [--out NEW_FILE]\n"
+                    "  perf collect --case ID [--backend debug --level bins] [--count 1] [--wait]\n"
+                    "  perf analyze --case ID --job JOB | perf analyze --spec TIMINGS.json (offline)\n"
                     "  watch list | watch get/cancel/delete ID\n"
                     "  inspect buffer ID --pass PASS --checkpoint POINT --count N [--offset N --layout TYPE]\n"
                     "  inspect texture ID --pass PASS --roi X,Y,W,H [--stats --wait]\n"
