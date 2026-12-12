@@ -52,45 +52,126 @@ def fnv(data):
     return f"{value:016x}"
 
 
+def validate_namespace_proof(data):
+    """Check the v3 wire format in SlangShaderCache.h without consulting live sources."""
+    offset = 0
+
+    def take(size):
+        nonlocal offset
+        if size > len(data) - offset:
+            raise ValueError("Truncated shader cache namespace proof")
+        offset += size
+        return data[offset - size:offset]
+
+    def number(limit, minimum=0):
+        value = int.from_bytes(take(4), "little")
+        if not minimum <= value <= limit:
+            raise ValueError("Invalid shader cache namespace field")
+        return value
+
+    def path(*, relative=False, optional=False):
+        value = take(number(32768))
+        if not value and optional:
+            return value
+        if b"\0" in value:
+            raise ValueError("Null byte in shader cache namespace path")
+        if relative:
+            if b":" in value or any(part in (b"", b".", b"..") for part in re.split(rb"[/\\]", value)):
+                raise ValueError("Invalid relative shader cache namespace path")
+        elif not re.match(rb"(?:[a-zA-Z]:)?[/\\]", value):
+            raise ValueError("Invalid absolute shader cache namespace path")
+        return value
+
+    def ordered_paths(count, *, relative=False):
+        previous = b""
+        for _ in range(count):
+            current = path(relative=relative)
+            if current <= previous:
+                raise ValueError("Unordered shader cache namespace paths")
+            previous = current
+            yield current
+
+    number(3, 3)  # namespace proof schema
+    if not int.from_bytes(take(8), "little"):
+        raise ValueError("Invalid shader cache compiler identity")
+    roots = set()
+    for _ in range(number(128, 1)):
+        root = path()
+        if root in roots:
+            raise ValueError("Duplicate shader cache namespace root")
+        roots.add(root)
+        exists = number(1)
+        number(1)  # recursive
+        number(1)  # complete
+        path(optional=bool(exists))  # missing roots require a watched ancestor
+        entries = number(1_000_000)
+        if not exists and entries:
+            raise ValueError("Invalid missing shader cache namespace root")
+        for _ in ordered_paths(entries, relative=True):
+            number(2, 1)  # file or directory
+    for _ in ordered_paths(number(4096, 1)):
+        if int.from_bytes(take(8), "little") > 512 * 1024 * 1024:
+            raise ValueError("Invalid shader cache source size")
+        take(8)  # source content hash
+    for _ in ordered_paths(number(65536)):
+        pass  # negative lookups have no per-path payload
+    if offset != len(data):
+        raise ValueError("Trailing shader cache namespace bytes")
+
+
 def decode_shader_cache(data):
-    """Read only the current bounded v2 cache format, including its checksum."""
+    """Extract evidence from a v2 or v3 artifact. Only the runtime can qualify a live cache hit."""
     if not 48 <= len(data) <= 512 * 1024 * 1024:
         raise ValueError("Invalid shader cache file size")
-    magic, version, header_size, request_hash, count, reserved, size, checksum = struct.unpack_from("<8sIIQIIQQ", data)
-    if magic != b"MTLSPV01" or version != 2 or header_size != 48 or reserved or not 0 < count <= 4096:
+    magic, version, header_size, _, metadata, size, checksum = struct.unpack_from("<8sIIQQQQ", data)
+    if magic != b"MTLSPV01" or version not in (2, 3) or header_size != 48:
         raise ValueError("Invalid shader cache header")
-    if size < 20 or size % 4 or size > len(data) - 48:
+    if size < 20 or size % 4 or size > len(data) - header_size:
         raise ValueError("Invalid shader cache SPIR-V size")
-    payload = data[48:]
+    # The old u32 dependency count and zero reserved word occupy the same eight bytes as the v3 proof size.
+    if version == 2 and not 0 < metadata <= 4096:
+        raise ValueError("Invalid shader cache dependency count")
+    if version == 3 and (not 0 < metadata <= 16 * 1024 * 1024 or metadata + size != len(data) - header_size):
+        raise ValueError("Invalid shader cache namespace proof size")
+    payload = memoryview(data)[header_size:]
     if fnv(payload) != f"{checksum:016x}":
         raise ValueError("Invalid shader cache checksum")
-    offset = 0
-    for _ in range(count):
-        if offset + 16 > len(payload):
-            raise ValueError("Truncated shader cache dependency")
-        length, dependency_reserved, dependency_hash = struct.unpack_from("<IIQ", payload, offset)
-        offset += 16
-        if dependency_reserved or not 0 < length <= 32768 or offset + length > len(payload):
-            raise ValueError("Invalid shader cache dependency")
-        if b"\0" in payload[offset:offset + length]:
-            raise ValueError("Null byte in shader cache dependency path")
-        offset += length
-    code = payload[offset:]
-    if len(code) != size or code[:4] != b"\x03\x02\x23\x07":
+    if version == 3:
+        validate_namespace_proof(bytes(payload[:metadata]))
+        offset = metadata
+    else:
+        offset = 0
+        for _ in range(metadata):
+            if offset + 16 > len(payload):
+                raise ValueError("Truncated shader cache dependency")
+            length, dependency_reserved, _ = struct.unpack_from("<IIQ", payload, offset)
+            offset += 16
+            if dependency_reserved or not 0 < length <= 32768 or offset + length > len(payload):
+                raise ValueError("Invalid shader cache dependency")
+            if 0 in payload[offset:offset + length]:
+                raise ValueError("Null byte in shader cache dependency path")
+            offset += length
+    code = bytes(payload[offset:])
+    if len(code) != size or code[:4] != b"\x03\x02\x23\x07" or (version == 3 and any(code[16:20])):
         raise ValueError("Invalid shader cache payload")
     return code
 
 
 def bench_bytes(report, sample):
-    # Current Metallic shader cache format v2; reject all unknown layouts.
     expected_size = sample["spirv_bytes"]
     expected_fnv = sample["spirv_fnv1a64"]
     for path in sorted((Path(report["configuration"]["cache_directory"]) / "spirv").glob("*.spv")):
-        if not 48 <= path.stat().st_size <= 512 * 1024 * 1024:
-            continue
-        data = path.read_bytes()
-        if struct.unpack_from("<Q", data, 32)[0] != expected_size:
-            continue
+        with path.open("rb") as stream:
+            file_size = os.fstat(stream.fileno()).st_size
+            if not 48 <= file_size <= 512 * 1024 * 1024:
+                continue
+            header = stream.read(48)
+            if len(header) != 48 or struct.unpack_from("<Q", header, 32)[0] != expected_size:
+                continue
+            stream.seek(0)
+            data = stream.read(file_size + 1)
+            if len(data) != file_size:
+                continue
         try:
             code = decode_shader_cache(data)
         except ValueError:
