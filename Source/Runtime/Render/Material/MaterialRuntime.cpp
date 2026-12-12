@@ -287,11 +287,13 @@ MaterialBindingGeneration::MaterialBindingGeneration(
             [](const SceneMaterialData& material) {
                 return material.glassParams[0] == 0.0f && material.diffuseTransmission[3] == 0.0f;
             });
-    // Conservative scene-wide proof: custom Surface/Coverage, alpha masking,
-    // blending and transmission retain ordered shadow transport.
-    strictlyOpaqueShadows_ = (!values_ ||
-        (values_->programCount() == 0u && values_->coverageProgramCount() == 0u)) &&
-        !hasFiberMaterials_ && strictlyOpaqueSurface_;
+    // An authored Slab can have no separate value program. The immutable
+    // generation counts distinct definitions across all instances, so checking
+    // the first is sufficient only for a single-program generation.
+    const bool onlyOpenPBR = generation_->programCount() == 1u &&
+        generation_->instances().front().program->definition->id == MaterialProgramId::OpenPBRComposite;
+    strictlyOpaqueShadows_ = onlyOpenPBR && strictlyOpaqueSurface_ &&
+        (!values_ || values_->programCount() == 0u);
 }
 
 } // namespace metallic::render
