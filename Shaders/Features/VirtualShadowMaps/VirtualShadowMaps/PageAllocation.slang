@@ -334,12 +334,13 @@ void vsmAssignBody(uint3 id, uint3 group, ShadowPush push)
 #if VSM_SHARED_PHYSICAL_POOL
     RWStructuredBuffer<uint4> physicalPool = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.physicalPool));
     uint4 face = physicalPool[1u + push.poolFace];
-    if (face.y == 0u && face.w == 0u) { return; }
-    uint4 header = physicalPool[0];
+    // The shared pool prefixes fine-page ranks only when missingFine is
+    // nonzero. A face that needs only its coarse page has no fine ranks.
     bool coarse = id.x + 1u == push.totalPages;
+    if (coarse ? face.w == 0u : face.y == 0u) { return; }
+    uint4 header = physicalPool[0];
     uint rank;
     if (coarse) {
-        if (face.w == 0u) { return; }
         rank = face.z + face.y;
     } else {
         uint blockBase = owners[blockOffset + group.x];

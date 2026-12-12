@@ -670,6 +670,15 @@ inline const char* virtualShadowMapStageModule(std::string_view entry)
     return "Features/VirtualShadowMaps/VirtualShadowMaps";
 }
 
+// Keep the warmup and live permutations aligned. The static page HZB
+// builder counts generated pages when workload diagnostics are enabled.
+inline bool virtualShadowMapUsesWorkloadDiagnostics(std::string_view entry)
+{
+    return entry != "vsmDepthFragmentMain" && entry != "vsmClearFragmentMain" &&
+        entry != "vsmProjectChangedBoundsMain" && entry != "vsmLODSelectMain" &&
+        entry != "vsmBuildRasterHZBMain";
+}
+
 inline std::vector<ShaderRequest> makeVirtualShadowMapRequests(const VirtualShadowMapShaderOptions& options)
 {
     const char* entries[]{"vsmResetMain", "vsmMarkMain", "vsmAllocateMain", "vsmBuildMain", "vsmFinalizeMain", "vsmProjectMain",
@@ -703,7 +712,7 @@ inline std::vector<ShaderRequest> makeVirtualShadowMapRequests(const VirtualShad
         const bool depthFragmentEntry = index == 7;
         const bool meshEntry = index == 6 || index == 8 || index == 20;
         const bool usesGpuLod = index == 0 || index == 3 || index == 6 || index == 14 || index == 18 || index == 20 || index == 21;
-        const bool usesWorkloadDiag = index != 7 && index != 9 && index != 17 && index != 19 && index != 21;
+        const bool usesWorkloadDiag = virtualShadowMapUsesWorkloadDiagnostics(entries[index]);
         const bool usesReceiverMask = index == 0 || index == 1 || index == 2 || index == 3 || index == 4 ||
             (index >= 10 && index <= 14) || index == 16;
         const bool usesClusterBitset = index == 0 || index == 2 || (index >= 10 && index <= 13);

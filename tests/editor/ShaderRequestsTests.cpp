@@ -783,6 +783,15 @@ TEST(ShaderRequests, DirectionalCacheNeverUsesSpatialKeyReprojection)
     EXPECT_EQ(directional.defines, (std::vector<std::pair<std::string, std::string>>{{"SHARC_BLEND_ADJACENT_LEVELS", "0"}}));
 }
 
+TEST(ShaderRequests, VSMStaticPageHZBWarmupMatchesUninstrumentedBuild)
+{
+    const auto requests = makeVirtualShadowMapRequests({.staticPageHZB = true});
+    const auto hzb = std::ranges::find(requests, "vsmBuildStaticPageHZBMain", &ShaderRequest::entry);
+    ASSERT_NE(hzb, requests.end());
+    const std::pair<std::string, std::string> disabled{"VSM_WORKLOAD_DIAGNOSTICS", "0"};
+    EXPECT_EQ(std::ranges::count(hzb->defines, disabled), 1);
+}
+
 TEST(ShaderRequests, DeferredDoesNotRequestRayTracingCapabilities)
 {
     auto options = standardSceneOptions();

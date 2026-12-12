@@ -485,6 +485,64 @@ class GPUProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "totals disagree"):
             profile.work_frame(row, "diagnostic")
 
+    def test_versioned_counter_layouts_are_append_only(self):
+        for tables, lengths in ((profile.WORK_COUNTERS_BY_VERSION, (16, 19, 23, 24, 27, 31, 33)),
+                                (profile.BUILD_COUNTERS_BY_VERSION, (25, 43, 45, 50, 52, 55, 60))):
+            prefix = ()
+            for version, count in enumerate(lengths, 1):
+                counters = tables[version]
+                self.assertEqual(len(counters), count)
+                self.assertEqual(len(set(counters)), count)
+                self.assertEqual(counters[:len(prefix)], prefix)
+                prefix = counters
+        for version, size in ((3, 672), (7, 872)):
+            work = profile.WORK_COUNTERS_BY_VERSION[version]
+            build = profile.BUILD_COUNTERS_BY_VERSION[version]
+            self.assertEqual(32 * 4 + (len(work) + len(build)) * 8, size)
+
+    def test_work_faces_cover_the_allocated_layers_even_when_totals_match(self):
+        row = add_build(add_work(frame(1), version=7))
+        work = row["shadow"]["gpuWork"]
+        work["faces"].reverse()
+        self.assertTrue(profile.work_frame(row, "diagnostic")["gpuWorkAvailable"])
+        work["faces"][0]["lightIndex"] = 1
+        with self.assertRaisesRegex(ValueError, "face"):
+            profile.work_frame(row, "diagnostic")
+        work["faces"].pop(0)
+        work["totals"] = work["faces"][0]["counters"].copy()
+        with self.assertRaisesRegex(ValueError, "face"):
+            profile.work_frame(row, "diagnostic")
+
+    def test_work_faces_use_light_capacity_instead_of_active_face_count(self):
+        row = add_work(frame(1), version=7)
+        shadow = row["shadow"]
+        shadow["header"] = {"capacity": 2, "totalFaces": 1}
+        work = shadow["gpuWork"]
+        zero = dict.fromkeys(work["totals"], 0)
+        work["faces"].extend({"lightIndex": i // 6, "face": i % 6, "counters": zero} for i in range(2, 12))
+        self.assertTrue(profile.work_frame(row, "diagnostic")["gpuWorkAvailable"])
+        work["faces"].pop()
+        with self.assertRaisesRegex(ValueError, "face"):
+            profile.work_frame(row, "diagnostic")
+
+    def test_malformed_work_tables_are_schema_errors(self):
+        for field, invalid in (("header", None), ("header", {"capacity": True}), ("statistics", None), ("totals", {})):
+            row = add_work(frame(1), version=7)
+            row["shadow"][field] = invalid
+            with self.subTest(field=field, value=invalid), self.assertRaises(ValueError):
+                profile.work_frame(row, "diagnostic")
+        for field in ("faces", "totals", "lightIndex", "face", "counters"):
+            for missing in (True, False):
+                row = add_work(frame(1), version=7)
+                work = row["shadow"]["gpuWork"]
+                table = work if field in work else work["faces"][0]
+                if missing:
+                    del table[field]
+                else:
+                    table[field] = None
+                with self.subTest(field=field, missing=missing), self.assertRaises(ValueError):
+                    profile.work_frame(row, "diagnostic")
+
     def test_report_cannot_modify_its_sealed_source(self):
         package = self.package()
         with self.assertRaisesRegex(ValueError, "outside the sealed"):
@@ -539,6 +597,32 @@ class GPUProfileTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "missing frame readback"):
                         profile.summarize_package(package)
+
+    def test_disabled_or_malformed_work_declaration_rejects_enabled_frames(self):
+        package = self.package(mode="diagnostic")
+        for level in ("case", "capture"):
+            for value in (False, 0, 1, "false", None):
+                def mutate(data):
+                    case = data["cases"][0]
+                    data.pop("gpuWorkDiagnostics", None)
+                    case.pop("gpuWorkDiagnostics", None)
+                    (case if level == "case" else data)["gpuWorkDiagnostics"] = value
+                    case["frames"] = [add_work(frame(index), version=7) for index in range(4)]
+                self.mutate_capture(package, mutate)
+                with self.subTest(level=level, value=value), self.assertRaisesRegex(ValueError, "declaration"):
+                    profile.summarize_package(package)
+
+    def test_undeclared_work_cannot_silently_drop_samples_or_mix_versions(self):
+        package = self.package(mode="diagnostic")
+        for index in (0, 2):
+            for replacement in (None, {"version": 7, "enabled": False}, add_work(frame(index), 6)["shadow"]["gpuWork"]):
+                def mutate(data):
+                    rows = [add_work(frame(i), version=7) for i in range(4)]
+                    rows[index]["shadow"]["gpuWork"] = replacement
+                    data["cases"][0]["frames"] = rows
+                self.mutate_capture(package, mutate)
+                with self.subTest(index=index, replacement=replacement), self.assertRaises(ValueError):
+                    profile.summarize_package(package)
 
     def test_undeclared_historical_work_readback_remains_unavailable(self):
         result = profile.summarize_package(self.package(mode="diagnostic"))
