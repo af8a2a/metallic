@@ -32,19 +32,31 @@ void require(bool value, const std::string& message)
     if (!value) { throw std::runtime_error(message); }
 }
 
-std::filesystem::path materialFixture(const std::filesystem::path& directory)
+std::filesystem::path materialFixture(const std::filesystem::path& directory, bool glossy = false)
 {
     std::filesystem::create_directories(directory);
     // Oblique authored normals/tangents distinguish linear from normal transforms.
-    const float vertices[] = {
+    float vertices[] = {
         -.45f,-.7f,0, .45f,-.7f,0, .45f,.7f,0, -.45f,.7f,0,
         .3f,.4f,.8660254f, .3f,.4f,.8660254f, .3f,.4f,.8660254f, .3f,.4f,.8660254f,
         0,0, 2,0, 2,2, 0,2,
         .8f,-.6f,0,1, .8f,-.6f,0,1, .8f,-.6f,0,1, .8f,-.6f,0,1};
+    if (glossy) {
+        // Aim the mapped normal at the metal lobe on the front side.
+        const std::array normal{.1f, .1f, .9899495f};
+        const std::array tangent{.7071068f, -.7071068f, 0.f, 1.f};
+        for (uint32_t i = 0; i < 4; ++i) {
+            std::copy(normal.begin(), normal.end(), vertices + 12 + 3 * i);
+            std::copy(tangent.begin(), tangent.end(), vertices + 32 + 4 * i);
+        }
+    }
     const uint16_t indices[] = {0,1,2,0,2,3};
     { std::ofstream out(directory / "Z4.bin", std::ios::binary);
         out.write(reinterpret_cast<const char*>(vertices), sizeof(vertices));
-        out.write(reinterpret_cast<const char*>(indices), sizeof(indices)); }
+        out.write(reinterpret_cast<const char*>(indices), sizeof(indices));
+        out.close();
+        require(out.good(), "Could not write material fixture vertex data");
+    }
     std::array<uint8_t, 16 * 16 * 4> pixels{};
     for (uint32_t y = 0; y < 16; ++y) {
         for (uint32_t x = 0; x < 16; ++x) {
@@ -65,9 +77,17 @@ std::filesystem::path materialFixture(const std::filesystem::path& directory)
         {"normalTexture", {{"index", 1}, {"scale", .65}}},
         {"extensions", {{"KHR_materials_specular", {{"specularFactor", .4}, {"specularColorFactor", {.2,.6,.9}},
             {"specularTexture", {{"index", 0}}}, {"specularColorTexture", texture}}}}}};
+    if (glossy) {
+        auto& surface = materials[257]["pbrMetallicRoughness"];
+        surface["metallicFactor"] = 1.0;
+        surface["roughnessFactor"] = .1;
+    }
     materials[258] = materials[257]; materials[258]["alphaMode"] = "MASK"; materials[258]["alphaCutoff"] = .5;
-    materials[259] = materials[257]; materials[259]["extensions"] = {{"KHR_materials_unlit", Json::object()}};
-    materials[259]["doubleSided"] = false; // Negative scale must retain front-face coverage.
+    materials[259] = materials[257];
+    if (!glossy) {
+        materials[259]["extensions"] = {{"KHR_materials_unlit", Json::object()}};
+        materials[259]["doubleSided"] = false; // Negative scale must retain front-face coverage.
+    }
     Json meshes = Json::array();
     for (int material : {257,258,259}) { meshes.push_back({{"primitives", {{{"attributes", {{"POSITION",0},{"NORMAL",1},{"TEXCOORD_0",2},{"TANGENT",3}}}, {"indices",4}, {"material",material}}}}}); }
     Json gltf = {{"asset", {{"version", "2.0"}}}, {"scene", 0}, {"scenes", {{{"nodes", {0,1,2}}}}},
@@ -84,18 +104,26 @@ std::filesystem::path materialFixture(const std::filesystem::path& directory)
             {{"bufferView",4},{"componentType",5123},{"count",6},{"type","SCALAR"}}}},
         {"meshes",meshes}, {"materials",materials}, {"images", {{{"uri","Z4Color.png"}},{{"uri","Z4Normal.png"}}}},
         {"textures", {{{"source",0}},{{"source",1}}}}, {"extensionsUsed", {"KHR_texture_transform","KHR_materials_specular","KHR_materials_unlit"}}};
+    if (glossy) {
+        // Aim the mirrored normal map into the sun as well.
+        gltf["nodes"][2]["rotation"] = {0.0, 0.0, -.7071067811865476, .7071067811865476};
+    }
     const auto path = directory / "Z4.gltf";
-    { std::ofstream out(path); out << gltf.dump(2); }
+    std::ofstream out(path);
+    out << gltf.dump(2);
+    out.close();
+    require(out.good(), "Could not write material fixture glTF");
     return path;
 }
 
-RenderGraph materialGraph(const std::filesystem::path& path, const std::filesystem::path& cache)
+RenderGraph materialGraph(const std::filesystem::path& path, const std::filesystem::path& cache,
+    bool compact = std::getenv("METALLIC_TEST_STREAM_COMPACT_SHADING") != nullptr)
 {
     RenderGraph graph;
     Json camera = {{"eye", {0,0,3}}, {"center",{0,0,0}}, {"up",{0,1,0}}, {"fovDegrees",60}, {"znear",.001}, {"zfar",20}, {"reversedZ",true}};
     graph.addNode("VisibilityBufferPass", "Raster", {{"path",path.generic_string()}, {"streamAssetPath",cache.generic_string()},
         {"autoBuildStreamAsset",false},
-        {"compactShadingAttributes",std::getenv("METALLIC_TEST_STREAM_COMPACT_SHADING") != nullptr},
+        {"compactShadingAttributes", compact},
         {"maxResidentPages",32}, {"maxLockedFallbackPages",32}, {"maxActiveGroups",128}, {"maxGpuPageRequests",128},
         {"maxTraversalWorkers",32}, {"maxTraversalWorkItems",256}, {"autoLod",false}, {"lodLevel",0},
         {"instanceHzbCull",false}, {"meshletHzbCull",false}, {"meshletNormalConeCull",false}, {"hybridRaster",false},
@@ -112,7 +140,8 @@ RenderGraph materialGraph(const std::filesystem::path& path, const std::filesyst
 }
 
 void requireSharedMaterialGeometry(const std::filesystem::path& cache,
-    std::span<const uint32_t> materialIndices)
+    std::span<const uint32_t> materialIndices,
+    scene::MeshletStreamPayloadCompression compression = scene::MeshletStreamPayloadCompression::Reference)
 {
     scene::MeshletStreamAsset asset;
     std::string log;
@@ -121,8 +150,7 @@ void requireSharedMaterialGeometry(const std::filesystem::path& cache,
         "Material variants must share one cooked geometry");
     require(asset.instanceCount() == materialIndices.size(), "Shared geometry lost source instances");
     for (const auto& page : asset.pages()) {
-        require(page.compressionMode == uint32_t(scene::MeshletStreamPayloadCompression::Reference),
-            "Material regression must exercise reference-compressed pages");
+        require(page.compressionMode == uint32_t(compression), "Unexpected material fixture compression");
     }
     for (size_t index = 0; index < materialIndices.size(); ++index) {
         const auto& instance = asset.instances()[index];
@@ -998,5 +1026,195 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(ZorahStreamMaterialProbesTest);
+
+// Keep a bright, narrow metal highlight in view on the same fully resident
+// cut. A diffuse or unlit patch would hide tangent-frame quantization errors.
+class StreamTangentGlossTest final : public RHITest
+{
+    static constexpr uint32_t kFrames = 24;
+    static constexpr uint32_t kWidth = 256, kHeight = 128;
+    using Image = std::vector<uint32_t>;
+
+    // Stay inside each instance throughout the pan, avoiding the boundaries.
+    struct Highlights
+    {
+        uint32_t total{}, metal{}, mask{}, mirrored{};
+        void     record(const Image& image)
+        {
+            for(size_t i = 0; i < image.size(); ++i) {
+                const uint32_t rgb = image[i];
+                if(std::max({rgb & 255u, (rgb >> 8) & 255u, (rgb >> 16) & 255u}) > 64) {
+                    ++total;
+                    const auto x = i % kWidth;
+                    metal += x < 100;
+                    mask += x >= 112 && x < 144;
+                    mirrored += x >= 156;
+                }
+            }
+        }
+        bool lit() const { return metal > 1000 && mask > 1000 && mirrored > 1000; }
+        Json counts() const { return {{"metal", metal}, {"mask", mask}, {"mirrored", mirrored}}; }
+    };
+
+    // The temporal error is the change in the signed reconstruction error.
+    // Include vacated pixels too, so a disappearing highlight cannot escape.
+    static bool compare(const std::vector<Image>& baseline, const Image& pixels, const Image& previous, uint32_t frame, Json& frames)
+    {
+        double   spatial = 0, temporal = 0;
+        uint32_t subjects = 0, pairs = 0, outliers = 0, peak = 0;
+        for(size_t i = 0; i < pixels.size(); ++i) {
+            const bool visible = ((baseline[frame][i] | pixels[i]) & 0xffffffu) != 0;
+            const bool prior   = frame && ((baseline[frame - 1][i] | previous[i]) & 0xffffffu);
+            if(!visible && !prior) {
+                continue;
+            }
+            subjects += visible;
+            ++pairs;
+            uint32_t maximum = 0;
+            for(uint32_t shift : {0u, 8u, 16u}) {
+                const auto diff = [&](uint32_t a, uint32_t b) {
+                    return int((a >> shift) & 255u) - int((b >> shift) & 255u);
+                };
+                const int delta = diff(pixels[i], baseline[frame][i]);
+                spatial += std::abs(delta);
+                maximum = std::max(maximum, uint32_t(std::abs(delta)));
+                if(frame) {
+                    temporal += std::abs(delta - diff(previous[i], baseline[frame - 1][i]));
+                }
+            }
+            outliers += maximum > 4;
+            peak = std::max(peak, maximum);
+        }
+        require(subjects > 300, "Insufficient nonblack samples in the highlight test");
+        const double mae = spatial / (subjects * 3), residual = temporal / (pairs * 3);
+        frames.push_back({{"frame", frame},
+                          {"pixels", subjects},
+                          {"temporalPixels", pairs},
+                          {"mae8", mae},
+                          {"temporalResidual8", residual},
+                          {"maxError8", peak},
+                          {"outliers", outliers}});
+        return mae < .5 && residual < .7 && double(outliers) / subjects < .03;
+    }
+
+  public:
+    StreamTangentGlossTest()
+    {
+        type = RHITestType::Rendering;
+        name = "stream_tangent_frame_gloss_sweep";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto  directory = std::filesystem::absolute(context.outputDirectory / name);
+            const auto  path      = materialFixture(directory, true);
+            const auto  cache     = directory / "Gloss.meshstream.bin";
+            std::string log;
+            if(!scene::buildMeshletStreamAssetOffline({.sourcePath = path, .outputPath = cache}, log)) {
+                return RHITestResult::fail(log);
+            }
+            requireSharedMaterialGeometry(cache, std::array<uint32_t, 3>{257, 258, 259},
+                                          scene::MeshletStreamPayloadCompression::None);
+            std::vector<Image> baseline;
+            Json               report = {{"cameraFrames", kFrames},
+                                         {"roughness", .1},
+                                         {"metallic", 1.0},
+                                         {"reference", "FP32"},
+                                         {"candidate", "compactShadingAttributes"},
+                                         {"frames", Json::array()}};
+            Image              previous;
+            Highlights         bright[2];
+            uint64_t           upload[2]{};
+            bool               quality = true;
+            for(bool compact : {false, true}) {
+                scene::SceneDocument document;
+                if(!document.loadStreamMetadata(path)) {
+                    return RHITestResult::fail(document.lastLoadResult().error);
+                }
+                RenderGraphPreviewRenderer preview;
+                preview.bindRuntimeScene(&document);
+                auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false);
+                if(hasError(initialized, Error::Unsupported)) {
+                    return RHITestResult::skip(preview.lastLog());
+                }
+                if(!initialized) {
+                    return RHITestResult::fail(preview.lastLog());
+                }
+                preview.setEnvironment({.enabled = false});
+                auto lighting = document.lighting();
+                lighting.lights.clear();
+                lighting.autoExposure.enabled = false;
+                lighting.exposureEV100        = 0;
+                environment::WorldEnvironment world;
+                world.sun.enabled     = true;
+                world.sun.illuminance = 30;
+                world.sun.direction   = float3(-.6f, -.6f, -.53f);
+                require(preview.setWorldEnvironment(world) && preview.setLighting(lighting), "Could not set highlight lighting");
+                auto       graph  = materialGraph(path, cache, compact);
+                const auto raster = graph.findNode("Raster")->id;
+                require(graph.setNodeRuntimeProperty(graph.findNode("Deferred")->id, "debugView", "final"),
+                        "Could not select final lighting");
+                for(uint32_t frame = 0; frame < kFrames; ++frame) {
+                    const Json camera = {{"eye", {-.5 + double(frame) / (kFrames - 1), 0, 3}},
+                                         {"center", {0, 0, 0}},
+                                         {"up", {0, 1, 0}},
+                                         {"fovDegrees", 60},
+                                         {"znear", .001},
+                                         {"zfar", 20},
+                                         {"reversedZ", true}};
+                    require(graph.setNodeRuntimeProperty(raster, "camera", camera), "Could not move the highlight camera");
+                    for(uint32_t settle = 0; settle < (frame == 0 ? 8u : 2u); ++settle) {
+                        if(!preview.render(graph, kWidth, kHeight)) {
+                            return RHITestResult::fail(preview.lastLog());
+                        }
+                    }
+                    const auto& streams = preview.executionStats().streaming;
+                    const auto  it      = std::ranges::find(streams, "Raster", &SceneStreamingProfile::passName);
+                    require(it != streams.end() && it->totalPages == 1 && it->residentPages == 1 && it->activePages == 1
+                                && !it->pendingPages,
+                            "Gloss fixture must render one complete page");
+                    if(!frame) {
+                        upload[compact] = it->totalUploadBytes;
+                        report[compact ? "compactStream" : "referenceStream"] = {{"geometryUsedBytes", it->geometryUsedBytes},
+                                                                                 {"uploadBytes", it->totalUploadBytes},
+                                                                                 {"residentPages", it->residentPages},
+                                                                                 {"activePages", it->activePages}};
+                    }
+                    const auto& pixels = preview.pixels();
+                    require(!frame || pixels != (compact ? previous : baseline.back()), "Gloss sweep camera did not advance");
+                    bright[compact].record(pixels);
+                    const auto capture = directory / ((compact ? "compact-" : "reference-") + std::to_string(frame) + ".png");
+                    if(!saveRgba8Png(capture, reinterpret_cast<const uint8_t*>(pixels.data()), kWidth, kHeight, log)) {
+                        return RHITestResult::fail(log);
+                    }
+                    if(!compact) {
+                        baseline.push_back(pixels);
+                    } else {
+                        quality &= compare(baseline, pixels, previous, frame, report["frames"]);
+                        previous = pixels;
+                    }
+                }
+            }
+            // Four vertices switch from two float4s to two packed words.
+            const bool compacted         = upload[1] != 0 && upload[0] == upload[1] + 4 * (32 - 8);
+            const bool illuminated       = bright[0].lit() && bright[1].lit();
+            report["brightPixelSamples"] = {bright[0].total, bright[1].total};
+            report["brightRegions"]      = {bright[0].counts(), bright[1].counts()};
+            report["qualityPassed"]      = compacted && quality && illuminated;
+            std::ofstream reportFile(directory / "GlossSweep.json");
+            reportFile << report.dump(2);
+            reportFile.close();
+            require(reportFile.good(), "Could not write GlossSweep.json");
+            require(compacted, "Gloss sweep must compare FP32 shading with both attributes compacted");
+            require(illuminated, "Gloss sweep must illuminate all three material instances on both paths");
+            require(quality, "Tangent frame highlight error exceeded the spatial or temporal limit, see GlossSweep.json");
+            return RHITestResult::pass("24 matched views of streamed glossy metal, including MASK and mirrored scale");
+        } catch(const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamTangentGlossTest);
 } // namespace
 } // namespace metallic::tests
