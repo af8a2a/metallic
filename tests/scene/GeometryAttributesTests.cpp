@@ -1,5 +1,6 @@
 #include "Runtime/Scene/GeometryAttributes.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
+#include "Runtime/Scene/MeshletStreamReferenceCodec.h"
 #include "json.hpp"
 #include "meshoptimizer.h"
 #include <gtest/gtest.h>
@@ -141,9 +142,9 @@ AttributeVertexKey attributeVertexKey(const RenderPrimitive& primitive, uint32_t
 {
     AttributeVertexKey key{};
     std::memcpy(key.data(), &primitive.positions[vertex].x, 3 * sizeof(float));
-    std::memcpy(key.data() + 3, &primitive.normals[vertex].x, 3 * sizeof(float));
-    std::memcpy(key.data() + 6, &primitive.texcoords0[vertex].x, 2 * sizeof(float));
-    std::memcpy(key.data() + 8, &primitive.tangents[vertex].x, 4 * sizeof(float));
+    if (!primitive.normals.empty()) { std::memcpy(key.data() + 3, &primitive.normals[vertex].x, 3 * sizeof(float)); }
+    if (!primitive.texcoords0.empty()) { std::memcpy(key.data() + 6, &primitive.texcoords0[vertex].x, 2 * sizeof(float)); }
+    if (!primitive.tangents.empty()) { std::memcpy(key.data() + 8, &primitive.tangents[vertex].x, 4 * sizeof(float)); }
     return key;
 }
 
@@ -394,10 +395,9 @@ struct AttributeFixture {
     std::filesystem::path directory = std::filesystem::temp_directory_path() /
         ("MetallicAttributes-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Json root;
-    AttributeFixture()
+    explicit AttributeFixture(RenderPrimitive p = mirroredQuad())
     {
         std::filesystem::create_directories(directory);
-        auto p = mirroredQuad();
         std::ofstream binary(directory / "mesh.bin", std::ios::binary);
         for (const auto& v : p.positions) { binary.write(reinterpret_cast<const char*>(&v.x), 12); }
         for (const auto& v : p.normals) { binary.write(reinterpret_cast<const char*>(&v.x), 12); }
@@ -427,11 +427,98 @@ struct AttributeFixture {
     }
 };
 
+// Match the precision of the page under test, without decoding the source
+// through the meshlet builder. The reference cook computes missing tangents
+// from quantized positions and UVs, then encodes the normal/tangent pair.
+RenderPrimitive referenceAttributes(const RenderPrimitive& source)
+{
+    RenderPrimitive p;
+    p.mode = source.mode;
+    p.positions = source.positions;
+    p.normals = source.normals;
+    p.texcoords0 = source.texcoords0;
+    for (auto& position : p.positions) {
+        canonicalizeMeshletStreamReferenceVertex(&position.x, nullptr, nullptr, nullptr);
+    }
+    for (auto& uv : p.texcoords0) {
+        canonicalizeMeshletStreamReferenceVertex(nullptr, nullptr, &uv.x, nullptr);
+    }
+    if (source.hasAuthoredTangents) {
+        p.tangents = source.tangents;
+    } else {
+        p.indices = source.indices;
+        generateMissingTangents(p);
+    }
+    for (size_t v = 0; v < p.positions.size(); ++v) {
+        canonicalizeMeshletStreamReferenceVertex(nullptr, p.normals.empty() ? nullptr : &p.normals[v].x,
+            nullptr, p.tangents.empty() ? nullptr : &p.tangents[v].x);
+    }
+    return p;
+}
+
+std::set<AttributeVertexKey> residentVertexKeys(const RenderPrimitive& source)
+{
+    std::set<AttributeVertexKey> vertices;
+    for (uint32_t v = 0; v < source.positions.size(); ++v) {
+        vertices.insert(attributeVertexKey(source, v));
+    }
+    return vertices;
+}
+
+void expectResidentVertexTuples(const Scene& resident, const MeshletStreamAsset& asset)
+{
+    std::string reason;
+    ASSERT_GT(asset.primitiveCount(), 0u);
+    for (uint32_t geometry = 0; geometry < asset.primitiveCount(); ++geometry) {
+        SCOPED_TRACE(geometry);
+        const auto instance = std::find_if(asset.instances().begin(), asset.instances().end(),
+            [&](const auto& i) { return i.primitiveIndex == geometry; });
+        ASSERT_NE(instance, asset.instances().end());
+        const auto& source = resident.renderPrimitives()[resident.renderNodes()[instance->renderNodeIndex].renderPrimitiveIndex];
+        std::set<AttributeVertexKey> rawVertices, referenceVertices;
+        const auto& primitive = asset.primitives()[geometry];
+        ASSERT_GT(primitive.pageCount, 0u);
+        for (uint32_t page = primitive.pageOffset; page < primitive.pageOffset + primitive.pageCount; ++page) {
+            const bool reference = asset.pages()[page].compressionMode ==
+                static_cast<uint32_t>(MeshletStreamPayloadCompression::Reference);
+            auto& vertices = reference ? referenceVertices : rawVertices;
+            if (vertices.empty()) {
+                vertices = reference ? residentVertexKeys(referenceAttributes(source)) : residentVertexKeys(source);
+            }
+            std::vector<uint8_t> scratch; std::span<const uint8_t> bytes;
+            ASSERT_TRUE(decodeMeshletStreamPayloadForDevice(asset.pages()[page], asset.pagePayload(page), scratch, bytes, reason)) << reason;
+            MeshletStreamPayloadHeader h; std::memcpy(&h, bytes.data(), sizeof(h));
+            ASSERT_EQ(bool(h.attributeFlags & kMeshletStreamPayloadAttributeNormal), !source.normals.empty());
+            ASSERT_EQ(bool(h.attributeFlags & kMeshletStreamPayloadAttributeTexcoord0), !source.texcoords0.empty());
+            ASSERT_EQ(bool(h.attributeFlags & kMeshletStreamPayloadAttributeTangent), !source.tangents.empty());
+            for (uint32_t v = 0; v < h.vertexCount; ++v) {
+                AttributeVertexKey key{}; std::memcpy(key.data(), bytes.data() + h.positionOffsetBytes + v * 12, 12);
+                if (h.attributeFlags & kMeshletStreamPayloadAttributeNormal) { std::memcpy(key.data()+3, bytes.data()+h.normalOffsetBytes+v*16, 12); }
+                if (h.attributeFlags & kMeshletStreamPayloadAttributeTexcoord0) { std::memcpy(key.data()+6, bytes.data()+h.texcoord0OffsetBytes+v*8, 8); }
+                if (h.attributeFlags & kMeshletStreamPayloadAttributeTangent) { std::memcpy(key.data()+8, bytes.data()+h.tangentOffsetBytes+v*16, 16); }
+                ASSERT_TRUE(vertices.contains(key)) << "Resident and stream attribute tuple differ, page " << page << " vertex " << v;
+            }
+        }
+    }
+}
+
 TEST(GeometryAttributes, CompactUploadPreservesGeometryUVAndDiskPayload)
 {
+    // Quantizing this slope moves the generated tangent across an angular
+    // bin. Encoding the original tangent directly would miss that change.
+    auto quad = mirroredQuad();
+    quad.positions[1].y = 0.949064f;
+    quad.texcoords0[1].x = 0.859175f;
+    auto raw = quad;
+    generateMissingTangents(raw);
+    auto tangent = raw.tangents[1];
+    canonicalizeMeshletStreamReferenceVertex(nullptr, &raw.normals[1].x, nullptr, &tangent.x);
+    const auto quantized = referenceAttributes(quad);
+    ASSERT_NE(std::memcmp(&tangent.x, &quantized.tangents[1].x, 3 * sizeof(float)), 0);
     for (auto compression : {MeshletStreamPayloadCompression::None,
             MeshletStreamPayloadCompression::ByteRle, MeshletStreamPayloadCompression::Reference}) {
-        AttributeFixture fixture;
+        SCOPED_TRACE(uint32_t(compression));
+        AttributeFixture fixture(quad);
         const auto source = fixture.save();
         const auto cache = fixture.directory / "compact.bin";
         std::string reason;
@@ -439,6 +526,9 @@ TEST(GeometryAttributes, CompactUploadPreservesGeometryUVAndDiskPayload)
             .compressionMode=compression},reason)) << reason;
         MeshletStreamAsset original, compact;
         ASSERT_TRUE(original.open(cache,reason)) << reason;
+        Scene resident;
+        ASSERT_TRUE(resident.load(source)) << resident.lastLoadResult().error;
+        ASSERT_NO_FATAL_FAILURE(expectResidentVertexTuples(resident, original));
         ASSERT_TRUE(compact.open(cache,reason)) << reason;
         ASSERT_TRUE(compact.compactShadingForDevice(reason)) << reason;
         uint64_t saved = 0;
@@ -725,6 +815,7 @@ TEST(GeometryAttributes, ZorahProbesMatchIndependentResidentImport)
     std::ifstream manifestFile(manifestPath);
     const auto manifest = Json::parse(manifestFile);
     AttributeFixture fixture;
+    uint32_t compared = 0;
     for (const auto& probe : manifest["probes"]) {
         if (!probe["cookRecommended"].get<bool>()) { continue; }
         SCOPED_TRACE(probe["name"].get<std::string>());
@@ -777,35 +868,9 @@ TEST(GeometryAttributes, ZorahProbesMatchIndependentResidentImport)
         auto assetPath = sourcePath; assetPath.replace_extension("meshstream.bin");
         MeshletStreamAsset asset; std::string reason;
         ASSERT_TRUE(asset.open(assetPath, reason)) << reason;
-        for (uint32_t geometry = 0; geometry < asset.primitiveCount(); ++geometry) {
-            const auto instance = std::find_if(asset.instances().begin(), asset.instances().end(),
-                [&](const auto& i) { return i.primitiveIndex == geometry; });
-            ASSERT_NE(instance, asset.instances().end());
-            const auto& source = resident.renderPrimitives()[resident.renderNodes()[instance->renderNodeIndex].renderPrimitiveIndex];
-            using Key = std::array<uint32_t, 12>;
-            std::set<Key> vertices;
-            for (size_t v = 0; v < source.positions.size(); ++v) {
-                Key key{};
-                std::memcpy(key.data(), &source.positions[v].x, 12);
-                if (!source.normals.empty()) { std::memcpy(key.data() + 3, &source.normals[v].x, 12); }
-                if (!source.texcoords0.empty()) { std::memcpy(key.data() + 6, &source.texcoords0[v].x, 8); }
-                if (!source.tangents.empty()) { std::memcpy(key.data() + 8, &source.tangents[v].x, 16); }
-                vertices.insert(key);
-            }
-            const auto& primitive = asset.primitives()[geometry];
-            for (uint32_t page = primitive.pageOffset; page < primitive.pageOffset + primitive.pageCount; ++page) {
-                std::vector<uint8_t> scratch; std::span<const uint8_t> bytes;
-                ASSERT_TRUE(decodeMeshletStreamPayloadForDevice(asset.pages()[page], asset.pagePayload(page), scratch, bytes, reason)) << reason;
-                MeshletStreamPayloadHeader h; std::memcpy(&h, bytes.data(), sizeof(h));
-                for (uint32_t v = 0; v < h.vertexCount; ++v) {
-                    Key key{}; std::memcpy(key.data(), bytes.data() + h.positionOffsetBytes + v * 12, 12);
-                    if (h.attributeFlags & kMeshletStreamPayloadAttributeNormal) { std::memcpy(key.data()+3, bytes.data()+h.normalOffsetBytes+v*16, 12); }
-                    if (h.attributeFlags & kMeshletStreamPayloadAttributeTexcoord0) { std::memcpy(key.data()+6, bytes.data()+h.texcoord0OffsetBytes+v*8, 8); }
-                    if (h.attributeFlags & kMeshletStreamPayloadAttributeTangent) { std::memcpy(key.data()+8, bytes.data()+h.tangentOffsetBytes+v*16, 16); }
-                    ASSERT_TRUE(vertices.contains(key)) << "Resident and stream attribute tuple differ, page " << page << " vertex " << v;
-                }
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(expectResidentVertexTuples(resident, asset));
+        ++compared;
     }
+    EXPECT_GT(compared, 0u) << "No cooked geometry selected by the Zorah probe manifest";
 }
 } // namespace
