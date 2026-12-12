@@ -8,16 +8,6 @@
   ],
   "editorSkipSites": [
     {
-      "file": "tests/editor/NativeShaderWarmupRequestsTests.cpp",
-      "suite": "NativeShaderWarmupRequests",
-      "tests": ["FoldedFamiliesHaveOnlyTheirClosedRuntimeTuples"],
-      "reasonPrefix": "Closed source families use ACEScg",
-      "category": "config",
-      "platformLimit": "Process-static working color space configuration (not Windows-only).",
-      "retentionReason": "Closed runtime tuple assertions are defined for the ACEScg working color space.",
-      "substitutePlan": "Run dedicated ACEScg and Rec.709 child processes with separate expected tuple sets."
-    },
-    {
       "file": "tests/editor/CompilerProducerSealTests.cpp",
       "suite": "CompilerProducerSealTest",
       "tests": ["CacheHitRetainsHostAndSDKWriteDeleteExclusion"],
@@ -196,6 +186,8 @@
         "ChangedDependencyInvalidatesPreparedImageEvenWithRestoredTimestamp",
         "MissingSearchPathOutsideCapturedNamespaceRejectsReuse",
         "NewShadowingHeaderInvalidatesPreparedNamespace",
+        "WarmupPublishesBelowAMissingWorkingDirectoryChild",
+        "OrdinaryPublicationWithANewCacheRootPreservesScopedValidation",
         "PipelineDumpOverwriteKeepsWatchingTheWorkingDirectory",
         "ConcurrentPreparationAndOrdinaryAcquisitionCaptureOnce",
         "PreparedImageSurvivesWorkerExitAndStillDetectsDependencyChanges"

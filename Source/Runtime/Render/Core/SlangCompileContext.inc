@@ -184,9 +184,10 @@ std::shared_ptr<CompilerProducerSeal> compilerProducerSeal()
 struct SourceEpochCapturePlan {
     fs::path cwd;
     Json manifest{{"mappings", Json::array()}};
+    bool rootOnlyCwd = false;
 };
 
-SourceEpochCapturePlan planSourceEpoch(const std::vector<std::vector<fs::path>>& searchRoots)
+SourceEpochCapturePlan planSourceEpoch(std::span<const std::vector<fs::path>> searchRoots)
 {
     SourceEpochCapturePlan plan{normalizedAbsolutePath(fs::current_path())};
     std::vector<fs::path> roots;
@@ -220,10 +221,42 @@ SourceEpochCapturePlan planSourceEpoch(const std::vector<std::vector<fs::path>>&
     }
     const bool cwdCovered = std::ranges::any_of(roots, [&](const auto& root) { return childOf(pathKey(plan.cwd), pathKey(root)); });
     if (!cwdCovered) {
+        plan.rootOnlyCwd = true;
         plan.manifest["mappings"].push_back({{"logical", pathText(plan.cwd)}, {"physical", pathText(plan.cwd)},
             {"recursive", false}, {"namespace_only", true}, {"monitor_original", false}});
     }
     return plan;
+}
+
+// The root-only cwd mapping proves absence of a missing first component.
+// Establish just that directory before acquiring an epoch, so publishing a
+// new cache cannot invalidate the epoch's own negative lookup. Recursive
+// source mappings and explicitly declared search roots retain their guards.
+Result<> prepareWorkingDirectoryCache(const SlangShaderCacheOptions& cache,
+    std::span<const std::vector<fs::path>> searchRoots, std::string& log)
+{
+    if (!cache.enableDiskCache) { return {}; }
+    const auto directory = shaderCacheDirectory(cache);
+    const auto cwdKey = pathKey(fs::current_path());
+    const auto directoryKey = pathKey(directory);
+    if (directoryKey == cwdKey || !childOf(directoryKey, cwdKey)) { return {}; }
+    const auto first = fs::u8path(pathText(directory).substr(0, directoryKey.find('/', cwdKey.size() + 1)));
+    std::error_code error;
+    if (fs::exists(first, error)) { return {}; }
+    if (!error) {
+        for (const auto& paths : searchRoots) {
+            for (const auto& path : paths) {
+                if (childOf(directoryKey, pathKey(path))) { return {}; }
+            }
+        }
+        if (!planSourceEpoch(searchRoots).rootOnlyCwd) { return {}; }
+        fs::create_directory(first, error);
+    }
+    if (error) {
+        log += "[ShaderCacheV3] Cannot prepare " + pathText(first) + ": " + error.message() + '\n';
+        return makeError(Error::Failure);
+    }
+    return {};
 }
 
 bool sourceEpochCoversSearchPaths(const SlangSnapshotFileSystem& snapshot,

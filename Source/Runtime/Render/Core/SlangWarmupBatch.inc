@@ -145,6 +145,9 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
         std::unique_ptr<SlangSnapshotFileSystem> ownedSnapshot;
         SlangSnapshotFileSystem* snapshot = nullptr;
         reportSlangWarmupProgress(options, {.phase = "capturing"});
+        if (auto ready = prepareWorkingDirectoryCache(options.cache, paths, log); !ready) {
+            return makeError(ready.error());
+        }
         try {
             producer = compilerProducerSeal();
             reusedEpochLease = SlangSourceEpochPool::acquireExisting(paths, producer, log);
@@ -250,7 +253,7 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
             }
             std::sort(batchReadKeys.begin(), batchReadKeys.end());
             batchReadKeys.erase(std::unique(batchReadKeys.begin(), batchReadKeys.end()), batchReadKeys.end());
-            const auto directory = shaderCachePath(options.cache, 0).parent_path();
+            const auto directory = shaderCacheDirectory(options.cache);
             if (snapshot->covers(directory)) { log += "Warmup cache/source namespace overlap\n"; return makeError(Error::Failure); }
             if (!producer->validate(log, true) || !snapshot->validateDependencyReads(batchReadKeys, log) || !policiesUnchanged()) {
                 return makeError(Error::Failure);
@@ -265,7 +268,7 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
             const auto publicationStart = BatchClock::now();
             reportSlangWarmupProgress(options, {.phase = "publishing"});
             if (options.cache.enableDiskCache) {
-                const auto directory = shaderCachePath(options.cache, 0).parent_path();
+                const auto directory = shaderCacheDirectory(options.cache);
                 if (snapshot->covers(directory)) { log += "Warmup cache/source namespace overlap\n"; return makeError(Error::Failure); }
                 SlangWarmupCacheTransaction<SlangSnapshotFileSystem> transaction(*snapshot, producer->identity(), directory);
                 std::vector<ShaderNamespaceProof> stagedProofs;
