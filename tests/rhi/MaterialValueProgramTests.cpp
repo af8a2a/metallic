@@ -17,6 +17,8 @@
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <chrono>
 #include <cstring>
@@ -56,10 +58,19 @@ public:
         if (!second || first->key() != second->key() || first->source() != second->source()) {
             return RHITestResult::fail("Parameters/count/JSON key order changed program identity");
         }
+        for (uint32_t slot = 0; slot <= scene::kMaterialValueParameterSlots; ++slot) {
+            materials[0].valueProgram = nlohmann::json{{"version", 1},
+                {"baseColor", {{"op", "parameter"}, {"index", slot}}}}.dump();
+            const auto set = MaterialValueProgramSet::create(materials, log);
+            if (slot == scene::kMaterialValueParameterSlots) {
+                if (set || log.empty()) { return RHITestResult::fail("Out-of-range Value parameter accepted"); }
+            } else if (!set || set->manifests()[0].parameterMask != (1u << slot)) {
+                return RHITestResult::fail("Value parameter slot " + std::to_string(slot) + ": " + log);
+            }
+        }
         for (const char* invalid : {
                 R"({"version":1,"coverage":1})", R"({"version":2,"metallic":1})",
                 R"({"version":1,"baseColor":{"op":"texture"}})",
-                R"({"version":1,"baseColor":{"op":"parameter","index":4}})",
                 R"({"version":1,"baseColor":{"op":"sin","args":[]}})",
                 R"({"version":1,"baseColor":[1,2,3]})", R"({"version":1,"metallic":1e20})", "broken"}) {
             materials[0].valueProgram = invalid;
@@ -375,14 +386,34 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(MaterialValueClosurePublicationTest);
 
-std::array<scene::RenderMaterial, 4> probeMaterials()
+constexpr size_t kProbeMaterialCount = 4;
+struct MaterialValueProbeResult {
+    std::array<uint32_t, sizeof(MaterialValueInstance) / sizeof(uint32_t)> instance;
+    std::array<float, 8> evaluated;
+};
+static_assert(sizeof(MaterialValueProbeResult) == sizeof(MaterialValueInstance) + 8 * sizeof(float));
+using MaterialValueProbeReadback = std::array<MaterialValueProbeResult, kProbeMaterialCount>;
+
+std::array<scene::RenderMaterial, kProbeMaterialCount> probeMaterials()
 {
-    std::array<scene::RenderMaterial, 4> materials;
-    materials[1].valueProgram = R"({"version":1,"baseColor":{"op":"parameter","index":0},"roughness":{"op":"parameter","index":3}})";
+    std::array<scene::RenderMaterial, kProbeMaterialCount> materials;
+    materials[1].alphaMode = materials[2].alphaMode = "MASK";
+    materials[1].valueProgram = R"({"version":1,"baseColor":{"op":"parameter","index":0},"roughness":{"op":"parameter","index":15},"coverage":{"op":"mul","args":[{"op":"alpha"},{"op":"parameter","index":0}]}})";
     materials[2].valueProgram = materials[1].valueProgram;
     materials[3].valueProgram = R"({"version":1,"baseColor":{"op":"position"},"metallic":{"op":"dot","args":[{"op":"geometryNormal"},[0,0.8,0,0]]}})";
     for (size_t i = 0; i < materials.size(); ++i) {
-        for (size_t p = 0; p < 16; ++p) { materials[i].valueParameters[p] = float(i * 16 + p) / 100; }
+        auto& parameters = materials[i].valueParameters;
+        for (size_t p = 0; p < parameters.size(); ++p) {
+            parameters[p] = float(i * parameters.size() + p + 1) / 512.0f;
+        }
+        // Keep the default instance unbound. The other programs read no textures,
+        // so these distinct indices and flags only exercise the transport layout.
+        if (i == 0) { continue; }
+        auto& textures = materials[i].customTextures;
+        for (size_t t = 0; t < textures.size(); ++t) {
+            textures[t].textureIndex = static_cast<int32_t>(i * textures.size() + t);
+            if ((i + t) % 2 == 0) { textures[t].colorMetadata = ksRGBColorTexture; }
+        }
     }
     return materials;
 }
@@ -393,7 +424,7 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection reflection;
-        auto& output = reflection.addBufferOutput("result").buffer(4 * 25 * 4, 4).storageWrite();
+        auto& output = reflection.addBufferOutput("result").buffer(sizeof(MaterialValueProbeReadback), sizeof(uint32_t)).storageWrite();
         output.memoryLocation = MemoryLocation::HostReadback;
         return reflection;
     }
@@ -459,31 +490,40 @@ public:
         output->invalidate();
         const void* mapped = output->map();
         if (!mapped) { return RHITestResult::fail("Probe readback failed"); }
-        std::array<float, 100> actual{};
+        MaterialValueProbeReadback actual{};
         std::memcpy(actual.data(), mapped, sizeof(actual)); output->unmap();
-        auto materials = probeMaterials();
-        auto set = MaterialValueProgramSet::create(materials, log);
-        for (size_t i = 0; i < 4; ++i) {
-            std::array<float, 25> expected{};
-            expected[0] = float(set->instances()[i].programId);
-            std::copy(materials[i].valueParameters.begin(), materials[i].valueParameters.end(), expected.begin() + 1);
-            const std::array<float, 8> model{0.2f, 0.3f, 0.4f, 0.75f, 0.1f, 0.2f, 0.3f, 0.4f};
-            std::copy(model.begin(), model.end(), expected.begin() + 17);
-            if (i == 1 || i == 2) {
-                std::copy_n(materials[i].valueParameters.begin(), 3, expected.begin() + 17);
-                expected[22] = materials[i].valueParameters[12];
-            } else if (i == 3) { expected[17] = 0.25f; expected[18] = 0.5f; expected[19] = 0.75f; expected[21] = 0.8f; }
-            if (i != 0) {
-                const auto working = color::fromLinearRec709({expected[17], expected[18], expected[19]});
-                std::copy(working.begin(), working.end(), expected.begin() + 17);
+        const auto materials = probeMaterials();
+        const auto set = MaterialValueProgramSet::create(materials, log);
+        if (!set) { return RHITestResult::fail(log); }
+        for (size_t i = 0; i < materials.size(); ++i) {
+            const auto words = std::bit_cast<decltype(actual[i].instance)>(set->instances()[i]);
+            for (size_t w = 0; w < words.size(); ++w) {
+                if (actual[i].instance[w] != words[w]) {
+                    return RHITestResult::fail("Value ABI mismatch instance=" + std::to_string(i) +
+                        " byteOffset=" + std::to_string(w * sizeof(uint32_t)) + " expected=" + std::to_string(words[w]) +
+                        " actual=" + std::to_string(actual[i].instance[w]));
+                }
             }
-            for (size_t p = 0; p < 25; ++p) {
-                if (std::abs(actual[i * 25 + p] - expected[p]) > 1e-6f || !std::isfinite(actual[i * 25 + p])) {
-                    return RHITestResult::fail("Value ABI/evaluation mismatch instance=" + std::to_string(i) + " field=" + std::to_string(p));
+
+            std::array<float, 8> expected{0.2f, 0.3f, 0.4f, 0.75f, 0.1f, 0.2f, 0.3f, 0.4f};
+            if (i == 1 || i == 2) {
+                std::copy_n(materials[i].valueParameters.begin(), 3, expected.begin());
+                expected[5] = materials[i].valueParameters[15 * 4];
+            } else if (i == 3) { expected[0] = 0.25f; expected[1] = 0.5f; expected[2] = 0.75f; expected[4] = 0.8f; }
+            if (i != 0) {
+                const auto working = color::fromLinearRec709({expected[0], expected[1], expected[2]});
+                std::copy(working.begin(), working.end(), expected.begin());
+            }
+            for (size_t p = 0; p < expected.size(); ++p) {
+                const auto value = actual[i].evaluated[p];
+                if (!std::isfinite(value) || std::abs(value - expected[p]) > 1e-6f) {
+                    return RHITestResult::fail("Value evaluation mismatch instance=" + std::to_string(i) +
+                        " field=" + std::to_string(p) + " expected=" + std::to_string(expected[p]) +
+                        " actual=" + std::to_string(value));
                 }
             }
         }
-        return RHITestResult::pass("GPU 80-byte stride, all 16 parameter offsets, default and two custom programs, geometry input and alpha preservation");
+        return RHITestResult::pass("GPU instance stride, coverage header, all parameter and texture slots, geometry input and alpha preservation");
     }
 };
 METALLIC_REGISTER_RHI_TEST(MaterialValueGPUTest);
@@ -840,6 +880,65 @@ public:
             check(energy(absorbed) < energy(transparent) * 0.995, "Dynamic optical depth did not attenuate actual Layer lighting");
             const auto absorbedPT = capture("Reference.color", "absorbing-layer-pt");
             check(energy(absorbedPT) < energy(transparentPT) * 0.995, "PT ignored dynamic Layer absorption");
+            // Bind the shipped v3 asset. Change only instance values between the
+            // index-matched, transparent and absorbing dielectric evaluations.
+            check(reloaded.setMaterialAsset(1, "asset://Materials/Examples/CoatedSlab.material",
+                PROJECT_SOURCE_DIR "/Asset", log), "Bind dielectric Layer");
+            const auto coatedPrograms = MaterialValueProgramSet::create(reloaded.materials(), log);
+            check(coatedPrograms && coatedPrograms->key() != initial->key(), "Dielectric did not specialize the scene program");
+            const auto coat = capture("Deferred.color", "coat-absorbing");
+            const auto coatPT = capture("Reference.color", "coat-absorbing-pt");
+            setBinning("materialBinning", false);
+            const auto coatUnbinned = capture("Deferred.color", "coat-absorbing-unbinned");
+            setBinning("materialBinning", true);
+            edited = reloaded.materials()[1];
+            edited.valueParameters[12] = 0;
+            check(reloaded.setMaterialProperties(1, edited), "Set dielectric thickness to zero");
+            const auto clear = capture("Deferred.color", "coat-clear");
+            const auto clearPT = capture("Reference.color", "coat-clear-pt");
+            edited.valueParameters[4] = 1;
+            check(reloaded.setMaterialProperties(1, edited), "Match dielectric IOR");
+            const auto matched = capture("Deferred.color", "coat-matched");
+            const auto matchedPT = capture("Reference.color", "coat-matched-pt");
+            const auto editedPrograms = MaterialValueProgramSet::create(reloaded.materials(), log);
+            check(editedPrograms && editedPrograms->key() == coatedPrograms->key(), "Coat parameters changed code identity");
+
+            // Compare signed RGB changes, including disjoint visibility in the full-frame
+            // metric. The common-support metric measures only pixels changed in both paths.
+            double change = 0, difference = 0, commonChange = 0, commonDifference = 0;
+            uint32_t commonPixels = 0;
+            for (size_t i = 0; i < coat.size(); i += 4) {
+                double pt = 0, vb = 0, deviation = 0;
+                for (size_t c = i; c < i + 3; ++c) {
+                    const double a = clearPT[c] - coatPT[c], b = clear[c] - coat[c];
+                    pt += std::abs(a);
+                    vb += std::abs(b);
+                    deviation += std::abs(a - b);
+                }
+                change += pt;
+                difference += deviation;
+                if (pt > 1e-5 && vb > 1e-5) {
+                    ++commonPixels;
+                    commonChange += pt;
+                    commonDifference += deviation;
+                }
+            }
+            check(commonPixels > 500, "Insufficient common dielectric receiver coverage");
+            const Json coatMetrics{
+                {"clearRelativeError", error(clearPT, clear)}, {"absorbingRelativeError", error(coatPT, coat)},
+                {"changeRelativeError", difference / change}, {"commonChangeRelativeError", commonDifference / commonChange},
+                {"commonPixels", commonPixels}, {"binRelativeError", error(coat, coatUnbinned)},
+                {"indexMatchRelativeError", error(transparent, matched)}, {"ptIndexMatchRelativeError", error(transparentPT, matchedPT)},
+                {"vbufferClear", energy(clear)}, {"vbufferAbsorbing", energy(coat)},
+                {"ptClear", energy(clearPT)}, {"ptAbsorbing", energy(coatPT)}};
+            std::ofstream(root / "DielectricLayer.json") << coatMetrics.dump(2);
+            check(error(coat, coatUnbinned) < 1e-5, "Binning changed dielectric scattering");
+            check(error(transparent, matched) < 1e-5 && error(transparentPT, matchedPT) < 1e-5,
+                "Matched IOR and zero thickness did not recover the bare substrate");
+            check(energy(coat) < .98 * energy(clear) && energy(coatPT) < .98 * energy(clearPT),
+                "Both paths must attenuate the receiver through the coat");
+            check(error(clearPT, clear) < .06 && error(coatPT, coat) < .06 && difference / change < .06 &&
+                commonDifference / commonChange < .02, "Dielectric PT/VBuffer disagreement " + coatMetrics.dump());
             check(reloaded.setMaterialAsset(1, "asset://Mix.material", root, log), "Restore Mix");
             edited = reloaded.materials()[1]; edited.valueParameters[4] = 1;
             check(reloaded.setMaterialProperties(1, edited), "Edit Mix weight");
@@ -920,13 +1019,13 @@ public:
             restart();
             const auto mixedFiberEdited = capture("Reference.color", "mixed-fiber-surface-melanin");
             check(error(mixedFiberEdited, mixedDoubled) > 0.001, "Mixed indirect radiance did not execute Fiber scattering");
-            std::ofstream(root / "ClosureSceneAcceptance.json") << Json{{"programs", 3}, {"binRelativeError", error(direct, unbinned)},
+            std::ofstream(root / "ClosureSceneAcceptance.json") << Json{{"programs", 3}, {"dielectricLayer", coatMetrics}, {"binRelativeError", error(direct, unbinned)},
                 {"ptLayerBoundaryError", error(directPT, transparentPT)},
                 {"layerBoundaryError", error(direct, transparent)}, {"secondaryEnergy", energy(secondary)},
                 {"secondaryLinearityError", error(doubled, secondary, 2)}, {"mixedSecondaryEnergy", energy(mixedSecondary)},
                 {"mixedSecondaryLinearityError", error(mixedDoubled, mixedSecondary, 2)},
                 {"mixedFiberEditRelativeDifference", error(mixedFiberEdited, mixedDoubled)}}.dump(2);
-            return RHITestResult::pass("Persistent Single/Mix/Layer assets; actual sparse/fallback VBuffer equivalence; dynamic scattering; PT secondary-only emission and linearity oracle");
+            return RHITestResult::pass("Single, Mix, Layer, dielectric PT/VBuffer agreement, bins, dynamic scattering and secondary emission");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
 };

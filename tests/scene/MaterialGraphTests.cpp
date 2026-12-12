@@ -176,6 +176,82 @@ TEST(MaterialGraph, SlabMixLayerShareBackendBudgetsAndSDK)
     EXPECT_FALSE(compileSlangMaterial("Material evaluate() { return mix(mix(slab(.1,0),slab(.2,0),.5),mix(slab(.3,0),mix(slab(.4,0),slab(.5,0),.5),.5),.5); }",Json::object(),result,error));
 }
 
+TEST(MaterialGraph, DielectricCoatMatchesSDKAndRejectsUnsupportedLayers)
+{
+    auto source = defaultMaterialGraph(true);
+    source["nodes"][1]["inputs"] = Json{{"reflectance", {{"node", 1}}}, {"opticalDepth", 0.0}};
+    auto coat = makeMaterialGraphNode("DielectricCoat", 4);
+    coat["inputs"]["thickness"] = .25;
+    coat["inputs"]["absorption"] = Json::array({.2, .4, .8, 0.});
+    auto layer = makeMaterialGraphNode("Layer", 5);
+    layer["inputs"]["a"] = {{"node", 4}};
+    layer["inputs"]["b"] = {{"node", 2}};
+    source["nodes"].push_back(coat);
+    source["nodes"].push_back(layer);
+    source["nodes"][2]["inputs"]["surface"] = {{"node", 5}};
+    CompiledMaterialFrontend graph, sdk;
+    std::string error;
+    ASSERT_TRUE(compileMaterialGraph(source, graph, error)) << error;
+    ASSERT_TRUE(compileSlangMaterial(
+        "Material evaluate() { return layer(dielectricCoat(1.5,.35,.25,float4(.2,.4,.8,0)),slab(parameter(0),0)); }",
+        graph.definition.valueParameters, sdk, error)) << error;
+    EXPECT_EQ(graph.signature, sdk.signature);
+    EXPECT_EQ(sdk.reflection["dielectricCoat"], true);
+    EXPECT_EQ(sdk.reflection["normalBasisCount"], 1);
+    EXPECT_EQ(sdk.reflection["payloadBytes"], 224);
+    EXPECT_EQ(sdk.reflection["reduced"], false);
+
+    const auto compile = [&](const std::string& expression) {
+        return compileSlangMaterial("Material evaluate() { return " + expression + "; }", Json::object(), sdk, error);
+    };
+    ASSERT_TRUE(compile("layer(withNormal(dielectricCoat(parameter(1),.5,parameter(2),parameter(3)),float4(.6,0,.8,0)),"
+                       "withNormal(slab(1,0),float4(.6,0,.8,0)))")) << error;
+    EXPECT_EQ(sdk.reflection["parameterMask"], 14);
+    EXPECT_EQ(sdk.reflection["normalBasisCount"], 1);
+    const auto reject = [&](const std::string& expression, const char* reason) {
+        EXPECT_FALSE(compile(expression)) << expression;
+        EXPECT_NE(error.find(reason), std::string::npos) << expression << " " << error;
+    };
+    const std::string top = "dielectricCoat(1.5,.35,.25,.2)";
+    reject(top, "exactly one Layer");
+    reject("layer(slab(.3,0)," + top + ")", "top leaf");
+    reject("mix(" + top + ",slab(1,0),.5)", "exactly one Layer");
+    reject("layer(" + top + ",mix(slab(.2,0),slab(.8,0),.5))", "no subtree reduction");
+    reject("layer(" + top + ",physicalSlab(.5,.04,.4))", "diffuse substrate");
+    reject("layer(" + top + ",withFuzz(slab(1,0),parameter(0),1,.3))", "diffuse substrate");
+    reject("layer(" + top + ",withNormal(slab(1,0),float4(0,.6,.8,0)))", "share a normal basis");
+    reject("layer(dielectricCoat(.99,.5,0,1),slab(1,0))", "IOR");
+    reject("layer(dielectricCoat(1.5,1.1,0,1),slab(1,0))", "roughness");
+    reject("layer(dielectricCoat(1.5,.5,1001,1),slab(1,0))", "thickness");
+    reject("layer(dielectricCoat(1.5,.5,0,float4(0,0,1001,0)),slab(1,0))", "absorption");
+}
+
+TEST(MaterialGraph, DielectricLayerHasStrictValueInputsAndSurfaceDomain)
+{
+    const Json coat{{"op", "dielectricCoat"}, {"ior", 1.5}, {"roughness", .5}, {"thickness", 0}, {"absorption", .1}};
+    const Json base{{"op", "slab"}, {"reflectance", 1}};
+    const auto invalid = [&](const Json& a, const Json& b, const char* reason) {
+        const Json source{{"version", 3}, {"outputs", Json::object()}, {"nodes", Json::object()},
+            {"closure", {{"op", "layer"}, {"a", a}, {"b", b}}}};
+        try {
+            (void)render::MaterialValueIR::lower(source);
+            FAIL() << "Invalid Layer accepted " << source.dump();
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find(reason), std::string::npos) << e.what();
+        }
+    };
+    auto malformed = coat;
+    malformed["opticalDepth"] = .1;
+    invalid(malformed, base, "Dielectric coat requires");
+    malformed.erase("absorption");
+    invalid(malformed, base, "Dielectric coat requires");
+    malformed = coat;
+    malformed["thickness"] = -1;
+    invalid(malformed, base, "thickness");
+    invalid(coat, Json{{"op", "fiber"}}, "projected scattering");
+    invalid(coat, coat, "top leaf");
+}
+
 TEST(MaterialGraph, SDKRejectsSideEffectsUnknownSyntaxAndBudgets)
 {
     CompiledMaterialFrontend result; std::string error;

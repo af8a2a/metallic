@@ -73,6 +73,11 @@ bool vsmLoadProjectionReceiverDirect(uint2 pixel, ShadowPush push, out VSMProjec
 }
 #endif
 
+bool vsmSharedPointLayer(ShadowPush push)
+{
+    return (push.projectionFlags & kVSMSharedPointLayer) != 0u && push.lightType == 2u;
+}
+
 // Compile-time specialized receiver projection core shared by single-face
 // vsmProjectMain and one-pass celestial/local jobs. Slang constant-folds
 // kDirectionalOnly and kLocalHardOnly so specialized one-pass variants emit
@@ -96,19 +101,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
     float3 position = receiver.position;
     float linearDepth = receiver.linearDepth;
-    bool sharedPointLayer = kDirectionalOnly ? false :
-        ((push.projectionFlags & kVSMSharedPointLayer) != 0u && push.lightType == 2u);
-    if (!receiver.valid) {
-#if VSM_ONE_PASS_PROJECTION
-        projectionCounts |= 1u << 0u;
-#elif VSM_OPTIMIZE_PROJECTION_STATISTICS
-        if (push.filterMode != 0u) { projectionCounts |= 1u << 0u; }
-        else InterlockedAdd(statistics[8], 1u);
-#else
-        InterlockedAdd(statistics[8], 1u);
-#endif
-        return kDirectionalOnly || !sharedPointLayer || push.projectionFace == 0u;
-    }
+    bool sharedPointLayer = !kDirectionalOnly && vsmSharedPointLayer(push);
 #if VSM_ONE_PASS_PROJECTION
     projectionCounts |= 1u << 1u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
@@ -392,21 +385,14 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
 #endif
 }
 
-bool vsmProjectReceiver(uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver,
-    out float visibility, out float4 debugValue, out uint3 filterCounts
-#if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
-    , out uint projectionCounts
-#endif
-    , bool useGroupCache = false, uint pointFace = 0xffffffffu
-)
+void vsmStoreProjection(uint2 pixel, ShadowPush push, float visibility, float4 debugValue)
 {
-    return vsmProjectReceiverCore<VSM_DIRECTIONAL_PROJECTION != 0, false>(
-        id, push, receiver, visibility, debugValue, filterCounts
-#if VSM_OPTIMIZE_PROJECTION_STATISTICS || VSM_ONE_PASS_PROJECTION
-        , projectionCounts
-#endif
-        , useGroupCache, pointFace
-    );
+    RWTexture2D<float> shadow = resolveUniform(ResourceHandle<RWTexture2D<float>>(push.shadow));
+    shadow[pixel] = visibility;
+    if (push.debug != 0xffffffffu) {
+        RWTexture2D<float4> debug = resolveUniform(ResourceHandle<RWTexture2D<float4>>(push.debug));
+        debug[pixel] = debugValue;
+    }
 }
 
 // Ownership and filtering finish before either output is stored.
@@ -418,6 +404,26 @@ void vsmProjectAndStoreCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     , bool useGroupCache = false, uint pointFace = 0xffffffffu
 )
 {
+    // A mixed wave can contain both background and projected receivers. Finish
+    // background ownership and its neutral store before the foreground search.
+    if (!receiver.valid) {
+        filterCounts = uint3(0u);
+#if VSM_ONE_PASS_PROJECTION
+        projectionCounts = 1u;
+#else
+        RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
+#if VSM_OPTIMIZE_PROJECTION_STATISTICS
+        projectionCounts = push.filterMode != 0u ? 1u : 0u;
+        if (push.filterMode == 0u) { InterlockedAdd(statistics[8], 1u); }
+#else
+        InterlockedAdd(statistics[8], 1u);
+#endif
+#endif
+        if (kDirectionalOnly || !vsmSharedPointLayer(push) || push.projectionFace == 0u) {
+            vsmStoreProjection(id.xy, push, 1.0, float4(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
     float visibility;
     float4 debugValue;
     if (!vsmProjectReceiverCore<kDirectionalOnly, kLocalHardOnly>(id, push, receiver, visibility, debugValue, filterCounts
@@ -426,12 +432,7 @@ void vsmProjectAndStoreCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
 #endif
         , useGroupCache, pointFace
     )) { return; }
-    RWTexture2D<float> shadow = resolveUniform(ResourceHandle<RWTexture2D<float>>(push.shadow));
-    shadow[id.xy] = visibility;
-    if (push.debug != 0xffffffffu) {
-        RWTexture2D<float4> debug = resolveUniform(ResourceHandle<RWTexture2D<float4>>(push.debug));
-        debug[id.xy] = debugValue;
-    }
+    vsmStoreProjection(id.xy, push, visibility, debugValue);
 }
 
 void vsmProjectAndStore(uint3 id, ShadowPush push, inout VSMProjectionReceiver receiver, out uint3 filterCounts

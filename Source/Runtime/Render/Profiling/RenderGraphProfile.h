@@ -151,6 +151,10 @@ struct SceneStreamingProfile {
     uint32_t blasReusedInstances = 0;
     uint32_t blasStorageRejected = 0;
     uint32_t blasArenaUsedBytes = 0;
+    // Tracked allocation sizes. Submitted buffers stay live until their frame
+    // retires. The sum is the one-time workspace peak for this stream.
+    uint64_t fallbackBuildWorkspaceBytes = 0;
+    uint64_t fallbackBuildReleasedBytes = 0;
     uint32_t blasArenaRepack = 0;
     bool blasGPUAllocatorEnabled = false;
     bool blasPriorityEnabled = false;

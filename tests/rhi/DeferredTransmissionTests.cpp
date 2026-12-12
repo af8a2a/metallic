@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <optional>
 
 namespace metallic::tests {
 namespace {
@@ -68,11 +69,41 @@ public:
         };
         sample.graph.setNodeRuntimeProperty(deferred, "debugView", "final");
         sample.graph.setNodeRuntimeProperty(deferred, "materialBinning", false);
-        if (!renderFrame()) { return RHITestResult::fail(log); }
+        // The first VBuffer frames refine the chess pieces from resident roots.
+        // Only compare schedules after completed feedback sees no outstanding
+        // geometry demand and the published cut is stable across frames.
+        const auto currentStream = [&]() -> const render::SceneStreamingProfile* {
+            const auto& streams = preview.executionStats().streaming;
+            const auto found = std::ranges::find(streams, "VBuffer", &render::SceneStreamingProfile::passName);
+            return found == streams.end() ? nullptr : &*found;
+        };
+        std::optional<uint32_t> settledRevision;
+        constexpr uint32_t maxWarmupFrames = 32;
+        for (uint32_t frame = 0; frame < maxWarmupFrames; ++frame) {
+            if (!renderFrame()) { return RHITestResult::fail(log); }
+            const auto* stream = currentStream();
+            if (!stream) { return RHITestResult::fail("Missing VBuffer residency telemetry"); }
+            if (stream->feedbackFrame != UINT64_MAX && stream->gpuLoadRequests == 0 && stream->pendingPages == 0 &&
+                stream->geometryPendingTasks == 0 && stream->geometryPendingPatches == 0) {
+                if (settledRevision == stream->geometryPublicationRevision) { break; }
+                settledRevision = stream->geometryPublicationRevision;
+            } else {
+                settledRevision.reset();
+            }
+            if (frame + 1 == maxWarmupFrames) {
+                return RHITestResult::fail("ABeautifulGame geometry did not settle within " + std::to_string(maxWarmupFrames) +
+                    " frames, resident=" + std::to_string(stream->residentPages) + " pending=" + std::to_string(stream->pendingPages) +
+                    " demand=" + std::to_string(stream->gpuLoadRequests));
+            }
+        }
         const auto defaultFlat = preview.pixels();
         sample.graph.setNodeRuntimeProperty(deferred, "materialBinning", true);
         if (!renderFrame()) { return RHITestResult::fail(log); }
         const auto defaultBinned = preview.pixels();
+        const auto* binnedStream = currentStream();
+        if (!binnedStream || settledRevision != binnedStream->geometryPublicationRevision) {
+            return RHITestResult::fail("Geometry changed between flat and binned captures");
+        }
         if (changedPixels(defaultFlat, defaultBinned, 2) > defaultFlat.size() / 1000) {
             save("ABeautifulGameDefaultBinningMismatch.png");
             return RHITestResult::fail("Default deferred flat/binned output differs");

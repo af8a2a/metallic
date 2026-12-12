@@ -210,6 +210,8 @@ Json streamSample(const render::SceneStreamingProfile& s)
         {"blasReusedInstances",s.blasReusedInstances},
         {"blasStorageRejected",s.blasStorageRejected},
         {"blasArenaUsedBytes",s.blasArenaUsedBytes},
+        {"fallbackBuildWorkspaceBytes",s.fallbackBuildWorkspaceBytes},
+        {"fallbackBuildReleasedBytes",s.fallbackBuildReleasedBytes},
         {"blasArenaRepack",s.blasArenaRepack},
         {"blasGPUAllocatorEnabled",s.blasGPUAllocatorEnabled},
         {"blasPriorityEnabled",s.blasPriorityEnabled},

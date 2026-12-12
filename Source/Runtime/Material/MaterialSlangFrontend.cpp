@@ -173,6 +173,11 @@ private:
                 {"normalTS",Json::array({0.,0.,1.,0.})},{"coatWeight",0.0},{"coatRoughness",.03}}}},true};
         }
         if (name == "slab") { count(2); return {Json{{"op","slab"},{"reflectance",value(0)},{"opticalDepth",value(1)}},true}; }
+        if (name == "dielectricCoat") {
+            count(4);
+            return {Json{{"op", "dielectricCoat"}, {"ior", value(0)}, {"roughness", value(1)},
+                {"thickness", value(2)}, {"absorption", value(3)}}, true};
+        }
         if (name == "physicalSlab") {
             count(3);
             return {Json{{"op","slab"},{"diffuseAlbedo",value(0)},{"f0",value(1)},{"f90",Json::array({1.,1.,1.,0.})},
@@ -221,7 +226,7 @@ private:
         if (name == "withNormal" || name == "withCoat" || name == "surface") {
             count(name == "withNormal" ? 2 : 3); auto result=material(0);
             if (name == "surface") { result["outputs"]={{"emissive",value(1)},{"coverage",value(2)}}; }
-            else if (name == "withNormal" && result.value("op", "") == "slab") {
+            else if (name == "withNormal" && (result.value("op", "") == "slab" || result.value("op", "") == "dielectricCoat")) {
                 result["normalTS"] = value(1);
             } else {
                 check(result.contains("openPBR"),"Normal/coat modifiers require OpenPBR or Slab");

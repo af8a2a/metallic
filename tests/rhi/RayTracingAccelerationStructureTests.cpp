@@ -333,10 +333,6 @@ public:
         }
 
         pool.beginFrame();
-        result = commandBuffer->begin();
-        if (!result) {
-            return RHITestResult::fail(std::string("CommandBuffer::begin returned ") + toString(result));
-        }
         render::MeshletStreamCLASPagePlan uploadPlan;
         if (!render::buildMeshletStreamClasPagePlan(asset.pages()[pageIndex], decodedPayload, pageIndex,
                 pageIndex * asset.maxPageClusters(), uploadPlan, log)) {
@@ -347,26 +343,33 @@ public:
             .deviceOffsetBytes = 0,
             .plan = &uploadPlan,
         };
-        result = pool.cmdBuildPages(*commandBuffer, *pageBuffer, std::span(&pageBuild, 1), log);
+        // The pool journals CPU state changes until the next command batch,
+        // including batches with no new builds. Read only after GPU completion.
+        const auto publish = [&](std::span<const render::MeshletStreamCLASPageBuild> builds,
+                                 bool cancel = false) -> render::Result<> {
+            auto recorded = commandPool->reset();
+            if (recorded) { recorded = commandBuffer->begin(); }
+            if (recorded) { recorded = pool.cmdBuildPages(*commandBuffer, *pageBuffer, builds, log); }
+            if (!recorded) { return recorded; }
+            const render::BufferBarrierDesc hostRead{
+                .buffer = pool.pageTableBuffer(),
+                .before = {render::PipelineStageBits::AllCommands, render::AccessBits::MemoryWrite},
+                .after = {render::PipelineStageBits::Host, render::AccessBits::HostRead},
+            };
+            recorded = commandBuffer->synchronize({.buffers = {&hostRead, 1}});
+            if (recorded) { recorded = commandBuffer->end(); }
+            if (!recorded) { return recorded; }
+            if (cancel) { return commandPool->reset(); }
+            render::CommandBuffer* commands[] = {commandBuffer.get()};
+            auto submitted = fence->reset();
+            if (submitted) { submitted = graphicsQueue->submit({.commandBuffers = commands, .signalFence = fence.get()}); }
+            if (!submitted) { return submitted; }
+            return fence->wait(5'000'000'000ull);
+        };
+        const auto build = std::span(&pageBuild, 1);
+        result = publish(build);
         if (!result) {
-            return RHITestResult::fail(
-                std::string("MeshletStreamCLASPool::cmdBuildPages returned ") + toString(result) + ": " + log);
-        }
-        result = commandBuffer->end();
-        if (!result) {
-            return RHITestResult::fail(std::string("CommandBuffer::end returned ") + toString(result));
-        }
-        render::CommandBuffer* commandBuffers[] = {commandBuffer.get()};
-        result = graphicsQueue->submit(render::QueueSubmitDesc{
-            .commandBuffers = {commandBuffers, 1},
-            .signalFence = fence.get(),
-        });
-        if (!result) {
-            return RHITestResult::fail(std::string("Queue::submit returned ") + toString(result));
-        }
-        result = fence->wait(5'000'000'000ull);
-        if (!result) {
-            return RHITestResult::fail(std::string("Fence::wait returned ") + toString(result));
+            return RHITestResult::fail(std::string("Initial CLAS publication failed: ") + toString(result) + " " + log);
         }
 
         const render::MeshletStreamCLASPoolStats builtStats = pool.stats();
@@ -386,21 +389,23 @@ public:
             builtStats.usedStorageBytes > builtStats.storageBytes) {
             return RHITestResult::fail("stream CLAS pool did not retain the built fallback page");
         }
-        render::MeshletStreamCLASPageEntry gpuPageEntry;
-        mapped = pool.pageTableBuffer()->map();
-        if (mapped == nullptr) {
-            return RHITestResult::fail("stream CLAS page table did not map");
-        }
-        std::memcpy(
-            &gpuPageEntry,
-            static_cast<uint8_t*>(mapped) +
-                static_cast<uint64_t>(pageIndex) * sizeof(gpuPageEntry),
-            sizeof(gpuPageEntry));
-        pool.pageTableBuffer()->unmap();
-        if (render::meshletStreamClasPageAddressOffset(gpuPageEntry) !=
-                pool.pageClasAddressOffset(pageIndex) ||
-            render::meshletStreamClasPageState(gpuPageEntry) !=
-                render::MeshletStreamCLASPageState::Active) {
+        using State = render::MeshletStreamCLASPageState;
+        const auto addressOffset = pool.pageClasAddressOffset(pageIndex);
+        const auto published = [&](State state, uint32_t generation) {
+            auto& table = *pool.pageTableBuffer();
+            const uint64_t offset = uint64_t(pageIndex) * sizeof(render::MeshletStreamCLASPageEntry);
+            const auto* data = static_cast<const uint8_t*>(table.map());
+            if (!data) { return false; }
+            render::MeshletStreamCLASPageEntry entry;
+            table.invalidate({offset, sizeof(entry)});
+            std::memcpy(&entry, data + offset, sizeof(entry));
+            table.unmap();
+            const auto expected = state == State::Empty ? render::kInvalidMeshletStreamCLASAddressOffset : addressOffset;
+            return render::meshletStreamClasPageAddressOffset(entry) == expected &&
+                render::meshletStreamClasPageState(entry) == state && entry.publicationGeneration == generation;
+        };
+        const auto builtGeneration = uint32_t(builtStats.publicationRevision);
+        if (!published(State::Active, builtGeneration)) {
             return RHITestResult::fail("stream CLAS GPU page table did not expose the built page");
         }
 
@@ -412,29 +417,23 @@ public:
             retiringStats.retiringPageCount != 1) {
             return RHITestResult::fail("stream CLAS pool did not defer retired page storage");
         }
-        mapped = pool.pageTableBuffer()->map();
-        if (mapped == nullptr) {
-            return RHITestResult::fail("stream CLAS page table did not map after retirement");
+        if (!publish({}, true) || !published(State::Active, builtGeneration)) {
+            return RHITestResult::fail("Cancelled retirement changed the last submitted CLAS entry");
         }
-        std::memcpy(
-            &gpuPageEntry,
-            static_cast<uint8_t*>(mapped) +
-                static_cast<uint64_t>(pageIndex) * sizeof(gpuPageEntry),
-            sizeof(gpuPageEntry));
-        pool.pageTableBuffer()->unmap();
-        if (render::meshletStreamClasPageState(gpuPageEntry) !=
-            render::MeshletStreamCLASPageState::Retiring) {
-            return RHITestResult::fail("stream CLAS GPU page table did not hide the retired page");
+        if (!publish({}) || !published(State::Retiring, uint32_t(retiringStats.publicationRevision))) {
+            return RHITestResult::fail("Empty retry did not publish the retiring CLAS page");
         }
         const auto retainedAddress = pool.clusterAddress(pageIndex, 0);
-        if (!commandPool->reset() || !commandBuffer->begin()) { return RHITestResult::fail("Cannot reset reactivation commands"); }
-        result = pool.cmdBuildPages(*commandBuffer, *pageBuffer, std::span(&pageBuild, 1), log);
-        if (!commandBuffer->end()) { return RHITestResult::fail("Cannot end reactivation commands"); }
-        if (!result || pool.stats().retiringPageCount != 0 || pool.stats().builtPageCount != 1 ||
+        result = publish(build);
+        if (!result || !published(State::Active, uint32_t(pool.stats().publicationRevision)) ||
+            pool.stats().retiringPageCount != 0 || pool.stats().builtPageCount != 1 ||
             pool.stats().totalBuiltPageCount != 1 || pool.clusterAddress(pageIndex, 0) != retainedAddress) {
-            return RHITestResult::fail("Retiring CLAS was rebuilt instead of reactivated");
+            return RHITestResult::fail("Retiring CLAS was not republished at its original address");
         }
         pool.retirePages(std::span(&pageIndex, 1));
+        if (!publish({}) || !published(State::Retiring, uint32_t(pool.stats().publicationRevision))) {
+            return RHITestResult::fail("CLAS retirement was not republished after reactivation");
+        }
         pool.beginFrame();
         if (!pool.pageHasClas(pageIndex)) {
             return RHITestResult::fail("stream CLAS pool released a retired page before the queued-frame delay");
@@ -446,20 +445,7 @@ public:
             pool.stats().usedStorageBytes != 0) {
             return RHITestResult::fail("stream CLAS pool did not release retired storage after the queued-frame delay");
         }
-        mapped = pool.pageTableBuffer()->map();
-        if (mapped == nullptr) {
-            return RHITestResult::fail("stream CLAS page table did not map after release");
-        }
-        std::memcpy(
-            &gpuPageEntry,
-            static_cast<uint8_t*>(mapped) +
-                static_cast<uint64_t>(pageIndex) * sizeof(gpuPageEntry),
-            sizeof(gpuPageEntry));
-        pool.pageTableBuffer()->unmap();
-        if (render::meshletStreamClasPageAddressOffset(gpuPageEntry) !=
-                render::kInvalidMeshletStreamCLASAddressOffset ||
-            render::meshletStreamClasPageState(gpuPageEntry) !=
-                render::MeshletStreamCLASPageState::Empty) {
+        if (!publish({}) || !published(State::Empty, uint32_t(pool.stats().publicationRevision))) {
             return RHITestResult::fail("stream CLAS GPU page table did not clear the released page");
         }
 

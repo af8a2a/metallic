@@ -572,12 +572,16 @@ public:
             const auto stats = cache->stats();
             // Page-table init/update, traversal, active build, cooperative LOD,
             // and distributed demand each contribute one persistent PSO.
-            constexpr uint32_t kExpectedPsoCount = 6;
-            if (stats.sessionPsoCount != kExpectedPsoCount ||
-                stats.hitCount != (pass == 0 ? 0 : kExpectedPsoCount) ||
-                stats.missCount != (pass == 0 ? kExpectedPsoCount : 0)) {
+            // Fixed Wave32 devices also compile the cooperative frontier variant.
+            const auto& caps = device->capabilities();
+            const bool frontier32 = caps.computeSubgroupBallotArithmetic && caps.subgroupSize == 32u &&
+                caps.minSubgroupSize == 32u && caps.maxSubgroupSize == 32u;
+            const uint32_t expectedPsoCount = 6u + uint32_t(frontier32);
+            if (stats.sessionPsoCount != expectedPsoCount ||
+                stats.hitCount != (pass == 0 ? 0 : expectedPsoCount) ||
+                stats.missCount != (pass == 0 ? expectedPsoCount : 0)) {
                 return RHITestResult::fail("Streaming/LOD cache coverage mismatch: pass=" + std::to_string(pass) +
-                    " expected=" + std::to_string(kExpectedPsoCount) +
+                    " expected=" + std::to_string(expectedPsoCount) +
                     " PSOs=" + std::to_string(stats.sessionPsoCount) +
                     " hits=" + std::to_string(stats.hitCount) + " misses=" + std::to_string(stats.missCount));
             }
@@ -1339,10 +1343,13 @@ public:
                 std::vector<std::array<uint32_t, 6>> deviceMetadataCut;
                 for (uint32_t cycle = 0; cycle < 3; ++cycle) {
                     desc.deviceImmutableMetadata = cycle != 1;
+                    desc.compactClas = cycle != 2;
                     // Initialization assigns TransferSource usage only when
                     // readback is enabled before these buffers are allocated.
                     runtime.setDebugReadbackEnabled(true);
                     require(bool(runtime.initialize(*device, desc, log)), log);
+                    const auto workspace = runtime.profilingStats().fallbackBuildWorkspaceBytes;
+                    require(workspace > 0, "Fallback BLAS inputs were not allocated on reload");
                     require(bool(loader.initialize(*device, log)), log);
                     require(!runtime.sceneReady() && runtime.sceneReadiness().completedPages == 0,
                         "Initial loading retained readiness across reload");
@@ -1434,18 +1441,49 @@ public:
                             !runtime.sceneReady() && runtime.residency().residentPageCount() == 0 &&
                             runtime.sceneReadiness().completedPages == 0,
                             "Metadata-only retry published geometry roots or failed to initialize Device tables");
+
+                        // Admit a single root before the bulk loader resumes. Direct fallback
+                        // builds must keep the shared workspace through partial publication.
+                        require(bool(frame.begin(++frameId)) && bool(pool->reset()) &&
+                            bool(commands->begin(frame.submissionContext())) && bool(streamer->beginFrame(frame)),
+                            "Partial root upload begin failed");
+                        require(bool(runtime.cmdBeginFrame(*commands, *streamer, MeshletStreamFrameDesc{})) &&
+                            runtime.residency().stats().frameScheduledUploadCount == 1 && bool(commands->end()),
+                            "Single root upload failed");
+                        streamer->endFrame();
+                        CommandBuffer* firstRoot[]{commands.get()};
+                        require(bool(tracker.submit({.commandBuffers = {firstRoot, 1}}, frame)) &&
+                            bool(frame.wait(5'000'000'000ull)), "Single root upload did not complete");
                     }
 
                     bool complete = false;
+                    uint32_t partialBuilds = 0;
                     for (uint32_t call = 0; call < 64 && !complete; ++call) {
-                        require(bool(loader.pump(runtime, .001, complete, log)), log);
+                        require(bool(loader.pump(runtime, 0., complete, log)), log);
                         const auto stats = runtime.profilingStats();
+                        const auto submitted = runtime.debugSnapshot(false).at("fallbackBlasSubmitted").get<uint32_t>();
+                        if (submitted > 0 && submitted < runtime.asset().primitiveCount()) {
+                            ++partialBuilds;
+                            require(stats.fallbackBuildWorkspaceBytes == workspace, "Partial fallback lost shared build inputs");
+                        }
                         require(stats.clasBuiltClusters <= desc.maxClasBuildClusters &&
                             stats.clasUsedBytes <= stats.clasCapacityBytes &&
                             stats.geometryUsedBytes <= stats.geometryBudgetBytes && stats.loadFailures == 0,
                             "Initial loading exceeded a resource budget or failed page IO");
                     }
                     require(complete && runtime.sceneReady(), "Initial loading did not converge in bounded submissions");
+                    require(cycle != 2 || partialBuilds > 0, "Single-root upload did not exercise partial fallback publication");
+                    // The host-metadata cycle recorded an earlier GPU fallback dispatch in
+                    // the separate gated frame. Retire that owner as well as the loader.
+                    const auto beforeRetire = runtime.profilingStats().fallbackBuildWorkspaceBytes;
+                    if (cycle == 1 && runtime.clasPool()->usesGPUAllocation()) {
+                        require(beforeRetire == workspace, "Earlier GPU submission lost its workspace lease");
+                        require(bool(frame.reset()), "External upload retirement failed");
+                    }
+                    const auto built = runtime.profilingStats();
+                    require(built.fallbackBuildWorkspaceBytes == 0 && built.fallbackBuildReleasedBytes == workspace,
+                        "Loader handoff retained " + std::to_string(built.fallbackBuildWorkspaceBytes) +
+                        " fallback BLAS bytes in cycle " + std::to_string(cycle));
                     require(runtime.immutableMetadataReady() &&
                         (desc.deviceImmutableMetadata ? runtime.immutableMetadataUploadedBytes() > 0 : runtime.immutableMetadataUploadedBytes() == 0),
                         "Initial loader did not hand off initialized metadata for the selected memory path");
@@ -1467,7 +1505,26 @@ public:
                             "Initial loading handed off an incomplete immutable metadata copy");
                     }
                     report.push_back({{"cycle", cycle}, {"batches", loader.stats().batches},
+                        {"fallbackBuildInitialBytes", workspace},
+                        {"fallbackBuildBeforeExternalRetireBytes", beforeRetire},
+                        {"fallbackBuildHandoffBytes", built.fallbackBuildWorkspaceBytes},
                         {"rootPages", snapshot.at("terminalPageCount")}, {"runtime", snapshot}});
+                    require(bool(loader.reset()), "Initial loader reset failed");
+                    report.back()["gpuAllocation"] = runtime.clasPool()->usesGPUAllocation();
+                    report.back()["partialBuilds"] = partialBuilds;
+                    const auto handoff = device->memoryBudget();
+                    report.back()["handoffTrackedBytes"] = handoff.trackedAllocationBytes;
+                    report.back()["handoffDeviceLocalBytes"] = handoff.trackedDeviceLocalBytes;
+                    if (cycle != 1) {
+                        // Keep the ready scene live while the next scene allocates its resources.
+                        MeshletStreamRuntime incoming;
+                        require(bool(incoming.initialize(*device, desc, log)), log);
+                        const auto overlap = device->memoryBudget();
+                        report.back()["overlapTrackedBytes"] = overlap.trackedAllocationBytes;
+                        report.back()["overlapDeviceLocalBytes"] = overlap.trackedDeviceLocalBytes;
+                        report.back()["overlapPeakTrackedBytes"] = overlap.peakTrackedAllocationBytes;
+                        report.back()["overlapPeakDeviceLocalBytes"] = overlap.peakTrackedDeviceLocalBytes;
+                    }
 
                     // Read the real GPU traversal cut after loader handoff. The
                     // Device copy must contain the same groups/topology as the
@@ -1562,8 +1619,15 @@ public:
                     require(bool(commands->end()), "Normal frame end failed");
                     streamer->endFrame();
                     frame.cancel();
-                    require(bool(loader.reset()), "Initial loader reset failed");
+                    const auto retired = runtime.profilingStats();
+                    report.back()["fallbackBuildWorkspaceBytes"] = retired.fallbackBuildWorkspaceBytes;
+                    report.back()["fallbackBuildReleasedBytes"] = retired.fallbackBuildReleasedBytes;
+                    require(retired.fallbackBuildWorkspaceBytes == 0 && retired.fallbackBuildReleasedBytes == workspace,
+                        "Traversal recreated the released fallback BLAS workspace");
                     runtime.reset();
+                    const auto reset = runtime.profilingStats();
+                    require(reset.fallbackBuildWorkspaceBytes == 0 && reset.fallbackBuildReleasedBytes == 0,
+                        "Runtime reset carried fallback BLAS accounting across generations");
                     require(!runtime.sceneReady() && runtime.sceneReadiness().requiredPages == 0,
                         "Initial loading reset retained scene readiness");
                 }

@@ -15,6 +15,42 @@ namespace {
     throw DebugError{std::move(code), std::move(message)};
 }
 
+DebugValue perfCapabilities()
+{
+    // Report what this service knows, not what an external tool might be able to do here.
+    const auto capability = [](const char* status, const char* provider, const char* reason,
+                                DebugValue tool = nullptr, DebugValue repositoryScript = nullptr) -> DebugValue {
+        return {{"status", status}, {"provider", provider}, {"reason", reason}, {"tool", std::move(tool)},
+            {"repositoryScript", std::move(repositoryScript)}, {"toolVersion", nullptr}, {"verificationArtifact", nullptr}};
+    };
+    const auto nsight = [&](const char* reason) {
+        return capability("blocked", "external", reason, "NVIDIA Nsight Graphics");
+    };
+    return {{"schemaVersion", 1}, {"scope", "target-debug-service"}, {"capabilities", {
+        {"render_graph_checkpoint_capture", capability("supported-unverified", "debug-control",
+            "capture.batch is implemented; the selected graph, checkpoint, resource and execution must still be validated.")},
+        {"graphics_capture", nsight("No live Nsight capture or replay has been verified by this service.")},
+        {"gpu_trace_metrics_export", nsight("No GPU Trace metrics export has been verified by this service.")},
+        {"shader_summary_export", nsight("No Shader Summary export has been verified by this service.")},
+        {"source_hotspots", nsight("A live Source/IL export and its shader selection have not been verified by this service.")},
+        {"dependencies", nsight("Instruction dependency view and export availability have not been established for this installation.")},
+        {"full_disassembly", nsight("Native disassembly availability for this installation and shader has not been established.")},
+        {"nvperf_range_counters", capability("blocked", "external",
+            "GPU, driver, SDK and counter permissions have not been checked; the external runner must verify them.",
+            "NVIDIA Nsight Perf SDK", "Tools/Perf/NvPerf.py")},
+        {"native_source_csv_parse", capability("supported-unverified", "repository-script",
+            "The offline parser accepts supplied Source/IL exports; this does not establish live export or shader binding.",
+            nullptr, "Tools/Perf/NsightSource.py")},
+        {"workload_case", capability("supported-unverified", "repository-script",
+            "Manifests are handled by the external script; they are not registered in the engine.",
+            nullptr, "Tools/Perf/WorkloadCase.py")},
+        {"experiment", capability("supported-unverified", "repository-script",
+            "Experiment orchestration is external and has not been run by this service.",
+            nullptr, "Tools/Perf/ExperimentRunner.py")},
+        {"engine_case_registry", capability("unsupported", "none", "The engine does not implement a perf case registry.")}
+    }}};
+}
+
 bool terminal(std::string_view state)
 {
     return state == "Ready" || state == "Cancelled" || state == "Failed";
@@ -404,6 +440,10 @@ std::shared_ptr<const DebugCapture> DebugCore::completedCapture(std::string_view
 
 DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
 {
+    if (method == "perf.capabilities") {
+        if (!params.empty()) { reject("InvalidArgument", "perf.capabilities takes no parameters"); }
+        return perfCapabilities();
+    }
     std::unique_lock lock(mutex_);
     expireLocked();
     if (method.starts_with("watch.")) { return watchRouteLocked(method, params); }
@@ -412,7 +452,7 @@ DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
         for (auto it = schemas_.begin(); it != schemas_.end(); ++it) { providers.push_back(it.key()); }
         return {{"protocolVersion", 1}, {"session", session_}, {"process", process_}, {"engine", engineState_},
             {"providers", std::move(providers)}, {"schemaMethod", "schema"}, {"transport", "u32le-json-client-ack"},
-            {"methods", {"hello", "schema", "frame.latest", "rg.describe", "rg.trace", "object.get", "eval", "capture.batch", "gpu.probe", "shader.capabilities", "shader.sites", "shader.watch", "watch.create", "watch.get", "watch.list", "watch.cancel", "watch.delete", "jobs.get", "jobs.cancel", "artifact.read"}},
+            {"methods", {"hello", "schema", "frame.latest", "rg.describe", "rg.trace", "object.get", "eval", "capture.batch", "gpu.probe", "perf.capabilities", "shader.capabilities", "shader.sites", "shader.watch", "watch.create", "watch.get", "watch.list", "watch.cancel", "watch.delete", "jobs.get", "jobs.cancel", "artifact.read"}},
             {"limits", {{"snapshotCount", limits_.snapshotCount}, {"snapshotBytes", limits_.snapshotBytes}, {"capturePoolBytes", limits_.capturePoolBytes},
                 {"jobBytes", limits_.jobBytes}, {"frameBytes", limits_.frameBytes}, {"queueCount", limits_.queueCount},
                 {"commandsPerFrame", limits_.commandsPerFrame}, {"probeScanBytes", limits_.probeScanBytes},

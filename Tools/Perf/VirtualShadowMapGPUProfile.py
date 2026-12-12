@@ -105,7 +105,7 @@ BUILD_COUNTER_DEFINITIONS = {
     "clusterLevelTests": "Actual fine-level checks across groups with valid bounds.",
     "clusterPageTests": "Actual page-entry reads in cluster screening, including the first successful hit.",
     "clusterPageHits": "Level checks ending at the first dirty/admitted/physically mapped page.",
-    "clusterNearPlaneKeeps": "Level checks conservatively kept at the perspective near plane, before reading pages.",
+    "clusterNearPlaneKeeps": "Early near-plane keeps without a scan. Full-level scans report their actual hit or miss.",
     "clusterOutsideLevels": "Level checks rejected outside the guarded projected bounds, before reading pages.",
     "clusterEmptyLevels": "Level checks whose scanned pages contain no eligible page.",
 }
@@ -150,6 +150,8 @@ LAYER_BUILD_COUNTER_DEFINITIONS = {
     "staticNoFinePageTriangles": "Decoded static triangles with no accepted fine-page work for their layer or composite; separate from composite-only layer overhead.",
 }
 ALL_BUILD_COUNTERS = (*V6_BUILD_COUNTERS, *LAYER_BUILD_COUNTER_DEFINITIONS)
+BUILD_COUNTERS_BY_VERSION = {1: BUILD_COUNTERS, 2: V2_BUILD_COUNTERS, 3: V3_BUILD_COUNTERS,
+                             4: V4_BUILD_COUNTERS, 5: V5_BUILD_COUNTERS, 6: V6_BUILD_COUNTERS, 7: ALL_BUILD_COUNTERS}
 
 
 def duration(value, label):
@@ -310,6 +312,8 @@ def integer_counter(value, label):
 
 def work_frame(frame, mode):
     shadow = frame.get("shadow", {})
+    if not isinstance(shadow, dict):
+        raise ValueError("Malformed GPU shadow data")
     work = shadow.get("gpuWork")
     result = {"frame": frame["frame"], "warmup": frame["warmup"], "gpuWorkAvailable": False}
     if work is not None:
@@ -320,18 +324,35 @@ def work_frame(frame, mode):
         if work["enabled"]:
             if mode != "diagnostic":
                 raise ValueError("GPU work instrumentation cannot enter ordinary timing evidence")
-            faces, totals = work["faces"], work["totals"]
-            if not faces or set(totals) != set(counter_names):
+            faces, totals = work.get("faces"), work.get("totals")
+            if (not isinstance(faces, list) or not faces or
+                    not isinstance(totals, dict) or set(totals) != set(counter_names)):
                 raise ValueError("Missing GPU work faces or counters")
+            # The writer exports every allocated layer, including inactive faces.
+            # Legacy captures can omit the header or the per-layer statistics.
+            header = shadow.get("header", {})
+            if not isinstance(header, dict):
+                raise ValueError("Malformed GPU work light header")
+            if "capacity" in header and len(faces) != 6 * integer_counter(header["capacity"], "capacity"):
+                raise ValueError("GPU work faces disagree with light capacity")
+            if "statistics" in shadow and (not isinstance(shadow["statistics"], list) or
+                                           len(faces) != len(shadow["statistics"])):
+                raise ValueError("GPU work faces disagree with per-face statistics")
             face_ids = set()
             summed = dict.fromkeys(counter_names, 0)
             for face in faces:
-                identity = (integer_counter(face["lightIndex"], "lightIndex"), integer_counter(face["face"], "face"))
-                if identity in face_ids or identity[1] >= 6 or set(face["counters"]) != set(counter_names):
+                if not isinstance(face, dict):
+                    raise ValueError("Malformed GPU work face")
+                light = integer_counter(face.get("lightIndex"), "lightIndex")
+                side = integer_counter(face.get("face"), "face")
+                index = light * 6 + side
+                counters = face.get("counters")
+                if (side >= 6 or index >= len(faces) or index in face_ids or
+                        not isinstance(counters, dict) or set(counters) != set(counter_names)):
                     raise ValueError("Duplicated or malformed GPU work face")
-                face_ids.add(identity)
+                face_ids.add(index)
                 for name in counter_names:
-                    summed[name] += integer_counter(face["counters"][name], name)
+                    summed[name] += integer_counter(counters[name], name)
             for name in counter_names:
                 if summed[name] != integer_counter(totals[name], name):
                     raise ValueError(f"GPU work face totals disagree: {name}")
@@ -340,7 +361,7 @@ def work_frame(frame, mode):
             raise ValueError("Disabled GPU work must not publish stale counters")
     if mode == "diagnostic" and "totals" in shadow:
         totals = shadow["totals"]
-        if len(totals) != 32:
+        if not isinstance(totals, list) or len(totals) != 32:
             raise ValueError("Invalid legacy page-statistics ABI")
         result.update({name: integer_counter(totals[index], name) for index, name in PAGE_STATISTICS.items()})
     return result
@@ -355,7 +376,7 @@ def build_frame(frame, mode):
         return result
     diagnostic = shadow["gpuBuildDiagnostics"]
     if (not isinstance(diagnostic, dict) or type(diagnostic.get("version")) is not int or
-            diagnostic["version"] not in (1, 2, 3, 4, 5, 6, 7) or not isinstance(diagnostic.get("enabled"), bool)):
+            diagnostic["version"] not in BUILD_COUNTERS_BY_VERSION or not isinstance(diagnostic.get("enabled"), bool)):
         raise ValueError("Unknown or malformed GPU build diagnostic schema")
     if not diagnostic["enabled"]:
         if "faces" in diagnostic or "totals" in diagnostic:
@@ -364,8 +385,7 @@ def build_frame(frame, mode):
         return result
     if mode != "diagnostic":
         raise ValueError("GPU build diagnostics cannot enter ordinary timing evidence")
-    names = {1: BUILD_COUNTERS, 2: V2_BUILD_COUNTERS, 3: V3_BUILD_COUNTERS, 4: V4_BUILD_COUNTERS,
-             5: V5_BUILD_COUNTERS, 6: V6_BUILD_COUNTERS, 7: ALL_BUILD_COUNTERS}[diagnostic["version"]]
+    names = BUILD_COUNTERS_BY_VERSION[diagnostic["version"]]
     faces, totals, statistics_rows = diagnostic.get("faces"), diagnostic.get("totals"), shadow.get("statistics")
     if (not isinstance(faces, list) or not faces or not isinstance(totals, dict) or set(totals) != set(names) or
             not isinstance(statistics_rows, list) or len(statistics_rows) != len(faces)):
@@ -444,10 +464,15 @@ def summarize_package(source):
     source, captures = load_package(source)
     rows, work_rows, work_faces, build_rows, build_faces, processes = [], [], [], [], [], []
     for index, path, data in captures:
+        if "gpuWorkDiagnostics" in data and not isinstance(data["gpuWorkDiagnostics"], bool):
+            raise ValueError("Malformed GPU work declaration")
         if data["mode"] == "timing" and data.get("gpuWorkDiagnostics", False):
             raise ValueError("GPU work instrumentation cannot enter ordinary timing evidence")
         for case in data["cases"]:
-            if case.get("gpuWorkDiagnostics", False) and data["mode"] != "diagnostic":
+            if "gpuWorkDiagnostics" in case and not isinstance(case["gpuWorkDiagnostics"], bool):
+                raise ValueError("Malformed GPU work declaration")
+            declared_work = case.get("gpuWorkDiagnostics", data.get("gpuWorkDiagnostics"))
+            if declared_work and data["mode"] != "diagnostic":
                 raise ValueError("GPU work instrumentation cannot enter ordinary timing evidence")
             detailed = case.get("gpuProfileDiagnostics", data.get("gpuProfileDiagnostics", False))
             frames = [profile_frame(frame, require_projection_details=detailed) for frame in case["frames"]]
@@ -464,8 +489,14 @@ def summarize_package(source):
                     raise ValueError("Declared GPU build diagnostics are missing frame readback or marked as ordinary timing")
                 if not declared_build and any(row["gpuBuildDiagnosticsAvailable"] for row in build):
                     raise ValueError("Enabled GPU build diagnostics disagree with the disabled declaration")
-            if case.get("gpuWorkDiagnostics", data.get("gpuWorkDiagnostics", False)) and not all(row["gpuWorkAvailable"] for row in work):
-                raise ValueError("Declared GPU work instrumentation is missing frame readback")
+            available = [row["gpuWorkAvailable"] for row in work]
+            if declared_work or any(available):
+                if declared_work is False:
+                    raise ValueError("Enabled GPU work disagrees with the disabled declaration")
+                if not all(available):
+                    raise ValueError("GPU work instrumentation is missing frame readback")
+                if len({frame["shadow"]["gpuWork"]["version"] for frame in case["frames"]}) > 1:
+                    raise ValueError("GPU work version changed within a case")
             for raw, row in zip(case["frames"], work):
                 if row["gpuWorkAvailable"]:
                     work_faces.extend({"case": case["id"], "process": index, "frame": raw["frame"],

@@ -1,7 +1,10 @@
 #include "RHITest.h"
+#include "MaterialAccumulation.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
 
 #include <algorithm>
@@ -18,6 +21,143 @@ bool savePreview(const render::RenderGraphPreviewRenderer& preview, const std::f
 {
     return saveRgba8Png(path, reinterpret_cast<const uint8_t*>(preview.pixels().data()),
         preview.width(), preview.height(), log);
+}
+
+constexpr uint32_t lookDevWidth = 193;
+constexpr uint32_t lookDevHeight = 157;
+
+struct LookDevImages {
+    std::vector<uint32_t> ray;
+    std::vector<uint32_t> raster;
+};
+
+bool configureLookDevLighting(render::RenderGraphPreviewRenderer& preview, scene::LightingSettings& lighting,
+    environment::WorldEnvironment& world)
+{
+    preview.setEnvironment({.enabled = false});
+    lighting.autoExposure.enabled = false;
+    lighting.exposureEV100 = 0;
+    world.sun.enabled = true;
+    world.sun.direction = {-0.711269f, -0.479014f, -0.514434f};
+    world.sun.color = {1.0f, 0.894474f, 0.567234f};
+    world.sun.illuminance = 2.52776f;
+    world.sun.angularRadius = 0.00465f;
+    return preview.setLighting(lighting) && preview.setWorldEnvironment(world);
+}
+
+RHITestResult prepareLookDevGeometry(render::RenderGraphPreviewRenderer& preview,
+    render::RenderGraph& graph, std::ostream& report, const char* phase,
+    uint32_t width = lookDevWidth, uint32_t height = lookDevHeight)
+{
+    // The ray stream uses a screen-space error budget independent of the
+    // raster stream's fixed LOD. Request the finest cut on this small fixture.
+    const auto reference = graph.findNode("Reference")->id;
+    const auto raster = graph.findNode("VBuffer")->id;
+    const auto deferred = graph.findNode("Deferred")->id;
+    // The LookDev graph has no shadow input on Deferred. Compare matching
+    // unshadowed direct lighting, including pixels black on just one path.
+    if (!graph.setNodeRuntimeProperty(reference, "debugDisableShadows", true) ||
+        !graph.setNodeRuntimeProperty(deferred, "debugDisableShadows", true) ||
+        !graph.setNodeRuntimeProperty(raster, "autoLod", false) ||
+        !graph.setNodeRuntimeProperty(raster, "lodLevel", 0) ||
+        !graph.setNodeRuntimeProperty(reference, "lodPixelError", 0.05f) ||
+        !graph.setNodeRuntimeProperty(reference, "lodBias", -4.0f) ||
+        !graph.setNodeRuntimeProperty(reference, "rtLodHysteresis", 0.0f) ||
+        !graph.setNodeRuntimeProperty(reference, "rtOffscreenErrorScale", 1.0f) ||
+        !graph.setNodeRuntimeProperty(reference, "debugView", "shadingNormal") ||
+        !graph.setNodeRuntimeProperty(deferred, "debugView", "shadingNormal") ||
+        !graph.setNodeRuntimeProperty(graph.findNode("Slider")->id, "splitPosition", 1.0f)) {
+        return RHITestResult::fail("Could not configure LookDev geometry comparison");
+    }
+    // A ready fallback root can still change coverage on the next frame.
+    // Wait only before a new baseline, never after a material edit or undo.
+    for (uint32_t frame = 0; frame < 64; ++frame) {
+        const auto result = preview.render(graph, width, height);
+        if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+        if (!result) { return RHITestResult::fail(preview.lastLog()); }
+        bool rayReady = false, rasterReady = false;
+        for (const auto& stream : preview.executionStats().streaming) {
+            const bool resident = stream.totalPages != 0 && stream.residentPages == stream.totalPages &&
+                stream.pendingPages == 0 && (!stream.clasEnabled || stream.clasResidentPages == stream.totalPages);
+            if (stream.passName == "Reference") { rayReady = resident; }
+            if (stream.passName == "VBuffer") { rasterReady = resident; }
+            report << phase << " frame=" << frame << " pass=" << stream.passName <<
+                " resident=" << stream.residentPages << "/" << stream.totalPages <<
+                " pending=" << stream.pendingPages << " clas=" << stream.clasResidentPages << '\n';
+        }
+        if (rayReady && rasterReady) { return RHITestResult::pass(); }
+    }
+    return RHITestResult::fail(std::string(phase) + " LookDev streams did not reach full residency within 64 frames");
+}
+
+size_t countLookDevChanges(const std::vector<uint32_t>& lhs, const std::vector<uint32_t>& rhs)
+{
+    size_t changed = 0;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        for (uint32_t shift : {0u, 8u, 16u}) {
+            if (std::abs(int((lhs[i] >> shift) & 255u) - int((rhs[i] >> shift) & 255u)) > 3) {
+                ++changed;
+                break;
+            }
+        }
+    }
+    return changed;
+}
+
+RHITestResult compareLookDevImages(render::RenderGraphPreviewRenderer& preview, render::RenderGraph& graph,
+    const char* phase, const char* debug, LookDevImages& images, std::ostream& report, const std::filesystem::path& output)
+{
+    const auto slider = graph.findNode("Slider")->id;
+    if (!graph.setNodeRuntimeProperty(graph.findNode("Reference")->id, "debugView", debug) ||
+        !graph.setNodeRuntimeProperty(graph.findNode("Deferred")->id, "debugView", debug) ||
+        !graph.setNodeRuntimeProperty(slider, "splitPosition", 1.0f)) {
+        return RHITestResult::fail("Could not select LookDev reference");
+    }
+    if (!preview.render(graph, lookDevWidth, lookDevHeight)) { return RHITestResult::fail(preview.lastLog()); }
+    images.ray = preview.pixels();
+    if (!graph.setNodeRuntimeProperty(slider, "splitPosition", 0.0f)) {
+        return RHITestResult::fail("Could not select LookDev raster view");
+    }
+    if (!preview.render(graph, lookDevWidth, lookDevHeight)) { return RHITestResult::fail(preview.lastLog()); }
+    images.raster = preview.pixels();
+
+    const auto& reference = images.ray;
+    size_t subject = 0, outliers = 0;
+    double error = 0.0;
+    for (uint32_t y = 1; y + 1 < lookDevHeight; ++y) {
+        for (uint32_t x = 1; x + 1 < lookDevWidth; ++x) {
+            const size_t i = y * lookDevWidth + x;
+            if ((reference[i] & 0xffffffu) == 0 || (images.raster[i] & 0xffffffu) == 0 ||
+                (reference[i - 1] & 0xffffffu) == 0 || (reference[i + 1] & 0xffffffu) == 0 ||
+                (reference[i - lookDevWidth] & 0xffffffu) == 0 || (reference[i + lookDevWidth] & 0xffffffu) == 0) { continue; }
+            ++subject;
+            int maximum = 0;
+            for (uint32_t shift : {0u, 8u, 16u}) {
+                const int delta = std::abs(int((reference[i] >> shift) & 255u) - int((images.raster[i] >> shift) & 255u));
+                maximum = std::max(maximum, delta);
+                error += delta;
+            }
+            outliers += maximum > 3;
+        }
+    }
+    // Check silhouettes and dark regions too. The interior mask excludes
+    // pixels that are black on just one path, including missing fragments.
+    const size_t visible = std::count_if(reference.begin(), reference.end(),
+        [](uint32_t pixel) { return (pixel & 0xffffffu) != 0; });
+    const size_t fullOutliers = countLookDevChanges(reference, images.raster);
+    const auto comparison = std::string(phase) + " " + debug + " pixels=" + std::to_string(subject) +
+        " outliers=" + std::to_string(outliers) + " mean=" + (subject ? std::to_string(error / (subject * 3)) : "n/a") +
+        " fullOutliers=" + std::to_string(fullOutliers) + " visible=" + std::to_string(visible);
+    report << comparison << '\n';
+    if (subject < 1000 || double(outliers) / subject > 0.02 || error / (subject * 3) > 0.5 ||
+        double(fullOutliers) / visible > 0.02) {
+        std::string log;
+        if (!savePreview(preview, output / "VBufferMismatch.png", log)) {
+            return RHITestResult::fail(comparison + " failed to write mismatch image: " + log);
+        }
+        return RHITestResult::fail("LookDev raster/ray mismatch " + comparison);
+    }
+    return RHITestResult::pass();
 }
 
 class VisibilityBufferDeferredTest final : public RHITest {
@@ -41,32 +181,17 @@ public:
         const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, enableAftermath);
         if (render::hasError(initialized, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders and ray queries"); }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
-        preview.setEnvironment({.enabled = false});
         auto lighting = scene.lighting();
-        lighting.autoExposure.enabled = false;
-        lighting.exposureEV100 = 0;
-        preview.setLighting(lighting);
         auto directWorld = scene.worldEnvironment();
-        directWorld.sun.enabled = true;
-        directWorld.sun.direction = {-0.711269f, -0.479014f, -0.514434f};
-        directWorld.sun.color = {1.0f, 0.894474f, 0.567234f};
-        directWorld.sun.illuminance = 2.52776f;
-        directWorld.sun.angularRadius = 0.00465f;
-        if (!preview.setWorldEnvironment(directWorld)) {
-            return RHITestResult::fail("Could not enable direct sun light for raster/ray comparison");
+        if (!configureLookDevLighting(preview, lighting, directWorld)) {
+            return RHITestResult::fail("Could not configure LookDev lighting");
         }
-        const uint32_t slider = sample.graph.findNode("Slider")->id;
-        // These checks compare attributes against the original ray-traced mesh.
-        // Keep both paths on identical geometry; adaptive cuts are tested separately.
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("VBuffer")->id, "autoLod", false);
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("VBuffer")->id, "lodLevel", 0);
+        std::ofstream report(context.outputDirectory / "OpenPBRComparison.txt");
         const uint32_t raster = sample.graph.findNode("VBuffer")->id;
         const uint32_t deferred = sample.graph.findNode("Deferred")->id;
-        // A ray-primary path with identical direct OpenPBR lighting isolates the
-        // VBuffer reconstruction from multi-bounce/environment integration differences.
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Reference")->id, "debugDisableShadows", true);
         sample.graph.findNode("Reference")->type = "SceneRealtimeLightingPass";
         sample.graph.markDirty();
+        if (auto ready = prepareLookDevGeometry(preview, sample.graph, report, "direct"); !ready.passed) { return ready; }
         for (bool orthographic : {false, true}) {
             for (const char* nodeName : {"Reference", "VBuffer"}) {
                 sample.graph.setNodeRuntimeProperty(sample.graph.findNode(nodeName)->id,
@@ -74,38 +199,10 @@ public:
                 sample.graph.setNodeRuntimeProperty(sample.graph.findNode(nodeName)->id, "camera.orthoHeight", 3.0f);
             }
             for (const char* debug : {"baseColor", "shadingNormal", "final"}) {
-                sample.graph.setNodeRuntimeProperty(deferred, "debugView", debug);
-                sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Reference")->id, "debugView", debug);
-                sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 1.0f);
-                auto result = preview.render(sample.graph, 193, 157);
-                if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
-                if (!result) { return RHITestResult::fail(preview.lastLog()); }
-                const auto reference = preview.pixels();
-                sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 0.0f);
-                if (!preview.render(sample.graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
-                size_t subject = 0, different = 0;
-                double error = 0.0;
-                for (uint32_t y = 1; y < 156; ++y) {
-                    for (uint32_t x = 1; x < 192; ++x) {
-                        const size_t i = y * 193 + x;
-                        if ((reference[i] & 0xffffffu) == 0 || (preview.pixels()[i] & 0xffffffu) == 0 ||
-                            (reference[i - 1] & 0xffffffu) == 0 || (reference[i + 1] & 0xffffffu) == 0 ||
-                            (reference[i - 193] & 0xffffffu) == 0 || (reference[i + 193] & 0xffffffu) == 0) { continue; }
-                        ++subject;
-                        int maximum = 0;
-                        for (uint32_t shift : {0u, 8u, 16u}) {
-                            int delta = std::abs(int((reference[i] >> shift) & 255u) - int((preview.pixels()[i] >> shift) & 255u));
-                            maximum = std::max(maximum, delta);
-                            error += delta;
-                        }
-                        different += maximum > 3;
-                    }
-                }
-                if (subject < 1000 || double(different) / subject > 0.02 || error / (subject * 3) > 0.5) {
-                    savePreview(preview, context.outputDirectory / "VBufferMismatch.png", log);
-                    return RHITestResult::fail(std::string(debug) + " raster/ray mismatch: pixels=" + std::to_string(subject) +
-                        " outliers=" + std::to_string(different) + " mean error=" + std::to_string(error / std::max<size_t>(subject * 3, 1)));
-                }
+                LookDevImages images;
+                const auto result = compareLookDevImages(preview, sample.graph, orthographic ? "ortho" : "perspective",
+                    debug, images, report, context.outputDirectory);
+                if (!result.passed) { return result; }
             }
         }
         // rasterInfo remains authoritative even if an unrelated camera is supplied
@@ -117,7 +214,7 @@ public:
             return RHITestResult::fail("Deferred shading did not use the actual raster camera");
         }
         lighting.lights.clear();
-        preview.setLighting(lighting);
+        if (!preview.setLighting(lighting)) { return RHITestResult::fail("Could not clear direct lights"); }
         // Sun and Moon occupy independent world-environment slots.
         auto darkEnvironment = scene.worldEnvironment();
         darkEnvironment.sun.enabled = false;
@@ -129,24 +226,86 @@ public:
         for (uint32_t pixel : preview.pixels()) {
             if ((pixel & 0xffffffu) != 0u) { return RHITestResult::fail("Deferred output retained a removed light"); }
         }
-        // Reload the production sample, retaining its full path-traced reference.
+        // Start the production sequence independently of the number of frames
+        // needed for the two direct-light streams. Reuse this preview for the
+        // live scene replacement below.
         if (!render::loadBuiltInRenderSample("lookdev-vbuffer", sample, log)) { return RHITestResult::fail(log); }
+        preview = render::RenderGraphPreviewRenderer{};
+        preview.bindRuntimeScene(&scene);
         preview.setEnvironment(scene.environment());
-        preview.setLighting(scene.lighting());
-        if (!preview.setWorldEnvironment(scene.worldEnvironment())) {
-            return RHITestResult::fail("Could not restore the production world environment");
+        if (!preview.setLighting(scene.lighting()) || !preview.setWorldEnvironment(scene.worldEnvironment())) {
+            return RHITestResult::fail("Could not set the production LookDev lighting");
         }
-        for (uint32_t frame = 0; frame < 256; ++frame) {
-            if (!preview.render(sample.graph, 768, 768)) { return RHITestResult::fail(preview.lastLog()); }
+        if (!preview.subsystemHost()->configure<render::EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = 30000}, log)) {
+            return RHITestResult::fail("Configure LookDev environment: " + log);
+        }
+        if (auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, enableAftermath);
+            !result) {
+            return RHITestResult::fail(std::string("Initialize LookDev comparison: ") + render::resultToString(result));
+        }
+        // Keep the slider output exported while priming Reference.color. Switching
+        // back must not recompile the graph and reset stream or sample history.
+        if (!sample.graph.markOutput(sample.desc.previewOutput)) {
+            return RHITestResult::fail("Cannot export the LookDev comparison");
+        }
+        constexpr uint32_t primeFrames = 8;
+        constexpr uint32_t samples = 256;
+        const auto prime = primeMaterialStreaming(preview, sample.graph, *sample.graph.findNode("Reference"),
+            768, 768, primeFrames);
+        const auto initialRevision = prime.back().at("environmentRevision").get<uint64_t>();
+        AccumulationCountReceipt history("Reference");
+        const auto renderProduction = [&](uint32_t frame) -> RHITestResult {
+            const bool lastSample = frame == samples - 1;
+            if (lastSample) { preview.setDebugObserver(&history); }
+            const auto rendered = preview.render(sample.graph, 768, 768, sample.desc.previewOutput);
+            if (lastSample) { preview.setDebugObserver(nullptr); }
+            if (!rendered) {
+                return RHITestResult::fail("LookDev frame " + std::to_string(frame) + ": " +
+                    render::resultToString(rendered) + " " + preview.lastLog());
+            }
+            const auto* environment = preview.subsystemHost()->get<render::EnvironmentLightingSubsystem>();
+            if (!environment) { return RHITestResult::fail("LookDev environment subsystem missing"); }
+            const auto& map = environment->snapshot();
+            if (map.status != render::EnvironmentLightingStatus::Ready || !map.mapAvailable ||
+                !map.settings.enabled || map.settings != scene.environment()) {
+                return RHITestResult::fail("LookDev environment unavailable on frame " + std::to_string(frame) +
+                    " (status " + std::to_string(static_cast<uint32_t>(map.status)) +
+                    ", mapAvailable " + std::to_string(map.mapAvailable) + "): " + map.error);
+            }
+            if (preview.executionStats().executionId != primeFrames + frame) {
+                return RHITestResult::fail("Unexpected LookDev execution at frame " + std::to_string(frame));
+            }
+            if (map.resourceRevision != initialRevision) {
+                return RHITestResult::fail("LookDev map changed on frame " + std::to_string(frame));
+            }
+            if (frame == 0) {
+                report << "production environment=" << map.width << "x" << map.height
+                    << " readyFrom=" << frame << " revision=" << map.resourceRevision << '\n';
+            }
+            return RHITestResult::pass();
+        };
+        for (uint32_t frame = 0; frame < samples; ++frame) {
+            if (auto result = renderProduction(frame); !result.passed) { return result; }
+        }
+        const float accumulated = history.read();
+        report << "production prime=" << primeFrames << " samples=" << accumulated << '\n';
+        if (accumulated != float(samples)) {
+            return RHITestResult::fail("Incomplete LookDev path history: " + std::to_string(accumulated));
         }
         if (!savePreview(preview, context.outputDirectory / "LookDevVBufferComparison.png", log)) { return RHITestResult::fail(log); }
         // Preserve both full views as review artifacts, through the same exposure chain.
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Slider")->id, "splitPosition", 0.0f);
-        if (!preview.render(sample.graph, 768, 768) ||
-            !savePreview(preview, context.outputDirectory / "LookDevVBufferDeferred.png", log)) { return RHITestResult::fail(preview.lastLog() + log); }
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Slider")->id, "splitPosition", 1.0f);
-        if (!preview.render(sample.graph, 768, 768) ||
-            !savePreview(preview, context.outputDirectory / "LookDevVBufferReference.png", log)) { return RHITestResult::fail(preview.lastLog() + log); }
+        const auto slider = sample.graph.findNode("Slider")->id;
+        if (!sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 0.0f)) {
+            return RHITestResult::fail("Could not select the Deferred view");
+        }
+        if (auto result = renderProduction(samples); !result.passed) { return result; }
+        if (!savePreview(preview, context.outputDirectory / "LookDevVBufferDeferred.png", log)) { return RHITestResult::fail(log); }
+        if (!sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 1.0f)) {
+            return RHITestResult::fail("Could not select the Reference view");
+        }
+        if (auto result = renderProduction(samples + 1); !result.passed) { return result; }
+        if (!savePreview(preview, context.outputDirectory / "LookDevVBufferReference.png", log)) { return RHITestResult::fail(log); }
         if (!render::setRenderSampleScenePath(sample, "Asset/meet_mat.glb", log)) { return RHITestResult::fail(log); }
         for (const char* node : {"Reference", "VBuffer", "Deferred"}) {
             if (sample.graph.findNode(node)->properties["path"] != "Asset/meet_mat.glb") { return RHITestResult::fail("Scene override missed a path"); }
@@ -162,6 +321,9 @@ public:
         for (const char* node : {"Reference", "VBuffer"}) {
             sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, "camera",
                 {{"eye", {0.0, 0.25, 3.0}}, {"center", {0.0, 0.15, 0.0}}, {"fovDegrees", 50.0}});
+        }
+        if (auto ready = prepareLookDevGeometry(preview, sample.graph, report, "replacement", 127, 95); !ready.passed) {
+            return ready;
         }
         for (const char* node : {"Reference", "Deferred"}) {
             sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, "debugView", "baseColor");
@@ -181,7 +343,13 @@ public:
                     int((preview.pixels()[i] >> shift) & 255u));
             }
         }
-        if (materialPixels < 100 || materialError / (materialPixels * 3) > 3.0) {
+        const auto materialOutliers = countLookDevChanges(materialReference, preview.pixels());
+        report << "replacement subject=" << materialPixels << " totalRGBError=" << materialError <<
+            " fullOutliers=" << materialOutliers << '\n';
+        report.close();
+        if (!report) { return RHITestResult::fail("Could not write OpenPBR comparison report"); }
+        if (materialPixels < 100 || materialError / (materialPixels * 3) > 3.0 ||
+            double(materialOutliers) / materialPixels > 0.02) {
             return RHITestResult::fail("Scene replacement/material remap differs from reference");
         }
         return RHITestResult::pass("VBuffer matches ray-primary OpenPBR lighting; perspective/orthographic, camera metadata, lights and LookDev captures");
@@ -475,109 +643,68 @@ public:
             return RHITestResult::skip("Requires mesh shaders and ray queries");
         }
         if (!initialized) { return RHITestResult::fail("Preview initialization failed"); }
-        preview.setEnvironment({.enabled = false});
         auto lighting = scene.lighting();
-        lighting.autoExposure.enabled = false;
-        lighting.exposureEV100 = 0;
-        preview.setLighting(lighting);
         auto directWorld = scene.worldEnvironment();
-        directWorld.sun.enabled = true;
-        directWorld.sun.direction = {-0.711269f, -0.479014f, -0.514434f};
-        directWorld.sun.color = {1.0f, 0.894474f, 0.567234f};
-        directWorld.sun.illuminance = 2.52776f;
-        directWorld.sun.angularRadius = 0.00465f;
-        if (!preview.setWorldEnvironment(directWorld)) {
-            return RHITestResult::fail("Could not enable direct sun light for raster/ray comparison");
+        if (!configureLookDevLighting(preview, lighting, directWorld)) {
+            return RHITestResult::fail("Could not configure LookDev lighting");
         }
         const uint32_t reference = sample.graph.findNode("Reference")->id;
         const uint32_t deferred = sample.graph.findNode("Deferred")->id;
         const uint32_t slider = sample.graph.findNode("Slider")->id;
-        // These checks compare attributes against the original ray-traced mesh.
-        // Keep both paths on identical geometry; adaptive cuts are tested separately.
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("VBuffer")->id, "autoLod", false);
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("VBuffer")->id, "lodLevel", 0);
         sample.graph.findNode("Reference")->type = "SceneRealtimeLightingPass";
         sample.graph.markDirty();
         sample.graph.setNodeRuntimeProperty(deferred, "accumulate", false);
+        std::ofstream report(context.outputDirectory / "MaterialEditComparison.txt");
+        if (auto ready = prepareLookDevGeometry(preview, sample.graph, report, "edit"); !ready.passed) { return ready; }
 
-        constexpr uint32_t width = 193;
-        constexpr uint32_t height = 157;
-        const auto changedPixels = [](const std::vector<uint32_t>& lhs, const std::vector<uint32_t>& rhs) {
-            size_t changed = 0;
-            for (size_t i = 0; i < lhs.size(); ++i) {
-                for (uint32_t shift : {0u, 8u, 16u}) {
-                    if (std::abs(int((lhs[i] >> shift) & 255u) - int((rhs[i] >> shift) & 255u)) > 3) {
-                        ++changed;
-                        break;
-                    }
-                }
-            }
-            return changed;
+        constexpr uint32_t width = lookDevWidth;
+        constexpr uint32_t height = lookDevHeight;
+        const auto renderPair = [&](const char* phase, const char* debug, LookDevImages& images) {
+            return compareLookDevImages(preview, sample.graph, phase, debug, images, report, context.outputDirectory);
         };
-        const auto renderPair = [&](const char* debug, std::vector<uint32_t>& rayImage) {
-            sample.graph.setNodeRuntimeProperty(reference, "debugView", debug);
-            sample.graph.setNodeRuntimeProperty(deferred, "debugView", debug);
-            sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 1.0f);
-            if (!preview.render(sample.graph, width, height)) { log = preview.lastLog(); return false; }
-            rayImage = preview.pixels();
-            sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 0.0f);
-            if (!preview.render(sample.graph, width, height)) { log = preview.lastLog(); return false; }
-            size_t subject = 0;
-            size_t outliers = 0;
-            double error = 0.0;
-            for (uint32_t y = 1; y + 1 < height; ++y) {
-                for (uint32_t x = 1; x + 1 < width; ++x) {
-                    const size_t i = y * width + x;
-                    if ((rayImage[i] & 0xffffffu) == 0 || (preview.pixels()[i] & 0xffffffu) == 0 ||
-                        (rayImage[i - 1] & 0xffffffu) == 0 || (rayImage[i + 1] & 0xffffffu) == 0 ||
-                        (rayImage[i - width] & 0xffffffu) == 0 || (rayImage[i + width] & 0xffffffu) == 0) { continue; }
-                    ++subject;
-                    int maximum = 0;
-                    for (uint32_t shift : {0u, 8u, 16u}) {
-                        const int delta = std::abs(int((rayImage[i] >> shift) & 255u) -
-                            int((preview.pixels()[i] >> shift) & 255u));
-                        maximum = std::max(maximum, delta);
-                        error += delta;
-                    }
-                    outliers += maximum > 3;
-                }
+        const auto restore = [&](const char* phase, const char* debug, const LookDevImages& before) {
+            LookDevImages restored;
+            auto result = renderPair(phase, debug, restored);
+            if (!result.passed) { return result; }
+            const bool sameRay = restored.ray == before.ray;
+            const bool sameRaster = restored.raster == before.raster;
+            report << phase << " exactRay=" << sameRay << " exactRaster=" << sameRaster << '\n';
+            if (!sameRay || !sameRaster) {
+                return RHITestResult::fail(std::string(phase) + " did not restore " +
+                    (!sameRay && !sameRaster ? "both images" : !sameRay ? "ray image" : "raster image"));
             }
-            if (subject < 1000 || double(outliers) / subject > 0.02 || error / (subject * 3) > 0.5) {
-                savePreview(preview, context.outputDirectory / "MaterialEditVBufferMismatch.png", log);
-                log = std::string(debug) + " material edit differs between ray and VBuffer paths";
-                return false;
-            }
-            return true;
+            return RHITestResult::pass();
         };
 
-        // Keep the graph and scene identity unchanged: a setter revision must
-        // refresh both material buffers without requiring a scene reload.
-        std::vector<uint32_t> baseColorBefore, baseColorAfter, restored;
-        if (!renderPair("baseColor", baseColorBefore)) { return RHITestResult::fail(log); }
+        // Keep the graph and scene identity unchanged. Both images must change
+        // after each edit and return byte-for-byte to their own baseline on undo.
+        const auto checkEdit = [&](const char* name, const char* debug, const scene::RenderMaterial& edited, size_t minimum) {
+            LookDevImages before, after;
+            auto result = renderPair("before", debug, before);
+            if (!result.passed) { return result; }
+            if (!scene.setMaterialProperties(0, edited)) {
+                return RHITestResult::fail(std::string(name) + " edit failed");
+            }
+            result = renderPair(name, debug, after);
+            if (!result.passed) { return result; }
+            const auto rayChanges = countLookDevChanges(before.ray, after.ray);
+            const auto rasterChanges = countLookDevChanges(before.raster, after.raster);
+            report << name << " changedRay=" << rayChanges << " changedRaster=" << rasterChanges << '\n';
+            if (rayChanges < minimum || rasterChanges < minimum) {
+                return RHITestResult::fail(std::string(name) + " remained stale on " +
+                    (rayChanges < minimum ? "ray path" : "raster path"));
+            }
+            if (!scene.setMaterialProperties(0, baseline)) {
+                return RHITestResult::fail(std::string(name) + " undo failed");
+            }
+            return restore("undo", debug, before);
+        };
         auto edited = baseline;
         edited.baseColorFactor = float4(0.08f, 0.55f, 0.3f, 1.0f);
-        if (!scene.setMaterialProperties(0, edited) || !renderPair("baseColor", baseColorAfter)) {
-            return RHITestResult::fail("Base color edit failed: " + log);
-        }
-        if (changedPixels(baseColorBefore, baseColorAfter) < 1000) {
-            return RHITestResult::fail("Material base color remained stale");
-        }
-        if (!scene.setMaterialProperties(0, baseline) || !renderPair("baseColor", restored) || restored != baseColorBefore) {
-            return RHITestResult::fail("Restoring base color did not restore both shading paths: " + log);
-        }
-        std::vector<uint32_t> roughnessBefore, roughnessAfter;
-        if (!renderPair("final", roughnessBefore)) { return RHITestResult::fail(log); }
+        if (auto result = checkEdit("baseColor", "baseColor", edited, 1000); !result.passed) { return result; }
         edited = baseline;
         edited.roughnessFactor = 0.85f;
-        if (!scene.setMaterialProperties(0, edited) || !renderPair("final", roughnessAfter)) {
-            return RHITestResult::fail("Roughness edit failed: " + log);
-        }
-        if (changedPixels(roughnessBefore, roughnessAfter) < 100) {
-            return RHITestResult::fail("Material roughness remained stale");
-        }
-        if (!scene.setMaterialProperties(0, baseline) || !renderPair("final", restored) || restored != roughnessBefore) {
-            return RHITestResult::fail("Restoring roughness did not restore both shading paths: " + log);
-        }
+        if (auto result = checkEdit("roughness", "final", edited, 100); !result.passed) { return result; }
         if (scene.resourceIdentity() != resourceIdentity || scene.geometryTransformRevision() != geometryRevision ||
             scene.sceneGraph().structuralRevision() != structuralRevision) {
             return RHITestResult::fail("Material edits changed scene geometry identity or revision");
@@ -587,7 +714,11 @@ public:
         // A first frame after editing must equal the next frame, and undo must
         // immediately restore the original color, with no old history mixed in.
         lighting.lights.clear();
-        preview.setLighting(lighting);
+        directWorld.sun.enabled = false;
+        directWorld.moon.enabled = false;
+        if (!preview.setLighting(lighting) || !preview.setWorldEnvironment(directWorld)) {
+            return RHITestResult::fail("Could not disable incident lighting for emission test");
+        }
         sample.graph.findNode("Reference")->type = "ScenePathTracePass";
         sample.graph.markDirty();
         for (uint32_t node : {reference, deferred}) {
@@ -596,27 +727,32 @@ public:
         }
         sample.graph.setNodeRuntimeProperty(reference, "samples", 1);
         sample.graph.setNodeRuntimeProperty(reference, "maxDepth", 1);
+        if (auto ready = prepareLookDevGeometry(preview, sample.graph, report, "emission"); !ready.passed) { return ready; }
+        for (uint32_t node : {reference, deferred}) { sample.graph.setNodeRuntimeProperty(node, "debugView", "final"); }
         baseline.emissiveFactor = float3(0.2f, 0.04f, 0.01f);
         edited = baseline;
         edited.emissiveFactor = float3(0.01f, 0.25f, 0.07f);
+        if (!scene.setMaterialProperties(0, baseline)) { return RHITestResult::fail("Emissive baseline failed"); }
         for (float split : {1.0f, 0.0f}) {
             sample.graph.setNodeRuntimeProperty(slider, "splitPosition", split);
-            scene.setMaterialProperties(0, baseline);
             if (!preview.render(sample.graph, width, height)) { return RHITestResult::fail(preview.lastLog()); }
             const auto initial = preview.pixels();
             for (uint32_t frame = 0; frame < 3; ++frame) {
                 if (!preview.render(sample.graph, width, height)) { return RHITestResult::fail(preview.lastLog()); }
             }
-            if (!scene.setMaterialProperties(0, edited) || !preview.render(sample.graph, width, height)) {
-                return RHITestResult::fail("Emissive edit failed: " + preview.lastLog());
-            }
+            if (!scene.setMaterialProperties(0, edited)) { return RHITestResult::fail("Emissive edit failed"); }
+            if (!preview.render(sample.graph, width, height)) { return RHITestResult::fail(preview.lastLog()); }
             const auto firstEdited = preview.pixels();
-            if (!preview.render(sample.graph, width, height) || firstEdited != preview.pixels() ||
-                changedPixels(initial, firstEdited) < 1000) {
+            if (!preview.render(sample.graph, width, height)) { return RHITestResult::fail(preview.lastLog()); }
+            const auto changes = countLookDevChanges(initial, firstEdited);
+            report << (split == 1.0f ? "ray" : "raster") << " emission changes=" << changes <<
+                " firstMatchesNext=" << (firstEdited == preview.pixels()) << '\n';
+            if (firstEdited != preview.pixels() || changes < 1000) {
                 return RHITestResult::fail("Material edit retained accumulated radiance");
             }
-            if (!scene.setMaterialProperties(0, baseline) || !preview.render(sample.graph, width, height) ||
-                preview.pixels() != initial) {
+            if (!scene.setMaterialProperties(0, baseline)) { return RHITestResult::fail("Emissive undo failed"); }
+            if (!preview.render(sample.graph, width, height)) { return RHITestResult::fail(preview.lastLog()); }
+            if (preview.pixels() != initial) {
                 return RHITestResult::fail("Undo retained accumulated radiance from the edited material");
             }
         }
@@ -657,8 +793,9 @@ public:
         }
         sample.graph.findNode("Reference")->type = "SceneRealtimeLightingPass";
         sample.graph.markDirty();
-        std::vector<uint32_t> opaqueImage;
-        if (!renderPair("baseColor", opaqueImage)) { return RHITestResult::fail(log); }
+        if (auto ready = prepareLookDevGeometry(preview, sample.graph, report, "alpha"); !ready.passed) { return ready; }
+        LookDevImages opaqueImage;
+        if (auto result = renderPair("opaque", "baseColor", opaqueImage); !result.passed) { return result; }
         auto maskedMaterial = scene.materials().front();
         maskedMaterial.alphaMode = "MASK";
         maskedMaterial.alphaCutoff = 0.5f;
@@ -678,17 +815,16 @@ public:
         };
         if (!expectEmptyMask()) { return RHITestResult::fail(log); }
         maskedMaterial.alphaCutoff = 0.1f;
-        if (!scene.setMaterialProperties(0, maskedMaterial) || !renderPair("baseColor", restored) || restored != opaqueImage) {
-            return RHITestResult::fail("Lowering alpha cutoff did not restore raster/ray coverage: " + log);
-        }
+        if (!scene.setMaterialProperties(0, maskedMaterial)) { return RHITestResult::fail("Alpha cutoff edit failed"); }
+        if (auto result = restore("cutoff", "baseColor", opaqueImage); !result.passed) { return result; }
         maskedMaterial.alphaCutoff = 0.5f;
-        if (!scene.setMaterialProperties(0, maskedMaterial) || !expectEmptyMask()) {
-            return RHITestResult::fail("Restoring alpha cutoff did not restore raster/ray coverage: " + log);
-        }
+        if (!scene.setMaterialProperties(0, maskedMaterial)) { return RHITestResult::fail("Alpha cutoff undo failed"); }
+        if (!expectEmptyMask()) { return RHITestResult::fail(log); }
         maskedMaterial.alphaMode = "OPAQUE";
-        if (!scene.setMaterialProperties(0, maskedMaterial) || !renderPair("baseColor", restored) || restored != opaqueImage) {
-            return RHITestResult::fail("Restoring OPAQUE did not restore raster/ray coverage: " + log);
-        }
+        if (!scene.setMaterialProperties(0, maskedMaterial)) { return RHITestResult::fail("OPAQUE edit failed"); }
+        if (auto result = restore("opaque", "baseColor", opaqueImage); !result.passed) { return result; }
+        report.close();
+        if (!report) { return RHITestResult::fail("Could not write material edit comparison report"); }
         return RHITestResult::pass("Material factors, textured alpha masks and undo refresh ray/VBuffer shading and history");
     }
 };

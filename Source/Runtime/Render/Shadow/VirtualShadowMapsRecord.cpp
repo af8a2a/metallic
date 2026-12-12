@@ -1168,10 +1168,11 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             const bool compactEntry = index == 0 || buildEntry || index >= 26;
             const bool depthFragmentEntry = index == 7;
             const bool meshEntry = index == 6 || index == 8 || index == 20;
-            const bool usesSharedPool = index != 7 && index != 9 && index != 21;
+            // The clear fragment restores static depth from the target array layer.
+            const bool usesSharedPool = !depthFragmentEntry && index != 21;
             const bool usesGpuLod = index == 0 || index == 3 || index == 6 || index == 14 || index == 18 ||
                 index == 20 || index == 21 || index == 23 || index == 25;
-            const bool usesWorkloadDiag = index != 7 && index != 9 && index != 17 && index != 19 && index != 21 && index != 24;
+            const bool usesWorkloadDiag = virtualShadowMapUsesWorkloadDiagnostics(entries[index]);
             const bool usesReceiverMask = index == 0 || index == 1 || index == 2 || index == 3 || index == 4 ||
                 (index >= 10 && index <= 14) || index == 16 || index >= 26;
             const bool usesClusterBitset = index == 0 || index == 2 || (index >= 10 && index <= 13);

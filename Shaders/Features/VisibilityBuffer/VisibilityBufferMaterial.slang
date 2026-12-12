@@ -71,6 +71,9 @@ void visibilityBufferMaterialMain(uint3 thread : SV_DispatchThreadID)
         }
         if (push.mode == 0 || push.mode == 1) { color = Metallic.WorkingColor::toLinearRec709(color); }
         color = pow(saturate(color), float3(1.0 / 2.2));
+        // Base-color inspection compares RGBA8 codes across CPU and GPU.
+        // Choose the nearest code before the implementation's UNORM store.
+        if (push.mode == 1) { color = floor(color * 255.0 + 0.5) / 255.0; }
     }
     gOutput[thread.xy] = float4(color, 1);
 }

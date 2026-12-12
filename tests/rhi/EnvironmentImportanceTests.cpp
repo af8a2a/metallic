@@ -12,6 +12,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <numbers>
 #include <stdexcept>
 
 namespace metallic::tests {
@@ -105,6 +106,7 @@ public:
                 << "Serial production must match the frozen raw-CDF/root-PDF branched traversal exactly: validity, texel, RNG and PDF bits.\n"
                 << "Direct child selection checks cover 132 quartet/target cases including zero, exact CDF ties, adjacent floats, repeated CDFs, empty slots, HDR rounding and nextDown(sum).\n"
                 << "Solid-angle PDF checks cover 200 dimension/row/probability cases: 1x1, thin, NPOT, 2K, 8K and 65536 extents, both poles, equator and the preserved 1e-7 clamp. Frozen-formula relative tolerance=2e-5.\n"
+                << "Environment longitude for 24-bit U samples must match the CPU fused multiply-add bit-for-bit.\n"
                 << "Production environment-map sampler requires exact RNG/validity/radiance, PDF relative tolerance=2e-5, direction L2 error<=2e-6 and unit squared-length error<=2e-6 versus frozen normalized conversion.\n"
                 << "PDF relative tolerance=2e-5 versus uploaded CPU leaf/root and hierarchy oracles. Zero probabilities require exact zero.\n"
                 << "Successful multi-mip samples must match the evaluator PDF bit-for-bit at the selected texel, using the actual uploaded root.\n"
@@ -308,6 +310,10 @@ public:
                     probabilityBitMismatches += row[2][0] != row[2][1];
                     evaluatorBitMismatches += row[2][2] != row[2][3];
                     const uint32_t initialSeed = importanceSeed(lane);
+                    constexpr float pi = std::numbers::pi_v<float>;
+                    const float u = static_cast<float>(initialSeed & 0x00ffffffu) / 16777216.0f;
+                    require(row[10][3] == std::bit_cast<uint32_t>(std::fma(u, 2.0f * pi, -pi)),
+                        where + " environment longitude rounding mismatch");
                     uint32_t expectedSeed = initialSeed;
                     if (rngMode == "serial") { expectedSeed = row[1][3]; }
                     else if (fixture.mipCount > 1) {

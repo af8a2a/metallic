@@ -115,6 +115,8 @@ bool finish(const Json& irSource, const Json& defaults, const Json& parameterMet
             candidate.reflection["closureRecords"] = lowered.complexity.closureRecordCount;
             candidate.reflection["operatorCount"] = lowered.complexity.operatorCount;
             candidate.reflection["layerDepth"] = lowered.complexity.layerDepth;
+            candidate.reflection["normalBasisCount"] = lowered.complexity.normalBasisCount;
+            candidate.reflection["dielectricCoat"] = lowered.packet.control[3] > 0;
             candidate.reflection["reduced"] = lowered.complexity.reduced;
             candidate.reflection["payloadBytes"] = lowered.complexity.payloadBytes;
         } else { candidate.reflection["closureFamily"] = "OpenPBRComposite"; }
@@ -134,6 +136,7 @@ const std::vector<MaterialGraphNodeDesc>& materialGraphNodes()
             "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent",
             "subsurfaceWeight", "subsurfaceColor", "subsurfaceRadius", "baseDiffuseRoughness"}, true},
         {"Slab", {"diffuseAlbedo", "f0", "f90", "roughness", "anisotropy", "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"}, true},
+        {"DielectricCoat", {"ior", "roughness", "thickness", "absorption", "normalTS"}, true},
         {"Mix", {"a", "b", "weight"}, true},
         {"Layer", {"a", "b"}, true}, {"Output", {"surface", "emissive", "coverage"}, true}};
     return nodes;
@@ -173,6 +176,13 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
         node["inputs"]["subsurfaceColor"] = Json::array({1.0, 0.38, 0.24, 0.0});
         node["inputs"]["subsurfaceRadius"] = 0.5;
         node["inputs"]["baseDiffuseRoughness"] = 0.0;
+    }
+    if (kind == "DielectricCoat") {
+        node["inputs"]["ior"] = 1.5;
+        node["inputs"]["roughness"] = .35;
+        node["inputs"]["thickness"] = 0.;
+        node["inputs"]["absorption"] = Json::array({0., 0., 0., 0.});
+        node["inputs"]["normalTS"] = Json::array({0., 0., 1., 0.});
     }
     if (kind == "Slab") {
         node["inputs"]["diffuseAlbedo"] = Json::array({.5, .5, .5, 0.});
@@ -318,6 +328,9 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                         value["openPBR"][key] = input(nodeInputs.at(key), false);
                     }
                 }
+            } else if (kind == "DielectricCoat") {
+                value = {{"op", "dielectricCoat"}, {"ior", get("ior")}, {"roughness", get("roughness")},
+                         {"thickness", get("thickness")}, {"absorption", get("absorption")}, {"normalTS", get("normalTS")}};
             } else if (kind == "Slab") {
                 const auto& nodeInputs = node.at("inputs");
                 if (nodeInputs.contains("reflectance") && !nodeInputs.contains("diffuseAlbedo")) {
