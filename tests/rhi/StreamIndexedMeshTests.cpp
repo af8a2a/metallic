@@ -1,6 +1,8 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "RHITest.h"
+#include "harness/PositionEncodingProbe.h"
+#include "json.hpp"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
@@ -10,6 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cmath>
+#include <cstdlib>
+#include <random>
 
 namespace metallic::tests {
 namespace {
@@ -310,5 +315,394 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamIndexedMeshTest);
 #undef MESH_REQUIRE
+
+namespace position_test {
+using namespace scene;
+using namespace positions;
+using Json = nlohmann::json;
+
+void checkFixed(PositionProbe& probe, std::span<const ProbeRecord> records, double& maximum)
+{
+    std::vector<Position> expected(records.size());
+    for(size_t i = 0; i < records.size(); ++i) {
+        const auto&      record = records[i];
+        PackedPosition64 encoded;
+        if(!packPosition64(record.original, record.grid, encoded) || encoded.low != record.packed.low
+           || encoded.high != record.packed.high || !unpackPosition64(record.packed, record.grid, expected[i])) {
+            throw std::runtime_error("Invalid position or mismatched encoding at vertex " + std::to_string(probe.verified + i));
+        }
+        double squared = 0.0;
+        for(size_t axis = 0; axis < 3; ++axis) {
+            const double error = double(expected[i][axis]) - record.original[axis];
+            squared += error * error;
+        }
+        const double length = std::sqrt(squared);
+        if(length > positionGridErrorBound(record.grid.exponent)) {
+            throw std::runtime_error("Grid error bound exceeded at vertex " + std::to_string(probe.verified + i));
+        }
+        maximum = std::max(maximum, length);
+    }
+    probe.dispatch(std::as_bytes(records), expected);
+}
+
+Json runFixed(PositionProbe& probe)
+{
+    constexpr auto batchSize = PositionProbe::kBatch;
+    std::ifstream  file;
+    uint64_t       assetCount = 0;
+    const char*    path       = std::getenv("METALLIC_POSITION8_PROBE");
+    if(path) {
+        file.open(path, std::ios::binary | std::ios::ate);
+        if(!file) {
+            throw std::runtime_error(std::string("Cannot open position probe: ") + path);
+        }
+        const std::streamoff bytes = file.tellg();
+        file.seekg(0);
+        char magic[8];
+        file.read(magic, 8);
+        file.read(reinterpret_cast<char*>(&assetCount), 8);
+        if(!file || bytes < 16 || std::memcmp(magic, "POS8GPU1", 8) || !assetCount || (bytes - 16) % sizeof(ProbeRecord)
+           || assetCount != uint64_t(bytes - 16) / sizeof(ProbeRecord)) {
+            throw std::runtime_error("Invalid position probe header or byte count");
+        }
+    }
+
+    std::vector<ProbeRecord> records;
+    records.reserve(batchSize);
+    auto add = [&](Position p, const PositionGrid& grid) {
+        ProbeRecord r{p, grid};
+        if(!packPosition64(p, grid, r.packed)) {
+            throw std::runtime_error("Synthetic position encode failed");
+        }
+        records.push_back(r);
+    };
+    std::mt19937                          random(20260929);
+    std::uniform_real_distribution<float> distribution(-7.0f, 7.0f);
+    for(uint32_t i = 0; i < batchSize - 4; ++i) {
+        add({distribution(random), distribution(random), distribution(random)}, {{-1048576, -1048576, -1048576}, -16});
+    }
+    for(const int exponent : {-30, 30}) {
+        for(const int32_t q : {-kPositionGridIntegerLimit, kPositionGridIntegerLimit}) {
+            const float p = std::ldexp(float(q), exponent);
+            add({p, p, p}, {{q, q, q}, exponent});
+        }
+    }
+    double maxSyntheticError = 0, maxAssetError = 0;
+    checkFixed(probe, records, maxSyntheticError);
+    // Asymmetric axis extremes exercise both halves of Y and a partial last group.
+    records.clear();
+    const float last = float(kPositionLocalMask);
+    for(const float y : {0.f, 2047.f, 2048.f, last}) {
+        add({last, y, last}, {{0, 0, 0}, 0});
+    }
+    checkFixed(probe, records, maxSyntheticError);
+    const auto syntheticCount = probe.verified;
+    for(uint64_t offset = 0; offset < assetCount; offset += batchSize) {
+        records.resize(size_t(std::min<uint64_t>(batchSize, assetCount - offset)));
+        if(!file.read(reinterpret_cast<char*>(records.data()), records.size() * sizeof(ProbeRecord))) {
+            throw std::runtime_error("Truncated position probe records");
+        }
+        checkFixed(probe, records, maxAssetError);
+    }
+    return {{"syntheticRecords", syntheticCount},
+            {"assetProvided", path != nullptr},
+            {"assetRecords", assetCount},
+            {"maxSyntheticError", maxSyntheticError},
+            {"maxAssetError", maxAssetError}};
+}
+
+void appendWords(std::vector<uint32_t>& words, const void* data, size_t bytes)
+{
+    const size_t first = words.size();
+    words.resize(first + bytes / sizeof(uint32_t));
+    std::memcpy(words.data() + first, data, bytes);
+}
+
+void appendPositionPayload(std::vector<uint32_t>& words, const PositionEncodingClusterPlan& cluster)
+{
+    const size_t first = words.size();
+    appendWords(words, &cluster.grid, sizeof(cluster.grid));
+    appendWords(words, cluster.literalMasks.data(), cluster.literalMasks.size() * sizeof(uint32_t));
+    appendWords(words, cluster.vertices.data(), cluster.vertices.size() * sizeof(PackedPosition64));
+    if(!cluster.literalZ.empty()) {
+        appendWords(words, cluster.literalZ.data(), cluster.literalZ.size() * sizeof(uint32_t));
+    }
+    if((words.size() - first) * sizeof(uint32_t) != cluster.payloadBytes()) {
+        throw std::runtime_error("Adaptive position payload size mismatch");
+    }
+}
+
+// A compact dispatch table precedes the cluster payloads. A row supplies the
+// payload word offset, the vertex count and the first vertex in the readback.
+void dispatchClusters(PositionProbe& probe, std::span<const PositionEncodingClusterPlan* const> clusters)
+{
+    std::vector<uint32_t> words(3 * clusters.size());
+    std::vector<Position> expected;
+    for(size_t i = 0; i < clusters.size(); ++i) {
+        const auto&  cluster = *clusters[i];
+        const size_t first   = words.size();
+        words[i * 3]         = static_cast<uint32_t>(first);
+        words[i * 3 + 1]     = static_cast<uint32_t>(cluster.vertices.size());
+        words[i * 3 + 2]     = static_cast<uint32_t>(expected.size());
+        appendPositionPayload(words, cluster);
+        const auto decoded = decode(cluster);
+        expected.insert(expected.end(), decoded.begin(), decoded.end());
+    }
+    probe.dispatch(std::as_bytes(std::span{words}), expected, static_cast<uint32_t>(clusters.size()));
+}
+
+Json runAdaptive(PositionProbe& probe, const std::vector<Cluster>& source)
+{
+    AdaptivePositionEncodingPlan plan;
+    std::string                  reason;
+    const auto                   borrowed = inputs(source);
+    if(!planAdaptivePositionEncoding(borrowed, {}, {.allowLiterals = true}, plan, reason)) {
+        throw std::runtime_error("Adaptive admission failed: " + reason);
+    }
+    const uint64_t                                  first    = probe.verified;
+    uint64_t                                        admitted = 0, literals = 0, payload = 0, fp32 = 0;
+    size_t                                          batchVertices = 0;
+    std::vector<const PositionEncodingClusterPlan*> batch;
+    for(size_t i = 0; i < source.size(); ++i) {
+        const auto& cluster = plan.clusters[i];
+        fp32 += source[i].positions.size() * sizeof(Position);
+        if(!cluster.packed) {
+            payload += source[i].positions.size() * sizeof(Position);
+            continue;
+        }
+        if(batchVertices + cluster.vertices.size() > PositionProbe::kBatch) {
+            dispatchClusters(probe, batch);
+            batch.clear();
+            batchVertices = 0;
+        }
+        ++admitted;
+        batch.push_back(&cluster);
+        batchVertices += cluster.vertices.size();
+        literals += cluster.literalZ.size();
+        payload += cluster.payloadBytes();
+    }
+    if(!batch.empty()) {
+        dispatchClusters(probe, batch);
+    }
+    return {{"clusters", source.size()},
+            {"admitted", admitted},
+            {"fallback", source.size() - admitted},
+            {"firstVertex", first},
+            {"verified", probe.verified - first},
+            {"literals", literals},
+            {"fp32Bytes", fp32},
+            {"positionPayloadBytes", payload}};
+}
+
+}  // namespace position_test
+
+class PositionEncodingTest final : public RHITest
+{
+  public:
+    PositionEncodingTest()
+    {
+        type = RHITestType::Resource;
+        name = "position_encoding_8byte";
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        if(!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Position decoder probe requires --rhi-bindless");
+        }
+        try {
+            positions::PositionProbe probe(context);
+            auto                     report = position_test::runFixed(probe);
+            auto patch = position_test::runAdaptive(probe, {positions::makePatch(1, 0), positions::makePatch(2, 1)});
+            if(patch.at("admitted") != 2 || patch.at("literals") == 0 || patch.at("verified") != 162) {
+                return RHITestResult::fail("Expected two mixed position payloads with literal vertices");
+            }
+            report["patch"] = std::move(patch);
+            if(const char* path = std::getenv("METALLIC_ADAPTIVE_POSITION8_FIXTURE")) {
+                report["adaptiveAsset"] = position_test::runAdaptive(probe, positions::readClusters(path));
+            }
+            probe.finish();
+            report.update({{"batches", probe.batches},
+                           {"verifiedRecords", probe.verified},
+                           {"cpuGpuBitExact", true},
+                           {"readbackFnv1a64", probe.hash},
+                           {"maxBatchVertices", positions::PositionProbe::kBatch},
+                           {"scope", "Compute decoder only. Excludes page layout, acceleration structures and rasterization."}});
+            std::ofstream out(context.outputDirectory / "PositionEncoding.json");
+            out << report.dump(2);
+            out.close();
+            if(!out) {
+                return RHITestResult::fail("Cannot save position encoding report");
+            }
+            return RHITestResult::pass(std::to_string(probe.verified) + " position decoder results matched the CPU bit for bit");
+        } catch(const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(PositionEncodingTest);
+
+namespace position_test {
+// Test the physical layout of an isolated position section. Page metadata,
+// uploads and allocator rounding outside this section are deliberately excluded.
+struct PageTotals
+{
+    uint64_t pages = 0, indexed = 0, clusters = 0, packed = 0;
+    uint64_t vertices = 0, literals = 0, rawBytes = 0, encodedBytes = 0;
+};
+
+void checkPage(PositionProbe& probe, std::span<const Cluster> page, std::ofstream& capture, PageTotals& totals)
+{
+    const uint32_t                            pageId = uint32_t(page.front().id >> 32);
+    std::vector<PositionEncodingClusterInput> inputs;
+    std::vector<Position>                     original;
+    // One group per cluster. In a meshstream, the cluster record already
+    // supplies its first vertex and vertex count. The probe passes these
+    // separately and excludes them from both representations' byte counts.
+    const size_t          start = (1 + 2 * page.size() + 3) & ~size_t(3);
+    std::vector<uint32_t> words(start);
+    for(size_t i = 0; i < page.size(); ++i) {
+        const auto& c = page[i];
+        if(uint32_t(c.id) != i || c.space != page.front().space || c.lod != page.front().lod
+           || original.size() + c.positions.size() > PositionProbe::kBatch) {
+            throw std::runtime_error("Invalid page-local cluster order, metadata or vertex count");
+        }
+        words[1 + 2 * i] = uint32_t(original.size());
+        words[2 + 2 * i] = uint32_t(c.positions.size());
+        original.insert(original.end(), c.positions.begin(), c.positions.end());
+        inputs.push_back({c.id, c.space, c.lod, c.positions, c.indices});
+    }
+    // With exact recovery every occurrence keeps its original bits. A page
+    // can therefore be measured independently of unseen neighbours and LODs.
+    AdaptivePositionEncodingPlan          plan;
+    std::string                           reason;
+    const AdaptivePositionEncodingOptions options{.maxPositionError = 0., .allowLiterals = true};
+    if(!planAdaptivePositionEncoding(inputs, {}, options, plan, reason)) {
+        throw std::runtime_error("Exact page admission failed: " + reason);
+    }
+    const size_t rawWords = (3 * original.size() + 3) & ~size_t(3);
+    size_t       packed = 0, literals = 0;
+    // Indexed section starts with one tagged word offset per cluster.
+    words.resize(start + page.size());
+    for(size_t i = 0; i < page.size(); ++i) {
+        const auto& cluster = plan.clusters[i];
+        words[start + i]    = uint32_t(words.size() - start) * 2u + uint32_t(cluster.packed);
+        if(cluster.packed) {
+            appendPositionPayload(words, cluster);
+            ++packed;
+            literals += cluster.literalZ.size();
+        } else {
+            appendWords(words, inputs[i].positions.data(), inputs[i].positions.size_bytes());
+        }
+    }
+    words.resize((words.size() + 3) & ~size_t(3));
+    const bool indexed = words.size() - start < rawWords;
+    words[0]           = indexed ? 1u : 0u;
+    if(!indexed) {
+        words.resize(start);
+        appendWords(words, original.data(), original.size() * sizeof(Position));
+        words.resize(start + rawWords);
+    }
+    const uint32_t size = uint32_t(words.size() - start);
+    const uint32_t header[]{pageId, uint32_t(page.size()), uint32_t(original.size()), words[0], size};
+    capture.write(reinterpret_cast<const char*>(header), sizeof(header));
+    capture.write(reinterpret_cast<const char*>(words.data() + start), size * sizeof(uint32_t));
+    if(!capture) {
+        throw std::runtime_error("Cannot write position section");
+    }
+    probe.dispatch(std::as_bytes(std::span{words}), original, uint32_t(page.size()));
+    ++totals.pages;
+    totals.indexed += indexed;
+    totals.clusters += page.size();
+    if(indexed) {
+        totals.packed += packed;
+        totals.literals += literals;
+    }
+    totals.vertices += original.size();
+    totals.rawBytes += rawWords * sizeof(uint32_t);
+    totals.encodedBytes += size * sizeof(uint32_t);
+}
+
+std::vector<Cluster> pageExamples()
+{
+    auto exact = makePatch(0, 0);
+    for(auto& p : exact.positions) {
+        p[2] = 0.25f;
+    }
+    exact.positions[0][0]  = -0.f;
+    exact.positions[48][2] = 0.1312345f;
+    exact.positions[80][2] = 1400.f;
+    Cluster raw{1, 1, 0, {{0.f, 0.f, -0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}}, {0, 1, 2}};
+    auto    next = raw;
+    next.id      = uint64_t(1) << 32;
+    return {std::move(exact), std::move(raw), std::move(next)};
+}
+}  // namespace position_test
+
+class LosslessPositionPageTest final : public RHITest
+{
+  public:
+    LosslessPositionPageTest()
+    {
+        type = RHITestType::Resource;
+        name = "position_encoding_lossless_pages";
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        if(!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Position decoder probe requires --rhi-bindless");
+        }
+        try {
+            const char*              path   = std::getenv("METALLIC_ADAPTIVE_POSITION8_FIXTURE");
+            const auto               source = path ? positions::readClusters(path) : position_test::pageExamples();
+            positions::PositionProbe probe(context, true);
+            const auto               directory = context.outputDirectory / "ExactPages";
+            std::ofstream            capture(directory / "Sections.bin", std::ios::binary);
+            capture.write("POS8PG01", 8);
+            position_test::PageTotals totals;
+            for(size_t first = 0; first < source.size();) {
+                const auto page = source[first].id >> 32;
+                if(first && (source[first - 1].id >> 32) >= page) {
+                    return RHITestResult::fail("Expected strictly increasing position page IDs");
+                }
+                size_t end = first + 1;
+                while(end < source.size() && source[end].id >> 32 == page) {
+                    ++end;
+                }
+                position_test::checkPage(probe, std::span{source}.subspan(first, end - first), capture, totals);
+                first = end;
+            }
+            capture.close();
+            if(!capture) {
+                return RHITestResult::fail("Cannot finish position sections");
+            }
+            probe.finish();
+            if(!path && (totals.pages != 2 || totals.indexed != 1 || totals.packed != 1 || totals.literals != 3 || totals.vertices != 87)) {
+                return RHITestResult::fail("Expected an indexed page with three literals, a raw cluster and a separate raw page");
+            }
+            const position_test::Json report{
+                {"pages", totals.pages},
+                {"indexedPages", totals.indexed},
+                {"clusters", totals.clusters},
+                {"packedClusters", totals.packed},
+                {"vertices", totals.vertices},
+                {"literalVertices", totals.literals},
+                {"alignedRawBytes", totals.rawBytes},
+                {"alignedPositionBytes", totals.encodedBytes},
+                {"verifiedRecords", probe.verified},
+                {"readbackFnv1a64", probe.hash},
+                {"scope", "Decoded FP32 position sections with 16-byte alignment. Excludes page metadata, residency, acceleration structures and rendering."}};
+            std::ofstream out(directory / "Report.json");
+            out << report.dump(2);
+            out.close();
+            if(!out) {
+                return RHITestResult::fail("Cannot save exact page report");
+            }
+            return RHITestResult::pass(std::to_string(probe.verified) + " exact page positions matched the source bit for bit");
+        } catch(const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(LosslessPositionPageTest);
 } // namespace
 } // namespace metallic::tests
