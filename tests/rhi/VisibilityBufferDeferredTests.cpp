@@ -1,7 +1,10 @@
 #include "RHITest.h"
+#include "MaterialAccumulation.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
 
 #include <algorithm>
@@ -223,26 +226,86 @@ public:
         for (uint32_t pixel : preview.pixels()) {
             if ((pixel & 0xffffffu) != 0u) { return RHITestResult::fail("Deferred output retained a removed light"); }
         }
-        // Reload the production sample, retaining its full path-traced reference.
+        // Start the production sequence independently of the number of frames
+        // needed for the two direct-light streams. Reuse this preview for the
+        // live scene replacement below.
         if (!render::loadBuiltInRenderSample("lookdev-vbuffer", sample, log)) { return RHITestResult::fail(log); }
+        preview = render::RenderGraphPreviewRenderer{};
+        preview.bindRuntimeScene(&scene);
         preview.setEnvironment(scene.environment());
-        if (!preview.setLighting(scene.lighting())) { return RHITestResult::fail("Could not restore LookDev lighting"); }
-        // RenderWorld reports an unchanged override as false. This scene can
-        // already have both celestial lights disabled.
-        if (darkEnvironment != scene.worldEnvironment() && !preview.setWorldEnvironment(scene.worldEnvironment())) {
-            return RHITestResult::fail("Could not restore the production world environment");
+        if (!preview.setLighting(scene.lighting()) || !preview.setWorldEnvironment(scene.worldEnvironment())) {
+            return RHITestResult::fail("Could not set the production LookDev lighting");
         }
-        for (uint32_t frame = 0; frame < 256; ++frame) {
-            if (!preview.render(sample.graph, 768, 768)) { return RHITestResult::fail(preview.lastLog()); }
+        if (!preview.subsystemHost()->configure<render::EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = 30000}, log)) {
+            return RHITestResult::fail("Configure LookDev environment: " + log);
+        }
+        if (auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, enableAftermath);
+            !result) {
+            return RHITestResult::fail(std::string("Initialize LookDev comparison: ") + render::resultToString(result));
+        }
+        // Keep the slider output exported while priming Reference.color. Switching
+        // back must not recompile the graph and reset stream or sample history.
+        if (!sample.graph.markOutput(sample.desc.previewOutput)) {
+            return RHITestResult::fail("Cannot export the LookDev comparison");
+        }
+        constexpr uint32_t primeFrames = 8;
+        constexpr uint32_t samples = 256;
+        const auto prime = primeMaterialStreaming(preview, sample.graph, *sample.graph.findNode("Reference"),
+            768, 768, primeFrames);
+        const auto initialRevision = prime.back().at("environmentRevision").get<uint64_t>();
+        AccumulationCountReceipt history("Reference");
+        const auto renderProduction = [&](uint32_t frame) -> RHITestResult {
+            const bool lastSample = frame == samples - 1;
+            if (lastSample) { preview.setDebugObserver(&history); }
+            const auto rendered = preview.render(sample.graph, 768, 768, sample.desc.previewOutput);
+            if (lastSample) { preview.setDebugObserver(nullptr); }
+            if (!rendered) {
+                return RHITestResult::fail("LookDev frame " + std::to_string(frame) + ": " +
+                    render::resultToString(rendered) + " " + preview.lastLog());
+            }
+            const auto* environment = preview.subsystemHost()->get<render::EnvironmentLightingSubsystem>();
+            if (!environment) { return RHITestResult::fail("LookDev environment subsystem missing"); }
+            const auto& map = environment->snapshot();
+            if (map.status != render::EnvironmentLightingStatus::Ready || !map.mapAvailable ||
+                !map.settings.enabled || map.settings != scene.environment()) {
+                return RHITestResult::fail("LookDev environment unavailable on frame " + std::to_string(frame) +
+                    " (status " + std::to_string(static_cast<uint32_t>(map.status)) +
+                    ", mapAvailable " + std::to_string(map.mapAvailable) + "): " + map.error);
+            }
+            if (preview.executionStats().executionId != primeFrames + frame) {
+                return RHITestResult::fail("Unexpected LookDev execution at frame " + std::to_string(frame));
+            }
+            if (map.resourceRevision != initialRevision) {
+                return RHITestResult::fail("LookDev map changed on frame " + std::to_string(frame));
+            }
+            if (frame == 0) {
+                report << "production environment=" << map.width << "x" << map.height
+                    << " readyFrom=" << frame << " revision=" << map.resourceRevision << '\n';
+            }
+            return RHITestResult::pass();
+        };
+        for (uint32_t frame = 0; frame < samples; ++frame) {
+            if (auto result = renderProduction(frame); !result.passed) { return result; }
+        }
+        const float accumulated = history.read();
+        report << "production prime=" << primeFrames << " samples=" << accumulated << '\n';
+        if (accumulated != float(samples)) {
+            return RHITestResult::fail("Incomplete LookDev path history: " + std::to_string(accumulated));
         }
         if (!savePreview(preview, context.outputDirectory / "LookDevVBufferComparison.png", log)) { return RHITestResult::fail(log); }
         // Preserve both full views as review artifacts, through the same exposure chain.
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Slider")->id, "splitPosition", 0.0f);
-        if (!preview.render(sample.graph, 768, 768) ||
-            !savePreview(preview, context.outputDirectory / "LookDevVBufferDeferred.png", log)) { return RHITestResult::fail(preview.lastLog() + log); }
-        sample.graph.setNodeRuntimeProperty(sample.graph.findNode("Slider")->id, "splitPosition", 1.0f);
-        if (!preview.render(sample.graph, 768, 768) ||
-            !savePreview(preview, context.outputDirectory / "LookDevVBufferReference.png", log)) { return RHITestResult::fail(preview.lastLog() + log); }
+        const auto slider = sample.graph.findNode("Slider")->id;
+        if (!sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 0.0f)) {
+            return RHITestResult::fail("Could not select the Deferred view");
+        }
+        if (auto result = renderProduction(samples); !result.passed) { return result; }
+        if (!savePreview(preview, context.outputDirectory / "LookDevVBufferDeferred.png", log)) { return RHITestResult::fail(log); }
+        if (!sample.graph.setNodeRuntimeProperty(slider, "splitPosition", 1.0f)) {
+            return RHITestResult::fail("Could not select the Reference view");
+        }
+        if (auto result = renderProduction(samples + 1); !result.passed) { return result; }
+        if (!savePreview(preview, context.outputDirectory / "LookDevVBufferReference.png", log)) { return RHITestResult::fail(log); }
         if (!render::setRenderSampleScenePath(sample, "Asset/meet_mat.glb", log)) { return RHITestResult::fail(log); }
         for (const char* node : {"Reference", "VBuffer", "Deferred"}) {
             if (sample.graph.findNode(node)->properties["path"] != "Asset/meet_mat.glb") { return RHITestResult::fail("Scene override missed a path"); }
