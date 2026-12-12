@@ -486,8 +486,14 @@ RHITestResult runSurfaceLighting(RHITestContext& context, Device& device,
                     }
                 }
             }
+            report << label << " lights=" << lights << " generation=" << artifact->generation << " counts=";
+            for (auto count : counts) { report << count << ','; }
+            report << " energy=" << energy << " validSamples=" << validSamples << '\n';
             require(energy > 100 && validSamples > 1000 && counts[0] == counts[3] && counts[4] == counts[3] * lights &&
                 counts[6] == counts[3], "Missing rendering or repeated material evaluation in generic lighting");
+            if (model != SurfaceMaterialImplementation::DebugMirror) {
+                require(counts[5] > 0 && counts[5] <= counts[4], "Direct lighting skipped or repeated visibility");
+            }
             if (lights == 1) { oneLightCounts = counts; oneLightImage = pixels; }
             else {
                 require(counts[0] == oneLightCounts[0] && counts[1] == oneLightCounts[1] && counts[2] == oneLightCounts[2],
@@ -501,9 +507,6 @@ RHITestResult runSurfaceLighting(RHITestContext& context, Device& device,
             std::ofstream hdr(context.outputDirectory / (stem + ".rgba32f"), std::ios::binary);
             hdr.write(reinterpret_cast<const char*>(pixels.data()), pixels.size() * sizeof(Float4));
             require(saveRgba8Png(context.outputDirectory / (stem + ".png"), display.data(), 192, 128, log), log);
-            report << label << " lights=" << lights << " generation=" << artifact->generation << " counts=";
-            for (auto count : counts) { report << count << ','; }
-            report << " energy=" << energy << '\n';
         }
     }
     require(pipelineCount == 3, "Expected one executable per concrete Program, not per instance");
