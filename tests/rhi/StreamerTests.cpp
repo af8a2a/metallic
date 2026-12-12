@@ -572,12 +572,16 @@ public:
             const auto stats = cache->stats();
             // Page-table init/update, traversal, active build, cooperative LOD,
             // and distributed demand each contribute one persistent PSO.
-            constexpr uint32_t kExpectedPsoCount = 6;
-            if (stats.sessionPsoCount != kExpectedPsoCount ||
-                stats.hitCount != (pass == 0 ? 0 : kExpectedPsoCount) ||
-                stats.missCount != (pass == 0 ? kExpectedPsoCount : 0)) {
+            // Fixed Wave32 devices also compile the cooperative frontier variant.
+            const auto& caps = device->capabilities();
+            const bool frontier32 = caps.computeSubgroupBallotArithmetic && caps.subgroupSize == 32u &&
+                caps.minSubgroupSize == 32u && caps.maxSubgroupSize == 32u;
+            const uint32_t expectedPsoCount = 6u + uint32_t(frontier32);
+            if (stats.sessionPsoCount != expectedPsoCount ||
+                stats.hitCount != (pass == 0 ? 0 : expectedPsoCount) ||
+                stats.missCount != (pass == 0 ? expectedPsoCount : 0)) {
                 return RHITestResult::fail("Streaming/LOD cache coverage mismatch: pass=" + std::to_string(pass) +
-                    " expected=" + std::to_string(kExpectedPsoCount) +
+                    " expected=" + std::to_string(expectedPsoCount) +
                     " PSOs=" + std::to_string(stats.sessionPsoCount) +
                     " hits=" + std::to_string(stats.hitCount) + " misses=" + std::to_string(stats.missCount));
             }
