@@ -3670,7 +3670,9 @@ void requireBuildDiagnosticInvariants(const ProfilingSnapshot& snapshot, const s
         const uint64_t bitsetLevels = counters[kVSMBuildDiagnosticClusterBitsetLevelTests];
         const uint64_t words = counters[kVSMBuildDiagnosticClusterBitsetWordTests];
         require(valid <= groups && surviving <= valid, prefix + ": invalid cluster group counts");
-        require(levels == valid * stats[11], prefix + ": bounds-valid groups did not test every face level");
+        require(levels == valid * stats[11], prefix + ": bounds-valid groups did not test every face level, groups=" +
+            std::to_string(groups) + " valid=" + std::to_string(valid) + " clipmaps=" + std::to_string(stats[11]) +
+            " levels=" + std::to_string(levels) + " bitset=" + std::to_string(bitsetLevels) + " surviving=" + std::to_string(surviving));
         require(hits + near + outside + empty == levels, prefix + ": cluster level outcomes do not partition tests");
         require(bitsetLevels == levels, prefix + ": production build did not use the cluster bitset");
         require(counters[kVSMBuildDiagnosticClusterPageScanHistogram] + counters[kVSMBuildDiagnosticClusterBitsetScanHistogram] == near + outside,
@@ -3777,11 +3779,12 @@ public:
                 for (uint32_t mode = 0; mode < modes.size(); ++mode) {
                     const std::string name = modes[mode], evidence = name + "Evidence";
                     const bool timing = timingEnabled(mode), work = (mode & 2) != 0;
-                    // Isolate instrumentation from demand feedback reallocations:
-                    // the second frame must reuse the same per-face physical pools.
+                    // Isolate instrumentation from both budget reallocation and
+                    // resolution feedback. Changing the requested clipmap after
+                    // a cold overflow legitimately dirties a stationary warm face.
                     graph.addNode(local ? "VirtualShadowMapLightsPass" : "VirtualShadowMapPass", name,
                         {{"lightCapacity", capacity}, {"compactOutputs", compact}, {"physicalPageBudget", 512}, {"physicalPageCount", tiny ? 4 : 512},
-                         {"demandDrivenBudget", false},
+                         {"demandDrivenBudget", false}, {"maxPagePoolLoadFactor", 0.0f},
                          {"pageSize", kPageSize}, {"virtualPagesPerAxis", pagesPerAxis}, {"clipmapCount", kClipmapCount},
                          {"firstClipmapExtent", kFirstExtent}, {"maxWorkItems", 65535}, {"shadowBias", .002}, {"shadowDebug", true},
                          {"cacheEnabled", true}, {"receiverFootprint", false}, {"filter", compact ? "smrt" : local ? "pcf" : "hard"},
@@ -3911,10 +3914,19 @@ public:
                             // Shared mark-cache collisions can change repeated OR counts with execution order.
                             if (counter == kVSMWorkMarkPageRequests) { continue; }
                             require(snapshots[2].workload[face][counter] == snapshots[3].workload[face][counter],
-                                "GPU timing changed a deterministic workload counter");
+                                label + "-" + phase + "/face" + std::to_string(face) + ": GPU timing changed " +
+                                std::string(kVirtualShadowMapWorkCounterNames[counter]) + " from " +
+                                std::to_string(snapshots[2].workload[face][counter]) + " to " +
+                                std::to_string(snapshots[3].workload[face][counter]));
                         }
                         for (uint32_t mode : {2u, 3u}) {
                             const auto& work = snapshots[mode].workload[face];
+                            if (frame == 0) {
+                                // A fresh pool has no prior owners, including on point
+                                // faces that request only their coarse page.
+                                require(work[kVSMWorkAllocatorLRUEvictions] == 0 && work[kVSMWorkAllocatorLRUEvictionAgeFrames] == 0,
+                                    label + "/face" + std::to_string(face) + ": cold allocation evicted a physical page");
+                            }
                             require(work[kVSMWorkMarkPageRequests] <= work[kVSMWorkMarkLevelTests],
                                 "Mark requests exceed one possible page write per tested level");
                             if (snapshots[mode].statistics[face][0] > 0) {
@@ -3969,9 +3981,9 @@ public:
                 incompatible["benchmarkGPUProfile"] = true;
                 require(graph.setNodeProperties(graph.findNode("Off")->id, incompatible), "Set incompatible profiling controls");
                 const auto rejected = preview.render(graph, kWidth, kHeight, "OffEvidence.color");
-                require(!rejected && preview.lastLog().find("profiling must run separately") != std::string::npos,
-                    "Simultaneous CPU attribution and detailed GPU timing was not explicitly rejected");
                 report[label + "CPUProfileRejection"] = preview.lastLog();
+                require(!rejected && preview.lastLog().find("profiling must run separately") != std::string::npos,
+                    label + ": simultaneous CPU attribution and detailed GPU timing was not explicitly rejected. " + preview.lastLog());
                 requireValidPreview(validation.snapshot());
             }
             activeEvidence.reset(); report["validation"] = validation.snapshot(); report["passed"] = true;
