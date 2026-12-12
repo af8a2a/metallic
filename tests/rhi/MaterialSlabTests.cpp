@@ -173,6 +173,7 @@ public:
             // Physical Slab cases: glossy dielectric, white conductor furnace, anisotropic gold, velvet fuzz, and clearcoat dual-normal layer.
             addCase(physicalSlabNode({0.6f, 0.1f, 0.1f, 0.25f}, {0.04f, 0.04f, 0.04f, 0.0f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}),
                 bottom, MaterialClosureOp::Slab, 0);
+            const auto whiteConductor = cases.size();
             addCase(physicalSlabNode({0, 0, 0, 0.5f}, {1, 1, 1, 0.0f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}),
                 bottom, MaterialClosureOp::Slab, 0);
             addCase(physicalSlabNode({0, 0, 0, 0.35f}, {1.0f, 0.77f, 0.34f, 0.75f}, {1, 1, 1, 0}, {0, 0, 0, 0.5f}, {1, 1, 1, 0}),
@@ -241,7 +242,7 @@ public:
             };
             std::filesystem::create_directories(context.outputDirectory);
             std::ofstream report(context.outputDirectory / "SlabEnergy.txt");
-            report << "4096 samples/case/view; RGB energy: cosine sampling vs uniform hemisphere integration\n";
+            report << "4096 samples/case/view, RGB energy, null samples counted as zero throughput\n";
             const double pi = std::numbers::pi;
             const auto near = [](double a, double b) { return std::abs(a - b) < 5e-5; };
             for (uint32_t caseIndex = 0; caseIndex < cases.size(); ++caseIndex) {
@@ -252,13 +253,24 @@ public:
                     const auto data = dispatch(caseIndex, muOut, false);
                     std::array<double, 3> sampled{}, integrated{};
                     double pdfIntegral = 0, meanCosine = 0;
+                    uint32_t rejected = 0;
                     for (size_t lane = 0; lane < 4096; ++lane) {
                         const auto base = lane * 9;
                         const auto& wi = data[base];
                         const double mu = (caseIndex & 1u) ? wi[1] * 0.6 + wi[2] * 0.8 : wi[2];
                         const double quadratureMu = (lane + 0.5) / 4096.0;
                         meanCosine += mu;
-                        check(near(wi[0] * wi[0] + wi[1] * wi[1] + wi[2] * wi[2], 1), "Invalid sampled direction");
+                        const double lengthSquared = wi[0] * wi[0] + wi[1] * wi[1] + wi[2] * wi[2];
+                        if (wi[3] == 0.0f) {
+                            ++rejected;
+                            check(!isLegacyDiffuse && lengthSquared == 0, "Invalid null scattering event");
+                            for (size_t c = 0; c < 4; ++c) {
+                                check(data[base + 1][c] == 0 && data[base + 2][c] == 0 && data[base + 7][c] == 0,
+                                    "Rejected VNDF reflection kept a lobe, PDF or throughput");
+                            }
+                        } else {
+                            check(wi[3] > 0 && near(lengthSquared, 1), "Invalid sampled direction or density");
+                        }
                         check(near(wi[3], data[base + 2][3]) && near(wi[3], data[base + 7][3]), "PDF mismatch");
                         check(data[base + 4][3] == 1 && data[base + 8][3] >= 0, "Eta/endpoint mismatch");
                         check(data[base + 5][3] == value.complexity.payloadBytes, "CPU metrics differ from Slang sizeof(Closure)");
@@ -305,9 +317,15 @@ public:
                         }
                         report << '\n';
                     } else {
-                        report << "physicalCase=" << caseIndex << " op=" << packet.control[0] << " muO=" << muOut;
+                        if (caseIndex == whiteConductor && muOut == 1) {
+                            // Normal incidence, alpha = 0.5^2. Rejection probability is alpha^2/(1+alpha^2).
+                            check(rejected == 241, "Normal-incidence VNDF rejection mass differs from 1/17, count=" +
+                                std::to_string(rejected) + " E=" + std::to_string(sampled[0]));
+                        }
+                        report << "physicalCase=" << caseIndex << " op=" << packet.control[0] << " muO=" << muOut << " rejected=" << rejected;
                         for (size_t c = 0; c < 3; ++c) {
-                            check(sampled[c] >= 0.0 && sampled[c] <= 1.03, "Physical Slab white-furnace energy exceeded bound");
+                            check(sampled[c] >= 0.0 && sampled[c] <= 1.03, "Physical Slab white-furnace energy exceeded bound, case " +
+                                std::to_string(caseIndex) + " muO=" + std::to_string(muOut) + " E=" + std::to_string(sampled[c]));
                             report << " " << sampled[c];
                         }
                         report << '\n';

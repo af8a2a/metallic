@@ -428,8 +428,9 @@ public struct PreparedSingleSlab
         if (hasSpec && (pSpec >= 1.0 || random.z < pSpec)) {
             float3 h = slabSampleGgxVndf(woLocal, ax, ay, random.xy);
             float3 wiLocal = reflect(-woLocal, h);
-            if (wiLocal.z > 0.0) { return normalize(toWorld(wiLocal)); }
-            // Rare numerical grazing fallback to cosine hemisphere.
+            // The VNDF also samples reflections below this slab's horizon.
+            // They carry zero throughput, including when the other slab is visible.
+            return wiLocal.z > 0.0 ? normalize(toWorld(wiLocal)) : float3(0);
         }
         return normalize(toWorld(slabSampleCosineHemisphere(random.xy)));
     }
@@ -584,11 +585,11 @@ public struct SlabPreparedClosure : IPreparedSurfaceClosure
             wiWS = top.sampleDirection(random);
         } else if (!top.valid) {
             wiWS = bottom.sampleDirection(random);
-        } else if (random.z < pFirst) {
-            float remappedZ = pFirst > 1e-6 ? saturate(random.z / pFirst) : 0.5;
+        } else if (pFirst >= 1.0 || random.z < pFirst) {
+            float remappedZ = saturate(random.z / pFirst);
             wiWS = top.sampleDirection(float3(random.x, random.y, remappedZ));
         } else {
-            float denom = max(1.0 - pFirst, 1e-6);
+            float denom = 1.0 - pFirst;
             float remappedZ = saturate((random.z - pFirst) / denom);
             wiWS = bottom.sampleDirection(float3(random.x, random.y, remappedZ));
         }

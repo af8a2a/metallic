@@ -63,7 +63,9 @@ void contract<T : ISurfaceMaterialProgram>(inout T program, uint lane)
     float3 wo = n * gParams.cosineOut + t * sqrt(1.0 - gParams.cosineOut * gParams.cosineOut);
     let material = program.evaluate(makeContext(n), instanceRef());
     let prepared = material.closure.prepare(wo, TransportMode.Radiance);
-    float3 random = float3((lane + 0.5) / 4096.0, frac(lane * 0.6180339887), 0.5);
+    // Stratify radius and vary both azimuth and lobe selection across the batch.
+    float3 random = float3((lane + 0.5) / 4096.0, frac((lane + 0.5) * 0.754877666),
+        frac((lane + 0.5) * 0.569840291));
     let sample = sampleSurfaceContinuation(prepared, random);
     let matched = prepared.eval(sample.wiWS);
     let weighted = sampleSurfaceWeight(prepared, random);
@@ -148,7 +150,8 @@ void renderScene<T : ISurfaceMaterialProgram>(inout T program, uint2 pixel)
                 radiance += throughput * evaluateSurfaceDirect(prepared, wi, float3(2.5), max(dot(normal, wi), 0));
             }
             float3 random = frac(float3((sampleIndex + 0.5) / 64.0 + bounce * 0.438289,
-                sampleIndex * 0.618034 + dot(float2(pixel), float2(0.438579, 0.819172)) + bounce * 0.246817, 0.5));
+                sampleIndex * 0.618034 + dot(float2(pixel), float2(0.438579, 0.819172)) + bounce * 0.246817,
+                (sampleIndex + 0.5) * 0.41421356 + bounce * 0.3961));
             let continuation = sampleSurfaceWeight(prepared, random);
             if (continuation.pdf <= 0) { break; }
             throughput *= continuation.weight;
