@@ -112,7 +112,9 @@ TEST(DebugCore, PerfCapabilitiesKeepsLiveVerificationSeparateFromRepositorySuppo
     const auto hello = request(core, "hello");
     ASSERT_EQ(hello.at("status"), "ok");
     const auto& methods = hello.at("result").at("methods");
-    EXPECT_NE(std::find(methods.begin(), methods.end(), "perf.capabilities"), methods.end());
+    for (const auto* method : {"perf.capabilities", "perf.case.create", "perf.case.list", "perf.collect", "perf.analyze"}) {
+        EXPECT_NE(std::find(methods.begin(), methods.end(), method), methods.end());
+    }
 
     const auto response = request(core, "perf.capabilities");
     ASSERT_EQ(response.at("status"), "ok");
@@ -140,18 +142,159 @@ TEST(DebugCore, PerfCapabilitiesKeepsLiveVerificationSeparateFromRepositorySuppo
         EXPECT_EQ(capabilities.at(id).at("provider"), "repository-script") << id;
         EXPECT_TRUE(capabilities.at(id).at("repositoryScript").is_string()) << id;
     }
-    EXPECT_EQ(capabilities.at("engine_case_registry").at("status"), "unsupported");
+    for (const auto* id : {"engine_case_registry", "software_bins", "timing_reduction"}) {
+        EXPECT_EQ(capabilities.at(id).at("status"), "supported-unverified");
+    }
 }
 
-TEST(DebugCore, PerfCapabilitiesRejectsParametersAndDoesNotRegisterOtherMethods)
+TEST(DebugCore, PerfRejectsUnknownOperationsAndInvalidParameters)
 {
     DebugCore core;
     EXPECT_EQ(request(core, "perf.capabilities", {{"workload", "example"}})["error"]["code"], "InvalidArgument");
     EXPECT_EQ(request(core, "perf.capabilities", DebugValue::array())["error"]["code"], "InvalidArgument");
     EXPECT_EQ(core.dispatch({{"method", "perf.capabilities"}, {"session", "wrong"}})["error"]["code"], "StaleSession");
-    for (const auto* method : {"perf.import", "perf.case.create", "perf.case.list", "perf.collect", "perf.analyze", "perf.experiment"}) {
+    for (const auto* method : {"perf.import", "perf.case.delete", "perf.experiment"}) {
         EXPECT_EQ(request(core, method)["error"]["code"], "Unsupported") << method;
     }
+}
+
+static DebugValue rasterGraph(uint64_t generation = 1)
+{
+    auto value = graph(generation);
+    value["passes"].push_back({{"name", "VB"}, {"type", "VisibilityBufferPass"}, {"active", true},
+        {"checkpoints", {"AfterStreamEarlyBins", "AfterStreamLateBins"}}});
+    return value;
+}
+
+static DebugSnapshot rasterSnapshot(uint64_t sample = 1, uint64_t epoch = 1)
+{
+    DebugSnapshot snapshot;
+    snapshot.evidence = {.graph = "graph", .generation = 1, .execution = sample, .sample = sample,
+        .provenance = {{"executionComplete", true}, {"completion", "Ready"}}};
+    const DebugValue identity{{"snapshotFrozen", true}, {"freezeEpoch", epoch}, {"forceHardware", false},
+        {"spirvFnv1a64", "1234"}, {"candidateCapacity", 1000u}};
+    snapshot.values = {{"hybrid.VB.AfterStreamEarlyBins", identity}, {"hybrid.VB.AfterStreamLateBins", identity}};
+    return snapshot;
+}
+
+static DebugValue earlyCase()
+{
+    return {{"workload", "GPUDriven.Raster.Early.Software"}, {"state", "frozen"}};
+}
+
+TEST(DebugCore, PerfRegistrationRequiresObservedFrozenPassAndBoundsCaseCount)
+{
+    DebugCore core;
+    const auto create = [&](DebugValue args) { return request(core, "perf.case.create", std::move(args)); };
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "NotReady");
+    EXPECT_EQ(create({{"workload", "unregistered"}, {"state", "frozen"}})["error"]["code"], "Unsupported");
+    auto args = earlyCase();
+    args["state"] = "moving";
+    EXPECT_EQ(create(args)["error"]["code"], "Unsupported");
+    args = earlyCase();
+    args["out"] = "not-a-server-option";
+    EXPECT_EQ(create(args)["error"]["code"], "InvalidArgument");
+    core.setGraph(rasterGraph());
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "NotReady");
+    auto observation = rasterSnapshot();
+    observation.evidence.provenance["executionComplete"] = false;
+    core.publish(observation);
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "NotReady");
+    core.publish(rasterSnapshot(2, 0));
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "Unsupported");
+    auto graphWithTwo = rasterGraph();
+    auto other = graphWithTwo.at("passes").at(1);
+    other["name"] = "Other";
+    graphWithTwo["passes"].push_back(other);
+    core.setGraph(graphWithTwo);
+    core.publish(rasterSnapshot(4));
+    core.publish(rasterSnapshot(3, 0)); // Older completions must not replace newer observations.
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "InvalidArgument");
+    args = earlyCase();
+    args["pass"] = "Other";
+    EXPECT_EQ(create(args)["error"]["code"], "Unsupported");
+    args["pass"] = "VB";
+    auto first = create(args);
+    ASSERT_EQ(first.at("status"), "ok");
+    auto id = first.at("result").at("id").get<std::string>();
+    EXPECT_EQ(id.size(), 64u);
+    EXPECT_EQ(create(args), first);
+    EXPECT_EQ(request(core, "perf.case.list")["result"]["cases"].size(), 1u);
+    core.setGraph(rasterGraph());
+    EXPECT_EQ(create(earlyCase()), first);
+    for (uint64_t i = 2; i <= 16; ++i) {
+        core.publish(rasterSnapshot(i + 4, i));
+        EXPECT_EQ(create(earlyCase())["status"], "ok");
+    }
+    core.publish(rasterSnapshot(21, 17));
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "BudgetExceeded");
+    EXPECT_EQ(request(core, "perf.collect", {{"case", id}})["error"]["code"], "StaleHandle");
+    core.setGraph(rasterGraph(2));
+    EXPECT_TRUE(request(core, "perf.case.list")["result"]["cases"].empty());
+    EXPECT_EQ(request(core, "perf.collect", {{"case", id}})["error"]["code"], "StaleHandle");
+    EXPECT_EQ(create(earlyCase())["error"]["code"], "NotReady");
+}
+
+TEST(DebugCore, PerfCollectionUsesOneBoundedJobAndRejectsCrossCaseAnalysis)
+{
+    DebugCore core;
+    core.setGraph(rasterGraph());
+    core.publish(rasterSnapshot());
+    const auto manifest = request(core, "perf.case.create", earlyCase()).at("result");
+    const auto id = manifest.at("id");
+    auto late = earlyCase();
+    late["workload"] = "GPUDriven.Raster.Late.Software";
+    const auto lateId = request(core, "perf.case.create", late).at("result").at("id");
+    ASSERT_NE(id, lateId);
+    EXPECT_EQ(request(core, "perf.collect", {{"case", id}, {"count", 2}})["error"]["code"], "BudgetExceeded");
+    EXPECT_EQ(request(core, "perf.collect", {{"case", id}, {"backend", "shell"}})["error"]["code"], "Unsupported");
+    EXPECT_EQ(request(core, "perf.collect", {{"case", id}, {"generation", 2}})["error"]["code"], "StaleHandle");
+    EXPECT_EQ(request(core, "perf.collect", {{"case", id}, {"resources", {}}})["error"]["code"], "InvalidArgument");
+    EXPECT_TRUE(core.takeRequests("graph", 1).empty());
+    const auto job = request(core, "perf.collect", {{"case", id}}).at("result").at("job").get<std::string>();
+    const DebugValue args{{"case", id}, {"job", job}};
+    EXPECT_EQ(request(core, "perf.analyze", args)["error"]["code"], "NotReady");
+    EXPECT_EQ(request(core, "perf.analyze", {{"case", lateId}, {"job", job}})["error"]["code"], "StaleHandle");
+    auto requests = core.takeRequests("graph", 1);
+    ASSERT_EQ(requests.size(), 1u);
+    const auto& command = requests[0];
+    EXPECT_EQ(command.perfCase, manifest);
+    EXPECT_EQ(command.specification.at("checkpoint"), "AfterStreamEarlyBins");
+    const auto& resources = command.specification.at("resources");
+    ASSERT_EQ(resources.size(), 2u);
+    EXPECT_EQ(resources.at(0).at("id"), "hybrid.VB.clusters");
+    EXPECT_EQ(resources.at(0).at("count"), 16);
+    EXPECT_EQ(resources.at(1).at("id"), "hybrid.VB.arguments");
+    EXPECT_EQ(resources.at(1).at("offset"), 12);
+    EXPECT_EQ(resources.at(1).at("count"), 3);
+    ASSERT_TRUE(core.reserve(job, 76));
+    auto capture = std::make_shared<DebugCapture>();
+    capture->snapshot = rasterSnapshot();
+    capture->snapshot.evidence.checkpoint = command.specification.at("checkpoint");
+    capture->snapshot.values["perfCase"] = manifest;
+    const auto append = [&](std::initializer_list<uint32_t> data) {
+        DebugArtifact a{{}, {"u32", 4, {{"value", "u32", 0}}}, std::vector<uint8_t>(data.size() * 4)};
+        std::memcpy(a.bytes.data(), data.begin(), a.bytes.size());
+        capture->artifacts.push_back(std::move(a));
+    };
+    append({1, 2, 3, 4, 5, 1000, 1280, 720, 8, 0, 0, 1, 17, 128, 0, 10});
+    append({5, 1, 1});
+    core.complete(job, capture);
+    const auto result = request(core, "perf.analyze", args).at("result");
+    EXPECT_EQ(result.at("hardwareBinCount"), 10);
+    EXPECT_EQ(result.at("softwareBinCount"), 5);
+    EXPECT_EQ(result.at("candidates"), 17);
+    EXPECT_EQ(result.at("softwareDispatch"), DebugValue::array({5, 1, 1}));
+    EXPECT_EQ(result.at("normalTiming"), false);
+    EXPECT_EQ(result.at("candidateAccepted"), false);
+
+    DebugCore cappedCore({.jobBytes = 75});
+    cappedCore.setGraph(rasterGraph());
+    cappedCore.publish(rasterSnapshot());
+    const auto other = request(cappedCore, "perf.case.create", earlyCase()).at("result").at("id");
+    EXPECT_NE(other, id);
+    EXPECT_EQ(request(cappedCore, "perf.collect", {{"case", other}})["error"]["code"], "BudgetExceeded");
+    EXPECT_TRUE(cappedCore.takeRequests("graph", 1).empty());
 }
 
 TEST(DebugCore, InspectorBorrowsOnlyCompletedImmutableEvidence)

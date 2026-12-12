@@ -3,6 +3,7 @@ import copy
 import datetime
 import io
 import math
+import os
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
@@ -634,6 +635,8 @@ class V3ExperimentTests(unittest.TestCase):
         result = e.verify(root)
         self.assertEqual(result['decision'],'accept')
         self.assertTrue(result['noiseWarning'])
+        if ctl := os.environ.get("METALLIC_TEST_PERF_CTL"):
+            self.assertEqual(e.verify(root, perf_ctl=Path(ctl)), result)
         decision = e.w.load(root/'confirmation-Decision.json')
         decision['effectAssessment'] = 'forged_classification'
         e.w.save(root/'confirmation-Decision.json',decision)
@@ -816,7 +819,10 @@ class CurrentExperimentTests(unittest.TestCase):
             decision = e.execute(args)
         self.assertEqual(calls,['discovery']*4+['extension']*4)
         self.assertEqual(decision['decision'],'accept')
-        self.assertEqual(e.verify(args.output)['decision'],'accept')
+        result = e.verify(args.output)
+        self.assertEqual(result['decision'],'accept')
+        if ctl := os.environ.get("METALLIC_TEST_PERF_CTL"):
+            self.assertEqual(e.verify(args.output, perf_ctl=Path(ctl)), result)
 
     def test_v4_offline_mixed_discovery_cannot_omit_extension(self):
         # A spread of 0.18 with gain 0.09 yields mixed_result (nextAction=extend_runs).

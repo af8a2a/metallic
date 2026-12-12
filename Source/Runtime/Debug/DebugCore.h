@@ -17,6 +17,7 @@ struct DebugCaptureRequest {
     DebugValue specification;
     uint32_t groupRemaining = 1;
     bool shaderTrace = false;
+    DebugValue perfCase;
 };
 
 struct DebugArtifact {
@@ -90,6 +91,7 @@ private:
     };
     DebugValue route(std::string_view method, const DebugValue& params);
     DebugValue enqueueCaptureLocked(const DebugValue& params, bool probe);
+    DebugValue perfRouteLocked(std::string_view method, const DebugValue& params);
     void updateWatchesLocked();
     DebugValue watchRouteLocked(std::string_view method, const DebugValue& params);
     void expireLocked();
@@ -103,6 +105,7 @@ private:
     DebugValue process_;
     DebugValue schemas_ = DebugValue::object();
     DebugValue graph_ = DebugValue::object();
+    DebugValue perfCases_ = DebugValue::array();
     DebugValue engineState_ = {{"state", "Starting"}};
     std::deque<std::pair<std::shared_ptr<const DebugSnapshot>, uint64_t>> snapshots_;
     std::unordered_map<std::string, DebugJob> jobs_;

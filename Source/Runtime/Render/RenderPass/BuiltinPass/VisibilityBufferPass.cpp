@@ -1173,9 +1173,15 @@ private:
                         {"validity", "Normal: lists at 16 + bin * capacity. Stream overflow: HW scans group masks at 16; no live bin lists."}}},
             {.id = prefix + "arguments", .buffer = &hybridRasterizer_->clusterArguments(),
                 .state = ResourceState::IndirectArgument, .size = hybridRasterizer_->clusterArguments().desc().size}};
+        RenderGraphProperties values = RenderGraphProperties::object();
+        if (state == ResourceState::ShaderRead && !tessellationEnabled()) {
+            auto identity = softwareRasterIdentity();
+            identity["freezeEpoch"] = streamRuntime_->frozenRasterEpoch();
+            values[prefix + std::string(checkpoint)] = std::move(identity);
+        }
         // Before binning, the draw arguments are not ready for indirect use.
         context.debugCheckpoint(checkpoint, std::span<const DebugResourceBinding>(
-            resources, state == ResourceState::General ? 1u : 2u));
+            resources, state == ResourceState::General ? 1u : 2u), values);
     }
 
 
