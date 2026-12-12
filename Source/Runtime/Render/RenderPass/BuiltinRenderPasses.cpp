@@ -56,6 +56,10 @@ void registerBuiltInRenderGraphPasses()
         "Histogram EV100 exposure, temporal eye adaptation and HDR tone mapping",
         []() { return builtin_pass::createAutoExposurePass(); });
     registerRenderGraphPassType(
+        "DepthOfFieldPass",
+        "Physical thin-lens cinematic Depth of Field with hair/OIT depth separation and halo-free bokeh",
+        []() { return builtin_pass::createDepthOfFieldPass(); });
+    registerRenderGraphPassType(
         "SunLensFlarePass",
         "Composite data-driven bokeh ghosts from the visible solar disk",
         []() { return builtin_pass::createSunLensFlarePass(); });

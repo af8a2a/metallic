@@ -248,11 +248,28 @@
       "properties": {}
     },
     {
+      "id": 14,
+      "name": "DepthOfField",
+      "type": "DepthOfFieldPass",
+      "position": {
+        "x": 2060,
+        "y": 160
+      },
+      "properties": {
+        "enabled": false,
+        "fStop": 2.8,
+        "focusDistanceM": 1.8,
+        "focalLengthMm": 0.0,
+        "maxBlurRadiusPx": 32.0,
+        "bokehHighlightBoost": 0.35
+      }
+    },
+    {
       "id": 6,
       "name": "FinalBlit",
       "type": "FinalBlitPass",
       "position": {
-        "x": 2060,
+        "x": 2400,
         "y": 160
       },
       "properties": {}
@@ -494,6 +511,31 @@
     {
       "id": 15,
       "src": "AutoExposure.color",
+      "dst": "DepthOfField.source"
+    },
+    {
+      "id": 48,
+      "src": "VBuffer.depth",
+      "dst": "DepthOfField.depth"
+    },
+    {
+      "id": 49,
+      "src": "Strands.strandDepth",
+      "dst": "DepthOfField.strandDepth"
+    },
+    {
+      "id": 50,
+      "src": "Deferred.transparentDepth",
+      "dst": "DepthOfField.transparentDepth"
+    },
+    {
+      "id": 51,
+      "src": "VBuffer.rasterInfo",
+      "dst": "DepthOfField.rasterInfo"
+    },
+    {
+      "id": 52,
+      "src": "DepthOfField.color",
       "dst": "FinalBlit.source"
     },
     {

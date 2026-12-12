@@ -584,6 +584,7 @@ void EditorApplication::drawCharacterRigPanel()
         viewportPreviewNeedsRender_ = true;
     }
     tickCharacterTurntable();
+    syncAutoFocusDoFIfCameraMoved();
 
     if (!characterRigOpen_) {
         return;
@@ -601,6 +602,98 @@ void EditorApplication::drawCharacterRigPanel()
     if (!ImGui::Begin("Character Rig", &characterRigOpen_)) {
         ImGui::End();
         return;
+    }
+
+    // =========================================================================
+    // M3.5 One-Click LookDev Presets (Save / Load JSON)
+    // =========================================================================
+    if (ImGui::CollapsingHeader("LookDev Presets (Save / Load JSON)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ensureDiscoveredLookDevPresets();
+        const bool isLoadingScene = pendingSceneLoad_.valid() || pendingSceneResourcePreparation_;
+
+        ImGui::InputTextWithHint("Preset Name##LookDevPreset", "e.g. Dremorn_Sakura_f20",
+            lookDevPresetNameBuffer_, sizeof(lookDevPresetNameBuffer_));
+        ImGui::InputTextWithHint("Notes##LookDevPreset", "Optional notes...",
+            lookDevPresetNotesBuffer_, sizeof(lookDevPresetNotesBuffer_));
+
+        ImGui::BeginDisabled(!scene_.valid() || isLoadingScene || lookDevPresetNameBuffer_[0] == '\0');
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.74f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.86f, 1.0f));
+        if (ImGui::Button("Save Preset##LookDevPreset")) {
+            (void)saveCurrentLookDevPreset(lookDevPresetNameBuffer_, lookDevPresetNotesBuffer_);
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Saves outfit scene, modular slots, 3D hairstyle & dye, rig pose/expression/morphs,\n"
+                "studio lighting, portrait camera, and Cinematic DoF to LocalCharacters/LookDevPresets/.");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh##LookDevPreset")) {
+            lookDevPresetsDiscovered_ = false;
+            ensureDiscoveredLookDevPresets();
+        }
+
+        ImGui::Separator();
+        ImGui::TextDisabled("Saved Presets (%zu):", discoveredLookDevPresets_.size());
+        if (discoveredLookDevPresets_.empty()) {
+            ImGui::TextDisabled("No saved LookDev presets yet.");
+        } else {
+            std::filesystem::path presetToLoad;
+            std::filesystem::path presetToDelete;
+            const ImGuiTableFlags tableFlags =
+                ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH;
+            if (ImGui::BeginTable("LookDevPresetsListTable", 3, tableFlags)) {
+                ImGui::TableSetupColumn("Preset", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupColumn("Load", ImGuiTableColumnFlags_WidthFixed, 48.0f);
+                ImGui::TableSetupColumn("Delete", ImGuiTableColumnFlags_WidthFixed, 54.0f);
+                for (size_t i = 0; i < discoveredLookDevPresets_.size(); ++i) {
+                    const auto& item = discoveredLookDevPresets_[i];
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(item.name.c_str());
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "File: %s\nSaved: %s\nOutfit: %s%s%s",
+                            item.filePath.filename().string().c_str(),
+                            item.savedTimestamp.empty() ? "(unknown)" : item.savedTimestamp.c_str(),
+                            item.outfitScenePath.empty() ? "(current scene)" : item.outfitScenePath.c_str(),
+                            item.notes.empty() ? "" : "\nNotes: ",
+                            item.notes.c_str());
+                    }
+
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::BeginDisabled(isLoadingScene);
+                    if (ImGui::SmallButton("Load##Preset")) {
+                        presetToLoad = item.filePath;
+                    }
+                    ImGui::EndDisabled();
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.20f, 0.20f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.26f, 0.26f, 1.0f));
+                    if (ImGui::SmallButton("Delete##Preset")) {
+                        presetToDelete = item.filePath;
+                    }
+                    ImGui::PopStyleColor(2);
+
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            if (!presetToLoad.empty()) {
+                (void)loadLookDevPresetFromFile(presetToLoad);
+            } else if (!presetToDelete.empty()) {
+                (void)deleteLookDevPresetFile(presetToDelete);
+            }
+        }
+        if (!lookDevPresetStatus_.empty()) {
+            ImGui::TextWrapped("%s", lookDevPresetStatus_.c_str());
+        }
     }
 
     // =========================================================================
@@ -1153,6 +1246,74 @@ void EditorApplication::drawCharacterRigPanel()
 
         if (cameraEdited) {
             applyCharacterCameraControls(/*cameraCut=*/false);
+        }
+
+        // M3.5 Cinematic Depth of Field (Physical Thin-Lens Bokeh)
+        ImGui::Separator();
+        ImGui::TextDisabled("Depth of Field (Cinematic Bokeh):");
+        const bool hasDoFNode = (renderGraph_.findNode(render::kDepthOfFieldGraphNodeName) != nullptr);
+        if (!hasDoFNode) {
+            ImGui::TextDisabled("Active RenderGraph does not include a DepthOfField pass.");
+        } else {
+            bool dofEdited = false;
+            dofEdited |= ImGui::Checkbox("Enable DoF##CharDoF", &characterDoFControls_.enabled);
+            ImGui::SameLine();
+            const bool prevAutoFocus = characterDoFControls_.autoFocusFace;
+            if (ImGui::Checkbox("Auto-Focus Face/Eyes##CharDoF", &characterDoFControls_.autoFocusFace)) {
+                if (prevAutoFocus && !characterDoFControls_.autoFocusFace) {
+                    characterDoFControls_.focusDistanceM = lastComputedAutoFocusDistanceM_;
+                }
+                dofEdited = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Automatically computes exact view-Z distance from the camera to the character's eyes/face.");
+            }
+
+            ImGui::BeginDisabled(!characterDoFControls_.enabled);
+            static constexpr float kApertureStops[] = {1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f};
+            if (ImGui::BeginTable("CharacterDoFApertureTable", 6, ImGuiTableFlags_SizingStretchSame)) {
+                for (const float fstop : kApertureStops) {
+                    ImGui::TableNextColumn();
+                    const bool active = std::abs(characterDoFControls_.fStop - fstop) < 0.08f;
+                    if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.74f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.84f, 1.0f));
+                    }
+                    char label[24];
+                    std::snprintf(label, sizeof(label), "f/%.1f##DoF", fstop);
+                    if (ImGui::Button(label, ImVec2(-1.0f, 0.0f))) {
+                        characterDoFControls_.fStop = fstop;
+                        dofEdited = true;
+                    }
+                    if (active) {
+                        ImGui::PopStyleColor(2);
+                    }
+                }
+                ImGui::EndTable();
+            }
+
+            dofEdited |= ImGui::SliderFloat("Aperture (f-stop)##CharDoF", &characterDoFControls_.fStop,
+                1.4f, 16.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+
+            if (characterDoFControls_.autoFocusFace) {
+                ImGui::BeginDisabled(true);
+                float autoFocusDisplayM = lastComputedAutoFocusDistanceM_;
+                ImGui::SliderFloat("Focus Distance##CharDoF", &autoFocusDisplayM, 0.15f, 8.0f, "%.3f m (Auto)");
+                ImGui::EndDisabled();
+            } else {
+                dofEdited |= ImGui::SliderFloat("Focus Distance##CharDoF", &characterDoFControls_.focusDistanceM,
+                    0.15f, 8.0f, "%.3f m");
+            }
+
+            dofEdited |= ImGui::SliderFloat("Bokeh Highlight Boost##CharDoF", &characterDoFControls_.bokehHighlightBoost,
+                0.0f, 2.0f, "%.2f");
+            dofEdited |= ImGui::SliderFloat("Max Blur Radius##CharDoF", &characterDoFControls_.maxBlurRadiusPx,
+                4.0f, 48.0f, "%.0f px");
+            ImGui::EndDisabled();
+
+            if (dofEdited) {
+                applyCharacterDoFControls(/*forceRender=*/true);
+            }
         }
 
         ImGui::Separator();

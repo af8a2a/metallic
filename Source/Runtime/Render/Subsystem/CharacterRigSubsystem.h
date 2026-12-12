@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,6 +78,13 @@ struct CharacterRigStatus {
     HighHeelPostureMode manifestHighHeelMode = HighHeelPostureMode::Flat;
     float manifestHighHeelLiftMeters = 0.0f;
     float effectiveProceduralLiftMeters = 0.0f;
+};
+
+struct CharacterEyeAutoFocusResult {
+    float3 anchorWorldPos{0.0f, 0.0f, 0.0f};      // Portrait Eye-AF target (near-eye cornea lock)
+    float3 leftCorneaWorldPos{0.0f, 0.0f, 0.0f};  // Character's left eye cornea (+X side) in world space
+    float3 rightCorneaWorldPos{0.0f, 0.0f, 0.0f}; // Character's right eye cornea (-X side) in world space
+    bool hasExactEyeRig = false;
 };
 
 struct CharacterRigRuntimeControls {
@@ -188,6 +196,17 @@ public:
     // Effective vertical height lift above rest soles (for capture camera framing).
     float effectiveVerticalLiftMeters() const;
 
+    // M3.5 Live world-space Eye-AF anchor (near-eye cornea focus for thin-lens DoF).
+    bool getLiveEyeAutoFocusWorldPos(
+        const scene::Scene* scene,
+        float3 cameraWorldPos,
+        float3 cameraForwardDir,
+        CharacterEyeAutoFocusResult& outResult) const;
+    bool getLiveEyeAutoFocusWorldPos(
+        const scene::Scene* scene,
+        float3 cameraWorldPos,
+        float3& outAnchorWorldPos) const;
+
     // M2.2 Live Body & Outfit Lock-Step Morph Sliders + M3.1 Facial Expressions
     const std::vector<CharacterMorphSliderDesc>& morphSliders() const { return morphSliders_; }
     std::span<const float> morphWeights() const { return morphWeights_; }
@@ -199,6 +218,15 @@ public:
     void resetFacialMorphWeights();
     void applyMorphPreset(std::span<const std::pair<std::string_view, float>> overrides);
     void applyFacialExpressionPreset(CharacterFacialExpressionPreset preset);
+    CharacterFacialExpressionPreset activeFacialExpressionPreset() const { return activeFacialPreset_; }
+    static std::span<const std::pair<std::string_view, float>> facialExpressionPresetWeights(
+        CharacterFacialExpressionPreset preset);
+    std::map<std::string, float> exportActiveBodyMorphWeights(float epsilon = 1e-4f) const;
+    std::map<std::string, float> exportFacialMorphOverrides(float epsilon = 1e-4f) const;
+    void applyMorphAndFacialState(
+        CharacterFacialExpressionPreset facialPreset,
+        const std::map<std::string, float>& facialMorphOverrides,
+        const std::map<std::string, float>& bodyMorphWeights);
     bool hasActiveMorphs() const;
     CharacterRigStatus status() const;
 
@@ -377,6 +405,7 @@ private:
     const scene::Scene* observedScene_ = nullptr;
     uint64_t observedSceneIdentity_ = 0;
     bool rigLoaded_ = false;
+    bool poseEvaluated_ = false;
     bool poseDirty_ = true;
     bool resetHistoryNextFrame_ = true;
     float animTimeSeconds_ = 0.0f;
@@ -393,8 +422,10 @@ private:
     std::vector<float> morphWeights_;
     std::vector<float> effectiveMorphWeights_;
     uint32_t facialSliderCount_ = 0u;
+    CharacterFacialExpressionPreset activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     int32_t mBlinkL_ = -1, mBlinkR_ = -1, mLookUp_ = -1, mLookDown_ = -1;
     int32_t bEyeL_ = -1, bEyeR_ = -1;
+    float eyeRadiusL_ = 0.012f, eyeRadiusR_ = 0.012f;
     float3 gazeCameraWorldPos_ = float3(0.0f, 1.60f, 1.20f);
     bool hasGazeCameraWorldPos_ = false;
     float manualBlinkTriggerStart_ = -100.0f;

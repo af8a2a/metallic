@@ -15,6 +15,7 @@
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/CharacterCameraPresets.h"
+#include "Runtime/Render/Core/CharacterLookDevPreset.h"
 #include "Runtime/Render/Core/StudioLightingPresets.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/HistoryResources.h"
@@ -76,6 +77,19 @@ public:
     void setInitialCharacterCameraControls(const render::CharacterCameraControls& controls)
     {
         initialCharacterCameraControls_ = controls;
+    }
+    void setInitialCharacterDoFControls(const render::CharacterDoFControls& controls)
+    {
+        initialCharacterDoFControls_ = controls;
+        render::clampCharacterDoFControls(*initialCharacterDoFControls_);
+    }
+    void setInitialStudioLightingControls(const render::StudioLightingControls& controls)
+    {
+        initialStudioLightingControls_ = controls;
+    }
+    void setInitialLookDevPreset(render::CharacterLookDevPreset preset)
+    {
+        initialLookDevPreset_ = std::move(preset);
     }
     void setSmokeCleanSnapshotPath(std::filesystem::path path)
     {
@@ -313,6 +327,20 @@ private:
     bool switchCharacterHairstyle(const std::filesystem::path& assetPath, const std::string& displayName);
     void applyCharacterCameraControls(bool cameraCut);
     void tickCharacterTurntable();
+    bool isCurrentSceneMetricFullBody() const;
+    float computeCharacterVerticalLiftY() const;
+    float computeCharacterAutoFocusDistanceM() const;
+    void applyCharacterDoFControls(bool forceRender = true);
+    void syncAutoFocusDoFIfCameraMoved();
+    void ensureDiscoveredLookDevPresets();
+    render::CharacterLookDevPreset captureCurrentLookDevPreset(
+        std::string_view presetName,
+        std::string_view notes) const;
+    bool saveCurrentLookDevPreset(std::string_view presetName, std::string_view notes);
+    bool loadLookDevPresetFromFile(const std::filesystem::path& filePath);
+    void applyLookDevPreset(const render::CharacterLookDevPreset& preset, bool allowSceneSwitch);
+    void applyLookDevPresetToCurrentScene(const render::CharacterLookDevPreset& preset);
+    bool deleteLookDevPresetFile(const std::filesystem::path& filePath);
     bool captureCleanViewportSnapshot(const std::filesystem::path& path, std::string& outError);
     std::filesystem::path buildDefaultCleanSnapshotPath() const;
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
@@ -593,6 +621,7 @@ private:
     bool environmentPathsDiscovered_ = false;
     // M3.2 Modular Wardrobe Switcher & Portrait Studio Lighting Presets
     render::StudioLightingControls studioLightingControls_{};
+    std::optional<render::StudioLightingControls> initialStudioLightingControls_;
     bool wardrobeKeepCameraOnSwap_ = true;
     bool wardrobeKeepLightingOnSwap_ = true;
     bool preserveCameraForNextSceneLoad_ = false;
@@ -622,6 +651,20 @@ private:
     std::string lastCleanSnapshotStatus_;
     uint32_t lastCleanSnapshotWidth_ = 0;
     uint32_t lastCleanSnapshotHeight_ = 0;
+    // M3.5 Cinematic Depth of Field & LookDev JSON Presets
+    render::CharacterDoFControls characterDoFControls_{};
+    std::optional<render::CharacterDoFControls> initialCharacterDoFControls_;
+    float lastComputedAutoFocusDistanceM_ = 1.8f;
+    float lastAppliedDoFFocusDistanceM_ = -1.0f;
+    float lastAppliedDoFFocalLengthMm_ = -1.0f;
+    bool lastAppliedDoFEnabled_ = false;
+    char lookDevPresetNameBuffer_[128] = "MyLookDevPreset";
+    char lookDevPresetNotesBuffer_[256] = {};
+    std::vector<render::DiscoveredLookDevPreset> discoveredLookDevPresets_;
+    bool lookDevPresetsDiscovered_ = false;
+    std::string lookDevPresetStatus_;
+    std::optional<render::CharacterLookDevPreset> pendingLookDevPreset_;
+    std::optional<render::CharacterLookDevPreset> initialLookDevPreset_;
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };

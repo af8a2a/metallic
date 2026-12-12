@@ -783,6 +783,7 @@ void CharacterRigSubsystem::clearRigData()
     observedScene_ = nullptr;
     observedSceneIdentity_ = 0;
     rigLoaded_ = false;
+    poseEvaluated_ = false;
     loadedRigName_.clear();
     xpmsseBoneCount_ = 0u;
     poseDirty_ = true;
@@ -804,8 +805,10 @@ void CharacterRigSubsystem::clearRigData()
     morphWeights_.clear();
     effectiveMorphWeights_.clear();
     facialSliderCount_ = 0u;
+    activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     mBlinkL_ = mBlinkR_ = mLookUp_ = mLookDown_ = -1;
     bEyeL_ = bEyeR_ = -1;
+    eyeRadiusL_ = eyeRadiusR_ = 0.012f;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -903,6 +906,7 @@ void CharacterRigSubsystem::resetSmpSimulation()
     smpResetPending_ = true;
     softBodyResetPending_ = true;
     smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
+    smpSimTimeSeconds_ = 0.0f;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
 }
@@ -958,6 +962,111 @@ float CharacterRigSubsystem::effectiveVerticalLiftMeters() const
     return lastProceduralLiftMeters_;
 }
 
+bool CharacterRigSubsystem::getLiveEyeAutoFocusWorldPos(
+    const scene::Scene* scene,
+    float3 cameraWorldPos,
+    float3 cameraForwardDir,
+    CharacterEyeAutoFocusResult& outResult) const
+{
+    outResult = CharacterEyeAutoFocusResult{};
+    if (!rigLoaded_ || scene == nullptr || scene != observedScene_ ||
+        scene->resourceIdentity() != observedSceneIdentity_ || bones_.empty()) {
+        return false;
+    }
+
+    auto evalBoneMat = [&](int32_t idx) -> const float4x4& {
+        if (controls_.enabled && poseEvaluated_ && static_cast<size_t>(idx) < currentWorldMats_.size()) {
+            return currentWorldMats_[idx];
+        }
+        return bones_[idx].restWorld;
+    };
+
+    if (hasEyeRig() &&
+        static_cast<size_t>(bEyeL_) < bones_.size() &&
+        static_cast<size_t>(bEyeR_) < bones_.size()) {
+        auto evalCorneaWorld = [&](int32_t eyeIdx, float radiusM) -> float3 {
+            const float4x4& eyeM = evalBoneMat(eyeIdx);
+            const float3 centerChar = matrixTranslation(eyeM);
+            float3 fwdChar = transformVector3x3(eyeM, float3(0.0f, 0.0f, 1.0f));
+            const float fwdLen = length(fwdChar);
+            fwdChar = (fwdLen > 1e-5f) ? (fwdChar * (1.0f / fwdLen)) : float3(0.0f, 0.0f, 1.0f);
+            const float corneaOffset = std::clamp(radiusM, 0.008f, 0.020f) * 0.95f;
+            return transformPoint3x4(headNodeWorldMatrix_, centerChar + fwdChar * corneaOffset);
+        };
+
+        const float3 leftW = evalCorneaWorld(bEyeL_, eyeRadiusL_);
+        const float3 rightW = evalCorneaWorld(bEyeR_, eyeRadiusR_);
+        const float3 midW = (leftW + rightW) * 0.5f;
+
+        outResult.leftCorneaWorldPos = leftW;
+        outResult.rightCorneaWorldPos = rightW;
+        outResult.hasExactEyeRig = true;
+        outResult.anchorWorldPos = midW;
+
+        if (std::isfinite(cameraWorldPos.x) && std::isfinite(cameraWorldPos.y) && std::isfinite(cameraWorldPos.z)) {
+            float3 fwd = cameraForwardDir;
+            const float fwdLen = (std::isfinite(fwd.x) && std::isfinite(fwd.y) && std::isfinite(fwd.z))
+                ? length(fwd)
+                : 0.0f;
+            if (fwdLen > 1e-5f) {
+                fwd = fwd * (1.0f / fwdLen);
+            } else {
+                const float3 toMid = midW - cameraWorldPos;
+                const float toLen = length(toMid);
+                fwd = (toLen > 1e-5f) ? (toMid * (1.0f / toLen)) : float3(0.0f, 0.0f, -1.0f);
+            }
+
+            const float zL = dot(leftW - cameraWorldPos, fwd);
+            const float zR = dot(rightW - cameraWorldPos, fwd);
+            if (zL > 0.05f && zR > 0.05f) {
+                const float3 nearEye = (zL <= zR) ? leftW : rightW;
+                const float3 farEye = (zL <= zR) ? rightW : leftW;
+                const float dz = std::abs(zL - zR);
+                const float smoothT = 0.5f - 0.35f * smoothstep01(0.0f, 0.015f, dz);
+                const float t = (dz > 1e-4f) ? std::min(smoothT, 0.0025f / dz) : 0.5f;
+                outResult.anchorWorldPos = nearEye * (1.0f - t) + farEye * t;
+            } else if (zL > 0.05f) {
+                outResult.anchorWorldPos = leftW;
+            } else if (zR > 0.05f) {
+                outResult.anchorWorldPos = rightW;
+            }
+        }
+        return true;
+    }
+
+    if (bHead_ >= 0 && static_cast<size_t>(bHead_) < bones_.size()) {
+        const float4x4& headM = evalBoneMat(bHead_);
+        const float3 headPos = matrixTranslation(headM);
+        float3 headUp = transformVector3x3(headM, float3(0.0f, 1.0f, 0.0f));
+        float3 headFwd = transformVector3x3(headM, float3(0.0f, 0.0f, 1.0f));
+        const float upLen = length(headUp);
+        const float fwdLen = length(headFwd);
+        headUp = (upLen > 1e-5f) ? (headUp * (1.0f / upLen)) : float3(0.0f, 1.0f, 0.0f);
+        headFwd = (fwdLen > 1e-5f) ? (headFwd * (1.0f / fwdLen)) : float3(0.0f, 0.0f, 1.0f);
+        const float3 approxW = transformPoint3x4(headNodeWorldMatrix_, headPos + headUp * 0.055f + headFwd * 0.095f);
+        outResult.anchorWorldPos = approxW;
+        outResult.leftCorneaWorldPos = approxW;
+        outResult.rightCorneaWorldPos = approxW;
+        outResult.hasExactEyeRig = false;
+        return true;
+    }
+
+    return false;
+}
+
+bool CharacterRigSubsystem::getLiveEyeAutoFocusWorldPos(
+    const scene::Scene* scene,
+    float3 cameraWorldPos,
+    float3& outAnchorWorldPos) const
+{
+    CharacterEyeAutoFocusResult res{};
+    if (!getLiveEyeAutoFocusWorldPos(scene, cameraWorldPos, float3(0.0f, 0.0f, 0.0f), res)) {
+        return false;
+    }
+    outAnchorWorldPos = res.anchorWorldPos;
+    return true;
+}
+
 bool CharacterRigSubsystem::setMorphWeight(uint32_t sliderIndex, float weight)
 {
     if (sliderIndex >= morphWeights_.size() || !std::isfinite(weight)) {
@@ -985,6 +1094,7 @@ bool CharacterRigSubsystem::setMorphWeightByName(std::string_view name, float we
 
 void CharacterRigSubsystem::resetAllMorphWeights()
 {
+    activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     bool changed = false;
     for (float& w : morphWeights_) {
         if (std::abs(w) > 1e-6f) {
@@ -1013,6 +1123,7 @@ void CharacterRigSubsystem::resetBodyMorphWeights()
 
 void CharacterRigSubsystem::resetFacialMorphWeights()
 {
+    activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     bool changed = false;
     for (const auto& s : morphSliders_) {
         if (s.group == "Face" && s.index < morphWeights_.size() && std::abs(morphWeights_[s.index]) > 1e-6f) {
@@ -1044,80 +1155,162 @@ void CharacterRigSubsystem::applyMorphPreset(std::span<const std::pair<std::stri
     poseDirty_ = true;
 }
 
+std::span<const std::pair<std::string_view, float>> CharacterRigSubsystem::facialExpressionPresetWeights(
+    CharacterFacialExpressionPreset preset)
+{
+    static constexpr std::pair<std::string_view, float> kSoftSmile[] = {
+        {"DialogueHappy", 0.65f}, {"MoodHappy", 0.25f},
+        {"SquintLeft", 0.30f}, {"SquintRight", 0.30f},
+        {"BrowUpLeft", 0.15f}, {"BrowUpRight", 0.15f},
+    };
+    static constexpr std::pair<std::string_view, float> kWarmSmile[] = {
+        {"MoodHappy", 0.78f}, {"DialogueHappy", 0.35f},
+        {"SquintLeft", 0.65f}, {"SquintRight", 0.65f},
+        {"BrowUpLeft", 0.25f}, {"BrowUpRight", 0.25f},
+    };
+    static constexpr std::pair<std::string_view, float> kSurprised[] = {
+        {"MoodSurprise", 0.78f}, {"BrowUpLeft", 0.85f}, {"BrowUpRight", 0.85f},
+        {"LookUp", 0.28f}, {"Oh", 0.25f},
+    };
+    static constexpr std::pair<std::string_view, float> kPensive[] = {
+        {"MoodSad", 0.55f}, {"BrowInLeft", 0.55f}, {"BrowInRight", 0.55f},
+        {"BrowUpLeft", 0.22f}, {"BrowUpRight", 0.22f}, {"LookDown", 0.22f},
+    };
+    static constexpr std::pair<std::string_view, float> kFierce[] = {
+        {"MoodAnger", 0.80f}, {"BrowDownLeft", 0.85f}, {"BrowDownRight", 0.85f},
+        {"BrowInLeft", 0.75f}, {"BrowInRight", 0.75f},
+        {"SquintLeft", 0.55f}, {"SquintRight", 0.55f},
+    };
+    static constexpr std::pair<std::string_view, float> kPlayfulWink[] = {
+        {"BlinkLeft", 0.90f}, {"SquintLeft", 0.60f}, {"SquintRight", 0.35f},
+        {"MoodHappy", 0.55f}, {"DialogueHappy", 0.45f},
+        {"BrowUpRight", 0.45f}, {"BrowDownLeft", 0.20f},
+    };
+    static constexpr std::pair<std::string_view, float> kEyesClosed[] = {
+        {"BlinkLeft", 0.90f}, {"BlinkRight", 0.90f},
+        {"DialogueHappy", 0.30f}, {"BrowUpLeft", 0.10f}, {"BrowUpRight", 0.10f},
+    };
+    switch (preset) {
+    case CharacterFacialExpressionPreset::Neutral:     return {};
+    case CharacterFacialExpressionPreset::SoftSmile:   return kSoftSmile;
+    case CharacterFacialExpressionPreset::WarmSmile:   return kWarmSmile;
+    case CharacterFacialExpressionPreset::Surprised:   return kSurprised;
+    case CharacterFacialExpressionPreset::Pensive:     return kPensive;
+    case CharacterFacialExpressionPreset::Fierce:      return kFierce;
+    case CharacterFacialExpressionPreset::PlayfulWink: return kPlayfulWink;
+    case CharacterFacialExpressionPreset::EyesClosed:  return kEyesClosed;
+    }
+    return {};
+}
+
 void CharacterRigSubsystem::applyFacialExpressionPreset(CharacterFacialExpressionPreset preset)
 {
+    activeFacialPreset_ = preset;
     for (const auto& s : morphSliders_) {
         if (s.group == "Face" && s.index < morphWeights_.size()) {
             morphWeights_[s.index] = 0.0f;
         }
     }
-    auto setFace = [&](std::string_view name, float v) {
+    for (const auto& [name, v] : facialExpressionPresetWeights(preset)) {
         for (const auto& s : morphSliders_) {
             if (s.name == name && s.index < morphWeights_.size()) {
                 morphWeights_[s.index] = std::clamp(v, s.minValue, s.maxValue);
                 break;
             }
         }
-    };
-    switch (preset) {
-    case CharacterFacialExpressionPreset::Neutral:
-        break;
-    case CharacterFacialExpressionPreset::SoftSmile:
-        setFace("DialogueHappy", 0.65f);
-        setFace("MoodHappy", 0.25f);
-        setFace("SquintLeft", 0.30f);
-        setFace("SquintRight", 0.30f);
-        setFace("BrowUpLeft", 0.15f);
-        setFace("BrowUpRight", 0.15f);
-        break;
-    case CharacterFacialExpressionPreset::WarmSmile:
-        setFace("MoodHappy", 0.78f);
-        setFace("DialogueHappy", 0.35f);
-        setFace("SquintLeft", 0.65f);
-        setFace("SquintRight", 0.65f);
-        setFace("BrowUpLeft", 0.25f);
-        setFace("BrowUpRight", 0.25f);
-        break;
-    case CharacterFacialExpressionPreset::Surprised:
-        setFace("MoodSurprise", 0.78f);
-        setFace("BrowUpLeft", 0.85f);
-        setFace("BrowUpRight", 0.85f);
-        setFace("LookUp", 0.28f);
-        setFace("Oh", 0.25f);
-        break;
-    case CharacterFacialExpressionPreset::Pensive:
-        setFace("MoodSad", 0.55f);
-        setFace("BrowInLeft", 0.55f);
-        setFace("BrowInRight", 0.55f);
-        setFace("BrowUpLeft", 0.22f);
-        setFace("BrowUpRight", 0.22f);
-        setFace("LookDown", 0.22f);
-        break;
-    case CharacterFacialExpressionPreset::Fierce:
-        setFace("MoodAnger", 0.80f);
-        setFace("BrowDownLeft", 0.85f);
-        setFace("BrowDownRight", 0.85f);
-        setFace("BrowInLeft", 0.75f);
-        setFace("BrowInRight", 0.75f);
-        setFace("SquintLeft", 0.55f);
-        setFace("SquintRight", 0.55f);
-        break;
-    case CharacterFacialExpressionPreset::PlayfulWink:
-        setFace("BlinkLeft", 0.90f);
-        setFace("SquintLeft", 0.60f);
-        setFace("SquintRight", 0.35f);
-        setFace("MoodHappy", 0.55f);
-        setFace("DialogueHappy", 0.45f);
-        setFace("BrowUpRight", 0.45f);
-        setFace("BrowDownLeft", 0.20f);
-        break;
-    case CharacterFacialExpressionPreset::EyesClosed:
-        setFace("BlinkLeft", 0.90f);
-        setFace("BlinkRight", 0.90f);
-        setFace("DialogueHappy", 0.30f);
-        setFace("BrowUpLeft", 0.10f);
-        setFace("BrowUpRight", 0.10f);
-        break;
+    }
+    poseDirty_ = true;
+}
+
+std::map<std::string, float> CharacterRigSubsystem::exportActiveBodyMorphWeights(float epsilon) const
+{
+    std::map<std::string, float> out;
+    const float eps = std::max(0.0f, epsilon);
+    for (const auto& s : morphSliders_) {
+        if (s.group == "Face" || s.index >= morphWeights_.size()) {
+            continue;
+        }
+        const float w = morphWeights_[s.index];
+        if (std::isfinite(w) && std::abs(w) > eps) {
+            out.emplace(s.name, w);
+        }
+    }
+    return out;
+}
+
+std::map<std::string, float> CharacterRigSubsystem::exportFacialMorphOverrides(float epsilon) const
+{
+    std::map<std::string, float> out;
+    const float eps = std::max(0.0f, epsilon);
+    const auto presetWeights = facialExpressionPresetWeights(activeFacialPreset_);
+    for (const auto& s : morphSliders_) {
+        if (s.group != "Face" || s.index >= morphWeights_.size()) {
+            continue;
+        }
+        float baseline = 0.0f;
+        for (const auto& [pName, pVal] : presetWeights) {
+            if (pName == s.name) {
+                baseline = std::clamp(pVal, s.minValue, s.maxValue);
+                break;
+            }
+        }
+        const float w = morphWeights_[s.index];
+        if (std::isfinite(w) && std::abs(w - baseline) > eps) {
+            out.emplace(s.name, w);
+        }
+    }
+    return out;
+}
+
+void CharacterRigSubsystem::applyMorphAndFacialState(
+    CharacterFacialExpressionPreset facialPreset,
+    const std::map<std::string, float>& facialMorphOverrides,
+    const std::map<std::string, float>& bodyMorphWeights)
+{
+    controls_.initialFacialPreset = facialPreset;
+    controls_.initialMorphOverrides.clear();
+    controls_.initialMorphOverrides.reserve(bodyMorphWeights.size() + facialMorphOverrides.size());
+    for (const auto& [name, val] : bodyMorphWeights) {
+        if (std::isfinite(val)) {
+            controls_.initialMorphOverrides.emplace_back(name, val);
+        }
+    }
+    for (const auto& [name, val] : facialMorphOverrides) {
+        if (std::isfinite(val)) {
+            controls_.initialMorphOverrides.emplace_back(name, val);
+        }
+    }
+
+    activeFacialPreset_ = facialPreset;
+    if (!rigLoaded_) {
+        poseDirty_ = true;
+        return;
+    }
+
+    resetBodyMorphWeights();
+    for (const auto& [name, val] : bodyMorphWeights) {
+        if (!std::isfinite(val)) {
+            continue;
+        }
+        for (const auto& s : morphSliders_) {
+            if (s.group != "Face" && s.name == name) {
+                (void)setMorphWeight(s.index, val);
+                break;
+            }
+        }
+    }
+
+    applyFacialExpressionPreset(facialPreset);
+    for (const auto& [name, val] : facialMorphOverrides) {
+        if (!std::isfinite(val)) {
+            continue;
+        }
+        for (const auto& s : morphSliders_) {
+            if (s.group == "Face" && s.name == name) {
+                (void)setMorphWeight(s.index, val);
+                break;
+            }
+        }
     }
     poseDirty_ = true;
 }
@@ -1719,6 +1912,8 @@ bool CharacterRigSubsystem::loadRigManifest(
 
                 bEyeL_ = addVirtualEyeBone("__Metallic_EyeL", centerL);
                 bEyeR_ = addVirtualEyeBone("__Metallic_EyeR", centerR);
+                eyeRadiusL_ = radL;
+                eyeRadiusR_ = radR;
 
                 for (uint32_t vi = 0u; vi < ms.vertexCount; ++vi) {
                     const uint16_t eyeBone = static_cast<uint16_t>(eyePrim.positions[vi].x >= 0.0f ? bEyeL_ : bEyeR_);
@@ -3356,6 +3551,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             currentSkinMats_[i] = float4x4::Identity();
             cpuBoneSkinData_[i] = packBoneSkinData(float4x4::Identity());
         }
+        poseEvaluated_ = true;
         return;
     }
 
@@ -3843,6 +4039,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         currentSkinMats_[i] = currentWorldMats_[i] * bones_[i].invBind;
         cpuBoneSkinData_[i] = packBoneSkinData(currentSkinMats_[i]);
     }
+    poseEvaluated_ = true;
 
     if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
         animTimeSeconds_ += dtSeconds;

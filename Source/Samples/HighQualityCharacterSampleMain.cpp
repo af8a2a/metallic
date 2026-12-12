@@ -1,5 +1,6 @@
 #include "Runtime/Render/Profiling/RHIProfiling.h"
 #include "Runtime/Render/Core/CharacterCameraPresets.h"
+#include "Runtime/Render/Core/CharacterLookDevPreset.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
 #include "Runtime/Render/Core/StudioLightingPresets.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
@@ -128,6 +129,10 @@ void printUsage()
         "  --focal-mm <mm>              Select M3.4 cinema prime focal length in mm (24..150, e.g. 35, 50, 85, 135)\n"
         "  --turntable                  Start M3.4 360-degree smooth turntable orbit on launch\n"
         "  --capture-camera-showcase <dir> Capture 3x3 M3.4 camera presets, lens compression & 360 turntable to <dir>\n"
+        "  --lookdev-preset <path>      Load M3.5 LookDev JSON preset (.lookdev_preset.json) on launch or capture\n"
+        "  --dof-fstop <val>            Enable M3.5 Cinematic DoF at f-stop [1.0..22.0] (e.g. 1.4, 1.8, 2.8)\n"
+        "  --dof-focus <m>              Enable M3.5 Cinematic DoF with manual focus distance in meters [0.05..50.0]\n"
+        "  --capture-m35-showcase <dir> Capture M3.5 Cinematic DoF sweep, focus-pull & LookDev JSON round-trip to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -1685,6 +1690,700 @@ int runCameraShowcaseCapture(
     return 0;
 }
 
+float computeAutoFocusDistanceM(
+    const nlohmann::json& cam,
+    float liftY,
+    bool isMetricFullBody,
+    const metallic::scene::Scene* scene = nullptr,
+    const metallic::render::CharacterRigSubsystem* rig = nullptr)
+{
+    const auto& e = cam.at("eye");
+    const auto& c = cam.at("center");
+    const double ex = e[0].get<double>();
+    const double ey = e[1].get<double>();
+    const double ez = e[2].get<double>();
+    const double cx = c[0].get<double>();
+    const double cy = c[1].get<double>();
+    const double cz = c[2].get<double>();
+    const double dx = cx - ex;
+    const double dy = cy - ey;
+    const double dz = cz - ez;
+    const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(len) || len < 1e-4) {
+        return 1.8f;
+    }
+    const double fx = dx / len;
+    const double fy = dy / len;
+    const double fz = dz / len;
+    double ax = 0.0;
+    double ay = isMetricFullBody ? (1.575 + static_cast<double>(liftY)) : 0.14;
+    double az = isMetricFullBody ? 0.080 : 0.10;
+    if (rig != nullptr && scene != nullptr) {
+        metallic::render::CharacterEyeAutoFocusResult eyeAf{};
+        const float3 camPos(static_cast<float>(ex), static_cast<float>(ey), static_cast<float>(ez));
+        const float3 camFwd(static_cast<float>(fx), static_cast<float>(fy), static_cast<float>(fz));
+        if (rig->getLiveEyeAutoFocusWorldPos(scene, camPos, camFwd, eyeAf)) {
+            ax = static_cast<double>(eyeAf.anchorWorldPos.x);
+            ay = static_cast<double>(eyeAf.anchorWorldPos.y);
+            az = static_cast<double>(eyeAf.anchorWorldPos.z);
+        }
+    }
+    const double viewZ = (ax - ex) * fx + (ay - ey) * fy + (az - ez) * fz;
+    const double focus = (std::isfinite(viewZ) && viewZ > 0.05) ? viewZ : len;
+    return static_cast<float>(std::clamp(focus, 0.05, 50.0));
+}
+
+void applyDepthOfFieldNodeProperties(
+    metallic::render::RenderGraph& g,
+    const metallic::render::CharacterDoFControls& dof,
+    float effectiveFocusM,
+    float focalLengthMm)
+{
+    if (auto* dofNode = g.findNode(metallic::render::kDepthOfFieldGraphNodeName)) {
+        dofNode->properties["enabled"] = dof.enabled;
+        dofNode->properties["fStop"] = dof.fStop;
+        dofNode->properties["focusDistanceM"] = effectiveFocusM;
+        dofNode->properties["focalLengthMm"] = focalLengthMm;
+        dofNode->properties["maxBlurRadiusPx"] = dof.maxBlurRadiusPx;
+        dofNode->properties["bokehHighlightBoost"] = dof.bokehHighlightBoost;
+        (void)g.setNodeRuntimeProperty(dofNode->id, "enabled", dof.enabled);
+        (void)g.setNodeRuntimeProperty(dofNode->id, "fStop", dof.fStop);
+        (void)g.setNodeRuntimeProperty(dofNode->id, "focusDistanceM", effectiveFocusM);
+        (void)g.setNodeRuntimeProperty(dofNode->id, "focalLengthMm", focalLengthMm);
+        (void)g.setNodeRuntimeProperty(dofNode->id, "maxBlurRadiusPx", dof.maxBlurRadiusPx);
+        (void)g.setNodeRuntimeProperty(dofNode->id, "bokehHighlightBoost", dof.bokehHighlightBoost);
+    }
+}
+
+struct ImageParityMetrics {
+    double mae = 0.0;
+    double rmse = 0.0;
+    double psnrDb = 99.99;
+    uint32_t maxDiff = 0u;
+};
+
+ImageParityMetrics computeRgba8Parity(
+    const std::vector<uint32_t>& a,
+    const std::vector<uint32_t>& b,
+    uint32_t width,
+    uint32_t height)
+{
+    ImageParityMetrics m{};
+    const size_t pixelCount = size_t(width) * size_t(height);
+    if (pixelCount == 0u || a.size() < pixelCount || b.size() < pixelCount) {
+        m.mae = 255.0;
+        m.rmse = 255.0;
+        m.psnrDb = 0.0;
+        m.maxDiff = 255u;
+        return m;
+    }
+    const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+    const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+    double sumAbs = 0.0;
+    double sumSq = 0.0;
+    uint32_t maxD = 0u;
+    for (size_t i = 0u; i < pixelCount; ++i) {
+        for (size_t c = 0u; c < 3u; ++c) {
+            const int diff = std::abs(int(pa[i * 4u + c]) - int(pb[i * 4u + c]));
+            sumAbs += static_cast<double>(diff);
+            sumSq += static_cast<double>(diff * diff);
+            maxD = std::max(maxD, static_cast<uint32_t>(diff));
+        }
+    }
+    const double n = static_cast<double>(pixelCount * 3u);
+    m.mae = sumAbs / n;
+    m.rmse = std::sqrt(sumSq / n);
+    m.maxDiff = maxD;
+    if (m.rmse <= 1e-12) {
+        m.psnrDb = 99.99;
+    } else {
+        m.psnrDb = 20.0 * std::log10(255.0 / m.rmse);
+    }
+    return m;
+}
+
+int runM35ShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& baseStudioControls,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M35Showcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[M35Showcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+    if (sample.graph.findNode(kDepthOfFieldGraphNodeName) == nullptr) {
+        spdlog::error("[M35Showcase] Pipeline sample '{}' does not include a '{}' node.",
+            sampleId, kDepthOfFieldGraphNodeName);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M35Showcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const bool isMetricScene =
+        toLowerAscii(resolvedScene.generic_string()).find("localcharacters") != std::string::npos ||
+        toLowerAscii(resolvedScene.generic_string()).find("anniefullbody") != std::string::npos;
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr uint32_t kWarmupFrames = 24u;
+
+    CharacterRigRuntimeControls initCtrl = baseRigControls;
+    initCtrl.enabled = true;
+    initCtrl.posePreset = CharacterPosePreset::RelaxedStudio;
+    initCtrl.breathingEnabled = false;
+    initCtrl.idleMicroMotionEnabled = false;
+    initCtrl.facialAnimationEnabled = true;
+    initCtrl.autoBlinkEnabled = false;
+    initCtrl.eyeMicroSaccadesEnabled = false;
+    initCtrl.manualBlinkOverride = 0.0f;
+    initCtrl.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+    initCtrl.initialFacialPreset = CharacterFacialExpressionPreset::SoftSmile;
+    initCtrl.smpPrewarmFrames = initCtrl.smpPhysicsEnabled ? 36u : 0u;
+    initCtrl.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M35Showcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initCtrl}, log)) {
+        spdlog::error("[M35Showcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M35Showcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+
+    const scene::LightingSettings authoredLighting = document.lighting();
+    const scene::EnvironmentSettings authoredEnv = document.environment();
+
+    float baseLiftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            baseLiftY = ty;
+        }
+    }
+
+    auto hideHeadwearSlots = [&]() {
+        for (const auto& src : document.sources()) {
+            const std::string lowId = toLowerAscii(src.id);
+            const bool hide = lowId.find("blindfold") != std::string::npos ||
+                lowId.find("hat") != std::string::npos ||
+                lowId.find("hood") != std::string::npos ||
+                lowId.find("helmet") != std::string::npos;
+            if (hide && src.enabled) {
+                (void)document.Scene::setSourceEnabled(src.id, false);
+            }
+        }
+    };
+    hideHeadwearSlots();
+
+    StudioLightingControls sweepStudio = baseStudioControls;
+    if (sweepStudio.isDefaultUnmodified()) {
+        sweepStudio.preset = StudioLightingPreset::DualRimWarmCool;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(sweepStudio, authoredLighting, authoredEnv, baseLiftY, evalLighting, evalEnv);
+        preview.setEnvironment(evalEnv);
+        preview.setLighting(evalLighting);
+    }
+
+    struct ShotGpuTimings {
+        double totalMs = 0.0;
+        double dofMs = 0.0;
+        double vbufferMs = 0.0;
+        double deferredMs = 0.0;
+        double skinSssMs = 0.0;
+        double strandsMs = 0.0;
+        double dlssSrMs = 0.0;
+    };
+
+    int nextResetSerial = 1;
+    const bool hasDlssNr = (sample.graph.findNode("DLSSNR") != nullptr);
+    const char* outputPort = hasDlssNr ? "DLSSNR.color" : "FinalBlit.color";
+
+    auto renderConfiguredShot = [&](
+        const std::string& shotName,
+        const CharacterCameraControls& camCtrl,
+        const CharacterDoFControls& dofCtrl,
+        uint32_t frameCount,
+        float liftY,
+        float& outFocusM,
+        ShotGpuTimings& outTimings) -> bool {
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, isMetricScene);
+        const CharacterRigSubsystem* rigBefore = preview.subsystemHost()->get<CharacterRigSubsystem>();
+        const float autoFocusM = computeAutoFocusDistanceM(cam, liftY, isMetricScene, &document, rigBefore);
+        outFocusM = dofCtrl.autoFocusFace ? autoFocusM : std::clamp(dofCtrl.focusDistanceM, 0.05f, 50.0f);
+
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M35Showcase] Failed to configure RenderView for {}", shotName);
+            return false;
+        }
+        view.setAdaptiveResolution(false);
+        view.cameraCut();
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        const int serial = nextResetSerial++;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            sim->properties["windTurbulence"] = 0.0;
+            sim->properties["resetSerial"] = serial;
+        }
+        if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = serial; }
+        if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = serial; }
+        if (auto* dlss = g.findNode("DLSSSR")) { dlss->properties["resetSerial"] = serial; }
+        applyDlssSrOverrides(g, dlssOverrides);
+        applyDepthOfFieldNodeProperties(g, dofCtrl, outFocusM, camCtrl.focalLengthMm);
+        g.markDirty();
+
+        outTimings = {};
+        for (uint32_t f = 0u; f < frameCount; ++f) {
+            const bool readback = (f == frameCount - 1u);
+            if (!preview.render(g, kWidth, kHeight, outputPort, readback)) {
+                spdlog::error("[M35Showcase] {} render failed: {}", shotName, preview.lastLog());
+                preview.bindRenderView(nullptr);
+                return false;
+            }
+            // Refresh live Eye-AF after frame 0 rig pose evaluation (handles first load and pose transitions).
+            if (f == 0u && dofCtrl.enabled && dofCtrl.autoFocusFace) {
+                const CharacterRigSubsystem* liveRig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+                const float liveFocusM = computeAutoFocusDistanceM(cam, liftY, isMetricScene, &document, liveRig);
+                if (std::abs(liveFocusM - outFocusM) > 1e-4f) {
+                    outFocusM = liveFocusM;
+                    applyDepthOfFieldNodeProperties(g, dofCtrl, outFocusM, camCtrl.focalLengthMm);
+                }
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                const auto& st = stats.back();
+                outTimings.totalMs = st.gpuMilliseconds;
+                for (const auto& n : st.nodes) {
+                    if (n.name == kDepthOfFieldGraphNodeName) { outTimings.dofMs = n.gpuMilliseconds; }
+                    else if (n.name == "VBuffer") { outTimings.vbufferMs = n.gpuMilliseconds; }
+                    else if (n.name == "Deferred") { outTimings.deferredMs = n.gpuMilliseconds; }
+                    else if (n.name == "SkinSSS") { outTimings.skinSssMs = n.gpuMilliseconds; }
+                    else if (n.name == "Strands") { outTimings.strandsMs = n.gpuMilliseconds; }
+                    else if (n.name == "DLSSSR" || n.name == "DLSSRR") { outTimings.dlssSrMs = n.gpuMilliseconds; }
+                }
+            }
+        }
+        preview.bindRenderView(nullptr);
+        return true;
+    };
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json shotsReport = nlohmann::json::array();
+
+    // =========================================================================
+    // Pillar A: Cinematic DoF Aperture Sweep (85mm Bust & Closeup + Focus Pull)
+    // =========================================================================
+    struct DoFShowcaseShot {
+        const char* filename;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        bool dofEnabled;
+        float fStop;
+        bool autoFocus;
+        float focusOffsetFromAutoM;
+        float highlightBoost;
+    };
+    const std::vector<DoFShowcaseShot> dofShots = {
+        {"01_Bust85_DoF_Off",                  CharacterCameraPreset::UpperBodyBust, 85.0f, false, 2.8f, true,   0.00f, 0.35f},
+        {"02_Bust85_DoF_f5_6",                 CharacterCameraPreset::UpperBodyBust, 85.0f, true,  5.6f, true,   0.00f, 0.35f},
+        {"03_Bust85_DoF_f2_8",                 CharacterCameraPreset::UpperBodyBust, 85.0f, true,  2.8f, true,   0.00f, 0.40f},
+        {"04_Bust85_DoF_f1_4",                 CharacterCameraPreset::UpperBodyBust, 85.0f, true,  1.4f, true,   0.00f, 0.45f},
+        {"05_Closeup85_Focus_Eyes_f1_4",       CharacterCameraPreset::FaceCloseup,   85.0f, true,  1.4f, true,   0.00f, 0.45f},
+        {"06_Closeup85_FocusPull_Near_f1_4",   CharacterCameraPreset::FaceCloseup,   85.0f, true,  1.4f, false, -0.16f, 0.45f},
+        {"07_Closeup85_FocusPull_Far_f1_4",    CharacterCameraPreset::FaceCloseup,   85.0f, true,  1.4f, false, +0.35f, 0.45f},
+    };
+
+    double bustDofOffMs = 0.0;
+    double bustDofF14TotalMs = 0.0;
+    double bustDofF14PassMs = 0.0;
+
+    for (const auto& s : dofShots) {
+        CharacterCameraControls cc{};
+        cc.activePreset = s.camPreset;
+        cc.focalLengthMm = s.focalMm;
+
+        const nlohmann::json previewCam = evaluateCharacterCameraPreset(cc, baseLiftY, isMetricScene);
+        const CharacterRigSubsystem* currentRig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+        const float autoM = computeAutoFocusDistanceM(previewCam, baseLiftY, isMetricScene, &document, currentRig);
+
+        CharacterDoFControls dof{};
+        dof.enabled = s.dofEnabled;
+        dof.autoFocusFace = s.autoFocus;
+        dof.fStop = s.fStop;
+        dof.focusDistanceM = std::clamp(autoM + s.focusOffsetFromAutoM, 0.05f, 50.0f);
+        dof.maxBlurRadiusPx = 32.0f;
+        dof.bokehHighlightBoost = s.highlightBoost;
+
+        float usedFocusM = dof.focusDistanceM;
+        ShotGpuTimings timings{};
+        if (!renderConfiguredShot(s.filename, cc, dof, kWarmupFrames, baseLiftY, usedFocusM, timings)) {
+            return 1;
+        }
+        const auto ppmPath = outDir / (std::string(s.filename) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        spdlog::info(
+            "[M35Showcase] Saved {} (DoF={}, f/{:.1f}, focus={:.3f}m {}, {:.0f}mm | total={:.2f}ms, DoF={:.2f}ms)",
+            ppmPath.filename().string(),
+            dof.enabled ? "ON" : "OFF",
+            dof.fStop,
+            usedFocusM,
+            dof.autoFocusFace ? "auto" : "manual",
+            cc.focalLengthMm,
+            timings.totalMs,
+            timings.dofMs);
+
+        if (std::string_view(s.filename) == "01_Bust85_DoF_Off") {
+            bustDofOffMs = timings.totalMs;
+        } else if (std::string_view(s.filename) == "04_Bust85_DoF_f1_4") {
+            bustDofF14TotalMs = timings.totalMs;
+            bustDofF14PassMs = timings.dofMs;
+        }
+
+        shotsReport.push_back({
+            {"shot", s.filename},
+            {"dofEnabled", dof.enabled},
+            {"fStop", dof.fStop},
+            {"autoFocusFace", dof.autoFocusFace},
+            {"focusDistanceM", usedFocusM},
+            {"focalLengthMm", cc.focalLengthMm},
+            {"totalMs", timings.totalMs},
+            {"dofMs", timings.dofMs},
+            {"vbufferMs", timings.vbufferMs},
+            {"deferredMs", timings.deferredMs},
+            {"strandsMs", timings.strandsMs},
+            {"dlssSrMs", timings.dlssSrMs},
+        });
+    }
+
+    // =========================================================================
+    // Pillar B: Full LookDev JSON Preset Round-Trip Test (Reference vs Reloaded)
+    // =========================================================================
+    CharacterRigSubsystem* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    GroomSubsystem* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+    if (rig == nullptr || groomSub == nullptr) {
+        spdlog::error("[M35Showcase] Required subsystems unavailable for preset round-trip (rig={}, groom={})",
+            rig != nullptr, groomSub != nullptr);
+        return 1;
+    }
+
+    // Resolve KoralinaBae (styled) and KoralinaWolfCut (reset) hairstyles
+    std::string baeDisplayName;
+    const std::filesystem::path baeHairPath = resolveHairstyleAssetPath("KoralinaBae", isMetricScene, baeDisplayName);
+    std::string wolfDisplayName;
+    const std::filesystem::path wolfHairPath = resolveHairstyleAssetPath("KoralinaWolfCut", isMetricScene, wolfDisplayName);
+
+    // 1. Apply styled state for Reference capture
+    for (const auto& src : document.sources()) {
+        if (src.id == "character" || src.id == "main") { continue; }
+        const std::string lowId = toLowerAscii(src.id);
+        const bool hideAccessory =
+            lowId.find("hat") != std::string::npos ||
+            lowId.find("blindfold") != std::string::npos ||
+            lowId.find("cape") != std::string::npos ||
+            lowId.find("cloak") != std::string::npos ||
+            lowId.find("necklace") != std::string::npos ||
+            lowId.find("belt") != std::string::npos ||
+            lowId.find("waistrim") != std::string::npos ||
+            lowId.find("vine") != std::string::npos;
+        const bool want = !hideAccessory;
+        if (src.enabled != want) {
+            (void)document.Scene::setSourceEnabled(src.id, want);
+        }
+    }
+    if (!baeHairPath.empty()) {
+        (void)swapPrimaryScalpHairstyle(document, baeHairPath, baeDisplayName);
+    }
+    GroomHairAppearanceOverride styledDye = makeGroomHairDyeOverride(GroomHairDyePreset::SakuraRose);
+    styledDye.harmonizeEyebrows = true;
+    groomSub->setHairAppearanceOverride(styledDye);
+
+    {
+        CharacterRigRuntimeControls rc = rig->controls();
+        rc.enabled = true;
+        rc.posePreset = CharacterPosePreset::RelaxedStudio;
+        rc.breathingEnabled = false;
+        rc.idleMicroMotionEnabled = false;
+        rc.facialAnimationEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.manualBlinkOverride = 0.0f;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.fixedTimeSeconds = 0.0f;
+        rig->setControls(rc);
+        std::map<std::string, float> styledBodyMorphs = {
+            {"Breasts", 0.45f},
+            {"Waist", -0.25f},
+            {"Hips", 0.35f},
+        };
+        rig->applyMorphAndFacialState(
+            CharacterFacialExpressionPreset::WarmSmile,
+            {},
+            styledBodyMorphs);
+        rig->resetSmpSimulation();
+        rig->resetAnimationHistory();
+    }
+
+    StudioLightingControls styledLighting{};
+    styledLighting.preset = StudioLightingPreset::DramaticSideRim;
+    styledLighting.rigAzimuthOffsetDeg = 18.0f;
+    styledLighting.rimIntensityScale = 1.25f;
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(styledLighting, authoredLighting, authoredEnv, baseLiftY, evalLighting, evalEnv);
+        preview.setEnvironment(evalEnv);
+        preview.setLighting(evalLighting);
+    }
+
+    CharacterCameraControls styledCamera{};
+    styledCamera.activePreset = CharacterCameraPreset::UpperBodyBust;
+    styledCamera.focalLengthMm = 85.0f;
+    styledCamera.orbitAzimuthOffsetDeg = 14.0f;
+    styledCamera.distanceScale = 0.94f;
+
+    CharacterDoFControls styledDoF{};
+    styledDoF.enabled = true;
+    styledDoF.autoFocusFace = true;
+    styledDoF.fStop = 2.0f;
+    styledDoF.maxBlurRadiusPx = 32.0f;
+    styledDoF.bokehHighlightBoost = 0.45f;
+
+    float refFocusM = 1.8f;
+    ShotGpuTimings refTimings{};
+    if (!renderConfiguredShot("08_Preset_Reference", styledCamera, styledDoF, kWarmupFrames, baseLiftY, refFocusM, refTimings)) {
+        return 1;
+    }
+    const std::vector<uint32_t> refPixels = preview.pixels();
+    const auto refPpmPath = outDir / "08_Preset_Reference.ppm";
+    writeRgba8Ppm(refPpmPath, refPixels, kWidth, kHeight);
+    spdlog::info(
+        "[M35Showcase] Saved {} (style={}, dye={}, expr=WarmSmile, light={}, f/{:.1f}, focus={:.3f}m | total={:.2f}ms, DoF={:.2f}ms)",
+        refPpmPath.filename().string(),
+        baeDisplayName.empty() ? "default" : baeDisplayName,
+        groomHairDyePresetLabel(styledDye.preset),
+        studioLightingPresetName(styledLighting.preset),
+        styledDoF.fStop,
+        refFocusM,
+        refTimings.totalMs,
+        refTimings.dofMs);
+
+    // 2. Capture live state & serialize to LookDev JSON preset file
+    CharacterLookDevPreset presetToSave{};
+    presetToSave.schemaVersion = kCharacterLookDevPresetSchemaVersion;
+    presetToSave.name = "M35_RoundTrip_Test";
+    presetToSave.notes = "M3.5 automated DoF + LookDev JSON preset round-trip verification";
+    presetToSave.savedTimestamp = currentUtcTimestampIso8601();
+    presetToSave.outfitScenePath = normalizeLookDevAssetPathForPreset(resolvedScene);
+    presetToSave.outfitSlotVisibility = captureOutfitSlotVisibility(document);
+    presetToSave.groom = captureCharacterGroomState(document, groomSub);
+    presetToSave.rig = captureCharacterRigPresetState(*rig);
+    presetToSave.lighting = styledLighting;
+    presetToSave.camera = styledCamera;
+    presetToSave.dof = styledDoF;
+    presetToSave.dof.focusDistanceM = refFocusM;
+
+    const std::filesystem::path presetJsonPath = outDir / "M35_RoundTrip_Test.lookdev_preset.json";
+    std::string presetError;
+    if (!saveCharacterLookDevPresetFile(presetJsonPath, presetToSave, presetError)) {
+        spdlog::error("[M35Showcase] Failed to save LookDev preset JSON '{}': {}", presetJsonPath.string(), presetError);
+        return 1;
+    }
+    spdlog::info("[M35Showcase] Saved LookDev preset JSON -> '{}'", presetJsonPath.string());
+
+    // 3. Reset ALL state to completely different defaults & render 8 frames (aligning Halton jitter mod 16: 24 + 8 = 32)
+    for (const auto& src : document.sources()) {
+        if (src.id == "character" || src.id == "main") { continue; }
+        if (!src.enabled) {
+            (void)document.Scene::setSourceEnabled(src.id, true);
+        }
+    }
+    if (!wolfHairPath.empty()) {
+        (void)swapPrimaryScalpHairstyle(document, wolfHairPath, wolfDisplayName);
+    }
+    groomSub->setHairAppearanceOverride(makeGroomHairDyeOverride(GroomHairDyePreset::JetObsidian));
+    {
+        CharacterRigRuntimeControls resetRc = rig->controls();
+        resetRc.posePreset = CharacterPosePreset::BindAPose;
+        resetRc.eyeGazeMode = CharacterEyeGazeMode::Forward;
+        rig->setControls(resetRc);
+        rig->applyMorphAndFacialState(CharacterFacialExpressionPreset::Fierce, {}, {});
+        rig->resetSmpSimulation();
+        rig->resetAnimationHistory();
+    }
+    {
+        StudioLightingControls resetLight{};
+        resetLight.preset = StudioLightingPreset::NeonCyberDuo;
+        resetLight.rigAzimuthOffsetDeg = -60.0f;
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(resetLight, authoredLighting, authoredEnv, baseLiftY, evalLighting, evalEnv);
+        preview.setEnvironment(evalEnv);
+        preview.setLighting(evalLighting);
+    }
+    CharacterCameraControls resetCamera{};
+    resetCamera.activePreset = CharacterCameraPreset::FullBodyFront;
+    resetCamera.focalLengthMm = 35.0f;
+    resetCamera.orbitAzimuthOffsetDeg = -45.0f;
+    CharacterDoFControls resetDoF{};
+    resetDoF.enabled = false;
+    resetDoF.autoFocusFace = false;
+    resetDoF.fStop = 8.0f;
+    resetDoF.focusDistanceM = 4.5f;
+
+    float resetFocusM = 4.5f;
+    ShotGpuTimings resetTimings{};
+    if (!renderConfiguredShot("Preset_ResetCheck", resetCamera, resetDoF, 8u, baseLiftY, resetFocusM, resetTimings)) {
+        return 1;
+    }
+    const ImageParityMetrics resetParity = computeRgba8Parity(refPixels, preview.pixels(), kWidth, kHeight);
+    spdlog::info("[M35Showcase] Reset divergence check (Ref vs Reset): MAE={:.2f}/255 PSNR={:.2f} dB maxDiff={}",
+        resetParity.mae, resetParity.psnrDb, resetParity.maxDiff);
+
+    // 4. Reload strictly from the saved JSON file and restore EVERY section
+    auto loadedPreset = loadCharacterLookDevPresetFile(presetJsonPath, presetError);
+    if (!loadedPreset) {
+        spdlog::error("[M35Showcase] Failed to reload LookDev preset JSON '{}': {}", presetJsonPath.string(), presetError);
+        return 1;
+    }
+    (void)applyOutfitSlotVisibility(document, loadedPreset->outfitSlotVisibility);
+    if (!loadedPreset->groom.scalpHairstyleAssetPath.empty()) {
+        const std::filesystem::path restoredHairPath = resolveLookDevPresetAssetPath(loadedPreset->groom.scalpHairstyleAssetPath);
+        (void)swapPrimaryScalpHairstyle(document, restoredHairPath, loadedPreset->groom.scalpHairstyleName);
+    }
+    (void)applyCharacterGroomLayerVisibility(document, loadedPreset->groom);
+    groomSub->setHairAppearanceOverride(loadedPreset->groom.hairAppearance);
+
+    applyCharacterRigPresetState(loadedPreset->rig, *rig);
+    rig->resetSmpSimulation();
+    rig->resetAnimationHistory();
+
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(loadedPreset->lighting, authoredLighting, authoredEnv, baseLiftY, evalLighting, evalEnv);
+        preview.setEnvironment(evalEnv);
+        preview.setLighting(evalLighting);
+    }
+
+    float reloadFocusM = 1.8f;
+    ShotGpuTimings reloadTimings{};
+    if (!renderConfiguredShot("09_Preset_Reloaded", loadedPreset->camera, loadedPreset->dof, kWarmupFrames, baseLiftY, reloadFocusM, reloadTimings)) {
+        return 1;
+    }
+    const std::vector<uint32_t> reloadedPixels = preview.pixels();
+    const auto reloadPpmPath = outDir / "09_Preset_Reloaded.ppm";
+    writeRgba8Ppm(reloadPpmPath, reloadedPixels, kWidth, kHeight);
+
+    const ImageParityMetrics roundTripParity = computeRgba8Parity(refPixels, reloadedPixels, kWidth, kHeight);
+    const bool roundTripPassed = (resetParity.mae >= 5.0) && (roundTripParity.psnrDb >= 35.0);
+    spdlog::info(
+        "[M35Showcase] Saved {} | Round-Trip Parity (Ref vs Reloaded): PSNR={:.2f} dB, MAE={:.4f}/255, RMSE={:.4f}/255, maxDiff={} ({})",
+        reloadPpmPath.filename().string(),
+        roundTripParity.psnrDb,
+        roundTripParity.mae,
+        roundTripParity.rmse,
+        roundTripParity.maxDiff,
+        roundTripPassed ? "PASS" : "FAIL");
+    spdlog::info(
+        "[M35Showcase] GPU DoF Timing Summary (1080p): Bust DoF Off={:.2f} ms | Bust DoF f/1.4={:.2f} ms (DepthOfField pass={:.2f} ms)",
+        bustDofOffMs, bustDofF14TotalMs, bustDofF14PassMs);
+
+    shotsReport.push_back({
+        {"shot", "08_Preset_Reference"},
+        {"dofEnabled", styledDoF.enabled},
+        {"fStop", styledDoF.fStop},
+        {"focusDistanceM", refFocusM},
+        {"focalLengthMm", styledCamera.focalLengthMm},
+        {"totalMs", refTimings.totalMs},
+        {"dofMs", refTimings.dofMs},
+    });
+    shotsReport.push_back({
+        {"shot", "09_Preset_Reloaded"},
+        {"dofEnabled", loadedPreset->dof.enabled},
+        {"fStop", loadedPreset->dof.fStop},
+        {"focusDistanceM", reloadFocusM},
+        {"focalLengthMm", loadedPreset->camera.focalLengthMm},
+        {"totalMs", reloadTimings.totalMs},
+        {"dofMs", reloadTimings.dofMs},
+    });
+
+    nlohmann::json report{
+        {"shots", std::move(shotsReport)},
+        {"gpuTimingSummary", {
+            {"bustDofOffTotalMs", bustDofOffMs},
+            {"bustDofF14TotalMs", bustDofF14TotalMs},
+            {"bustDofF14PassMs", bustDofF14PassMs},
+        }},
+        {"presetRoundTrip", {
+            {"presetFile", presetJsonPath.string()},
+            {"referenceVsResetMae", resetParity.mae},
+            {"referenceVsResetPsnrDb", resetParity.psnrDb},
+            {"referenceVsReloadedMae", roundTripParity.mae},
+            {"referenceVsReloadedRmse", roundTripParity.rmse},
+            {"referenceVsReloadedPsnrDb", roundTripParity.psnrDb},
+            {"referenceVsReloadedMaxDiff", roundTripParity.maxDiff},
+            {"passed", roundTripPassed},
+        }},
+    };
+    std::ofstream(outDir / "M35ShowcaseReport.json") << report.dump(2) << "\n";
+    return roundTripPassed ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1711,10 +2410,14 @@ int main(int argc, char** argv)
     std::string captureStudioShowcaseOutDir;
     std::string captureHairShowcaseOutDir;
     std::string captureCameraShowcaseOutDir;
+    std::string captureM35ShowcaseOutDir;
+    std::string lookDevPresetPath;
     std::string snapshotSmokePath;
     std::string hairstyleOverride;
     std::optional<metallic::render::GroomHairDyePreset> hairColorOverride;
     std::optional<metallic::render::CharacterCameraControls> initialCameraOverride;
+    std::optional<float> dofFstopOverride;
+    std::optional<float> dofFocusOverride;
     DlssSrOverrides dlssOverrides{};
     metallic::render::StudioLightingControls studioLightingControls{};
     metallic::render::CharacterRigRuntimeControls rigControls{};
@@ -1845,6 +2548,8 @@ int main(int argc, char** argv)
             argument == "--capture-facial-expressions" || argument == "--capture-studio-showcase" ||
             argument == "--capture-hair-showcase" || argument == "--hairstyle" || argument == "--hair-color" ||
             argument == "--capture-camera-showcase" || argument == "--camera-preset" || argument == "--focal-mm" ||
+            argument == "--capture-m35-showcase" || argument == "--lookdev-preset" ||
+            argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
             argument == "--studio-lighting" || argument == "--studio-azimuth" ||
             argument == "--expression" || argument == "--eye-gaze" ||
@@ -2005,6 +2710,34 @@ int main(int argc, char** argv)
                 captureHairShowcaseOutDir = value;
             } else if (argument == "--capture-camera-showcase") {
                 captureCameraShowcaseOutDir = value;
+            } else if (argument == "--capture-m35-showcase") {
+                captureM35ShowcaseOutDir = value;
+            } else if (argument == "--lookdev-preset") {
+                lookDevPresetPath = value;
+            } else if (argument == "--dof-fstop") {
+                try {
+                    const float val = std::stof(value);
+                    if (!std::isfinite(val)) {
+                        spdlog::error("Invalid non-finite --dof-fstop value '{}'", value);
+                        return 1;
+                    }
+                    dofFstopOverride = std::clamp(val, 1.0f, 22.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --dof-fstop value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--dof-focus") {
+                try {
+                    const float val = std::stof(value);
+                    if (!std::isfinite(val)) {
+                        spdlog::error("Invalid non-finite --dof-focus value '{}'", value);
+                        return 1;
+                    }
+                    dofFocusOverride = std::clamp(val, 0.05f, 50.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --dof-focus value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--snapshot-smoke") {
                 snapshotSmokePath = value;
                 smokeTest = true;
@@ -2112,6 +2845,27 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    std::optional<metallic::render::CharacterLookDevPreset> loadedLookDevPreset;
+    if (!lookDevPresetPath.empty()) {
+        std::string presetError;
+        const std::filesystem::path resolvedPresetPath = resolveProjectPath(lookDevPresetPath);
+        auto parsedPreset = metallic::render::loadCharacterLookDevPresetFile(resolvedPresetPath, presetError);
+        if (!parsedPreset) {
+            spdlog::error("Failed to load --lookdev-preset '{}': {}", resolvedPresetPath.string(), presetError);
+            return 1;
+        }
+        loadedLookDevPreset = std::move(*parsedPreset);
+        spdlog::info("[HighQualityCharacter] Loaded LookDev preset '{}' from '{}'",
+            loadedLookDevPreset->name, resolvedPresetPath.string());
+        if (sceneOverride.empty() && characterQuery.empty() && !loadedLookDevPreset->outfitScenePath.empty()) {
+            sceneOverride = loadedLookDevPreset->outfitScenePath;
+        }
+        if (studioLightingControls.isDefaultUnmodified()) {
+            studioLightingControls = loadedLookDevPreset->lighting;
+        }
+        metallic::render::applyCharacterRigPresetToControls(loadedLookDevPreset->rig, rigControls);
+    }
+
     const auto localCharacters = metallic::render::listLocalHighQualityCharacterSamples();
     if (listOnly) {
         printDiscoveredCharacters(localCharacters);
@@ -2161,6 +2915,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureM35ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M3.5 Cinematic DoF & LookDev JSON Preset showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM35ShowcaseOutDir);
+        return runM35ShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM35ShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureCameraShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M3.4 portrait camera presets, lens compression & 360 turntable: sample='{}' out='{}'",
             selectedSampleId, captureCameraShowcaseOutDir);
@@ -2292,23 +3058,75 @@ int main(int argc, char** argv)
     spdlog::info("[HighQualityCharacter] Launching sample='{}' scene='{}'", selectedSampleId, selectedScenePath);
 
     metallic::EditorApplication app;
-    if (!hairstyleOverride.empty()) {
-        const bool isMetricScene =
-            toLowerAscii(resolvedScene.generic_string()).find("localcharacters") != std::string::npos ||
-            toLowerAscii(resolvedScene.generic_string()).find("anniefullbody") != std::string::npos;
-        std::string displayName;
-        const std::filesystem::path hsPath = resolveHairstyleAssetPath(hairstyleOverride, isMetricScene, displayName);
-        if (hsPath.empty()) {
-            spdlog::error("Requested --hairstyle '{}' not found.", hairstyleOverride);
-            return 2;
+    if (loadedLookDevPreset.has_value()) {
+        if (!hairstyleOverride.empty()) {
+            const bool isMetricScene =
+                toLowerAscii(resolvedScene.generic_string()).find("localcharacters") != std::string::npos ||
+                toLowerAscii(resolvedScene.generic_string()).find("anniefullbody") != std::string::npos;
+            std::string displayName;
+            const std::filesystem::path hsPath = resolveHairstyleAssetPath(hairstyleOverride, isMetricScene, displayName);
+            if (hsPath.empty()) {
+                spdlog::error("Requested --hairstyle '{}' not found.", hairstyleOverride);
+                return 2;
+            }
+            loadedLookDevPreset->groom.scalpHairstyleAssetPath =
+                metallic::render::normalizeLookDevAssetPathForPreset(hsPath);
+            loadedLookDevPreset->groom.scalpHairstyleName = displayName;
         }
-        app.setInitialHairstyle(hsPath, displayName);
-    }
-    if (hairColorOverride.has_value()) {
-        app.setInitialHairAppearanceOverride(metallic::render::makeGroomHairDyeOverride(*hairColorOverride));
-    }
-    if (initialCameraOverride.has_value()) {
-        app.setInitialCharacterCameraControls(*initialCameraOverride);
+        if (hairColorOverride.has_value()) {
+            loadedLookDevPreset->groom.hairAppearance = metallic::render::makeGroomHairDyeOverride(*hairColorOverride);
+        }
+        if (!studioLightingControls.isDefaultUnmodified()) {
+            loadedLookDevPreset->lighting = studioLightingControls;
+        }
+        if (initialCameraOverride.has_value()) {
+            loadedLookDevPreset->camera = *initialCameraOverride;
+        }
+        if (dofFstopOverride.has_value() || dofFocusOverride.has_value()) {
+            loadedLookDevPreset->dof.enabled = true;
+            if (dofFstopOverride.has_value()) {
+                loadedLookDevPreset->dof.fStop = *dofFstopOverride;
+            }
+            if (dofFocusOverride.has_value()) {
+                loadedLookDevPreset->dof.autoFocusFace = false;
+                loadedLookDevPreset->dof.focusDistanceM = *dofFocusOverride;
+            }
+        }
+        app.setInitialLookDevPreset(std::move(*loadedLookDevPreset));
+    } else {
+        if (!hairstyleOverride.empty()) {
+            const bool isMetricScene =
+                toLowerAscii(resolvedScene.generic_string()).find("localcharacters") != std::string::npos ||
+                toLowerAscii(resolvedScene.generic_string()).find("anniefullbody") != std::string::npos;
+            std::string displayName;
+            const std::filesystem::path hsPath = resolveHairstyleAssetPath(hairstyleOverride, isMetricScene, displayName);
+            if (hsPath.empty()) {
+                spdlog::error("Requested --hairstyle '{}' not found.", hairstyleOverride);
+                return 2;
+            }
+            app.setInitialHairstyle(hsPath, displayName);
+        }
+        if (hairColorOverride.has_value()) {
+            app.setInitialHairAppearanceOverride(metallic::render::makeGroomHairDyeOverride(*hairColorOverride));
+        }
+        if (!studioLightingControls.isDefaultUnmodified()) {
+            app.setInitialStudioLightingControls(studioLightingControls);
+        }
+        if (initialCameraOverride.has_value()) {
+            app.setInitialCharacterCameraControls(*initialCameraOverride);
+        }
+        if (dofFstopOverride.has_value() || dofFocusOverride.has_value()) {
+            metallic::render::CharacterDoFControls dofCtrl{};
+            dofCtrl.enabled = true;
+            if (dofFstopOverride.has_value()) {
+                dofCtrl.fStop = *dofFstopOverride;
+            }
+            if (dofFocusOverride.has_value()) {
+                dofCtrl.autoFocusFace = false;
+                dofCtrl.focusDistanceM = *dofFocusOverride;
+            }
+            app.setInitialCharacterDoFControls(dofCtrl);
+        }
     }
     if (!snapshotSmokePath.empty()) {
         app.setSmokeCleanSnapshotPath(snapshotSmokePath);

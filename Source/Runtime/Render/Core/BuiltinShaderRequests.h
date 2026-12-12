@@ -74,6 +74,7 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
     add("Features/Lighting/ClusterLightGrid", {"clusterLightGridMain"});
     add("Features/Lighting/PrepareLightsPdf", {"prepareLightsPdfMain"});
     add("Features/PostProcess/AutoExposure", {"autoExposureHistogramMain", "autoExposureReducePartialMain", "autoExposureReduceMain", "autoExposureApplyMain"});
+    add("Features/PostProcess/DepthOfField", {"dofPassthroughMain", "dofCocMain", "dofDownsampleMain", "dofTileReduceMain", "dofTileDilateMain", "dofBokehGatherMain", "dofPostFilterMain", "dofCompositeMain"});
     add("Features/PostProcess/SunLensFlare", {"sunLensFlareSourceMain", "sunLensFlareBlurMain", "sunLensFlareCompositeMain"});
     for (bool hdr : {false, true}) {
         for (bool scRgb : {false, true}) {

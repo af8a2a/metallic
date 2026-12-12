@@ -71,6 +71,11 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
     if (matches("Features/PostProcess/AutoExposure", {"autoExposureHistogramMain", "autoExposureReducePartialMain", "autoExposureReduceMain", "autoExposureApplyMain"})) {
         return static_cast<uint32_t>(sizeof(AutoExposureParams));
     }
+    if (matches("Features/PostProcess/DepthOfField", {
+            "dofPassthroughMain", "dofCocMain", "dofDownsampleMain", "dofTileReduceMain",
+            "dofTileDilateMain", "dofBokehGatherMain", "dofPostFilterMain", "dofCompositeMain"})) {
+        return static_cast<uint32_t>(sizeof(GPUBufferSpan));
+    }
     if (matches("Features/PostProcess/SunLensFlare", {"sunLensFlareSourceMain", "sunLensFlareBlurMain", "sunLensFlareCompositeMain"})) {
         return static_cast<uint32_t>(sizeof(GPUBufferSpan));
     }

@@ -1610,6 +1610,7 @@ void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& samp
 
 void EditorApplication::loadBuiltInSample(const char* sampleId)
 {
+    pendingLookDevPreset_.reset();
     if (gpuDrivenScenesOnly_ && (!sampleId || !render::isGPUDrivenSceneSample(sampleId))) {
         renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah and ZorahFull.";
         return;
@@ -1680,6 +1681,10 @@ void EditorApplication::setLookDevRenderPath(render::LookDevRenderPath path)
     historyResources_.invalidateAll();
     copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
     setActivePreviewOutput(renderGraph_.presentationOutputName());
+    if (characterDoFControls_.enabled) {
+        lastAppliedDoFEnabled_ = false;
+        applyCharacterDoFControls(/*forceRender=*/false);
+    }
     renderGraphStatus_ = "LookDev render path changed; inactive passes removed from the graph.";
 }
 
@@ -1767,6 +1772,7 @@ void EditorApplication::loadRenderGraph()
 
 void EditorApplication::loadDroppedScene(const std::filesystem::path& path)
 {
+    pendingLookDevPreset_.reset();
     requestPendingSceneAction(PendingSceneAction::LoadScene, path);
 }
 
@@ -1951,6 +1957,7 @@ void EditorApplication::applySceneCamera(const scene::RenderCamera& camera)
     historyResources_.invalidateAll();
     viewportPreviewNeedsRender_ = true;
     renderGraphStatus_ = "Applied scene camera: " + camera.name;
+    syncAutoFocusDoFIfCameraMoved();
 }
 
 void EditorApplication::ensureDiscoveredEnvironmentPaths()
@@ -2182,6 +2189,10 @@ void EditorApplication::pollSceneLoad()
             graphExecutor_->cancelSceneResourcePreparation();
             readySceneLoad_.reset();
             pendingSceneLoadPath_.clear();
+            if (pendingLookDevPreset_.has_value()) {
+                lookDevPresetStatus_ = "Failed to switch outfit scene for preset '" + pendingLookDevPreset_->name + "'.";
+                pendingLookDevPreset_.reset();
+            }
             sceneStatus_ = log.empty()
                 ? "Failed to prepare scene GPU resources."
                 : "Failed to prepare scene GPU resources: " + log;
@@ -2212,6 +2223,10 @@ void EditorApplication::pollSceneLoad()
         sceneStatus_ = "Scene load cancelled.";
         pendingSceneLoad_ = {};
         pendingSceneLoadPath_.clear();
+        if (pendingLookDevPreset_.has_value()) {
+            lookDevPresetStatus_ = "Preset load cancelled while switching scene.";
+            pendingLookDevPreset_.reset();
+        }
         return;
     }
     if (progress.status == scene::SceneLoadStatus::Failed) {
@@ -2221,6 +2236,10 @@ void EditorApplication::pollSceneLoad()
         spdlog::warn("[Startup] Scene load failed: {}", sceneStatus_);
         pendingSceneLoad_ = {};
         pendingSceneLoadPath_.clear();
+        if (pendingLookDevPreset_.has_value()) {
+            lookDevPresetStatus_ = "Failed to load outfit scene for preset '" + pendingLookDevPreset_->name + "'.";
+            pendingLookDevPreset_.reset();
+        }
         return;
     }
     if (progress.status != scene::SceneLoadStatus::Succeeded) {
@@ -2320,55 +2339,51 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     }
     historyResources_.invalidateAll();
     scene_ = std::move(*loadedScene);
-    // M3.3: Optionally preserve selected 3D Groom hairstyle across compatible outfit swaps,
-    // and apply any CLI startup hair dye override once the GroomSubsystem is live.
-    if (initialHairAppearanceOverride_.has_value()) {
-        std::string activateLog;
-        (void)subsystemHost_.activate(render::GroomSubsystem::kSubsystemId, activateLog);
-        if (auto* groomSub = subsystemHost_.get<render::GroomSubsystem>()) {
-            groomSub->setHairAppearanceOverride(*initialHairAppearanceOverride_);
-            initialHairAppearanceOverride_.reset();
-        }
+    std::optional<render::CharacterLookDevPreset> deferredPreset;
+    if (pendingLookDevPreset_.has_value()) {
+        deferredPreset = std::move(pendingLookDevPreset_);
+        pendingLookDevPreset_.reset();
+    } else if (initialLookDevPreset_.has_value()) {
+        deferredPreset = std::move(initialLookDevPreset_);
+        initialLookDevPreset_.reset();
     }
-    const auto isMetricPath = [](const std::filesystem::path& p) -> bool {
-        std::string s = p.generic_string();
-        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
-    };
-    bool loadedIsMetric = isMetricPath(scene_.documentPath()) || isMetricPath(scene_.sourcePath());
-    for (const auto& gi : scene_.groomInstances()) {
-        if (isMetricPath(gi.assetPath)) {
-            loadedIsMetric = true;
-            break;
-        }
-    }
-    if (!selectedHairstyleAssetPath_.empty()) {
-        const bool selectedIsMetric = isMetricPath(selectedHairstyleAssetPath_);
-        if (wardrobeKeepHairstyleOnSwap_ && selectedIsMetric == loadedIsMetric) {
-            auto isPrimaryScalp = [](const scene::GroomInstance& inst) -> bool {
-                std::string combined = inst.name + " " + inst.assetPath.generic_string();
-                std::transform(combined.begin(), combined.end(), combined.begin(),
-                    [](unsigned char c) { return char(std::tolower(c)); });
-                return combined.find("eyelash") == std::string::npos &&
-                    combined.find("lash") == std::string::npos &&
-                    combined.find("eyebrow") == std::string::npos &&
-                    combined.find("brow") == std::string::npos;
-            };
-            for (const auto& inst : scene_.groomInstances()) {
-                if (isPrimaryScalp(inst)) {
-                    scene::GroomInstance updated = inst;
-                    updated.assetPath = selectedHairstyleAssetPath_;
-                    if (!selectedHairstyleName_.empty()) {
-                        updated.name = selectedHairstyleName_;
-                    }
-                    updated.visible = true;
-                    (void)scene_.Scene::setGroomInstance(std::move(updated));
-                    break;
-                }
+
+    const bool loadedIsMetric = isCurrentSceneMetricFullBody();
+    // M3.3: Optionally preserve selected 3D Groom hairstyle across compatible outfit swaps
+    // (skipped when a deferred LookDev preset specifies the exact target hairstyle & dye).
+    if (!deferredPreset.has_value()) {
+        if (initialHairAppearanceOverride_.has_value()) {
+            std::string activateLog;
+            (void)subsystemHost_.activate(render::GroomSubsystem::kSubsystemId, activateLog);
+            if (auto* groomSub = subsystemHost_.get<render::GroomSubsystem>()) {
+                groomSub->setHairAppearanceOverride(*initialHairAppearanceOverride_);
+                initialHairAppearanceOverride_.reset();
             }
-        } else if (selectedIsMetric != loadedIsMetric) {
-            selectedHairstyleAssetPath_.clear();
-            selectedHairstyleName_.clear();
+        }
+        const auto isMetricPath = [](const std::filesystem::path& p) -> bool {
+            std::string s = p.generic_string();
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
+        };
+        if (!selectedHairstyleAssetPath_.empty()) {
+            const bool selectedIsMetric = isMetricPath(selectedHairstyleAssetPath_);
+            if (wardrobeKeepHairstyleOnSwap_ && selectedIsMetric == loadedIsMetric) {
+                for (const auto& inst : scene_.groomInstances()) {
+                    if (render::classifyCharacterGroomLayer(inst) == render::CharacterGroomLayerRole::Scalp) {
+                        scene::GroomInstance updated = inst;
+                        updated.assetPath = selectedHairstyleAssetPath_;
+                        if (!selectedHairstyleName_.empty()) {
+                            updated.name = selectedHairstyleName_;
+                        }
+                        updated.visible = true;
+                        (void)scene_.Scene::setGroomInstance(std::move(updated));
+                        break;
+                    }
+                }
+            } else if (selectedIsMetric != loadedIsMetric) {
+                selectedHairstyleAssetPath_.clear();
+                selectedHairstyleName_.clear();
+            }
         }
     }
     if (hairstylesDiscovered_ && discoveredHairstylesMetric_ != loadedIsMetric) {
@@ -2394,7 +2409,7 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
         startupEnvironmentPath_.clear();
         setEnvironmentPath(startupHdri);
     }
-    if (!studioLightingControls_.isDefaultUnmodified()) {
+    if (!deferredPreset.has_value() && !studioLightingControls_.isDefaultUnmodified()) {
         applyStudioLightingControls();
     }
     pendingSceneLoad_ = {};
@@ -2416,15 +2431,41 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     viewportPreviewNeedsRender_ = true;
     applyLoadedSceneToRenderGraph(sourcePath);
     pendingSceneStreamAssetPath_.clear();
-    if (preserveCameraForNextSceneLoad_) {
+    if (deferredPreset.has_value()) {
+        preserveCameraForNextSceneLoad_ = false;
+        applyLookDevPresetToCurrentScene(*deferredPreset);
+        lookDevPresetStatus_ = "Loaded preset '" + deferredPreset->name + "'.";
+    } else if (preserveCameraForNextSceneLoad_) {
         preserveCameraForNextSceneLoad_ = false;
     } else {
         applyLoadedSceneCamera();
+    }
+    // Apply any explicit CLI startup overrides (also allowed to override fields on top of --lookdev-preset).
+    if (initialHairAppearanceOverride_.has_value()) {
+        std::string activateLog;
+        (void)subsystemHost_.activate(render::GroomSubsystem::kSubsystemId, activateLog);
+        if (auto* groomSub = subsystemHost_.get<render::GroomSubsystem>()) {
+            groomSub->setHairAppearanceOverride(*initialHairAppearanceOverride_);
+            initialHairAppearanceOverride_.reset();
+        }
+    }
+    if (initialStudioLightingControls_.has_value()) {
+        studioLightingControls_ = *initialStudioLightingControls_;
+        initialStudioLightingControls_.reset();
+        applyStudioLightingControls();
     }
     if (initialCharacterCameraControls_.has_value()) {
         characterCameraControls_ = *initialCharacterCameraControls_;
         initialCharacterCameraControls_.reset();
         applyCharacterCameraControls(/*cameraCut=*/true);
+    }
+    if (initialCharacterDoFControls_.has_value()) {
+        characterDoFControls_ = *initialCharacterDoFControls_;
+        initialCharacterDoFControls_.reset();
+        applyCharacterDoFControls(/*forceRender=*/true);
+    } else if (characterDoFControls_.enabled) {
+        lastAppliedDoFEnabled_ = false;
+        applyCharacterDoFControls(/*forceRender=*/false);
     }
 
     const scene::SceneStats& stats = scene_.stats();
@@ -2488,6 +2529,7 @@ void EditorApplication::switchCharacterOutfitScene(const std::filesystem::path& 
     if (scenePath.empty()) {
         return;
     }
+    pendingLookDevPreset_.reset();
     std::filesystem::path resolved = scenePath;
     if (resolved.is_relative()) {
         resolved = std::filesystem::path(PROJECT_SOURCE_DIR) / resolved;
@@ -2797,25 +2839,8 @@ void EditorApplication::applyCharacterCameraControls(bool cameraCut)
     if (!scene_.valid()) {
         return;
     }
-    float liftY = 0.0f;
-    if (!scene_.sources().empty()) {
-        const float ty = scene_.sources().front().mountMatrix.a13;
-        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
-            liftY = ty;
-        }
-    }
-    auto isMetricPath = [](const std::filesystem::path& p) -> bool {
-        std::string s = p.generic_string();
-        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
-    };
-    bool isMetricFullBody = isMetricPath(scene_.documentPath()) || isMetricPath(scene_.sourcePath());
-    for (const auto& gi : scene_.groomInstances()) {
-        if (isMetricPath(gi.assetPath)) {
-            isMetricFullBody = true;
-            break;
-        }
-    }
+    const float liftY = computeCharacterVerticalLiftY();
+    const bool isMetricFullBody = isCurrentSceneMetricFullBody();
 
     const nlohmann::json cam = render::evaluateCharacterCameraPreset(
         characterCameraControls_,
@@ -2828,6 +2853,383 @@ void EditorApplication::applyCharacterCameraControls(bool cameraCut)
     if (cameraCut) {
         viewportView_.cameraCut();
     }
+    applyCharacterDoFControls(/*forceRender=*/false);
+}
+
+bool EditorApplication::isCurrentSceneMetricFullBody() const
+{
+    auto isMetricPath = [](const std::filesystem::path& p) -> bool {
+        std::string s = p.generic_string();
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
+    };
+    if (isMetricPath(scene_.documentPath()) || isMetricPath(scene_.sourcePath())) {
+        return true;
+    }
+    for (const auto& gi : scene_.groomInstances()) {
+        if (isMetricPath(gi.assetPath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+float EditorApplication::computeCharacterVerticalLiftY() const
+{
+    float liftY = 0.0f;
+    if (!scene_.sources().empty()) {
+        const float ty = scene_.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+    if (const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+        rig != nullptr && rig->hasActiveRigForScene(&scene_)) {
+        const float procLift = rig->effectiveVerticalLiftMeters();
+        if (std::isfinite(procLift) && procLift > 0.0f) {
+            liftY += procLift;
+        }
+    }
+    return std::clamp(liftY, 0.0f, 0.35f);
+}
+
+float EditorApplication::computeCharacterAutoFocusDistanceM() const
+{
+    const auto cam = viewportView_.cameraProperties();
+    const float3 eye = readVec3Property3(cam, "eye");
+    const float3 center = readVec3Property3(cam, "center");
+    const float3 delta = center - eye;
+    const float centerDist = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+    if (!std::isfinite(centerDist) || centerDist < 1e-4f) {
+        return std::clamp(characterDoFControls_.focusDistanceM, 0.05f, 50.0f);
+    }
+    const float3 forward = delta * (1.0f / centerDist);
+
+    float3 faceAnchor{};
+    bool hasLiveEyeAnchor = false;
+    if (const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {
+        render::CharacterEyeAutoFocusResult eyeAf{};
+        if (rig->getLiveEyeAutoFocusWorldPos(&scene_, eye, forward, eyeAf)) {
+            faceAnchor = eyeAf.anchorWorldPos;
+            hasLiveEyeAnchor = true;
+        }
+    }
+    if (!hasLiveEyeAnchor) {
+        const bool isMetric = isCurrentSceneMetricFullBody();
+        const float liftY = isMetric ? computeCharacterVerticalLiftY() : 0.0f;
+        // Static fallback on the posed eye/cornea plane when rig hasn't evaluated yet (frame 0 or rigless portrait).
+        faceAnchor = isMetric
+            ? float3(0.0f, 1.575f + liftY, 0.080f)
+            : float3(0.0f, 0.14f, 0.10f);
+    }
+
+    const float3 toFace = faceAnchor - eye;
+    const float viewZ = toFace.x * forward.x + toFace.y * forward.y + toFace.z * forward.z;
+    const float focusM = (std::isfinite(viewZ) && viewZ > 0.05f) ? viewZ : centerDist;
+    return std::clamp(focusM, 0.05f, 50.0f);
+}
+
+void EditorApplication::applyCharacterDoFControls(bool forceRender)
+{
+    render::clampCharacterDoFControls(characterDoFControls_);
+
+    const float computedAutoFocusM = computeCharacterAutoFocusDistanceM();
+    lastComputedAutoFocusDistanceM_ = computedAutoFocusM;
+    const float effectiveFocusM = characterDoFControls_.autoFocusFace
+        ? computedAutoFocusM
+        : characterDoFControls_.focusDistanceM;
+    const float effectiveFocalMm = std::clamp(characterCameraControls_.focalLengthMm, 16.0f, 200.0f);
+
+    if (!forceRender && !characterDoFControls_.enabled && !lastAppliedDoFEnabled_) {
+        return;
+    }
+
+    bool anyUpdated = false;
+    auto updateGraphDoF = [&](render::RenderGraph& graph) {
+        if (auto* dofNode = graph.findNode(render::kDepthOfFieldGraphNodeName)) {
+            anyUpdated |= graph.setNodeRuntimeProperty(dofNode->id, "enabled", characterDoFControls_.enabled);
+            anyUpdated |= graph.setNodeRuntimeProperty(dofNode->id, "fStop", characterDoFControls_.fStop);
+            anyUpdated |= graph.setNodeRuntimeProperty(dofNode->id, "focusDistanceM", effectiveFocusM);
+            anyUpdated |= graph.setNodeRuntimeProperty(dofNode->id, "focalLengthMm", effectiveFocalMm);
+            anyUpdated |= graph.setNodeRuntimeProperty(dofNode->id, "maxBlurRadiusPx", characterDoFControls_.maxBlurRadiusPx);
+            anyUpdated |= graph.setNodeRuntimeProperty(dofNode->id, "bokehHighlightBoost", characterDoFControls_.bokehHighlightBoost);
+        }
+    };
+
+    updateGraphDoF(renderGraph_);
+    if (lookDevComparisonGraph_) {
+        updateGraphDoF(*lookDevComparisonGraph_);
+    }
+
+    lastAppliedDoFFocusDistanceM_ = effectiveFocusM;
+    lastAppliedDoFFocalLengthMm_ = effectiveFocalMm;
+    lastAppliedDoFEnabled_ = characterDoFControls_.enabled;
+
+    if (anyUpdated && graphExecutor_ != nullptr && graphExecutor_->compiled()) {
+        graphExecutor_->syncRuntimeProperties(renderGraph_);
+    }
+    if (forceRender || anyUpdated) {
+        viewportPreviewNeedsRender_ = true;
+    }
+}
+
+void EditorApplication::syncAutoFocusDoFIfCameraMoved()
+{
+    if (!scene_.valid()) {
+        return;
+    }
+    const float autoFocusM = computeCharacterAutoFocusDistanceM();
+    lastComputedAutoFocusDistanceM_ = autoFocusM;
+    if (!characterDoFControls_.enabled || !characterDoFControls_.autoFocusFace) {
+        return;
+    }
+    if (!lastAppliedDoFEnabled_ ||
+        std::abs(autoFocusM - lastAppliedDoFFocusDistanceM_) > 5e-4f ||
+        std::abs(characterCameraControls_.focalLengthMm - lastAppliedDoFFocalLengthMm_) > 1e-2f) {
+        applyCharacterDoFControls(/*forceRender=*/true);
+    }
+}
+
+void EditorApplication::ensureDiscoveredLookDevPresets()
+{
+    if (lookDevPresetsDiscovered_) {
+        return;
+    }
+    discoveredLookDevPresets_ = render::discoverCharacterLookDevPresets(render::defaultLookDevPresetDirectory());
+    lookDevPresetsDiscovered_ = true;
+}
+
+render::CharacterLookDevPreset EditorApplication::captureCurrentLookDevPreset(
+    std::string_view presetName,
+    std::string_view notes) const
+{
+    render::CharacterLookDevPreset preset{};
+    preset.schemaVersion = render::kCharacterLookDevPresetSchemaVersion;
+    preset.name = std::string(presetName);
+    preset.notes = std::string(notes);
+    preset.savedTimestamp = render::currentUtcTimestampIso8601();
+
+    const std::filesystem::path currentSceneDoc = scene_.documentPath().empty()
+        ? scene_.sourcePath()
+        : scene_.documentPath();
+    preset.outfitScenePath = render::normalizeLookDevAssetPathForPreset(currentSceneDoc);
+    preset.outfitSlotVisibility = render::captureOutfitSlotVisibility(scene_);
+
+    const auto* groomSub = subsystemHost_.get<render::GroomSubsystem>();
+    preset.groom = render::captureCharacterGroomState(scene_, groomSub);
+
+    if (const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {
+        preset.rig = render::captureCharacterRigPresetState(*rig);
+    }
+
+    preset.lighting = studioLightingControls_;
+    preset.camera = characterCameraControls_;
+    preset.dof = characterDoFControls_;
+    if (preset.dof.autoFocusFace) {
+        preset.dof.focusDistanceM = computeCharacterAutoFocusDistanceM();
+    }
+    render::clampCharacterDoFControls(preset.dof);
+    return preset;
+}
+
+bool EditorApplication::saveCurrentLookDevPreset(std::string_view presetName, std::string_view notes)
+{
+    if (!scene_.valid()) {
+        lookDevPresetStatus_ = "Load a character scene before saving a LookDev preset.";
+        return false;
+    }
+    const std::filesystem::path dir = render::defaultLookDevPresetDirectory();
+    const std::filesystem::path targetPath = render::makeLookDevPresetFilePath(dir, presetName);
+    const render::CharacterLookDevPreset preset = captureCurrentLookDevPreset(presetName, notes);
+
+    std::string error;
+    const render::Result<> res = render::saveCharacterLookDevPresetFile(targetPath, preset, error);
+    if (!res) {
+        lookDevPresetStatus_ = error.empty() ? "Failed to save LookDev preset." : ("Save failed: " + error);
+        spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
+        return false;
+    }
+    lookDevPresetsDiscovered_ = false;
+    ensureDiscoveredLookDevPresets();
+    lookDevPresetStatus_ = "Saved '" + preset.name + "' -> " + targetPath.filename().string();
+    spdlog::info("[LookDevPreset] Saved preset '{}' to '{}'", preset.name, targetPath.string());
+    return true;
+}
+
+bool EditorApplication::loadLookDevPresetFromFile(const std::filesystem::path& filePath)
+{
+    std::string error;
+    auto loaded = render::loadCharacterLookDevPresetFile(filePath, error);
+    if (!loaded) {
+        lookDevPresetStatus_ = error.empty() ? "Failed to load LookDev preset." : ("Load failed: " + error);
+        spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
+        return false;
+    }
+    copyToBuffer(loaded->name, lookDevPresetNameBuffer_, sizeof(lookDevPresetNameBuffer_));
+    copyToBuffer(loaded->notes, lookDevPresetNotesBuffer_, sizeof(lookDevPresetNotesBuffer_));
+    applyLookDevPreset(*loaded, /*allowSceneSwitch=*/true);
+    return true;
+}
+
+void EditorApplication::applyLookDevPreset(
+    const render::CharacterLookDevPreset& preset,
+    bool allowSceneSwitch)
+{
+    const std::filesystem::path currentSceneDoc = scene_.documentPath().empty()
+        ? scene_.sourcePath()
+        : scene_.documentPath();
+
+    auto sameScenePath = [](const std::filesystem::path& currentDoc, const std::string& presetStoredPath) -> bool {
+        if (presetStoredPath.empty()) {
+            return true;
+        }
+        if (currentDoc.empty()) {
+            return false;
+        }
+        const std::filesystem::path target = render::resolveLookDevPresetAssetPath(presetStoredPath);
+        std::error_code ec;
+        if (std::filesystem::exists(currentDoc, ec) && !ec &&
+            std::filesystem::exists(target, ec) && !ec) {
+            std::error_code eqEc;
+            if (std::filesystem::equivalent(currentDoc, target, eqEc) && !eqEc) {
+                return true;
+            }
+        }
+        auto lower = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            return s;
+        };
+        return lower(render::normalizeLookDevAssetPathForPreset(currentDoc)) ==
+            lower(render::normalizeLookDevAssetPathForPreset(target));
+    };
+
+    if (allowSceneSwitch && !preset.outfitScenePath.empty() &&
+        (!scene_.valid() || !sameScenePath(currentSceneDoc, preset.outfitScenePath))) {
+        const std::filesystem::path targetScene = render::resolveLookDevPresetAssetPath(preset.outfitScenePath);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(targetScene, ec)) {
+            lookDevPresetStatus_ = "Preset outfit scene not found: " + preset.outfitScenePath;
+            spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
+            return;
+        }
+        pendingLookDevPreset_ = preset;
+        preserveCameraForNextSceneLoad_ = false;
+        lookDevPresetStatus_ = "Switching outfit scene to apply preset '" + preset.name + "'...";
+        requestPendingSceneAction(PendingSceneAction::LoadScene, targetScene);
+        return;
+    }
+
+    if (!scene_.valid()) {
+        lookDevPresetStatus_ = "No scene loaded to apply LookDev preset.";
+        return;
+    }
+    applyLookDevPresetToCurrentScene(preset);
+    lookDevPresetStatus_ = "Applied preset '" + preset.name + "' (instant, same scene).";
+}
+
+void EditorApplication::applyLookDevPresetToCurrentScene(const render::CharacterLookDevPreset& preset)
+{
+    if (!scene_.valid()) {
+        return;
+    }
+
+    // 1. Modular outfit slot visibility
+    const bool slotsChanged = render::applyOutfitSlotVisibility(scene_, preset.outfitSlotVisibility);
+
+    // 2. 3D Groom hairstyle (skip geometry swap if already matching current scalp asset)
+    bool groomTopologyChanged = false;
+    if (!preset.groom.scalpHairstyleAssetPath.empty()) {
+        const std::filesystem::path hsPath = render::resolveLookDevPresetAssetPath(preset.groom.scalpHairstyleAssetPath);
+        std::error_code hsEc;
+        if (std::filesystem::is_regular_file(hsPath, hsEc)) {
+            std::filesystem::path currentScalpPath;
+            for (const auto& inst : scene_.groomInstances()) {
+                if (render::classifyCharacterGroomLayer(inst) == render::CharacterGroomLayerRole::Scalp) {
+                    currentScalpPath = inst.assetPath;
+                    break;
+                }
+            }
+            bool sameHair = false;
+            if (!currentScalpPath.empty()) {
+                const std::filesystem::path resolvedCurrent = currentScalpPath.is_relative()
+                    ? (std::filesystem::path(PROJECT_SOURCE_DIR) / currentScalpPath)
+                    : currentScalpPath;
+                std::error_code eqEc;
+                sameHair = (resolvedCurrent.lexically_normal() == hsPath.lexically_normal()) ||
+                    (std::filesystem::exists(resolvedCurrent, eqEc) && !eqEc &&
+                     std::filesystem::equivalent(resolvedCurrent, hsPath, eqEc) && !eqEc);
+            }
+            if (!sameHair) {
+                std::filesystem::path storedPath = hsPath;
+                std::error_code relEc;
+                const auto rel = std::filesystem::relative(hsPath, PROJECT_SOURCE_DIR, relEc);
+                if (!relEc && !rel.empty() && !rel.is_absolute() && rel.begin()->string() != "..") {
+                    storedPath = rel;
+                }
+                groomTopologyChanged = switchCharacterHairstyle(storedPath, preset.groom.scalpHairstyleName);
+            } else {
+                selectedHairstyleAssetPath_ = currentScalpPath;
+                selectedHairstyleName_ = preset.groom.scalpHairstyleName;
+            }
+        } else {
+            spdlog::warn("[LookDevPreset] Hairstyle asset not found: '{}'", hsPath.string());
+        }
+    }
+    // Apply per-layer groom visibility AFTER switchCharacterHairstyle so scalpVisible=false is preserved.
+    const bool groomVisChanged = render::applyCharacterGroomLayerVisibility(scene_, preset.groom);
+
+    // 3. Zero-reload live hair dye / appearance
+    {
+        std::string groomActLog;
+        (void)subsystemHost_.activate(render::GroomSubsystem::kSubsystemId, groomActLog);
+        if (auto* groomSub = subsystemHost_.get<render::GroomSubsystem>()) {
+            groomSub->setHairAppearanceOverride(preset.groom.hairAppearance);
+        } else {
+            initialHairAppearanceOverride_ = preset.groom.hairAppearance;
+        }
+    }
+    if ((slotsChanged || groomVisChanged) && !groomTopologyChanged) {
+        notifyScenePropertiesChanged();
+    }
+
+    // 4. Character Rig controls, pose, facial expression, gaze & GPU body/facial morph weights
+    {
+        std::string rigActLog;
+        (void)subsystemHost_.activate(render::CharacterRigSubsystem::kSubsystemId, rigActLog);
+        if (auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {
+            render::applyCharacterRigPresetState(preset.rig, *rig);
+        }
+    }
+
+    // 5. Portrait Studio Lighting
+    studioLightingControls_ = preset.lighting;
+    applyStudioLightingControls();
+
+    // 6. Portrait Camera & Turntable (also computes updated auto-focus target)
+    characterCameraControls_ = preset.camera;
+    turntableLastTickSeconds_ = 0.0;
+    applyCharacterCameraControls(/*cameraCut=*/true);
+
+    // 7. Cinematic Depth of Field
+    characterDoFControls_ = preset.dof;
+    render::clampCharacterDoFControls(characterDoFControls_);
+    lastAppliedDoFEnabled_ = false;
+    applyCharacterDoFControls(/*forceRender=*/true);
+}
+
+bool EditorApplication::deleteLookDevPresetFile(const std::filesystem::path& filePath)
+{
+    std::string error;
+    const render::Result<> res = render::deleteCharacterLookDevPresetFile(filePath, error);
+    if (!res) {
+        lookDevPresetStatus_ = error.empty() ? "Failed to delete LookDev preset." : ("Delete failed: " + error);
+        spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
+        return false;
+    }
+    lookDevPresetsDiscovered_ = false;
+    ensureDiscoveredLookDevPresets();
+    lookDevPresetStatus_ = "Deleted preset " + filePath.filename().string();
+    return true;
 }
 
 void EditorApplication::tickCharacterTurntable()

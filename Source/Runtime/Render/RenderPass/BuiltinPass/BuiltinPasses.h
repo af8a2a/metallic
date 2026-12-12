@@ -47,6 +47,7 @@ std::unique_ptr<RenderGraphPass> createShellFurLightingPass();
 std::unique_ptr<RenderGraphPass> createShellFurBlendPass();
 std::unique_ptr<RenderGraphPass> createVisibilityBufferMaterialPass();
 std::unique_ptr<RenderGraphPass> createAutoExposurePass();
+std::unique_ptr<RenderGraphPass> createDepthOfFieldPass();
 std::unique_ptr<RenderGraphPass> createSunLensFlarePass();
 std::unique_ptr<RenderGraphPass> createSliderDebugPass();
 std::unique_ptr<RenderGraphPass> createTriangleRasterPass();
