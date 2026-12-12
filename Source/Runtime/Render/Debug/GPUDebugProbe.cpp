@@ -34,7 +34,29 @@ uint32_t scalarBits(const DebugValue& value, std::string_view type)
     }
     return std::bit_cast<uint32_t>(value.get<float>());
 }
+
+const char* probeFieldError(const debug::DebugTypeDesc& layout, const debug::DebugFieldDesc& field, uint64_t component)
+{
+    if (field.type != "u32" && field.type != "i32" && field.type != "f32") {
+        return "GPU probes support u32/i32/f32 fields";
+    }
+    if (!layout.stride || layout.stride % 4 || field.offset % 4 || field.offset + component * 4 + 4 > layout.stride ||
+        field.bitOffset >= 32 || field.bitWidth > 32 - field.bitOffset || field.scale > UINT32_MAX ||
+        (field.bitWidth && field.type != "u32")) {
+        return "Unsupported GPU field alignment or bit layout";
+    }
+    const auto mask = field.bitWidth ? UINT32_MAX >> (32 - field.bitWidth) : UINT32_MAX;
+    if (uint64_t(mask) * field.scale > UINT32_MAX) { return "Scaled GPU field exceeds u32"; }
+    return nullptr;
+}
 } // namespace
+
+bool hasDebugProbeField(const debug::DebugTypeDesc& layout)
+{
+    return std::ranges::any_of(layout.fields, [&](const auto& field) {
+        return field.count && !probeFieldError(layout, field, 0);
+    });
+}
 
 debug::DebugResult<std::vector<PreparedDebugProbe>> prepareDebugProbes(
     const DebugValue& specification, std::span<const DebugResourceBinding> resources,
@@ -65,14 +87,10 @@ debug::DebugResult<std::vector<PreparedDebugProbe>> prepareDebugProbes(
             const auto fieldName = spec.value("field", "value");
             auto field = std::find_if(layout.fields.begin(), layout.fields.end(), [&](const auto& f) { return f.name == fieldName; });
             if (field == layout.fields.end()) { reject("LayoutMismatch", "Unknown probe field"); }
-            if (field->type != "u32" && field->type != "i32" && field->type != "f32") { reject("Unsupported", "GPU probes support u32/i32/f32 fields"); }
             const auto component = debug::debugUnsigned(spec.value("component", DebugValue(0)));
             if (component >= field->count) { reject("OutOfRange", "Vector component outside field"); }
-            if (!layout.stride || layout.stride % 4 || field->offset % 4 || field->offset + component * 4 + 4 > layout.stride ||
-                field->bitOffset >= 32 || field->bitWidth > 32 - field->bitOffset || field->scale > UINT32_MAX ||
-                (field->bitWidth && field->type != "u32")) { reject("Unsupported", "Unsupported GPU field alignment or bit layout"); }
+            if (const auto* error = probeFieldError(layout, *field, component)) { reject("Unsupported", error); }
             const auto mask = field->bitWidth ? UINT32_MAX >> (32 - field->bitWidth) : UINT32_MAX;
-            if (uint64_t(mask) * field->scale > UINT32_MAX) { reject("Unsupported", "Scaled GPU field exceeds u32"); }
             const uint64_t offset = debug::debugUnsigned(spec.value("offset", DebugValue(0)));
             const uint64_t count = debug::debugUnsigned(spec.at("count"), 16u << 20);
             const auto& desc = source->buffer->desc();

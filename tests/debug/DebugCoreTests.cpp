@@ -106,6 +106,88 @@ TEST(DebugCore, CheckpointDiscoveryReflectsRegistrationNotResourceSupport)
     EXPECT_EQ(probeAt("Inactive", "AfterPass")["error"]["code"], "Unsupported");
 }
 
+TEST(DebugCore, CheckpointResourcesUseTheLatestCompletedSampleOfThisGraphGeneration)
+{
+    DebugCore core;
+    auto declaration = graph();
+    declaration["passes"].push_back({{"name", "Resolve"}, {"active", true},
+        {"checkpoints", {"Early", "Late", "AfterPass"}}});
+    declaration["passes"].push_back({{"name", "Missing"}, {"active", true}, {"checkpoints", {"AfterPass"}}});
+    declaration["passes"].push_back({{"name", "Disabled"}, {"active", false}, {"checkpoints", {"AfterPass"}}});
+    declaration["subsystems"] = {{{"name", "Stream"}, {"active", true}, {"checkpoints", {"Pages"}}}};
+    core.setGraph(declaration);
+
+    DebugSnapshot sample;
+    sample.evidence.graph = "graph";
+    sample.evidence.generation = 1;
+    sample.evidence.execution = 5;
+    sample.evidence.sample = 30;
+    sample.evidence.provenance = {{"executionComplete", true}, {"completion", "Ready"}};
+    auto& observed = sample.values["checkpointResources"];
+    const DebugValue buffer = {{{"id", "ids"}, {"capture", true}, {"probe", true}, {"allocation", 9}}};
+    const DebugValue color = {{{"id", "color"}, {"capture", true}, {"probe", false}, {"allocation", 3}}};
+    const DebugValue unavailable = {{{"id", "depth"}, {"capture", false}, {"probe", false}, {"reason", "uninitialized"}}};
+    observed["Cull"]["AfterPass"] = buffer;
+    observed["Resolve"]["Early"] = unavailable;
+    observed["Resolve"]["Late"] = color;
+    observed["Resolve"]["Undeclared"] = buffer;
+    observed["Disabled"]["AfterPass"] = buffer;
+    observed["Stream"]["Pages"] = DebugValue::array();
+    core.publish(sample);
+
+    // Simulate late completion and several newer samples ineligible for this graph.
+    auto other = sample;
+    other.values["checkpointResources"]["Cull"]["AfterPass"] = color;
+    other.evidence.sample = 29;
+    core.publish(other);
+    other.evidence.sample = 31;
+    other.evidence.graph = "elsewhere";
+    core.publish(other);
+    other.evidence.graph = "graph";
+    other.evidence.sample = 32;
+    other.evidence.generation = 2;
+    core.publish(other);
+    other.evidence.generation = 1;
+    other.evidence.sample = 33;
+    other.evidence.provenance["executionComplete"] = false;
+    core.publish(other);
+    other.evidence.sample = 34;
+    other.evidence.provenance = {{"executionComplete", true}, {"completion", "Untracked"}};
+    core.publish(other);
+
+    const auto view = request(core, "rg.describe").at("result");
+    EXPECT_EQ(request(core, "hello").at("result").at("graph"), view);
+    EXPECT_EQ(view.at("checkpointEvidence").at("sample"), 30);
+    EXPECT_EQ(view.at("checkpointEvidence").at("execution"), 5);
+    const auto& passes = view.at("passes");
+    EXPECT_EQ(passes.at(0).at("checkpointResources").at("AfterPass"), buffer);
+    EXPECT_EQ(passes.at(0).at("checkpointAvailability").at("probe"), "available");
+    const auto& resolve = passes.at(1);
+    EXPECT_EQ(resolve.at("checkpointResources").at("Early"), unavailable);
+    EXPECT_EQ(resolve.at("checkpointResources").at("Late"), color);
+    EXPECT_FALSE(resolve.at("checkpointResources").contains("Undeclared"));
+    EXPECT_EQ(resolve.at("checkpointAvailability").at("capture"), "available");
+    EXPECT_EQ(resolve.at("checkpointAvailability").at("probe"), "unknown");
+    EXPECT_FALSE(passes.at(2).contains("checkpointResources"));
+    EXPECT_FALSE(passes.at(3).contains("checkpointResources"));
+    EXPECT_EQ(view.at("subsystems").at(0).at("checkpointAvailability").at("capture"), "unsupported");
+
+    // An observed empty point is conclusive. Do not union old resources into a new frame.
+    sample.evidence.sample = 35;
+    observed["Resolve"]["Late"] = DebugValue::array();
+    observed["Resolve"]["AfterPass"] = DebugValue::array();
+    core.publish(sample);
+    const auto latest = request(core, "rg.describe").at("result");
+    EXPECT_TRUE(latest.at("passes").at(1).at("checkpointResources").at("Late").empty());
+    EXPECT_EQ(latest.at("passes").at(1).at("checkpointAvailability").at("capture"), "unsupported");
+
+    core.setGraph(graph(3));
+    const auto next = request(core, "rg.describe").at("result");
+    EXPECT_FALSE(next.contains("checkpointEvidence"));
+    EXPECT_FALSE(next.at("passes").at(0).contains("checkpointResources"));
+    EXPECT_EQ(next.at("passes").at(0).at("checkpointAvailability").at("probe"), "unknown");
+}
+
 TEST(DebugCore, PerfCapabilitiesKeepsLiveVerificationSeparateFromRepositorySupport)
 {
     DebugCore core;
