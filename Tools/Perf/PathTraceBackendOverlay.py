@@ -33,14 +33,23 @@ ARM_ALIASES = {
 OWNER_SOURCE = "Modules/OpenPBRPathTracing.slang"
 VERTEX_SOURCE = "Modules/OpenPBRPathTracing/OpenPBRPathVertex.slang"
 SURFACE_SOURCE = "Modules/OpenPBRSurface.slang"
-GUIDES_SOURCE = "Modules/OpenPBRPathTracing/OpenPBRGuides.slang"
+GUIDES_SOURCE = "Modules/OpenPBRGuidesCore.slang"
+TRACE_SOURCE = "Modules/OpenPBRPathTracing/OpenPBRPathTrace.slang"
+CONTINUATION_SOURCE = "Modules/OpenPBRPathTracing/OpenPBRPathContinuation.slang"
 ENTRY_SOURCE = "Features/PathTracing/OpenPBRRayQueryPathTraceGuides.slang"
 BACKEND_SOURCE = "Modules/OpenPBRPathTracing/PathTraceMaterialBackendExperiment.slang"
-SOURCE_FILES = (OWNER_SOURCE, VERTEX_SOURCE, SURFACE_SOURCE, GUIDES_SOURCE, ENTRY_SOURCE)
+SOURCE_FILES = (OWNER_SOURCE, VERTEX_SOURCE, SURFACE_SOURCE, GUIDES_SOURCE, TRACE_SOURCE, CONTINUATION_SOURCE, ENTRY_SOURCE)
 FIBER_BRANCH = "    if (materialDomain(transport) == kMaterialDomainFiber) {"
+FIBER_GUARD = "#if !defined(METALLIC_SCENE_HAS_FIBER) || METALLIC_SCENE_HAS_FIBER"
+ALPHA_GUARD = "#if !METALLIC_PT_OPAQUE_ONLY && !(defined(METALLIC_SCENE_NO_ALPHA_COVERAGE) && METALLIC_SCENE_NO_ALPHA_COVERAGE)"
 COVERAGE_BRANCH = "    if (transport.textureParams.w > 1.5 && push.debugView == kOpenPBRDebugViewFinal) {"
-TRANSPORT_LOAD = "    SceneMaterialData transport = loadSceneMaterial(hit.materialIndex);"
+TRANSPORT_LOAD = (FIBER_GUARD + " || (" + ALPHA_GUARD.removeprefix("#if ") + ")\n"
+                  "    SceneMaterialData transport = loadSceneMaterial(hit.materialIndex);\n#endif")
+GUIDE_LOAD = "    let transport = loadSceneMaterial(hit.materialIndex);\n"
 GUIDE_CALL = "    SceneSurfaceSummary summary = evaluateSceneSurfaceGuides(hit, push, rayCone, ray.direction, seed);"
+GUIDE_EXPORT = "__exported import OpenPBRGuidesCore;"
+PATH_GUIDE_CALL = "evaluateAndWriteOpenPbrPrimaryGuides(guidePixel, ray, rayCone,"
+SINGLE_GUIDE_CALL = "queryOpenPbrPrimaryStage(pixel, ray, rayCone, push, primaryHit);"
 OWNER_INCLUDE = '__include "OpenPBRPathTracing/OpenPBRPathContinuation.slang";'
 VERTEX_SIGNATURE = """public OpenPBRPathControl shadeOpenPBRPathVertex(
     bool found, HitInfo hit, ScenePathTracePush push,
@@ -54,6 +63,9 @@ VERTEX_SIGNATURE = """public OpenPBRPathControl shadeOpenPBRPathVertex(
 #if (SHARC_UPDATE || SHARC_QUERY)
     , inout OpenPBRCacheContext cache
 #endif
+#if METALLIC_PT_PATH_DIAGNOSTICS
+    , uint diagnosticRow = 0xffffffffu
+#endif
 )"""
 GUIDE_SIGNATURE = """public SceneSurfaceSummary evaluateSceneSurfaceGuides(inout HitInfo hit, ScenePathTracePush push,
     RayCone rayCone, float3 rayDirection, inout uint seed)"""
@@ -63,6 +75,9 @@ VERTEX_ARGUMENTS = """found, hit, push, ray, rayCone, seed, depth,
             alphaLayers, primaryEndpoint, primaryOrigin, primarySurface
 #if (SHARC_UPDATE || SHARC_QUERY)
             , cache
+#endif
+#if METALLIC_PT_PATH_DIAGNOSTICS
+            , diagnosticRow
 #endif"""
 GUIDE_ARGUMENTS = "hit, push, rayCone, rayDirection, seed"
 
@@ -135,16 +150,17 @@ def function_parts(source, signature):
     return start, opening, ending, source[opening + 1:ending - 1]
 
 
-def remove_fiber_branch(body, next_anchor):
-    """Delete the complete standalone branch; preserve every remaining byte."""
-    if body.count(FIBER_BRANCH) != 1:
-        raise ValueError("Expected exactly one material-domain Fiber branch")
-    start = body.index(FIBER_BRANCH)
-    ending = brace_end(body, start + len(FIBER_BRANCH) - 1)
-    if not body.startswith("\n" + next_anchor, ending):
+def remove_fiber_branch(body, next_anchor, load=""):
+    """Remove exactly the guarded Fiber scope, never any of the following coverage code."""
+    begin = FIBER_GUARD + "\n" + load + FIBER_BRANCH
+    if body.count(FIBER_BRANCH) != 1 or body.count(begin) != 1:
+        raise ValueError("Expected exactly one guarded material-domain Fiber branch")
+    start = body.index(begin)
+    ending = brace_end(body, start + len(begin) - 1)
+    if not body.startswith("\n#endif\n" + next_anchor, ending):
         raise ValueError("Fiber dispatch is no longer followed by the expected unchanged path")
-    removed = body[start:ending + 1]
-    return body[:start] + body[ending + 1:], removed
+    ending += len("\n#endif\n")
+    return body[:start] + body[ending:], body[start:ending]
 
 
 def validate_owned(source, owner, namespace=None):
@@ -171,7 +187,9 @@ def load_sources(shader_root):
             (OWNER_SOURCE, "module OpenPBRPathTracing;", None),
             (VERTEX_SOURCE, "implementing OpenPBRPathTracing;", "namespace Metallic.OpenPBRPathTracing"),
             (SURFACE_SOURCE, "module OpenPBRSurface;", "namespace Metallic.SceneOpenPBR"),
-            (GUIDES_SOURCE, "implementing OpenPBRPathTracing;", "namespace Metallic.OpenPBRPathTracing"),
+            (GUIDES_SOURCE, "module OpenPBRGuidesCore;", "namespace Metallic.OpenPBRPathTracing"),
+            (TRACE_SOURCE, "implementing OpenPBRPathTracing;", "namespace Metallic.OpenPBRPathTracing"),
+            (CONTINUATION_SOURCE, "implementing OpenPBRPathTracing;", "namespace Metallic.OpenPBRPathTracing"),
             (ENTRY_SOURCE, "module OpenPBRRayQueryPathTraceGuides;", None)):
         validate_owned(sources[relative], owner, namespace)
     entry = sources[ENTRY_SOURCE]
@@ -180,8 +198,11 @@ def load_sources(shader_root):
                    '    Metallic.OpenPBRPathTracing::dispatchOpenPbrRayQueryPathTraceGuides(id);'):
         if entry.count(anchor) != 1:
             raise ValueError("Real Guides entrypoint layout changed: " + anchor)
-    if sources[OWNER_SOURCE].count(OWNER_INCLUDE) != 1 or sources[GUIDES_SOURCE].count(GUIDE_CALL) != 1:
-        raise ValueError("Shared owner include or independent guide call changed")
+    for relative, anchor in ((OWNER_SOURCE, OWNER_INCLUDE), (OWNER_SOURCE, GUIDE_EXPORT),
+                             (GUIDES_SOURCE, GUIDE_CALL), (TRACE_SOURCE, PATH_GUIDE_CALL),
+                             (CONTINUATION_SOURCE, SINGLE_GUIDE_CALL)):
+        if sources[relative].count(anchor) != 1:
+            raise ValueError("Shared owner or independent guide call changed: " + relative)
     if (shader_root / BACKEND_SOURCE).exists():
         raise ValueError("Shader input already contains a backend experiment")
     return sources, hashes
@@ -193,7 +214,7 @@ def vertex_edits(source):
         raise ValueError("Found-vertex full material load changed")
     boundary = body.index(TRANSPORT_LOAD)
     prefix, general = body[:boundary], body[boundary:]
-    no_fiber, removed = remove_fiber_branch(general, COVERAGE_BRANCH)
+    no_fiber, removed = remove_fiber_branch(general, ALPHA_GUARD + "\n" + COVERAGE_BRANCH)
     # These anchors define this experiment's transport, alpha and Slab boundary.
     for anchor in ("    rayCone = propagateRayCone(rayCone, hit.t);",
                    "    if (!openPbrDebugFlag(push, kOpenPBRDebugDisableVolumeAttenuation)) {",
@@ -201,8 +222,8 @@ def vertex_edits(source):
         if prefix.count(anchor) != 1:
             raise ValueError("Common vertex prefix changed: " + anchor)
     for anchor in (COVERAGE_BRANCH, "        if (rand(seed) >= alpha) {", "            --depth;",
-                   "#if METALLIC_CUSTOM_MATERIALS", "makeSceneSlabMaterialProgram<SceneSingleSlabModel>",
-                   "makeSceneSlabMaterialProgram<SceneDualSlabModel>", "    return shadeOpenPBRSurfacePathVertex(hit, push,"):
+                   "#if METALLIC_CUSTOM_MATERIALS", "makeSceneSlabMaterialProgram<SceneDualSlabModel>",
+                   "    return shadeOpenPBRSurfacePathVertex(hit, push,"):
         if general.count(anchor) != 1 or no_fiber.count(anchor) != 1:
             raise ValueError("Found-vertex coverage/Slab/OpenPBR layout changed: " + anchor)
     if general.count("shadeSceneFiber(") != 1 or "shadeSceneFiber(" in no_fiber or "kMaterialDomainFiber" in no_fiber:
@@ -221,12 +242,10 @@ def vertex_edits(source):
 
 def surface_edits(source):
     _, _, ending, body = function_parts(source, GUIDE_SIGNATURE)
-    next_anchor = "    let context = sceneSurfaceMaterialContextForRay(hit, rayCone, rayDirection);"
-    no_fiber, removed = remove_fiber_branch(body, next_anchor)
-    for anchor in ("    let transport = loadSceneMaterial(hit.materialIndex);", next_anchor,
-                   "#if METALLIC_CUSTOM_MATERIALS", "makeSceneSlabMaterialProgram<SceneSingleSlabModel>",
-                   "makeSceneSlabMaterialProgram<SceneDualSlabModel>",
-                   "makeOpenPBRMaterialProgram(hit, push, rayCone, rayDirection, seed, true, false)"):
+    next_anchor = "    let context = sceneSurfaceMaterialContextForRay(hit, rayCone, rayDirection, false);"
+    no_fiber, removed = remove_fiber_branch(body, next_anchor, GUIDE_LOAD)
+    for anchor in (next_anchor, "#if METALLIC_CUSTOM_MATERIALS", "makeSceneSlabMaterialProgram<SceneDualSlabModel>",
+                   "makeOpenPBRMaterialProgram(hit.rayConeLodConstant, push, rayCone, rayDirection, seed, true, false)"):
         if body.count(anchor) != 1 or no_fiber.count(anchor) != 1:
             raise ValueError("Independent guide material policy changed: " + anchor)
     if body.count("summarizeFiberGuides(") != 1 or "summarizeFiberGuides(" in no_fiber or "kMaterialDomainFiber" in no_fiber:
@@ -243,6 +262,28 @@ def method_signature(signature, old_name, new_name):
     return "\n".join(line if line.startswith("#") else "    " + line for line in lines)
 
 
+def guide_edits(source):
+    # GuidesCore is also imported by the split and wavefront entry points. Keep
+    # their default material evaluation and pass the selected type down from
+    # PathTracing, never importing PathTracing into the module it re-exports.
+    method = method_signature(GUIDE_SIGNATURE, "evaluateSceneSurfaceGuides", "evaluateGuides")
+    types = ("public interface ISceneGuideBackend\n{\n" + method + ";\n};\n\n"
+             "public struct DefaultSceneGuideBackend : ISceneGuideBackend\n{\n" + method +
+             "\n    {\n        return evaluateSceneSurfaceGuides(" + GUIDE_ARGUMENTS + ");\n    }\n};\n\n")
+    parameter = "<TBackend : ISceneGuideBackend = DefaultSceneGuideBackend>"
+    for declaration in ("public DLSSRRGuideData evaluateOpenPbrDlssRrGuides",
+                        "public void evaluateAndWriteOpenPbrPrimaryGuides",
+                        "public bool queryOpenPbrPrimaryStage"):
+        source = replace_once(source, declaration + "(", declaration + parameter + "(")
+    source = replace_once(source, "public DLSSRRGuideData evaluateOpenPbrDlssRrGuides",
+                          types + "public DLSSRRGuideData evaluateOpenPbrDlssRrGuides")
+    source = replace_once(source, GUIDE_CALL, GUIDE_CALL.replace("evaluateSceneSurfaceGuides", "TBackend.evaluateGuides"))
+    source = replace_once(source, "guides = evaluateOpenPbrDlssRrGuides(",
+                          "guides = evaluateOpenPbrDlssRrGuides<TBackend>(")
+    stage = "    evaluateAndWriteOpenPbrPrimaryGuides(pixel, ray, rayCone, push, found, primaryHit);\n    return found;"
+    return replace_once(source, stage, stage.replace("Guides(", "Guides<TBackend>("))
+
+
 def backend_source(mechanism, feature):
     vertex = method_signature(VERTEX_SIGNATURE, "shadeOpenPBRPathVertex", "shadeFoundMaterial")
     guides = method_signature(GUIDE_SIGNATURE, "evaluateSceneSurfaceGuides", "evaluateGuides")
@@ -254,7 +295,7 @@ import Material;
 import SceneSurface;
 import SceneSurfaceMaterial;
 import ScenePathTypes;
-import ScenePathTracing;
+import SceneRayTraversal;
 import OpenPBRSurface;
 import SHARC;
 
@@ -265,11 +306,11 @@ using Metallic.Material;
 using Metallic.SceneSurface;
 using Metallic.ScenePathTracing;
 
-// A complete material dispatch boundary, rather than boolean policy fields.
-public interface IScenePathTraceMaterialBackend
+// The same backend controls the vertex and its independently sampled guides.
+public interface IScenePathTraceMaterialBackend : ISceneGuideBackend
 {
 """
-    source += vertex + ";\n" + guides + ";\n};\n\n"
+    source += vertex + ";\n};\n\n"
     for name, vertex_helper, guide_helper in (
             ("GeneralScenePathTraceMaterialBackend", "shadeOpenPBRFoundMaterialGeneral", "evaluateSceneSurfaceGuides"),
             ("NoFiberScenePathTraceMaterialBackend", "shadeOpenPBRFoundMaterialNoFiber", "evaluateSceneSurfaceGuidesNoFiber")):
@@ -312,6 +353,7 @@ def plan_overlay(shader_root: Path, arm: str) -> dict:
     # share exactly the same known source layout and fail together on drift.
     vertex, vertex_metadata = vertex_edits(sources[VERTEX_SOURCE])
     surface, guide_metadata = surface_edits(sources[SURFACE_SOURCE])
+    guides = guide_edits(sources[GUIDES_SOURCE])
     feature = "no-fiber" if arm.endswith("no-fiber") else "general"
     mechanism = "original" if arm == "original-general" else arm.split("-")[1]
     files = {}
@@ -322,8 +364,11 @@ def plan_overlay(shader_root: Path, arm: str) -> dict:
                 OWNER_INCLUDE + '\n__include "OpenPBRPathTracing/PathTraceMaterialBackendExperiment.slang";'),
             VERTEX_SOURCE: vertex,
             SURFACE_SOURCE: surface,
-            GUIDES_SOURCE: replace_once(sources[GUIDES_SOURCE], GUIDE_CALL,
-                "    SceneSurfaceSummary summary = ScenePathTraceMaterialBackend.evaluateGuides(hit, push, rayCone, ray.direction, seed);"),
+            GUIDES_SOURCE: guides,
+            TRACE_SOURCE: replace_once(sources[TRACE_SOURCE], PATH_GUIDE_CALL,
+                PATH_GUIDE_CALL.replace("Guides(", "Guides<ScenePathTraceMaterialBackend>(")),
+            CONTINUATION_SOURCE: replace_once(sources[CONTINUATION_SOURCE], SINGLE_GUIDE_CALL,
+                SINGLE_GUIDE_CALL.replace("Stage(", "Stage<ScenePathTraceMaterialBackend>(")),
             BACKEND_SOURCE: backend_source(mechanism, feature),
         }
         if mechanism == "link":
@@ -335,6 +380,8 @@ def plan_overlay(shader_root: Path, arm: str) -> dict:
         owner = "module OpenPBRSurface;" if relative == SURFACE_SOURCE else "implementing OpenPBRPathTracing;"
         if relative == OWNER_SOURCE:
             owner = "module OpenPBRPathTracing;"
+        elif relative == GUIDES_SOURCE:
+            owner = "module OpenPBRGuidesCore;"
         elif relative == provider_file:
             owner = "module " + provider_module + ";"
         validate_owned(source, owner)
