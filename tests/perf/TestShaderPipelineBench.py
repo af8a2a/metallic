@@ -16,6 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools/Perf"))
 from RunShaderPipelineDriver import native_process_crashed, suppress_windows_error_dialogs
 
 
+AUTO_EXPOSURE = ("autoExposureHistogramMain", "autoExposureReducePartialMain",
+                 "autoExposureReduceMain", "autoExposureApplyMain")
+
+
 class ShaderPipelineBenchTests(unittest.TestCase):
     executable = None
     gpu = False
@@ -98,8 +102,30 @@ class ShaderPipelineBenchTests(unittest.TestCase):
         self.assertEqual(request["entry"], "probe")
         for field in ("defines", "capabilities", "profile", "search_path"):
             self.assertIn(field, request)
+        variant, = request["compute_variants"]
+        self.assertEqual(variant["index"], 0)
+        self.assertGreater(variant["user_push_data_size"], 0)
+        self.assertEqual(variant["specialization_constants"], [])
+        self.run_bench("--list", "--compute-variant", 0, expected=2)
+        self.run_bench("--list", "--request-index", request["index"], "--compute-variant", 1, expected=2)
         exact = self.run_bench("--list", "--request-index", request["index"])
         self.assertIn(json.dumps(request["module"]), exact.stdout)
+
+    def test_guides_listing_has_audited_inline_variants(self):
+        requests = [json.loads(line) for line in self.run_bench(
+            "--list", "--filter", "OpenPBRRayQueryPathTraceGuides.").stdout.splitlines() if line.startswith("{")]
+        self.assertTrue(requests)
+        for request in requests:
+            defines = dict(request["defines"])
+            self.assertEqual(defines["METALLIC_INLINE_COMPUTE_ROOT"], "1")
+            variants = request["compute_variants"]
+            self.assertTrue(variants)
+            for i, variant in enumerate(variants):
+                self.assertEqual(variant["index"], i)
+                self.assertEqual(variant["user_push_data_size"], 24)
+            if "METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION" in defines:
+                self.assertEqual(len(variants), 2)
+                self.assertEqual([v["specialization_constants"][0]["bits"] for v in variants], [0, 1])
 
     def compile_report(self, destination, mode, cache=None):
         args = ["--filter", "Features/Debug/GPUProbe.probe", "--compile-only",
@@ -121,6 +147,20 @@ class ShaderPipelineBenchTests(unittest.TestCase):
             self.assertGreaterEqual(sample["compile_wall_ms"], 0)
             self.assertNotIn("pipeline_wall_ms", sample)
             self.assertNotIn("pipeline", sample)
+        summary, = report["summary"]
+        timings = summary["timings"]
+        compiled = [s["compilation_phases"] for s in report["samples"] if not s["shader_cache_hit"]]
+        self.assertEqual(timings["compile_wall_ms"]["count"], 2)
+        for field in ("code_generation_ms", "postprocess_ms", "compiler_reported_downstream_ms"):
+            values = [p[field] for p in compiled
+                      if field != "compiler_reported_downstream_ms" or p["compiler_reported_timing_available"]]
+            if not values:
+                self.assertNotIn(field, timings)
+                continue
+            self.assertEqual(timings[field]["count"], len(values))
+            self.assertEqual(timings[field]["min"], min(values))
+            self.assertEqual(timings[field]["max"], max(values))
+            self.assertEqual(timings[field]["median"], sum(values) / len(values))
         self.assertEqual(report["samples"][0]["spirv_fnv1a64"],
                          report["samples"][1]["spirv_fnv1a64"])
         return report
@@ -188,6 +228,8 @@ class ShaderPipelineBenchTests(unittest.TestCase):
             self.assertEqual([s["shader_cache_hit"] for s in samples], expected_shader)
             self.assertEqual([s["pipeline"]["metadata_hit"] for s in samples], expected_metadata)
             for sample in samples:
+                self.assertEqual(sample["compute_variant"]["index"], 0)
+                self.assertGreater(sample["compute_variant"]["user_push_data_size"], 0)
                 self.assertEqual(sample["pipeline_status"], "created")
                 for field in ("compile_wall_ms", "shader_module_wall_ms", "pipeline_wall_ms"):
                     self.assertGreaterEqual(sample[field], 0)
@@ -212,15 +254,16 @@ class ShaderPipelineBenchTests(unittest.TestCase):
                            "--pipeline-cache", "reuse", "--output-dir", destination)
             report = json.loads((destination / "report.json").read_text())
             self.assertEqual(report["status"], "passed")
-            self.assertEqual(report["pipelines_created"], 6)
+            self.assertEqual(report["pipelines_created"], 2 * len(AUTO_EXPOSURE))
             self.assertEqual(report["validation_errors"], 0)
             self.assertEqual(len(report["pipeline_batches"]), 2)
             for iteration, batch in enumerate(report["pipeline_batches"]):
                 self.assertEqual(batch["actual_workers"], workers)
-                self.assertEqual(batch["successful_pipelines"], 3)
-                self.assertEqual(batch["metadata_hits"], 3 if iteration else 0)
-                self.assertEqual(batch["metadata_misses"], 0 if iteration else 3)
+                self.assertEqual(batch["successful_pipelines"], len(AUTO_EXPOSURE))
+                self.assertEqual(batch["metadata_hits"], len(AUTO_EXPOSURE) if iteration else 0)
+                self.assertEqual(batch["metadata_misses"], 0 if iteration else len(AUTO_EXPOSURE))
                 samples = [report["samples"][i] for i in batch["sample_indices"]]
+                self.assertCountEqual([s["request"]["entry"] for s in samples], AUTO_EXPOSURE)
                 self.assertTrue(all(s["iteration"] == iteration for s in samples))
                 self.assertTrue(all(s["pipeline_status"] == "created" for s in samples))
                 self.assertAlmostEqual(batch["pipeline_wall_sum_ms"],
@@ -235,8 +278,9 @@ class ShaderPipelineBenchTests(unittest.TestCase):
     def test_gpu_explicit_modes_and_worker_matrix(self):
         if not self.gpu:
             self.skipTest("enable --gpu for native pipeline mode checks")
-        # Three selected requests times three replicas gives nine jobs, enough
-        # to launch all eight workers while preserving the workload per mode.
+        # Replicas provide enough jobs for all eight workers in every mode.
+        replicas = 3
+        jobs = len(AUTO_EXPOSURE) * replicas
         cells = [("serial", 1, "metadata")]
         for workers in (1, 2, 4, 8):
             cells.extend((mode, workers, scope) for mode, scope in (
@@ -246,12 +290,12 @@ class ShaderPipelineBenchTests(unittest.TestCase):
             with self.subTest(mode=mode, workers=workers, scope=scope):
                 destination = self.root / f"{mode}-{workers}-{scope}"
                 self.run_bench("--filter", "Features/PostProcess/AutoExposure.", "--iterations", "2",
-                               "--mode", mode, "--workers", workers, "--pipeline-replicas", "3",
+                               "--mode", mode, "--workers", workers, "--pipeline-replicas", replicas,
                                "--cache-lock-scope", scope, "--shader-cache", "reuse",
                                "--pipeline-cache", "reuse", "--output-dir", destination)
                 report = json.loads((destination / "report.json").read_text())
                 self.assertEqual(report["status"], "passed")
-                self.assertEqual(report["pipelines_created"], 18)
+                self.assertEqual(report["pipelines_created"], 2 * jobs)
                 self.assertEqual(report["validation_errors"], 0)
                 self.assertEqual(report["configuration"]["mode"], mode)
                 self.assertEqual(report["configuration"]["workers"], workers)
@@ -260,11 +304,12 @@ class ShaderPipelineBenchTests(unittest.TestCase):
                 for batch in report["pipeline_batches"]:
                     self.assertEqual(batch["actual_workers"], workers)
                     self.assertEqual(batch["cache_count"], workers if mode == "parallel-sharded" else 1)
-                    self.assertEqual(batch["pipeline_count"], 9)
-                    self.assertEqual(batch["successful_pipelines"], 9)
-                    self.assertEqual(batch["metadata_hits"] + batch["metadata_misses"], 9)
+                    self.assertEqual(batch["pipeline_count"], jobs)
+                    self.assertEqual(batch["successful_pipelines"], jobs)
+                    self.assertEqual(batch["metadata_hits"] + batch["metadata_misses"], jobs)
                     samples = [report["samples"][i] for i in batch["sample_indices"]]
-                    self.assertEqual(len(samples), 9)
+                    self.assertEqual(len(samples), jobs)
+                    self.assertCountEqual([s["request"]["entry"] for s in samples], AUTO_EXPOSURE * replicas)
                     native = [sample["pipeline"]["native_create_ms"] for sample in samples]
                     lock = [sample["pipeline"]["cache_lock_wait_ms"] for sample in samples]
                     wall = [sample["pipeline_wall_ms"] for sample in samples]
@@ -279,7 +324,7 @@ class ShaderPipelineBenchTests(unittest.TestCase):
                         self.assertLessEqual(batch[field], max(values))
                     self.assertGreater(batch["throughput_pipelines_per_second"], 0)
                     self.assertAlmostEqual(batch["throughput_pipelines_per_second"],
-                                           9000 / batch["pipeline_batch_wall_ms"])
+                                           jobs * 1000 / batch["pipeline_batch_wall_ms"])
 
     def test_gpu_shard_merge_reloads_metadata(self):
         if not self.gpu:
@@ -290,7 +335,7 @@ class ShaderPipelineBenchTests(unittest.TestCase):
                        "--merge-shards", "--pipeline-cache", "empty", "--output-dir", destination)
         report = json.loads((destination / "report.json").read_text())
         self.assertEqual(report["status"], "passed")
-        self.assertEqual(report["merged_cache"]["stored_pso_count"], 3)
+        self.assertEqual(report["merged_cache"]["stored_pso_count"], len(AUTO_EXPOSURE))
         self.assertGreater(report["merged_cache"]["backend_data_bytes"], 0)
         self.assertGreaterEqual(report["pipeline_cache_merge_wall_ms"], 0)
         self.assertEqual(report["pipeline_cache_merge_wall_ms"],
@@ -303,7 +348,8 @@ class ShaderPipelineBenchTests(unittest.TestCase):
                        "--pipeline-cache", "reuse", "--cache-dir", cache, "--output-dir", reload)
         reloaded = json.loads((reload / "report.json").read_text())
         self.assertEqual(reloaded["status"], "passed")
-        self.assertEqual(reloaded["pipelines_created"], 3)
+        self.assertEqual(reloaded["pipelines_created"], len(AUTO_EXPOSURE))
+        self.assertCountEqual([s["request"]["entry"] for s in reloaded["samples"]], AUTO_EXPOSURE)
         self.assertTrue(all(sample["pipeline"]["metadata_hit"] for sample in reloaded["samples"]))
 
 

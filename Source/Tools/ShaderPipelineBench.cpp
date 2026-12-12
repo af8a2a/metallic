@@ -1,3 +1,4 @@
+#include "Runtime/Render/Core/NativeShaderWarmupRequests.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/PipelineRecipe.h"
@@ -49,6 +50,7 @@ struct Options {
     uint32_t pipelineReplicas = 1;
     std::optional<uint32_t> pipelineWorkers;
     std::optional<uint32_t> requestIndex;
+    std::optional<uint32_t> computeVariant;
     bool list = false, all = false, compileOnly = false, validation = false;
     bool explicitMode = false, mergeShards = false, explicitComputeBackend = false;
     bool disableDriverOptimization = false, slangPerfDiagnostics = false;
@@ -132,6 +134,7 @@ Options parse(int argc, char** argv)
             const std::string value = argv[++i];
             if (arg == "--filter") { options.filter = value; }
             else if (arg == "--request-index") { options.requestIndex = number(value, arg); }
+            else if (arg == "--compute-variant") { options.computeVariant = number(value, arg); }
             else if (arg == "--iterations") { options.iterations = number(value, arg); }
             else if (arg == "--pipeline-workers" || arg == "--workers") { options.pipelineWorkers = number(value, arg); }
             else if (arg == "--pipeline-replicas") { options.pipelineReplicas = number(value, arg); }
@@ -213,6 +216,9 @@ Options parse(int argc, char** argv)
     if (options.computeBackend != "pipeline" && (options.pipelineCache != "empty" || options.mergeShards || options.cacheLockScope != "metadata")) {
         throw std::invalid_argument("Experimental compute backends do not use VkPipelineCache or its merge/lock controls");
     }
+    if (options.computeVariant && !options.requestIndex) {
+        throw std::invalid_argument("--compute-variant requires --request-index");
+    }
     if (!options.recipeFile.empty() && (options.all || !options.filter.empty() || options.requestIndex || options.compileOnly)) {
         throw std::invalid_argument("--recipe-file cannot be combined with catalog selectors or --compile-only");
     }
@@ -274,6 +280,22 @@ Json spirvStatisticsJson(std::span<const uint32_t> code)
         {"phi_count", stats.phiNodes}, {"max_function_instructions", stats.maxFunctionInstructions},
         {"max_function_basic_blocks", stats.maxFunctionBasicBlocks},
         {"largest_function_instruction_counts", stats.largestFunctionInstructions}};
+}
+
+Json specializationJson(std::span<const ShaderSpecializationConstant> constants)
+{
+    auto result = Json::array();
+    for (const auto& value : constants) {
+        result.push_back({{"id", value.id}, {"type", value.type == ShaderSpecializationType::Int32 ? "int32" : "bool32"},
+            {"size", 4}, {"bits", value.bits}});
+    }
+    return result;
+}
+
+Json computeVariantJson(const NativeComputeWarmupVariant& variant, size_t index)
+{
+    return {{"index", index}, {"user_push_data_size", variant.userPushDataSize}, {"indirect_bindable", variant.indirectBindable},
+        {"specialization_constants", specializationJson(variant.specializationConstants)}};
 }
 
 Json requestJson(const ShaderRequest& request, size_t index)
@@ -343,6 +365,19 @@ Json summarize(const Json& samples)
         group["successful_samples"] = group["successful_samples"].get<size_t>() + 1;
         for (const char* metric : {"compile_wall_ms", "shader_module_wall_ms", "pipeline_wall_ms"}) {
             if (sample.contains(metric)) { group["values"][metric].push_back(sample.at(metric)); }
+        }
+        // A cache hit still has wall time, but it did not execute code generation.
+        // Recipes also skip Slang. Keep unavailable SDK counters out of the distribution.
+        if (sample.contains("compilation_phases")) {
+            const auto& phases = sample.at("compilation_phases");
+            if (phases.at("compiler_executed")) {
+                for (const char* metric : {"code_generation_ms", "postprocess_ms"}) {
+                    group["values"][metric].push_back(phases.at(metric));
+                }
+                if (phases.at("compiler_reported_timing_available")) {
+                    group["values"]["compiler_reported_downstream_ms"].push_back(phases.at("compiler_reported_downstream_ms"));
+                }
+            }
         }
         if (sample.contains("pipeline")) {
             group["pipelines_created"] = group["pipelines_created"].get<size_t>() + 1;
@@ -438,6 +473,7 @@ struct PreparedPipeline {
     bool disableOptimization = false;
     ComputePipelineBackend backend = ComputePipelineBackend::Pipeline;
     std::string nativeBinaryCacheDirectory;
+    NativeComputeWarmupVariant variant;
 };
 
 void createPreparedPipeline(Device& device, PipelineCache* cache, const PreparedPipeline& item, Json& result)
@@ -489,8 +525,9 @@ void createPreparedPipeline(Device& device, PipelineCache* cache, const Prepared
         result["pipeline"] = pipelineJson(*pipeline);
     } else {
         auto desc = item.recipe ? item.recipe->computeDesc(item.module.get(), cache) :
-            ComputePipelineDesc{.computeShader = {item.module.get(), item.entry.c_str()},
-                .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(GPUBufferSpan), .pipelineCache = cache};
+            ComputePipelineDesc{.computeShader = {item.module.get(), item.entry.c_str(), item.variant.specializationConstants},
+                .usesBindlessHeap = true, .bindlessUserPushDataSize = item.variant.userPushDataSize,
+                .pipelineCache = cache, .indirectBindable = item.variant.indirectBindable};
         desc.disableOptimization |= item.disableOptimization;
         result["disable_driver_optimization"] = desc.disableOptimization;
         desc.backend = item.backend;
@@ -661,13 +698,24 @@ int run(const Options& options)
     }
     if (recipe) { selected = {0}; }
     if (selected.empty()) { throw std::invalid_argument("No shader requests matched"); }
+    if (options.computeVariant && *options.computeVariant >= nativeComputeWarmupVariants(catalog[selected.front()]).size()) {
+        throw std::invalid_argument("No such compute variant for this request. See --list.");
+    }
     if (options.list) {
         if (recipe) {
             std::cout << Json{{"recipe_file", options.recipeFile}, {"expected_pso_hash", recipe->expectedPsoHash},
                 {"pipeline_type", pipelineTypeName(recipe->type)}}.dump() << '\n';
             return 0;
         }
-        for (size_t i : selected) { std::cout << requestJson(catalog[i], i).dump() << '\n'; }
+        for (size_t i : selected) {
+            auto description = requestJson(catalog[i], i);
+            const auto variants = nativeComputeWarmupVariants(catalog[i]);
+            description["compute_variants"] = Json::array();
+            for (size_t v = 0; v < variants.size(); ++v) {
+                description["compute_variants"].push_back(computeVariantJson(variants[v], v));
+            }
+            std::cout << description.dump() << '\n';
+        }
         return 0;
     }
     const auto output = std::filesystem::absolute(options.outputDirectory);
@@ -918,12 +966,7 @@ int run(const Options& options)
                             {"spirv_bytes", stage.spirv.size() * sizeof(uint32_t)}, {"spirv_fnv1a64", hashSpirv(stage.spirv)},
                             {"spirv_statistics", spirvStatisticsJson(stage.spirv)}});
                         auto& shaderSample = sample["shader_stages"].back();
-                        shaderSample["specialization_constants"] = Json::array();
-                        for (const auto& value : stage.specializationConstants) {
-                            shaderSample["specialization_constants"].push_back({{"id", value.id},
-                                {"type", value.type == ShaderSpecializationType::Int32 ? "int32" : "bool32"},
-                                {"size", 4}, {"bits", value.bits}});
-                        }
+                        shaderSample["specialization_constants"] = specializationJson(stage.specializationConstants);
                         const auto moduleBegin = Clock::now();
                         auto module = require(device->createShaderModule({.spirv = stage.spirv, .debugName = stage.moduleName.c_str()}), "create recipe shader module");
                         moduleWall += milliseconds(moduleBegin);
@@ -990,6 +1033,11 @@ int run(const Options& options)
             auto& sample = report["samples"].back();
             sample["pipeline_cache_preparation_wall_ms"] = 0.0;
             const uint32_t initialValidationErrors = validation.errors.load();
+            const auto variants = nativeComputeWarmupVariants(request);
+            const auto variantIndex = options.computeVariant.value_or(0);
+            if (!variants.empty()) {
+                sample["compute_variant"] = computeVariantJson(variants.at(variantIndex), variantIndex);
+            }
             report["status"] = "running";
             save();
             std::cout << "[ShaderPipelineBench] request=" << index << " iteration=" << iteration << ' ' << request.module << '.' << request.entry << std::endl;
@@ -1020,6 +1068,7 @@ int run(const Options& options)
                     save();
                     continue;
                 }
+                if (variants.empty()) { throw std::runtime_error("Compute request has no audited pipeline layout"); }
                 if (!device) {
                     sample["status"] = "creating_device";
                     save();
@@ -1040,9 +1089,11 @@ int run(const Options& options)
                 sample["shader_module_wall_ms"] = milliseconds(begin);
                 auto module = require(std::move(moduleResult), "create shader module");
                 sample.update(deviceShaderJson(*module));
+                PreparedPipeline item{report["samples"].size() - 1, std::move(module), entry};
+                item.variant = variants.at(variantIndex);
+                configurePrepared(item);
                 if (options.pipelineWorkers) {
-                    prepared.push_back({report["samples"].size() - 1, std::move(module), entry});
-                    configurePrepared(prepared.back());
+                    prepared.push_back(std::move(item));
                     sample["status"] = "prepared";
                     sample["preparation_validation_errors"] = validation.errors.load() - initialValidationErrors;
                     save();
@@ -1058,8 +1109,6 @@ int run(const Options& options)
                 auto* activeCache = emptyCache ? emptyCache.get() : reusedPipelineCache.get();
                 sample["status"] = "creating_pipeline";
                 save();
-                PreparedPipeline item{report["samples"].size() - 1, std::move(module), entry};
-                configurePrepared(item);
                 createPreparedPipeline(*device, activeCache, item, sample);
             } catch (const std::exception& error) {
                 sample["failed_phase"] = sample["status"];
@@ -1131,12 +1180,13 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "MetallicShaderPipelineBench [--list] [--filter substring | --request-index N | --all]\n"
             "  --output-dir path [--iterations N] [--compile-only] [--validation]\n"
+            "  [--compute-variant N] (catalog compute policy from --list, default 0)\n"
             "  [--mode serial|parallel-shared|parallel-sharded] [--workers N] [--pipeline-replicas N]\n"
             "  [--cache-lock-scope metadata|creation] [--merge-shards] [--recipe-file path]\n"
             "  [--pipeline-workers N] (legacy alias for parallel-shared --workers N)\n"
             "  [--shader-cache disabled|reuse] [--pipeline-cache empty|reuse] [--cache-dir path]\n"
             "  [--descriptor-mode request|mapped|native] [--debug-mode disabled|capture|debug]\n"
-            "  [--slang-optimization default|O0|O1|O2|O3]\n"
+            "  [--slang-optimization default|O0|O1|O2|O3] [--slang-perf-diagnostics]\n"
             "  [--spirv-postprocess default|none|dead-branches|slang-dead-branches]\n"
             "  [--disable-driver-optimization]\n"
             "  [--compute-backend pipeline|shader-object|pipeline-binary] [--native-binary-cache-dir path]\n"
