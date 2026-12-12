@@ -138,6 +138,7 @@ public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
         float3 topReflect = saturate(f0A + diffA * (1.0 - f0A));
         float3 transmission = 1.0 - topReflect;
         float3 atten = transmission * transmission * exp(-2.0 * inputs.first.opticalDepthFuzzRoughness.rgb);
+        if (inputs.control.w > 0.0) { atten /= inputs.control.w * inputs.control.w; }
         diff = diffA + atten * inputs.second.diffuseRoughness.rgb;
         spec = saturate(f0A + atten * inputs.second.f0Anisotropy.rgb);
         rough = any(f0A > float3(0)) ? roughA : inputs.second.diffuseRoughness.w;
@@ -150,10 +151,10 @@ public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
     summary.albedo = summary.diffuseColor;
     float diffLuma = Metallic.WorkingColor::luminance(summary.diffuseColor);
     float specLuma = Metallic.WorkingColor::luminance(summary.specularReflectance);
-    summary.conductorFraction = (diffLuma < 0.01 && specLuma > 0.1) ? 1.0 : 0.0;
+    summary.conductorFraction = (inputs.control.w == 0.0 && diffLuma < 0.01 && specLuma > 0.1) ? 1.0 : 0.0;
     summary.diffuseWeight = diffLuma > 0.0 ? 1.0 : 0.0;
     summary.roughness = saturate(rough);
-    summary.ior = specLuma > 0.0 ? 1.5 : 1.0;
+    summary.ior = inputs.control.w > 0.0 ? inputs.control.w : (specLuma > 0.0 ? 1.5 : 1.0);
     summary.occlusion = 1.0;
     summary.numericalEnvironment = true;
     return summary;

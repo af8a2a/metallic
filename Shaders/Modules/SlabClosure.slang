@@ -47,6 +47,19 @@ public struct SlabRecord
     public float4 fuzzColor;                // xyz: fuzzColor [0,1], w: reserved (0)
 };
 
+// The same parameterization as MaterialClosureIR.cpp. Absorption is per mm in working RGB.
+public SlabRecord makeDielectricSlab(float ior, float roughness, float thickness, float3 absorption)
+{
+    SlabRecord slab = (SlabRecord)0;
+    float r = (ior - 1.0) / (ior + 1.0);
+    slab.diffuseRoughness = float4(0, 0, 0, roughness);
+    slab.f0Anisotropy = float4(float3(r * r), 0);
+    slab.f90FuzzWeight = float4(float3(ior > 1.0 ? 1.0 : 0.0), 0);
+    slab.opticalDepthFuzzRoughness = float4(absorption * thickness, 0.5);
+    slab.fuzzColor = float4(1, 1, 1, 0);
+    return slab;
+}
+
 // Matches MaterialClosurePacket (208 bytes, 13 x float4). Only MaterialProgram's source loads resources.
 public struct SlabMaterialInputs
 {
@@ -54,7 +67,7 @@ public struct SlabMaterialInputs
     public SlabRecord second;
     public float4 firstNormalTS;  // xyz: tangent-space normal, w: 1 if explicit
     public float4 secondNormalTS; // xyz: tangent-space normal, w: 1 if explicit
-    public float4 control;        // x: 0=single, 1=mix, 2=layer; y: mix weight; z: normalBasisMask
+    public float4 control;        // x: 0=single, 1=mix, 2=layer; y: mix weight; z: normalBasisMask, w: coat IOR (0 for ordinary Slabs)
 };
 
 // Intermediate branch state used when folding bounded N-Slab subtrees (3..4 Slabs) into DualSlabClosure.
@@ -290,6 +303,27 @@ internal float3 slabSampleCosineHemisphere(float2 u)
     return float3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r2, 0.0)));
 }
 
+// Unpolarized Fresnel from air into a parallel dielectric. Factoring eta^2 - 1
+// preserves the transmitted angle near index match at grazing incidence.
+internal float slabCoatFresnel(float mu, float eta, out float muT)
+{
+    if (eta == 1.0) { muT = mu; return 0.0; }
+    float q = sqrt((eta - 1.0) * (eta + 1.0) + mu * mu);
+    muT = q / eta;
+    float rs = (mu - q) / (mu + q);
+    float rp = (eta * eta * mu - q) / (eta * eta * mu + q);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+// One factor per direction. Together these include the 1 / eta^2 solid-angle
+// conversion for the diffuse substrate and Beer absorption on both refracted paths.
+internal float3 slabCoatTransmission(float mu, float eta, float3 tau, out float reflectance)
+{
+    float muT;
+    reflectance = slabCoatFresnel(mu, eta, muT);
+    return ((1.0 - reflectance) / eta) * exp(-tau / muT);
+}
+
 public struct PreparedSingleSlab
 {
     public float3 normalWS;
@@ -349,7 +383,7 @@ public struct PreparedSingleSlab
         return saturate(fuzzWeight * fuzzColor * eFuzz + tFuzz * eSlab);
     }
 
-    public float3 evalBrdf(float3 wiWS, out float pdf, out uint flags)
+    public float3 evalBrdf(float3 wiWS, out float pdf, out uint flags, float coatIOR = 0.0)
     {
         pdf = 0.0;
         flags = 0u;
@@ -374,6 +408,12 @@ public struct PreparedSingleSlab
                     float fc = oneMinusU * oneMinusU;
                     fc = fc * fc * oneMinusU;
                     float3 fresnel = f0 + (f90 - f0) * fc;
+                    if (coatIOR > 0.0) {
+                        float muT;
+                        // For unit vectors, |wi + wo| / 2 equals dot(wo, h). Use its
+                        // symmetric form near index match, where Fresnel is steep.
+                        fresnel = float3(slabCoatFresnel(min(0.5 * sqrt(hLen2), 1.0), coatIOR, muT));
+                    }
                     float d = slabGgxD(h, ax, ay);
                     float lambdaI = slabGgxLambda(wiLocal, ax, ay);
                     float g2 = rcp(1.0 + lambdaI + lambdaO);
@@ -381,6 +421,13 @@ public struct PreparedSingleSlab
                     float g1O = rcp(1.0 + lambdaO);
                     pdfSpec = d * g1O / max(4.0 * muO, 1e-12);
                 }
+            }
+            // The dielectric interface models single GGX scattering. The substrate
+            // has its own transmitted path, not the ordinary Slab compensation LUT.
+            if (coatIOR > 0.0) {
+                flags = kBSDFReflection | kBSDFGlossy;
+                pdf = pdfSpec;
+                return fSlab;
             }
             float2 abI = slabLookupGgxAb(roughness, muI);
             float eSsI = clamp(abI.x + abI.y, 0.0, 1.0);
@@ -436,7 +483,7 @@ public struct PreparedSingleSlab
     }
 };
 
-internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, float4 tangentWS, float3 woWS)
+internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, float4 tangentWS, float3 woWS, float coatIOR = 0.0)
 {
     PreparedSingleSlab p = (PreparedSingleSlab)0;
     float3 n = dot(normalWS, normalWS) > 1e-12 ? normalize(normalWS) : float3(0, 0, 1);
@@ -476,6 +523,15 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, 
     } else {
         p.ax = max(alpha * aspect, kSlabMinAlpha);
         p.ay = max(alpha / aspect, kSlabMinAlpha);
+    }
+
+    if (coatIOR > 0.0) {
+        float reflectance;
+        p.tSubO = slabCoatTransmission(p.woLocal.z, coatIOR, slab.opticalDepthFuzzRoughness.xyz, reflectance);
+        p.eTotalO = float3(reflectance);
+        p.lambdaO = slabGgxLambda(p.woLocal, p.ax, p.ay);
+        p.pSpec = p.hasSpec ? 1.0 : 0.0;
+        return p;
     }
 
     float3 eSpecO = float3(0);
@@ -529,6 +585,7 @@ public struct SlabPreparedClosure : IPreparedSurfaceClosure
     public uint operation;
     public float weight;
     public float pFirst;
+    public float coatIOR;
 
     public float3 shadingNormal() { return primaryNormalWS; }
 
@@ -547,13 +604,18 @@ public struct SlabPreparedClosure : IPreparedSurfaceClosure
 
         float pdfA = 0.0, pdfB = 0.0;
         uint flagsA = 0u, flagsB = 0u;
-        float3 fA = top.evalBrdf(wiWS, pdfA, flagsA);
+        float3 fA = top.evalBrdf(wiWS, pdfA, flagsA, coatIOR);
         float3 fB = bottom.evalBrdf(wiWS, pdfB, flagsB);
         if (pdfA <= 0.0 && pdfB <= 0.0) { return result; }
 
         if (operation == 1u) {
             // Horizontal Mix of scattering functions (supports distinct normals).
             result.f = (1.0 - weight) * fA + weight * fB;
+        } else if (coatIOR > 0.0) {
+            // Both leaves share an oriented normal. Only the first round trip is modeled.
+            float reflectance;
+            float3 tI = slabCoatTransmission(dot(top.normalWS, wiWS), coatIOR, opticalDepth, reflectance);
+            result.f = fA + tI * top.tSubO * fB;
         } else if (operation == 2u) {
             // Vertical Layer: top BSDF + symmetric transmission through top directional albedo and medium optical depth.
             float muITop = dot(top.normalWS, wiWS);
@@ -637,7 +699,8 @@ public struct DualSlabClosure : ISurfaceClosure
     public Prepared prepare(float3 woWS, TransportMode mode)
     {
         Prepared result = (Prepared)0;
-        result.top = prepareSingleSlab(first, firstNormal.xyz, tangent, woWS);
+        result.coatIOR = control.w;
+        result.top = prepareSingleSlab(first, firstNormal.xyz, tangent, woWS, result.coatIOR);
         result.operation = uint(control.x);
         if (result.operation == 0u) {
             result.primaryNormalWS = result.top.normalWS;
@@ -660,6 +723,15 @@ public struct DualSlabClosure : ISurfaceClosure
                 result.pFirst = 0.0;
             } else if (!result.bottom.valid) {
                 result.pFirst = 1.0;
+            } else if (result.coatIOR > 0.0) {
+                float wTop = result.top.eTotalO.x;
+                float3 t = result.top.tSubO;
+                float wBase = slabLuminance(result.bottom.diffuse * t * t);
+                // A fixed minimum specular probability wastes samples as eta approaches one.
+                // These proposals share a hemisphere, including at the zero-weight endpoints.
+                if (!result.top.hasSpec) { result.pFirst = 0.0; }
+                else if (!result.bottom.hasDiff) { result.pFirst = 1.0; }
+                else { result.pFirst = wTop / (wTop + wBase); }
             } else {
                 float wTop = slabLuminance(result.top.eTotalO);
                 float3 tTop = saturate(1.0 - result.top.eTotalO);

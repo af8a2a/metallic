@@ -70,7 +70,12 @@ struct MaterialValueIRBuilder
         require(value.is_object() && value.contains("op") && value["op"].is_string(), "Closure requires an operator");
         const auto op = value["op"].get<std::string>();
         MaterialClosureNode node;
-        if (op == "slab") {
+        if (op == "dielectricCoat") {
+            require(value.contains("ior") && value.contains("roughness") && value.contains("thickness") &&
+                value.contains("absorption") && value.size() == (value.contains("normalTS") ? 6 : 5),
+                "Dielectric coat requires ior, roughness, thickness, absorption and optional normalTS");
+            node.dielectricCoat.emplace();
+        } else if (op == "slab") {
             const bool hasDiffuse = value.contains("diffuseAlbedo");
             const bool hasLegacyReflectance = value.contains("reflectance");
             require(hasDiffuse != hasLegacyReflectance,
@@ -82,6 +87,7 @@ struct MaterialValueIRBuilder
                 require(allowedKeys.contains(k), "Unsupported Slab parameter");
             }
         } else {
+            require(op != "fiber", "Fiber uses projected scattering and cannot be composed with Surface Slabs");
             require(op == "mix" || op == "layer", "Unsupported closure operator");
             require(value.contains("a") && value.contains("b") &&
                 value.size() == (op == "mix" ? 4 : 3) && (op != "mix" || value.contains("weight")),
@@ -106,7 +112,7 @@ struct MaterialValueIRBuilder
             const uint32_t aId = closureExpression(value["a"], nodes, depth + 1);
             const uint32_t bId = closureExpression(value["b"], nodes, depth + 1);
             // Statically prune a provably empty transparent top slab (all constant zero, no explicit normal).
-            if (nodes[aId].op == MaterialClosureOp::Slab && nodes[aId].normalBasis == 0) {
+            if (nodes[aId].op == MaterialClosureOp::Slab && !nodes[aId].dielectricCoat && nodes[aId].normalBasis == 0) {
                 const auto& aOuts = closureNodeOutputs[aId];
                 const auto isConstZeroRgb = [&](const char* field) {
                     const auto& vn = ir.nodes_[aOuts.at(field)];
@@ -126,7 +132,25 @@ struct MaterialValueIRBuilder
         }
         const auto id = static_cast<uint32_t>(nodes.size());
         std::map<std::string, uint32_t> nodeOutputs;
-        if (node.op == MaterialClosureOp::Slab) {
+        if (node.dielectricCoat) {
+            auto& coat = *node.dielectricCoat;
+            // Keep exact constants for validation and hashing. Dynamic fields are evaluated per hit.
+            const auto scalarField = [&](const char* key, const char* field, float& constant) {
+                const uint32_t index = expression(value[key]);
+                nodeOutputs[field] = index;
+                const auto& source = ir.nodes_[index];
+                if (source.op == MaterialValueOp::Constant) { constant = source.constant[0]; }
+            };
+            scalarField("ior", "CoatIOR", coat.ior);
+            scalarField("roughness", "Roughness", coat.roughness);
+            scalarField("thickness", "Thickness", coat.thickness);
+            const uint32_t absorption = expression(value["absorption"]);
+            nodeOutputs["Absorption"] = absorption;
+            const auto& source = ir.nodes_[absorption];
+            if (source.op == MaterialValueOp::Constant) {
+                std::copy_n(source.constant.begin(), 3, coat.absorption.begin());
+            }
+        } else if (node.op == MaterialClosureOp::Slab) {
             const Json& diffuseExpr = value.contains("diffuseAlbedo") ? value["diffuseAlbedo"] : value["reflectance"];
             const bool hasF0 = value.contains("f0");
             const Json f0Expr = hasF0 ? value["f0"] : Json(0.0);
@@ -191,24 +215,23 @@ struct MaterialValueIRBuilder
             node.slab.f90FuzzWeight = {f90[0], f90[1], f90[2], sampleScalar(fuzzWeightNode, 0.0f, 1.0f, 0.5f)};
             node.slab.opticalDepthFuzzRoughness = {depthVal[0], depthVal[1], depthVal[2], sampleScalar(fuzzRoughNode, 0.0f, 1.0f, 0.5f)};
             node.slab.fuzzColor = {fuzzC[0], fuzzC[1], fuzzC[2], 0.0f};
-
-            if (value.contains("normalTS")) {
-                const uint32_t normalNode = expression(value["normalTS"]);
-                const auto& nn = ir.nodes_[normalNode];
-                const bool isDefaultNormal = nn.op == MaterialValueOp::Constant &&
-                    std::abs(nn.constant[0]) < 1e-6f && std::abs(nn.constant[1]) < 1e-6f &&
-                    std::abs(nn.constant[2] - 1.0f) < 1e-6f;
-                if (!isDefaultNormal) {
-                    nodeOutputs["NormalTS"] = normalNode;
-                    auto found = std::find(normalBasisRoots.begin(), normalBasisRoots.end(), normalNode);
-                    if (found == normalBasisRoots.end()) {
-                        normalBasisRoots.push_back(normalNode);
-                        // Basis 0 is the shared default context normal; explicit distinct normalTS starts at basis 1
-                        // when another slab uses default normal, or basis index within distinct bases.
-                        node.normalBasis = static_cast<uint32_t>(normalBasisRoots.size());
-                    } else {
-                        node.normalBasis = static_cast<uint32_t>(found - normalBasisRoots.begin()) + 1u;
-                    }
+        }
+        if (value.contains("normalTS")) {
+            const uint32_t normalNode = expression(value["normalTS"]);
+            const auto& nn = ir.nodes_[normalNode];
+            const bool isDefaultNormal = nn.op == MaterialValueOp::Constant &&
+                std::abs(nn.constant[0]) < 1e-6f && std::abs(nn.constant[1]) < 1e-6f &&
+                std::abs(nn.constant[2] - 1.0f) < 1e-6f;
+            if (!isDefaultNormal) {
+                nodeOutputs["NormalTS"] = normalNode;
+                auto found = std::find(normalBasisRoots.begin(), normalBasisRoots.end(), normalNode);
+                if (found == normalBasisRoots.end()) {
+                    normalBasisRoots.push_back(normalNode);
+                    // Basis 0 is the shared default context normal; explicit distinct normalTS starts at basis 1
+                    // when another slab uses default normal, or basis index within distinct bases.
+                    node.normalBasis = static_cast<uint32_t>(normalBasisRoots.size());
+                } else {
+                    node.normalBasis = static_cast<uint32_t>(found - normalBasisRoots.begin()) + 1u;
                 }
             }
         }

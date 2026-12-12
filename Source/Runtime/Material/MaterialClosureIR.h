@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,6 +30,16 @@ struct MaterialSlabRecord
 };
 static_assert(sizeof(MaterialSlabRecord) == 80);
 
+// A constrained dielectric interface over an opaque diffuse substrate.
+// Thickness is in mm, absorption is RGB in inverse mm.
+struct MaterialDielectricCoat
+{
+    float ior = 1.5f;
+    float roughness = 0.35f;
+    float thickness = 0.0f;
+    std::array<float, 3> absorption{};
+};
+
 struct MaterialClosureNode
 {
     MaterialClosureOp op = MaterialClosureOp::Slab;
@@ -36,6 +47,7 @@ struct MaterialClosureNode
     MaterialSlabRecord slab;
     float weight = 0.5f; // Mix only.
     uint32_t normalBasis = 0; // Symbolic basis identity; DualSlab supports up to 2 independent bases.
+    std::optional<MaterialDielectricCoat> dielectricCoat; // Derives the top Slab, never reduced.
 };
 
 struct MaterialClosureComplexity
@@ -85,7 +97,7 @@ struct MaterialClosurePacket
     MaterialSlabRecord second;
     std::array<float, 4> firstNormalTS{0.0f, 0.0f, 1.0f, 0.0f}; // xyz: tangent-space normal, w: 1 if explicit
     std::array<float, 4> secondNormalTS{0.0f, 0.0f, 1.0f, 0.0f};
-    std::array<float, 4> control{}; // x: 0=single, 1=mix, 2=layer; y: mix weight; z: normalBasisMask; w: 0.
+    std::array<float, 4> control{}; // x: 0=single, 1=mix, 2=layer; y: mix weight; z: normalBasisMask; w: dielectric coat IOR (0 for ordinary Slabs).
 };
 static_assert(sizeof(MaterialClosurePacket) == 208);
 

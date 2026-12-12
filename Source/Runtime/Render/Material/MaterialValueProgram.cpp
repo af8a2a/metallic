@@ -157,16 +157,23 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         };
         const auto slabAssign = [&](uint32_t nodeId, const std::string& slabTarget, const std::string& normalTarget) {
             std::string code;
-            code += "    " + slabTarget + ".diffuseRoughness = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
-                value(nodeId, "DiffuseAlbedo") + ".rgb)), saturate(" + value(nodeId, "Roughness") + ".x));\n";
-            code += "    " + slabTarget + ".f0Anisotropy = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
-                value(nodeId, "F0") + ".rgb)), clamp(" + value(nodeId, "Anisotropy") + ".x, -1.0, 1.0));\n";
-            code += "    " + slabTarget + ".f90FuzzWeight = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
-                value(nodeId, "F90") + ".rgb)), saturate(" + value(nodeId, "FuzzWeight") + ".x));\n";
-            code += "    " + slabTarget + ".opticalDepthFuzzRoughness = float4(clamp(" +
-                value(nodeId, "OpticalDepth") + ".rgb, 0.0, 1e6), saturate(" + value(nodeId, "FuzzRoughness") + ".x));\n";
-            code += "    " + slabTarget + ".fuzzColor = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
-                value(nodeId, "FuzzColor") + ".rgb)), 0.0);\n";
+            if (nodes[nodeId].dielectricCoat) {
+                code += "    float coatIOR = clamp(" + value(nodeId, "CoatIOR") + ".x, 1.0, 3.0);\n";
+                code += "    " + slabTarget + " = Metallic.Material.makeDielectricSlab(coatIOR, saturate(" +
+                    value(nodeId, "Roughness") + ".x), clamp(" + value(nodeId, "Thickness") + ".x, 0.0, 1000.0), clamp(" +
+                    value(nodeId, "Absorption") + ".rgb, 0.0, 1000.0));\n";
+            } else {
+                code += "    " + slabTarget + ".diffuseRoughness = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                    value(nodeId, "DiffuseAlbedo") + ".rgb)), saturate(" + value(nodeId, "Roughness") + ".x));\n";
+                code += "    " + slabTarget + ".f0Anisotropy = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                    value(nodeId, "F0") + ".rgb)), clamp(" + value(nodeId, "Anisotropy") + ".x, -1.0, 1.0));\n";
+                code += "    " + slabTarget + ".f90FuzzWeight = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                    value(nodeId, "F90") + ".rgb)), saturate(" + value(nodeId, "FuzzWeight") + ".x));\n";
+                code += "    " + slabTarget + ".opticalDepthFuzzRoughness = float4(clamp(" +
+                    value(nodeId, "OpticalDepth") + ".rgb, 0.0, 1e6), saturate(" + value(nodeId, "FuzzRoughness") + ".x));\n";
+                code += "    " + slabTarget + ".fuzzColor = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
+                    value(nodeId, "FuzzColor") + ".rgb)), 0.0);\n";
+            }
             const std::string normalKey = "closure" + std::to_string(nodeId) + "NormalTS";
             if (const auto found = ir.outputs().find(normalKey); found != ir.outputs().end()) {
                 code += "    " + normalTarget + " = float4(materialValueNormalize(v" +
@@ -221,7 +228,7 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         }
         statements += "    result.inputs.control = float4(" + std::to_string(static_cast<uint32_t>(closure.op)) + "," +
             (closure.op == MaterialClosureOp::Mix ? "saturate(" + value(root, "Weight") + ".x)" : "0") + "," +
-            std::to_string(lowered.packet.control[2]) + ",0);\n";
+            std::to_string(lowered.packet.control[2]) + (lowered.packet.control[3] > 0 ? ",coatIOR);\n" : ",0);\n");
         return "SlabMaterialEvaluation materialSlab" + std::to_string(id) +
             "(MaterialValueInstance instance, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext)\n{\n"
             "    SlabMaterialEvaluation result = (SlabMaterialEvaluation)0;\n" + statements + "    return result;\n}\n";
