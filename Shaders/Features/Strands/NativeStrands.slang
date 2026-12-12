@@ -3689,6 +3689,43 @@ float3 strandSampleHistoryCatmullRom(
     return strandSampleHistoryCatmullRom4(historyTex, linearSampler, uv, texSize, invTexSize).rgb;
 }
 
+float4 strandSampleTransparentBilateral(
+    Texture2D<float4> transTex,
+    Texture2D<float> transDepthTex,
+    bool hasOpaqueDepth,
+    float centerOpaqueRevZ,
+    float2 sampleUv,
+    float2 tSize,
+    int2 tMaxPx)
+{
+    float2 coord = sampleUv * tSize - 0.5;
+    int2 basePx = int2(floor(coord));
+    float2 f = saturate(coord - float2(basePx));
+    int2 p00 = clamp(basePx + int2(0, 0), int2(0, 0), tMaxPx);
+    int2 p10 = clamp(basePx + int2(1, 0), int2(0, 0), tMaxPx);
+    int2 p01 = clamp(basePx + int2(0, 1), int2(0, 0), tMaxPx);
+    int2 p11 = clamp(basePx + int2(1, 1), int2(0, 0), tMaxPx);
+
+    float4 c00 = transTex.Load(int3(p00, 0));
+    float4 c10 = transTex.Load(int3(p10, 0));
+    float4 c01 = transTex.Load(int3(p01, 0));
+    float4 c11 = transTex.Load(int3(p11, 0));
+
+    if (hasOpaqueDepth && centerOpaqueRevZ > 0.0) {
+        float d00 = transDepthTex.Load(int3(p00, 0));
+        float d10 = transDepthTex.Load(int3(p10, 0));
+        float d01 = transDepthTex.Load(int3(p01, 0));
+        float d11 = transDepthTex.Load(int3(p11, 0));
+        // Reject background transparent texels that sit strictly behind a foreground
+        // opaque silhouette (e.g. metal knee-guard / straps) to prevent dark edge halos.
+        if (d00 > 0.0 && centerOpaqueRevZ > d00 * 1.0005) { c00 = float4(0.0, 0.0, 0.0, 1.0); }
+        if (d10 > 0.0 && centerOpaqueRevZ > d10 * 1.0005) { c10 = float4(0.0, 0.0, 0.0, 1.0); }
+        if (d01 > 0.0 && centerOpaqueRevZ > d01 * 1.0005) { c01 = float4(0.0, 0.0, 0.0, 1.0); }
+        if (d11 > 0.0 && centerOpaqueRevZ > d11 * 1.0005) { c11 = float4(0.0, 0.0, 0.0, 1.0); }
+    }
+    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
@@ -3771,10 +3808,75 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
         resolveUniform(p.outHistory)[tid.xy] = float4(max(resolvedBase, float3(0.0)), 1.0);
     }
 
-    // 4. Post-TAA / Post-DLSS premultiplied flyaway fringe composite with wake-free alpha-clamped history.
+    // 4. Post-TAA / Post-DLSS analytical ALPHA_BLEND OIT composite (unjittered + depth-ordered with dense hair).
+    // Sampling premultiplied (radiance, transmittance) at uv - jitter * invTransparentSize aligns jittered
+    // VBuffer/Deferred OIT layers 1:1 onto unjittered DLSS-SR output with zero dither noise and zero ghosting.
+    float3 finalRgb = resolvedBase;
+    if (p.hasTransparent != 0u) {
+        float2 tUv = saturate(uv - p.transparentUvParams.xy * p.transparentUvParams.zw);
+        float2 tSize = 1.0 / max(p.transparentUvParams.zw, float2(1e-6));
+        int2 tMaxPx = max(int2(tSize) - int2(1, 1), int2(0, 0));
+        int2 tPx = clamp(int2(floor(tUv * tSize)), int2(0, 0), tMaxPx);
+        float tRevZ = (p.hasTransparentDepth != 0u) ? resolveUniform(p.transparentDepth).Load(int3(tPx, 0)) : 0.0;
+        float opaqueRevZ = (p.hasOpaqueDepth != 0u) ? resolveUniform(p.opaqueDepth).Load(int3(tPx, 0)) : 0.0;
+        bool occludedByForegroundHair = false;
+        if (p.hasTransparentDepth != 0u && p.hasStrandDepth != 0u) {
+            float sRevZ = resolveUniform(p.strandDepth).Load(int3(tPx, 0));
+            if (sRevZ > 0.0 && tRevZ > 0.0 && sRevZ > tRevZ * 1.0001) {
+                occludedByForegroundHair = true;
+            }
+        }
+        if (!occludedByForegroundHair) {
+            Texture2D<float4> transTex = resolveUniform(p.transparentLayer);
+            SamplerState linSamp = resolveUniform(p.linearSampler);
+            bool useBilateral = (p.hasTransparentDepth != 0u && p.hasOpaqueDepth != 0u);
+            float4 tLayer = useBilateral
+                ? strandSampleTransparentBilateral(
+                    transTex, resolveUniform(p.transparentDepth), true, opaqueRevZ, tUv, tSize, tMaxPx)
+                : transTex.SampleLevel(linSamp, tUv, 0.0);
+            if (p.hasTransparentDepth != 0u) {
+                Texture2D<float> tDepthTex = resolveUniform(p.transparentDepth);
+                float dL = tDepthTex.Load(int3(clamp(tPx + int2(-1, 0), int2(0, 0), tMaxPx), 0));
+                float dR = tDepthTex.Load(int3(clamp(tPx + int2( 1, 0), int2(0, 0), tMaxPx), 0));
+                float dU = tDepthTex.Load(int3(clamp(tPx + int2( 0,-1), int2(0, 0), tMaxPx), 0));
+                float dD = tDepthTex.Load(int3(clamp(tPx + int2( 0, 1), int2(0, 0), tMaxPx), 0));
+                bool cHas = tRevZ > 0.0;
+                bool lHas = dL > 0.0 && (!useBilateral || opaqueRevZ <= dL * 1.0005);
+                bool rHas = dR > 0.0 && (!useBilateral || opaqueRevZ <= dR * 1.0005);
+                bool uHas = dU > 0.0 && (!useBilateral || opaqueRevZ <= dU * 1.0005);
+                bool dHas = dD > 0.0 && (!useBilateral || opaqueRevZ <= dD * 1.0005);
+                if (cHas != lHas || cHas != rHas || cHas != uHas || cHas != dHas) {
+                    // Silhouette-only edge-tangent AA: smooths 1-spp geometry outer contours without
+                    // touching interior lace detail or bleeding background veils onto foreground armor.
+                    float aL = lHas ? transTex.Load(int3(clamp(tPx + int2(-1, 0), int2(0, 0), tMaxPx), 0)).a : 1.0;
+                    float aR = rHas ? transTex.Load(int3(clamp(tPx + int2( 1, 0), int2(0, 0), tMaxPx), 0)).a : 1.0;
+                    float aU = uHas ? transTex.Load(int3(clamp(tPx + int2( 0,-1), int2(0, 0), tMaxPx), 0)).a : 1.0;
+                    float aD = dHas ? transTex.Load(int3(clamp(tPx + int2( 0, 1), int2(0, 0), tMaxPx), 0)).a : 1.0;
+                    float2 grad = float2(aR - aL, aD - aU);
+                    float gradLenSq = dot(grad, grad);
+                    if (gradLenSq > 1e-4) {
+                        float2 tangent = float2(-grad.y, grad.x) * rsqrt(gradLenSq);
+                        float2 stepUv = tangent * (0.75 * p.transparentUvParams.zw);
+                        float4 tPos = useBilateral
+                            ? strandSampleTransparentBilateral(transTex, tDepthTex, true, opaqueRevZ, saturate(tUv + stepUv), tSize, tMaxPx)
+                            : transTex.SampleLevel(linSamp, saturate(tUv + stepUv), 0.0);
+                        float4 tNeg = useBilateral
+                            ? strandSampleTransparentBilateral(transTex, tDepthTex, true, opaqueRevZ, saturate(tUv - stepUv), tSize, tMaxPx)
+                            : transTex.SampleLevel(linSamp, saturate(tUv - stepUv), 0.0);
+                        tLayer = tLayer * 0.50 + (tPos + tNeg) * 0.25;
+                    }
+                }
+            }
+            float transmittance = saturate(tLayer.a);
+            float3 transRgb = max(tLayer.rgb, float3(0.0));
+            if (any(isnan(transRgb)) || any(isinf(transRgb))) { transRgb = float3(0.0); }
+            finalRgb = finalRgb * transmittance + transRgb;
+        }
+    }
+
+    // 5. Post-TAA / Post-DLSS premultiplied flyaway fringe composite with wake-free alpha-clamped history.
     // Keeping fringe strictly separate from baseColor guarantees zero background contamination / haloing,
     // while 3x3-clamped fringe history smooths stationary sub-pixel jitter and clears vacated wakes immediately.
-    float3 finalRgb = resolvedBase;
     if (p.hasFringe != 0u && p.params.w > 0.0) {
         Texture2D<float4> fringeTex = resolveUniform(p.fringeColor);
         float4 currFringe = (p.fringeUpscale != 0u)
@@ -3843,7 +3945,7 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
         }
 
         float fAlpha = saturate(resolvedFringe.a * p.params.w);
-        finalRgb = max(resolvedFringe.rgb * p.params.w, float3(0.0)) + (1.0 - fAlpha) * resolvedBase;
+        finalRgb = max(resolvedFringe.rgb * p.params.w, float3(0.0)) + (1.0 - fAlpha) * finalRgb;
     }
     resolveUniform(p.outColor)[tid.xy] = float4(max(finalRgb, float3(0.0)), 1.0);
 }

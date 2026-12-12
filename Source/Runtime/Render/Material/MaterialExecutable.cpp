@@ -105,7 +105,9 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
             (mod == "Features/VisibilityBuffer/VisibilityBufferAerialComposite" &&
                 entry == "visibilityBufferAerialCompositeMain") ||
             (mod == "Features/VisibilityBuffer/VisibilityBufferDebug" &&
-                entry == "visibilityBufferDebugMain");
+                entry == "visibilityBufferDebugMain") ||
+            (mod == "Features/VisibilityBuffer/VisibilityBufferOitShade" &&
+                entry == "visibilityBufferOitShadeMain");
     }
     if (layout.resourceParameterSize == sizeof(ScenePrimarySplitResourceParameters) &&
         source.moduleName && source.entryPointName) {

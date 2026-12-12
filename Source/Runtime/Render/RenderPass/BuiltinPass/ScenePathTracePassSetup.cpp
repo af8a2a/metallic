@@ -146,6 +146,12 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
                 .buffer(0, sizeof(VirtualShadowMapWorldFace)).bufferLayout("VirtualShadowMapWorldFace")
                 .storageRead().sharedProducerInput = "rasterInfo";
         }
+        if (boolProperty(properties(), "shadeOitAlphaBlend", false)) {
+            reflection.addBufferInput("oitHead", "Optional ALPHA_BLEND OIT per-pixel linked-list heads from VBuffer")
+                .buffer(0, sizeof(uint32_t)).storageRead().setOptional();
+            reflection.addBufferInput("oitNodes", "Optional ALPHA_BLEND OIT per-pixel linked-list nodes (16 B/node) from VBuffer")
+                .buffer(0, 16u).storageRead().setOptional();
+        }
     }
     auto& color = reflection.addTextureOutput("color", visibilityDeferred_ ? "OpenPBR deferred physical HDR" :
         (realtime_ ? "Real-time physical lighting and SH GI" : "Path-traced glTF scene"))
@@ -165,6 +171,10 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
         reflection.addTextureOutput("deviceDepth", "Raster hardware depth for DLSS-SR")
             .storageReadWrite().format = Format::R32Sfloat;
     }
+    if (visibilityDeferred_ && boolProperty(properties(), "exportAlphaBlendMask", false)) {
+        reflection.addTextureOutput("alphaBlendMask", "Per-pixel stochastic ALPHA_BLEND coverage flag for upscaler anti-ghosting")
+            .storageWrite().format = Format::R8Unorm;
+    }
     if (visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false)) {
         for (const auto& receiver : lumenReceiverOutputs(properties())) {
             reflection.addTextureOutput(receiver.name, receiver.description).storageWrite().format = receiver.format;
@@ -177,6 +187,17 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
         sssDiffuse.colorEncoding = DisplayColorEncoding::SceneLinear;
         reflection.addTextureOutput("subsurfaceNormalDepth", "World shading normal (XYZ) and linear view depth (W) for SSSS")
             .storageWrite().format = Format::RGBA16Sfloat;
+    }
+    if (visibilityDeferred_ && boolProperty(properties(), "shadeOitAlphaBlend", false)) {
+        auto& transparentLayer = reflection.addTextureOutput("transparentLayer", "Analytical PPLL OIT premultiplied HDR radiance (RGB) + transmittance (A)")
+            .storageWrite();
+        transparentLayer.format = Format::RGBA16Sfloat;
+        transparentLayer.colorEncoding = DisplayColorEncoding::SceneLinear;
+        transparentLayer.usage = transparentLayer.usage | TextureUsageBits::Sampled;
+        auto& transparentDepth = reflection.addTextureOutput("transparentDepth", "Nearest analytical OIT fragment reversed-Z depth (0 = empty)")
+            .storageWrite();
+        transparentDepth.format = Format::R32Sfloat;
+        transparentDepth.usage = transparentDepth.usage | TextureUsageBits::Sampled;
     }
     if (exportGuides) {
         reflection.addTextureOutput("albedo", "DLSS-RR diffuse albedo guide")
@@ -466,6 +487,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             compiledExportUpscalerGuides_ != boolProperty(properties(), "exportUpscalerGuides", false) ||
             compiledExportLumenReceivers_ != boolProperty(properties(), "exportLumenReceivers", false) ||
             compiledExportSubsurfaceBuffers_ != boolProperty(properties(), "exportSubsurfaceBuffers", false) ||
+            compiledShadeOitAlphaBlend_ != boolProperty(properties(), "shadeOitAlphaBlend", false) ||
             compiledRetainEnvironmentDiffuse_ != boolProperty(properties(), "retainEnvironmentDiffuse", false) ||
             compiledExportLumenPreviousPosition_ != boolProperty(properties(), "exportLumenPreviousPosition", false) ||
             compiledExportLumenDiffuseAlbedo_ != boolProperty(properties(), "exportLumenDiffuseAlbedo", false) ||

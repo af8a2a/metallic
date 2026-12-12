@@ -344,6 +344,16 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_SAMPLER cameraAerialSampler;
     DR_PUBLIC DR_BUFFER streamPrevPositions;
     DR_PUBLIC DR_BUFFER streamPrevPageTable;
+    DR_PUBLIC DR_STORAGE(2D<float>) upscalerAlphaBlendMask;
+    DR_PUBLIC DR_BUFFER oitHead;
+    DR_PUBLIC DR_BUFFER oitNodes;
+    DR_PUBLIC DR_STORAGE(2D<float4>) oitTransparentLayer;
+    DR_PUBLIC DR_STORAGE(2D<float>) oitTransparentDepth;
+#ifdef __cplusplus
+    uint32_t reservedRealtime0 = 0;
+#else
+    public uint reservedRealtime0;
+#endif
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -369,7 +379,12 @@ static_assert(offsetof(SceneRealtimeResourceParameters, cameraAerialVolume) == 5
 static_assert(offsetof(SceneRealtimeResourceParameters, cameraAerialSampler) == 508);
 static_assert(offsetof(SceneRealtimeResourceParameters, streamPrevPositions) == 512);
 static_assert(offsetof(SceneRealtimeResourceParameters, streamPrevPageTable) == 516);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 520);
+static_assert(offsetof(SceneRealtimeResourceParameters, upscalerAlphaBlendMask) == 520);
+static_assert(offsetof(SceneRealtimeResourceParameters, oitHead) == 524);
+static_assert(offsetof(SceneRealtimeResourceParameters, oitNodes) == 528);
+static_assert(offsetof(SceneRealtimeResourceParameters, oitTransparentLayer) == 532);
+static_assert(offsetof(SceneRealtimeResourceParameters, oitTransparentDepth) == 536);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 544);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -388,6 +403,11 @@ public static const uint kSceneCameraAerialVolumeOffset = 504;
 public static const uint kSceneCameraAerialSamplerOffset = 508;
 public static const uint kSceneStreamPrevPositionsOffset = 512;
 public static const uint kSceneStreamPrevPageTableOffset = 516;
+public static const uint kSceneUpscalerAlphaBlendMaskOffset = 520;
+public static const uint kSceneOitHeadOffset = 524;
+public static const uint kSceneOitNodesOffset = 528;
+public static const uint kSceneOitTransparentLayerOffset = 532;
+public static const uint kSceneOitTransparentDepthOffset = 536;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

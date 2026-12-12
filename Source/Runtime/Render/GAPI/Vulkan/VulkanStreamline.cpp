@@ -770,10 +770,28 @@ sl::Constants makeConstants(const StreamlineDLSSRRCamera& camera, bool reset)
     return constants;
 }
 
+sl::DLSSPreset slDlssPreset(StreamlineDLSSSRPreset preset)
+{
+    switch (preset) {
+    case StreamlineDLSSSRPreset::PresetJ:
+        return sl::DLSSPreset::ePresetJ;
+    case StreamlineDLSSSRPreset::PresetK:
+        return sl::DLSSPreset::ePresetK;
+    case StreamlineDLSSSRPreset::PresetL:
+        return sl::DLSSPreset::ePresetL;
+    case StreamlineDLSSSRPreset::PresetM:
+        return sl::DLSSPreset::ePresetM;
+    case StreamlineDLSSSRPreset::Default:
+    default:
+        return sl::DLSSPreset::eDefault;
+    }
+}
+
 sl::DLSSOptions makeDlssSrBaseOptions(
     StreamlineDLSSSRMode mode,
     uint32_t outputWidth,
-    uint32_t outputHeight)
+    uint32_t outputHeight,
+    StreamlineDLSSSRPreset preset = StreamlineDLSSSRPreset::Default)
 {
     sl::DLSSOptions options;
     options.mode = slMode(mode);
@@ -782,6 +800,13 @@ sl::DLSSOptions makeDlssSrBaseOptions(
     options.colorBuffersHDR = sl::Boolean::eTrue;
     options.useAutoExposure = sl::Boolean::eTrue;
     options.alphaUpscalingEnabled = sl::Boolean::eFalse;
+    const sl::DLSSPreset resolvedPreset = slDlssPreset(preset);
+    options.dlaaPreset = resolvedPreset;
+    options.qualityPreset = resolvedPreset;
+    options.balancedPreset = resolvedPreset;
+    options.performancePreset = resolvedPreset;
+    options.ultraPerformancePreset = resolvedPreset;
+    options.ultraQualityPreset = resolvedPreset;
     return options;
 }
 
@@ -1576,6 +1601,9 @@ Result<> evaluateStreamlineDlssSr(CommandBuffer& commandBuffer, const Streamline
     debug.resource("Output color", desc.outputColor);
     debug.resource("Motion vectors", desc.motionVectors);
     debug.resource("Depth", desc.depth);
+    if (validTextureRef(desc.biasCurrentColorMask)) {
+        debug.resource("Bias current color", desc.biasCurrentColorMask);
+    }
     if (!state.initialized || !state.vulkanDeviceSet || !state.dlssSrSupported) {
         log = "DLSS-SR is not available on the current Vulkan device";
         return makeError(Error::Unsupported);
@@ -1630,6 +1658,17 @@ Result<> evaluateStreamlineDlssSr(CommandBuffer& commandBuffer, const Streamline
         log = "DLSS-SR depth must use D32_SFLOAT";
         return makeError(Error::InvalidArgument);
     }
+    const bool hasBiasMask = validTextureRef(desc.biasCurrentColorMask);
+    if (hasBiasMask) {
+        if (!validateTexture(desc.biasCurrentColorMask, "biasCurrentColorMask", desc.renderWidth, desc.renderHeight)) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (desc.biasCurrentColorMask.texture->desc().format != Format::R16Sfloat &&
+            desc.biasCurrentColorMask.texture->desc().format != Format::R32Sfloat) {
+            log = "DLSS-SR biasCurrentColorMask must use R16_SFLOAT or R32_SFLOAT";
+            return makeError(Error::InvalidArgument);
+        }
+    }
     const Format colorFormat = desc.inputColor.texture->desc().format;
     if ((colorFormat != Format::RGBA16Sfloat && colorFormat != Format::RGBA32Sfloat) ||
         desc.outputColor.texture->desc().format != colorFormat) {
@@ -1654,7 +1693,7 @@ Result<> evaluateStreamlineDlssSr(CommandBuffer& commandBuffer, const Streamline
         return makeError(Error::Failure);
     }
 
-    sl::DLSSOptions options = makeDlssSrBaseOptions(desc.mode, desc.outputWidth, desc.outputHeight);
+    sl::DLSSOptions options = makeDlssSrBaseOptions(desc.mode, desc.outputWidth, desc.outputHeight, desc.preset);
     result = resultFromSl(slDLSSSetOptions(state.viewport, options), "slDLSSSetOptions", log);
     if (!result) {
         return result;
@@ -1681,14 +1720,24 @@ Result<> evaluateStreamlineDlssSr(CommandBuffer& commandBuffer, const Streamline
     std::vector<sl::Resource> resources;
     std::vector<sl::SubresourceRange> subresourceRanges;
     std::vector<sl::ResourceTag> tags;
-    resources.reserve(4);
-    subresourceRanges.reserve(4);
-    tags.reserve(4);
-    const bool validResources =
+    resources.reserve(6);
+    subresourceRanges.reserve(6);
+    tags.reserve(6);
+    bool validResources =
         appendResourceTag(scope, desc.inputColor, sl::kBufferTypeScalingInputColor, renderExtent, resources, subresourceRanges, tags) &&
         appendResourceTag(scope, desc.outputColor, sl::kBufferTypeScalingOutputColor, outputExtent, resources, subresourceRanges, tags) &&
         appendResourceTag(scope, desc.motionVectors, sl::kBufferTypeMotionVectors, renderExtent, resources, subresourceRanges, tags) &&
         appendResourceTag(scope, desc.depth, sl::kBufferTypeDepth, renderExtent, resources, subresourceRanges, tags);
+    if (validResources && hasBiasMask) {
+        validResources = appendResourceTag(
+            scope,
+            desc.biasCurrentColorMask,
+            sl::kBufferTypeBiasCurrentColorHint,
+            renderExtent,
+            resources,
+            subresourceRanges,
+            tags);
+    }
     if (!validResources) {
         log = "DLSS-SR evaluate received invalid texture resources";
         return makeError(Error::InvalidArgument);

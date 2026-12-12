@@ -157,14 +157,20 @@ struct StrandTemporalResolveParams
     StrandSampled historyColor;
     StrandSampled historyFringe;
     StrandSampled strandMotion;
+    StrandSampled transparentLayer;
+    StrandSampledDepth transparentDepth;
+    StrandSampledDepth strandDepth;
     StrandSampler linearSampler;
     StrandStorage outColor;
     StrandStorage outHistory;
     StrandStorage outHistoryFringe;
     StrandUInt width, height, historyValid, temporalAA;
     StrandUInt hasFringe, hasDepth, hasMotion, hasStrandMotion;
-    StrandUInt fringeUpscale, pad0, pad1, pad2, pad3;
+    StrandUInt fringeUpscale, hasTransparent, hasTransparentDepth, hasStrandDepth;
+    StrandSampledDepth opaqueDepth;
+    StrandUInt hasOpaqueDepth;
     STRAND_FLOAT4(params); // x: blendAlpha, y: varianceGamma, z: motionWeight, w: fringeStrength
+    STRAND_FLOAT4(transparentUvParams); // xy: jitter in transparent-layer pixels, zw: invTransparentSize
 };
 #ifdef __cplusplus
 struct alignas(16) StrandOpaqueDepthParams
@@ -254,7 +260,7 @@ struct StrandParameters
 #ifdef __cplusplus
 inline constexpr uint64_t kStrandABI = 0x535452414e440013ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
-inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445403ull;
+inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445405ull;
 inline constexpr uint32_t kStrandOctNormalValidBit = 0x80000000u;
 inline uint32_t packStrandOctNormal(float nx, float ny, float nz) noexcept
 {
@@ -280,7 +286,7 @@ static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRec
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 496);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
-static_assert(sizeof(StrandTemporalResolveParams) == 112 && offsetof(StrandTemporalResolveParams, params) == 96);
+static_assert(sizeof(StrandTemporalResolveParams) == 144 && offsetof(StrandTemporalResolveParams, params) == 112);
 static_assert(sizeof(StrandParameters) == 608 && offsetof(StrandParameters, light) == 400);
 #else
 // A DOM view can shadow only the part of the receiver lit from that direction.

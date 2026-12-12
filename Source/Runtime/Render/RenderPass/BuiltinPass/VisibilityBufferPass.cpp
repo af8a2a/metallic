@@ -226,7 +226,7 @@ public:
         return points;
     }
 
-    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
     {
         RenderPassReflection reflection;
         // Initialization applies to successful invocations. The executor keeps
@@ -257,6 +257,18 @@ public:
         // without changing the viewport extent shared by this pass's outputs.
         domain.format = tessellationEnabled() ? Format::RGBA32Sfloat : Format::R8Unorm;
         domain.usage = domain.usage | TextureUsageBits::Sampled;
+        if (oitAlphaBlendEnabled()) {
+            const uint64_t pixelCount = uint64_t(std::max(context.width, 1u)) * std::max(context.height, 1u);
+            const uint64_t oitBudget = oitNodeBudget();
+            reflection.addBufferOutput("oitHead", "ALPHA_BLEND OIT allocator counter [0] + per-pixel linked-list heads [1..W*H]")
+                .buffer((pixelCount + 1ull) * sizeof(uint32_t), sizeof(uint32_t))
+                .storageReadWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            reflection.addBufferOutput("oitNodes", "ALPHA_BLEND OIT per-pixel linked-list fragment nodes (16 B/node)")
+                .buffer(oitBudget * 16ull, 16u)
+                .storageReadWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+        }
         auto& rasterInfo = reflection.addBufferOutput("rasterInfo", "Raster camera and GPUScene identity")
             .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
         rasterInfo.memoryLocation = MemoryLocation::HostUpload;
@@ -330,6 +342,9 @@ public:
             runtimeBoolSetting("freezeCullingCamera", "Freeze Culling Camera", false),
             runtimeBoolSetting("temporalJitter", "DLSS Temporal Jitter", false, true),
         };
+        auto oitAlphaBlend = runtimeBoolSetting("oitAlphaBlend", "Analytical PPLL OIT for ALPHA_BLEND", false, true);
+        oitAlphaBlend.rebuildGraph = true;
+        settings.push_back(std::move(oitAlphaBlend));
         auto tessellation = runtimeBoolSetting("tessellation", "Material Displacement Tessellation", false, true);
         auto edgePixels = runtimeFloatSetting("tessellationEdgePixels", "Tessellation Edge (render px)", 8.0f, 1.0f, 256.0f, true);
         auto factor = runtimeIntSetting("tessellationMaxFactor", "Tessellation Leaf Edge Factor", 4, 1, 8, true);
@@ -477,6 +492,7 @@ public:
         if (streamVisibilityPipeline_ != nullptr &&
             streamEnabled_ &&
             compiledTessellationKey_ == tessellationKey() &&
+            compiledOitAlphaBlend_ == oitAlphaBlendEnabled() &&
             compiledTextureMaxDimension_ == properties().value("materialTextureMaxDimension", 512) &&
             compiledTextureBudgetMiB_ == properties().value("materialTextureBudgetMiB", 2048) &&
             compiledTextureRefineDimension_ == properties().value("materialTextureRefineDimension", 512) &&
@@ -646,6 +662,7 @@ public:
         logGPUDrivenCompileStage("graphics pipelines", compileStageBegin);
 
         compiledTessellationKey_ = tessellationKey();
+        compiledOitAlphaBlend_ = oitAlphaBlendEnabled();
         compiledCoverageKey_ = coverageKey;
         compiledTextureMaxDimension_ = properties().value("materialTextureMaxDimension", 512);
         compiledTextureBudgetMiB_ = properties().value("materialTextureBudgetMiB", 2048);
@@ -839,11 +856,15 @@ public:
         rasterInfo.buffer()->unmap();
         preparePhase.next("Visibility stream view bindings");
         if (streamEnabled_) {
+            const auto oitHead = oitAlphaBlendEnabled() ? context.outputBuffer("oitHead") : BufferHandle{};
+            const auto oitNodes = oitAlphaBlendEnabled() ? context.outputBuffer("oitNodes") : BufferHandle{};
             result = bindStreamViewResources(
                 *gpuSceneSubsystem,
                 visibility,
                 depth,
-                context.viewConstantsBuffer());
+                context.viewConstantsBuffer(),
+                oitHead,
+                oitNodes);
             if (!result) {
                 return result;
             }
@@ -852,7 +873,8 @@ public:
              streamCandidateArgumentsHandle_, streamHybridQueueHandle_, streamTessellationHandle_,
              streamGPUSceneInstanceHandle_, streamViewConstantsHandle_, streamMaterialHandle_, streamMaterialTextureRemapHandle_, streamCoverageHandle_,
              streamVisibilityImageHandle_, streamDepthImageHandle_, streamInstanceVisibilityHandle_,
-             streamVisibleInstanceIdsHandle_, streamVisibleInstanceCounterHandle_, streamHzbHandles_[0], streamHzbHandles_[1]}) {
+             streamVisibleInstanceIdsHandle_, streamVisibleInstanceCounterHandle_, streamHzbHandles_[0], streamHzbHandles_[1],
+             streamOitHeadHandle_, streamOitNodesHandle_}) {
             if (lease.valid()) {
                 if (!bindings->registry->owns(lease)) { return makeError(Error::InvalidArgument); }
                 bindings->leases.push_back(lease);
@@ -942,12 +964,21 @@ public:
         if (result) { result = preparedBindings_->registry->bind(context.commandBuffer()); }
         if (!result) { return result; }
         using Access = RenderGraphResourceAccess;
+        const bool oitActive = streamEnabled_ && oitAlphaBlendEnabled() &&
+            streamOitClearPipeline_ != nullptr && streamOitPipeline_ != nullptr &&
+            context.outputBuffer("oitHead").valid() && context.outputBuffer("oitNodes").valid();
         std::vector<RenderGraphStageUse> rasterUses{
             {"visibility", Access::TextureColorWrite}, {"depth", Access::TextureDepthStencilWrite}};
         if (tessellationEnabled()) {
             rasterUses.push_back({"domain", Access::TextureColorWrite});
             rasterUses.push_back({"color", Access::TextureColorWrite});
         }
+        if (oitActive) {
+            rasterUses.push_back({"oitHead", Access::BufferStorageReadWrite});
+            rasterUses.push_back({"oitNodes", Access::BufferStorageWrite});
+        }
+        const RenderGraphStageUse oitClearUses[] = {
+            {"oitHead", Access::BufferStorageWrite}};
         const RenderGraphStageUse frozenRasterUses[] = {
             {"cullingVisibility", Access::TextureColorWrite}, {"cullingDepth", Access::TextureDepthStencilWrite}};
         const RenderGraphStageUse hzbUses[] = {
@@ -956,10 +987,19 @@ public:
             {"visibility", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead},
             {"color", Access::TextureColorWrite}};
         std::vector<RenderGraphStage> stages;
-        stages.reserve(16);
+        stages.reserve(18);
         stages.push_back({"Initialize / light grid", {}, [&](CommandBuffer& commands) {
             return initializeInternalBuffers(commands);
         }});
+        if (oitActive) {
+            stages.push_back({"Clear OIT", oitClearUses, [&](CommandBuffer& commands) -> Result<> {
+                auto profile = context.profileScope(commands, "OIT clear");
+                if (auto r = commands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !r) { return r; }
+                MeshletStreamUserPush clearPush = streamRuntime_->userPush();
+                if (auto r = commands.bindExecution(streamOitClearPipeline_->execution(), &clearPush, sizeof(clearPush)); !r) { return r; }
+                return commands.dispatch(std::max(divideRoundUp(frameWidth_ * frameHeight_, 256u), 1u), 1u, 1u);
+            }, RenderGraphPassKind::Compute});
+        }
         const auto addHzb = [&](std::string_view name, bool isLate) {
             stages.push_back({name, hzbUses, [&, isLate](CommandBuffer& commands) { return buildHzb(commands, isLate); }});
         };
@@ -1075,6 +1115,11 @@ public:
 
 private:
     bool tessellationEnabled() const { return boolProperty(&properties(), "tessellation", false); }
+    bool oitAlphaBlendEnabled() const { return boolProperty(&properties(), "oitAlphaBlend", false); }
+    uint32_t oitNodeBudget() const
+    {
+        return uint32_t(std::clamp(properties().value("oitNodeBudget", 8388608), 65536, 33554432));
+    }
     float tessellationEdgePixels() const
     {
         return std::clamp(finiteOr(properties().value("tessellationEdgePixels", 8.0f), 8.0f), 1.0f, 256.0f);
@@ -1176,9 +1221,16 @@ private:
         streamRuntime_.reset();
         streamMeshShader_.reset();
         streamFragmentShader_.reset();
+        streamOitClearShader_.reset();
+        streamOitMeshShader_.reset();
+        streamOitFragmentShader_.reset();
         streamCullResetShader_.reset();
         streamInstanceCullShader_.reset();
         streamVisibilityPipeline_.reset();
+        streamOitClearPipeline_.reset();
+        streamOitPipeline_.reset();
+        streamOitHeadHandle_ = {};
+        streamOitNodesHandle_ = {};
         streamCullResetPipeline_.reset();
         streamInstanceCullPipeline_.reset();
         streamHybridQueueHandle_ = {};
@@ -1455,6 +1507,17 @@ private:
             }
             shaderJobs.push_back({kMeshletStreamShaderModuleName, tessellationEnabled() ? "streamTessellationMesh" : kMeshletStreamMeshEntryPoint, true, &streamMeshShader_});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, tessellationEnabled() ? "streamTessellationFragment" : kMeshletStreamFragmentEntryPoint, false, &streamFragmentShader_});
+            if (oitAlphaBlendEnabled()) {
+                shaderJobs.push_back({kMeshletStreamShaderModuleName, "gpuDrivenStreamAssetOitClearMain", false, &streamOitClearShader_, nullptr, false});
+                shaderJobs.push_back({kMeshletStreamShaderModuleName, "gpuDrivenStreamAssetOitMeshMain", true, &streamOitMeshShader_, nullptr, false});
+                shaderJobs.push_back({kMeshletStreamShaderModuleName, "gpuDrivenStreamAssetOitFragmentMain", false, &streamOitFragmentShader_, nullptr, false});
+            } else {
+                streamOitClearShader_.reset();
+                streamOitMeshShader_.reset();
+                streamOitFragmentShader_.reset();
+                streamOitClearPipeline_.reset();
+                streamOitPipeline_.reset();
+            }
             shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamCullResetEntryPoint, false, &streamCullResetShader_});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamInstanceCullEntryPoint, false, &streamInstanceCullShader_});
         }
@@ -1757,6 +1820,34 @@ private:
                 result);
             log += '\n';
             return result ? makeError(Error::Failure) : result;
+        }
+        if (streamEnabled_ && oitAlphaBlendEnabled()) {
+            result = createStreamCompute(*streamOitClearShader_, streamOitClearPipeline_, "OIT clear");
+            if (!result) { return result; }
+            GraphicsPipelineDesc oitPipelineDesc{
+                .meshShader = {streamOitMeshShader_.get()},
+                .fragmentShader = {streamOitFragmentShader_.get()},
+                .colorAttachmentCount = 0u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .rasterization = RasterizationState{
+                    .cullMode = CullMode::None,
+                    .frontFace = FrontFace::CounterClockwise,
+                },
+                .depthStencil = DepthStencilState{
+                    .depthTestEnable = true,
+                    .depthWriteEnable = false,
+                    .depthCompareOp = depthCompareOp(),
+                },
+                .usesBindlessHeap = true,
+            };
+            result = ShaderRegistry::instance().getGraphicsPipeline(device, oitPipelineDesc).transform([&](auto rhiValue) { streamOitPipeline_ = std::move(rhiValue); });
+            if (!result || streamOitPipeline_ == nullptr) {
+                log += resultMessage(
+                    "createGraphicsPipeline(VisibilityBufferPass stream OIT)",
+                    result);
+                log += '\n';
+                return result ? makeError(Error::Failure) : result;
+            }
         }
         return {};
     }
@@ -2510,7 +2601,9 @@ private:
         GPUSceneSubsystem& subsystem,
         TextureHandle visibility,
         TextureHandle depth,
-        Buffer* viewConstantsBuffer)
+        Buffer* viewConstantsBuffer,
+        BufferHandle oitHead,
+        BufferHandle oitNodes)
     {
         if (!streamEnabled_ || streamRuntime_->bindlessHeap() == nullptr ||
             !visibility.valid() || !depth.valid()) {
@@ -2530,6 +2623,19 @@ private:
         }
 
         ResourceRegistry& heap = *streamRuntime_->resourceRegistry();
+        streamOitHeadHandle_ = {};
+        streamOitNodesHandle_ = {};
+        uint32_t oitNodeCap = 0u;
+        uint32_t oitHeadCap = 0u;
+        if (oitAlphaBlendEnabled() && oitHead.valid() && oitNodes.valid()) {
+            auto oitResult = heap.storageBuffer(*oitHead.buffer()).transform([&](auto value) { streamOitHeadHandle_ = std::move(value); });
+            if (oitResult) {
+                oitResult = heap.storageBuffer(*oitNodes.buffer()).transform([&](auto value) { streamOitNodesHandle_ = std::move(value); });
+            }
+            if (!oitResult) { return oitResult; }
+            oitHeadCap = static_cast<uint32_t>(oitHead.desc().size / sizeof(uint32_t));
+            oitNodeCap = static_cast<uint32_t>(oitNodes.desc().size / 16ull);
+        }
         streamCoverageHandle_ = {};
         if (coverageBinding_ && coverageBinding_->valueBuffer()) {
             auto coverageResult = heap.storageBuffer(*coverageBinding_->valueBuffer()).transform([&](auto value) { streamCoverageHandle_ = std::move(value); });
@@ -2616,6 +2722,10 @@ private:
                 .materialTextureCount = materialTextureCount_,
                 .coverageInputs = streamCoverageHandle_.valid() ? streamCoverageHandle_.shaderIndex() : UINT32_MAX,
                 .viewConstantsBuffer = streamViewConstantsHandle_.valid() ? streamViewConstantsHandle_.shaderIndex() : UINT32_MAX,
+                .oitHeadBuffer = streamOitHeadHandle_.valid() ? streamOitHeadHandle_.shaderIndex() : UINT32_MAX,
+                .oitNodeBuffer = streamOitNodesHandle_.valid() ? streamOitNodesHandle_.shaderIndex() : UINT32_MAX,
+                .oitNodeCapacity = oitNodeCap,
+                .oitHeadCapacity = oitHeadCap,
             });
         if (!result || streamOwnerMaskBuffer_ == nullptr) {
             return result ? makeError(Error::InvalidArgument) : result;
@@ -2947,12 +3057,56 @@ private:
             if (rasterResult) { rasterResult = hardware(commandBuffer); }
         }
         if (!rasterResult) { return rasterResult; }
-        if (forceHardware) { return {}; }
-        auto mergeProfile = context.profileScope("Raster merge");
-        context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
-        result = hybridRasterEnabled() ? hybridRasterizer_->resolve(context.commandBuffer(), visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
-        context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyResolve" : "AfterStreamLateResolve");
-        return result;
+        if (!forceHardware) {
+            auto mergeProfile = context.profileScope("Raster merge");
+            context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
+            result = hybridRasterEnabled() ? hybridRasterizer_->resolve(context.commandBuffer(), visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
+            context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyResolve" : "AfterStreamLateResolve");
+            if (!result) { return result; }
+        }
+        if (oitAlphaBlendEnabled() && streamOitPipeline_ != nullptr && streamOitHeadHandle_.valid() && streamOitNodesHandle_.valid()) {
+            CommandBuffer& oitCommands = context.commandBuffer();
+            auto oitProfile = context.profileScope(oitCommands, phase == GPUSceneCullPhase::Early ? "OIT early" : "OIT late");
+            oitCommands.beginDebugLabel({.name = "Visibility OIT: ALPHA_BLEND PPLL capture"});
+            const TextureBarrierDesc depthReady{
+                .texture = &depthTexture,
+                .oldLayout = TextureLayout::DepthStencilAttachment,
+                .newLayout = TextureLayout::DepthStencilAttachment,
+                .before = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilWrite},
+                .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead},
+            };
+            if (auto r = oitCommands.synchronize({.textures = {&depthReady, 1}}); !r) { return r; }
+            const RenderingAttachmentDesc oitDepthAttachment{
+                .view = &depth,
+                .layout = TextureLayout::DepthStencilAttachment,
+                .loadOp = LoadOp::Load,
+                .storeOp = StoreOp::Store,
+            };
+            if (auto rendering = oitCommands.beginRendering(RenderingDesc{
+                .renderArea = renderArea,
+                .colorAttachments = {},
+                .depthStencilAttachment = &oitDepthAttachment,
+            }); !rendering) { return rendering; }
+            if (auto r = oitCommands.setViewport(Viewport{
+                .x = 0.0f,
+                .y = 0.0f,
+                .width = static_cast<float>(frameWidth_),
+                .height = static_cast<float>(frameHeight_),
+                .minDepth = 0.0f,
+                .maxDepth = 1.0f,
+            }); !r) { return r; }
+            oitCommands.setScissor(renderArea);
+            if (auto r = oitCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !r) { return r; }
+            if (auto r = oitCommands.bindExecution(streamOitPipeline_->execution(), &push, sizeof(push)); !r) { return r; }
+            if (prebin) {
+                if (auto r = (hybridRasterizer_->clusterArguments()).slice({0, 12}).and_then([&](const auto& bufferSlice) { return oitCommands.drawMeshTasksIndirect(bufferSlice); }); !r) { return r; }
+            } else {
+                if (auto r = streamRuntime_->cmdDrawMeshTasks(oitCommands, false); !r) { return r; }
+            }
+            oitCommands.endRendering();
+            oitCommands.endDebugLabel();
+        }
+        return {};
     }
 
     Result<> prepareAlphaTestResources(
@@ -3881,6 +4035,7 @@ private:
     ResourceLease streamTessellationHandle_;
     std::unique_ptr<ShaderModule> streamTaskShader_;
     std::string compiledTessellationKey_;
+    bool compiledOitAlphaBlend_ = false;
     SceneShaderOptions coverageShaderOptions_;
     uint64_t compiledCoverageKey_ = 0;
     int compiledTextureMaxDimension_ = 512;
@@ -3939,6 +4094,9 @@ private:
     std::unique_ptr<ShaderModule> compositeFragmentShader_;
     std::unique_ptr<ShaderModule> streamMeshShader_;
     std::unique_ptr<ShaderModule> streamFragmentShader_;
+    std::unique_ptr<ShaderModule> streamOitClearShader_;
+    std::unique_ptr<ShaderModule> streamOitMeshShader_;
+    std::unique_ptr<ShaderModule> streamOitFragmentShader_;
     std::unique_ptr<ShaderModule> streamCullResetShader_;
     std::unique_ptr<ShaderModule> streamInstanceCullShader_;
     std::unique_ptr<GraphicsPipeline> compositePipeline_;
@@ -3948,6 +4106,10 @@ private:
     std::unique_ptr<ComputePipeline> hzbSpdPipeline_;
     std::unique_ptr<ComputePipeline> hzbSpdWavePipeline_;
     std::unique_ptr<GraphicsPipeline> streamVisibilityPipeline_;
+    std::unique_ptr<ComputePipeline> streamOitClearPipeline_;
+    std::unique_ptr<GraphicsPipeline> streamOitPipeline_;
+    ResourceLease streamOitHeadHandle_;
+    ResourceLease streamOitNodesHandle_;
     std::unique_ptr<ComputePipeline> streamCullResetPipeline_;
     std::unique_ptr<ComputePipeline> streamInstanceCullPipeline_;
     scene::Bounds drawBounds_;

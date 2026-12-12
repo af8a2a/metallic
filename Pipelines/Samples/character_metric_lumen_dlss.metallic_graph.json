@@ -21,7 +21,8 @@
         "visualization": "none",
         "autoLod": false,
         "lodLevel": 0,
-        "temporalJitter": true
+        "temporalJitter": true,
+        "oitAlphaBlend": true
       }
     },
     {
@@ -34,9 +35,12 @@
         "bsdf": "openpbr",
         "outputLinear": true,
         "exportUpscalerGuides": true,
+        "exportAlphaBlendMask": true,
         "exportLumenReceivers": true,
+        "exportLumenPreviousPosition": true,
         "exportLumenDiffuseAlbedo": true,
-        "exportSubsurfaceBuffers": true
+        "exportSubsurfaceBuffers": true,
+        "shadeOitAlphaBlend": true
       }
     },
     {
@@ -196,7 +200,8 @@
       "position": { "x": 640, "y": -200 },
       "properties": {
         "historySource": "composited",
-        "historyProducer": "Fiber"
+        "historyProducer": "Fiber",
+        "dynamicReprojection": true
       }
     },
     {
@@ -212,6 +217,7 @@
         "screenTraceRelativeDepthThickness": 0.015,
         "irradianceFormat": "SH3",
         "maxRayDirections": 64,
+        "fastLightingUpdate": true,
         "exportIndirectIrradiance": true
       }
     },
@@ -229,7 +235,9 @@
       "position": { "x": 1260, "y": 0 },
       "properties": {
         "publishScreenTraceHistory": false,
-        "maxFramesAccumulated": 24,
+        "dynamicReprojection": true,
+        "fastLightingUpdate": true,
+        "maxFramesAccumulated": 10,
         "stochasticHistoryQuantization": true,
         "shortRangeAO": true
       }
@@ -312,6 +320,9 @@
       "position": { "x": 1820, "y": 120 },
       "properties": {
         "mode": "DLAA",
+        "preset": "PresetK",
+        "antiGhostingStrength": 1.0,
+        "movingBlendBias": 0.62,
         "useRasterCamera": true
       }
     },
@@ -354,6 +365,8 @@
     { "id": 2, "src": "VBuffer.depth", "dst": "Deferred.depth" },
     { "id": 3, "src": "VBuffer.rasterInfo", "dst": "Deferred.rasterInfo" },
     { "id": 100, "src": "VBuffer.domain", "dst": "Deferred.domain" },
+    { "id": 127, "src": "VBuffer.oitHead", "dst": "Deferred.oitHead" },
+    { "id": 128, "src": "VBuffer.oitNodes", "dst": "Deferred.oitNodes" },
 
     { "id": 4, "src": "DeformScalp.scalpVertices", "dst": "SimGuides.scalpVertices" },
     { "id": 5, "src": "DeformScalp.scalpVertices", "dst": "InterpStrands.scalpVertices" },
@@ -416,6 +429,7 @@
     { "id": 56, "src": "Deferred.lumenNormal", "dst": "Gather.normal" },
     { "id": 57, "src": "Deferred.lumenDiffuse", "dst": "Gather.diffuse" },
     { "id": 58, "src": "Deferred.color", "dst": "Gather.directColor" },
+    { "id": 124, "src": "Deferred.lumenPreviousPosition", "dst": "Gather.previousPosition" },
     { "id": 59, "src": "GlobalDistanceFieldPages.pageTable", "dst": "Gather.pageTable" },
     { "id": 60, "src": "GlobalDistanceFieldPages.pageAtlas", "dst": "Gather.pageAtlas" },
     { "id": 61, "src": "GlobalDistanceFieldPages.coarseMip", "dst": "Gather.coarseMip" },
@@ -442,6 +456,7 @@
     { "id": 74, "src": "Deferred.lumenPosition", "dst": "Temporal.position" },
     { "id": 75, "src": "Deferred.lumenNormal", "dst": "Temporal.normal" },
     { "id": 76, "src": "Deferred.color", "dst": "Temporal.directColor" },
+    { "id": 125, "src": "Deferred.lumenPreviousPosition", "dst": "Temporal.previousPosition" },
     { "id": 109, "src": "ShortRangeAO.shortRangeAORaw", "dst": "Temporal.shortRangeAORaw" },
     { "id": 110, "src": "Deferred.lumenDiffuseAlbedo", "dst": "Temporal.diffuseAlbedo" },
 
@@ -479,9 +494,15 @@
     { "id": 102, "src": "Fiber.baseColor", "dst": "DLSSSR.inputColor" },
     { "id": 103, "src": "Fiber.depth", "dst": "DLSSSR.depth" },
     { "id": 104, "src": "Fiber.motionVectors", "dst": "DLSSSR.motionVectors" },
+    { "id": 126, "src": "Deferred.alphaBlendMask", "dst": "DLSSSR.alphaBlendMask" },
     { "id": 105, "src": "VBuffer.rasterInfo", "dst": "DLSSSR.rasterInfo" },
     { "id": 106, "src": "DLSSSR.color", "dst": "FringeComposite.baseColor" },
     { "id": 123, "src": "Fiber.fringeColor", "dst": "FringeComposite.fringeColor" },
+    { "id": 129, "src": "Deferred.transparentLayer", "dst": "FringeComposite.transparentLayer" },
+    { "id": 130, "src": "Deferred.transparentDepth", "dst": "FringeComposite.transparentDepth" },
+    { "id": 131, "src": "Strands.strandDepth", "dst": "FringeComposite.strandDepth" },
+    { "id": 133, "src": "VBuffer.depth", "dst": "FringeComposite.opaqueDepth" },
+    { "id": 132, "src": "VBuffer.rasterInfo", "dst": "FringeComposite.rasterInfo" },
 
     { "id": 93, "src": "FringeComposite.color", "dst": "AutoExposure.source" },
     { "id": 94, "src": "AutoExposure.color", "dst": "FinalBlit.source" },

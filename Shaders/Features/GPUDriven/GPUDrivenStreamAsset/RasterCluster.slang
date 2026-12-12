@@ -559,6 +559,54 @@ bool streamClusterNormal(StreamRasterCluster c, uint vertex, GPUDrivenStreamAsse
     return true;
 }
 
+// Analytical opacity evaluation for ALPHA_BLEND thin fabrics and sheer materials
+// (used by OIT PPLL capture). Moderates grazing optical-depth thickening relative
+// to single-layer stochastic dither so multi-layer double-sided sleeves and curved
+// veil folds retain velvety silhouettes without turning into solid black outlines.
+float streamAlphaOpacity(uint instanceIndex, float2 uv, float absNoV, bool frontFace, GPUDrivenStreamAssetPush push)
+{
+    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    GPUDrivenStreamAssetRasterBindings bindings = rh[0];
+    if (bindings.gpuSceneInstanceBuffer == 0xffffffffu || bindings.materialBuffer == 0xffffffffu) { return 1.0; }
+    StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
+    GPUDrivenPreviewInstance instance = instances[instanceIndex];
+    if ((instance.identity.w & kInstanceAlphaCoverage) == 0u) { return 1.0; }
+    StructuredBuffer<GPUDrivenPreviewMaterial> materials = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewMaterial>>(bindings.materialBuffer));
+    GPUDrivenPreviewMaterial material = materials[instance.identity.y];
+    CoverageContext context;
+    context.uv = uv; context.baseAlpha = 1.0;
+    context.alphaMode = (instance.identity.w & kInstanceAlphaMasked) != 0u ? 1.0 : 2.0;
+    context.cutoff = material.params.z;
+    MaterialInstanceRef reference = coverageInstanceRef(material.identity.z == 0xffffffffu ? 0u : material.identity.z);
+    bool needsAlpha = true;
+    if (bindings.coverageInputs != 0xffffffffu && material.identity.z != 0xffffffffu) {
+        CoverageProgram program;
+        program.inputs = resolveUniform(ResourceHandle<ByteAddressBuffer>(bindings.coverageInputs));
+        needsAlpha = program.usesBaseAlpha(reference);
+    }
+    float4 baseSample = float4(1.0, 1.0, 1.0, 1.0);
+    MaterialTextureInfo info = material.baseColorTexture;
+    if (needsAlpha && info.textureIndex < bindings.materialTextureCount && bindings.materialTextureRemapBuffer != 0xffffffffu) {
+        StructuredBuffer<uint> remap = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindings.materialTextureRemapBuffer));
+        Texture2D<float4> texture = resolveNonUniform(ResourceHandle<Texture2D<float4>>(remap[info.textureIndex]));
+        baseSample = sampleBaseColorCoverage(texture, transformMaterialUv(info, uv));
+    }
+    context.baseAlpha = material.baseColor.a * baseSample.a;
+    CoverageResult coverage;
+    if (bindings.coverageInputs != 0xffffffffu && material.identity.z != 0xffffffffu) {
+        CoverageProgram program;
+        program.inputs = resolveUniform(ResourceHandle<ByteAddressBuffer>(bindings.coverageInputs));
+        coverage = program.evaluateCoverage(context, reference);
+    } else {
+        coverage = coverageFromOpacity(context, context.baseAlpha);
+    }
+    float3 baseRgb = saturate(material.baseColor.rgb * baseSample.rgb);
+    float linearLuma = dot(baseRgb, float3(0.2126, 0.7152, 0.0722));
+    float oitGrazingStrength = material.textureParams.z * (frontFace ? 0.45 : 0.22);
+    return grazingThinFabricOpacity(
+        coverage.opacity, absNoV, linearLuma, oitGrazingStrength, material.textureParams.w);
+}
+
 // Alpha is evaluated before depth/visibility writes. Masked and blended
 // clusters bypass the software queue, which has no material coverage stage.
 bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFace, float absNoV, GPUDrivenStreamAssetPush push)

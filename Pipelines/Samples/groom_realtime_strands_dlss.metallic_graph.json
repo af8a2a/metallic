@@ -24,7 +24,8 @@
         "visualization": "none",
         "autoLod": false,
         "lodLevel": 0,
-        "temporalJitter": true
+        "temporalJitter": true,
+        "oitAlphaBlend": true
       }
     },
     {
@@ -40,7 +41,9 @@
         "bsdf": "openpbr",
         "outputLinear": true,
         "exportUpscalerGuides": true,
-        "exportSubsurfaceBuffers": true
+        "exportAlphaBlendMask": true,
+        "exportSubsurfaceBuffers": true,
+        "shadeOitAlphaBlend": true
       }
     },
     {
@@ -147,6 +150,8 @@
         "ppllNodeBudget": 16777216,
         "maxSegments": 262144,
         "capacity": 8,
+        "exportStrandDepth": true,
+        "strandDepthOpacityThreshold": 0.35,
         "useSceneLights": true,
         "castOpaqueShadows": true,
         "opaqueDepthMode": "auto",
@@ -213,6 +218,9 @@
       },
       "properties": {
         "mode": "DLAA",
+        "preset": "PresetK",
+        "antiGhostingStrength": 1.0,
+        "movingBlendBias": 0.62,
         "useRasterCamera": true
       }
     },
@@ -282,6 +290,16 @@
       "id": 4,
       "src": "VBuffer.domain",
       "dst": "Deferred.domain"
+    },
+    {
+      "id": 41,
+      "src": "VBuffer.oitHead",
+      "dst": "Deferred.oitHead"
+    },
+    {
+      "id": 42,
+      "src": "VBuffer.oitNodes",
+      "dst": "Deferred.oitNodes"
     },
     {
       "id": 30,
@@ -424,6 +442,11 @@
       "dst": "DLSSSR.motionVectors"
     },
     {
+      "id": 40,
+      "src": "Deferred.alphaBlendMask",
+      "dst": "DLSSSR.alphaBlendMask"
+    },
+    {
       "id": 26,
       "src": "VBuffer.rasterInfo",
       "dst": "DLSSSR.rasterInfo"
@@ -437,6 +460,31 @@
       "id": 28,
       "src": "Fiber.fringeColor",
       "dst": "FringeComposite.fringeColor"
+    },
+    {
+      "id": 43,
+      "src": "Deferred.transparentLayer",
+      "dst": "FringeComposite.transparentLayer"
+    },
+    {
+      "id": 44,
+      "src": "Deferred.transparentDepth",
+      "dst": "FringeComposite.transparentDepth"
+    },
+    {
+      "id": 45,
+      "src": "Strands.strandDepth",
+      "dst": "FringeComposite.strandDepth"
+    },
+    {
+      "id": 47,
+      "src": "VBuffer.depth",
+      "dst": "FringeComposite.opaqueDepth"
+    },
+    {
+      "id": 46,
+      "src": "VBuffer.rasterInfo",
+      "dst": "FringeComposite.rasterInfo"
     },
     {
       "id": 14,

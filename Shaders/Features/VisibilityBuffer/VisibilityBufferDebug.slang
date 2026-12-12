@@ -107,7 +107,8 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
 
     HitInfo hit;
     float3 previousPosition = 0.0f;
-    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition);
+    bool isAlphaBlend = false;
+    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend);
 
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = gDebugVisibilityDepth.Load(int3(pixel, 0));
@@ -115,6 +116,14 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
         gDebugUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(hit.position, samplePixel, view)
             : skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
+#if METALLIC_REALTIME_DEFERRED
+    {
+        let alphaBlendMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerAlphaBlendMaskOffset);
+        if (alphaBlendMaskHandle.index != 0xffffffffu) {
+            resolveUniform(alphaBlendMaskHandle)[pixel] = (hasSurface && isAlphaBlend) ? 1.0f : 0.0f;
+        }
+    }
+#endif
 
     float3 color = float3(0.0);
     if (hasSurface) {

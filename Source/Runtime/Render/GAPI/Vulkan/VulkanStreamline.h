@@ -166,17 +166,27 @@ using StreamlineDLSSSRMode = StreamlineDLSSRRMode;
 using StreamlineDLSSSROptimalSettings = StreamlineDLSSRROptimalSettings;
 using StreamlineDLSSSRCamera = StreamlineDLSSRRCamera;
 
+enum class StreamlineDLSSSRPreset : uint32_t {
+    Default,
+    PresetJ,
+    PresetK,
+    PresetL,
+    PresetM,
+};
+
 struct StreamlineDLSSSRDesc {
     StreamlineDLSSSRTextureRef inputColor;
     StreamlineDLSSSRTextureRef outputColor;
     StreamlineDLSSSRTextureRef motionVectors;
     StreamlineDLSSSRTextureRef depth;
+    StreamlineDLSSSRTextureRef biasCurrentColorMask;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
     StreamlineDLSSSRCamera camera;
     StreamlineDLSSSRMode mode = StreamlineDLSSSRMode::Balanced;
+    StreamlineDLSSSRPreset preset = StreamlineDLSSSRPreset::Default;
     bool reset = false;
 };
 

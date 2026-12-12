@@ -847,6 +847,7 @@ private:
     uint64_t materialProgramBinGeneration_ = 0;
     std::unique_ptr<Buffer> unshadowedParameters_;
     Result<> ensureDeferredDebugProgram(std::string& log);
+    Result<> ensureDeferredOitProgram(std::string& log);
     std::array<ComputeKernel, kMaterialClassCount - 1> classifiedPrograms_;
     std::array<ComputeKernel, kMaterialClassCount - 2> fastPathClassifiedPrograms_;
     ComputeKernel terrainFastPathProgram_;
@@ -854,6 +855,7 @@ private:
     ComputeKernel aerialCompositeProgram_;
     ComputeKernel aerialCompositeFastProgram_;
     ComputeKernel deferredDebugProgram_;
+    ComputeKernel oitShadeProgram_;
     SceneShaderOptions compiledShaderOptions_;
     std::vector<ComputeResourceBindingDesc> compiledBaseBindings_;
     uint32_t lastDeferredFastPathMode_ = 0u;
@@ -883,6 +885,7 @@ private:
     bool compiledExportUpscalerGuides_ = false;
     bool compiledExportLumenReceivers_ = false;
     bool compiledExportSubsurfaceBuffers_ = false;
+    bool compiledShadeOitAlphaBlend_ = false;
     bool compiledRetainEnvironmentDiffuse_ = false;
     bool compiledExportLumenPreviousPosition_ = false;
     bool compiledExportLumenSpecular_ = false;

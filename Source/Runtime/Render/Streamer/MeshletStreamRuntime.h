@@ -451,6 +451,10 @@ struct MeshletStreamGPURasterBindings {
     uint32_t candidateInstanceCount = 0;
     uint32_t instanceVisibilityResetCount = 0;
     uint32_t viewConstantsBuffer = UINT32_MAX;
+    uint32_t oitHeadBuffer = UINT32_MAX;
+    uint32_t oitNodeBuffer = UINT32_MAX;
+    uint32_t oitNodeCapacity = 0;
+    uint32_t oitHeadCapacity = 0;
 };
 
 // Full scene geometry for an independent shadow view. This deliberately omits
@@ -572,7 +576,7 @@ static_assert(offsetof(MeshletStreamGPUParams, render) == 192);
 static_assert(offsetof(MeshletStreamGPUParams, prefetchEye) == 288);
 static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 436);
 static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 496);
-static_assert(sizeof(MeshletStreamGPURasterBindings) == 112);
+static_assert(sizeof(MeshletStreamGPURasterBindings) == 128);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 
 struct MeshletStreamRegionRange {

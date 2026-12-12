@@ -65,10 +65,11 @@ float rasterHandedness(GPUDrivenPreviewInstance instance)
 }
 
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
-    out HitInfo hit, out float3 previousPosition)
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, bool allowDomain = true, bool clampBarycentrics = false)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
+    isAlphaBlend = false;
     VisibleClusterRecord record;
     float3 a, b, c;
     StreamTriangleDecodeContext decodeContext;
@@ -76,6 +77,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     if (!decodeStreamTriangle(recordIndex, triangleIndex, gVisDecodeStreamRecords, gVisDecodeStreamGroups,
         streamPages, gVisDecodeStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, a, b, c, decodeContext)) { return false; }
     GPUDrivenPreviewInstance instance = gVisDecodeRasterInstances[record.instanceIndex];
+    isAlphaBlend = (instance.identity.w & kInstanceAlphaBlend) != 0u;
     float3 ab = b - a;
     float3 ac = c - a;
     float3 localNormal = safeTriangleNormal(ab, ac, float3(0, 1, 0));
@@ -89,7 +91,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     float area = dot(crossEdges, crossEdges);
     if (area < 1e-20) { return false; }
 
-    bool hasDomain = (gVisDecodeRasterFrameInfo.Load(96) & 1u) != 0u;
+    bool hasDomain = allowDomain && ((gVisDecodeRasterFrameInfo.Load(96) & 1u) != 0u);
     float3 bary;
     float4 domain = float4(-1, -1, 0, 0);
     if (hasDomain) {
@@ -100,11 +102,24 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         bary = float3(1.0 - domain.x - domain.y, domain.xy);
     } else {
         float denominator = dot(ray.direction, hit.geometryNormal);
-        if (abs(denominator) < 1e-8) { return false; }
-        hit.t = dot(p - ray.origin, hit.geometryNormal) / denominator;
-        hit.position = ray.origin + ray.direction * hit.t;
-        float2 yz = float2(dot(cross(hit.position - p, e1), crossEdges), dot(cross(e0, hit.position - p), crossEdges)) / area;
-        bary = float3(1.0 - yz.x - yz.y, yz);
+        if (abs(denominator) < (clampBarycentrics ? 1e-6 : 1e-8)) {
+            if (!clampBarycentrics) { return false; }
+            bary = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+            hit.position = rasterWorldPosition(instance, (a + b + c) * (1.0 / 3.0));
+            hit.t = max(dot(hit.position - ray.origin, ray.direction), 0.0);
+        } else {
+            hit.t = dot(p - ray.origin, hit.geometryNormal) / denominator;
+            hit.position = ray.origin + ray.direction * hit.t;
+            float2 yz = float2(dot(cross(hit.position - p, e1), crossEdges), dot(cross(e0, hit.position - p), crossEdges)) / area;
+            bary = float3(1.0 - yz.x - yz.y, yz);
+            if (clampBarycentrics && (bary.x < 0.0 || bary.y < 0.0 || bary.z < 0.0 || !all(isfinite(bary)))) {
+                bary = all(isfinite(bary)) ? max(bary, float3(0.0)) : float3(1.0 / 3.0);
+                float sumBary = bary.x + bary.y + bary.z;
+                bary = sumBary > 1e-6 ? (bary / sumBary) : float3(1.0 / 3.0);
+                hit.position = rasterWorldPosition(instance, a * bary.x + b * bary.y + c * bary.z);
+                hit.t = max(dot(hit.position - ray.origin, ray.direction), 0.0);
+            }
+        }
     }
 
     // Compute accurate previous-frame world position for both rigid-transform motion
@@ -197,14 +212,29 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     return true;
 }
 
+public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
+    out HitInfo hit, out float3 previousPosition)
+{
+    bool isAlphaBlend;
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+}
+
 public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
-    out float3 previousPosition)
+    out float3 previousPosition, out bool isAlphaBlend)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
+    isAlphaBlend = false;
     uint recordIndex, triangleIndex;
     if (!unpackVisibilityId(gVisDecodeVisibility.Load(int3(pixel, 0)), recordIndex, triangleIndex)) { return false; }
-    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition);
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+}
+
+public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
+    out float3 previousPosition)
+{
+    bool isAlphaBlend;
+    return reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend);
 }
 
 } // namespace Metallic.VisibilitySurface

@@ -103,6 +103,7 @@ void printUsage()
         "  --smp-stiffness <val>        Set M2.3 cloth restoring stiffness scale [0.05..3.0]\n"
         "  --smp-prewarm <frames>       Pre-settle SMP physics by N 60Hz steps on frame 0 (for captures)\n"
         "  --capture-fullbody <dir>     Capture 1080p full-body & neck/wrist/ankle seam views to <dir>\n"
+        "  --capture-oit-angles <dir>   Capture 8 multi-angle OIT stress shots (Editor znear=0.001) to <dir>\n"
         "  --capture-smp-motion <dir>   Capture 4-step dynamic SMP wind/sway motion timeline to <dir>\n"
         "  --capture-walk-cycle <dir>   Capture 6-phase M2.4 catwalk stride + 3BA soft-body & SMP motion to <dir>\n"
         "  --capture-idle-motion <dir>  Capture 4-step M2.4 idle weight-shift sway & head/gaze sequence to <dir>\n"
@@ -166,12 +167,35 @@ bool writeRgba8Ppm(const std::filesystem::path& path, const std::vector<uint32_t
     return out.good();
 }
 
+struct DlssSrOverrides {
+    std::string preset;
+    float antiGhostingStrength = -1.0f;
+    float movingBlendBias = -1.0f;
+};
+
+void applyDlssSrOverrides(metallic::render::RenderGraph& g, const DlssSrOverrides& overrides)
+{
+    if (auto* dlss = g.findNode("DLSSSR")) {
+        if (!overrides.preset.empty()) {
+            dlss->properties["preset"] = overrides.preset;
+        }
+        if (overrides.antiGhostingStrength >= 0.0f) {
+            dlss->properties["antiGhostingStrength"] = overrides.antiGhostingStrength;
+        }
+        if (overrides.movingBlendBias >= 0.0f) {
+            dlss->properties["movingBlendBias"] = overrides.movingBlendBias;
+        }
+    }
+}
+
 int runFullBodyCapture(
     const std::string& sampleId,
     const std::string& scenePath,
     const std::string& hdriOverride,
     const metallic::render::CharacterRigRuntimeControls& rigControls,
-    const std::filesystem::path& outDir)
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides,
+    bool oitAngleSweep = false)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -263,16 +287,28 @@ int runFullBodyCapture(
 
     // Metric 1:1m standing character shots (feet soles Y=0.0m, height ~1.70m + liftY, eyes Y~1.59m + liftY,
     // neck Y~1.44m + liftY, L/R wrists adapted for BindAPose vs Relaxed/Runway, ankles/heels Y~0.00..0.26m)
-    const std::array<CaptureShot, 8> shots{{
-        {"FullBody_Front",            {0.00, 0.94 + liftY * 0.55,  2.82}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
-        {"FullBody_ThreeQuarter",     {1.55, 0.98 + liftY * 0.55,  2.30}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
-        {"FullBody_Back",             {0.00, 0.96 + liftY * 0.55, -2.82}, {0.00, 0.90 + liftY * 0.50,  0.00}, 38.0},
-        {"Seam_FaceNeck",             {0.00, 1.54 + liftY,         0.56}, {0.00, 1.50 + liftY,         0.02}, 36.0},
-        {"Seam_WristHands",           {wristX, wristY + liftY,     0.46}, {wristX, wristY - 0.02 + liftY, 0.02}, 36.0},
-        {"Seam_AnkleFeet",            {0.00, 0.16 + liftY * 0.25,  0.72}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
-        {"Material_StockingsCloseup", {0.38, 0.56 + liftY * 0.45,  1.02}, {0.00, 0.52 + liftY * 0.45,  0.00}, 35.0},
-        {"Material_TorsoFurGem",      {0.24, 1.30 + liftY * 0.80,  0.90}, {0.00, 1.24 + liftY * 0.80,  0.00}, 35.0},
-    }};
+    const std::vector<CaptureShot> shots = oitAngleSweep
+        ? std::vector<CaptureShot>{
+            {"OIT_01_UserFrontKnees",    { 0.04, 0.56 + liftY * 0.45,  0.68}, { 0.04, 0.52 + liftY * 0.45,  0.00}, 45.0},
+            {"OIT_02_UserObliqueLeft",   {-0.29, 0.71,                 0.69}, { 0.03, 0.54,                -0.02}, 45.0},
+            {"OIT_03_SideRightVeil",     { 0.78, 0.56 + liftY * 0.45,  0.18}, { 0.00, 0.52 + liftY * 0.45,  0.00}, 45.0},
+            {"OIT_04_SideLeftOverlap",   {-0.78, 0.56 + liftY * 0.45,  0.18}, { 0.00, 0.52 + liftY * 0.45,  0.00}, 45.0},
+            {"OIT_05_BackKneesVeil",     {-0.18, 0.58 + liftY * 0.45, -0.78}, { 0.00, 0.52 + liftY * 0.45,  0.00}, 45.0},
+            {"OIT_06_LowUpwardKnees",    { 0.25, 0.22,                 0.72}, { 0.02, 0.56,                 0.00}, 45.0},
+            {"OIT_07_HighDownwardLegs",  { 0.22, 1.15,                 0.75}, { 0.02, 0.55,                 0.00}, 45.0},
+            {"OIT_08_FullBodyEditorZ",   { 0.00, 0.94 + liftY * 0.55,  2.55}, { 0.00, 0.88 + liftY * 0.50,  0.00}, 45.0},
+        }
+        : std::vector<CaptureShot>{
+            {"FullBody_Front",            {0.00, 0.94 + liftY * 0.55,  2.82}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
+            {"FullBody_ThreeQuarter",     {1.55, 0.98 + liftY * 0.55,  2.30}, {0.00, 0.88 + liftY * 0.50,  0.00}, 38.0},
+            {"FullBody_Back",             {0.00, 0.96 + liftY * 0.55, -2.82}, {0.00, 0.90 + liftY * 0.50,  0.00}, 38.0},
+            {"Seam_FaceNeck",             {0.00, 1.54 + liftY,         0.56}, {0.00, 1.50 + liftY,         0.02}, 36.0},
+            {"Seam_WristHands",           {wristX, wristY + liftY,     0.46}, {wristX, wristY - 0.02 + liftY, 0.02}, 36.0},
+            {"Seam_AnkleFeet",            {0.00, 0.16 + liftY * 0.25,  0.72}, {0.00, 0.12 + liftY * 0.25, -0.02}, 34.0},
+            {"Material_StockingsCloseup", {0.38, 0.56 + liftY * 0.45,  1.02}, {0.00, 0.52 + liftY * 0.45,  0.00}, 35.0},
+            {"Material_TorsoFurGem",      {0.24, 1.30 + liftY * 0.80,  0.90}, {0.00, 1.24 + liftY * 0.80,  0.00}, 35.0},
+        };
+    const double znearVal = oitAngleSweep ? 0.001 : 0.03;
 
     std::filesystem::create_directories(outDir);
     nlohmann::json report = nlohmann::json::array();
@@ -285,7 +321,7 @@ int runFullBodyCapture(
             {"up", {0.0, 1.0, 0.0}},
             {"fovDegrees", shot.fovDeg},
             {"projection", "perspective"},
-            {"znear", 0.03},
+            {"znear", znearVal},
             {"zfar", 100.0},
         };
         RenderView view;
@@ -337,6 +373,7 @@ int runFullBodyCapture(
         if (auto* fc = g.findNode("FringeComposite")) {
             fc->properties["resetSerial"] = int(idx + 1);
         }
+        applyDlssSrOverrides(g, dlssOverrides);
         g.markDirty();
 
         const bool hasDlssNr = (g.findNode("DLSSNR") != nullptr);
@@ -405,7 +442,8 @@ int runSmpMotionCapture(
     const std::string& scenePath,
     const std::string& hdriOverride,
     const metallic::render::CharacterRigRuntimeControls& rigControls,
-    const std::filesystem::path& outDir)
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -503,6 +541,7 @@ int runSmpMotionCapture(
         sim->properties["windTurbulence"] = std::clamp(simCtrl.smpWindTurbulence * 0.45f, 0.05f, 1.2f);
         sim->properties["resetSerial"] = 1;
     }
+    applyDlssSrOverrides(g, dlssOverrides);
     g.markDirty();
 
     std::filesystem::create_directories(outDir);
@@ -538,7 +577,8 @@ int runTimelineCapture(
     const std::string& hdriOverride,
     const metallic::render::CharacterRigRuntimeControls& rigControls,
     const std::filesystem::path& outDir,
-    bool walkCycleMode)
+    bool walkCycleMode,
+    const DlssSrOverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -650,6 +690,7 @@ int runTimelineCapture(
         sim->properties["windTurbulence"] = std::clamp(simCtrl.smpWindTurbulence * 0.45f, 0.05f, 1.2f);
         sim->properties["resetSerial"] = 1;
     }
+    applyDlssSrOverrides(g, dlssOverrides);
     g.markDirty();
 
     std::filesystem::create_directories(outDir);
@@ -711,9 +752,11 @@ int main(int argc, char** argv)
     std::string sceneOverride;
     std::string hdriOverride;
     std::string captureFullBodyOutDir;
+    std::string captureOitAnglesOutDir;
     std::string captureSmpMotionOutDir;
     std::string captureWalkCycleOutDir;
     std::string captureIdleMotionOutDir;
+    DlssSrOverrides dlssOverrides{};
     metallic::render::CharacterRigRuntimeControls rigControls{};
     bool explicitBreathingFlag = false;
     bool explicitIdleFlag = false;
@@ -822,14 +865,16 @@ int main(int argc, char** argv)
             continue;
         }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
-            argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-smp-motion" ||
+            argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
             argument == "--pose" || argument == "--procedural-heel" ||
             argument == "--morph" || argument == "--morph-preset" ||
             argument == "--smp-wind" || argument == "--smp-wind-azimuth" ||
             argument == "--smp-turbulence" || argument == "--smp-stiffness" ||
             argument == "--smp-prewarm" || argument == "--softbody-amp" ||
-            argument == "--walk-speed") {
+            argument == "--walk-speed" ||
+            argument == "--dlss-preset" || argument == "--dlss-anti-ghosting" ||
+            argument == "--dlss-moving-bias") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 std::string_view(argv[index + 1]).starts_with("--")) {
                 spdlog::error("{} requires a value", argument);
@@ -954,12 +999,30 @@ int main(int argc, char** argv)
                     spdlog::error("Invalid --walk-speed value '{}'", value);
                     return 1;
                 }
+            } else if (argument == "--dlss-preset") {
+                dlssOverrides.preset = value;
+            } else if (argument == "--dlss-anti-ghosting") {
+                try {
+                    dlssOverrides.antiGhostingStrength = std::clamp(std::stof(value), 0.0f, 1.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --dlss-anti-ghosting value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--dlss-moving-bias") {
+                try {
+                    dlssOverrides.movingBlendBias = std::clamp(std::stof(value), 0.0f, 1.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --dlss-moving-bias value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--capture-walk-cycle") {
                 captureWalkCycleOutDir = value;
             } else if (argument == "--capture-idle-motion") {
                 captureIdleMotionOutDir = value;
             } else if (argument == "--capture-smp-motion") {
                 captureSmpMotionOutDir = value;
+            } else if (argument == "--capture-oit-angles") {
+                captureOitAnglesOutDir = value;
             } else {
                 captureFullBodyOutDir = value;
             }
@@ -1030,7 +1093,8 @@ int main(int argc, char** argv)
             hdriOverride,
             rigControls,
             captureWalkCycleOutDir,
-            /*walkCycleMode=*/true);
+            /*walkCycleMode=*/true,
+            dlssOverrides);
     }
     if (!captureIdleMotionOutDir.empty()) {
         if (!explicitBreathingFlag) { rigControls.breathingEnabled = true; }
@@ -1043,7 +1107,8 @@ int main(int argc, char** argv)
             hdriOverride,
             rigControls,
             captureIdleMotionOutDir,
-            /*walkCycleMode=*/false);
+            /*walkCycleMode=*/false,
+            dlssOverrides);
     }
     if (!captureSmpMotionOutDir.empty()) {
         if (!explicitBreathingFlag) {
@@ -1059,7 +1124,25 @@ int main(int argc, char** argv)
             useExplicitSceneOverride ? selectedScenePath : std::string(),
             hdriOverride,
             rigControls,
-            captureSmpMotionOutDir);
+            captureSmpMotionOutDir,
+            dlssOverrides);
+    }
+    if (!captureOitAnglesOutDir.empty()) {
+        if (!explicitBreathingFlag) { rigControls.breathingEnabled = false; }
+        if (!explicitIdleFlag) { rigControls.idleMicroMotionEnabled = false; }
+        if (!explicitSmpPrewarmFlag && rigControls.smpPhysicsEnabled) {
+            rigControls.smpPrewarmFrames = 36u;
+        }
+        spdlog::info("[HighQualityCharacter] Capturing OIT multi-angle stress views (znear=0.001): sample='{}' out='{}'",
+            selectedSampleId, captureOitAnglesOutDir);
+        return runFullBodyCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            captureOitAnglesOutDir,
+            dlssOverrides,
+            /*oitAngleSweep=*/true);
     }
     if (!captureFullBodyOutDir.empty()) {
         if (!explicitBreathingFlag) {
@@ -1078,7 +1161,8 @@ int main(int argc, char** argv)
             useExplicitSceneOverride ? selectedScenePath : std::string(),
             hdriOverride,
             rigControls,
-            captureFullBodyOutDir);
+            captureFullBodyOutDir,
+            dlssOverrides);
     }
     spdlog::info("[HighQualityCharacter] Launching sample='{}' scene='{}'", selectedSampleId, selectedScenePath);
 

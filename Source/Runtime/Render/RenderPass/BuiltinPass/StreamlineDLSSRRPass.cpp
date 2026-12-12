@@ -45,6 +45,8 @@ inline constexpr const char* kStreamlineDLSSDepthFragmentEntryPoint =
     "streamlineDlssDepthFragmentMain";
 inline constexpr const char* kStreamlineDLSSAlphaEntryPoint =
     "streamlineDlssAlphaMain";
+inline constexpr const char* kStreamlineDLSSBiasMaskEntryPoint =
+    "streamlineDlssBiasMaskMain";
 
 class StreamlineDLSSPass final : public UnsafePass {
 public:
@@ -120,6 +122,15 @@ public:
         depth.usage = depth.usage | TextureUsageBits::Sampled;
         depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead)
             .stageAccess(RenderGraphResourceAccess::TextureSampleRead, RenderGraphPassKind::Raster);
+        if (!rayReconstruction) {
+            auto& alphaBlendMask = reflection.addTextureInput(
+                "alphaBlendMask",
+                "Optional per-pixel stochastic ALPHA_BLEND coverage mask for anti-ghosting bias")
+                .texture2D(renderWidth, renderHeight)
+                .sampledRead()
+                .setOptional();
+            alphaBlendMask.format = Format::R8Unorm;
+        }
 
         RenderGraphField& outputColor = reflection.addTextureOutput(
             "color",
@@ -181,6 +192,32 @@ public:
                     option.label += " (Preset F)";
                 }
             }
+        } else {
+            settings.push_back(runtimeEnumSetting(
+                "preset",
+                "Render Preset",
+                "Default",
+                {
+                    {"Auto (Default)", "Default"},
+                    {"Preset K (Transformer)", "PresetK"},
+                    {"Preset J (Low Ghosting)", "PresetJ"},
+                    {"Preset L (Sharp / Low Ghost)", "PresetL"},
+                    {"Preset M (Fast Transformer)", "PresetM"},
+                },
+                true,
+                false));
+            settings.push_back(runtimeFloatSetting(
+                "antiGhostingStrength",
+                "Stochastic Alpha Anti-Ghosting",
+                1.0f,
+                0.0f,
+                1.0f));
+            settings.push_back(runtimeFloatSetting(
+                "movingBlendBias",
+                "Moving Sheer Fabric History Rejection",
+                0.62f,
+                0.0f,
+                1.0f));
         }
         appendCameraRuntimeSettings(
             settings,
@@ -387,6 +424,7 @@ public:
             // Returning to scene shading starts a fresh SDK history sequence.
             forceReset_ = true;
             hasPreviousCamera_ = false;
+            dlssBiasHistoryValid_ = false;
             return result;
         }
         if (mode == vulkan::StreamlineDLSSRRMode::Off) {
@@ -415,10 +453,15 @@ public:
             lastOutputWidth_ = outputWidth;
             lastOutputHeight_ = outputHeight;
             hasPreviousCamera_ = false;
+            dlssBiasHistoryValid_ = false;
             forceReset_ = false;
             return {};
         }
 
+        const vulkan::StreamlineDLSSSRPreset preset = presetFromProperties(context.properties());
+        const float antiGhostingStrength = floatProperty(context.properties(), "antiGhostingStrength", 1.0f, 0.0f, 1.0f);
+        const float movingBlendBias = floatProperty(context.properties(), "movingBlendBias", 0.62f, 0.0f, 1.0f);
+        const TextureHandle alphaBlendMask = !rayReconstruction ? context.inputTexture("alphaBlendMask") : TextureHandle{};
         const uint32_t resetSerial = uintProperty(
             context.properties(),
             "resetSerial",
@@ -433,6 +476,7 @@ public:
             forceReset_ || (view != nullptr && view->frame[1] == 0) ||
             lastFrame_ + 1 != context.frameIndex() || lastHistoryRevision_ != historyRevision ||
             lastMode_ != mode ||
+            (!rayReconstruction && lastPreset_ != preset) ||
             lastResetSerial_ != resetSerial ||
             lastRenderWidth_ != renderWidth ||
             lastRenderHeight_ != renderHeight ||
@@ -493,6 +537,7 @@ public:
             {"inputColor", Access::TextureStorageReadWrite},
             {"color", Access::TextureStorageReadWrite},
             {"input.motionVectors", Access::TextureStorageReadWrite}};
+        std::vector<RenderGraphStageUse> biasUses;
         const std::array depthUses{RenderGraphStageUse{"input.depth", Access::TextureSampleRead},
             RenderGraphStageUse{"dlssDepth", Access::TextureDepthStencilWrite}};
         const std::array alphaUses{RenderGraphStageUse{"color", Access::TextureStorageReadWrite}};
@@ -537,7 +582,74 @@ public:
                 return exportSuperResolutionDepth(command, depth, renderWidth, renderHeight);
             }, RenderGraphPassKind::Raster});
             sdkUses.push_back({"dlssDepth", Access::TextureSampleReadGeneral});
-            stages.push_back({"DLSS super resolution", sdkUses, [&](CommandBuffer& command) {
+
+            const bool useBiasMask = validTexture(alphaBlendMask) && antiGhostingStrength > 0.001f;
+            const uint32_t currHistorySlot = dlssBiasHistorySlot_;
+            const uint32_t prevHistorySlot = 1u - dlssBiasHistorySlot_;
+            const bool biasHistoryValid = useBiasMask && dlssBiasHistoryValid_ && !reset && previousCameraValid;
+            if (useBiasMask) {
+                if (!dlssBiasMask_ || !dlssBiasMaskView_ || !dlssBiasMaskState_ ||
+                    !dlssTemporalContam_[0] || !dlssTemporalContam_[1] ||
+                    !dlssTemporalDepth_[0] || !dlssTemporalDepth_[1]) {
+                    return makeError(Error::InvalidArgument);
+                }
+                imports.push_back({"dlssBiasMask", dlssBiasMask_.get(), dlssBiasMaskView_.get(),
+                    *dlssBiasMaskState_, ResourceState::General});
+                imports.push_back({"dlssCurrContam", dlssTemporalContam_[currHistorySlot].get(),
+                    dlssTemporalContamView_[currHistorySlot].get(),
+                    *dlssTemporalContamState_[currHistorySlot], ResourceState::ShaderRead});
+                imports.push_back({"dlssCurrDepth", dlssTemporalDepth_[currHistorySlot].get(),
+                    dlssTemporalDepthView_[currHistorySlot].get(),
+                    *dlssTemporalDepthState_[currHistorySlot], ResourceState::ShaderRead});
+                auto biasState = dlssBiasMaskState_;
+                auto currContamState = dlssTemporalContamState_[currHistorySlot];
+                auto currDepthState = dlssTemporalDepthState_[currHistorySlot];
+                auto biasTxn = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                    [] {}, [biasState, currContamState, currDepthState] {
+                        *biasState = ResourceState::Undefined;
+                        *currContamState = ResourceState::Undefined;
+                        *currDepthState = ResourceState::Undefined;
+                    }));
+                if (!biasTxn) { return biasTxn; }
+
+                biasUses = {
+                    {"alphaBlendMask", Access::TextureSampleRead},
+                    {"input.motionVectors", Access::TextureSampleRead},
+                    {"input.depth", Access::TextureSampleRead},
+                    {"dlssBiasMask", Access::TextureStorageWrite},
+                    {"dlssCurrContam", Access::TextureStorageWrite},
+                    {"dlssCurrDepth", Access::TextureStorageWrite},
+                };
+                if (biasHistoryValid) {
+                    imports.push_back({"dlssPrevContam", dlssTemporalContam_[prevHistorySlot].get(),
+                        dlssTemporalContamView_[prevHistorySlot].get(),
+                        *dlssTemporalContamState_[prevHistorySlot], ResourceState::ShaderRead});
+                    imports.push_back({"dlssPrevDepth", dlssTemporalDepth_[prevHistorySlot].get(),
+                        dlssTemporalDepthView_[prevHistorySlot].get(),
+                        *dlssTemporalDepthState_[prevHistorySlot], ResourceState::ShaderRead});
+                    biasUses.push_back({"dlssPrevContam", Access::TextureSampleRead});
+                    biasUses.push_back({"dlssPrevDepth", Access::TextureSampleRead});
+                }
+                stages.push_back({"DLSS anti-ghosting bias mask", biasUses, [&, currHistorySlot, prevHistorySlot, biasHistoryValid](CommandBuffer& command) {
+                    auto biasResult = generateSuperResolutionBiasMask(
+                        command,
+                        alphaBlendMask,
+                        motionVectors,
+                        depth,
+                        currHistorySlot,
+                        prevHistorySlot,
+                        biasHistoryValid,
+                        antiGhostingStrength,
+                        movingBlendBias,
+                        renderWidth,
+                        renderHeight);
+                    if (!biasResult) { log = "DLSS-SR anti-ghosting bias mask failed"; }
+                    return biasResult;
+                }});
+                sdkUses.push_back({"dlssBiasMask", Access::TextureSampleReadGeneral});
+            }
+
+            stages.push_back({"DLSS super resolution", sdkUses, [&, useBiasMask](CommandBuffer& command) {
                 return vulkan::evaluateStreamlineDlssSr(command,
                     vulkan::StreamlineDLSSSRDesc{
                         .inputColor = textureRef(inputColor),
@@ -547,12 +659,19 @@ public:
                             .texture = dlssDepth_.get(),
                             .view = dlssDepthView_.get(),
                         },
+                        .biasCurrentColorMask = useBiasMask
+                            ? vulkan::StreamlineDLSSSRTextureRef{
+                                .texture = dlssBiasMask_.get(),
+                                .view = dlssBiasMaskView_.get(),
+                            }
+                            : vulkan::StreamlineDLSSSRTextureRef{},
                         .renderWidth = renderWidth,
                         .renderHeight = renderHeight,
                         .outputWidth = outputWidth,
                         .outputHeight = outputHeight,
                         .camera = camera,
                         .mode = mode,
+                        .preset = preset,
                         .reset = reset || !previousCameraValid,
                     }, log);
             }, RenderGraphPassKind::Unsafe});
@@ -571,7 +690,20 @@ public:
             spdlog::error("[Streamline] {} evaluate failed: {}", featureName(), log);
         }
         if (result) {
-            if (!rayReconstruction) { *dlssDepthState_ = ResourceState::General; }
+            if (!rayReconstruction) {
+                *dlssDepthState_ = ResourceState::General;
+                if (validTexture(alphaBlendMask) && antiGhostingStrength > 0.001f) {
+                    const uint32_t currHistorySlot = dlssBiasHistorySlot_;
+                    *dlssBiasMaskState_ = ResourceState::General;
+                    *dlssTemporalContamState_[currHistorySlot] = ResourceState::ShaderRead;
+                    *dlssTemporalDepthState_[currHistorySlot] = ResourceState::ShaderRead;
+                    dlssBiasHistorySlot_ = 1u - currHistorySlot;
+                    dlssBiasHistoryValid_ = true;
+                } else {
+                    dlssBiasHistoryValid_ = false;
+                }
+                lastPreset_ = preset;
+            }
             lastMode_ = mode;
             lastResetSerial_ = resetSerial;
             lastRenderWidth_ = renderWidth;
@@ -896,6 +1028,41 @@ private:
         return vulkan::StreamlineDLSSRRMode::Balanced;
     }
 
+    static vulkan::StreamlineDLSSSRPreset presetFromProperties(const RenderGraphProperties& properties)
+    {
+        const std::string preset = stringProperty(properties, "preset", "Default");
+        if (preset == "PresetJ" || preset == "J" || preset == "j") {
+            return vulkan::StreamlineDLSSSRPreset::PresetJ;
+        }
+        if (preset == "PresetK" || preset == "K" || preset == "k") {
+            return vulkan::StreamlineDLSSSRPreset::PresetK;
+        }
+        if (preset == "PresetL" || preset == "L" || preset == "l") {
+            return vulkan::StreamlineDLSSSRPreset::PresetL;
+        }
+        if (preset == "PresetM" || preset == "M" || preset == "m") {
+            return vulkan::StreamlineDLSSSRPreset::PresetM;
+        }
+        return vulkan::StreamlineDLSSSRPreset::Default;
+    }
+
+    static float floatProperty(
+        const RenderGraphProperties& properties,
+        const char* key,
+        float fallback,
+        float minimum,
+        float maximum)
+    {
+        if (!properties.is_object()) {
+            return fallback;
+        }
+        auto iter = properties.find(key);
+        if (iter == properties.end() || !iter->is_number()) {
+            return fallback;
+        }
+        return std::clamp(finiteOr(iter->get<float>(), fallback), minimum, maximum);
+    }
+
     static Result<> copyInputToOutput(CommandBuffer& commandBuffer, TextureHandle inputColor, TextureHandle outputColor)
     {
         return commandBuffer.copyTexture(TextureCopyDesc{
@@ -988,7 +1155,30 @@ private:
             }
         }
 
+        if (biasMaskPipeline_ == nullptr) {
+            result = createSlangShaderModule(
+                device,
+                kStreamlineDLSSSupportShaderModuleName,
+                kStreamlineDLSSBiasMaskEntryPoint,
+                biasMaskShader_,
+                log);
+            if (!result) {
+                return result;
+            }
+            result = ShaderRegistry::instance().getComputePipeline(device, ComputePipelineDesc{
+                .computeShader = {biasMaskShader_.get()},
+                .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = sizeof(StreamlineDLSSBiasMaskUserPush),
+            }).transform([&](auto rhiValue) { biasMaskPipeline_ = std::move(rhiValue); });
+            if (!result || biasMaskPipeline_ == nullptr) {
+                log += resultMessage("createComputePipeline(StreamlineDLSSSRPass anti-ghosting bias mask)", result);
+                log += '\n';
+                return result ? makeError(Error::Failure) : result;
+            }
+        }
+
         if (dlssDepth_ != nullptr &&
+            dlssBiasMask_ != nullptr &&
             dlssDepthWidth_ == renderWidth &&
             dlssDepthHeight_ == renderHeight) {
             return {};
@@ -997,6 +1187,20 @@ private:
         dlssDepthView_.reset();
         dlssDepth_.reset();
         dlssDepthState_ = std::make_shared<ResourceState>(ResourceState::Undefined);
+        dlssBiasMaskView_.reset();
+        dlssBiasMask_.reset();
+        dlssBiasMaskState_ = std::make_shared<ResourceState>(ResourceState::Undefined);
+        for (size_t i = 0; i < 2; ++i) {
+            dlssTemporalContamView_[i].reset();
+            dlssTemporalContam_[i].reset();
+            dlssTemporalContamState_[i] = std::make_shared<ResourceState>(ResourceState::Undefined);
+            dlssTemporalDepthView_[i].reset();
+            dlssTemporalDepth_[i].reset();
+            dlssTemporalDepthState_[i] = std::make_shared<ResourceState>(ResourceState::Undefined);
+        }
+        dlssBiasHistoryValid_ = false;
+        dlssBiasHistorySlot_ = 0;
+
         result = device.createTexture(TextureDesc{
                 .type = TextureType::Texture2D,
                 .usage = TextureUsageBits::DepthStencilAttachment | TextureUsageBits::Sampled,
@@ -1022,6 +1226,50 @@ private:
             log += resultMessage("createTextureView(StreamlineDLSSSRPass D32 depth)", result);
             log += '\n';
             return result ? makeError(Error::Failure) : result;
+        }
+
+        const auto createStorageSampled2D = [&](Format format, const char* label,
+                                                std::unique_ptr<Texture>& outTex,
+                                                std::unique_ptr<TextureView>& outView) -> Result<> {
+            Result<> r = device.createTexture(TextureDesc{
+                .type = TextureType::Texture2D,
+                .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+                .format = format,
+                .width = renderWidth,
+                .height = renderHeight,
+                .depth = 1,
+                .mipCount = 1,
+                .layerCount = 1,
+                .memoryLocation = MemoryLocation::Device,
+            }).transform([&](auto rhiValue) { outTex = std::move(rhiValue); });
+            if (!r || outTex == nullptr) {
+                log += resultMessage(std::string("createTexture(") + label + ")", r);
+                log += '\n';
+                return r ? makeError(Error::Failure) : r;
+            }
+            r = device.createTextureView(*outTex, TextureViewDesc{
+                .format = format,
+                .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+            }).transform([&](auto rhiValue) { outView = std::move(rhiValue); });
+            if (!r || outView == nullptr) {
+                log += resultMessage(std::string("createTextureView(") + label + ")", r);
+                log += '\n';
+                return r ? makeError(Error::Failure) : r;
+            }
+            return {};
+        };
+        if (auto r = createStorageSampled2D(Format::R16Sfloat, "StreamlineDLSSSRPass bias mask", dlssBiasMask_, dlssBiasMaskView_); !r) {
+            return r;
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            if (auto r = createStorageSampled2D(Format::RG8Unorm, "StreamlineDLSSSRPass temporal contam",
+                    dlssTemporalContam_[i], dlssTemporalContamView_[i]); !r) {
+                return r;
+            }
+            if (auto r = createStorageSampled2D(Format::R32Sfloat, "StreamlineDLSSSRPass temporal depth",
+                    dlssTemporalDepth_[i], dlssTemporalDepthView_[i]); !r) {
+                return r;
+            }
         }
         dlssDepthWidth_ = renderWidth;
         dlssDepthHeight_ = renderHeight;
@@ -1085,6 +1333,96 @@ private:
         return {};
     }
 
+    Result<> generateSuperResolutionBiasMask(
+        CommandBuffer& commandBuffer,
+        TextureHandle alphaBlendMask,
+        TextureHandle motionVectors,
+        TextureHandle depth,
+        uint32_t currHistorySlot,
+        uint32_t prevHistorySlot,
+        bool historyValid,
+        float antiGhostingStrength,
+        float movingBlendBias,
+        uint32_t renderWidth,
+        uint32_t renderHeight)
+    {
+        if (!validTexture(alphaBlendMask) ||
+            !validTexture(motionVectors) ||
+            !validTexture(depth) ||
+            dlssBiasMaskView_ == nullptr ||
+            dlssTemporalContamView_[currHistorySlot] == nullptr ||
+            dlssTemporalDepthView_[currHistorySlot] == nullptr ||
+            auxiliaryRegistry_ == nullptr ||
+            biasMaskPipeline_ == nullptr ||
+            renderWidth != dlssDepthWidth_ ||
+            renderHeight != dlssDepthHeight_) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        Result<> result = auxiliaryRegistry_->sampledImage(*alphaBlendMask.view())
+            .transform([&](auto lease) { biasAlphaBlendHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        result = auxiliaryRegistry_->sampledImage(*motionVectors.view())
+            .transform([&](auto lease) { biasMotionHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        result = auxiliaryRegistry_->sampledImage(*depth.view())
+            .transform([&](auto lease) { biasDepthHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        TextureView* prevContamView = historyValid
+            ? dlssTemporalContamView_[prevHistorySlot].get()
+            : alphaBlendMask.view();
+        TextureView* prevDepthView = historyValid
+            ? dlssTemporalDepthView_[prevHistorySlot].get()
+            : depth.view();
+        result = auxiliaryRegistry_->sampledImage(*prevContamView)
+            .transform([&](auto lease) { biasPrevContamHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        result = auxiliaryRegistry_->sampledImage(*prevDepthView)
+            .transform([&](auto lease) { biasPrevDepthHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        result = auxiliaryRegistry_->storageImage(*dlssBiasMaskView_)
+            .transform([&](auto lease) { biasOutputHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        result = auxiliaryRegistry_->storageImage(*dlssTemporalContamView_[currHistorySlot])
+            .transform([&](auto lease) { biasCurrContamHandle_ = std::move(lease); });
+        if (!result) { return result; }
+        result = auxiliaryRegistry_->storageImage(*dlssTemporalDepthView_[currHistorySlot])
+            .transform([&](auto lease) { biasCurrDepthHandle_ = std::move(lease); });
+        if (!result) { return result; }
+
+        const std::array leases{
+            biasAlphaBlendHandle_,
+            biasMotionHandle_,
+            biasDepthHandle_,
+            biasPrevContamHandle_,
+            biasPrevDepthHandle_,
+            biasOutputHandle_,
+            biasCurrContamHandle_,
+            biasCurrDepthHandle_,
+        };
+        if (auto commandResult = auxiliaryRegistry_->bind(commandBuffer, leases); !commandResult) {
+            return commandResult;
+        }
+        const StreamlineDLSSBiasMaskUserPush push{
+            .alphaBlendMask = biasAlphaBlendHandle_.shaderIndex(),
+            .motionVectors = biasMotionHandle_.shaderIndex(),
+            .depth = biasDepthHandle_.shaderIndex(),
+            .prevContam = biasPrevContamHandle_.shaderIndex(),
+            .prevDepth = biasPrevDepthHandle_.shaderIndex(),
+            .outBiasMask = biasOutputHandle_.shaderIndex(),
+            .outCurrContam = biasCurrContamHandle_.shaderIndex(),
+            .outCurrDepth = biasCurrDepthHandle_.shaderIndex(),
+            .antiGhostingStrength = antiGhostingStrength,
+            .movingBlendBias = movingBlendBias,
+            .historyValid = historyValid ? 1u : 0u,
+            .reserved = 0u,
+        };
+        if (auto commandResult = commandBuffer.bindExecution(biasMaskPipeline_->execution(), &push, sizeof(push)); !commandResult) {
+            return commandResult;
+        }
+        return commandBuffer.dispatch((renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1);
+    }
+
     Result<> resolveSuperResolutionAlpha(
         CommandBuffer& commandBuffer,
         TextureHandle outputColor)
@@ -1119,6 +1457,7 @@ private:
     uint64_t lastHistoryRevision_ = 0;
     DLSSVariant variant_ = DLSSVariant::SuperResolution;
     vulkan::StreamlineDLSSRRMode lastMode_ = vulkan::StreamlineDLSSRRMode::Off;
+    vulkan::StreamlineDLSSSRPreset lastPreset_ = vulkan::StreamlineDLSSSRPreset::Default;
     uint32_t lastResetSerial_ = 0;
     uint32_t lastRenderWidth_ = 0;
     uint32_t lastRenderHeight_ = 0;
@@ -1137,16 +1476,37 @@ private:
     std::shared_ptr<ResourceRegistry> auxiliaryRegistry_;
     ResourceLease depthGuideHandle_;
     ResourceLease outputColorHandle_;
+    ResourceLease biasAlphaBlendHandle_;
+    ResourceLease biasMotionHandle_;
+    ResourceLease biasDepthHandle_;
+    ResourceLease biasPrevContamHandle_;
+    ResourceLease biasPrevDepthHandle_;
+    ResourceLease biasOutputHandle_;
+    ResourceLease biasCurrContamHandle_;
+    ResourceLease biasCurrDepthHandle_;
     std::unique_ptr<ShaderModule> depthVertexShader_;
     std::unique_ptr<ShaderModule> depthFragmentShader_;
     std::unique_ptr<ShaderModule> alphaShader_;
+    std::unique_ptr<ShaderModule> biasMaskShader_;
     std::unique_ptr<GraphicsPipeline> depthExportPipeline_;
     std::unique_ptr<ComputePipeline> alphaResolvePipeline_;
+    std::unique_ptr<ComputePipeline> biasMaskPipeline_;
     std::unique_ptr<Texture> dlssDepth_;
     std::unique_ptr<TextureView> dlssDepthView_;
     uint32_t dlssDepthWidth_ = 0;
     uint32_t dlssDepthHeight_ = 0;
     std::shared_ptr<ResourceState> dlssDepthState_;
+    std::unique_ptr<Texture> dlssBiasMask_;
+    std::unique_ptr<TextureView> dlssBiasMaskView_;
+    std::shared_ptr<ResourceState> dlssBiasMaskState_;
+    std::array<std::unique_ptr<Texture>, 2> dlssTemporalContam_;
+    std::array<std::unique_ptr<TextureView>, 2> dlssTemporalContamView_;
+    std::array<std::shared_ptr<ResourceState>, 2> dlssTemporalContamState_;
+    std::array<std::unique_ptr<Texture>, 2> dlssTemporalDepth_;
+    std::array<std::unique_ptr<TextureView>, 2> dlssTemporalDepthView_;
+    std::array<std::shared_ptr<ResourceState>, 2> dlssTemporalDepthState_;
+    uint32_t dlssBiasHistorySlot_ = 0;
+    bool dlssBiasHistoryValid_ = false;
 };
 
 } // namespace

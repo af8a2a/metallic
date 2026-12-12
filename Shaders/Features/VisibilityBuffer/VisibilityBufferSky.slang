@@ -43,6 +43,12 @@ void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, Cam
         gSkyUpscalerDepth[pixel] = 1.0;
         gSkyUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
+    {
+        let alphaBlendMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerAlphaBlendMaskOffset);
+        if (alphaBlendMaskHandle.index != 0xffffffffu) {
+            resolveUniform(alphaBlendMaskHandle)[pixel] = 0.0f;
+        }
+    }
 
 #if defined(METALLIC_PHYSICAL_ATMOSPHERE) && METALLIC_PHYSICAL_ATMOSPHERE == 0
     float3 radiance = (push.environmentVisible != 0u)

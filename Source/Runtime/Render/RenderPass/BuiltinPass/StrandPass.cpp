@@ -2603,6 +2603,26 @@ public:
         r.addTextureInput("strandMotion", "Optional per-pixel front-strand pixel motion (Fiber.motion) for dual-velocity fringe AA")
             .sampledRead()
             .setOptional();
+        auto& transparentLayer = r.addTextureInput("transparentLayer", "Optional analytical OIT premultiplied HDR radiance (RGB) + transmittance (A)")
+                                     .sampledRead()
+                                     .setOptional();
+        transparentLayer.matchOutputExtent = false;
+        auto& transparentDepth = r.addTextureInput("transparentDepth", "Optional nearest analytical OIT reversed-Z depth")
+                                     .sampledRead()
+                                     .setOptional();
+        transparentDepth.matchOutputExtent = false;
+        auto& strandDepth = r.addTextureInput("strandDepth", "Optional reversed-Z dense hair depth for hair-over-sheer ordering")
+                                .sampledRead()
+                                .setOptional();
+        strandDepth.matchOutputExtent = false;
+        auto& opaqueDepth = r.addTextureInput("opaqueDepth", "Optional reversed-Z VBuffer opaque depth for foreground-safe bilateral OIT unjittering")
+                                .sampledRead()
+                                .setOptional();
+        opaqueDepth.matchOutputExtent = false;
+        r.addBufferInput("rasterInfo", "Optional VBuffer frame info for Halton jitter unjittering")
+            .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo))
+            .shaderRead()
+            .setOptional();
         auto& outColor = r.addTextureOutput("color", "Temporally resolved HDR scene + post-TAA/DLSS hair fringe")
                              .storageWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
@@ -2670,6 +2690,31 @@ public:
         auto depth = context.inputTexture("depth");
         auto motionVectors = context.inputTexture("motionVectors");
         auto strandMotion = context.inputTexture("strandMotion");
+        auto transparentLayer = context.inputTexture("transparentLayer");
+        auto transparentDepth = context.inputTexture("transparentDepth");
+        auto strandDepth = context.inputTexture("strandDepth");
+        auto opaqueDepth = context.inputTexture("opaqueDepth");
+        auto rasterInfo = context.inputBuffer("rasterInfo");
+
+        float jitterX = 0.0f;
+        float jitterY = 0.0f;
+        if (const ViewConstants* view = context.viewConstants(); view != nullptr && view->frame[2] != 0u) {
+            jitterX = view->jitter[0];
+            jitterY = view->jitter[1];
+        } else if (rasterInfo.valid() && rasterInfo.desc().size == sizeof(VisibilityBufferFrameInfo) &&
+                   rasterInfo.desc().memoryLocation == MemoryLocation::HostUpload) {
+            if (const void* mapped = rasterInfo.buffer()->map(); mapped != nullptr) {
+                VisibilityBufferFrameInfo info{};
+                std::memcpy(&info, mapped, sizeof(info));
+                rasterInfo.buffer()->unmap();
+                if (info.temporalJitter != 0u) {
+                    jitterX = info.jitter[0];
+                    jitterY = info.jitter[1];
+                }
+            }
+        }
+        const uint32_t transW = transparentLayer.valid() ? std::max(transparentLayer.desc().width, 1u) : std::max(width, 1u);
+        const uint32_t transH = transparentLayer.valid() ? std::max(transparentLayer.desc().height, 1u) : std::max(height, 1u);
 
         StrandTemporalResolveParams p{};
         p.baseColor = writer.sampledImageHandle(baseColor.view());
@@ -2677,6 +2722,9 @@ public:
         p.depth = depth.valid() ? writer.sampledImageHandle(depth.view()) : p.baseColor;
         p.motionVectors = motionVectors.valid() ? writer.sampledImageHandle(motionVectors.view()) : p.baseColor;
         p.strandMotion = strandMotion.valid() ? writer.sampledImageHandle(strandMotion.view()) : p.baseColor;
+        p.transparentLayer = transparentLayer.valid() ? writer.sampledImageHandle(transparentLayer.view()) : p.baseColor;
+        p.transparentDepth = transparentDepth.valid() ? writer.sampledImageHandle(transparentDepth.view()) : p.baseColor;
+        p.strandDepth = strandDepth.valid() ? writer.sampledImageHandle(strandDepth.view()) : p.baseColor;
         p.linearSampler = writer.samplerHandle(SamplerDesc{
             .minFilter = SamplerFilter::Linear,
             .magFilter = SamplerFilter::Linear,
@@ -2697,10 +2745,19 @@ public:
         p.hasStrandMotion = strandMotion.valid() ? 1u : 0u;
         p.fringeUpscale =
             (fringeColor.valid() && (fringeColor.desc().width != width || fringeColor.desc().height != height)) ? 1u : 0u;
+        p.hasTransparent = transparentLayer.valid() ? 1u : 0u;
+        p.hasTransparentDepth = transparentDepth.valid() ? 1u : 0u;
+        p.hasStrandDepth = strandDepth.valid() ? 1u : 0u;
+        p.opaqueDepth = opaqueDepth.valid() ? writer.sampledImageHandle(opaqueDepth.view()) : p.baseColor;
+        p.hasOpaqueDepth = opaqueDepth.valid() ? 1u : 0u;
         p.params[0] = strandNumber(context.properties(), "blendAlpha", 0.10f, 0.02f, 1.0f);
         p.params[1] = strandNumber(context.properties(), "varianceGamma", 1.25f, 0.50f, 3.0f);
         p.params[2] = strandNumber(context.properties(), "motionWeight", 0.35f, 0.0f, 1.0f);
         p.params[3] = strandNumber(context.properties(), "fringeStrength", 1.0f, 0.0f, 2.0f);
+        p.transparentUvParams[0] = jitterX;
+        p.transparentUvParams[1] = jitterY;
+        p.transparentUvParams[2] = 1.0f / float(transW);
+        p.transparentUvParams[3] = 1.0f / float(transH);
 
         using Access = RenderGraphResourceAccess;
         std::vector<RenderGraphStageUse> uses{
@@ -2711,6 +2768,10 @@ public:
         if (depth.valid()) { uses.push_back({"depth", Access::TextureSampleRead}); }
         if (motionVectors.valid()) { uses.push_back({"motionVectors", Access::TextureSampleRead}); }
         if (strandMotion.valid()) { uses.push_back({"strandMotion", Access::TextureSampleRead}); }
+        if (transparentLayer.valid()) { uses.push_back({"transparentLayer", Access::TextureSampleRead}); }
+        if (transparentDepth.valid()) { uses.push_back({"transparentDepth", Access::TextureSampleRead}); }
+        if (strandDepth.valid()) { uses.push_back({"strandDepth", Access::TextureSampleRead}); }
+        if (opaqueDepth.valid()) { uses.push_back({"opaqueDepth", Access::TextureSampleRead}); }
 
         std::vector<RenderGraphTextureImport> imports;
         const std::string historyName = "StrandTemporalResolve." + context.passName() + ".color";

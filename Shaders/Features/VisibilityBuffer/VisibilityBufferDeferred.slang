@@ -98,9 +98,18 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
         gUpscalerDepth[pixel] = 1.0 - deviceDepth;
         gUpscalerMotion[pixel] = skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
+#if METALLIC_REALTIME_DEFERRED
+    {
+        let alphaBlendMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerAlphaBlendMaskOffset);
+        if (alphaBlendMaskHandle.index != 0xffffffffu) {
+            resolveUniform(alphaBlendMaskHandle)[pixel] = 0.0f;
+        }
+    }
+#endif
     radiance = environmentRadiance(ray.direction, push, true, ray.origin);
 #else
-    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition);
+    bool isAlphaBlend = false;
+    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend);
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = gVisibilityDepth.Load(int3(pixel, 0));
         // Upscaler guides retain the standard-depth contract and use previousPosition
@@ -109,6 +118,14 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
         gUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(previousPosition, samplePixel, view)
             : skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
+#if METALLIC_REALTIME_DEFERRED
+    {
+        let alphaBlendMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerAlphaBlendMaskOffset);
+        if (alphaBlendMaskHandle.index != 0xffffffffu) {
+            resolveUniform(alphaBlendMaskHandle)[pixel] = (hasSurface && isAlphaBlend) ? 1.0f : 0.0f;
+        }
+    }
+#endif
     if (!hasSurface) {
         radiance = environmentIndirectRadiance(ray.direction, push);
     }

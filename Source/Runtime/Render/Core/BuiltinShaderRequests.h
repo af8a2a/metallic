@@ -95,7 +95,7 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
     add("Features/PostProcess/FinalBlit", {"finalBlitMain"}, {}, {{"FINAL_USE_LUT", "1"}});
     add("Features/PostProcess/ColorGradingLUT", {"composeColorGradingLUT"});
     add("Features/Strands/NativeStrands", {"strandVisibilityMain", "strandLightingMain"});
-    add("Features/PostProcess/StreamlineDLSSSupport", {"streamlineDlssDepthVertexMain", "streamlineDlssDepthFragmentMain", "streamlineDlssAlphaMain"});
+    add("Features/PostProcess/StreamlineDLSSSupport", {"streamlineDlssDepthVertexMain", "streamlineDlssDepthFragmentMain", "streamlineDlssAlphaMain", "streamlineDlssBiasMaskMain"});
     add("Features/PostProcess/UpscalerGuideResolve", {"upscalerGuideResolveMain"});
     requests.push_back(makeColorResizeShaderRequest());
     add("Features/ReSTIR/RTXDIComposite", {"rtxdiCompositeMain"});
@@ -137,11 +137,12 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
         "gpuDrivenStreamAssetDeferredMain", "gpuDrivenStreamAssetCompositeVertexMain",
         "gpuDrivenStreamAssetCompositeFragmentMain", "gpuDrivenStreamAssetInitializePageTableMain",
         "gpuDrivenStreamAssetApplyUpdatesMain", "gpuDrivenStreamAssetFragmentMain",
+        "gpuDrivenStreamAssetOitClearMain", "gpuDrivenStreamAssetOitFragmentMain",
         "streamClusterRasterMain", "streamClusterRasterLegacyMain",
         "streamClusterRasterPlaneMain", "streamClusterRasterCooperativeMain"});
     add(streamModule, {"gpuDrivenStreamAssetMeshMain"}, {"spvMeshShadingEXT"});
     const std::vector<std::string> meshCapabilities{"spvMeshShadingEXT", "spvGroupNonUniformBallot"};
-    add(streamModule, {"gpuDrivenStreamAssetMeshMain", "streamTessellationMesh"}, meshCapabilities);
+    add(streamModule, {"gpuDrivenStreamAssetMeshMain", "gpuDrivenStreamAssetOitMeshMain", "streamTessellationMesh"}, meshCapabilities);
     add(streamModule, {"streamTessellationFragment"});
     for (bool wave : {false, true}) {
         add(streamModule, {"streamTessellationTask"}, meshCapabilities,

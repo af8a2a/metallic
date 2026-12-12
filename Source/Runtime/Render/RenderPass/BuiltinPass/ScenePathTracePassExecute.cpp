@@ -100,7 +100,7 @@ Result<> ScenePathTracePass::execute(RenderGraphExecutionContext& context)
     }
     if (errorProgram_.valid()) {
         for (const char* name : {"color", "albedo", "specularAlbedo", "normalRoughness",
-                "motionVectors", "deviceDepth", "linearDepth", "specularHitDistance", "depth"}) {
+                "motionVectors", "deviceDepth", "alphaBlendMask", "linearDepth", "specularHitDistance", "depth"}) {
             auto output = context.outputTexture(name);
             if (!output.valid()) { continue; }
             const uint32_t color = std::string_view(name) == "color";
@@ -788,6 +788,15 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, upscalerDepth), .textureView = depth.view()});
             push.deferredSettings |= kScenePathTraceExportUpscalerGuides;
         }
+        if (boolProperty(context.properties(), "exportAlphaBlendMask", false)) {
+            const auto alphaMask = context.outputTexture("alphaBlendMask");
+            if (!alphaMask.valid() || alphaMask.view() == nullptr ||
+                alphaMask.texture()->desc().format != Format::R8Unorm) {
+                return makeError(Error::InvalidArgument);
+            }
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, upscalerAlphaBlendMask),
+                .textureView = alphaMask.view()});
+        }
         if (compiledExportLumenReceivers_) {
             for (const auto& receiver : lumenReceiverOutputs(properties())) {
                 bindings.push_back({.binding = receiver.member, .textureView = context.outputTexture(receiver.name).view()});
@@ -801,6 +810,22 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             }
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, emissive), .textureView = sssDiff.view()});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalPrevious), .textureView = sssNorm.view()});
+        }
+        if (compiledShadeOitAlphaBlend_) {
+            const auto oitHead = context.inputBuffer("oitHead");
+            const auto oitNodes = context.inputBuffer("oitNodes");
+            const auto transparentLayer = context.outputTexture("transparentLayer");
+            const auto transparentDepth = context.outputTexture("transparentDepth");
+            if (!transparentLayer.valid() || !transparentDepth.valid() ||
+                transparentLayer.view() == nullptr || transparentDepth.view() == nullptr) {
+                return makeError(Error::InvalidArgument);
+            }
+            if (oitHead.valid() && oitNodes.valid()) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, oitHead), .buffer = oitHead.buffer()});
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, oitNodes), .buffer = oitNodes.buffer()});
+            }
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, oitTransparentLayer), .textureView = transparentLayer.view()});
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, oitTransparentDepth), .textureView = transparentDepth.view()});
         }
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibility), .textureViews = {&visibilityView, 1}});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibilityDepth), .textureViews = {&visibilityDepthView, 1}});
@@ -1008,7 +1033,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
         std::array<RenderGraphStageUse, 4> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
         size_t aerialUseCount = 1;
-        std::array<RenderGraphStage, 10> stages{};
+        std::array<RenderGraphStage, 12> stages{};
         size_t stageCount = 0;
         std::vector<ComputeDispatchBinding> bakeBindings;
         const bool compressTerrain = compiledTerrainVirtualTextureCompression_;
@@ -1393,6 +1418,21 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                     }, RenderGraphPassKind::Compute};
             }
         }
+        if (visibilityDeferred_ && compiledShadeOitAlphaBlend_ && oitShadeProgram_.valid()) {
+            stages[stageCount++] = {"Deferred OIT shade", resources.uses,
+                [&](CommandBuffer& commands) -> Result<> {
+                    return dispatchResources(oitShadeProgram_, encoderFor(oitShadeProgram_), {
+                        .commandBuffer = &commands,
+                        .bindings = bindings,
+                        .pushData = &push,
+                        .pushDataSize = sizeof(push),
+                        .groupCountX = (context.width() + 7) / 8,
+                        .groupCountY = (context.height() + 7) / 8,
+                        .groupCountZ = 1,
+                        .profiler = profiler,
+                    });
+                }, RenderGraphPassKind::Compute};
+        }
         result = context.executeStages(std::span(stages).first(stageCount),
             resources.buffers, resources.textures);
         if (!result) { return result; }
@@ -1541,6 +1581,9 @@ ScenePathTracePass::StageResources ScenePathTracePass::stageResources(RenderGrap
             resources.uses.push_back({"output.motionVectors", Access::TextureStorageWrite});
             resources.uses.push_back({"deviceDepth", Access::TextureStorageWrite});
         }
+        if (boolProperty(context.properties(), "exportAlphaBlendMask", false)) {
+            resources.uses.push_back({"alphaBlendMask", Access::TextureStorageWrite});
+        }
         if (compiledExportLumenReceivers_) {
             for (const auto& receiver : lumenReceiverOutputs(properties())) {
                 resources.uses.push_back({receiver.name, Access::TextureStorageWrite});
@@ -1549,6 +1592,12 @@ ScenePathTracePass::StageResources ScenePathTracePass::stageResources(RenderGrap
         if (compiledExportSubsurfaceBuffers_) {
             resources.uses.push_back({"subsurfaceDiffuse", Access::TextureStorageWrite});
             resources.uses.push_back({"subsurfaceNormalDepth", Access::TextureStorageWrite});
+        }
+        if (compiledShadeOitAlphaBlend_) {
+            if (context.inputBuffer("oitHead").valid()) { resources.uses.push_back({"oitHead", Access::BufferShaderRead}); }
+            if (context.inputBuffer("oitNodes").valid()) { resources.uses.push_back({"oitNodes", Access::BufferShaderRead}); }
+            resources.uses.push_back({"transparentLayer", Access::TextureStorageWrite});
+            resources.uses.push_back({"transparentDepth", Access::TextureStorageWrite});
         }
     }
     if (exportDenoiserGuides(context.properties())) {

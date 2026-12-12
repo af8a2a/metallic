@@ -87,6 +87,9 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
     if (matches("Features/PostProcess/StreamlineDLSSSupport", {"streamlineDlssAlphaMain"})) {
         return static_cast<uint32_t>(sizeof(StreamlineDLSSAlphaUserPush));
     }
+    if (matches("Features/PostProcess/StreamlineDLSSSupport", {"streamlineDlssBiasMaskMain"})) {
+        return static_cast<uint32_t>(sizeof(StreamlineDLSSBiasMaskUserPush));
+    }
     if (matches("Features/GPUDriven/GPUDrivenCulling", {"gpuDrivenPreviewResetMain", "gpuDrivenPreviewInstanceCullMain", "gpuDrivenPreviewHzbMain"}) ||
         matches("Features/GPUDriven/HZBSPD", {"hzbSpdMain"})) {
         // VisibilityBufferPass uses its common createCompute helper for SPD too.
