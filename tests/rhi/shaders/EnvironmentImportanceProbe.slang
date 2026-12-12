@@ -292,7 +292,9 @@ void environmentImportanceProbeMain(uint3 id : SV_DispatchThreadID)
     uint referenceIndex = branchedChild(boundaryWeights, boundaryTarget, referenceSelectedWeight);
     output[base + 8u] = uint4(uint(rawBranchedValid), rawBranchedPosition, rawBranchedSeed);
     output[base + 9u] = uint4(asuint(rawBranchedProbability), selectedIndex, referenceIndex, id.x % 132u);
-    output[base + 10u] = uint4(asuint(selectedWeight), asuint(referenceSelectedWeight), asuint(boundaryTarget), 0u);
+    float u = float(initialSeed & 0x00ffffffu) / 16777216.0;
+    output[base + 10u] = uint4(asuint(selectedWeight), asuint(referenceSelectedWeight), asuint(boundaryTarget),
+        asuint(environmentLongitudeFromU(u)));
     output[base + 11u] = asuint(boundaryWeights);
 
     uint2 solidDimensions;
