@@ -26,6 +26,29 @@ def cache_bytes(code=CODE, path=b"source.slang", count=1, dependency_reserved=0)
     return header + payload
 
 
+def namespace_proof(*, root=b"C:/Shaders", entries=((b"A", 2), (b"A/B.slang", 1)),
+                    reads=(b"C:/Shaders/A/B.slang",), misses=(b"/optional.slang",),
+                    ancestor=b"C:/", producer=27, size=12):
+    def text(value):
+        return struct.pack("<I", len(value)) + value
+
+    proof = struct.pack("<IQI", 3, producer, 2)
+    proof += text(root) + struct.pack("<5I", 1, 1, 0, 0, len(entries))
+    for name, kind in entries:
+        proof += text(name) + struct.pack("<I", kind)
+    proof += text(b"C:/missing") + struct.pack("<3I", 0, 0, 1) + text(ancestor) + struct.pack("<I", 0)
+    proof += struct.pack("<I", len(reads))
+    for name in reads:
+        proof += text(name) + struct.pack("<QQ", size, 123)
+    return proof + struct.pack("<I", len(misses)) + b"".join(map(text, misses))
+
+
+def v3_cache(proof, code=CODE):
+    payload = proof + code
+    return struct.pack("<8sIIQQQQ", b"MTLSPV01", 3, 48, 123, len(proof), len(code),
+                       int(frontend.fnv(payload), 16)) + payload
+
+
 def report(directory, level="O1"):
     directory = Path(directory)
     source = directory / "program root/Other/Actual.slang"
@@ -51,8 +74,51 @@ class ComputeShaderFrontendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             frontend.decode_shader_cache(corrupt)
 
+    def test_namespace_cache_requires_exact_proof_extent_checksum_and_spirv(self):
+        proof = namespace_proof()
+        valid = v3_cache(proof)
+        self.assertEqual(frontend.decode_shader_cache(valid), CODE)
+        for end in range(len(proof)):
+            with self.subTest(end=end), self.assertRaises(ValueError):
+                frontend.decode_shader_cache(v3_cache(proof[:end]))
+        for offset, value in ((8, 4), (24, len(proof) + 4), (28, 1), (32, len(CODE) - 1)):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                changed = bytearray(valid)
+                struct.pack_into("<I", changed, offset, value)
+                frontend.decode_shader_cache(changed)
+        for bad in (v3_cache(proof + b"\0"), v3_cache(b"\2" + proof[1:]),
+                    v3_cache(proof, b"\0" * len(CODE)), v3_cache(proof, CODE[:-1] + b"\1")):
+            with self.assertRaises(ValueError):
+                frontend.decode_shader_cache(bad)
+        for offset in (48, -1):
+            changed = bytearray(valid)
+            changed[offset] ^= 1
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                frontend.decode_shader_cache(changed)
+
+    def test_rechecksummed_invalid_namespace_is_rejected(self):
+        for fields in (dict(producer=0), dict(root=b"C:/missing"), dict(root=b"relative"),
+                       dict(ancestor=b""), dict(entries=((b"folder/../x", 1),)), dict(entries=((b"x", 3),)),
+                       dict(entries=((b"B", 1), (b"A", 1))), dict(reads=()), dict(reads=(b"/x", b"/x")),
+                       dict(size=512 * 1024 * 1024 + 1), dict(misses=(b"/z", b"/a")),
+                       dict(misses=(b"/path\0.slang",)), dict(misses=(b"/" * 32769,))):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                frontend.decode_shader_cache(v3_cache(namespace_proof(**fields)))
+
+    def test_bench_skips_corrupt_namespace_before_matching_v3_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metadata = report(directory)
+            root = Path(metadata["configuration"]["cache_directory"]) / "spirv"
+            root.mkdir(parents=True)
+            (root / "a.spv").write_bytes(v3_cache(namespace_proof(reads=())))
+            with self.assertRaisesRegex(ValueError, "No validated"):
+                frontend.bench_bytes(metadata, metadata["samples"][0])
+            path = root / "b.spv"
+            path.write_bytes(v3_cache(namespace_proof()))
+            self.assertEqual(frontend.bench_bytes(metadata, metadata["samples"][0]), (path.resolve(), CODE))
+
     def test_unknown_headers_and_truncated_dependencies_are_rejected(self):
-        for offset, value in ((0, 0), (8, 3), (12, 44), (24, 0), (24, 4097), (28, 1)):
+        for offset, value in ((0, 0), (8, 4), (12, 44), (24, 0), (24, 4097), (28, 1)):
             with self.subTest(offset=offset, value=value):
                 corrupt = bytearray(cache_bytes())
                 struct.pack_into("<I", corrupt, offset, value)
