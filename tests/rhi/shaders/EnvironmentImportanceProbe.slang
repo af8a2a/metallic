@@ -2,6 +2,7 @@ module EnvironmentImportanceProbe;
 
 import Core;
 import SceneSurface;
+import LightingCore;
 import ScenePathMath;
 import ScenePathTypes;
 using Metallic;
@@ -269,7 +270,7 @@ void environmentImportanceProbeMain(uint3 id : SV_DispatchThreadID)
     uint2 queryPosition = uint2(id.x % (width + 1u), (id.x / (width + 1u)) % (height + 1u));
     if (id.x == 65535u) { probePosition = queryPosition = uint2(0xffffffffu); }
     let output = resolveBuffer<RWStructuredBuffer<uint4>>(getResourceParameters<SceneResourceParameters>().probeOutput);
-    uint base = id.x * 18u;
+    uint base = id.x * 19u;
     output[base] = uint4(uint(valid), position, seed);
     output[base + 1u] = uint4(uint(referenceValid), referencePosition, referenceSeed);
     output[base + 2u] = asuint(float4(probability, referencePdf,
@@ -294,8 +295,13 @@ void environmentImportanceProbeMain(uint3 id : SV_DispatchThreadID)
     output[base + 9u] = uint4(asuint(rawBranchedProbability), selectedIndex, referenceIndex, id.x % 132u);
     float u = float(initialSeed & 0x00ffffffu) / 16777216.0;
     output[base + 10u] = uint4(asuint(selectedWeight), asuint(referenceSelectedWeight), asuint(boundaryTarget),
-        asuint(environmentLongitudeFromU(u)));
+        asuint(Metallic.Lighting::environmentLongitudeFromU(u)));
     output[base + 11u] = asuint(boundaryWeights);
+
+    // Cover the exact 4K texel centers used by irradiance precomputation.
+    float2 center = (float2(id.x % 4096u, id.x / 4096u) + 0.5) / float2(4096.0, 16.0);
+    output[base + 18u] = asuint(float4(environmentLocalDirectionFromUv(center),
+        Metallic.Lighting::environmentLongitudeFromU(center.x)));
 
     uint2 solidDimensions;
     uint solidRow;

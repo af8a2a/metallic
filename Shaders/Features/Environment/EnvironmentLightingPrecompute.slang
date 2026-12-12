@@ -39,7 +39,7 @@ void integratePartials(
         uint2 texel = uint2(texelIndex % push.width, texelIndex / push.width);
         float2 uv = (float2(texel) + 0.5) / float2(push.width, push.height);
         float theta = uv.y * kPi;
-        float phi = (uv.x - 0.5) * (2.0 * kPi);
+        float phi = environmentLongitudeFromU(uv.x);
         float sineTheta = sin(theta);
         direction = float3(cos(phi) * sineTheta, cos(theta), sin(phi) * sineTheta);
         float solidAngle = (2.0 * kPi / float(push.width)) *
