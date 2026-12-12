@@ -614,6 +614,7 @@ void EditorApplication::drawCharacterRigPanel()
                 key.erase(0, kPrefix.size());
             }
             if (key == "anniefullbody-cocowitchiness") { return "COCOWitchiness"; }
+            if (key == "anniefullbody-dremornwitchpbr") { return "DremornWitchPBR"; }
             if (key == "anniefullbody-fawniapbr") { return "FawniaPBR"; }
             if (key == "anniefullbody-sherwoodhuntress") { return "SherwoodHuntress"; }
             if (key == "annie-fullbody") { return "FullBody (WolfCut)"; }
@@ -714,11 +715,14 @@ void EditorApplication::drawCharacterRigPanel()
                 return false;
             };
             auto isAccessorySlot = [&](const std::string& id) {
-                return containsLower(id, {"belt", "necklace", "shoulder", "collar", "knee", "vine", "hat", "cape", "earring", "ring", "tiara", "glasses", "cloak"});
+                return containsLower(id, {"belt", "waistrim", "necklace", "shoulder", "collar", "knee", "vine", "hat", "cape", "blindfold", "thighband", "bracer", "earring", "ring", "tiara", "glasses", "cloak"});
             };
             auto isCoreLayerSlot = [&](const std::string& id) {
                 // Preserve body-masked base garments & opaque long sleeves/footwear so masked skin never shows holes
-                return containsLower(id, {"bra", "panty", "undersuit", "bodysuit", "stocking", "shoes", "boots", "glove"});
+                std::string low = id;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                if (low == "outfit_bra" || low.ends_with("_bra")) { return true; }
+                return containsLower(low, {"panty", "undersuit", "bodysuit", "stocking", "shoes", "boots", "glove"});
             };
             auto prettifySlotName = [](const std::string& id) -> std::string {
                 std::string s = id;

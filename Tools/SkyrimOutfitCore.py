@@ -276,12 +276,14 @@ VIRTUAL_PROXY_KEYWORDS = (
     "collision body",
     "collisionbody",
     "colbody",
+    "collegs",
     "femcol",
     "hdtsmp",
     "smpcol",
     "boxs",
     "collider",
 )
+VIRTUAL_PROXY_EXACT_NAMES = {"col", "collision", "proxy"}
 
 EMBEDDED_BODY_EXACT_NAMES = {
     "3ba",
@@ -311,7 +313,7 @@ def classify_outfit_shape(shape: NifRichShape, hh_offset: float = 0.0) -> str:
     t0 = (shape.textures[0] if shape.textures else "").strip().lower().replace("/", "\\")
 
     # 1. Virtual collision proxies (always invisible in Skyrim)
-    if any(k in nm for k in VIRTUAL_PROXY_KEYWORDS):
+    if nm in VIRTUAL_PROXY_EXACT_NAMES or any(k in nm for k in VIRTUAL_PROXY_KEYWORDS):
         return "virtual_proxy"
     if not t0 and (
         len(shape.tris) <= 8
@@ -381,7 +383,7 @@ class SkyrimOutfitMaterialResolver:
             if pbr_root.exists():
                 for jp in sorted(pbr_root.rglob("*.json")):
                     try:
-                        data = json.loads(jp.read_text(encoding="utf-8", errors="replace"))
+                        data = json.loads(jp.read_text(encoding="utf-8-sig", errors="replace"))
                         entries = data if isinstance(data, list) else [data]
                         for ent in entries:
                             if not isinstance(ent, dict) or "texture" not in ent:
@@ -506,9 +508,25 @@ class SkyrimOutfitMaterialResolver:
         if stem_key in self._pbr_index:
             pbr_mod, pbr_meta = self._pbr_index[stem_key]
             pbr_base = pbr_mod / "textures" / "PBR" / (stem_key + ".dds")
-            pbr_nrm = pbr_mod / "textures" / "PBR" / (stem_key + "_n.dds")
-            pbr_rmaos = pbr_mod / "textures" / "PBR" / (stem_key + "_rmaos.dds")
-            pbr_em = pbr_mod / "textures" / "PBR" / (stem_key + "_e.dds")
+
+            # CS PBR sibling maps may append directly to stem_key OR strip _albedo/_basecolor/_d/_diffuse suffix
+            alt_stems = [stem_key]
+            for suf in ("_albedo", "_basecolor", "_diffuse", "_color", "_d"):
+                if stem_key.endswith(suf) and len(stem_key) > len(suf):
+                    alt_stems.append(stem_key[: -len(suf)])
+                    break
+
+            def _find_pbr_sibling(suffixes: tuple[str, ...]) -> Path:
+                for st in alt_stems:
+                    for sfx in suffixes:
+                        cand = pbr_mod / "textures" / "PBR" / (st + sfx)
+                        if cand.exists():
+                            return cand
+                return pbr_mod / "textures" / "PBR" / (stem_key + suffixes[0])
+
+            pbr_nrm = _find_pbr_sibling(("_n.dds",))
+            pbr_rmaos = _find_pbr_sibling(("_rmaos.dds",))
+            pbr_em = _find_pbr_sibling(("_g.dds", "_e.dds"))
 
             if pbr_base.exists() and pbr_rmaos.exists():
                 base_im = self._resize(self._open_dds_pil(pbr_base))
@@ -544,8 +562,11 @@ class SkyrimOutfitMaterialResolver:
                 em_fac = (0.0, 0.0, 0.0)
                 if pbr_meta.get("emissive", False) and pbr_em.exists():
                     eim = self._resize(self._open_dds_pil(pbr_em).convert("RGB"))
-                    em_png = png_bytes_from_array(np.asarray(eim, dtype=np.float32) / 255.0, "RGB")
-                    em_fac = (1.0, 1.0, 1.0)
+                    earr = np.asarray(eim, dtype=np.float32) / 255.0
+                    if float(earr.max()) > 0.01:
+                        em_png = png_bytes_from_array(earr, "RGB")
+                        em_scale = float(pbr_meta.get("emissive_scale", 1.8))
+                        em_fac = (em_scale, em_scale, em_scale)
 
                 res = ResolvedOutfitMaterial(
                     name=f"PBR_{mat_label}" if alpha_mode == "OPAQUE" else f"PBR_{mat_label}_{alpha_mode}",
@@ -756,6 +777,34 @@ def fit_garment_layer_to_surface(
         final_push[deform_mask] = cloth_push[deform_mask]
 
     v_out += final_push
+
+    # Second residual clearance pass for high-curvature convex regions (e.g. breast apex / knees)
+    dists2, nn2 = tree.query(v_out)
+    p_ref2 = obstacle_verts_m[nn2].astype(np.float64)
+    n_ref2 = obstacle_normals[nn2].astype(np.float64)
+    sd2 = np.sum((v_out - p_ref2) * n_ref2, axis=1)
+    res_mask = deform_mask & (dists2 < max_capture_dist_m) & (sd2 > -max_penetration_m) & (sd2 < min_clearance_m)
+    if np.any(res_mask):
+        res_need = np.where(res_mask, (min_clearance_m * 1.15) - sd2, 0.0)
+        res_push = n_ref2 * res_need[:, None]
+        u_res = np.zeros((nu, 3), dtype=np.float64)
+        u_rcnt = np.zeros(nu, dtype=np.float64)
+        np.add.at(u_res, inv, res_push)
+        np.add.at(u_rcnt, inv, 1.0)
+        u_res /= np.maximum(u_rcnt[:, None], 1.0)
+        cur2 = u_res.copy()
+        for _ in range(3):
+            avg2 = (adj @ cur2) / deg[:, None]
+            cur2 = 0.65 * cur2 + 0.35 * avg2
+            b2 = np.linalg.norm(u_res, axis=1) > 1e-6
+            if np.any(b2):
+                cur2[b2] = np.where(
+                    np.linalg.norm(cur2[b2], axis=1, keepdims=True) >= np.linalg.norm(u_res[b2], axis=1, keepdims=True),
+                    cur2[b2],
+                    u_res[b2],
+                )
+        v_out[deform_mask] += cur2[inv][deform_mask]
+        final_push[deform_mask] += cur2[inv][deform_mask]
 
     # Post-fit audit
     dists2, nn2 = tree.query(v_out)

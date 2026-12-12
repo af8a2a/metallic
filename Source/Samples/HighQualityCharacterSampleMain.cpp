@@ -1067,9 +1067,11 @@ int runStudioShowcaseCapture(
             if (src.id == "character" || src.id == "main") { continue; }
             bool want = true;
             if (mode == SlotMode::NoAccessories) {
-                want = !containsLower(src.id, {"belt", "necklace", "shoulder", "collar", "knee", "vine", "hat", "cape", "cloak"});
+                want = !containsLower(src.id, {"belt", "waistrim", "necklace", "shoulder", "collar", "knee", "vine", "hat", "cape", "blindfold", "thighband", "bracer", "cloak"});
             } else if (mode == SlotMode::CoreLayer) {
-                want = containsLower(src.id, {"bra", "panty", "undersuit", "bodysuit", "stocking", "shoes", "boots", "glove"});
+                const std::string lowId = toLowerAscii(src.id);
+                want = (lowId == "outfit_bra" || lowId.ends_with("_bra")) ||
+                    containsLower(lowId, {"panty", "undersuit", "bodysuit", "stocking", "shoes", "boots", "glove"});
             }
             if (src.enabled != want) {
                 (void)document.Scene::setSourceEnabled(src.id, want);
