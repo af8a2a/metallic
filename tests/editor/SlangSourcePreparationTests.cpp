@@ -313,14 +313,82 @@ TEST_F(SlangSourcePreparationTest, NewShadowingHeaderInvalidatesPreparedNamespac
     EXPECT_NE(changed->spirv, primed->shaders[0].spirv);
 }
 
+struct RestoreWorkingDirectory {
+    fs::path previous = fs::current_path();
+    ~RestoreWorkingDirectory() { fs::current_path(previous); }
+};
+
+TEST_F(SlangSourcePreparationTest, WarmupPublishesBelowAMissingWorkingDirectoryChild)
+{
+    writeText(source_ / "PreparationProbe.slang", "module PreparationProbe; RWStructuredBuffer<uint> output;\n"
+        "[shader(\"compute\")] [numthreads(1,1,1)] void probe(uint3 id : SV_DispatchThreadID) { output[id.x] = 17u; }\n");
+    const auto desc = request();
+    RestoreWorkingDirectory restore;
+    fs::current_path(directory_);
+    const auto cache = (directory_ / ".cache" / "shaders" / "spirv").string();
+    const SlangWarmupBatchOptions options{.cache = {.cacheDirectory = cache.c_str()}, .jobs = 1};
+    std::string log;
+    ASSERT_FALSE(fs::exists(".cache"));
+    const auto cold = compileSlangShaderWarmupBatch(std::span(&desc, 1), options, log);
+    ASSERT_TRUE(cold) << log;
+    EXPECT_TRUE(cold->completeSourceEpochValidated);
+    EXPECT_EQ(cold->compilerExecutions, 1u);
+    ASSERT_FALSE(cacheEntries(cache).empty());
+    const auto hit = compileSlangShaderWarmupBatch(std::span(&desc, 1), options, log);
+    ASSERT_TRUE(hit) << log;
+    EXPECT_EQ(hit->existingCacheHits, 1u);
+    EXPECT_EQ(hit->shaders[0].spirv, cold->shaders[0].spirv);
+
+    // A missing include root is a negative lookup. A cache must not create it.
+    auto withMissingRoot = desc;
+    const char* extraPaths[] = {"future-includes"};
+    withMissingRoot.additionalSearchPaths = extraPaths;
+    log.clear();
+    const auto missingRoot = compileSlangShaderWarmupBatch(std::span(&withMissingRoot, 1),
+        {.cache = {.cacheDirectory = "future-includes/spirv"}, .jobs = 1}, log);
+    EXPECT_FALSE(missingRoot);
+    EXPECT_NE(log.find("cache/source namespace overlap"), std::string::npos) << log;
+    EXPECT_FALSE(fs::exists("future-includes"));
+
+    // A recursive source namespace is still forbidden, even with no cache yet.
+    fs::current_path(source_);
+    log.clear();
+    const auto overlap = compileSlangShaderWarmupBatch(std::span(&desc, 1),
+        {.cache = {.cacheDirectory = ".cache/shaders/spirv"}, .jobs = 1}, log);
+    EXPECT_FALSE(overlap);
+    EXPECT_NE(log.find("cache/source namespace overlap"), std::string::npos) << log;
+    EXPECT_FALSE(fs::exists(".cache"));
+}
+
+TEST_F(SlangSourcePreparationTest, OrdinaryPublicationWithANewCacheRootPreservesScopedValidation)
+{
+    writeText(source_ / "PreparationProbe.slang", "module PreparationProbe; RWStructuredBuffer<uint> output;\n"
+        "[shader(\"compute\")] [numthreads(1,1,1)] void probe(uint3 id : SV_DispatchThreadID) { output[id.x] = 17u; }\n");
+    const auto desc = request();
+    RestoreWorkingDirectory restore;
+    fs::current_path(directory_);
+    SlangShaderValidationScope scope;
+    std::string log;
+    SlangShaderCacheOptions options{.cacheDirectory = "new-cache/spirv", .enableDiskCache = false};
+    const auto uncached = compileSlangShaderToSpirv(desc, options, log);
+    ASSERT_TRUE(uncached) << log;
+    EXPECT_FALSE(fs::exists("new-cache"));
+    options.enableDiskCache = true;
+    const auto cold = compileSlangShaderToSpirv(desc, options, log);
+    ASSERT_TRUE(cold) << log;
+    EXPECT_FALSE(cold->metrics.cacheHit);
+    ASSERT_TRUE(fs::is_directory("new-cache/spirv")) << log;
+    const auto warm = compileSlangShaderToSpirv(desc, options, log);
+    ASSERT_TRUE(warm) << log;
+    EXPECT_TRUE(warm->metrics.cacheHit) << log;
+    EXPECT_EQ(uncached->spirv, warm->spirv);
+}
+
 TEST_F(SlangSourcePreparationTest, PipelineDumpOverwriteKeepsWatchingTheWorkingDirectory)
 {
     const auto workingDirectory = directory_ / "run";
     fs::create_directory(workingDirectory);
-    struct RestoreWorkingDirectory {
-        fs::path previous = fs::current_path();
-        ~RestoreWorkingDirectory() { fs::current_path(previous); }
-    } restoreWorkingDirectory;
+    RestoreWorkingDirectory restoreWorkingDirectory;
     fs::current_path(workingDirectory);
     const auto pipelineDump = workingDirectory / "ucode.elf";
     writeText(pipelineDump, "old driver output");

@@ -694,23 +694,26 @@ uint64_t shaderRequestHash(const SlangShaderDesc& desc, SlangShaderDebugMode deb
     return hash;
 }
 
+std::filesystem::path shaderCacheDirectory(const SlangShaderCacheOptions& cacheOptions)
+{
+    const auto* configured = std::getenv("METALLIC_SLANG_CACHE_DIRECTORY");
+    return cacheOptions.cacheDirectory != nullptr && cacheOptions.cacheDirectory[0] != '\0'
+        ? std::filesystem::path(cacheOptions.cacheDirectory)
+        : configured && configured[0] ? std::filesystem::path(configured)
+        : std::filesystem::path(PROJECT_SOURCE_DIR) / ".cache" / "shaders" / "spirv";
+}
+
 std::filesystem::path shaderCachePath(
     const SlangShaderCacheOptions& cacheOptions,
     uint64_t requestHash)
 {
-    const auto* configured = std::getenv("METALLIC_SLANG_CACHE_DIRECTORY");
-    const std::filesystem::path directory =
-        cacheOptions.cacheDirectory != nullptr && cacheOptions.cacheDirectory[0] != '\0'
-        ? std::filesystem::path(cacheOptions.cacheDirectory)
-        : configured && configured[0] ? std::filesystem::path(configured)
-        : std::filesystem::path(PROJECT_SOURCE_DIR) / ".cache" / "shaders" / "spirv";
     std::array<char, 32> fileName{};
     std::snprintf(
         fileName.data(),
         fileName.size(),
         "%016llx.spv",
         static_cast<unsigned long long>(requestHash));
-    return directory / fileName.data();
+    return shaderCacheDirectory(cacheOptions) / fileName.data();
 }
 
 bool hashFileContents(const std::filesystem::path& path, uint64_t& outHash)
@@ -1377,7 +1380,10 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
             metrics.producerAcquireTimeNanoseconds = elapsed(producerStarted);
             auto planningConfig = OwnedSlangSessionConfig::create(nullptr, prepared->owned.descriptor,
                 prepared->sessionPolicy(cacheOptions), nullptr, log);
-            if (seal && planningConfig) {
+            // As with an ordinary cache write failure, an unavailable cache
+            // permits a fresh compilation without reuse or publication.
+            if (seal && planningConfig && prepareWorkingDirectoryCache(cacheOptions,
+                    std::span(&planningConfig->normalizedSearchPaths(), 1), log)) {
                 auto* validationScope = gShaderValidationScope;
                 if (validationScope) {
                     const auto epochAcquireStarted = Clock::now();
