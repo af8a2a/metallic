@@ -111,6 +111,49 @@ def capture_cache_policy(warmup_frames):
     return f"Existing disk caches retained; {excluded}; no GPU clock changes"
 
 
+def capture_context(report, config):
+    # Old sealed reports have no execution context. Preserve that uncertainty.
+    specs = {case["id"]: case for case in config["cases"]}
+    if "executionContext" not in report:
+        if any("streamingPrimeFrames" in case for case in specs.values()):
+            raise ValueError("Missing execution context for streaming priming")
+        return None
+    context = report["executionContext"]
+    if context["selectedTests"] != 1 or context["baselineOrdinal"] != 1:
+        raise ValueError("Isolated baseline process required for timing")
+    readiness = {}
+    ranges = {}
+    for case in report["cases"]:
+        sequence = case["frameSequence"]
+        spec = specs[case["id"]]
+        frames = spec.get("frameCount", config.get("frames", case.get("frameCount")))
+        prime = spec.get("streamingPrimeFrames", 0)
+        startup = sequence.get("streamingPrime", [])
+        if (type(prime) is not int or prime < 0 or len(startup) != prime or
+                case.get("streamingPrimeFrames", 0) != prime or
+                any(row["executionId"] != i or not row["mapAvailable"] for i, row in enumerate(startup))):
+            raise ValueError("Inconsistent streaming priming sequence")
+        if prime and (sequence.get("accumulatedFrames") != frames or
+                      spec["samplesPerFrame"] * frames != spec["accumulatedSpp"]):
+            raise ValueError("GPU accumulation count differs from sample budget")
+        ids = sequence["executionIds"]
+        if (sequence["captureFrame"] != frames - 1 or len(ids) != frames or
+                any(execution != prime + i for i, execution in enumerate(ids)) or
+                any(row["executionId"] != prime + row["frame"] for row in case.get("warmup", []) + case["frames"])):
+            raise ValueError("Inconsistent baseline execution sequence")
+        ranges[case["id"]] = {"first": ids[0], "last": ids[-1], "streamingPrimeFrames": prime,
+                              "accumulatedFrames": sequence.get("accumulatedFrames")}
+        ready = sequence["firstEnvironmentReadyFrame"]
+        readiness[case["id"]] = ready
+        if spec.get("requireEnvironment", True):
+            states = case["environmentTransitions"]
+            # EnvironmentLightingStatus::Ready is 2 in the v1 report.
+            if (ready != 0 or not states or states[0]["frame"] != 0 or
+                    any(state["status"] != 2 or not state["mapAvailable"] for state in states)):
+                raise ValueError("Environment unavailable during capture")
+    return {**context, "firstEnvironmentReadyFrame": readiness, "executionRanges": ranges}
+
+
 def verify(output):
     manifest = read(output / "Manifest.json")
     actual = {str(p.relative_to(output)).replace("\\", "/"): digest(p)
@@ -130,11 +173,14 @@ def verify(output):
     if not expected or len(expected) != len(specifications):
         raise ValueError("Distinct material cases required")
     invalid_hdr = {}
+    contexts = []
+    signatures = {name: [] for name in expected}
     first_cases = {c["id"]: c for c in read(reports[0])["cases"]}
     for path in reports:
         report = read(path)
         if report["validation"] or len(report["cases"]) != len(expected) or {c["id"] for c in report["cases"]} != expected:
             raise ValueError("Invalid case set or diagnostic timings")
+        contexts.append(capture_context(report, config))
         for case in report["cases"]:
             spec = next(c for c in specifications if c["id"] == case["id"])
             if "expectedNodeQueues" in spec and spec["expectedNodeQueues"] is None:
@@ -149,6 +195,12 @@ def verify(output):
                     raise ValueError("Missing HDR environment evidence")
             if case["format"] not in ("RGBA16F", "RGBA32F") or Path(case["image"]).name != case["image"]:
                 raise ValueError("Invalid HDR format or image path")
+            # A numeric comparison loses signed zero and the original storage format.
+            image = path.parent / case["image"]
+            texel_bytes = 8 if case["format"] == "RGBA16F" else 16
+            if image.stat().st_size != case["width"] * case["height"] * texel_bytes:
+                raise ValueError("HDR byte extent mismatch")
+            signatures[case["id"]].append({"format": case["format"], "sha256": actual[image.relative_to(output).as_posix()]})
             if config.get("version", 1) >= 2:
                 import numpy as np
                 pixels = np.fromfile(path.parent / case["image"], dtype="<f2" if case["format"] == "RGBA16F" else "<f4")
@@ -193,13 +245,15 @@ def verify(output):
             raise ValueError("Missing image repeat")
         if run_count == 1:
             aa[name] = {"qualified": False, "meaning": "One process; image A/A stability is untested.",
-                        "maxAbsoluteDifference": None, "rgbRMSE": [], "exact": None}
+                        "maxAbsoluteDifference": None, "rgbRMSE": [], "exact": None, "images": signatures[name]}
             continue
-        aa[name] = {"maxAbsoluteDifference": float(max(np.max(np.abs(x - runs[0])) for x in runs[1:])),
-                    "rgbRMSE": [float(np.sqrt(np.mean((x[:, :, :3] - runs[0][:, :, :3]) ** 2))) for x in runs[1:]],
-                    "exact": all(np.array_equal(x, runs[0]) for x in runs[1:])}
+        reference = runs[0].astype(np.float64)
+        aa[name] = {"maxAbsoluteDifference": float(max(np.max(np.abs(x - reference)) for x in runs[1:])),
+                    "rgbRMSE": [float(np.sqrt(np.mean((x[:, :, :3] - reference[:, :, :3]) ** 2))) for x in runs[1:]],
+                    "exact": all(image == signatures[name][0] for image in signatures[name][1:]),
+                    "images": signatures[name]}
     return {"verified": True, "meaning": "Evidence integrity only; invalidHDR cases are NOT qualified performance baselines.",
-            "runCount": run_count, "invalidHDR": invalid_hdr, "imageAA": aa}
+            "runCount": run_count, "executionContexts": contexts, "invalidHDR": invalid_hdr, "imageAA": aa}
 
 
 def run(args):
@@ -282,9 +336,10 @@ def compare(baseline, candidate):
     a, b = images(baseline, excluded), images(candidate, excluded)
     result = {}
     for name in a:
-        delta = b[name][0] - a[name][0]
+        delta = b[name][0].astype(np.float64) - a[name][0]
         result[name] = {"maxAbsoluteDifference": float(np.abs(delta).max()), "rmse": float(np.sqrt(np.mean(delta * delta))),
-                        "exact": bool(np.array_equal(a[name][0], b[name][0]))}
+                        "exact": (baseline_verification["imageAA"][name]["images"][0] ==
+                                  candidate_verification["imageAA"][name]["images"][0])}
         for label, directory in (("baseline", baseline), ("candidate", candidate)):
             medians = []
             for path in sorted(directory.glob("run-*/MaterialBaseline.json")):
@@ -293,6 +348,8 @@ def compare(baseline, candidate):
             result[name][label + "GraphMediansMs"] = medians
     return {"cases": result, "excludedInvalidHDR": sorted(excluded), "baselineAA": baseline_verification["imageAA"],
             "candidateAA": candidate_verification["imageAA"],
+            "baselineContexts": baseline_verification["executionContexts"],
+            "candidateContexts": candidate_verification["executionContexts"],
             "performance": "Independent-process medians; these runs are not interleaved ABBA. No automatic speedup acceptance."}
 
 

@@ -1078,17 +1078,37 @@ public:
                 subsystem->globalBufferViews().materials.buffer, "Stream fixture lost its scene metadata tables");
             const auto instance = subsystem->instanceForRenderNode(0);
             require(instance.valid(), "Stream render node has no GPUScene instance mapping");
+            const auto uploads = subsystem->gpuUploadStats();
+            const auto materialsBuffer = subsystem->globalBufferViews().materials.buffer;
             auto edited = opaque;
             edited.baseColorFactor.x = .8f;
             edited.baseColorFactor.y = .1f;
             edited.baseColorFactor.z = .3f;
             require(source.setMaterialProperties(0, edited), "Stream base-color edit failed");
             resolve();
-            require(std::count(preview.pixels().begin(), preview.pixels().end(), color(.8f, .1f, .3f)) > 128 &&
-                preview.pixels() != baselineColors, "Material resolve ignored a live stream material edit");
+            const auto& pixels = preview.pixels();
+            require(pixels.size() == hardware.size() && baselineColors.size() == pixels.size(),
+                "Stream material readbacks differ in size");
+            const auto before = color(.2f, .4f, .6f);
+            const auto after = color(.8f, .1f, .3f);
+            for (size_t i = 0; i < pixels.size(); ++i) {
+                const bool covered = hardware[i] != 0;
+                if ((covered && baselineColors[i] != before) || pixels[i] != (covered ? after : baselineColors[i])) {
+                    return RHITestResult::fail("Live stream color mismatch at pixel " + std::to_string(i) +
+                        ", expected " + std::to_string(covered ? after : baselineColors[i]) +
+                        ", got " + std::to_string(pixels[i]));
+                }
+            }
+            require(subsystem->instanceForRenderNode(0) == instance, "Color edit replaced the stream instance");
             require(source.setMaterialProperties(0, opaque), "Stream material restoration failed");
             resolve();
             require(baselineColors == preview.pixels(), "Restoring the stream material changed resolved output");
+            const auto& updated = subsystem->gpuUploadStats();
+            require(updated.fullUploadCount == uploads.fullUploadCount &&
+                updated.instanceUploadCount == uploads.instanceUploadCount &&
+                updated.materialUploadCount == uploads.materialUploadCount + 2 &&
+                subsystem->globalBufferViews().materials.buffer == materialsBuffer,
+                "Color edit and restore should update only the existing GPU material table");
             require(subsystem->instanceForRenderNode(0) == instance && source.renderPrimitives()[0].positions.empty(),
                 "Material edits changed instance identity or imported CPU geometry payloads");
             return RHITestResult::pass("Metadata import never reads external buffers, preserves identity, and classifies only constant opaque alpha");

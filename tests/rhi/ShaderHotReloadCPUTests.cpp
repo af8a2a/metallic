@@ -100,17 +100,19 @@ struct ShaderHotReloadFixture {
         return {std::filesystem::absolute(dependencyPath).lexically_normal().generic_string()};
     }
 
-    bool waitForChange() const
+    testing::AssertionResult waitForChange() const
     {
         const auto deadline = Clock::now() + 5s;
         while (Clock::now() < deadline) {
             const auto changes = render::pollSlangShaderChanges();
             if (!changes.empty()) {
-                return changes == expectedChanges();
+                if (changes == expectedChanges()) { return testing::AssertionSuccess(); }
+                return testing::AssertionFailure() << "Expected " << testing::PrintToString(expectedChanges())
+                    << ", received " << testing::PrintToString(changes);
             }
             std::this_thread::sleep_for(10ms);
         }
-        return false;
+        return testing::AssertionFailure() << "Timed out after 5 s waiting for " << dependencyPath;
     }
 
     bool remainsQuiet(std::chrono::milliseconds duration) const
@@ -256,12 +258,15 @@ TEST(RHICPU, slang_shader_background_hot_reload)
         << "background hash missed a same-size edit with a restored timestamp";
     render::acknowledgeSlangShaderChanges();
 
-    ASSERT_TRUE(std::filesystem::remove(fixture.dependencyPath, error) && !error && fixture.waitForChange())
-        << "deleted shader dependency was not reported";
+    const bool removed = std::filesystem::remove(fixture.dependencyPath, error);
+    ASSERT_FALSE(error) << "Could not delete shader dependency " << fixture.dependencyPath
+                        << " (" << error.value() << "): " << error.message();
+    ASSERT_TRUE(removed) << "Shader dependency was already missing before deletion: " << fixture.dependencyPath;
+    ASSERT_TRUE(fixture.waitForChange()) << "Deletion succeeded but the change notification failed";
     // A missing include causes reload failure; recreating it must recover
     // without acknowledging the failed reload or editing the main module.
-    ASSERT_TRUE(fixture.writeValue(104u) && fixture.waitForChange())
-        << "recreated include did not recover from an unacknowledged deletion";
+    ASSERT_TRUE(fixture.writeValue(104u)) << "Could not recreate " << fixture.dependencyPath;
+    ASSERT_TRUE(fixture.waitForChange()) << "Recreated include did not recover from an unacknowledged deletion";
     render::acknowledgeSlangShaderChanges();
 }
 
