@@ -14,6 +14,7 @@
 #include "Editor/NVMLMonitor.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/Core/StudioLightingPresets.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -285,6 +286,9 @@ private:
     void ensureDiscoveredEnvironmentPaths();
     void rememberEnvironmentPath(const std::filesystem::path& path);
     void drawEnvironmentQuickControls();
+    void applyStudioLightingControls();
+    void ensureDiscoveredCharacterPresets();
+    void switchCharacterOutfitScene(const std::filesystem::path& scenePath);
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
     void markRenderGraphOutput(std::string outputName);
     void setActivePreviewOutput(std::string outputName);
@@ -561,6 +565,13 @@ private:
     std::filesystem::path environmentPathBufferSynced_;
     std::vector<std::filesystem::path> discoveredEnvironmentPaths_;
     bool environmentPathsDiscovered_ = false;
+    // M3.2 Modular Wardrobe Switcher & Portrait Studio Lighting Presets
+    render::StudioLightingControls studioLightingControls_{};
+    bool wardrobeKeepCameraOnSwap_ = true;
+    bool wardrobeKeepLightingOnSwap_ = true;
+    bool preserveCameraForNextSceneLoad_ = false;
+    std::vector<render::RenderSampleDesc> discoveredCharacterPresets_;
+    bool characterPresetsDiscovered_ = false;
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };

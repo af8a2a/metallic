@@ -601,9 +601,270 @@ void EditorApplication::drawCharacterRigPanel()
         return;
     }
 
+    // =========================================================================
+    // M3.2 Modular Wardrobe Switcher & Per-Slot Outfit Visibility Controls
+    // =========================================================================
+    if (ImGui::CollapsingHeader("Wardrobe & Modular Outfit", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ensureDiscoveredCharacterPresets();
+
+        auto formatPresetLabel = [](const render::RenderSampleDesc& desc) -> std::string {
+            std::string key = desc.id;
+            constexpr std::string_view kPrefix = "high-quality-character-";
+            if (key.starts_with(kPrefix)) {
+                key.erase(0, kPrefix.size());
+            }
+            if (key == "anniefullbody-cocowitchiness") { return "COCOWitchiness"; }
+            if (key == "anniefullbody-fawniapbr") { return "FawniaPBR"; }
+            if (key == "anniefullbody-sherwoodhuntress") { return "SherwoodHuntress"; }
+            if (key == "annie-fullbody") { return "FullBody (WolfCut)"; }
+            if (key == "annie-fullbody-base") { return "FullBody (Base)"; }
+            if (key == "annie-wolfcut") { return "Portrait (WolfCut)"; }
+            if (key == "annie-coven") { return "Portrait (Coven)"; }
+            if (key == "annie-bae") { return "Portrait (Bae)"; }
+            if (key == "annie-portrait") { return "Portrait (Base)"; }
+            if (key.starts_with("anniefullbody-")) {
+                key.erase(0, std::string_view("anniefullbody-").size());
+            }
+            return key;
+        };
+
+        auto sameScenePath = [](const std::filesystem::path& a, const std::string& relB) -> bool {
+            if (a.empty() || relB.empty()) { return false; }
+            std::error_code ec;
+            std::filesystem::path b(relB);
+            if (b.is_relative()) { b = std::filesystem::path(PROJECT_SOURCE_DIR) / b; }
+            return a.filename() == b.filename();
+        };
+
+        if (!discoveredCharacterPresets_.empty()) {
+            ImGui::TextDisabled("Outfit / Character Presets:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Refresh##Wardrobe")) {
+                characterPresetsDiscovered_ = false;
+                ensureDiscoveredCharacterPresets();
+            }
+
+            const std::filesystem::path currentSceneDoc = scene_.documentPath().empty()
+                ? scene_.sourcePath()
+                : scene_.documentPath();
+            const bool isLoadingScene = pendingSceneLoad_.valid() || pendingSceneResourcePreparation_;
+
+            ImGui::BeginDisabled(isLoadingScene);
+            const float availX = ImGui::GetContentRegionAvail().x;
+            float lineX = 0.0f;
+            for (size_t i = 0; i < discoveredCharacterPresets_.size(); ++i) {
+                const auto& desc = discoveredCharacterPresets_[i];
+                const std::string label = formatPresetLabel(desc);
+                const bool active = sameScenePath(currentSceneDoc, desc.scenePath);
+                const float btnW = ImGui::CalcTextSize(label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                if (i > 0u && lineX + btnW + ImGui::GetStyle().ItemSpacing.x <= availX) {
+                    ImGui::SameLine();
+                } else {
+                    lineX = 0.0f;
+                }
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.72f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.82f, 1.0f));
+                }
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Button(label.c_str()) && !active) {
+                    switchCharacterOutfitScene(desc.scenePath);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s\n%s", desc.name.c_str(), desc.scenePath.c_str());
+                }
+                ImGui::PopID();
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+                lineX += btnW + ImGui::GetStyle().ItemSpacing.x;
+            }
+            ImGui::EndDisabled();
+
+            ImGui::Checkbox("Keep Camera##Wardrobe", &wardrobeKeepCameraOnSwap_);
+            ImGui::SameLine();
+            ImGui::Checkbox("Keep Studio Lighting##Wardrobe", &wardrobeKeepLightingOnSwap_);
+
+            if (isLoadingScene) {
+                const scene::SceneLoadProgress prog = pendingSceneResourcePreparation_
+                    ? pendingSceneResourceProgress_
+                    : pendingSceneLoad_.progress();
+                ImGui::ProgressBar(prog.fraction, ImVec2(-1.0f, 0.0f), scene::sceneLoadPhaseName(prog.phase));
+            }
+        }
+
+        // Per-slot modular outfit source checkboxes (instant zero-reload visibility toggle!)
+        std::vector<size_t> outfitSlotIndices;
+        uint32_t enabledSlotCount = 0u;
+        for (size_t i = 0; i < scene_.sources().size(); ++i) {
+            const auto& src = scene_.sources()[i];
+            if (src.id != "character" && src.id != "main") {
+                outfitSlotIndices.push_back(i);
+                if (src.enabled) { ++enabledSlotCount; }
+            }
+        }
+
+        if (!outfitSlotIndices.empty()) {
+            auto containsLower = [](const std::string& hay, std::initializer_list<const char*> needles) -> bool {
+                std::string low = hay;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                for (const char* n : needles) {
+                    if (low.find(n) != std::string::npos) { return true; }
+                }
+                return false;
+            };
+            auto isAccessorySlot = [&](const std::string& id) {
+                return containsLower(id, {"belt", "necklace", "shoulder", "collar", "knee", "vine", "hat", "cape", "earring", "ring", "tiara", "glasses", "cloak"});
+            };
+            auto isCoreLayerSlot = [&](const std::string& id) {
+                // Preserve body-masked base garments & opaque long sleeves/footwear so masked skin never shows holes
+                return containsLower(id, {"bra", "panty", "undersuit", "bodysuit", "stocking", "shoes", "boots", "glove"});
+            };
+            auto prettifySlotName = [](const std::string& id) -> std::string {
+                std::string s = id;
+                if (s.starts_with("outfit_")) { s.erase(0, 7u); }
+                bool capNext = true;
+                for (char& c : s) {
+                    if (c == '_' || c == '-') {
+                        c = ' ';
+                        capNext = true;
+                    } else if (capNext) {
+                        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                        capNext = false;
+                    }
+                }
+                return s;
+            };
+
+            ImGui::Separator();
+            ImGui::TextDisabled("Modular Outfit Slots (%u / %zu active):", enabledSlotCount, outfitSlotIndices.size());
+
+            bool anySlotChanged = false;
+            if (ImGui::SmallButton("All On##Slots")) {
+                for (size_t idx : outfitSlotIndices) {
+                    const auto& src = scene_.sources()[idx];
+                    if (!src.enabled && scene_.Scene::setSourceEnabled(src.id, true)) {
+                        anySlotChanged = true;
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("No Accessories##Slots")) {
+                for (size_t idx : outfitSlotIndices) {
+                    const auto& src = scene_.sources()[idx];
+                    const bool want = !isAccessorySlot(src.id);
+                    if (src.enabled != want && scene_.Scene::setSourceEnabled(src.id, want)) {
+                        anySlotChanged = true;
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Core Layer##Slots")) {
+                for (size_t idx : outfitSlotIndices) {
+                    const auto& src = scene_.sources()[idx];
+                    const bool want = isCoreLayerSlot(src.id);
+                    if (src.enabled != want && scene_.Scene::setSourceEnabled(src.id, want)) {
+                        anySlotChanged = true;
+                    }
+                }
+            }
+
+            if (ImGui::BeginTable("OutfitSlotsTable", 2, ImGuiTableFlags_SizingStretchSame)) {
+                for (size_t idx : outfitSlotIndices) {
+                    const auto& src = scene_.sources()[idx];
+                    ImGui::TableNextColumn();
+                    ImGui::PushID(static_cast<int>(idx));
+                    bool enabled = src.enabled;
+                    const std::string pretty = prettifySlotName(src.id);
+                    if (ImGui::Checkbox(pretty.c_str(), &enabled)) {
+                        if (scene_.Scene::setSourceEnabled(src.id, enabled)) {
+                            anySlotChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Slot ID: %s\nFile: %s", src.id.c_str(), src.path.filename().string().c_str());
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+
+            if (anySlotChanged) {
+                notifyScenePropertiesChanged();
+                sceneStatus_ = "Updated modular wardrobe slots.";
+            }
+        }
+    }
+
+    // =========================================================================
+    // M3.2 Portrait Studio Lighting Presets & Live Light Rig Controls
+    // =========================================================================
+    if (scene_.valid() && ImGui::CollapsingHeader("Portrait Studio Lighting", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool studioChanged = false;
+        static constexpr std::pair<render::StudioLightingPreset, const char*> kStudioPresets[] = {
+            {render::StudioLightingPreset::SceneDefault,    "Scene Default"},
+            {render::StudioLightingPreset::DualRimWarmCool, "Dual Rim"},
+            {render::StudioLightingPreset::SoftboxBeauty,   "Softbox"},
+            {render::StudioLightingPreset::DramaticSideRim, "Dramatic Rim"},
+            {render::StudioLightingPreset::GoldenHour,      "Golden Hour"},
+            {render::StudioLightingPreset::NeonCyberDuo,    "Neon Cyber"},
+        };
+
+        if (ImGui::BeginTable("StudioLightingPresetsTable", 3, ImGuiTableFlags_SizingStretchSame)) {
+            for (const auto& [preset, label] : kStudioPresets) {
+                ImGui::TableNextColumn();
+                const bool active = (studioLightingControls_.preset == preset);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.74f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.84f, 1.0f));
+                }
+                if (ImGui::Button(label, ImVec2(-1.0f, 0.0f))) {
+                    studioLightingControls_.preset = preset;
+                    studioLightingControls_.rigAzimuthOffsetDeg = 0.0f;
+                    studioLightingControls_.keyIntensityScale = 1.0f;
+                    studioLightingControls_.rimIntensityScale = 1.0f;
+                    studioLightingControls_.envIntensityScale = 1.0f;
+                    studioLightingControls_.envRotationOffsetDeg = 0.0f;
+                    studioLightingControls_.exposureOffsetEV = 0.0f;
+                    studioChanged = true;
+                }
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        studioChanged |= ImGui::SliderFloat("Rig Azimuth", &studioLightingControls_.rigAzimuthOffsetDeg, -180.0f, 180.0f, "%+.0f deg");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Rotate all portrait studio key & rim lights around the character in real time.");
+        }
+        studioChanged |= ImGui::SliderFloat("Key Intensity", &studioLightingControls_.keyIntensityScale, 0.0f, 2.5f, "%.2fx");
+        studioChanged |= ImGui::SliderFloat("Rim / Fill Intensity", &studioLightingControls_.rimIntensityScale, 0.0f, 2.5f, "%.2fx");
+        studioChanged |= ImGui::SliderFloat("Studio HDRI Intensity", &studioLightingControls_.envIntensityScale, 0.0f, 2.5f, "%.2fx");
+        studioChanged |= ImGui::SliderFloat("HDRI Rotation", &studioLightingControls_.envRotationOffsetDeg, -180.0f, 180.0f, "%+.0f deg");
+        studioChanged |= ImGui::SliderFloat("Exposure Offset", &studioLightingControls_.exposureOffsetEV, -2.0f, 2.0f, "%+.2f EV");
+        if (ImGui::SmallButton("Reset Modifiers##StudioLight")) {
+            studioLightingControls_.rigAzimuthOffsetDeg = 0.0f;
+            studioLightingControls_.keyIntensityScale = 1.0f;
+            studioLightingControls_.rimIntensityScale = 1.0f;
+            studioLightingControls_.envIntensityScale = 1.0f;
+            studioLightingControls_.envRotationOffsetDeg = 0.0f;
+            studioLightingControls_.exposureOffsetEV = 0.0f;
+            studioChanged = true;
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Active: %s", render::studioLightingPresetName(studioLightingControls_.preset));
+
+        if (studioChanged) {
+            applyStudioLightingControls();
+        }
+    }
+
     if (rig == nullptr || !rig->hasActiveRigForScene(&scene_)) {
+        ImGui::Separator();
         ImGui::TextDisabled("No character rig (.mcrig.json) loaded for this scene.");
-        ImGui::TextWrapped("Load a canonical metric character or outfit scene (e.g. AnnieFullBody_FawniaPBR) to control live posing, high-heel posture, SMP cloth/wind physics, and GPU body/outfit morph sliders.");
+        ImGui::TextWrapped("Select a full-body outfit preset above (e.g. COCOWitchiness or FawniaPBR) for posing, facial vitality, SMP cloth, and GPU morph sliders.");
         ImGui::End();
         return;
     }

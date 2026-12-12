@@ -2335,6 +2335,9 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
         startupEnvironmentPath_.clear();
         setEnvironmentPath(startupHdri);
     }
+    if (!studioLightingControls_.isDefaultUnmodified()) {
+        applyStudioLightingControls();
+    }
     pendingSceneLoad_ = {};
     pendingSceneResourcePreparation_ = false;
     pendingSceneResourceProgress_ = {};
@@ -2354,7 +2357,11 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     viewportPreviewNeedsRender_ = true;
     applyLoadedSceneToRenderGraph(sourcePath);
     pendingSceneStreamAssetPath_.clear();
-    applyLoadedSceneCamera();
+    if (preserveCameraForNextSceneLoad_) {
+        preserveCameraForNextSceneLoad_ = false;
+    } else {
+        applyLoadedSceneCamera();
+    }
 
     const scene::SceneStats& stats = scene_.stats();
     sceneStatus_ = "Loaded " + scenePath.string() + " (" + std::to_string(stats.renderNodeCount) +
@@ -2372,5 +2379,60 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
         stats.textureCount);
 }
 
+void EditorApplication::applyStudioLightingControls()
+{
+    if (!scene_.valid()) {
+        return;
+    }
+    float liftY = 0.0f;
+    if (!scene_.sources().empty()) {
+        const float ty = scene_.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+    const scene::EnvironmentSettings baseEnv = scene_.hasEnvironmentSettings()
+        ? scene_.environment()
+        : renderWorld_.environment();
+    scene::LightingSettings evalLighting;
+    scene::EnvironmentSettings evalEnv;
+    render::evaluateStudioLightingPreset(
+        studioLightingControls_,
+        scene_.lighting(),
+        baseEnv,
+        liftY,
+        evalLighting,
+        evalEnv);
+    if (scene::validLightingSettings(evalLighting)) {
+        renderWorld_.setLighting(std::move(evalLighting));
+    }
+    renderWorld_.setEnvironment(std::move(evalEnv));
+    viewportPreviewNeedsRender_ = true;
+}
+
+void EditorApplication::ensureDiscoveredCharacterPresets()
+{
+    if (characterPresetsDiscovered_) {
+        return;
+    }
+    discoveredCharacterPresets_ = render::listLocalHighQualityCharacterSamples();
+    characterPresetsDiscovered_ = true;
+}
+
+void EditorApplication::switchCharacterOutfitScene(const std::filesystem::path& scenePath)
+{
+    if (scenePath.empty()) {
+        return;
+    }
+    std::filesystem::path resolved = scenePath;
+    if (resolved.is_relative()) {
+        resolved = std::filesystem::path(PROJECT_SOURCE_DIR) / resolved;
+    }
+    preserveCameraForNextSceneLoad_ = wardrobeKeepCameraOnSwap_;
+    if (!wardrobeKeepLightingOnSwap_) {
+        studioLightingControls_ = {};
+    }
+    requestPendingSceneAction(PendingSceneAction::LoadScene, resolved);
+}
 
 } // namespace metallic

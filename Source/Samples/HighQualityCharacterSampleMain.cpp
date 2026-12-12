@@ -1,5 +1,6 @@
 #include "Runtime/Render/Profiling/RHIProfiling.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
+#include "Runtime/Render/Core/StudioLightingPresets.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
@@ -113,6 +114,9 @@ void printUsage()
         "  --eye-pitch <deg>            Set M3.1 manual eye pitch in degrees (+ = look up, [-15..15])\n"
         "  --blink / --no-blink         Toggle M3.1 procedural natural blinking\n"
         "  --capture-facial-expressions <dir> Capture 7 close-up M3.1 blink, gaze & facial expression portraits to <dir>\n"
+        "  --studio-lighting <preset>   Select M3.2 portrait studio lighting (default|dual-rim|softbox|dramatic|golden|neon)\n"
+        "  --studio-azimuth <deg>       Rotate M3.2 studio light rig around character [-180..180]\n"
+        "  --capture-studio-showcase <dir> Capture 6 M3.2 studio lighting presets + 3 modular wardrobe slot states to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -942,6 +946,214 @@ int runFacialExpressionsCapture(
     return 0;
 }
 
+int runStudioShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& baseStudioControls,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[StudioShowcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[StudioShowcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[StudioShowcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initCtrl = baseRigControls;
+    initCtrl.enabled = true;
+    initCtrl.posePreset = CharacterPosePreset::RelaxedStudio;
+    initCtrl.breathingEnabled = false;
+    initCtrl.idleMicroMotionEnabled = false;
+    initCtrl.facialAnimationEnabled = true;
+    initCtrl.autoBlinkEnabled = false;
+    initCtrl.eyeMicroSaccadesEnabled = false;
+    initCtrl.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+    initCtrl.initialFacialPreset = CharacterFacialExpressionPreset::SoftSmile;
+    initCtrl.smpPrewarmFrames = initCtrl.smpPhysicsEnabled ? 36u : 0u;
+    initCtrl.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[StudioShowcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initCtrl}, log)) {
+        spdlog::error("[StudioShowcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[StudioShowcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+    const scene::LightingSettings authoredLighting = document.lighting();
+    const scene::EnvironmentSettings authoredEnv = document.environment();
+
+    enum class SlotMode : uint8_t { AllOn = 0, NoAccessories = 1, CoreLayer = 2 };
+    struct ShowcaseShot {
+        const char* name;
+        StudioLightingPreset lightPreset;
+        SlotMode slotMode;
+        std::array<double, 3> eye;
+        std::array<double, 3> center;
+        double fovDeg;
+    };
+
+    const std::vector<ShowcaseShot> shots = {
+        // 6 Portrait Studio Lighting Presets (upper-body/face 3/4 view showcasing SkinSSS, hair rim glow, wet cornea & lace)
+        {"01_Light_SceneDefault",    StudioLightingPreset::SceneDefault,    SlotMode::AllOn,         {-0.22, 1.54 + liftY, 0.92}, {0.00, 1.44 + liftY, 0.02}, 36.0},
+        {"02_Light_DualRimWarmCool", StudioLightingPreset::DualRimWarmCool, SlotMode::AllOn,         {-0.22, 1.54 + liftY, 0.92}, {0.00, 1.44 + liftY, 0.02}, 36.0},
+        {"03_Light_SoftboxBeauty",   StudioLightingPreset::SoftboxBeauty,   SlotMode::AllOn,         {-0.22, 1.54 + liftY, 0.92}, {0.00, 1.44 + liftY, 0.02}, 36.0},
+        {"04_Light_DramaticSideRim", StudioLightingPreset::DramaticSideRim, SlotMode::AllOn,         {-0.22, 1.54 + liftY, 0.92}, {0.00, 1.44 + liftY, 0.02}, 36.0},
+        {"05_Light_GoldenHour",      StudioLightingPreset::GoldenHour,      SlotMode::AllOn,         {-0.22, 1.54 + liftY, 0.92}, {0.00, 1.44 + liftY, 0.02}, 36.0},
+        {"06_Light_NeonCyberDuo",    StudioLightingPreset::NeonCyberDuo,    SlotMode::AllOn,         {-0.22, 1.54 + liftY, 0.92}, {0.00, 1.44 + liftY, 0.02}, 36.0},
+        // 3 Modular Outfit Slot Toggle States (full-body view under DualRimWarmCool)
+        {"07_Slots_FullOutfit",      StudioLightingPreset::DualRimWarmCool, SlotMode::AllOn,         { 0.32, 0.98 + liftY * 0.55, 2.55}, {0.00, 0.90 + liftY * 0.50, 0.00}, 38.0},
+        {"08_Slots_NoAccessories",   StudioLightingPreset::DualRimWarmCool, SlotMode::NoAccessories, { 0.32, 0.98 + liftY * 0.55, 2.55}, {0.00, 0.90 + liftY * 0.50, 0.00}, 38.0},
+        {"09_Slots_CoreLayer",       StudioLightingPreset::DualRimWarmCool, SlotMode::CoreLayer,     { 0.32, 0.98 + liftY * 0.55, 2.55}, {0.00, 0.90 + liftY * 0.50, 0.00}, 38.0},
+    };
+
+    auto containsLower = [](const std::string& hay, std::initializer_list<const char*> needles) -> bool {
+        std::string low = toLowerAscii(hay);
+        for (const char* n : needles) {
+            if (low.find(n) != std::string::npos) { return true; }
+        }
+        return false;
+    };
+    auto applySlotMode = [&](SlotMode mode) {
+        for (const auto& src : document.sources()) {
+            if (src.id == "character" || src.id == "main") { continue; }
+            bool want = true;
+            if (mode == SlotMode::NoAccessories) {
+                want = !containsLower(src.id, {"belt", "necklace", "shoulder", "collar", "knee", "vine", "hat", "cape", "cloak"});
+            } else if (mode == SlotMode::CoreLayer) {
+                want = containsLower(src.id, {"bra", "panty", "undersuit", "bodysuit", "stocking", "shoes", "boots", "glove"});
+            }
+            if (src.enabled != want) {
+                (void)document.Scene::setSourceEnabled(src.id, want);
+            }
+        }
+    };
+
+    std::filesystem::create_directories(outDir);
+    for (size_t idx = 0; idx < shots.size(); ++idx) {
+        const auto& s = shots[idx];
+        applySlotMode(s.slotMode);
+
+        StudioLightingControls sc = baseStudioControls;
+        sc.preset = s.lightPreset;
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(sc, authoredLighting, authoredEnv, liftY, evalLighting, evalEnv);
+        preview.setEnvironment(evalEnv);
+        preview.setLighting(evalLighting);
+
+        nlohmann::json cam{
+            {"eye", s.eye},
+            {"center", s.center},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", s.fovDeg},
+            {"projection", "perspective"},
+            {"znear", 0.02},
+            {"zfar", 100.0},
+        };
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[StudioShowcase] Failed to configure RenderView for {}", s.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            sim->properties["windTurbulence"] = 0.0;
+            sim->properties["resetSerial"] = int(idx + 1);
+        }
+        if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1); }
+        if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1); }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        const bool hasDlssNr = (g.findNode("DLSSNR") != nullptr);
+        const char* outputPort = hasDlssNr ? "DLSSNR.color" : "FinalBlit.color";
+
+        constexpr uint32_t kWarmupFrames = 24u;
+        double totalMs = 0.0;
+        for (uint32_t f = 0; f < kWarmupFrames; ++f) {
+            const bool readback = (f == kWarmupFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, outputPort, readback)) {
+                spdlog::error("[StudioShowcase] {} render failed: {}", s.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+        const auto ppmPath = outDir / (std::string(s.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        spdlog::info("[StudioShowcase] Saved {} ({}, {:.2f} ms GPU)",
+            ppmPath.string(), studioLightingPresetName(s.lightPreset), totalMs);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -965,7 +1177,9 @@ int main(int argc, char** argv)
     std::string captureWalkCycleOutDir;
     std::string captureIdleMotionOutDir;
     std::string captureFacialOutDir;
+    std::string captureStudioShowcaseOutDir;
     DlssSrOverrides dlssOverrides{};
+    metallic::render::StudioLightingControls studioLightingControls{};
     metallic::render::CharacterRigRuntimeControls rigControls{};
     bool explicitBreathingFlag = false;
     bool explicitIdleFlag = false;
@@ -1084,7 +1298,8 @@ int main(int argc, char** argv)
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
-            argument == "--capture-facial-expressions" ||
+            argument == "--capture-facial-expressions" || argument == "--capture-studio-showcase" ||
+            argument == "--studio-lighting" || argument == "--studio-azimuth" ||
             argument == "--expression" || argument == "--eye-gaze" ||
             argument == "--eye-yaw" || argument == "--eye-pitch" ||
             argument == "--pose" || argument == "--procedural-heel" ||
@@ -1237,6 +1452,20 @@ int main(int argc, char** argv)
                 }
             } else if (argument == "--capture-facial-expressions") {
                 captureFacialOutDir = value;
+            } else if (argument == "--capture-studio-showcase") {
+                captureStudioShowcaseOutDir = value;
+            } else if (argument == "--studio-lighting") {
+                if (!metallic::render::parseStudioLightingPreset(value, studioLightingControls.preset)) {
+                    spdlog::error("Unknown --studio-lighting '{}'; expected default|dual-rim|softbox|dramatic|golden|neon", value);
+                    return 1;
+                }
+            } else if (argument == "--studio-azimuth") {
+                try {
+                    studioLightingControls.rigAzimuthOffsetDeg = std::clamp(std::stof(value), -180.0f, 180.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --studio-azimuth value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--expression") {
                 const std::string eLow = toLowerAscii(value);
                 if (eLow == "neutral") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::Neutral; }
@@ -1344,6 +1573,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureStudioShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M3.2 studio lighting & modular wardrobe showcase: sample='{}' out='{}'",
+            selectedSampleId, captureStudioShowcaseOutDir);
+        return runStudioShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureStudioShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureFacialOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M3.1 facial vitality & expressions: sample='{}' out='{}'",
             selectedSampleId, captureFacialOutDir);
