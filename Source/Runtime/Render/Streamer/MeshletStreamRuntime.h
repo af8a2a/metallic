@@ -822,6 +822,7 @@ public:
     // the primary-view cut. Accepted requests are not necessarily resident.
     ShadowPageRequests requestShadowPages(std::span<const uint32_t> pageIndices);
     bool shadowPageRequestsEnabled() const { return !sourceResidencyFrozen_ && !rasterSnapshotFrozen_; }
+    uint64_t frozenRasterEpoch() const { return rasterSnapshotFrozen_ ? rasterFreezeEpoch_ : 0; }
     // One compute-written uint per asset page: wanted missing or selected pages
     // are nonzero. Feedback only drives later IO/touch, never CPU cut selection.
     // Each recording has its own completion ticket, including multiple passes
@@ -865,6 +866,7 @@ private:
     CPUProfileRecorder beginFrameCpuProfile_;
     bool maintenancePrepared_ = false;
     bool rasterSnapshotFrozen_ = false;
+    uint64_t rasterFreezeEpoch_ = 0;
     bool sourceResidencyFrozen_ = false;
     uint32_t diagnosticBlasResetEpoch_ = 0;
     std::shared_ptr<bool> blasCacheInitialized_ = std::make_shared<bool>(false);

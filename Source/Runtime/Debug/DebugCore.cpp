@@ -42,12 +42,17 @@ DebugValue perfCapabilities()
             "The offline parser accepts supplied Source/IL exports; this does not establish live export or shader binding.",
             nullptr, "Tools/Perf/NsightSource.py")},
         {"workload_case", capability("supported-unverified", "repository-script",
-            "Manifests are handled by the external script; they are not registered in the engine.",
+            "Python manifests identify runner experiments. Live diagnostic cases have their own session and generation.",
             nullptr, "Tools/Perf/WorkloadCase.py")},
         {"experiment", capability("supported-unverified", "repository-script",
             "Experiment orchestration is external and has not been run by this service.",
             nullptr, "Tools/Perf/ExperimentRunner.py")},
-        {"engine_case_registry", capability("unsupported", "none", "The engine does not implement a perf case registry.")}
+        {"engine_case_registry", capability("supported-unverified", "debug-control",
+            "The selected graph must have observed a frozen early or late stream software bin checkpoint.")},
+        {"software_bins", capability("supported-unverified", "debug-control",
+            "Diagnostic counters and indirect arguments require a successful tracked execution.")},
+        {"timing_reduction", capability("supported-unverified", "metallicctl",
+            "Offline reduction consumes validated samples from the external runner.")}
     }}};
 }
 
@@ -177,6 +182,10 @@ void DebugCore::setGraph(DebugValue graph)
         }
     }
     std::lock_guard lock(mutex_);
+    if (graph_.value("id", "") != graph.value("id", "") ||
+        graph_.value("generation", uint64_t(0)) != graph.value("generation", uint64_t(0))) {
+        perfCases_.clear();
+    }
     graph_ = std::move(graph);
     for (auto& [id, job] : jobs_) {
         if (job.state == "Queued" && (job.request.graph != graph_.value("id", "") ||
@@ -403,6 +412,136 @@ DebugValue DebugCore::enqueueCaptureLocked(const DebugValue& params, bool probe)
     return params.contains("batches") ? DebugValue{{"jobs", std::move(result)}, {"sameExecution", true}} : result.front();
 }
 
+// Register frozen stream raster inputs only. No caller-supplied resource
+// expression, program, file path or process command reaches the renderer.
+DebugValue DebugCore::perfRouteLocked(std::string_view method, const DebugValue& params)
+{
+    const auto requireFields = [&](std::initializer_list<std::string_view> allowed) {
+        for (const auto& [key, _] : params.items()) {
+            if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
+                reject("InvalidArgument", "Unknown perf parameter: " + key);
+            }
+        }
+    };
+    if (method == "perf.case.list") {
+        requireFields({});
+        return {{"cases", perfCases_}};
+    }
+    if (method != "perf.case.create" && method != "perf.collect" && method != "perf.analyze") {
+        reject("Unsupported", "Unknown perf operation");
+    }
+    const auto generation = graph_.value("generation", uint64_t(0));
+    const auto graph = graph_.value("id", "");
+    if (params.contains("generation") && debugUnsigned(params.at("generation")) != generation) {
+        reject("StaleHandle", "Graph generation changed");
+    }
+    const auto observed = [&](const std::string& pass, const std::string& checkpoint) -> const DebugValue& {
+        const auto latest = std::find_if(snapshots_.rbegin(), snapshots_.rend(), [&](const auto& entry) {
+            const auto& stamp = entry.first->evidence;
+            return stamp.graph == graph && stamp.generation == generation &&
+                stamp.provenance.value("completion", "") == "Ready" && stamp.provenance.value("executionComplete", false);
+        });
+        if (latest == snapshots_.rend()) { reject("NotReady", "Need a completed graph execution"); }
+        const auto& snapshot = latest->first->values;
+        const auto key = "hybrid." + pass + "." + checkpoint;
+        if (!snapshot.contains(key)) { reject("Unsupported", "No stream software bins at this checkpoint"); }
+        return snapshot.at(key);
+    };
+    if (method == "perf.case.create") {
+        requireFields({"workload", "state", "pass", "generation"});
+        const auto workload = params.at("workload").get<std::string>();
+        const bool early = workload == "GPUDriven.Raster.Early.Software";
+        if ((!early && workload != "GPUDriven.Raster.Late.Software") || params.at("state") != "frozen") {
+            reject("Unsupported", "Expected a registered frozen early or late software raster case");
+        }
+        if (graph.empty() || graph_.value("state", "Ready") != "Ready") { reject("NotReady", "No compiled graph"); }
+        const std::string checkpoint = early ? "AfterStreamEarlyBins" : "AfterStreamLateBins";
+        const auto requested = params.value("pass", "");
+        if (requested.size() > 128) { reject("BudgetExceeded", "Pass name exceeds 128 bytes"); }
+        std::string pass;
+        for (const auto& node : graph_.at("passes")) {
+            if (!node.value("active", false) || node.value("type", "") != "VisibilityBufferPass" ||
+                (!requested.empty() && node.at("name") != requested)) { continue; }
+            const auto* points = declaredCheckpoints(node);
+            if (!points || std::find(points->begin(), points->end(), checkpoint) == points->end()) { continue; }
+            if (!pass.empty()) { reject("InvalidArgument", "Several raster passes are active. Specify pass"); }
+            pass = node.at("name").get<std::string>();
+        }
+        if (pass.empty()) { reject("Unsupported", "No active stream raster checkpoint"); }
+        if (pass.size() > 128) { reject("BudgetExceeded", "Pass name exceeds 128 bytes"); }
+        const auto& identity = observed(pass, checkpoint);
+        if (!identity.at("snapshotFrozen").get<bool>() || identity.at("forceHardware").get<bool>() ||
+            !debugUnsigned(identity.at("freezeEpoch")) || identity.at("spirvFnv1a64") == "") {
+            reject("Unsupported", "Requires a frozen raster cut and an identified software kernel");
+        }
+        DebugValue manifest{{"protocol", "metallic-perf-case-v1"}, {"session", session_}, {"graph", graph},
+            {"generation", generation}, {"workload", workload}, {"state", "frozen"}, {"pass", pass},
+            {"checkpoint", checkpoint}, {"shader", identity}, {"backend", "debug"}, {"level", "bins"},
+            {"rawBytes", 76u}, {"scope", "single-execution software raster inputs"}};
+        const auto id = debugSha256(manifest.dump());
+        for (const auto& item : perfCases_) {
+            if (item.at("id") == id) { return item; }
+        }
+        if (perfCases_.size() >= 16) { reject("BudgetExceeded", "At most 16 cases per graph generation"); }
+        manifest["id"] = id;
+        perfCases_.push_back(manifest);
+        return manifest;
+    }
+
+    const auto id = params.at("case").get<std::string>();
+    const auto selected = std::find_if(perfCases_.begin(), perfCases_.end(), [&](const auto& item) { return item.at("id") == id; });
+    if (selected == perfCases_.end()) { reject("StaleHandle", "No such case for this graph generation"); }
+    if (method == "perf.collect") {
+        requireFields({"case", "backend", "level", "generation", "count", "timeoutMs"});
+        if (params.value("backend", "debug") != "debug" || params.value("level", "bins") != "bins") {
+            reject("Unsupported", "Only the debug bins backend is registered");
+        }
+        if (debugUnsigned(params.value("count", DebugValue(1))) != 1 || limits_.jobBytes < 76 || limits_.frameBytes < 76) {
+            reject("BudgetExceeded", "A collection reads one 16-word bin header and three indirect arguments");
+        }
+        const auto pass = selected->at("pass").get<std::string>();
+        if (observed(pass, selected->at("checkpoint").get_ref<const std::string&>()) != selected->at("shader")) {
+            reject("StaleHandle", "Frozen raster identity changed");
+        }
+        const std::string prefix = "hybrid." + pass + ".";
+        auto result = enqueueCaptureLocked({{"pass", pass}, {"checkpoint", selected->at("checkpoint")},
+            {"generation", generation}, {"timeoutMs", params.value("timeoutMs", DebugValue(30000))},
+            {"resources", {{{"id", prefix + "clusters"}, {"count", 16}},
+                {{"id", prefix + "arguments"}, {"offset", 12}, {"count", 3}}}}}, false);
+        auto& request = jobs_.at(result.at("job").get<std::string>()).request;
+        request.perfCase = *selected;
+        result["case"] = id;
+        return result;
+    }
+
+    requireFields({"case", "job", "generation"});
+    const auto job = params.at("job").get<std::string>();
+    const auto found = jobs_.find(job);
+    if (found == jobs_.end()) { reject("NotCaptured", "Job expired or was evicted"); }
+    if (found->second.request.perfCase != *selected) { reject("StaleHandle", "Job does not belong to the requested case"); }
+    const auto& capture = found->second.capture;
+    if (!capture) {
+        if (!found->second.error.code.empty()) { throw found->second.error; }
+        reject("NotReady", "Collection has not completed");
+    }
+    const auto& evidence = capture->snapshot.evidence;
+    if (!evidence.provenance.value("executionComplete", false) || evidence.provenance.value("completion", "") != "Ready") {
+        reject("NotCaptured", "Incomplete execution");
+    }
+    const auto& artifacts = capture->artifacts;
+    const auto bins = decodeBuffer(artifacts.at(0).bytes, artifacts.at(0).layout);
+    const auto args = decodeBuffer(artifacts.at(1).bytes, artifacts.at(1).layout);
+    if (!bins) { throw bins.error(); }
+    if (!args) { throw args.error(); }
+    uint64_t hardware = 0;
+    for (size_t i = 0; i < 4; ++i) { hardware += debugUnsigned(bins->at(i)); }
+    return {{"case", id}, {"job", job}, {"evidence", evidence.value()}, {"checkpoint", selected->at("checkpoint")},
+        {"hardwareBinCount", hardware}, {"softwareBinCount", bins->at(4)}, {"capacity", bins->at(5)},
+        {"width", bins->at(6)}, {"height", bins->at(7)}, {"activeGroups", bins->at(15)},
+        {"candidates", bins->at(12)}, {"candidateOverflow", bins->at(14)}, {"softwareDispatch", *args},
+        {"scope", "diagnostic bin counts and indirect arguments"}, {"normalTiming", false}, {"candidateAccepted", false}};
+}
+
 DebugValue debugErrorResponse(const DebugValue& id, std::string code, std::string message)
 {
     return {{"version", 1}, {"id", id}, {"status", "error"}, {"error", {{"code", std::move(code)}, {"message", std::move(message)}}}};
@@ -446,13 +585,15 @@ DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
     }
     std::unique_lock lock(mutex_);
     expireLocked();
+    if (method.starts_with("perf.")) { return perfRouteLocked(method, params); }
     if (method.starts_with("watch.")) { return watchRouteLocked(method, params); }
     if (method == "hello") {
         DebugValue providers = DebugValue::array();
         for (auto it = schemas_.begin(); it != schemas_.end(); ++it) { providers.push_back(it.key()); }
         return {{"protocolVersion", 1}, {"session", session_}, {"process", process_}, {"engine", engineState_},
             {"providers", std::move(providers)}, {"schemaMethod", "schema"}, {"transport", "u32le-json-client-ack"},
-            {"methods", {"hello", "schema", "frame.latest", "rg.describe", "rg.trace", "object.get", "eval", "capture.batch", "gpu.probe", "perf.capabilities", "shader.capabilities", "shader.sites", "shader.watch", "watch.create", "watch.get", "watch.list", "watch.cancel", "watch.delete", "jobs.get", "jobs.cancel", "artifact.read"}},
+            {"methods", {"hello", "schema", "frame.latest", "rg.describe", "rg.trace", "object.get", "eval", "capture.batch", "gpu.probe", "perf.capabilities",
+                "perf.case.create", "perf.case.list", "perf.collect", "perf.analyze", "shader.capabilities", "shader.sites", "shader.watch", "watch.create", "watch.get", "watch.list", "watch.cancel", "watch.delete", "jobs.get", "jobs.cancel", "artifact.read"}},
             {"limits", {{"snapshotCount", limits_.snapshotCount}, {"snapshotBytes", limits_.snapshotBytes}, {"capturePoolBytes", limits_.capturePoolBytes},
                 {"jobBytes", limits_.jobBytes}, {"frameBytes", limits_.frameBytes}, {"queueCount", limits_.queueCount},
                 {"commandsPerFrame", limits_.commandsPerFrame}, {"probeScanBytes", limits_.probeScanBytes},

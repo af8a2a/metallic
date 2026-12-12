@@ -336,6 +336,14 @@ void RenderDebugRuntime::capture(CommandBuffer& commands, const debug::DebugCapt
     readback->job = request.id; readback->execution = current_;
     readback->capture = std::make_shared<debug::DebugCapture>();
     readback->capture->snapshot = snapshot;
+    if (!request.perfCase.is_null()) {
+        const auto key = "hybrid." + snapshot.evidence.pass + "." + snapshot.evidence.checkpoint;
+        if (!snapshot.values.contains(key) || snapshot.values.at(key) != request.perfCase.at("shader")) {
+            reject("StaleHandle", "Raster state changed before collection");
+            return;
+        }
+        readback->capture->snapshot.values["perfCase"] = request.perfCase;
+    }
     std::vector<Copy> copies;
     uint64_t total = 0;
     try {
