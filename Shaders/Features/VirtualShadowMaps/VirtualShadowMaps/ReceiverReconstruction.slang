@@ -69,8 +69,10 @@ float3 vsmReceiverPosition(int2 pixel, float linearDepth, VSMReceiverBasis basis
     float2 ndc = fma(float2(pixel) + 0.5 + basis.jitter, basis.ndcScale, float2(-1.0, 1.0));
     float halfHeight = basis.isOrtho ? basis.orthoHalfHeight
         : linearDepth * basis.tanHalfFov;
-    return basis.eye + basis.forward * linearDepth +
-        halfHeight * (basis.rightAspect * ndc.x + basis.up * ndc.y);
+    // Mark, per-face and one-pass projection must round the same position
+    // before the dominant-axis comparison at a point-light cube seam.
+    float3 offset = fma(basis.rightAspect, ndc.xxx, basis.up * ndc.y);
+    return fma(offset, halfHeight.xxx, fma(basis.forward, linearDepth.xxx, basis.eye));
 }
 
 // Uses the actual receiver projection, including temporal jitter in pixel units.
