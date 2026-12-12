@@ -840,6 +840,65 @@ public:
             check(energy(absorbed) < energy(transparent) * 0.995, "Dynamic optical depth did not attenuate actual Layer lighting");
             const auto absorbedPT = capture("Reference.color", "absorbing-layer-pt");
             check(energy(absorbedPT) < energy(transparentPT) * 0.995, "PT ignored dynamic Layer absorption");
+            // Bind the shipped v3 asset. Change only instance values between the
+            // index-matched, transparent and absorbing dielectric evaluations.
+            check(reloaded.setMaterialAsset(1, "asset://Materials/Examples/CoatedSlab.material",
+                PROJECT_SOURCE_DIR "/Asset", log), "Bind dielectric Layer");
+            const auto coatedPrograms = MaterialValueProgramSet::create(reloaded.materials(), log);
+            check(coatedPrograms && coatedPrograms->key() != initial->key(), "Dielectric did not specialize the scene program");
+            const auto coat = capture("Deferred.color", "coat-absorbing");
+            const auto coatPT = capture("Reference.color", "coat-absorbing-pt");
+            setBinning("materialBinning", false);
+            const auto coatUnbinned = capture("Deferred.color", "coat-absorbing-unbinned");
+            setBinning("materialBinning", true);
+            edited = reloaded.materials()[1];
+            edited.valueParameters[12] = 0;
+            check(reloaded.setMaterialProperties(1, edited), "Set dielectric thickness to zero");
+            const auto clear = capture("Deferred.color", "coat-clear");
+            const auto clearPT = capture("Reference.color", "coat-clear-pt");
+            edited.valueParameters[4] = 1;
+            check(reloaded.setMaterialProperties(1, edited), "Match dielectric IOR");
+            const auto matched = capture("Deferred.color", "coat-matched");
+            const auto matchedPT = capture("Reference.color", "coat-matched-pt");
+            const auto editedPrograms = MaterialValueProgramSet::create(reloaded.materials(), log);
+            check(editedPrograms && editedPrograms->key() == coatedPrograms->key(), "Coat parameters changed code identity");
+
+            // Compare signed RGB changes, including disjoint visibility in the full-frame
+            // metric. The common-support metric measures only pixels changed in both paths.
+            double change = 0, difference = 0, commonChange = 0, commonDifference = 0;
+            uint32_t commonPixels = 0;
+            for (size_t i = 0; i < coat.size(); i += 4) {
+                double pt = 0, vb = 0, deviation = 0;
+                for (size_t c = i; c < i + 3; ++c) {
+                    const double a = clearPT[c] - coatPT[c], b = clear[c] - coat[c];
+                    pt += std::abs(a);
+                    vb += std::abs(b);
+                    deviation += std::abs(a - b);
+                }
+                change += pt;
+                difference += deviation;
+                if (pt > 1e-5 && vb > 1e-5) {
+                    ++commonPixels;
+                    commonChange += pt;
+                    commonDifference += deviation;
+                }
+            }
+            check(commonPixels > 500, "Insufficient common dielectric receiver coverage");
+            const Json coatMetrics{
+                {"clearRelativeError", error(clearPT, clear)}, {"absorbingRelativeError", error(coatPT, coat)},
+                {"changeRelativeError", difference / change}, {"commonChangeRelativeError", commonDifference / commonChange},
+                {"commonPixels", commonPixels}, {"binRelativeError", error(coat, coatUnbinned)},
+                {"indexMatchRelativeError", error(transparent, matched)}, {"ptIndexMatchRelativeError", error(transparentPT, matchedPT)},
+                {"vbufferClear", energy(clear)}, {"vbufferAbsorbing", energy(coat)},
+                {"ptClear", energy(clearPT)}, {"ptAbsorbing", energy(coatPT)}};
+            std::ofstream(root / "DielectricLayer.json") << coatMetrics.dump(2);
+            check(error(coat, coatUnbinned) < 1e-5, "Binning changed dielectric scattering");
+            check(error(transparent, matched) < 1e-5 && error(transparentPT, matchedPT) < 1e-5,
+                "Matched IOR and zero thickness did not recover the bare substrate");
+            check(energy(coat) < .98 * energy(clear) && energy(coatPT) < .98 * energy(clearPT),
+                "Both paths must attenuate the receiver through the coat");
+            check(error(clearPT, clear) < .06 && error(coatPT, coat) < .06 && difference / change < .06 &&
+                commonDifference / commonChange < .02, "Dielectric PT/VBuffer disagreement " + coatMetrics.dump());
             check(reloaded.setMaterialAsset(1, "asset://Mix.material", root, log), "Restore Mix");
             edited = reloaded.materials()[1]; edited.valueParameters[4] = 1;
             check(reloaded.setMaterialProperties(1, edited), "Edit Mix weight");
@@ -920,13 +979,13 @@ public:
             restart();
             const auto mixedFiberEdited = capture("Reference.color", "mixed-fiber-surface-melanin");
             check(error(mixedFiberEdited, mixedDoubled) > 0.001, "Mixed indirect radiance did not execute Fiber scattering");
-            std::ofstream(root / "ClosureSceneAcceptance.json") << Json{{"programs", 3}, {"binRelativeError", error(direct, unbinned)},
+            std::ofstream(root / "ClosureSceneAcceptance.json") << Json{{"programs", 3}, {"dielectricLayer", coatMetrics}, {"binRelativeError", error(direct, unbinned)},
                 {"ptLayerBoundaryError", error(directPT, transparentPT)},
                 {"layerBoundaryError", error(direct, transparent)}, {"secondaryEnergy", energy(secondary)},
                 {"secondaryLinearityError", error(doubled, secondary, 2)}, {"mixedSecondaryEnergy", energy(mixedSecondary)},
                 {"mixedSecondaryLinearityError", error(mixedDoubled, mixedSecondary, 2)},
                 {"mixedFiberEditRelativeDifference", error(mixedFiberEdited, mixedDoubled)}}.dump(2);
-            return RHITestResult::pass("Persistent Single/Mix/Layer assets; actual sparse/fallback VBuffer equivalence; dynamic scattering; PT secondary-only emission and linearity oracle");
+            return RHITestResult::pass("Single, Mix, Layer, dielectric PT/VBuffer agreement, bins, dynamic scattering and secondary emission");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
 };

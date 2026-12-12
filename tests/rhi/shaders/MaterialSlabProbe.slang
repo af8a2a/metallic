@@ -69,9 +69,9 @@ void contract<T : ISurfaceMaterialProgram>(inout T program, uint lane)
     let sample = sampleSurfaceContinuation(prepared, random);
     let matched = prepared.eval(sample.wiWS);
     let weighted = sampleSurfaceWeight(prepared, random);
-    // Independent uniform hemisphere quadrature, not the cosine sampler.
+    // Equal-area hemisphere quadrature at the golden angle, independent of the sampling sequence.
     float mu = (lane + 0.5) / 4096.0;
-    float phi = 6.28318530718 * frac(lane * 0.754877666);
+    float phi = 6.28318530718 * frac(lane * 0.38196601125);
     float3 wi = n * mu + sqrt(1 - mu * mu) * (t * cos(phi) + b * sin(phi));
     let uniform = prepared.eval(wi);
     let reciprocal = material.closure.prepare(wi, TransportMode.Radiance).eval(wo);
@@ -89,7 +89,7 @@ void contract<T : ISurfaceMaterialProgram>(inout T program, uint lane)
     gParams.output.store(base + 6u, float4(invalid.f + outside.f, invalid.pdf + outside.pdf));
     gParams.output.store(base + 7u, float4(weighted.weight, weighted.pdf));
     // Endpoint variates must stay finite; x=1 is clamped inside sampler.
-    let endpoint = prepared.sample(float3(1, 0, 0));
+    let endpoint = prepared.sample(float3(1, 0, (lane & 1u) ? 1.0 : 0.0));
     gParams.output.store(base + 8u, float4(endpoint.f, endpoint.pdf));
 }
 [shader("compute")]
