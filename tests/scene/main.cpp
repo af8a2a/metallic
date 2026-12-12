@@ -920,9 +920,8 @@ std::filesystem::path writeGeneratedTangentScene(const std::filesystem::path& di
     return gltfPath;
 }
 
-std::filesystem::path writeMinimalGlbScene(const std::filesystem::path& directory)
+std::filesystem::path writeJsonGlbScene(const std::filesystem::path& directory, std::string json)
 {
-    std::string json = R"json({"asset":{"version":"2.0"},"scene":0,"nodes":[{"name":"GLB Node"}],"scenes":[{"name":"GLB Scene","nodes":[0]}]})json";
     while ((json.size() % 4) != 0) {
         json.push_back(' ');
     }
@@ -3590,7 +3589,8 @@ void testABeautifulGameNormalData()
 void testGlbImport(const std::filesystem::path& directory)
 {
     metallic::scene::Scene scene;
-    const std::filesystem::path glbPath = writeMinimalGlbScene(directory);
+    const std::filesystem::path glbPath = writeJsonGlbScene(directory,
+        R"json({"asset":{"version":"2.0"},"scene":0,"nodes":[{"name":"GLB Node"}],"scenes":[{"name":"GLB Scene","nodes":[0]}]})json");
     expect(scene.load(glbPath), scene.lastLoadResult().error);
 
     expect(scene.sceneName() == "GLB Scene", "GLB scene name");
@@ -5236,10 +5236,8 @@ TEST(SceneImport, FallbackCamera)
     testFallbackCamera(prepareOutputDirectory());
 }
 
-TEST(SceneImport, OptionalNeuralTextureUsesConventionalSource)
+static nlohmann::json neuralTextureScene(const std::filesystem::path& path)
 {
-    const auto directory = prepareOutputDirectory();
-    const auto path = writeFallbackScene(directory);
     nlohmann::json root;
     {
         std::ifstream file(path);
@@ -5256,11 +5254,73 @@ TEST(SceneImport, OptionalNeuralTextureUsesConventionalSource)
             {"options", nlohmann::json::array({{{"source", 1}, {"channels", {0, 1, 2, 3}}}})}
         }}}}
     }});
-    writeTextFile(path, root.dump());
-    metallic::scene::Scene scene;
-    ASSERT_TRUE(scene.load(path)) << scene.lastLoadResult().error;
-    ASSERT_EQ(scene.textures().size(), 1u);
-    EXPECT_EQ(scene.textures()[0].imageIndex, 0);
+    root["materials"] = nlohmann::json::array({{
+        {"alphaMode", "MASK"},
+        {"pbrMetallicRoughness", {{"baseColorTexture", {{"index", 0}}}}},
+    }});
+    root["meshes"][0]["primitives"][0]["material"] = 0;
+    return root;
+}
+
+TEST(SceneImport, OptionalNeuralTextureUsesConventionalSource)
+{
+    const auto path = writeFallbackScene(prepareOutputDirectory());
+    auto root = neuralTextureScene(path);
+    for (const auto* mode : {"MASK", "BLEND"}) {
+        root["materials"][0]["alphaMode"] = mode;
+        writeTextFile(path, root.dump());
+        for (bool stream : {false, true}) {
+            SCOPED_TRACE(testing::Message() << mode << " stream=" << stream);
+            metallic::scene::Scene scene;
+            ASSERT_TRUE(stream ? scene.loadStreamMetadata(path) : scene.load(path)) << scene.lastLoadResult().error;
+            ASSERT_EQ(scene.textures().size(), 1u);
+            ASSERT_EQ(scene.materials().size(), 1u);
+            ASSERT_EQ(scene.images().size(), 2u);
+            EXPECT_EQ(scene.materials()[0].alphaMode, mode);
+            EXPECT_EQ(scene.materials()[0].baseColorTexture.textureIndex, 0);
+            EXPECT_EQ(scene.textures()[0].imageIndex, 0);
+            EXPECT_EQ(scene.images()[0].mimeType, "image/ktx2");
+        }
+    }
+}
+
+TEST(SceneImport, RejectsNeuralBaseColorWithoutConventionalSource)
+{
+    const auto path = writeFallbackScene(prepareOutputDirectory());
+    for (const auto* mode : {"MASK", "BLEND"}) {
+        auto root = neuralTextureScene(path);
+        root["materials"][0]["alphaMode"] = mode;
+        const auto reject = [&](const char* reason, bool binary = false) {
+            const auto input = binary ? writeJsonGlbScene(path.parent_path(), root.dump()) : path;
+            if (!binary) { writeTextFile(path, root.dump()); }
+            for (bool stream : {false, true}) {
+                SCOPED_TRACE(testing::Message() << mode << " stream=" << stream << " source=" << reason);
+                metallic::scene::Scene scene;
+                EXPECT_FALSE(stream ? scene.loadStreamMetadata(input) : scene.load(input));
+                const auto& error = scene.lastLoadResult().error;
+                EXPECT_NE(error.find("baseColorTexture"), std::string::npos) << error;
+                EXPECT_NE(error.find("NTC"), std::string::npos) << error;
+            }
+        };
+        auto& texture = root["textures"][0];
+        texture.erase("source");
+        reject("extension only");
+        texture["source"] = 7;
+        reject("missing image");
+        texture.erase("extensions");
+        root.erase("extensionsUsed");
+        texture["source"] = 1;
+        root["images"][1] = {{"uri", "direct.NTC"}};
+        reject("direct URI");
+        root["images"][1] = {{"uri", "opaque.bin"}, {"mimeType", "image/vnd-nvidia.ntc"}};
+        reject("MIME only");
+        reject("external GLB MIME", true);
+        root["images"][1] = {{"uri", "data:image/vnd-nvidia.ntc;base64,AAAA"}};
+        writeTextFile(path, root.dump());
+        metallic::scene::Scene scene;
+        EXPECT_FALSE(scene.load(path));
+        EXPECT_NE(scene.lastLoadResult().error.find("NTC"), std::string::npos) << scene.lastLoadResult().error;
+    }
 }
 
 TEST(SceneImport, UnsupportedRequiredExtension)
