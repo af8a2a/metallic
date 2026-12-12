@@ -63,10 +63,11 @@ class VerifyZorahFullCookTests(unittest.TestCase):
                 {"primitive": 2, "sourcePrimitive": 3, "instances": 1, "material": 0, "lod0Triangles": 1,
                  "rootPages": 1, "rootClusters": 1, "rootTriangles": 1, "rootBytes": 256}]}}
 
-    def run_verify(self):
+    def run_verify(self, *, expected_geometries=3, cook_revision=3, lod_events=None):
         self.source.write_text(json.dumps(self.root), encoding="utf-8")
         self.manifest.write_text(json.dumps(self.report), encoding="utf-8")
-        return verify(self.source, self.manifest, expected_geometries=3, expected_instances=8, cook_revision=3)
+        return verify(self.source, self.manifest, expected_geometries=expected_geometries,
+                      expected_instances=8, cook_revision=cook_revision, lod_events=lod_events)
 
     def test_material_independent_geometry_keeps_instance_materials(self):
         coverage = source_coverage(self.root, share_materials=True)
@@ -76,6 +77,104 @@ class VerifyZorahFullCookTests(unittest.TestCase):
         shared = coverage["geometryMappings"][0]
         self.assertEqual(shared["sourceAliases"], [0, 1, 2])
         self.assertEqual(shared["instanceMaterials"], {"0": 6, "1": 1})
+
+    def use_shared_geometry(self):
+        self.report.update(cookRevision=4, groups=2, pages=2, primitives=2, terminalPages=[0, 1],
+                           terminalPageCount=2, compactShadingAttributes=True, terminalPageBytesAligned256=768)
+        self.report["levels"]["0"]["triangles"] = 3
+        geometries = self.report["geometries"]
+        del geometries[1]
+        geometries[0].update(instances=7, instanceMaterials={"1": 1, "0": 6})
+        geometries[1].update(primitive=1, instanceMaterials={"0": 1})
+        audit = self.report["rootCutAudit"]
+        audit.update(rootPages=2, rootClusters=2, rootTriangles=3)
+        rows = audit["primitivesByRootBytes"]
+        del rows[1]
+        rows[0].update(instances=7, rootBytes=512)
+        rows[1].update(primitive=1)
+
+    def test_shared_roots_are_charged_once_to_the_actual_material_set(self):
+        self.use_shared_geometry()
+        result = self.run_verify(expected_geometries=2, cook_revision=4)
+        self.assertEqual(result["status"], "verified", result)
+        cost = result["rootFootprint"]
+        self.assertIs(cost["compactShadingAttributes"], True)
+        self.assertEqual((cost["sharedPrimitives"], cost["sharedBytes"], cost["exclusiveBytes"]), (1, 512, 256))
+        self.assertEqual([(g["materials"], g["rootBytes"], g["instances"], g["primitives"])
+                          for g in cost["materialSetsByRootBytes"]], [([0, 1], 512, 7, [0]), ([0], 256, 1, [1])])
+
+    def lod_events(self):
+        events = []
+        for index, row in enumerate(self.report["rootCutAudit"]["primitivesByRootBytes"]):
+            triangles = row["rootTriangles"]
+            row["rootLevels"] = {"0": {"pages": 1, "clusters": 1, "triangles": triangles}}
+            depth = {"depth": 0, "inputGroups": 1, "simplificationAttempts": int(index != 2),
+                     "emptyResultGroups": int(index == 0), "noReductionGroups": int(index == 1),
+                     "terminalGroups": 1, "terminalClusters": 1, "terminalTriangles": triangles}
+            events.append({"phase": "complete", "completedGeometries": index + 1,
+                           "sourcePrimitive": row["sourcePrimitive"], "mesh": row["sourcePrimitive"], "primitive": 0,
+                           "groups": 1, "triangles": triangles,
+                           "lodDiagnostics": {"sourceTriangles": triangles, "depths": [depth]}})
+        return events
+
+    def verify_lod(self, events):
+        path = self.manifest.with_suffix(".events.jsonl")
+        path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        return self.run_verify(lod_events=path)
+
+    def test_lod_stops_require_all_completed_geometries_across_resumes(self):
+        events = self.lod_events()
+        result = self.verify_lod([events[0], {"phase": "decode"}, *events[1:]])
+        self.assertEqual(result["status"], "verified", result)
+        audit = result["lodStopAudit"]
+        self.assertEqual(audit["terminalGroupsByReason"], {"singleCluster": 1, "emptyResult": 1, "noReduction": 1})
+        self.assertEqual(audit["primitivesByRootBytes"][1]["terminalGroupsByReason"]["noReduction"], 1)
+        self.assertEqual(result["rootFootprint"]["materialSetsByRootBytes"][0]["terminalGroupsByReason"],
+                         {"singleCluster": 1, "emptyResult": 1, "noReduction": 0})
+        del events[-1]["lodDiagnostics"]
+        for partial in (events, events[:-1], []):
+            with self.subTest(length=len(partial)):
+                result = self.verify_lod(partial)
+                self.assertEqual(result["status"], "incomplete", result)
+                self.assertNotIn("lodStopAudit", result)
+
+    def test_lod_stops_reject_duplicate_identity_and_inconsistent_depths(self):
+        events = self.lod_events()
+        self.assertEqual(self.verify_lod(events + events)["status"], "failed")
+        for field, value in (("completedGeometries", True), ("mesh", 1), ("sourcePrimitive", 1),
+                             ("groups", 2), ("inputGroups", 2), ("terminalTriangles", 1), ("depth", 1),
+                             ("terminalClusters", True), ("noReductionGroups", 1),
+                             ("simplificationAttempts", 0), ("emptyResultGroups", 0)):
+            with self.subTest(field=field):
+                changed = deepcopy(events)
+                record = changed[0]
+                if field not in record:
+                    record = record["lodDiagnostics"]["depths"][0]
+                record[field] = value
+                result = self.verify_lod(changed)
+                self.assertEqual(result["checks"]["lodStopCoverage"], "failed", result)
+                self.assertNotIn("lodStopAudit", result)
+
+    def test_mismatched_root_cost_or_bindings_are_rejected(self):
+        self.use_shared_geometry()
+        original = self.report
+        for field, value in (("instanceMaterials", {"0": 6, "1": True}), ("instanceMaterials", {"0": 7}),
+                             ("terminalPageBytesAligned256", 512), ("compactShadingAttributes", 1),
+                             ("rootBytes", 513), ("rootBytes", 512.0), ("rootClusters", True)):
+            with self.subTest(field=field, value=value):
+                self.report = deepcopy(original)
+                if field == "instanceMaterials":
+                    self.report["geometries"][0][field] = value
+                elif field in self.report:
+                    self.report[field] = value
+                else:
+                    audit = self.report["rootCutAudit"]
+                    audit["primitivesByRootBytes"][0][field] = value
+                    if field == "rootBytes":
+                        audit[field] = self.report["terminalPageBytesAligned256"] = value + 256
+                result = self.run_verify(expected_geometries=2, cook_revision=4)
+                self.assertEqual(result["checks"]["geometryAndInstanceCoverage"], "failed", result)
+                self.assertNotIn("rootFootprint", result)
 
     def test_hierarchical_instancing_dedup_and_noninstanced_children(self):
         result = self.run_verify()
@@ -87,6 +186,11 @@ class VerifyZorahFullCookTests(unittest.TestCase):
         self.assertEqual(result["gpuInstancingNodeVisits"], 2)
         self.assertEqual([g["instances"] for g in result["geometryMappings"]], [6, 1, 1])
         self.assertEqual(result["geometryMappings"][0]["sourceAliases"], [0, 1])
+        cost = result["rootFootprint"]
+        self.assertIsNone(cost["compactShadingAttributes"])
+        self.assertEqual((cost["sharedBytes"], cost["exclusiveBytes"]), (0, 768))
+        self.assertEqual([(g["materials"], g["rootBytes"]) for g in cost["materialSetsByRootBytes"]],
+                         [([0], 512), ([1], 256)])
 
     def test_geometry_identity_uses_all_five_fields_and_defaults(self):
         primitive = self.root["meshes"][0]["primitives"][0]

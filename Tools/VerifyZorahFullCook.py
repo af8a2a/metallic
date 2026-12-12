@@ -1,7 +1,7 @@
 """Verify Full Zorah cook coverage against glTF metadata without reading payloads.
 
 Checks exact accessor/material geometry deduplication, per-geometry LOD0 triangle
-counts, hierarchical scene and GPU-instance counts, terminal roots, and completed
+counts, hierarchical scene and GPU-instance counts, terminal root cost by material set, and completed
 file evidence. Binary payload/topology validation is required from the cooker;
 this script does not independently decode geometry or instance transforms.
 Missing evidence produces an incomplete report and a nonzero exit status.
@@ -147,6 +147,44 @@ def source_coverage(root, share_materials=False):
             "geometryMappings": geometries}
 
 
+def root_footprint(coverage, report):
+    """Charge each physical geometry once to its set of instantiated materials."""
+    audit = report["rootCutAudit"]
+    by_material_set = {}
+    shared_bytes = shared_primitives = 0
+    for row in audit["primitivesByRootBytes"]:
+        primitive = row["primitive"]
+        # The representative glTF material need not be the only binding, or
+        # even have an instance in the selected scene.
+        histogram = coverage["geometryMappings"][primitive]["instanceMaterials"]
+        materials = tuple(sorted(int(material) for material in histogram))
+        require(materials and sum(histogram.values()) == row["instances"],
+                f"Primitive {primitive}: missing root material bindings")
+        if len(materials) > 1:
+            shared_bytes += row["rootBytes"]
+            shared_primitives += 1
+        group = by_material_set.setdefault(materials, {
+            "materials": list(materials), "instances": 0, "rootBytes": 0, "rootPages": 0,
+            "rootClusters": 0, "rootTriangles": 0, "primitives": []})
+        for field in ("instances", "rootBytes", "rootPages", "rootClusters", "rootTriangles"):
+            group[field] += row[field]
+        group["primitives"].append(primitive)
+    ranked = sorted(by_material_set.values(), key=lambda group: (-group["rootBytes"], group["materials"]))
+    for field in ("rootBytes", "rootPages", "rootClusters", "rootTriangles"):
+        require(sum(row[field] for row in ranked) == audit[field], f"Material totals disagree on {field}")
+    if "terminalPageBytesAligned256" in report:
+        require(integer(report["terminalPageBytesAligned256"], "terminal page bytes", 1) == audit["rootBytes"],
+                "Terminal page and primitive byte totals differ")
+    if "compactShadingAttributes" in report:
+        require(type(report["compactShadingAttributes"]) is bool, "Invalid compact shading flag")
+    return {"scope": "unique terminal geometry with 256-byte page alignment, excluding CLAS and textures",
+            "compactShadingAttributes": report.get("compactShadingAttributes"),
+            "rootBytes": audit["rootBytes"], "rootPages": audit["rootPages"],
+            "rootClusters": audit["rootClusters"], "rootTriangles": audit["rootTriangles"],
+            "exclusiveBytes": audit["rootBytes"] - shared_bytes, "sharedBytes": shared_bytes,
+            "sharedPrimitives": shared_primitives, "materialSetsByRootBytes": ranked}
+
+
 def verify_metadata(coverage, report):
     expected = coverage["geometryMappings"]
     count = len(expected)
@@ -161,7 +199,9 @@ def verify_metadata(coverage, report):
         for field in ("sourcePrimitive", "instances"):
             require(geometry[field] == source[field], f"Primitive {primitive_id}: {field} mismatch")
         if coverage["materialIndependentGeometry"]:
-            require(geometry["instanceMaterials"] == source["instanceMaterials"],
+            histogram = geometry["instanceMaterials"]
+            require(isinstance(histogram, dict) and all(type(n) is int for n in histogram.values()) and
+                    histogram == source["instanceMaterials"],
                     f"Primitive {primitive_id}: instance material bindings mismatch")
         require(0 < geometry["terminalGroups"] <= geometry["groups"],
                 f"Primitive {primitive_id}: empty/invalid terminal groups")
@@ -192,7 +232,9 @@ def verify_metadata(coverage, report):
         require(row["rootPages"] == by_id[primitive_id]["terminalGroups"],
                 f"Primitive {primitive_id}: root page count mismatch")
         for field in ("rootPages", "rootClusters", "rootTriangles", "rootBytes"):
-            require(row[field] > 0, f"Primitive {primitive_id}: empty {field}")
+            integer(row[field], f"primitive {primitive_id} {field}", 1)
+        require(row["rootBytes"] % 256 == 0 and row["rootBytes"] >= 256 * row["rootPages"],
+                f"Primitive {primitive_id}: invalid aligned root bytes")
     require(sum(r["rootPages"] for r in roots) == audit["rootPages"] == len(terminal_pages),
             "Root audit page total mismatch")
     require(sum(r["rootClusters"] for r in roots) == audit["rootClusters"], "Root cluster total mismatch")
@@ -202,6 +244,90 @@ def verify_metadata(coverage, report):
             audit["rootInstanceGroups"] == report["terminalInstanceGroups"], "Instanced root group total mismatch")
     require(sum(r["rootClusters"] * r["instances"] for r in roots) ==
             audit["rootInstanceClusters"] == report["terminalInstanceClusters"], "Instanced root cluster total mismatch")
+
+
+def verify_lod_events(path, coverage, report, footprint):
+    """Match the append-only cook log across checkpoint resumes, including every root level."""
+    mappings = coverage["geometryMappings"]
+    geometries = {g["primitive"]: g for g in report["geometries"]}
+    roots = {r["primitive"]: r for r in report["rootCutAudit"]["primitivesByRootBytes"]}
+    reasons = []
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for line_number, line in enumerate(stream, 1):
+            digest.update(line)
+            event = json.loads(line)
+            require(isinstance(event, dict), f"Invalid event on line {line_number}")
+            if event["phase"] != "complete":
+                continue
+            index = len(reasons)
+            label = f"Event line {line_number}, primitive {index}"
+            require(index < len(mappings) and integer(event["completedGeometries"], label) == index + 1,
+                    f"{label}: duplicate or out-of-order completion")
+            source, geometry, root = mappings[index], geometries[index], roots[index]
+            for field, expected in (("sourcePrimitive", source["sourcePrimitive"]), ("mesh", source["mesh"]),
+                                    ("primitive", source["meshPrimitive"]), ("groups", geometry["groups"]),
+                                    ("triangles", source["lod0Triangles"])):
+                require(integer(event[field], label) == expected, f"{label}: {field} mismatch")
+            stats = event["lodDiagnostics"]
+            require(integer(stats["sourceTriangles"], label) == source["lod0Triangles"],
+                    f"{label}: LOD input triangle count mismatch")
+            levels = stats["depths"]
+            require(isinstance(levels, list) and len(levels) == geometry["levels"],
+                    f"{label}: LOD depth count mismatch")
+            counts = Counter(emptyResult=0, noReduction=0, singleCluster=0)
+            totals = {}
+            groups = 0
+            for depth, level in enumerate(levels):
+                require(integer(level["depth"], label) == depth, f"{label}: invalid depth order")
+                inputs = integer(level["inputGroups"], label, 1)
+                attempts = integer(level["simplificationAttempts"], label)
+                terminal = integer(level["terminalGroups"], label)
+                clusters = integer(level["terminalClusters"], label)
+                triangles = integer(level["terminalTriangles"], label)
+                empty = integer(level["emptyResultGroups"], label)
+                stalled = integer(level["noReductionGroups"], label)
+                groups += inputs
+                # scene.cpp mergeLevel attempts every partition. finishRoot emits
+                # one remaining cluster without running the simplifier.
+                if attempts:
+                    require(attempts == inputs and terminal == empty + stalled <= attempts,
+                            f"{label}: simplification outcome counts disagree")
+                    counts.update(emptyResult=empty, noReduction=stalled)
+                else:
+                    require(depth + 1 == len(levels) and inputs == terminal == clusters == 1 and
+                            empty == stalled == 0, f"{label}: invalid final single cluster")
+                    counts["singleCluster"] += 1
+                if terminal:
+                    totals[str(depth)] = (terminal, clusters, triangles)
+                else:
+                    require(clusters == triangles == 0, f"{label}: unexpected terminal data")
+            require(groups == geometry["groups"], f"{label}: total input group count mismatch")
+            actual = root["rootLevels"]
+            require(isinstance(actual, dict) and set(actual) == set(totals), f"{label}: root levels mismatch")
+            for depth, expected in totals.items():
+                require(tuple(integer(actual[depth][field], label, 1) for field in ("pages", "clusters", "triangles"))
+                        == expected, f"{label}: terminal counts differ at depth {depth}")
+            for field, offset in (("rootPages", 0), ("rootClusters", 1), ("rootTriangles", 2)):
+                require(sum(t[offset] for t in totals.values()) == root[field], f"{label}: {field} mismatch")
+            reasons.append(counts)
+    if len(reasons) != len(mappings):
+        raise MissingEvidence(f"Only {len(reasons)} of {len(mappings)} complete LOD diagnostics")
+
+    def aggregate(indices):
+        total = Counter()
+        for i in indices:
+            total.update(reasons[i])
+        return dict(total)
+
+    for group in footprint["materialSetsByRootBytes"]:
+        group["terminalGroupsByReason"] = aggregate(group["primitives"])
+    return {"events": str(Path(path).resolve()), "eventsSha256": digest.hexdigest(),
+            "scope": "groups by simplifier outcome, matched to source and terminal topology across cook invocations",
+            "terminalGroupsByReason": aggregate(roots),
+            "primitivesByRootBytes": [{"primitive": i, "sourcePrimitive": roots[i]["sourcePrimitive"],
+                                       "rootBytes": roots[i]["rootBytes"], "terminalGroupsByReason": dict(reasons[i])}
+                                      for i in sorted(roots, key=lambda i: (-roots[i]["rootBytes"], i))]}
 
 
 def reference_size_comparison(actual_bytes, reference_bytes):
@@ -215,7 +341,7 @@ def reference_size_comparison(actual_bytes, reference_bytes):
 
 
 def verify(source, manifest, expected_geometries=5408, expected_instances=43068, cook_revision=4,
-           reference_cache=None):
+           reference_cache=None, lod_events=None):
     source = Path(source).resolve(strict=True)
     manifest = Path(manifest).resolve(strict=True)
     source_bytes, manifest_bytes = source.read_bytes(), manifest.read_bytes()
@@ -267,8 +393,19 @@ def verify(source, manifest, expected_geometries=5408, expected_instances=43068,
     check("cookRevision", lambda: require(report["cookRevision"] == cook_revision, "Cook revision mismatch"))
     check("sourceBinding", check_source)
     check("allPagePayloadValidation", check_payloads)
-    check("geometryAndInstanceCoverage", lambda: verify_metadata(coverage, report))
+
+    def check_coverage():
+        verify_metadata(coverage, report)
+        result["rootFootprint"] = root_footprint(coverage, report)
+
+    check("geometryAndInstanceCoverage", check_coverage)
     check("completedFile", check_file)
+    if lod_events is not None:
+        def check_lod():
+            if "rootFootprint" not in result:
+                raise MissingEvidence("LOD matching requires verified geometry coverage")
+            result["lodStopAudit"] = verify_lod_events(lod_events, coverage, report, result["rootFootprint"])
+        check("lodStopCoverage", check_lod)
     if reference_cache is not None:
         def check_reference_size():
             reference = Path(reference_cache).resolve(strict=True)
@@ -289,10 +426,11 @@ def main():
     parser.add_argument("--expected-instances", type=int, default=43068)
     parser.add_argument("--cook-revision", type=int, default=4)
     parser.add_argument("--reference-cache", type=Path, help="Require file size within plus or minus five percent")
+    parser.add_argument("--lod-events", type=Path, help="Require the complete --lod-diagnostics events.jsonl including resumed invocations")
     args = parser.parse_args()
     try:
         result = verify(args.source, args.manifest, args.expected_geometries, args.expected_instances,
-                        args.cook_revision, args.reference_cache)
+                        args.cook_revision, args.reference_cache, args.lod_events)
     except (ValueError, KeyError, TypeError, OSError) as error:
         result = {"status": "failed", "source": str(args.source), "manifest": str(args.manifest),
                   "failures": [str(error)], "missingEvidence": []}
