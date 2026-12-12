@@ -176,10 +176,11 @@ class BackendOverlayTests(unittest.TestCase):
         _, _, _, body = overlay.function_parts(vertex, overlay.VERTEX_SIGNATURE)
         boundary = body.index(overlay.TRANSPORT_LOAD)
         prefix, general = body[:boundary], body[boundary:]
-        fiber_start, fiber_end = general.index(overlay.FIBER_BRANCH), general.index(overlay.COVERAGE_BRANCH)
+        fiber_start = general.index(overlay.FIBER_GUARD + '\n')
+        fiber_end = general.index(overlay.ALPHA_GUARD + '\n')
         no_fiber = general[:fiber_start] + general[fiber_end:]
         _, _, _, guide_body = overlay.function_parts(surface, overlay.GUIDE_SIGNATURE)
-        guide_start = guide_body.index(overlay.FIBER_BRANCH)
+        guide_start = guide_body.index(overlay.FIBER_GUARD + '\n')
         guide_end = guide_body.index('    let context = sceneSurfaceMaterialContextForRay(')
         guide_no_fiber = guide_body[:guide_start] + guide_body[guide_end:]
         for arm, plan in self.plans.items():
@@ -201,9 +202,31 @@ class BackendOverlayTests(unittest.TestCase):
                 self.assertEqual(restricted_guides, guide_no_fiber)
                 self.assertNotIn(overlay.ENTRY_SOURCE, plan['files'])
 
+    def test_both_path_variants_pass_the_selected_backend_to_the_guide_module(self):
+        for plan in self.plans.values():
+            if plan['mechanism'] == 'original':
+                continue
+            with self.subTest(arm=plan['arm']):
+                files = plan['files']
+                core = files[overlay.GUIDES_SOURCE]
+                self.assertNotIn('import OpenPBRPathTracing;', core)
+                self.assertEqual(core.count('<TBackend : ISceneGuideBackend = DefaultSceneGuideBackend>'), 3)
+                self.assertEqual(core.count('TBackend.evaluateGuides(hit, push, rayCone, ray.direction, seed);'), 1)
+                self.assertEqual(core.count('evaluateOpenPbrDlssRrGuides<TBackend>('), 1)
+                self.assertEqual(core.count('evaluateAndWriteOpenPbrPrimaryGuides<TBackend>('), 1)
+                self.assertIn('evaluateAndWriteOpenPbrPrimaryGuides<ScenePathTraceMaterialBackend>(', files[overlay.TRACE_SOURCE])
+                self.assertIn('queryOpenPbrPrimaryStage<ScenePathTraceMaterialBackend>(', files[overlay.CONTINUATION_SOURCE])
+                self.assertIn('IScenePathTraceMaterialBackend : ISceneGuideBackend', files[overlay.BACKEND_SOURCE])
+                self.assertEqual(files[overlay.BACKEND_SOURCE].count(', diagnosticRow\n'), 2)
+
     def test_changed_or_duplicate_layout_anchors_fail_before_source_writes(self):
         cases = (
             (overlay.OWNER_SOURCE, lambda s: s.replace('module OpenPBRPathTracing;', 'module WrongOwner;')),
+            (overlay.OWNER_SOURCE, lambda s: s.replace(overlay.GUIDE_EXPORT, '')),
+            (overlay.TRACE_SOURCE, lambda s: s.replace(overlay.PATH_GUIDE_CALL, '')),
+            (overlay.CONTINUATION_SOURCE, lambda s: s.replace(overlay.SINGLE_GUIDE_CALL, '')),
+            (overlay.VERTEX_SOURCE, lambda s: s.replace(overlay.ALPHA_GUARD, '#if 0')),
+            (overlay.SURFACE_SOURCE, lambda s: s.replace(overlay.FIBER_GUARD, '#if 0')),
             (overlay.VERTEX_SOURCE, lambda s: s.replace(overlay.VERTEX_SIGNATURE, overlay.VERTEX_SIGNATURE + '\n' + overlay.VERTEX_SIGNATURE)),
             (overlay.VERTEX_SOURCE, lambda s: s.replace(overlay.COVERAGE_BRANCH, '    if (false) {')),
             (overlay.GUIDES_SOURCE, lambda s: s.replace(overlay.GUIDE_CALL, overlay.GUIDE_CALL + '\n' + overlay.GUIDE_CALL)),
@@ -518,10 +541,13 @@ class BackendEvidenceTests(unittest.TestCase):
             for call in process.call_args_list))
         prepared = experiment.check_inputs(output)
         self.assertEqual([p['label'] for p in prepared['plans']], list(overlay.ARMS))
+        probe = Path('tests/rhi/shaders/VirtualShadowMapPropagatedMappingProbe.slang')
+        self.assertIn(str(probe), prepared['source_files'])
         for plan in prepared['plans']:
             self.assertEqual(plan['feature_mask'], plan['overlay_metadata']['feature_mask'])
             self.assertTrue(Path(plan['direct_command'][1]).is_relative_to(output))
             self.assertIsNotNone(plan['provider'] if plan['mechanism'] == 'backend-link' else True)
+            self.assertEqual((output / 'overlays' / plan['label'] / probe).read_bytes(), (ROOT / probe).read_bytes())
         original = output / 'overlays/original-general/Shaders'
         for relative in overlay.SOURCE_FILES:
             self.assertEqual((original / relative).read_bytes(), (ROOT / 'Shaders' / relative).read_bytes())
