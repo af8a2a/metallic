@@ -43,9 +43,9 @@ constexpr std::array kDefinitions{
         2, {true, false, false, false},
         "Native Slang; projected radiance scattering; DOTS triangle interaction; approximate environment-light MIS PDF"},
     MaterialDefinition{MaterialProgramId::SingleSlab, "Slab.Single", MaterialDomain::Surface,
-        1, {true, true, true, true}, "One-sided diffuse Slab; shared context normal; no transmission"},
+        1, {true, true, true, true}, "One-sided Slab with diffuse, anisotropic GGX, fuzz and tangent-space normal, reflection only"},
     MaterialDefinition{MaterialProgramId::DualSlab, "Slab.Dual", MaterialDomain::Surface,
-        1, {true, true, true, true}, "Two diffuse Slabs with one Mix/Layer; shared normal; no multiple inter-layer scattering"},
+        1, {true, true, true, true}, "Mix/Layer with two normal bases or one dielectric coat on diffuse, no multiple inter-layer scattering"},
 };
 
 constexpr MaterialProgram makeProgram(const MaterialDefinition& definition)

@@ -1,0 +1,7 @@
+{
+    "type": "Metallic.MaterialInstance",
+    "version": 1,
+    "definitionVersion": 1,
+    "definition": "asset://Materials/SlabDielectricLayer.materialdef",
+    "valueParameters": {"3": [1, 0, 0, 0]}
+}

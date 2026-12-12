@@ -24,6 +24,23 @@ void checkRange(float& value, float low, float high, const char* message)
     require(std::isfinite(value) && value >= low && value <= high, message);
     if (value == 0.0f) { value = 0.0f; }
 }
+MaterialSlabRecord dielectricSlab(MaterialDielectricCoat& coat)
+{
+    checkRange(coat.ior, 1.0f, 3.0f, "Dielectric coat IOR must be finite and in [1,3]");
+    checkRange(coat.roughness, 0.0f, 1.0f, "Dielectric coat roughness must be finite and in [0,1]");
+    checkRange(coat.thickness, 0.0f, 1000.0f, "Dielectric coat thickness must be finite and in [0,1000] mm");
+    const float r = (coat.ior - 1.0f) / (coat.ior + 1.0f);
+    MaterialSlabRecord slab;
+    slab.diffuseRoughness = {0.0f, 0.0f, 0.0f, coat.roughness};
+    for (size_t c = 0; c < 3; ++c) {
+        checkRange(coat.absorption[c], 0.0f, 1000.0f, "Dielectric coat absorption must be finite and in [0,1000] per mm");
+        slab.f0Anisotropy[c] = r * r;
+        slab.f90FuzzWeight[c] = coat.ior > 1.0f ? 1.0f : 0.0f;
+        slab.opticalDepthFuzzRoughness[c] = coat.absorption[c] * coat.thickness;
+    }
+    return slab;
+}
+
 uint32_t slabLobeCount(const MaterialSlabRecord& slab)
 {
     const bool hasDiffuse = slab.diffuseRoughness[0] > 0.0f || slab.diffuseRoughness[1] > 0.0f ||
@@ -141,6 +158,7 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
         require(node.op == MaterialClosureOp::Slab || node.op == MaterialClosureOp::Mix || node.op == MaterialClosureOp::Layer,
             "Unknown Closure IR operator");
         if (node.op != MaterialClosureOp::Slab) {
+            require(!node.dielectricCoat, "Dielectric coat must be a Slab leaf");
             for (uint32_t child : node.operands) {
                 require(child < i, "Closure IR operands must precede their parent");
                 live[child] = true;
@@ -171,6 +189,7 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
         auto node = nodes[i];
         MaterialClosureComplexity metric;
         if (node.op == MaterialClosureOp::Slab) {
+            if (node.dielectricCoat) { node.slab = dielectricSlab(*node.dielectricCoat); }
             for (size_t c = 0; c < 3; ++c) {
                 checkRange(node.slab.diffuseRoughness[c], 0.0f, 1.0f, "Slab reflectance/diffuseAlbedo must be finite and in [0,1]");
                 checkRange(node.slab.f0Anisotropy[c], 0.0f, 1.0f, "Slab f0 must be finite and in [0,1]");
@@ -196,6 +215,10 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
                 node.slab.fuzzColor,
                 node.normalBasis,
             });
+            if (node.dielectricCoat) {
+                const auto& coat = *node.dielectricCoat;
+                encoded.back().push_back({"dielectricCoat", coat.ior, coat.thickness, coat.absorption});
+            }
         } else {
             for (auto& child : node.operands) { child = remap[child]; }
             const auto& a = metrics[node.operands[0]];
@@ -231,6 +254,21 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     require(metric.layerDepth <= profile.maxLayerDepth, "RealtimeBackendProfile: maxLayerDepth exceeded");
     const auto nodes = ir.nodes();
     const auto& root = nodes[ir.root()];
+    const bool coated = std::any_of(nodes.begin(), nodes.end(), [](const auto& node) { return node.dielectricCoat.has_value(); });
+    if (coated) {
+        require(root.op == MaterialClosureOp::Layer && metric.closureRecordCount == 2 && metric.operatorCount == 1,
+            "DualSlabClosure: dielectric coat requires exactly one Layer with two leaves, no subtree reduction");
+        const auto& top = nodes[root.operands[0]];
+        const auto& base = nodes[root.operands[1]];
+        require(top.dielectricCoat && !base.dielectricCoat,
+            "DualSlabClosure: dielectric coat must be the top leaf of Layer");
+        require(top.normalBasis == base.normalBasis, "DualSlabClosure: dielectric coat and substrate must share a normal basis");
+        const auto& s = base.slab;
+        for (size_t c = 0; c < 3; ++c) {
+            require(s.f0Anisotropy[c] == 0 && s.f90FuzzWeight[c] == 0 && s.f90FuzzWeight[3] == 0,
+                "DualSlabClosure: dielectric coat requires a diffuse substrate without specular or fuzz lobes");
+        }
+    }
     LoweredMaterialClosure result{};
     if (root.op == MaterialClosureOp::Slab) {
         result.family = MaterialClosureFamily::SingleSlabClosure;
@@ -248,7 +286,7 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
         result.packet.first = firstBranch.slab;
         result.packet.second = secondBranch.slab;
         const float normalMask = float((firstBranch.hasExplicitNormal ? 1u : 0u) | (secondBranch.hasExplicitNormal ? 2u : 0u));
-        result.packet.control = {static_cast<float>(root.op), root.weight, normalMask, 0.0f};
+        result.packet.control = {static_cast<float>(root.op), root.weight, normalMask, coated ? a.dielectricCoat->ior : 0.0f};
         metric.reduced = (a.op != MaterialClosureOp::Slab) || (b.op != MaterialClosureOp::Slab);
         metric.payloadBytes = 224; // 2x SlabRecord (160) + 2x float4 normal (32) + float4 tangent (16) + float4 control (16).
     }
