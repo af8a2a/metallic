@@ -1,14 +1,79 @@
 # Production VSM paths
 
-Use the [experiment registry](../Tools/Perf/VirtualShadowMapRetiredExperiments.md)
-to check which switches a current build can exercise. The old comparison arms
-remain useful for reading sealed reports.
+**The switches are retired; the implementations remain active.** For new captures,
+[Bitset](../Tools/Perf/VirtualShadowMapBitset.py#L201-L224) rejects [four graph properties](../Tools/Perf/VirtualShadowMapBitset.py#L73-L84)
+on both VSM passes, even when false: `directionalProjection`, `benchmarkDirectionalProjection`,
+`propagatedMapping` and `benchmarkPropagatedMapping`. Only `compact-build` is a live
+Bitset experiment. `report` can still verify sealed historical packages; see the
+[experiment registry](../Tools/Perf/VirtualShadowMapRetiredExperiments.md).
 
-| Stage | Current path | Runtime evidence |
-| --- | --- | --- |
-| Mark | Optimized receiver marking with directional level and page-size specialization | [Shader requests](../Source/Runtime/Render/Core/ShaderRequests.h) and `[VSMShader]` |
-| Build | Cluster culling and page bitsets. Compact Build remains opt-in. | [Recording](../Source/Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp) and `[VSMShader]` |
-| Projection | One-pass projection for multiple faces with subgroup support, subject to the statistics control below. Single faces use a per-face dispatch. | [Shared projection](../Source/Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp) and `[VSMOnePassShader]` |
+## Light capabilities
+
+Mark and Projection select their paths separately. Mixed lights can use the
+per-face programs in the directional and local columns or share work. The
+[per-face shader logs](../Source/Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp#L1383-L1392)
+and [one-pass logs](../Source/Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp#L349-L352)
+identify compiled variants, not which mapping modes a frame used.
+
+| Operation | Directional | Local (spot / point face) | Mixed / shared |
+| --- | --- | --- | --- |
+| [Mark page address](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ProjectionGeometry.slang#L309-L319) | Shift by `log2(pageSize)` | Shift `-1`: divide by page size | [Unified view Mark](../Source/Runtime/Render/Shadow/VirtualShadowMapsBatched.cpp#L58-L74) uses the common shift even for local jobs. |
+| [Mark clipmap specialization](../Source/Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp#L99-L102) | `VSM_MARK_CACHE_LEVELS = clipmapCount` | Fixed 12-slot bound, not 12 active mips | View Mark also compiles for 12; [jobs limit traversal](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageMarking.slang#L111-L145). |
+| [SMRT ray-page Mark](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ReceiverMarking.slang#L496-L581) | Conservative directional footprint | Mark perspective ray samples, caching the last page per level | Branch by light type; Hard locals need no ray walk. |
+| [Build](../Source/Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp#L1234-L1250) | Directional Build | Non-directional Build | Cluster culling and page bitsets remain active; compact Build is a separate choice. |
+| [Propagated ancestors](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageFinalize.slang#L219-L291) | Mode 2: integer clipmap parent, matching scales and Z; reject outer parent pages | Mode 3: dyadic mip chain with identical projection rows | [Lookup](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageLookup.slang#L88-L125) uses each job's table. Mode 1 is self, 0 resumes search; a coarse target is not a fine ancestor hit. |
+| [Per-face Projection](../Source/Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp#L1240-L1249) | `vsmProjectMain`, `VSM_DIRECTIONAL_PROJECTION=1` (orthographic) | Same entry, macro `0` (perspective) | [One face or per-face fallback](../Source/Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp#L205-L244) retains each face's variant. |
+| [One-pass Projection](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowProjection.slang#L560-L610) | Celestial job: directional-only core | Hard-only or filter-capable local core | `vsmProjectOnePassMain` specializes **per job**, not via a global directional macro. [Grid slots or job type](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowProjection.slang#L688-L733) select the path. |
+| [Adaptive ray count (ARC)](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L380-L400) | SMRT subgroup early exit | [Local SMRT votes too](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L543-L563) | Requires `computeSubgroupBallotArithmetic`. Votes apply to participating lanes of the current light, not Hard/PCF or Mark. See [counters](VirtualShadowMapAdaptiveRayCount.md). |
+
+[Finalize and propagation](../Source/Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp#L1767-L1780)
+run in order: `vsmPropagateMappingMain` rebuilds a [16-byte `uint4` per page](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageFinalize.slang#L294-L305)
+after ownership is final. Distant single-page lights skip propagation; [batched Build](../Source/Runtime/Render/Shadow/VirtualShadowMapsBatched.cpp#L814-L819)
+also omits zero-clipmap jobs. Count this work in Build, not Projection.
+
+**One-pass does not guarantee one dispatch.** Multiple faces use it only with
+subgroup ballot/arithmetic and projection statistics replay off. The
+[celestial split](../Source/Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp#L256-L337)
+additionally requires a light grid, GPU work counters off, at least one single-face
+directional in slot 0 or 1 and another non-celestial group, one common effective
+PCF or SMRT mode for directionals, and only Hard locals. It [dispatches](../Source/Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp#L493-L508)
+one directional `vsmProjectMain` per celestial group, then a local-only one-pass
+kernel (`VSM_ONE_PASS_DIR_FILTER_MODE=-3`). Otherwise the eligible batch stays
+combined. [Unified Mark's split](../Source/Runtime/Render/Shadow/VirtualShadowMapsBatched.cpp#L597-L650)
+has its own slot and activity checks and excludes layered caches.
+
+## Archived results and outstanding evidence
+
+These are historical pass timings, not current gains or presented FPS. A new
+comparison needs identified reference and production binaries, not retired keys.
+
+- [Mapping (issue 9)](https://github.com/af8a2a/metallic/issues/9): the [compact-state archive](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapPropagatedMapping.md?plain=1#L218-L259)
+  reports **one** directional Sponza ABBA block (Projection −13.82% time).
+  The later 64-frame default diagnostic matched 12 captures against the candidate,
+  not a new timing arm. Missing: a current no-override comparison (≥12 byte-matched
+  PNG/HDR/depth/shadow frames) and ≥2 independent ABBA blocks with Projection,
+  Shadows and RenderGraph intervals, including Build cost attribution.
+- **Mixed equivalence:** [mapping probes](../tests/rhi/VirtualShadowMapPropagatedMappingTests.cpp#L371-L431) and
+  [mixed projection tests](../tests/rhi/VirtualShadowMapQualityTests.cpp#L1197-L1237) do not prove both
+  mode 2 and mode 3 fine-ancestor hits in the same full-scene one-pass run.
+  Require per-mode witnesses with directional and spot/point faces, plus single-face
+  and mixed reference comparisons of images, depth, HDR, stats32, Build diagnostics
+  and workload counters. Aggregate mapped hits cannot distinguish modes. The fixture
+  enables GPU work counters, so split equivalence needs a separate counters-off check.
+- [Directional Projection (issue 12)](https://github.com/af8a2a/metallic/issues/12): the [original three blocks](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalProjection.md?plain=1#L82-L91)
+  showed 13.80% Projection gain but RenderGraph's 95% interval [−2.19%, 5.56%]
+  missed the −2% floor. [Later two-block exploration and default checks](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalProjection.md?plain=1#L138-L163)
+  did not confirm it. Missing: ≥3 independent confirmation ABBA blocks (12 processes)
+  **each** on fixed Sponza and Mixed, block log ratios and 95% intervals for
+  Projection/Shadows/RenderGraph, graph lower bound ≥−2%, and an interpretable
+  Build interval or explicit exclusion. Separate combined and split results.
+- [Local costs (issue 19)](https://github.com/af8a2a/metallic/issues/19): no matched Sun-to-spot substitution
+  with scene, camera and settings otherwise fixed and Mark/Build/Projection shares
+  of Shadows reported for both. Directional timings cannot bound local savings.
+  [Directional SMRT already evaluates projected origin plus step](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L254-L276);
+  don't assume linear UVZ stepping preserves [perspective interpolation and point-face selection](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L494-L501).
+  Keep integer fallback in derived mode 2 rather than adding persistent `LODOffset`
+  without proving invalidation on scroll, eviction and overflow recovery.
 
 ## Rejected and retired candidates
 
@@ -23,7 +88,3 @@ Once the per-face reference has independent coverage and no replay depends on
 the switch, retire its parser, inspector setting, permutation and log field
 together. The [decision and measurements](VirtualShadowMapProjectionStatistics.md)
 describe the historical limits and the evidence needed for a new candidate.
-
-The old bitset, directional, Mark and one-pass switches listed as retired in
-the registry cannot select the old implementations in a new capture. A
-historical before/after report describes its recorded binaries.
