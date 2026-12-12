@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools/Perf"))
 import PlotShaderPipelineBench as plot
 import RunShaderPipelineDriver as driver
+import RunShaderPipelineLedger as ledger
 import RunShaderPipelineMatrix as matrix
 import TestShaderPipelineBench as bench
 
@@ -27,6 +28,104 @@ def fixture():
             execution_model=5, spirv_fnv1a64="1234", spirv_bytes=512, effective_descriptor_mode="mapped",
             resource_heap_stride=0, sampler_heap_stride=0, shader_cache_hit=True,
             pipeline=dict(native_create_ms=4, driver_ms=3, cache_lock_wait_ms=1, native_cache_hit=False))])
+
+
+def ledger_fixture(condition="cold"):
+    report = fixture()
+    report["environment"][driver.CACHE_ENVIRONMENT] = None
+    loaded = condition == "shader-and-pso-loaded"
+    hit = condition != "cold"
+    report["configuration"].update(shader_cache="reuse", compute_backend="pipeline", mode="serial",
+        pipeline_cache="empty" if condition == "shader-hit" else "reuse", spirv_postprocess_tool_version="none")
+    sample = report["samples"][0]
+    sample.update(compile_wall_ms=1 if hit else 7, pipeline_wall_ms=5, shader_cache_hit=hit,
+                  effective_spirv_postprocess="none", effective_slang_optimization="O1",
+                  compilation_phases=dict(cache_hit=hit, compiler_executed=not hit,
+                      compiler_reported_timing_available=not hit, code_generation_ms=0 if hit else 5,
+                      compiler_reported_downstream_ms=0 if hit else 4.5, postprocess_ms=0))
+    sample["pipeline"].update(pso_hash=987, metadata_hit=loaded, native_cache_hit=None)
+    return report
+
+
+class PipelineLedgerTests(unittest.TestCase):
+    def test_plot_keeps_descriptor_and_cache_controls_separate_with_long_names(self):
+        labels = set()
+        for mode in ("mapped", "native"):
+            for condition in ledger.CONDITIONS:
+                report = ledger_fixture(condition)
+                sample = report["samples"][0]
+                sample["request"].update(module="Features/PathTracing/OpenPBRRayQueryPathTraceGuides",
+                                         entry="openPbrRayQueryPathTraceGuidesMain")
+                sample.update(effective_descriptor_mode=mode, compute_variant=dict(index=0, user_push_data_size=24))
+                row, = plot.sample_rows(report, Path("fixture.json"))
+                label = plot.module_label(row["shader_module"], row["entry_point"], row["pipeline_type"],
+                                          plot.variant_label(row))
+                self.assertIn(sample["request"]["entry"], label)
+                self.assertIn(mode, label)
+                self.assertIn("#2 v0", label)
+                self.assertLessEqual(max(map(len, label.splitlines())), 70)
+                labels.add(label)
+        self.assertEqual(len(labels), 6)
+
+    def test_explicit_driver_control_must_match_the_measured_process(self):
+        report = ledger_fixture()
+        process = dict(process_wall_ms=15)
+        with self.assertRaisesRegex(ValueError, "driver cache"):
+            ledger.measure(report, process, "cold", driver_cache="disabled")
+        report["environment"][driver.CACHE_ENVIRONMENT] = "disabled"
+        ledger.measure(report, process, "cold", driver_cache="disabled")
+        with self.assertRaisesRegex(ValueError, "driver cache"):
+            ledger.measure(report, process, "cold")
+
+    def test_phase_distributions_exclude_cache_hits_and_preserve_unknown_feedback(self):
+        rows = []
+        identity = None
+        for wall in (8, 10, 6):
+            for condition in ledger.CONDITIONS:
+                report = ledger_fixture(condition)
+                if condition == "cold":
+                    report["samples"][0]["compile_wall_ms"] = wall
+                identity, row = ledger.measure(report, dict(process_wall_ms=18), condition, identity)
+                self.assertIsNone(row["native_cache_hit"])
+                exported, = plot.sample_rows(report, Path("fixture.json"))
+                for key in ("compile_wall_ms", "code_generation_ms", "compiler_reported_downstream_ms",
+                            "postprocess_ms", "native_create_ms"):
+                    self.assertEqual(row["measurements"][key], exported[key])
+                rows.append(row)
+        summary = ledger.summarize(rows)
+        self.assertEqual(summary["cold"]["compile_wall_ms"], dict(count=3, min=6, max=10, median=8, p95=10))
+        self.assertEqual(summary["cold"]["compiler_reported_downstream_ms"]["median"], 4.5)
+        self.assertEqual(summary["cold"]["postprocess_ms"]["median"], 0)
+        for condition in ledger.CONDITIONS[1:]:
+            self.assertEqual(summary[condition]["code_generation_ms"]["count"], 0)
+            self.assertIsNone(summary[condition]["compiler_reported_downstream_ms"]["median"])
+            self.assertEqual(summary[condition]["native_create_ms"]["count"], 3)
+
+    def test_rejects_inconsistent_workload_cache_or_timing(self):
+        process = dict(process_wall_ms=15)
+        identity, _ = ledger.measure(ledger_fixture(), process, "cold")
+        for mutate in (
+            lambda s: s["request"].update(index=4),
+            lambda s: s.update(spirv_fnv1a64="drift"),
+            lambda s: s.update(compute_variant=dict(index=3)),
+            lambda s: s.update(effective_spirv_postprocess="dead-branches"),
+            lambda s: s.update(shader_cache_hit=True),
+            lambda s: s["pipeline"].update(pso_hash=456),
+            lambda s: s["pipeline"].update(metadata_hit=True),
+            lambda s: s["pipeline"].update(native_create_ms=-1),
+            lambda s: s["compilation_phases"].update(compiler_executed=False),
+            lambda s: s["compilation_phases"].update(compiler_reported_timing_available=False),
+            lambda s: s["compilation_phases"].update(compiler_reported_downstream_ms=float("nan")),
+            lambda s: s.update(compile_wall_ms=True),
+        ):
+            report = ledger_fixture()
+            mutate(report["samples"][0])
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                ledger.measure(report, process, "cold", identity)
+        report = ledger_fixture("shader-and-pso-loaded")
+        report["device"]["driver_version"] = 2
+        with self.assertRaisesRegex(ValueError, "drift"):
+            ledger.measure(report, process, "shader-and-pso-loaded", identity)
 
 
 class DriverExperimentTests(unittest.TestCase):
@@ -139,6 +238,10 @@ class DriverExperimentTests(unittest.TestCase):
         expected = matrix.identities(report)
         report["samples"].append(copy.deepcopy(report["samples"][0]))
         self.assertEqual(matrix.identities(report), expected)
+        report["samples"][1]["compute_variant"] = dict(index=3)
+        with self.assertRaisesRegex(ValueError, "compute variant"):
+            matrix.identities(report)
+        del report["samples"][1]["compute_variant"]
         report["samples"][1]["spirv_fnv1a64"] = "drift"
         with self.assertRaises(ValueError):
             matrix.identities(report)

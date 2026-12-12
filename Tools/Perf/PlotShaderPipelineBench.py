@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import statistics
+import textwrap
 
 
 LOG_FLOOR = 1e-6
@@ -46,7 +47,13 @@ def sample_rows(report, path):
         entries = " + ".join(f'{stage.get("stage", "")}: {stage.get("source_entry", stage.get("entry", ""))}' for stage in stages) if stages else request.get("entry", sample.get("spirv_entry", ""))
         pipeline_type = sample.get("pipeline_type", pipeline.get("type", "compute" if sample.get("execution_model") == 5 else "graphics"))
         hit = pipeline.get("native_cache_hit")
+        phases = sample.get("compilation_phases", {})
+        executed = phases.get("compiler_executed")
         yield dict(report=str(path), sample=index, mode=configuration.get("mode", "serial"),
+                   request_index=request.get("index"), descriptor_mode=sample.get("effective_descriptor_mode"),
+                   compute_variant=sample.get("compute_variant", {}).get("index"),
+                   user_push_data_size=sample.get("compute_variant", {}).get("user_push_data_size"),
+                   specialization_constants=json.dumps(sample.get("compute_variant", {}).get("specialization_constants")),
                    build_configuration=report.get("build_configuration", "unknown"),
                    driver_cache_control=report.get("environment", {}).get("METALLIC_VK_INTERNAL_PIPELINE_CACHE") or "default",
                    workers=configuration.get("workers", configuration.get("pipeline_workers", 1)),
@@ -67,6 +74,14 @@ def sample_rows(report, path):
                    spirv_function_count=sample.get("spirv_statistics", {}).get("function_count"),
                    spirv_basic_block_count=sample.get("spirv_statistics", {}).get("basic_block_count"),
                    spirv_max_function_instructions=sample.get("spirv_statistics", {}).get("max_function_instructions"),
+                   shader_cache_hit=sample.get("shader_cache_hit"),
+                   pipeline_metadata_hit=pipeline.get("metadata_hit"),
+                   spirv_postprocess=sample.get("effective_spirv_postprocess"),
+                   compile_wall_ms=sample.get("compile_wall_ms"),
+                   code_generation_ms=phases.get("code_generation_ms") if executed else None,
+                   compiler_reported_downstream_ms=(phases.get("compiler_reported_downstream_ms")
+                       if executed and phases.get("compiler_reported_timing_available") else None),
+                   postprocess_ms=phases.get("postprocess_ms") if executed else None,
                    native_create_ms=native_ms, driver_ms=pipeline.get("driver_ms"),
                    cache_lock_wait_ms=pipeline.get("cache_lock_wait_ms"),
                    pipeline_wall_ms=sample.get("pipeline_wall_ms"),
@@ -74,9 +89,31 @@ def sample_rows(report, path):
 
 
 def variant_label(row):
-    return (f'{row.get("slang_optimization", "unspecified")}, {row.get("compute_backend", "pipeline")}, '
-            f'driver {"disable-opt" if row.get("disable_driver_optimization") else "normal"}, '
-            f'{"binary import" if row.get("native_binary_cache_hit") else "source"}')
+    parts = []
+    if row.get("compute_variant") is not None:
+        parts.append(f'#{row["request_index"]} v{row["compute_variant"]}')
+    if row.get("descriptor_mode"):
+        parts.append(row["descriptor_mode"])
+    parts.extend([row.get("slang_optimization", "unspecified"), row.get("compute_backend", "pipeline")])
+    if row.get("spirv_postprocess") not in (None, "none"):
+        parts.append(row["spirv_postprocess"])
+    if row.get("disable_driver_optimization"):
+        parts.append("disable-opt")
+    if row.get("native_binary_cache_hit"):
+        parts.append("binary import")
+    for key, label in (("shader_cache_hit", "shader"), ("pipeline_metadata_hit", "metadata")):
+        if row.get(key) is not None:
+            parts.append(label + (" hit" if row[key] else " miss"))
+    if row.get("driver_cache_control", "default") != "default":
+        parts.append("driver cache " + row["driver_cache_control"])
+    return ", ".join(parts)
+
+
+def module_label(module, entry, kind, variant):
+    name = f"{module.rsplit('/', 1)[-1]}.{entry}"
+    if len(name) > 58:
+        name = entry if len(entry) <= 58 else "..." + entry[-55:]
+    return "\n".join([f"{name} ({kind})", *textwrap.wrap(variant, width=65)])
 
 
 def svg_distribution(rows, output, top, log_scale=False):
@@ -169,14 +206,18 @@ def svg_distribution(rows, output, top, log_scale=False):
     for row in rows:
         module_groups.setdefault((row["shader_module"], row["entry_point"], row["pipeline_type"], variant_label(row)), []).append(row["native_create_ms"])
     module_groups = sorted(module_groups.items(), key=lambda item: max(item[1]), reverse=True)[:top]
-    height, left, width = max(220, 120 + 32 * len(module_groups)), 490, 1100
+    labels = [module_label(*key).splitlines() for key, _ in module_groups]
+    height, left, width = max(220, 130 + sum(15 * (len(lines) + 1) for lines in labels)), 530, 1140
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">', '<rect width="100%" height="100%" fill="white"/>',
              '<g font-family="Arial,sans-serif" fill="#243244">', text(20, 30, "Slowest module/entry groups; range and median", 20)]
     scale = lambda value: left + 560 * (transform(value, log_scale) - transform(ymin, log_scale)) / (transform(ymax, log_scale) - transform(ymin, log_scale))
-    for index, ((module, entry, kind, variant), values) in enumerate(module_groups):
-        y = 75 + index * 32
+    top_y = 70
+    for lines, ((module, entry, kind, variant), values) in zip(labels, module_groups):
+        y = top_y + 7.5 * (len(lines) - 1)
         label = f"{module}.{entry} ({kind}; {variant})"
-        parts.append(text(left - 12, y + 4, label if len(label) < 64 else "..." + label[-60:], 12, "end"))
+        for line, value in enumerate(lines):
+            parts.append(text(left - 12, top_y + 15 * line + 4, value, 12, "end"))
+        top_y += 15 * (len(lines) + 1)
         parts.append(f'<line x1="{scale(min(values))}" x2="{scale(max(values))}" y1="{y}" y2="{y}" stroke="#637c94" stroke-width="3"/>')
         parts.append(marker(scale(statistics.median(values)), y, kind, "#243244", f"{label}; n={len(values)}"))
     for value, label in ticks(ymin, ymax, log_scale):
@@ -268,10 +309,12 @@ def main():
         key = (row["shader_module"], row["entry_point"], row["pipeline_type"], variant_label(row))
         groups.setdefault(key, []).append(row["native_create_ms"])
     groups = sorted(groups.items(), key=lambda item: max(item[1]), reverse=True)[:args.top]
-    fig, axis = plt.subplots(figsize=(11, max(4, len(groups) * .35)), layout="constrained")
+    labels = [module_label(*key) for key, _ in reversed(groups)]
+    height = max(4, 1.4 + len(groups) * max(label.count("\n") + 2 for label in labels) * .17)
+    fig, axis = plt.subplots(figsize=(13, height), layout="constrained")
     axis.boxplot([[plot_value(value, args.log_scale) for value in values] for _, values in reversed(groups)], vert=False,
-                 tick_labels=[f"{module}.{entry} ({kind}; {variant})" for (module, entry, kind, variant), _ in reversed(groups)],
-                 showfliers=True)
+                 tick_labels=labels, showfliers=True)
+    axis.tick_params(axis="y", labelsize=8)
     axis.set(xlabel="Native pipeline creation (ms)", title=f"Slowest {len(groups)} module/entry groups by maximum observed latency")
     if args.log_scale:
         axis.set_xscale("log", base=10)

@@ -29,8 +29,9 @@ def identities(report):
         key = str(sample["request"]["index"])
         identity = {field: sample[field] for field in ("request", "spirv_fnv1a64", "spirv_bytes",
             "effective_descriptor_mode", "resource_heap_stride", "sampler_heap_stride")}
+        identity["compute_variant"] = sample.get("compute_variant")
         if key in result and result[key] != identity:
-            raise ValueError("SPIR-V changed within a run")
+            raise ValueError("SPIR-V or compute variant changed within a run")
         result[key] = identity
     if not result:
         raise ValueError("benchmark contains no samples")
