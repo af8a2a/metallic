@@ -119,12 +119,16 @@ public:
                         .distributedDemandMinGroups = 0, .prefetchPages = false, .predictivePrefetch = false,
                         .enableLodTransitionTelemetry = compact && distributed};
                     require(bool(runtime.initialize(*device, desc, log)), log);
+                    const auto workspace = runtime.profilingStats().fallbackBuildWorkspaceBytes;
+                    require(workspace > 0, "Missing initial fallback BLAS workspace");
+                    uint64_t gatedWorkspace = 0;
                     const uint64_t initialShadingRevision = runtime.shadingRevision();
                     auto& queue = *device->getQueue(QueueType::Graphics);
                     QueueSubmissionTracker tracker;
                     RenderFrameContext frame;
                     std::unique_ptr<CommandPool> pool;
                     std::unique_ptr<CommandBuffer> commands;
+                    std::unique_ptr<Semaphore> gate;
                     std::unique_ptr<Streamer> streamer;
                     std::unique_ptr<Buffer> readback;
                     const uint64_t groupsOffset = sizeof(MeshletStreamGPUBLASHeader) + sizeof(MeshletStreamGPUActiveHeader);
@@ -147,6 +151,7 @@ public:
                     streamerDesc.queuedFrameCount = 2;
                     streamerDesc.dynamicBufferDesc.usage = BufferUsageBits::TransferSource;
                     require(bool(tracker.initialize(*device, queue)) &&
+                        bool(device->createSemaphore().transform([&](auto value) { gate = std::move(value); })) &&
                         bool(device->createCommandPool(queue).transform([&](auto value) { pool = std::move(value); })) &&
                         bool(pool->createCommandBuffer().transform([&](auto value) { commands = std::move(value); })) &&
                         bool(createStreamer(*device, streamerDesc).transform([&](auto value) { streamer = std::move(value); })) &&
@@ -156,8 +161,14 @@ public:
                     struct Drain {
                         Queue& queue;
                         RenderFrameContext& frame;
-                        ~Drain() { frame.cancel(); (void)queue.waitIdle(); }
-                    } drain{queue, frame};
+                        Semaphore& gate;
+                        ~Drain()
+                        {
+                            if (gate.currentValue() == 0) { (void)gate.signal(1); }
+                            frame.cancel();
+                            (void)queue.waitIdle();
+                        }
+                    } drain{queue, frame, *gate};
                     MeshletStreamFrameDesc view{.width = 192, .height = 128,
                         .selectedLodLevel = intermediate, .enableGpuLodSelection = false};
                     view.camera = {.eye = {-.0168404f, .110154f, .22f},
@@ -249,6 +260,8 @@ public:
                             frame.cancel();
                             streamer->endFrame();
                             require(!runtime.sceneReady(), "Cancelled fallback build poisoned readiness");
+                            require(runtime.profilingStats().fallbackBuildWorkspaceBytes == workspace,
+                                "Cancelled fallback build lost its retry buffers");
                             return false;
                         }
                         if (cancel) {
@@ -257,8 +270,18 @@ public:
                             return false;
                         }
                         CommandBuffer* list[] = {commands.get()};
-                        require(bool(tracker.submit({.commandBuffers = {list, 1}}, frame)) &&
-                            bool(frame.wait(5000000000ull)), "Cut frame submission failed");
+                        if (!gatedWorkspace && readiness.at("fallbackBlasRecorded") > readiness.at("fallbackBlasSubmitted")) {
+                            const SemaphoreSubmitDesc wait{.semaphore = gate.get(), .value = 1};
+                            require(bool(tracker.submit({.waitSemaphores = {&wait, 1}, .commandBuffers = {list, 1}}, frame)),
+                                "Gated fallback build submission failed");
+                            gatedWorkspace = runtime.profilingStats().fallbackBuildWorkspaceBytes;
+                            require(!frame.completion().isComplete() && gatedWorkspace == workspace,
+                                "GPU-in-flight fallback build lost workspace allocations");
+                            require(bool(gate->signal(1)), "Fallback build gate signal failed");
+                        } else {
+                            require(bool(tracker.submit({.commandBuffers = {list, 1}}, frame)), "Cut frame submission failed");
+                        }
+                        require(bool(frame.wait(5000000000ull)), "Cut frame completion failed");
                         streamer->endFrame();
                         readback->invalidate();
                         const auto* data = static_cast<const uint8_t*>(readback->map());
@@ -397,6 +420,12 @@ public:
                     require(blas.semanticChangeCount == 0, "Settled intermediate cut repeatedly invalidated shading history");
                     require(cancelledInitialFallback && runtime.sceneReady(),
                         "Cancelled initial fallback did not retry and restore scene readiness");
+                    const auto settledBuild = runtime.profilingStats();
+                    const auto settledBudget = device->memoryBudget();
+                    require(gatedWorkspace == workspace, "Fallback retry did not pass through the submission gate");
+                    require(settledBuild.fallbackBuildWorkspaceBytes == 0 &&
+                        settledBuild.fallbackBuildReleasedBytes == workspace,
+                        "Settled cut retained fallback BLAS build allocations");
                     const auto warmMasks = masks;
                     const uint32_t warmReferences = blas.liveClusterReferences;
                     require(warmReferences != 0, "Intermediate cut used whole-instance fallback");
@@ -718,6 +747,12 @@ public:
                     require(params.rtOffscreenErrorScale == 1.f && params.rtLodHysteresis == .9f,
                         "RT policy values escaped their safe bounds");
                     report.push_back({{"compact", compact}, {"distributed", distributed}, {"historyWordsPerGroup", historyStride},
+                        {"gpuAllocation", runtime.clasPool()->usesGPUAllocation()},
+                        {"fallbackBuildInitialBytes", workspace}, {"fallbackBuildInFlightBytes", gatedWorkspace},
+                        {"fallbackBuildWorkspaceBytes", settledBuild.fallbackBuildWorkspaceBytes},
+                        {"fallbackBuildReleasedBytes", settledBuild.fallbackBuildReleasedBytes},
+                        {"settledTrackedBytes", settledBudget.trackedAllocationBytes},
+                        {"peakTrackedBytes", settledBudget.peakTrackedAllocationBytes},
                         {"frames", frameIndex},
                         {"cancelledInitialFallback", cancelledInitialFallback},
                         {"cancelledInitialFrame", cancelledInitialFrame}, {"verifiedPolicyFrames", verifiedPolicyFrames},

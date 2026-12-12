@@ -427,6 +427,12 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.generation = debugGeneration_;
     result.frameIndex = frameIndex_;
     result.blasDiagnosticResetEpoch = diagnosticBlasResetEpoch_;
+    if (fallbackBuild_) {
+        for (const auto& allocation : fallbackBuild_->allocations) {
+            if (allocation.lifetime.expired()) { result.fallbackBuildReleasedBytes += allocation.bytes; }
+            else { result.fallbackBuildWorkspaceBytes += allocation.bytes; }
+        }
+    }
     result.feedbackFrame = debugRequestSourceKnown_ ? debugRequestSourceFrame_ : UINT64_MAX;
     result.nodeDemandC1 = clusterRtxEnabled_;
     result.nodeDemandC2 = (previousFrameParams_.rtLodFlags & 3u) == 3u;

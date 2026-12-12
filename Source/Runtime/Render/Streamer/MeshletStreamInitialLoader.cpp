@@ -78,6 +78,17 @@ Result<> MeshletStreamInitialLoader::pump(MeshletStreamRuntime& runtime,
     }
     ++stats_.pumpCalls;
     const AccumulatedTimer pumpTimer{stats_.pumpMilliseconds};
+    // The loader can remain alive after handoff without another begin(). Release
+    // the completed frame's build resources while keeping loader statistics.
+    const auto handoff = [&]() -> Result<> {
+        auto result = frame_.reset();
+        if (!result) {
+            log = std::string("Initial geometry loader frame retirement failed: ") + resultToString(result);
+            return result;
+        }
+        complete = true;
+        return {};
+    };
     auto readiness = runtime.sceneReadiness();
     if (metadataOnly ? runtime.immutableMetadataReady() : readiness.ready) {
         const auto result = frame_.wait(kGPUWaitTimeoutNanoseconds);
@@ -85,8 +96,7 @@ Result<> MeshletStreamInitialLoader::pump(MeshletStreamRuntime& runtime,
             log = std::string("Initial geometry loader handoff wait failed (30 s timeout): ") + resultToString(result);
             return result;
         }
-        complete = true;
-        return {};
+        return handoff();
     }
 
     const auto fail = [&](Result<> result, const char* phase) {
@@ -132,12 +142,12 @@ Result<> MeshletStreamInitialLoader::pump(MeshletStreamRuntime& runtime,
         const uint64_t metadataUploadedBytes = runtime.immutableMetadataUploadedBytes() - metadataBytesBefore;
         stats_.uploadBytes += metadataUploadedBytes;
         const auto nextReadiness = runtime.sceneReadiness();
-        complete = metadataOnly ? runtime.immutableMetadataReady() : nextReadiness.ready;
+        if (metadataOnly ? runtime.immutableMetadataReady() : nextReadiness.ready) { return handoff(); }
         const bool progressed = metadataUploadedBytes != 0 || residency.frameUploadBytes != 0 ||
             clas.frameBuiltClusterCount != 0 || clas.frameMovedClusterCount != 0 ||
             nextReadiness.completedPages != readiness.completedPages;
         readiness = nextReadiness;
-        if (complete || !progressed) { break; }
+        if (!progressed) { break; }
         // The next batch polls completed uploads/CLAS before admitting more.
         // If only asynchronous page I/O remains, yield to the caller instead of
         // issuing empty GPU submissions for the rest of the wall-time budget.
