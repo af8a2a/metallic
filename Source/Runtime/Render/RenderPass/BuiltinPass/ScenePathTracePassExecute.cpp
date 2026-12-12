@@ -1436,6 +1436,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
     }
 
+    if (context.debugEnabled()) { context.debugTextureCheckpoint(colorCheckpoint(), "color"); }
     previousCamera_ = currentCamera;
     previousCameraWidth_ = context.width();
     previousCameraHeight_ = context.height();

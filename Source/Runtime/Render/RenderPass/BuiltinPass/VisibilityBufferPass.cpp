@@ -223,6 +223,14 @@ public:
             "AfterStreamLateCandidates", "AfterStreamLateClusterCull", "AfterStreamLateClassify", "AfterStreamLateBins", "AfterStreamLateRaster", "AfterStreamLateResolve"}); }
         if (streamEnabled_) { points.insert(points.begin(), {"BeforeStreamUpdates", "AfterStreamUpdates",
             "AfterStreamPriorityClear", "AfterStreamStateClear", "AfterStreamDemand", "AfterStreamFrontier", "AfterStreamMask", "AfterStreamPrefix", "AfterStreamEmit", "AfterStreamPrefetch", "AfterTraversal"}); }
+        if (streamEnabled_ && clusterPrebinEnabled()) {
+            if (boolProperty(&properties(), "softwareRasterWorkload", false)) {
+                points.insert(points.end(), {"StreamEarlyWorkload", "StreamLateWorkload"});
+            }
+            if (hybridRasterEnabled()) {
+                points.insert(points.end(), {"BeforeStreamEarlySoftware", "BeforeStreamLateSoftware"});
+            }
+        }
         return points;
     }
 

@@ -759,6 +759,16 @@ bool RenderGraphExecutionContext::detailedDebugSnapshots() const
     return debugObserver_ && debugObserver_->detailedSnapshots();
 }
 
+void RenderGraphExecutionContext::debugTextureCheckpoint(std::string_view name, std::string_view fieldName,
+    const RenderGraphProperties& values)
+{
+    if (!debugObserver_) { return; }
+    const auto* resource = output(fieldName);
+    const DebugResourceBinding binding{.id = passName_ + "." + std::string(fieldName), .texture = resource->texture,
+        .state = resource->state, .metadata = {{"visibility", "output"}}};
+    debugCheckpoint(name, {&binding, 1}, values);
+}
+
 void RenderGraphExecutionContext::debugCheckpoint(std::string_view name,
     std::span<const DebugResourceBinding> privateResources, const RenderGraphProperties& values)
 {
