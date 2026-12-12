@@ -115,7 +115,9 @@ struct DiagnosticLights : ISurfaceLightProvider
     {
         countStage(gProbe, 4);
         float angle = float(index) * 6.28318530718 / max(gProbe.lightCount, 1u);
-        SurfaceLightSample result;
+        // Point samples require BSDF evaluation and visibility. Leave the
+        // pre-integrated area-light fields at zero.
+        SurfaceLightSample result = {};
         result.direction = normalize(float3(cos(angle), 1.5, sin(angle)));
         result.illuminance = float3(2.0 / max(gProbe.lightCount, 1u));
         result.inverseSourcePdf = 1.0;
