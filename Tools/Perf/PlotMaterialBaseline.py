@@ -28,17 +28,19 @@ def main():
     reports = [read(p) for p in sorted(args.evidence.glob("run-*/MaterialBaseline.json"))]
     save(args.output / "PlotData.json", reports)
     save(args.output / "Verification.json", verification)
-    fig, axes = plt.subplots(3, 1, figsize=(10, 10), constrained_layout=True)
+    names = [case["id"] for case in reports[0]["cases"]]
+    fig, axes = plt.subplots(len(names), 1, figsize=(10, 3.5 * len(names)), squeeze=False, constrained_layout=True)
+    window = reports[0]["cases"][0]["frames"]
+    processes = "process" if len(reports) == 1 else "processes"
     lines = ["# Material system Phase 0 GPU baseline", "",
-             "Three independent processes; each line is 64 consecutive warmed frames (indices 32-95).",
-             "GPU graph timestamps in milliseconds; graphics queue, fixed fixtures, no validation/capture injection.",
-             "Disk caches retained. Frame samples are correlated; no confidence interval or speedup claim.", "",
-             "| Case | Process medians (ms) | A/A HDR max error |", "| --- | --- | --- |"]
-    for case_index, axis in enumerate(axes):
-        name = reports[0]["cases"][case_index]["id"]
+             f"Captured in {len(reports)} {processes} with {len(window)} timing frames per case "
+             f"(indices {window[0]['frame']}–{window[-1]['frame']}).",
+             "GPU graph timestamps are in milliseconds. Each line shows one run.", "",
+             "| Case | Process medians (ms) | A/A HDR max error | Bitwise match |", "| --- | --- | --- | --- |"]
+    for name, axis in zip(names, axes[:, 0]):
         medians = []
         for index, report in enumerate(reports):
-            case = report["cases"][case_index]
+            case = next(item for item in report["cases"] if item["id"] == name)
             frames = case["frames"]
             values = [f["graphMs"] for f in frames]
             medians.append(float(np.median(values)))
@@ -46,21 +48,28 @@ def main():
         axis.set(title=name, xlabel="Frame index (history begins at 0)", ylabel="Graph GPU time (ms)")
         axis.legend()
         axis.grid(alpha=0.2)
-        lines.append(f"| {name} | " + ", ".join(f"{x:.4f}" for x in medians) +
-                     f" | {verification['imageAA'][name]['maxAbsoluteDifference']:.8g} |")
+        aa = verification["imageAA"].get(name)
+        match, error = "Invalid HDR", "—"
+        if aa is not None:
+            match = {True: "Yes", False: "No", None: "Untested"}[aa["exact"]]
+            if aa["maxAbsoluteDifference"] is not None:
+                error = f"{aa['maxAbsoluteDifference']:.8g}"
+        lines.append(f"| {name} | " + ", ".join(f"{x:.4f}" for x in medians) + f" | {error} | {match} |")
     fig.savefig(args.output / "GPUTime.png", dpi=150)
     plt.close(fig)
     lines += ["", "![GPU time](GPUTime.png)", "", "## Linear HDR reference previews", "",
               "Exposure multiplier 1, sRGB transfer, no tone mapping; display highlights clip at 1.",
               "The raw RGBA16F/32F captures remain authoritative."]
-    for name, runs in images(args.evidence).items():
+    for name, runs in images(args.evidence, verification["invalidHDR"]).items():
         rgb = np.maximum(runs[0][:, :, :3], 0)
         srgb = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 1 / 2.4) - 0.055)
         Image.fromarray(np.uint8(np.round(np.clip(srgb, 0, 1) * 255))).save(args.output / f"{name}.png")
         lines += ["", f"### {name}", "", f"![{name}]({name}.png)"]
-    lines += ["", "## Repeatability", "", "```json", json.dumps(verification["imageAA"], indent=2), "```",
-              "OpenPBR PT is not bitwise repeatable in this capture. Its measured A/A error is an observation, not an automatic regression tolerance.",
-              "The timing plot includes spikes and process drift; no samples were removed to tighten the distribution."]
+    lines += ["", "## Repeatability", "",
+              "Bitwise comparisons cover the original RGBA format and bytes across the recorded runs.",
+              "A null context marks older evidence without execution metadata. A single run cannot establish repeatability.",
+              "", "```json", json.dumps({"contexts": verification["executionContexts"], "imageAA": verification["imageAA"]}, indent=2),
+              "```", "All frames in the declared timing window are shown."]
     if args.resources_log:
         text = args.resources_log.read_text(encoding="utf-8-sig")
         if "[PipelineStatistics]" not in text or "[  PASSED  ] 1 test." not in text:

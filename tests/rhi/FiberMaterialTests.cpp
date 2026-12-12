@@ -1,5 +1,6 @@
 #include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
+#include "MaterialAccumulation.h"
 #include "TestComputeProgram.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/ResourceMember.h"
@@ -301,20 +302,28 @@ public:
             sample.graph.markDirty();
             const auto renderImage = [&](const scene::SceneDocument& scene, const char* name) {
                 RenderGraphPreviewRenderer preview;
+                check(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                    {.initialDecodeTimeoutMilliseconds = 30000}, log), log);
                 preview.bindRuntimeScene(&scene);
                 const auto& environment = sample.desc.environment.value();
                 preview.setEnvironment({.enabled = environment.enabled, .path = environment.path,
                     .intensity = environment.intensity, .rotationDegrees = environment.rotationDegrees, .visible = environment.visible});
                 check(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false), "Fiber scene device");
+                primeMaterialStreaming(preview, sample.graph, *pass, 384, 216, 8);
+                AccumulationCountReceipt accumulation("PathTrace");
                 for (uint32_t frame = 0; frame < 64; ++frame) {
                     preview.setRawReadbackEnabled(frame == 63);
-                    check(preview.render(sample.graph, 384, 216, "PathTrace.color"), preview.lastLog());
+                    if (frame == 63) { preview.setDebugObserver(&accumulation); }
+                    const auto rendered = preview.render(sample.graph, 384, 216, "PathTrace.color");
+                    if (frame == 63) { preview.setDebugObserver(nullptr); }
+                    check(rendered, preview.lastLog());
                     if (frame == 0) {
                         std::ofstream(context.outputDirectory / (std::string(name) + ".compile.log")) << preview.lastLog();
                         check(preview.lastLog().find("error[") == std::string::npos &&
                             preview.lastLog().find("error material") == std::string::npos, preview.lastLog());
                     }
                 }
+                check(accumulation.read() == 64.0f, std::string(name) + " Fiber accumulation was reset during capture");
                 check(preview.readbackFormat() == Format::RGBA32Sfloat, "Fiber HDR format");
                 const auto& bytes = preview.readbackBytes();
                 check(bytes.size() == 384 * 216 * sizeof(Float4), "Fiber HDR extent");
