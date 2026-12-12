@@ -5,12 +5,12 @@
 </p>
 
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=cplusplus)
-![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20%2B%20Shader%20Object-AC162C?style=flat-square&logo=vulkan)
+![Vulkan 1.4](https://img.shields.io/badge/Vulkan-1.4%20%2B%20Shader%20Object-AC162C?style=flat-square&logo=vulkan)
 ![Slang](https://img.shields.io/badge/Shaders-Slang-4B32C3?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)
 
-**Metallic** is an experimental **C++23 + Slang + Vulkan 1.3** unified real-time and offline-reference rendering framework. Built around a data-driven **RenderGraph**, a Bindless / `VK_EXT_shader_object` RHI, and asynchronous meshlet streaming, Metallic integrates **GPU-Driven Visibility Buffer rendering, Lumen-style real-time GI, Virtual Shadow Maps, OpenPBR path tracing, 16.8M PPLL & hardware LSS strand hair, Separable Burley subsurface scattering, Task/Mesh Shader Shell-Fur, PCG terrain with dynamic volumetric clouds**, and a full **GPU character rigging, sparse morphing, SMP cloth dynamics, and 3BA soft-body** pipeline.
+**Metallic** is an experimental **C++23 + Slang + Vulkan 1.4** unified real-time and offline-reference rendering framework. Built around a data-driven **RenderGraph**, a modern Vulkan 1.4 RHI (`VK_EXT_descriptor_heap`, `VK_EXT_shader_object`, `VK_KHR_device_address_commands`), and asynchronous meshlet streaming, Metallic integrates **GPU-Driven Visibility Buffer rendering, Lumen-style real-time GI, Virtual Shadow Maps, OpenPBR path tracing, 16.8M PPLL & hardware LSS strand hair, Separable Burley subsurface scattering, Task/Mesh Shader Shell-Fur, PCG terrain with dynamic volumetric clouds**, and a full **GPU character rigging, sparse morphing, SMP cloth dynamics, and 3BA soft-body** pipeline.
 
 <p align="center">
   <img src="Documentation/Showcase/hero_banner.jpg" alt="Metallic Renderer Showcase Hero Banner" width="100%">
@@ -88,8 +88,8 @@
 | Subsystem | Capabilities |
 | :--- | :--- |
 | **Editor & Tooling** | SDL3 + Dear ImGui (docking) + ImNodes; Viewport, Scene Browser, Inspector, Material Graph, standalone RenderGraph Editor, **Character Rig Panel**, Profiler, NVML Monitor, Console, and `metallicctl` remote debug protocol |
-| **RenderGraph & Shaders** | `.metallic_graph.json` declarative graph assets, pass reflection, active-subgraph culling, topological sorting, automatic synchronization barriers, bindless resource binding; **ShaderCacheV3** disk+memory cache & background Slang hot reload |
-| **RHI & Vulkan 1.3 Backend** | RAII device/resource abstraction; Volk, VMA, Dynamic Rendering, `VK_EXT_shader_object`, Timeline Semaphores, dedicated async compute queue, and versioned Pipeline Cache |
+| **RenderGraph & Shaders** | `.metallic_graph.json` declarative graph assets, pass reflection, active-subgraph culling, topological sorting, automatic synchronization barriers, Bindless Descriptor Heap binding; SPIR-V 1.6 (Vulkan 1.4 target), **ShaderCacheV3** disk+memory cache & background Slang hot reload |
+| **RHI & Vulkan 1.4 Backend** | RAII device/resource abstraction; Volk, VMA (64-bit `VkBufferUsageFlags2` / Maintenance5), Dynamic Rendering, Synchronization2, Buffer Device Address, `VK_EXT_descriptor_heap`, `VK_EXT_shader_object`, `VK_KHR_device_address_commands`, `VK_KHR_unified_image_layouts`, `VK_EXT_device_generated_commands`, Timeline Semaphores, dedicated async compute/copy queues, and versioned Pipeline Cache |
 | **GPU-Driven & Streaming** | glTF/GLB & OpenUSD import; offline meshlet/LOD/cluster cooking (`MeshletStreamAsset`) with asynchronous runtime page residency; two-phase HZB culling, Visibility Buffer, material binning, Mesh Shader draw, dynamic CLAS/PTLAS/BLAS & recursive GPU tessellation |
 | **Real-Time GI, Shadows & Sky** | Physical lighting units (lux/cd), Cluster Light Grid, Auto Exposure & ACES2 tonemapping; Lumen-style GI (Mesh Cards Surface Cache, Mesh & Global Distance Fields, Radiance Cache, ScreenTrace, ShortRangeAO), Virtual Shadow Maps (VSM), physical atmosphere, volumetric fog & dynamic clouds |
 | **Hair, Fur & Subsurface** | `GroomSubsystem` (`.mgrm` v2), zero-copy Task+Mesh+PPLL strands, DOM self-shadows & Zinke Dual-Scattering, XPBD strand sim + 7-primitive anatomical colliders, dynamic hardware LSS RT; **Separable Burley SkinSSS** (hairline bleed, backlit transmission, wet cornea); Deferred Stochastic & Alpha-Blended **Shell-Fur** |
@@ -102,7 +102,7 @@
 ## Requirements
 
 - **OS & Compiler**: Windows x64 + Visual Studio MSVC (run builds in an x64 Developer PowerShell)
-- **GPU & Graphics API**: **Vulkan 1.3** + `VK_EXT_shader_object` capable GPU & driver (NVIDIA RTX GPU required for hardware ray tracing, LSS, and DLSS features)
+- **GPU & Graphics API**: **Vulkan 1.4** GPU & driver supporting `VK_EXT_shader_object`, `VK_KHR_device_address_commands`, and `VK_EXT_descriptor_heap` (NVIDIA RTX GPU required for hardware ray tracing, CLAS, LSS, and DLSS features)
 - **Build Tools**: CMake ≥ 3.27, Ninja, Git (with submodules)
 - **Shader Compiler**: Slang (bundled under `External/slang`, or specify `-DSLANG_ROOT=<path>`)
 

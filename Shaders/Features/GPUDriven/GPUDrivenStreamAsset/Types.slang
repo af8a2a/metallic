@@ -162,7 +162,7 @@ public struct GPUDrivenStreamAssetRasterBindings
     public float displacementBound;
     public uint classificationFlags; // bit 0 disables metadata classification for A/B
     public uint materialBuffer;
-    public uint materialTextureRemapBuffer;
+    public uint materialTextureRemapBuffer; // Descriptor indices, then one linear-view bit per slot.
     public uint materialTextureCount;
     public uint coverageInputs;
     public uint candidateInstanceIdsBuffer;

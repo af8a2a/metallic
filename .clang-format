@@ -46,18 +46,17 @@ TabWidth: '4'
 UseTab: Never
 SortIncludes: 'false'
 ReflowComments: 'false'
-BraceWrapping: {
- AfterClass: 'true'
- AfterControlStatement: Never
- AfterEnum: 'true'
- AfterFunction: 'true'
- AfterNamespace: 'false' 
- AfterStruct: 'true'
- AfterUnion: 'true'
- BeforeCatch: 'false'
- BeforeElse: 'false'
- IndentBraces: 'false'
-}
+BraceWrapping:
+  AfterClass: 'true'
+  AfterControlStatement: Never
+  AfterEnum: 'true'
+  AfterFunction: 'true'
+  AfterNamespace: 'false'
+  AfterStruct: 'true'
+  AfterUnion: 'true'
+  BeforeCatch: 'false'
+  BeforeElse: 'false'
+  IndentBraces: 'false'
 PenaltyExcessCharacter: 1
 PenaltyBreakBeforeFirstCallParameter: 40
 PenaltyBreakFirstLessLess: 1

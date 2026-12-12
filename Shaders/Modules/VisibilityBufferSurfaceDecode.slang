@@ -83,7 +83,6 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     float3 localNormal = safeTriangleNormal(ab, ac, float3(0, 1, 0));
     float3 p = rasterWorldPosition(instance, a);
     hit.geometryNormal = rasterWorldNormal(instance, localNormal);
-    hit.normal = hit.geometryNormal;
 
     float3 e0 = rasterWorldVector(instance, ab);
     float3 e1 = rasterWorldVector(instance, ac);
@@ -99,6 +98,8 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         hit.t = rasterRayDistance(pixel, ray, sceneView());
         hit.position = ray.origin + ray.direction * hit.t;
         hit.geometryNormal = domainNormal(domain.w);
+        // The displaced triangle supplies the shading frame in place of base-mesh normals.
+        hit.normal = hit.geometryNormal;
         bary = float3(1.0 - domain.x - domain.y, domain.xy);
     } else {
         float denominator = dot(ray.direction, hit.geometryNormal);

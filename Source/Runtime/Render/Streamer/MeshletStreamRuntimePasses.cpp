@@ -605,10 +605,24 @@ Result<> MeshletStreamRuntime::BLASInputPass::dispatch(
     return {};
 }
 
-Result<> MeshletStreamRuntime::GPUFallbackPass::initialize(MeshletStreamRuntime& runtime, Device& device, std::string& log)
+Result<> MeshletStreamRuntime::GPUFallbackPass::initialize(Device& device, std::string& log)
+{
+    device_ = &device;
+    auto shader = ShaderRegistry::instance().getShader({
+        .moduleName = "Features/GPUDriven/StreamFallbackBLAS", .entryPointName = "streamFallbackBLASMain",
+        .searchPath = kMeshletStreamShaderSearchPath}, log);
+    if (!shader) { return makeError(shader.error()); }
+    return kernel_.initialize(device, {.spirv = shader->spirv,
+        .parameters = parameterAbi<Push>(kABI, ParameterTransport::InlinePush),
+        .debugName = "StreamFallbackBLAS"}, log);
+}
+
+Result<> MeshletStreamRuntime::GPUFallbackPass::populateWorkspace(
+    MeshletStreamRuntime& runtime, Device& device, FallbackBLASBuild::Workspace& workspace, std::string& log)
 {
     device_ = &device;
     primitiveCount_ = uint32_t(runtime.fallbackBlasPrimitives_.size());
+    maxReferences_ = 0;
     std::vector<uint32_t> metadata;
     std::vector<uint32_t> pages;
     uint64_t references = 0;
@@ -640,18 +654,18 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::initialize(MeshletStreamRuntime&
         target->unmap();
         return {};
     };
-    if (auto r = upload(metadata, metadata_); !r) { return r; }
-    if (auto r = upload(pages, pages_); !r) { return r; }
+    if (auto r = upload(metadata, workspace.metadata); !r) { return r; }
+    if (auto r = upload(pages, workspace.pages); !r) { return r; }
     auto allocate = [&](uint64_t bytes, std::unique_ptr<Buffer>& target, BufferUsageBits extra = BufferUsageBits::None) {
         return createNamedBuffer(device, {.size = bytes,
             .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress |
                 BufferUsageBits::AccelerationStructureBuildInput | extra,
             .memoryLocation = MemoryLocation::Device}, target, log, "GPU fallback inputs");
     };
-    if (auto r = allocate(uint64_t(primitiveCount_) * 16u, infos_); !r) { return r; }
-    if (auto r = allocate(uint64_t(primitiveCount_) * 8u, destinations_, BufferUsageBits::AccelerationStructureStorage); !r) { return r; }
-    if (auto r = allocate(uint64_t(primitiveCount_) * 4u, selected_); !r) { return r; }
-    if (auto r = allocate(4u, count_); !r) { return r; }
+    if (auto r = allocate(uint64_t(primitiveCount_) * 16u, workspace.infos); !r) { return r; }
+    if (auto r = allocate(uint64_t(primitiveCount_) * 8u, workspace.destinations, BufferUsageBits::AccelerationStructureStorage); !r) { return r; }
+    if (auto r = allocate(uint64_t(primitiveCount_) * 4u, workspace.selected); !r) { return r; }
+    if (auto r = allocate(4u, workspace.count); !r) { return r; }
     auto sizes = device.queryClusterAccelerationStructureBottomLevelBuildSizes({
         .flags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
         .maxClusterCountPerAccelerationStructure = maxReferences_,
@@ -659,15 +673,7 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::initialize(MeshletStreamRuntime&
     if (!sizes) { return makeError(sizes.error()); }
     const auto properties = device.queryClusterAccelerationStructureProperties();
     if (!properties) { return makeError(properties.error()); }
-    if (auto r = allocate(sizes->buildScratchSize + properties->scratchAlignment,
-            scratch_); !r) { return r; }
-    auto shader = ShaderRegistry::instance().getShader({
-        .moduleName = "Features/GPUDriven/StreamFallbackBLAS", .entryPointName = "streamFallbackBLASMain",
-        .searchPath = kMeshletStreamShaderSearchPath}, log);
-    if (!shader) { return makeError(shader.error()); }
-    return kernel_.initialize(device, {.spirv = shader->spirv,
-        .parameters = parameterAbi<Push>(kABI, ParameterTransport::InlinePush),
-        .debugName = "StreamFallbackBLAS"}, log);
+    return allocate(sizes->buildScratchSize + properties->scratchAlignment, workspace.scratch);
 }
 
 Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& runtime, CommandBuffer& commands)
@@ -675,27 +681,19 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& run
     const bool forceDynamicRebuild = runtime.pendingDynamicFallbackBlasRebuild_;
     if (!forceDynamicRebuild && std::all_of(runtime.fallbackBlasPrimitives_.begin(), runtime.fallbackBlasPrimitives_.end(),
             [](const auto& fallback) { return fallback.recorded(); })) {
-        if (metadata_ && !runtime.hasDynamicGeometry_ && std::all_of(runtime.fallbackBlasPrimitives_.begin(), runtime.fallbackBlasPrimitives_.end(),
-                [](const auto& fallback) { return fallback.submitted(); })) {
-            // Terminal roots are immutable for static runtimes. Submitted commands
-            // retain these allocations until the last GPU consumer completes.
-            metadata_.reset(); pages_.reset(); infos_.reset(); destinations_.reset();
-            count_.reset(); selected_.reset(); scratch_.reset();
-        }
         return {};
     }
-    if (!metadata_ || !pages_ || !infos_ || !destinations_ || !count_ || !selected_ || !scratch_) {
-        return {};
-    }
+    if (auto r = commands.retainResource(runtime.fallbackBuild_->workspace); !r) { return r; }
+    auto& workspace = *runtime.fallbackBuild_->workspace;
     ParameterWriter writer(*device_, *runtime.registry_, RenderFrameContext::from(commands));
-    Push push{writer.buffer(metadata_.get()).index, writer.buffer(pages_.get()).index,
+    Push push{writer.buffer(workspace.metadata.get()).index, writer.buffer(workspace.pages.get()).index,
         writer.buffer(runtime.clasPool_->pageTableBuffer()).index,
         writer.buffer(runtime.clasPool_->clusterAddressBuffer()).index,
-        writer.buffer(runtime.fallbackBlasReferenceBuffer_.get()).index,
-        writer.buffer(infos_.get()).index, writer.buffer(destinations_.get()).index,
-        writer.buffer(count_.get()).index, writer.buffer(selected_.get()).index,
+        writer.buffer(workspace.references.get()).index,
+        writer.buffer(workspace.infos.get()).index, writer.buffer(workspace.destinations.get()).index,
+        writer.buffer(workspace.count.get()).index, writer.buffer(workspace.selected.get()).index,
         writer.buffer(runtime.fallbackBlasAddressBuffer_.get()).index, primitiveCount_, 0u,
-        runtime.fallbackBlasReferenceBuffer_->deviceAddress(), runtime.fallbackBlasStorageBuffer_->deviceAddress()};
+        workspace.references->deviceAddress(), runtime.fallbackBlasStorageBuffer_->deviceAddress()};
     writer.retain(runtime.fallbackBlasStorageBuffer_->retainAllocation());
     if (auto r = writer.status(); !r) { return r; }
     const MemoryBarrierDesc barrier{.before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
@@ -712,10 +710,10 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& run
     if (auto r = commands.synchronize({.memory = {&barrier, 1}}); !r) { return r; }
     if (auto r = dispatch(0u, 1u); !r) { return r; }
     if (auto r = dispatch(1u | (forceDynamicRebuild ? 0x80000000u : 0u), primitiveCount_); !r) { return r; }
-    const auto infos = infos_->slice();
-    const auto destinations = destinations_->slice();
-    const auto count = count_->slice();
-    const auto scratch = scratch_->slice();
+    const auto infos = workspace.infos->slice();
+    const auto destinations = workspace.destinations->slice();
+    const auto count = workspace.count->slice();
+    const auto scratch = workspace.scratch->slice();
     const auto storage = runtime.fallbackBlasStorageBuffer_->slice();
     if (!infos || !destinations || !count || !scratch || !storage) { return makeError(Error::InvalidArgument); }
     auto result = commands.buildClusterAccelerationStructureBottomLevels({
@@ -734,9 +732,7 @@ Result<> MeshletStreamRuntime::GPUFallbackPass::record(MeshletStreamRuntime& run
     const bool rootsReady = std::all_of(runtime.lockedFallbackPages_.begin(), runtime.lockedFallbackPages_.end(),
         [&](uint32_t page) { return runtime.clasPool_->pageHasClas(page); });
     if (rootsReady) {
-        auto publication = std::make_shared<SubmissionTransaction>(
-            [cache = runtime.sceneReadinessCache_] { cache->valid = false; },
-            [cache = runtime.sceneReadinessCache_] { cache->valid = false; cache->value.ready = false; });
+        auto publication = runtime.fallbackBuildPublication(primitiveCount_);
         if (auto r = commands.addSubmissionTransaction(publication); !r) { return r; }
         for (auto& fallback : runtime.fallbackBlasPrimitives_) {
             fallback.built = true;
@@ -901,11 +897,8 @@ void MeshletStreamRuntime::reset()
     blasAddressBuffer_.reset();
     blasSizeBuffer_.reset();
     gpuFallbackPass_.reset();
+    fallbackBuild_.reset();
     fallbackBlasStorageBuffer_.reset();
-    fallbackBlasScratchBuffer_.reset();
-    fallbackBlasReferenceBuffer_.reset();
-    fallbackBlasBuildInfoBuffer_.reset();
-    fallbackBlasDestinationBuffer_.reset();
     fallbackBlasAddressBuffer_.reset();
     tlasInstanceBuffer_.reset();
     tlasScratchBuffer_.reset();
@@ -1216,10 +1209,10 @@ bool MeshletStreamRuntime::ready() const
                 blasAddressBuffer_ != nullptr &&
                 blasSizeBuffer_ != nullptr &&
                 fallbackBlasStorageBuffer_ != nullptr &&
-                (gpuFallbackPass_ != nullptr ||
-                    (fallbackBlasScratchBuffer_ != nullptr && fallbackBlasBuildInfoBuffer_ != nullptr &&
-                        fallbackBlasDestinationBuffer_ != nullptr)) &&
-                fallbackBlasReferenceBuffer_ != nullptr &&
+                fallbackBuild_ != nullptr &&
+                (!fallbackBuild_->workspace || (fallbackBuild_->workspace->references &&
+                    fallbackBuild_->workspace->scratch && fallbackBuild_->workspace->infos &&
+                    fallbackBuild_->workspace->destinations)) &&
                 fallbackBlasAddressBuffer_ != nullptr &&
                 tlasInstanceBuffer_ != nullptr &&
                 tlasScratchBuffer_ != nullptr &&

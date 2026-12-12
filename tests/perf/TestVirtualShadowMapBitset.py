@@ -1107,6 +1107,51 @@ class BitsetTests(unittest.TestCase):
                 value["nodes"][0]["properties"].pop(key)
                 a.save(cases / "A.json", value)
 
+    def test_single_face_rejects_retired_projection_properties(self):
+        for key in ("directionalProjection", "benchmarkDirectionalProjection",
+                    "propagatedMapping", "benchmarkPropagatedMapping"):
+            for setting in (False, True):
+                with self.subTest(key=key, setting=setting):
+                    graph = {"nodes": [{"type": "VirtualShadowMapPass", "name": "Sun",
+                                        "properties": {key: setting}}]}
+                    with self.assertRaisesRegex(ValueError, f"Retired VSM graph properties on Sun: {key}"):
+                        bitset.reject_retired_properties(graph)
+
+    def test_compact_build_rejects_projection_replay_in_graph_and_case(self):
+        cases = self.root / "controls"
+        cases.mkdir()
+        mode = "diagnostic"
+        args = SimpleNamespace(phase=mode, experiment="compact-build", cases_dir=cases, exe=self.root / "fake.exe")
+        for graph_value, case_value in ((True, False), (False, True), (False, False)):
+            with self.subTest(graph=graph_value, case=case_value):
+                for arm in bitset.ARMS:
+                    case = spec(mode, arm)
+                    case["cases"][0]["graph"] = f"{arm}.json"
+                    if case_value:
+                        case["cases"][0]["shadowProperties"] = {"benchmarkProjectionStatistics": True}
+                    value = live_graph(optimization_tests.graph("Both", mode))
+                    value["nodes"][0]["properties"].update({
+                        bitset.COMPACT_SWITCH: arm == "B", "benchmarkProjectionStatistics": graph_value})
+                    a.save(cases / f"{mode.title()}-{arm}Cases.json", case)
+                    a.save(cases / f"{arm}.json", value)
+                if graph_value or case_value:
+                    with self.assertRaisesRegex(ValueError, "benchmarkProjectionStatistics.*replay"):
+                        bitset.prepare_plan(args)
+                else:
+                    self.assertEqual(bitset.prepare_plan(args)["protocol"], bitset.COMPACT_PROTOCOL)
+
+        # Mutate one source at a time, leaving the accepted explicit-false
+        # settings in the other source in place.
+        case_path = cases / "Diagnostic-ACases.json"
+        case = a.read(case_path)
+        case["cases"][0]["shadowProperties"] = []
+        a.save(case_path, case)
+        with self.assertRaisesRegex(ValueError, "shadowProperties must be an object"):
+            bitset.prepare_plan(args)
+        malformed = {"nodes": [{"type": "VirtualShadowMapPass", "properties": None}]}
+        with self.assertRaisesRegex(ValueError, "properties.*must be an object"):
+            bitset.reject_retired_properties(malformed)
+
     def test_runner_failure_preserves_receipt_without_retry(self):
         cases = self.root / "cases"
         cases.mkdir()

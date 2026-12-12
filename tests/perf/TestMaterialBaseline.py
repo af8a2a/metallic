@@ -139,6 +139,79 @@ class MaterialBaselineTests(unittest.TestCase):
                         self.assertTrue(aa["exact"])
                         self.assertEqual(len(aa["rgbRMSE"]), count - 1)
 
+    def test_exact_requires_same_bits_and_format(self):
+        name = "OpenPBRPathTrace"
+        for i in range(3):
+            (self.root / f"run-{i}/{name}.rgba32f").write_bytes(struct.pack("<4f", 0.0, 0.5, 1, 1))
+        baseline.save(self.root / "Identity.json", {"workload": "synthetic"})
+        (self.root / "GPU.csv").write_text("name,uuid,driver\ngpu,id,1\n")
+        baseline.seal(self.root)
+        copy = tempfile.TemporaryDirectory()
+        self.addCleanup(copy.cleanup)
+        candidate = Path(copy.name) / "candidate"
+        shutil.copytree(self.root, candidate)
+        self.assertTrue(baseline.compare(self.root, candidate)["cases"][name]["exact"])
+        for fmt, payload in (("RGBA32F", struct.pack("<4f", -0.0, 0.5, 1, 1)),
+                             ("RGBA16F", struct.pack("<4e", 0.0, 0.5, 1, 1))):
+            with self.subTest(format=fmt):
+                (self.root / f"run-0/{name}.rgba32f").write_bytes(payload)
+                self.mutate(lambda report: report["cases"][0].update(format=fmt))
+                result = baseline.compare(self.root, candidate)
+                self.assertFalse(result["baselineAA"][name]["exact"])
+                self.assertFalse(result["cases"][name]["exact"])
+                self.assertEqual(result["cases"][name]["rmse"], 0)
+
+    def test_execution_evidence_is_checked_and_reported(self):
+        self.set_run_count(1)
+        self.assertEqual(baseline.verify(self.root)["executionContexts"], [None])
+
+        def add_context(report):
+            report["executionContext"] = dict(processId=420, selectedTests=1, baselineOrdinal=1)
+            for case in report["cases"]:
+                case["frameCount"] = 256
+                case["frameSequence"] = dict(captureFrame=255, executionIds=list(range(256)), firstEnvironmentReadyFrame=0)
+                case["environmentTransitions"] = [dict(frame=0, status=2, mapAvailable=True)]
+                for frame in case["frames"]:
+                    frame["executionId"] = frame["frame"]
+
+        self.mutate(add_context)
+        context, = baseline.verify(self.root)["executionContexts"]
+        self.assertEqual(context["processId"], 420)
+        self.assertEqual(context["firstEnvironmentReadyFrame"]["OpenPBRPathTrace"], 0)
+        for message, change in (
+                ("Isolated", lambda r: r["executionContext"].update(selectedTests=2)),
+                ("sequence", lambda r: r["cases"][0]["frameSequence"]["executionIds"].pop()),
+                ("sequence", lambda r: r["cases"][0]["frames"][0].update(executionId=99)),
+                ("Environment", lambda r: r["cases"][0]["frameSequence"].update(firstEnvironmentReadyFrame=1)),
+                ("Environment", lambda r: r["cases"][0]["environmentTransitions"][0].update(status=1))):
+            with self.subTest(message=message):
+                self.mutate(add_context)
+                self.mutate(change)
+                with self.assertRaisesRegex(ValueError, message):
+                    baseline.verify(self.root)
+
+    def test_streaming_priming_is_excluded_from_the_gpu_sample_budget(self):
+        spec = dict(id="Fiber", samplesPerFrame=4, accumulatedSpp=1024, streamingPrimeFrames=8)
+        config = dict(frames=256, cases=[spec])
+        sequence = dict(captureFrame=255, firstEnvironmentReadyFrame=0,
+                        streamingPrime=[dict(executionId=i, mapAvailable=True) for i in range(8)],
+                        executionIds=list(range(8, 264)), accumulatedFrames=256)
+        case = dict(**spec, frameSequence=sequence, environmentTransitions=[dict(frame=0, status=2, mapAvailable=True)],
+                    warmup=[dict(frame=0, executionId=8)], frames=[dict(frame=32, executionId=40)])
+        report = dict(cases=[case])
+        with self.assertRaisesRegex(ValueError, "context"):
+            baseline.capture_context(report, config)
+        report["executionContext"] = dict(selectedTests=1, baselineOrdinal=1)
+        context = baseline.capture_context(report, config)
+        self.assertEqual(context["executionRanges"]["Fiber"],
+                         dict(first=8, last=263, streamingPrimeFrames=8, accumulatedFrames=256))
+        for field, invalid, message in (("accumulatedFrames", 254, "accumulation"),
+                                        ("streamingPrime", [], "priming"),
+                                        ("executionIds", list(range(256)), "sequence")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                baseline.capture_context(dict(report, cases=[dict(case, frameSequence=dict(sequence, **{field: invalid}))]),
+                                         config)
+
     def test_legacy_requires_three_processes(self):
         self.assertEqual(baseline.verify(self.root)["runCount"], 3)
         self.set_run_count(1)

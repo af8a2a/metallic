@@ -3044,6 +3044,20 @@ nlohmann::json parseGltfMetadataJson(const std::filesystem::path& filename)
     throw std::runtime_error("Stream metadata requires a .gltf or .glb scene");
 }
 
+// TINYGLTF_NO_EXTERNAL_IMAGE preserves a URI but drops its authored MIME
+// type. Keep the same metadata in resident and stream imports without opening
+// external textures. Image decoding still has to verify the payload.
+void restoreExternalImageTypes(tinygltf::Model& model, const nlohmann::json& root)
+{
+    for (size_t i = 0; i < model.images.size(); ++i) {
+        auto& image = model.images[i];
+        if (image.uri.empty()) { continue; }
+        const auto& source = root.at("images").at(i);
+        if (source.at("uri") != image.uri) { throw std::runtime_error("glTF image URI changed during import"); }
+        image.mimeType = source.value("mimeType", "");
+    }
+}
+
 bool loadModel(
     const std::filesystem::path& filename,
     tinygltf::Model& model,
@@ -3125,11 +3139,7 @@ bool loadModel(
                 for (const auto& material : metadata.value("materials", nlohmann::json::array())) {
                     loadResult.gltfMaterialDescriptions.push_back(material.dump());
                 }
-                // TinyGLTF skips the external image branch before copying mimeType.
-                // Keep the authored hint; the image decoder must still verify magic bytes.
-                for (size_t i = 0; i < model.images.size(); ++i) {
-                    model.images[i].mimeType = metadata.at("images").at(i).value("mimeType", "");
-                }
+                restoreExternalImageTypes(model, metadata);
             }
             loadResult.error = std::move(error);
             loadResult.warning = std::move(warning);
@@ -3139,15 +3149,26 @@ bool loadModel(
             return false;
         }
     }
+    const auto hasExternalImages = [&] {
+        return std::ranges::any_of(model.images, [](const auto& image) { return !image.uri.empty(); });
+    };
     bool ok = false;
     if (lowerExtension(filename) == ".glb") {
         ok = loader.LoadBinaryFromFile(&model, &error, &warning, filenameString);
+        if (ok && hasExternalImages()) {
+            try {
+                restoreExternalImageTypes(model, parseGltfMetadataJson(filename));
+            } catch (const std::exception& exception) {
+                loadResult.error = exception.what();
+                return false;
+            }
+        }
     } else {
         try {
             std::ifstream input(filename, std::ios::binary);
             if (!input) { throw std::runtime_error("Cannot open glTF file: " + filenameString); }
             std::string json{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-            // Preserve the existing single-parser path for ordinary glTF assets.
+            // Keep the single-parser path for ordinary glTF without MIME hints.
             if (json.find("EXT_mesh_gpu_instancing") != std::string::npos ||
                 json.find("EXT_meshopt_compression") != std::string::npos) {
                 auto root = nlohmann::json::parse(json);
@@ -3164,8 +3185,13 @@ bool loadModel(
             }
             ok = loader.LoadASCIIFromString(&model, &error, &warning, json.data(),
                 static_cast<unsigned int>(json.size()), filename.parent_path().string());
+            if (ok && hasExternalImages() &&
+                (json.find("mimeType") != std::string::npos || json.find("\\u") != std::string::npos)) {
+                restoreExternalImageTypes(model, nlohmann::json::parse(json));
+            }
         } catch (const std::exception& exception) {
             error = exception.what();
+            ok = false;
         }
     }
 
@@ -3205,6 +3231,39 @@ bool validateRequiredExtensions(const tinygltf::Model& model, LoadResult& loadRe
 bool validIndex(int32_t index, size_t size)
 {
     return index >= 0 && static_cast<size_t>(index) < size;
+}
+
+bool validateBaseColorSources(const tinygltf::Model& model, LoadResult& result)
+{
+    const auto matches = [](std::string_view value, std::string_view lower) {
+        return std::ranges::equal(value, lower, [](unsigned char a, unsigned char b) { return std::tolower(a) == b; });
+    };
+    for (size_t i = 0; i < model.materials.size(); ++i) {
+        const auto index = model.materials[i].pbrMetallicRoughness.baseColorTexture.index;
+        if (index == -1) { continue; }
+        const auto reject = [&](const char* reason) {
+            result.error = "Material " + std::to_string(i) + " baseColorTexture " + std::to_string(index) + ": " + reason;
+            return false;
+        };
+        if (!validIndex(index, model.textures.size())) { return reject("texture index out of range"); }
+        const auto& texture = model.textures[index];
+        // Optional alternatives are ignored. Both visibility paths must use
+        // the selected conventional image, even after a later alpha-mode edit.
+        if (!validIndex(texture.source, model.images.size())) {
+            if (texture.extensions.contains("NV_texture_swizzle")) {
+                return reject("NV_texture_swizzle has no conventional image source. NTC alpha is unsupported");
+            }
+            return reject("image source index out of range");
+        }
+        const auto& image = model.images[texture.source];
+        const auto uri = std::string_view(image.uri).substr(0, image.uri.find_first_of("?#"));
+        if (matches(image.mimeType, "image/vnd-nvidia.ntc") ||
+            matches(uri.substr(0, uri.find_first_of(";,")), "data:image/vnd-nvidia.ntc") ||
+            (uri.size() >= 4 && matches(uri.substr(uri.size() - 4), ".ntc"))) {
+            return reject("NTC alpha is unsupported. Provide a conventional base color image");
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -4363,7 +4422,7 @@ bool Scene::loadInternal(
         return cancelLoad();
     }
 
-    if (!validateRequiredExtensions(model, lastLoadResult_)) {
+    if (!validateRequiredExtensions(model, lastLoadResult_) || !validateBaseColorSources(model, lastLoadResult_)) {
         return false;
     }
 

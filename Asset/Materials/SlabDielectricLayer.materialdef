@@ -1,0 +1,38 @@
+{
+    "type": "Metallic.MaterialDefinition",
+    "version": 1,
+    "definitionVersion": 1,
+    "implementation": "Slab.Surface",
+    "defaults": {
+        "valueParameters": {
+            "0": [0.35, 0.45, 0.55, 0],
+            "1": [1.5, 0, 0, 0],
+            "2": [0.5, 0, 0, 0],
+            "3": [0, 0, 0, 0],
+            "4": [0.5, 1, 2, 0]
+        },
+        "valueParameterMetadata": [
+            {"slot": 0, "name": "Substrate albedo", "type": "color"},
+            {"slot": 1, "name": "Coat IOR", "type": "scalar", "min": 1, "max": 3},
+            {"slot": 2, "name": "Coat roughness", "type": "scalar"},
+            {"slot": 3, "name": "Thickness (mm)", "type": "scalar", "min": 0, "max": 5},
+            {"slot": 4, "name": "Absorption (1/mm)", "type": "vector", "min": 0, "max": 10}
+        ]
+    },
+    "surfaceProgram": {
+        "version": 3,
+        "nodes": {},
+        "outputs": {},
+        "closure": {
+            "op": "layer",
+            "a": {
+                "op": "dielectricCoat",
+                "ior": {"op": "parameter", "index": 1},
+                "roughness": {"op": "parameter", "index": 2},
+                "thickness": {"op": "parameter", "index": 3},
+                "absorption": {"op": "parameter", "index": 4}
+            },
+            "b": {"op": "slab", "reflectance": {"op": "parameter", "index": 0}}
+        }
+    }
+}

@@ -9,6 +9,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/Core/ShaderHotReloadCapture.h"
+#include "Runtime/Render/GAPI/TextureFormat.h"
 
 #include <spdlog/spdlog.h>
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -37,6 +38,13 @@ namespace metallic::render::builtin_pass {
 namespace {
 
 using GPUDrivenCompileClock = std::chrono::steady_clock;
+
+// Keep descriptor indices unchanged. Append one bit per slot for views
+// returning linear samples, matching the format stamp on deferred materials.
+constexpr size_t rasterRemapWords(size_t slots)
+{
+    return slots + (slots + 31) / 32;
+}
 
 bool supportsStreamRasterWave32(const Device& device)
 {
@@ -2058,8 +2066,7 @@ private:
             log = "VisibilityBufferPass cannot bind stale GPUScene global buffers";
             return makeError(Error::InvalidArgument);
         }
-        const uint64_t expectedRemapBytes =
-            static_cast<uint64_t>(materialTextureCount_) * sizeof(uint32_t);
+        const uint64_t expectedRemapBytes = rasterRemapWords(materialTextureCount_) * sizeof(uint32_t);
         const bool remapLayoutChanged =
             materialTextureRemapBuffer_->desc().size != expectedRemapBytes;
         const uint64_t expectedOwnerMaskBytes = static_cast<uint64_t>(
@@ -3125,7 +3132,7 @@ private:
         const auto indices = sharedTextureResources_->logicalTextureIndices();
         logicalTextureToMaterialTexture_.assign(indices.begin(), indices.end());
         {
-            // Raster descriptors only sample alpha/displacement. Never leave an
+            // Raster descriptors only sample coverage and displacement. Never leave an
             // unused descriptor pointing at a reclaimable shading texture.
             std::vector<bool> pinned(materialViews_.size());
             for (const auto& material : loadedScene.materials()) {
@@ -3423,6 +3430,7 @@ private:
         std::vector<uint32_t> materialTextureRemap(
             materialTextureCount_,
             bundle.materialTextureHandles.front().shaderIndex());
+        materialTextureRemap.resize(rasterRemapWords(materialTextureCount_), 0u);
         const auto textureForSlot = [](const scene::RenderMaterial& material,
                                        uint32_t slot) -> const scene::RenderTextureInfo* {
             const std::array<const scene::RenderTextureInfo*,
@@ -3440,9 +3448,7 @@ private:
         if (gpuSceneSource_ != nullptr) {
             sourceMaterials = gpuSceneSource_->materials();
         }
-        for (uint32_t remapIndex = 0;
-             remapIndex < materialTextureRemap.size();
-             ++remapIndex) {
+        for (uint32_t remapIndex = 0; remapIndex < materialTextureCount_; ++remapIndex) {
             const uint32_t materialIndex =
                 remapIndex / kGPUSceneMaterialTextureSlotCount;
             const uint32_t textureSlot =
@@ -3464,6 +3470,10 @@ private:
             }
             materialTextureRemap[remapIndex] =
                 bundle.materialTextureHandles[consumerTextureIndex].shaderIndex();
+            // KTX2 sRGB is decoded by the view. KTX2 UNORM is already linear.
+            if (compressedBlockBytes(materialViews_[consumerTextureIndex]->desc().format)) {
+                materialTextureRemap[materialTextureCount_ + remapIndex / 32] |= 1u << (remapIndex % 32);
+            }
         }
         result = uploadStorageBuffer(
             *device_, materialTextureRemap.data(),

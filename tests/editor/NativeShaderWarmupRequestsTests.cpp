@@ -300,11 +300,11 @@ TEST(NativeShaderWarmupRequests, MalformedPathTraceRootContractsAreNotGuessed)
 
 TEST(NativeShaderWarmupRequests, FoldedFamiliesHaveOnlyTheirClosedRuntimeTuples)
 {
-    if (sceneWorkingColorSpace() != SceneWorkingColorSpace::ACEScg) { GTEST_SKIP() << "Closed source families use ACEScg"; }
+    const bool shared = sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
     const SceneShaderOptions options{.hasRTXCR = true, .rtxcrInclude = "test-rtxcr-include"};
-    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options)).size(), 4u);
+    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options)).size(), shared ? 4u : 1u);
     const SlangMacroDefine single{"METALLIC_PT_SINGLE_SAMPLE", "1"};
-    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&single, 1})).size(), 2u);
+    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&single, 1})).size(), shared ? 2u : 1u);
     // Std3's source contains three theoretical policies, but the current factory
     // keeps Plain OFF in its original static source. Only Plain QUERY and Guide
     // OFF share the specialized source; warming (false,false) there would build
@@ -314,18 +314,19 @@ TEST(NativeShaderWarmupRequests, FoldedFamiliesHaveOnlyTheirClosedRuntimeTuples)
     const auto plainQuery = makeSceneShaderRequest(SceneShaderProgram::PathTrace, options, {&query, 1});
     const auto guideOff = makeSceneShaderRequest(SceneShaderProgram::PathTraceGuides, options);
     EXPECT_NE(plainOff, plainQuery);
-    EXPECT_EQ(plainQuery, guideOff);
+    EXPECT_EQ(plainQuery == guideOff, shared);
     const auto plainVariants = nativeComputeWarmupVariants(plainOff);
     ASSERT_EQ(plainVariants.size(), 1u);
     EXPECT_TRUE(plainVariants[0].specializationConstants.empty());
     const auto sharedVariants = nativeComputeWarmupVariants(guideOff);
-    ASSERT_EQ(sharedVariants.size(), 2u);
-    EXPECT_TRUE(containsPolicy(sharedVariants, sceneShaderSpecializationConstants(SceneShaderProgram::PathTrace, options, {&query, 1})));
+    ASSERT_EQ(sharedVariants.size(), shared ? 2u : 1u);
+    const auto queryVariants = nativeComputeWarmupVariants(plainQuery);
+    EXPECT_TRUE(containsPolicy(queryVariants, sceneShaderSpecializationConstants(SceneShaderProgram::PathTrace, options, {&query, 1})));
     EXPECT_TRUE(containsPolicy(sharedVariants, sceneShaderSpecializationConstants(SceneShaderProgram::PathTraceGuides, options)));
-    EXPECT_FALSE(containsPolicy(sharedVariants, {}));
-    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::Deferred, {})).size(), 2u);
+    EXPECT_EQ(containsPolicy(sharedVariants, {}), !shared);
+    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::Deferred, {})).size(), shared ? 2u : 1u);
     const SlangMacroDefine material{"MATERIAL_CLASS", "4"};
-    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, {}, {&material, 1})).size(), 8u);
+    EXPECT_EQ(nativeComputeWarmupVariants(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, {}, {&material, 1})).size(), shared ? 8u : 1u);
 }
 
 TEST(NativeShaderWarmupRequests, CustomMaterialSourcesUseTheirRuntimeParameterRoot)
@@ -360,9 +361,19 @@ TEST(NativeShaderWarmupRequests, ExplicitSplitRequestsDoNotExpandOrdinaryCatalog
         const auto request = makeOpenPBRPrimarySplitShaderRequest(options, {&single, 1}, primary);
         EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 0);
         const auto variants = nativeComputeWarmupVariants(request);
-        ASSERT_EQ(variants.size(), 1u);
-        if (primary) { EXPECT_TRUE(variants[0].specializationConstants.empty()); }
-        else { EXPECT_TRUE(containsPolicy(variants, sceneShaderSpecializationConstants(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&single, 1}))); }
+        if (primary) {
+            ASSERT_EQ(variants.size(), 1u);
+            EXPECT_TRUE(variants[0].specializationConstants.empty());
+        } else {
+            const SlangMacroDefine querySingle[]{{"SHARC_QUERY", "1"}, single};
+            const bool shared = sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
+            ASSERT_EQ(variants.size(), shared ? 2u : 1u);
+            constexpr auto program = SceneShaderProgram::OpenPBRPathTraceGuides;
+            EXPECT_TRUE(containsPolicy(variants, sceneShaderSpecializationConstants(program, options, {&single, 1})));
+            if (shared) {
+                EXPECT_TRUE(containsPolicy(variants, sceneShaderSpecializationConstants(program, options, querySingle)));
+            }
+        }
     }
 }
 
@@ -379,6 +390,7 @@ TEST(NativeShaderWarmupRequests, NativeAcquisitionControlsPreserveTheRuntimeTupl
 
 TEST(NativeShaderWarmupRequests, DeferredLumenMacrosPreserveClassSpecializationSpirvSharing)
 {
+    const bool shared = sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
     const SceneShaderOptions options{.deferredFloat16 = true, .terrainVirtualTexture = true};
     std::array<ShaderRequest, 4> requests;
     std::array<std::vector<ShaderSpecializationConstant>, 4> policies;
@@ -390,15 +402,15 @@ TEST(NativeShaderWarmupRequests, DeferredLumenMacrosPreserveClassSpecializationS
             {"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"},
             {"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"},
         }};
-        EXPECT_EQ(deferredSpecializedMaterialClass(SceneShaderProgram::DeferredBinned, options, defines), cls);
+        EXPECT_EQ(deferredSpecializedMaterialClass(SceneShaderProgram::DeferredBinned, options, defines), shared ? cls : 0u);
         requests[cls - 1] = makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, defines);
         const auto policy = sceneShaderSpecializationConstants(SceneShaderProgram::DeferredBinned, options, defines);
-        ASSERT_EQ(policy.size(), 3u);
+        ASSERT_EQ(policy.size(), shared ? 3u : 0u);
         policies[cls - 1].assign(policy.begin(), policy.end());
     }
     for (size_t i = 1; i < requests.size(); ++i) {
-        EXPECT_EQ(requests[i], requests[0]);
-        EXPECT_NE(policies[i], policies[0]);
+        EXPECT_EQ(requests[i] == requests[0], shared);
+        EXPECT_EQ(policies[i] != policies[0], shared);
     }
     const std::array<SlangMacroDefine, 3> fastDefines{{
         {"MATERIAL_CLASS", "1"},

@@ -19,6 +19,7 @@
             "height": 768,
             "samplesPerFrame": 4,
             "maxDepth": 12,
+            "streamingPrimeFrames": 8,
             "accumulatedSpp": 1024
         },
         {
@@ -41,6 +42,7 @@
             "height": 432,
             "samplesPerFrame": 4,
             "maxDepth": 4,
+            "streamingPrimeFrames": 8,
             "accumulatedSpp": 1024,
             "environment": {
                 "path": "External/RTXCR-Assets/EnvironmentMaps/studio_small_09_1k.hdr",

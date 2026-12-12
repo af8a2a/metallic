@@ -21,6 +21,14 @@ import ValidateSlangLinkTimeSpecialization as legacy
 import PathTraceBackendOverlay as overlay
 
 ROOT = Path(__file__).resolve().parents[2]
+# Ownership checks scan every module, including conditional includes outside Shaders.
+OWNERSHIP_INPUTS = (
+    'Source/Runtime/Render/Core/NamedResourceParameters.h',
+    'Source/Runtime/Render/Core/ColorSpaceMatrices.h',
+    'Source/Runtime/Render/Environment/AtmosphereKernelParameters.h',
+    'Source/Runtime/Render/Material/MaterialValueProgram.cpp',
+    'tests/rhi/shaders/VirtualShadowMapPropagatedMappingProbe.slang',
+)
 ARMS = (
     ('original-general', 'original', 'general'),
     ('backend-concrete-general', 'concrete-general', 'general'),
@@ -162,11 +170,7 @@ def prepare(args):
         raise ValueError('Source roots must be repository paths outside the output')
     paths = {path.resolve() for parent in roots for path in parent.rglob('*') if path.is_file()}
     paths.update(Path(path).resolve(strict=True) for path in sample['dependencies'])
-    paths.update(ROOT / path for path in (
-        'Source/Runtime/Render/Core/NamedResourceParameters.h',
-        'Source/Runtime/Render/Core/ColorSpaceMatrices.h',
-        'Source/Runtime/Render/Environment/AtmosphereKernelParameters.h',
-        'Source/Runtime/Render/Material/MaterialValueProgram.cpp'))
+    paths.update(ROOT / path for path in OWNERSHIP_INPUTS)
     if any(not path.is_relative_to(ROOT) for path in paths):
         raise ValueError('Unfrozen dependency outside the repository')
     sources = {str(path.relative_to(ROOT)): profile.sha(path) for path in sorted(paths)}

@@ -242,9 +242,8 @@ bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection proje
             return false;
         }
         if (anyBehindNear) {
-#if VSM_WORKLOAD_DIAGNOSTICS
-            vsmRecordClusterLevel(push, 0u, kVSMBuildDiagnosticClusterNearPlaneKeeps);
-#endif
+            // Crossing the near plane expands the scan to the whole level.
+            // The scan below records its single hit or miss, including actual loads.
             first = int2(0);
             last = int2(axis - 1);
         } else {

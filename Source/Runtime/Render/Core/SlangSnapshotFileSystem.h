@@ -155,19 +155,25 @@ public:
         // edit-and-restore between checkpoints. Windows notifications advance
         // the epoch even when the final bytes/mtime have been restored.
         try {
-            for (const auto& mapping : mappings_) {
-                rejectReparse(mapping.physical);
-                watch(mapping.physical, mapping.recursive);
-                watch(mapping.physical.parent_path(), false);
-                if (mapping.monitorOriginal && pathKey(mapping.logical) != pathKey(mapping.physical)) {
-                    rejectReparse(mapping.logical);
-                    watch(mapping.logical, mapping.recursive);
-                    watch(mapping.logical.parent_path(), false);
-                }
-            }
             capture();
             std::string reason;
-            if (!validate(reason)) { throw std::runtime_error("Unstable snapshot capture: " + reason); }
+            if (validate(reason)) { return; }
+#ifdef _WIN32
+            // A completed file write can notify its parent directory after
+            // the first watch starts. No source or proof has escaped yet.
+            // Discard the entire image and watch set, then capture once more.
+            // Overflow, failed I/O and invalidations after publication stay fatal.
+            if (std::ranges::any_of(watches_, [](const auto& watch) {
+                return watch->completed && watch->completionError == ERROR_SUCCESS && watch->completionBytes != 0;
+            })) {
+                closeWatches();
+                *sourceImage_ = SourceImage{.mappings = std::move(mappings_)};
+                capture();
+                reason.clear();
+                if (validate(reason)) { return; }
+            }
+#endif
+            throw std::runtime_error("Unstable snapshot capture: " + reason);
         } catch (...) {
             closeWatches();
             throw;
@@ -885,6 +891,16 @@ private:
     }
     void capture()
     {
+        for (const auto& mapping : mappings_) {
+            rejectReparse(mapping.physical);
+            watch(mapping.physical, mapping.recursive);
+            watch(mapping.physical.parent_path(), false);
+            if (mapping.monitorOriginal && pathKey(mapping.logical) != pathKey(mapping.physical)) {
+                rejectReparse(mapping.logical);
+                watch(mapping.logical, mapping.recursive);
+                watch(mapping.logical.parent_path(), false);
+            }
+        }
         for (const auto& mapping : mappings_) {
             const auto names = namespaceFor(mapping.physical, mapping.recursive);
             if (!namespaces_.emplace(pathKey(mapping.logical), names).second) { throw std::runtime_error("Duplicate logical mapping"); }

@@ -1721,20 +1721,35 @@ Result<> MeshletStreamRuntime::cmdBuildBlas(CommandBuffer& commandBuffer, const 
     return result;
 }
 
+std::shared_ptr<SubmissionTransaction> MeshletStreamRuntime::fallbackBuildPublication(size_t primitiveCount)
+{
+    return std::make_shared<SubmissionTransaction>(
+        [cache = sceneReadinessCache_, build = fallbackBuild_, primitiveCount] {
+            cache->valid = false;
+            // Only an accepted batch consumes roots. Cancelled recordings can be
+            // retried, and earlier submissions retain their own workspace leases.
+            // Dynamic geometry retains the workspace for in-place fallback rebuilds.
+            build->remainingPrimitives -= std::min(build->remainingPrimitives, primitiveCount);
+            if (build->remainingPrimitives == 0 && !build->retainForDynamicGeometry) {
+                build->workspace.reset();
+            }
+        },
+        [cache = sceneReadinessCache_] { cache->valid = false; cache->value.ready = false; });
+}
+
 Result<> MeshletStreamRuntime::cmdBuildFallbackBlas(CommandBuffer& commandBuffer)
 {
+    if (!fallbackBuild_->workspace) {
+        if (!pendingDynamicFallbackBlasRebuild_) { return {}; } // All immutable roots have been submitted.
+        fallbackBuild_->retainForDynamicGeometry = true;
+        std::string rebuildLog;
+        if (auto r = createFallbackBuildWorkspace(*device_, rebuildLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] Failed to recreate fallback BLAS workspace: {}", rebuildLog);
+            return r;
+        }
+    }
     if (gpuFallbackPass_) { return gpuFallbackPass_->record(*this, commandBuffer); }
     if (auto result = prepareImmutableMetadataRead(commandBuffer); !result) { return result; }
-    if (clasPool_ == nullptr ||
-        fallbackBlasStorageBuffer_ == nullptr ||
-        fallbackBlasScratchBuffer_ == nullptr ||
-        fallbackBlasReferenceBuffer_ == nullptr ||
-        fallbackBlasBuildInfoBuffer_ == nullptr ||
-        fallbackBlasDestinationBuffer_ == nullptr ||
-        fallbackBlasAddressBuffer_ == nullptr ||
-        fallbackBlasPrimitives_.empty()) {
-        return makeError(Error::InvalidArgument);
-    }
 
     std::vector<uint32_t> readyFallbackIndices;
     for (uint32_t fallbackIndex = 0;
@@ -1760,11 +1775,15 @@ Result<> MeshletStreamRuntime::cmdBuildFallbackBlas(CommandBuffer& commandBuffer
         return {};
     }
 
-    auto* referenceData = static_cast<uint64_t*>(fallbackBlasReferenceBuffer_->map());
+    // References and explicit destinations are device addresses inside build inputs.
+    if (auto r = commandBuffer.retainResource(fallbackBuild_->workspace); !r) { return r; }
+    if (auto r = commandBuffer.retainResource(fallbackBlasStorageBuffer_->retainAllocation()); !r) { return r; }
+    auto& workspace = *fallbackBuild_->workspace;
+    auto* referenceData = static_cast<uint64_t*>(workspace.references->map());
     auto* addressData = static_cast<uint64_t*>(fallbackBlasAddressBuffer_->map());
     if (referenceData == nullptr || addressData == nullptr) {
         if (referenceData != nullptr) {
-            fallbackBlasReferenceBuffer_->unmap();
+            workspace.references->unmap();
         }
         if (addressData != nullptr) {
             fallbackBlasAddressBuffer_->unmap();
@@ -1787,37 +1806,35 @@ Result<> MeshletStreamRuntime::cmdBuildFallbackBlas(CommandBuffer& commandBuffer
             }
         }
         if (writeOffset - referenceOffset != fallback.referenceCount) {
-            fallbackBlasReferenceBuffer_->unmap();
+            workspace.references->unmap();
             fallbackBlasAddressBuffer_->unmap();
             return makeError(Error::Failure);
         }
         addressData[primitiveIndex] =
             fallbackStorageAddress + fallback.storageOffset;
-        fallbackBlasReferenceBuffer_->flush({referenceOffset * sizeof(uint64_t), static_cast<uint64_t>(fallback.referenceCount) * sizeof(uint64_t)});
+        workspace.references->flush({referenceOffset * sizeof(uint64_t), static_cast<uint64_t>(fallback.referenceCount) * sizeof(uint64_t)});
         fallbackBlasAddressBuffer_->flush({static_cast<uint64_t>(primitiveIndex) * sizeof(uint64_t), sizeof(uint64_t)});
     }
-    fallbackBlasReferenceBuffer_->unmap();
+    workspace.references->unmap();
     fallbackBlasAddressBuffer_->unmap();
 
-    if (fallbackBlasBuildInfoBuffer_->deviceAddress() == 0 ||
-        fallbackBlasDestinationBuffer_->deviceAddress() == 0 ||
+    if (workspace.infos->deviceAddress() == 0 ||
+        workspace.destinations->deviceAddress() == 0 ||
         fallbackStorageAddress == 0 ||
-        fallbackBlasScratchBuffer_->deviceAddress() == 0) {
+        workspace.scratch->deviceAddress() == 0) {
         return makeError(Error::InvalidArgument);
     }
 
-    auto publication = std::make_shared<SubmissionTransaction>(
-        [cache = sceneReadinessCache_] { cache->valid = false; },
-        [cache = sceneReadinessCache_] { cache->valid = false; cache->value.ready = false; });
+    auto publication = fallbackBuildPublication(readyFallbackIndices.size());
     const auto tracked = commandBuffer.addSubmissionTransaction(publication);
     if (!tracked) { return tracked; }
     sceneReadinessCache_->valid = false;
     for (uint32_t fallbackIndex : readyFallbackIndices) {
         FallbackBLASPrimitive& fallback = fallbackBlasPrimitives_[fallbackIndex];
         const uint32_t clusterCount = fallback.referenceCount;
-        auto infos = fallbackBlasBuildInfoBuffer_->slice({uint64_t(fallbackIndex) * sizeof(MeshletStreamGPUBLASBuildInfo), sizeof(MeshletStreamGPUBLASBuildInfo)});
-        auto destinations = fallbackBlasDestinationBuffer_->slice({uint64_t(fallbackIndex) * sizeof(uint64_t), sizeof(uint64_t)});
-        auto scratch = fallbackBlasScratchBuffer_->slice();
+        auto infos = workspace.infos->slice({uint64_t(fallbackIndex) * sizeof(MeshletStreamGPUBLASBuildInfo), sizeof(MeshletStreamGPUBLASBuildInfo)});
+        auto destinations = workspace.destinations->slice({uint64_t(fallbackIndex) * sizeof(uint64_t), sizeof(uint64_t)});
+        auto scratch = workspace.scratch->slice();
         if (!infos || !destinations || !scratch) { return makeError(Error::InvalidArgument); }
         const Result<> result = commandBuffer.buildClusterAccelerationStructureBottomLevels(
             ClusterAccelerationStructureBottomLevelBuildDesc{
@@ -1837,6 +1854,7 @@ Result<> MeshletStreamRuntime::cmdBuildFallbackBlas(CommandBuffer& commandBuffer
         fallback.built = true;
         fallback.buildTransaction = publication;
     }
+    pendingDynamicFallbackBlasRebuild_ = false;
     return {};
 }
 
@@ -1925,6 +1943,9 @@ Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
         hasDynamicGeometry_ = true;
         pendingDynamicBlasRebuild_ = true;
         pendingDynamicFallbackBlasRebuild_ = true;
+        if (fallbackBuild_) {
+            fallbackBuild_->retainForDynamicGeometry = true;
+        }
         if (quiescentCutState_) {
             quiescentCutState_->valid = false;
         }

@@ -43,9 +43,9 @@ constexpr std::array kDefinitions{
         2, {true, false, false, false},
         "Native Slang; projected radiance scattering; DOTS triangle interaction; approximate environment-light MIS PDF"},
     MaterialDefinition{MaterialProgramId::SingleSlab, "Slab.Single", MaterialDomain::Surface,
-        1, {true, true, true, true}, "One-sided diffuse Slab; shared context normal; no transmission"},
+        1, {true, true, true, true}, "One-sided Slab with diffuse, anisotropic GGX, fuzz and tangent-space normal, reflection only"},
     MaterialDefinition{MaterialProgramId::DualSlab, "Slab.Dual", MaterialDomain::Surface,
-        1, {true, true, true, true}, "Two diffuse Slabs with one Mix/Layer; shared normal; no multiple inter-layer scattering"},
+        1, {true, true, true, true}, "Mix/Layer with two normal bases or one dielectric coat on diffuse, no multiple inter-layer scattering"},
 };
 
 constexpr MaterialProgram makeProgram(const MaterialDefinition& definition)
@@ -287,11 +287,13 @@ MaterialBindingGeneration::MaterialBindingGeneration(
             [](const SceneMaterialData& material) {
                 return material.glassParams[0] == 0.0f && material.diffuseTransmission[3] == 0.0f;
             });
-    // Conservative scene-wide proof: custom Surface/Coverage, alpha masking,
-    // blending and transmission retain ordered shadow transport.
-    strictlyOpaqueShadows_ = (!values_ ||
-        (values_->programCount() == 0u && values_->coverageProgramCount() == 0u)) &&
-        !hasFiberMaterials_ && strictlyOpaqueSurface_;
+    // An authored Slab can have no separate value program. The immutable
+    // generation counts distinct definitions across all instances, so checking
+    // the first is sufficient only for a single-program generation.
+    const bool onlyOpenPBR = generation_->programCount() == 1u &&
+        generation_->instances().front().program->definition->id == MaterialProgramId::OpenPBRComposite;
+    strictlyOpaqueShadows_ = onlyOpenPBR && strictlyOpaqueSurface_ &&
+        (!values_ || values_->programCount() == 0u);
 }
 
 } // namespace metallic::render

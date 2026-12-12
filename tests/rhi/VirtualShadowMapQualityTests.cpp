@@ -1450,6 +1450,14 @@ public:
                                         for (size_t pixel = 0; pixel < kPixels; ++pixel) {
                                             const auto* standard = baseline.debug[layer].data() + pixel * 4;
                                             const auto* fallback = image.debug[layer].data() + pixel * 4;
+                                            // Two paths can both skip a store. Check the neutral background
+                                            // independently before comparing one-pass and per-face results.
+                                            if (baseline.depth[pixel] == clearDepth &&
+                                                (image.shadows[layer][pixel] != 255 || fallback[3] != 255)) {
+                                                frameReport["invalidBackground"][names[arm]] = {{"layer",layer},{"pixel",pixel},
+                                                    {"shadow",image.shadows[layer][pixel]},{"debugAlpha",fallback[3]}};
+                                                require(false, phase + ": background must be fully lit with opaque debug output");
+                                            }
                                             if (std::memcmp(standard, fallback, 4) == 0) { continue; }
                                             // Omitted grid jobs retain the clear sentinel. A real unresolved
                                             // magenta receiver has shadow0 and is never accepted here.

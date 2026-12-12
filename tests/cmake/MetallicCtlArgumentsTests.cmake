@@ -13,6 +13,26 @@ if(NOT result STREQUAL "0" OR NOT error STREQUAL "" OR
     message(FATAL_ERROR "CLI help did not advertise checkpoint discovery: ${help}${error}")
 endif()
 
+if(NOT help MATCHES "perf capabilities")
+    message(FATAL_ERROR "CLI help did not advertise perf capabilities: ${help}")
+endif()
+
+function(check_perf_error expected_code)
+    # Invalid commands must be rejected before trying to discover or contact an engine.
+    execute_process(COMMAND "${METALLIC_CTL_EXECUTABLE}" --json perf ${ARGN}
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 5)
+    string(JSON code ERROR_VARIABLE json_error GET "${output}" error code)
+    if(json_error OR NOT result STREQUAL "1" OR NOT code STREQUAL "${expected_code}" OR NOT error STREQUAL "")
+        message(FATAL_ERROR "perf ${ARGN}: expected ${expected_code}, exit=${result}, stdout=${output}, stderr=${error}")
+    endif()
+endfunction()
+check_perf_error(InvalidArgument)
+check_perf_error(InvalidArgument capabilities extra)
+check_perf_error(InvalidArgument capabilities --workload example)
+check_perf_error(InvalidArgument capabilities --wait)
+check_perf_error(InvalidArgument capabilities --capture unused-directory)
+check_perf_error(Unsupported case list)
+
 set(case_count 0)
 set(failures "")
 function(check_arguments expected option value)

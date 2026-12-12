@@ -12,7 +12,7 @@ import re
 
 ARMS = ("original-general", "shadow-noinline-general")
 OWNER_SOURCE = "Modules/OpenPBRPathTracing.slang"
-TARGET_SOURCE = "Modules/OpenPBRPathTracing/OpenPBRPathTrace.slang"
+TARGET_SOURCE = "Modules/OpenPBRShadowTransmittance.slang"
 ENTRY_SOURCE = "Features/PathTracing/OpenPBRRayQueryPathTraceGuides.slang"
 SOURCE_FILES = (OWNER_SOURCE, TARGET_SOURCE, ENTRY_SOURCE)
 TARGET_FUNCTION = "openPbrShadowTransmittance"
@@ -47,12 +47,12 @@ def plan_overlay(shader_root: Path, arm: str) -> dict:
         raw = (shader_root / relative).read_bytes()
         sources[relative], hashes[relative] = raw.decode("utf-8"), sha256(raw)
     for relative, owner in ((OWNER_SOURCE, "module OpenPBRPathTracing;"),
-                            (TARGET_SOURCE, "implementing OpenPBRPathTracing;"),
+                            (TARGET_SOURCE, "module OpenPBRShadowTransmittance;"),
                             (ENTRY_SOURCE, "module OpenPBRRayQueryPathTraceGuides;")):
         validate_owned(sources[relative], owner)
     owner = sources[OWNER_SOURCE]
-    if owner.count('__include "OpenPBRPathTracing/OpenPBRPathTrace.slang";') != 1:
-        raise ValueError("Target implementation is no longer included exactly once by its owner")
+    if owner.count("__exported import OpenPBRShadowTransmittance;") != 1:
+        raise ValueError("Path tracing must re-export the shadow module exactly once")
     entry = sources[ENTRY_SOURCE]
     for anchor in ('import OpenPBRPathTracing;', '[shader("compute")]', '[numthreads(8, 8, 1)]',
                    'void openPbrRayQueryPathTraceGuidesMain(uint3 id : SV_DispatchThreadID)',
@@ -74,7 +74,7 @@ def plan_overlay(shader_root: Path, arm: str) -> dict:
     changed = source[:index] + ANNOTATION + newline + source[index:]
     if changed.replace(ANNOTATION + newline + actual_anchor, actual_anchor, 1) != source:
         raise ValueError("Changes escaped the single function annotation")
-    validate_owned(changed, "implementing OpenPBRPathTracing;")
+    validate_owned(changed, "module OpenPBRShadowTransmittance;")
     files = {} if arm == ARMS[0] else {TARGET_SOURCE: changed}
     return dict(schema_version=1, arm=arm, label=arm, feature="general",
         mechanism="original" if arm == ARMS[0] else "selective-noinline",

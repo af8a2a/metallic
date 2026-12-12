@@ -603,11 +603,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     uint32_t closureCacheHits = 0;
     uint32_t closureCacheMisses = 0;
     if (classified && (closurePrograms_.empty() || compiledClosureValueKey_ != valuePrograms->key())) {
+        // A Slab-only edit can leave the binned OpenPBR shader key unchanged.
+        // The full-screen debug kernel dispatches all closures in one shader.
+        deferredDebugProgram_.clear();
         if (!closurePrograms_.empty()) {
             const ComputeKernel* oldBegin = closurePrograms_.data();
             const ComputeKernel* oldEnd = oldBegin + closurePrograms_.size();
             std::erase_if(materialExecutables_, [&](const auto& entry) {
-                return entry.kernel >= oldBegin && entry.kernel < oldEnd;
+                return entry.kernel == &deferredDebugProgram_ || (entry.kernel >= oldBegin && entry.kernel < oldEnd);
             });
         }
         materialProgramBinGeneration_ = 0;
@@ -644,8 +647,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         std::shared_ptr<const MaterialExecutableArtifact> artifact;
     };
     std::vector<PendingPermutationJob> pendingJobs;
-    const bool queueBaseJob = !wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid();
-    if (queueBaseJob) {
+    if (!wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
         PendingPermutationJob baseJob{
             .permutation = PathTracePermutation::Base,
             .bindings = &baseBindings,
@@ -653,15 +655,15 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             .isBaseJob = true,
         };
         if (classified) {
+            // Both fixed and sparse bins dispatch transmission through Base.
+            // classifiedPrograms_ holds only the preceding classes (0 through 3).
             baseJob.extraDefines.emplace_back("MATERIAL_CLASS", "4");
         }
         pendingJobs.push_back(std::move(baseJob));
     }
-    const bool aliasClassifiedTransmissionFromBase = queueBaseJob && classified && !classifiedPrograms_[4].valid();
     if (classified) {
         for (uint32_t type = 0; type < classifiedPrograms_.size(); ++type) {
             if (classifiedPrograms_[type].valid()) { continue; }
-            if (type == 4 && aliasClassifiedTransmissionFromBase) { continue; }
             if (type == 0) {
                 pendingJobs.push_back(PendingPermutationJob{
                     .permutation = PathTracePermutation::Base,
@@ -1038,12 +1040,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             if (job.closureProgramKey != 0) {
                 closureProgramCache_[job.closureProgramKey] = {*job.target, job.artifact};
             }
-            const auto artifact = std::move(job.artifact);
-            registerMaterialExecutable(job.target, artifact);
-            if (job.isBaseJob && aliasClassifiedTransmissionFromBase) {
-                classifiedPrograms_[4] = *job.target;
-                registerMaterialExecutable(&classifiedPrograms_[4], artifact);
-            }
+            registerMaterialExecutable(job.target, std::move(job.artifact));
         }
     }
 
@@ -1690,6 +1687,8 @@ Result<> ScenePathTracePass::ensureDeferredDebugProgram(std::string& log)
 {
     if (deferredDebugProgram_.valid()) { return {}; }
     if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+    const auto& values = sceneResources_.materialBinding()->values();
+    const bool customMaterials = values->programCount() != 0;
     ShaderRequest request{
         .module = "Features/VisibilityBuffer/VisibilityBufferDebug",
         .entry = "visibilityBufferDebugMain",
@@ -1697,7 +1696,7 @@ Result<> ScenePathTracePass::ensureDeferredDebugProgram(std::string& log)
     };
     const auto flag = [](bool value) { return value ? "1" : "0"; };
     request.defines = {
-        {"METALLIC_CUSTOM_MATERIALS", flag(compiledShaderOptions_.customMaterials)},
+        {"METALLIC_CUSTOM_MATERIALS", flag(customMaterials)},
         {"METALLIC_HAS_RTXCR", "0"},
         {"METALLIC_DEFERRED_LIGHT_GRID", "1"},
         {"METALLIC_REALTIME_DEFERRED", "1"},
@@ -1713,8 +1712,12 @@ Result<> ScenePathTracePass::ensureDeferredDebugProgram(std::string& log)
     if (compiledExportLumenPreviousPosition_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"); }
     if (compiledExportLumenSpecular_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_SPECULAR", "1"); }
     if (compiledExportLumenDiffuseAlbedo_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"); }
-    if (compiledShaderOptions_.customMaterials) {
-        request.searchPaths.push_back(compiledShaderOptions_.materialInclude);
+    if (customMaterials) {
+        std::filesystem::path directory;
+        if (!values->writeInclude(PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+            return makeError(Error::Failure);
+        }
+        request.searchPaths.push_back(directory.string());
     }
     appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
     const PathTraceShaderPolicy sourcePolicy{

@@ -1,4 +1,5 @@
 #include "Runtime/Scene/MeshletStreamAsset.h"
+#include "Runtime/Scene/MeshletStreamReferenceCodec.h"
 #include "Runtime/Scene/GeometryAttributes.h"
 #include "Runtime/Task/TaskSystem.h"
 #include "json.hpp"
@@ -9,9 +10,11 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -263,8 +266,59 @@ Json inspectLodStats(const MeshletLODBuildStats& stats)
         {"tangentSignDifferentVertices", stats.tangentSignDifferentVertexCount}, {"depths", std::move(depths)}};
 }
 
+// Keep the inspection file read-only, including the cook manifest and events.
+// The Python position tools send ordered page IDs and validate the shape,
+// identity and complete contents of each decoded page before measuring it.
+void decodeReferencePages(const std::filesystem::path& path, const std::filesystem::path& output)
+{
+    MeshletStreamAsset asset;
+    std::string reason;
+    if (!asset.open(path, reason)) { throw std::runtime_error(reason); }
+    std::vector<uint32_t> pages;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        const uint64_t index = parseNumber(line);
+        if (index >= asset.pageCount() || (!pages.empty() && index <= pages.back())) {
+            throw std::runtime_error("Expected strictly increasing page IDs within the asset");
+        }
+        if (asset.pages()[index].compressionMode != uint32_t(MeshletStreamPayloadCompression::Reference)) {
+            throw std::runtime_error("Page " + line + " does not use Reference compression");
+        }
+        pages.push_back(static_cast<uint32_t>(index));
+    }
+    if (std::cin.bad() || !std::cin.eof() || pages.empty()) {
+        throw std::runtime_error("Cannot read the Reference page selection from stdin");
+    }
+    std::ofstream decoded(output, std::ios::binary | std::ios::noreplace);
+    if (!decoded) { throw std::runtime_error("Cannot create " + output.string()); }
+    std::vector<uint8_t> bytes;
+    decoded.write("POS8REF1", 8);
+    const auto count = static_cast<uint32_t>(pages.size());
+    decoded.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (uint32_t index : pages) {
+        if (!decodeMeshletStreamReferencePage(asset.pagePayload(index), bytes, reason)) {
+            throw std::runtime_error("Reference page " + std::to_string(index) + " failed to decode: " + reason);
+        }
+        if (bytes.size() != asset.pages()[index].uncompressedSize) {
+            throw std::runtime_error("Reference page size disagrees with the directory");
+        }
+        const auto size = static_cast<uint32_t>(bytes.size());
+        decoded.write(reinterpret_cast<const char*>(&index), sizeof(index));
+        decoded.write(reinterpret_cast<const char*>(&size), sizeof(size));
+        decoded.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (!decoded) { throw std::runtime_error("Cannot write Reference page " + std::to_string(index)); }
+    }
+    decoded.close();
+    if (!decoded) { throw std::runtime_error("Cannot finish " + output.string()); }
+}
+
 int run(int argc, char** argv)
 {
+    if (argc >= 2 && std::string_view(argv[1]) == "--decode-reference-pages") {
+        if (argc != 4) { throw std::runtime_error("Expected --decode-reference-pages <asset> <new-file>"); }
+        decodeReferencePages(argv[2], argv[3]);
+        return 0;
+    }
     MeshletStreamAssetOfflineBuildDesc desc;
     desc.compressionMode = MeshletStreamPayloadCompression::Reference;
     std::filesystem::path manifestPath;
@@ -287,6 +341,8 @@ int run(int argc, char** argv)
                 "  --compact-shading (inspect runtime packed normal/tangent sizes; requires --inspect)\n"
                 "  --validate-attributes (requires --source; LOD0 topology and all-LOD source attributes; reference precision when compressed)\n"
                 "  --lod-diagnostics (record simplification stops and source attribute discontinuities)\n"
+                "MetallicMeshletCook --decode-reference-pages <asset> <new-file>\n"
+                "  Read strictly increasing decimal page IDs from stdin, one per line. Write a POS8REF1 sample.\n"
                 "Exit 2 means a recoverable geometry-budget pause. Zero budgets preserve library defaults.");
             return 0;
         }

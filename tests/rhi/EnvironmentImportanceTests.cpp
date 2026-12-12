@@ -12,6 +12,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <numbers>
 #include <stdexcept>
 
 namespace metallic::tests {
@@ -105,6 +106,8 @@ public:
                 << "Serial production must match the frozen raw-CDF/root-PDF branched traversal exactly: validity, texel, RNG and PDF bits.\n"
                 << "Direct child selection checks cover 132 quartet/target cases including zero, exact CDF ties, adjacent floats, repeated CDFs, empty slots, HDR rounding and nextDown(sum).\n"
                 << "Solid-angle PDF checks cover 200 dimension/row/probability cases: 1x1, thin, NPOT, 2K, 8K and 65536 extents, both poles, equator and the preserved 1e-7 clamp. Frozen-formula relative tolerance=2e-5.\n"
+                << "Environment longitude for 24-bit U samples must match the CPU fused multiply-add bit-for-bit.\n"
+                << "Check all 4096 texel-center longitudes on 16 latitudes plus their local directions (absolute tolerance 2e-6).\n"
                 << "Production environment-map sampler requires exact RNG/validity/radiance, PDF relative tolerance=2e-5, direction L2 error<=2e-6 and unit squared-length error<=2e-6 versus frozen normalized conversion.\n"
                 << "PDF relative tolerance=2e-5 versus uploaded CPU leaf/root and hierarchy oracles. Zero probabilities require exact zero.\n"
                 << "Successful multi-mip samples must match the evaluator PDF bit-for-bit at the selected texel, using the actual uploaded root.\n"
@@ -164,7 +167,7 @@ public:
                 }
                 using UInt4 = std::array<uint32_t, 4>;
                 constexpr uint32_t kLaneCount = 65536;
-                constexpr uint32_t kRowsPerLane = 18;
+                constexpr uint32_t kRowsPerLane = 19;
                 std::unique_ptr<Buffer> upload, output;
                 auto allocate = [&](size_t bytes, MemoryLocation location, BufferUsageBits usage, auto& target) {
                     require(bool(device->createBuffer({.size = bytes, .usage = usage, .memoryLocation = location})
@@ -308,6 +311,19 @@ public:
                     probabilityBitMismatches += row[2][0] != row[2][1];
                     evaluatorBitMismatches += row[2][2] != row[2][3];
                     const uint32_t initialSeed = importanceSeed(lane);
+                    constexpr float pi = std::numbers::pi_v<float>;
+                    const float u = static_cast<float>(initialSeed & 0x00ffffffu) / 16777216.0f;
+                    require(row[10][3] == std::bit_cast<uint32_t>(std::fma(u, 2.0f * pi, -pi)),
+                        where + " environment longitude rounding mismatch");
+                    const float centerU = (float(lane % 4096) + 0.5f) / 4096.0f;
+                    const float phi = std::fma(centerU, 2.0f * pi, -pi);
+                    const float theta = (float(lane / 4096) + 0.5f) * (pi / 16.0f);
+                    require(row[18][3] == std::bit_cast<uint32_t>(phi), where + " SH longitude rounding mismatch");
+                    const float direction[] = {std::cos(phi) * std::sin(theta), std::cos(theta), std::sin(phi) * std::sin(theta)};
+                    for (uint32_t axis = 0; axis < 3; ++axis) {
+                        require(std::abs(std::bit_cast<float>(row[18][axis]) - direction[axis]) <= 2e-6f,
+                            where + " lat-long direction mismatch");
+                    }
                     uint32_t expectedSeed = initialSeed;
                     if (rngMode == "serial") { expectedSeed = row[1][3]; }
                     else if (fixture.mipCount > 1) {

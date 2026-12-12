@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ResourceMember.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "RHITest.h"
+#include "harness/Ktx2Fixture.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Streamer/Ktx2Texture.h"
@@ -75,9 +76,11 @@ std::vector<uint8_t> constantBlock(uint32_t format)
     require(bit == 128, "BC7 fixture bit count");
     return block;
 }
-std::filesystem::path makeKtx(const std::filesystem::path& directory, const std::string& name,
-                              uint32_t format, const std::string& swizzle, uint32_t width = 7,
-                              uint32_t height = 5, bool distinctMips = false)
+} // namespace
+
+std::filesystem::path bench::makeKtx(const std::filesystem::path& directory, const std::string& name,
+                                     uint32_t format, const std::string& swizzle, uint32_t width,
+                                     uint32_t height, bool distinctMips)
 {
     const std::array<uint8_t, 12> magic{0xab, 0x4b, 0x54, 0x58, 0x20, 0x32,
                                         0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a};
@@ -128,8 +131,14 @@ std::filesystem::path makeKtx(const std::filesystem::path& directory, const std:
     const auto path = directory / name;
     std::ofstream file(path, std::ios::binary);
     file.write(reinterpret_cast<const char*>(data.data()), data.size());
+    file.close();
+    require(bool(file), "Cannot write KTX2 fixture " + path.string());
     return path;
 }
+
+namespace {
+using bench::makeKtx;
+
 std::filesystem::path makeScene(const std::filesystem::path& directory, bool pressure = false)
 {
     Json root =

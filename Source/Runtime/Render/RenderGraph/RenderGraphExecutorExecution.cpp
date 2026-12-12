@@ -653,7 +653,10 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
     }
     result = impl_->subsystemHost->beginFrame(frameIndex, slot.frame.slotIndex(),
         desc.historyResources, log, &slot.frame, subsystemProfile);
-    if (!result) { return abort(result); }
+    if (!result) {
+        spdlog::error("[RenderGraph] Frame {}: {}", frameIndex, log);
+        return abort(result);
+    }
     subsystemFrameScope.endFrameOnExit(*impl_->subsystemHost);
     impl_->prepareViewCPU(frameIndex);
 

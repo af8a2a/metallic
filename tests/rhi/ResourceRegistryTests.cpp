@@ -2436,22 +2436,28 @@ public:
         }
         // Undefined missing/truncated records are deliberately not read. The
         // experiment retains the original complete-record/valid-index contract.
-        constexpr uint32_t kFrozenRecordBytes = 720;
-        static_assert(offsetof(SceneMaterialData, terrainLayerBinding) == kFrozenRecordBytes);
+        static_assert(sizeof(SceneMaterialData) == 736);
+        static_assert(offsetof(SceneMaterialData, terrainLayerBinding) == 720);
+        static_assert(offsetof(SceneMaterialData, baseColor) + 12 == 12);
+        static_assert(offsetof(SceneMaterialData, params) + 8 == 40);
+        static_assert(offsetof(SceneMaterialData, attenuationColor) + 12 == 92);
         static_assert(offsetof(SceneMaterialData, textureParams) + 8 == 56);
         static_assert(offsetof(SceneMaterialData, rtxcrHairBaseColor) == 112);
         static_assert(offsetof(SceneMaterialData, baseColorTexture) == 176);
         constexpr uint32_t kWords = 36;
         constexpr uint64_t kReadABI = 0x4d41545245414401ull;
-        std::array<SceneMaterialData, 2> records;
-        std::array<uint32_t, kWords * 2> expected;
+        // Two ordinary records and a separate pair indexed by the tagged groom hits.
+        constexpr uint32_t kPerBuffer = 2;
+        std::array<SceneMaterialData, kPerBuffer * 2> records;
+        std::array<uint32_t, kWords * kPerBuffer * 2> expected;
         for (uint32_t i = 0; i < records.size(); ++i) {
             auto& data = records[i];
-            data.textureParams[2] = float(i + 1);
-            data.textureParams[3] = float(2 - i);
-            data.baseColor[3] = i == 0 ? 0.125f : 0.875f;
-            data.params[2] = i == 0 ? 0.25f : 0.5f;
-            data.attenuationColor[3] = float(i);
+            data.textureParams[2] = i == 0 ? 1.0f : 2.0f;
+            data.textureParams[3] = float((i + 2) % 3);
+            data.baseColor[3] = 0.125f + 0.25f * i;
+            data.params[2] = 0.125f * (i + 1);
+            data.attenuationColor[3] = float(i & 1u);
+            data.terrainLayerBinding[1] = kPerBuffer;
             float* groups[]{data.rtxcrHairBaseColor, data.rtxcrHairParams0,
                 data.rtxcrHairParams1, data.rtxcrHairDiffuseTint};
             for (uint32_t group = 0; group < 4; ++group) {
@@ -2460,8 +2466,8 @@ public:
                 }
             }
             auto& texture = data.baseColorTexture;
-            texture.textureIndex = i == 0 ? UINT32_MAX : 1337;
-            texture.texCoord = 2 - i;
+            texture.textureIndex = i == 0 ? UINT32_MAX : 1337 + i;
+            texture.texCoord = i & 1u;
             texture.sourceLodTerm = std::bit_cast<float>(0x12345678u + i);
             texture.sourceMipCount = 0x87654321u - i;
             for (uint32_t channel = 0; channel < 4; ++channel) {
@@ -2471,12 +2477,12 @@ public:
             auto* words = expected.data() + i * kWords;
             words[0] = std::bit_cast<uint32_t>(data.textureParams[2]);
             words[1] = std::bit_cast<uint32_t>(data.textureParams[3]);
-            words[2] = i == 1 ? 1u : 0u;
+            words[2] = i == 0 ? 0u : 1u;
             std::memcpy(words + 3, data.rtxcrHairBaseColor, 64);
             words[19] = std::bit_cast<uint32_t>(data.baseColor[3]);
             words[20] = std::bit_cast<uint32_t>(data.params[2]);
             words[21] = words[1];
-            words[22] = i;
+            words[22] = i & 1u;
             std::memcpy(words + 23, &texture, sizeof(texture));
             words[35] = words[0];
         }
@@ -2486,27 +2492,37 @@ public:
             .transform([&](auto value) { fixture = std::move(value); }));
         auto& device = *fixture;
         auto& queue = *device.getQueue(QueueType::Graphics);
-        std::unique_ptr<Buffer> input, output;
-        REG_REQUIRE(device.createBuffer({.size = records.size() * kFrozenRecordBytes, .structureStride = kFrozenRecordBytes,
-            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback,
-            .queueAccess = QueueAccessBits::Graphics}).transform([&](auto value) { input = std::move(value); }));
+        std::array<std::unique_ptr<Buffer>, 2> inputs;
+        std::unique_ptr<Buffer> output;
+        constexpr auto bufferBytes = kPerBuffer * sizeof(SceneMaterialData);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            REG_REQUIRE(device.createBuffer({.size = bufferBytes, .structureStride = sizeof(SceneMaterialData),
+                .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload,
+                .queueAccess = QueueAccessBits::Graphics}).transform([&](auto value) { inputs[i] = std::move(value); }));
+            void* data = inputs[i]->map();
+            REG_CHECK(data);
+            std::memcpy(data, records.data() + i * kPerBuffer, bufferBytes);
+            inputs[i]->flush();
+            inputs[i]->unmap();
+        }
         REG_REQUIRE(device.createBuffer({.size = sizeof(expected) * 2, .structureStride = 4,
             .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback,
             .queueAccess = QueueAccessBits::Graphics}).transform([&](auto value) { output = std::move(value); }));
-        void* data = input->map();
-        REG_CHECK(data);
-        for (size_t i = 0; i < records.size(); ++i) {
-            std::memcpy(static_cast<std::byte*>(data) + i * kFrozenRecordBytes, &records[i], kFrozenRecordBytes);
-        }
-        input->flush(); input->unmap();
         const std::string source = root.string();
         const std::string modules = (root / "Modules").string();
         const std::string interop = (root / "Interop").string();
         const std::string vendor = (root.parent_path() / "External/RTXCR-Material/shaders/include").string();
         const char* searches[]{PROJECT_SOURCE_DIR "/tests/rhi/shaders", modules.c_str(), interop.c_str(), vendor.c_str()};
-        constexpr SlangMacroDefine definitions[]{{"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_HAS_RTXCR", "1"}};
+        constexpr SlangMacroDefine definitions[]{{"METALLIC_CUSTOM_MATERIALS", "0"}, {"METALLIC_HAS_RTXCR", "1"},
+            {"METALLIC_GROOM_RAY_TRACING", "1"}};
         const char* capabilities[]{"spvRayQueryKHR"};
         for (auto mode : {SlangDescriptorHeapMode::Mapped, SlangDescriptorHeapMode::Native}) {
+            // Reuse the allocation, but never let an unwritten lane pass on the previous dispatch's bytes.
+            void* initial = output->map();
+            REG_CHECK(initial);
+            std::memset(initial, 0xcd, sizeof(expected) * 2);
+            output->flush();
+            output->unmap();
             ShaderCompileResult shader;
             REG_REQUIRE(compileSlangShaderToSpirv({.moduleName = "SceneMaterialReadProbe", .entryPointName = "main",
                 .searchPath = source.c_str(), .additionalSearchPaths = searches, .capabilities = capabilities,
@@ -2522,12 +2538,13 @@ public:
             auto registry = ResourceRegistry::forDevice(device);
             REG_CHECK(registry);
             ParameterWriter writer(device, **registry, &recording.frame);
-            SceneResourceParameters packet{};
-            packet.materials = writer.buffer(input.get());
+            SceneGroomResourceParameters packet{};
+            packet.scene.materials = writer.buffer(inputs[0].get());
+            packet.groomMaterials = writer.buffer(inputs[1].get());
             const auto outputHandle = writer.buffer(output.get());
             auto encoded = encodeNamedParameters(writer, packet, outputHandle, kReadABI);
             REG_CHECK(encoded);
-            auto prepared = kernel.prepareDispatch(*encoded, 2);
+            auto prepared = kernel.prepareDispatch(*encoded, kPerBuffer * 2);
             REG_CHECK(prepared);
             REG_REQUIRE(prepared->record(*recording.commands));
             QueueSubmissionTracker tracker;
@@ -2540,14 +2557,20 @@ public:
             output->invalidate();
             const auto* actual = static_cast<const uint32_t*>(output->map());
             REG_CHECK(actual);
-            const bool equal = std::equal(expected.begin(), expected.end(), actual) &&
-                std::equal(expected.begin(), expected.end(), actual + expected.size());
+            const auto wordCount = expected.size() * 2;
+            size_t mismatch = 0;
+            while (mismatch < wordCount && actual[mismatch] == expected[mismatch % expected.size()]) { ++mismatch; }
             bench::readbackEvidence(context, mode == SlangDescriptorHeapMode::Mapped ?
-                "material-read-mapped.bin" : "material-read-native.bin", std::span<const uint32_t>(actual, expected.size() * 2));
+                "material-read-mapped.bin" : "material-read-native.bin", std::span<const uint32_t>(actual, wordCount));
             output->unmap();
-            REG_CHECK(equal);
+            if (mismatch < wordCount) {
+                return RHITestResult::fail(std::string(mode == SlangDescriptorHeapMode::Mapped ? "Mapped" : "Native") +
+                    (mismatch < expected.size() ? " original" : " candidate") +
+                    " material " + std::to_string(mismatch % expected.size() / kWords) +
+                    " word " + std::to_string(mismatch % kWords) + " differs from CPU record");
+            }
         }
-        return RHITestResult::pass("Mapped/native actual overlay views match full records and CPU fields, stride and texture sentinels");
+        return RHITestResult::pass("Mapped/native ordinary and tagged groom reads match full records and CPU fields at 736-byte stride");
     }
 };
 METALLIC_REGISTER_RHI_TEST(SceneMaterialReadOverlayTest);

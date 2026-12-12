@@ -215,9 +215,8 @@ def prepare(args):
         require(all(root.is_relative_to(ROOT) and not output.is_relative_to(root) for root in roots), "Unfrozen source root or nested output")
         paths = {source.resolve() for root in roots for source in root.rglob("*") if source.is_file()}
         paths.update(Path(source).resolve(strict=True) for source in sample["dependencies"])
-        paths.update(ROOT / name for name in ("Source/Runtime/Render/Core/NamedResourceParameters.h",
-            "Source/Runtime/Render/Core/ColorSpaceMatrices.h", "Source/Runtime/Render/Environment/AtmosphereKernelParameters.h",
-            "Source/Runtime/Render/Material/MaterialValueProgram.cpp", "Source/Runtime/Render/Material/SceneMaterialData.h"))
+        paths.update(ROOT / name for name in backend.OWNERSHIP_INPUTS)
+        paths.add(ROOT / "Source/Runtime/Render/Material/SceneMaterialData.h")
         require(all(source.is_relative_to(ROOT) for source in paths), "Dependency escaped the frozen repository")
         source_files = {source.relative_to(ROOT).as_posix(): profile.sha(source) for source in sorted(paths)}
         tools = [*sorted(Path(__file__).parent.glob("*.py")), ROOT / "Tools/CheckShaderModules.py"]

@@ -1220,123 +1220,23 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         const uint64_t fallbackStorageAddress =
             fallbackBlasStorageBuffer_->deviceAddress();
 
-        if (!clasPool_->usesGPUAllocation()) {
-            result = createNamedBuffer(
-                device,
-                BufferDesc{
-                    .size = fallbackScratchBytes + scratchAlignment - 1u,
-                    .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
-                    .memoryLocation = MemoryLocation::Device,
-                },
-                fallbackBlasScratchBuffer_,
-                log,
-                "MeshletStreamRuntime fallback BLAS scratch");
-            if (!result) {
-                return result;
-            }
-        }
+        fallbackBuild_ = std::make_shared<FallbackBLASBuild>();
+        fallbackBuild_->remainingPrimitives = fallbackBlasPrimitives_.size();
+        fallbackBuild_->totalReferences = totalFallbackReferences;
+        fallbackBuild_->scratchBytes = fallbackScratchBytes;
+        fallbackBuild_->scratchAlignment = scratchAlignment;
+
+        const uint64_t primitiveAddressBytes =
+            static_cast<uint64_t>(asset_.primitiveCount()) * sizeof(uint64_t);
         result = createNamedBuffer(
             device,
             BufferDesc{
-                .size = totalFallbackReferences * sizeof(uint64_t),
-                .structureStride = sizeof(uint64_t),
-                .usage = BufferUsageBits::Storage |
-                    BufferUsageBits::AccelerationStructureBuildInput |
-                    BufferUsageBits::ShaderDeviceAddress,
+                .size = primitiveAddressBytes,
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
                 .memoryLocation = MemoryLocation::HostUpload,
             },
-            fallbackBlasReferenceBuffer_,
-            log,
-            "MeshletStreamRuntime fallback BLAS references");
-        if (!result) {
-            return result;
-        }
-        const uint64_t fallbackReferenceAddress =
-            fallbackBlasReferenceBuffer_->deviceAddress();
-
-        auto createFallbackHostBuffer = [&device, &log](
-                                            uint64_t size,
-                                            BufferUsageBits usage,
-                                            std::unique_ptr<Buffer>& buffer,
-                                            std::string_view label) {
-            return createNamedBuffer(
-                device,
-                BufferDesc{
-                    .size = size,
-                    .usage = usage,
-                    .memoryLocation = MemoryLocation::HostUpload,
-                },
-                buffer,
-                log,
-                label);
-        };
-        const uint64_t fallbackPrimitiveCount = fallbackBlasPrimitives_.size();
-        const uint64_t fallbackBuildInfoBytes =
-            fallbackPrimitiveCount * sizeof(MeshletStreamGPUBLASBuildInfo);
-        const uint64_t fallbackDestinationBytes = fallbackPrimitiveCount * sizeof(uint64_t);
-        const uint64_t primitiveAddressBytes =
-            static_cast<uint64_t>(asset_.primitiveCount()) * sizeof(uint64_t);
-        if (!clasPool_->usesGPUAllocation()) {
-            result = createFallbackHostBuffer(
-                fallbackBuildInfoBytes,
-                BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress,
-                fallbackBlasBuildInfoBuffer_,
-                "MeshletStreamRuntime fallback BLAS build infos");
-            if (!result) {
-                return result;
-            }
-            auto* fallbackBuildInfos = static_cast<MeshletStreamGPUBLASBuildInfo*>(
-                fallbackBlasBuildInfoBuffer_->map());
-            if (fallbackBuildInfos == nullptr) {
-                log = "MeshletStreamRuntime fallback BLAS build info buffer map failed";
-                return makeError(Error::Failure);
-            }
-            for (size_t fallbackIndex = 0;
-                 fallbackIndex < fallbackBlasPrimitives_.size();
-                 ++fallbackIndex) {
-                const FallbackBLASPrimitive& fallback = fallbackBlasPrimitives_[fallbackIndex];
-                const uint64_t referenceAddress = fallbackReferenceAddress +
-                    fallback.referenceOffset * sizeof(uint64_t);
-                fallbackBuildInfos[fallbackIndex] = MeshletStreamGPUBLASBuildInfo{
-                    .clusterReferencesCount = fallback.referenceCount,
-                    .clusterReferencesStride = sizeof(uint64_t),
-                    .clusterReferencesAddressLow = static_cast<uint32_t>(referenceAddress),
-                    .clusterReferencesAddressHigh = static_cast<uint32_t>(referenceAddress >> 32u),
-                };
-            }
-            fallbackBlasBuildInfoBuffer_->flush({0, fallbackBuildInfoBytes});
-            fallbackBlasBuildInfoBuffer_->unmap();
-
-            result = createFallbackHostBuffer(
-                fallbackDestinationBytes,
-                BufferUsageBits::Storage |
-                    BufferUsageBits::AccelerationStructureStorage |
-                    BufferUsageBits::AccelerationStructureBuildInput |
-                    BufferUsageBits::ShaderDeviceAddress,
-                fallbackBlasDestinationBuffer_,
-                "MeshletStreamRuntime fallback BLAS destinations");
-            if (!result) {
-                return result;
-            }
-            auto* fallbackDestinations = static_cast<uint64_t*>(fallbackBlasDestinationBuffer_->map());
-            if (fallbackDestinations == nullptr) {
-                log = "MeshletStreamRuntime fallback BLAS destination buffer map failed";
-                return makeError(Error::Failure);
-            }
-            for (size_t fallbackIndex = 0;
-                 fallbackIndex < fallbackBlasPrimitives_.size();
-                 ++fallbackIndex) {
-                fallbackDestinations[fallbackIndex] =
-                    fallbackStorageAddress + fallbackBlasPrimitives_[fallbackIndex].storageOffset;
-            }
-            fallbackBlasDestinationBuffer_->flush({0, fallbackDestinationBytes});
-            fallbackBlasDestinationBuffer_->unmap();
-
-        }
-        result = createFallbackHostBuffer(
-            primitiveAddressBytes,
-            BufferUsageBits::Storage | BufferUsageBits::TransferSource,
             fallbackBlasAddressBuffer_,
+            log,
             "MeshletStreamRuntime fallback BLAS address table");
         if (!result) {
             return result;
@@ -1350,12 +1250,8 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         fallbackBlasAddressBuffer_->flush({0, primitiveAddressBytes});
         fallbackBlasAddressBuffer_->unmap();
 
-        if (fallbackStorageAddress == 0 || fallbackReferenceAddress == 0 ||
-            (!clasPool_->usesGPUAllocation() &&
-                (fallbackBlasScratchBuffer_->deviceAddress() == 0 ||
-                    fallbackBlasBuildInfoBuffer_->deviceAddress() == 0 ||
-                    fallbackBlasDestinationBuffer_->deviceAddress() == 0))) {
-            log = "MeshletStreamRuntime fallback BLAS buffers have no device addresses";
+        if (fallbackStorageAddress == 0) {
+            log = "MeshletStreamRuntime fallback BLAS storage buffer has no device address";
             return makeError(Error::Failure);
         }
 
@@ -1830,9 +1726,11 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         }
         if (clasPool_->usesGPUAllocation()) {
             gpuFallbackPass_ = std::make_unique<GPUFallbackPass>();
-            result = gpuFallbackPass_->initialize(*this, device, log);
+            result = gpuFallbackPass_->initialize(device, log);
             if (!result) { return result; }
         }
+        result = createFallbackBuildWorkspace(device, log);
+        if (!result) { return result; }
     }
 
     frameUploads_.resize(std::max(desc.queuedFrameCount, 1u));
@@ -1848,6 +1746,142 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
             !(result = allocateAndWriteBuffer(*registry_, *slot.fallbackView, slot.fallbackViewHandle, log, "stream frame fallback view")) ||
             !(result = allocateAndWriteBuffer(*registry_, *slot.raster, slot.rasterHandle, log, "stream frame raster"))) {
             return result;
+        }
+    }
+    return {};
+}
+
+Result<> MeshletStreamRuntime::createFallbackBuildWorkspace(Device& device, std::string& log)
+{
+    if (!fallbackBuild_ || !clasPool_ || !fallbackBlasStorageBuffer_) {
+        log = "MeshletStreamRuntime fallback BLAS workspace prerequisites are not initialized";
+        return makeError(Error::InvalidArgument);
+    }
+    auto workspace = std::make_shared<FallbackBLASBuild::Workspace>();
+    Result<> result = createNamedBuffer(
+        device,
+        BufferDesc{
+            .size = fallbackBuild_->totalReferences * sizeof(uint64_t),
+            .structureStride = sizeof(uint64_t),
+            .usage = BufferUsageBits::Storage |
+                BufferUsageBits::AccelerationStructureBuildInput |
+                BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::HostUpload,
+        },
+        workspace->references,
+        log,
+        "MeshletStreamRuntime fallback BLAS references");
+    if (!result) { return result; }
+    const uint64_t fallbackReferenceAddress = workspace->references->deviceAddress();
+    const uint64_t fallbackStorageAddress = fallbackBlasStorageBuffer_->deviceAddress();
+
+    if (!clasPool_->usesGPUAllocation()) {
+        result = createNamedBuffer(
+            device,
+            BufferDesc{
+                .size = fallbackBuild_->scratchBytes + fallbackBuild_->scratchAlignment - 1u,
+                .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+                .memoryLocation = MemoryLocation::Device,
+            },
+            workspace->scratch,
+            log,
+            "MeshletStreamRuntime fallback BLAS scratch");
+        if (!result) { return result; }
+
+        auto createFallbackHostBuffer = [&device, &log](
+                                            uint64_t size,
+                                            BufferUsageBits usage,
+                                            std::unique_ptr<Buffer>& buffer,
+                                            std::string_view label) {
+            return createNamedBuffer(
+                device,
+                BufferDesc{
+                    .size = size,
+                    .usage = usage,
+                    .memoryLocation = MemoryLocation::HostUpload,
+                },
+                buffer,
+                log,
+                label);
+        };
+        const uint64_t fallbackPrimitiveCount = fallbackBlasPrimitives_.size();
+        const uint64_t fallbackBuildInfoBytes =
+            fallbackPrimitiveCount * sizeof(MeshletStreamGPUBLASBuildInfo);
+        const uint64_t fallbackDestinationBytes = fallbackPrimitiveCount * sizeof(uint64_t);
+
+        result = createFallbackHostBuffer(
+            fallbackBuildInfoBytes,
+            BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress,
+            workspace->infos,
+            "MeshletStreamRuntime fallback BLAS build infos");
+        if (!result) { return result; }
+        auto* fallbackBuildInfos = static_cast<MeshletStreamGPUBLASBuildInfo*>(workspace->infos->map());
+        if (fallbackBuildInfos == nullptr) {
+            log = "MeshletStreamRuntime fallback BLAS build info buffer map failed";
+            return makeError(Error::Failure);
+        }
+        for (size_t fallbackIndex = 0; fallbackIndex < fallbackBlasPrimitives_.size(); ++fallbackIndex) {
+            const FallbackBLASPrimitive& fallback = fallbackBlasPrimitives_[fallbackIndex];
+            const uint64_t referenceAddress = fallbackReferenceAddress +
+                fallback.referenceOffset * sizeof(uint64_t);
+            fallbackBuildInfos[fallbackIndex] = MeshletStreamGPUBLASBuildInfo{
+                .clusterReferencesCount = fallback.referenceCount,
+                .clusterReferencesStride = sizeof(uint64_t),
+                .clusterReferencesAddressLow = static_cast<uint32_t>(referenceAddress),
+                .clusterReferencesAddressHigh = static_cast<uint32_t>(referenceAddress >> 32u),
+            };
+        }
+        workspace->infos->flush({0, fallbackBuildInfoBytes});
+        workspace->infos->unmap();
+
+        result = createFallbackHostBuffer(
+            fallbackDestinationBytes,
+            BufferUsageBits::Storage |
+                BufferUsageBits::AccelerationStructureStorage |
+                BufferUsageBits::AccelerationStructureBuildInput |
+                BufferUsageBits::ShaderDeviceAddress,
+            workspace->destinations,
+            "MeshletStreamRuntime fallback BLAS destinations");
+        if (!result) { return result; }
+        auto* fallbackDestinations = static_cast<uint64_t*>(workspace->destinations->map());
+        if (fallbackDestinations == nullptr) {
+            log = "MeshletStreamRuntime fallback BLAS destination buffer map failed";
+            return makeError(Error::Failure);
+        }
+        for (size_t fallbackIndex = 0; fallbackIndex < fallbackBlasPrimitives_.size(); ++fallbackIndex) {
+            fallbackDestinations[fallbackIndex] =
+                fallbackStorageAddress + fallbackBlasPrimitives_[fallbackIndex].storageOffset;
+        }
+        workspace->destinations->flush({0, fallbackDestinationBytes});
+        workspace->destinations->unmap();
+
+        if (fallbackStorageAddress == 0 || fallbackReferenceAddress == 0 ||
+            workspace->scratch->deviceAddress() == 0 ||
+            workspace->infos->deviceAddress() == 0 ||
+            workspace->destinations->deviceAddress() == 0) {
+            log = "MeshletStreamRuntime fallback BLAS buffers have no device addresses";
+            return makeError(Error::Failure);
+        }
+    } else {
+        if (fallbackStorageAddress == 0 || fallbackReferenceAddress == 0) {
+            log = "MeshletStreamRuntime fallback BLAS buffers have no device addresses";
+            return makeError(Error::Failure);
+        }
+        if (!gpuFallbackPass_) {
+            log = "MeshletStreamRuntime GPU fallback pass is not initialized";
+            return makeError(Error::InvalidArgument);
+        }
+        result = gpuFallbackPass_->populateWorkspace(*this, device, *workspace, log);
+        if (!result) { return result; }
+    }
+
+    fallbackBuild_->workspace = std::move(workspace);
+    const auto& ws = *fallbackBuild_->workspace;
+    for (const auto* buffer : {ws.references.get(), ws.scratch.get(), ws.infos.get(),
+            ws.destinations.get(), ws.metadata.get(), ws.pages.get(),
+            ws.count.get(), ws.selected.get()}) {
+        if (buffer) {
+            fallbackBuild_->allocations.push_back({buffer->retainAllocation(), buffer->memoryInfo().sizeBytes});
         }
     }
     return {};

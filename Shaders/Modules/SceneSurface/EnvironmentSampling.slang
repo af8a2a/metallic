@@ -70,7 +70,7 @@ public float3 environmentKeyLightRadiance(ScenePathTracePush push)
 
 public float3 environmentLocalDirectionFromUv(float2 uv)
 {
-    float phi = (uv.x - 0.5) * (2.0 * kPi);
+    float phi = environmentLongitudeFromU(uv.x);
     float theta = uv.y * kPi;
     float sinTheta = sin(theta);
     return float3(cos(phi) * sinTheta, cos(theta), sin(phi) * sinTheta);

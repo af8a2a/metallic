@@ -38,9 +38,8 @@ class MaterialReadTests(unittest.TestCase):
             target = self.root / "Shaders" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        for name in ("Source/Runtime/Render/Core/NamedResourceParameters.h", "Source/Runtime/Render/Core/ColorSpaceMatrices.h",
-                "Source/Runtime/Render/Environment/AtmosphereKernelParameters.h", "Source/Runtime/Render/Material/MaterialValueProgram.cpp",
-                "Source/Runtime/Render/Material/SceneMaterialData.h", "Tools/CheckShaderModules.py"):
+        for name in (*harness.backend.OWNERSHIP_INPUTS, "Source/Runtime/Render/Material/SceneMaterialData.h",
+                "Tools/CheckShaderModules.py"):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
@@ -145,6 +144,7 @@ class MaterialReadTests(unittest.TestCase):
         preparation = harness.verify_preparation(output)
         self.assertEqual(preparation["arms"], list(harness.ARMS))
         self.assertIn("Source/Runtime/Render/Material/SceneMaterialData.h", preparation["source_files"])
+        self.assertIn("tests/rhi/shaders/VirtualShadowMapPropagatedMappingProbe.slang", preparation["source_files"])
         original = output / "overlays/original-general"
         narrow = output / "overlays/material-narrow-general"
         new_read = Path("Shaders") / harness.overlay.READ_SOURCE
@@ -152,6 +152,55 @@ class MaterialReadTests(unittest.TestCase):
         self.assertTrue((narrow / new_read).is_file())
         self.assertTrue(all(plan["overlay_metadata"]["feature"] == "general" for plan in preparation["plans"]))
         self.assertTrue(all("-O1" in plan["direct_command"] for plan in preparation["plans"]))
+
+    def test_record_layout_and_guards_match_the_current_material_sources(self):
+        overlay = harness.overlay
+        for arm in ("material-narrow-general", "material-member-general"):
+            plan = overlay.plan_overlay(self.root / "Shaders", arm)
+            contract = plan["record_contract"]
+            self.assertEqual(contract["record_bytes"], 736)
+            self.assertEqual(contract["texture_info_bytes"], 48)
+            self.assertEqual(contract["offsets"]["base_color_texture"], 176)
+            self.assertIn("bit 31", contract["groom_policy"])
+            files = plan["files"]
+            source = files[overlay.READ_SOURCE]
+            self.assertEqual(source.count("if ((materialIndex & kGroomMaterialIndexBit) != 0u)"), 4)
+            self.assertEqual(source.count("materialIndex & ~kGroomMaterialIndexBit"), 4)
+            self.assertIn("sceneGroomMaterials()[groomIndex].textureParams.zw", source)
+            self.assertIn("sceneGroomMaterials()[groomIndex].rtxcrHairDiffuseTint", source)
+            self.assertIn("sceneGroomMaterials()[groomIndex].baseColorTexture", source)
+            self.assertIn(overlay.FIBER_GUARD + "\n    float materialProgram = loadSceneMaterialReadProgramId(",
+                          files[overlay.SURFACE_SOURCE])
+            self.assertIn(overlay.FIBER_GUARD + "\n    if (sceneMaterialReadDomain(",
+                          files[overlay.VERTEX_SOURCE])
+            if arm == "material-member-general":
+                self.assertIn("sceneMaterials()[materialIndex].baseColorTexture", source)
+                self.assertNotIn(".Load<", source)
+                self.assertNotIn("kSceneMaterialRecordBytes", source)
+            else:
+                self.assertIn("sceneMaterialBuffer().Load<float2>(materialIndex * kSceneMaterialRecordBytes + 56u)", source)
+                self.assertIn("buffer.Load<MaterialTextureInfo>(base + 176u)", source)
+                self.assertNotIn("getResourceParameterField", source)
+
+    def test_drift_in_stride_lod_metadata_or_groom_selection_is_rejected(self):
+        overlay = harness.overlay
+        for path, old, new, reason in (
+                (overlay.MATERIAL_SOURCE, "uint4 terrainLayerBinding", "float4 terrainLayerBinding", "SceneMaterialData"),
+                (overlay.MATERIAL_SOURCE, "float sourceLodTerm", "uint sourceLodTerm", "MaterialTextureInfo"),
+                (overlay.MATERIAL_SOURCE, "uint sourceMipCount", "uint padding", "MaterialTextureInfo"),
+                (overlay.RUNTIME_SOURCE, "sizeof(SceneMaterialData)", "720u", "classification"),
+                (overlay.GUIDES_SOURCE, "evaluateSceneSurfaceGuides(hit,", "evaluateOther(hit,", "guide evaluation"),
+                (overlay.RESOURCES_SOURCE, "materialIndex & 0x7fffffffu", "materialIndex", "buffer selection")):
+            with self.subTest(field=old):
+                target = self.root / "Shaders" / path
+                original = target.read_bytes()
+                self.assertIn(old.encode(), original)
+                try:
+                    target.write_bytes(original.replace(old.encode(), new.encode()))
+                    with self.assertRaisesRegex(ValueError, reason):
+                        overlay.plan_overlay(self.root / "Shaders", "material-narrow-general")
+                finally:
+                    target.write_bytes(original)
 
     def test_resealed_arm_source_or_metadata_relabelling_still_rejects(self):
         output = self.prepared()

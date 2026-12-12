@@ -122,6 +122,28 @@ private:
     render::ComputeProgram program_;
 };
 
+// These two probes use one static HDR each. Wait on the initial CPU
+// decode, then read back the first publication of the requested map.
+RHITestResult runPrefilterProbe(render::RenderGraphExecutor& executor, render::Device& device,
+    render::RenderGraph& graph, const std::filesystem::path& path)
+{
+    std::string log;
+    if (!executor.subsystemHost()->configure<render::EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 10000}, log) || !executor.compile(device, graph, 1, 1, log)) {
+        return RHITestResult::fail("Compile prefilter probe for " + path.string() + ": " + log);
+    }
+    const auto submitted = executor.execute({.graphicsQueue = device.getQueue(render::QueueType::Graphics)});
+    if (!submitted) { return RHITestResult::fail("Execute prefilter probe for " + path.string() + ": " + resultToString(submitted)); }
+    const auto done = executor.waitForSubmittedWork();
+    if (!done) { return RHITestResult::fail("Wait for prefilter probe " + path.string() + ": " + resultToString(done)); }
+    const auto& snapshot = executor.subsystemHost()->get<render::EnvironmentLightingSubsystem>()->snapshot();
+    if (!snapshot.mapAvailable || snapshot.status != render::EnvironmentLightingStatus::Ready ||
+        snapshot.settings.path != path) {
+        return RHITestResult::fail("Cannot publish requested prefilter input " + path.string() + ": " + snapshot.error);
+    }
+    return RHITestResult::pass();
+}
+
 class EnvironmentPrefilterTextureSamplingTest final : public RHITest {
 public:
     EnvironmentPrefilterTextureSamplingTest() { type = RHITestType::Rendering; name = "environment_prefilter_texture_sampling"; }
@@ -159,20 +181,13 @@ public:
         render::RenderWorld world;
         world.setEnvironment({.enabled = true, .path = path});
         render::RenderGraph graph;
-        graph.addNode("EnvironmentPrefilterSamplingProbe", "Probe");
-        graph.markOutput("Probe.samples");
+        if (!graph.addNode("EnvironmentPrefilterSamplingProbe", "Probe") || !graph.markOutput("Probe.samples")) {
+            return RHITestResult::fail("Cannot construct prefilter sampling graph");
+        }
         render::RenderGraphExecutor executor;
         executor.bindRenderWorld(&world);
-        std::string log;
-        if (!executor.compile(*device, graph, 1, 1, log)) { return RHITestResult::fail(log); }
-        bool ready = false;
-        for (uint32_t frame = 0; frame < 200 && !ready; ++frame) {
-            if (!executor.execute({.graphicsQueue = device->getQueue(render::QueueType::Graphics)}) ||
-                !executor.waitForSubmittedWork()) { return RHITestResult::fail("Prefilter texture sampling dispatch"); }
-            ready = executor.subsystemHost()->get<render::EnvironmentLightingSubsystem>()->snapshot().mapAvailable;
-            if (!ready) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
-        }
-        if (!ready) { return RHITestResult::fail("Prefilter sampling environment publication timeout"); }
+        const auto probe = runPrefilterProbe(executor, *device, graph, path);
+        if (!probe.passed) { return probe; }
         const auto& environment = executor.subsystemHost()->get<render::EnvironmentLightingSubsystem>()->snapshot();
         if (environment.prefilteredSpecularView == nullptr || environment.prefilteredSpecularSampler == nullptr) {
             return RHITestResult::skip("Device has no RGBA32F linearly filtered environment publication; buffer path remains active");
@@ -250,6 +265,7 @@ public:
                 index, layer.maximumError, rmse, layer.maximumBoundRatio, layer.failures);
         }
         report << "maximumContrast=" << maximumContrast << " samplingFailures=" << samplingFailures << '\n';
+        report.close();
         if (!report) { return RHITestResult::fail("Write prefilter sampling summary"); }
         if (rawMismatches != 0 || centerMismatches != 0 || nonfiniteTexels != 0) {
             return RHITestResult::fail("Filtered environment must preserve every FP32 texel and texel-center sample exactly");
@@ -275,7 +291,7 @@ public:
         if (!result) { return RHITestResult::fail("Create prefilter device"); }
         render::registerRenderGraphPassType("EnvironmentPrefilterFieldProbe", "HDR prefilter field",
             [] { return std::make_unique<EnvironmentPrefilterFieldProbe>(); });
-        std::string failure, log;
+        std::string failure;
         for (uint32_t fixture = 0; fixture < 3; ++fixture) {
             const uint32_t width = fixture == 1 ? 35u : 1024u, height = fixture == 1 ? 17u : 512u;
             const uint32_t brightX = fixture == 1 ? 0u : width / 2, brightY = fixture == 1 ? 0u : height / 2;
@@ -289,19 +305,13 @@ public:
             render::RenderWorld world;
             world.setEnvironment({.enabled = true, .path = path});
             render::RenderGraph graph;
-            graph.addNode("EnvironmentPrefilterFieldProbe", "Probe");
-            graph.markOutput("Probe.field");
+            if (!graph.addNode("EnvironmentPrefilterFieldProbe", "Probe") || !graph.markOutput("Probe.field")) {
+                return RHITestResult::fail("Cannot construct prefilter field graph");
+            }
             render::RenderGraphExecutor executor;
             executor.bindRenderWorld(&world);
-            if (!executor.compile(*device, graph, 1, 1, log)) { return RHITestResult::fail(log); }
-            bool ready = false;
-            for (uint32_t frame = 0; frame < 200 && !ready; ++frame) {
-                if (!executor.execute({.graphicsQueue = device->getQueue(render::QueueType::Graphics)}) ||
-                    !executor.waitForSubmittedWork()) { return RHITestResult::fail("Prefilter dispatch"); }
-                ready = executor.subsystemHost()->get<render::EnvironmentLightingSubsystem>()->snapshot().mapAvailable;
-                if (!ready) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
-            }
-            if (!ready) { return RHITestResult::fail("Environment publication timeout"); }
+            const auto probe = runPrefilterProbe(executor, *device, graph, path);
+            if (!probe.passed) { return probe; }
             auto* buffer = executor.outputResource("Probe.field")->buffer;
             buffer->invalidate();
             const auto* pixels = static_cast<const std::array<float, 4>*>(buffer->map());
@@ -309,6 +319,11 @@ public:
             const char* name = fixture == 0 ? "Needle" : fixture == 1 ? "Pole" : "Forest";
             std::ofstream output(context.outputDirectory / (std::string(name) + ".f32"), std::ios::binary);
             output.write(reinterpret_cast<const char*>(pixels), (kTexels + 2ull) * 16);
+            output.close();
+            if (!output) {
+                buffer->unmap();
+                return RHITestResult::fail("Write " + std::string(name) + ".f32");
+            }
             for (uint32_t texel = 0; texel < kTexels; ++texel) {
                 for (uint32_t channel = 0; channel < 3; ++channel) {
                     if (!std::isfinite(pixels[texel][channel]) || pixels[texel][channel] < 0.0f) {
@@ -445,20 +460,48 @@ public:
         auto* nr = sample.graph.findNode("DLSSNR");
         if (sr == nullptr || nr == nullptr) { return RHITestResult::fail("Missing realtime sample reconstruction nodes"); }
         const auto srId = sr->id, nrId = nr->id;
-        sample.graph.removeNode(srId);
-        sample.graph.removeNode(nrId);
-        sample.graph.addEdge("Deferred.color", "AutoExposure.source");
-        sample.graph.addEdge("AutoExposure.color", "FinalBlit.source");
+        if (!sample.graph.removeNode(srId) || !sample.graph.removeNode(nrId) ||
+            !sample.graph.addEdge("Deferred.color", "AutoExposure.source") ||
+            !sample.graph.addEdge("AutoExposure.color", "FinalBlit.source")) {
+            return RHITestResult::fail("Cannot connect the capture graph without SR and NR");
+        }
+        sample.graph.findNode("AutoExposure")->properties["adaptationDeltaSeconds"] = 1.0f / 60.0f;
         scene::SceneDocument scene;
         if (!scene.load(std::filesystem::path(PROJECT_SOURCE_DIR) / sample.desc.scenePath)) { return RHITestResult::fail(scene.lastLoadResult().error); }
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&scene);
+        const auto path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/environment.hdr";
+        if (!preview.subsystemHost()->configure<render::EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = 10000}, log)) { return RHITestResult::fail(log); }
         auto result = metallic::tests::initializeSharedPreview(preview, context.enableValidation, true);
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("Requires raster mesh shaders and ray queries"); }
         if (!result) { return RHITestResult::fail("Initialize capture view"); }
-        preview.setEnvironment({.enabled = true, .path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/environment.hdr"});
+        preview.setEnvironment({.enabled = true, .path = path});
+        // Keep all 32 frames, but discard exposure history accumulated
+        // while the VBuffer was still refining the fallback geometry.
+        constexpr uint32_t kResetFrame = 8;
+        const auto exposure = sample.graph.findNode("AutoExposure")->id;
+        uint64_t revision = 0, geometry = 0;
         for (uint32_t frame = 0; frame < 32; ++frame) {
+            if (frame == kResetFrame && !sample.graph.setNodeRuntimeProperty(exposure, "resetSerial", 1)) {
+                return RHITestResult::fail("Cannot reset capture exposure");
+            }
             if (!preview.render(sample.graph, 1198, 438)) { return RHITestResult::fail(preview.lastLog()); }
+            const auto& env = preview.subsystemHost()->get<render::EnvironmentLightingSubsystem>()->snapshot();
+            if (!env.mapAvailable || env.status != render::EnvironmentLightingStatus::Ready ||
+                env.settings.path != path || (frame && env.resourceRevision != revision)) {
+                return RHITestResult::fail("Capture environment unavailable or changed at frame " +
+                    std::to_string(frame) + " " + path.string() + ": " + env.error);
+            }
+            revision = env.resourceRevision;
+            const auto& streams = preview.executionStats().streaming;
+            const auto raster = std::ranges::find_if(streams, [](const auto& stream) { return stream.passName == "VBuffer"; });
+            if (raster == streams.end()) { return RHITestResult::fail("Missing VBuffer streaming statistics"); }
+            if (frame >= kResetFrame && (raster->geometryPublicationRevision != geometry ||
+                raster->pendingPages || raster->texturePendingBytes)) {
+                return RHITestResult::fail("Capture geometry changed after exposure reset at frame " + std::to_string(frame));
+            }
+            geometry = raster->geometryPublicationRevision;
         }
         if (!saveRgba8Png(context.outputDirectory / "CaptureView.png", reinterpret_cast<const uint8_t*>(preview.pixels().data()),
                 preview.width(), preview.height(), log)) { return RHITestResult::fail(log); }

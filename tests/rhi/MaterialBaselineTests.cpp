@@ -1,6 +1,8 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
 #include "ShaderArtifactFixture.h"
+#include "MaterialAccumulation.h"
+#include "MaterialCaptureContext.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -22,7 +24,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
-#include <gtest/gtest.h>
 
 namespace metallic::tests {
 namespace {
@@ -261,7 +262,24 @@ public:
         using namespace render;
         using Json = nlohmann::json;
         const char* artifactManifest = std::getenv("METALLIC_SHADER_ARTIFACT_MANIFEST");
-        Json report = {{"version", 1}, {"validation", context.enableValidation}, {"cases", Json::array()}};
+        const auto* tests = testing::UnitTest::GetInstance();
+        const auto selected = tests->test_to_run_count();
+        // GTest runs these captures sequentially. Preserve both raw sets when
+        // a baseline precedes the asset round trip, including repeated runs.
+        static uint32_t baselineOrdinal = 0;
+        const auto ordinal = ++baselineOrdinal;
+        auto captureRoot = context.outputDirectory;
+        if (selected > 1 || ordinal > 1) {
+            captureRoot /= std::to_string(ordinal) + "-" + name;
+            std::error_code error;
+            std::filesystem::create_directories(captureRoot, error);
+            if (error) { return RHITestResult::fail("Cannot create baseline directory " + captureRoot.string() + ": " + error.message()); }
+        }
+        auto executionContext = materialCaptureContext(name);
+        executionContext["assetRoundTrip"] = assetRoundTrip_;
+        executionContext["baselineOrdinal"] = ordinal;
+        Json report = {{"version", 1}, {"validation", context.enableValidation},
+            {"executionContext", std::move(executionContext)}, {"cases", Json::array()}};
         bool nsightTraceRequested = false;
         ArtifactReportGuard shaderDebugRestore;
         std::shared_ptr<ShaderArtifactFixture> artifact;
@@ -281,7 +299,7 @@ public:
         };
         const auto persistReport = [&]() {
             syncArtifact();
-            std::ofstream output(context.outputDirectory / "MaterialBaseline.json");
+            std::ofstream output(captureRoot / "MaterialBaseline.json");
             output << report.dump(2) << '\n';
         };
         ArtifactReportGuard artifactReport;
@@ -410,7 +428,7 @@ public:
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
                 if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
-                    {.initialDecodeTimeoutMilliseconds = 10000}, log)) { return fail(log); }
+                    {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, log)) { return fail(log); }
                 if (!spec.at("scene").is_null()) {
                     if (!document.load(root / spec.at("scene").get<std::string>()) ||
                         !document.documentWarning().empty()) { return fail("Baseline scene load failed"); }
@@ -426,7 +444,7 @@ public:
                         return fail("Baseline requires an authored camera and manual exposure");
                     }
                     if (assetRoundTrip_) {
-                        const auto assetRoot = context.outputDirectory / "assets" / id;
+                        const auto assetRoot = captureRoot / "assets" / id;
                         std::filesystem::create_directories(assetRoot);
                         const auto definition = material::defaultOpenPBRDefinition();
                         std::ofstream(assetRoot / "OpenPBR.materialdef") << material::serializeMaterialDefinition(definition);
@@ -540,8 +558,9 @@ public:
                             {"alphaCutoff", material.alphaCutoff}, {"valueProgram", material.valueProgram},
                             {"valueParameters", material.valueParameters}});
                     }
-                    result["frameSequence"] = "fresh preview; frame index starts at zero; static camera; capture follows timing";
                 }
+                result["frameSequence"] = {{"captureFrame", caseFrames - 1}, {"executionIds", Json::array()},
+                    {"firstEnvironmentReadyFrame", nullptr}};
                 ArtifactReportGuard traceCaseReport;
                 if (nsightTraceFrame) {
                     result["sdkTrace"] = {{"frame", *nsightTraceFrame}, {"frames", 1},
@@ -559,7 +578,7 @@ public:
                     const auto& bytes = preview.readbackBytes();
                     if (bytes.empty()) { throw std::runtime_error("Empty differential capture: " + outputName); }
                     const auto filename = id + "-" + std::to_string(frame) + "-" + outputName + ".bin";
-                    std::ofstream file(context.outputDirectory / filename, std::ios::binary);
+                    std::ofstream file(captureRoot / filename, std::ios::binary);
                     file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
                     if (!file) { throw std::runtime_error("Cannot write differential capture"); }
                     result["captures"].push_back({{"output", outputName}, {"frame", frame}, {"file", filename},
@@ -589,6 +608,24 @@ public:
                     std::make_unique<TessellationFinalReceipt>(spec.value("captureTessellationNativeSizes", false),
                         spec.value("captureTessellationGeometry", false), captureShadowRays) : nullptr;
                 if (cloudReceipt && tessellationReceipt) { return fail("Choose one final publication receipt"); }
+                std::unique_ptr<AccumulationCountReceipt> accumulation;
+                uint32_t primeFrames = 0;
+                if (spec.contains("streamingPrimeFrames")) {
+                    const auto& requested = spec.at("streamingPrimeFrames");
+                    const auto output = spec.at("output").get<std::string>();
+                    const auto pass = output.substr(0, output.find('.'));
+                    const auto* node = graph.findNode(pass);
+                    if (!requested.is_number_unsigned() || requested == 0 || requested.get<uint64_t>() > UINT32_MAX - caseFrames ||
+                        output != pass + ".color" || !node || node->type != "ScenePathTracePass" || cloudReceipt || tessellationReceipt ||
+                        !node->runtimeProperties.value("accumulate", node->properties.value("accumulate", true)) ||
+                        node->runtimeProperties.value("samples", node->properties.at("samples")) != spec.at("samplesPerFrame") ||
+                        uint64_t(caseFrames) * spec.at("samplesPerFrame").get<uint32_t>() != spec.at("accumulatedSpp")) {
+                        return fail(id + ": streaming priming requires an accumulating PT case with an explicit sample budget");
+                    }
+                    primeFrames = requested.get<uint32_t>();
+                    result["frameSequence"]["streamingPrime"] = primeMaterialStreaming(preview, graph, *node, width, height, primeFrames);
+                    accumulation = std::make_unique<AccumulationCountReceipt>(pass);
+                }
                 for (uint32_t frame = 0; frame < caseFrames; ++frame) {
                     if (freezeStreamingFrame && frame == *freezeStreamingFrame) {
                         const auto* node = graph.findNode(freezeStreamingNode);
@@ -615,14 +652,18 @@ public:
                     const bool differentialCapture = std::find(captureFrames.begin(), captureFrames.end(), frame) != captureFrames.end();
                     const bool capture = frame + 1 == caseFrames || differentialCapture;
                     preview.setRawReadbackEnabled(capture);
-                    const bool proofFrame = (cloudReceipt || tessellationReceipt) && frame + 1 == caseFrames;
+                    const bool proofFrame = (cloudReceipt || tessellationReceipt || accumulation) && frame + 1 == caseFrames;
                     const auto rendered = [&]() {
                         const auto* shadows = captureShadowRays && proofFrame ? graph.findNode("Shadows") : nullptr;
                         if (shadows && !graph.setNodeRuntimeProperty(shadows->id, "diagnosticCaptureRays", true)) {
                             throw std::runtime_error("Cannot enable final shadow-ray capture");
                         }
-                        if (proofFrame) { preview.setDebugObserver(cloudReceipt ?
-                            static_cast<IRenderDebugObserver*>(cloudReceipt.get()) : tessellationReceipt.get()); }
+                        if (proofFrame) {
+                            IRenderDebugObserver* observer = accumulation.get();
+                            if (cloudReceipt) { observer = cloudReceipt.get(); }
+                            if (tessellationReceipt) { observer = tessellationReceipt.get(); }
+                            preview.setDebugObserver(observer);
+                        }
                         struct Reset
                         {
                             RenderGraphPreviewRenderer& preview;
@@ -671,7 +712,17 @@ public:
                         }
                         return rendered;
                     }();
-                    if (!rendered) { return fail(id + ": " + preview.lastLog()); }
+                    if (!rendered) {
+                        return fail(id + ": render failed at frame " + std::to_string(frame) + " (" +
+                            resultToString(rendered) + "), last graph log: " + preview.lastLog());
+                    }
+                    // The executor assigns this frame index to the pass context.
+                    // PT uses it for sampleFrame unless the graph pins a diagnostic value.
+                    const auto execution = preview.executionStats().executionId;
+                    if (accumulation && execution != uint64_t(primeFrames) + frame) {
+                        return fail(id + ": frame " + std::to_string(frame) + " has unexpected execution ID " + std::to_string(execution));
+                    }
+                    result["frameSequence"]["executionIds"].push_back(execution);
                     if (artifactFailureLog(preview.lastLog())) {
                         return fail(id + ": material compilation fallback: " + preview.lastLog());
                     }
@@ -685,6 +736,10 @@ public:
                     }
                     if (environment) {
                         const auto& snapshot = environment->snapshot();
+                        auto& ready = result["frameSequence"]["firstEnvironmentReadyFrame"];
+                        if (ready.is_null() && snapshot.status == EnvironmentLightingStatus::Ready && snapshot.mapAvailable) {
+                            ready = frame;
+                        }
                         Json environmentState = {{"status", static_cast<uint32_t>(snapshot.status)},
                             {"resourceRevision", snapshot.resourceRevision}, {"mapAvailable", snapshot.mapAvailable}};
                         if (environmentState != previousEnvironment) {
@@ -694,7 +749,10 @@ public:
                         }
                         if (spec.value("requireEnvironment", true) &&
                             (snapshot.status != EnvironmentLightingStatus::Ready || !snapshot.mapAvailable)) {
-                            return fail(id + ": environment not ready for every baseline sample");
+                            return fail(id + ": environment not ready at frame " + std::to_string(frame) +
+                                " (status " + std::to_string(static_cast<uint32_t>(snapshot.status)) +
+                                ", mapAvailable " + (snapshot.mapAvailable ? "true" : "false") +
+                                ", revision " + std::to_string(snapshot.resourceRevision) + ") " + snapshot.error);
                         }
                     }
                     std::vector<RenderGraphExecutionStats> completed;
@@ -732,6 +790,14 @@ public:
                         timing["nodes"].push_back(std::move(entry));
                     }
                     result[frame < warmup ? "warmup" : "frames"].push_back(std::move(timing));
+                }
+                if (accumulation) {
+                    const float actual = accumulation->read();
+                    if (actual != float(caseFrames)) {
+                        return fail(id + ": GPU history contains " + std::to_string(actual) +
+                            " frames, expected " + std::to_string(caseFrames) + ". Check streaming and history resets.");
+                    }
+                    result["frameSequence"]["accumulatedFrames"] = uint32_t(actual);
                 }
                 if (tessellationReceipt) {
                     if (!tessellationReceipt->captured || !tessellationReceipt->completed) {
@@ -777,7 +843,7 @@ public:
                         }
                         const auto file = id + "-CLASSizes.bin";
                         const auto bytes = sizes.size() * sizeof(uint32_t);
-                        std::ofstream receipt(context.outputDirectory / file, std::ios::binary);
+                        std::ofstream receipt(captureRoot / file, std::ios::binary);
                         receipt.write(reinterpret_cast<const char*>(sizes.data()), bytes);
                         if (!receipt) { return fail("Cannot write native CLAS size receipt"); }
                         result["nativeCLASSizeReceipt"] = {{"file", file}, {"count", sizes.size()}, {"bytes", bytes},
@@ -793,7 +859,7 @@ public:
                             std::memcpy(values.data(), mappedBounds, sizeof(values));
                             bounds.unmap();
                             const auto boundsFile = id + "-CLASBounds.bin";
-                            std::ofstream output(context.outputDirectory / boundsFile, std::ios::binary);
+                            std::ofstream output(captureRoot / boundsFile, std::ios::binary);
                             output.write(reinterpret_cast<const char*>(values.data()), sizeof(values));
                             if (!output) { return fail("Cannot write native template bound receipt"); }
                             result["nativeCLASBoundsReceipt"] = {{"file", boundsFile}, {"bytes", sizeof(values)}, {"values", values}};
@@ -839,7 +905,7 @@ public:
                             {"frame", caseFrames - 1}, {"scope", "final untimed frame; actual live GPU vertices unchanged"}};
                         const auto save = [&](const char* key, const char* suffix, const void* data, size_t bytes) {
                             const auto file = id + suffix;
-                            std::ofstream output(context.outputDirectory / file, std::ios::binary);
+                            std::ofstream output(captureRoot / file, std::ios::binary);
                             output.write(static_cast<const char*>(data), std::streamsize(bytes));
                             if (!output) { throw std::runtime_error("Cannot write CLAS geometry encoding receipt"); }
                             geometry[key] = file;
@@ -866,7 +932,7 @@ public:
                         }
                         const auto file = id + "-Geometry.json";
                         const auto serialized = geometry.dump(2);
-                        std::ofstream output(context.outputDirectory / file, std::ios::binary);
+                        std::ofstream output(captureRoot / file, std::ios::binary);
                         output.write(serialized.data(), std::streamsize(serialized.size()));
                         if (!output) { return fail("Cannot write CLAS encoding manifest"); }
                         result["nativeCLASGeometryReceipt"] = {{"file", file}, {"patchCount", counts[0]}};
@@ -907,7 +973,7 @@ public:
                                 {"dispatchMetadata", receipt.shadowMetadata}, {"sha256", Json::object()}};
                             const auto saveShadow = [&](const char* key, const char* suffix, const void* data, size_t bytes) {
                                 const auto filename = id + suffix;
-                                std::ofstream binary(context.outputDirectory / filename, std::ios::binary);
+                                std::ofstream binary(captureRoot / filename, std::ios::binary);
                                 binary.write(static_cast<const char*>(data), std::streamsize(bytes));
                                 if (!binary) { throw std::runtime_error("Cannot write production shadow-ray receipt"); }
                                 shadowManifest[key] = filename;
@@ -935,7 +1001,7 @@ public:
                     if (p.observerPlanetBottom[3] != 6360.0f || p.observerWorldTop[3] != 6460.0f ||
                         p.cloudLayer != std::array<float,4>{1.5f,4.0f,1.0f,1.0f} || !(altitude > 2.19 && altitude < 2.21)) { return fail("Camera must be inside active spherical cloud layer"); }
                     const auto file = id + "-physical-parameters.bin";
-                    std::ofstream receipt(context.outputDirectory / file, std::ios::binary);
+                    std::ofstream receipt(captureRoot / file, std::ios::binary);
                     receipt.write(reinterpret_cast<const char*>(cloudReceipt->bytes.data()), cloudReceipt->bytes.size());
                     if (!receipt) { return fail("Cannot write physical publication receipt"); }
                     result["physicalCloudReceipt"] = {{"frame", caseFrames - 1}, {"observedTimedFrames", 0}, {"parameterFile", file},
@@ -967,7 +1033,7 @@ public:
                     }
                 }
                 const auto filename = id + (half ? ".rgba16f" : ".rgba32f");
-                std::ofstream raw(context.outputDirectory / filename, std::ios::binary);
+                std::ofstream raw(captureRoot / filename, std::ios::binary);
                 raw.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
                 if (!raw) { return fail("Baseline HDR write failed"); }
                 result["image"] = filename;
@@ -994,8 +1060,9 @@ public:
                         }
                     }
                     preview.setRawReadbackEnabled(true);
-                    if (!preview.render(graph, width, height, outputName, true)) {
-                        return fail(preview.lastLog());
+                    if (const auto rendered = preview.render(graph, width, height, outputName, true); !rendered) {
+                        return fail(id + ": " + outputName + " readback failed at frame " + std::to_string(captureFrame) +
+                            " (" + resultToString(rendered) + "), last graph log: " + preview.lastLog());
                     }
                     if (artifact && (artifactFailureLog(preview.lastLog()) || artifact->rejected() != caseRejectedBefore)) {
                         return fail(id + ": rejected artifact request or error-material fallback: " + preview.lastLog());
@@ -1018,7 +1085,7 @@ public:
                     if (!shadowManifest.value("ordinaryVisibilityExact", false)) { return fail("Missing ordinary shadow equivalence image"); }
                     const auto filename = id + "-ShadowRays.json";
                     const auto serialized = shadowManifest.dump(2);
-                    std::ofstream manifest(context.outputDirectory / filename, std::ios::binary);
+                    std::ofstream manifest(captureRoot / filename, std::ios::binary);
                     manifest.write(serialized.data(), std::streamsize(serialized.size()));
                     if (!manifest) { return fail("Cannot write production shadow-ray manifest"); }
                     result["shadowRayReceipt"] = {{"file", filename}, {"sha256", debug::debugSha256(serialized)},
@@ -1038,12 +1105,12 @@ public:
                 traceCaseReport.persist = {};
                 report["cases"].push_back(std::move(result));
                 // Keep completed cases and invalid raw images even if a later case fails.
-                std::ofstream(context.outputDirectory / "MaterialBaseline.json") << report.dump(2) << '\n';
+                std::ofstream(captureRoot / "MaterialBaseline.json") << report.dump(2) << '\n';
                 if (nonfiniteComponents && cases.value("version", 1) < 2) {
                     return fail("Nonfinite HDR capture");
                 }
             }
-            std::ofstream output(context.outputDirectory / "MaterialBaseline.json");
+            std::ofstream output(captureRoot / "MaterialBaseline.json");
             if (artifact || nsightTraceRequested) { report["status"] = "passed"; syncArtifact(); }
             output << report.dump(2) << '\n';
             if (!output) { return fail("Baseline report write failed"); }

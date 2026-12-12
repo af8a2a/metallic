@@ -32,17 +32,19 @@ void writeMaterialReadProbe(RWByteAddressBuffer output, uint base,
 [numthreads(1, 1, 1)]
 void main(uint3 thread : SV_DispatchThreadID)
 {
-    if (thread.x >= 2u) { return; }
+    static_assert(sizeof(SceneMaterialData) == 736, "Overlay requires the current material ABI including terrain bindings");
+    if (thread.x >= 4u) { return; }
+    uint index = thread.x < 2u ? thread.x : (thread.x - 2u) | kGroomMaterialIndexBit;
     let output = resolveBuffer<RWByteAddressBuffer>(getConstants<ResourceHandle<ByteAddressBuffer>>());
-    let original = loadSceneMaterial(thread.x);
+    let original = loadSceneMaterial(index);
     SceneMaterialReadHeader originalHeader;
     originalHeader.programId = original.textureParams.z;
     originalHeader.alphaMode = original.textureParams.w;
     writeMaterialReadProbe(output, thread.x * 144u, originalHeader, materialDomain(original),
         sceneFiberParameters(original), sceneMaterialCoverageParameters(original), original.textureParams.z);
 
-    let header = loadSceneMaterialReadHeader(thread.x);
-    writeMaterialReadProbe(output, (thread.x + 2u) * 144u, header,
-        sceneMaterialReadDomain(header.programId), loadSceneMaterialReadFiber(thread.x),
-        loadSceneMaterialReadCoverage(thread.x, header.alphaMode), loadSceneMaterialReadProgramId(thread.x));
+    let header = loadSceneMaterialReadHeader(index);
+    writeMaterialReadProbe(output, (thread.x + 4u) * 144u, header,
+        sceneMaterialReadDomain(header.programId), loadSceneMaterialReadFiber(index),
+        loadSceneMaterialReadCoverage(index, header.alphaMode), loadSceneMaterialReadProgramId(index));
 }

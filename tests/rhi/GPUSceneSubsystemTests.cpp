@@ -1,4 +1,5 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/SceneColorConversion.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "RHITest.h"
@@ -534,12 +535,36 @@ public:
             return RHITestResult::fail("GPUScene accepted an out-of-range global GPU buffer view");
         }
 
+        const auto tables = gpuScene.drawSet().tableRevisions;
+        const auto fingerprint = gpuScene.material(material0)->payloadFingerprint;
+        materials[0].baseColorFactor.x = .25f;
+        const auto colorSource = makeSourceView(primitives, nodes, materials, 2, 2, 2);
+        if (gpuScene.sync(colorSource) != render::GPUSceneSyncResult::Updated ||
+            gpuScene.drawSet().generation != currentGeneration ||
+            gpuScene.drawSet().tableRevisions.instances != tables.instances ||
+            gpuScene.drawSet().tableRevisions.materials == tables.materials ||
+            gpuScene.instanceForRenderNode(0) != instance0 || !gpuScene.material(material0) ||
+            gpuScene.material(material0)->material.baseColorFactor.x != .25f ||
+            gpuScene.material(material0)->payloadFingerprint == fingerprint ||
+            gpuScene.sync(colorSource) != render::GPUSceneSyncResult::Unchanged) {
+            return RHITestResult::fail("GPUScene did not isolate a scalar color edit from geometry and instances");
+        }
+
+        // A later incompatible edit must leave the already-inspected material untouched.
+        materials[0].baseColorFactor.x = .75f;
+        materials[1].baseColorFactor.w = .5f;
+        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 2, 2, 3)) !=
+                render::GPUSceneSyncResult::RebuildRequired ||
+            gpuScene.material(material0)->material.baseColorFactor.x != .25f) {
+            return RHITestResult::fail("GPUScene partially applied an incompatible material edit");
+        }
+        materials[1].baseColorFactor.w = 1.f;
         materials[0].alphaMode = "MASK";
-        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 2, 2, 2)) !=
+        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 2, 2, 3)) !=
             render::GPUSceneSyncResult::RebuildRequired) {
             return RHITestResult::fail("GPUScene did not request rebuild after a material change");
         }
-        result = gpuScene.rebuild(makeSourceView(primitives, nodes, materials, 2, 2, 2), log);
+        result = gpuScene.rebuild(makeSourceView(primitives, nodes, materials, 2, 2, 3), log);
         if (!result || gpuScene.geometry(geometry0) != nullptr ||
             gpuScene.material(material0) != nullptr || gpuScene.instance(instance0) != nullptr ||
             gpuScene.drawSet().generation == initialDrawSetGeneration ||
@@ -1802,7 +1827,9 @@ public:
         std::unique_ptr<render::Buffer> readback;
         SUBMISSION_CHECK(device->createCommandPool(*queue).transform([&](auto rhiValue) { pool = std::move(rhiValue); }));
         SUBMISSION_CHECK(pool->createCommandBuffer().transform([&](auto rhiValue) { commands = std::move(rhiValue); }));
-        SUBMISSION_CHECK(device->createBuffer({.size = sizeof(render::GPUSceneGPUInstanceRecord),
+        constexpr uint64_t instanceBytes = sizeof(render::GPUSceneGPUInstanceRecord);
+        constexpr uint64_t materialBytes = sizeof(render::GPUSceneGPUMaterialRecord);
+        SUBMISSION_CHECK(device->createBuffer({.size = instanceBytes + materialBytes,
             .usage = render::BufferUsageBits::TransferDestination,
             .memoryLocation = render::MemoryLocation::HostReadback}).transform([&](auto rhiValue) { readback = std::move(rhiValue); }));
         struct Drain {
@@ -1811,11 +1838,16 @@ public:
         } drain{*queue};
         constexpr std::array required{render::GPUSceneSubsystem::kSubsystemId};
         render::Buffer* committedInstances = nullptr;
+        render::Buffer* committedMaterials = nullptr;
         for (uint64_t index = 0; index < 4; ++index) {
             if (index == 2) {
+                // A second sync before submission must not hide the pending color upload.
+                materials[0].baseColorFactor = float4(.25f, .25f, .25f, 1.f);
+                SUBMISSION_CHECK(subsystem->scene().sync(makeSourceView(primitives, nodes, materials, 1, 1, 2)) ==
+                    render::GPUSceneSyncResult::Updated);
                 nodes[0].worldMatrix = translationMatrix(float3(2.0f, 3.0f, 4.0f));
                 nodes[0].transformRevision = 2;
-                SUBMISSION_CHECK(subsystem->scene().sync(makeSourceView(primitives, nodes, materials, 2, 1, 1)) ==
+                SUBMISSION_CHECK(subsystem->scene().sync(makeSourceView(primitives, nodes, materials, 2, 1, 2)) ==
                     render::GPUSceneSyncResult::Updated);
             }
             SUBMISSION_CHECK(frame.begin(index + 1));
@@ -1828,33 +1860,36 @@ public:
             SUBMISSION_CHECK(subsystem->recordInitialize(*commands, view, 0, log));
             SUBMISSION_CHECK(subsystem->markViewHzbValid(view, 0, true));
             auto* instances = subsystem->globalBufferViews().instances.buffer;
-            SUBMISSION_CHECK(instances != nullptr);
-            if (index >= 2) { SUBMISSION_CHECK(instances == committedInstances); }
-            const std::array barriers{
-                render::BufferBarrierDesc{
-                    .buffer = instances,
+            auto* materialTable = subsystem->globalBufferViews().materials.buffer;
+            SUBMISSION_CHECK(instances && materialTable);
+            if (index >= 2) {
+                SUBMISSION_CHECK(instances == committedInstances && materialTable == committedMaterials);
+            }
+            const auto toTransfer = [](render::Buffer* table) {
+                return render::BufferBarrierDesc{
+                    .buffer = table,
                     .before = {render::PipelineStageBits::AllCommands, render::AccessBits::ShaderRead},
-                    .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead},
-                },
+                    .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead}};
+            };
+            std::array barriers{
+                toTransfer(instances), toTransfer(materialTable),
                 render::BufferBarrierDesc{
                     .buffer = readback.get(),
                     .before = {},
                     .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferWrite},
                 }};
-            if (auto commandResult = commands->synchronize({.buffers = {barriers.data(), 2}}); !commandResult) { return RHITestResult::fail(std::string("synchronize failed: ") + render::resultToString(commandResult)); }
-            {
-                auto sourceSlice = instances->slice({0, sizeof(render::GPUSceneGPUInstanceRecord)});
-                if (!sourceSlice) { return RHITestResult::fail(std::string("source slice failed: ") + render::resultToString(sourceSlice)); }
-                auto destinationSlice = readback.get()->slice({0, sizeof(render::GPUSceneGPUInstanceRecord)});
-                if (!destinationSlice) { return RHITestResult::fail(std::string("destination slice failed: ") + render::resultToString(destinationSlice)); }
-                if (auto commandResult = commands->copyBuffer(*sourceSlice, *destinationSlice); !commandResult) { return RHITestResult::fail(std::string("copyBuffer failed: ") + render::resultToString(commandResult)); }
-            }
-            const render::BufferBarrierDesc restore{
-                .buffer = instances,
-                .before = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead},
-                .after = {render::PipelineStageBits::AllCommands, render::AccessBits::ShaderRead},
+            SUBMISSION_CHECK(commands->synchronize({.buffers = {barriers.data(), 3}}));
+            const auto copy = [&](render::Buffer* table, uint64_t offset, uint64_t bytes) -> render::Result<> {
+                auto src = table->slice({0, bytes});
+                if (!src) { return std::unexpected(src.error()); }
+                auto dst = readback->slice({offset, bytes});
+                if (!dst) { return std::unexpected(dst.error()); }
+                return commands->copyBuffer(*src, *dst);
             };
-            if (auto commandResult = commands->synchronize({.buffers = {&restore, 1}}); !commandResult) { return RHITestResult::fail(std::string("synchronize failed: ") + render::resultToString(commandResult)); }
+            SUBMISSION_CHECK(copy(instances, 0, instanceBytes));
+            SUBMISSION_CHECK(copy(materialTable, instanceBytes, materialBytes));
+            for (size_t i = 0; i < 2; ++i) { std::swap(barriers[i].before, barriers[i].after); }
+            SUBMISSION_CHECK(commands->synchronize({.buffers = {barriers.data(), 2}}));
             SUBMISSION_CHECK(host.recordPostGraph(*commands, nullptr, required, log));
             SUBMISSION_CHECK(commands->end());
             host.endFrame();
@@ -1865,6 +1900,7 @@ public:
                 else { SUBMISSION_CHECK(pool->reset()); frame.cancel(); }
                 SUBMISSION_CHECK(subsystem->gpuUploadStats().fullUploadCount == previousStats.fullUploadCount);
                 SUBMISSION_CHECK(subsystem->gpuUploadStats().instanceUploadCount == previousStats.instanceUploadCount);
+                SUBMISSION_CHECK(subsystem->gpuUploadStats().materialUploadCount == previousStats.materialUploadCount);
                 SUBMISSION_CHECK(subsystem->gpuUploadStats().uploadedByteCount == previousStats.uploadedByteCount);
                 SUBMISSION_CHECK(!subsystem->globalBufferViews().validFor(
                     subsystem->drawSet().generation, subsystem->drawSet().revision));
@@ -1880,14 +1916,21 @@ public:
             SUBMISSION_CHECK(tracker.submit({.commandBuffers = {buffers, 1}}, frame));
             SUBMISSION_CHECK(frame.wait(5'000'000'000ull));
             committedInstances = instances;
+            committedMaterials = materialTable;
             SUBMISSION_CHECK(subsystem->gpuUploadStats().fullUploadCount == 1);
             SUBMISSION_CHECK(subsystem->gpuUploadStats().instanceUploadCount == (index == 3 ? 1u : 0u));
+            SUBMISSION_CHECK(subsystem->gpuUploadStats().materialUploadCount == (index == 3 ? 1u : 0u));
             readback->invalidate();
             const void* mapped = readback->map();
             SUBMISSION_CHECK(mapped != nullptr);
             render::GPUSceneGPUInstanceRecord instance;
             std::memcpy(&instance, mapped, sizeof(instance));
+            render::GPUSceneGPUMaterialRecord material;
+            std::memcpy(&material, static_cast<const std::byte*>(mapped) + instanceBytes, sizeof(material));
             readback->unmap();
+            const auto expected = render::resolveWorkingMaterial(materials[0]).baseColorFactor;
+            SUBMISSION_CHECK(material.baseColor[0] == expected.x && material.baseColor[1] == expected.y &&
+                material.baseColor[2] == expected.z && material.baseColor[3] == expected.w);
             SUBMISSION_CHECK(std::memcmp(instance.worldMatrix.data(), nodes[0].worldMatrix.a, sizeof(float) * 16) == 0);
         }
         return RHITestResult::pass();

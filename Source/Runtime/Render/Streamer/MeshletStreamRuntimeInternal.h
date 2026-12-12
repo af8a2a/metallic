@@ -322,6 +322,27 @@ private:
     std::unique_ptr<ComputePipeline> blasInputPipeline_;
 };
 
+// One generation of terminal roots. Static runtimes release the workspace when
+// all roots are accepted; dynamic geometry retains it for in-place rebuilds.
+// A recorded build holds the workspace independently until its submission retires.
+struct MeshletStreamRuntime::FallbackBLASBuild {
+    struct Workspace {
+        std::unique_ptr<Buffer> references, scratch, infos, destinations;
+        std::unique_ptr<Buffer> metadata, pages, count, selected; // GPU allocation only
+    };
+    struct Allocation {
+        std::weak_ptr<void> lifetime;
+        uint64_t bytes;
+    };
+    std::shared_ptr<Workspace> workspace;
+    std::vector<Allocation> allocations;
+    size_t remainingPrimitives = 0;
+    uint64_t totalReferences = 0;
+    uint64_t scratchBytes = 0;
+    uint64_t scratchAlignment = 1;
+    bool retainForDynamicGeometry = false;
+};
+
 class MeshletStreamRuntime::GPUFallbackPass {
 public:
     struct Push {
@@ -330,14 +351,15 @@ public:
         uint64_t referenceAddress, storageAddress;
     };
     static_assert(sizeof(Push) == 64);
-    Result<> initialize(MeshletStreamRuntime& runtime, Device& device, std::string& log);
+    Result<> initialize(Device& device, std::string& log);
+    Result<> populateWorkspace(MeshletStreamRuntime& runtime, Device& device,
+        FallbackBLASBuild::Workspace& workspace, std::string& log);
     Result<> record(MeshletStreamRuntime& runtime, CommandBuffer& commands);
 private:
     static constexpr uint64_t kABI = 0x434c415346414c01ull;
     Device* device_ = nullptr;
     ComputeKernel kernel_;
     uint32_t primitiveCount_ = 0, totalReferences_ = 0, maxReferences_ = 0;
-    std::unique_ptr<Buffer> metadata_, pages_, infos_, destinations_, count_, selected_, scratch_;
 };
 
 class MeshletStreamRuntime::TLASInputPass {

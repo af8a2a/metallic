@@ -13,6 +13,15 @@ public float2 environmentFilterUv(float3 direction)
         acos(clamp(direction.y, -1.0, 1.0)) / 3.14159265359);
 }
 
+// One rounding for 2*pi*u - pi in the path tracer and the diffuse SH integral.
+// A rounded intermediate product changes the longitude at some texel centers.
+public float environmentLongitudeFromU(float u)
+{
+    const float pi = 3.14159265358979323846;
+    return fma(u, 2.0 * pi, -pi);
+}
+
+// Keep the existing sampling grid for the fixed 256 x 128 specular prefilter.
 public float3 environmentFilterDirection(float2 uv)
 {
     float theta = uv.y * 3.14159265359;

@@ -36,16 +36,33 @@ bool contains(const std::vector<ShaderRequest>& catalog, const ShaderRequest& re
     return std::find(catalog.begin(), catalog.end(), request) != catalog.end();
 }
 
-// Preserve the historical catalog order/count contract independently of the
-// appended complete default PathTrace policies.
-size_t legacyWarmupPrefixSize(const std::vector<ShaderRequest>& catalog)
+// The runtime warms trusted inline roots for PT and Deferred. Shader factories
+// still expose the descriptor-buffer form for explicit opt-out graphs.
+ShaderRequest defaultSceneRoot(ShaderRequest request)
 {
-    const auto first = std::find_if(catalog.begin(), catalog.end(), [](const auto& request) {
-        return std::any_of(request.defines.begin(), request.defines.end(), [](const auto& define) {
-            return define.first == "METALLIC_INLINE_COMPUTE_ROOT";
-        });
-    });
-    return static_cast<size_t>(first - catalog.begin());
+    if (isPathTraceShaderRequest(request) || isDeferredShaderRequest(request)) {
+        applyPathTraceShaderPolicy(request, {});
+    }
+    return request;
+}
+
+void checkSceneWarmupRoots(const std::vector<ShaderRequest>& catalog, bool hasRTXCR)
+{
+    size_t pathTrace = 0, deferred = 0;
+    for (const auto& request : catalog) {
+        if (isPathTraceShaderRequest(request)) { ++pathTrace; }
+        else if (isDeferredShaderRequest(request)) { ++deferred; }
+        else { continue; }
+        const auto policy = parsePathTraceShaderPolicy(request);
+        ASSERT_TRUE(policy) << request.entry;
+        EXPECT_TRUE(policy->inlineComputeRoot && policy->trustedSceneParameters);
+        EXPECT_FALSE(policy->textureFeedbackWave);
+    }
+    // Count the affected source families independently of VSM and editor
+    // permutations. Specialization preserves distinct native policies.
+    const bool aces = sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
+    EXPECT_EQ(pathTrace, aces && hasRTXCR ? 6u : 11u);
+    EXPECT_EQ(deferred, aces ? 3u : 11u);
 }
 
 // Independent old OpenPBR request construction for static fallback expectations.
@@ -766,6 +783,15 @@ TEST(ShaderRequests, DirectionalCacheNeverUsesSpatialKeyReprojection)
     EXPECT_EQ(directional.defines, (std::vector<std::pair<std::string, std::string>>{{"SHARC_BLEND_ADJACENT_LEVELS", "0"}}));
 }
 
+TEST(ShaderRequests, VSMStaticPageHZBWarmupMatchesUninstrumentedBuild)
+{
+    const auto requests = makeVirtualShadowMapRequests({.staticPageHZB = true});
+    const auto hzb = std::ranges::find(requests, "vsmBuildStaticPageHZBMain", &ShaderRequest::entry);
+    ASSERT_NE(hzb, requests.end());
+    const std::pair<std::string, std::string> disabled{"VSM_WORKLOAD_DIAGNOSTICS", "0"};
+    EXPECT_EQ(std::ranges::count(hzb->defines, disabled), 1);
+}
+
 TEST(ShaderRequests, DeferredDoesNotRequestRayTracingCapabilities)
 {
     auto options = standardSceneOptions();
@@ -783,36 +809,34 @@ TEST(ShaderRequests, CatalogCoversProductionSceneVariantsWithoutDuplicateRequest
 {
     const auto catalog = builtinShaderWarmupRequests(METALLIC_RTXCR_SHADER_INCLUDE_DIR);
     EXPECT_TRUE(contains(catalog, makeColorResizeShaderRequest()));
-    size_t deferredCount = 0;
-    for (size_t i = 0; i < catalog.size(); ++i) {
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), catalog[i]), 1);
-        if (catalog[i].module == "Features/VisibilityBuffer/VisibilityBufferDeferred") { ++deferredCount; }
+    checkSceneWarmupRoots(catalog, !std::string_view(METALLIC_RTXCR_SHADER_INCLUDE_DIR).empty());
+    for (const auto& request : catalog) {
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 1);
     }
-    EXPECT_EQ(deferredCount, sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg ? 6u : 22u);
     {
         auto options = standardSceneOptions();
         for (auto program : {SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides,
                 SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides,
                 SceneShaderProgram::RealtimeLighting, SceneShaderProgram::SharcClear,
                 SceneShaderProgram::SharcResolve, SceneShaderProgram::OpenPBRSharcResolve}) {
-            EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(program, options)));
+            EXPECT_TRUE(contains(catalog, defaultSceneRoot(makeSceneShaderRequest(program, options))));
         }
         for (const char* name : {"SHARC_UPDATE", "SHARC_QUERY"}) {
             const SlangMacroDefine define{name, "1"};
-            EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::PathTrace, options, {&define, 1})));
-            EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options, {&define, 1})));
-            EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&define, 1})));
+            EXPECT_TRUE(contains(catalog, makePathTraceShaderRequest(SceneShaderProgram::PathTrace, options, {&define, 1})));
+            EXPECT_TRUE(contains(catalog, makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options, {&define, 1})));
+            EXPECT_TRUE(contains(catalog, makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&define, 1})));
         }
     }
     {
         for (bool guides : {false, true}) {
             auto options = standardSceneOptions();
             options.upscalerGuides = guides;
-            EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::Deferred, options)));
+            EXPECT_TRUE(contains(catalog, defaultSceneRoot(makeSceneShaderRequest(SceneShaderProgram::Deferred, options))));
             for (int materialClass = 0; materialClass < 5; ++materialClass) {
                 const std::string value = std::to_string(materialClass);
                 const SlangMacroDefine define{"MATERIAL_CLASS", value.c_str()};
-                EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&define, 1})));
+                EXPECT_TRUE(contains(catalog, defaultSceneRoot(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&define, 1}))));
             }
         }
     }
@@ -842,7 +866,7 @@ TEST(ShaderRequests, OrdinaryShadersExcludeNeuralTextureVariants)
 TEST_F(ShaderRequestCompileTest, PrewarmedOpenPBRHitsTheRuntimeRequestCache)
 {
     const auto catalog = builtinShaderWarmupRequests(METALLIC_RTXCR_SHADER_INCLUDE_DIR);
-    const auto runtime = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, standardSceneOptions());
+    const auto runtime = makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTrace, standardSceneOptions());
     const auto warmup = std::find(catalog.begin(), catalog.end(), runtime);
     ASSERT_NE(warmup, catalog.end());
     const auto directory = std::filesystem::path(TEST_BINARY_DIR) / "shader-request-cache" /
@@ -942,9 +966,8 @@ TEST_F(ShaderRequestCompileTest, LocalMaterialProgramsWarmBeforeRuntimeCreatesTh
     studio["id"] = "studio-white-test";
     write(root / "build/MaterialValidation/WhiteStudio02/Catalog.json", {{"version", 1}, {"samples", {studio}}});
     const auto requests = metallic::tools::materialShaderWarmupRequests(root, METALLIC_RTXCR_SHADER_INCLUDE_DIR);
-    // One CLAS path trace request and both flat Deferred root transports.
-    // Global/local camera choices deduplicate within each transport.
-    ASSERT_EQ(requests.size(), 3u);
+    // Only the runtime's trusted inline root is prewarmed for each pass.
+    ASSERT_EQ(requests.size(), 2u);
     metallic::scene::RenderMaterial material;
     material.valueProgram = valueProgram;
     std::string diagnostics;
@@ -959,11 +982,9 @@ TEST_F(ShaderRequestCompileTest, LocalMaterialProgramsWarmBeforeRuntimeCreatesTh
         auto options = standardSceneOptions();
         options.customMaterials = true;
         options.materialInclude = directory.string();
-        auto runtime = makeSceneShaderRequest(program, options);
-        if (program == SceneShaderProgram::Deferred) {
-            EXPECT_TRUE(contains(requests, runtime));
-            applyPathTraceShaderPolicy(runtime, {.trustedSceneParameters = true});
-        }
+        const auto descriptor = makeSceneShaderRequest(program, options);
+        EXPECT_FALSE(contains(requests, descriptor));
+        const auto runtime = defaultSceneRoot(descriptor);
         const auto warmed = std::find(requests.begin(), requests.end(), runtime);
         ASSERT_NE(warmed, requests.end());
         const ShaderRequestView warmupSource(*warmed);
@@ -993,7 +1014,7 @@ TEST_F(ShaderRequestCompileTest, LocalMaterialProgramsWarmBeforeRuntimeCreatesTh
         {{"type", "VisibilityBufferDeferredPass"}, {"properties", {{"materialBinning", true}, {"programBinning", true}}}}
     }}});
     const auto binnedRequests = metallic::tools::materialShaderWarmupRequests(root, METALLIC_RTXCR_SHADER_INCLUDE_DIR);
-    ASSERT_EQ(binnedRequests.size(), 10u);
+    ASSERT_EQ(binnedRequests.size(), 5u);
     auto binnedOptions = standardSceneOptions();
     binnedOptions.customMaterials = true;
     binnedOptions.materialInclude = directory.string();
@@ -1004,7 +1025,7 @@ TEST_F(ShaderRequestCompileTest, LocalMaterialProgramsWarmBeforeRuntimeCreatesTh
         for (const bool inlineRoot : {false, true}) {
             auto runtime = descriptorRequest;
             applyPathTraceShaderPolicy(runtime, {.inlineComputeRoot = inlineRoot, .trustedSceneParameters = inlineRoot});
-            EXPECT_EQ(std::count(binnedRequests.begin(), binnedRequests.end(), runtime), 1);
+            EXPECT_EQ(std::count(binnedRequests.begin(), binnedRequests.end(), runtime), inlineRoot ? 1 : 0);
         }
     }
     std::filesystem::remove(root / "Sample/Scene.gltf");
@@ -1015,10 +1036,10 @@ TEST(ShaderRequests, CoversStreamPrecisionViewAndDisplaySettings)
 {
     const auto requests = builtinShaderWarmupRequests(METALLIC_RTXCR_SHADER_INCLUDE_DIR);
     auto scene = standardSceneOptions();
-    EXPECT_TRUE(contains(requests, makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, scene)));
+    EXPECT_TRUE(contains(requests, makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTrace, scene)));
     for (bool half : {false, true}) {
         scene.deferredFloat16 = half;
-        EXPECT_TRUE(contains(requests, makeSceneShaderRequest(SceneShaderProgram::Deferred, scene)));
+        EXPECT_TRUE(contains(requests, defaultSceneRoot(makeSceneShaderRequest(SceneShaderProgram::Deferred, scene))));
     }
     EXPECT_TRUE(contains(requests, makeEditorDisplayShaderRequest("editorDisplayFragment", false,
         true, true, std::to_string(203.0f))));
@@ -1202,7 +1223,7 @@ TEST_F(ShaderRequestCompileTest, DeferredBackgroundCanonicalizationPreservesAllF
             SCOPED_TRACE(guides);
             SCOPED_TRACE(half);
             const SceneShaderOptions options{.deferredFloat16 = half, .upscalerGuides = guides};
-                const auto runtime = makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&materialClass, 1});
+                const auto runtime = defaultSceneRoot(makeSceneShaderRequest(SceneShaderProgram::DeferredBinned, options, {&materialClass, 1}));
                 auto original = runtime;
                 original.descriptorHeapMode = SlangDescriptorHeapMode::Mapped;
                 original.optimizationLevel = SlangShaderOptimizationLevel::O1;
@@ -1256,9 +1277,9 @@ TEST(ShaderRequests, DLSSRRWarmupContainsCompleteDefaultGuideRequests)
             EXPECT_EQ(std::count(catalog.begin(), catalog.end(), runtime), 1);
             const auto legacy = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
             EXPECT_NE(runtime, legacy);
-            EXPECT_EQ(std::count(catalog.begin(), catalog.end(), legacy), 1);
+            EXPECT_EQ(std::count(catalog.begin(), catalog.end(), legacy), 0);
         }
-        ASSERT_LT(legacyWarmupPrefixSize(catalog), catalog.size());
+        checkSceneWarmupRoots(catalog, options.hasRTXCR);
         for (const auto& request : catalog) {
             EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 1);
         }
@@ -1292,16 +1313,15 @@ TEST(ShaderRequests, SingleSampleGuideWarmupRetainsBothRuntimePolicies)
         const SceneShaderOptions options{.hasRTXCR = !include.empty(), .rtxcrInclude = include};
         const SlangMacroDefine base[]{{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
         const SlangMacroDefine query[]{{"SHARC_QUERY", "1"}, {"METALLIC_PT_SINGLE_SAMPLE", "1"}};
-        ASSERT_EQ(legacyWarmupPrefixSize(catalog), (sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg)
-            ? (include.empty() ? 207u : 203u) : (include.empty() ? 215u : 216u));
+        checkSceneWarmupRoots(catalog, options.hasRTXCR);
         const bool shared = options.hasRTXCR && sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
         const size_t singleRequests = shared ? 1u : 2u;
-        const size_t legacySize = legacyWarmupPrefixSize(catalog);
-        const size_t prefixSize = legacySize - singleRequests - 2u;
+        ASSERT_GE(catalog.size(), singleRequests + 3u);
+        const size_t prefixSize = catalog.size() - singleRequests - 2u;
         EXPECT_EQ(catalog[prefixSize - 1], makeVirtualShadowMapTemporalRequest());
-        EXPECT_EQ(catalog[prefixSize], makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, base));
-        EXPECT_EQ(catalog[prefixSize + (shared ? 0u : 1u)], makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, query));
-        for (size_t i = 0; i < legacySize; ++i) {
+        EXPECT_EQ(catalog[prefixSize], makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, base));
+        EXPECT_EQ(catalog[prefixSize + (shared ? 0u : 1u)], makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, query));
+        for (size_t i = 0; i < catalog.size(); ++i) {
             const auto singles = std::count_if(catalog[i].defines.begin(), catalog[i].defines.end(), [](const auto& define) {
                 return define.first == "METALLIC_PT_SINGLE_SAMPLE";
             });
@@ -1323,11 +1343,12 @@ TEST(ShaderRequests, SingleSampleGuideWarmupMatchesRuntimeOrderedDescriptors)
         // Mirror ScenePathTracePass's existing extraDefines-then-SINGLE suffix.
         std::vector<SlangMacroDefine> defines;
         if (query) { defines.push_back({"SHARC_QUERY", "1"}); }
-        const auto multi = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
+        const auto multi = makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
         defines.push_back({"METALLIC_PT_SINGLE_SAMPLE", "1"});
-        const auto runtime = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
+        const auto runtime = makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
         const bool shared = options.hasRTXCR && sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
-        EXPECT_EQ(catalog[legacyWarmupPrefixSize(catalog) - (shared || query ? 3 : 4)], runtime);
+        ASSERT_GE(catalog.size(), 4u);
+        EXPECT_EQ(catalog[catalog.size() - (shared || query ? 3u : 4u)], runtime);
         EXPECT_NE(runtime, multi);
         EXPECT_EQ(std::count(catalog.begin(), catalog.end(), multi), 1);
         std::vector<std::pair<std::string, std::string>> expected{
@@ -1338,6 +1359,8 @@ TEST(ShaderRequests, SingleSampleGuideWarmupMatchesRuntimeOrderedDescriptors)
         if (shared || query) { expected.emplace_back("SHARC_QUERY", "1"); }
         expected.emplace_back("METALLIC_PT_SINGLE_SAMPLE", "1");
         if (shared) { expected.emplace_back("METALLIC_PT_SINGLE_CACHE_QUERY_SPECIALIZATION", "1"); }
+        expected.emplace_back("METALLIC_INLINE_COMPUTE_ROOT", "1");
+        expected.emplace_back("METALLIC_TRUSTED_SCENE_RESOURCE_BYTES", std::to_string(sizeof(SceneResourceParameters)));
         EXPECT_EQ(runtime.defines, expected);
         EXPECT_EQ(runtime.capabilities, (std::vector<std::string>{"spvRayQueryKHR", "SPV_NV_cluster_acceleration_structure",
             "spvRayTracingClusterAccelerationStructureNV", "spvGroupNonUniformBallot"}));
@@ -1380,12 +1403,11 @@ TEST(ShaderRequests, HZBSPDWarmupAppendsRuntimeOrderedDescriptors)
 {
     for (const auto& include : {std::string{}, std::string{"C:/RTXCR"}}) {
         const auto catalog = builtinShaderWarmupRequests(include);
-        ASSERT_EQ(legacyWarmupPrefixSize(catalog), (sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg)
-            ? (include.empty() ? 207u : 203u) : (include.empty() ? 215u : 216u));
+        ASSERT_GE(catalog.size(), 2u);
         for (uint32_t wave = 0; wave < 2; ++wave) {
             const ShaderRequest runtime{.module = kHZBSPDModule, .entry = kHZBSPDEntryPoint,
                 .defines = {{kHZBSPDWaveOpsDefine, wave ? "1" : "0"}}};
-            const auto& warmup = catalog[legacyWarmupPrefixSize(catalog) - 2 + wave];
+            const auto& warmup = catalog[catalog.size() - 2 + wave];
             EXPECT_EQ(warmup, runtime);
             EXPECT_TRUE(warmup.capabilities.empty());
             EXPECT_TRUE(warmup.searchPaths.empty());
@@ -1415,7 +1437,7 @@ TEST(ShaderRequests, OpenPBRRayPipelineKeepsCanonicalSourceAndNativePolicies)
             "Features/PathTracing/OpenPBRRayPipelinePathTraceGuides");
         EXPECT_EQ(pipeline.entry, plainSource ? "openPbrRayPipelinePathTraceMain" : "openPbrRayPipelinePathTraceGuidesMain");
         EXPECT_FALSE(contains(catalog, pipeline));
-        EXPECT_TRUE(contains(catalog, query));
+        EXPECT_TRUE(contains(catalog, defaultSceneRoot(query)));
         ASSERT_EQ(pipeline.defines.back(), (std::pair<std::string, std::string>{"METALLIC_PT_RAY_PIPELINE", "1"}));
         ASSERT_EQ(pipeline.capabilities.back(), "spvRayTracingKHR");
         pipeline.defines.pop_back();
@@ -1497,7 +1519,7 @@ TEST(ShaderRequests, PrimaryGuideSplitIsOptInAndKeepsSingleSourcePolicy)
     EXPECT_EQ(continuation.entry, "openPbrPathContinuationMain");
     EXPECT_FALSE(contains(catalog, primary));
     EXPECT_FALSE(contains(catalog, continuation));
-    EXPECT_TRUE(contains(catalog, fused));
+    EXPECT_TRUE(contains(catalog, defaultSceneRoot(fused)));
     EXPECT_EQ(primary.defines, fused.defines);
     ASSERT_FALSE(continuation.defines.empty());
     EXPECT_EQ(continuation.defines.back(), (std::pair<std::string, std::string>{"METALLIC_PT_SPLIT_PRIMARY", "1"}));
@@ -1534,7 +1556,8 @@ TEST(ShaderRequests, PrimaryGuideSplitSupportsCacheOffAndSharcQueryAndRejectsUnq
     EXPECT_EQ(primaryOff, primaryQuery);
     const auto contOff = makeOpenPBRPrimarySplitShaderRequest(options, single, false);
     const auto contQuery = makeOpenPBRPrimarySplitShaderRequest(options, query, false);
-    EXPECT_EQ(contOff, contQuery);
+    const bool shared = options.hasRTXCR && sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
+    EXPECT_EQ(contOff == contQuery, shared);
     for (bool primary : {true, false}) {
         EXPECT_THROW(makeOpenPBRPrimarySplitShaderRequest(options, {}, primary), std::invalid_argument);
         EXPECT_THROW(makeOpenPBRPrimarySplitShaderRequest(options, update, primary), std::invalid_argument);
@@ -1576,14 +1599,14 @@ TEST(ShaderRequests, OpenPBRGuideTrainingSharesThePathTraceRequest)
 {
     const SlangMacroDefine update{"SHARC_UPDATE", "1"};
     const auto options = standardSceneOptions();
-    const auto path = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options, {&update, 1});
-    const auto guides = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&update, 1});
+    const auto path = makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options, {&update, 1});
+    const auto guides = makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&update, 1});
     EXPECT_EQ(guides, path);
     const auto catalog = builtinShaderWarmupRequests(METALLIC_RTXCR_SHADER_INCLUDE_DIR);
     EXPECT_EQ(std::count(catalog.begin(), catalog.end(), path), 1);
-    EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options)));
+    EXPECT_TRUE(contains(catalog, makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options)));
     const SlangMacroDefine query{"SHARC_QUERY", "1"};
-    EXPECT_TRUE(contains(catalog, makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&query, 1})));
+    EXPECT_TRUE(contains(catalog, makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, {&query, 1})));
 }
 
 TEST(ShaderRequests, OpenPBRGuideTrainingPreservesCustomOptionsAndDefineOrder)
@@ -1649,11 +1672,7 @@ TEST(ShaderRequests, DeferredRuntimeGuidesKeepCatalogAndOtherProgramAxes)
 {
     for (const auto& include : {std::string{}, std::string{"C:/RTXCR"}}) {
         const auto catalog = builtinShaderWarmupRequests(include);
-        EXPECT_EQ(legacyWarmupPrefixSize(catalog), (sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg)
-            ? (include.empty() ? 207u : 203u) : (include.empty() ? 215u : 216u));
-        EXPECT_EQ(std::count_if(catalog.begin(), catalog.end(), [](const auto& request) {
-            return request.module == "Features/VisibilityBuffer/VisibilityBufferDeferred";
-        }), sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg ? 6 : 22);
+        checkSceneWarmupRoots(catalog, !include.empty());
         for (const auto& request : catalog) {
             EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 1);
         }
@@ -2274,7 +2293,7 @@ TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
 {
-    static_assert(sizeof(SceneRealtimeResourceParameters) == 504);
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 520);
     static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
@@ -2285,6 +2304,7 @@ TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderReq
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorBlocks) == 488);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 496);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedbackReadback) == 500);
 
     const SceneShaderOptions base;
     auto vt = base;
@@ -2586,8 +2606,7 @@ TEST(ShaderRequests, OpenPBRCacheQueryCatalogRetainsAllRuntimePolicies)
         const SceneShaderOptions options{.hasRTXCR = !include.empty(), .rtxcrInclude = include};
         const bool shared = options.hasRTXCR && sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
         const auto catalog = builtinShaderWarmupRequests(include);
-        EXPECT_EQ(legacyWarmupPrefixSize(catalog), sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg
-            ? (include.empty() ? 207u : 203u) : (include.empty() ? 215u : 216u));
+        checkSceneWarmupRoots(catalog, options.hasRTXCR);
         EXPECT_EQ(makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options) ==
             makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options), shared);
         for (auto program : {SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides}) {
@@ -2595,15 +2614,15 @@ TEST(ShaderRequests, OpenPBRCacheQueryCatalogRetainsAllRuntimePolicies)
             const auto off = makeSceneShaderRequest(program, options);
             const auto on = makeSceneShaderRequest(program, options, {&query, 1});
             EXPECT_EQ(off == on, shared);
-            EXPECT_EQ(std::count(catalog.begin(), catalog.end(), off), 1);
-            EXPECT_EQ(std::count(catalog.begin(), catalog.end(), on), 1);
+            EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(off)), 1);
+            EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(on)), 1);
             EXPECT_EQ(makeSceneShaderRequest(program, options, {&update, 1}),
                 legacyOpenPBRFactoryRequest(program, options, {&update, 1}));
             for (const auto& defines : {std::vector<SlangMacroDefine>{{"METALLIC_PT_SINGLE_SAMPLE", "1"}},
                     std::vector<SlangMacroDefine>{{"SHARC_QUERY", "1"}, {"METALLIC_PT_SINGLE_SAMPLE", "1"}}}) {
                 const auto single = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
                 EXPECT_EQ(openPBRCacheQuerySpecializationValue(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines), -1);
-                EXPECT_EQ(std::count(catalog.begin(), catalog.end(), single), 1);
+                EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(single)), 1);
                 const auto native = sceneShaderSpecializationConstants(SceneShaderProgram::OpenPBRPathTraceGuides, options, defines);
                 if (shared) {
                     ASSERT_EQ(native.size(), 1u);
@@ -2633,7 +2652,7 @@ TEST(ShaderRequests, StandardPathCacheQuerySharesOnlySourceAndKeepsDistinctNativ
     }
     EXPECT_EQ(on, expected);
     EXPECT_EQ(off, legacyStandardPathFactoryRequest(program, options));
-    EXPECT_EQ(off.defines.size(), 6u);
+    EXPECT_EQ(off.defines.size(), 5u);
     EXPECT_NE(off, on);
     EXPECT_EQ(standardPathCacheQuerySpecializationValue(program, options, {}), -1);
     EXPECT_EQ(openPBRCacheQuerySpecializationValue(program, options, {}), -1);
@@ -2766,23 +2785,22 @@ TEST(ShaderRequests, StandardPathCacheQueryCatalogRetainsBothRuntimePolicies)
         const SceneShaderOptions options{.hasRTXCR = !include.empty(), .rtxcrInclude = include};
         const bool shared = options.hasRTXCR && sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
         const auto catalog = builtinShaderWarmupRequests(include);
-        EXPECT_EQ(legacyWarmupPrefixSize(catalog), sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg
-            ? (include.empty() ? 207u : 203u) : (include.empty() ? 215u : 216u));
+        checkSceneWarmupRoots(catalog, options.hasRTXCR);
         const SlangMacroDefine query{"SHARC_QUERY", "1"}, update{"SHARC_UPDATE", "1"};
         const auto off = makeSceneShaderRequest(program, options);
         const auto on = makeSceneShaderRequest(program, options, {&query, 1});
         EXPECT_NE(off, on);
         EXPECT_EQ(off, legacyStandardPathFactoryRequest(program, options));
         EXPECT_TRUE(sceneShaderSpecializationConstants(program, options).empty());
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), off), 1);
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), on), 1);
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), makeSceneShaderRequest(program, options, {&update, 1})), 1);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(off)), 1);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(on)), 1);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), makePathTraceShaderRequest(program, options, {&update, 1})), 1);
         EXPECT_EQ(makeSceneShaderRequest(program, options, {&update, 1}), legacyStandardPathFactoryRequest(program, options, {&update, 1}));
         EXPECT_TRUE(sceneShaderSpecializationConstants(program, options, {&update, 1}).empty());
         const auto guides = makeSceneShaderRequest(SceneShaderProgram::PathTraceGuides, options);
         EXPECT_EQ(guides == on, shared);
         EXPECT_NE(guides, off);
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), guides), 1);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(guides)), 1);
         const auto guidePolicy = sceneShaderSpecializationConstants(SceneShaderProgram::PathTraceGuides, options);
         if (shared) {
             ASSERT_EQ(guidePolicy.size(), 2u);
@@ -2912,15 +2930,14 @@ TEST(ShaderRequests, SingleGuideCacheQueryCatalogRetainsBothRuntimePolicies)
         const SceneShaderOptions options{.hasRTXCR = !include.empty(), .rtxcrInclude = include};
         const bool shared = options.hasRTXCR && sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg;
         const auto catalog = builtinShaderWarmupRequests(include);
-        EXPECT_EQ(legacyWarmupPrefixSize(catalog), sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg
-            ? (include.empty() ? 207u : 203u) : (include.empty() ? 215u : 216u));
+        checkSceneWarmupRoots(catalog, options.hasRTXCR);
         const SlangMacroDefine offDefines[]{{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
         const SlangMacroDefine onDefines[]{{"SHARC_QUERY", "1"}, {"METALLIC_PT_SINGLE_SAMPLE", "1"}};
         const auto off = makeSceneShaderRequest(program, options, offDefines);
         const auto on = makeSceneShaderRequest(program, options, onDefines);
         EXPECT_EQ(off == on, shared);
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), off), 1);
-        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), on), 1);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(off)), 1);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), defaultSceneRoot(on)), 1);
         for (const auto& shape : {std::span<const SlangMacroDefine>(offDefines), std::span<const SlangMacroDefine>(onDefines)}) {
             EXPECT_EQ(openPBRCacheQuerySpecializationValue(program, options, shape), -1);
             const auto policy = sceneShaderSpecializationConstants(program, options, shape);
@@ -3054,7 +3071,7 @@ TEST_F(ShaderRequestCompileTest, CoverageOnlyWarmupTracksCodeButNotInstanceParam
         auto options = standardSceneOptions();
         options.customCoverage = true;
         options.coverageInclude = directory.string();
-        const auto runtime = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options);
+        const auto runtime = makePathTraceShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options);
         EXPECT_EQ(requests.front(), runtime);
         const ShaderRequestView warmupSource(requests.front());
         const auto compiled = compileSlangShaderToSpirv(warmupSource.desc(), cache, diagnostics);

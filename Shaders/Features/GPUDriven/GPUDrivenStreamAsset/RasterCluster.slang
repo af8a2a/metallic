@@ -9,6 +9,7 @@ using Metallic.GPUDriven;
 import Material;
 using Metallic.Material;
 import AlphaCoverage;
+import MaterialTextureDecode;
 
 static const uint kStreamClusterVertexCountShift = 0u;
 static const uint kStreamClusterTriangleCountShift = 12u;
@@ -632,10 +633,19 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFa
     }
     float4 baseSample = float4(1.0, 1.0, 1.0, 1.0);
     MaterialTextureInfo info = material.baseColorTexture;
-    if (needsAlpha && info.textureIndex < bindings.materialTextureCount && bindings.materialTextureRemapBuffer != 0xffffffffu) {
+    // GPUScene has already converted the factor into the working space.
+    float3 workingBase = material.baseColor.rgb;
+    if (needsAlpha && info.textureIndex < bindings.materialTextureCount &&
+        bindings.materialTextureRemapBuffer != 0xffffffffu) {
         StructuredBuffer<uint> remap = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindings.materialTextureRemapBuffer));
         Texture2D<float4> texture = resolveNonUniform(ResourceHandle<Texture2D<float4>>(remap[info.textureIndex]));
         baseSample = sampleBaseColorCoverage(texture, transformMaterialUv(info, uv));
+        if (context.alphaMode > 1.5 && material.textureParams.z > 0.0) {
+            uint linearViews = remap[bindings.materialTextureCount + (info.textureIndex >> 5u)];
+            uint linearBit = (linearViews >> (info.textureIndex & 31u)) & 1u;
+            float flags = float(uint(info.transform0.w) | linearBit);
+            workingBase = materialTextureModulate(workingBase, baseSample.rgb, flags);
+        }
     }
     context.baseAlpha = material.baseColor.a * baseSample.a;
     CoverageResult coverage;
@@ -648,8 +658,7 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFa
         coverage = coverageFromOpacity(context, context.baseAlpha);
     }
     if (context.alphaMode > 1.5) {
-        float3 baseRgb = saturate(material.baseColor.rgb * baseSample.rgb);
-        float linearLuma = dot(baseRgb, float3(0.2126, 0.7152, 0.0722));
+        float linearLuma = Metallic.WorkingColor::luminance(saturate(workingBase));
         float effectiveOpacity = grazingThinFabricOpacity(
             coverage.opacity, absNoV, linearLuma, material.textureParams.z, material.textureParams.w);
         StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuf =

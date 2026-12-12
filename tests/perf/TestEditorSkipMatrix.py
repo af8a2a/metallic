@@ -111,7 +111,10 @@ class EditorSkipMatrixTests(unittest.TestCase):
     def test_repository_editor_skip_matrix_matches_sources(self):
         matrix = json.loads(MATRIX_PATH.read_text(encoding="utf-8"))
         observed = scan_editor_skips(EDITOR_DIR)
-        self.assertGreaterEqual(len(observed), 19)
+        self.assertGreaterEqual(len(observed), 18)
+        # The closed-tuple test covers both ACEScg and Rec.709 configurations.
+        skipped = {(suite, test) for _, suite, tests, _ in observed for test in tests}
+        self.assertNotIn(("NativeShaderWarmupRequests", "FoldedFamiliesHaveOnlyTheirClosedRuntimeTuples"), skipped)
         errors = validate_matrix(
             matrix,
             observed,
