@@ -597,6 +597,7 @@ public:
             requirePool(gpu.commands->synchronize({.textures = {&depthEnd, 1}}), "Pool depth ready");
             gpu.finish();
 
+            std::vector<uint8_t> combinedArrayVisibility;
             const uint32_t variants = unifiedMark || hierarchyHZB || packedCoarse || cleanDirectBuild ? 1u : twoPass ? 4u : 2u;
             for (uint32_t variant = 0; variant < variants; ++variant) {
                 const bool hybridHZB = twoPass && variant == 1u;
@@ -2118,6 +2119,14 @@ public:
                     }
                 }
                 requirePool(secondLayerReceivers > 10, "No useful receivers sampled second-layer fine pages");
+                // Forced and serialized redraws use the same clear fragment. Compare
+                // static-depth restoration against the combined raster as well.
+                if (layered) {
+                    requirePool(arrayCold.faces.at(0).visibility == combinedArrayVisibility,
+                        "Restoring static depth changed visibility in the two-layer atlas");
+                } else {
+                    combinedArrayVisibility = arrayCold.faces.at(0).visibility;
+                }
                 auto arrayWarm = compare("array-layer-warm", faces, 5000);
                 requirePool(arrayWarm.faces.at(0).stats[17] > 4096 && arrayWarm.faces.at(0).stats[20] == 0,
                     "Large shared pool did not retain its second-layer fine pages");

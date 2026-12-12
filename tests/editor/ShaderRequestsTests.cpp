@@ -766,6 +766,15 @@ TEST(ShaderRequests, DirectionalCacheNeverUsesSpatialKeyReprojection)
     EXPECT_EQ(directional.defines, (std::vector<std::pair<std::string, std::string>>{{"SHARC_BLEND_ADJACENT_LEVELS", "0"}}));
 }
 
+TEST(ShaderRequests, VSMStaticPageHZBWarmupMatchesUninstrumentedBuild)
+{
+    const auto requests = makeVirtualShadowMapRequests({.staticPageHZB = true});
+    const auto hzb = std::ranges::find(requests, "vsmBuildStaticPageHZBMain", &ShaderRequest::entry);
+    ASSERT_NE(hzb, requests.end());
+    const std::pair<std::string, std::string> disabled{"VSM_WORKLOAD_DIAGNOSTICS", "0"};
+    EXPECT_EQ(std::ranges::count(hzb->defines, disabled), 1);
+}
+
 TEST(ShaderRequests, DeferredDoesNotRequestRayTracingCapabilities)
 {
     auto options = standardSceneOptions();
@@ -2274,7 +2283,7 @@ TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
 {
-    static_assert(sizeof(SceneRealtimeResourceParameters) == 504);
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 520);
     static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
@@ -2285,6 +2294,7 @@ TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderReq
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTColorBlocks) == 488);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 496);
+    static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedbackReadback) == 500);
 
     const SceneShaderOptions base;
     auto vt = base;
