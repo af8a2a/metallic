@@ -75,6 +75,7 @@ def shader_identity(report, sample):
         identity.update(shader_source="recipe_spirv", shader_stages=sample["shader_stages"],
                         pipeline_type=sample["pipeline_type"])
     else:
+        identity.update(compute_variant=sample.get("compute_variant"))
         identity.update(spirv_fnv1a64=sample["spirv_fnv1a64"], descriptor_mode=sample["effective_descriptor_mode"],
                         resource_heap_stride=sample["resource_heap_stride"], sampler_heap_stride=sample["sampler_heap_stride"])
     return copy.deepcopy(identity)
