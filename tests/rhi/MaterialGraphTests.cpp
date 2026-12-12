@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 
 namespace metallic::tests {
 namespace {
@@ -21,7 +22,15 @@ public:
     {
         try {
             std::string log;
-            const auto check=[&](const auto& condition,const std::string& message) { if (!condition) { throw std::runtime_error(message+": "+log); } };
+            const auto check = [&](const auto& condition, const std::string& message) {
+                if (!condition) { throw std::runtime_error(log.empty() ? message : message + ": " + log); }
+            };
+            const auto writeText = [](const std::filesystem::path& path, const std::string& contents) {
+                std::ofstream file(path);
+                file << contents;
+                file.close();
+                if (!file) { throw std::runtime_error("Could not write " + path.string()); }
+            };
             const auto root=std::filesystem::absolute(context.outputDirectory);
             std::filesystem::create_directories(root);
             const auto source=std::filesystem::path(PROJECT_SOURCE_DIR)/"Asset/LookDev/OpenPBRDefault";
@@ -33,7 +42,7 @@ public:
             check(saveRgba8Png(root/"Normal.png",normal.data(),1,1,log),"Write normal texture");
             material::MaterialAssetLibrary library(root);
             const auto publish=[&](const char* name,const material::MaterialDefinition& definition) {
-                { std::ofstream file(root/(std::string(name)+".materialdef")); file<<material::serializeMaterialDefinition(definition); }
+                writeText(root / (std::string(name) + ".materialdef"), material::serializeMaterialDefinition(definition));
                 material::MaterialInstance instance; instance.definition="asset://"+std::string(name)+".materialdef";
                 instance.parameters["baseColor"]={1.,1.,1.}; instance.parameters["metalness"]=0.; instance.parameters["roughness"]=.35;
                 instance.resources["baseColorTexture"]="asset://Color.png";
@@ -53,7 +62,10 @@ public:
                 Json::object(),sdk,log),"Compile matching SDK");
             check(compiled.signature==sdk.signature,"Graph/SDK canonical mismatch");
             publish("Graph",compiled.definition); publish("SDK",sdk.definition);
-            scene::SceneDocument document; check(document.load(root/"GraphScene.gltf"),"Load scene");
+            scene::SceneDocument document;
+            if (!document.load(root / "GraphScene.gltf")) {
+                return RHITestResult::fail("Load GraphScene.gltf: " + document.lastLoadResult().error);
+            }
             check(document.setMaterialAsset(0,"asset://Legacy.material",root,log),"Bind reference asset");
             RenderSampleLoadResult sample; check(loadBuiltInRenderSample("lookdev-vbuffer",sample,log),"Load sample");
             for (const char* pass : {"Reference","Deferred","VBuffer"}) { sample.graph.findNode(pass)->properties["path"]=(root/"GraphScene.gltf").string(); }
@@ -69,15 +81,34 @@ public:
             const auto capture=[&](const char* output,const std::string& label) {
                 // Restart replays frame zero, including camera/path sample seeds.
                 RenderGraphPreviewRenderer preview;
-                preview.bindRuntimeScene(&document); preview.setWorldEnvironment(celestial); preview.setEnvironment(environment); preview.setLighting(lighting); preview.setRawReadbackEnabled(true);
-                check(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false),"Initialize preview");
-                check(preview.render(sample.graph,128,128,output),label+": "+preview.lastLog());
-                check(preview.readbackFormat()==Format::RGBA32Sfloat && preview.readbackBytes().size()==128*128*16,"HDR readback format");
-                const auto& bytes=preview.readbackBytes(); std::vector<float> pixels(bytes.size()/4);
-                std::memcpy(pixels.data(),bytes.data(),bytes.size());
-                double energy=0; for (size_t i=0;i<pixels.size();++i) { check(std::isfinite(pixels[i]),"Nonfinite pixel"); if (i%4!=3) { energy+=std::abs(pixels[i]); } }
-                check(energy>1,"Empty image");
-                check(saveRgba8Png(root/(label+".png"),reinterpret_cast<const uint8_t*>(preview.pixels().data()),128,128,log),"Save image");
+                preview.bindRuntimeScene(&document);
+                check(preview.setWorldEnvironment(celestial), label + " world environment");
+                preview.setEnvironment(environment);
+                check(preview.setLighting(lighting), label + " lighting");
+                preview.setRawReadbackEnabled(true);
+                // Fetch diagnostics after the operation. Function arguments can be evaluated in either order.
+                const auto checkPreview = [&](const Result<>& result, const char* stage) {
+                    if (!result) {
+                        std::string message = label + " (" + output + ") " + stage + ": " + resultToString(result);
+                        if (!preview.lastLog().empty()) { message += ": " + preview.lastLog(); }
+                        throw std::runtime_error(message);
+                    }
+                };
+                checkPreview(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false), "initialize");
+                checkPreview(preview.render(sample.graph, 128, 128, output), "render");
+                const auto& bytes = preview.readbackBytes();
+                check(preview.readbackFormat() == Format::RGBA32Sfloat && bytes.size() == 128 * 128 * 16,
+                    label + " HDR readback format");
+                std::vector<float> pixels(bytes.size() / sizeof(float));
+                std::memcpy(pixels.data(), bytes.data(), bytes.size());
+                double energy = 0;
+                for (size_t i = 0; i < pixels.size(); ++i) {
+                    if (!std::isfinite(pixels[i])) { throw std::runtime_error(label + " nonfinite pixel"); }
+                    if (i % 4 != 3) { energy += std::abs(pixels[i]); }
+                }
+                check(energy > 1, label + " empty image");
+                check(saveRgba8Png(root / (label + ".png"), reinterpret_cast<const uint8_t*>(preview.pixels().data()),
+                    128, 128, log), "Save " + label);
                 return pixels;
             };
             const auto difference=[](const auto& a,const auto& b) {
@@ -111,9 +142,9 @@ public:
             check(first->instances()[0].parameters!=second->instances()[0].parameters,"Parameter bytes unchanged");
             const auto secondImage=capture("Deferred.color","graph-parameter-color");
             check(difference(firstImage,secondImage)>.05,"Instance update did not reach lighting");
-            std::ofstream(root/"MaterialGraphAcceptance.json")<<Json{{"textureNormalRelativeError",error},{"ptTextureNormalRelativeError",errorPT},
+            writeText(root / "MaterialGraphAcceptance.json", Json{{"textureNormalRelativeError",error},{"ptTextureNormalRelativeError",errorPT},
                 {"sdkRelativeError",difference(graphPixels,sdkPixels)},{"binRelativeError",difference(graphPixels,unbinned)},
-                {"parameterImageChange",difference(firstImage,secondImage)}}.dump(2);
+                {"parameterImageChange",difference(firstImage,secondImage)}}.dump(2));
             return RHITestResult::pass("Graph/SDK asset execution, texture single application, authored TBN normal oracle in PT+Deferred, bin equivalence and dynamic instance updates");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
