@@ -7,6 +7,7 @@
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Scene/IESProfile.h"
 #include "Runtime/Task/TaskSystem.h"
 #include "imgui_internal.h"
@@ -2315,6 +2316,60 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     }
     historyResources_.invalidateAll();
     scene_ = std::move(*loadedScene);
+    // M3.3: Optionally preserve selected 3D Groom hairstyle across compatible outfit swaps,
+    // and apply any CLI startup hair dye override once the GroomSubsystem is live.
+    if (initialHairAppearanceOverride_.has_value()) {
+        std::string activateLog;
+        (void)subsystemHost_.activate(render::GroomSubsystem::kSubsystemId, activateLog);
+        if (auto* groomSub = subsystemHost_.get<render::GroomSubsystem>()) {
+            groomSub->setHairAppearanceOverride(*initialHairAppearanceOverride_);
+            initialHairAppearanceOverride_.reset();
+        }
+    }
+    const auto isMetricPath = [](const std::filesystem::path& p) -> bool {
+        std::string s = p.generic_string();
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
+    };
+    bool loadedIsMetric = isMetricPath(scene_.documentPath()) || isMetricPath(scene_.sourcePath());
+    for (const auto& gi : scene_.groomInstances()) {
+        if (isMetricPath(gi.assetPath)) {
+            loadedIsMetric = true;
+            break;
+        }
+    }
+    if (!selectedHairstyleAssetPath_.empty()) {
+        const bool selectedIsMetric = isMetricPath(selectedHairstyleAssetPath_);
+        if (wardrobeKeepHairstyleOnSwap_ && selectedIsMetric == loadedIsMetric) {
+            auto isPrimaryScalp = [](const scene::GroomInstance& inst) -> bool {
+                std::string combined = inst.name + " " + inst.assetPath.generic_string();
+                std::transform(combined.begin(), combined.end(), combined.begin(),
+                    [](unsigned char c) { return char(std::tolower(c)); });
+                return combined.find("eyelash") == std::string::npos &&
+                    combined.find("lash") == std::string::npos &&
+                    combined.find("eyebrow") == std::string::npos &&
+                    combined.find("brow") == std::string::npos;
+            };
+            for (const auto& inst : scene_.groomInstances()) {
+                if (isPrimaryScalp(inst)) {
+                    scene::GroomInstance updated = inst;
+                    updated.assetPath = selectedHairstyleAssetPath_;
+                    if (!selectedHairstyleName_.empty()) {
+                        updated.name = selectedHairstyleName_;
+                    }
+                    updated.visible = true;
+                    (void)scene_.Scene::setGroomInstance(std::move(updated));
+                    break;
+                }
+            }
+        } else if (selectedIsMetric != loadedIsMetric) {
+            selectedHairstyleAssetPath_.clear();
+            selectedHairstyleName_.clear();
+        }
+    }
+    if (hairstylesDiscovered_ && discoveredHairstylesMetric_ != loadedIsMetric) {
+        hairstylesDiscovered_ = false;
+    }
     renderWorld_.setScene(&scene_);
     renderWorld_.setLighting(scene_.lighting());
     if (graphExecutor_ != nullptr) {
@@ -2433,6 +2488,142 @@ void EditorApplication::switchCharacterOutfitScene(const std::filesystem::path& 
         studioLightingControls_ = {};
     }
     requestPendingSceneAction(PendingSceneAction::LoadScene, resolved);
+}
+
+void EditorApplication::ensureDiscoveredHairstyles()
+{
+    auto toLower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return s;
+    };
+    auto isMetricPath = [&](const std::filesystem::path& p) -> bool {
+        const std::string s = toLower(p.generic_string());
+        return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
+    };
+
+    bool wantMetric = isMetricPath(scene_.documentPath()) || isMetricPath(scene_.sourcePath());
+    for (const auto& gi : scene_.groomInstances()) {
+        if (isMetricPath(gi.assetPath)) {
+            wantMetric = true;
+            break;
+        }
+    }
+    if (hairstylesDiscovered_ && discoveredHairstylesMetric_ == wantMetric) {
+        return;
+    }
+
+    discoveredHairstyles_.clear();
+    discoveredHairstylesMetric_ = wantMetric;
+    hairstylesDiscovered_ = true;
+
+    const std::filesystem::path root = std::filesystem::path(PROJECT_SOURCE_DIR) /
+        (wantMetric
+            ? "Asset/LookDev/GroomShowcase/LocalCharacters/AnnieFullBody/Grooms"
+            : "Asset/LookDev/GroomShowcase/Candidates/SkyrimAnnie/Grooms");
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec)) {
+        return;
+    }
+
+    for (const auto& dirEntry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec || !dirEntry.is_directory()) {
+            continue;
+        }
+        const std::string dirLow = toLower(dirEntry.path().filename().string());
+        if (dirLow.find("eyelash") != std::string::npos || dirLow.find("lash") != std::string::npos ||
+            dirLow.find("eyebrow") != std::string::npos || dirLow.find("brow") != std::string::npos) {
+            continue;
+        }
+        for (const auto& fileEntry : std::filesystem::directory_iterator(dirEntry.path(), ec)) {
+            if (ec || !fileEntry.is_regular_file()) {
+                continue;
+            }
+            const std::string fname = fileEntry.path().filename().string();
+            const std::string fnameLow = toLower(fname);
+            if (!fnameLow.ends_with(".strands.json")) {
+                continue;
+            }
+            if (fnameLow.find("eyelash") != std::string::npos || fnameLow.find("lash") != std::string::npos ||
+                fnameLow.find("eyebrow") != std::string::npos || fnameLow.find("brow") != std::string::npos) {
+                continue;
+            }
+            std::string displayName = fname.substr(0u, fname.size() - std::string_view(".strands.json").size());
+            std::error_code relEc;
+            std::filesystem::path relPath = std::filesystem::relative(fileEntry.path(), PROJECT_SOURCE_DIR, relEc);
+            if (relEc || relPath.empty()) {
+                relPath = fileEntry.path();
+            }
+            discoveredHairstyles_.push_back(DiscoveredHairstylePreset{
+                .name = std::move(displayName),
+                .assetPath = std::move(relPath),
+                .metricScale = wantMetric,
+            });
+            break;
+        }
+    }
+
+    std::sort(discoveredHairstyles_.begin(), discoveredHairstyles_.end(),
+        [&](const DiscoveredHairstylePreset& a, const DiscoveredHairstylePreset& b) {
+            const bool aWolf = toLower(a.name).find("wolfcut") != std::string::npos;
+            const bool bWolf = toLower(b.name).find("wolfcut") != std::string::npos;
+            if (aWolf != bWolf) { return aWolf; }
+            return a.name < b.name;
+        });
+}
+
+bool EditorApplication::switchCharacterHairstyle(const std::filesystem::path& assetPath, const std::string& displayName)
+{
+    if (!scene_.valid() || assetPath.empty()) {
+        return false;
+    }
+
+    auto isPrimaryScalp = [](const scene::GroomInstance& inst) -> bool {
+        std::string combined = inst.name + " " + inst.assetPath.generic_string();
+        std::transform(combined.begin(), combined.end(), combined.begin(),
+            [](unsigned char c) { return char(std::tolower(c)); });
+        return combined.find("eyelash") == std::string::npos &&
+            combined.find("lash") == std::string::npos &&
+            combined.find("eyebrow") == std::string::npos &&
+            combined.find("brow") == std::string::npos;
+    };
+
+    const scene::GroomInstance* existingScalp = nullptr;
+    uint32_t maxId = 0u;
+    for (const auto& inst : scene_.groomInstances()) {
+        maxId = std::max(maxId, inst.id);
+        if (existingScalp == nullptr && isPrimaryScalp(inst)) {
+            existingScalp = &inst;
+        }
+    }
+
+    scene::GroomInstance updated{};
+    if (existingScalp != nullptr) {
+        updated = *existingScalp;
+        updated.assetPath = assetPath;
+        if (!displayName.empty()) {
+            updated.name = displayName;
+        }
+        updated.visible = true;
+    } else {
+        updated.id = std::max<uint32_t>(1u, maxId + 1u);
+        updated.name = displayName.empty() ? assetPath.stem().string() : displayName;
+        updated.assetPath = assetPath;
+        updated.attachedRenderNode = scene_.renderNodes().empty() ? -1 : 0;
+        updated.visible = true;
+    }
+
+    if (!scene_.Scene::setGroomInstance(std::move(updated))) {
+        sceneStatus_ = "Failed to hot-swap 3D Groom hairstyle.";
+        return false;
+    }
+
+    selectedHairstyleAssetPath_ = assetPath;
+    selectedHairstyleName_ = displayName;
+    // Recompile preview graph so GroomSimulationPass sizes guide/segment buffers for the new hairstyle.
+    viewportPreviewValid_ = false;
+    notifyScenePropertiesChanged();
+    sceneStatus_ = "Switched 3D Groom hairstyle to " + (displayName.empty() ? assetPath.filename().string() : displayName) + ".";
+    return true;
 }
 
 } // namespace metallic

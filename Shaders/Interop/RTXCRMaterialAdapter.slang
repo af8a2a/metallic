@@ -23,7 +23,9 @@ public Metallic.RTXCR.HairMaterialData makeRTXCRHairMaterial(RTXCRHairMaterialPa
     hair.ior = clamp(material.roughnessIOR.z, 1.01, 3.0);
     hair.eta = 1.0 / hair.ior;
     hair.fresnelApproximation = 1u;
-    hair.absorptionModel = Metallic.RTXCR.kHairAbsorptionModelNormalized;
+    hair.absorptionModel = (material.diffuseTint.w > 0.5)
+        ? Metallic.RTXCR.kHairAbsorptionModelColor
+        : Metallic.RTXCR.kHairAbsorptionModelNormalized;
     hair.melanin = saturate(material.melanin.x);
     hair.melaninRedness = saturate(material.melanin.y);
     hair.cuticleAngleInDegrees = clamp(material.roughnessIOR.w, -10.0, 10.0);

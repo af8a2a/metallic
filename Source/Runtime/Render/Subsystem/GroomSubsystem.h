@@ -12,10 +12,43 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace metallic::render {
+
+enum class GroomHairDyePreset : uint8_t {
+    AssetDefault = 0,
+    JetObsidian,
+    EspressoBrown,
+    ChestnutCopper,
+    HoneyBlonde,
+    PlatinumSilver,
+    SakuraRose,
+    CrimsonWine,
+    MidnightBlue,
+    Count
+};
+
+struct GroomHairAppearanceOverride {
+    bool enabled = false;
+    GroomHairDyePreset preset = GroomHairDyePreset::AssetDefault;
+    float melanin = 0.74f;
+    float melaninRedness = 0.24f;
+    float dyeWeight = 0.0f;
+    float3 dyeTint{0.14f, 0.08f, 0.05f};
+    float longitudinalRoughness = 0.25f;
+    float azimuthalRoughness = 0.27f;
+    float cuticleAngleDegrees = 2.8f;
+    float diffuseReflectionWeight = 0.03f;
+    bool harmonizeEyebrows = true;
+};
+
+const char* groomHairDyePresetName(GroomHairDyePreset preset);
+const char* groomHairDyePresetLabel(GroomHairDyePreset preset);
+bool parseGroomHairDyePreset(std::string_view text, GroomHairDyePreset& outPreset);
+GroomHairAppearanceOverride makeGroomHairDyeOverride(GroomHairDyePreset preset);
 
 struct GroomSnapshot {
     std::shared_ptr<Buffer> segmentsBuffer;
@@ -107,6 +140,10 @@ public:
     const GroomSnapshot& snapshot() const { return snapshot_; }
     const std::string& lastLog() const { return lastLog_; }
 
+    const GroomHairAppearanceOverride& hairAppearanceOverride() const { return hairAppearanceOverride_; }
+    void setHairAppearanceOverride(const GroomHairAppearanceOverride& overrideParams);
+    uint64_t hairAppearanceRevision() const { return hairAppearanceRevision_; }
+
     // Fast inspection of total segment count across authored scene groom instances
     // (reads compact binary headers or JSON strand counts without full GPU build).
     static uint32_t peekSceneSegmentCount(const scene::Scene* scene);
@@ -136,6 +173,9 @@ private:
     uint64_t observedSceneIdentity_ = 0;
     uint64_t observedGroomGeometryRevision_ = 0;
     uint64_t observedGroomMaterialRevision_ = 0;
+    uint64_t hairAppearanceRevision_ = 0;
+    uint64_t observedHairAppearanceRevision_ = 0;
+    GroomHairAppearanceOverride hairAppearanceOverride_{};
     bool hasBuiltOnce_ = false;
     bool hadDynamicMotionLastFrame_ = false;
 

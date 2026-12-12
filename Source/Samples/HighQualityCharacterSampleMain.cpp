@@ -4,6 +4,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Task/TaskSystem.h"
 #include "Editor/EditorApplication.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -117,6 +119,10 @@ void printUsage()
         "  --studio-lighting <preset>   Select M3.2 portrait studio lighting (default|dual-rim|softbox|dramatic|golden|neon)\n"
         "  --studio-azimuth <deg>       Rotate M3.2 studio light rig around character [-180..180]\n"
         "  --capture-studio-showcase <dir> Capture 6 M3.2 studio lighting presets + 3 modular wardrobe slot states to <dir>\n"
+        "  --hairstyle <name|path>      Select M3.3 3D Groom hairstyle (KoralinaWolfCut|AnnieCoven|KoralinaBae|path)\n"
+        "  --hair-color <preset>        Select M3.3 live hair dye preset (default|jet-obsidian|espresso-brown|\n"
+        "                               chestnut-copper|honey-blonde|platinum-silver|sakura-rose|crimson-wine|midnight-blue)\n"
+        "  --capture-hair-showcase <dir> Capture 3x3 M3.3 hairstyle hot-swap + zero-reload hair dye showcase to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -1156,6 +1162,328 @@ int runStudioShowcaseCapture(
     return 0;
 }
 
+std::filesystem::path resolveHairstyleAssetPath(std::string_view query, bool metricFullBody, std::string& outDisplayName)
+{
+    if (query.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const std::filesystem::path direct = resolveProjectPath(query);
+    if (std::filesystem::is_regular_file(direct, ec)) {
+        outDisplayName = direct.stem().stem().string();
+        return direct;
+    }
+
+    const std::filesystem::path root = std::filesystem::path(PROJECT_SOURCE_DIR) /
+        (metricFullBody
+            ? "Asset/LookDev/GroomShowcase/LocalCharacters/AnnieFullBody/Grooms"
+            : "Asset/LookDev/GroomShowcase/Candidates/SkyrimAnnie/Grooms");
+    if (!std::filesystem::is_directory(root, ec)) {
+        return {};
+    }
+    const std::string qLow = toLowerAscii(query);
+    std::filesystem::path partialMatch;
+    std::string partialName;
+    for (const auto& dirEntry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec || !dirEntry.is_directory()) { continue; }
+        const std::string dirLow = toLowerAscii(dirEntry.path().filename().string());
+        if (dirLow.find("eyelash") != std::string::npos || dirLow.find("lash") != std::string::npos ||
+            dirLow.find("eyebrow") != std::string::npos || dirLow.find("brow") != std::string::npos) {
+            continue;
+        }
+        for (const auto& fileEntry : std::filesystem::directory_iterator(dirEntry.path(), ec)) {
+            if (ec || !fileEntry.is_regular_file()) { continue; }
+            const std::string fname = fileEntry.path().filename().string();
+            const std::string fnameLow = toLowerAscii(fname);
+            if (!fnameLow.ends_with(".strands.json")) { continue; }
+            const std::string stem = fname.substr(0u, fname.size() - std::string_view(".strands.json").size());
+            const std::string stemLow = toLowerAscii(stem);
+            if (stemLow == qLow || dirLow == qLow) {
+                outDisplayName = stem;
+                return fileEntry.path();
+            }
+            if (partialMatch.empty() && (stemLow.find(qLow) != std::string::npos || dirLow.find(qLow) != std::string::npos)) {
+                partialMatch = fileEntry.path();
+                partialName = stem;
+            }
+        }
+    }
+    if (!partialMatch.empty()) {
+        outDisplayName = partialName;
+        return partialMatch;
+    }
+    return {};
+}
+
+bool swapPrimaryScalpHairstyle(
+    metallic::scene::Scene& scene,
+    const std::filesystem::path& assetPath,
+    const std::string& displayName)
+{
+    if (assetPath.empty()) {
+        return false;
+    }
+    auto isPrimaryScalp = [](const metallic::scene::GroomInstance& inst) -> bool {
+        const std::string comb = toLowerAscii(inst.name + " " + inst.assetPath.generic_string());
+        return comb.find("eyelash") == std::string::npos &&
+            comb.find("lash") == std::string::npos &&
+            comb.find("eyebrow") == std::string::npos &&
+            comb.find("brow") == std::string::npos;
+    };
+    for (const auto& inst : scene.groomInstances()) {
+        if (isPrimaryScalp(inst)) {
+            metallic::scene::GroomInstance updated = inst;
+            updated.assetPath = assetPath;
+            if (!displayName.empty()) {
+                updated.name = displayName;
+            }
+            updated.visible = true;
+            return scene.setGroomInstance(std::move(updated));
+        }
+    }
+    return false;
+}
+
+int runHairShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& baseStudioControls,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[HairShowcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[HairShowcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[HairShowcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    // Hide any headwear/blindfold slots so crown, bangs, eyebrows and lashes are unobstructed.
+    for (const auto& src : document.sources()) {
+        const std::string lowId = toLowerAscii(src.id);
+        if (lowId.find("hat") != std::string::npos || lowId.find("blindfold") != std::string::npos ||
+            lowId.find("hood") != std::string::npos || lowId.find("helmet") != std::string::npos) {
+            if (src.enabled) {
+                (void)document.Scene::setSourceEnabled(src.id, false);
+            }
+        }
+    }
+
+    const bool isMetricScene =
+        toLowerAscii(resolvedScene.generic_string()).find("localcharacters") != std::string::npos ||
+        toLowerAscii(resolvedScene.generic_string()).find("anniefullbody") != std::string::npos;
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initCtrl = baseRigControls;
+    initCtrl.enabled = true;
+    initCtrl.posePreset = CharacterPosePreset::RelaxedStudio;
+    initCtrl.breathingEnabled = false;
+    initCtrl.idleMicroMotionEnabled = false;
+    initCtrl.facialAnimationEnabled = true;
+    initCtrl.autoBlinkEnabled = false;
+    initCtrl.eyeMicroSaccadesEnabled = false;
+    initCtrl.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+    initCtrl.initialFacialPreset = CharacterFacialExpressionPreset::SoftSmile;
+    initCtrl.smpPrewarmFrames = initCtrl.smpPhysicsEnabled ? 36u : 0u;
+    initCtrl.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[HairShowcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initCtrl}, log)) {
+        spdlog::error("[HairShowcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[HairShowcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+    StudioLightingControls sc = baseStudioControls;
+    if (sc.isDefaultUnmodified()) {
+        sc.preset = StudioLightingPreset::DualRimWarmCool;
+    }
+    scene::LightingSettings evalLighting;
+    scene::EnvironmentSettings evalEnv;
+    evaluateStudioLightingPreset(sc, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+    preview.setEnvironment(evalEnv);
+    preview.setLighting(evalLighting);
+
+    const nlohmann::json cam{
+        {"eye", {-0.18, 1.56 + liftY, 0.88}},
+        {"center", {0.00, 1.49 + liftY, 0.02}},
+        {"up", {0.0, 1.0, 0.0}},
+        {"fovDegrees", 34.0},
+        {"projection", "perspective"},
+        {"znear", 0.02},
+        {"zfar", 100.0},
+    };
+    RenderView view;
+    if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+        spdlog::error("[HairShowcase] Failed to configure RenderView");
+        return 1;
+    }
+    view.setAdaptiveResolution(false);
+    preview.bindRenderView(&view);
+
+    RenderGraph g = sample.graph;
+    if (auto* vb = g.findNode("VBuffer")) {
+        vb->properties["camera"] = cam;
+        vb->properties["temporalJitter"] = true;
+    }
+    if (auto* st = g.findNode("Strands")) {
+        st->properties["camera"] = cam;
+        st->properties["rasterMode"] = "meshShader";
+        st->properties["temporalJitter"] = true;
+    }
+    if (auto* as = g.findNode("SceneAS")) {
+        as->properties["camera"] = cam;
+    }
+    if (auto* sim = g.findNode("SimGuides")) {
+        sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+        sim->properties["windTurbulence"] = 0.0;
+    }
+    applyDlssSrOverrides(g, dlssOverrides);
+
+    struct HairShot {
+        const char* filename;
+        const char* hairstyle;
+        GroomHairDyePreset dye;
+    };
+    // Grouped by hairstyle so consecutive dye changes verify zero-reload GPU material updates!
+    const std::vector<HairShot> shots = {
+        {"01_WolfCut_Default",          "KoralinaWolfCut", GroomHairDyePreset::AssetDefault},
+        {"02_WolfCut_ChestnutCopper",   "KoralinaWolfCut", GroomHairDyePreset::ChestnutCopper},
+        {"03_WolfCut_SakuraRose",       "KoralinaWolfCut", GroomHairDyePreset::SakuraRose},
+        {"04_AnnieCoven_Default",       "AnnieCoven",      GroomHairDyePreset::AssetDefault},
+        {"05_AnnieCoven_HoneyBlonde",   "AnnieCoven",      GroomHairDyePreset::HoneyBlonde},
+        {"06_AnnieCoven_CrimsonWine",   "AnnieCoven",      GroomHairDyePreset::CrimsonWine},
+        {"07_KoralinaBae_Default",      "KoralinaBae",     GroomHairDyePreset::AssetDefault},
+        {"08_KoralinaBae_PlatinumSilver","KoralinaBae",    GroomHairDyePreset::PlatinumSilver},
+        {"09_KoralinaBae_MidnightBlue", "KoralinaBae",     GroomHairDyePreset::MidnightBlue},
+    };
+
+    GroomSubsystem* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+
+    const bool hasDlssNr = (g.findNode("DLSSNR") != nullptr);
+    const char* outputPort = hasDlssNr ? "DLSSNR.color" : "FinalBlit.color";
+
+    std::filesystem::create_directories(outDir);
+    std::string activeHairstyle;
+    for (size_t idx = 0; idx < shots.size(); ++idx) {
+        const auto& s = shots[idx];
+        const bool styleChanged = (activeHairstyle != s.hairstyle);
+        if (styleChanged) {
+            std::string displayName;
+            const std::filesystem::path hsPath = resolveHairstyleAssetPath(s.hairstyle, isMetricScene, displayName);
+            if (hsPath.empty() || !swapPrimaryScalpHairstyle(document, hsPath, displayName)) {
+                spdlog::error("[HairShowcase] Failed to resolve/swap hairstyle '{}'", s.hairstyle);
+                return 1;
+            }
+            activeHairstyle = s.hairstyle;
+            if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = int(idx + 1); }
+            if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1); }
+            if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1); }
+            g.markDirty();
+        } else {
+            // Pure material dye change: do NOT mark graph dirty or reset SimGuides!
+            if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1); }
+            if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1); }
+        }
+
+        if (groomSub == nullptr) {
+            groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+        }
+        const GroomHairAppearanceOverride targetDye = makeGroomHairDyeOverride(s.dye);
+        if (groomSub != nullptr) {
+            groomSub->setHairAppearanceOverride(targetDye);
+        }
+
+        const uint64_t geomUploadsBefore = groomSub != nullptr ? groomSub->snapshot().geometryUploadCount : 0u;
+        const uint64_t matUploadsBefore = groomSub != nullptr ? groomSub->snapshot().materialUploadCount : 0u;
+
+        constexpr uint32_t kWarmupFrames = 20u;
+        double totalMs = 0.0;
+        for (uint32_t f = 0; f < kWarmupFrames; ++f) {
+            const bool readback = (f == kWarmupFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, outputPort, readback)) {
+                spdlog::error("[HairShowcase] {} render failed: {}", s.filename, preview.lastLog());
+                return 1;
+            }
+            if (groomSub == nullptr) {
+                groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+                if (groomSub != nullptr && targetDye.enabled) {
+                    groomSub->setHairAppearanceOverride(targetDye);
+                }
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        const uint32_t segCount = groomSub != nullptr ? groomSub->snapshot().segmentCount : 0u;
+        const uint32_t guideCount = groomSub != nullptr ? groomSub->snapshot().guideCount : 0u;
+        const uint64_t deltaGeom = groomSub != nullptr ? (groomSub->snapshot().geometryUploadCount - geomUploadsBefore) : 0u;
+        const uint64_t deltaMat = groomSub != nullptr ? (groomSub->snapshot().materialUploadCount - matUploadsBefore) : 0u;
+        const auto ppmPath = outDir / (std::string(s.filename) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        spdlog::info(
+            "[HairShowcase] Saved {} (style={}, dye={}, segs={}, guides={}, +geomUploads={}, +matUploads={}, {:.2f} ms GPU)",
+            ppmPath.filename().string(),
+            s.hairstyle,
+            groomHairDyePresetLabel(s.dye),
+            segCount,
+            guideCount,
+            deltaGeom,
+            deltaMat,
+            totalMs);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1180,6 +1508,9 @@ int main(int argc, char** argv)
     std::string captureIdleMotionOutDir;
     std::string captureFacialOutDir;
     std::string captureStudioShowcaseOutDir;
+    std::string captureHairShowcaseOutDir;
+    std::string hairstyleOverride;
+    std::optional<metallic::render::GroomHairDyePreset> hairColorOverride;
     DlssSrOverrides dlssOverrides{};
     metallic::render::StudioLightingControls studioLightingControls{};
     metallic::render::CharacterRigRuntimeControls rigControls{};
@@ -1301,6 +1632,7 @@ int main(int argc, char** argv)
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
             argument == "--capture-facial-expressions" || argument == "--capture-studio-showcase" ||
+            argument == "--capture-hair-showcase" || argument == "--hairstyle" || argument == "--hair-color" ||
             argument == "--studio-lighting" || argument == "--studio-azimuth" ||
             argument == "--expression" || argument == "--eye-gaze" ||
             argument == "--eye-yaw" || argument == "--eye-pitch" ||
@@ -1456,6 +1788,20 @@ int main(int argc, char** argv)
                 captureFacialOutDir = value;
             } else if (argument == "--capture-studio-showcase") {
                 captureStudioShowcaseOutDir = value;
+            } else if (argument == "--capture-hair-showcase") {
+                captureHairShowcaseOutDir = value;
+            } else if (argument == "--hairstyle") {
+                hairstyleOverride = value;
+            } else if (argument == "--hair-color") {
+                metallic::render::GroomHairDyePreset parsedDye = metallic::render::GroomHairDyePreset::AssetDefault;
+                if (!metallic::render::parseGroomHairDyePreset(value, parsedDye)) {
+                    spdlog::error(
+                        "Unknown --hair-color '{}'; expected default|jet-obsidian|espresso-brown|chestnut-copper|"
+                        "honey-blonde|platinum-silver|sakura-rose|crimson-wine|midnight-blue",
+                        value);
+                    return 1;
+                }
+                hairColorOverride = parsedDye;
             } else if (argument == "--studio-lighting") {
                 if (!metallic::render::parseStudioLightingPreset(value, studioLightingControls.preset)) {
                     spdlog::error("Unknown --studio-lighting '{}'; expected default|dual-rim|softbox|dramatic|golden|neon", value);
@@ -1575,6 +1921,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureHairShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M3.3 3D Groom hairstyle hot-swap & hair dye showcase: sample='{}' out='{}'",
+            selectedSampleId, captureHairShowcaseOutDir);
+        return runHairShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureHairShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureStudioShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M3.2 studio lighting & modular wardrobe showcase: sample='{}' out='{}'",
             selectedSampleId, captureStudioShowcaseOutDir);
@@ -1682,6 +2040,21 @@ int main(int argc, char** argv)
     spdlog::info("[HighQualityCharacter] Launching sample='{}' scene='{}'", selectedSampleId, selectedScenePath);
 
     metallic::EditorApplication app;
+    if (!hairstyleOverride.empty()) {
+        const bool isMetricScene =
+            toLowerAscii(resolvedScene.generic_string()).find("localcharacters") != std::string::npos ||
+            toLowerAscii(resolvedScene.generic_string()).find("anniefullbody") != std::string::npos;
+        std::string displayName;
+        const std::filesystem::path hsPath = resolveHairstyleAssetPath(hairstyleOverride, isMetricScene, displayName);
+        if (hsPath.empty()) {
+            spdlog::error("Requested --hairstyle '{}' not found.", hairstyleOverride);
+            return 2;
+        }
+        app.setInitialHairstyle(hsPath, displayName);
+    }
+    if (hairColorOverride.has_value()) {
+        app.setInitialHairAppearanceOverride(metallic::render::makeGroomHairDyeOverride(*hairColorOverride));
+    }
     return app.run(
         smokeTest,
         waitForGraphicsDebugger,

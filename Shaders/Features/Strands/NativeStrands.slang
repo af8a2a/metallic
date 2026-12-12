@@ -3239,6 +3239,12 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float roughSpan = 0.012 + 0.18 * fiberParams.roughnessIOR.x;
             fiberParams.melanin.x = saturate(fiberParams.melanin.x + delta * melaninSpan);
             fiberParams.roughnessIOR.x = clamp(fiberParams.roughnessIOR.x + delta * roughSpan, 0.04, 0.95);
+            float dyeVarWeight = saturate(fiberParams.diffuseTint.w);
+            if (dyeVarWeight > 1e-4) {
+                fiberParams.baseColor.rgb = clamp(
+                    fiberParams.baseColor.rgb * (1.0 + delta * 0.16 * dyeVarWeight),
+                    float3(0.002), float3(0.98));
+            }
         }
 
         // Front layer & translucent flyaways (>45% transmission) use 4-tap DOM/head shadow & 3-lobe prefiltered IBL;
@@ -3280,7 +3286,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
         Metallic.RTXCR.HairMaterialData hairData = makeRTXCRHairMaterial(fiberParams);
         float cuticleAngleDeg = hairData.cuticleAngleInDegrees;
-        float3 sigmaA = Metallic.RTXCR.computeAbsorptionCoefficient(hairData);
+        float dyeWeight = saturate(fiberParams.diffuseTint.w);
+        float3 sigmaAMelanin = Metallic.RTXCR.absorptionCoefficientFromMelaninNormalized(
+            hairData.melanin, hairData.melaninRedness);
+        float3 sigmaA = (dyeWeight > 1e-4)
+            ? lerp(sigmaAMelanin,
+                   Metallic.RTXCR.absorptionCoefficientFromColor(
+                       max(hairData.baseColor, float3(0.002)), hairData.azimuthalRoughness),
+                   dyeWeight)
+            : sigmaAMelanin;
         DualScatterLayerPrecomp dualPre = prepareDualScatterLayer(hairData, sigmaA, tangentWS, normalWS, wo);
         float tauScaled = max(opticalDepthHair * shadowDensity, 0.0);
         float sqrtTau = sqrt(tauScaled);
@@ -3349,6 +3363,9 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             nfInteraction = prepared.interaction;
             nfFrame = prepared.frame;
             if (nearValid) {
+                if (dyeWeight > 1e-4) {
+                    nfInteraction.absorptionCoefficient = sigmaA;
+                }
                 nfPre = prepareChiangLayerPrecomp(nfInteraction, prepared.woLocal, hRange);
             }
             radiance += (1.0 - farFieldWeight) * material.emission;

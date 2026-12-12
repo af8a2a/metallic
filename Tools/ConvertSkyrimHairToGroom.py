@@ -666,6 +666,148 @@ def synthesize_groom_strands(
     if collided_total > 0:
         print(f"[Collide] Pushed & Laplacian-smoothed {collided_total:,} penetrating strand CVs outside head/bust")
 
+    # 4. Automatic Crown Parting-Seam Coverage Fill:
+    #    Some Skyrim hair NIFs rely on a painted scalp hairline under an ~8-10 mm center parting
+    #    seam. Detect any uncovered top-crown scalp vertices (nearest hair > 0.015 in portrait
+    #    units) and weave short, scalp-bound, flow-matched parting strands seamlessly into the
+    #    adjacent hair ribbons so bare forehead/scalp never pokes through the crown.
+    crown_mask = (
+        (head_v[:, 1] >= 0.42)
+        & (np.abs(head_v[:, 0]) <= 0.14)
+        & (head_v[:, 2] >= -0.22)
+        & ((head_v[:, 2] <= 0.24) | ((head_v[:, 2] <= 0.30) & (head_v[:, 1] >= 0.47)))
+    )
+    if np.any(crown_mask) and total_strands > 0:
+        crown_v = head_v[crown_mask]
+        crown_n = head_n[crown_mask]
+        hair_pt_tree = cKDTree(flat_pts[:, :3])
+        c_dists, _ = hair_pt_tree.query(crown_v)
+        bare_mask = c_dists > 0.015
+        if np.any(bare_mask):
+            bare_v = crown_v[bare_mask]
+            bare_n = crown_n[bare_mask]
+            root_pts = flat_pts[all_offsets, :3]
+            root_tree = cKDTree(root_pts)
+            _, nearest_strand = root_tree.query(bare_v)
+
+            fill_p_cnt = 10
+            strands_per_vert = max(48, min(80, 1800 // max(1, len(bare_v))))
+            n_fill = len(bare_v) * strands_per_vert
+            t_fill = np.linspace(0.0, 1.0, fill_p_cnt, dtype=np.float32)
+
+            fill_pts = np.zeros((n_fill, fill_p_cnt, 4), dtype=np.float32)
+            fill_nrm = np.zeros((n_fill, 3), dtype=np.float32)
+            fill_mat = np.zeros(n_fill, dtype=np.uint32)
+            fill_opa = np.zeros(n_fill, dtype=np.float32)
+            fill_rid = np.zeros(n_fill, dtype=np.int32)
+            # Dedicated short crown-only ribbon IDs so parting fill never inherits long curtain gravity sag
+            crown_rid_base = int(all_ribbon_ids.max()) + 16
+
+            f_cur = 0
+            for bi in range(len(bare_v)):
+                v0 = bare_v[bi].astype(np.float64)
+                n0 = bare_n[bi].astype(np.float64)
+                n0 /= max(float(np.linalg.norm(n0)), 1e-8)
+
+                # Local orthonormal basis on crown scalp
+                ref_ax = np.array([0.0, 0.0, 1.0]) if abs(n0[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+                t1 = np.cross(n0, ref_ax)
+                t1 /= max(float(np.linalg.norm(t1)), 1e-8)
+                t2 = np.cross(n0, t1)
+
+                for si in range(strands_per_vert):
+                    ang = rng.uniform(0.0, 2.0 * math.pi)
+                    rad_j = math.sqrt(rng.uniform(0.0, 1.0)) * 0.024
+                    # Part cleanly left/right OR comb straight forward into the bangs,
+                    # and place root slightly UPSTREAM (-0.028 * f_dir) so the strand crosses
+                    # directly over the bare crown vertex at u=0.20..0.35 (full opacity, zero seam gap!).
+                    side = (1.0 if (si % 2 == 0) else -1.0) if abs(v0[0]) < 0.020 else (1.0 if v0[0] >= 0.0 else -1.0)
+                    if si % 3 == 0:
+                        # Forward-sweeping bangs-root bridge straight along the crown midline
+                        f_dir = np.array([side * 0.22, -0.10, 0.96]) + rng.uniform(-0.14, 0.14, size=3)
+                    else:
+                        fwd_bias = 0.55 if v0[2] > 0.06 else (0.20 if v0[2] > -0.04 else -0.35)
+                        f_dir = np.array([side * 0.88, -0.14, fwd_bias]) + rng.uniform(-0.16, 0.16, size=3)
+                    f_dir -= np.dot(f_dir, n0) * n0
+                    f_dir /= max(float(np.linalg.norm(f_dir)), 1e-6)
+
+                    upstream = rng.uniform(0.020, 0.042)
+                    seed_p = v0 - f_dir * upstream + (math.cos(ang) * t1 + math.sin(ang) * t2) * rad_j
+                    _, snn = scalp_tree.query(seed_p.astype(np.float32))
+                    sp = scalp_v[snn].astype(np.float64)
+                    sn = scalp_n[snn].astype(np.float64)
+                    sn /= max(float(np.linalg.norm(sn)), 1e-8)
+
+                    seg_len = rng.uniform(0.13, 0.20)
+                    lift_h = rng.uniform(0.011, 0.017)
+                    root_p = sp + 0.0050 * sn
+
+                    # Smooth scalp-hugging trajectory emerging cleanly across the parting seam
+                    curve = np.zeros((fill_p_cnt, 3), dtype=np.float32)
+                    for k in range(fill_p_cnt):
+                        tk = float(t_fill[k])
+                        arch = math.sin(min(1.0, tk * 1.15) * math.pi * 0.85) * lift_h
+                        pk = root_p + f_dir * (seg_len * tk) + sn * arch
+                        # Project smoothly onto local scalp shell + clearance so strands hug the cranium tightly
+                        _, knn = scalp_tree.query(pk.astype(np.float32))
+                        ksp = scalp_v[knn].astype(np.float64)
+                        ksn = scalp_n[knn].astype(np.float64)
+                        ksn /= max(float(np.linalg.norm(ksn)), 1e-8)
+                        sd_k = float(np.dot(pk - ksp, ksn))
+                        target_clear = 0.0045 + arch * 0.65
+                        if sd_k < target_clear:
+                            pk = pk + (target_clear - sd_k) * ksn
+                        elif sd_k > target_clear + 0.010:
+                            pk = pk - (sd_k - (target_clear + 0.010)) * 0.65 * ksn
+                        curve[k] = pk.astype(np.float32)
+
+                    r_root_f = rng.uniform(root_radius_range[0] * 1.15, root_radius_range[1] * 1.25)
+                    taper_f = (1.0 - 0.20 * (t_fill ** 1.15)) * (1.0 - 0.78 * (t_fill ** 3.0))
+                    fill_pts[f_cur, :, :3] = curve
+                    fill_pts[f_cur, :, 3] = (r_root_f * taper_f).astype(np.float32)
+                    fill_nrm[f_cur] = sn.astype(np.float32)
+                    mr = rng.random()
+                    fill_mat[f_cur] = 1 if mr < 0.35 else (2 if mr > 0.88 else 0)
+                    fill_opa[f_cur] = 1.0
+                    fill_rid[f_cur] = crown_rid_base + (0 if side > 0 else 1) + (2 if sp[2] > 0.08 else 0)
+                    f_cur += 1
+
+            # Ensure all fill strand non-root points stay strictly clear of the scalp mesh
+            fill_mid = fill_pts[:, 1:, :3].reshape(-1, 3)
+            fb_d, fb_nn = body_tree.query(fill_mid)
+            f_near = fb_d < 0.045
+            if np.any(f_near):
+                f_idx = np.nonzero(f_near)[0]
+                fp = fill_mid[f_idx]
+                fsp = body_v[fb_nn[f_idx]]
+                fsn = body_n[fb_nn[f_idx]]
+                fsd = np.sum((fp - fsp) * fsn, axis=1)
+                fpen = fsd < min_clear
+                if np.any(fpen):
+                    fill_mid[f_idx[fpen]] += (min_clear - fsd[fpen])[:, None] * fsn[fpen]
+                    fill_pts[:, 1:, :3] = fill_mid.reshape(n_fill, fill_p_cnt - 1, 3)
+
+            fill_offsets = np.arange(
+                len(flat_pts),
+                len(flat_pts) + n_fill * fill_p_cnt,
+                fill_p_cnt,
+                dtype=np.uint32,
+            )
+            fill_pcnts = np.full(n_fill, fill_p_cnt, dtype=np.uint32)
+
+            flat_pts = np.concatenate([flat_pts, fill_pts.reshape(-1, 4)], axis=0)
+            all_nrm = np.concatenate([all_nrm, fill_nrm], axis=0)
+            all_mat = np.concatenate([all_mat, fill_mat], axis=0)
+            all_opa = np.concatenate([all_opa, fill_opa], axis=0)
+            all_ribbon_ids = np.concatenate([all_ribbon_ids, fill_rid], axis=0)
+            all_offsets = np.concatenate([all_offsets, fill_offsets], axis=0)
+            all_pcnts = np.concatenate([all_pcnts, fill_pcnts], axis=0)
+            total_strands += n_fill
+            print(
+                f"[CrownFill] Added {n_fill:,} parting-seam strands across {len(bare_v)} bare crown scalp verts "
+                f"(max bare dist was {c_dists.max():.4f})"
+            )
+
     # Pack MGRM v1 records & points
     records = np.zeros(
         total_strands,

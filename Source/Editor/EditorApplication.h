@@ -18,6 +18,7 @@
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/SceneLoader.h"
@@ -61,6 +62,16 @@ public:
         bool gizmoSmokeTest = false,
         bool skipSampleShaderWarmup = false,
         const char* startupEnvironmentPath = nullptr);
+
+    void setInitialHairstyle(std::filesystem::path assetPath, std::string displayName)
+    {
+        selectedHairstyleAssetPath_ = std::move(assetPath);
+        selectedHairstyleName_ = std::move(displayName);
+    }
+    void setInitialHairAppearanceOverride(const render::GroomHairAppearanceOverride& overrideParams)
+    {
+        initialHairAppearanceOverride_ = overrideParams;
+    }
 
 private:
     enum class PendingSceneAction : int32_t;
@@ -289,6 +300,8 @@ private:
     void applyStudioLightingControls();
     void ensureDiscoveredCharacterPresets();
     void switchCharacterOutfitScene(const std::filesystem::path& scenePath);
+    void ensureDiscoveredHairstyles();
+    bool switchCharacterHairstyle(const std::filesystem::path& assetPath, const std::string& displayName);
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
     void markRenderGraphOutput(std::string outputName);
     void setActivePreviewOutput(std::string outputName);
@@ -572,6 +585,19 @@ private:
     bool preserveCameraForNextSceneLoad_ = false;
     std::vector<render::RenderSampleDesc> discoveredCharacterPresets_;
     bool characterPresetsDiscovered_ = false;
+    // M3.3 3D Groom Hairstyle Hot-Swap & Live Hair Dye
+    struct DiscoveredHairstylePreset {
+        std::string name;
+        std::filesystem::path assetPath;
+        bool metricScale = true;
+    };
+    bool wardrobeKeepHairstyleOnSwap_ = true;
+    std::vector<DiscoveredHairstylePreset> discoveredHairstyles_;
+    bool hairstylesDiscovered_ = false;
+    bool discoveredHairstylesMetric_ = true;
+    std::filesystem::path selectedHairstyleAssetPath_;
+    std::string selectedHairstyleName_;
+    std::optional<render::GroomHairAppearanceOverride> initialHairAppearanceOverride_;
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };

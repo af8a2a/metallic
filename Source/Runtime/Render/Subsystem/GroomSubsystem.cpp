@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 
 namespace metallic::render {
@@ -348,7 +350,157 @@ bool lowerHairMaterialSlot(
     outPayload.rtxcrHairDiffuseTint[0] = outSemantic.rtxcrHairDiffuseReflectionTint.x;
     outPayload.rtxcrHairDiffuseTint[1] = outSemantic.rtxcrHairDiffuseReflectionTint.y;
     outPayload.rtxcrHairDiffuseTint[2] = outSemantic.rtxcrHairDiffuseReflectionTint.z;
+    outPayload.rtxcrHairDiffuseTint[3] = 0.0f;
     return true;
+}
+
+enum class GroomHairRole : uint8_t {
+    ScalpHair = 0,
+    Eyebrow,
+    Eyelash
+};
+
+std::string toLowerAsciiCopy(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        out.push_back(char(std::tolower(c)));
+    }
+    return out;
+}
+
+GroomHairRole classifyGroomInstanceRole(const scene::GroomInstance& inst)
+{
+    const std::string combined = toLowerAsciiCopy(inst.name) + " " + toLowerAsciiCopy(inst.assetPath.generic_string());
+    if (combined.find("eyelash") != std::string::npos || combined.find("lash") != std::string::npos) {
+        return GroomHairRole::Eyelash;
+    }
+    if (combined.find("eyebrow") != std::string::npos || combined.find("brow") != std::string::npos) {
+        return GroomHairRole::Eyebrow;
+    }
+    return GroomHairRole::ScalpHair;
+}
+
+bool hairAppearanceOverridesEqual(const GroomHairAppearanceOverride& a, const GroomHairAppearanceOverride& b)
+{
+    return a.enabled == b.enabled &&
+        a.preset == b.preset &&
+        a.harmonizeEyebrows == b.harmonizeEyebrows &&
+        std::abs(a.melanin - b.melanin) <= 1e-5f &&
+        std::abs(a.melaninRedness - b.melaninRedness) <= 1e-5f &&
+        std::abs(a.dyeWeight - b.dyeWeight) <= 1e-5f &&
+        std::abs(a.dyeTint.x - b.dyeTint.x) <= 1e-5f &&
+        std::abs(a.dyeTint.y - b.dyeTint.y) <= 1e-5f &&
+        std::abs(a.dyeTint.z - b.dyeTint.z) <= 1e-5f &&
+        std::abs(a.longitudinalRoughness - b.longitudinalRoughness) <= 1e-5f &&
+        std::abs(a.azimuthalRoughness - b.azimuthalRoughness) <= 1e-5f &&
+        std::abs(a.cuticleAngleDegrees - b.cuticleAngleDegrees) <= 1e-5f &&
+        std::abs(a.diffuseReflectionWeight - b.diffuseReflectionWeight) <= 1e-5f;
+}
+
+void applyHairAppearanceOverride(
+    const GroomHairAppearanceOverride& ov,
+    GroomHairRole role,
+    size_t slot,
+    SceneMaterialData& payload,
+    scene::RenderMaterial& semantic)
+{
+    if (!ov.enabled || role == GroomHairRole::Eyelash) {
+        return;
+    }
+
+    const float clampedDyeWeight = std::clamp(ov.dyeWeight, 0.0f, 1.0f);
+    const float3 clampedDyeTint(
+        std::clamp(ov.dyeTint.x, 0.002f, 0.98f),
+        std::clamp(ov.dyeTint.y, 0.002f, 0.98f),
+        std::clamp(ov.dyeTint.z, 0.002f, 0.98f));
+
+    if (role == GroomHairRole::Eyebrow) {
+        if (!ov.harmonizeEyebrows) {
+            return;
+        }
+        const float dyeLuma = std::clamp(
+            0.2126f * clampedDyeTint.x + 0.7152f * clampedDyeTint.y + 0.0722f * clampedDyeTint.z,
+            0.0f,
+            1.0f);
+        const float targetDarkness = (1.0f - clampedDyeWeight * 0.65f) * std::clamp(ov.melanin, 0.0f, 1.0f) +
+            (clampedDyeWeight * 0.65f) * (1.0f - std::sqrt(dyeLuma));
+        const float browMelanin = std::clamp(targetDarkness * 0.72f + 0.24f, 0.30f, 0.90f);
+        const float browRedness = std::clamp(ov.melaninRedness * 0.72f, 0.0f, 0.72f);
+        const float browDyeWeight = std::clamp(clampedDyeWeight * 0.35f, 0.0f, 0.40f);
+        const float3 browTint(
+            std::clamp(clampedDyeTint.x * 0.42f + 0.04f, 0.005f, 0.60f),
+            std::clamp(clampedDyeTint.y * 0.42f + 0.04f, 0.005f, 0.60f),
+            std::clamp(clampedDyeTint.z * 0.42f + 0.04f, 0.005f, 0.60f));
+
+        semantic.rtxcrHairMelanin = browMelanin;
+        semantic.rtxcrHairMelaninRedness = browRedness;
+        semantic.rtxcrHairBaseColor = browTint;
+        semantic.rtxcrHairDiffuseReflectionTint = browTint * 0.50f;
+
+        payload.rtxcrHairParams1[0] = browMelanin;
+        payload.rtxcrHairParams1[1] = browRedness;
+        payload.rtxcrHairBaseColor[0] = browTint.x;
+        payload.rtxcrHairBaseColor[1] = browTint.y;
+        payload.rtxcrHairBaseColor[2] = browTint.z;
+        payload.rtxcrHairDiffuseTint[0] = semantic.rtxcrHairDiffuseReflectionTint.x;
+        payload.rtxcrHairDiffuseTint[1] = semantic.rtxcrHairDiffuseReflectionTint.y;
+        payload.rtxcrHairDiffuseTint[2] = semantic.rtxcrHairDiffuseReflectionTint.z;
+        payload.rtxcrHairDiffuseTint[3] = browDyeWeight;
+        return;
+    }
+
+    // Preserve natural 3-slot fiber depth (0 = Base, 1 = Deep Underlayer, 2 = Highlight Tips).
+    float melaninDelta = 0.0f;
+    float tintScale = 1.0f;
+    float roughDelta = 0.0f;
+    if (slot == 1u) {
+        melaninDelta = 0.07f;
+        tintScale = 0.80f;
+        roughDelta = 0.02f;
+    }
+    else if (slot >= 2u) {
+        melaninDelta = -0.07f;
+        tintScale = 1.15f;
+        roughDelta = -0.02f;
+    }
+
+    const float melanin = std::clamp(ov.melanin + melaninDelta, 0.02f, 0.98f);
+    const float redness = std::clamp(ov.melaninRedness, 0.0f, 1.0f);
+    const float longRough = std::clamp(ov.longitudinalRoughness + roughDelta, 0.06f, 0.85f);
+    const float azimRough = std::clamp(ov.azimuthalRoughness + roughDelta, 0.08f, 0.85f);
+    const float cuticle = std::clamp(ov.cuticleAngleDegrees, -10.0f, 10.0f);
+    const float diffuseWeight = std::clamp(ov.diffuseReflectionWeight, 0.0f, 0.35f);
+    const float3 slotTint(
+        std::clamp(clampedDyeTint.x * tintScale, 0.002f, 0.96f),
+        std::clamp(clampedDyeTint.y * tintScale, 0.002f, 0.96f),
+        std::clamp(clampedDyeTint.z * tintScale, 0.002f, 0.96f));
+    const float3 diffuseTint = slotTint * 0.58f;
+
+    semantic.rtxcrHairBaseColor = slotTint;
+    semantic.rtxcrHairLongitudinalRoughness = longRough;
+    semantic.rtxcrHairAzimuthalRoughness = azimRough;
+    semantic.rtxcrHairCuticleAngleDegrees = cuticle;
+    semantic.rtxcrHairMelanin = melanin;
+    semantic.rtxcrHairMelaninRedness = redness;
+    semantic.rtxcrHairDiffuseReflectionWeight = diffuseWeight;
+    semantic.rtxcrHairDiffuseReflectionTint = diffuseTint;
+
+    payload.rtxcrHairBaseColor[0] = slotTint.x;
+    payload.rtxcrHairBaseColor[1] = slotTint.y;
+    payload.rtxcrHairBaseColor[2] = slotTint.z;
+    payload.rtxcrHairBaseColor[3] = 1.0f;
+    payload.rtxcrHairParams0[0] = longRough;
+    payload.rtxcrHairParams0[1] = azimRough;
+    payload.rtxcrHairParams0[3] = cuticle;
+    payload.rtxcrHairParams1[0] = melanin;
+    payload.rtxcrHairParams1[1] = redness;
+    payload.rtxcrHairParams1[2] = diffuseWeight;
+    payload.rtxcrHairDiffuseTint[0] = diffuseTint.x;
+    payload.rtxcrHairDiffuseTint[1] = diffuseTint.y;
+    payload.rtxcrHairDiffuseTint[2] = diffuseTint.z;
+    payload.rtxcrHairDiffuseTint[3] = clampedDyeWeight;
 }
 
 uint32_t peekSingleAssetSegmentCount(const std::filesystem::path& rawPath)
@@ -647,6 +799,12 @@ Result<> GroomSubsystem::rebuildMaterialsOnly(const scene::Scene& scene, std::st
             if (!lowerHairMaterialSlot(library, uri, payload, semantic, log)) {
                 return makeError(Error::InvalidArgument);
             }
+            applyHairAppearanceOverride(
+                hairAppearanceOverride_,
+                classifyGroomInstanceRole(inst),
+                slot,
+                payload,
+                semantic);
             payloads.push_back(payload);
             authored.push_back(semantic);
         }
@@ -730,6 +888,12 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
             if (!lowerHairMaterialSlot(library, uri, payload, semantic, log)) {
                 return makeError(Error::InvalidArgument);
             }
+            applyHairAppearanceOverride(
+                hairAppearanceOverride_,
+                classifyGroomInstanceRole(inst),
+                slot,
+                payload,
+                semantic);
             payloads.push_back(payload);
             authored.push_back(semantic);
         }
@@ -858,6 +1022,9 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
         if (instHasGuides) {
             anyInstanceHasGuides = true;
             guideTopologyHash = hashCombineU64(guideTopologyHash, inst.id);
+            guideTopologyHash = hashCombineU64(
+                guideTopologyHash,
+                uint64_t(std::hash<std::string>{}(inst.assetPath.generic_string())));
             guideTopologyHash = hashCombineU64(guideTopologyHash, asset->guides.size());
             for (size_t gIdx = 0; gIdx < asset->guides.size(); ++gIdx) {
                 const scene::StrandGuide& g = asset->guides[gIdx];
@@ -1188,7 +1355,10 @@ Result<> GroomSubsystem::beginFrame(
     const uint64_t geomRev = scene->groomGeometryRevision();
     const uint64_t matRev = scene->groomMaterialRevision();
     const bool geometryRevChanged = sceneChanged || geomRev != observedGroomGeometryRevision_;
-    const bool materialRevChanged = sceneChanged || matRev != observedGroomMaterialRevision_;
+    const bool materialRevChanged =
+        sceneChanged ||
+        matRev != observedGroomMaterialRevision_ ||
+        hairAppearanceRevision_ != observedHairAppearanceRevision_;
     const bool needGeometryRebuild = geometryRevChanged || transformChanged || hadDynamicMotionLastFrame_;
 
     if (!needGeometryRebuild && !materialRevChanged) {
@@ -1222,8 +1392,201 @@ Result<> GroomSubsystem::beginFrame(
     observedSceneIdentity_ = sceneIdentity;
     observedGroomGeometryRevision_ = geomRev;
     observedGroomMaterialRevision_ = matRev;
+    observedHairAppearanceRevision_ = hairAppearanceRevision_;
     hasBuiltOnce_ = true;
     return {};
+}
+
+const char* groomHairDyePresetName(GroomHairDyePreset preset)
+{
+    switch (preset) {
+    case GroomHairDyePreset::AssetDefault: return "asset-default";
+    case GroomHairDyePreset::JetObsidian: return "jet-obsidian";
+    case GroomHairDyePreset::EspressoBrown: return "espresso-brown";
+    case GroomHairDyePreset::ChestnutCopper: return "chestnut-copper";
+    case GroomHairDyePreset::HoneyBlonde: return "honey-blonde";
+    case GroomHairDyePreset::PlatinumSilver: return "platinum-silver";
+    case GroomHairDyePreset::SakuraRose: return "sakura-rose";
+    case GroomHairDyePreset::CrimsonWine: return "crimson-wine";
+    case GroomHairDyePreset::MidnightBlue: return "midnight-blue";
+    default: return "asset-default";
+    }
+}
+
+const char* groomHairDyePresetLabel(GroomHairDyePreset preset)
+{
+    switch (preset) {
+    case GroomHairDyePreset::AssetDefault: return "Asset Default";
+    case GroomHairDyePreset::JetObsidian: return "Jet Obsidian";
+    case GroomHairDyePreset::EspressoBrown: return "Espresso Brown";
+    case GroomHairDyePreset::ChestnutCopper: return "Chestnut Copper";
+    case GroomHairDyePreset::HoneyBlonde: return "Honey Blonde";
+    case GroomHairDyePreset::PlatinumSilver: return "Platinum Silver";
+    case GroomHairDyePreset::SakuraRose: return "Sakura Rose";
+    case GroomHairDyePreset::CrimsonWine: return "Crimson Wine";
+    case GroomHairDyePreset::MidnightBlue: return "Midnight Blue";
+    default: return "Asset Default";
+    }
+}
+
+bool parseGroomHairDyePreset(std::string_view text, GroomHairDyePreset& outPreset)
+{
+    std::string key;
+    key.reserve(text.size());
+    for (unsigned char c : text) {
+        if (std::isalnum(c)) {
+            key.push_back(char(std::tolower(c)));
+        }
+    }
+    if (key.empty() || key == "default" || key == "asset" || key == "assetdefault" || key == "none") {
+        outPreset = GroomHairDyePreset::AssetDefault;
+        return true;
+    }
+    if (key == "black" || key == "obsidian" || key == "jetobsidian" || key == "jetblack" || key == "raven") {
+        outPreset = GroomHairDyePreset::JetObsidian;
+        return true;
+    }
+    if (key == "brown" || key == "espresso" || key == "espressobrown" || key == "darkbrown") {
+        outPreset = GroomHairDyePreset::EspressoBrown;
+        return true;
+    }
+    if (key == "copper" || key == "chestnut" || key == "chestnutcopper" || key == "auburn" || key == "ginger") {
+        outPreset = GroomHairDyePreset::ChestnutCopper;
+        return true;
+    }
+    if (key == "blonde" || key == "blond" || key == "honey" || key == "honeyblonde" || key == "gold" || key == "golden") {
+        outPreset = GroomHairDyePreset::HoneyBlonde;
+        return true;
+    }
+    if (key == "silver" || key == "platinum" || key == "platinumsilver" || key == "white" || key == "ash") {
+        outPreset = GroomHairDyePreset::PlatinumSilver;
+        return true;
+    }
+    if (key == "pink" || key == "rose" || key == "sakura" || key == "sakurarose" || key == "pastelpink") {
+        outPreset = GroomHairDyePreset::SakuraRose;
+        return true;
+    }
+    if (key == "red" || key == "crimson" || key == "wine" || key == "crimsonwine" || key == "burgundy") {
+        outPreset = GroomHairDyePreset::CrimsonWine;
+        return true;
+    }
+    if (key == "blue" || key == "midnight" || key == "midnightblue" || key == "sapphire" || key == "navy") {
+        outPreset = GroomHairDyePreset::MidnightBlue;
+        return true;
+    }
+    return false;
+}
+
+GroomHairAppearanceOverride makeGroomHairDyeOverride(GroomHairDyePreset preset)
+{
+    GroomHairAppearanceOverride ov{};
+    ov.preset = preset;
+    ov.harmonizeEyebrows = true;
+    switch (preset) {
+    case GroomHairDyePreset::AssetDefault:
+        ov.enabled = false;
+        return ov;
+    case GroomHairDyePreset::JetObsidian:
+        ov.enabled = true;
+        ov.melanin = 0.94f;
+        ov.melaninRedness = 0.06f;
+        ov.dyeWeight = 0.0f;
+        ov.dyeTint = float3(0.04f, 0.04f, 0.05f);
+        ov.longitudinalRoughness = 0.22f;
+        ov.azimuthalRoughness = 0.24f;
+        ov.cuticleAngleDegrees = 2.6f;
+        ov.diffuseReflectionWeight = 0.015f;
+        return ov;
+    case GroomHairDyePreset::EspressoBrown:
+        ov.enabled = true;
+        ov.melanin = 0.74f;
+        ov.melaninRedness = 0.24f;
+        ov.dyeWeight = 0.0f;
+        ov.dyeTint = float3(0.14f, 0.08f, 0.05f);
+        ov.longitudinalRoughness = 0.25f;
+        ov.azimuthalRoughness = 0.27f;
+        ov.cuticleAngleDegrees = 2.8f;
+        ov.diffuseReflectionWeight = 0.025f;
+        return ov;
+    case GroomHairDyePreset::ChestnutCopper:
+        ov.enabled = true;
+        ov.melanin = 0.44f;
+        ov.melaninRedness = 0.78f;
+        ov.dyeWeight = 0.0f;
+        ov.dyeTint = float3(0.42f, 0.14f, 0.05f);
+        ov.longitudinalRoughness = 0.24f;
+        ov.azimuthalRoughness = 0.26f;
+        ov.cuticleAngleDegrees = 2.9f;
+        ov.diffuseReflectionWeight = 0.035f;
+        return ov;
+    case GroomHairDyePreset::HoneyBlonde:
+        ov.enabled = true;
+        ov.melanin = 0.17f;
+        ov.melaninRedness = 0.34f;
+        ov.dyeWeight = 0.0f;
+        ov.dyeTint = float3(0.68f, 0.48f, 0.20f);
+        ov.longitudinalRoughness = 0.24f;
+        ov.azimuthalRoughness = 0.27f;
+        ov.cuticleAngleDegrees = 2.8f;
+        ov.diffuseReflectionWeight = 0.045f;
+        return ov;
+    case GroomHairDyePreset::PlatinumSilver:
+        ov.enabled = true;
+        ov.melanin = 0.06f;
+        ov.melaninRedness = 0.05f;
+        ov.dyeWeight = 1.0f;
+        ov.dyeTint = float3(0.68f, 0.70f, 0.76f);
+        ov.longitudinalRoughness = 0.21f;
+        ov.azimuthalRoughness = 0.25f;
+        ov.cuticleAngleDegrees = 2.5f;
+        ov.diffuseReflectionWeight = 0.070f;
+        return ov;
+    case GroomHairDyePreset::SakuraRose:
+        ov.enabled = true;
+        ov.melanin = 0.18f;
+        ov.melaninRedness = 0.55f;
+        ov.dyeWeight = 1.0f;
+        ov.dyeTint = float3(0.76f, 0.20f, 0.34f);
+        ov.longitudinalRoughness = 0.23f;
+        ov.azimuthalRoughness = 0.26f;
+        ov.cuticleAngleDegrees = 2.7f;
+        ov.diffuseReflectionWeight = 0.080f;
+        return ov;
+    case GroomHairDyePreset::CrimsonWine:
+        ov.enabled = true;
+        ov.melanin = 0.55f;
+        ov.melaninRedness = 0.85f;
+        ov.dyeWeight = 1.0f;
+        ov.dyeTint = float3(0.34f, 0.025f, 0.045f);
+        ov.longitudinalRoughness = 0.22f;
+        ov.azimuthalRoughness = 0.25f;
+        ov.cuticleAngleDegrees = 2.8f;
+        ov.diffuseReflectionWeight = 0.060f;
+        return ov;
+    case GroomHairDyePreset::MidnightBlue:
+        ov.enabled = true;
+        ov.melanin = 0.62f;
+        ov.melaninRedness = 0.05f;
+        ov.dyeWeight = 1.0f;
+        ov.dyeTint = float3(0.022f, 0.065f, 0.32f);
+        ov.longitudinalRoughness = 0.22f;
+        ov.azimuthalRoughness = 0.25f;
+        ov.cuticleAngleDegrees = 2.6f;
+        ov.diffuseReflectionWeight = 0.060f;
+        return ov;
+    default:
+        ov.enabled = false;
+        return ov;
+    }
+}
+
+void GroomSubsystem::setHairAppearanceOverride(const GroomHairAppearanceOverride& overrideParams)
+{
+    if (hairAppearanceOverridesEqual(hairAppearanceOverride_, overrideParams)) {
+        return;
+    }
+    hairAppearanceOverride_ = overrideParams;
+    ++hairAppearanceRevision_;
 }
 
 Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& context, std::string& log)

@@ -5,6 +5,7 @@
 #include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Scene/IESProfile.h"
 #include "imgui_internal.h"
@@ -796,6 +797,220 @@ void EditorApplication::drawCharacterRigPanel()
             if (anySlotChanged) {
                 notifyScenePropertiesChanged();
                 sceneStatus_ = "Updated modular wardrobe slots.";
+            }
+        }
+    }
+
+    // =========================================================================
+    // M3.3 3D Groom Hairstyle Hot-Swap, Eyelash/Eyebrow Layers & Live Hair Dye
+    // =========================================================================
+    if (scene_.valid() && ImGui::CollapsingHeader("Hairstyle & Hair Dye (3D Groom)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ensureDiscoveredHairstyles();
+
+        auto toLowerHair = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            return s;
+        };
+        auto groomRoleLabel = [&](const scene::GroomInstance& inst) -> const char* {
+            const std::string comb = toLowerHair(inst.name + " " + inst.assetPath.generic_string());
+            if (comb.find("eyelash") != std::string::npos || comb.find("lash") != std::string::npos) {
+                return "3D Eyelashes";
+            }
+            if (comb.find("eyebrow") != std::string::npos || comb.find("brow") != std::string::npos) {
+                return "3D Eyebrows";
+            }
+            return "Scalp Hair";
+        };
+
+        std::string activeScalpFilename;
+        for (const auto& inst : scene_.groomInstances()) {
+            if (std::strcmp(groomRoleLabel(inst), "Scalp Hair") == 0) {
+                activeScalpFilename = toLowerHair(inst.assetPath.filename().string());
+                break;
+            }
+        }
+
+        if (!discoveredHairstyles_.empty()) {
+            ImGui::TextDisabled("3D Groom Hairstyles (%s):", discoveredHairstylesMetric_ ? "Metric FullBody" : "Portrait");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Refresh##Hairstyles")) {
+                hairstylesDiscovered_ = false;
+                ensureDiscoveredHairstyles();
+            }
+
+            const float availX = ImGui::GetContentRegionAvail().x;
+            float lineX = 0.0f;
+            for (size_t i = 0; i < discoveredHairstyles_.size(); ++i) {
+                const auto& hs = discoveredHairstyles_[i];
+                const bool active = !activeScalpFilename.empty() &&
+                    toLowerHair(hs.assetPath.filename().string()) == activeScalpFilename;
+                const float btnW = ImGui::CalcTextSize(hs.name.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                if (i > 0u && lineX + btnW + ImGui::GetStyle().ItemSpacing.x <= availX) {
+                    ImGui::SameLine();
+                } else {
+                    lineX = 0.0f;
+                }
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.74f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.84f, 1.0f));
+                }
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Button(hs.name.c_str()) && !active) {
+                    switchCharacterHairstyle(hs.assetPath, hs.name);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Hot-swap 3D Groom hairstyle\n%s", hs.assetPath.generic_string().c_str());
+                }
+                ImGui::PopID();
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+                lineX += btnW + ImGui::GetStyle().ItemSpacing.x;
+            }
+            ImGui::Checkbox("Keep Hairstyle on Outfit Swap##Hairstyle", &wardrobeKeepHairstyleOnSwap_);
+        }
+
+        if (!scene_.groomInstances().empty()) {
+            ImGui::Separator();
+            ImGui::TextDisabled("Groom Layers:");
+            bool anyGroomVisChanged = false;
+            for (size_t i = 0; i < scene_.groomInstances().size(); ++i) {
+                const auto& inst = scene_.groomInstances()[i];
+                if (i > 0u) {
+                    ImGui::SameLine();
+                }
+                bool vis = inst.visible;
+                ImGui::PushID(static_cast<int>(inst.id));
+                if (ImGui::Checkbox(groomRoleLabel(inst), &vis)) {
+                    if (scene_.Scene::setGroomInstanceVisible(inst.id, vis)) {
+                        anyGroomVisChanged = true;
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Instance #%u: %s\n%s",
+                        inst.id, inst.name.c_str(), inst.assetPath.filename().string().c_str());
+                }
+                ImGui::PopID();
+            }
+            if (anyGroomVisChanged) {
+                notifyScenePropertiesChanged();
+                sceneStatus_ = "Updated 3D Groom layer visibility.";
+            }
+        }
+
+        if (auto* groomSub = subsystemHost_.get<render::GroomSubsystem>();
+            groomSub != nullptr && !scene_.groomInstances().empty()) {
+            if (initialHairAppearanceOverride_.has_value()) {
+                groomSub->setHairAppearanceOverride(*initialHairAppearanceOverride_);
+                initialHairAppearanceOverride_.reset();
+                viewportPreviewNeedsRender_ = true;
+            }
+            render::GroomHairAppearanceOverride ov = groomSub->hairAppearanceOverride();
+            bool hairMatChanged = false;
+
+            ImGui::Separator();
+            ImGui::TextDisabled("Real-Time Hair Color / Dye Presets (Zero-Reload GPU):");
+            static constexpr render::GroomHairDyePreset kDyePresets[] = {
+                render::GroomHairDyePreset::AssetDefault,
+                render::GroomHairDyePreset::JetObsidian,
+                render::GroomHairDyePreset::EspressoBrown,
+                render::GroomHairDyePreset::ChestnutCopper,
+                render::GroomHairDyePreset::HoneyBlonde,
+                render::GroomHairDyePreset::PlatinumSilver,
+                render::GroomHairDyePreset::SakuraRose,
+                render::GroomHairDyePreset::CrimsonWine,
+                render::GroomHairDyePreset::MidnightBlue,
+            };
+
+            if (ImGui::BeginTable("HairDyePresetsTable", 3, ImGuiTableFlags_SizingStretchSame)) {
+                for (const render::GroomHairDyePreset preset : kDyePresets) {
+                    ImGui::TableNextColumn();
+                    const bool active = (!ov.enabled && preset == render::GroomHairDyePreset::AssetDefault) ||
+                        (ov.enabled && preset != render::GroomHairDyePreset::AssetDefault && ov.preset == preset);
+                    if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.74f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.84f, 1.0f));
+                    }
+                    if (ImGui::Button(render::groomHairDyePresetLabel(preset), ImVec2(-1.0f, 0.0f))) {
+                        const bool keepBrows = ov.harmonizeEyebrows;
+                        ov = render::makeGroomHairDyeOverride(preset);
+                        ov.harmonizeEyebrows = keepBrows;
+                        hairMatChanged = true;
+                    }
+                    if (active) {
+                        ImGui::PopStyleColor(2);
+                    }
+                }
+                ImGui::EndTable();
+            }
+
+            if (ImGui::TreeNodeEx("Fine-Tune Melanin, Dye & Gloss##HairDye", ImGuiTreeNodeFlags_DefaultOpen)) {
+                auto enableCustomEdit = [&]() {
+                    ov.enabled = true;
+                    hairMatChanged = true;
+                };
+                if (ImGui::SliderFloat("Melanin##Hair", &ov.melanin, 0.02f, 0.98f, "%.2f")) {
+                    enableCustomEdit();
+                }
+                if (ImGui::SliderFloat("Melanin Redness##Hair", &ov.melaninRedness, 0.0f, 1.0f, "%.2f")) {
+                    enableCustomEdit();
+                }
+                if (ImGui::SliderFloat("Dye Absorption Blend##Hair", &ov.dyeWeight, 0.0f, 1.0f, "%.2f")) {
+                    enableCustomEdit();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("0.0 = pure Chiang physical melanin; 1.0 = full Chiang color-dye absorption.");
+                }
+                auto linearToSrgb = [](float c) -> float {
+                    c = std::clamp(c, 0.0f, 1.0f);
+                    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+                };
+                auto srgbToLinear = [](float c) -> float {
+                    c = std::clamp(c, 0.0f, 1.0f);
+                    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                };
+                float srgbTint[3] = {
+                    linearToSrgb(ov.dyeTint.x),
+                    linearToSrgb(ov.dyeTint.y),
+                    linearToSrgb(ov.dyeTint.z),
+                };
+                if (ImGui::ColorEdit3("Dye Tint##Hair", srgbTint)) {
+                    ov.dyeTint = float3(
+                        srgbToLinear(srgbTint[0]),
+                        srgbToLinear(srgbTint[1]),
+                        srgbToLinear(srgbTint[2]));
+                    if (ov.dyeWeight < 0.05f) {
+                        ov.dyeWeight = 1.0f;
+                    }
+                    enableCustomEdit();
+                }
+                if (ImGui::SliderFloat("Gloss Roughness (Long.)##Hair", &ov.longitudinalRoughness, 0.10f, 0.55f, "%.2f")) {
+                    enableCustomEdit();
+                }
+                if (ImGui::SliderFloat("Highlight Spread (Azim.)##Hair", &ov.azimuthalRoughness, 0.12f, 0.60f, "%.2f")) {
+                    enableCustomEdit();
+                }
+                if (ImGui::SliderFloat("Cuticle Angle##Hair", &ov.cuticleAngleDegrees, 1.0f, 6.0f, "%.1f deg")) {
+                    enableCustomEdit();
+                }
+                if (ImGui::Checkbox("Harmonize Eyebrows (Keep Lashes Dark)##Hair", &ov.harmonizeEyebrows)) {
+                    if (ov.enabled) {
+                        hairMatChanged = true;
+                    }
+                }
+                if (ov.enabled) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset##HairDye")) {
+                        ov = render::makeGroomHairDyeOverride(render::GroomHairDyePreset::AssetDefault);
+                        hairMatChanged = true;
+                    }
+                }
+                ImGui::TreePop();
+            }
+
+            if (hairMatChanged) {
+                groomSub->setHairAppearanceOverride(ov);
+                viewportPreviewNeedsRender_ = true;
             }
         }
     }
