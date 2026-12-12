@@ -322,6 +322,22 @@ private:
     std::unique_ptr<ComputePipeline> blasInputPipeline_;
 };
 
+// One generation of immutable terminal roots. A recorded build holds the
+// workspace independently of the runtime until its submission retires.
+struct MeshletStreamRuntime::FallbackBLASBuild {
+    struct Workspace {
+        std::unique_ptr<Buffer> references, scratch, infos, destinations;
+        std::unique_ptr<Buffer> metadata, pages, count, selected; // GPU allocation only
+    };
+    struct Allocation {
+        std::weak_ptr<void> lifetime;
+        uint64_t bytes;
+    };
+    std::shared_ptr<Workspace> workspace = std::make_shared<Workspace>();
+    std::vector<Allocation> allocations;
+    size_t remainingPrimitives = 0;
+};
+
 class MeshletStreamRuntime::GPUFallbackPass {
 public:
     struct Push {
@@ -337,7 +353,6 @@ private:
     Device* device_ = nullptr;
     ComputeKernel kernel_;
     uint32_t primitiveCount_ = 0, totalReferences_ = 0, maxReferences_ = 0;
-    std::unique_ptr<Buffer> metadata_, pages_, infos_, destinations_, count_, selected_, scratch_;
 };
 
 class MeshletStreamRuntime::TLASInputPass {

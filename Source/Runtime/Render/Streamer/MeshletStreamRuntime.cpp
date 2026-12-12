@@ -1211,6 +1211,9 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         const uint64_t fallbackStorageAddress =
             fallbackBlasStorageBuffer_->deviceAddress();
 
+        fallbackBuild_ = std::make_shared<FallbackBLASBuild>();
+        fallbackBuild_->remainingPrimitives = fallbackBlasPrimitives_.size();
+        auto& workspace = *fallbackBuild_->workspace;
         if (!clasPool_->usesGPUAllocation()) {
             result = createNamedBuffer(
                 device,
@@ -1219,7 +1222,7 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                     .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
                     .memoryLocation = MemoryLocation::Device,
                 },
-                fallbackBlasScratchBuffer_,
+                workspace.scratch,
                 log,
                 "MeshletStreamRuntime fallback BLAS scratch");
             if (!result) {
@@ -1236,14 +1239,14 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                     BufferUsageBits::ShaderDeviceAddress,
                 .memoryLocation = MemoryLocation::HostUpload,
             },
-            fallbackBlasReferenceBuffer_,
+            workspace.references,
             log,
             "MeshletStreamRuntime fallback BLAS references");
         if (!result) {
             return result;
         }
         const uint64_t fallbackReferenceAddress =
-            fallbackBlasReferenceBuffer_->deviceAddress();
+            workspace.references->deviceAddress();
 
         auto createFallbackHostBuffer = [&device, &log](
                                             uint64_t size,
@@ -1271,13 +1274,13 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
             result = createFallbackHostBuffer(
                 fallbackBuildInfoBytes,
                 BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress,
-                fallbackBlasBuildInfoBuffer_,
+                workspace.infos,
                 "MeshletStreamRuntime fallback BLAS build infos");
             if (!result) {
                 return result;
             }
             auto* fallbackBuildInfos = static_cast<MeshletStreamGPUBLASBuildInfo*>(
-                fallbackBlasBuildInfoBuffer_->map());
+                workspace.infos->map());
             if (fallbackBuildInfos == nullptr) {
                 log = "MeshletStreamRuntime fallback BLAS build info buffer map failed";
                 return makeError(Error::Failure);
@@ -1295,8 +1298,8 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                     .clusterReferencesAddressHigh = static_cast<uint32_t>(referenceAddress >> 32u),
                 };
             }
-            fallbackBlasBuildInfoBuffer_->flush({0, fallbackBuildInfoBytes});
-            fallbackBlasBuildInfoBuffer_->unmap();
+            workspace.infos->flush({0, fallbackBuildInfoBytes});
+            workspace.infos->unmap();
 
             result = createFallbackHostBuffer(
                 fallbackDestinationBytes,
@@ -1304,12 +1307,12 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                     BufferUsageBits::AccelerationStructureStorage |
                     BufferUsageBits::AccelerationStructureBuildInput |
                     BufferUsageBits::ShaderDeviceAddress,
-                fallbackBlasDestinationBuffer_,
+                workspace.destinations,
                 "MeshletStreamRuntime fallback BLAS destinations");
             if (!result) {
                 return result;
             }
-            auto* fallbackDestinations = static_cast<uint64_t*>(fallbackBlasDestinationBuffer_->map());
+            auto* fallbackDestinations = static_cast<uint64_t*>(workspace.destinations->map());
             if (fallbackDestinations == nullptr) {
                 log = "MeshletStreamRuntime fallback BLAS destination buffer map failed";
                 return makeError(Error::Failure);
@@ -1320,8 +1323,8 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                 fallbackDestinations[fallbackIndex] =
                     fallbackStorageAddress + fallbackBlasPrimitives_[fallbackIndex].storageOffset;
             }
-            fallbackBlasDestinationBuffer_->flush({0, fallbackDestinationBytes});
-            fallbackBlasDestinationBuffer_->unmap();
+            workspace.destinations->flush({0, fallbackDestinationBytes});
+            workspace.destinations->unmap();
 
         }
         result = createFallbackHostBuffer(
@@ -1343,9 +1346,9 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
 
         if (fallbackStorageAddress == 0 || fallbackReferenceAddress == 0 ||
             (!clasPool_->usesGPUAllocation() &&
-                (fallbackBlasScratchBuffer_->deviceAddress() == 0 ||
-                    fallbackBlasBuildInfoBuffer_->deviceAddress() == 0 ||
-                    fallbackBlasDestinationBuffer_->deviceAddress() == 0))) {
+                (workspace.scratch->deviceAddress() == 0 ||
+                    workspace.infos->deviceAddress() == 0 ||
+                    workspace.destinations->deviceAddress() == 0))) {
             log = "MeshletStreamRuntime fallback BLAS buffers have no device addresses";
             return makeError(Error::Failure);
         }
@@ -1823,6 +1826,14 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
             gpuFallbackPass_ = std::make_unique<GPUFallbackPass>();
             result = gpuFallbackPass_->initialize(*this, device, log);
             if (!result) { return result; }
+        }
+        const auto& workspace = *fallbackBuild_->workspace;
+        for (const auto* buffer : {workspace.references.get(), workspace.scratch.get(), workspace.infos.get(),
+                workspace.destinations.get(), workspace.metadata.get(), workspace.pages.get(),
+                workspace.count.get(), workspace.selected.get()}) {
+            if (buffer) {
+                fallbackBuild_->allocations.push_back({buffer->retainAllocation(), buffer->memoryInfo().sizeBytes});
+            }
         }
     }
 

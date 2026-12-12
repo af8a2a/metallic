@@ -896,6 +896,7 @@ private:
     class ActiveBuildPass;
     class BLASInputPass;
     class GPUBLASAllocator;
+    struct FallbackBLASBuild;
     class GPUFallbackPass;
     class TLASInputPass;
 
@@ -924,6 +925,7 @@ private:
     Result<> cmdBuildBlas(CommandBuffer& commandBuffer, const TraversalCheckpoint& checkpoint);
     Result<> dispatchBlasPhase(CommandBuffer& commandBuffer, uint32_t phase, uint32_t threadCount,
         bool publicationWrapped = false, uint32_t sortParameters = 0);
+    std::shared_ptr<SubmissionTransaction> fallbackBuildPublication(size_t primitiveCount);
     Result<> cmdBuildFallbackBlas(CommandBuffer& commandBuffer);
     Result<> buildTlasInstances(CommandBuffer& commandBuffer);
     Result<> cmdBuildTlas(CommandBuffer& commandBuffer);
@@ -1024,11 +1026,8 @@ private:
     std::unique_ptr<Buffer> blasScratchBuffer_;
     std::unique_ptr<Buffer> blasAddressBuffer_;
     std::unique_ptr<Buffer> blasSizeBuffer_;
+    std::shared_ptr<FallbackBLASBuild> fallbackBuild_;
     std::unique_ptr<Buffer> fallbackBlasStorageBuffer_;
-    std::unique_ptr<Buffer> fallbackBlasScratchBuffer_;
-    std::unique_ptr<Buffer> fallbackBlasReferenceBuffer_;
-    std::unique_ptr<Buffer> fallbackBlasBuildInfoBuffer_;
-    std::unique_ptr<Buffer> fallbackBlasDestinationBuffer_;
     std::unique_ptr<Buffer> fallbackBlasAddressBuffer_;
     std::unique_ptr<GPUFallbackPass> gpuFallbackPass_;
     std::unique_ptr<Buffer> tlasInstanceBuffer_;
