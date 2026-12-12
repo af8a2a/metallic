@@ -559,6 +559,12 @@ public:
         const RenderGraphResourceRequestContext& context,
         RenderGraphResourceRequestBuilder& builder,
         std::string& log) override;
+    std::string_view colorCheckpoint() const
+    {
+        if (visibilityDeferred_) { return "DeferredLighting"; }
+        return realtime_ ? "RealtimeLighting" : "PathTraceOutput";
+    }
+    std::vector<std::string> debugCheckpoints() const override { return {std::string(colorCheckpoint()), "AfterPass"}; }
     Result<> execute(RenderGraphExecutionContext& context) override;
     Result<> executeProfiled(RenderGraphExecutionContext& context, CPUProfileRecorder* profiler);
 private:

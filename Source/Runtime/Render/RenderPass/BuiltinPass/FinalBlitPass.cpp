@@ -53,6 +53,7 @@ bool isColorSource(TextureHandle source)
 class FinalBlitPass final : public ComputePass {
 public:
     bool supportsFrameOverlap() const override { return true; }
+    std::vector<std::string> debugCheckpoints() const override { return {"PostprocessParameters", "AfterPass"}; }
     bool supportsAsyncQueue() const override { return true; }
     bool supportsPipelinedSubmission() const override { return true; }
     bool supportsCrossFrameResourceScheduling() const override { return true; }
@@ -159,12 +160,14 @@ public:
         ComputeKernel& program = sampleSource ? (hasLut ? lutProgram_ : blitProgram_) : uvProgram_;
         auto result = program.dispatch(commands, *encoded, (context.width() + 7) / 8, (context.height() + 7) / 8);
         if (result && context.detailedDebugSnapshots()) {
-            context.debugCheckpoint("PostprocessParameters", {}, {
+            context.debugTextureCheckpoint("PostprocessParameters", "color", {
                 {"hdr", push.hdr}, {"inputEncoding", push.inputEncoding}, {"calibration", push.calibration},
                 {"sampledSrgb", push.sampledSrgb}, {"paperWhiteNits", push.paperWhiteNits},
                 {"peakNits", push.peakNits}, {"exposure", push.exposure}, {"toneCurve", push.toneCurve},
                 {"hasLut", push.hasLut}, {"sampleSource", sampleSource},
                 {"outputExtent", {color.desc().width, color.desc().height}}});
+        } else if (result && context.debugEnabled()) {
+            context.debugTextureCheckpoint("PostprocessParameters", "color");
         }
         return result;
     }

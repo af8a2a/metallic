@@ -7,6 +7,8 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
+#include "Runtime/Render/ScreenSpaceShadows.h"
+#include "../../../../Shaders/Interop/ShadowRayCapture.h"
 #include "../../../../Shaders/Interop/StreamCLASTessellation.h"
 
 namespace metallic::render {
@@ -77,6 +79,20 @@ std::unordered_map<std::string, DebugTypeDesc> renderDebugLayouts()
     add({"RG32I", 8, {{"r", "i32", 0}, {"g", "i32", 4}}});
     add({"RGBA32I", 16, {{"r", "i32", 0}, {"g", "i32", 4}, {"b", "i32", 8}, {"a", "i32", 12}}});
 #define DEBUG_FIELD(T, F) DebugFieldDesc{#F, "u32", static_cast<uint32_t>(offsetof(T, F))}
+    using Ray = ShadowRayCaptureRecord;
+    add({"ShadowRayCaptureRecord", sizeof(Ray), {
+        {"origin", "f32", offsetof(Ray, originX), 3}, {"tMin", "f32", offsetof(Ray, tMin)},
+        {"direction", "f32", offsetof(Ray, directionX), 3}, {"tMax", "f32", offsetof(Ray, tMax)},
+        DEBUG_FIELD(Ray, active), DEBUG_FIELD(Ray, hit), DEBUG_FIELD(Ray, proceedCalls), DEBUG_FIELD(Ray, nonOpaqueCandidates),
+        {"rawCommittedT", "f32", offsetof(Ray, rawCommittedT)}, {"shadowDistance", "f32", offsetof(Ray, shadowDistance)},
+        {"penumbra", "f32", offsetof(Ray, penumbra)}, {"visibility", "f32", offsetof(Ray, visibility)},
+        DEBUG_FIELD(Ray, instanceId), DEBUG_FIELD(Ray, clusterId), DEBUG_FIELD(Ray, primitiveId), DEBUG_FIELD(Ray, acceptedCandidates)}});
+    using Shadow = ScreenSpaceShadowParameters;
+    add({"ScreenSpaceShadowParameters", sizeof(Shadow), {
+        {"viewWords", "u32", offsetof(Shadow, view), sizeof(ViewConstants) / 4},
+        {"lightWords", "u32", offsetof(Shadow, light), sizeof(GPUPunctualLight) / 4},
+        {"trace", "f32", offsetof(Shadow, trace), 4}, {"control", "u32", offsetof(Shadow, control), 4},
+        {"shape", "f32", offsetof(Shadow, shape), 4}}});
     using WorldFace = VirtualShadowMapWorldFace;
     add({"VirtualShadowMapWorldFace", sizeof(WorldFace), {
         DEBUG_FIELD(WorldFace, atlas), DEBUG_FIELD(WorldFace, pages), DEBUG_FIELD(WorldFace, projections),

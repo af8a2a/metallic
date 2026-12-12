@@ -89,6 +89,7 @@ private:
         std::chrono::steady_clock::time_point deadline;
     };
     DebugValue route(std::string_view method, const DebugValue& params);
+    DebugValue describeGraphLocked() const;
     DebugValue enqueueCaptureLocked(const DebugValue& params, bool probe);
     void updateWatchesLocked();
     DebugValue watchRouteLocked(std::string_view method, const DebugValue& params);

@@ -20,13 +20,37 @@ function Invoke-DebugCli([string[]]$Arguments) {
 $hello = Invoke-DebugCli @('--pid', "$EnginePid", 'hello')
 $session = $hello.result.session
 $connection = @('--pid', "$EnginePid", '--session', $session)
-$graph = (Invoke-DebugCli ($connection + @('rg', 'graph'))).result
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+do {
+    $graph = (Invoke-DebugCli ($connection + @('rg', 'graph'))).result
+    if ($graph.checkpointEvidence.completion -ceq 'Ready') { break }
+    if ([DateTime]::UtcNow -ge $deadline) { throw 'No completed graph with checkpoint evidence' }
+    Start-Sleep -Milliseconds 100
+} while ($true)
 $gpuDriven = @($graph.passes | Where-Object { $_.name -ceq 'GPUDriven' })
 if ($gpuDriven.Count -ne 1 -or -not $gpuDriven[0].active -or
     $gpuDriven[0].checkpointAvailability.status -cne 'declared' -or
-    $gpuDriven[0].checkpointAvailability.capture -cne 'unknown' -or
-    $gpuDriven[0].checkpointAvailability.probe -cne 'unknown') {
-    throw 'rg graph did not describe the active GPUDriven checkpoint declaration'
+    $gpuDriven[0].checkpointAvailability.capture -cne 'available' -or
+    $gpuDriven[0].checkpointAvailability.probe -cne 'available') {
+    throw 'rg graph did not describe GPUDriven capture and probe bindings'
+}
+$final = @($graph.passes | Where-Object { $_.name -ceq 'FinalBlit' })
+if ($final.Count -ne 1 -or -not $final[0].active -or $final[0].checkpoints -cnotcontains 'PostprocessParameters') {
+    throw 'The GPUDriven graph needs a FinalBlit pass with PostprocessParameters'
+}
+$color = @($final[0].checkpointResources.PostprocessParameters | Where-Object { $_.id -ceq 'FinalBlit.color' })
+if ($color.Count -ne 1 -or -not $color[0].capture -or $color[0].probe -or $color[0].kind -cne 'texture') {
+    throw 'FinalBlit.color must support ROI capture at PostprocessParameters'
+}
+$width = [int]$color[0].width.value
+$height = [int]$color[0].height.value
+if ($width -lt 8 -or $height -lt 8) { throw 'The display is smaller than the 8x8 test region' }
+$center = @{ x = ($width -shr 1) - 4; y = ($height -shr 1) - 4; width = 8; height = 8 }
+$hello = Invoke-DebugCli ($connection + @('hello'))
+$helloFinal = @($hello.result.graph.passes | Where-Object { $_.name -ceq 'FinalBlit' })
+if ($helloFinal.Count -ne 1 -or
+    $helloFinal[0].checkpointResources.PostprocessParameters.id -cnotcontains 'FinalBlit.color') {
+    throw 'hello did not list FinalBlit.color at PostprocessParameters'
 }
 $helloPass = @($hello.result.graph.passes | Where-Object { $_.name -ceq 'GPUDriven' })
 if ($helloPass.Count -ne 1 -or $helloPass[0].checkpointAvailability.status -cne 'declared') {
@@ -47,7 +71,16 @@ $batches = foreach ($point in @('AfterEarlyCull', 'AfterLateCull', 'AfterPass'))
             @{ id = 'GPUDriven.visibility'; roi = @{ x = 0; y = 0; width = 8; height = 8 } }
         )
     }
+    foreach ($resource in $resources) {
+        $available = @($gpuDriven[0].checkpointResources[$point] | Where-Object { $_.id -ceq $resource.id -and $_.capture })
+        if ($available.Count -ne 1) { throw "Undiscoverable capture resource $($resource.id) at $point" }
+    }
     @{ pass = 'GPUDriven'; checkpoint = $point; resources = $resources }
+}
+$batches += @{
+    pass = 'FinalBlit'
+    checkpoint = 'PostprocessParameters'
+    resources = @(@{ id = 'FinalBlit.color'; roi = $center })
 }
 $spec = [System.IO.Path]::GetTempFileName()
 try {
@@ -82,9 +115,25 @@ for ($index = 0; $index -lt $expressions.Count; ++$index) {
 $offlineStats = Invoke-DebugCli @('--capture', $CaptureDirectory, 'stats')
 if (($onlineStats.result.statistics | ConvertTo-Json -Depth 100 -Compress) -cne
     ($offlineStats.result | ConvertTo-Json -Depth 100 -Compress)) { throw 'Online/offline statistics differ' }
+$colorJob = $captured.result.jobs[3].result.job
+$colorQuery = 'buffers["FinalBlit.color"]'
+$onlineColor = (Invoke-DebugCli ($connection + @('eval', $colorQuery, '--job', $colorJob))).result.value
+if ($onlineColor.items.Count -ne 64 -or $onlineColor.truncated) { throw 'FinalBlit ROI did not return 64 pixels' }
+$colorDirectory = Join-Path $CaptureDirectory 'FinalBlit'
+$colorExport = Invoke-DebugCli ($connection + @('capture', 'export', $colorJob, '--out', $colorDirectory))
+$offlineColor = (Invoke-DebugCli @('--capture', $colorDirectory, 'eval', $colorQuery)).result.value
+if (($onlineColor | ConvertTo-Json -Depth 100 -Compress) -cne ($offlineColor | ConvertTo-Json -Depth 100 -Compress)) {
+    throw 'Online and offline FinalBlit pixels differ'
+}
 @{
-    status = 'passed'; execution = $executions[0]; checkpointCount = 3
-    expressionsCompared = $expressions.Count; statisticsMatch = $true
+    status = 'passed'
+    execution = $executions[0]
+    checkpointCount = $captured.result.jobs.Count
+    expressionsCompared = $expressions.Count + 1
+    statisticsMatch = $true
     pendingPageCountBeforeCapture = $before.result.value
     capture = $export.result.directory
+    postprocessCapture = $colorExport.result.directory
+    postprocessPixels = $onlineColor.items.Count
+    postprocessRegion = $center
 } | ConvertTo-Json -Depth 5
