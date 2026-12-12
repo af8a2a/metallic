@@ -3,6 +3,9 @@
 #include "RHITest.h"
 #include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
+#include "harness/Ktx2Fixture.h"
+#include "Runtime/Render/Core/ColorSpace.h"
+#include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -241,6 +244,60 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamMaterialShadingTest);
 
+// Coverage.slang uses the stream frame counter modulo 64. A binning
+// change can rebuild the graph, so the preview execution ID is not a seed.
+constexpr uint32_t kBlendPhases = 64;
+
+uint32_t blendPhase(const RenderGraphPreviewRenderer& preview)
+{
+    for (const auto& sample : preview.executionStats().streaming) {
+        if (sample.passName == "Raster") { return uint32_t(sample.frameIndex % kBlendPhases); }
+    }
+    throw std::runtime_error("Missing raster frame for stochastic BLEND comparison");
+}
+
+// Half-opacity unlit red in front of unlit blue. No temporal resolve, so
+// each sample must see one surface. The grazing curve slightly increases
+// coverage for the authored oblique normals in this fixture.
+using BlendCycle = std::array<std::vector<uint32_t>, kBlendPhases>;
+
+Json checkBlendCycle(const BlendCycle& cycle)
+{
+    uint32_t redSamples = 0, samples = 0, darkGlass = 0;
+    uint32_t minimum = kBlendPhases, maximum = 0;
+    std::array<uint32_t, kBlendPhases> glassHits{};
+    for (uint32_t y = 46; y < 82; ++y) {
+        for (uint32_t x = 100; x < 115; ++x) {
+            uint32_t hits = 0;
+            for (uint32_t phase = 0; phase < kBlendPhases; ++phase) {
+                const auto& pixels = cycle[phase];
+                const auto pixel = pixels[y * 256 + x];
+                const uint32_t red = pixel & 255u, blue = (pixel >> 16) & 255u;
+                require(red > blue * 2 || blue > red * 2, "BLEND sample is neither foreground nor background");
+                hits += red > blue * 2;
+                glassHits[phase] += (pixels[y * 256 + (256 - x)] & 0xffffffu) == 0u;
+                ++samples;
+            }
+            minimum = std::min(minimum, hits);
+            maximum = std::max(maximum, hits);
+            redSamples += hits;
+        }
+    }
+    const double fraction = double(redSamples) / samples;
+    // Interpolating the four vertex view cosines across this rectangle
+    // gives mean opacity 0.51638 and 31..35 hits for all phase rotations.
+    // Allow a hit at either edge and 0.006 on the mean for finite sampling.
+    require(minimum >= 30 && maximum <= 36 && std::abs(fraction - .51638) < .006,
+        "Expected stochastic fabric coverage, hits per pixel " + std::to_string(minimum) +
+        ".." + std::to_string(maximum) + ", mean " + std::to_string(fraction));
+    for (const uint32_t hits : glassHits) {
+        require(hits > (samples / kBlendPhases) * 9 / 10, "Unlit glass without an environment sees geometry behind it");
+        darkGlass += hits;
+    }
+    return {{"samples", samples}, {"foreground", redSamples}, {"coverage", fraction}, {"minimumHits", minimum},
+        {"maximumHits", maximum}, {"darkGlass", darkGlass}};
+}
+
 class StreamMaterialTransmissionTest final : public RHITest {
 public:
     StreamMaterialTransmissionTest() { type = RHITestType::Rendering; name = "stream_material_transmission"; }
@@ -327,42 +384,237 @@ public:
             graph.setNodeRuntimeProperty(raster,"enableClusterRtx",false);
             graph.setNodeRuntimeProperty(deferred,"debugView","final");
             // Stream deferred must render without continuation/TLAS bindings by default.
-            for(uint32_t frame=0;frame<8;++frame) { require(bool(preview.render(graph,256,128)),preview.lastLog()); }
-            const auto defaultOff=preview.pixels();
-            require(saveRgba8Png(directory/"BlendAndGlassDefault.png",reinterpret_cast<const uint8_t*>(preview.pixels().data()),256,128,log),log);
+            BlendCycle reference;
+            const auto render = [&] { require(bool(preview.render(graph,256,128)), preview.lastLog()); };
+            const auto compare = [&](const char* policy, bool record, bool binned) {
+                std::array<bool, kBlendPhases> seen{};
+                uint32_t maxChanged = 0;
+                for (uint32_t frame = 0; frame < kBlendPhases; ++frame) {
+                    render();
+                    const uint32_t phase = blendPhase(preview);
+                    require(!seen[phase], std::string(policy) + " repeated BLEND phase " + std::to_string(phase));
+                    seen[phase] = true;
+                    const auto& pixels = preview.pixels();
+                    require(pixels.size() == 256 * 128, "Incorrect BLEND image extent");
+                    if (record) {
+                        reference[phase] = pixels;
+                    } else {
+                        uint32_t changed = 0;
+                        for (size_t i = 0; i < pixels.size(); ++i) { changed += pixels[i] != reference[phase][i]; }
+                        maxChanged = std::max(maxChanged, changed);
+                        require(binned ? changed < 16 : changed == 0,
+                            std::string(policy) + " changed " + std::to_string(changed) +
+                            " pixels at BLEND phase " + std::to_string(phase));
+                    }
+                }
+                return maxChanged;
+            };
+            const auto save = [&](const char* file) {
+                require(saveRgba8Png(directory/file, reinterpret_cast<const uint8_t*>(preview.pixels().data()),
+                    256,128,log), log);
+            };
+            for (uint32_t frame = 0; frame < 8; ++frame) { render(); }
+            compare("Default", true, false);
+            save("BlendAndGlassDefault.png");
+            Json evidence = checkBlendCycle(reference);
+            evidence["phases"] = kBlendPhases;
             graph.setNodeRuntimeProperty(deferred,"supplementaryPathTracing",false);
-            require(bool(preview.render(graph,256,128)),preview.lastLog());
-            require(preview.pixels()==defaultOff,"Stream default supplementary tracing differs from explicit false");
+            evidence["explicitOffMaxChanged"] = compare("Explicit off", false, false);
             graph.setNodeRuntimeProperty(deferred,"supplementaryPathTracing",true);
-            for(uint32_t frame=0;frame<8;++frame) { require(bool(preview.render(graph,256,128)),preview.lastLog()); }
-            require(saveRgba8Png(directory/"BlendAndGlass.png",reinterpret_cast<const uint8_t*>(preview.pixels().data()),256,128,log),log);
-            require(preview.pixels()==defaultOff,"Legacy supplementary property re-enabled stream ray queries");
-            uint32_t visible=0;
-            for (auto pixel : defaultOff) { visible += (pixel & 0xffffffu) != 0u; }
-            require(visible>100,"Raster stream test did not render material surfaces");
-            uint32_t blendRed=0, blendBlue=0, darkGlass=0, samples=0;
-            for(uint32_t y=46;y<82;++y) { for(uint32_t x=100;x<115;++x) {
-                const uint32_t blend=defaultOff[y*256+x], glass=defaultOff[y*256+(256-x)];
-                blendRed+=blend&255u; blendBlue+=(blend>>16)&255u;
-                darkGlass+=(glass&0xffffffu)==0u; ++samples;
-            }}
-            require(blendRed>blendBlue*2,"Raster BLEND surface unexpectedly composites the background");
-            require(darkGlass>samples*9/10,"Unlit glass without an environment unexpectedly sees geometry behind it");
-            const auto unbinned=preview.pixels();
+            evidence["legacyOnMaxChanged"] = compare("Legacy continuation", false, false);
+            save("BlendAndGlass.png");
             graph.setNodeRuntimeProperty(deferred,"materialBinning",true);
-            for(uint32_t frame=0;frame<8;++frame) { require(bool(preview.render(graph,256,128)),preview.lastLog()); }
-            uint32_t changed=0;
-            for(size_t i=0;i<unbinned.size();++i) { changed+=unbinned[i]!=preview.pixels()[i]; }
-            require(changed<16,"Material binning changed raster BLEND/glass shading");
+            for (uint32_t frame = 0; frame < 8; ++frame) { render(); }
+            evidence["binnedMaxChanged"] = compare("Binned resolve", false, true);
             graph.setNodeRuntimeProperty(deferred,"materialBinning",false);
             graph.setNodeRuntimeProperty(deferred,"supplementaryPathTracing",false);
-            require(bool(preview.render(graph,256,128)),preview.lastLog());
-            require(preview.pixels()==defaultOff,"Disabling stream supplementary tracing did not restore default shading");
-            return RHITestResult::pass("Raster stream shading without a TLAS; legacy continuation ignored; flat/binned equality");
+            for (uint32_t frame = 0; frame < 8; ++frame) { render(); }
+            evidence["restoredMaxChanged"] = compare("Restored default", false, false);
+            std::ofstream output(directory/"BlendAndGlass.json");
+            output << evidence.dump(2);
+            output.close();
+            require(bool(output), "Cannot write BlendAndGlass.json");
+            return RHITestResult::pass("All BLEND phases matched across stream policies, with glass remaining occluded");
         } catch(const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamMaterialTransmissionTest);
+
+// Compare equivalent factorizations of a single base color. The oblique
+// normal makes the coverage depend on linear luminance. Use the mapped
+// normal view to observe only the winner, independent of display color.
+class StreamBlendColorTest final : public RHITest {
+public:
+    StreamBlendColorTest() { type = RHITestType::Rendering; name = "stream_blend_color_coverage"; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto root = std::filesystem::absolute(context.outputDirectory / "BlendColor");
+            std::filesystem::create_directories(root);
+            Json evidence;
+            evidence["workingSpace"] = sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg ? "acescg" : "rec709";
+            constexpr std::array<uint8_t, 4> texel{128, 64, 32, 254};
+            // Strongly chromatic tint separates modulation before and
+            // after conversion to the working space.
+            constexpr std::array<float, 4> tint{.97f, .02f, .035f, .38f};
+            constexpr uint32_t samples = 12 * 30 * kBlendPhases;
+            enum class Source { SRGBFactor, Neutral, LinearFactor, PNG, LinearPNG, AP1PNG, BC7SRGB, BC7UNORM };
+            const auto capture = [&](const std::string& name, Source encoding) {
+                const bool linear = encoding == Source::LinearFactor || encoding == Source::BC7UNORM;
+                const bool ktx = encoding == Source::BC7SRGB || encoding == Source::BC7UNORM;
+                const bool declared = encoding == Source::LinearPNG || encoding == Source::AP1PNG;
+                const bool textured = ktx || declared || encoding == Source::PNG;
+                std::string log;
+                const auto directory = root / name;
+                const auto path = materialFixture(directory);
+                Json gltf;
+                { std::ifstream input(path); input >> gltf; }
+                auto factor = tint;
+                if (encoding == Source::AP1PNG) {
+                    // Choose a Rec.709 tint so that multiplication in AP1
+                    // recovers the same color as the sRGB factorization.
+                    color::RGB target{};
+                    for (size_t i = 0; i < 3; ++i) {
+                        target[i] = tint[i] * color::decodeSRGB(texel[i] / 255.f);
+                    }
+                    auto ap1 = color::rec709ToACEScg(target);
+                    for (size_t i = 0; i < 3; ++i) { ap1[i] /= texel[i] / 255.f; }
+                    const auto rec709 = color::ACEScgToRec709(ap1);
+                    std::copy(rec709.begin(), rec709.end(), factor.begin());
+                } else if (!textured) {
+                    for (size_t i = 0; i < 3; ++i) {
+                        const float v = texel[i] / 255.f;
+                        factor[i] *= linear ? v : color::decodeSRGB(v);
+                    }
+                    factor[3] *= texel[3] / 255.f;
+                    if (encoding == Source::Neutral) {
+                        // A second Rec.709 transform on the uploaded factor
+                        // changes the red sample but leaves this gray unchanged.
+                        const float y = color::luminance(color::fromLinearRec709({factor[0], factor[1], factor[2]}));
+                        factor[0] = factor[1] = factor[2] = y;
+                    }
+                }
+                Json pbr{{"baseColorFactor", factor}, {"metallicFactor", 0}};
+                if (textured) {
+                    pbr["baseColorTexture"] = {{"index", 0}};
+                    if (ktx) {
+                        const auto image = bench::makeKtx(directory, "Color.ktx2", linear ? 145 : 146, "rgba", 8, 8);
+                        gltf["images"][0] = {{"uri", image.filename().string()}, {"mimeType", "image/ktx2"}};
+                    } else {
+                        std::array<uint8_t, 8 * 8 * 4> pixels;
+                        for (size_t i = 0; i < pixels.size(); i += 4) {
+                            std::copy(texel.begin(), texel.end(), pixels.begin() + i);
+                        }
+                        require(saveRgba8Png(directory / "Color.png", pixels.data(), 8, 8, log), log);
+                        gltf["images"][0] = {{"uri", "Color.png"}};
+                    }
+                }
+                gltf["materials"][258] = {{"doubleSided", true}, {"alphaMode", "BLEND"}, {"pbrMetallicRoughness", pbr}};
+                gltf["nodes"] = {{{"mesh", 1}, {"rotation", {0, .3826834324, 0, .9238795325}}}};
+                gltf["scenes"][0]["nodes"] = {0};
+                std::ofstream sourceFile(path);
+                sourceFile << gltf.dump(2);
+                sourceFile.close();
+                require(bool(sourceFile), name+": cannot write BLEND fixture");
+                const auto cache = directory / "Color.meshstream.bin";
+                require(scene::buildMeshletStreamAssetOffline({.sourcePath=path,.outputPath=cache,
+                    .compressionMode=scene::MeshletStreamPayloadCompression::Reference}, log), log);
+                scene::SceneDocument scene;
+                require(scene.loadStreamMetadata(path), scene.lastLoadResult().error);
+                if (declared) {
+                    // Texture bindings and their color tags belong to the material asset.
+                    const auto definition = material::defaultOpenPBRDefinition();
+                    std::ofstream file(directory / "OpenPBR.materialdef");
+                    file << material::serializeMaterialDefinition(definition);
+                    file.close();
+                    require(bool(file), name+": cannot save the material definition");
+                    material::MaterialAssetLibrary library(directory);
+                    material::MaterialInstance instance;
+                    auto authored = scene.materials()[258];
+                    authored.baseColorTexture.colorMetadata = {
+                        TextureSemantic::Color, encoding == Source::AP1PNG ? kACEScg : kLinearRec709};
+                    require(material::createMaterialInstance(authored, "asset://OpenPBR.materialdef", definition,
+                        [](auto slot, auto) { return "imported://" + std::string(slot); }, instance, log), log);
+                    require(library.save("asset://Color.material", instance, log), log);
+                    require(scene.setMaterialAsset(258, "asset://Color.material", directory, log), log);
+                    require(scene.materials()[258].baseColorTexture == authored.baseColorTexture,
+                        name+": imported texture binding or color metadata changed");
+                }
+                RenderGraphPreviewRenderer preview;
+                preview.bindRuntimeScene(&scene);
+                require(bool(initializeSharedPreview(preview, context.enableValidation, true, false)), preview.lastLog());
+                preview.setEnvironment({.enabled=false});
+                auto lighting = scene.lighting();
+                lighting.autoExposure.enabled = false;
+                preview.setLighting(lighting);
+                auto graph = materialGraph(path, cache);
+                graph.setNodeRuntimeProperty(graph.findNode("Raster")->id,"enableClusterRtx",false);
+                graph.setNodeRuntimeProperty(graph.findNode("Deferred")->id,"debugView","mappedNormal");
+                std::vector<uint8_t> mask(samples);
+                std::array<bool, kBlendPhases> seen{};
+                for (uint32_t frame = 0; frame < 8 + kBlendPhases; ++frame) {
+                    require(bool(preview.render(graph,256,128)), preview.lastLog());
+                    if (frame < 8) { continue; }
+                    require(preview.pixels().size() == 256 * 128, "Unexpected BLEND mask extent");
+                    const auto phase = blendPhase(preview);
+                    require(!seen[phase], name+": repeated BLEND phase");
+                    seen[phase] = true;
+                    size_t offset = phase * (samples / kBlendPhases);
+                    for (uint32_t y = 49; y < 79; ++y) {
+                        for (uint32_t x = 122; x < 134; ++x) {
+                            mask[offset++] = (preview.pixels()[y * 256 + x] & 0xffffffu) != 0;
+                        }
+                    }
+                }
+                const auto foreground = std::count(mask.begin(), mask.end(), uint8_t(1));
+                require(foreground > samples/4 && foreground < samples*9/10, name+": missing partial coverage");
+                evidence["hits"][name] = foreground;
+                std::ofstream output(directory / "Mask.u8", std::ios::binary);
+                output.write(reinterpret_cast<const char*>(mask.data()), mask.size());
+                output.close();
+                require(bool(output), name+": cannot write BLEND mask");
+                return mask;
+            };
+            const auto differences = [](const auto& a, const auto& b) {
+                uint32_t result = 0;
+                for (size_t i = 0; i < a.size(); ++i) { result += a[i] != b[i]; }
+                return result;
+            };
+            const auto srgb = capture("SRGBFactor", Source::SRGBFactor);
+            const auto neutral = capture("Neutral", Source::Neutral);
+            const auto linear = capture("LinearFactor", Source::LinearFactor);
+            const auto png = capture("PNG", Source::PNG);
+            const auto linearPng = capture("LinearPNG", Source::LinearPNG);
+            const auto ap1Png = capture("AP1PNG", Source::AP1PNG);
+            const auto bcSrgb = capture("BC7SRGB", Source::BC7SRGB);
+            const auto bcLinear = capture("BC7UNORM", Source::BC7UNORM);
+            const auto control = differences(srgb, linear);
+            const auto factorError = differences(srgb, neutral);
+            const auto pngError = differences(srgb, png);
+            const auto linearPngError = differences(linear, linearPng);
+            const auto ap1PngError = differences(srgb, ap1Png);
+            const auto srgbError = differences(srgb, bcSrgb);
+            const auto linearError = differences(linear, bcLinear);
+            evidence["samples"] = samples;
+            evidence["differences"] = {{"transferControl", control}, {"Neutral", factorError}, {"PNG", pngError},
+                {"LinearPNG", linearPngError}, {"AP1PNG", ap1PngError},
+                {"BC7SRGB", srgbError}, {"BC7UNORM", linearError}};
+            std::ofstream report(root / "Comparison.json");
+            report << evidence.dump(2);
+            report.close();
+            require(bool(report), "Cannot write BLEND coverage comparison");
+            require(control > samples/100, "BLEND did not respond to different linear albedos");
+            // Allow a small number of threshold crossings for hardware sRGB
+            // conversion and floating-point rounding at the color boundary.
+            require(factorError <= samples / 1000 && pngError <= samples / 1000 &&
+                linearPngError <= samples / 1000 && ap1PngError <= samples / 1000 &&
+                linearError <= samples / 1000 && srgbError <= samples / 500,
+                "BLEND coverage depends on base color encoding: " + evidence.dump());
+            return RHITestResult::pass("Factor, PNG and BC7 BLEND masks agree across 64 phases");
+        } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamBlendColorTest);
 
 class StreamMaterialShadowTest final : public RHITest {
 public:
@@ -471,14 +723,8 @@ std::filesystem::path decodedGeometryProbe(const std::filesystem::path& source, 
     for(const char* field : {"extensionsUsed","extensionsRequired"}) {
         if(root.contains(field)) { auto& list=root[field]; list.erase(std::remove(list.begin(),list.end(),Json("EXT_meshopt_compression")),list.end()); }
     }
-    // Raster visibility omits BLEND draws. For attribute-only comparisons,
-    // preserve positive-alpha coverage using MASK; this is not a transport reference.
-    for(auto& material : root["materials"]) {
-        if(material.value("alphaMode","")=="BLEND") {
-            material["alphaMode"]="MASK";
-            material["alphaCutoff"]=0.000001;
-        }
-    }
+    // Preserve authored BLEND and its textures. The stream visibility pass
+    // applies stochastic coverage to both imports at the same frame phase.
     { std::ofstream output(directory/"Reference.bin",std::ios::binary); output.write(reinterpret_cast<const char*>(decoded.data()),decoded.size()); }
     const auto path=directory/"Reference.gltf";
     { std::ofstream output(path); output<<root.dump(); }
@@ -531,15 +777,26 @@ public:
                     {"terminalPages",terminalPages.size()},{"terminalInstanceGroups",terminalGroups},
                     {"terminalInstanceClusters",terminalClusters},
                     {"materialComparisonScope","LOD0 close-up of the largest authored triangle"}};
-                const auto saveEvidence=[&]() { std::ofstream(directory/"ProbeEvidence.json")<<evidence.dump(2); };
+                const auto saveEvidence=[&]() {
+                    std::ofstream output(directory/"ProbeEvidence.json");
+                    output << evidence.dump(2);
+                    output.close();
+                    require(bool(output), name+": cannot save probe evidence");
+                };
                 const auto referencePath=decodedGeometryProbe(source,directory);
                 std::map<std::string,std::vector<uint32_t>> reference;
+                uint32_t referencePhase = 0;
+                bool referenceBlend = false;
                 float3 probeCenter(0.0f), probeDirection(0,0,1);
                 float probeRadius=1;
                 scene::Bounds fullBounds;
                 for(bool metadataOnly : {false,true}) {
                     scene::SceneDocument scene;
                     require(metadataOnly ? scene.loadStreamMetadata(source) : scene.load(referencePath),scene.lastLoadResult().error);
+                    const bool hasBlend = std::ranges::any_of(scene.materials(),
+                        [](const auto& m) { return m.alphaMode == "BLEND"; });
+                    if (!metadataOnly) { referenceBlend = hasBlend; }
+                    require(hasBlend == referenceBlend && (name != "Blend" || hasBlend), name+": BLEND import mismatch");
                     RenderGraphPreviewRenderer preview;
                     preview.bindRuntimeScene(&scene);
                     require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false)),preview.lastLog());
@@ -668,13 +925,41 @@ public:
                     if(metadataOnly) { evidence["materialRuntimeProperties"]=rasterProperties(); saveEvidence(); }
                     for(const char* view : {"mappedNormal","baseColor","normalTexture","final"}) {
                         graph.setNodeRuntimeProperty(deferred,"debugView",view);
-                        for(uint32_t frame=0;frame<24u;++frame) { require(bool(preview.render(graph,256,256)),name+": "+preview.lastLog()); }
+                        const auto render = [&] { require(bool(preview.render(graph,256,256)), name+": "+preview.lastLog()); };
+                        for (uint32_t frame=0; frame<24; ++frame) { render(); }
+                        if (hasBlend) {
+                            // The comparisons use the reference mapped-normal footprint
+                            // for every view. Match that phase even after a root capture.
+                            if (!metadataOnly && std::string_view(view) == "mappedNormal") {
+                                referencePhase = blendPhase(preview);
+                            }
+                            const auto advance = (referencePhase + kBlendPhases - blendPhase(preview)) % kBlendPhases;
+                            for (uint32_t frame = 0; frame < advance; ++frame) { render(); }
+                            require(blendPhase(preview) == referencePhase, name+": BLEND sample phase mismatch");
+                            evidence["blendPhase"][metadataOnly ? "stream" : "decoded"][view] = referencePhase;
+                            saveEvidence();
+                        }
+                        require(preview.pixels().size() == 256 * 256, name+": unexpected probe extent");
                         std::string log;
                         const std::string label=std::string(metadataOnly ? "stream-" : "decoded-")+view;
                         require(saveRgba8Png(directory/(label+".png"),reinterpret_cast<const uint8_t*>(preview.pixels().data()),256,256,log),log);
                         if(!metadataOnly) { reference[view]=preview.pixels(); continue; }
                         const auto& expected=reference.at(view);
                         const auto& coverage=reference.at("mappedNormal");
+                        if (hasBlend && std::string_view(view) == "mappedNormal") {
+                            // Count both missing and spurious hits, including pixels
+                            // outside the eroded mask used by the attribute check.
+                            uint32_t hits = 0, differences = 0;
+                            for (size_t i = 0; i < coverage.size(); ++i) {
+                                const bool hit = (coverage[i] & 0xffffffu) != 0;
+                                hits += hit;
+                                differences += hit != ((preview.pixels()[i] & 0xffffffu) != 0);
+                            }
+                            evidence["blendHits"] = hits;
+                            evidence["blendCoverageDifferences"] = differences;
+                            saveEvidence();
+                            require(hits > 20 && double(differences)/hits < .08, name+": BLEND footprint differs");
+                        }
                         uint32_t subjects=0,outliers=0; double error=0;
                         for(uint32_t y=1;y<255;++y) { for(uint32_t x=1;x<255;++x) {
                             const uint32_t i=y*256+x;
@@ -688,9 +973,14 @@ public:
                             !(name=="Unlit" && std::string_view(view)=="mappedNormal");
                         report.push_back({{"probe",name},{"view",view},{"pixels",subjects},{"meanError",error/std::max(subjects*3,1u)},
                             {"outliers",outliers},{"comparable",comparable}});
-                        { std::ofstream output(context.outputDirectory/"ZorahZ4Probes.json"); output<<report.dump(2); }
-                        // Glass/BLEND final uses explicit ray continuation, whereas the
-                        // decoded realtime reference above only compares the surface.
+                        {
+                            std::ofstream output(context.outputDirectory/"ZorahZ4Probes.json");
+                            output << report.dump(2);
+                            output.close();
+                            require(bool(output), "Cannot save ZorahZ4Probes.json");
+                        }
+                        // The Glass/Blend probes certify surface attributes.
+                        // Final radiance remains diagnostic for these two probes.
                         // The unlit source has no NORMAL: decoded smooth normals
                         // and the stream geometric fallback need not match. Neither
                         // affects unlit radiance; retain coverage and color checks.
