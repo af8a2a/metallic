@@ -69,9 +69,19 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
     uint positionStride = c.positionStrideWords;
     bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
+    bool isAlphaBlend = (c.instanceFlags & kInstanceAlphaBlend) != 0u;
     bool queueTriangles = !prebinned && push.hybridQueueBuffer != 0xffffffffu && !hasAlphaCoverage;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
         (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u);
+    bool isOrtho = view.currentBasis.upHalfFov.w > 0.5;
+    float3 n0 = float3(1.0, 0.0, 0.0);
+    float3 n1 = float3(0.0, 1.0, 0.0);
+    float3 n2 = float3(0.0, 0.0, 1.0);
+    if (isAlphaBlend) {
+        n0 = cross(w1, w2);
+        n1 = cross(w2, w0);
+        n2 = cross(w0, w1);
+    }
     for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
         uint word = c.positionWord + vertex * positionStride;
         float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
@@ -81,6 +91,22 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0);
         vertices[vertex].instanceIndex = instanceIndex;
+        float viewCos = 1.0;
+        if (isAlphaBlend) {
+            float3 localN;
+            if (streamClusterNormal(c, vertex, push, localN)) {
+                float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
+                float nLenSq = dot(worldN, worldN);
+                if (nLenSq > 1.0e-12) {
+                    worldN *= rsqrt(nLenSq);
+                    float3 viewDir = isOrtho
+                        ? -view.currentBasis.forward.xyz
+                        : normalize(view.current.eye.xyz - world);
+                    viewCos = dot(worldN, viewDir);
+                }
+            }
+        }
+        vertices[vertex].viewCos = viewCos;
         if (queueTriangles) { g_StreamMeshClip[vertex] = clip; }
     }
     if (queueTriangles) { GroupMemoryBarrierWithGroupSync(); }
@@ -109,7 +135,8 @@ uint gpuDrivenStreamAssetFragmentMain(GPUDrivenStreamAssetVertexOutput input, ui
     uniform GPUDrivenStreamAssetPush push) : SV_Target0
 {
     if (!frontFace && (input.doubleSided & kStreamVertexFlagDoubleSided) == 0u) { discard; }
-    if ((input.doubleSided & kStreamVertexFlagAlphaCoverage) != 0u && !streamAlphaAccepts(input.instanceIndex, input.texcoord, uint2(input.position.xy), frontFace, push)) { discard; }
+    if ((input.doubleSided & kStreamVertexFlagAlphaCoverage) != 0u &&
+        !streamAlphaAccepts(input.instanceIndex, input.texcoord, uint2(input.position.xy), frontFace, abs(input.viewCos), push)) { discard; }
     return visibilityId;
 }
 

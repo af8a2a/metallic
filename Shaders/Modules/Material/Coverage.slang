@@ -79,6 +79,27 @@ public float stochasticCoverageThreshold(uint2 pixel, uint frameIndex, uint laye
     return frac(ign + float(t) * 0.61803398875);
 }
 
+// Physically motivated porous-weave grazing Fresnel opacity for single-pass
+// real-time ALPHA_BLEND thin fabrics (30D-40D sheer nylon stockings, chiffon
+// veils, lace). Porous cylindrical yarn meshes preserve open transmittance at
+// near-normal incidence (keeping multi-layer floating chiffon airy and leg
+// centers warm) while micro-filament self-occlusion thickens rapidly across
+// the oblique silhouette band (theta > 50 deg, |N.V| < 0.65) into a velvety
+// dark contour. Preserves exact 0.0 (cutout) and 1.0 (opaque embroidery)
+// boundaries and leaves wispy < 0.15 fringes feathery.
+public float grazingThinFabricOpacity(float baseOpacity, float absNoV, float linearAlbedoLuma)
+{
+    float a0 = saturate(baseOpacity);
+    if (a0 <= 0.0 || a0 >= 0.999) { return a0; }
+    float mu = saturate(absNoV);
+    float absorptance = saturate(1.0 - sqrt(max(linearAlbedoLuma, 0.0)) * 1.4);
+    float denierBody = smoothstep(0.15, 0.35, a0);
+    float darkFabric = absorptance * denierBody;
+    float grazingFresnel = pow(max(1.0 - mu, 0.0), 2.6);
+    float opticalDepthScale = 1.0 + 0.10 * darkFabric + (1.20 + 3.00 * darkFabric) * grazingFresnel;
+    return saturate(1.0 - pow(max(1.0 - a0, 1.0e-5), opticalDepthScale));
+}
+
 public CoverageResult coverageFromOpacityStochastic(
     CoverageContext context, float opacity, uint2 pixel, uint frameIndex, uint layerSeed)
 {

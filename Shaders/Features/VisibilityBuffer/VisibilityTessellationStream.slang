@@ -220,7 +220,7 @@ void streamTessellationMesh(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
 TessFragment streamTessellationFragment(TessVertex input, uint visibilityId : SV_PrimitiveID, bool front : SV_IsFrontFace, uniform GPUDrivenStreamAssetPush push)
 {
     if (!front && input.doubleSided == 0u) { discard; }
-    if (!streamAlphaAccepts(input.streamInstance, input.uv, uint2(input.position.xy), front, push)) { discard; }
+    if (!streamAlphaAccepts(input.streamInstance, input.uv, uint2(input.position.xy), front, 1.0, push)) { discard; }
     TessFragment output;
     output.visibility = input.originalVisibilityId != 0u ? input.originalVisibilityId : visibilityId;
     output.debugColor = tessDebugColor(input, visibilityId);

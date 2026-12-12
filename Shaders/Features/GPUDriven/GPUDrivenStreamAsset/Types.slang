@@ -472,6 +472,7 @@ public struct GPUDrivenStreamAssetVertexOutput
     public nointerpolation uint doubleSided : TEXCOORD1;
     public float2 texcoord : TEXCOORD2;
     public nointerpolation uint instanceIndex : TEXCOORD3;
+    public float viewCos : TEXCOORD4;
 };
 
 // IDs vary per triangle, so they must not use a shared vertex's flat attribute.

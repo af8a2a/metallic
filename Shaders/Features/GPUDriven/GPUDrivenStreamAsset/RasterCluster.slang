@@ -542,9 +542,26 @@ float2 streamClusterUv(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetP
     return asfloat(uint2(pages[uv], pages[uv + 1u]));
 }
 
+bool streamClusterNormal(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetPush push, out float3 outNormal)
+{
+    StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    uint bytes = pages[c.pageWord + 12u];
+    uint flags = pages[c.pageWord + 14u];
+    uint offset = pages[c.pageWord + 16u];
+    uint format = pages[c.pageWord + 21u];
+    uint stride = streamNormalStride(format);
+    if ((flags & kStreamPayloadAttrNormal) == 0u || stride == 0u ||
+        (offset & 3u) != 0u || offset > bytes || c.vertexOffset + vertex >= (bytes - offset) / stride) {
+        outNormal = float3(0.0, 0.0, 1.0);
+        return false;
+    }
+    outNormal = streamLoadNormal(pages, c.pageWord, offset, c.vertexOffset + vertex, format);
+    return true;
+}
+
 // Alpha is evaluated before depth/visibility writes. Masked and blended
 // clusters bypass the software queue, which has no material coverage stage.
-bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFace, GPUDrivenStreamAssetPush push)
+bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFace, float absNoV, GPUDrivenStreamAssetPush push)
 {
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     GPUDrivenStreamAssetRasterBindings bindings = rh[0];
@@ -565,14 +582,14 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFa
         program.inputs = resolveUniform(ResourceHandle<ByteAddressBuffer>(bindings.coverageInputs));
         needsAlpha = program.usesBaseAlpha(reference);
     }
-    float alpha = material.baseColor.a;
+    float4 baseSample = float4(1.0, 1.0, 1.0, 1.0);
     MaterialTextureInfo info = material.baseColorTexture;
     if (needsAlpha && info.textureIndex < bindings.materialTextureCount && bindings.materialTextureRemapBuffer != 0xffffffffu) {
         StructuredBuffer<uint> remap = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(bindings.materialTextureRemapBuffer));
         Texture2D<float4> texture = resolveNonUniform(ResourceHandle<Texture2D<float4>>(remap[info.textureIndex]));
-        alpha *= sampleAlphaCoverage(texture, transformMaterialUv(info, uv));
+        baseSample = sampleBaseColorCoverage(texture, transformMaterialUv(info, uv));
     }
-    context.baseAlpha = alpha;
+    context.baseAlpha = material.baseColor.a * baseSample.a;
     CoverageResult coverage;
     if (bindings.coverageInputs != 0xffffffffu && material.identity.z != 0xffffffffu) {
         // Resolve inside the branch; never merge a buffer with an undefined arm.
@@ -583,11 +600,14 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFa
         coverage = coverageFromOpacity(context, context.baseAlpha);
     }
     if (context.alphaMode > 1.5) {
+        float3 baseRgb = saturate(material.baseColor.rgb * baseSample.rgb);
+        float linearLuma = dot(baseRgb, float3(0.2126, 0.7152, 0.0722));
+        float effectiveOpacity = grazingThinFabricOpacity(coverage.opacity, absNoV, linearLuma);
         StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuf =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
         uint frameIndex = paramsBuf[0].frameIndex;
         uint layerSeed = (instanceIndex << 1u) | (frontFace ? 1u : 0u);
-        return coverageFromOpacityStochastic(context, coverage.opacity, pixel, frameIndex, layerSeed).accepted;
+        return coverageFromOpacityStochastic(context, effectiveOpacity, pixel, frameIndex, layerSeed).accepted;
     }
     return coverage.accepted;
 }
