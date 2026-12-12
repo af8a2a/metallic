@@ -31,6 +31,23 @@ enum class HighHeelPostureMode : uint8_t {
     ProceduralAnklePose = 3,// Live ankle plantarflexion + toe dorsiflexion + COM lift
 };
 
+enum class CharacterFacialExpressionPreset : uint8_t {
+    Neutral = 0,
+    SoftSmile = 1,
+    WarmSmile = 2,
+    Surprised = 3,
+    Pensive = 4,
+    Fierce = 5,
+    PlayfulWink = 6,
+    EyesClosed = 7,
+};
+
+enum class CharacterEyeGazeMode : uint8_t {
+    Forward = 0,
+    LookAtCamera = 1,
+    Manual = 2,
+};
+
 struct CharacterMorphSliderDesc {
     uint32_t index = 0;
     std::string name;
@@ -55,6 +72,8 @@ struct CharacterRigStatus {
     uint32_t softBodyBreastBoneCount = 0;
     uint32_t softBodyGluteBoneCount = 0;
     uint32_t softBodyBellyBoneCount = 0;
+    uint32_t facialSliderCount = 0;
+    bool hasEyeRig = false;
     HighHeelPostureMode manifestHighHeelMode = HighHeelPostureMode::Flat;
     float manifestHighHeelLiftMeters = 0.0f;
     float effectiveProceduralLiftMeters = 0.0f;
@@ -91,6 +110,19 @@ struct CharacterRigRuntimeControls {
     float smpWindAzimuthDeg = 35.0f;  // XZ wind direction in degrees (0=+X, 90=+Z)
     float smpWindTurbulence = 0.45f;  // Multi-octave traveling gust turbulence [0.0..1.5]
     uint32_t smpPrewarmFrames = 0u;   // Optional initial settle steps for deterministic captures
+    // M3.1 Facial Vitality: Procedural Blink, Eye Look-At / Micro-Saccades & Facial Expressions
+    bool facialAnimationEnabled = true;
+    bool autoBlinkEnabled = true;
+    float blinkIntervalSeconds = 3.8f;    // Mean interval between natural blinks [1.5..8.0]
+    float blinkClosurePeak = 0.90f;       // Exact upper-to-lower lid closure weight [0.5..1.05]
+    float manualBlinkOverride = 0.0f;     // >0 forces deterministic blink fraction [0..1]
+    CharacterEyeGazeMode eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+    bool eyeMicroSaccadesEnabled = true;
+    float eyeSaccadeAmplitudeDeg = 2.0f;  // Natural fixation micro-saccade excursion [0..6.0]
+    float eyeManualYawDeg = 0.0f;         // + = character left / viewer right [-24..24]
+    float eyeManualPitchDeg = 0.0f;       // + = look up [-15..15]
+    float eyelidGazeFollowStrength = 0.75f; // Coupled LookUp / LookDown eyelid tracking [0..1.2]
+    CharacterFacialExpressionPreset initialFacialPreset = CharacterFacialExpressionPreset::Neutral;
     float fixedTimeSeconds = -1.0f;   // >= 0 overrides continuous clock (deterministic captures)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
@@ -124,8 +156,12 @@ public:
     bool hasActiveRigForScene(const scene::Scene* scene) const;
     bool hasSmpPhysicsBodies() const { return !smpChains_.empty() || !smpLeaves_.empty(); }
     bool hasSoftBodyBones() const { return !softBodyNodes_.empty(); }
+    bool hasFacialMorphs() const { return facialSliderCount_ > 0u; }
+    bool hasEyeRig() const { return bEyeL_ >= 0 && bEyeR_ >= 0; }
     bool wantsContinuousAnimation(const scene::Scene* scene) const;
     void resetSmpSimulation();
+    void setGazeCameraWorldPos(float3 worldPos);
+    void triggerBlinkNow();
     float3 effectiveWindVector() const;
 
     // Invoked by StreamerSubsystem::recordSceneTraversal right before cmdPreTraversal
@@ -152,13 +188,17 @@ public:
     // Effective vertical height lift above rest soles (for capture camera framing).
     float effectiveVerticalLiftMeters() const;
 
-    // M2.2 Live Body & Outfit Lock-Step Morph Sliders
+    // M2.2 Live Body & Outfit Lock-Step Morph Sliders + M3.1 Facial Expressions
     const std::vector<CharacterMorphSliderDesc>& morphSliders() const { return morphSliders_; }
     std::span<const float> morphWeights() const { return morphWeights_; }
+    std::span<const float> effectiveMorphWeights() const { return effectiveMorphWeights_; }
     bool setMorphWeight(uint32_t sliderIndex, float weight);
     bool setMorphWeightByName(std::string_view name, float weight);
     void resetAllMorphWeights();
+    void resetBodyMorphWeights();
+    void resetFacialMorphWeights();
     void applyMorphPreset(std::span<const std::pair<std::string_view, float>> overrides);
+    void applyFacialExpressionPreset(CharacterFacialExpressionPreset preset);
     bool hasActiveMorphs() const;
     CharacterRigStatus status() const;
 
@@ -308,6 +348,7 @@ private:
     void resetSmpStatesToCurrentPose();
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
+    Result<> ensureMorphWeightsUploaded(CommandBuffer& commandBuffer);
     Result<> ensureScalpBridgeBuilt(CommandBuffer& commandBuffer, const scene::Scene& scene);
     void evaluatePose(float dtSeconds, bool& outGeometryChanged);
 
@@ -350,6 +391,13 @@ private:
     std::vector<RigMeshSkin> meshSkins_;
     std::vector<CharacterMorphSliderDesc> morphSliders_;
     std::vector<float> morphWeights_;
+    std::vector<float> effectiveMorphWeights_;
+    uint32_t facialSliderCount_ = 0u;
+    int32_t mBlinkL_ = -1, mBlinkR_ = -1, mLookUp_ = -1, mLookDown_ = -1;
+    int32_t bEyeL_ = -1, bEyeR_ = -1;
+    float3 gazeCameraWorldPos_ = float3(0.0f, 1.60f, 1.20f);
+    bool hasGazeCameraWorldPos_ = false;
+    float manualBlinkTriggerStart_ = -100.0f;
     std::vector<float4x4> currentWorldMats_;
     std::vector<float4x4> currentSkinMats_;
     std::vector<CharacterBoneSkinData> cpuBoneSkinData_;
@@ -412,6 +460,7 @@ private:
     bool geometryChangedThisFrame_ = true;
     bool prevFrameMoved_ = false;
     bool bonePaletteUploadedThisFrame_ = false;
+    bool morphWeightsUploadedThisFrame_ = false;
     bool scalpResetPending_ = true;
     uint64_t lastFrameIndex_ = UINT64_MAX;
     std::shared_ptr<Buffer> boneDataUploadRing_[3];
@@ -429,6 +478,8 @@ private:
     float4x4 headNodeWorldMatrix_ = float4x4::Identity();
     float4x4 headNodeWorldMatrixInv_ = float4x4::Identity();
     std::shared_ptr<Buffer> scalpRestSkinBuffer_;
+    std::shared_ptr<Buffer> scalpMorphEntriesBuffer_;
+    uint32_t scalpMorphEntryCount_ = 0u;
     std::shared_ptr<Buffer> scalpCurrPrevBuffer_;
     bool scalpPublishedOnce_ = false;
 

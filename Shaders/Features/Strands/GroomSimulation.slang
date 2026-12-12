@@ -866,12 +866,8 @@ void groomInterpolateStrandsMain(uint3 tid : SV_DispatchThreadID)
         cold.previousA.xyz = prevA;
         cold.previousB.xyz = prevB;
     } else if (hasStrandScalp) {
-        uint colCount = min(p.colliderCount, kGroomMaxColliders);
-        if (colCount > 0u) {
-            float colMargin = max(p.interpParams.z, 0.0);
-            groomProjectStrandEndpointPair(baseCurrA, basePrevA, rawRestA, hot.a.w, hot.params.x, colMargin, colCount, p.colliders);
-            groomProjectStrandEndpointPair(baseCurrB, basePrevB, rawRestB, hot.b.w, hot.params.y, colMargin, colCount, p.colliders);
-        }
+        // Rigid scalp-bound facial grooms (e.g. 3D eyelashes & eyebrows, guides == 0):
+        // stay locked 1:1 to their morphed eyelid/brow scalp triangle without coarse head-capsule pushout.
         cold.normal.xyz = baseNormal;
         hot.identity.w = packStrandOctNormal(baseNormal);
         hot.a.xyz = baseCurrA;

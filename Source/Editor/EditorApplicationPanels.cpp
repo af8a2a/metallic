@@ -629,6 +629,11 @@ void EditorApplication::drawCharacterRigPanel()
             st.softBodyGluteBoneCount,
             st.softBodyBellyBoneCount);
     }
+    if (st.facialSliderCount > 0u || st.hasEyeRig) {
+        ImGui::TextDisabled("Facial Vitality: %u face morphs | Eye Rig: %s",
+            st.facialSliderCount,
+            st.hasEyeRig ? "Active (L+R Sphere)" : "None");
+    }
 
     render::CharacterRigRuntimeControls ctrl = rig->controls();
     bool ctrlChanged = false;
@@ -709,6 +714,107 @@ void EditorApplication::drawCharacterRigPanel()
         ImGui::BeginDisabled(!ctrl.idleMicroMotionEnabled);
         ctrlChanged |= ImGui::SliderFloat("Micro-Motion Scale", &ctrl.idleMicroMotionScale, 0.0f, 2.0f, "%.2fx");
         ImGui::EndDisabled();
+        ImGui::EndDisabled();
+    }
+
+    // M3.1 Facial Vitality: Procedural Blink, Eye Look-At / Micro-Saccades & Facial Expressions
+    if ((rig->hasFacialMorphs() || rig->hasEyeRig()) &&
+        ImGui::CollapsingHeader("Facial Vitality & Expressions", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ctrlChanged |= ImGui::Checkbox("Enable Facial Vitality", &ctrl.facialAnimationEnabled);
+        ImGui::BeginDisabled(!ctrl.facialAnimationEnabled);
+
+        if (rig->hasFacialMorphs()) {
+            ImGui::TextDisabled("Expression Presets:");
+            bool presetApplied = false;
+            if (ImGui::Button("Neutral"))      { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::Neutral);      presetApplied = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Soft Smile"))   { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::SoftSmile);    presetApplied = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Warm Smile"))   { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::WarmSmile);    presetApplied = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Surprised"))    { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::Surprised);    presetApplied = true; }
+            if (ImGui::Button("Pensive"))      { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::Pensive);      presetApplied = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Fierce"))       { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::Fierce);       presetApplied = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Wink"))         { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::PlayfulWink);  presetApplied = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Closed"))       { rig->applyFacialExpressionPreset(render::CharacterFacialExpressionPreset::EyesClosed);   presetApplied = true; }
+            if (presetApplied) {
+                viewportPreviewNeedsRender_ = true;
+            }
+
+            ImGui::Separator();
+            ctrlChanged |= ImGui::Checkbox("Auto Natural Blink", &ctrl.autoBlinkEnabled);
+            ImGui::SameLine();
+            if (ImGui::Button("Blink Now")) {
+                rig->triggerBlinkNow();
+                viewportPreviewNeedsRender_ = true;
+            }
+            ImGui::BeginDisabled(!ctrl.autoBlinkEnabled);
+            ctrlChanged |= ImGui::SliderFloat("Blink Interval", &ctrl.blinkIntervalSeconds, 1.5f, 8.0f, "%.1f s");
+            ImGui::EndDisabled();
+            ctrlChanged |= ImGui::SliderFloat("Blink Closure Peak", &ctrl.blinkClosurePeak, 0.60f, 1.05f, "%.2f");
+        }
+
+        if (rig->hasEyeRig()) {
+            ImGui::Separator();
+            static constexpr const char* kEyeGazeLabels[] = {
+                "Forward (Head-Aligned)",
+                "Look At Camera",
+                "Manual Yaw / Pitch",
+            };
+            int gazeIdx = static_cast<int>(ctrl.eyeGazeMode);
+            if (ImGui::Combo("Eye Gaze Mode", &gazeIdx, kEyeGazeLabels, static_cast<int>(std::size(kEyeGazeLabels)))) {
+                ctrl.eyeGazeMode = static_cast<render::CharacterEyeGazeMode>(gazeIdx);
+                ctrlChanged = true;
+            }
+            if (ctrl.eyeGazeMode == render::CharacterEyeGazeMode::Manual) {
+                ctrlChanged |= ImGui::SliderFloat("Eye Yaw", &ctrl.eyeManualYawDeg, -16.0f, 16.0f, "%+.1f deg");
+                ctrlChanged |= ImGui::SliderFloat("Eye Pitch", &ctrl.eyeManualPitchDeg, -11.0f, 11.0f, "%+.1f deg");
+            }
+            ctrlChanged |= ImGui::Checkbox("Eye Micro-Saccades", &ctrl.eyeMicroSaccadesEnabled);
+            ImGui::BeginDisabled(!ctrl.eyeMicroSaccadesEnabled);
+            ctrlChanged |= ImGui::SliderFloat("Saccade Amplitude", &ctrl.eyeSaccadeAmplitudeDeg, 0.0f, 5.0f, "%.1f deg");
+            ImGui::EndDisabled();
+            if (rig->hasFacialMorphs()) {
+                ctrlChanged |= ImGui::SliderFloat("Eyelid Gaze-Follow", &ctrl.eyelidGazeFollowStrength, 0.0f, 1.2f, "%.2fx");
+            }
+        }
+
+        // Direct Face Morph Sliders (subset of morphSliders_ with group == "Face")
+        if (rig->hasFacialMorphs() && ImGui::TreeNode("Face Expression Sliders")) {
+            bool faceMorphChanged = false;
+            if (ImGui::Button("Reset Face (0)")) {
+                rig->resetFacialMorphWeights();
+                faceMorphChanged = true;
+            }
+            const auto& allSliders = rig->morphSliders();
+            const auto weights = rig->morphWeights();
+            for (const auto& s : allSliders) {
+                if (s.group != "Face") { continue; }
+                float val = (s.index < weights.size()) ? weights[s.index] : 0.0f;
+                ImGui::PushID(static_cast<int>(s.index));
+                if (ImGui::SliderFloat(s.name.c_str(), &val, s.minValue, s.maxValue, "%.2f")) {
+                    if (rig->setMorphWeight(s.index, val)) {
+                        faceMorphChanged = true;
+                    }
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                    if (rig->setMorphWeight(s.index, 0.0f)) {
+                        faceMorphChanged = true;
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Right-click to reset '%s' to 0.00", s.name.c_str());
+                }
+                ImGui::PopID();
+            }
+            if (faceMorphChanged) {
+                viewportPreviewNeedsRender_ = true;
+            }
+            ImGui::TreePop();
+        }
         ImGui::EndDisabled();
     }
 
@@ -831,12 +937,14 @@ void EditorApplication::drawCharacterRigPanel()
         viewportPreviewNeedsRender_ = true;
     }
 
-    // M2.2 GPU Real-Time Body & Outfit Lock-Step Morph Sliders
+    // M2.2 GPU Real-Time Body & Outfit Lock-Step Morph Sliders (excluding "Face" sliders shown above)
     const auto& sliders = rig->morphSliders();
-    if (!sliders.empty() && ImGui::CollapsingHeader("Body & Outfit Morphs (GPU Lock-Step)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const bool hasBodySliders = std::any_of(sliders.begin(), sliders.end(),
+        [](const render::CharacterMorphSliderDesc& s) { return s.group != "Face"; });
+    if (hasBodySliders && ImGui::CollapsingHeader("Body & Outfit Morphs (GPU Lock-Step)", ImGuiTreeNodeFlags_DefaultOpen)) {
         bool morphChanged = false;
-        if (ImGui::Button("Reset (0)")) {
-            rig->resetAllMorphWeights();
+        if (ImGui::Button("Reset Body (0)")) {
+            rig->resetBodyMorphWeights();
             morphChanged = true;
         }
         ImGui::SameLine();
@@ -879,9 +987,10 @@ void EditorApplication::drawCharacterRigPanel()
             return hay.find(needle) != std::string::npos;
         };
 
-        // Collect unique groups in display order
+        // Collect unique body/outfit groups in display order (exclude "Face" which has its own Facial Vitality section)
         std::vector<std::string> groups;
         for (const auto& s : sliders) {
+            if (s.group == "Face") { continue; }
             if (std::find(groups.begin(), groups.end(), s.group) == groups.end()) {
                 groups.push_back(s.group);
             }

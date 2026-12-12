@@ -27,6 +27,195 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
+constexpr float kRadToDeg = 180.0f / kPi;
+
+float smoothstep01(float edge0, float edge1, float x)
+{
+    const float denom = std::max(edge1 - edge0, 1e-6f);
+    const float u = std::clamp((x - edge0) / denom, 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+float hash01(uint32_t x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return static_cast<float>(x & 0x00ffffffu) * (1.0f / 16777216.0f);
+}
+
+// Natural human blink envelope (fast 65ms close, 28ms dwell, soft 125ms ease-out open; total ~218ms)
+float evalBlinkEnvelope(float dt)
+{
+    constexpr float kCloseDur = 0.065f;
+    constexpr float kHoldDur = 0.028f;
+    constexpr float kOpenDur = 0.125f;
+    if (dt <= 0.0f || dt >= (kCloseDur + kHoldDur + kOpenDur)) {
+        return 0.0f;
+    }
+    if (dt < kCloseDur) {
+        const float u = dt / kCloseDur;
+        return std::sin(u * (0.5f * kPi));
+    }
+    if (dt < kCloseDur + kHoldDur) {
+        return 1.0f;
+    }
+    const float u = (dt - kCloseDur - kHoldDur) / kOpenDur;
+    const float s = 1.0f - u;
+    return s * s * (3.0f - 2.0f * s);
+}
+
+// Deterministic irregular natural blink schedule (always wide open at t=0..~2.0s so initial frames never catch mid-blink)
+float evalProceduralBlink(float t, float intervalSeconds, bool autoEnabled, float manualTriggerStart)
+{
+    float pulse = 0.0f;
+    if (manualTriggerStart > -50.0f) {
+        pulse = std::max(pulse, evalBlinkEnvelope(t - manualTriggerStart));
+    }
+    if (!autoEnabled || t < 0.0f) {
+        return pulse;
+    }
+    const float baseInt = std::clamp(intervalSeconds, 1.2f, 10.0f);
+    const uint32_t cycle = static_cast<uint32_t>(std::floor(t / baseInt));
+    const float localT = t - static_cast<float>(cycle) * baseInt;
+    // Place blink in the [0.58 .. 0.84] window of each cycle (jittered deterministically per cycle)
+    const float startFrac = 0.58f + 0.26f * hash01(cycle * 7919u + 131u);
+    const float blinkStart = startFrac * baseInt;
+    pulse = std::max(pulse, evalBlinkEnvelope(localT - blinkStart));
+    // Natural ~20% probability of a soft double-blink ~260ms after the primary blink
+    if (hash01(cycle * 3571u + 977u) < 0.20f) {
+        pulse = std::max(pulse, 0.92f * evalBlinkEnvelope(localT - (blinkStart + 0.26f)));
+    }
+    // Check overlap from previous cycle tail just in case
+    if (cycle > 0u) {
+        const float prevFrac = 0.58f + 0.26f * hash01((cycle - 1u) * 7919u + 131u);
+        const float prevLocal = localT + baseInt;
+        const float prevStart = prevFrac * baseInt;
+        pulse = std::max(pulse, evalBlinkEnvelope(prevLocal - prevStart));
+        if (hash01((cycle - 1u) * 3571u + 977u) < 0.20f) {
+            pulse = std::max(pulse, 0.92f * evalBlinkEnvelope(prevLocal - (prevStart + 0.26f)));
+        }
+    }
+    return pulse;
+}
+
+// Deterministic fixation + crisp 45ms micro-saccade gaze offset (degrees)
+void evalMicroSaccadeDeg(float t, float amplitudeDeg, float& outYawDeg, float& outPitchDeg)
+{
+    outYawDeg = 0.0f;
+    outPitchDeg = 0.0f;
+    const float amp = std::clamp(amplitudeDeg, 0.0f, 6.0f);
+    if (amp <= 1e-4f || t < 0.0f) {
+        return;
+    }
+    // Non-uniform fixation epochs averaging ~1.35s
+    constexpr float kEpoch = 1.35f;
+    const uint32_t idx = static_cast<uint32_t>(std::floor(t / kEpoch));
+    const float u = t - static_cast<float>(idx) * kEpoch;
+    auto fixationTarget = [amp](uint32_t k, float& yaw, float& pitch) {
+        if (k == 0u) {
+            // Epoch 0 starts centered so initial static shots look straight on target
+            yaw = 0.0f;
+            pitch = 0.0f;
+            return;
+        }
+        // Subtle 2-sample sum approximates Gaussian fixation distribution around target
+        const float rx = (hash01(k * 2654435761u + 17u) + hash01(k * 2246822519u + 43u) - 1.0f);
+        const float ry = (hash01(k * 3266489917u + 71u) + hash01(k * 668265263u + 109u) - 1.0f);
+        yaw = rx * amp;
+        pitch = ry * (amp * 0.55f);
+    };
+    float prevYaw = 0.0f, prevPitch = 0.0f;
+    float currYaw = 0.0f, currPitch = 0.0f;
+    fixationTarget(idx > 0u ? (idx - 1u) : 0u, prevYaw, prevPitch);
+    fixationTarget(idx, currYaw, currPitch);
+    // Crisp ~48ms saccadic transition at start of each fixation epoch
+    const float blend = (idx == 0u) ? 1.0f : smoothstep01(0.0f, 0.048f, u);
+    // Tiny organic ocular drift during fixation hold
+    const float driftYaw = 0.14f * amp * std::sin(2.0f * kPi * 0.37f * t + 0.4f);
+    const float driftPitch = 0.09f * amp * std::sin(2.0f * kPi * 0.29f * t + 1.9f);
+    outYawDeg = std::lerp(prevYaw, currYaw, blend) + driftYaw;
+    outPitchDeg = std::lerp(prevPitch, currPitch, blend) + driftPitch;
+}
+
+// Double-precision algebraic least-squares sphere fit for exact eyeball rotation center
+bool fitSphereCenterLeastSquares(const std::vector<float3>& pts, float3& outCenter, float& outRadius)
+{
+    if (pts.size() < 8u) {
+        return false;
+    }
+    double mx = 0.0, my = 0.0, mz = 0.0;
+    for (const float3& p : pts) {
+        mx += double(p.x);
+        my += double(p.y);
+        mz += double(p.z);
+    }
+    const double invN = 1.0 / double(pts.size());
+    mx *= invN; my *= invN; mz *= invN;
+
+    double A[4][5]{}; // Augmented 4x4 normal equations [A | b]
+    for (const float3& p : pts) {
+        const double x = double(p.x) - mx;
+        const double y = double(p.y) - my;
+        const double z = double(p.z) - mz;
+        const double row[4] = {2.0 * x, 2.0 * y, 2.0 * z, 1.0};
+        const double rhs = x * x + y * y + z * z;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                A[r][c] += row[r] * row[c];
+            }
+            A[r][4] += row[r] * rhs;
+        }
+    }
+
+    // Gaussian elimination with partial pivoting
+    for (int col = 0; col < 4; ++col) {
+        int pivot = col;
+        double maxAbs = std::abs(A[col][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            if (std::abs(A[r][col]) > maxAbs) {
+                maxAbs = std::abs(A[r][col]);
+                pivot = r;
+            }
+        }
+        if (maxAbs < 1e-14) {
+            return false;
+        }
+        if (pivot != col) {
+            for (int c = col; c < 5; ++c) {
+                std::swap(A[col][c], A[pivot][c]);
+            }
+        }
+        const double invDiag = 1.0 / A[col][col];
+        for (int c = col; c < 5; ++c) {
+            A[col][c] *= invDiag;
+        }
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) { continue; }
+            const double f = A[r][col];
+            for (int c = col; c < 5; ++c) {
+                A[r][c] -= f * A[col][c];
+            }
+        }
+    }
+
+    const double cx = A[0][4];
+    const double cy = A[1][4];
+    const double cz = A[2][4];
+    const double r2 = A[3][4] + cx * cx + cy * cy + cz * cz;
+    if (!(r2 > 0.0)) {
+        return false;
+    }
+    const double rad = std::sqrt(r2);
+    if (!std::isfinite(rad) || rad < 0.006 || rad > 0.045) {
+        return false;
+    }
+    outCenter = float3(static_cast<float>(mx + cx), static_cast<float>(my + cy), static_cast<float>(mz + cz));
+    outRadius = static_cast<float>(rad);
+    return true;
+}
 
 float4x4 fromRowMajor16(const float* m)
 {
@@ -400,6 +589,22 @@ constexpr std::array<CuratedMorphEntryDef, 28> kDefaultCuratedMorphs{{
     {"Limbs", "WristSize"},      {"Limbs", "AnkleSize"},
 }};
 
+constexpr std::array<CuratedMorphEntryDef, 25> kCuratedFacialMorphs{{
+    {"Face", "BlinkLeft"},       {"Face", "BlinkRight"},
+    {"Face", "SquintLeft"},      {"Face", "SquintRight"},
+    {"Face", "LookUp"},          {"Face", "LookDown"},
+    {"Face", "BrowUpLeft"},      {"Face", "BrowUpRight"},
+    {"Face", "BrowDownLeft"},    {"Face", "BrowDownRight"},
+    {"Face", "BrowInLeft"},      {"Face", "BrowInRight"},
+    {"Face", "MoodHappy"},       {"Face", "DialogueHappy"},
+    {"Face", "MoodSurprise"},    {"Face", "MoodSad"},
+    {"Face", "MoodAnger"},       {"Face", "MoodPuzzled"},
+    {"Face", "MoodFear"},        {"Face", "MoodDisgusted"},
+    {"Face", "Aah"},             {"Face", "BigAah"},
+    {"Face", "Oh"},              {"Face", "Eee"},
+    {"Face", "OohQ"},
+}};
+
 void buildMeshMorphCsrWithNormalDeltas(
     const scene::RenderPrimitive& prim,
     const std::vector<std::pair<uint32_t, std::vector<std::pair<uint32_t, float3>>>>& sliderDeltas,
@@ -561,6 +766,7 @@ void CharacterRigSubsystem::clearRigData()
         if (prevStreamPositionsBuffer_) { host_->retire(prevStreamPositionsBuffer_); prevStreamPositionsBuffer_.reset(); }
         if (prevStreamPageTableBuffer_) { host_->retire(prevStreamPageTableBuffer_); prevStreamPageTableBuffer_.reset(); }
         if (scalpRestSkinBuffer_) { host_->retire(scalpRestSkinBuffer_); scalpRestSkinBuffer_.reset(); }
+        if (scalpMorphEntriesBuffer_) { host_->retire(scalpMorphEntriesBuffer_); scalpMorphEntriesBuffer_.reset(); }
         if (scalpCurrPrevBuffer_) { host_->retire(scalpCurrPrevBuffer_); scalpCurrPrevBuffer_.reset(); }
     } else {
         for (auto& b : boneDataUploadRing_) { b.reset(); }
@@ -571,6 +777,7 @@ void CharacterRigSubsystem::clearRigData()
         prevStreamPositionsBuffer_.reset();
         prevStreamPageTableBuffer_.reset();
         scalpRestSkinBuffer_.reset();
+        scalpMorphEntriesBuffer_.reset();
         scalpCurrPrevBuffer_.reset();
     }
     observedScene_ = nullptr;
@@ -583,8 +790,10 @@ void CharacterRigSubsystem::clearRigData()
     geometryChangedThisFrame_ = true;
     prevFrameMoved_ = false;
     bonePaletteUploadedThisFrame_ = false;
+    morphWeightsUploadedThisFrame_ = false;
     scalpResetPending_ = true;
     animTimeSeconds_ = 0.0f;
+    manualBlinkTriggerStart_ = -100.0f;
     manifestHighHeelMode_ = HighHeelPostureMode::Flat;
     manifestHighHeelLiftMeters_ = 0.0f;
     lastProceduralLiftMeters_ = 0.0f;
@@ -593,6 +802,10 @@ void CharacterRigSubsystem::clearRigData()
     meshSkins_.clear();
     morphSliders_.clear();
     morphWeights_.clear();
+    effectiveMorphWeights_.clear();
+    facialSliderCount_ = 0u;
+    mBlinkL_ = mBlinkR_ = mLookUp_ = mLookDown_ = -1;
+    bEyeL_ = bEyeR_ = -1;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -633,6 +846,7 @@ void CharacterRigSubsystem::clearRigData()
     streamRuntimeStates_.clear();
     poseVersion_ = 1;
     scalpVertexCount_ = 0;
+    scalpMorphEntryCount_ = 0u;
     headNodeWorldMatrix_ = float4x4::Identity();
     headNodeWorldMatrixInv_ = float4x4::Identity();
     scalpPublishedOnce_ = false;
@@ -673,7 +887,15 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
     if (controls_.smpPhysicsEnabled && hasSmpPhysicsBodies()) {
         return true;
     }
-    return controls_.softBodyEnabled && hasSoftBodyBones();
+    if (controls_.softBodyEnabled && hasSoftBodyBones()) {
+        return true;
+    }
+    if (controls_.facialAnimationEnabled &&
+        ((controls_.autoBlinkEnabled && hasFacialMorphs()) ||
+         (controls_.eyeMicroSaccadesEnabled && hasEyeRig()))) {
+        return true;
+    }
+    return false;
 }
 
 void CharacterRigSubsystem::resetSmpSimulation()
@@ -683,6 +905,22 @@ void CharacterRigSubsystem::resetSmpSimulation()
     smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
+}
+
+void CharacterRigSubsystem::setGazeCameraWorldPos(float3 worldPos)
+{
+    if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z)) {
+        return;
+    }
+    gazeCameraWorldPos_ = worldPos;
+    hasGazeCameraWorldPos_ = true;
+}
+
+void CharacterRigSubsystem::triggerBlinkNow()
+{
+    const float t = (controls_.fixedTimeSeconds >= 0.0f) ? controls_.fixedTimeSeconds : animTimeSeconds_;
+    manualBlinkTriggerStart_ = t;
+    poseDirty_ = true;
 }
 
 float3 CharacterRigSubsystem::effectiveWindVector() const
@@ -759,12 +997,45 @@ void CharacterRigSubsystem::resetAllMorphWeights()
     }
 }
 
+void CharacterRigSubsystem::resetBodyMorphWeights()
+{
+    bool changed = false;
+    for (const auto& s : morphSliders_) {
+        if (s.group != "Face" && s.index < morphWeights_.size() && std::abs(morphWeights_[s.index]) > 1e-6f) {
+            morphWeights_[s.index] = 0.0f;
+            changed = true;
+        }
+    }
+    if (changed) {
+        poseDirty_ = true;
+    }
+}
+
+void CharacterRigSubsystem::resetFacialMorphWeights()
+{
+    bool changed = false;
+    for (const auto& s : morphSliders_) {
+        if (s.group == "Face" && s.index < morphWeights_.size() && std::abs(morphWeights_[s.index]) > 1e-6f) {
+            morphWeights_[s.index] = 0.0f;
+            changed = true;
+        }
+    }
+    if (changed) {
+        poseDirty_ = true;
+    }
+}
+
 void CharacterRigSubsystem::applyMorphPreset(std::span<const std::pair<std::string_view, float>> overrides)
 {
-    std::fill(morphWeights_.begin(), morphWeights_.end(), 0.0f);
+    // Reset only body/outfit sliders so facial expressions are preserved
+    for (const auto& s : morphSliders_) {
+        if (s.group != "Face" && s.index < morphWeights_.size()) {
+            morphWeights_[s.index] = 0.0f;
+        }
+    }
     for (const auto& [name, val] : overrides) {
         for (const auto& s : morphSliders_) {
-            if (s.name == name) {
+            if (s.name == name && s.index < morphWeights_.size()) {
                 morphWeights_[s.index] = std::clamp(val, s.minValue, s.maxValue);
                 break;
             }
@@ -773,9 +1044,88 @@ void CharacterRigSubsystem::applyMorphPreset(std::span<const std::pair<std::stri
     poseDirty_ = true;
 }
 
+void CharacterRigSubsystem::applyFacialExpressionPreset(CharacterFacialExpressionPreset preset)
+{
+    for (const auto& s : morphSliders_) {
+        if (s.group == "Face" && s.index < morphWeights_.size()) {
+            morphWeights_[s.index] = 0.0f;
+        }
+    }
+    auto setFace = [&](std::string_view name, float v) {
+        for (const auto& s : morphSliders_) {
+            if (s.name == name && s.index < morphWeights_.size()) {
+                morphWeights_[s.index] = std::clamp(v, s.minValue, s.maxValue);
+                break;
+            }
+        }
+    };
+    switch (preset) {
+    case CharacterFacialExpressionPreset::Neutral:
+        break;
+    case CharacterFacialExpressionPreset::SoftSmile:
+        setFace("DialogueHappy", 0.65f);
+        setFace("MoodHappy", 0.25f);
+        setFace("SquintLeft", 0.30f);
+        setFace("SquintRight", 0.30f);
+        setFace("BrowUpLeft", 0.15f);
+        setFace("BrowUpRight", 0.15f);
+        break;
+    case CharacterFacialExpressionPreset::WarmSmile:
+        setFace("MoodHappy", 0.78f);
+        setFace("DialogueHappy", 0.35f);
+        setFace("SquintLeft", 0.65f);
+        setFace("SquintRight", 0.65f);
+        setFace("BrowUpLeft", 0.25f);
+        setFace("BrowUpRight", 0.25f);
+        break;
+    case CharacterFacialExpressionPreset::Surprised:
+        setFace("MoodSurprise", 0.78f);
+        setFace("BrowUpLeft", 0.85f);
+        setFace("BrowUpRight", 0.85f);
+        setFace("LookUp", 0.28f);
+        setFace("Oh", 0.25f);
+        break;
+    case CharacterFacialExpressionPreset::Pensive:
+        setFace("MoodSad", 0.55f);
+        setFace("BrowInLeft", 0.55f);
+        setFace("BrowInRight", 0.55f);
+        setFace("BrowUpLeft", 0.22f);
+        setFace("BrowUpRight", 0.22f);
+        setFace("LookDown", 0.22f);
+        break;
+    case CharacterFacialExpressionPreset::Fierce:
+        setFace("MoodAnger", 0.80f);
+        setFace("BrowDownLeft", 0.85f);
+        setFace("BrowDownRight", 0.85f);
+        setFace("BrowInLeft", 0.75f);
+        setFace("BrowInRight", 0.75f);
+        setFace("SquintLeft", 0.55f);
+        setFace("SquintRight", 0.55f);
+        break;
+    case CharacterFacialExpressionPreset::PlayfulWink:
+        setFace("BlinkLeft", 0.90f);
+        setFace("SquintLeft", 0.60f);
+        setFace("SquintRight", 0.35f);
+        setFace("MoodHappy", 0.55f);
+        setFace("DialogueHappy", 0.45f);
+        setFace("BrowUpRight", 0.45f);
+        setFace("BrowDownLeft", 0.20f);
+        break;
+    case CharacterFacialExpressionPreset::EyesClosed:
+        setFace("BlinkLeft", 0.90f);
+        setFace("BlinkRight", 0.90f);
+        setFace("DialogueHappy", 0.30f);
+        setFace("BrowUpLeft", 0.10f);
+        setFace("BrowUpRight", 0.10f);
+        break;
+    }
+    poseDirty_ = true;
+}
+
 bool CharacterRigSubsystem::hasActiveMorphs() const
 {
-    for (float w : morphWeights_) {
+    const auto& weights = effectiveMorphWeights_.empty() ? morphWeights_ : effectiveMorphWeights_;
+    for (float w : weights) {
         if (std::abs(w) > 1e-5f) {
             return true;
         }
@@ -789,7 +1139,13 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.loaded = rigLoaded_;
     st.rigName = loadedRigName_;
     st.xpmsseBoneCount = xpmsseBoneCount_;
-    st.customBoneCount = bones_.size() > xpmsseBoneCount_ ? static_cast<uint32_t>(bones_.size() - xpmsseBoneCount_) : 0u;
+    uint32_t smpCustomBones = 0u;
+    for (size_t i = xpmsseBoneCount_; i < bones_.size(); ++i) {
+        if (bones_[i].category != "VirtualEye") {
+            ++smpCustomBones;
+        }
+    }
+    st.customBoneCount = smpCustomBones;
     st.matchedMeshCount = static_cast<uint32_t>(meshSkins_.size());
     st.skinnedVertexCount = boundSkinnedVertexCount_;
     st.morphEntryCount = boundMorphEntryCount_;
@@ -801,6 +1157,8 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.softBodyBreastBoneCount = softBodyBreastBoneCount_;
     st.softBodyGluteBoneCount = softBodyGluteBoneCount_;
     st.softBodyBellyBoneCount = softBodyBellyBoneCount_;
+    st.facialSliderCount = facialSliderCount_;
+    st.hasEyeRig = hasEyeRig();
     st.manifestHighHeelMode = manifestHighHeelMode_;
     st.manifestHighHeelLiftMeters = manifestHighHeelLiftMeters_;
     st.effectiveProceduralLiftMeters = lastProceduralLiftMeters_;
@@ -1088,7 +1446,36 @@ bool CharacterRigSubsystem::loadRigManifest(
             morphSliders_.push_back(std::move(d));
         }
     }
+
+    // M3.1 Auto-register curated Skyrim Head/Mouth facial expression sliders whenever mcchar.json has head/mouth morphCatalog
+    facialSliderCount_ = 0u;
+    if (mcJson.contains("morphCatalog") && mcJson["morphCatalog"].is_object() &&
+        (mcJson["morphCatalog"].contains("head") || mcJson["morphCatalog"].contains("mouth"))) {
+        for (const auto& def : kCuratedFacialMorphs) {
+            if (sliderNameToIdx.contains(def.name) || morphSliders_.size() >= 256u) {
+                continue;
+            }
+            CharacterMorphSliderDesc d{};
+            d.index = static_cast<uint32_t>(morphSliders_.size());
+            d.name = def.name;
+            d.group = def.group;
+            d.minValue = 0.0f;
+            d.maxValue = 1.2f;
+            sliderNameToIdx.emplace(d.name, d.index);
+            morphSliders_.push_back(std::move(d));
+            ++facialSliderCount_;
+        }
+    }
     morphWeights_.assign(morphSliders_.size(), 0.0f);
+    effectiveMorphWeights_.assign(morphSliders_.size(), 0.0f);
+    auto findSliderIdx = [&](std::string_view nm) -> int32_t {
+        auto it = sliderNameToIdx.find(std::string(nm));
+        return (it != sliderNameToIdx.end()) ? static_cast<int32_t>(it->second) : -1;
+    };
+    mBlinkL_   = findSliderIdx("BlinkLeft");
+    mBlinkR_   = findSliderIdx("BlinkRight");
+    mLookUp_   = findSliderIdx("LookUp");
+    mLookDown_ = findSliderIdx("LookDown");
 
     // Optional canonical .mcmorph.bin fallback for bare-character v1 manifests
     std::vector<uint8_t> mcMorphBytes;
@@ -1226,12 +1613,17 @@ bool CharacterRigSubsystem::loadRigManifest(
                             sliderDeltas.emplace_back(sIdx, std::move(list));
                         }
                     }
-                } else if (!mcMorphBytes.empty() && mcJson.contains("morphCatalog") && mcJson["morphCatalog"].is_object()) {
-                    // Bare-character fallback: map _Body / _Hands / _Feet directly to mcchar morphCatalog
+                }
+                // Also load M3.1 facial morphs (_Head/_Mouth) or v1 bare-character body morphs from canonical mcchar .mcmorph.bin
+                if (!mcMorphBytes.empty() && mcJson.contains("morphCatalog") && mcJson["morphCatalog"].is_object()) {
                     std::string partKey;
-                    if (meshName.ends_with("_Body")) { partKey = "body"; }
-                    else if (meshName.ends_with("_Hands")) { partKey = "hands"; }
-                    else if (meshName.ends_with("_Feet")) { partKey = "feet"; }
+                    if (meshName.ends_with("_Head")) { partKey = "head"; }
+                    else if (meshName.ends_with("_Mouth")) { partKey = "mouth"; }
+                    else if (sliderDeltas.empty()) {
+                        if (meshName.ends_with("_Body")) { partKey = "body"; }
+                        else if (meshName.ends_with("_Hands")) { partKey = "hands"; }
+                        else if (meshName.ends_with("_Feet")) { partKey = "feet"; }
+                    }
                     if (!partKey.empty() && mcJson["morphCatalog"].contains(partKey) &&
                         mcJson["morphCatalog"][partKey].is_array()) {
                         for (const auto& mj : mcJson["morphCatalog"][partKey]) {
@@ -1280,7 +1672,80 @@ bool CharacterRigSubsystem::loadRigManifest(
         }
     }
 
-    // Apply any configured initial morph overrides (e.g. CLI --morph flags)
+    // M3.1 Synthesize exact spherical virtual eyeball bones (__Metallic_EyeL / __Metallic_EyeR)
+    // parented to NPC Head [Head] so eyeballs rotate rigidly around their true anatomical centers!
+    bEyeL_ = -1;
+    bEyeR_ = -1;
+    if (bHead_ >= 0 && static_cast<size_t>(bHead_) < bones_.size()) {
+        for (auto& ms : meshSkins_) {
+            if (!ms.meshName.ends_with("_Eyes")) {
+                continue;
+            }
+            if (ms.renderPrimitiveIndex < 0 ||
+                static_cast<size_t>(ms.renderPrimitiveIndex) >= scene.renderPrimitives().size()) {
+                continue;
+            }
+            const auto& eyePrim = scene.renderPrimitives()[ms.renderPrimitiveIndex];
+            if (eyePrim.positions.size() != ms.vertexCount || ms.vertexCount < 16u) {
+                continue;
+            }
+            std::vector<float3> leftPts;
+            std::vector<float3> rightPts;
+            leftPts.reserve(ms.vertexCount / 2u + 4u);
+            rightPts.reserve(ms.vertexCount / 2u + 4u);
+            for (const float3& p : eyePrim.positions) {
+                if (p.x >= 0.0f) { leftPts.push_back(p); }
+                else { rightPts.push_back(p); }
+            }
+            float3 centerL(0.0f), centerR(0.0f);
+            float radL = 0.0f, radR = 0.0f;
+            if (fitSphereCenterLeastSquares(leftPts, centerL, radL) &&
+                fitSphereCenterLeastSquares(rightPts, centerR, radR)) {
+                float4x4 headRestInv = bones_[bHead_].restWorld;
+                headRestInv.Invert();
+
+                auto addVirtualEyeBone = [&](const char* name, float3 center) -> int32_t {
+                    BoneDef eb{};
+                    eb.index = static_cast<uint32_t>(bones_.size());
+                    eb.parent = bHead_;
+                    eb.name = name;
+                    eb.category = "VirtualEye";
+                    eb.restWorld = setMatrixTranslation(float4x4::Identity(), center);
+                    eb.restLocal = headRestInv * eb.restWorld;
+                    eb.invBind = setMatrixTranslation(float4x4::Identity(), -center);
+                    bones_.push_back(std::move(eb));
+                    return static_cast<int32_t>(bones_.size() - 1u);
+                };
+
+                bEyeL_ = addVirtualEyeBone("__Metallic_EyeL", centerL);
+                bEyeR_ = addVirtualEyeBone("__Metallic_EyeR", centerR);
+
+                for (uint32_t vi = 0u; vi < ms.vertexCount; ++vi) {
+                    const uint16_t eyeBone = static_cast<uint16_t>(eyePrim.positions[vi].x >= 0.0f ? bEyeL_ : bEyeR_);
+                    ms.joints[size_t(vi) * 4u + 0u] = eyeBone;
+                    ms.joints[size_t(vi) * 4u + 1u] = 0u;
+                    ms.joints[size_t(vi) * 4u + 2u] = 0u;
+                    ms.joints[size_t(vi) * 4u + 3u] = 0u;
+                    ms.weights[size_t(vi) * 4u + 0u] = 1.0f;
+                    ms.weights[size_t(vi) * 4u + 1u] = 0.0f;
+                    ms.weights[size_t(vi) * 4u + 2u] = 0.0f;
+                    ms.weights[size_t(vi) * 4u + 3u] = 0.0f;
+                }
+
+                spdlog::info(
+                    "[CharacterRig] Fitted virtual Eye rig on '{}': EyeL=({:.5f},{:.5f},{:.5f}) r={:.2f}mm, EyeR=({:.5f},{:.5f},{:.5f}) r={:.2f}mm",
+                    ms.meshName,
+                    centerL.x, centerL.y, centerL.z, radL * 1000.0f,
+                    centerR.x, centerR.y, centerR.z, radR * 1000.0f);
+                break;
+            }
+        }
+    }
+
+    // Apply configured initial facial preset first, then any explicit CLI --morph overrides on top
+    if (controls_.initialFacialPreset != CharacterFacialExpressionPreset::Neutral) {
+        applyFacialExpressionPreset(controls_.initialFacialPreset);
+    }
     for (const auto& [mName, mVal] : controls_.initialMorphOverrides) {
         (void)setMorphWeightByName(mName, mVal);
     }
@@ -1566,7 +2031,7 @@ void CharacterRigSubsystem::buildSmpPhysicsSystem(const scene::Scene& scene)
             for (int k = 0; k < 4; ++k) {
                 const uint32_t bi = jp[k];
                 const float w = wp[k];
-                if (bi >= xpmsseBoneCount_ && bi < totalBones && w > 0.05f) {
+                if (bi >= xpmsseBoneCount_ && bi < totalBones && bones_[bi].category != "VirtualEye" && w > 0.05f) {
                     vertHasCustom = true;
                     boneVertCentroidSum[bi] += p * w;
                     boneVertWeightSum[bi] += w;
@@ -1839,6 +2304,7 @@ void CharacterRigSubsystem::buildSmpPhysicsSystem(const scene::Scene& scene)
 
     // 3a. Extract all multi-joint articulated chains (depth >= 2 from a custom root)
     for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+        if (bones_[bi].category == "VirtualEye") { continue; }
         const int32_t p = bones_[bi].parent;
         if (p >= static_cast<int32_t>(xpmsseBoneCount_)) { continue; } // Not a custom root
         if (subtreeDepth[bi] < 2u) { continue; } // Depth 0/1 star accessories handled as leaf springs
@@ -1992,6 +2458,7 @@ void CharacterRigSubsystem::buildSmpPhysicsSystem(const scene::Scene& scene)
 
     // 3c. Extract single-joint flutter leaves / collar & vine pendants
     for (size_t bi = xpmsseBoneCount_; bi < totalBones; ++bi) {
+        if (bones_[bi].category == "VirtualEye") { continue; }
         if (assignedToChain[bi]) { continue; }
         if (!customChildren[bi].empty()) { continue; } // Unused star root (e.g. CollarL_00) stays kinematic
         if (boneVertCount[bi] == 0u || boneVertWeightSum[bi] <= 1e-4f) { continue; }
@@ -2788,7 +3255,26 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         controls_.idleMicroMotionScale > 1e-4f &&
         (controls_.posePreset == CharacterPosePreset::RelaxedStudio ||
          controls_.posePreset == CharacterPosePreset::Runway);
-    const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive || smpActive || softBodyActive;
+    const bool facialActive = controls_.enabled && controls_.facialAnimationEnabled &&
+        (hasFacialMorphs() || hasEyeRig());
+    const bool autoBlinkActive = facialActive && hasFacialMorphs() &&
+        (controls_.autoBlinkEnabled || (manualBlinkTriggerStart_ > -50.0f && (t - manualBlinkTriggerStart_) < 0.30f)) &&
+        controls_.manualBlinkOverride < 1e-4f;
+    const bool eyeSaccadeActive = facialActive && hasEyeRig() && controls_.eyeMicroSaccadesEnabled &&
+        controls_.eyeSaccadeAmplitudeDeg > 1e-4f;
+    const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive ||
+        smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive;
+
+    const float proceduralBlinkFrac = facialActive && hasFacialMorphs()
+        ? ((controls_.manualBlinkOverride > 1e-4f)
+            ? std::clamp(controls_.manualBlinkOverride, 0.0f, 1.0f)
+            : evalProceduralBlink(t, controls_.blinkIntervalSeconds, controls_.autoBlinkEnabled, manualBlinkTriggerStart_))
+        : 0.0f;
+    float saccYawDeg = 0.0f;
+    float saccPitchDeg = 0.0f;
+    if (eyeSaccadeActive) {
+        evalMicroSaccadeDeg(t, controls_.eyeSaccadeAmplitudeDeg, saccYawDeg, saccPitchDeg);
+    }
 
     // Compute exact deterministic pose hash so static captures skip redundant CLAS rebuilds
     struct PoseParamsKey {
@@ -2801,13 +3287,25 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t smpEnabled;
         uint8_t softBodyEnabled;
         uint8_t idleMicroEnabled;
+        uint8_t facialEnabled;
+        uint8_t eyeGazeMode;
+        uint8_t hasGazeCam;
         float procHeel;
         float breathPhase;
         float timeKey;
+        float blinkKey;
+        float eyeYawKey;
+        float eyePitchKey;
+        float gazeFollowKey;
+        float gazeCamX;
+        float gazeCamY;
+        float gazeCamZ;
     };
     const float breathPhase = controls_.breathingEnabled
         ? std::sin(2.0f * kPi * controls_.breathingRateHz * t) * controls_.breathingAmplitude
         : 0.0f;
+    const bool trackCamera = facialActive && hasEyeRig() &&
+        controls_.eyeGazeMode == CharacterEyeGazeMode::LookAtCamera && hasGazeCameraWorldPos_;
     const PoseParamsKey key{
         uint8_t(controls_.enabled ? 1 : 0),
         static_cast<uint8_t>(controls_.posePreset),
@@ -2818,9 +3316,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(smpActive ? 1 : 0),
         uint8_t(softBodyActive ? 1 : 0),
         uint8_t(idleMicroActive ? 1 : 0),
+        uint8_t(facialActive ? 1 : 0),
+        static_cast<uint8_t>(controls_.eyeGazeMode),
+        uint8_t(trackCamera ? 1 : 0),
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
+        std::round(proceduralBlinkFrac * controls_.blinkClosurePeak * 10000.0f),
+        std::round((controls_.eyeManualYawDeg + saccYawDeg) * 1000.0f),
+        std::round((controls_.eyeManualPitchDeg + saccPitchDeg) * 1000.0f),
+        std::round(controls_.eyelidGazeFollowStrength * 1000.0f),
+        trackCamera ? std::round(gazeCameraWorldPos_.x * 1000.0f) : 0.0f,
+        trackCamera ? std::round(gazeCameraWorldPos_.y * 1000.0f) : 0.0f,
+        trackCamera ? std::round(gazeCameraWorldPos_.z * 1000.0f) : 0.0f,
     };
     uint64_t sig = fnv1aHashBytes(&key, sizeof(key));
     if (!morphWeights_.empty()) {
@@ -2838,6 +3346,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     outGeometryChanged = true;
 
     const size_t n = bones_.size();
+    effectiveMorphWeights_ = morphWeights_;
     if (!controls_.enabled) {
         lastProceduralLiftMeters_ = 0.0f;
         smpResetPending_ = true;
@@ -3248,6 +3757,86 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
+    // Stage 4.8: M3.1 Facial Vitality — Eye Look-At / Micro-Saccades, Blink & Eyelid Gaze-Follow
+    // ------------------------------------------------------------------------
+    if (facialActive) {
+        float avgEyePitchDeg = 0.0f;
+        if (hasEyeRig() && static_cast<size_t>(bEyeL_) < n && static_cast<size_t>(bEyeR_) < n) {
+            float3 targetChar(0.0f, 1.60f, 1.20f);
+            if (trackCamera) {
+                targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeCameraWorldPos_);
+            }
+            auto applyEyeRotation = [&](int32_t eyeIdx, float& outPitchDeg) {
+                float yawDeg = 0.0f;
+                float pitchDeg = 0.0f;
+                if (controls_.eyeGazeMode == CharacterEyeGazeMode::Manual) {
+                    yawDeg = std::clamp(controls_.eyeManualYawDeg, -16.0f, 16.0f);
+                    pitchDeg = std::clamp(controls_.eyeManualPitchDeg, -11.0f, 11.0f);
+                } else if (trackCamera) {
+                    const float3 eyeOrigin = matrixTranslation(currentWorldMats_[eyeIdx]);
+                    const float4x4 Rbase = orthonormalize3x3(currentWorldMats_[eyeIdx]);
+                    const float3 toTarget = targetChar - eyeOrigin;
+                    const float dist = length(toTarget);
+                    if (dist > 0.04f) {
+                        const float4 d4 = transpose3x3(Rbase) * float4(toTarget.x, toTarget.y, toTarget.z, 0.0f);
+                        const float3 d(d4.x, d4.y, d4.z);
+                        if (d.z > 0.01f) {
+                            const float rawYaw = std::atan2(d.x, d.z) * kRadToDeg;
+                            const float rawPitch = std::atan2(d.y, std::hypot(d.x, d.z)) * kRadToDeg;
+                            const float cosA = std::clamp(d.z / dist, -1.0f, 1.0f);
+                            const float totalDeg = std::acos(cosA) * kRadToDeg;
+                            const float behindFade = 1.0f - smoothstep01(55.0f, 95.0f, totalDeg);
+                            yawDeg = std::clamp(rawYaw * behindFade, -14.0f, 14.0f);
+                            pitchDeg = std::clamp(rawPitch * behindFade, -10.0f, 10.5f);
+                        }
+                    }
+                }
+                yawDeg = std::clamp(yawDeg + saccYawDeg, -16.0f, 16.0f);
+                pitchDeg = std::clamp(pitchDeg + saccPitchDeg, -11.0f, 11.0f);
+                outPitchDeg = pitchDeg;
+
+                // Rotate around exact eyeball sphere center in head-aligned eye space:
+                // +Y yaw turns cornea (+Z) toward character left (+X); -X pitch tilts cornea (+Z) upward (+Y).
+                if (std::abs(yawDeg) > 1e-4f || std::abs(pitchDeg) > 1e-4f) {
+                    const float4x4 Rgaze =
+                        makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawDeg * kDegToRad) *
+                        makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), -pitchDeg * kDegToRad);
+                    currentWorldMats_[eyeIdx] = currentWorldMats_[eyeIdx] * Rgaze;
+                }
+            };
+            float pitchL = 0.0f, pitchR = 0.0f;
+            applyEyeRotation(bEyeL_, pitchL);
+            applyEyeRotation(bEyeR_, pitchR);
+            avgEyePitchDeg = 0.5f * (pitchL + pitchR);
+        }
+
+        // Layer procedural/override blink onto effectiveMorphWeights_ (preserving manual Blink/Wink sliders!)
+        const float blinkW = std::clamp(proceduralBlinkFrac * controls_.blinkClosurePeak, 0.0f, 1.15f);
+        float maxEffBlink = 0.0f;
+        if (mBlinkL_ >= 0 && static_cast<size_t>(mBlinkL_) < effectiveMorphWeights_.size()) {
+            effectiveMorphWeights_[mBlinkL_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkL_], blinkW), 0.0f, 1.2f);
+            maxEffBlink = std::max(maxEffBlink, effectiveMorphWeights_[mBlinkL_]);
+        }
+        if (mBlinkR_ >= 0 && static_cast<size_t>(mBlinkR_) < effectiveMorphWeights_.size()) {
+            effectiveMorphWeights_[mBlinkR_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkR_], blinkW), 0.0f, 1.2f);
+            maxEffBlink = std::max(maxEffBlink, effectiveMorphWeights_[mBlinkR_]);
+        }
+
+        // Eyelid-Gaze Pitch Coupling (attenuated during blink so upper lid never over-closes)
+        const float gazeFollow = std::clamp(controls_.eyelidGazeFollowStrength, 0.0f, 1.2f);
+        const float openFactor = std::clamp(1.0f - maxEffBlink / std::max(controls_.blinkClosurePeak, 0.5f), 0.0f, 1.0f);
+        if (gazeFollow > 1e-4f && openFactor > 1e-4f) {
+            if (avgEyePitchDeg > 0.25f && mLookUp_ >= 0 && static_cast<size_t>(mLookUp_) < effectiveMorphWeights_.size()) {
+                const float addUp = std::clamp(avgEyePitchDeg / 16.0f, 0.0f, 0.70f) * gazeFollow * openFactor;
+                effectiveMorphWeights_[mLookUp_] = std::clamp(effectiveMorphWeights_[mLookUp_] + addUp, 0.0f, 1.2f);
+            } else if (avgEyePitchDeg < -0.25f && mLookDown_ >= 0 && static_cast<size_t>(mLookDown_) < effectiveMorphWeights_.size()) {
+                const float addDown = std::clamp(-avgEyePitchDeg / 15.0f, 0.0f, 0.85f) * gazeFollow * openFactor;
+                effectiveMorphWeights_[mLookDown_] = std::clamp(effectiveMorphWeights_[mLookDown_] + addDown, 0.0f, 1.2f);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Stage 5: Compute Skinning Palette W_curr * IBM + Pack Dual Quaternions
     // ------------------------------------------------------------------------
     for (size_t i = 0; i < n; ++i) {
@@ -3321,6 +3910,7 @@ Result<> CharacterRigSubsystem::beginFrame(
         changes = changes | RenderChangeBits::Geometry;
     }
     bonePaletteUploadedThisFrame_ = false;
+    morphWeightsUploadedThisFrame_ = false;
     return {};
 }
 
@@ -3352,13 +3942,50 @@ Result<> CharacterRigSubsystem::ensureBonePaletteUploaded(CommandBuffer& command
         }
         commandBuffer.hostWriteBarrier();
         bonePaletteUploadedThisFrame_ = true;
+        morphWeightsUploadedThisFrame_ = false;
     }
     return commandBuffer.retainResource(boneDataUploadRing_[boneRingCursor_]);
 }
 
+Result<> CharacterRigSubsystem::ensureMorphWeightsUploaded(CommandBuffer& commandBuffer)
+{
+    if (!device_) {
+        return {};
+    }
+    const auto& srcWeights = effectiveMorphWeights_.empty() ? morphWeights_ : effectiveMorphWeights_;
+    const size_t weightBytes = std::max<size_t>(std::max(morphSliders_.size(), srcWeights.size()) * sizeof(float), 16u);
+    for (auto& slot : morphWeightsUploadRing_) {
+        if (!slot || slot->desc().size < weightBytes) {
+            auto wRes = device_->createBuffer(BufferDesc{
+                .size = weightBytes,
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostUpload,
+            });
+            if (!wRes || !*wRes) {
+                return makeError(wRes ? Error::Failure : wRes.error());
+            }
+            if (slot && host_) { host_->retire(slot); }
+            slot = std::shared_ptr<Buffer>(std::move(*wRes));
+        }
+    }
+    if (!morphWeightsUploadedThisFrame_) {
+        std::shared_ptr<Buffer> morphWeightBuf = morphWeightsUploadRing_[boneRingCursor_];
+        const float zeroWeight = 0.0f;
+        if (!uploadHostBuffer(
+                morphWeightBuf.get(),
+                srcWeights.empty() ? &zeroWeight : srcWeights.data(),
+                srcWeights.empty() ? sizeof(float) : srcWeights.size() * sizeof(float))) {
+            return makeError(Error::Failure);
+        }
+        commandBuffer.hostWriteBarrier();
+        morphWeightsUploadedThisFrame_ = true;
+    }
+    return commandBuffer.retainResource(morphWeightsUploadRing_[boneRingCursor_]);
+}
+
 Result<> CharacterRigSubsystem::ensureScalpBridgeBuilt(CommandBuffer& commandBuffer, const scene::Scene& scene)
 {
-    if (scalpRestSkinBuffer_ && scalpCurrPrevBuffer_ && scalpVertexCount_ > 0u) {
+    if (scalpRestSkinBuffer_ && scalpMorphEntriesBuffer_ && scalpCurrPrevBuffer_ && scalpVertexCount_ > 0u) {
         return {};
     }
     if (!device_ || scene.renderNodes().empty()) {
@@ -3394,6 +4021,8 @@ Result<> CharacterRigSubsystem::ensureScalpBridgeBuilt(CommandBuffer& commandBuf
     }
 
     std::vector<CharacterSkinnedScalpVertex> scalpVerts(headSkin->vertexCount);
+    const bool headHasMorphs = headSkin->morphOffsets.size() == size_t(headSkin->vertexCount) + 1u &&
+        !headSkin->morphEntries.empty();
     for (uint32_t vi = 0u; vi < headSkin->vertexCount; ++vi) {
         auto& sv = scalpVerts[vi];
         const float3 p = headPrim.positions[vi];
@@ -3405,6 +4034,17 @@ Result<> CharacterRigSubsystem::ensureScalpBridgeBuilt(CommandBuffer& commandBuf
         sv.jointsPad[1] = uint32_t(jp[2]) | (uint32_t(jp[3]) << 16u);
         sv.jointsPad[2] = vi;
         sv.jointsPad[3] = 0u;
+        if (headHasMorphs) {
+            const uint32_t mOff = headSkin->morphOffsets[vi];
+            const uint32_t mEnd = headSkin->morphOffsets[vi + 1u];
+            sv.morphMeta[0] = mOff;
+            sv.morphMeta[1] = (mEnd > mOff && mEnd <= headSkin->morphEntries.size()) ? (mEnd - mOff) : 0u;
+        } else {
+            sv.morphMeta[0] = 0u;
+            sv.morphMeta[1] = 0u;
+        }
+        sv.morphMeta[2] = 0u;
+        sv.morphMeta[3] = 0u;
     }
 
     auto srBuf = createUploadDeviceBuffer(
@@ -3413,6 +4053,16 @@ Result<> CharacterRigSubsystem::ensureScalpBridgeBuilt(CommandBuffer& commandBuf
         BufferUsageBits::None);
     if (!srBuf) { return makeError(srBuf.error()); }
     scalpRestSkinBuffer_ = std::move(*srBuf);
+
+    const CharacterMorphEntry dummyScalpMorph{};
+    auto smBuf = createUploadDeviceBuffer(
+        *device_, commandBuffer,
+        headHasMorphs ? headSkin->morphEntries.data() : &dummyScalpMorph,
+        headHasMorphs ? headSkin->morphEntries.size() * sizeof(CharacterMorphEntry) : sizeof(CharacterMorphEntry),
+        BufferUsageBits::None);
+    if (!smBuf) { return makeError(smBuf.error()); }
+    scalpMorphEntriesBuffer_ = std::move(*smBuf);
+    scalpMorphEntryCount_ = headHasMorphs ? static_cast<uint32_t>(headSkin->morphEntries.size()) : 0u;
 
     auto scBuf = createUploadDeviceBuffer(
         *device_, commandBuffer, nullptr,
@@ -3439,9 +4089,10 @@ Result<> CharacterRigSubsystem::recordPreGraph(const RenderSubsystemFrameContext
     CommandBuffer& cmd = *context.commandBuffer;
     if (auto r = ensureKernelsCompiled(log); !r) { return r; }
     if (auto r = ensureBonePaletteUploaded(cmd); !r) { return r; }
+    if (auto r = ensureMorphWeightsUploaded(cmd); !r) { return r; }
     if (auto r = ensureScalpBridgeBuilt(cmd, *scene); !r) { return r; }
 
-    const bool needScalp = (scalpVertexCount_ > 0u && scalpRestSkinBuffer_ && scalpCurrPrevBuffer_) &&
+    const bool needScalp = (scalpVertexCount_ > 0u && scalpRestSkinBuffer_ && scalpMorphEntriesBuffer_ && scalpCurrPrevBuffer_) &&
         (geometryChangedThisFrame_ || resetHistoryNextFrame_ || scalpResetPending_ || !scalpPublishedOnce_ || prevFrameMoved_);
     if (!needScalp) {
         if (scalpCurrPrevBuffer_) {
@@ -3450,6 +4101,7 @@ Result<> CharacterRigSubsystem::recordPreGraph(const RenderSubsystemFrameContext
         return {};
     }
     if (auto r = cmd.retainResource(scalpRestSkinBuffer_); !r) { return r; }
+    if (auto r = cmd.retainResource(scalpMorphEntriesBuffer_); !r) { return r; }
     if (auto r = cmd.retainResource(scalpCurrPrevBuffer_); !r) { return r; }
 
     auto registry = ResourceRegistry::forDevice(*device_);
@@ -3460,10 +4112,14 @@ Result<> CharacterRigSubsystem::recordPreGraph(const RenderSubsystemFrameContext
     gp.bones = writer.bufferSpan<CharacterBoneSkinData>(boneDataUploadRing_[boneRingCursor_].get());
     gp.scalpVertices = writer.bufferSpan<CharacterSkinnedScalpVertex>(scalpRestSkinBuffer_.get());
     gp.outScalpCurrPrev = writer.bufferSpan<float[4]>(scalpCurrPrevBuffer_.get());
+    gp.morphEntries = writer.bufferSpan<CharacterMorphEntry>(scalpMorphEntriesBuffer_.get());
+    gp.morphWeights = writer.bufferSpan<float>(morphWeightsUploadRing_[boneRingCursor_].get());
     gp.vertexCount = scalpVertexCount_;
     gp.boneCount = static_cast<uint32_t>(bones_.size());
     gp.resetHistory = (!scalpPublishedOnce_ || scalpResetPending_ || resetHistoryNextFrame_) ? 1u : 0u;
     gp.useDualQuaternion = controls_.useDualQuaternionSkinning ? 1u : 0u;
+    gp.morphActive = (controls_.enabled && scalpMorphEntryCount_ > 0u && hasActiveMorphs()) ? 1u : 0u;
+    gp.morphSliderCount = static_cast<uint32_t>(morphSliders_.size());
     gp.headWorldRow0[0] = headNodeWorldMatrix_.a00; gp.headWorldRow0[1] = headNodeWorldMatrix_.a01;
     gp.headWorldRow0[2] = headNodeWorldMatrix_.a02; gp.headWorldRow0[3] = headNodeWorldMatrix_.a03;
     gp.headWorldRow1[0] = headNodeWorldMatrix_.a10; gp.headWorldRow1[1] = headNodeWorldMatrix_.a11;
@@ -3854,19 +4510,11 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         return {};
     }
 
-    // Reuse bone palette uploaded in recordPreGraph (or upload now if invoked directly)
+    // Reuse bone palette & effective morph weights uploaded in recordPreGraph (or upload now if invoked directly)
     if (auto r = ensureBonePaletteUploaded(commandBuffer); !r) { return r; }
+    if (auto r = ensureMorphWeightsUploaded(commandBuffer); !r) { return r; }
     std::shared_ptr<Buffer> boneBuf = boneDataUploadRing_[boneRingCursor_];
     std::shared_ptr<Buffer> morphWeightBuf = morphWeightsUploadRing_[boneRingCursor_];
-    const float zeroWeight = 0.0f;
-    if (!uploadHostBuffer(
-            morphWeightBuf.get(),
-            morphWeights_.empty() ? &zeroWeight : morphWeights_.data(),
-            morphWeights_.empty() ? sizeof(float) : morphWeights_.size() * sizeof(float))) {
-        return makeError(Error::Failure);
-    }
-    commandBuffer.hostWriteBarrier();
-    if (auto r = commandBuffer.retainResource(morphWeightBuf); !r) { return r; }
     if (auto r = commandBuffer.retainResource(morphEntriesBuffer_); !r) { return r; }
     if (auto r = commandBuffer.retainResource(skinnedVerticesBuffer_); !r) { return r; }
     if (auto r = commandBuffer.retainResource(skinnedClustersBuffer_); !r) { return r; }

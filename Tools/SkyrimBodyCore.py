@@ -841,6 +841,110 @@ class SparseMorph:
     deltas: np.ndarray    # (K, 3) float32 (Skyrim space)
 
 
+def parse_frtri_morphs(
+    path: Path,
+    expected_vertex_count: int | None = None,
+    min_delta: float = 1.0e-4,
+    zero_indices: np.ndarray | None = None,
+) -> dict[str, SparseMorph]:
+    """
+    Parse Skyrim FaceGen FRTRI003 (.tri) facial expression/phoneme morph file into
+    sparse Skyrim-space deltas: {morph_name: SparseMorph}.
+    Optional `zero_indices` clears deltas on seam boundary rings (e.g. neck ring)
+    so facial expressions never open gaps at the head-body weld.
+    """
+    b = path.read_bytes()
+    if len(b) < 64 or b[:8] != b"FRTRI003":
+        raise ValueError(f"Not a valid FRTRI003 .tri file: {path}")
+    nv, nf, nq, _u1, _u2, nuv, _flg, nmorph, _nstat, nstatv = struct.unpack_from("<IIIIIIIIII", b, 8)
+    if expected_vertex_count is not None and nv != int(expected_vertex_count):
+        raise ValueError(f"FRTRI003 vertex count mismatch for {path}: got {nv}, expected {expected_vertex_count}")
+    pos = 64 + nv * 12 + nstatv * 12 + nf * 12 + nq * 16
+    if nuv > 0:
+        pos += nuv * 8 + nf * 12 + nq * 16
+
+    zero_mask = None
+    if zero_indices is not None and len(zero_indices) > 0:
+        zero_mask = np.zeros(nv, dtype=bool)
+        valid_z = zero_indices[(zero_indices >= 0) & (zero_indices < nv)]
+        zero_mask[valid_z] = True
+
+    out: dict[str, SparseMorph] = {}
+    for _ in range(nmorph):
+        if pos + 4 > len(b):
+            break
+        slen = struct.unpack_from("<I", b, pos)[0]
+        pos += 4
+        mname = b[pos : pos + slen].rstrip(b"\x00").decode("latin1", errors="replace").strip()
+        pos += slen
+        if pos + 4 + nv * 6 > len(b):
+            break
+        scale = float(struct.unpack_from("<f", b, pos)[0])
+        pos += 4
+        dv = np.frombuffer(b, dtype="<i2", count=nv * 3, offset=pos).reshape(nv, 3).astype(np.float32) * scale
+        pos += nv * 6
+        if zero_mask is not None:
+            dv = dv.copy()
+            dv[zero_mask] = 0.0
+        mag = np.linalg.norm(dv, axis=1)
+        keep = np.nonzero(mag > float(min_delta))[0].astype(np.uint32)
+        if len(keep) > 0 and mname:
+            out[mname] = SparseMorph(name=mname, indices=keep, deltas=dv[keep].astype(np.float32))
+    return out
+
+
+def discover_skyrim_facial_tri(mo2_mods_dir: Path, expected_vertex_count: int, kind: str = "head") -> Path | None:
+    """
+    Auto-discover a Skyrim FRTRI003 expression .tri file matching `expected_vertex_count`
+    under MO2 mods (prioritizing High Poly Head SE & Expressive Facial Animation Female Edition).
+    """
+    if not mo2_mods_dir.is_dir():
+        return None
+    kind_low = kind.lower()
+    if kind_low == "head":
+        preferred_subpaths = [
+            "meshes/KL/High Poly Head/femalehead.tri",
+            "meshes/actors/character/character assets/femalehead.tri",
+            "meshes/actors/character/facegenmorphs/morphs/KL/femalehead_expr.tri",
+        ]
+    else:
+        preferred_subpaths = [
+            "meshes/actors/character/character assets/mouth/MouthHumanF.tri",
+            "meshes/actors/character/facegenmorphs/morphs/expressions/mouth/expr_mouthhumanf.tri",
+            "meshes/actors/character/character assets/mouth/mouthhumanf.tri",
+        ]
+
+    candidates: list[tuple[int, Path]] = []
+    for mod_dir in sorted(mo2_mods_dir.iterdir()):
+        if not mod_dir.is_dir():
+            continue
+        mod_low = mod_dir.name.lower()
+        prio = 50
+        if kind_low == "head" and ("high poly head" in mod_low or "高模头" in mod_low):
+            prio = 0
+        elif "expressive facial animation female" in mod_low or "女性表情" in mod_low:
+            prio = 5
+        elif "high poly head" in mod_low:
+            prio = 10
+        for sp_idx, rel in enumerate(preferred_subpaths):
+            cand = mod_dir / rel
+            if not cand.is_file():
+                continue
+            try:
+                with cand.open("rb") as f:
+                    hdr = f.read(48)
+                if len(hdr) >= 48 and hdr[:8] == b"FRTRI003":
+                    nv, _, _, _, _, _, _, nm, _, _ = struct.unpack_from("<IIIIIIIIII", hdr, 8)
+                    if nv == int(expected_vertex_count) and nm >= 10:
+                        candidates.append((prio * 10 + sp_idx, cand))
+            except OSError:
+                continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], str(item[1])))
+    return candidates[0][1]
+
+
 def parse_trip_tri(path: Path) -> dict[str, dict[str, SparseMorph]]:
     """
     Parse BodySlide / RaceMenu TRIP (.tri, magic 'PIRT') sparse morph file.

@@ -58,8 +58,10 @@ from SkyrimBodyCore import (  # noqa: E402
     NifRichShape,
     SparseMorph,
     apply_weight_and_trip,
+    discover_skyrim_facial_tri,
     evaluate_osp_preset_on_shape,
     parse_bodyslide_preset,
+    parse_frtri_morphs,
     parse_nif_full,
     parse_osp,
     parse_trip_tri,
@@ -777,6 +779,109 @@ def resolve_body_assets(mods_root: Path, body_source: str, preset_xml_override: 
     return ca_dir, cba_3ba, xpmsse_skel, preset_xml
 
 
+def patch_existing_mcchar_facial_morphs(
+    out_dir: Path,
+    name: str,
+    mods_root: Path,
+    head_tri_override: Path | None,
+    mouth_tri_override: Path | None,
+) -> None:
+    """
+    Append/refresh FRTRI003 facial expression morphs ('head' and 'mouth') directly inside an
+    existing <Name>.mcchar.json + <Name>.mcmorph.bin without regenerating GLB or materials.
+    """
+    char_json_path = out_dir / f"{name}.mcchar.json"
+    if not char_json_path.is_file():
+        raise FileNotFoundError(f"Character manifest not found: {char_json_path}")
+    mc = json.loads(char_json_path.read_text(encoding="utf-8"))
+    morph_bin_path = out_dir / mc.get("morphBinaryFile", f"{name}.mcmorph.bin")
+    old_bytes = morph_bin_path.read_bytes() if morph_bin_path.is_file() else b""
+    cs = mc["coordinateSystem"]
+    metric_space = CanonicalMetricSpace(
+        skyrim_to_meters=float(cs["skyrimToMeters"]),
+        ground_z_sky=float(cs["groundZSky"]),
+        root_xy_sky=(float(cs["rootXYSky"][0]), float(cs["rootXYSky"][1])),
+    )
+
+    part_vcounts = {p["partId"]: int(p["vertexCount"]) for p in mc.get("parts", [])}
+    head_nv = part_vcounts.get("head", 0)
+    mouth_nv = part_vcounts.get("mouth", 0)
+    neck_head_idx = np.array(mc.get("seams", {}).get("neck", {}).get("headIndices", []), dtype=np.int32)
+
+    head_tri = head_tri_override or (discover_skyrim_facial_tri(mods_root, head_nv, "head") if head_nv > 0 else None)
+    mouth_tri = mouth_tri_override or (discover_skyrim_facial_tri(mods_root, mouth_nv, "mouth") if mouth_nv > 0 else None)
+
+    new_facial: dict[str, dict[str, SparseMorph]] = {}
+    if head_tri is not None and head_nv > 0:
+        new_facial["head"] = parse_frtri_morphs(head_tri, expected_vertex_count=head_nv, zero_indices=neck_head_idx)
+        print(f"[FacialTRI] Head  : {head_tri} ({len(new_facial['head'])} morphs, nv={head_nv}, neckPinned={len(neck_head_idx)})")
+    else:
+        print(f"[FacialTRI] Head  : no matching FRTRI003 found for nv={head_nv}")
+    if mouth_tri is not None and mouth_nv > 0:
+        new_facial["mouth"] = parse_frtri_morphs(mouth_tri, expected_vertex_count=mouth_nv)
+        print(f"[FacialTRI] Mouth : {mouth_tri} ({len(new_facial['mouth'])} morphs, nv={mouth_nv})")
+    else:
+        print(f"[FacialTRI] Mouth : no matching FRTRI003 found for nv={mouth_nv}")
+
+    # Rebuild morph binary cleanly preserving existing non-facial parts (body/hands/feet)
+    new_buf = bytearray()
+    new_catalog: dict[str, list[dict]] = {}
+    old_catalog = mc.get("morphCatalog", {})
+    for part_id, entries in old_catalog.items():
+        if part_id in ("head", "mouth"):
+            continue
+        kept: list[dict] = []
+        for ent in entries:
+            cnt = int(ent["count"])
+            ioff = int(ent["indicesByteOffset"])
+            doff = int(ent["deltasByteOffset"])
+            if cnt <= 0 or ioff + cnt * 4 > len(old_bytes) or doff + cnt * 12 > len(old_bytes):
+                continue
+            pad = (4 - (len(new_buf) % 4)) % 4
+            if pad:
+                new_buf.extend(b"\x00" * pad)
+            new_ioff = len(new_buf)
+            new_buf.extend(old_bytes[ioff : ioff + cnt * 4])
+            new_doff = len(new_buf)
+            new_buf.extend(old_bytes[doff : doff + cnt * 12])
+            kept.append({
+                "name": ent["name"],
+                "count": cnt,
+                "indicesByteOffset": new_ioff,
+                "deltasByteOffset": new_doff,
+            })
+        new_catalog[part_id] = kept
+
+    for part_id, mdict in new_facial.items():
+        packed: list[dict] = []
+        for mname in sorted(mdict.keys()):
+            sm = mdict[mname]
+            if len(sm.indices) == 0:
+                continue
+            pad = (4 - (len(new_buf) % 4)) % 4
+            if pad:
+                new_buf.extend(b"\x00" * pad)
+            idx_off = len(new_buf)
+            new_buf.extend(np.ascontiguousarray(sm.indices.astype(np.uint32)).tobytes())
+            delta_off = len(new_buf)
+            new_buf.extend(np.ascontiguousarray(metric_space.delta_to_gltf(sm.deltas).astype(np.float32)).tobytes())
+            packed.append({
+                "name": mname,
+                "count": int(len(sm.indices)),
+                "indicesByteOffset": idx_off,
+                "deltasByteOffset": delta_off,
+            })
+        new_catalog[part_id] = packed
+
+    morph_bin_path.write_bytes(new_buf)
+    mc["morphCatalog"] = new_catalog
+    mc.setdefault("sourceSpec", {})
+    mc["sourceSpec"]["headExpressionTri"] = str(head_tri) if head_tri else None
+    mc["sourceSpec"]["mouthExpressionTri"] = str(mouth_tri) if mouth_tri else None
+    char_json_path.write_text(json.dumps(mc, indent=2) + "\n", encoding="utf-8")
+    print(f"[FacialTRI] Updated {char_json_path.name} & {morph_bin_path.name} ({len(new_buf) / 1e6:.2f} MB)")
+
+
 # ---------------------------------------------------------------------------
 # Main Full-Body Conversion Pipeline
 # ---------------------------------------------------------------------------
@@ -814,9 +919,21 @@ def main() -> None:
     parser.add_argument("--modesty-mode", choices=("studio", "none"), default="studio", help="Preview body texture style: 'studio' (matte athletic two-piece + pure _Skin.png backup) or 'none' (pure skin)")
     parser.add_argument("--keep-lash-cards", action="store_true", help="Keep alpha-cutout eyelash cards instead of using 3D Groom eyelashes")
     parser.add_argument("--keep-brow-cards", action="store_true", help="Keep alpha-cutout eyebrow cards instead of using 3D Groom eyebrows")
+    parser.add_argument("--head-expr-tri", type=Path, default=None, help="Explicit Skyrim FRTRI003 head expression .tri path (auto-discovered from MO2 if omitted)")
+    parser.add_argument("--mouth-expr-tri", type=Path, default=None, help="Explicit Skyrim FRTRI003 mouth expression .tri path (auto-discovered from MO2 if omitted)")
+    parser.add_argument("--patch-facial-morphs", action="store_true", help="Only append/refresh head & mouth FRTRI003 facial morphs into existing .mcchar.json + .mcmorph.bin")
     args = parser.parse_args()
 
     out_dir = args.output_dir if args.output_dir.is_absolute() else (REPO_ROOT / args.output_dir)
+    if args.patch_facial_morphs:
+        patch_existing_mcchar_facial_morphs(
+            out_dir=out_dir,
+            name=args.name,
+            mods_root=args.mods_root,
+            head_tri_override=args.head_expr_tri,
+            mouth_tri_override=args.mouth_expr_tri,
+        )
+        return
     tex_dir = out_dir / "Textures"
     tex_dir.mkdir(parents=True, exist_ok=True)
     scene_path = args.scene_path if args.scene_path is not None else (REPO_ROOT / "Asset/LookDev/GroomShowcase/LocalCharacters" / f"{args.name}.metallic_scene.json")
@@ -1423,9 +1540,27 @@ def main() -> None:
         },
     }
 
+    head_expr_tri = args.head_expr_tri or discover_skyrim_facial_tri(args.mods_root, len(head.verts), "head")
+    mouth_nv = len(by_kind["mouth"][0].verts) if by_kind["mouth"] else 0
+    mouth_expr_tri = args.mouth_expr_tri or (discover_skyrim_facial_tri(args.mods_root, mouth_nv, "mouth") if mouth_nv > 0 else None)
+    head_expr_morphs = (
+        parse_frtri_morphs(head_expr_tri, expected_vertex_count=len(head.verts), zero_indices=h_neck_idx)
+        if head_expr_tri is not None else {}
+    )
+    mouth_expr_morphs = (
+        parse_frtri_morphs(mouth_expr_tri, expected_vertex_count=mouth_nv)
+        if mouth_expr_tri is not None and mouth_nv > 0 else {}
+    )
+    if head_expr_tri is not None:
+        print(f"[FacialTRI] Head  : {head_expr_tri} ({len(head_expr_morphs)} morphs)")
+    if mouth_expr_tri is not None:
+        print(f"[FacialTRI] Mouth : {mouth_expr_tri} ({len(mouth_expr_morphs)} morphs)")
+
     source_spec = {
         "headPresetDir": str(args.preset_dir),
         "headNif": str(head_nif),
+        "headExpressionTri": str(head_expr_tri) if head_expr_tri else None,
+        "mouthExpressionTri": str(mouth_expr_tri) if mouth_expr_tri else None,
         "bodySourceMode": args.body_source,
         "bodyAssetsDir": str(ca_dir),
         "bodyslidePresetXml": str(preset_xml) if preset_xml else None,
@@ -1439,6 +1574,12 @@ def main() -> None:
         "colorMatchWristGain": [round(float(x), 4) for x in wrist_gain],
     }
 
+    part_morphs_all = {"body": body_trip, "hands": hands_trip, "feet": feet_trip}
+    if head_expr_morphs:
+        part_morphs_all["head"] = head_expr_morphs
+    if mouth_expr_morphs:
+        part_morphs_all["mouth"] = mouth_expr_morphs
+
     char_json, skin_bin, morph_bin = write_mcchar_package(
         out_dir=out_dir,
         name=args.name,
@@ -1447,7 +1588,7 @@ def main() -> None:
         source_spec=source_spec,
         bones=bones,
         part_skins=part_skins,
-        part_morphs={"body": body_trip, "hands": hands_trip, "feet": feet_trip},
+        part_morphs=part_morphs_all,
         seam_records=seam_records,
         height_meters=height_meters,
         eye_center_gltf=eye_center_gltf.tolist(),

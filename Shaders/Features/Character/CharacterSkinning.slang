@@ -397,10 +397,31 @@ void characterPublishGroomScalpMain(uint3 tid : SV_DispatchThreadID)
         v.jointsPad.y & 0xffffu,
         (v.jointsPad.y >> 16u) & 0xffffu);
 
+    // Fused M3.1 facial morph evaluation on Head scalp so 3D Groom eyelashes & eyebrows track eyelids & brows 1:1
+    float3 basePos = v.restPos.xyz;
+    if (p.morphActive != 0u) {
+        uint mOff = v.morphMeta.x;
+        uint mCnt = v.morphMeta.y;
+        if (mCnt > 0u) {
+            float3 dPos = float3(0.0);
+            for (uint mi = 0u; mi < mCnt; ++mi) {
+                CharacterMorphEntry me = p.morphEntries.load(mOff + mi);
+                uint sIdx = me.sliderAndNormal & 0xffu;
+                if (sIdx < p.morphSliderCount) {
+                    float sw = p.morphWeights.load(sIdx);
+                    if (abs(sw) > 1e-5) {
+                        dPos += float3(me.dx, me.dy, me.dz) * sw;
+                    }
+                }
+            }
+            basePos += dPos;
+        }
+    }
+
     float3 localPos, dummyN, dummyT;
     charEvaluateSkin(
         p.bones, p.boneCount, joints, v.weights, p.useDualQuaternion,
-        v.restPos.xyz, float3(0.0, 1.0, 0.0), float3(1.0, 0.0, 0.0),
+        basePos, float3(0.0, 1.0, 0.0), float3(1.0, 0.0, 0.0),
         localPos, dummyN, dummyT);
 
     float4 lp4 = float4(localPos, 1.0);

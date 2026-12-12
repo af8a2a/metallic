@@ -4,6 +4,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphGPULabels.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Subsystem/BuiltinRenderSubsystems.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Task/TaskSystem.h"
 
@@ -85,6 +86,12 @@ Result<> RenderGraphExecutor::execute(CommandBuffer& commandBuffer, HistoryResou
         profiling::NsightCategory::RenderGraph,
         frameIndex);
     RenderFrameContext* frameResources = metallic::render::RenderFrameContext::from(commandBuffer);
+    if (const auto* view = impl_->renderView()) {
+        if (auto* rig = impl_->subsystemHost->get<CharacterRigSubsystem>()) {
+            const auto& eye = view->camera().eye;
+            rig->setGazeCameraWorldPos(float3(eye[0], eye[1], eye[2]));
+        }
+    }
     Result<> result = impl_->subsystemHost->beginFrame(
         frameResources != nullptr ? frameResources->frameIndex() : frameIndex,
         frameResources != nullptr ? frameResources->slotIndex()
@@ -638,6 +645,12 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
     RenderSubsystemFrameEndScope subsystemFrameScope(
         desc.captureWorkerIntervals ? &impl_->lastExecutionStats.subsystems : nullptr);
     auto* subsystemProfile = subsystemFrameScope.profiler();
+    if (const auto* view = impl_->renderView()) {
+        if (auto* rig = impl_->subsystemHost->get<CharacterRigSubsystem>()) {
+            const auto& eye = view->camera().eye;
+            rig->setGazeCameraWorldPos(float3(eye[0], eye[1], eye[2]));
+        }
+    }
     result = impl_->subsystemHost->beginFrame(frameIndex, slot.frame.slotIndex(),
         desc.historyResources, log, &slot.frame, subsystemProfile);
     if (!result) { return abort(result); }

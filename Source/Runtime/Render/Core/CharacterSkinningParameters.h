@@ -54,12 +54,13 @@ struct CharacterSkinnedCluster
     CharSkinUInt pad1;
 };
 
-// One canonical Head vertex for zero-readback GPU Groom scalp deformation.
+// One canonical Head vertex for zero-readback GPU Groom scalp deformation (with M3.1 facial morph CSR metadata).
 struct CharacterSkinnedScalpVertex
 {
-    CHAR_SKIN_FLOAT4(restPos);  // xyz: local rest Head vertex position
-    CHAR_SKIN_FLOAT4(weights);  // 4 normalized bone weights
-    CHAR_SKIN_UINT4(jointsPad); // x: j0 | (j1<<16), y: j2 | (j3<<16), z: scalpVertexIndex, w: reserved
+    CHAR_SKIN_FLOAT4(restPos);   // xyz: local rest Head vertex position
+    CHAR_SKIN_FLOAT4(weights);   // 4 normalized bone weights
+    CHAR_SKIN_UINT4(jointsPad);  // x: j0 | (j1<<16), y: j2 | (j3<<16), z: scalpVertexIndex, w: reserved
+    CHAR_SKIN_UINT4(morphMeta);  // x: morphOffset, y: morphCount, z: reserved, w: reserved
 };
 
 #ifdef __cplusplus
@@ -139,10 +140,14 @@ struct CharacterPublishScalpParams
     CharSkinBoneROBuf bones;
     CharSkinScalpVertROBuf scalpVertices;
     CharSkinFloat4RWBuf outScalpCurrPrev; // [0..V-1]: curr world pos, [V..2V-1]: prev world pos
+    CharSkinMorphROBuf morphEntries;
+    CharSkinFloatROBuf morphWeights;
     CharSkinUInt vertexCount;
     CharSkinUInt boneCount;
     CharSkinUInt resetHistory;
     CharSkinUInt useDualQuaternion;
+    CharSkinUInt morphActive;
+    CharSkinUInt morphSliderCount;
     CharSkinUInt pad0;
     CharSkinUInt pad1;
     CharSkinUInt pad2;
@@ -154,15 +159,15 @@ struct CharacterPublishScalpParams
 #ifdef __cplusplus
 inline constexpr uint64_t kCharacterSkinStreamABI = 0x43484152534b4932ull;   // "CHARSKI2"
 inline constexpr uint64_t kCharacterRefitClustersABI = 0x4348415252454654ull; // "CHARREFT"
-inline constexpr uint64_t kCharacterPublishScalpABI = 0x4348415253434c50ull;  // "CHARSCLP"
+inline constexpr uint64_t kCharacterPublishScalpABI = 0x4348415253434c32ull;  // "CHARSCL2"
 static_assert(sizeof(CharacterBoneSkinData) == 80);
 static_assert(sizeof(CharacterSkinnedStreamVertex) == 96);
 static_assert(sizeof(CharacterMorphEntry) == 16);
 static_assert(sizeof(CharacterSkinnedCluster) == 16);
-static_assert(sizeof(CharacterSkinnedScalpVertex) == 48);
+static_assert(sizeof(CharacterSkinnedScalpVertex) == 64);
 static_assert(sizeof(CharacterSkinStreamParams) == 128);
 static_assert(sizeof(CharacterRefitClustersParams) == 64);
-static_assert(sizeof(CharacterPublishScalpParams) == 112 && offsetof(CharacterPublishScalpParams, headWorldRow0) == 64);
+static_assert(sizeof(CharacterPublishScalpParams) == 144 && offsetof(CharacterPublishScalpParams, headWorldRow0) == 96);
 #endif
 
 #undef CHAR_SKIN_FLOAT4

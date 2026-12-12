@@ -107,6 +107,12 @@ void printUsage()
         "  --capture-smp-motion <dir>   Capture 4-step dynamic SMP wind/sway motion timeline to <dir>\n"
         "  --capture-walk-cycle <dir>   Capture 6-phase M2.4 catwalk stride + 3BA soft-body & SMP motion to <dir>\n"
         "  --capture-idle-motion <dir>  Capture 4-step M2.4 idle weight-shift sway & head/gaze sequence to <dir>\n"
+        "  --expression <name>          Set M3.1 facial expression (neutral|soft-smile|warm-smile|surprised|pensive|fierce|wink|closed)\n"
+        "  --eye-gaze <mode>            Set M3.1 eye gaze mode (forward|camera|manual)\n"
+        "  --eye-yaw <deg>              Set M3.1 manual eye yaw in degrees (+ = char left, [-24..24])\n"
+        "  --eye-pitch <deg>            Set M3.1 manual eye pitch in degrees (+ = look up, [-15..15])\n"
+        "  --blink / --no-blink         Toggle M3.1 procedural natural blinking\n"
+        "  --capture-facial-expressions <dir> Capture 7 close-up M3.1 blink, gaze & facial expression portraits to <dir>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization");
@@ -734,6 +740,208 @@ int runTimelineCapture(
     return 0;
 }
 
+int runFacialExpressionsCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[FacialCapture] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[FacialCapture] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[FacialCapture] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initCtrl = baseRigControls;
+    initCtrl.enabled = true;
+    initCtrl.posePreset = CharacterPosePreset::BindAPose;
+    initCtrl.breathingEnabled = false;
+    initCtrl.idleMicroMotionEnabled = false;
+    initCtrl.facialAnimationEnabled = true;
+    initCtrl.autoBlinkEnabled = false;
+    initCtrl.eyeMicroSaccadesEnabled = false;
+    initCtrl.manualBlinkOverride = 0.0f;
+    initCtrl.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[FacialCapture] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initCtrl}, log)) {
+        spdlog::error("[FacialCapture] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[FacialCapture] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    double liftY = 0.0;
+    if (!document.sources().empty()) {
+        const double ty = static_cast<double>(document.sources().front().mountMatrix.a13);
+        if (std::isfinite(ty) && ty > 0.0 && ty <= 0.35) {
+            liftY = ty;
+        }
+    }
+
+    struct FacialShot {
+        const char* name;
+        CharacterFacialExpressionPreset preset;
+        CharacterEyeGazeMode gazeMode;
+        float eyeYawDeg;
+        float eyePitchDeg;
+        float manualBlinkOverride;
+        std::array<double, 3> eye;
+        std::array<double, 3> center;
+        double fovDeg;
+    };
+
+    const std::vector<FacialShot> shots = {
+        {"01_Neutral_CameraLookAt",   CharacterFacialExpressionPreset::Neutral,     CharacterEyeGazeMode::LookAtCamera,  0.0f,   0.0f, 0.00f, {-0.10, 1.59 + liftY, 0.44}, {0.00, 1.565 + liftY, 0.06}, 34.0},
+        {"02_MidBlink_50pct",         CharacterFacialExpressionPreset::Neutral,     CharacterEyeGazeMode::Forward,       0.0f,   0.0f, 0.50f, { 0.00, 1.58 + liftY, 0.44}, {0.00, 1.565 + liftY, 0.06}, 34.0},
+        {"03_FullBlink_ClosedLashes", CharacterFacialExpressionPreset::Neutral,     CharacterEyeGazeMode::Forward,       0.0f,   0.0f, 1.00f, { 0.00, 1.58 + liftY, 0.44}, {0.00, 1.565 + liftY, 0.06}, 34.0},
+        {"04_WarmSmile_GazeLeft",     CharacterFacialExpressionPreset::WarmSmile,   CharacterEyeGazeMode::Manual,       14.0f,   2.0f, 0.00f, { 0.00, 1.58 + liftY, 0.44}, {0.00, 1.560 + liftY, 0.06}, 34.0},
+        {"05_Surprised_GazeUp",       CharacterFacialExpressionPreset::Surprised,   CharacterEyeGazeMode::Manual,        0.0f,  10.0f, 0.00f, { 0.00, 1.58 + liftY, 0.44}, {0.00, 1.565 + liftY, 0.06}, 34.0},
+        {"06_Fierce_GazeRightDown",   CharacterFacialExpressionPreset::Fierce,      CharacterEyeGazeMode::Manual,      -13.0f,  -9.0f, 0.00f, { 0.00, 1.58 + liftY, 0.44}, {0.00, 1.565 + liftY, 0.06}, 34.0},
+        {"07_PlayfulWink",            CharacterFacialExpressionPreset::PlayfulWink, CharacterEyeGazeMode::LookAtCamera,  0.0f,   0.0f, 0.00f, { 0.05, 1.58 + liftY, 0.44}, {0.00, 1.560 + liftY, 0.06}, 34.0},
+    };
+
+    std::filesystem::create_directories(outDir);
+    CharacterRigSubsystem* rig = nullptr;
+
+    for (size_t idx = 0; idx < shots.size(); ++idx) {
+        const auto& s = shots[idx];
+        nlohmann::json cam{
+            {"eye", s.eye},
+            {"center", s.center},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", s.fovDeg},
+            {"projection", "perspective"},
+            {"znear", 0.02},
+            {"zfar", 100.0},
+        };
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[FacialCapture] Failed to configure RenderView for {}", s.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            sim->properties["windTurbulence"] = 0.0;
+            sim->properties["resetSerial"] = int(idx + 1);
+        }
+        if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1); }
+        if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1); }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        const bool hasDlssNr = (g.findNode("DLSSNR") != nullptr);
+        const char* outputPort = hasDlssNr ? "DLSSNR.color" : "FinalBlit.color";
+
+        // Warm up once before applying preset on shot 0 (instantiates CharacterRigSubsystem & loads rig manifest!)
+        if (idx == 0) {
+            if (!preview.render(g, kWidth, kHeight, outputPort, false)) {
+                spdlog::error("[FacialCapture] Initial rig-load frame failed: {}", preview.lastLog());
+                return 1;
+            }
+            rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+        }
+        if (rig != nullptr) {
+            auto c = rig->controls();
+            c.facialAnimationEnabled = true;
+            c.autoBlinkEnabled = false;
+            c.eyeMicroSaccadesEnabled = false;
+            c.eyeGazeMode = s.gazeMode;
+            c.eyeManualYawDeg = s.eyeYawDeg;
+            c.eyeManualPitchDeg = s.eyePitchDeg;
+            c.manualBlinkOverride = s.manualBlinkOverride;
+            c.blinkClosurePeak = 0.90f;
+            c.eyelidGazeFollowStrength = 0.75f;
+            rig->setControls(c);
+            rig->applyFacialExpressionPreset(s.preset);
+            rig->resetAnimationHistory();
+        }
+
+        constexpr uint32_t kWarmupFrames = 24u;
+        double totalMs = 0.0;
+        for (uint32_t f = 0; f < kWarmupFrames; ++f) {
+            const bool readback = (f == kWarmupFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, outputPort, readback)) {
+                spdlog::error("[FacialCapture] {} render failed: {}", s.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+        const auto ppmPath = outDir / (std::string(s.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        spdlog::info("[FacialCapture] Saved {} ({:.2f} ms GPU)", ppmPath.string(), totalMs);
+    }
+
+    if (rig != nullptr) {
+        const auto st = rig->status();
+        spdlog::info("[FacialCapture] Summary: facialSliders={} hasEyeRig={} morphEntries={}",
+            st.facialSliderCount, st.hasEyeRig, st.morphEntryCount);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -756,6 +964,7 @@ int main(int argc, char** argv)
     std::string captureSmpMotionOutDir;
     std::string captureWalkCycleOutDir;
     std::string captureIdleMotionOutDir;
+    std::string captureFacialOutDir;
     DlssSrOverrides dlssOverrides{};
     metallic::render::CharacterRigRuntimeControls rigControls{};
     bool explicitBreathingFlag = false;
@@ -864,9 +1073,20 @@ int main(int argc, char** argv)
             rigControls.smpBodyCollisionEnabled = false;
             continue;
         }
+        if (argument == "--blink") {
+            rigControls.autoBlinkEnabled = true;
+            continue;
+        }
+        if (argument == "--no-blink") {
+            rigControls.autoBlinkEnabled = false;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
+            argument == "--capture-facial-expressions" ||
+            argument == "--expression" || argument == "--eye-gaze" ||
+            argument == "--eye-yaw" || argument == "--eye-pitch" ||
             argument == "--pose" || argument == "--procedural-heel" ||
             argument == "--morph" || argument == "--morph-preset" ||
             argument == "--smp-wind" || argument == "--smp-wind-azimuth" ||
@@ -1015,6 +1235,47 @@ int main(int argc, char** argv)
                     spdlog::error("Invalid --dlss-moving-bias value '{}'", value);
                     return 1;
                 }
+            } else if (argument == "--capture-facial-expressions") {
+                captureFacialOutDir = value;
+            } else if (argument == "--expression") {
+                const std::string eLow = toLowerAscii(value);
+                if (eLow == "neutral") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::Neutral; }
+                else if (eLow == "soft-smile" || eLow == "softsmile") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::SoftSmile; }
+                else if (eLow == "warm-smile" || eLow == "warmsmile" || eLow == "smile") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::WarmSmile; }
+                else if (eLow == "surprised" || eLow == "surprise") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::Surprised; }
+                else if (eLow == "pensive" || eLow == "sad") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::Pensive; }
+                else if (eLow == "fierce" || eLow == "angry") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::Fierce; }
+                else if (eLow == "wink" || eLow == "playful-wink") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::PlayfulWink; }
+                else if (eLow == "closed" || eLow == "eyes-closed") { rigControls.initialFacialPreset = metallic::render::CharacterFacialExpressionPreset::EyesClosed; }
+                else {
+                    spdlog::error("Unknown --expression '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--eye-gaze") {
+                const std::string gLow = toLowerAscii(value);
+                if (gLow == "forward") { rigControls.eyeGazeMode = metallic::render::CharacterEyeGazeMode::Forward; }
+                else if (gLow == "camera" || gLow == "lookat") { rigControls.eyeGazeMode = metallic::render::CharacterEyeGazeMode::LookAtCamera; }
+                else if (gLow == "manual") { rigControls.eyeGazeMode = metallic::render::CharacterEyeGazeMode::Manual; }
+                else {
+                    spdlog::error("Unknown --eye-gaze '{}'; expected forward|camera|manual", value);
+                    return 1;
+                }
+            } else if (argument == "--eye-yaw") {
+                try {
+                    rigControls.eyeGazeMode = metallic::render::CharacterEyeGazeMode::Manual;
+                    rigControls.eyeManualYawDeg = std::clamp(std::stof(value), -24.0f, 24.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --eye-yaw value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--eye-pitch") {
+                try {
+                    rigControls.eyeGazeMode = metallic::render::CharacterEyeGazeMode::Manual;
+                    rigControls.eyeManualPitchDeg = std::clamp(std::stof(value), -15.0f, 15.0f);
+                } catch (...) {
+                    spdlog::error("Invalid --eye-pitch value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--capture-walk-cycle") {
                 captureWalkCycleOutDir = value;
             } else if (argument == "--capture-idle-motion") {
@@ -1083,6 +1344,17 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureFacialOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M3.1 facial vitality & expressions: sample='{}' out='{}'",
+            selectedSampleId, captureFacialOutDir);
+        return runFacialExpressionsCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            captureFacialOutDir,
+            dlssOverrides);
+    }
     if (!captureWalkCycleOutDir.empty()) {
         if (!explicitBreathingFlag) { rigControls.breathingEnabled = true; }
         spdlog::info("[HighQualityCharacter] Capturing M2.4 walk cycle: sample='{}' cadence={:.2f}Hz softBody={} out='{}'",
