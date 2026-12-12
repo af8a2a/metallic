@@ -89,11 +89,21 @@ struct AllocatorFixture {
     }
 
     template<typename T>
+    void readInto(Buffer& source, T& data)
+    {
+        source.invalidate();
+        const void* mapped = source.map();
+        require(mapped != nullptr, "Allocator result map failed");
+        std::memcpy(&data, mapped, sizeof(data));
+        source.unmap();
+    }
+
+    template<typename T>
     T read(Buffer& source)
     {
-        source.invalidate(); const void* mapped = source.map();
-        require(mapped != nullptr, "Allocator result map failed");
-        T result; std::memcpy(&result, mapped, sizeof(result)); source.unmap(); return result;
+        T result;
+        readInto(source, result);
+        return result;
     }
 
     void begin()
@@ -161,8 +171,10 @@ struct AllocatorScenario {
     std::array<uint32_t, kOwners> encoded{};
     PriorityImportance previousPriorities{};
     nlohmann::json frames = nlohmann::json::array();
-    // Keep the large readback payload out of each caller's return-value slots.
-    // Tests take value copies explicitly when comparing across submissions.
+    // Debug MSVC reserves a separate return slot for every large value at the
+    // call site. Borrow each readback until the next call of that kind. Callers
+    // comparing submissions take an explicit value copy before the next read.
+    std::unique_ptr<Owners> inputOwners = std::make_unique<Owners>();
     std::unique_ptr<Frame> lastFrame = std::make_unique<Frame>();
 
     AllocatorScenario(Device& device, uint32_t storageBytes, uint32_t relocateBudget,
@@ -229,9 +241,10 @@ struct AllocatorScenario {
         fixture.write(priorityCacheControl, std::array<uint32_t, 2>{sortChanged ? 1u : 0u, sortChanged ? 0u : 1u});
     }
 
-    Owners inputs()
+    const Owners& inputs()
     {
-        auto values = fixture.read<Owners>(owners);
+        auto& values = *inputOwners;
+        fixture.readInto(owners, values);
         for (auto& value : values) {
             value.flags = value.selectedClusterCount ? kMeshletStreamBLASInstanceDynamic : 0;
             value.insertedClusterCount = 0;
@@ -239,11 +252,15 @@ struct AllocatorScenario {
         return values;
     }
 
-    Frame snapshot()
+    const Frame& snapshot()
     {
-        return {fixture.read<Owners>(owners), fixture.read<Allocations>(allocations), fixture.read<Gaps>(gaps),
-            fixture.read<State>(state), fixture.read<MeshletStreamGPUBLASHeader>(header),
-            fixture.read<std::array<uint32_t, 2>>(moveCounts)};
+        fixture.readInto(owners, lastFrame->owners);
+        fixture.readInto(allocations, lastFrame->allocations);
+        fixture.readInto(gaps, lastFrame->gaps);
+        fixture.readInto(state, lastFrame->state);
+        fixture.readInto(header, lastFrame->header);
+        fixture.readInto(moveCounts, lastFrame->moves);
+        return *lastFrame;
     }
 
     const Frame& frame(const Owners& input, bool cancel = false, bool inspectPendingMoves = false)
@@ -256,8 +273,8 @@ struct AllocatorScenario {
         dispatch(1); dispatch(6);
         if (cancel) { dispatch(2); dispatch(8); dispatch(3); }
         fixture.finish(cancel);
-        if (cancel) { *lastFrame = snapshot(); return *lastFrame; }
-        const auto prepared = snapshot();
+        if (cancel) { return snapshot(); }
+        const auto& prepared = snapshot();
         auto ids = fixture.read<std::array<uint32_t, kOwners>>(buildOwners);
         std::array<uint32_t, kOwners> bytes{};
         auto inserted = prepared.owners;
@@ -271,7 +288,7 @@ struct AllocatorScenario {
         fixture.begin(); dispatch(2);
         if (inspectPendingMoves) {
             fixture.finish();
-            const auto pending = snapshot();
+            const auto& pending = snapshot();
             const auto sources = fixture.read<std::array<uint64_t, 2 * kOwners>>(moveSources);
             const auto destinations = fixture.read<std::array<uint64_t, 2 * kOwners>>(moveDestinations);
             require(pending.moves[1] != 0, "Pending Move inspection did not exercise relocation");
@@ -300,7 +317,7 @@ struct AllocatorScenario {
         dispatch(8);
         if (inspectPendingMoves) {
             fixture.finish();
-            const auto returning = snapshot();
+            const auto& returning = snapshot();
             const auto sources = fixture.read<std::array<uint64_t, 2 * kOwners>>(moveSources);
             const auto destinations = fixture.read<std::array<uint64_t, 2 * kOwners>>(moveDestinations);
             for (uint32_t move = 0; move < returning.moves[1]; ++move) {
@@ -320,8 +337,7 @@ struct AllocatorScenario {
             fixture.begin();
         }
         dispatch(3); fixture.finish();
-        *lastFrame = snapshot();
-        const auto& output = *lastFrame;
+        const auto& output = snapshot();
         check(output);
         sortState();
         frames.push_back({{"builds", output.header.blasBuildCount}, {"repack", output.header.arenaRepack},
