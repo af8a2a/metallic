@@ -14,8 +14,12 @@
 #include "ImGuizmo.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <system_error>
@@ -2417,6 +2421,11 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     } else {
         applyLoadedSceneCamera();
     }
+    if (initialCharacterCameraControls_.has_value()) {
+        characterCameraControls_ = *initialCharacterCameraControls_;
+        initialCharacterCameraControls_.reset();
+        applyCharacterCameraControls(/*cameraCut=*/true);
+    }
 
     const scene::SceneStats& stats = scene_.stats();
     sceneStatus_ = "Loaded " + scenePath.string() + " (" + std::to_string(stats.renderNodeCount) +
@@ -2623,6 +2632,429 @@ bool EditorApplication::switchCharacterHairstyle(const std::filesystem::path& as
     viewportPreviewValid_ = false;
     notifyScenePropertiesChanged();
     sceneStatus_ = "Switched 3D Groom hairstyle to " + (displayName.empty() ? assetPath.filename().string() : displayName) + ".";
+    return true;
+}
+
+namespace {
+
+uint32_t pngCrc32(const uint8_t* data, size_t len)
+{
+    static uint32_t table[256];
+    static bool initialized = false;
+    if (!initialized) {
+        for (uint32_t n = 0; n < 256u; ++n) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+            }
+            table[n] = c;
+        }
+        initialized = true;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8u);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+void appendBe32(std::vector<uint8_t>& dst, uint32_t v)
+{
+    dst.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void appendPngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t len)
+{
+    appendBe32(out, static_cast<uint32_t>(len));
+    const size_t typeStart = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (len > 0u) {
+        out.insert(out.end(), data, data + len);
+    }
+    const uint32_t crc = pngCrc32(out.data() + typeStart, 4u + len);
+    appendBe32(out, crc);
+}
+
+bool writeRgb8PngFile(
+    const std::filesystem::path& path,
+    const std::vector<uint8_t>& rgb,
+    uint32_t width,
+    uint32_t height,
+    std::string& outError)
+{
+    if (width == 0u || height == 0u || rgb.size() < size_t(width) * height * 3u) {
+        outError = "Invalid RGB image dimensions for PNG encoding.";
+        return false;
+    }
+
+    const size_t rowBytes = size_t(width) * 3u;
+    const size_t rawSize = size_t(height) * (1u + rowBytes);
+    std::vector<uint8_t> raw;
+    raw.reserve(rawSize);
+    uint32_t adlerA = 1u;
+    uint32_t adlerB = 0u;
+    constexpr uint32_t kAdlerMod = 65521u;
+
+    for (uint32_t y = 0u; y < height; ++y) {
+        raw.push_back(0u); // Filter type 0 (None)
+        adlerB = (adlerB + adlerA) % kAdlerMod;
+        const uint8_t* srcRow = rgb.data() + size_t(y) * rowBytes;
+        raw.insert(raw.end(), srcRow, srcRow + rowBytes);
+        for (size_t x = 0u; x < rowBytes; ++x) {
+            adlerA += srcRow[x];
+            if (adlerA >= kAdlerMod) { adlerA -= kAdlerMod; }
+            adlerB += adlerA;
+            if (adlerB >= kAdlerMod) { adlerB -= kAdlerMod; }
+        }
+    }
+
+    // Valid zlib wrapper (CMF=0x78, FLG=0x01) + RFC 1951 stored DEFLATE blocks (max 65535 bytes each).
+    std::vector<uint8_t> zlibStream;
+    const size_t maxBlock = 65535u;
+    const size_t blockCount = (raw.size() + maxBlock - 1u) / maxBlock;
+    zlibStream.reserve(2u + raw.size() + blockCount * 5u + 4u);
+    zlibStream.push_back(0x78u);
+    zlibStream.push_back(0x01u);
+
+    size_t offset = 0u;
+    while (offset < raw.size()) {
+        const size_t chunk = std::min(maxBlock, raw.size() - offset);
+        const bool isFinal = (offset + chunk >= raw.size());
+        zlibStream.push_back(isFinal ? 0x01u : 0x00u);
+        const uint16_t len16 = static_cast<uint16_t>(chunk);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zlibStream.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zlibStream.push_back(static_cast<uint8_t>((len16 >> 8u) & 0xFFu));
+        zlibStream.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zlibStream.push_back(static_cast<uint8_t>((nlen16 >> 8u) & 0xFFu));
+        zlibStream.insert(zlibStream.end(), raw.data() + offset, raw.data() + offset + chunk);
+        offset += chunk;
+    }
+    appendBe32(zlibStream, (adlerB << 16u) | adlerA);
+
+    std::vector<uint8_t> png;
+    png.reserve(zlibStream.size() + 64u);
+    static constexpr uint8_t kSignature[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    png.insert(png.end(), std::begin(kSignature), std::end(kSignature));
+
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13u);
+    appendBe32(ihdr, width);
+    appendBe32(ihdr, height);
+    ihdr.push_back(8u); // Bit depth 8
+    ihdr.push_back(2u); // Color type 2 (Truecolor RGB)
+    ihdr.push_back(0u); // Compression method 0
+    ihdr.push_back(0u); // Filter method 0
+    ihdr.push_back(0u); // Interlace 0
+    appendPngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    appendPngChunk(png, "IDAT", zlibStream.data(), zlibStream.size());
+    appendPngChunk(png, "IEND", nullptr, 0u);
+
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+        outError = "Could not open file for writing: " + path.string();
+        return false;
+    }
+    file.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    if (!file.good()) {
+        outError = "I/O error while writing PNG: " + path.string();
+        return false;
+    }
+    return true;
+}
+
+float decodeHalfToFloat(uint16_t h)
+{
+    const int exponent = (h >> 10u) & 31u;
+    const int mantissa = h & 1023u;
+    float value = std::ldexp(
+        exponent != 0 ? (1.0f + static_cast<float>(mantissa) / 1024.0f) : (static_cast<float>(mantissa) / 1024.0f),
+        exponent != 0 ? (exponent - 15) : -14);
+    if ((h & 0x8000u) != 0u) {
+        value = -value;
+    }
+    return std::isfinite(value) ? value : 0.0f;
+}
+
+uint8_t linearToSrgbByte(float linear)
+{
+    const float c = std::clamp(linear, 0.0f, 1.0f);
+    const float srgb = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(srgb * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+} // namespace
+
+void EditorApplication::applyCharacterCameraControls(bool cameraCut)
+{
+    if (!scene_.valid()) {
+        return;
+    }
+    float liftY = 0.0f;
+    if (!scene_.sources().empty()) {
+        const float ty = scene_.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+    auto isMetricPath = [](const std::filesystem::path& p) -> bool {
+        std::string s = p.generic_string();
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
+    };
+    bool isMetricFullBody = isMetricPath(scene_.documentPath()) || isMetricPath(scene_.sourcePath());
+    for (const auto& gi : scene_.groomInstances()) {
+        if (isMetricPath(gi.assetPath)) {
+            isMetricFullBody = true;
+            break;
+        }
+    }
+
+    const nlohmann::json cam = render::evaluateCharacterCameraPreset(
+        characterCameraControls_,
+        liftY,
+        isMetricFullBody);
+    applyViewportCameraProperties(
+        render::RenderGraphProperties{{"camera", cam}},
+        cameraCut ? "Applied character camera preset" : nullptr,
+        /*constrainToTerrain=*/false);
+    if (cameraCut) {
+        viewportView_.cameraCut();
+    }
+}
+
+void EditorApplication::tickCharacterTurntable()
+{
+    if (!characterCameraControls_.turntableEnabled || !scene_.valid()) {
+        turntableLastTickSeconds_ = 0.0;
+        return;
+    }
+    if (characterCameraControls_.turntablePauseOnDrag && viewportCameraDragButton_ != -1) {
+        characterCameraControls_.turntableEnabled = false;
+        turntableLastTickSeconds_ = 0.0;
+        sceneStatus_ = "Turntable paused on manual viewport camera drag.";
+        return;
+    }
+
+    const double now = ImGui::GetTime();
+    if (turntableLastTickSeconds_ <= 0.0) {
+        turntableLastTickSeconds_ = now;
+        viewportPreviewNeedsRender_ = true;
+        return;
+    }
+    const double dt = std::clamp(now - turntableLastTickSeconds_, 0.0, 0.1);
+    turntableLastTickSeconds_ = now;
+    if (dt <= 0.0 || std::abs(characterCameraControls_.turntableSpeedDegPerSec) < 1e-3f) {
+        return;
+    }
+
+    const float deltaDeg = static_cast<float>(dt) * characterCameraControls_.turntableSpeedDegPerSec;
+    characterCameraControls_.orbitAzimuthOffsetDeg = render::wrapAngleDeg180(
+        characterCameraControls_.orbitAzimuthOffsetDeg + deltaDeg);
+    applyCharacterCameraControls(/*cameraCut=*/false);
+
+    if (characterCameraControls_.turntableSyncLightRig) {
+        studioLightingControls_.rigAzimuthOffsetDeg = render::wrapAngleDeg180(
+            studioLightingControls_.rigAzimuthOffsetDeg + deltaDeg);
+        applyStudioLightingControls();
+    }
+    viewportPreviewNeedsRender_ = true;
+}
+
+std::filesystem::path EditorApplication::buildDefaultCleanSnapshotPath() const
+{
+    std::filesystem::path dir(snapshotDirectoryBuffer_[0] != '\0' ? snapshotDirectoryBuffer_ : "Captures");
+    if (dir.is_relative()) {
+        dir = std::filesystem::path(PROJECT_SOURCE_DIR) / dir;
+    }
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t nowT = std::chrono::system_clock::to_time_t(now);
+    std::tm localTm{};
+#if defined(_WIN32)
+    localtime_s(&localTm, &nowT);
+#else
+    localtime_r(&nowT, &localTm);
+#endif
+    char stamp[32]{};
+    std::snprintf(
+        stamp,
+        sizeof(stamp),
+        "%04d%02d%02d_%02d%02d%02d",
+        localTm.tm_year + 1900,
+        localTm.tm_mon + 1,
+        localTm.tm_mday,
+        localTm.tm_hour,
+        localTm.tm_min,
+        localTm.tm_sec);
+
+    std::string sceneStem = scene_.documentPath().empty()
+        ? scene_.sourcePath().stem().string()
+        : scene_.documentPath().stem().string();
+    if (sceneStem.ends_with(".metallic_scene")) {
+        sceneStem.erase(sceneStem.size() - std::string_view(".metallic_scene").size());
+    }
+    if (sceneStem.empty()) {
+        sceneStem = "Character";
+    }
+    const std::string presetName = render::characterCameraPresetName(characterCameraControls_.activePreset);
+    return dir / (sceneStem + "_" + presetName + "_" + stamp + ".png");
+}
+
+bool EditorApplication::captureCleanViewportSnapshot(const std::filesystem::path& path, std::string& outError)
+{
+    using namespace render;
+    outError.clear();
+    if (device_ == nullptr || graphicsQueue_ == nullptr || graphExecutor_ == nullptr || !viewportPreviewValid_) {
+        outError = "Viewport preview is not ready for snapshot capture.";
+        return false;
+    }
+    if (!frameSubmissions_.wait() || !graphExecutor_->waitForSubmittedWork()) {
+        outError = "GPU synchronization failed before snapshot readback.";
+        return false;
+    }
+
+    const std::string outputName = activePreviewOutput_.empty()
+        ? renderGraph_.firstOutputName()
+        : activePreviewOutput_;
+    RenderGraphResource* output = graphExecutor_->outputResource(outputName);
+    if (output == nullptr || output->texture == nullptr) {
+        outError = "Active render output texture is unavailable (" + outputName + ").";
+        return false;
+    }
+
+    Texture& tex = *output->texture;
+    const TextureDesc& desc = tex.desc();
+    if (desc.width == 0u || desc.height == 0u || desc.type != TextureType::Texture2D) {
+        outError = "Active render output is not a valid 2D image.";
+        return false;
+    }
+
+    uint32_t pixelStride = 0u;
+    switch (desc.format) {
+    case Format::RGBA8Unorm:
+    case Format::RGBA8sRGB:
+    case Format::BGRA8Unorm:
+    case Format::BGRA8sRGB:
+        pixelStride = 4u;
+        break;
+    case Format::RGBA16Sfloat:
+        pixelStride = 8u;
+        break;
+    case Format::RGBA32Sfloat:
+        pixelStride = 16u;
+        break;
+    default:
+        outError = "Unsupported render output texture format for PNG snapshot.";
+        return false;
+    }
+
+    const size_t totalBytes = size_t(desc.width) * size_t(desc.height) * pixelStride;
+    auto readback = device_->createBuffer(BufferDesc{
+        .size = totalBytes,
+        .usage = BufferUsageBits::TransferDestination,
+        .memoryLocation = MemoryLocation::HostReadback,
+    });
+    auto pool = device_->createCommandPool(*graphicsQueue_);
+    auto fence = device_->createFence(false);
+    if (!readback || !*readback || !pool || !*pool || !fence || !*fence) {
+        outError = "Failed to allocate GPU readback resources.";
+        return false;
+    }
+
+    auto commands = (*pool)->createCommandBuffer();
+    if (!commands || !*commands || !(*commands)->begin()) {
+        outError = "Failed to record snapshot readback command buffer.";
+        return false;
+    }
+
+    TextureBarrierDesc toSrc{
+        .texture = &tex,
+        .oldLayout = TextureLayout::ShaderRead,
+        .newLayout = TextureLayout::TransferSource,
+        .before = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+    };
+    if (!(*commands)->synchronize({.textures = {&toSrc, 1}})) {
+        outError = "Failed to transition preview output to TransferSource.";
+        return false;
+    }
+    const auto sliceRes = (*readback)->slice();
+    if (!sliceRes || !(*commands)->copyTextureToBuffer({
+            .texture = &tex,
+            .buffer = *sliceRes,
+            .bufferRowPitch = desc.width * pixelStride,
+            .bufferSlicePitch = static_cast<uint32_t>(totalBytes),
+            .width = desc.width,
+            .height = desc.height,
+        })) {
+        outError = "Failed to copy preview texture to host readback buffer.";
+        return false;
+    }
+    TextureBarrierDesc toShaderRead{
+        .texture = &tex,
+        .oldLayout = TextureLayout::TransferSource,
+        .newLayout = TextureLayout::ShaderRead,
+        .before = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+        .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+    };
+    if (!(*commands)->synchronize({.textures = {&toShaderRead, 1}}) || !(*commands)->end()) {
+        outError = "Failed to finalize snapshot readback command buffer.";
+        return false;
+    }
+
+    CommandBuffer* rawCmd = commands->get();
+    if (!graphicsQueue_->submit({.commandBuffers = {&rawCmd, 1}, .signalFence = fence->get()}) || !(*fence)->wait()) {
+        outError = "Failed to submit or wait on GPU snapshot readback.";
+        return false;
+    }
+
+    (*readback)->invalidate();
+    const auto* mapped = static_cast<const uint8_t*>((*readback)->map());
+    if (mapped == nullptr) {
+        outError = "Failed to map host readback buffer.";
+        return false;
+    }
+
+    const size_t pixelCount = size_t(desc.width) * size_t(desc.height);
+    std::vector<uint8_t> rgb(pixelCount * 3u);
+    const float scRgbScale = (desc.format == Format::RGBA16Sfloat && isHDROutput(displayOutput_.mode))
+        ? (80.0f / std::max(displayOutput_.paperWhiteNits, 1.0f))
+        : 1.0f;
+    const bool isBgra = (desc.format == Format::BGRA8Unorm || desc.format == Format::BGRA8sRGB);
+
+    for (size_t i = 0u; i < pixelCount; ++i) {
+        if (desc.format == Format::RGBA16Sfloat) {
+            uint16_t h[3]{};
+            std::memcpy(h, mapped + i * 8u, 6u);
+            rgb[i * 3u + 0u] = linearToSrgbByte(decodeHalfToFloat(h[0]) * scRgbScale);
+            rgb[i * 3u + 1u] = linearToSrgbByte(decodeHalfToFloat(h[1]) * scRgbScale);
+            rgb[i * 3u + 2u] = linearToSrgbByte(decodeHalfToFloat(h[2]) * scRgbScale);
+        } else if (desc.format == Format::RGBA32Sfloat) {
+            float f[3]{};
+            std::memcpy(f, mapped + i * 16u, 12u);
+            rgb[i * 3u + 0u] = linearToSrgbByte(f[0] * scRgbScale);
+            rgb[i * 3u + 1u] = linearToSrgbByte(f[1] * scRgbScale);
+            rgb[i * 3u + 2u] = linearToSrgbByte(f[2] * scRgbScale);
+        } else {
+            rgb[i * 3u + 0u] = mapped[i * 4u + (isBgra ? 2u : 0u)];
+            rgb[i * 3u + 1u] = mapped[i * 4u + 1u];
+            rgb[i * 3u + 2u] = mapped[i * 4u + (isBgra ? 0u : 2u)];
+        }
+    }
+    (*readback)->unmap();
+
+    if (!writeRgb8PngFile(path, rgb, desc.width, desc.height, outError)) {
+        return false;
+    }
+    lastCleanSnapshotWidth_ = desc.width;
+    lastCleanSnapshotHeight_ = desc.height;
     return true;
 }
 

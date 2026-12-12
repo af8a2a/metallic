@@ -104,4 +104,5 @@ Asset/LookDev/GroomShowcase/LocalCharacters/
 Asset/LookDev/GroomShowcase/GroomLookDev_Annie*.metallic_scene.json
 Captures/NsightGraphics/
 Captures/*.tracy
+Captures/*.png
 *.bin

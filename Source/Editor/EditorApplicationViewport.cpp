@@ -1521,10 +1521,15 @@ void EditorApplication::drawViewportPanel()
     auto [previewWidth, previewHeight] = constrainedPreviewExtent(
         panelWidth * framebufferScale.x,
         panelHeight * framebufferScale.y,
-        smokeTest_ && !environmentFlagEnabled("METALLIC_SMOKE_TEST_MINIZORAH_SWITCH") &&
+        smokeTest_ && smokeCleanSnapshotPath_.empty() &&
+            !environmentFlagEnabled("METALLIC_SMOKE_TEST_MINIZORAH_SWITCH") &&
             !environmentFlagEnabled("METALLIC_SMOKE_TEST_NSIGHT_CAPTURE")
             ? kSmokeTestPreviewSize : std::numeric_limits<uint32_t>::max(),
         viewportView_);
+    if (smokeTest_ && !smokeCleanSnapshotPath_.empty()) {
+        previewWidth = 1920u;
+        previewHeight = 1080u;
+    }
     if (smokeTest_ && environmentFlagEnabled("METALLIC_SMOKE_TEST_MINIZORAH_SWITCH")) {
         previewWidth = 1564;
         previewHeight = 708;

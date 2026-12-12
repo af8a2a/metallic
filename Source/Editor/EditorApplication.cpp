@@ -893,6 +893,8 @@ int EditorApplication::run(
         uint32_t smokeFrameCount = 1;
         if (const char* count = std::getenv("METALLIC_SMOKE_TEST_FRAMES")) {
             smokeFrameCount = static_cast<uint32_t>(std::clamp(std::strtoul(count, nullptr, 10), 1ul, 256ul));
+        } else if (!smokeCleanSnapshotPath_.empty()) {
+            smokeFrameCount = 16u;
         }
         spdlog::info("[Smoke] Starting editor frame sequence");
         for (uint32_t index = 0; index < smokeFrameCount; ++index) {
@@ -937,6 +939,16 @@ int EditorApplication::run(
                 shutdown();
                 return 1;
             }
+        }
+        if (!smokeCleanSnapshotPath_.empty()) {
+            std::string snapErr;
+            if (!viewportPreviewValid_ || !captureCleanViewportSnapshot(smokeCleanSnapshotPath_, snapErr)) {
+                spdlog::error("Smoke clean HD snapshot failed ({}): {}", smokeCleanSnapshotPath_.string(), snapErr);
+                shutdown();
+                return 1;
+            }
+            spdlog::info("[Smoke] Captured clean HD viewport PNG to '{}' ({}x{})",
+                smokeCleanSnapshotPath_.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
         }
         if (environmentFlagEnabled("METALLIC_SMOKE_TEST_STREAMLINE_DEBUG")) {
             const auto status = render::vulkan::streamlineDebugStatus();
@@ -2883,6 +2895,24 @@ bool EditorApplication::renderVulkanFrame(bool renderMainViewport)
     }
 
     advanceNsightGraphicsCaptureAfterPresent();
+
+    if (!pendingCleanSnapshotPath_.empty() && viewportPreviewValid_) {
+        const std::filesystem::path targetPath = std::move(pendingCleanSnapshotPath_);
+        pendingCleanSnapshotPath_.clear();
+        std::string snapshotError;
+        if (captureCleanViewportSnapshot(targetPath, snapshotError)) {
+            lastCleanSnapshotPath_ = targetPath;
+            lastCleanSnapshotStatus_ = "Saved " + targetPath.filename().string() +
+                " (" + std::to_string(lastCleanSnapshotWidth_) + "x" + std::to_string(lastCleanSnapshotHeight_) + ")";
+            sceneStatus_ = "Clean HD snapshot saved: " + targetPath.string();
+            spdlog::info("[Snapshot] Saved clean HD viewport PNG '{}' ({}x{})",
+                targetPath.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
+        } else {
+            lastCleanSnapshotStatus_ = "Snapshot failed: " + snapshotError;
+            sceneStatus_ = lastCleanSnapshotStatus_;
+            spdlog::error("[Snapshot] Failed to save '{}': {}", targetPath.string(), snapshotError);
+        }
+    }
 
     return true;
 }

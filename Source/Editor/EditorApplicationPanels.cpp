@@ -578,11 +578,12 @@ void EditorApplication::drawRuntimeSettingsPanel()
 void EditorApplication::drawCharacterRigPanel()
 {
     auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
-    // Keep live viewport animating continuously while breathing or SMP cloth physics is running,
+    // Keep live viewport animating continuously while breathing, SMP physics, or 360 turntable is active,
     // even if the Character Rig panel is closed or docked in a background tab.
     if (rig != nullptr && rig->wantsContinuousAnimation(&scene_)) {
         viewportPreviewNeedsRender_ = true;
     }
+    tickCharacterTurntable();
 
     if (!characterRigOpen_) {
         return;
@@ -1077,6 +1078,138 @@ void EditorApplication::drawCharacterRigPanel()
 
         if (studioChanged) {
             applyStudioLightingControls();
+        }
+    }
+
+    // =========================================================================
+    // M3.4 Portrait Camera Presets, Focal Length, 360 Turntable & Clean HD Snapshot
+    // =========================================================================
+    if (scene_.valid() && ImGui::CollapsingHeader("Camera Presets, Turntable & Snapshot", ImGuiTreeNodeFlags_DefaultOpen)) {
+        static constexpr render::CharacterCameraPreset kCamPresets[] = {
+            render::CharacterCameraPreset::FullBodyFront,
+            render::CharacterCameraPreset::UpperBodyBust,
+            render::CharacterCameraPreset::FaceCloseup,
+            render::CharacterCameraPreset::SideProfile,
+            render::CharacterCameraPreset::BackDetail,
+            render::CharacterCameraPreset::LowAngleRunway,
+        };
+
+        if (ImGui::BeginTable("CharacterCameraPresetsTable", 3, ImGuiTableFlags_SizingStretchSame)) {
+            for (const render::CharacterCameraPreset preset : kCamPresets) {
+                ImGui::TableNextColumn();
+                const bool active = (characterCameraControls_.activePreset == preset);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.74f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.84f, 1.0f));
+                }
+                if (ImGui::Button(render::characterCameraPresetLabel(preset), ImVec2(-1.0f, 0.0f))) {
+                    characterCameraControls_.activePreset = preset;
+                    characterCameraControls_.focalLengthMm = render::characterCameraDefaultFocalMm(preset);
+                    characterCameraControls_.orbitAzimuthOffsetDeg = 0.0f;
+                    characterCameraControls_.orbitElevationOffsetDeg = 0.0f;
+                    characterCameraControls_.distanceScale = 1.0f;
+                    characterCameraControls_.targetHeightOffsetM = 0.0f;
+                    applyCharacterCameraControls(/*cameraCut=*/true);
+                }
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        bool cameraEdited = false;
+        ImGui::TextDisabled("Cinema Prime Lens (Dolly-Zoom Framing Lock):");
+        static constexpr float kLensButtons[] = {35.0f, 50.0f, 85.0f, 135.0f};
+        if (ImGui::BeginTable("CharacterLensPresetsTable", 4, ImGuiTableFlags_SizingStretchSame)) {
+            for (const float mm : kLensButtons) {
+                ImGui::TableNextColumn();
+                const bool active = std::abs(characterCameraControls_.focalLengthMm - mm) < 1.5f;
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.74f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.84f, 1.0f));
+                }
+                char label[24];
+                std::snprintf(label, sizeof(label), "%.0fmm##Lens", mm);
+                if (ImGui::Button(label, ImVec2(-1.0f, 0.0f))) {
+                    characterCameraControls_.focalLengthMm = mm;
+                    cameraEdited = true;
+                }
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        const double vfov = render::focalLengthMmToVerticalFovDeg(characterCameraControls_.focalLengthMm);
+        char focalFmt[48];
+        std::snprintf(focalFmt, sizeof(focalFmt), "%%.0f mm (vFOV %.1f deg)", vfov);
+        cameraEdited |= ImGui::SliderFloat("Focal Length##CharCam", &characterCameraControls_.focalLengthMm, 24.0f, 150.0f, focalFmt);
+        cameraEdited |= ImGui::SliderFloat("Orbit Azimuth##CharCam", &characterCameraControls_.orbitAzimuthOffsetDeg, -180.0f, 180.0f, "%+.0f deg");
+        cameraEdited |= ImGui::SliderFloat("Orbit Elevation##CharCam", &characterCameraControls_.orbitElevationOffsetDeg, -25.0f, 35.0f, "%+.1f deg");
+        cameraEdited |= ImGui::SliderFloat("Framing Zoom##CharCam", &characterCameraControls_.distanceScale, 0.55f, 1.80f, "%.2fx");
+        cameraEdited |= ImGui::SliderFloat("Target Height##CharCam", &characterCameraControls_.targetHeightOffsetM, -0.25f, 0.25f, "%+.3f m");
+
+        if (cameraEdited) {
+            applyCharacterCameraControls(/*cameraCut=*/false);
+        }
+
+        ImGui::Separator();
+        ImGui::TextDisabled("360 deg Smooth Turntable:");
+        if (characterCameraControls_.turntableEnabled) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.58f, 0.36f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.25f, 0.68f, 0.42f, 1.0f));
+        }
+        if (ImGui::Button(characterCameraControls_.turntableEnabled ? "Pause Turntable##CharCam" : "Start 360 Turntable##CharCam")) {
+            characterCameraControls_.turntableEnabled = !characterCameraControls_.turntableEnabled;
+            turntableLastTickSeconds_ = 0.0;
+            if (characterCameraControls_.turntableEnabled) {
+                applyCharacterCameraControls(/*cameraCut=*/false);
+            }
+        }
+        if (characterCameraControls_.turntableEnabled) {
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reverse##Turntable")) {
+            characterCameraControls_.turntableSpeedDegPerSec = -characterCameraControls_.turntableSpeedDegPerSec;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset Orbit##Turntable")) {
+            characterCameraControls_.orbitAzimuthOffsetDeg = 0.0f;
+            characterCameraControls_.orbitElevationOffsetDeg = 0.0f;
+            characterCameraControls_.distanceScale = 1.0f;
+            characterCameraControls_.targetHeightOffsetM = 0.0f;
+            applyCharacterCameraControls(/*cameraCut=*/true);
+        }
+        ImGui::SliderFloat("Turntable Speed##CharCam", &characterCameraControls_.turntableSpeedDegPerSec, -60.0f, 60.0f, "%+.1f deg/s");
+        ImGui::Checkbox("Pause on Manual Drag##Turntable", &characterCameraControls_.turntablePauseOnDrag);
+        ImGui::SameLine();
+        ImGui::Checkbox("Sync Studio Light Rig##Turntable", &characterCameraControls_.turntableSyncLightRig);
+
+        ImGui::Separator();
+        ImGui::TextDisabled("One-Click Clean HD Snapshot (Zero UI Overlay):");
+        ImGui::InputText("Save Folder##Snapshot", snapshotDirectoryBuffer_, sizeof(snapshotDirectoryBuffer_));
+        const bool canSnap = viewportPreviewValid_ && pendingCleanSnapshotPath_.empty();
+        ImGui::BeginDisabled(!canSnap);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.74f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.86f, 1.0f));
+        char snapBtnLabel[64];
+        if (viewportTextureWidth_ > 0u && viewportTextureHeight_ > 0u) {
+            std::snprintf(snapBtnLabel, sizeof(snapBtnLabel), "Capture Clean HD PNG (%ux%u)##Snapshot",
+                viewportTextureWidth_, viewportTextureHeight_);
+        } else {
+            std::snprintf(snapBtnLabel, sizeof(snapBtnLabel), "Capture Clean HD PNG##Snapshot");
+        }
+        if (ImGui::Button(snapBtnLabel, ImVec2(-1.0f, 0.0f))) {
+            pendingCleanSnapshotPath_ = buildDefaultCleanSnapshotPath();
+            viewportPreviewNeedsRender_ = true;
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::EndDisabled();
+        if (!lastCleanSnapshotStatus_.empty()) {
+            ImGui::TextWrapped("%s", lastCleanSnapshotStatus_.c_str());
         }
     }
 

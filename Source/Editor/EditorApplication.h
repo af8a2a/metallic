@@ -14,6 +14,7 @@
 #include "Editor/NVMLMonitor.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/Core/CharacterCameraPresets.h"
 #include "Runtime/Render/Core/StudioLightingPresets.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Core/HistoryResources.h"
@@ -71,6 +72,14 @@ public:
     void setInitialHairAppearanceOverride(const render::GroomHairAppearanceOverride& overrideParams)
     {
         initialHairAppearanceOverride_ = overrideParams;
+    }
+    void setInitialCharacterCameraControls(const render::CharacterCameraControls& controls)
+    {
+        initialCharacterCameraControls_ = controls;
+    }
+    void setSmokeCleanSnapshotPath(std::filesystem::path path)
+    {
+        smokeCleanSnapshotPath_ = std::move(path);
     }
 
 private:
@@ -302,6 +311,10 @@ private:
     void switchCharacterOutfitScene(const std::filesystem::path& scenePath);
     void ensureDiscoveredHairstyles();
     bool switchCharacterHairstyle(const std::filesystem::path& assetPath, const std::string& displayName);
+    void applyCharacterCameraControls(bool cameraCut);
+    void tickCharacterTurntable();
+    bool captureCleanViewportSnapshot(const std::filesystem::path& path, std::string& outError);
+    std::filesystem::path buildDefaultCleanSnapshotPath() const;
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
     void markRenderGraphOutput(std::string outputName);
     void setActivePreviewOutput(std::string outputName);
@@ -598,6 +611,17 @@ private:
     std::filesystem::path selectedHairstyleAssetPath_;
     std::string selectedHairstyleName_;
     std::optional<render::GroomHairAppearanceOverride> initialHairAppearanceOverride_;
+    // M3.4 Portrait Camera Presets, 360 Turntable & One-Click Clean HD Snapshot
+    render::CharacterCameraControls characterCameraControls_{};
+    std::optional<render::CharacterCameraControls> initialCharacterCameraControls_;
+    double turntableLastTickSeconds_ = 0.0;
+    char snapshotDirectoryBuffer_[260] = "Captures";
+    std::filesystem::path pendingCleanSnapshotPath_;
+    std::filesystem::path smokeCleanSnapshotPath_;
+    std::filesystem::path lastCleanSnapshotPath_;
+    std::string lastCleanSnapshotStatus_;
+    uint32_t lastCleanSnapshotWidth_ = 0;
+    uint32_t lastCleanSnapshotHeight_ = 0;
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };
