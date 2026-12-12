@@ -1107,6 +1107,16 @@ class BitsetTests(unittest.TestCase):
                 value["nodes"][0]["properties"].pop(key)
                 a.save(cases / "A.json", value)
 
+    def test_single_face_rejects_retired_projection_properties(self):
+        for key in ("directionalProjection", "benchmarkDirectionalProjection",
+                    "propagatedMapping", "benchmarkPropagatedMapping"):
+            for setting in (False, True):
+                with self.subTest(key=key, setting=setting):
+                    graph = {"nodes": [{"type": "VirtualShadowMapPass", "name": "Sun",
+                                        "properties": {key: setting}}]}
+                    with self.assertRaisesRegex(ValueError, f"Retired VSM graph properties on Sun: {key}"):
+                        bitset.reject_retired_properties(graph)
+
     def test_compact_build_rejects_projection_replay_in_graph_and_case(self):
         cases = self.root / "controls"
         cases.mkdir()
