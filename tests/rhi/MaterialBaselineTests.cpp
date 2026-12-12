@@ -2,6 +2,7 @@
 #include "SharedPreviewDevice.h"
 #include "ShaderArtifactFixture.h"
 #include "MaterialAccumulation.h"
+#include "MaterialCaptureContext.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -23,13 +24,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
-#include <gtest/gtest.h>
-
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace metallic::tests {
 namespace {
@@ -281,18 +275,11 @@ public:
             std::filesystem::create_directories(captureRoot, error);
             if (error) { return RHITestResult::fail("Cannot create baseline directory " + captureRoot.string() + ": " + error.message()); }
         }
-#ifdef _WIN32
-        const auto processId = _getpid();
-#else
-        const auto processId = getpid();
-#endif
-        // Debug EXR decode and mip generation can outlast a ten-second wait.
-        // This is only the initial wait budget. Every sample still requires Ready.
-        constexpr uint32_t initialDecodeTimeoutMilliseconds = 30000;
-        Json report = {{"version", 1}, {"validation", context.enableValidation}, {"cases", Json::array()}};
-        report["executionContext"] = {{"processId", processId}, {"test", name}, {"assetRoundTrip", assetRoundTrip_},
-            {"selectedTests", selected}, {"filter", GTEST_FLAG_GET(filter)}, {"baselineOrdinal", ordinal},
-            {"initialDecodeTimeoutMilliseconds", initialDecodeTimeoutMilliseconds}};
+        auto executionContext = materialCaptureContext(name);
+        executionContext["assetRoundTrip"] = assetRoundTrip_;
+        executionContext["baselineOrdinal"] = ordinal;
+        Json report = {{"version", 1}, {"validation", context.enableValidation},
+            {"executionContext", std::move(executionContext)}, {"cases", Json::array()}};
         bool nsightTraceRequested = false;
         ArtifactReportGuard shaderDebugRestore;
         std::shared_ptr<ShaderArtifactFixture> artifact;
@@ -441,7 +428,7 @@ public:
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
                 if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
-                    {.initialDecodeTimeoutMilliseconds = initialDecodeTimeoutMilliseconds}, log)) { return fail(log); }
+                    {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, log)) { return fail(log); }
                 if (!spec.at("scene").is_null()) {
                     if (!document.load(root / spec.at("scene").get<std::string>()) ||
                         !document.documentWarning().empty()) { return fail("Baseline scene load failed"); }

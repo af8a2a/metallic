@@ -41,6 +41,29 @@ CPU 的执行 ID 连续，GPU 的有效累积仍可能中途归零。[流送光�
 
 [MaterialAccumulation.h](../tests/rhi/MaterialAccumulation.h) 在最后一次执行后读取历史纹理中全屏共享的有效帧计数。如果流送继续影响累积，导致有效帧数小于声明值，测试会失败。8 次执行只是这两个场景的设置。独立 Fiber 资产等价测试也核对 64 帧历史，使用编辑前、资产绑定后、编辑后和重新加载的图像复核。
 
+## 运行时材质回读
+
+[MaterialRuntimeTests.cpp](../tests/rhi/MaterialRuntimeTests.cpp) 另有两组回读。在 `mapped` 和 `native` 下各自单独运行两个用例，再用以下筛选条件在同一进程内连跑。每次使用空的独立输出目录，保留 `--rhi-bindless --rhi-validation`。
+
+```text
+--gtest_filter=*material_feature_policy_rendering:*material_runtime_hdr_capture
+```
+
+| 文件 | 输入和执行 ID | 检查 |
+| --- | --- | --- |
+| `FeatureComparison.json` | LookDev 的 Auto 和 Dynamic，256 × 256，各 0–7 | 最后一帧比较原始 RGBA32F，相对 RMSE ≤ 1e-5。首帧后管线构建数不再增加 |
+| `MaterialRuntimeHDR.json` 的 Reference | LookDev，768 × 768，8–263，每帧 1 样本 | GPU 历史 256 帧。Phase 0 的 OpenPBR 每帧 4 样本，不能作为这张图的逐位参考 |
+| 同上的 Deferred | LookDev，768 × 768，0–255 | 固定 LOD 的 VBuffer 在回读时全驻留，策略比较也要求相同条件 |
+| 同上的 PathTrace | Claire，768 × 432，8–263，每帧 4 样本 | GPU 历史 256 帧 |
+
+两个报告都保留进程、筛选条件、执行 ID、环境资源修订和回读时的流送统计。环境必须从执行 0 就绪，采样期间始终匹配请求的设置。两个 PT 输出按上节的方法准备流送并核对实际历史。逐位复核时按相同输出名比较不同进程的浮点文件，避免将 PID 和流送时序也当成像素数据。
+
+在 `daf97e09`、RTX 5070 Ti、驱动 621.01、Slang 2026.18.2 和 ACEScg 上做过以下临时对照，两种描述符模式结果一致。
+
+- 两边均使用 1 × 1 占位图也会得到零误差。只让 Auto 加载请求的贴图，Dynamic 保持加载中或显式清空路径，都得到相对 RMSE 0.47997682，65,536 个像素全部不同。两边都从执行 0 使用请求的贴图时逐字节相同。只改 Dynamic 底色的反例仍以 0.233218 失败。
+- 异步加载时，Reference 分别到执行 187 和 177 才拿到贴图，GPU 最终只有 69 和 79 帧。只等待环境解码后两个 PT 输出均为 253 帧。再加 8 次流送准备后均为 256 帧。故意在采样帧 192 关闭累积、193 重新开启，测试读到 63 帧并拒绝该回读。
+- 旧基线也有预期的版本差异。保持可执行文件和输入不变，仅切换 `d1689204` 涉及的七个着色器，再恢复原文件。两种模式的 Phase 0 OpenPBR PT 和 Claire 分别复现切换前后的各自散列，Deferred 始终一致。该提交改变了次级射线的最小距离，跨版本比较需先核对着色器。
+
 ## 2026-12-12 的实测范围
 
 Windows x64 Debug，GeForce RTX 5070 Ti，驱动 621.01，Slang 2026.18.2，Vulkan SDK 1.4.363，ACEScg。八个进程使用同一份 `MetallicRHITests.exe`，SHA-256 为 `ff3c1b6036668814f545dc46f32c67ffbaf575abb6aebb5eb29b46d399e3b2f5`。每次使用 `--rhi-bindless --rhi-validation --output-dir <独立目录> --gtest_filter=<筛选条件>`。分别将 `METALLIC_SLANG_DESCRIPTOR_MODE` 设为 `mapped` 和 `native`，依次执行下表四次。

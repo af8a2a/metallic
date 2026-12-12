@@ -5,6 +5,8 @@
 #include "RHITest.h"
 #include "harness/Fixtures.h"
 #include "SharedPreviewDevice.h"
+#include "MaterialAccumulation.h"
+#include "MaterialCaptureContext.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Material/MaterialExecutable.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
@@ -21,6 +23,8 @@
 #include <limits>
 #include <fstream>
 #include <cmath>
+#include <sstream>
+#include <stdexcept>
 
 namespace metallic::tests {
 namespace {
@@ -694,6 +698,111 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(MaterialErrorTest);
 
+// Identical placeholders can pass an A/B comparison. Require the requested
+// illumination from the first execution and keep a record of the sample window.
+class RuntimeCapture
+{
+public:
+    RuntimeCapture(const std::string& label, const scene::EnvironmentSettings& settings, nlohmann::json& trace)
+        : label_(label), settings_(settings), trace_(trace)
+    {
+    }
+
+    void start(render::RenderGraphPreviewRenderer& preview, bool validation)
+    {
+        using namespace render;
+        preview.setEnvironment(settings_);
+        std::string log;
+        if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, log)) {
+            throw std::runtime_error(label_ + " environment setup failed: " + log);
+        }
+        if (auto initialized = initializeSharedPreview(preview, validation, true, false); !initialized) {
+            throw std::runtime_error(label_ + " device failed: " + resultToString(initialized));
+        }
+    }
+
+    void prime(render::RenderGraphPreviewRenderer& preview, render::RenderGraph& graph,
+        const render::RenderGraphNode& node, uint32_t width, uint32_t height)
+    {
+        constexpr uint32_t frames = 8;
+        auto priming = primeMaterialStreaming(preview, graph, node, width, height, frames);
+        revision_ = priming.front().at("environmentRevision").get<uint64_t>();
+        for (const auto& entry : priming) {
+            if (entry.at("environmentRevision") != revision_) {
+                throw std::runtime_error(label_ + " environment changed during priming");
+            }
+        }
+        trace_["firstEnvironmentReadyExecution"] = priming.front().at("executionId");
+        trace_["environmentRevision"] = revision_;
+        trace_["streamingPrime"] = std::move(priming);
+        nextExecution_ = frames;
+    }
+
+    void record(const render::RenderGraphPreviewRenderer& preview)
+    {
+        const auto execution = preview.executionStats().executionId;
+        if (execution != nextExecution_) {
+            throw std::runtime_error(label_ + " expected execution " + std::to_string(nextExecution_) +
+                ", got " + std::to_string(execution));
+        }
+        const auto* environment = preview.subsystemHost()->get<render::EnvironmentLightingSubsystem>();
+        if (!environment) { throw std::runtime_error(label_ + " environment subsystem missing"); }
+        const auto& map = environment->snapshot();
+        if (map.status != render::EnvironmentLightingStatus::Ready || !map.mapAvailable ||
+            !map.settings.enabled || map.settings != settings_) {
+            throw std::runtime_error(label_ + " environment unavailable at execution " + std::to_string(execution) +
+                " (status " + std::to_string(static_cast<uint32_t>(map.status)) +
+                ", mapAvailable " + std::to_string(map.mapAvailable) + "): " + map.error);
+        }
+        if (execution == 0) {
+            revision_ = map.resourceRevision;
+            trace_["firstEnvironmentReadyExecution"] = execution;
+            trace_["environmentRevision"] = revision_;
+        }
+        if (revision_ != map.resourceRevision) {
+            throw std::runtime_error(label_ + " environment changed at execution " + std::to_string(execution));
+        }
+        trace_["executionIds"].push_back(execution);
+        ++nextExecution_;
+    }
+
+    void finish(const render::RenderGraphPreviewRenderer& preview, const std::string& pass)
+    {
+        for (const auto& stream : preview.executionStats().streaming) {
+            if (stream.passName != pass) { continue; }
+            // The fixed-LOD raster fixture needs every page. RT selects a
+            // view-dependent subset and checks its history on the GPU.
+            if (pass == "VBuffer" && (!stream.totalPages || stream.residentPages != stream.totalPages ||
+                    stream.pendingPages != 0)) {
+                throw std::runtime_error(label_ + " incomplete VBuffer residency: " +
+                    std::to_string(stream.residentPages) + "/" + std::to_string(stream.totalPages) +
+                    ", pending " + std::to_string(stream.pendingPages));
+            }
+            trace_["finalStream"] = {{"pass", pass}, {"residentPages", stream.residentPages},
+                {"totalPages", stream.totalPages}, {"pendingPages", stream.pendingPages},
+                {"geometryRevision", stream.geometryPublicationRevision}};
+            return;
+        }
+        throw std::runtime_error(label_ + " missing streaming statistics for " + pass);
+    }
+
+private:
+    std::string label_;
+    scene::EnvironmentSettings settings_;
+    nlohmann::json& trace_;
+    uint64_t revision_ = 0;
+    uint64_t nextExecution_ = 0;
+};
+
+void writeCaptureText(const std::filesystem::path& path, const std::string& text)
+{
+    std::ofstream stream(path);
+    stream << text;
+    stream.close();
+    if (!stream) { throw std::runtime_error("Cannot write " + path.string()); }
+}
+
 class MaterialFeatureRenderingTest final : public RHITest
 {
 public:
@@ -701,6 +810,7 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
+        nlohmann::json report = {{"executionContext", materialCaptureContext(name)}, {"validation", context.enableValidation}};
         std::vector<float> reference;
         double squaredError = 0, squaredReference = 0, maximumError = 0;
         for (bool dynamic : {false, true}) {
@@ -708,8 +818,9 @@ public:
             std::string log;
             if (!loadBuiltInRenderSample("lookdev-vbuffer", sample, log)) { return RHITestResult::fail(log); }
             scene::SceneDocument document;
-            if (!document.load(std::filesystem::path(PROJECT_SOURCE_DIR) / sample.desc.scenePath)) {
-                return RHITestResult::fail("Feature fixture load failed");
+            if (!document.load(std::filesystem::path(PROJECT_SOURCE_DIR) / sample.desc.scenePath) ||
+                !document.documentWarning().empty()) {
+                return RHITestResult::fail("Feature fixture load failed: " + document.documentWarning());
             }
             if (dynamic) {
                 for (int32_t i = 0; i < static_cast<int32_t>(document.materials().size()); ++i) {
@@ -718,25 +829,35 @@ public:
                     if (!document.setMaterialProperties(i, edited)) { return RHITestResult::fail("Feature policy edit rejected"); }
                 }
             }
+            const std::string policy = dynamic ? "Dynamic" : "Auto";
+            RuntimeCapture capture(policy, document.environment(), report[policy]);
             RenderGraphPreviewRenderer preview;
             preview.bindRuntimeScene(&document);
-            preview.setEnvironment(document.environment()); preview.setLighting(document.lighting());
+            if (!preview.setLighting(document.lighting())) { return RHITestResult::fail(policy + " lighting rejected"); }
             preview.setRawReadbackEnabled(true);
-            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Feature device failed"); }
+            capture.start(preview, context.enableValidation);
             uint64_t builds = 0;
             for (uint32_t frame = 0; frame < 8; ++frame) {
-                if (!preview.render(sample.graph, 256, 256, "Deferred.color")) { return RHITestResult::fail(preview.lastLog()); }
+                if (auto rendered = preview.render(sample.graph, 256, 256, "Deferred.color"); !rendered) {
+                    return RHITestResult::fail(policy + " frame " + std::to_string(frame) + ": " +
+                        resultToString(rendered) + " " + preview.lastLog());
+                }
+                capture.record(preview);
                 if (frame == 0) { builds = materialProgramCacheStats().pipelineBuilds; }
                 if (materialProgramCacheStats().pipelineBuilds != builds) {
                     return RHITestResult::fail("Instances sharing a Feature ProgramSignature rebuilt shader pipelines");
                 }
             }
+            capture.finish(preview, "VBuffer");
             const auto& bytes = preview.readbackBytes();
             if (preview.readbackFormat() != Format::RGBA32Sfloat || bytes.size() != 256 * 256 * 16) {
                 return RHITestResult::fail("Unexpected Feature HDR readback format");
             }
-            std::ofstream evidence(context.outputDirectory / (dynamic ? "Dynamic.rgba32f" : "Auto.rgba32f"), std::ios::binary);
+            const auto path = context.outputDirectory / (policy + ".rgba32f");
+            std::ofstream evidence(path, std::ios::binary);
             evidence.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            evidence.close();
+            if (!evidence) { return RHITestResult::fail("Cannot write " + path.string()); }
             std::vector<float> pixels(bytes.size() / sizeof(float));
             std::memcpy(pixels.data(), bytes.data(), bytes.size());
             for (float value : pixels) { if (!std::isfinite(value)) { return RHITestResult::fail("Nonfinite Feature output"); } }
@@ -751,7 +872,12 @@ public:
             }
         }
         const double relativeRMSE = std::sqrt(squaredError / std::max(squaredReference, 1e-20));
-        std::ofstream(context.outputDirectory / "FeatureComparison.txt") << "relativeRMSE=" << relativeRMSE << " maxAbsolute=" << maximumError << '\n';
+        report["relativeRMSE"] = relativeRMSE;
+        report["maxAbsolute"] = maximumError;
+        writeCaptureText(context.outputDirectory / "FeatureComparison.json", report.dump(2));
+        std::ostringstream summary;
+        summary << "relativeRMSE=" << relativeRMSE << " maxAbsolute=" << maximumError << '\n';
+        writeCaptureText(context.outputDirectory / "FeatureComparison.txt", summary.str());
         if (relativeRMSE > 1e-5) { return RHITestResult::fail("Auto and Dynamic closure policies changed shading: " + std::to_string(relativeRMSE)); }
         return RHITestResult::pass("Production deferred Auto/Dynamic closures agree; shared signatures allocate no per-frame pipelines");
     }
@@ -765,51 +891,92 @@ public:
     RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
-        // Each output starts with a fresh history. Baseline/current source runs
-        // use this exact workload; a raw dump never goes through preview UNORM.
-        for (const char* outputName : {"Reference.color", "Deferred.color", "PathTrace.color"}) {
-            const bool fiber = std::string_view(outputName) == "PathTrace.color";
+        nlohmann::json report = {{"executionContext", materialCaptureContext(name)}, {"validation", context.enableValidation}};
+        constexpr uint32_t frameCount = 256;
+        // Each output starts with a fresh history. A raw dump never goes through preview UNORM.
+        for (const std::string pass : {"Reference", "Deferred", "PathTrace"}) {
+            const std::string outputName = pass + ".color";
+            const bool fiber = pass == "PathTrace";
+            const bool pathTracing = pass != "Deferred";
+            const uint32_t width = 768, height = fiber ? 432 : 768;
             RenderSampleLoadResult sample;
             std::string log;
             if (!loadBuiltInRenderSample(fiber ? "rtxcr-material-sample" : "lookdev-vbuffer", sample, log)) {
                 return RHITestResult::fail(log);
             }
             scene::SceneDocument document;
-            if (!fiber && !document.load(std::filesystem::path(PROJECT_SOURCE_DIR) / sample.desc.scenePath)) {
-                return RHITestResult::fail("LookDev load failed");
-            }
+            AccumulationCountReceipt history(pass);
             RenderGraphPreviewRenderer preview;
+            scene::EnvironmentSettings settings;
             if (!fiber) {
+                if (!document.load(std::filesystem::path(PROJECT_SOURCE_DIR) / sample.desc.scenePath) ||
+                    !document.documentWarning().empty()) {
+                    return RHITestResult::fail("LookDev load failed: " + document.documentWarning());
+                }
                 preview.bindRuntimeScene(&document);
-                preview.setEnvironment(document.environment()); preview.setLighting(document.lighting());
+                settings = document.environment();
+                if (!preview.setLighting(document.lighting())) { return RHITestResult::fail(pass + " lighting rejected"); }
             } else {
                 const auto& environment = sample.desc.environment.value();
-                preview.setEnvironment({.enabled = environment.enabled, .path = environment.path,
+                settings = {.enabled = environment.enabled, .path = environment.path,
                     .intensity = environment.intensity, .rotationDegrees = environment.rotationDegrees,
-                    .visible = environment.visible});
+                    .visible = environment.visible};
             }
-            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("HDR device failed"); }
-            for (uint32_t frame = 0; frame < 256; ++frame) {
-                preview.setRawReadbackEnabled(frame == 255);
-                if (!preview.render(sample.graph, 768, fiber ? 432 : 768, outputName)) { return RHITestResult::fail(preview.lastLog()); }
+            auto& trace = report[pass];
+            RuntimeCapture capture(pass, settings, trace);
+            capture.start(preview, context.enableValidation);
+            if (pathTracing) {
+                const auto* node = sample.graph.findNode(pass);
+                const uint32_t samples = fiber ? 4 : 1;
+                if (!node || node->type != "ScenePathTracePass" ||
+                    !node->runtimeProperties.value("accumulate", node->properties.value("accumulate", true)) ||
+                    node->runtimeProperties.value("samples", node->properties.at("samples")) != samples) {
+                    return RHITestResult::fail(pass + " path tracing sample budget changed");
+                }
+                trace["samplesPerFrame"] = samples;
+                capture.prime(preview, sample.graph, *node, width, height);
+            }
+            for (uint32_t frame = 0; frame < frameCount; ++frame) {
+                const bool lastFrame = frame + 1 == frameCount;
+                preview.setRawReadbackEnabled(lastFrame);
+                if (pathTracing && lastFrame) { preview.setDebugObserver(&history); }
+                const auto rendered = preview.render(sample.graph, width, height, outputName);
+                if (pathTracing && lastFrame) { preview.setDebugObserver(nullptr); }
+                if (!rendered) {
+                    return RHITestResult::fail(pass + " frame " + std::to_string(frame) + ": " +
+                        resultToString(rendered) + " " + preview.lastLog());
+                }
+                capture.record(preview);
                 if (frame == 0) {
-                    std::ofstream(context.outputDirectory / (std::string(outputName) + ".compile.log")) << preview.lastLog();
-                    if (preview.lastLog().find("error[") != std::string::npos ||
-                        preview.lastLog().find("error material") != std::string::npos) {
-                        return RHITestResult::fail(preview.lastLog());
-                    }
+                    writeCaptureText(context.outputDirectory / (outputName + ".compile.log"), preview.lastLog());
+                }
+                if (preview.lastLog().find("error[") != std::string::npos ||
+                    preview.lastLog().find("error material") != std::string::npos) {
+                    return RHITestResult::fail(preview.lastLog());
                 }
             }
+            if (pathTracing) {
+                const float accumulated = history.read();
+                if (accumulated != float(frameCount)) {
+                    return RHITestResult::fail(pass + " incomplete path history: " + std::to_string(accumulated));
+                }
+                trace["accumulatedFrames"] = static_cast<uint32_t>(accumulated);
+            }
+            capture.finish(preview, pathTracing ? pass : "VBuffer");
             const auto format = preview.readbackFormat();
             if (format != Format::RGBA16Sfloat && format != Format::RGBA32Sfloat) {
                 return RHITestResult::fail("Material output is not linear floating point");
             }
             const auto& bytes = preview.readbackBytes();
-            const auto path = context.outputDirectory / (std::string(outputName) +
-                (format == Format::RGBA16Sfloat ? ".rgba16f" : ".rgba32f"));
+            const bool half = format == Format::RGBA16Sfloat;
+            if (bytes.size() != width * height * (half ? 8 : 16)) {
+                return RHITestResult::fail(pass + " HDR readback size mismatch");
+            }
+            const auto path = context.outputDirectory / (outputName + (half ? ".rgba16f" : ".rgba32f"));
             std::ofstream stream(path, std::ios::binary);
             stream.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-            if (!stream) { return RHITestResult::fail("HDR evidence write failed"); }
+            stream.close();
+            if (!stream) { return RHITestResult::fail("Cannot write " + path.string()); }
             // NaN and infinity must not be hidden by UNORM conversion.
             if (format == Format::RGBA16Sfloat) {
                 for (size_t i = 0; i < bytes.size(); i += 2) {
@@ -823,6 +990,7 @@ public:
                 }
             }
         }
+        writeCaptureText(context.outputDirectory / "MaterialRuntimeHDR.json", report.dump(2));
         return RHITestResult::pass("Frozen LookDev PT/deferred and Claire groom, 256 frames each, finite raw HDR evidence");
     }
 };
