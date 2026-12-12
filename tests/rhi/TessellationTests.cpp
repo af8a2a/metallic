@@ -196,8 +196,10 @@ bool writeTessFixture(const std::filesystem::path& path, bool baked, const std::
             {{"bufferView", 0}, {"byteOffset", 24}, {"componentType", 5126}, {"count", vertices.size()}, {"type", "VEC2"}},
             {{"bufferView", 1}, {"componentType", 5125}, {"count", indices.size()}, {"type", "SCALAR"}}})},
         {"images", Json::array({{{"uri", "Height.png"}}})}, {"textures", Json::array({{{"source", 0}}})}, {"materials", Json::array({material})}};
-    std::ofstream(path) << doc.dump(2);
-    return bool(binary);
+    std::ofstream gltf(path);
+    gltf << doc.dump(2);
+    gltf.close();
+    return binary && gltf;
 }
 
 class TessellationRenderTest : public RHITest {
@@ -206,15 +208,23 @@ public:
     explicit TessellationRenderTest(bool recursive = false) : recursive_(recursive) { type = RHITestType::Rendering; name = recursive ? "tessellation_recursive_render" : "tessellation_displacement_render"; }
     RHITestResult run(RHITestContext& context) override
     {
-        std::filesystem::create_directories(context.outputDirectory);
+        std::error_code ec;
+        const auto root = std::filesystem::absolute(context.outputDirectory / name, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+        std::filesystem::create_directories(root, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
         std::string log;
         const auto pixels = tessTestImage();
-        if (!saveRgba8Png(context.outputDirectory / "Height.png", pixels.data(), kHeightSize, kHeightSize, log)) { return RHITestResult::fail(log); }
-        const auto source = std::filesystem::absolute(context.outputDirectory / "Displaced.gltf");
-        const auto baked = std::filesystem::absolute(context.outputDirectory / "Baked.gltf");
-        if (!writeTessFixture(source, false, pixels) || !writeTessFixture(baked, true, pixels)) { return RHITestResult::fail("Could not write fixture"); }
-        const auto stream = std::filesystem::absolute(context.outputDirectory / "Displaced.meshstream.bin");
-        if (!scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = stream}, log)) { return RHITestResult::fail(log); }
+        if (!saveRgba8Png(root / "Height.png", pixels.data(), kHeightSize, kHeightSize, log)) { return RHITestResult::fail(log); }
+        const auto source = root / "Displaced.gltf";
+        if (!writeTessFixture(source, false, pixels)) { return RHITestResult::fail("Could not write fixture"); }
+        if (!scene::buildMeshletStreamAssetOffline({.sourcePath = source}, log)) { return RHITestResult::fail(log); }
+        std::ofstream metrics(root / "comparisons.csv");
+        if (!metrics) { return RHITestResult::fail("Cannot create tessellation report"); }
+        metrics << "case,reference,pixels,covered,outliers,absolute_rgb_sum\n";
+        const auto saveFrame = [&](const std::string& file, const auto& frame) {
+            return saveRgba8Png(root / file, reinterpret_cast<const uint8_t*>(frame.data()), 193, 157, log);
+        };
         scene::SceneDocument document;
         render::RenderGraphPreviewRenderer preview;
         preview.bindRuntimeScene(&document);
@@ -236,31 +246,46 @@ public:
         size_t cases = 0;
         std::string failures;
         for (uint32_t splitDepth : recursive_ ? std::vector<uint32_t>{1,2,3} : std::vector<uint32_t>{0}) {
-            graph.setNodeRuntimeProperty(vbuffer, "tessellationMaxSplitDepth", splitDepth);
+            if (!graph.setNodeRuntimeProperty(vbuffer, "tessellationMaxSplitDepth", splitDepth)) {
+                return RHITestResult::fail("Cannot set tessellation split depth");
+            }
             for (float edgePixels : recursive_ ? std::vector<float>{1.0f,4.0f} : std::vector<float>{1.0f,24.0f}) {
-                for (bool mirrored : {false, true}) {
-                    for (bool ortho : {false, true}) {
-                        const auto referencePath = std::filesystem::absolute(context.outputDirectory /
-                            (std::string("Baked") + std::to_string(splitDepth) + "_" + (ortho ? "Ortho" : "Perspective") + std::to_string(int(edgePixels)) + ".gltf"));
-                        if (!writeTessFixture(referencePath, true, pixels, edgePixels, ortho, splitDepth)) { return RHITestResult::fail("Could not write adaptive reference"); }
-                        graph.setNodeRuntimeProperty(vbuffer, "tessellationEdgePixels", edgePixels);
+                if (!graph.setNodeRuntimeProperty(vbuffer, "tessellationEdgePixels", edgePixels)) {
+                    return RHITestResult::fail("Cannot set tessellation edge size");
+                }
+                for (bool ortho : {false, true}) {
+                    // The CPU dicing depends on projection, depth and edge size.
+                    // Cook it once, without replacing a mapped file on mirror edits.
+                    const auto referencePath = root / (std::string("Baked") + std::to_string(splitDepth) + "_" +
+                        (ortho ? "Ortho" : "Perspective") + std::to_string(int(edgePixels)) + ".gltf");
+                    if (!writeTessFixture(referencePath, true, pixels, edgePixels, ortho, splitDepth)) {
+                        return RHITestResult::fail("Could not write adaptive reference");
+                    }
+                    if (!scene::buildMeshletStreamAssetOffline({.sourcePath = referencePath}, log)) {
+                        return RHITestResult::fail(log);
+                    }
+                    for (bool mirrored : {false, true}) {
                         for (bool legacyReversedZ : {false, true}) {
                             for (const char* debug : {"baseColor", "shadingNormal"}) {
-                                graph.setNodeRuntimeProperty(vbuffer, "camera.projection", ortho ? "orthographic" : "perspective");
-                                graph.setNodeRuntimeProperty(vbuffer, "camera.reversedZ", legacyReversedZ);
-                                graph.setNodeRuntimeProperty(deferred, "debugView", debug);
+                                if (!graph.setNodeRuntimeProperty(vbuffer, "camera.projection", ortho ? "orthographic" : "perspective") ||
+                                    !graph.setNodeRuntimeProperty(vbuffer, "camera.reversedZ", legacyReversedZ) ||
+                                    !graph.setNodeRuntimeProperty(deferred, "debugView", debug)) {
+                                    return RHITestResult::fail("Cannot configure tessellation comparison view");
+                                }
                                 const auto renderScene = [&](const std::filesystem::path& path, bool tess) {
                                     if (!document.load(path)) { log = document.lastLoadResult().error; return false; }
                                     if (mirrored) {
                                         auto transform = float4x4::Identity(); transform.SetupByScale(float3(-1, 1, 1));
                                         if (!document.setNodeLocalMatrix(0, transform)) { log = "Failed to mirror fixture"; return false; }
                                     }
-                                    graph.setNodeRuntimeProperty(vbuffer, "path", path.string());
-                                    graph.setNodeRuntimeProperty(deferred, "path", path.string());
-                                    graph.setNodeRuntimeProperty(vbuffer, "tessellation", tess);
-                                    graph.setNodeRuntimeProperty(vbuffer, "clusterPrebin", !mirrored);
-                                    graph.setNodeRuntimeProperty(vbuffer, "streamAssetPath", stream.string());
-                                    graph.setNodeRuntimeProperty(vbuffer, "maxActiveGroups", 32);
+                                    if (!graph.setNodeRuntimeProperty(vbuffer, "path", path.string()) ||
+                                        !graph.setNodeRuntimeProperty(deferred, "path", path.string()) ||
+                                        !graph.setNodeRuntimeProperty(vbuffer, "tessellation", tess) ||
+                                        !graph.setNodeRuntimeProperty(vbuffer, "clusterPrebin", !mirrored) ||
+                                        !graph.setNodeRuntimeProperty(vbuffer, "maxActiveGroups", 32)) {
+                                        log = "Cannot configure stream for " + path.string();
+                                        return false;
+                                    }
                                     graph.markDirty();
                                     for (uint32_t i = 0; i < 8u; ++i) {
                                         if (!preview.render(graph, 193, 157)) { log = preview.lastLog(); return false; }
@@ -271,7 +296,7 @@ public:
                                 const auto reference = preview.pixels();
                                 {
                                     if (!renderScene(source, true)) { return RHITestResult::fail(log); }
-                                    size_t covered = 0, outliers = 0; double error = 0;
+                                    size_t covered = 0, outliers = 0; uint64_t error = 0;
                                     for (size_t i = 0; i < reference.size(); ++i) {
                                         covered += (reference[i] & 0xffffffu) != 0;
                                         int maximum = 0;
@@ -281,12 +306,19 @@ public:
                                         }
                                         outliers += maximum > 4;
                                     }
-                                    const auto name = std::to_string(splitDepth) + "_" + std::to_string(int(edgePixels)) + std::string("Stream") + (mirrored ? "MirroredUnbinned" : "") + (ortho ? "Ortho" : "Perspective") + (legacyReversedZ ? "LegacyReverseTrue" : "LegacyReverseFalse") + debug;
-                                    saveRgba8Png(context.outputDirectory / (name + ".png"), reinterpret_cast<const uint8_t*>(preview.pixels().data()), 193, 157, log);
-                                    if (covered < 3000 || outliers > reference.size() / 100 || error / (reference.size() * 3) > 1.0) {
-                                        saveRgba8Png(context.outputDirectory / (name + "Reference.png"), reinterpret_cast<const uint8_t*>(reference.data()), 193, 157, log);
-                                        failures += name + " differs from explicitly displaced geometry: covered=" + std::to_string(covered) +
-                                            " outliers=" + std::to_string(outliers) + " mean=" + std::to_string(error / (reference.size() * 3)) + "\n";
+                                    const auto caseName = std::to_string(splitDepth) + "_" + std::to_string(int(edgePixels)) +
+                                        "Stream" + (mirrored ? "MirroredUnbinned" : "") + (ortho ? "Ortho" : "Perspective") +
+                                        (legacyReversedZ ? "LegacyReverseTrue" : "LegacyReverseFalse") + debug;
+                                    metrics << caseName << ',' << referencePath.filename().string() << ',' << reference.size()
+                                            << ',' << covered << ',' << outliers << ',' << error << '\n';
+                                    if (!saveFrame(caseName + ".png", preview.pixels()) ||
+                                        !saveFrame(caseName + "Reference.png", reference)) {
+                                        return RHITestResult::fail(log);
+                                    }
+                                    const double mean = double(error) / (reference.size() * 3);
+                                    if (covered < 3000 || outliers > reference.size() / 100 || mean > 1.0) {
+                                        failures += caseName + " differs from explicitly displaced geometry: covered=" + std::to_string(covered) +
+                                            " outliers=" + std::to_string(outliers) + " mean=" + std::to_string(mean) + "\n";
                                     }
                                     ++cases;
                                 }
@@ -296,6 +328,9 @@ public:
                 }
             }
         }
+        metrics.close();
+        if (!metrics) { return RHITestResult::fail("Cannot write tessellation report"); }
+        if (cases != (recursive_ ? 96u : 32u)) { return RHITestResult::fail("Incomplete displacement matrix"); }
         if (!failures.empty()) { return RHITestResult::fail(failures); }
         // Changing a material must republish the immutable GPU table and bounds
         // without a graph reload, then restore exactly the same visible surface.
@@ -305,6 +340,9 @@ public:
         if (!document.setMaterialProperties(0, flatMaterial) || !preview.render(graph, 193, 157)) {
             return RHITestResult::fail("Live displacement edit failed: " + preview.lastLog());
         }
+        if (!saveFrame("BeforeMaterialEdit.png", beforeEdit) || !saveFrame("FlatMaterial.png", preview.pixels())) {
+            return RHITestResult::fail(log);
+        }
         if (preview.pixels() == beforeEdit) { return RHITestResult::fail("Live material edit did not reach rasterization"); }
         if (std::count_if(preview.pixels().begin(), preview.pixels().end(), [](uint32_t pixel) { return (pixel & 0xffffffu) != 0; }) < 3000) {
             return RHITestResult::fail("Live material edit discarded the resident stream cut");
@@ -312,9 +350,8 @@ public:
         if (!document.setMaterialProperties(0, originalMaterial) || !preview.render(graph, 193, 157)) {
             return RHITestResult::fail("Live displacement restore failed: " + preview.lastLog());
         }
+        if (!saveFrame("RestoredMaterial.png", preview.pixels())) { return RHITestResult::fail(log); }
         if (preview.pixels() != beforeEdit) {
-            saveRgba8Png(context.outputDirectory / "BeforeMaterialEdit.png", reinterpret_cast<const uint8_t*>(beforeEdit.data()), 193, 157, log);
-            saveRgba8Png(context.outputDirectory / "RestoredMaterial.png", reinterpret_cast<const uint8_t*>(preview.pixels().data()), 193, 157, log);
             return RHITestResult::fail("Live displacement restore changed the original image");
         }
         if (recursive_) {
@@ -384,7 +421,7 @@ public:
                         return RHITestResult::fail("Generated triangle IDs were not distinguished from the two source triangles");
                     }
                     const auto capture = std::string("TessellatedTriangles") + "Stream" + (prebin ? "Binned" : "Unbinned") + ".png";
-                    saveRgba8Png(context.outputDirectory / capture, reinterpret_cast<const uint8_t*>(dicedColors.data()), 193, 157, log);
+                    if (!saveFrame(capture, dicedColors)) { return RHITestResult::fail(log); }
                     if (!preview.render(graph, 193, 157, "VBuffer.color") || preview.pixels() != dicedColors) {
                         return RHITestResult::fail("Generated triangle colors changed on a stationary frame");
                     }
@@ -402,7 +439,7 @@ public:
                     if (!preview.render(graph, 193, 157, "VBuffer.color") || paletteSize(preview.pixels()) <= 3) {
                         return RHITestResult::fail("Leaf dicing did not expose its individual triangle colors");
                     }
-                    saveRgba8Png(context.outputDirectory / ("Coarse" + capture), reinterpret_cast<const uint8_t*>(preview.pixels().data()), 193, 157, log);
+                    if (!saveFrame("Coarse" + capture, preview.pixels())) { return RHITestResult::fail(log); }
                     graph.setNodeRuntimeProperty(vbuffer, "tessellationMaxSplitDepth", 3);
                     graph.setNodeRuntimeProperty(vbuffer, "tessellationMaxFactor", 8);
                     graph.setNodeRuntimeProperty(vbuffer, "freezeCullingCamera", true);
