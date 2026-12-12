@@ -96,6 +96,7 @@ public:
         }
         std::string phase = "fixture setup";
         MeshletStreamGPUBLASHeader lastHeader;
+        uint32_t buildCapacity = 0, referenceCapacity = 0, peakBuildReferences = 0;
         try {
             const auto original = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/StandfordBunny/scene.gltf";
             const auto directory = std::filesystem::absolute(context.outputDirectory / "RTRepresentation");
@@ -222,7 +223,19 @@ public:
                     log.find("maxBlasStagingBytes") != std::string::npos,
                     "Insufficient implicit build staging silently changed allocator or RT quality");
             }
-            require(bool(runtime.initialize(*device, runtimeDesc, log)), log);
+            const auto initialize = [&] {
+                require(bool(runtime.initialize(*device, runtimeDesc, log)), log);
+                // Native size queries can lower the requested limits. Capture
+                // the actual capacities for this run before submitting work.
+                peakBuildReferences = 0;
+                const auto state = runtime.debugSnapshot(false);
+                buildCapacity = state.at("blasBuildCapacity").get<uint32_t>();
+                referenceCapacity = state.at("blasClusterReferenceCapacity").get<uint32_t>();
+                require(buildCapacity && buildCapacity <= runtimeDesc.maxBlasBuilds &&
+                    referenceCapacity && referenceCapacity <= runtimeDesc.maxBlasClusterReferences,
+                    "Resolved BLAS capacities exceed the configured limits");
+            };
+            initialize();
             const auto clusterProperties = device->queryClusterAccelerationStructureProperties();
             require(bool(clusterProperties), "BLAS alignment query failed");
 
@@ -378,6 +391,15 @@ public:
                         snapshot.groups.size() * sizeof(MeshletStreamGPURTRepresentationGroup));
                 }
                 slot.readback->unmap();
+                // Only newly submitted cuts use the per-build reference
+                // buffer. Resident cuts can be reused with no writes.
+                require(snapshot.header.blasBuildCount <= buildCapacity &&
+                    snapshot.header.clusterReferenceCount <= referenceCapacity,
+                    "GPU BLAS submission exceeded its allocated build or reference capacity");
+                peakBuildReferences = std::max(peakBuildReferences, snapshot.header.clusterReferenceCount);
+                require(snapshot.header.blasBuildCount <= snapshot.header.clusterReferenceCount &&
+                    (snapshot.header.blasBuildCount != 0 || snapshot.header.clusterReferenceCount == 0),
+                    "GPU BLAS build and submitted-reference counts disagree");
                 if (slot.hasCutCache) {
                     require(snapshot.fallbackMetadata.errorAndPadding[0] == expectedFallbackError,
                         "Runtime fallback metadata used a terminal sentinel or omitted a generating group");
@@ -419,6 +441,9 @@ public:
                     std::memcpy(snapshot.rays.data(), rays, kRayReadbackBytes); slot.rays->unmap();
                 }
                 frames.push_back({{"phase", phase}, {"builds", snapshot.header.blasBuildCount},
+                    {"buildCapacity", buildCapacity},
+                    {"buildReferences", snapshot.header.clusterReferenceCount},
+                    {"buildReferenceCapacity", referenceCapacity},
                     {"representations", snapshot.header.representationCount},
                     {"sharing", snapshot.header.sharingInstanceCount},
                     {"merged", snapshot.header.mergedInstanceCount},
@@ -767,7 +792,7 @@ public:
             runtimeDesc.maxBlasBuilds = kInstanceCount;
             runtimeDesc.maxBlasClusterReferences = 64 * 1024;
             runtimeDesc.maxBlasBytes = 128ull << 20;
-            require(bool(runtime.initialize(*device, runtimeDesc, log)), log);
+            initialize();
             for (uint32_t i = 0; i < 100; ++i) {
                 record(slots[i % 2]); stable = complete(slots[i % 2]);
             }
@@ -810,7 +835,8 @@ public:
             runtimeDesc.maxBlasBuilds = 1;
             runtimeDesc.maxBlasClusterReferences = finestReferences;
             runtimeDesc.maxBlasBytes = 32ull << 20;
-            require(bool(runtime.initialize(*device, runtimeDesc, log)), log);
+            initialize();
+            require(referenceCapacity == finestReferences && buildCapacity == 1, "Expected exact one-cut budget");
             for (uint32_t i = 0; i < 100; ++i) { record(slots[i % 2]); stable = complete(slots[i % 2]); }
             require(stable.header.blasBuildCount == 0 && stable.header.requestedInstances == 1 &&
                 stable.header.referenceBudgetRejected == 0 && stable.header.buildBudgetRejected == 0,
@@ -826,6 +852,7 @@ public:
                 require(stable.header.referenceBudgetRejected == 0 && stable.header.buildBudgetRejected == 0 &&
                     stable.header.blasBuildCount <= 1, "Idle cache blocked the demanded representation");
             }
+            require(peakBuildReferences == referenceCapacity, "The exact one-cut budget was never filled");
             require(stable.header.blasBuildCount == 0 && stable.header.arenaRepack == 0,
                 "Tight representation budget caused a persistent rebuild/repack loop");
             checkIdentity(stable);
@@ -837,7 +864,8 @@ public:
             runtime.reset();
             runtimeDesc.maxBlasClusterReferences = 1;
             view.selectedLodLevel = 0;
-            require(bool(runtime.initialize(*device, runtimeDesc, log)), log);
+            initialize();
+            require(referenceCapacity == 1, "Expected a one-reference overflow control");
             for (uint32_t i = 0; i < 100; ++i) { record(slots[i % 2]); stable = complete(slots[i % 2]); }
             for (uint32_t i = 0; i < 16; ++i) {
                 record(slots[i % 2]); stable = complete(slots[i % 2]);
@@ -856,8 +884,14 @@ public:
                 }
             }
             require(validationErrors.load() == 0, "Vulkan validation errors during representation lifetime regression");
-            { std::ofstream report(directory / "Frames.json"); report << frames.dump(2); }
-            { std::ofstream report(directory / "RayComparison.json"); report << nlohmann::json({
+            const auto writeReport = [&](const char* name, const nlohmann::json& data) {
+                std::ofstream report(directory / name);
+                report << data.dump(2);
+                report.close();
+                require(bool(report), std::string("Cannot write ") + name);
+            };
+            writeReport("Frames.json", frames);
+            writeReport("RayComparison.json", {
                 {"pairs", finestCandidate.rays.size()}, {"rayCount", finestCandidate.rays.size() * 2},
                 {"maximumDistanceError", maximumDistanceError}, {"tolerance", 2e-5f},
                 {"sharingFrames", sharingFrames}, {"mergedFrames", mergedFrames}, {"sharedCutCacheHits", sharedCutCacheHits},
@@ -866,17 +900,20 @@ public:
                 {"candidateAllocator", "gpu"}, {"restartAllocator", "gpu"},
                 {"stableAllocatorSamples", stableAllocatorSamples}, {"stagingCapFailureRejected", true},
                 {"fallbackApproximationError", expectedFallbackError}, {"terminalSentinelExcluded", hasTerminalSentinel},
-                {"importanceStableFrames", 32}, {"importanceCancellationRestored", true}}).dump(2); }
+                {"importanceStableFrames", 32}, {"importanceCancellationRestored", true}});
             for (const auto& [name, snapshot] : {std::pair{"CandidateRays.bin", &finestCandidate},
                     std::pair{"RestartedRays.bin", &finestRestarted}}) {
                 std::ofstream output(directory / name, std::ios::binary);
                 output.write(reinterpret_cast<const char*>(snapshot->rays.data()), kRayReadbackBytes);
+                output.close();
+                require(bool(output), std::string("Cannot write ") + name);
             }
             return RHITestResult::pass("Eight instances; Sharing/Merging/Discrete Caching; 32 stable frames; unique budgets; cancellation; in-flight CLAS retirement; 4096 direct/secondary rays preserve cold-restart coverage, identity and distance");
         } catch (const std::exception& error) {
             return RHITestResult::fail(phase + ": " + error.what() + "; builds=" + std::to_string(lastHeader.blasBuildCount) +
-                ", sharing=" + std::to_string(lastHeader.sharingInstanceCount) + ", merged=" + std::to_string(lastHeader.mergedInstanceCount) +
-                ", cached=" + std::to_string(lastHeader.cachedInstanceCount) + ", refs=" + std::to_string(lastHeader.liveClusterReferences) +
+                "/" + std::to_string(buildCapacity) + ", buildRefs=" + std::to_string(lastHeader.clusterReferenceCount) +
+                "/" + std::to_string(referenceCapacity) + ", sharing=" + std::to_string(lastHeader.sharingInstanceCount) + ", merged=" + std::to_string(lastHeader.mergedInstanceCount) +
+                ", cached=" + std::to_string(lastHeader.cachedInstanceCount) + ", liveRefs=" + std::to_string(lastHeader.liveClusterReferences) +
                 ", groups=" + std::to_string(lastHeader.representationGroupCount) + ", groupOverflow=" + std::to_string(lastHeader.representationGroupOverflow));
         }
     }
