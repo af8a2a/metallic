@@ -110,8 +110,8 @@ struct alignas(16) GPUSceneGPUMaterialRecord {
     std::array<float, 4> emissive{};
     // metallic, roughness, alpha cutoff, double-sided.
     std::array<float, 4> params{1.0f, 1.0f, 0.5f, 0.0f};
-    // normal scale, occlusion strength, reserved, reserved.
-    std::array<float, 4> textureParams{1.0f, 1.0f, 0.0f, 0.0f};
+    // normal scale, occlusion strength, thin-fabric grazing strength, thin-fabric denier.
+    std::array<float, 4> textureParams{1.0f, 1.0f, 1.0f, 0.0f};
     // transmission, ior, thickness, attenuation distance.
     std::array<float, 4> glassParams{0.0f, 1.5f, 0.0f, 0.0f};
     GPUSceneGPUMaterialTextureInfo baseColorTexture;

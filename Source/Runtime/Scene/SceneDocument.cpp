@@ -287,6 +287,8 @@ constexpr std::array kMaterialScalarFields{
     std::pair{"metallicFactor", &RenderMaterial::metallicFactor},
     std::pair{"roughnessFactor", &RenderMaterial::roughnessFactor},
     std::pair{"alphaCutoff", &RenderMaterial::alphaCutoff},
+    std::pair{"thinFabricGrazing", &RenderMaterial::thinFabricGrazing},
+    std::pair{"thinFabricDenier", &RenderMaterial::thinFabricDenier},
     std::pair{"normalTextureScale", &RenderMaterial::normalTextureScale},
     std::pair{"displacementMagnitude", &RenderMaterial::displacementMagnitude},
     std::pair{"displacementCenter", &RenderMaterial::displacementCenter},

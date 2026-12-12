@@ -697,9 +697,9 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
         candidate.unlit = instance.features.at("unlit").get<bool>();
         if (slab || value) {
             const auto ir = render::MaterialValueIR::parse(candidate.valueProgram);
-            require(!candidate.unlit && candidate.alphaMode != "BLEND" &&
+            require(!candidate.unlit &&
                 (candidate.transmissionFactor == 0 || (!slab && ir.outputs().contains("attenuationColor"))) &&
-                candidate.diffuseTransmissionFactor == 0, "IR assets require lit opaque/MASK Surface; transmission requires explicit OpenPBR attenuationColor");
+                candidate.diffuseTransmissionFactor == 0, "IR assets require lit Surface; transmission requires explicit OpenPBR attenuationColor");
             require(!ir.outputs().contains("coverage") || candidate.alphaMode == "MASK", "Coverage assets require alphaMode mask");
         }
         if (terrain) {

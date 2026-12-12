@@ -1030,5 +1030,68 @@ TEST_F(MaterialAssets, TerrainLayerTexturePublicationIsTransactional)
     EXPECT_NE(document.resourceIdentity(), pairedIdentity);
 }
 
+TEST_F(MaterialAssets, ThinFabricGrazingAndDenierRoundTripValidateAndFallbackToDefaults)
+{
+    // Legacy definition without thinFabricGrazing / thinFabricDenier falls back cleanly to physical defaults (1.0, 0.0).
+    auto legacyDef = Json::parse(serializeMaterialDefinition(definition));
+    legacyDef["defaults"]["parameters"].erase("thinFabricGrazing");
+    legacyDef["defaults"]["parameters"].erase("thinFabricDenier");
+    write("LegacyNoThinFabric.materialdef", legacyDef.dump());
+
+    MaterialAssetLibrary library(root);
+    auto legacyInst = instance();
+    legacyInst.definition = "asset://LegacyNoThinFabric.materialdef";
+    legacyInst.features["alphaMode"] = "blend";
+    ResolvedMaterialInstance resolved;
+    ASSERT_TRUE(library.resolve(legacyInst, resolved, error)) << error;
+    scene::RenderMaterial lowered;
+    ASSERT_TRUE(lowerMaterialInstance(resolved, {}, lowered, error)) << error;
+    EXPECT_EQ(lowered.alphaMode, "BLEND");
+    EXPECT_FLOAT_EQ(lowered.thinFabricGrazing, 1.0f);
+    EXPECT_FLOAT_EQ(lowered.thinFabricDenier, 0.0f);
+
+    // Explicit 80D tights round-trip through MaterialInstance and SceneDocument sidecar.
+    scene::RenderMaterial tights;
+    tights.alphaMode = "BLEND";
+    tights.thinFabricGrazing = 1.5f;
+    tights.thinFabricDenier = 80.0f;
+    MaterialInstance exported;
+    ASSERT_TRUE(createMaterialInstance(tights, "asset://OpenPBR.materialdef", definition, {}, exported, error)) << error;
+    EXPECT_FLOAT_EQ(exported.parameters.at("thinFabricGrazing").get<float>(), 1.5f);
+    EXPECT_FLOAT_EQ(exported.parameters.at("thinFabricDenier").get<float>(), 80.0f);
+    ASSERT_TRUE(library.save("asset://Tights80D.material", exported, error)) << error;
+
+    scene::SceneDocument document;
+    loadScene(document);
+    ASSERT_TRUE(document.setMaterialAsset(0, "asset://Tights80D.material", root, error)) << error;
+    EXPECT_EQ(document.materials()[0].alphaMode, "BLEND");
+    EXPECT_FLOAT_EQ(document.materials()[0].thinFabricGrazing, 1.5f);
+    EXPECT_FLOAT_EQ(document.materials()[0].thinFabricDenier, 80.0f);
+
+    auto edited = document.materials()[0];
+    edited.thinFabricGrazing = 0.25f;
+    edited.thinFabricDenier = 15.0f;
+    ASSERT_TRUE(document.setMaterialProperties(0, edited));
+    ASSERT_TRUE(document.save(error)) << error;
+
+    scene::SceneDocument reloaded;
+    ASSERT_TRUE(reloaded.load(document.documentPath())) << reloaded.documentWarning();
+    EXPECT_TRUE(reloaded.documentWarning().empty()) << reloaded.documentWarning();
+    EXPECT_FLOAT_EQ(reloaded.materials()[0].thinFabricGrazing, 0.25f);
+    EXPECT_FLOAT_EQ(reloaded.materials()[0].thinFabricDenier, 15.0f);
+
+    // Domain bounds reject out-of-range grazing strength and denier.
+    auto invalid = edited;
+    invalid.thinFabricGrazing = -0.1f;
+    EXPECT_FALSE(scene::validMaterialProperties(invalid));
+    invalid.thinFabricGrazing = 4.5f;
+    EXPECT_FALSE(scene::validMaterialProperties(invalid));
+    invalid.thinFabricGrazing = 1.0f;
+    invalid.thinFabricDenier = -1.0f;
+    EXPECT_FALSE(scene::validMaterialProperties(invalid));
+    invalid.thinFabricDenier = 125.0f;
+    EXPECT_FALSE(scene::validMaterialProperties(invalid));
+}
+
 } // namespace
 } // namespace metallic::tests

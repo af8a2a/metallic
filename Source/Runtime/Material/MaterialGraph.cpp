@@ -18,8 +18,16 @@ const MaterialGraphNodeDesc& descriptor(std::string_view kind)
     for (const auto& desc : materialGraphNodes()) { if (desc.kind == kind) { return desc; } }
     throw std::runtime_error("Unknown MaterialGraph node: " + std::string(kind));
 }
+struct OutputMaterialSettings
+{
+    std::string alphaMode = "auto";
+    double thinFabricGrazing = 1.0;
+    double thinFabricDenier = 0.0;
+};
+
 bool finish(const Json& irSource, const Json& defaults, const Json& parameterMetadata,
-    const std::string& materialGraphSource, CompiledMaterialFrontend& output, std::string& error)
+    const std::string& materialGraphSource, const OutputMaterialSettings& outputSettings,
+    CompiledMaterialFrontend& output, std::string& error)
 {
     try {
         auto source = irSource;
@@ -47,10 +55,33 @@ bool finish(const Json& irSource, const Json& defaults, const Json& parameterMet
         for (const auto& node : surfaceIR.nodes()) {
             require(node.op != render::MaterialValueOp::Alpha, "BaseAlpha is a Coverage-only input");
         }
-        if (ir.outputs().contains("coverage")) {
-            for (auto& feature : candidate.definition.schema.features) {
-                if (feature.name == "alphaMode") { feature.defaultValue = "mask"; }
-            }
+        require(outputSettings.alphaMode == "auto" || outputSettings.alphaMode == "opaque" ||
+            outputSettings.alphaMode == "mask" || outputSettings.alphaMode == "blend",
+            "Output alphaMode must be auto, opaque, mask, or blend");
+        require(std::isfinite(outputSettings.thinFabricGrazing) &&
+            outputSettings.thinFabricGrazing >= 0.0 && outputSettings.thinFabricGrazing <= 4.0,
+            "Output thinFabricGrazing must be in [0, 4]");
+        require(std::isfinite(outputSettings.thinFabricDenier) &&
+            outputSettings.thinFabricDenier >= 0.0 && outputSettings.thinFabricDenier <= 120.0,
+            "Output thinFabricDenier must be in [0, 120]");
+        std::string resolvedAlphaMode = ir.outputs().contains("coverage") ? "mask" : "opaque";
+        if (outputSettings.alphaMode == "blend") {
+            require(!ir.outputs().contains("coverage"),
+                "ALPHA_BLEND uses baseColor alpha with thin-fabric grazing controls; custom Coverage IR requires alphaMode mask");
+            resolvedAlphaMode = "blend";
+        } else if (outputSettings.alphaMode == "mask") {
+            resolvedAlphaMode = "mask";
+        } else if (outputSettings.alphaMode == "opaque") {
+            require(!ir.outputs().contains("coverage"),
+                "Custom Coverage output requires alphaMode mask or auto");
+            resolvedAlphaMode = "opaque";
+        }
+        for (auto& feature : candidate.definition.schema.features) {
+            if (feature.name == "alphaMode") { feature.defaultValue = resolvedAlphaMode; }
+        }
+        for (auto& param : candidate.definition.schema.parameters) {
+            if (param.name == "thinFabricGrazing") { param.defaultValue = outputSettings.thinFabricGrazing; }
+            if (param.name == "thinFabricDenier") { param.defaultValue = outputSettings.thinFabricDenier; }
         }
         // Reuse asset schema/range validation before publishing anything.
         MaterialDefinition checked;
@@ -71,6 +102,13 @@ bool finish(const Json& irSource, const Json& defaults, const Json& parameterMet
             if ((usage.textureMask & (1u << i)) != 0) { resources.push_back(slots[i]); }
         }
         candidate.reflection["resources"] = std::move(resources);
+        if (resolvedAlphaMode == "blend" || outputSettings.thinFabricGrazing != 1.0 || outputSettings.thinFabricDenier != 0.0) {
+            candidate.reflection["thinFabric"] = {
+                {"alphaMode", resolvedAlphaMode},
+                {"grazing", outputSettings.thinFabricGrazing},
+                {"denier", outputSettings.thinFabricDenier},
+            };
+        }
         if (ir.closure()) {
             const auto lowered = render::lowerMaterialClosure(*ir.closure());
             candidate.reflection["closureFamily"] = static_cast<uint32_t>(lowered.family);
@@ -148,7 +186,12 @@ Json makeMaterialGraphNode(std::string_view kind, uint32_t id)
         node["inputs"]["fuzzRoughness"] = .5;
         node["inputs"]["normalTS"] = Json::array({0., 0., 1., 0.});
     }
-    if (kind == "Output") { node["inputs"]["coverage"] = 1.; }
+    if (kind == "Output") {
+        node["inputs"]["coverage"] = 1.;
+        node["alphaMode"] = "auto";
+        node["thinFabricGrazing"] = 1.0;
+        node["thinFabricDenier"] = 0.0;
+    }
     return node;
 }
 
@@ -318,6 +361,20 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
         require(rootValue > 0 && rootValue <= 100000, "Invalid output node ID");
         const auto root = static_cast<uint32_t>(rootValue);
         require(nodes.contains(root) && nodes.at(root).at("kind") == "Output", "Graph requires an Output root");
+        const auto& rootNode = nodes.at(root);
+        OutputMaterialSettings outputSettings;
+        if (rootNode.contains("alphaMode")) {
+            require(rootNode["alphaMode"].is_string(), "Output alphaMode must be a string");
+            outputSettings.alphaMode = rootNode["alphaMode"].get<std::string>();
+        }
+        if (rootNode.contains("thinFabricGrazing")) {
+            require(rootNode["thinFabricGrazing"].is_number(), "Output thinFabricGrazing must be numeric");
+            outputSettings.thinFabricGrazing = rootNode["thinFabricGrazing"].get<double>();
+        }
+        if (rootNode.contains("thinFabricDenier")) {
+            require(rootNode["thinFabricDenier"].is_number(), "Output thinFabricDenier must be numeric");
+            outputSettings.thinFabricDenier = rootNode["thinFabricDenier"].get<double>();
+        }
         auto surface = visit(root);
         Json ir{{"version", surface.contains("openPBR") ? 2 : 3}, {"nodes",definitions}, {"outputs",surface.at("outputs")}};
         surface.erase("outputs");
@@ -331,7 +388,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
         for (const auto& [slot, meta] : parameterMetadataBySlot) {
             parameterMetadata.push_back(meta);
         }
-        if (!finish(ir, defaults, parameterMetadata, graph.dump(), output, error)) { throw std::runtime_error(error); }
+        if (!finish(ir, defaults, parameterMetadata, graph.dump(), outputSettings, output, error)) { throw std::runtime_error(error); }
         return true;
     } catch (const std::exception& exception) { error = "MaterialGraph: " + std::string(exception.what()); return false; }
 }
@@ -339,6 +396,6 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
 // Implemented by the SDK expression parser; both frontends finish in the same IR validator.
 bool compileMaterialFrontendIR(const Json& ir, const Json& defaults, CompiledMaterialFrontend& output, std::string& error)
 {
-    return finish(ir, defaults, Json::array(), std::string{}, output, error);
+    return finish(ir, defaults, Json::array(), std::string{}, OutputMaterialSettings{}, output, error);
 }
 } // namespace metallic::material

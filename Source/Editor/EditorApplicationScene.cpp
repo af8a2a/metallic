@@ -554,14 +554,14 @@ bool EditorApplication::applySceneEditValue(
             return false;
         }
         const auto& current = scene_.materials()[material->materialIndex];
-        const bool alphaMaskChanged = (current.alphaMode == "MASK") != (material->properties.alphaMode == "MASK");
+        const bool alphaModeChanged = current.alphaMode != material->properties.alphaMode;
         if (scene::materialPropertiesEqual(current, material->properties)) {
             return true;
         }
         if (!scene_.setMaterialProperties(material->materialIndex, material->properties)) {
             return false;
         }
-        notifySceneMaterialsChanged(alphaMaskChanged);
+        notifySceneMaterialsChanged(alphaModeChanged);
         return true;
     }
     if (const float4x4* matrix = std::get_if<float4x4>(&value)) {

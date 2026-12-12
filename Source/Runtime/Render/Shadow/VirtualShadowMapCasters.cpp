@@ -231,6 +231,7 @@ Result<std::vector<ShadowMaterialKeys>> gatherMaterialKeys(const scene::Scene& s
             hash.append(material.alphaMode);
             if (alphaCoverage) {
                 hash.append(material.alphaCutoff);
+                hash.append(material.thinFabricDenier);
                 bool usesBaseAlpha = true;
                 if (!material.valueProgram.empty()) {
                     const auto coverage = MaterialValueIR::parse(material.valueProgram).slice(true);

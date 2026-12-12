@@ -21,7 +21,9 @@ struct SceneMaterialData
     float diffuseTransmission[4] = {1.0f, 1.0f, 1.0f, 0.0f};
     float rtxcrHairBaseColor[4] = {0.2f, 0.2f, 0.2f, 0.0f};
     float rtxcrHairParams0[4] = {0.3f, 0.3f, 1.55f, 3.0f};
-    float rtxcrHairParams1[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    // w holds thin-fabric grazing opacity multiplier [0, 4] for ALPHA_BLEND surfaces (1.0 = default).
+    float rtxcrHairParams1[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    // w holds explicit thin-fabric denier rating [0, 120] for ALPHA_BLEND surfaces (0.0 = auto).
     float rtxcrHairDiffuseTint[4] = {};
     struct TextureInfo
     {

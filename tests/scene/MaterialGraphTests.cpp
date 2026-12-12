@@ -653,5 +653,86 @@ TEST(MaterialGraph, ClearcoatShowcaseCompilesResolvesAndLoads)
         EXPECT_GE(mat.valueParameterMetadata.size(), 5u) << mat.name;
     }
 }
+
+TEST(MaterialGraph, ThinFabricBlendOutputCompilesWithoutChangingCodeIdentity)
+{
+    CompiledMaterialFrontend baseCompiled, blendCompiled, veilCompiled;
+    std::string error;
+
+    auto baseGraph = defaultMaterialGraph();
+    ASSERT_TRUE(compileMaterialGraph(baseGraph, baseCompiled, error)) << error;
+
+    auto blendGraph = baseGraph;
+    blendGraph["nodes"][2]["alphaMode"] = "blend";
+    blendGraph["nodes"][2]["thinFabricGrazing"] = 1.5;
+    blendGraph["nodes"][2]["thinFabricDenier"] = 80.0;
+    ASSERT_TRUE(compileMaterialGraph(blendGraph, blendCompiled, error)) << error;
+
+    // Grazing strength & denier are material data defaults, not shader code variants.
+    EXPECT_EQ(blendCompiled.signature, baseCompiled.signature);
+    EXPECT_EQ(blendCompiled.definition.implementation, "OpenPBR.Value");
+    bool sawBlend = false, sawGrazing = false, sawDenier = false;
+    for (const auto& feature : blendCompiled.definition.schema.features) {
+        if (feature.name == "alphaMode") {
+            EXPECT_EQ(feature.defaultValue, "blend");
+            sawBlend = true;
+        }
+    }
+    for (const auto& param : blendCompiled.definition.schema.parameters) {
+        if (param.name == "thinFabricGrazing") {
+            EXPECT_DOUBLE_EQ(param.defaultValue.get<double>(), 1.5);
+            sawGrazing = true;
+        } else if (param.name == "thinFabricDenier") {
+            EXPECT_DOUBLE_EQ(param.defaultValue.get<double>(), 80.0);
+            sawDenier = true;
+        }
+    }
+    EXPECT_TRUE(sawBlend && sawGrazing && sawDenier);
+    EXPECT_EQ(blendCompiled.reflection["thinFabric"]["alphaMode"], "blend");
+    EXPECT_DOUBLE_EQ(blendCompiled.reflection["thinFabric"]["denier"].get<double>(), 80.0);
+
+    // Lowering a BLEND OpenPBR.Value graph produces a valid RenderMaterial with matching grazing/denier.
+    ResolvedMaterialInstance resolved;
+    resolved.definition = blendCompiled.definition;
+    resolved.valueParameters = blendCompiled.definition.valueParameters;
+    for (const auto& p : resolved.definition.schema.parameters) { resolved.parameters[p.name] = p.defaultValue; }
+    for (const auto& r : resolved.definition.schema.resources) { resolved.resources[r.name] = r.defaultValue; }
+    for (const auto& f : resolved.definition.schema.features) { resolved.features[f.name] = f.defaultValue; }
+    scene::RenderMaterial lowered;
+    ASSERT_TRUE(lowerMaterialInstance(resolved, {}, lowered, error)) << error;
+    EXPECT_EQ(lowered.alphaMode, "BLEND");
+    EXPECT_FLOAT_EQ(lowered.thinFabricGrazing, 1.5f);
+    EXPECT_FLOAT_EQ(lowered.thinFabricDenier, 80.0f);
+
+    // White veil preset compiles cleanly and preserves signature.
+    auto veilGraph = baseGraph;
+    veilGraph["nodes"][2]["alphaMode"] = "blend";
+    veilGraph["nodes"][2]["thinFabricGrazing"] = 0.25;
+    veilGraph["nodes"][2]["thinFabricDenier"] = 0.0;
+    ASSERT_TRUE(compileMaterialGraph(veilGraph, veilCompiled, error)) << error;
+    EXPECT_EQ(veilCompiled.signature, baseCompiled.signature);
+
+    // Legacy Output node omitting alphaMode/thinFabricGrazing/thinFabricDenier compiles to defaults.
+    auto legacyGraph = baseGraph;
+    legacyGraph["nodes"][2].erase("alphaMode");
+    legacyGraph["nodes"][2].erase("thinFabricGrazing");
+    legacyGraph["nodes"][2].erase("thinFabricDenier");
+    CompiledMaterialFrontend legacyCompiled;
+    ASSERT_TRUE(compileMaterialGraph(legacyGraph, legacyCompiled, error)) << error;
+    EXPECT_EQ(legacyCompiled.signature, baseCompiled.signature);
+
+    // Reject custom Coverage IR on alphaMode=blend and out-of-range grazing/denier.
+    auto badCoverage = blendGraph;
+    badCoverage["nodes"][2]["inputs"]["coverage"] = {{"node", 1}};
+    EXPECT_FALSE(compileMaterialGraph(badCoverage, veilCompiled, error));
+
+    auto badGrazing = blendGraph;
+    badGrazing["nodes"][2]["thinFabricGrazing"] = 5.0;
+    EXPECT_FALSE(compileMaterialGraph(badGrazing, veilCompiled, error));
+
+    auto badDenier = blendGraph;
+    badDenier["nodes"][2]["thinFabricDenier"] = 200.0;
+    EXPECT_FALSE(compileMaterialGraph(badDenier, veilCompiled, error));
+}
 } // namespace
 } // namespace metallic::tests

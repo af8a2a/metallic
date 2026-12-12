@@ -545,7 +545,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         }
         const auto& transform = material.baseColorTexture.uvTransform;
         const float alphaModeCode = material.alphaMode == "BLEND" ? 2.f : (material.alphaMode == "MASK" ? 1.f : 0.f);
-        gpuMaterials.push_back({{material.baseColorFactor.w, material.alphaCutoff, alphaModeCode, 0},
+        gpuMaterials.push_back({{material.baseColorFactor.w, material.alphaCutoff, alphaModeCode, material.thinFabricDenier},
             {alpha, material.doubleSided ? 1u : 0u, 0, 0},
             {transform[0], transform[1], transform[2], 0}, {transform[3], transform[4], transform[5], 0}});
     }

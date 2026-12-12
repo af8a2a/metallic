@@ -323,7 +323,8 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
             coverageSources.push_back(coverageSource);
             std::string source;
             if (!surface.outputs().empty()) {
-                require((material.alphaMode == "OPAQUE" || material.alphaMode == "MASK") && !material.rtxcrHair && !material.unlit &&
+                require((material.alphaMode == "OPAQUE" || material.alphaMode == "MASK" || material.alphaMode == "BLEND") &&
+                    !material.rtxcrHair && !material.unlit &&
                     (material.transmissionFactor == 0.0f || (!surface.closure() && surface.outputs().contains("attenuationColor"))) && material.diffuseTransmissionFactor == 0.0f,
                     "Surface Value programs require lit Surface materials; transmission requires explicit OpenPBR attenuationColor, and diffuse transmission is unsupported");
                 source = surface.canonical();

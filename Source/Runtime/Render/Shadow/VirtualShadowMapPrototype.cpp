@@ -155,7 +155,7 @@ Result<> VirtualShadowMapPrototype::initialize(Device& device, const VirtualShad
             state->leases.push_back(*lease);
         }
         const float alphaModeCode = material.alphaMode == "BLEND" ? 2.f : (material.alphaMode == "MASK" ? 1.f : 0.f);
-        materials.push_back({{material.baseColorFactor.w, material.alphaCutoff, alphaModeCode, 0.f},
+        materials.push_back({{material.baseColorFactor.w, material.alphaCutoff, alphaModeCode, material.thinFabricDenier},
             {textureIndex, material.doubleSided ? 1u : 0u, 0, 0}});
     }
     const uint32_t pageCount = desc.virtualPagesX * desc.virtualPagesY;

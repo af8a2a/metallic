@@ -24,8 +24,11 @@ void vsmDepthFragmentMain(ShadowRasterVertex input, bool frontFace : SV_IsFrontF
     }
     CoverageResult coverage = program.evaluateCoverage(context, instance);
     if (context.alphaMode > 1.5) {
+        float shadowOpacity = material.alpha.w > 0.0
+            ? grazingThinFabricOpacity(coverage.opacity, 1.0, 0.0, 1.0, material.alpha.w)
+            : coverage.opacity;
         uint layerSeed = (input.materialIndex << 1u) | (frontFace ? 1u : 0u);
-        if (!coverageFromOpacityStochastic(context, coverage.opacity, uint2(input.position.xy), 0u, layerSeed).accepted) { discard; }
+        if (!coverageFromOpacityStochastic(context, shadowOpacity, uint2(input.position.xy), 0u, layerSeed).accepted) { discard; }
     } else if (!coverage.accepted) {
         discard;
     }

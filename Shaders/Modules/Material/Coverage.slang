@@ -80,23 +80,40 @@ public float stochasticCoverageThreshold(uint2 pixel, uint frameIndex, uint laye
 }
 
 // Physically motivated porous-weave grazing Fresnel opacity for single-pass
-// real-time ALPHA_BLEND thin fabrics (30D-40D sheer nylon stockings, chiffon
+// real-time ALPHA_BLEND thin fabrics (15D-120D sheer nylon stockings, chiffon
 // veils, lace). Porous cylindrical yarn meshes preserve open transmittance at
 // near-normal incidence (keeping multi-layer floating chiffon airy and leg
 // centers warm) while micro-filament self-occlusion thickens rapidly across
 // the oblique silhouette band (theta > 50 deg, |N.V| < 0.65) into a velvety
 // dark contour. Preserves exact 0.0 (cutout) and 1.0 (opaque embroidery)
 // boundaries and leaves wispy < 0.15 fringes feathery.
-public float grazingThinFabricOpacity(float baseOpacity, float absNoV, float linearAlbedoLuma)
+// grazingStrength=1.0, denier=0.0 falls back to the auto physical porous curve;
+// grazingStrength=0.0 disables grazing thickening (flat alpha / sheer veil);
+// denier>0 scales translucent-weave optical depth relative to a 30D reference
+// while preserving opaque embroidery motifs (>= 0.92).
+public float grazingThinFabricOpacity(
+    float baseOpacity,
+    float absNoV,
+    float linearAlbedoLuma,
+    float grazingStrength = 1.0,
+    float denier = 0.0)
 {
     float a0 = saturate(baseOpacity);
     if (a0 <= 0.0 || a0 >= 0.999) { return a0; }
     float mu = saturate(absNoV);
+    float g = clamp(grazingStrength, 0.0, 4.0);
+    float d = clamp(denier, 0.0, 120.0);
     float absorptance = saturate(1.0 - sqrt(max(linearAlbedoLuma, 0.0)) * 1.4);
     float denierBody = smoothstep(0.15, 0.35, a0);
     float darkFabric = absorptance * denierBody;
+    float denierRatio = d > 0.0 ? pow(d / 30.0, 0.78) : 1.0;
+    float sheerBand = 1.0 - smoothstep(0.75, 0.92, a0);
+    float bodyMask = denierBody * sheerBand;
+    float baseScale = (1.0 + 0.10 * darkFabric * min(g, 1.0)) * (1.0 + (denierRatio - 1.0) * bodyMask);
     float grazingFresnel = pow(max(1.0 - mu, 0.0), 2.6);
-    float opticalDepthScale = 1.0 + 0.10 * darkFabric + (1.20 + 3.00 * darkFabric) * grazingFresnel;
+    float grazingAdd = g * (1.20 + 3.00 * darkFabric) * grazingFresnel *
+        (1.0 + (min(denierRatio, 2.0) - 1.0) * 0.35 * bodyMask);
+    float opticalDepthScale = max(baseScale + grazingAdd, 0.0);
     return saturate(1.0 - pow(max(1.0 - a0, 1.0e-5), opticalDepthScale));
 }
 

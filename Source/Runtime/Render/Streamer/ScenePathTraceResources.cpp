@@ -1101,9 +1101,11 @@ ScenePathTraceGPUMaterial makeMaterial(
     gpuMaterial.rtxcrHairParams1[0] = material.rtxcrHairMelanin;
     gpuMaterial.rtxcrHairParams1[1] = material.rtxcrHairMelaninRedness;
     gpuMaterial.rtxcrHairParams1[2] = material.rtxcrHairDiffuseReflectionWeight;
+    gpuMaterial.rtxcrHairParams1[3] = material.thinFabricGrazing;
     gpuMaterial.rtxcrHairDiffuseTint[0] = material.rtxcrHairDiffuseReflectionTint.x;
     gpuMaterial.rtxcrHairDiffuseTint[1] = material.rtxcrHairDiffuseReflectionTint.y;
     gpuMaterial.rtxcrHairDiffuseTint[2] = material.rtxcrHairDiffuseReflectionTint.z;
+    gpuMaterial.rtxcrHairDiffuseTint[3] = material.thinFabricDenier;
     const auto makeTextureInfo = [&](const scene::RenderTextureInfo& info,
                                      std::string_view label) {
         return makeGpuTextureInfo(

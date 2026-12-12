@@ -61,7 +61,17 @@ bool EditorApplication::applyMaterialGraph(int32_t materialIndex, const material
     after.valueProgram = compiled.definition.surfaceProgram;
     after.materialGraphSource = compiled.definition.materialGraphSource;
     for (const auto& feature : compiled.definition.schema.features) {
-        if (feature.name == "alphaMode") { after.alphaMode = feature.defaultValue == "mask" ? "MASK" : "OPAQUE"; }
+        if (feature.name == "alphaMode") {
+            after.alphaMode = feature.defaultValue == "blend" ? "BLEND"
+                : (feature.defaultValue == "mask" ? "MASK" : "OPAQUE");
+        }
+    }
+    for (const auto& param : compiled.definition.schema.parameters) {
+        if (param.name == "thinFabricGrazing" && param.defaultValue.is_number()) {
+            after.thinFabricGrazing = param.defaultValue.get<float>();
+        } else if (param.name == "thinFabricDenier" && param.defaultValue.is_number()) {
+            after.thinFabricDenier = param.defaultValue.get<float>();
+        }
     }
     after.valueParameters.fill(0);
     for (const auto& [slot,value] : compiled.definition.valueParameters.items()) {
@@ -86,7 +96,7 @@ bool EditorApplication::applyMaterialGraph(int32_t materialIndex, const material
         return false;
     }
     if (!applySceneEditValue(scene::kNullSceneEntity,MaterialEditValue{materialIndex,after})) {
-        sceneStatus_ = "Material Graph rejected: use a lit opaque/MASK material without transmission. " + scene_.documentWarning();
+        sceneStatus_ = "Material Graph rejected: use a lit opaque/MASK/BLEND material without incompatible transmission. " + scene_.documentWarning();
         return false;
     }
     pushSceneEditCommand(scene::kNullSceneEntity,scene_.sceneGraph().lifetimeRevision(),
@@ -160,12 +170,15 @@ bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view 
             // Every property used by the inspector must have the prototype's shape.
             for (const auto& [key,value] : prototype.items()) {
                 if (!node.contains(key)) {
-                    if (node["kind"] == "Parameter" && (key == "name" || key == "paramType" || key == "min" || key == "max")) {
+                    if ((node["kind"] == "Parameter" && (key == "name" || key == "paramType" || key == "min" || key == "max")) ||
+                        (node["kind"] == "Output" && (key == "alphaMode" || key == "thinFabricGrazing" || key == "thinFabricDenier"))) {
                         node[key] = value;
                     } else {
                         throw std::runtime_error("Missing node property " + key);
                     }
                 } else if (value.is_string() && !node[key].is_string()) {
+                    throw std::runtime_error("Invalid node property " + key);
+                } else if (value.is_number() && !node[key].is_number()) {
                     throw std::runtime_error("Invalid node property " + key);
                 }
             }
@@ -194,6 +207,18 @@ bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view 
                 }
             }
             if (node["kind"] == "Parameter" && (!node["slot"].is_number_integer() || node["slot"] < 0 || node["slot"] >= static_cast<int>(scene::kMaterialValueParameterSlots))) { throw std::runtime_error("Invalid parameter slot"); }
+            if (node["kind"] == "Output") {
+                const auto alphaMode = node.value("alphaMode", std::string("auto"));
+                if (alphaMode != "auto" && alphaMode != "opaque" && alphaMode != "mask" && alphaMode != "blend") {
+                    throw std::runtime_error("Invalid Output alphaMode");
+                }
+                const float grazing = node.value("thinFabricGrazing", 1.0f);
+                const float denier = node.value("thinFabricDenier", 0.0f);
+                if (!std::isfinite(grazing) || grazing < 0.0f || grazing > 4.0f ||
+                    !std::isfinite(denier) || denier < 0.0f || denier > 120.0f) {
+                    throw std::runtime_error("Output thin-fabric grazing/denier out of range");
+                }
+            }
             if (node["kind"] == "Constant") { validateValue(node["value"]); }
             if (node["kind"] == "Parameter") { validateValue(node["default"]); }
         }
@@ -240,7 +265,49 @@ void EditorMaterialGraph::properties()
     auto& n = *node;
     const auto kind = n["kind"].get<std::string>();
     ImGui::Text("%s #%d", kind.c_str(), selected_);
-    if (kind == "Output" && ImGui::Button("Use as graph output")) { graph_["output"] = selected_; }
+    if (kind == "Output") {
+        if (ImGui::Button("Use as graph output")) { graph_["output"] = selected_; }
+        if (!n.contains("alphaMode") || !n["alphaMode"].is_string()) { n["alphaMode"] = "auto"; }
+        if (!n.contains("thinFabricGrazing") || !n["thinFabricGrazing"].is_number()) { n["thinFabricGrazing"] = 1.0; }
+        if (!n.contains("thinFabricDenier") || !n["thinFabricDenier"].is_number()) { n["thinFabricDenier"] = 0.0; }
+        combo("Alpha mode", n["alphaMode"], {"auto", "opaque", "mask", "blend"});
+        const bool isBlend = n["alphaMode"] == "blend";
+        const auto drawThinFabricControls = [&]() {
+            const auto preset = [&](const char* label, float grazing, float denier) {
+                if (ImGui::SmallButton(label)) {
+                    n["alphaMode"] = "blend";
+                    n["thinFabricGrazing"] = grazing;
+                    n["thinFabricDenier"] = denier;
+                }
+            };
+            preset("Auto", 1.0f, 0.0f); ImGui::SameLine();
+            preset("White Veil", 0.25f, 0.0f); ImGui::SameLine();
+            preset("15D", 0.75f, 15.0f); ImGui::SameLine();
+            preset("30D", 1.0f, 30.0f); ImGui::SameLine();
+            preset("80D", 1.5f, 80.0f);
+            float grazing = n["thinFabricGrazing"].get<float>();
+            if (ImGui::SliderFloat("Grazing opacity", &grazing, 0.0f, 4.0f, "%.2f")) {
+                n["thinFabricGrazing"] = grazing;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Porous-weave grazing Fresnel strength [0..4]. 0 = flat alpha, 1 = physical default.");
+            }
+            float denier = n["thinFabricDenier"].get<float>();
+            if (ImGui::SliderFloat("Fabric denier (D)", &denier, 0.0f, 120.0f, "%.0f D")) {
+                n["thinFabricDenier"] = denier;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("0 D = auto from texture alpha. 15D = ultra-sheer, 30D = classic sheer, 80D = dense velvet tights.");
+            }
+        };
+        if (isBlend) {
+            ImGui::SeparatorText("Thin Fabric (ALPHA_BLEND)");
+            drawThinFabricControls();
+        } else if (ImGui::TreeNode("Thin Fabric (ALPHA_BLEND)")) {
+            drawThinFabricControls();
+            ImGui::TreePop();
+        }
+    }
     if (kind == "Constant") { editValue("Value", n["value"]); }
     if (kind == "Parameter") {
         int slot = n["slot"].get<int>();

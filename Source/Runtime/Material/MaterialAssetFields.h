@@ -17,6 +17,8 @@ inline constexpr std::array kScalars{
     ScalarField{"metalness", &RenderMaterial::metallicFactor, 0, 1},
     ScalarField{"roughness", &RenderMaterial::roughnessFactor, 0, 1},
     ScalarField{"alphaCutoff", &RenderMaterial::alphaCutoff, 0, 1},
+    ScalarField{"thinFabricGrazing", &RenderMaterial::thinFabricGrazing, 0, 4},
+    ScalarField{"thinFabricDenier", &RenderMaterial::thinFabricDenier, 0, 120},
     ScalarField{"normalScale", &RenderMaterial::normalTextureScale, -3.4028234663852886e38, 3.4028234663852886e38},
     ScalarField{"displacementMagnitude", &RenderMaterial::displacementMagnitude, -3.4028234663852886e38, 3.4028234663852886e38},
     ScalarField{"displacementCenter", &RenderMaterial::displacementCenter, 0, 1},

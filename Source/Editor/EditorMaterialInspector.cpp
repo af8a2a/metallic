@@ -201,7 +201,30 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
         }
         if (edited.alphaMode == "MASK") { scalar("Alpha cutoff", edited.alphaCutoff, 0.0f, 1.0f); }
         if (edited.alphaMode == "BLEND") {
-            ImGui::TextWrapped("VBuffer currently skips alpha-blended surfaces.");
+            ImGui::SeparatorText("Thin fabric / hosiery");
+            const auto preset = [&](const char* label, float grazing, float denier) {
+                if (ImGui::SmallButton(label)) {
+                    beginEdit();
+                    edited.thinFabricGrazing = grazing;
+                    edited.thinFabricDenier = denier;
+                    changed = true;
+                    editDeactivated = true;
+                }
+            };
+            preset("Auto", 1.0f, 0.0f); ImGui::SameLine();
+            preset("White Veil", 0.25f, 0.0f); ImGui::SameLine();
+            preset("15D", 0.75f, 15.0f); ImGui::SameLine();
+            preset("30D", 1.0f, 30.0f); ImGui::SameLine();
+            preset("80D", 1.5f, 80.0f);
+            scalar("Grazing opacity", edited.thinFabricGrazing, 0.0f, 4.0f, 0.02f);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Porous-weave grazing Fresnel strength [0..4]. 0 = flat alpha / white veil, 1 = physical default.");
+            }
+            scalar("Fabric denier (D)", edited.thinFabricDenier, 0.0f, 120.0f, 0.5f);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Explicit hosiery denier [0..120]. 0 = auto from texture alpha; 15D ultra-sheer, 30D classic, 80D dense tights.");
+            }
+            ImGui::TextDisabled("0 D falls back to the auto porous-weave curve.");
         }
         if (ImGui::Checkbox("Double sided", &edited.doubleSided)) {
             beginEdit();

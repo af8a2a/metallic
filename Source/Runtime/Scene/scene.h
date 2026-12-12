@@ -431,6 +431,10 @@ struct RenderMaterial {
     float3 emissiveFactor{0.0f, 0.0f, 0.0f};
     float alphaCutoff = 0.5f;
     std::string alphaMode = "OPAQUE";
+    // ALPHA_BLEND thin-fabric porous-weave grazing Fresnel opacity multiplier [0, 4] (1 = physical default).
+    float thinFabricGrazing = 1.0f;
+    // Explicit hosiery/sheer-fabric denier rating [0, 120] (0 = auto from texture alpha; e.g. 15D/30D/80D).
+    float thinFabricDenier = 0.0f;
     bool doubleSided = false;
     uint32_t decalReceiverMask = 1;
     float normalTextureScale = 1.0f;

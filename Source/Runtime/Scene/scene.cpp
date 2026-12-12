@@ -5255,7 +5255,9 @@ bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rh
         lhs.baseColorFactor.z == rhs.baseColorFactor.z && lhs.baseColorFactor.w == rhs.baseColorFactor.w &&
         lhs.metallicFactor == rhs.metallicFactor && lhs.roughnessFactor == rhs.roughnessFactor &&
         sameColor(lhs.emissiveFactor, rhs.emissiveFactor) && lhs.alphaCutoff == rhs.alphaCutoff &&
-        lhs.alphaMode == rhs.alphaMode && lhs.doubleSided == rhs.doubleSided &&
+        lhs.alphaMode == rhs.alphaMode &&
+        lhs.thinFabricGrazing == rhs.thinFabricGrazing && lhs.thinFabricDenier == rhs.thinFabricDenier &&
+        lhs.doubleSided == rhs.doubleSided &&
         lhs.decalReceiverMask == rhs.decalReceiverMask &&
         lhs.normalTextureScale == rhs.normalTextureScale && lhs.occlusionTextureStrength == rhs.occlusionTextureStrength &&
         lhs.specularFactor == rhs.specularFactor && sameColor(lhs.specularColorFactor, rhs.specularColorFactor) &&
@@ -5306,6 +5308,8 @@ bool validMaterialProperties(const RenderMaterial& properties)
         positive(properties.emissiveFactor.x) && positive(properties.emissiveFactor.y) && positive(properties.emissiveFactor.z) &&
         unit(properties.alphaCutoff) &&
         (properties.alphaMode == "OPAQUE" || properties.alphaMode == "MASK" || properties.alphaMode == "BLEND") &&
+        std::isfinite(properties.thinFabricGrazing) && properties.thinFabricGrazing >= 0.0f && properties.thinFabricGrazing <= 4.0f &&
+        std::isfinite(properties.thinFabricDenier) && properties.thinFabricDenier >= 0.0f && properties.thinFabricDenier <= 120.0f &&
         std::isfinite(properties.normalTextureScale) && unit(properties.occlusionTextureStrength) &&
         unit(properties.specularFactor) && color(properties.specularColorFactor) &&
         std::isfinite(properties.displacementMagnitude) && unit(properties.displacementCenter) &&
@@ -5345,6 +5349,8 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
     current.emissiveFactor = properties.emissiveFactor;
     current.alphaCutoff = properties.alphaCutoff;
     current.alphaMode = properties.alphaMode;
+    current.thinFabricGrazing = properties.thinFabricGrazing;
+    current.thinFabricDenier = properties.thinFabricDenier;
     current.doubleSided = properties.doubleSided;
     current.decalReceiverMask = properties.decalReceiverMask;
     current.normalTextureScale = properties.normalTextureScale;

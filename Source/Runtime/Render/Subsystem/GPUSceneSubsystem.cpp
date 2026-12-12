@@ -212,8 +212,8 @@ GPUSceneCPUUploadData buildGpuUploadData(
         gpu.textureParams = {
             source.normalTextureScale,
             source.occlusionTextureStrength,
-            0.0f,
-            0.0f,
+            source.thinFabricGrazing,
+            source.thinFabricDenier,
         };
         gpu.glassParams = {
             source.transmissionFactor,

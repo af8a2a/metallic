@@ -602,7 +602,8 @@ bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFa
     if (context.alphaMode > 1.5) {
         float3 baseRgb = saturate(material.baseColor.rgb * baseSample.rgb);
         float linearLuma = dot(baseRgb, float3(0.2126, 0.7152, 0.0722));
-        float effectiveOpacity = grazingThinFabricOpacity(coverage.opacity, absNoV, linearLuma);
+        float effectiveOpacity = grazingThinFabricOpacity(
+            coverage.opacity, absNoV, linearLuma, material.textureParams.z, material.textureParams.w);
         StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuf =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
         uint frameIndex = paramsBuf[0].frameIndex;
