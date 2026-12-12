@@ -545,9 +545,6 @@ public:
                     require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation,true,false)),preview.lastLog());
                     preview.setEnvironment({.enabled=false});
                     auto lighting=scene.lighting(); lighting.autoExposure.enabled=false;
-                    environment::WorldEnvironment celestial;
-                    auto& light = celestial.sun; light.enabled=true; light.illuminance=3;
-                    light.direction=float3(-.3f,-.4f,-1); preview.setWorldEnvironment(celestial); preview.setLighting(lighting);
                     auto graph=materialGraph(metadataOnly ? source : referencePath,cache);
                     const auto raster=graph.findNode("Raster")->id,deferred=graph.findNode("Deferred")->id;
                     const auto rasterProperties=[&]() {
@@ -590,7 +587,13 @@ public:
                         }
                         require(maximumArea>0,"Probe has no nondegenerate triangles");
                     }
-                    lighting.lights.front().direction=-probeDirection;
+                    // The directional source belongs to the world environment.
+                    // Imported probes need not contain any local lights.
+                    environment::WorldEnvironment celestial;
+                    celestial.sun.enabled=true;
+                    celestial.sun.illuminance=3;
+                    celestial.sun.direction=-probeDirection;
+                    require(preview.setWorldEnvironment(celestial),name+": failed to configure probe sun");
                     preview.setLighting(lighting);
                     const auto setCamera=[&](const float3& center,float radius) {
                         const auto eye=center+probeDirection*(radius*2.6f);
