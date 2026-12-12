@@ -532,6 +532,7 @@ public:
             {"lookdev_abeautiful_game.metallic_graph.json", "Slider.color"},
             {"material_visualization_abeautiful_game.metallic_graph.json", "MaterialViz.color"},
             {"native_strands.metallic_graph.json", "Fiber.color"},
+            {"character_metric_lumen_dlss.metallic_graph.json", {"FringeComposite.color", false, false, false, true}},
             {"groom_hair_library.metallic_graph.json", "Fiber.color"},
             {"groom_pathtracing_lss.metallic_graph.json", "PathTrace.color"},
             {"groom_pathtracing_lss_dlss_rr.metallic_graph.json", "DLSSRR.color"},
