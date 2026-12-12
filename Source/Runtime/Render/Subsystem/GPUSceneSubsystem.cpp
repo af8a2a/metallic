@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -133,15 +134,9 @@ GPUSceneGPUMaterialTextureInfo buildGpuMaterialTextureInfo(
     return texture;
 }
 
-GPUSceneCPUUploadData buildGpuUploadData(
-    const GPUScene& gpuScene)
+void buildGpuGeometryRecords(const GPUScene& gpuScene, GPUSceneCPUUploadData& data)
 {
-    GPUSceneCPUUploadData data;
     data.geometries.reserve(gpuScene.geometries().size());
-    data.materials.reserve(gpuScene.materials().size());
-    data.instances.reserve(gpuScene.instances().size());
-    data.drawInstanceIds.reserve(gpuScene.drawSet().instances.size());
-
     for (const GPUSceneGeometryRecord& geometry : gpuScene.geometries()) {
         GPUSceneGPUGeometryRecord gpu;
         gpu.source = {
@@ -187,7 +182,11 @@ GPUSceneCPUUploadData buildGpuUploadData(
 
         data.geometries.push_back(gpu);
     }
+}
 
+void buildGpuMaterialRecords(const GPUScene& gpuScene, GPUSceneCPUUploadData& data)
+{
+    data.materials.reserve(gpuScene.materials().size());
     for (const GPUSceneMaterialRecord& material : gpuScene.materials()) {
         const auto source = resolveWorkingMaterial(material.material);
         GPUSceneGPUMaterialRecord gpu;
@@ -256,8 +255,15 @@ GPUSceneCPUUploadData buildGpuUploadData(
         };
         data.materials.push_back(gpu);
     }
+}
 
+GPUSceneCPUUploadData buildGpuUploadData(const GPUScene& gpuScene)
+{
+    GPUSceneCPUUploadData data;
+    buildGpuGeometryRecords(gpuScene, data);
+    buildGpuMaterialRecords(gpuScene, data);
     data.instances = buildGpuInstanceRecords(gpuScene);
+    data.drawInstanceIds.reserve(gpuScene.drawSet().instances.size());
 
     const GPUSceneDrawSet& drawSet = gpuScene.drawSet();
     for (GPUSceneInstanceId id : drawSet.instances) {
@@ -322,6 +328,7 @@ struct GPUSceneSubsystem::GPUBufferResource {
 struct GPUSceneSubsystem::GPUResources {
     std::array<GPUBufferResource, kGPUSceneGlobalBufferKindCount> buffers;
     uint32_t generation = 0;
+    GPUSceneTableRevisions tableRevisions;
     uint64_t revision = 0;
 
     GPUBufferResource& resource(GPUSceneGlobalBufferKind kind)
@@ -1017,6 +1024,7 @@ Result<> GPUSceneSubsystem::beginFrame(
 
     const GPUSceneSourceView source =
         GPUSceneSourceView::fromScene(*sourceScene_, externalRevision, virtualLights);
+    const auto previousTables = scene_.drawSet().tableRevisions;
     const GPUSceneSyncResult syncResult = scene_.sync(source);
     if (syncResult == GPUSceneSyncResult::RebuildRequired) {
         Result<> result = scene_.rebuild(source, log);
@@ -1027,12 +1035,15 @@ Result<> GPUSceneSubsystem::beginFrame(
         changes |= RenderChangeBits::Geometry |
             RenderChangeBits::Material |
             RenderChangeBits::InvalidateTemporalHistory;
-    } else if (syncResult == GPUSceneSyncResult::Updated) {
-        requestUpload(PendingUpload::Instances);
-        changes |= RenderChangeBits::Geometry |
-            RenderChangeBits::InvalidateTemporalHistory;
-    } else if (syncResult == GPUSceneSyncResult::HistoryUpdated) {
-        requestUpload(PendingUpload::Instances);
+    } else if (syncResult == GPUSceneSyncResult::Updated || syncResult == GPUSceneSyncResult::HistoryUpdated) {
+        requestUpload(PendingUpload::Incremental);
+        const auto& tables = scene_.drawSet().tableRevisions;
+        if (tables.materials != previousTables.materials) {
+            changes |= RenderChangeBits::Material | RenderChangeBits::InvalidateTemporalHistory;
+        }
+        if (syncResult == GPUSceneSyncResult::Updated && tables.instances != previousTables.instances) {
+            changes |= RenderChangeBits::Geometry | RenderChangeBits::InvalidateTemporalHistory;
+        }
     }
     publishLightChanges();
     return {};
@@ -1066,18 +1077,22 @@ Result<> GPUSceneSubsystem::recordPreGraph(
         upload = PendingUpload::Full;
     } else if (gpuResources_->revision != drawSet.revision &&
         upload == PendingUpload::None) {
-        upload = PendingUpload::Instances;
+        upload = PendingUpload::Incremental;
     }
 
     Result<> result;
     if (upload != PendingUpload::None) {
         const auto previousResources = gpuResources_;
         const auto previousRevision = gpuResources_ != nullptr ? gpuResources_->revision : 0;
+        const auto previousTables = gpuResources_ ? gpuResources_->tableRevisions : GPUSceneTableRevisions{};
         const auto previousStats = gpuUploadStats_;
         result = context.host.deferSubmission(*context.commandBuffer, {},
-            [this, previousResources, previousRevision, previousStats, upload]() {
+            [this, previousResources, previousRevision, previousTables, previousStats, upload]() {
                 gpuResources_ = previousResources;
-                if (gpuResources_ != nullptr) { gpuResources_->revision = previousRevision; }
+                if (gpuResources_ != nullptr) {
+                    gpuResources_->revision = previousRevision;
+                    gpuResources_->tableRevisions = previousTables;
+                }
                 gpuUploadStats_ = previousStats;
                 scene_.invalidateGpuResources();
                 if (gpuResources_ != nullptr) { scene_.setGlobalBufferViews(gpuResources_->views()); }
@@ -1087,8 +1102,8 @@ Result<> GPUSceneSubsystem::recordPreGraph(
     }
     if (upload == PendingUpload::Full) {
         result = uploadFullScene(context, log);
-    } else if (upload == PendingUpload::Instances) {
-        result = uploadInstances(context, log);
+    } else if (upload == PendingUpload::Incremental) {
+        result = uploadChangedTables(context, log);
     } else if (!scene_.globalBufferViews().validFor(
                    drawSet.generation,
                    drawSet.revision)) {
@@ -1145,6 +1160,7 @@ Result<> GPUSceneSubsystem::uploadFullScene(
     auto next = std::make_shared<GPUResources>();
     next->generation = scene_.drawSet().generation;
     next->revision = scene_.drawSet().revision;
+    next->tableRevisions = scene_.drawSet().tableRevisions;
     auto uploads = std::make_shared<UploadResources>();
     struct PendingCopy {
         Buffer* source = nullptr;
@@ -1317,48 +1333,37 @@ Result<> GPUSceneSubsystem::uploadFullScene(
     return {};
 }
 
-Result<> GPUSceneSubsystem::uploadInstances(
-    const RenderSubsystemFrameContext& context,
-    std::string& log)
+template<typename Record>
+Result<> GPUSceneSubsystem::uploadTable(
+    const RenderSubsystemFrameContext& context, GPUSceneGlobalBufferKind kind,
+    const std::vector<Record>& records, std::string& log)
 {
-    if (gpuResources_ == nullptr ||
-        gpuResources_->generation != scene_.drawSet().generation) {
-        return uploadFullScene(context, log);
-    }
-    std::vector<GPUSceneGPUInstanceRecord> instances = buildGpuInstanceRecords(scene_);
-    if (instances.empty()) {
-        instances.emplace_back();
-    }
-    const uint64_t byteSize =
-        static_cast<uint64_t>(instances.size()) * sizeof(GPUSceneGPUInstanceRecord);
-    GPUBufferResource& resource =
-        gpuResources_->resource(GPUSceneGlobalBufferKind::Instances);
-    if (resource.buffer == nullptr || !resource.resource.valid() ||
-        resource.byteSize != byteSize ||
-        resource.structureStride != sizeof(GPUSceneGPUInstanceRecord)) {
-        return uploadFullScene(context, log);
-    }
+    const uint64_t byteSize = static_cast<uint64_t>(records.size()) * sizeof(Record);
+    GPUBufferResource& resource = gpuResources_->resource(kind);
+    // A capacity or layout change requires a new generation and a full upload.
+    assert(resource.buffer && resource.resource.valid() && resource.byteSize == byteSize &&
+        resource.structureStride == sizeof(Record));
 
     auto uploads = std::make_shared<UploadResources>();
     std::unique_ptr<Buffer> staging;
     Result<> result = device_->createBuffer(BufferDesc{
             .size = byteSize,
-            .structureStride = sizeof(GPUSceneGPUInstanceRecord),
+            .structureStride = sizeof(Record),
             .usage = BufferUsageBits::TransferSource,
             .memoryLocation = MemoryLocation::HostUpload,
             .queueAccess = QueueAccessBits::Graphics,
         }).transform([&](auto rhiValue) { staging = std::move(rhiValue); });
     if (!result || staging == nullptr) {
-        log = "GPUScene failed to create instance staging buffer: ";
+        log = "GPUScene failed to create table staging buffer: ";
         log += resultToString(result);
         return result ? makeError(Error::Failure) : result;
     }
     void* mapped = staging->map();
     if (mapped == nullptr) {
-        log = "GPUScene failed to map instance staging buffer";
+        log = "GPUScene failed to map table staging buffer";
         return makeError(Error::Failure);
     }
-    std::memcpy(mapped, instances.data(), static_cast<size_t>(byteSize));
+    std::memcpy(mapped, records.data(), static_cast<size_t>(byteSize));
     staging->flush({0, byteSize});
     staging->unmap();
 
@@ -1390,13 +1395,32 @@ Result<> GPUSceneSubsystem::uploadInstances(
 
     uploads->stagingBuffers.push_back(std::move(staging));
     context.host.retire(std::static_pointer_cast<void>(uploads));
-    gpuResources_->revision = scene_.drawSet().revision;
+    gpuUploadStats_.uploadedByteCount += byteSize;
+    return {};
+}
+
+Result<> GPUSceneSubsystem::uploadChangedTables(
+    const RenderSubsystemFrameContext& context,
+    std::string& log)
+{
+    const auto& drawSet = scene_.drawSet();
+    if (gpuResources_->tableRevisions.instances != drawSet.tableRevisions.instances) {
+        auto instances = buildGpuInstanceRecords(scene_);
+        if (auto result = uploadTable(context, GPUSceneGlobalBufferKind::Instances, instances, log); !result) { return result; }
+        ++gpuUploadStats_.instanceUploadCount;
+    }
+    if (gpuResources_->tableRevisions.materials != drawSet.tableRevisions.materials) {
+        GPUSceneCPUUploadData data;
+        buildGpuMaterialRecords(scene_, data);
+        if (auto result = uploadTable(context, GPUSceneGlobalBufferKind::Materials, data.materials, log); !result) { return result; }
+        ++gpuUploadStats_.materialUploadCount;
+    }
+    gpuResources_->revision = drawSet.revision;
+    gpuResources_->tableRevisions = drawSet.tableRevisions;
     if (!scene_.setGlobalBufferViews(gpuResources_->views())) {
-        log = "GPUScene failed to publish incrementally updated instance buffer views";
+        log = "GPUScene failed to publish incrementally updated buffer views";
         return makeError(Error::Failure);
     }
-    ++gpuUploadStats_.instanceUploadCount;
-    gpuUploadStats_.uploadedByteCount += byteSize;
     gpuUploadStats_.drawSetGeneration = gpuResources_->generation;
     gpuUploadStats_.drawSetRevision = gpuResources_->revision;
     return {};

@@ -227,11 +227,11 @@ bool sameGeometryPayload(
         sameVectorBytes(lhs.meshletLodTriangles, rhs.meshletLodTriangles);
 }
 
-uint64_t materialFingerprint(const scene::RenderMaterial& material)
+uint64_t materialFingerprint(const scene::RenderMaterial& material, const float4& baseColor)
 {
     uint64_t hash = kFnvOffsetBasis;
     hashString(hash, material.name);
-    hashValue(hash, material.baseColorFactor);
+    hashValue(hash, baseColor);
     hashValue(hash, material.metallicFactor);
     hashValue(hash, material.roughnessFactor);
     hashValue(hash, material.emissiveFactor);
@@ -662,7 +662,7 @@ Result<> GPUScene::rebuild(const GPUSceneSourceView& source, std::string& log)
             .index = static_cast<uint32_t>(materials_.size()),
             .generation = materialGeneration_,
         };
-        const uint64_t fingerprint = materialFingerprint(material);
+        const uint64_t fingerprint = materialFingerprint(material, material.baseColorFactor);
         materials_.push_back(GPUSceneMaterialRecord{
             .id = id,
             .sourceMaterialIndex = static_cast<int32_t>(index),
@@ -688,7 +688,7 @@ Result<> GPUScene::rebuild(const GPUSceneSourceView& source, std::string& log)
             .id = id,
             .material = fallback,
             .bucket = classifyGPUSceneMaterial(fallback),
-            .payloadFingerprint = materialFingerprint(fallback),
+            .payloadFingerprint = materialFingerprint(fallback, fallback.baseColorFactor),
             .fallback = true,
         });
         fallbackMaterial_ = id;
@@ -849,6 +849,8 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
         source.structuralRevision != sourceStructuralRevision_ ||
         source.contentRevision != sourceContentRevision_ ||
         source.externalRevision != sourceExternalRevision_;
+    struct ColorEdit { uint32_t index; uint64_t fingerprint; };
+    std::vector<ColorEdit> colorEdits;
     if (validateContent) {
         for (uint32_t index = 0; index < source.renderPrimitives.size(); ++index) {
             if (sourcePrimitiveFingerprint(source.renderPrimitives[index]) !=
@@ -857,9 +859,17 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
             }
         }
         for (uint32_t index = 0; index < source.materials.size(); ++index) {
-            if (materialFingerprint(source.materials[index]) != materialFingerprints_[index]) {
+            const auto& material = source.materials[index];
+            const uint64_t fingerprint = materialFingerprint(material, material.baseColorFactor);
+            if (fingerprint == materialFingerprints_[index]) { continue; }
+            // RGB alone cannot change draw buckets, instance flags or texture
+            // remaps. Defer all mutations until topology validation completes.
+            const auto& previous = materials_[materialForSourceMaterial_[index].index].material.baseColorFactor;
+            if (material.baseColorFactor.w != previous.w ||
+                materialFingerprint(material, previous) != materialFingerprints_[index]) {
                 return GPUSceneSyncResult::RebuildRequired;
             }
+            colorEdits.push_back({index, fingerprint});
         }
         for (uint32_t index = 0; index < source.renderNodes.size(); ++index) {
             if (renderNodeTopologyFingerprint(source.renderNodes[index]) !=
@@ -869,6 +879,12 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
         }
     }
 
+    for (const auto& edit : colorEdits) {
+        auto& record = materials_[materialForSourceMaterial_[edit.index].index];
+        record.material.baseColorFactor = source.materials[edit.index].baseColorFactor;
+        record.payloadFingerprint = edit.fingerprint;
+        materialFingerprints_[edit.index] = edit.fingerprint;
+    }
     bool updated = false;
     bool historyUpdated = false;
     for (uint32_t renderNodeIndex = 0; renderNodeIndex < source.renderNodes.size(); ++renderNodeIndex) {
@@ -904,7 +920,7 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
     sourceVisibilityRevision_ = source.visibilityRevision;
     sourceExternalRevision_ = source.externalRevision;
     const bool lightingUpdated = syncLights(source.renderLights, source.virtualLights);
-    if (!updated && !historyUpdated) {
+    if (!updated && !historyUpdated && colorEdits.empty()) {
         if (lightingUpdated) {
             return GPUSceneSyncResult::LightingUpdated;
         }
@@ -916,9 +932,11 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
     if (nextDrawSetRevision_ == 0) {
         nextDrawSetRevision_ = 1;
     }
+    if (updated || historyUpdated) { drawSet_.tableRevisions.instances = drawSet_.revision; }
+    if (!colorEdits.empty()) { drawSet_.tableRevisions.materials = drawSet_.revision; }
     stats_.drawSetRevision = drawSet_.revision;
     ++stats_.incrementalSyncCount;
-    if (updated) {
+    if (updated || !colorEdits.empty()) {
         ++temporalHistoryEpoch_;
         if (temporalHistoryEpoch_ == 0) {
             temporalHistoryEpoch_ = 1;
@@ -926,7 +944,7 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
     }
     invalidateVisibleDrawSets();
     invalidateGpuResources();
-    return updated ? GPUSceneSyncResult::Updated : GPUSceneSyncResult::HistoryUpdated;
+    return updated || !colorEdits.empty() ? GPUSceneSyncResult::Updated : GPUSceneSyncResult::HistoryUpdated;
 }
 
 bool GPUScene::syncLights(std::span<const scene::RenderLight> renderLights,
@@ -1030,6 +1048,7 @@ void GPUScene::rebuildDrawSet()
         drawSet_.buckets[index].push_back(id);
     }
     drawSet_.revision = nextDrawSetRevision_++;
+    drawSet_.tableRevisions = {drawSet_.revision, drawSet_.revision};
     if (nextDrawSetRevision_ == 0) {
         nextDrawSetRevision_ = 1;
     }

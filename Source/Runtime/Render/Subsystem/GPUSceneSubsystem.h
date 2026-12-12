@@ -27,6 +27,7 @@ struct GPUSceneSourceOverrideToken {
 struct GPUSceneGPUUploadStats {
     uint64_t fullUploadCount = 0;
     uint64_t instanceUploadCount = 0;
+    uint64_t materialUploadCount = 0;
     uint64_t uploadedByteCount = 0;
     uint32_t drawSetGeneration = 0;
     uint64_t drawSetRevision = 0;
@@ -307,7 +308,7 @@ private:
 
     enum class PendingUpload : uint8_t {
         None,
-        Instances,
+        Incremental,
         Full,
     };
 
@@ -317,9 +318,13 @@ private:
     Result<> uploadFullScene(
         const RenderSubsystemFrameContext& context,
         std::string& log);
-    Result<> uploadInstances(
+    Result<> uploadChangedTables(
         const RenderSubsystemFrameContext& context,
         std::string& log);
+    template<typename Record>
+    Result<> uploadTable(
+        const RenderSubsystemFrameContext& context, GPUSceneGlobalBufferKind kind,
+        const std::vector<Record>& records, std::string& log);
     static uint64_t viewResourceKey(GPUSceneViewId view);
     void retireViewGpuResources(std::shared_ptr<ViewGPUResources> resources);
 

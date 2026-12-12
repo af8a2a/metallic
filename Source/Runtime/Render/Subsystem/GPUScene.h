@@ -261,9 +261,17 @@ struct GPUSceneLightRecord {
     bool unbounded = false;
 };
 
+// Multiple syncs may precede a submission. Keep the last revision of each
+// mutable table independent so a later transform cannot hide a color edit.
+struct GPUSceneTableRevisions {
+    uint64_t instances = 0;
+    uint64_t materials = 0;
+};
+
 struct GPUSceneDrawSet {
     uint32_t generation = 0;
     uint64_t revision = 0;
+    GPUSceneTableRevisions tableRevisions;
     std::vector<GPUSceneInstanceId> instances;
     std::array<std::vector<GPUSceneInstanceId>, kGPUSceneDrawBucketCount> buckets;
     // Independent from mesh revisions: lighting edits must not invalidate HZB
