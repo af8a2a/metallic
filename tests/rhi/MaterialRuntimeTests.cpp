@@ -180,7 +180,20 @@ public:
                 return RHITestResult::fail("Authored Slab fixture failed: " + log);
             }
             const MaterialBindingGeneration slab(std::move(generation), nullptr);
-            if (slab.strictlyOpaqueShadows()) { return RHITestResult::fail("Authored Slab received strict opaque proof"); }
+            if (slab.strictlyOpaqueShadows() || !slab.strictlyOpaqueSurface()) {
+                return RHITestResult::fail("Slab must retain opaque surface shading but use ordered shadows");
+            }
+            // A built-in first instance cannot establish a scene-wide proof.
+            const std::array<SceneMaterialData, 2> mixedParameters{};
+            const std::array<scene::RenderMaterial, 2> mixedAuthored{{{}, authored}};
+            auto mixed = MaterialGeneration::create(mixedParameters, ++revision, log, mixedAuthored);
+            if (!mixed || mixed->programCount() != 2u || mixed->instances()[1].program->definition->id != expected) {
+                return RHITestResult::fail("Mixed Slab fixture failed: " + log);
+            }
+            const MaterialBindingGeneration binding(std::move(mixed), nullptr);
+            if (binding.strictlyOpaqueShadows() || !binding.strictlyOpaqueSurface() || !opaque->strictlyOpaqueShadows()) {
+                return RHITestResult::fail("Mixed Slab publication retained or mutated the wrong shadow classification");
+            }
         }
         for (const auto& values : {surface, coverage}) {
             const auto programmed = bind({&builtin, 1}, values);
@@ -188,7 +201,7 @@ public:
                 return RHITestResult::fail("Custom program bypassed strict opaque scene classification");
             }
         }
-        return RHITestResult::pass("Opaque proof, eight excluded cases, custom Surface/Coverage and immutable publication edits");
+        return RHITestResult::pass("Builtin shadow proof revoked by alpha, transmission, fiber, Surface/Coverage and pure or mixed Slabs");
     }
 };
 METALLIC_REGISTER_RHI_TEST(MaterialStrictOpaqueShadowTest);
