@@ -18,8 +18,9 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "Tools/Perf"))
 import ValidatePathTraceFunctionBoundaries as harness
+from ValidatePathTraceBackend import OWNERSHIP_INPUTS
 
-TARGET = "Modules/OpenPBRPathTracing/OpenPBRPathTrace.slang"
+TARGET = "Modules/OpenPBRShadowTransmittance.slang"
 SIGNATURE = "public float3 openPbrShadowTransmittance("
 
 
@@ -63,9 +64,8 @@ class FunctionBoundaryTests(unittest.TestCase):
             target = self.root / "Shaders" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "Shaders" / name, target)
-        for name in ("Source/Runtime/Render/Core/NamedResourceParameters.h", "Source/Runtime/Render/Core/ColorSpaceMatrices.h",
-                "Source/Runtime/Render/Environment/AtmosphereKernelParameters.h", "Source/Runtime/Render/Material/MaterialValueProgram.cpp",
-                "Source/Runtime/Render/Material/SceneMaterialData.h", "Tools/CheckShaderModules.py"):
+        for name in (*OWNERSHIP_INPUTS, "Source/Runtime/Render/Material/SceneMaterialData.h",
+                "Tools/CheckShaderModules.py"):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
@@ -143,10 +143,24 @@ class FunctionBoundaryTests(unittest.TestCase):
         emitted = candidate["files"][TARGET]
         self.assertEqual(emitted.count("[noinline]"), source.count("[noinline]") + 1)
         self.assertEqual(emitted.replace("[noinline]" + newline + SIGNATURE, SIGNATURE, 1), source)
-        self.assertEqual(emitted.count("implementing OpenPBRPathTracing;"), 1)
+        self.assertEqual(emitted.count("module OpenPBRShadowTransmittance;"), 1)
         self.assertNotIn("SceneSurfaceMaterialReads", emitted)
         self.assertNotIn("NoFiberOpenPBRBackend", emitted)
         self.assertIn("materialDomain(shadowTransport) == kMaterialDomainFiber", emitted)
+
+    def test_overlay_requires_current_shadow_module_and_export(self):
+        for name, token in ((harness.overlay.OWNER_SOURCE, "__exported import OpenPBRShadowTransmittance;"),
+                            (TARGET, "module OpenPBRShadowTransmittance;")):
+            with self.subTest(name=name):
+                path = self.root / "Shaders" / name
+                original = path.read_bytes()
+                self.assertEqual(original.count(token.encode()), 1)
+                try:
+                    path.write_bytes(original.replace(token.encode(), b""))
+                    with self.assertRaises(ValueError):
+                        harness.overlay.plan_overlay(self.root / "Shaders", "original-general")
+                finally:
+                    path.write_bytes(original)
 
     def test_overlay_rejects_unknown_or_preannotated_source_instead_of_combining_experiments(self):
         for arm in ("backend-link-no-fiber", "material-narrow-general", "shadow", None):
