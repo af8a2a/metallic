@@ -675,6 +675,13 @@ public:
                 if (!condition) { throw std::runtime_error(message + ": " + log); }
             };
             const auto root = std::filesystem::absolute(context.outputDirectory);
+            const auto writeFile = [&](const std::string& name, const auto& data, std::ios::openmode mode = std::ios::out) {
+                std::ofstream output(root / name, mode);
+                output.write(reinterpret_cast<const char*>(data.data()),
+                    static_cast<std::streamsize>(data.size() * sizeof(data[0])));
+                output.close();
+                check(output, "Write " + name);
+            };
             const auto source = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/LookDev/OpenPBRDefault";
             std::ifstream file(source / "OpenPbrDefault.gltf");
             auto gltf = Json::parse(file);
@@ -689,7 +696,7 @@ public:
             // no environment/lights, nonzero receiver radiance proves secondary
             // hits execute the scene's dynamic Slab program and emission.
             const std::array<float, 18> vertices{-20,-20,5, -20,20,5, 20,20,5, -20,-20,5, 20,20,5, 20,-20,5};
-            { std::ofstream binary(root / "emitter.bin", std::ios::binary); binary.write(reinterpret_cast<const char*>(vertices.data()), sizeof(vertices)); }
+            writeFile("emitter.bin", vertices, std::ios::binary);
             const auto buffer = gltf["buffers"].size(), view = gltf["bufferViews"].size(), accessor = gltf["accessors"].size();
             gltf["buffers"].push_back({{"uri", "emitter.bin"}, {"byteLength", sizeof(vertices)}});
             gltf["bufferViews"].push_back({{"buffer", buffer}, {"byteLength", sizeof(vertices)}});
@@ -699,7 +706,7 @@ public:
             gltf["nodes"].push_back({{"mesh", 2}, {"name", "Secondary-only Slab emitter"}});
             gltf["scenes"][0]["nodes"].push_back(gltf["nodes"].size() - 1);
             const auto scenePath = root / "ClosureScene.gltf";
-            { std::ofstream sceneFile(scenePath); sceneFile << gltf.dump(2); }
+            writeFile(scenePath.filename().string(), gltf.dump(2));
             // Avoid inheriting overrides from a previous run in this fixture directory.
             std::filesystem::remove(root / "ClosureScene.metallic_scene.json");
             const Json parameter{{"op", "parameter"}, {"index", 0}};
@@ -721,7 +728,7 @@ public:
                 definition.surfaceProgram = Json{{"version", 3}, {"nodes", Json::object()},
                     {"outputs", {{"emissive", {{"op", "parameter"}, {"index", 2}}}}}, {"closure", closure}}.dump();
                 definition.valueParameters = {{"0", {0.35,0.45,0.55,0}}};
-                { std::ofstream definitionFile(root / (name + ".materialdef")); definitionFile << material::serializeMaterialDefinition(definition); }
+                writeFile(name + ".materialdef", material::serializeMaterialDefinition(definition));
                 material::MaterialInstance instance; instance.definition = "asset://" + name + ".materialdef";
                 if (name == "Single") { instance.resources["baseColorTexture"] = "asset://White.png"; }
                 check(library.save("asset://" + name + ".material", instance, log), "Save Slab asset");
@@ -770,8 +777,8 @@ public:
                 check(preview.readbackFormat() == Format::RGBA32Sfloat && bytes.size() == 128*128*16, "HDR readback");
                 std::vector<float> pixels(bytes.size()/4); std::memcpy(pixels.data(), bytes.data(), bytes.size());
                 for (float value : pixels) { check(std::isfinite(value), "Nonfinite Slab image"); }
-                std::ofstream hdr(root / (label + ".rgba32f"), std::ios::binary); hdr.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                check(saveRgba8Png(root / (label + ".png"), reinterpret_cast<const uint8_t*>(preview.pixels().data()), 128, 128, log), "Save evidence");
+                writeFile(label + ".rgba32f", bytes, std::ios::binary);
+                check(saveRgba8Png(root / (label + ".png"), reinterpret_cast<const uint8_t*>(preview.pixels().data()), 128, 128, log), "Save " + label + ".png");
                 return pixels;
             };
             const auto energy = [](const auto& pixels) { double sum = 0; for (size_t i = 0; i < pixels.size(); ++i) { if (i % 4 != 3) { sum += std::abs(pixels[i]); } } return sum; };
@@ -817,15 +824,13 @@ public:
                     break;
                 }
             }
-            std::ofstream(root / "ClosureGeometryWarmup.json") << Json{{"frames", geometryFrames},
+            writeFile("ClosureGeometryWarmup.json", Json{{"frames", geometryFrames},
                 {"warmupFrames", geometryWarmupFrames}, {"stableGeometryFrames", stableGeometryFrames},
                 {"settled", geometrySettled},
-                {"scope", "Same binned geometryNormal view; minimum 32 frames and 8 unchanged geometry frames with fallback readiness; detail cut is not inferred from fallback readiness"}}.dump(2);
+                {"scope", "Same binned geometryNormal view; minimum 32 frames and 8 unchanged geometry frames with fallback readiness; detail cut is not inferred from fallback readiness"}}.dump(2));
             check(geometrySettled, "Closure scene geometry did not stabilize within 256 frames");
-            { std::ofstream hdr(root / "geometry-initial.rgba32f", std::ios::binary);
-                hdr.write(reinterpret_cast<const char*>(firstGeometryBytes.data()), firstGeometryBytes.size()); }
-            { std::ofstream hdr(root / "geometry-stable.rgba32f", std::ios::binary);
-                const auto& bytes = preview.readbackBytes(); hdr.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
+            writeFile("geometry-initial.rgba32f", firstGeometryBytes, std::ios::binary);
+            writeFile("geometry-stable.rgba32f", preview.readbackBytes(), std::ios::binary);
             check(saveRgba8Png(root / "geometry-initial.png", reinterpret_cast<const uint8_t*>(firstGeometryPixels.data()), 128, 128, log), "Save initial geometry");
             check(saveRgba8Png(root / "geometry-stable.png", reinterpret_cast<const uint8_t*>(preview.pixels().data()), 128, 128, log), "Save stable geometry");
             check(sample.graph.setNodeRuntimeProperty(referenceId, "debugView", "final") &&
@@ -859,7 +864,7 @@ public:
                 const auto repeatedUnbinned = capture("Deferred.color", "bin-diagnostic-final-unbinned");
                 diagnostics["repeatedLighting"] = {{"relativeError", error(repeatedBinned, repeatedUnbinned)},
                     {"binnedEnergy", energy(repeatedBinned)}, {"unbinnedEnergy", energy(repeatedUnbinned)}};
-                std::ofstream(root / "ClosureBinningDifference.json") << diagnostics.dump(2);
+                writeFile("ClosureBinningDifference.json", diagnostics.dump(2));
             }
             check(binError < 1e-5, "Actual Program/Family bins changed lighting (relative error " + std::to_string(binError) + ")");
             setBinning("materialBinning", true);
@@ -931,7 +936,7 @@ public:
                 {"indexMatchRelativeError", error(transparent, matched)}, {"ptIndexMatchRelativeError", error(transparentPT, matchedPT)},
                 {"vbufferClear", energy(clear)}, {"vbufferAbsorbing", energy(coat)},
                 {"ptClear", energy(clearPT)}, {"ptAbsorbing", energy(coatPT)}};
-            std::ofstream(root / "DielectricLayer.json") << coatMetrics.dump(2);
+            writeFile("DielectricLayer.json", coatMetrics.dump(2));
             check(error(coat, coatUnbinned) < 1e-5, "Binning changed dielectric scattering");
             check(error(transparent, matched) < 1e-5 && error(transparentPT, matchedPT) < 1e-5,
                 "Matched IOR and zero thickness did not recover the bare substrate");
@@ -965,7 +970,7 @@ public:
             const auto restart = [&] {
                 preview = RenderGraphPreviewRenderer{};
                 preview.bindRuntimeScene(&reloaded); preview.setWorldEnvironment(celestial);
-            preview.setEnvironment(environment); preview.setLighting(lighting);
+                preview.setEnvironment(environment); preview.setLighting(lighting);
                 check(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 10000}, log), "Configure environment");
                 preview.setRawReadbackEnabled(true);
                 check(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false), "Restart deterministic renderer");
@@ -982,13 +987,56 @@ public:
             environment.enabled = true; environment.path = root / "White.png";
             check(reloaded.setMaterialAsset(1, "asset://Layer.material", root, log), "Bind IBL Layer");
             restart();
-            const auto ibl = capture("Deferred.color", "environment-layer");
-            const auto& environmentSnapshot = preview.subsystemHost()->get<EnvironmentLightingSubsystem>()->snapshot();
-            check(environmentSnapshot.status == EnvironmentLightingStatus::Ready && environmentSnapshot.mapAvailable, "IBL source not ready");
-            edited = reloaded.materials()[1]; edited.valueParameters[4] = edited.valueParameters[5] = edited.valueParameters[6] = 2;
+            // A restart also restarts geometry streaming. With the unedited
+            // material, root refinement alone can exceed the absorption gate.
+            // Wait for the VBuffer cut used by Deferred, without advancing the
+            // frame-zero path tracing oracles above or below this comparison.
+            const auto resident = [&] {
+                return std::ranges::any_of(preview.executionStats().streaming, [](const auto& stream) {
+                    return stream.passName == "VBuffer" && stream.totalPages &&
+                        stream.residentPages == stream.totalPages && !stream.pendingPages &&
+                        !stream.texturePendingBytes;
+                });
+            };
+            uint32_t iblWarmup = 0;
+            do {
+                const auto rendered = preview.render(sample.graph, 128, 128, "Deferred.color");
+                check(rendered, "IBL geometry warmup " + preview.lastLog());
+                ++iblWarmup;
+            } while (!resident() && iblWarmup < 64);
+            check(resident(), "IBL VBuffer did not reach full residency within 64 frames");
+            const auto& env = preview.subsystemHost()->get<EnvironmentLightingSubsystem>()->snapshot();
+            check(env.status == EnvironmentLightingStatus::Ready && env.mapAvailable &&
+                env.settings.path == environment.path, "Requested IBL source not ready");
+            const auto revision = env.resourceRevision;
+            const auto captureLayer = [&](const char* label) {
+                auto pixels = capture("Deferred.color", label);
+                const auto& snapshot = preview.subsystemHost()->get<EnvironmentLightingSubsystem>()->snapshot();
+                check(resident() && snapshot.status == EnvironmentLightingStatus::Ready && snapshot.mapAvailable &&
+                    snapshot.resourceRevision == revision, std::string("IBL inputs changed during ") + label);
+                return pixels;
+            };
+            const auto ibl = captureLayer("environment-layer");
+            check(captureLayer("environment-layer-unchanged") == ibl, "Unedited IBL Layer changed");
+            const auto clearLayer = reloaded.materials()[1];
+            edited = clearLayer;
+            edited.valueParameters[4] = edited.valueParameters[5] = edited.valueParameters[6] = 2;
             check(reloaded.setMaterialProperties(1, edited), "Edit IBL optical depth");
-            const auto iblAbsorbed = capture("Deferred.color", "environment-layer-absorbed");
+            const auto iblAbsorbed = captureLayer("environment-layer-absorbed");
             check(energy(iblAbsorbed) < energy(ibl) * 0.999, "IBL ignored actual Layer closure");
+            uint32_t darkerPixels = 0;
+            for (size_t i = 0; i < ibl.size(); i += 4) {
+                if (iblAbsorbed[i + 3] != ibl[i + 3]) { throw std::runtime_error("IBL absorption changed alpha"); }
+                bool darker = false;
+                for (size_t c = i; c < i + 3; ++c) {
+                    if (iblAbsorbed[c] > ibl[c] + 1e-6f) { throw std::runtime_error("IBL absorption increased radiance"); }
+                    darker |= iblAbsorbed[c] < ibl[c] - 1e-6f;
+                }
+                darkerPixels += darker;
+            }
+            check(reloaded.setMaterialProperties(1, clearLayer), "Undo IBL optical depth");
+            check(captureLayer("environment-layer-restored") == ibl, "Undo failed to restore the IBL Layer");
+            check(reloaded.setMaterialProperties(1, edited), "Reapply optical depth for mixed secondary hits");
             // M8: a ray-only graph can mix Fiber receivers and Surface Slab
             // secondary hits. No opaque VBuffer or screen closure is available.
             auto rayProperties = sample.graph.findNode("Reference")->properties;
@@ -1019,12 +1067,14 @@ public:
             restart();
             const auto mixedFiberEdited = capture("Reference.color", "mixed-fiber-surface-melanin");
             check(error(mixedFiberEdited, mixedDoubled) > 0.001, "Mixed indirect radiance did not execute Fiber scattering");
-            std::ofstream(root / "ClosureSceneAcceptance.json") << Json{{"programs", 3}, {"dielectricLayer", coatMetrics}, {"binRelativeError", error(direct, unbinned)},
+            writeFile("ClosureSceneAcceptance.json", Json{{"programs", 3}, {"dielectricLayer", coatMetrics}, {"binRelativeError", error(direct, unbinned)},
                 {"ptLayerBoundaryError", error(directPT, transparentPT)},
                 {"layerBoundaryError", error(direct, transparent)}, {"secondaryEnergy", energy(secondary)},
+                {"iblLayer", {{"warmupFrames", iblWarmup}, {"environmentRevision", revision}, {"darkerPixels", darkerPixels},
+                    {"clearEnergy", energy(ibl)}, {"absorbedEnergy", energy(iblAbsorbed)}}},
                 {"secondaryLinearityError", error(doubled, secondary, 2)}, {"mixedSecondaryEnergy", energy(mixedSecondary)},
                 {"mixedSecondaryLinearityError", error(mixedDoubled, mixedSecondary, 2)},
-                {"mixedFiberEditRelativeDifference", error(mixedFiberEdited, mixedDoubled)}}.dump(2);
+                {"mixedFiberEditRelativeDifference", error(mixedFiberEdited, mixedDoubled)}}.dump(2));
             return RHITestResult::pass("Single, Mix, Layer, dielectric PT/VBuffer agreement, bins, dynamic scattering and secondary emission");
         } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
     }
