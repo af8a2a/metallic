@@ -202,7 +202,10 @@ def reject_retired_properties(graph):
     for node in graph["nodes"]:
         if node.get("type") not in ("VirtualShadowMapPass", "VirtualShadowMapLightsPass"):
             continue
-        retired = RETIRED_PROPERTIES.intersection(node.get("properties", {}))
+        properties = node.get("properties", {})
+        if not isinstance(properties, dict):
+            raise ValueError(f"VSM properties on {node.get('name')} must be an object")
+        retired = RETIRED_PROPERTIES.intersection(properties)
         if retired:
             raise ValueError(f"Retired VSM graph properties on {node.get('name')}: {', '.join(sorted(retired))}; remove them because these paths are unconditional")
 
@@ -219,6 +222,16 @@ def prepare_plan(args):
         graph = (cases.parent / spec["cases"][0]["graph"]).resolve()
         graph_data = acceptance.read(graph)
         reject_retired_properties(graph_data)
+        # Check new captures only. Historical packages keep their original
+        # workload and verification rules, including the per-face control.
+        overrides = spec["cases"][0].get("shadowProperties", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("shadowProperties must be an object")
+        settings = [overrides]
+        settings.extend(node.get("properties", {}) for node in graph_data["nodes"]
+                        if node.get("type") in ("VirtualShadowMapPass", "VirtualShadowMapLightsPass"))
+        if any(source.get("benchmarkProjectionStatistics", False) is not False for source in settings):
+            raise ValueError("benchmarkProjectionStatistics is a replay-only control and must be false for compact-build")
         workload = normalized_workload(spec, graph_data, arm, compact=True)
         if previous is not None and workload != previous:
             raise ValueError("Cases/graphs differ beyond the declared experiment switch")

@@ -1,11 +1,47 @@
 # VSM Projection statistics
 
-**Status: rejected as a production optimization; retained, off by default, for evidence replay only.** See [issue 11](https://github.com/af8a2a/metallic/issues/11) and the [historical experiment record](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapProjectionStatistics.md).
+**Rejected for production. Retained off by default for replay and the per-face correctness reference.**
 
-The original PCF/SMRT grouped-statistics candidate regressed Projection in Sponza (−5.42% measured benefit) and Mixed (−8.37%) in discovery. Neither ran confirmation, and the Shadows and RenderGraph confidence intervals crossed zero. Shared-atomic contention, extra initialization or reduction, and register pressure remain hypotheses: the experiment did not capture SASS, register occupancy, or hardware counters to isolate a cause. Those timings are not measurements of the current compatibility path.
+## Discovery result
 
-Both `VirtualShadowMapPass` and `VirtualShadowMapLightsPass` expose the existing `benchmarkProjectionStatistics` property as **Projection Stats (Regressed; Repro Only)**. The request still forces the per-face control instead of one-pass projection where applicable. PCF/SMRT use the original statistics layout; the Hard path retains the alternate compile identity but exits before grouped accumulation. Do not treat enabling the control as activating the historical grouped PCF/SMRT implementation on current binaries.
+The [original experiment](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapProjectionStatistics.md)
+grouped PCF and SMRT statistics to reduce global atomics. Both Projection
+benefit intervals were negative, so neither workload entered confirmation.
 
-The original runner and captures, when preserved locally, are under `.cache/VSMProjectionStatistics/`. They are not a dependency of default builds or bundled samples. The current `virtual_shadow_map_projection_equivalence` fixture retains the explicit control arm for correctness comparisons, not performance promotion.
+| Scene | Baseline ms | Candidate ms | Projection benefit | 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Sponza | 2.377184 | 2.500112 | −5.42% | −8.27% to −2.64% |
+| Mixed | 3.959504 | 4.302712 | −8.37% | −13.06% to −3.87% |
 
-**Retirement condition:** At the next Projection maintenance pass, remove the setting and its dedicated variant if no active evidence replay needs them. Do not carry the candidate forward as an optimization without new filtered-path correctness results, ordinary timing evidence, and SASS or hardware counters that explain the observed cost.
+Times are medians of process medians. Benefits and intervals use log ratios
+from independent ABBA blocks, so dividing the two table entries will give a
+different estimate.
+
+The Shadows and RenderGraph intervals crossed zero. The experiment collected
+no SASS, register occupancy or hardware counters to distinguish shared-atomic
+contention, initialization, reduction or register pressure. These stage
+timings describe the historical binaries only.
+
+## Current control and retirement
+
+Both `VirtualShadowMapPass` and `VirtualShadowMapLightsPass` expose
+`benchmarkProjectionStatistics` as **Projection Stats (Regressed; Repro Only)**.
+It selects per-face dispatch where one-pass projection would normally run.
+PCF and SMRT keep regular counters. Hard retains its alternate compile
+identity and exits before grouped accumulation.
+
+The per-face arm of `virtual_shadow_map_projection_equivalence` remains a
+reference for the light grid. Each background receiver needs a fully lit
+shadow. A projected background writes opaque black debug data. Grid cells
+that skip a local light retain the magenta clear value. The per-face arm
+counts each background receiver, including those sharing a wave with
+foreground geometry. A preclear alone cannot establish that ownership.
+
+Retire the control and its dedicated variant when the per-face comparison
+has an independent selector and no active replay needs the old property.
+Reconsider a grouped implementation only with filtered-path correctness,
+ordinary GPU timings and hardware evidence that explains the previous cost.
+See the [production decisions](VirtualShadowMapProductionOptimizations.md)
+and the [test and replay instructions](../Tools/Perf/VirtualShadowMapRetiredExperiments.md).
+The original local runner and captures under `.cache/VSMProjectionStatistics/`
+are optional and remain outside builds, samples and version control.
