@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace metallic::tests {
 namespace {
@@ -514,34 +515,64 @@ public:
         graph.markOutput("VBuffer.color");
         const auto node = graph.findNode("VBuffer")->id;
         size_t cases = 0, roundingTies = 0;
+        const auto settledGeometry = [&]() -> std::optional<uint32_t> {
+            const auto& streams = preview.executionStats().streaming;
+            const auto stream = std::ranges::find(streams, "VBuffer", &render::SceneStreamingProfile::passName);
+            if (stream == streams.end() || stream->feedbackFrame == UINT64_MAX || stream->gpuLoadRequests ||
+                stream->pendingPages || stream->geometryPendingTasks || stream->geometryPendingPatches) {
+                return std::nullopt;
+            }
+            return stream->geometryPublicationRevision;
+        };
         for (bool orthographic : {false, true}) {
             for (bool legacyReversedZ : {false, true}) {
                 graph.setNodeRuntimeProperty(node, "camera.projection", orthographic ? "orthographic" : "perspective");
                 graph.setNodeRuntimeProperty(node, "camera.reversedZ", legacyReversedZ);
                 graph.setNodeRuntimeProperty(node, "hybridRaster", false);
-                if (!preview.render(graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
-                const auto reference = preview.pixels();
+                // The first hardware draw contains only resident roots. Require
+                // two identical hardware frames at the same settled revision.
+                std::optional<uint32_t> revision;
+                std::vector<uint32_t> reference;
+                constexpr uint32_t maxWarmupFrames = 32;
+                for (uint32_t frame = 0; frame < maxWarmupFrames; ++frame) {
+                    if (!preview.render(graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
+                    const auto current = settledGeometry();
+                    if (current && current == revision && preview.pixels() == reference) { break; }
+                    if (frame + 1 == maxWarmupFrames) {
+                        return RHITestResult::fail("Bunny hardware visibility did not settle within 32 frames");
+                    }
+                    revision = current;
+                    if (current) { reference = preview.pixels(); }
+                }
                 if (std::count_if(reference.begin(), reference.end(), [](uint32_t id) { return id != 0; }) < 1000) {
                     return RHITestResult::fail("Bunny reference did not produce meaningful visibility coverage");
                 }
                 if (!preview.render(graph, 193, 157, "VBuffer.depth")) { return RHITestResult::fail(preview.lastLog()); }
+                if (settledGeometry() != revision) { return RHITestResult::fail("Geometry changed during hardware depth capture"); }
                 const auto referenceDepth = preview.pixels();
-                for (uint32_t configuration = 0; configuration < 9; ++configuration) {
+                // Test the triangle queue, synchronous bins, early async and
+                // early + late async at each software raster threshold.
+                for (uint32_t configuration = 0; configuration < 12; ++configuration) {
                     const float threshold = std::array{1.f, 8.f, 32.f}[configuration % 3];
                     graph.setNodeRuntimeProperty(node, "clusterPrebin", configuration >= 3);
                     graph.setNodeRuntimeProperty(node, "asyncSoftwareRaster", configuration >= 6);
+                    graph.setNodeRuntimeProperty(node, "asyncLateRaster", configuration >= 9);
                     graph.setNodeRuntimeProperty(node, "hybridRaster", true);
                     graph.setNodeRuntimeProperty(node, "softwareRasterMaxPixels", threshold);
                     for (uint32_t frame = 0; frame < 3; ++frame) {
                         if (!preview.render(graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
+                        if (settledGeometry() != revision) { return RHITestResult::fail("Geometry changed during hybrid visibility capture"); }
                         const bool independent = preview.subsystemHost()->device()->capabilities().independentComputeQueue;
                         const uint32_t branches = preview.executionStats().asyncComputeBranches;
-                        if ((configuration >= 6 && independent) ? branches < 2u : branches != 0u) {
-                            return RHITestResult::fail("Async setting did not select the expected hardware/software queue topology");
+                        const uint32_t expected = independent && configuration >= 6 ? (configuration >= 9 ? 2u : 1u) : 0u;
+                        if (branches != expected) {
+                            return RHITestResult::fail("Expected " + std::to_string(expected) + " async raster branches, got " +
+                                std::to_string(branches) + " in configuration " + std::to_string(configuration));
                         }
                         const auto actual = preview.pixels();
                         if (actual != reference) {
                             if (!preview.render(graph, 193, 157, "VBuffer.depth")) { return RHITestResult::fail(preview.lastLog()); }
+                            if (settledGeometry() != revision) { return RHITestResult::fail("Geometry changed during hybrid depth capture"); }
                             for (size_t pixel = 0; pixel < reference.size(); ++pixel) {
                                 if (reference[pixel] == actual[pixel]) { continue; }
                                 const uint32_t depth = preview.pixels()[pixel];
