@@ -813,12 +813,19 @@ SceneLoadHandle SceneLoader::request(
                 };
 
             bool cachedGeometry = false;
+            std::string cacheFailure;
             if (!options.streamAssetPath.empty()) {
                 const auto source = SceneDocument::streamGeometrySource(path);
-                MeshletStreamAsset asset;
-                std::string reason;
-                cachedGeometry = !source.path.empty() && !source.requiresSourceTriangles &&
-                    asset.open(options.streamAssetPath, reason) && asset.isRuntimeCompatibleForSource(source.path, reason);
+                if (!source.path.empty() && !source.requiresSourceTriangles) {
+                    MeshletStreamAsset asset;
+                    std::string reason;
+                    cachedGeometry = asset.open(options.streamAssetPath, reason) &&
+                        asset.isRuntimeCompatibleForSource(source.path, reason);
+                    if (!cachedGeometry) {
+                        cacheFailure = "Cannot use cooked geometry cache '" + options.streamAssetPath.string() +
+                            "' for '" + source.path.string() + "': " + reason;
+                    }
+                }
             }
             const bool loaded = cachedGeometry
                 ? candidate->loadStreamMetadata(path, callback)
@@ -838,9 +845,11 @@ SceneLoadHandle SceneLoader::request(
                 state->progress.error = !candidate->lastLoadResult().error.empty()
                     ? candidate->lastLoadResult().error
                     : candidate->documentWarning();
-                return std::unexpected(state->progress.error.empty()
-                    ? std::string("Scene load failed")
-                    : state->progress.error);
+                if (state->progress.error.empty()) { state->progress.error = "Scene load failed"; }
+                if (!cacheFailure.empty()) {
+                    state->progress.error = cacheFailure + ". Source import failed: " + state->progress.error;
+                }
+                return std::unexpected(state->progress.error);
             }
 
             const bool predecodeStream = candidate->hasStreamGeometry() &&

@@ -7483,11 +7483,15 @@ TEST(SceneLoading, StreamedOpenValidatesCookAndSkipsResidentPayloads)
     }
     const auto cache = directory / "cooked.meshstream.bin";
     scene::SceneLoader loader;
-    auto missing = loader.request(source, {.streamAssetPath = directory / "missing.meshstream.bin"});
+    const auto missingCache = directory / "missing.meshstream.bin";
+    auto missing = loader.request(source, {.streamAssetPath = missingCache});
     waitForSceneLoad(missing);
     EXPECT_EQ(missing.progress().status, scene::SceneLoadStatus::Failed);
     // Missing caches fall back to the CPU cook input importer. This compressed
     // fixture has no CPU fallback and must report the actual import limitation.
+    EXPECT_NE(missing.progress().error.find("cooked geometry cache"), std::string::npos);
+    EXPECT_NE(missing.progress().error.find(missingCache.string()), std::string::npos);
+    EXPECT_NE(missing.progress().error.find(source.string()), std::string::npos);
     EXPECT_NE(missing.progress().error.find("EXT_meshopt_compression"), std::string::npos);
     EXPECT_EQ(missing.progress().error.find("'uri' is missing"), std::string::npos);
     EXPECT_EQ(missing.takeResult(), nullptr);
@@ -7531,6 +7535,8 @@ TEST(SceneLoading, StreamedOpenValidatesCookAndSkipsResidentPayloads)
     auto stale = loader.request(source, {.streamAssetPath = cache});
     waitForSceneLoad(stale);
     EXPECT_EQ(stale.progress().status, scene::SceneLoadStatus::Failed);
+    EXPECT_NE(stale.progress().error.find(cache.string()), std::string::npos);
+    EXPECT_NE(stale.progress().error.find("dependencies changed"), std::string::npos);
     EXPECT_NE(stale.progress().error.find("EXT_meshopt_compression"), std::string::npos);
     EXPECT_EQ(stale.takeResult(), nullptr);
     EXPECT_TRUE(loaded->valid());
@@ -7540,6 +7546,7 @@ TEST(SceneLoading, StreamedOpenValidatesCookAndSkipsResidentPayloads)
     waitForSceneLoad(resident);
     EXPECT_EQ(resident.progress().status, scene::SceneLoadStatus::Failed);
     EXPECT_NE(resident.progress().error.find("EXT_meshopt_compression in resident import"), std::string::npos);
+    EXPECT_EQ(resident.progress().error.find("cooked geometry cache"), std::string::npos);
 
     // Ordinary source geometry remains usable when its cache is absent/stale.
     // Once a required external buffer disappears, reject the source instead of
@@ -7549,6 +7556,7 @@ TEST(SceneLoading, StreamedOpenValidatesCookAndSkipsResidentPayloads)
     auto uncached = loader.request(cookSource, {.streamAssetPath = directory / "missing-fallback.meshstream.bin"});
     waitForSceneLoad(uncached);
     ASSERT_EQ(uncached.progress().status, scene::SceneLoadStatus::Succeeded) << uncached.progress().error;
+    EXPECT_TRUE(uncached.progress().error.empty());
     auto cookInput = uncached.takeResult();
     ASSERT_NE(cookInput, nullptr);
     ASSERT_FALSE(cookInput->renderPrimitives().front().positions.empty());
