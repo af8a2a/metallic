@@ -68,13 +68,6 @@ public float3 environmentKeyLightRadiance(ScenePathTracePush push)
     return Metallic.WorkingColor::fromLinearRec709(kEnvironmentKeyLightRadiance) * max(push.environmentIntensity, 0.0);
 }
 
-public float environmentLongitudeFromU(float u)
-{
-    // One rounding for 2*pi*u - pi. Contracting this expression differently
-    // between dispatches changes both the light direction and the BSDF PDF.
-    return fma(u, 2.0 * kPi, -kPi);
-}
-
 public float3 environmentLocalDirectionFromUv(float2 uv)
 {
     float phi = environmentLongitudeFromU(uv.x);
