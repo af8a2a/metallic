@@ -5,12 +5,12 @@
 </p>
 
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=cplusplus)
-![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20%2B%20Shader%20Object-AC162C?style=flat-square&logo=vulkan)
+![Vulkan 1.4](https://img.shields.io/badge/Vulkan-1.4%20%2B%20Shader%20Object-AC162C?style=flat-square&logo=vulkan)
 ![Slang](https://img.shields.io/badge/Shaders-Slang-4B32C3?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)
 
-**Metallic** 是一个以 **C++23 + Slang + Vulkan 1.3** 为核心的现代实时渲染与离线参考统一实验框架。引擎围绕数据驱动的 **RenderGraph**、Bindless / `VK_EXT_shader_object` RHI 与 Meshlet 流送架构构建，集成了 **GPU-Driven Visibility Buffer、Lumen 风格实时 GI、Virtual Shadow Maps、OpenPBR 路径追踪、16.8M PPLL / 硬件 LSS 实时毛发、Separable Burley 次表面散射、Task/Mesh Shell-Fur、PCG 动态云影地形**，以及完整的 **GPU 角色蒙皮 / 稀疏形变 / SMP 布料物理与 3BA 软体动力学**管线。
+**Metallic** 是一个以 **C++23 + Slang + Vulkan 1.4** 为核心的现代实时渲染与离线参考统一实验框架。引擎围绕数据驱动的 **RenderGraph**、现代 Vulkan 1.4 RHI（`VK_EXT_descriptor_heap` / `VK_EXT_shader_object` / `VK_KHR_device_address_commands`）与 Meshlet 流送架构构建，集成了 **GPU-Driven Visibility Buffer、Lumen 风格实时 GI、Virtual Shadow Maps、OpenPBR 路径追踪、16.8M PPLL / 硬件 LSS 实时毛发、Separable Burley 次表面散射、Task/Mesh Shell-Fur、PCG 动态云影地形**，以及完整的 **GPU 角色蒙皮 / 稀疏形变 / SMP 布料物理与 3BA 软体动力学**管线。
 
 <p align="center">
   <img src="Documentation/Showcase/hero_banner.jpg" alt="Metallic Renderer Showcase Hero Banner" width="100%">
@@ -88,8 +88,8 @@
 | 领域 | 核心能力 |
 | :--- | :--- |
 | **编辑器与交互工具** | SDL3 + Dear ImGui（docking）+ ImNodes；内置 Viewport、Scene Browser、Inspector、Material Graph、RenderGraph 独立编辑器、**Character Rig 控制面板**、Profiler、NVML Monitor、Console 与 `metallicctl` 远程调试协议 |
-| **RenderGraph 与着色器** | `.metallic_graph.json` 声明式图资产、Pass 反射、活动子图裁剪、拓扑排序、自动同步屏障、Bindless 描述符绑定；**ShaderCacheV3** 磁盘+内存级联缓存与 Slang 后台热重载 |
-| **RHI 与 Vulkan 1.3 后端** | RAII 设备与资源抽象；Volk、VMA、Dynamic Rendering、`VK_EXT_shader_object`、Timeline Semaphore、独立异步计算队列与版本化 Pipeline Cache |
+| **RenderGraph 与着色器** | `.metallic_graph.json` 声明式图资产、Pass 反射、活动子图裁剪、拓扑排序、自动同步屏障、Bindless Descriptor Heap 资源绑定；SPIR-V 1.6（Vulkan 1.4 目标环境）、**ShaderCacheV3** 磁盘+内存级联缓存与 Slang 后台热重载 |
+| **RHI 与 Vulkan 1.4 后端** | RAII 设备与资源抽象；Volk、VMA（64 位 `VkBufferUsageFlags2` / Maintenance5）、Dynamic Rendering、Synchronization2、Buffer Device Address、`VK_EXT_descriptor_heap`、`VK_EXT_shader_object`、`VK_KHR_device_address_commands`、`VK_KHR_unified_image_layouts`、`VK_EXT_device_generated_commands`、Timeline Semaphore、独立异步计算/传输队列与版本化 Pipeline Cache |
 | **GPU-Driven 与资产流送** | glTF/GLB 与 OpenUSD 导入；离线 Meshlet / LOD / Cluster 烘焙（`MeshletStreamAsset`）与运行时异步分页驻留；两阶段 HZB 剔除、Visibility Buffer、材质分箱、Mesh Shader 绘制、动态 CLAS/PTLAS/BLAS 与递归细分 |
 | **实时 GI、阴影与大气** | 物理光照单位（lux/cd）、Cluster Light Grid、自动曝光与 ACES2 色调映射；Lumen 风格 GI（Mesh Cards Surface Cache / Mesh & Global Distance Fields / Radiance Cache / ScreenTrace / ShortRangeAO）、Virtual Shadow Maps（VSM）、物理大气、体积雾与动态体积云 |
 | **毛发、毛皮与次表面散射** | `GroomSubsystem`（`.mgrm` v2）、Task+Mesh+PPLL 零拷贝发丝、DOM 自阴影 + Zinke Dual-Scattering、XPBD 发丝模拟与 7 原语头肩防穿模、动态硬件 LSS 光追；**Separable Burley SkinSSS**（发际线渗色 / 背光透射 / 湿角膜）；Deferred Stochastic & Alpha-Blend **Shell-Fur** |
@@ -102,7 +102,7 @@
 ## 环境要求
 
 - **操作系统与编译器**：Windows x64 + Visual Studio MSVC（建议在 x64 Developer PowerShell 中执行构建）
-- **GPU 与图形 API**：支持 **Vulkan 1.3** 与 `VK_EXT_shader_object` 的显卡与驱动（硬件光追 / DLSS / LSS 特性需 NVIDIA RTX 系列 GPU）
+- **GPU 与图形 API**：支持 **Vulkan 1.4** 及 `VK_EXT_shader_object`、`VK_KHR_device_address_commands`、`VK_EXT_descriptor_heap` 的显卡与驱动（硬件光追 / CLAS / LSS / DLSS 特性需 NVIDIA RTX 系列 GPU）
 - **构建工具**：CMake ≥ 3.27、Ninja、Git（含 submodule）
 - **Shader 编译器**：Slang（默认位于 `External/slang`，或通过 `-DSLANG_ROOT=<path>` 指定）
 
