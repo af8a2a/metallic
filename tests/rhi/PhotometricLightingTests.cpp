@@ -287,6 +287,42 @@ public:
     }
 };
 
+// Both graph instances start with the coarse roots, even when no pages
+// are pending on frame zero. Ask for the finest cut on this small fixture
+// and wait with the sun off. Every edit below is checked on its first frame.
+RHITestResult preparePhotometricScene(render::RenderGraphPreviewRenderer& preview,
+    render::RenderGraph& graph, bool legacy, std::ostream& trace)
+{
+    render::RenderGraphProperties properties = {{"path", "Asset/meet_mat.glb"},
+        {"camera", {{"eye", {0.0, 0.25, 3.0}}, {"center", {0.0, 0.15, 0.0}}}},
+        {"lodPixelError", 0.05f}, {"lodBias", -4.0f}, {"rtLodHysteresis", 0.0f}, {"rtOffscreenErrorScale", 1.0f}};
+    if (legacy) { properties["outputLinear"] = true; }
+    if (!graph.addNode("SceneRealtimeLightingPass", "Lighting", properties) ||
+        !graph.addNode("AutoExposurePass", "Exposure") ||
+        !graph.addNode("FinalBlitPass", "Display") ||
+        !graph.addEdge("Lighting.color", "Exposure.source") ||
+        !graph.addEdge("Exposure.color", "Display.source") ||
+        !graph.markOutput("Display.color")) {
+        return RHITestResult::fail("Could not construct photometric lighting graph");
+    }
+    for (uint32_t frame = 0; frame < 64; ++frame) {
+        if (!preview.render(graph, 64, 64)) { return RHITestResult::fail(preview.lastLog()); }
+        const auto& stats = preview.executionStats();
+        for (const auto& stream : stats.streaming) {
+            if (stream.passName != "Lighting") { continue; }
+            trace << (legacy ? "legacy" : "default") << " execution=" << stats.executionId <<
+                " resident=" << stream.residentPages << "/" << stream.totalPages <<
+                " pending=" << stream.pendingPages << " clas=" << stream.clasResidentPages <<
+                " pendingTextureBytes=" << stream.texturePendingBytes << '\n';
+            if (stream.totalPages && stream.residentPages == stream.totalPages && !stream.pendingPages &&
+                !stream.texturePendingBytes && (!stream.clasEnabled || stream.clasResidentPages == stream.totalPages)) {
+                return RHITestResult::pass();
+            }
+        }
+    }
+    return RHITestResult::fail("Photometric fixture did not reach full residency within 64 frames");
+}
+
 class RealtimeLightingRenderTest final : public RHITest {
 public:
     RealtimeLightingRenderTest() { type = RHITestType::Rendering; name = "photometric_realtime_render"; }
@@ -297,42 +333,52 @@ public:
         if (render::hasError(result, render::Error::Unsupported)) { return RHITestResult::skip("requires ray query"); }
         if (!result) { return RHITestResult::fail("preview initialization failed"); }
         preview.setEnvironment({.enabled = false});
-        render::RenderGraph graph;
-        graph.addNode("SceneRealtimeLightingPass", "Lighting", {{"path", "Asset/meet_mat.glb"},
-            {"camera", {{"eye", {0.0, 0.25, 3.0}}, {"center", {0.0, 0.15, 0.0}}}}});
-        graph.addNode("AutoExposurePass", "Exposure");
-        graph.addNode("FinalBlitPass", "Display");
-        graph.addEdge("Lighting.color", "Exposure.source");
-        graph.addEdge("Exposure.color", "Display.source");
-        graph.markOutput("Display.color");
-        result = preview.render(graph, 64, 64);
-        if (!result) { return RHITestResult::fail(preview.lastLog()); }
-        const auto dark = preview.pixels();
+        std::ofstream trace(context.outputDirectory / "physical-realtime-residency.txt");
+        if (!trace) { return RHITestResult::fail("Cannot open photometric residency report"); }
         scene::LightingSettings settings;
         settings.autoExposure.enabled = false;
+        settings.exposureEV100 = 0;
         environment::WorldEnvironment celestial;
-        celestial.sun.enabled = true;
+        celestial.sun.enabled = false;
         celestial.sun.illuminance = 1000;
         celestial.sun.direction = float3(0.0f, -0.2f, -1.0f);
-        preview.setWorldEnvironment(celestial);
+        if (!preview.setWorldEnvironment(celestial) || !preview.setLighting(settings)) {
+            return RHITestResult::fail("Could not initialize the unlit reference");
+        }
+
+        render::RenderGraph graph;
+        auto prepared = preparePhotometricScene(preview, graph, false, trace);
+        if (!prepared.passed) { return prepared; }
+        const auto dark = preview.pixels();
+        celestial.sun.enabled = true;
         settings.exposureEV100 = 8;
-        preview.setLighting(settings);
+        if (!preview.setWorldEnvironment(celestial) || !preview.setLighting(settings)) {
+            return RHITestResult::fail("Could not enable the 1000 lux sun");
+        }
         result = preview.render(graph, 64, 64);
         if (!result) { return RHITestResult::fail(preview.lastLog()); }
         const auto lit = preview.pixels();
         if (lit == dark) { return RHITestResult::fail("Sun did not affect real-time material shading"); }
-        celestial.sun.illuminance = static_cast<float>(scene::lightIntensitySI(
+        const auto equivalent = static_cast<float>(scene::lightIntensitySI(
             "directional", scene::LightUnit::EV100, std::log2(400.0)));
-        preview.setWorldEnvironment(celestial);
-        preview.setLighting(settings);
+        if (equivalent != celestial.sun.illuminance) {
+            return RHITestResult::fail("Equivalent EV100 did not convert to 1000 lux");
+        }
+        celestial.sun.illuminance = equivalent;
+        // An identical world override is a no-op. Reapply the lighting to
+        // exercise the render path, as for any other photometric edit.
+        if (preview.setWorldEnvironment(celestial) || !preview.setLighting(settings)) {
+            return RHITestResult::fail("Equivalent EV100 changed the sun or lighting was rejected");
+        }
         result = preview.render(graph, 64, 64);
         if (!result || preview.pixels() != lit) {
             return RHITestResult::fail("equivalent lux/EV units changed real-time shading");
         }
         celestial.sun.enabled = false;
-        preview.setWorldEnvironment(celestial);
         settings.exposureEV100 = 0;
-        preview.setLighting(settings);
+        if (!preview.setWorldEnvironment(celestial) || !preview.setLighting(settings)) {
+            return RHITestResult::fail("Could not remove the sun");
+        }
         result = preview.render(graph, 64, 64);
         if (!result || preview.pixels() != dark) { return RHITestResult::fail("deleted light persisted in GPU lighting"); }
         std::string message;
@@ -341,24 +387,22 @@ public:
             return RHITestResult::fail(message);
         }
         render::RenderGraph hdrGraph;
-        hdrGraph.addNode("SceneRealtimeLightingPass", "Lighting", {{"path", "Asset/meet_mat.glb"},
-            {"outputLinear", true}, {"camera", {{"eye", {0.0, 0.25, 3.0}}, {"center", {0.0, 0.15, 0.0}}}}});
-        const uint32_t exposureId = hdrGraph.addNode("AutoExposurePass", "Exposure")->id;
-        hdrGraph.addEdge("Lighting.color", "Exposure.source");
-        hdrGraph.addNode("FinalBlitPass", "Display");
-        hdrGraph.addEdge("Exposure.color", "Display.source");
-        hdrGraph.markOutput("Display.color");
+        prepared = preparePhotometricScene(preview, hdrGraph, true, trace);
+        trace.close();
+        if (!trace) { return RHITestResult::fail("Cannot write photometric residency report"); }
+        if (!prepared.passed) { return prepared; }
+        if (preview.pixels() != dark) { return RHITestResult::fail("Legacy graph changed the unlit reference"); }
         celestial.sun.enabled = true;
-        preview.setWorldEnvironment(celestial);
         settings.exposureEV100 = 8;
-        settings.autoExposure.enabled = false;
-        preview.setLighting(settings);
+        if (!preview.setWorldEnvironment(celestial) || !preview.setLighting(settings)) {
+            return RHITestResult::fail("Could not restore the sun in the legacy graph");
+        }
         result = preview.render(hdrGraph, 64, 64);
         if (!result || preview.pixels() != lit) {
             return RHITestResult::fail("Legacy outputLinear property changed the fixed linear-HDR chain: " + preview.lastLog());
         }
         settings.autoExposure.enabled = true;
-        preview.setLighting(settings);
+        if (!preview.setLighting(settings)) { return RHITestResult::fail("Could not enable automatic exposure"); }
         result = preview.render(hdrGraph, 64, 64);
         if (!result) { return RHITestResult::fail(preview.lastLog()); }
         const auto automatic = preview.pixels();
@@ -373,9 +417,10 @@ public:
             return RHITestResult::fail("black background dominated metering and lost subject detail");
         }
         celestial.sun.illuminance *= 1024;
-        preview.setWorldEnvironment(celestial);
-        preview.setLighting(settings);
-        hdrGraph.findNode(exposureId)->runtimeProperties = {{"resetSerial", 1}};
+        if (!preview.setWorldEnvironment(celestial) || !preview.setLighting(settings) ||
+            !hdrGraph.setNodeRuntimeProperty(hdrGraph.findNode("Exposure")->id, "resetSerial", 1)) {
+            return RHITestResult::fail("Could not reset exposure after the ten-stop increase");
+        }
         result = preview.render(hdrGraph, 64, 64);
         if (!result) { return RHITestResult::fail(preview.lastLog()); }
         double error = 0.0;
