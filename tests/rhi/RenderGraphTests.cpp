@@ -9452,26 +9452,6 @@ public:
 
     RHITestResult run(RHITestContext& context) override
     {
-        std::filesystem::path scenePath;
-        std::string message;
-        if (!writeAlphaMaskScene(
-                context.outputDirectory / "gpu-driven-alpha-mask-scene",
-                scenePath,
-                message,
-                true,
-                0.0f)) {
-            return RHITestResult::fail(message);
-        }
-        std::filesystem::path singleSidedScenePath;
-        if (!writeAlphaMaskScene(
-                context.outputDirectory / "gpu-driven-alpha-mask-single-sided-scene",
-                singleSidedScenePath,
-                message,
-                false,
-                0.0f)) {
-            return RHITestResult::fail(message);
-        }
-
         render::RenderGraphPreviewRenderer preview;
         preview.setEnvironment(render::EnvironmentSettings{
             .enabled = false,
@@ -9487,127 +9467,145 @@ public:
                       toString(result));
         }
 
-        render::RenderGraph graph;
-        graph.setName("GPUDrivenAlphaMaskRender");
-        graph.addNode(
-            "VisibilityBufferPass",
-            "GPUDriven",
-            render::RenderGraphProperties{
-                {"path", scenePath.string()},
-                {"visualization", "coverage"},
-                {"instanceHzbCull", false},
-                {"meshletNormalConeCull", false},
-                {"camera", {
-                    {"projection", "perspective"},
-                    {"fovDegrees", 60.0f},
-                    {"znear", 0.01f},
-                    {"zfar", 10.0f},
-                    {"reversedZ", true},
-                    {"eye", {0.0f, 0.0f, 2.0f}},
-                    {"center", {0.0f, 0.0f, 0.0f}},
-                    {"up", {0.0f, 1.0f, 0.0f}},
-                }},
-            });
-        graph.markOutput("GPUDriven.color");
-
-        auto classifyPixels = [&preview]() {
-            std::array<uint32_t, 3> counts{};
-            for (uint32_t pixel : preview.pixels()) {
-                const uint8_t r = static_cast<uint8_t>(pixel & 0xffu);
-                const uint8_t g = static_cast<uint8_t>((pixel >> 8u) & 0xffu);
-                const uint8_t b = static_cast<uint8_t>((pixel >> 16u) & 0xffu);
-                if (r == 255 && g == 255 && b == 255) {
-                    ++counts[0];
-                }
-                if (r != g && (r >= 32 || g >= 32 || b >= 32)) {
-                    ++counts[1];
-                }
-                if (r < 32 && g < 32 && b < 32) {
-                    ++counts[2];
-                }
-            }
-            return counts;
+        constexpr uint32_t extent = 128;
+        struct Fixture {
+            const char* directory;
+            bool doubleSided;
+            bool rearVisible;
         };
-
-        result = preview.render(graph, 128, 128);
-        if (!result) {
-            if (render::hasError(result, render::Error::Unsupported)) {
-                return RHITestResult::skip(
-                    std::string("VisibilityBufferPass is unsupported: ") +
-                    preview.lastLog());
+        std::string summary;
+        for (const Fixture fixture : {
+                 Fixture{"gpu-driven-alpha-mask-scene", true, false},
+                 Fixture{"gpu-driven-alpha-mask-rear-blend", true, true},
+                 Fixture{"gpu-driven-alpha-mask-single-sided-scene", false, false}}) {
+            const auto directory = context.outputDirectory / fixture.directory;
+            std::filesystem::path scenePath;
+            std::string message;
+            if (!writeAlphaMaskScene(directory, scenePath, message, fixture.doubleSided, fixture.rearVisible ? 1.0f : 0.0f)) {
+                return RHITestResult::fail(message);
             }
-            return RHITestResult::fail(
-                std::string("GPUDriven alpha-mask front render returned ") +
-                toString(result) + ": " + preview.lastLog());
-        }
-        const std::array<uint32_t, 3> front = classifyPixels();
-        if (front[0] < 1024 || front[0] > 7500 || front[2] < 1024 || front[1] > 64) {
-            return RHITestResult::fail(
-                "GPUDriven MASK/BLEND classification is incorrect on the front face: coverage=" +
-                std::to_string(front[0]) + " unexpected-color=" + std::to_string(front[1]) +
-                " dark=" + std::to_string(front[2]));
-        }
 
-        render::RenderGraphNode* node = graph.findNode("GPUDriven");
-        if (node == nullptr ||
-            !graph.setNodeRuntimeProperty(
-                node->id,
-                "camera.eye",
-                render::RenderGraphProperties::array({0.0f, 0.0f, -2.0f}))) {
-            return RHITestResult::fail("failed to move the GPUDriven camera behind the double-sided MASK quad");
-        }
-        result = preview.render(graph, 128, 128);
-        if (!result) {
-            return RHITestResult::fail(
-                std::string("GPUDriven alpha-mask back render returned ") +
-                toString(result) + ": " + preview.lastLog());
-        }
-        const std::array<uint32_t, 3> back = classifyPixels();
-        if (back[0] < 1024 || back[0] > 7500 || back[2] < 1024 || back[1] > 64) {
-            return RHITestResult::fail(
-                "GPUDriven double-sided MASK did not survive back-face rendering: coverage=" +
-                std::to_string(back[0]) + " unexpected-color=" + std::to_string(back[1]) +
-                " dark=" + std::to_string(back[2]));
-        }
+            render::RenderGraph graph;
+            graph.setName("GPUDrivenAlphaMaskRender");
+            const auto* node = graph.addNode(
+                "VisibilityBufferPass",
+                "GPUDriven",
+                render::RenderGraphProperties{
+                    {"path", scenePath.string()},
+                    {"visualization", "coverage"},
+                    {"instanceHzbCull", false},
+                    {"meshletNormalConeCull", false},
+                    {"camera", {
+                        {"projection", "perspective"},
+                        {"fovDegrees", 60.0f},
+                        {"znear", 0.01f},
+                        {"zfar", 10.0f},
+                        {"reversedZ", true},
+                        {"eye", {0.0f, 0.0f, 2.0f}},
+                        {"center", {0.0f, 0.0f, 0.0f}},
+                        {"up", {0.0f, 1.0f, 0.0f}},
+                    }},
+                });
+            graph.markOutput("GPUDriven.color");
+            graph.markOutput("GPUDriven.visibility");
+            graph.markOutput("GPUDriven.depth");
+            for (bool back : {false, true}) {
+                const std::string view = back ? "back" : "front";
+                const std::string label = std::string(fixture.directory) + "/" + view;
+                if (back && !graph.setNodeRuntimeProperty(node->id, "camera.eye",
+                        render::RenderGraphProperties::array({0.0f, 0.0f, -2.0f}))) {
+                    return RHITestResult::fail("failed to move the GPUDriven camera behind the MASK quad");
+                }
+                result = preview.render(graph, extent, extent, "GPUDriven.color");
+                if (!result) {
+                    if (summary.empty() && render::hasError(result, render::Error::Unsupported)) {
+                        return RHITestResult::skip("VisibilityBufferPass is unsupported: " + preview.lastLog());
+                    }
+                    return RHITestResult::fail(label + " render returned " + toString(result) + ": " + preview.lastLog());
+                }
 
-        render::RenderGraph singleSidedGraph;
-        singleSidedGraph.setName("GPUDrivenSingleSidedMaskRender");
-        singleSidedGraph.addNode(
-            "VisibilityBufferPass",
-            "GPUDriven",
-            render::RenderGraphProperties{
-                {"path", singleSidedScenePath.string()},
-                {"visualization", "coverage"},
-                {"instanceHzbCull", false},
-                {"meshletNormalConeCull", false},
-                {"camera", {
-                    {"projection", "perspective"},
-                    {"fovDegrees", 60.0f},
-                    {"znear", 0.01f},
-                    {"zfar", 10.0f},
-                    {"reversedZ", true},
-                    {"eye", {0.0f, 0.0f, -2.0f}},
-                    {"center", {0.0f, 0.0f, 0.0f}},
-                    {"up", {0.0f, 1.0f, 0.0f}},
-                }},
-            });
-        singleSidedGraph.markOutput("GPUDriven.color");
-        result = preview.render(singleSidedGraph, 128, 128);
-        if (!result) {
-            return RHITestResult::fail(
-                std::string("GPUDriven single-sided MASK back render returned ") +
-                toString(result) + ": " + preview.lastLog());
+                // Verify the published classification as well as the visible winner.
+                // Only the untextured, constant-alpha-one BLEND qualifies as opaque.
+                auto* host = preview.subsystemHost();
+                auto* gpuScene = host ? host->get<render::GPUSceneSubsystem>() : nullptr;
+                if (!gpuScene) { return RHITestResult::fail(label + " missing GPUScene"); }
+                const auto materials = gpuScene->scene().materials();
+                const auto rear = std::find_if(materials.begin(), materials.end(), [](const auto& record) {
+                    return record.material.alphaMode == "BLEND";
+                });
+                const auto expectedBucket = fixture.rearVisible ? render::GPUSceneDrawBucket::OpaqueSingleSided
+                                                                : render::GPUSceneDrawBucket::Blend;
+                if (rear == materials.end() || rear->bucket != expectedBucket) {
+                    return RHITestResult::fail(label + " expected rear bucket " + render::gpuSceneDrawBucketName(expectedBucket) +
+                        " got " + (rear == materials.end() ? "missing" : render::gpuSceneDrawBucketName(rear->bucket)));
+                }
+
+                // Read the same frame as the white coverage diagnostic. A visibility ID
+                // addresses a stream record, not a stable material index. The two planes
+                // have distinct reversed-Z depths, so depth identifies the winner.
+                constexpr std::array<std::string_view, 2> outputs{"GPUDriven.visibility", "GPUDriven.depth"};
+                std::vector<std::vector<std::byte>> bytes;
+                std::vector<render::Format> formats;
+                result = preview.readbackOutputs(outputs, bytes, &formats);
+                if (!result) {
+                    return RHITestResult::fail(label + " readback returned " + toString(result) + ": " + preview.lastLog());
+                }
+                const auto& pixels = preview.pixels();
+                if (formats[0] != render::Format::R32Uint || formats[1] != render::Format::D32Sfloat ||
+                    pixels.size() != extent * extent || bytes[0].size() != pixels.size() * sizeof(uint32_t) ||
+                    bytes[1].size() != pixels.size() * sizeof(float)) {
+                    return RHITestResult::fail(label + " unexpected coverage, visibility or depth format/extent");
+                }
+
+                // At 60 degrees the unit half-width projects to 64*sqrt(3)/distance
+                // pixels. Pixel centers cover 110x110 at z=0 and 106x106 at z=-0.1.
+                // The right half of the MASK texture survives (mirrored from behind).
+                // A single-sided BLEND with alpha=1 fills only the 53x106 exposed
+                // rear pixels. Alpha=0 must leave those holes completely empty.
+                constexpr auto deviceDepth = [](float distance) {
+                    return (0.01f / distance) * ((10.0f - distance) / (10.0f - 0.01f));
+                };
+                constexpr float center = extent / 2.0f;
+                const float focalPixels = center * std::sqrt(3.0f);
+                uint32_t maskCount = 0, blendCount = 0;
+                std::vector<uint32_t> winners(pixels.size());
+                for (size_t i = 0; i < pixels.size(); ++i) {
+                    const size_t x = i % extent, y = i / extent;
+                    const float dx = float(x) + 0.5f - center;
+                    const float dy = float(y) + 0.5f - center;
+                    const float radius = std::max(std::abs(dx), std::abs(dy));
+                    const bool expectMask = (!back || fixture.doubleSided) && (back ? dx < 0.0f : dx > 0.0f) &&
+                        radius < focalPixels / 2.0f;
+                    const bool expectBlend = !back && fixture.rearVisible && !expectMask && radius < focalPixels / 2.1f;
+                    uint32_t id;
+                    float depth;
+                    std::memcpy(&id, bytes[0].data() + i * sizeof(id), sizeof(id));
+                    std::memcpy(&depth, bytes[1].data() + i * sizeof(depth), sizeof(depth));
+                    const bool mask = std::abs(depth - deviceDepth(2.0f)) < 1e-6f;
+                    const bool blend = std::abs(depth - deviceDepth(2.1f)) < 1e-6f;
+                    const bool visible = (id >> render::kVisibilityTriangleBits) != 0u;
+                    const uint32_t rgb = pixels[i] & 0x00ffffffu;
+                    const bool colorMatches = visible ? rgb == 0x00ffffffu : (rgb & 0x00e0e0e0u) == 0u;
+                    if (mask != expectMask || blend != expectBlend || visible != (expectMask || expectBlend) ||
+                        (!visible && depth != 0.0f) || !colorMatches) {
+                        return RHITestResult::fail(label + " winner mismatch x=" + std::to_string(x) +
+                            " y=" + std::to_string(y) + " expected=" + (expectMask ? "MASK" : expectBlend ? "BLEND" : "clear") +
+                            " depth=" + std::to_string(depth) + " visibility=" + std::to_string(id) + " rgb=" + std::to_string(rgb));
+                    }
+                    maskCount += mask;
+                    blendCount += blend;
+                    winners[i] = packRgba8(mask ? 255 : 0, 0, blend ? 255 : 0, 255);
+                }
+                if (!saveRgba8Png(directory / (view + "-winners.png"),
+                        reinterpret_cast<const uint8_t*>(winners.data()), extent, extent, message)) {
+                    return RHITestResult::fail(message);
+                }
+                summary += label + " rearBucket=" + render::gpuSceneDrawBucketName(rear->bucket) +
+                    " MASK=" + std::to_string(maskCount) + " BLEND=" + std::to_string(blendCount) +
+                    " clear=" + std::to_string(pixels.size() - maskCount - blendCount) + "\n";
+            }
         }
-        const std::array<uint32_t, 3> singleSidedBack = classifyPixels();
-        if (singleSidedBack[0] > 64 || singleSidedBack[1] > 64 ||
-            singleSidedBack[2] < 4096) {
-            return RHITestResult::fail(
-                "GPUDriven single-sided MASK was not back-face culled: coverage=" +
-                std::to_string(singleSidedBack[0]) + " unexpected-color=" +
-                std::to_string(singleSidedBack[1]) + " dark=" +
-                std::to_string(singleSidedBack[2]));
-        }
-        return RHITestResult::pass();
+        return RHITestResult::pass(summary);
     }
 };
 

@@ -1,5 +1,6 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "Runtime/Material/MaterialValueIR.h"
 #include "Runtime/Render/Material/MaterialCoverageProgram.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
@@ -33,7 +34,9 @@ public:
         auto first = MaterialValueProgramSet::create({&material, 1}, log);
         if (!first || first->programCount() != 1 || first->coverageProgramCount() != 1 ||
             first->instances()[0].coverageCount != 3 || first->instances()[0].coverageFlags != 1 ||
-            first->inputBytes().size() != 80) { return RHITestResult::fail("Coverage slice contains bytecode or unrelated Surface nodes: " + log); }
+            first->inputBytes().size() != sizeof(MaterialValueInstance)) {
+            return RHITestResult::fail("Coverage slice contains bytecode or unrelated Surface nodes: " + log);
+        }
         material.valueProgram = R"({"version":1,"baseColor":{"op":"sin","args":[{"op":"position"}]},"coverage":0.5})";
         auto second = MaterialValueProgramSet::create({&material, 1}, log);
         if (!second || first->source() != second->source() || first->key() != second->key() ||
@@ -46,7 +49,7 @@ public:
         for (size_t i = 0; i < instances.size(); ++i) { instances[i].valueParameters[0] = float(i) / 1000; }
         auto shared = MaterialValueProgramSet::create(instances, log);
         if (!shared || shared->programCount() != 0 || shared->coverageProgramCount() != 1 ||
-            shared->inputBytes().size() != 1000 * 80 || shared->instances()[999].parameters[0] != 0.999f ||
+            shared->inputBytes().size() != instances.size() * sizeof(MaterialValueInstance) || shared->instances()[999].parameters[0] != 0.999f ||
             shared->instances()[999].coverageOffset != shared->instances()[0].coverageOffset) {
             return RHITestResult::fail("Coverage program was not shared independently of instance parameters");
         }
@@ -73,10 +76,20 @@ public:
             return RHITestResult::fail("Corrupt Coverage cache was accepted");
         }
         std::ofstream(cacheFile, std::ios::binary | std::ios::trunc) << coverageOnlyA->coverageSource();
+        const auto parameter = [](uint32_t index) {
+            return nlohmann::json{{"version", 1}, {"coverage", {{"op", "parameter"}, {"index", index}}}}.dump();
+        };
+        material.valueProgram = parameter(kMaterialValueParameterSlotCount - 1);
+        if (!MaterialValueProgramSet::create({&material, 1}, log)) {
+            return RHITestResult::fail("Last Coverage parameter slot was rejected: " + log);
+        }
+        const auto pastEnd = parameter(kMaterialValueParameterSlotCount);
         for (const char* source : {R"({"version":1,"coverage":{"op":"position"}})",
-                R"({"version":1,"coverage":{"op":"texture"}})", R"({"version":1,"coverage":{"op":"parameter","index":4}})"}) {
+                R"({"version":1,"coverage":{"op":"texture"}})", pastEnd.c_str()}) {
             material.valueProgram = source;
-            if (MaterialValueProgramSet::create({&material, 1}, log) || log.empty()) { return RHITestResult::fail("Unsupported Coverage expression accepted"); }
+            if (MaterialValueProgramSet::create({&material, 1}, log) || log.empty()) {
+                return RHITestResult::fail("Expected Coverage rejection with diagnostics for " + material.valueProgram);
+            }
         }
         material.valueProgram = R"({"version":1,"coverage":0})";
         material.alphaMode = "BLEND";
@@ -257,13 +270,21 @@ public:
         if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Coverage device failed"); }
         std::ofstream report(context.outputDirectory / "Coverage.txt");
         uint64_t coverageOnlySurfaceKey = 0, coverageOnlyKey = 0;
-        for (uint32_t scenario = 0; scenario < (shadowOnly_ ? 4u : 11u); ++scenario) {
+        const uint32_t scenarios = shadowOnly_ ? 4u : slab_ ? 13u : 11u;
+        for (uint32_t scenario = 0; scenario < scenarios; ++scenario) {
             // Focused mode exercises only Coverage programs: install, change
             // executable identity, and remove. It never creates a Surface graph.
             const uint32_t step = shadowOnly_ && scenario > 0 ? scenario + 7u : scenario;
             auto edited = scene.materials()[0];
             const float shift = step == 2 ? -0.25f : step == 3 ? 1.0f : step == 4 ? -1.0f : step == 6 ? 0.25f : 0.0f;
-            if (step > 0) {
+            if (step > 10) {
+                // Install and remove only a Slab. Coverage and the binned OpenPBR
+                // program stay fixed, but the debug view must change red -> blue -> red.
+                edited.valueProgram = step == 11
+                    ? R"({"version":3,"nodes":{},"outputs":{},"closure":{"op":"slab","diffuseAlbedo":[0,0,1,0]}})"
+                    : "";
+                if (!scene.setMaterialProperties(0, edited)) { return RHITestResult::fail("Slab-only edit failed"); }
+            } else if (step > 0) {
                 edited.valueProgram = R"({"version":1,"coverage":{"op":"add","args":[{"op":"uv"},{"op":"parameter","index":0}]}})";
                 edited.valueParameters[0] = shift;
                 if (step >= 5) {
@@ -317,15 +338,16 @@ public:
                 for (uint32_t x = 1; x < 63; ++x) {
                     const size_t i = (y * 64 + x) * 4;
                     const float u = 1.0f - (x + 0.5f) / 64;
-                    const bool front = step == 0 || step == 7 || step == 10 ||
+                    const bool front = step == 0 || step == 7 || step >= 10 ||
                         (step == 8 || step == 9 ? u * (step == 8 ? 0.5f : 2.0f) >= 0.5f :
                             (u + shift) * (step >= 5 ? 192.0f / 255.0f : 1.0f) >= 0.5f);
                     const float t = front ? 2.0f : 3.0f;
+                    const bool blue = step == 6 || step == 11;
                     const bool rasterMismatch = !shadowOnly_ &&
                         (!std::isfinite(colors[i]) || !std::isfinite(colors[i + 1]) || !std::isfinite(colors[i + 2]) ||
-                            std::abs(colors[i] - (front && step != 6 ? 1.0f : 0.0f)) > 1e-5f ||
+                            std::abs(colors[i] - (front && !blue ? 1.0f : 0.0f)) > 1e-5f ||
                             std::abs(colors[i + 1] - (front ? 0.0f : 1.0f)) > 1e-5f ||
-                            std::abs(colors[i + 2] - (front && step == 6 ? 1.0f : 0.0f)) > 1e-5f);
+                            std::abs(colors[i + 2] - (front && blue ? 1.0f : 0.0f)) > 1e-5f);
                     if (!std::isfinite(rays[i]) || !std::isfinite(rays[i + 1]) ||
                         std::abs(rays[i] - t) > 1e-5f || std::abs(rays[i + 1] - t) > 1e-5f || rays[i + 3] != 0.0f || rasterMismatch) {
                         return RHITestResult::fail("Coverage winner mismatch step=" + std::to_string(step) + " x=" + std::to_string(x) +
@@ -475,7 +497,7 @@ public:
                 "dedicated helper never invoked for MASK/BLEND/glass/custom Surface/diffuse transmission\n";
             return RHITestResult::pass("403620 closest-shadow full-hit and 80724 traversal comparisons; 269080 strict-opaque any-hit boolean comparisons including endpoints/nonunit/multiple occluders; published material classification revoked/restored across glass, MASK, BLEND, custom Surface and diffuse-transmission edits");
         }
-        return RHITestResult::pass("42284 MASK raster/RT/shadow pixels agree; MASK/BLEND/opaque/glass closest-shadow matches full-hit classification and consumed attributes for forward/backward/miss/clipped/nonunit rays (ray query)");
+        return RHITestResult::pass(std::to_string(scenarios * 3844u) + " MASK raster/RT/shadow pixels agree; MASK/BLEND/opaque/glass closest-shadow matches full-hit classification and consumed attributes for forward/backward/miss/clipped/nonunit rays (ray query)");
     }
 private:
     bool slab_;
