@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -58,6 +60,22 @@ class RepositoryConventionsTests(unittest.TestCase):
 
     def test_valid_minimal_tree_passes(self):
         self.assertEqual([], self.run_tree({}))
+
+    def test_checked_in_clang_format_parses_and_keeps_control_braces(self):
+        formatter = shutil.which('clang-format')
+        if formatter is None:
+            self.skipTest('clang-format is not installed')
+        root = Path(__file__).resolve().parents[2]
+        # The convention scan checks individual fields and cannot detect malformed YAML.
+        result = subprocess.run(
+            [formatter, '--style=file', '--assume-filename=Sample.cpp'],
+            cwd=root, input='void f(bool ready){if(ready){work();}else{wait();}}',
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('void f(bool ready)\n{\n', result.stdout)
+        self.assertRegex(result.stdout, r'(?m)^    if\s*\(ready\) \{$')
+        self.assertIn('\n        work();\n', result.stdout)
 
     def test_tabs_snake_case_and_acronym_miscasing_are_rejected(self):
         errors = self.run_tree({
