@@ -954,6 +954,28 @@ bool GPUSceneSubsystem::clearSourceOverride(const scene::Scene* scene)
     return true;
 }
 
+bool GPUSceneSubsystem::setDynamicInstanceTransform(
+    uint32_t renderNodeIndex,
+    const float4x4& worldMatrix,
+    const float4x4& previousWorldMatrix,
+    bool visible)
+{
+    if (!scene_.setDynamicInstanceTransform(renderNodeIndex, worldMatrix, previousWorldMatrix, visible)) {
+        return false;
+    }
+    requestUpload(PendingUpload::Incremental);
+    return true;
+}
+
+bool GPUSceneSubsystem::clearDynamicInstanceTransforms()
+{
+    if (!scene_.clearDynamicInstanceTransforms(sourceScene_)) {
+        return false;
+    }
+    requestUpload(PendingUpload::Incremental);
+    return true;
+}
+
 Result<> GPUSceneSubsystem::beginFrame(
     const RenderSubsystemFrameContext& context,
     RenderChangeBits& changes,

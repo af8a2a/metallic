@@ -156,6 +156,13 @@ public:
     {
         return scene_.instanceForRenderNode(renderNodeIndex);
     }
+    // M5.4C Zero-lag same-frame dynamic rigid prop transform override (uploads in recordPreGraph)
+    bool setDynamicInstanceTransform(
+        uint32_t renderNodeIndex,
+        const float4x4& worldMatrix,
+        const float4x4& previousWorldMatrix,
+        bool visible);
+    bool clearDynamicInstanceTransforms();
     const GPUSceneLightRecord* light(GPUSceneLightId id) const
     {
         return scene_.light(id);

@@ -130,6 +130,84 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
     return {};
 }
 
+Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
+    std::span<const DynamicInstanceTransformOverride> overrides)
+{
+    if (overrides.empty() || !ready() || instanceBuffer_ == nullptr) {
+        return {};
+    }
+    const std::span<const scene::MeshletStreamInstanceInfo> instances = asset_.instances();
+    const std::span<const scene::MeshletStreamPrimitiveInfo> primitives = asset_.primitives();
+    if (instances.size() * sizeof(MeshletStreamGPUInstance) != instanceBuffer_->desc().size ||
+        runtimeRenderNodeIndices_.size() != instances.size()) {
+        return {};
+    }
+
+    void* mapped = instanceBuffer_->map();
+    if (mapped == nullptr) {
+        return makeError(Error::Failure);
+    }
+    auto* gpuInstances = static_cast<MeshletStreamGPUInstance*>(mapped);
+    bool anyUpdated = false;
+    bool visibilityChanged = false;
+
+    for (const DynamicInstanceTransformOverride& ov : overrides) {
+        for (size_t idx = 0; idx < runtimeRenderNodeIndices_.size(); ++idx) {
+            if (runtimeRenderNodeIndices_[idx] != ov.renderNodeIndex) {
+                continue;
+            }
+            const scene::MeshletStreamInstanceInfo& inst = instances[idx];
+            if (inst.primitiveIndex >= primitives.size()) {
+                continue;
+            }
+            MeshletStreamGPUInstance& gpuInst = gpuInstances[idx];
+            const uint32_t newVis = (ov.visible && (regionCount_ == 0 || publishedRegionInstances_[idx] != 0)) ? 1u : 0u;
+            if (gpuInst.visible != newVis) {
+                gpuInst.visible = newVis;
+                visibilityChanged = true;
+            }
+            for (uint32_t row = 0; row < 4; ++row) {
+                gpuInst.world0[row] = ov.worldMatrix.a[0 + row];
+                gpuInst.world1[row] = ov.worldMatrix.a[4 + row];
+                gpuInst.world2[row] = ov.worldMatrix.a[8 + row];
+                gpuInst.world3[row] = ov.worldMatrix.a[12 + row];
+            }
+            scene::Bounds worldBounds;
+            includeTransformedBounds(
+                worldBounds,
+                primitives[inst.primitiveIndex].bounds,
+                ov.worldMatrix.a);
+            if (worldBounds.valid) {
+                drawBounds_.include(worldBounds.min);
+                drawBounds_.include(worldBounds.max);
+            }
+            const float3 center = worldBounds.valid ? worldBounds.center() : drawBounds_.center();
+            gpuInst.boundsCenterRadius[0] = center.x;
+            gpuInst.boundsCenterRadius[1] = center.y;
+            gpuInst.boundsCenterRadius[2] = center.z;
+            gpuInst.boundsCenterRadius[3] = std::max(
+                worldBounds.valid ? worldBounds.radius() : drawBounds_.radius(),
+                0.001f);
+            anyUpdated = true;
+        }
+    }
+
+    if (anyUpdated) {
+        instanceBuffer_->flush({0, instanceBuffer_->desc().size});
+        if (visibilityChanged) {
+            rasterInstanceCandidates_.clear();
+            for (size_t idx = 0; idx < instances.size(); ++idx) {
+                if (gpuInstances[idx].visible != 0u) {
+                    rasterInstanceCandidates_.push_back(static_cast<uint32_t>(idx));
+                }
+            }
+        }
+        ++shadingStateRevision_;
+    }
+    instanceBuffer_->unmap();
+    return {};
+}
+
 Result<> MeshletStreamRuntime::bindGPUSceneInstances(Buffer* instances)
 {
     if (instances == nullptr) {

@@ -754,6 +754,13 @@ public:
         const scene::Scene& scene,
         std::span<const uint32_t> runtimeRenderNodeIndices,
         std::string& log, CPUProfileScope* profile = nullptr);
+    struct DynamicInstanceTransformOverride {
+        uint32_t renderNodeIndex = 0u;
+        float4x4 worldMatrix = float4x4::Identity();
+        bool visible = true;
+    };
+    Result<> updateDynamicInstanceTransforms(
+        std::span<const DynamicInstanceTransformOverride> overrides);
     Result<> syncGPUSceneInstanceMapping(std::span<const uint32_t> mapping, CPUProfileScope* profile = nullptr);
     // GPUScene publishes this table for shader reads before stream TLAS generation.
     // Pass nullptr when no GPUScene instance buffer is published to clear the binding.

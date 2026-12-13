@@ -251,6 +251,7 @@ struct GPUSceneInstanceRecord {
     float4 localBoundingSphere{0.0f, 0.0f, 0.0f, 0.0f};
     uint64_t transformRevision = 0;
     bool visible = true;
+    bool hasDynamicTransformOverride = false;
 };
 
 struct GPUSceneLightRecord {
@@ -503,6 +504,13 @@ public:
     void ensureDrawSet();
     Result<> rebuild(const GPUSceneSourceView& source, std::string& log);
     GPUSceneSyncResult sync(const GPUSceneSourceView& source);
+    // M5.4C Same-frame zero-lag dynamic rigid prop transform override (without dirtying SceneDocument)
+    bool setDynamicInstanceTransform(
+        uint32_t renderNodeIndex,
+        const float4x4& worldMatrix,
+        const float4x4& previousWorldMatrix,
+        bool visible);
+    bool clearDynamicInstanceTransforms(const scene::Scene* restoreFromScene = nullptr);
     // Also supports worlds containing only virtual lights, without a Scene.
     bool syncLights(std::span<const scene::RenderLight> renderLights,
         std::span<const scene::PunctualLight> virtualLights);

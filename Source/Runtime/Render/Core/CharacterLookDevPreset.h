@@ -201,6 +201,22 @@ struct CharacterLookDevRigState {
     float terrainNormalAlignStrength = 0.92f;
     float terrainMaxSlopeDeg = 32.0f;
     float terrainMaxPelvisDropM = 0.16f;
+    // M5.4C Dual-Arm ozz::IKTwoBoneJob, Handrail Sliding Contact IK, 15-Bone Grips & Handheld Props
+    bool handIkEnabled = true;
+    float armIkSoften = 0.96f;
+    float armClavicleLeadWeight = 0.22f;
+    float forearmTwistDistribution = 0.90f;
+    bool handrailContactEnabled = true;
+    float handrailContactWeight = 1.0f;
+    bool worldReachEnabled = false;
+    bool worldReachRightHand = true;
+    float3 worldReachTargetPos{-0.34f, 1.24f, 0.36f};
+    float worldReachWeight = 1.0f;
+    bool worldReachGazeGlance = true;
+    CharacterHandheldPropPreset handheldPropPreset = CharacterHandheldPropPreset::None;
+    bool propPendulumEnabled = true;
+    float propPendulumAmplitude = 1.0f;
+    bool propTwoHandedIkEnabled = true;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -669,6 +685,44 @@ inline bool parseCharacterTerrainMode(std::string_view text, CharacterTerrainMod
     return false;
 }
 
+inline const char* characterHandheldPropPresetName(CharacterHandheldPropPreset preset)
+{
+    switch (preset) {
+    case CharacterHandheldPropPreset::None:                   return "none";
+    case CharacterHandheldPropPreset::BrassLanternRight:      return "lantern-r";
+    case CharacterHandheldPropPreset::BrassLanternLeft:       return "lantern-l";
+    case CharacterHandheldPropPreset::CeremonialStaffRight:   return "staff-r";
+    case CharacterHandheldPropPreset::CeremonialStaffTwoHand: return "staff-2h";
+    }
+    return "none";
+}
+
+inline bool parseCharacterHandheldPropPreset(std::string_view text, CharacterHandheldPropPreset& outPreset)
+{
+    const std::string key = detail::normalizeLookDevToken(text);
+    if (key == "none" || key == "off" || key == "empty") {
+        outPreset = CharacterHandheldPropPreset::None;
+        return true;
+    }
+    if (key == "lanternr" || key == "lanternright" || key == "lantern" || key == "brasslanternr" || key == "brasslanternright") {
+        outPreset = CharacterHandheldPropPreset::BrassLanternRight;
+        return true;
+    }
+    if (key == "lanternl" || key == "lanternleft" || key == "brasslanternl" || key == "brasslanternleft") {
+        outPreset = CharacterHandheldPropPreset::BrassLanternLeft;
+        return true;
+    }
+    if (key == "staffr" || key == "staffright" || key == "staff" || key == "ceremonialstaffr" || key == "ceremonialstaffright") {
+        outPreset = CharacterHandheldPropPreset::CeremonialStaffRight;
+        return true;
+    }
+    if (key == "staff2h" || key == "stafftwohand" || key == "stafftwohanded" || key == "twohandstaff" || key == "ceremonialstafftwohand") {
+        outPreset = CharacterHandheldPropPreset::CeremonialStaffTwoHand;
+        return true;
+    }
+    return false;
+}
+
 inline bool parseCharacterEyeGazeMode(std::string_view text, CharacterEyeGazeMode& outMode)
 {
     const std::string key = detail::normalizeLookDevToken(text);
@@ -1079,6 +1133,21 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.terrainNormalAlignStrength = controls.terrainNormalAlignStrength;
     state.terrainMaxSlopeDeg = controls.terrainMaxSlopeDeg;
     state.terrainMaxPelvisDropM = controls.terrainMaxPelvisDropM;
+    state.handIkEnabled = controls.handIkEnabled;
+    state.armIkSoften = controls.armIkSoften;
+    state.armClavicleLeadWeight = controls.armClavicleLeadWeight;
+    state.forearmTwistDistribution = controls.forearmTwistDistribution;
+    state.handrailContactEnabled = controls.handrailContactEnabled;
+    state.handrailContactWeight = controls.handrailContactWeight;
+    state.worldReachEnabled = controls.worldReachEnabled;
+    state.worldReachRightHand = controls.worldReachRightHand;
+    state.worldReachTargetPos = controls.worldReachTargetPos;
+    state.worldReachWeight = controls.worldReachWeight;
+    state.worldReachGazeGlance = controls.worldReachGazeGlance;
+    state.handheldPropPreset = controls.handheldPropPreset;
+    state.propPendulumEnabled = controls.propPendulumEnabled;
+    state.propPendulumAmplitude = controls.propPendulumAmplitude;
+    state.propTwoHandedIkEnabled = controls.propTwoHandedIkEnabled;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1212,6 +1281,24 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.terrainNormalAlignStrength = detail::finiteOrClamp(state.terrainNormalAlignStrength, 0.92f, 0.0f, 1.0f);
     inOutControls.terrainMaxSlopeDeg = detail::finiteOrClamp(state.terrainMaxSlopeDeg, 32.0f, 10.0f, 45.0f);
     inOutControls.terrainMaxPelvisDropM = detail::finiteOrClamp(state.terrainMaxPelvisDropM, 0.16f, 0.03f, 0.24f);
+    inOutControls.handIkEnabled = state.handIkEnabled;
+    inOutControls.armIkSoften = detail::finiteOrClamp(state.armIkSoften, 0.96f, 0.85f, 1.0f);
+    inOutControls.armClavicleLeadWeight = detail::finiteOrClamp(state.armClavicleLeadWeight, 0.22f, 0.0f, 0.45f);
+    inOutControls.forearmTwistDistribution = detail::finiteOrClamp(state.forearmTwistDistribution, 0.90f, 0.0f, 1.0f);
+    inOutControls.handrailContactEnabled = state.handrailContactEnabled;
+    inOutControls.handrailContactWeight = detail::finiteOrClamp(state.handrailContactWeight, 1.0f, 0.0f, 1.0f);
+    inOutControls.worldReachEnabled = state.worldReachEnabled;
+    inOutControls.worldReachRightHand = state.worldReachRightHand;
+    inOutControls.worldReachTargetPos = float3(
+        detail::finiteOrClamp(state.worldReachTargetPos.x, -0.34f, -4.0f, 4.0f),
+        detail::finiteOrClamp(state.worldReachTargetPos.y,  1.24f,  0.1f, 3.0f),
+        detail::finiteOrClamp(state.worldReachTargetPos.z,  0.36f, -4.0f, 4.0f));
+    inOutControls.worldReachWeight = detail::finiteOrClamp(state.worldReachWeight, 1.0f, 0.0f, 1.0f);
+    inOutControls.worldReachGazeGlance = state.worldReachGazeGlance;
+    inOutControls.handheldPropPreset = state.handheldPropPreset;
+    inOutControls.propPendulumEnabled = state.propPendulumEnabled;
+    inOutControls.propPendulumAmplitude = detail::finiteOrClamp(state.propPendulumAmplitude, 1.0f, 0.0f, 2.0f);
+    inOutControls.propTwoHandedIkEnabled = state.propTwoHandedIkEnabled;
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1470,6 +1557,25 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"terrainNormalAlignStrength", detail::finiteOrClamp(rig.terrainNormalAlignStrength, 0.92f, 0.0f, 1.0f)},
             {"terrainMaxSlopeDeg", detail::finiteOrClamp(rig.terrainMaxSlopeDeg, 32.0f, 10.0f, 45.0f)},
             {"terrainMaxPelvisDropM", detail::finiteOrClamp(rig.terrainMaxPelvisDropM, 0.16f, 0.03f, 0.24f)},
+            {"handIkEnabled", rig.handIkEnabled},
+            {"armIkSoften", detail::finiteOrClamp(rig.armIkSoften, 0.96f, 0.85f, 1.0f)},
+            {"armClavicleLeadWeight", detail::finiteOrClamp(rig.armClavicleLeadWeight, 0.22f, 0.0f, 0.45f)},
+            {"forearmTwistDistribution", detail::finiteOrClamp(rig.forearmTwistDistribution, 0.90f, 0.0f, 1.0f)},
+            {"handrailContactEnabled", rig.handrailContactEnabled},
+            {"handrailContactWeight", detail::finiteOrClamp(rig.handrailContactWeight, 1.0f, 0.0f, 1.0f)},
+            {"worldReachEnabled", rig.worldReachEnabled},
+            {"worldReachRightHand", rig.worldReachRightHand},
+            {"worldReachTargetPos", {
+                detail::finiteOrClamp(rig.worldReachTargetPos.x, -0.34f, -4.0f, 4.0f),
+                detail::finiteOrClamp(rig.worldReachTargetPos.y,  1.24f,  0.1f, 3.0f),
+                detail::finiteOrClamp(rig.worldReachTargetPos.z,  0.36f, -4.0f, 4.0f),
+            }},
+            {"worldReachWeight", detail::finiteOrClamp(rig.worldReachWeight, 1.0f, 0.0f, 1.0f)},
+            {"worldReachGazeGlance", rig.worldReachGazeGlance},
+            {"handheldPropPreset", characterHandheldPropPresetName(rig.handheldPropPreset)},
+            {"propPendulumEnabled", rig.propPendulumEnabled},
+            {"propPendulumAmplitude", detail::finiteOrClamp(rig.propPendulumAmplitude, 1.0f, 0.0f, 2.0f)},
+            {"propTwoHandedIkEnabled", rig.propTwoHandedIkEnabled},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1745,6 +1851,20 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "terrainNormalAlignStrength", 0.0f, 1.0f, dst.terrainNormalAlignStrength, "rig", outError) ||
             !detail::readOptionalFloat(r, "terrainMaxSlopeDeg", 10.0f, 45.0f, dst.terrainMaxSlopeDeg, "rig", outError) ||
             !detail::readOptionalFloat(r, "terrainMaxPelvisDropM", 0.03f, 0.24f, dst.terrainMaxPelvisDropM, "rig", outError) ||
+            !detail::readOptionalBool(r, "handIkEnabled", dst.handIkEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "armIkSoften", 0.85f, 1.0f, dst.armIkSoften, "rig", outError) ||
+            !detail::readOptionalFloat(r, "armClavicleLeadWeight", 0.0f, 0.45f, dst.armClavicleLeadWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "forearmTwistDistribution", 0.0f, 1.0f, dst.forearmTwistDistribution, "rig", outError) ||
+            !detail::readOptionalBool(r, "handrailContactEnabled", dst.handrailContactEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "handrailContactWeight", 0.0f, 1.0f, dst.handrailContactWeight, "rig", outError) ||
+            !detail::readOptionalBool(r, "worldReachEnabled", dst.worldReachEnabled, "rig", outError) ||
+            !detail::readOptionalBool(r, "worldReachRightHand", dst.worldReachRightHand, "rig", outError) ||
+            !detail::readOptionalFloat3(r, "worldReachTargetPos", -4.0f, 4.0f, dst.worldReachTargetPos, "rig", outError) ||
+            !detail::readOptionalFloat(r, "worldReachWeight", 0.0f, 1.0f, dst.worldReachWeight, "rig", outError) ||
+            !detail::readOptionalBool(r, "worldReachGazeGlance", dst.worldReachGazeGlance, "rig", outError) ||
+            !detail::readOptionalBool(r, "propPendulumEnabled", dst.propPendulumEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propPendulumAmplitude", 0.0f, 2.0f, dst.propPendulumAmplitude, "rig", outError) ||
+            !detail::readOptionalBool(r, "propTwoHandedIkEnabled", dst.propTwoHandedIkEnabled, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -1762,14 +1882,24 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string ozzAdditiveMaskToken;
         std::string rootMotionModeToken;
         std::string terrainModeToken;
+        std::string handheldPropToken;
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
             !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
             !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError) ||
             !detail::readOptionalString(r, "ozzPartialMask", ozzPartialMaskToken, "rig", outError) ||
             !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError) ||
             !detail::readOptionalString(r, "rootMotionMode", rootMotionModeToken, "rig", outError) ||
-            !detail::readOptionalString(r, "terrainMode", terrainModeToken, "rig", outError)) {
+            !detail::readOptionalString(r, "terrainMode", terrainModeToken, "rig", outError) ||
+            !detail::readOptionalString(r, "handheldPropPreset", handheldPropToken, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        if (!handheldPropToken.empty()) {
+            CharacterHandheldPropPreset parsedProp = CharacterHandheldPropPreset::None;
+            if (!parseCharacterHandheldPropPreset(handheldPropToken, parsedProp)) {
+                outError = "Invalid rig.handheldPropPreset value '" + handheldPropToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.handheldPropPreset = parsedProp;
         }
         if (!rootMotionModeToken.empty()) {
             CharacterRootMotionMode parsedRm = CharacterRootMotionMode::InPlace;

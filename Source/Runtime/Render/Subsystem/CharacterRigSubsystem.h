@@ -72,6 +72,22 @@ enum class CharacterTerrainMode : uint8_t {
     GentleHillSlope = 3,     // Smooth analytical rolling terrain (multi-axis pitch + lateral camber)
 };
 
+enum class CharacterHandGripPose : uint8_t {
+    OpenRelaxed = 0,
+    HandrailGlide = 1,
+    CylinderGrip = 2,
+    PinchHold = 3,
+    PointReach = 4,
+};
+
+enum class CharacterHandheldPropPreset : uint8_t {
+    None = 0,
+    BrassLanternRight = 1,      // Filigree brass emissive lantern in Right Hand + 2-DOF gravity pendulum
+    BrassLanternLeft = 2,       // Filigree brass emissive lantern in Left Hand + 2-DOF gravity pendulum
+    CeremonialStaffRight = 3,   // Carved ebony/gold staff in Right Hand (single-hand stride carry)
+    CeremonialStaffTwoHand = 4, // Staff in Right Hand + Left Arm secondary-grip ozz::IKTwoBoneJob
+};
+
 struct CharacterMorphSliderDesc {
     uint32_t index = 0;
     std::string name;
@@ -219,6 +235,25 @@ struct CharacterRigStatus {
     float terrainLeftSlopeRollDeg = 0.0f;
     float terrainRightSlopeRollDeg = 0.0f;
     float terrainMaxFootHeightErrMm = 0.0f;
+    // M5.4C Dual-Arm IK, Handrail Contact & Zero-Lag Handheld Prop Telemetry
+    bool handIkActive = false;
+    bool handrailDetected = false;
+    bool handrailContactActive = false;
+    int32_t handrailActiveSide = -1; // -1=none, 0=Left, 1=Right
+    float leftArmIkWeight = 0.0f;
+    float rightArmIkWeight = 0.0f;
+    bool leftArmIkReached = true;
+    bool rightArmIkReached = true;
+    float leftHandTargetErrMm = 0.0f;
+    float rightHandTargetErrMm = 0.0f;
+    float leftForearmTwistDeg = 0.0f;
+    float rightForearmTwistDeg = 0.0f;
+    CharacterHandheldPropPreset activeHandheldProp = CharacterHandheldPropPreset::None;
+    bool propAttachedActive = false;
+    bool hasLanternProp = false;
+    bool hasStaffProp = false;
+    float propPendulumSwingDeg = 0.0f;
+    float propSecondaryGripErrMm = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -335,6 +370,22 @@ struct CharacterRigRuntimeControls {
     float terrainNormalAlignStrength = 0.92f;// 3D ankle pitch + roll terrain normal alignment strength [0..1]
     float terrainMaxSlopeDeg = 32.0f;        // Max walkable slope angle clamp for ankle alignment [10..45 deg]
     float terrainMaxPelvisDropM = 0.16f;     // Adaptive pelvis vertical drop budget on slopes & stairs [0.03..0.24 m]
+    // M5.4C Dual-Arm ozz::IKTwoBoneJob, Handrail Sliding Contact IK, 15-Bone Grips & Handheld Props
+    bool handIkEnabled = true;               // Master enable for Stage 4.15 arm IK, handrail contact & prop sockets
+    float armIkSoften = 0.96f;               // ozz::IKTwoBoneJob elbow soft-limit [0.85..1.0] (anti-pop)
+    float armClavicleLeadWeight = 0.22f;     // Clavicle shoulder lead ratio [0..0.45] for extended reach
+    float forearmTwistDistribution = 0.90f;  // ForearmTwist1 (33%) + ForearmTwist2 (66%) wrist roll sharing [0..1]
+    bool handrailContactEnabled = true;      // Auto-proximity sliding palm & fingers along stage brass handrail
+    float handrailContactWeight = 1.0f;      // Handrail sliding IK blend authority [0..1]
+    bool worldReachEnabled = false;          // Interactive world-space 3D reach target IK
+    bool worldReachRightHand = true;         // true = Right Arm reaches target, false = Left Arm
+    float3 worldReachTargetPos{-0.34f, 1.24f, 0.36f}; // World-space reach target (meters)
+    float worldReachWeight = 1.0f;           // World reach IK blend weight [0..1]
+    bool worldReachGazeGlance = true;        // Subtle gaze glance bias toward active world reach target
+    CharacterHandheldPropPreset handheldPropPreset = CharacterHandheldPropPreset::None;
+    bool propPendulumEnabled = true;         // 2-DOF damped gravity pendulum for hanging brass lantern
+    float propPendulumAmplitude = 1.0f;      // Pendulum inertial swing sensitivity [0..2.0]
+    bool propTwoHandedIkEnabled = true;      // Enable secondary arm ozz::IKTwoBoneJob on two-handed staff
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -395,6 +446,7 @@ public:
         animTimeSeconds_ = 0.0f;
         footLockResetPending_ = true;
         rootMotionResetPending_ = true;
+        propPendulumInitialized_ = false;
     }
     // M5.4A World Root Motion & Path Choreography API
     void setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin = false);
@@ -615,6 +667,41 @@ public:
         std::vector<TerrainAdaptationFrameSample> frames;
     };
     std::vector<TerrainAdaptationAuditCaseMetrics> runM54BTerrainAdaptationAudit();
+    // M5.4C Dual-Arm IK, Handrail Sliding Contact, 15-Bone Grip & Zero-Lag Handheld Prop Audit
+    struct HandInteractionFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float leftArmW = 0.0f;
+        float rightArmW = 0.0f;
+        float leftErrMm = 0.0f;
+        float rightErrMm = 0.0f;
+        float leftTwistDeg = 0.0f;
+        float rightTwistDeg = 0.0f;
+        float pendulumDeg = 0.0f;
+        float secondaryErrMm = 0.0f;
+        int32_t handrailSide = -1;
+    };
+    struct HandInteractionAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float maxLeftErrMm = 0.0f;
+        float maxRightErrMm = 0.0f;
+        float meanActiveErrMm = 0.0f;
+        float maxSecondaryGripErrMm = 0.0f;
+        float maxForearmTwistDeg = 0.0f;
+        float maxPendulumSwingDeg = 0.0f;
+        float handrailActiveDutyPct = 0.0f;
+        bool switchedHandrailSides = false;
+        float meanEvalUs = 0.0f;
+        std::vector<HandInteractionFrameSample> frames;
+    };
+    std::vector<HandInteractionAuditCaseMetrics> runM54CHandInteractionAudit();
+    bool hasDetectedHandrail() const { return hasSceneHandrail_; }
+    bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
+    bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
     const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
     Result<> loadAnimationClip(
         const std::filesystem::path& clipPath,
@@ -861,6 +948,9 @@ private:
     void buildSoftBodyPhysicsSystem();
     void buildWalkableTerrainGrid(const scene::Scene& scene);
     void clearWalkableTerrainGrid();
+    void discoverInteractiveStageAndProps(const scene::Scene& scene);
+    void clearInteractiveStageAndProps();
+    void syncDynamicPropsToGpuScene();
     void updateBodyColliderRadiiFromMorphs();
     void updateSmpBodyCollidersWorld();
     void stepSoftBodyPhysics(float dtSeconds, float breathPhase);
@@ -1102,6 +1192,61 @@ private:
     std::array<float, 2> terrainLastSlopeRollDeg_{0.0f, 0.0f};
     float terrainLastMaxFootErrMm_ = 0.0f;
 
+    // M5.4C Precomputed Arm/Hand/Finger Local Axes, Handrail Segments, Pendulum & Zero-Lag Prop Socket State
+    std::array<float, 2> ozzArmUpperLen_{0.29f, 0.29f};
+    std::array<float, 2> ozzArmLowerLen_{0.21f, 0.21f};
+    std::array<float3, 2> ozzElbowMidAxisLocal_{{{1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}}};
+    std::array<float3, 2> ozzForearmAxisLocal_{{{0.0f, -1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}}};
+    std::array<float3, 2> ozzFTwist1AxisLocal_{{{0.0f, -1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}}};
+    std::array<float3, 2> ozzFTwist2AxisLocal_{{{0.0f, -1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}}};
+    std::array<float3, 2> ozzHandFingerDirLocal_{{{0.0f, -1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}}};
+    std::array<float3, 2> ozzHandIndexDirLocal_{{{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}}};
+    std::array<float3, 2> ozzHandPalmNormalLocal_{{{-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}}};
+    std::array<float3, 2> ozzHandPalmOffsetLocal_{{{0.0f, -0.05f, 0.0f}, {0.0f, -0.05f, 0.0f}}};
+    std::array<float3, 2> ozzThumbOppAxisLocal_{{{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}}};
+    std::array<std::array<std::array<float3, 3>, 5>, 2> ozzFingerCurlAxisLocal_{};
+
+    struct HandrailSegment {
+        float3 p0{0.0f};
+        float3 p1{0.0f};
+        float radiusM = 0.020f;
+    };
+    struct DynamicPropNodeRecord {
+        uint32_t renderNodeIndex = 0u;
+        float4x4 authoredWorldMatrix = float4x4::Identity();
+        float4x4 currWorldMatrix = float4x4::Identity();
+        float4x4 prevWorldMatrix = float4x4::Identity();
+        bool currVisible = true;
+        bool hasPrev = false;
+    };
+    std::vector<HandrailSegment> handrailSegments_;
+    std::vector<uint32_t> handrailRenderNodes_;
+    bool hasSceneHandrail_ = false;
+    std::vector<DynamicPropNodeRecord> propLanternNodes_;
+    std::vector<DynamicPropNodeRecord> propStaffNodes_;
+    bool propGpuOverridesActive_ = false;
+    // Live temporal smoothing & pendulum dynamics state
+    std::array<float, 2> armSmoothedWeight_{0.0f, 0.0f};
+    std::array<float3, 2> armSmoothedTargetRig_{{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}};
+    std::array<bool, 2> armTargetValid_{false, false};
+    int32_t handrailLockedSide_ = -1;
+    // 2-DOF damped gravity pendulum for hanging lantern
+    bool propPendulumInitialized_ = false;
+    float3 propPrevGripWorldPos_{0.0f, 0.0f, 0.0f};
+    float3 propPrevGripWorldVel_{0.0f, 0.0f, 0.0f};
+    float2 propPendulumAnglesRad_{0.0f, 0.0f}; // (pitch around world X, roll around world Z)
+    float2 propPendulumVelRad_{0.0f, 0.0f};
+    // Live M5.4C telemetry
+    bool handIkLastActive_ = false;
+    bool handrailLastActive_ = false;
+    int32_t handrailLastSide_ = -1;
+    std::array<bool, 2> armLastReached_{true, true};
+    std::array<float, 2> armLastErrMm_{0.0f, 0.0f};
+    std::array<float, 2> armLastTwistDeg_{0.0f, 0.0f};
+    bool propLastAttachedActive_ = false;
+    float propLastPendulumSwingDeg_ = 0.0f;
+    float propLastSecondaryErrMm_ = 0.0f;
+
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;
     std::array<std::string, kCharacterAnimStateCount> smStateClipNames_{};
@@ -1172,6 +1317,8 @@ private:
     int32_t bSpine_ = -1, bSpine1_ = -1, bSpine2_ = -1, bNeck_ = -1, bHead_ = -1;
     int32_t bLClav_ = -1, bLUArm_ = -1, bLFArm_ = -1, bLHand_ = -1;
     int32_t bRClav_ = -1, bRUArm_ = -1, bRFArm_ = -1, bRHand_ = -1;
+    int32_t bLFTwist1_ = -1, bLFTwist2_ = -1, bRFTwist1_ = -1, bRFTwist2_ = -1;
+    std::array<std::array<std::array<int32_t, 3>, 5>, 2> armFingerBones_{}; // [side][finger 0=Thumb..4=Pinky][phalanx 0..2]
     int32_t bLThigh_ = -1, bLCalf_ = -1, bLFoot_ = -1, bLToe_ = -1;
     int32_t bRThigh_ = -1, bRCalf_ = -1, bRFoot_ = -1, bRToe_ = -1;
     int32_t bLButt_ = -1, bRButt_ = -1, bBelly_ = -1;

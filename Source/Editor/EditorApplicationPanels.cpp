@@ -1902,6 +1902,74 @@ void EditorApplication::drawCharacterRigPanel()
                     }
                 }
 
+                // 4.7 M5.4C Dual-Arm ozz::IKTwoBoneJob, Stage Handrail Sliding Contact & Handheld Props
+                ImGui::Separator();
+                ImGui::TextDisabled("Dual-Arm IK, Handrail Contact & Handheld Props (M5.4C):");
+                ctrlChanged |= ImGui::Checkbox("Enable Dual-Arm IK & Props##OzzM54C", &ctrl.handIkEnabled);
+                if (ctrl.handIkEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Elbow Anti-Pop Soften##OzzM54C", &ctrl.armIkSoften, 0.85f, 1.0f, "%.3f");
+                    ctrlChanged |= ImGui::SliderFloat("Clavicle Shoulder Lead##OzzM54C", &ctrl.armClavicleLeadWeight, 0.0f, 0.45f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("ForearmTwist 1/2 Share##OzzM54C", &ctrl.forearmTwistDistribution, 0.0f, 1.0f, "%.2f");
+
+                    ctrlChanged |= ImGui::Checkbox("Auto Stage Brass Handrail Glide##OzzM54C", &ctrl.handrailContactEnabled);
+                    if (ctrl.handrailContactEnabled) {
+                        ctrlChanged |= ImGui::SliderFloat("Handrail IK Weight##OzzM54C", &ctrl.handrailContactWeight, 0.0f, 1.0f, "%.2f");
+                    }
+
+                    static constexpr const char* kPropLabels[] = {
+                        "None (Free Hands)",
+                        "Filigree Brass Lantern (Right Hand)",
+                        "Filigree Brass Lantern (Left Hand)",
+                        "Ceremonial Gold Staff (Right Hand)",
+                        "Ceremonial Gold Staff (Two-Handed IK)",
+                    };
+                    int propIdx = static_cast<int>(ctrl.handheldPropPreset);
+                    if (ImGui::Combo("Handheld Prop##OzzM54C", &propIdx, kPropLabels, static_cast<int>(std::size(kPropLabels)))) {
+                        ctrl.handheldPropPreset = static_cast<render::CharacterHandheldPropPreset>(propIdx);
+                        ctrlChanged = true;
+                    }
+                    if (ctrl.handheldPropPreset == render::CharacterHandheldPropPreset::BrassLanternRight ||
+                        ctrl.handheldPropPreset == render::CharacterHandheldPropPreset::BrassLanternLeft) {
+                        ctrlChanged |= ImGui::Checkbox("2-DOF Gravity Pendulum##OzzM54C", &ctrl.propPendulumEnabled);
+                        if (ctrl.propPendulumEnabled) {
+                            ctrlChanged |= ImGui::SliderFloat("Pendulum Sway Gain##OzzM54C", &ctrl.propPendulumAmplitude, 0.0f, 2.0f, "%.2fx");
+                        }
+                    } else if (ctrl.handheldPropPreset == render::CharacterHandheldPropPreset::CeremonialStaffTwoHand) {
+                        ctrlChanged |= ImGui::Checkbox("Secondary Arm Collar IK##OzzM54C", &ctrl.propTwoHandedIkEnabled);
+                    }
+
+                    ctrlChanged |= ImGui::Checkbox("World 3D Reach Target##OzzM54C", &ctrl.worldReachEnabled);
+                    if (ctrl.worldReachEnabled) {
+                        int reachHand = ctrl.worldReachRightHand ? 1 : 0;
+                        if (ImGui::RadioButton("Left Arm##ReachM54C", &reachHand, 0)) { ctrl.worldReachRightHand = false; ctrlChanged = true; }
+                        ImGui::SameLine();
+                        if (ImGui::RadioButton("Right Arm##ReachM54C", &reachHand, 1)) { ctrl.worldReachRightHand = true; ctrlChanged = true; }
+                        float tgt[3] = {ctrl.worldReachTargetPos.x, ctrl.worldReachTargetPos.y, ctrl.worldReachTargetPos.z};
+                        if (ImGui::SliderFloat3("Reach XYZ (m)##OzzM54C", tgt, -1.5f, 2.2f, "%.3f")) {
+                            ctrl.worldReachTargetPos = float3(tgt[0], tgt[1], tgt[2]);
+                            ctrlChanged = true;
+                        }
+                        ctrlChanged |= ImGui::SliderFloat("Reach IK Weight##OzzM54C", &ctrl.worldReachWeight, 0.0f, 1.0f, "%.2f");
+                        ctrlChanged |= ImGui::Checkbox("Glance Gaze Toward Target##OzzM54C", &ctrl.worldReachGazeGlance);
+                    }
+
+                    const char* railSideStr = (st.handrailActiveSide == 0) ? "LEFT" : (st.handrailActiveSide == 1 ? "RIGHT" : "Idle");
+                    ImGui::TextDisabled("Handrail: %s (%s) | Props: %s%s",
+                        st.handrailDetected ? (st.handrailContactActive ? "ACTIVE" : "Ready") : "None",
+                        railSideStr,
+                        st.hasLanternProp ? "Lantern " : "",
+                        st.hasStaffProp ? "Staff" : (st.hasLanternProp ? "" : "None"));
+                    if (st.handIkActive) {
+                        ImGui::TextDisabled("Arm L: w=%.2f err=%.2fmm twist=%+.1fd | R: w=%.2f err=%.2fmm twist=%+.1fd",
+                            st.leftArmIkWeight, st.leftHandTargetErrMm, st.leftForearmTwistDeg,
+                            st.rightArmIkWeight, st.rightHandTargetErrMm, st.rightForearmTwistDeg);
+                        if (st.propAttachedActive) {
+                            ImGui::TextDisabled("Prop Attached | Pendulum: %.1fd | 2nd Grip Err: %.2f mm",
+                                st.propPendulumSwingDeg, st.propSecondaryGripErrMm);
+                        }
+                    }
+                }
+
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
                 ImGui::Separator();
                 if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {

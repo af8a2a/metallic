@@ -194,6 +194,12 @@ void printUsage()
         "  --terrain-normal-align <0..1> Set M5.4B 3D ankle pitch/roll surface-normal alignment strength\n"
         "  --terrain-max-slope <deg>    Set M5.4B max walkable slope angle clamp [10..45 deg]\n"
         "  --capture-m54b-showcase <dir> Run M5.4B 4x 60Hz Slope/Stairs/CrossSlope audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
+        "  --hand-ik / --no-hand-ik     Toggle M5.4C dual-arm ozz::IKTwoBoneJob, forearm twist & 15-bone hand grips\n"
+        "  --handrail / --no-handrail   Toggle M5.4C automatic stage brass handrail sliding contact IK\n"
+        "  --prop <preset>              Attach M5.4C rigid handheld prop (none|lantern-r|lantern-l|staff-r|staff-2h)\n"
+        "  --reach <x,y,z>              Enable M5.4C world-space 3D reach target IK at (x,y,z) meters\n"
+        "  --reach-left                 Use Left Arm for --reach target instead of Right Arm\n"
+        "  --capture-m54c-showcase <dir> Run M5.4C 4x 60Hz Dual-Arm IK / Handrail / Props audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -7642,6 +7648,592 @@ int runM54BTerrainShowcaseCapture(
     return 0;
 }
 
+int runM54CHandInteractionShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M54CHandIK] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M54CHandIK] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M54CHandIK] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr uint32_t kWarmFrames = 18u;
+    constexpr float kDt = 1.0f / 60.0f;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.ozzAnimationEnabled = true;
+    initRig.ozzTwoBoneIkEnabled = true;
+    initRig.ozzAimIkEnabled = true;
+    initRig.ozzFootLockEnabled = true;
+    initRig.ozzFootAnkleAlignEnabled = true;
+    initRig.terrainAdaptationEnabled = true;
+    initRig.terrainMode = CharacterTerrainMode::AutoScene;
+    initRig.handIkEnabled = true;
+    initRig.handrailContactEnabled = true;
+    initRig.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initRig.animTargetState = CharacterAnimStateId::Walk;
+    initRig.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    initRig.fixedTimeSeconds = -1.0f;
+    initRig.fixedStepDeltaSeconds = kDt;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M54CHandIK] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M54CHandIK] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M54CHandIK] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    auto applyLightingPreset = [&](StudioLightingPreset preset, float azDeg, float exposureEv) {
+        StudioLightingControls lc = studioLighting;
+        lc.preset = preset;
+        lc.rigAzimuthOffsetDeg = azDeg;
+        lc.exposureOffsetEV = exposureEv;
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(lc, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    };
+    applyLightingPreset(StudioLightingPreset::DualRimWarmCool, 22.0f, 0.0f);
+
+    // Bootstrap 1 frame to initialize skeleton, ozz masks, walkable terrain grid, handrail & dynamic props
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        bootCamCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M54CHandIK] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig()) {
+        spdlog::error("[M54CHandIK] CharacterRigSubsystem unavailable.");
+        return 1;
+    }
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+
+    // ========================================================================
+    // Phase 1: 4-Case 60Hz Quantitative Dual-Arm IK / Handrail / Props Audit
+    // ========================================================================
+    const auto auditCases = rig->runM54CHandInteractionAudit();
+    nlohmann::json auditJson = nlohmann::json::array();
+    for (const auto& ac : auditCases) {
+        nlohmann::json trace = nlohmann::json::array();
+        for (const auto& fr : ac.frames) {
+            trace.push_back({
+                {"t", fr.timeSec},
+                {"x", fr.posX},
+                {"y", fr.posY},
+                {"z", fr.posZ},
+                {"lW", fr.leftArmW},
+                {"rW", fr.rightArmW},
+                {"lErrMm", fr.leftErrMm},
+                {"rErrMm", fr.rightErrMm},
+                {"lTwistDeg", fr.leftTwistDeg},
+                {"rTwistDeg", fr.rightTwistDeg},
+                {"pendulumDeg", fr.pendulumDeg},
+                {"secondaryErrMm", fr.secondaryErrMm},
+                {"railSide", fr.handrailSide},
+            });
+        }
+        auditJson.push_back({
+            {"label", ac.label},
+            {"frameCount", ac.frameCount},
+            {"durationSec", ac.durationSec},
+            {"maxLeftErrMm", ac.maxLeftErrMm},
+            {"maxRightErrMm", ac.maxRightErrMm},
+            {"meanActiveErrMm", ac.meanActiveErrMm},
+            {"maxSecondaryGripErrMm", ac.maxSecondaryGripErrMm},
+            {"maxForearmTwistDeg", ac.maxForearmTwistDeg},
+            {"maxPendulumSwingDeg", ac.maxPendulumSwingDeg},
+            {"handrailActiveDutyPct", ac.handrailActiveDutyPct},
+            {"switchedHandrailSides", ac.switchedHandrailSides},
+            {"meanEvalUs", ac.meanEvalUs},
+            {"frames", std::move(trace)},
+        });
+        spdlog::info(
+            "[M54CHandIK][Audit] {:38s} | MaxErr L:{:.2f} R:{:.2f} Mean:{:.2f}mm | 2ndErr:{:.2f}mm | Twist:{:.1f}d | Pend:{:.1f}d | RailDuty:{:.1f}% Switch:{} | {:.1f}us/f",
+            ac.label,
+            ac.maxLeftErrMm,
+            ac.maxRightErrMm,
+            ac.meanActiveErrMm,
+            ac.maxSecondaryGripErrMm,
+            ac.maxForearmTwistDeg,
+            ac.maxPendulumSwingDeg,
+            ac.handrailActiveDutyPct,
+            ac.switchedHandrailSides ? "YES" : "no",
+            ac.meanEvalUs);
+    }
+
+    // ========================================================================
+    // Phase 2: 8-Shot 1080p RTX 5070 Ti Visual Verification Suite
+    // ========================================================================
+    struct M54CShot {
+        const char* name;
+        const char* desc;
+        CharacterRootMotionMode rootMode;
+        CharacterTerrainMode terrainMode;
+        CharacterAnimStateId initialState;
+        float3 startPos;
+        float startYawDeg;
+        float simDurationSec;
+        bool handrailOn;
+        CharacterHandheldPropPreset propPreset;
+        bool worldReachOn;
+        float3 worldReachPos;
+        CharacterFacialPerformancePreset facialPerf;
+        StudioLightingPreset lightingPreset;
+        float lightAzDeg;
+        float exposureEv;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+        float3 extraTargetWorldOffset;
+        bool followRoot;
+        bool followHeading;
+        bool dofEnabled;
+        float dofFstop;
+    };
+
+    const std::array<M54CShot, 8> shots = {{
+        {
+            "01_Handrail_Ramp14_RightHand_Ascent",
+            "Climbing +14 deg Stone Ramp (+Z) | Right Arm ozz::IKTwoBoneJob Gliding on Brushed Brass Handrail",
+            CharacterRootMotionMode::RunwayCatwalk, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f,
+            true, CharacterHandheldPropPreset::None, false, float3(0.0f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::DualRimWarmCool, 24.0f, 0.0f,
+            CharacterCameraPreset::FullBodyFront, 50.0f, -44.0f, 4.0f, 0.90f, 0.02f, float3(-0.08f, 0.0f, 0.0f),
+            true, false, false, 2.8f,
+        },
+        {
+            "02_Handrail_PalmFingers_Macro_Grip",
+            "85mm Macro | Right Palm & 15-Bone HandrailGlide Draped Over Brass Rail + ForearmTwist1/2",
+            CharacterRootMotionMode::RunwayCatwalk, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f,
+            true, CharacterHandheldPropPreset::None, false, float3(0.0f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::DualRimWarmCool, 18.0f, 0.0f,
+            CharacterCameraPreset::FullBodyFront, 85.0f, -54.0f, 12.0f, 0.48f, 0.22f, float3(-0.36f, 0.0f, 0.08f),
+            true, false, false, 2.8f,
+        },
+        {
+            "03_Handrail_Stairs5Step_LeftHand_Switch",
+            "Climbing 5-Step Grand Stairs (-Z, Yaw=180) | Auto Left-Hand Handrail Switch + Split-Foot Stair IK",
+            CharacterRootMotionMode::FreeLocomotion, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, -0.10f), 180.0f, 1.15f,
+            true, CharacterHandheldPropPreset::None, false, float3(0.0f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::DualRimWarmCool, -145.0f, 0.0f,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 34.0f, 6.0f, 0.92f, 0.02f, float3(-0.08f, 0.0f, 0.0f),
+            true, true, false, 2.8f,
+        },
+        {
+            "04_Lantern_RightHand_LumenGI_Ramp",
+            "Filigree Brass Lantern (Right Hand) | Dramatic Studio + Live Warm Amber Emissive Lumen GI on Ramp",
+            CharacterRootMotionMode::RunwayCatwalk, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f,
+            false, CharacterHandheldPropPreset::BrassLanternRight, false, float3(0.0f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::DramaticSideRim, 16.0f, -0.35f,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 14.0f, 3.0f, 0.88f, 0.04f, float3(-0.08f, 0.0f, 0.10f),
+            true, false, false, 2.8f,
+        },
+        {
+            "05_Lantern_Grip_Pendulum_Macro",
+            "85mm Macro | 15-Bone CylinderGrip Around Lantern Bail Bar + 2-DOF Gravity Pendulum Tilt",
+            CharacterRootMotionMode::RunwayCatwalk, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f,
+            false, CharacterHandheldPropPreset::BrassLanternRight, false, float3(0.0f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::DramaticSideRim, 10.0f, -0.25f,
+            CharacterCameraPreset::FullBodyFront, 85.0f, 22.0f, 3.0f, 0.48f, 0.14f, float3(-0.20f, 0.0f, 0.28f),
+            true, false, false, 2.8f,
+        },
+        {
+            "06_Staff_TwoHanded_SecondaryIK_Walk",
+            "Two-Handed Ceremonial Gold Staff Walk | Right Primary Grip + Left Secondary Arm Collar IK (Y=+0.28m)",
+            CharacterRootMotionMode::RunwayCatwalk, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 1.25f,
+            false, CharacterHandheldPropPreset::CeremonialStaffTwoHand, false, float3(0.0f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::DualRimWarmCool, 20.0f, 0.0f,
+            CharacterCameraPreset::FullBodyFront, 50.0f, -18.0f, 3.0f, 0.90f, 0.06f, float3(0.0f, 0.0f, 0.05f),
+            true, false, false, 2.8f,
+        },
+        {
+            "07_WorldReach_3DTarget_ArmClavicle",
+            "World 3D Reach Target (-0.34, 1.44, 0.44) | Clavicle Lead + Soft-Limit Elbow + PointReach + Gaze Glance",
+            CharacterRootMotionMode::InPlace, CharacterTerrainMode::FlatFloor, CharacterAnimStateId::Idle,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 0.65f,
+            false, CharacterHandheldPropPreset::None, true, float3(-0.34f, 1.44f, 0.44f),
+            CharacterFacialPerformancePreset::Off,
+            StudioLightingPreset::SoftboxBeauty, 14.0f, 0.0f,
+            CharacterCameraPreset::UpperBodyBust, 50.0f, -46.0f, 4.0f, 1.42f, -0.10f, float3(-0.14f, 0.0f, 0.14f),
+            false, false, false, 2.8f,
+        },
+        {
+            "08_Hero_LanternLeft_HandrailRight_FullStack",
+            "Full-Stack M5.4C Hero | Left Hand Glowing Lantern + Right Hand Brass Handrail + Ramp Pitch + Facial + f/2.8 DoF",
+            CharacterRootMotionMode::RunwayCatwalk, CharacterTerrainMode::AutoScene, CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f,
+            true, CharacterHandheldPropPreset::BrassLanternLeft, false, float3(0.0f),
+            CharacterFacialPerformancePreset::RunwayCoPerformance,
+            StudioLightingPreset::DramaticSideRim, 20.0f, -0.20f,
+            CharacterCameraPreset::FullBodyFront, 50.0f, -24.0f, 3.5f, 0.94f, 0.04f, float3(0.0f, 0.0f, 0.04f),
+            true, false, true, 2.8f,
+        },
+    }};
+
+    nlohmann::json shotsJson = nlohmann::json::array();
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        applyLightingPreset(shot.lightingPreset, shot.lightAzDeg, shot.exposureEv);
+
+        CharacterRigRuntimeControls rc = baseRigControls;
+        rc.enabled = true;
+        rc.posePreset = CharacterPosePreset::AnimationStateMachine;
+        rc.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        rc.animTargetState = shot.initialState;
+        rc.animApplyTurnRootYaw = true;
+        rc.animTimelineSyncExpressions = true;
+        rc.ozzAnimationEnabled = true;
+        rc.ozzPartialMask = CharacterOzzPartialMask::Off;
+        rc.ozzAdditiveLayerEnabled = false;
+        rc.ozzTwoBoneIkEnabled = true;
+        rc.ozzLegIkSoften = 0.97f;
+        rc.ozzAimIkEnabled = true;
+        rc.ozzFootLockEnabled = true;
+        rc.ozzFootLockWeight = 1.0f;
+        rc.ozzFootAnkleAlignEnabled = true;
+        rc.ozzFootAnkleAlignStrength = 0.88f;
+        rc.ozzFootPelvisDropMaxM = 0.035f;
+        rc.rootMotionMode = shot.rootMode;
+        rc.rootMotionSpeedScale = 1.0f;
+        rc.rootMotionRunwayLengthM = 4.4f;
+        rc.rootMotionTurnHoldSec = 1.4f;
+        rc.terrainAdaptationEnabled = (shot.terrainMode != CharacterTerrainMode::FlatFloor);
+        rc.terrainMode = shot.terrainMode;
+        rc.terrainNormalAlignStrength = 0.92f;
+        rc.terrainMaxSlopeDeg = 32.0f;
+        rc.terrainMaxPelvisDropM = 0.16f;
+        rc.handIkEnabled = true;
+        rc.armIkSoften = 0.96f;
+        rc.armClavicleLeadWeight = shot.worldReachOn ? 0.36f : 0.24f;
+        rc.forearmTwistDistribution = 1.0f;
+        rc.handrailContactEnabled = shot.handrailOn;
+        rc.handrailContactWeight = 1.0f;
+        rc.handheldPropPreset = shot.propPreset;
+        rc.propPendulumEnabled = true;
+        rc.propPendulumAmplitude = 1.15f;
+        rc.propTwoHandedIkEnabled = true;
+        rc.worldReachEnabled = shot.worldReachOn;
+        rc.worldReachRightHand = true;
+        rc.worldReachTargetPos = shot.worldReachPos;
+        rc.worldReachWeight = 1.0f;
+        rc.worldReachGazeGlance = shot.worldReachOn;
+        rc.legIkEnabled = true;
+        rc.clipFloorContactIk = true;
+        rc.clipAdditiveBreathing = true;
+        rc.breathingEnabled = true;
+        rc.idleMicroMotionEnabled = false;
+        rc.clipPlaying = true;
+        rc.clipLoop = true;
+        rc.clipPlaybackSpeed = 1.0f;
+        rc.facialAnimationEnabled = true;
+        rc.rigLogicEnabled = true;
+        rc.dynamicWrinklesEnabled = true;
+        rc.eyeOpticsEnabled = true;
+        rc.tearLineWetnessEnabled = true;
+        rc.cheekBlushEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.headGazeFollowEnabled = true;
+        rc.headGazeFollowWeight = 0.72f;
+        rc.headGazeSmoothingSec = 0.14f;
+        rc.facialPerformancePreset = shot.facialPerf;
+        rc.facialPerformanceSyncBodyTimeline = false;
+        rc.facialPerformanceSpeechEnabled = true;
+        rc.facialPerformanceHeadGazeAccents = true;
+        rc.facialPerformancePlaying = (shot.facialPerf != CharacterFacialPerformancePreset::Off);
+        rc.facialPerformanceIntensity = 1.0f;
+        rc.facialPerformanceSpeechIntensity = 0.85f;
+        rc.smpPhysicsEnabled = true;
+        rc.smpWindStrength = 0.20f;
+        rc.softBodyEnabled = true;
+        rc.fixedTimeSeconds = -1.0f;
+        rc.fixedStepDeltaSeconds = kDt;
+
+        rig->setControls(rc);
+        rig->resetAnimationHistory();
+        rig->resetRootMotionPose();
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        rig->setRootMotionMode(shot.rootMode, /*resetOrigin=*/true);
+        (void)rig->requestAnimState(shot.initialState, 0.0f, true);
+        if (length(shot.startPos) > 1e-4f || std::abs(shot.startYawDeg) > 1e-4f) {
+            rig->setRootWorldPose(shot.startPos, shot.startYawDeg, /*resetVelocity=*/true);
+        }
+        rig->setFacialPerformancePreset(shot.facialPerf, /*resetTime=*/true);
+        if (shot.facialPerf == CharacterFacialPerformancePreset::Off) {
+            rig->applyFacialExpressionPreset(CharacterFacialExpressionPreset::SoftSmile);
+        }
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        camCtrl.followCharacterRoot = shot.followRoot;
+        camCtrl.followCharacterHeading = shot.followHeading;
+        camCtrl.followDampingTauSec = 0.14f;
+
+        const uint32_t totalSimFrames = std::max(kWarmFrames, static_cast<uint32_t>(std::round(shot.simDurationSec / kDt)));
+        const uint32_t preStepFrames = totalSimFrames - kWarmFrames;
+
+        float3 smoothedCamRoot(0.0f, 0.0f, 0.0f);
+        float smoothedCamYaw = 0.0f;
+        bool camInit = false;
+
+        auto updateDampedCameraJson = [&](bool snap) -> nlohmann::json {
+            const float3 liveRoot = rig->liveRootWorldOffset();
+            const float liveYaw = rig->liveRootWorldHeadingYawDeg();
+            if (snap || !camInit || camCtrl.followDampingTauSec <= 1e-4f) {
+                smoothedCamRoot = liveRoot;
+                smoothedCamYaw = liveYaw;
+                camInit = true;
+            } else {
+                const float alpha = 1.0f - std::exp(-kDt / std::clamp(camCtrl.followDampingTauSec, 0.01f, 1.0f));
+                smoothedCamRoot = smoothedCamRoot + (liveRoot - smoothedCamRoot) * alpha;
+                const float err = wrapAngleDeg180(liveYaw - smoothedCamYaw);
+                smoothedCamYaw = wrapAngleDeg180(smoothedCamYaw + err * alpha);
+            }
+            const std::array<double, 3> rootOff{
+                static_cast<double>(smoothedCamRoot.x + shot.extraTargetWorldOffset.x),
+                static_cast<double>(smoothedCamRoot.y + shot.extraTargetWorldOffset.y),
+                static_cast<double>(smoothedCamRoot.z + shot.extraTargetWorldOffset.z),
+            };
+            return evaluateCharacterCameraPreset(camCtrl, liftY, /*isMetricFullBody=*/true, rootOff, static_cast<double>(smoothedCamYaw));
+        };
+
+        for (uint32_t pf = 0u; pf < preStepFrames; ++pf) {
+            const nlohmann::json stepCam = updateDampedCameraJson(pf == 0u);
+            if (stepCam.contains("eye") && stepCam["eye"].is_array() && stepCam["eye"].size() == 3u) {
+                rig->setGazeCameraWorldPos(float3(
+                    stepCam["eye"][0].get<float>(),
+                    stepCam["eye"][1].get<float>(),
+                    stepCam["eye"][2].get<float>()));
+            }
+            rig->advanceDeterministicPose(kDt);
+        }
+
+        RenderView view;
+        if (!view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M54CHandIK] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        applyDlssSrOverrides(g, dlssOverrides);
+        if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+            dof->properties["enabled"] = shot.dofEnabled;
+            dof->properties["fStop"] = shot.dofFstop;
+            dof->properties["focalLengthMm"] = shot.focalMm;
+            dof->properties["maxBlurRadiusPx"] = 28.0f;
+            dof->properties["bokehHighlightBoost"] = 0.35f;
+        }
+
+        double lastGpuMs = 0.0;
+        for (uint32_t f = 0u; f < kWarmFrames; ++f) {
+            const nlohmann::json cam = updateDampedCameraJson(f == 0u && preStepFrames == 0u);
+            const float3 camEye(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>());
+            const float3 camCenter(
+                cam["center"][0].get<float>(),
+                cam["center"][1].get<float>(),
+                cam["center"][2].get<float>());
+            rig->setGazeCameraWorldPos(camEye);
+
+            (void)view.setCameraProperties(cam);
+            if (f == 0u) {
+                view.cameraCut();
+                if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+                if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; st->properties["rasterMode"] = "meshShader"; st->properties["temporalJitter"] = true; }
+                if (auto* as = g.findNode("SceneAS")) { as->properties["camera"] = cam; }
+            }
+            if (shot.dofEnabled) {
+                if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+                    const float3 delta = camCenter - camEye;
+                    const float cDist = std::max(length(delta), 0.1f);
+                    const float3 fwd = delta * (1.0f / cDist);
+                    float focusM = cDist;
+                    CharacterEyeAutoFocusResult eyeAf{};
+                    if (rig->getLiveEyeAutoFocusWorldPos(&document, camEye, fwd, eyeAf)) {
+                        const float3 toEye = eyeAf.anchorWorldPos - camEye;
+                        const float viewZ = dot(toEye, fwd);
+                        if (std::isfinite(viewZ) && viewZ > 0.1f) {
+                            focusM = viewZ;
+                        }
+                    }
+                    if (f == 0u) {
+                        dof->properties["focusDistanceM"] = focusM;
+                    } else {
+                        (void)g.setNodeRuntimeProperty(dof->id, "focusDistanceM", focusM);
+                    }
+                }
+            }
+            if (f == 0u) {
+                const int resetVal = static_cast<int>(idx + 1u);
+                if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = resetVal; }
+                if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = resetVal; }
+                if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = resetVal; }
+                g.markDirty();
+            }
+            const bool readback = (f == kWarmFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M54CHandIK] {} render failed: {}", shot.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                lastGpuMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        writeRgba8Ppm(outDir / (std::string(shot.name) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        shotsJson.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"rootPos", {st.rootWorldPosition.x, st.rootWorldPosition.y, st.rootWorldPosition.z}},
+            {"rootYawDeg", st.rootWorldHeadingYawDeg},
+            {"handIkActive", st.handIkActive},
+            {"handrailActive", st.handrailContactActive},
+            {"handrailSide", st.handrailActiveSide},
+            {"leftArmW", st.leftArmIkWeight},
+            {"rightArmW", st.rightArmIkWeight},
+            {"leftErrMm", st.leftHandTargetErrMm},
+            {"rightErrMm", st.rightHandTargetErrMm},
+            {"leftTwistDeg", st.leftForearmTwistDeg},
+            {"rightTwistDeg", st.rightForearmTwistDeg},
+            {"propPreset", characterHandheldPropPresetName(st.activeHandheldProp)},
+            {"propAttached", st.propAttachedActive},
+            {"pendulumDeg", st.propPendulumSwingDeg},
+            {"secondaryErrMm", st.propSecondaryGripErrMm},
+            {"animEvalUs", st.lastAnimEvalMicroseconds},
+            {"gpuMs", lastGpuMs},
+        });
+        spdlog::info(
+            "[M54CHandIK] {:44s} | Rail={}({}) | L:w={:.2f} e={:.2f}mm tw={:+.1f}d | R:w={:.2f} e={:.2f}mm tw={:+.1f}d | Prop={} pend={:.1f}d 2nd={:.2f}mm | GPU={:.2f}ms",
+            shot.name,
+            st.handrailContactActive ? "ON" : "off",
+            st.handrailActiveSide == 0 ? "L" : (st.handrailActiveSide == 1 ? "R" : "-"),
+            st.leftArmIkWeight, st.leftHandTargetErrMm, st.leftForearmTwistDeg,
+            st.rightArmIkWeight, st.rightHandTargetErrMm, st.rightForearmTwistDeg,
+            characterHandheldPropPresetName(st.activeHandheldProp),
+            st.propPendulumSwingDeg,
+            st.propSecondaryGripErrMm,
+            lastGpuMs);
+    }
+
+    const CharacterRigStatus finalSt = rig->status();
+    const nlohmann::json fullReport = {
+        {"scene", resolvedScene.filename().string()},
+        {"sampleId", sampleId},
+        {"handrailDetected", finalSt.handrailDetected},
+        {"hasLanternProp", finalSt.hasLanternProp},
+        {"hasStaffProp", finalSt.hasStaffProp},
+        {"handInteractionAudit", auditJson},
+        {"shots", shotsJson},
+    };
+    std::ofstream repOut(outDir / "m54c_hand_ik_report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info("[M54CHandIK] Completed 4x 60Hz Dual-Arm IK / Handrail / Props audits + 8 RTX 5070 Ti shots -> {}", outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -7681,6 +8273,7 @@ int main(int argc, char** argv)
     std::string captureM53ShowcaseOutDir;
     std::string captureM54ShowcaseOutDir;
     std::string captureM54BShowcaseOutDir;
+    std::string captureM54CShowcaseOutDir;
     bool prebakeOzzOnly = false;
     bool prebakeOzzForce = false;
     bool prebakeOzzIncludeAdditive = true;
@@ -7991,6 +8584,32 @@ int main(int argc, char** argv)
             explicitRigCliOverride = true;
             continue;
         }
+        if (argument == "--hand-ik") {
+            rigControls.handIkEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-hand-ik") {
+            rigControls.handIkEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--handrail") {
+            rigControls.handIkEnabled = true;
+            rigControls.handrailContactEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-handrail") {
+            rigControls.handrailContactEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--reach-left") {
+            rigControls.worldReachRightHand = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -8017,6 +8636,7 @@ int main(int argc, char** argv)
             argument == "--capture-m54-showcase" ||
             argument == "--terrain" || argument == "--terrain-normal-align" ||
             argument == "--terrain-max-slope" || argument == "--capture-m54b-showcase" ||
+            argument == "--prop" || argument == "--reach" || argument == "--capture-m54c-showcase" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -8352,6 +8972,28 @@ int main(int argc, char** argv)
                 captureM54ShowcaseOutDir = value;
             } else if (argument == "--capture-m54b-showcase") {
                 captureM54BShowcaseOutDir = value;
+            } else if (argument == "--capture-m54c-showcase") {
+                captureM54CShowcaseOutDir = value;
+            } else if (argument == "--prop") {
+                metallic::render::CharacterHandheldPropPreset parsedProp = metallic::render::CharacterHandheldPropPreset::None;
+                if (!metallic::render::parseCharacterHandheldPropPreset(value, parsedProp)) {
+                    spdlog::error("Unknown --prop '{}'; expected none|lantern-r|lantern-l|staff-r|staff-2h", value);
+                    return 1;
+                }
+                rigControls.handIkEnabled = true;
+                rigControls.handheldPropPreset = parsedProp;
+                explicitRigCliOverride = true;
+            } else if (argument == "--reach") {
+                float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+                if (std::sscanf(value.c_str(), "%f,%f,%f", &rx, &ry, &rz) != 3 ||
+                    !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz)) {
+                    spdlog::error("Invalid --reach '{}'; expected x,y,z in meters (e.g. -0.34,1.38,0.42)", value);
+                    return 1;
+                }
+                rigControls.handIkEnabled = true;
+                rigControls.worldReachEnabled = true;
+                rigControls.worldReachTargetPos = float3(rx, ry, rz);
+                explicitRigCliOverride = true;
             } else if (argument == "--terrain") {
                 metallic::render::CharacterTerrainMode parsedTm = metallic::render::CharacterTerrainMode::AutoScene;
                 if (!metallic::render::parseCharacterTerrainMode(value, parsedTm)) {
@@ -8644,6 +9286,18 @@ int main(int argc, char** argv)
             prebakeOzzIncludeAdditive,
             prebakeOzzForce,
             prebakeOzzReportPath);
+    }
+    if (!captureM54CShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M5.4C Dual-Arm IK, Stage Handrail Contact & Handheld Props showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM54CShowcaseOutDir);
+        return runM54CHandInteractionShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM54CShowcaseOutDir,
+            dlssOverrides);
     }
     if (!captureM54BShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Alignment showcase: sample='{}' out='{}'",

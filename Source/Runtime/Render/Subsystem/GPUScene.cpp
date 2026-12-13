@@ -895,6 +895,9 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
             continue;
         }
         GPUSceneInstanceRecord& instance = instances_[id.index];
+        if (instance.hasDynamicTransformOverride) {
+            continue;
+        }
         const scene::RenderNode& node = source.renderNodes[renderNodeIndex];
         if (instance.transformRevision != node.transformRevision ||
             std::memcmp(&instance.worldMatrix, &node.worldMatrix, sizeof(float4x4)) != 0) {
@@ -947,6 +950,78 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
     invalidateVisibleDrawSets();
     invalidateGpuResources();
     return updated || !colorEdits.empty() ? GPUSceneSyncResult::Updated : GPUSceneSyncResult::HistoryUpdated;
+}
+
+bool GPUScene::setDynamicInstanceTransform(
+    uint32_t renderNodeIndex,
+    const float4x4& worldMatrix,
+    const float4x4& previousWorldMatrix,
+    bool visible)
+{
+    if (renderNodeIndex >= instanceForRenderNode_.size()) {
+        return false;
+    }
+    const GPUSceneInstanceId id = instanceForRenderNode_[renderNodeIndex];
+    if (!id || id.index >= instances_.size()) {
+        return false;
+    }
+    GPUSceneInstanceRecord& instance = instances_[id.index];
+    const bool changed = !instance.hasDynamicTransformOverride ||
+        instance.visible != visible ||
+        std::memcmp(&instance.worldMatrix, &worldMatrix, sizeof(float4x4)) != 0 ||
+        std::memcmp(&instance.previousWorldMatrix, &previousWorldMatrix, sizeof(float4x4)) != 0;
+    if (!changed) {
+        return false;
+    }
+    instance.worldMatrix = worldMatrix;
+    instance.previousWorldMatrix = previousWorldMatrix;
+    instance.visible = visible;
+    instance.hasDynamicTransformOverride = true;
+
+    drawSet_.revision = nextDrawSetRevision_++;
+    if (nextDrawSetRevision_ == 0) {
+        nextDrawSetRevision_ = 1;
+    }
+    drawSet_.tableRevisions.instances = drawSet_.revision;
+    stats_.drawSetRevision = drawSet_.revision;
+    ++stats_.incrementalSyncCount;
+    invalidateVisibleDrawSets();
+    invalidateGpuResources();
+    return true;
+}
+
+bool GPUScene::clearDynamicInstanceTransforms(const scene::Scene* restoreFromScene)
+{
+    bool anyCleared = false;
+    for (GPUSceneInstanceRecord& instance : instances_) {
+        if (!instance.hasDynamicTransformOverride) {
+            continue;
+        }
+        instance.hasDynamicTransformOverride = false;
+        if (restoreFromScene != nullptr &&
+            instance.sourceRenderNodeIndex >= 0 &&
+            static_cast<size_t>(instance.sourceRenderNodeIndex) < restoreFromScene->renderNodes().size()) {
+            const auto& node = restoreFromScene->renderNodes()[static_cast<size_t>(instance.sourceRenderNodeIndex)];
+            instance.worldMatrix = node.worldMatrix;
+            instance.previousWorldMatrix = node.worldMatrix;
+            instance.visible = node.visible;
+            instance.transformRevision = node.transformRevision;
+        }
+        anyCleared = true;
+    }
+    if (!anyCleared) {
+        return false;
+    }
+    drawSet_.revision = nextDrawSetRevision_++;
+    if (nextDrawSetRevision_ == 0) {
+        nextDrawSetRevision_ = 1;
+    }
+    drawSet_.tableRevisions.instances = drawSet_.revision;
+    stats_.drawSetRevision = drawSet_.revision;
+    ++stats_.incrementalSyncCount;
+    invalidateVisibleDrawSets();
+    invalidateGpuResources();
+    return true;
 }
 
 bool GPUScene::syncLights(std::span<const scene::RenderLight> renderLights,

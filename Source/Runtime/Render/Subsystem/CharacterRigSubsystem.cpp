@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/SceneComponents.h"
@@ -909,6 +910,28 @@ void CharacterRigSubsystem::clearRigData()
     terrainLastSlopePitchDeg_ = {0.0f, 0.0f};
     terrainLastSlopeRollDeg_ = {0.0f, 0.0f};
     terrainLastMaxFootErrMm_ = 0.0f;
+    clearInteractiveStageAndProps();
+    bLFTwist1_ = bLFTwist2_ = bRFTwist1_ = bRFTwist2_ = -1;
+    for (auto& sideArr : armFingerBones_) {
+        for (auto& fArr : sideArr) {
+            fArr.fill(-1);
+        }
+    }
+    armSmoothedWeight_ = {0.0f, 0.0f};
+    armTargetValid_ = {false, false};
+    handrailLockedSide_ = -1;
+    propPendulumInitialized_ = false;
+    propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+    propPendulumVelRad_ = float2(0.0f, 0.0f);
+    handIkLastActive_ = false;
+    handrailLastActive_ = false;
+    handrailLastSide_ = -1;
+    armLastReached_ = {true, true};
+    armLastErrMm_ = {0.0f, 0.0f};
+    armLastTwistDeg_ = {0.0f, 0.0f};
+    propLastAttachedActive_ = false;
+    propLastPendulumSwingDeg_ = 0.0f;
+    propLastSecondaryErrMm_ = 0.0f;
     facialPerfTimeSec_ = 0.0f;
     facialPerfLastActive_ = false;
     facialPerfLastCueLabel_.clear();
@@ -2075,6 +2098,14 @@ void CharacterRigSubsystem::buildWalkableTerrainGrid(const scene::Scene& scene)
         if (prim.positions.empty() || prim.indices.size() < 3u) {
             continue;
         }
+        // M5.4C Exclude non-walkable handrail tubes, balustrades & handheld props from ground raycasting
+        if (containsCaseInsensitive(prim.name, "handrail") ||
+            containsCaseInsensitive(prim.name, "balustrade") ||
+            containsCaseInsensitive(prim.name, "prop_") ||
+            containsCaseInsensitive(prim.name, "lantern") ||
+            containsCaseInsensitive(prim.name, "staff")) {
+            continue;
+        }
 
         // Compute world bounds of this static node to skip tiny elevated floating props/accessories
         float nMinX = 1e9f, nMaxX = -1e9f, nMinY = 1e9f, nMaxY = -1e9f, nMinZ = 1e9f, nMaxZ = -1e9f;
@@ -2197,6 +2228,117 @@ void CharacterRigSubsystem::buildWalkableTerrainGrid(const scene::Scene& scene)
     spdlog::info(
         "[CharacterRig][Terrain] Built static walkable XZ grid: {} tris, {}x{} cells (cell={:.2f}m, X=[{:.2f},{:.2f}], Z=[{:.2f},{:.2f}])",
         terrainWalkableTris_.size(), cellsX, cellsZ, cellSz, minX, maxX, minZ, maxZ);
+}
+
+void CharacterRigSubsystem::clearInteractiveStageAndProps()
+{
+    if (propGpuOverridesActive_ && host_ != nullptr) {
+        if (auto* gpuSceneSub = host_->get<GPUSceneSubsystem>()) {
+            gpuSceneSub->clearDynamicInstanceTransforms();
+        }
+    }
+    propGpuOverridesActive_ = false;
+    handrailSegments_.clear();
+    handrailRenderNodes_.clear();
+    hasSceneHandrail_ = false;
+    propLanternNodes_.clear();
+    propStaffNodes_.clear();
+}
+
+void CharacterRigSubsystem::discoverInteractiveStageAndProps(const scene::Scene& scene)
+{
+    clearInteractiveStageAndProps();
+    const auto& rNodes = scene.renderNodes();
+    const auto& rPrims = scene.renderPrimitives();
+
+    for (size_t ni = 0u; ni < rNodes.size(); ++ni) {
+        const auto& rn = rNodes[ni];
+        if (rn.renderPrimitiveIndex < 0 ||
+            static_cast<size_t>(rn.renderPrimitiveIndex) >= rPrims.size()) {
+            continue;
+        }
+        const std::string& pName = rPrims[static_cast<size_t>(rn.renderPrimitiveIndex)].name;
+        if (containsCaseInsensitive(pName, "Stage_Handrail") ||
+            containsCaseInsensitive(pName, "Handrail_BrassRail")) {
+            handrailRenderNodes_.push_back(static_cast<uint32_t>(ni));
+            hasSceneHandrail_ = true;
+        } else if (containsCaseInsensitive(pName, "Prop_Lantern")) {
+            DynamicPropNodeRecord rec{};
+            rec.renderNodeIndex = static_cast<uint32_t>(ni);
+            rec.authoredWorldMatrix = rn.worldMatrix;
+            rec.currWorldMatrix = rn.worldMatrix;
+            rec.prevWorldMatrix = rn.worldMatrix;
+            rec.currVisible = rn.visible;
+            propLanternNodes_.push_back(rec);
+        } else if (containsCaseInsensitive(pName, "Prop_Staff")) {
+            DynamicPropNodeRecord rec{};
+            rec.renderNodeIndex = static_cast<uint32_t>(ni);
+            rec.authoredWorldMatrix = rn.worldMatrix;
+            rec.currWorldMatrix = rn.worldMatrix;
+            rec.prevWorldMatrix = rn.worldMatrix;
+            rec.currVisible = rn.visible;
+            propStaffNodes_.push_back(rec);
+        }
+    }
+
+    if (hasSceneHandrail_) {
+        // Exact polyline synchronized with Tools/GenerateCharacterPropsGlb.py (X = -0.42 m, r = 0.020 m)
+        constexpr float kX = -0.42f;
+        constexpr float kH = 1.04f;
+        constexpr float kDeck = 0.40f;
+        constexpr float kR = 0.020f;
+        const std::array<float3, 6> knots = {{
+            float3(kX, kH + kDeck, -2.25f),
+            float3(kX, kH + kDeck, -1.85f),
+            float3(kX, kH,         -0.35f),
+            float3(kX, kH,         +0.35f),
+            float3(kX, kH + kDeck, +1.95f),
+            float3(kX, kH + kDeck, +2.35f),
+        }};
+        handrailSegments_.reserve(knots.size() - 1u);
+        for (size_t i = 0u; i + 1u < knots.size(); ++i) {
+            handrailSegments_.push_back(HandrailSegment{knots[i], knots[i + 1u], kR});
+        }
+    }
+
+    if (hasSceneHandrail_ || !propLanternNodes_.empty() || !propStaffNodes_.empty()) {
+        spdlog::info(
+            "[CharacterRig][M54C] Discovered interactive scene assets: handrail={} ({} segs, {} nodes) | lanternNodes={} | staffNodes={}",
+            hasSceneHandrail_, handrailSegments_.size(), handrailRenderNodes_.size(),
+            propLanternNodes_.size(), propStaffNodes_.size());
+    }
+}
+
+void CharacterRigSubsystem::syncDynamicPropsToGpuScene()
+{
+    if (host_ == nullptr || (propLanternNodes_.empty() && propStaffNodes_.empty())) {
+        return;
+    }
+    auto* gpuSceneSub = host_->get<GPUSceneSubsystem>();
+    if (gpuSceneSub == nullptr) {
+        return;
+    }
+    const bool manageProps = controls_.enabled && controls_.handIkEnabled &&
+        (!propLanternNodes_.empty() || !propStaffNodes_.empty());
+    if (!manageProps) {
+        if (propGpuOverridesActive_) {
+            gpuSceneSub->clearDynamicInstanceTransforms();
+            propGpuOverridesActive_ = false;
+        }
+        return;
+    }
+    auto pushList = [&](const std::vector<DynamicPropNodeRecord>& list) {
+        for (const auto& rec : list) {
+            gpuSceneSub->setDynamicInstanceTransform(
+                rec.renderNodeIndex,
+                rec.currWorldMatrix,
+                rec.hasPrev ? rec.prevWorldMatrix : rec.currWorldMatrix,
+                rec.currVisible);
+        }
+    };
+    pushList(propLanternNodes_);
+    pushList(propStaffNodes_);
+    propGpuOverridesActive_ = true;
 }
 
 bool CharacterRigSubsystem::hasActiveTerrainSurface() const
@@ -3159,6 +3301,24 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.terrainLeftSlopeRollDeg = terrainLastSlopeRollDeg_[0];
     st.terrainRightSlopeRollDeg = terrainLastSlopeRollDeg_[1];
     st.terrainMaxFootHeightErrMm = terrainLastMaxFootErrMm_;
+    st.handIkActive = handIkLastActive_;
+    st.handrailDetected = hasSceneHandrail_;
+    st.handrailContactActive = handrailLastActive_;
+    st.handrailActiveSide = handrailLastSide_;
+    st.leftArmIkWeight = armSmoothedWeight_[0];
+    st.rightArmIkWeight = armSmoothedWeight_[1];
+    st.leftArmIkReached = armLastReached_[0];
+    st.rightArmIkReached = armLastReached_[1];
+    st.leftHandTargetErrMm = armLastErrMm_[0];
+    st.rightHandTargetErrMm = armLastErrMm_[1];
+    st.leftForearmTwistDeg = armLastTwistDeg_[0];
+    st.rightForearmTwistDeg = armLastTwistDeg_[1];
+    st.activeHandheldProp = controls_.handheldPropPreset;
+    st.propAttachedActive = propLastAttachedActive_;
+    st.hasLanternProp = !propLanternNodes_.empty();
+    st.hasStaffProp = !propStaffNodes_.empty();
+    st.propPendulumSwingDeg = propLastPendulumSwingDeg_;
+    st.propSecondaryGripErrMm = propLastSecondaryErrMm_;
     return st;
 }
 
@@ -4256,6 +4416,285 @@ std::vector<CharacterRigSubsystem::TerrainAdaptationAuditCaseMetrics> CharacterR
     return results;
 }
 
+std::vector<CharacterRigSubsystem::HandInteractionAuditCaseMetrics>
+CharacterRigSubsystem::runM54CHandInteractionAudit()
+{
+    std::vector<HandInteractionAuditCaseMetrics> results;
+    if (!rigLoaded_ || bLUArm_ < 0 || bLFArm_ < 0 || bLHand_ < 0 ||
+        bRUArm_ < 0 || bRFArm_ < 0 || bRHand_ < 0 ||
+        bLFoot_ < 0 || bRFoot_ < 0) {
+        return results;
+    }
+
+    // Save full live controls & animation/root/M5.4C state so audit is 100% non-destructive
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedAnimTime = animTimeSeconds_;
+    const float savedClipTime = clipTimeSeconds_;
+    const float savedSmTimelineTime = smTimelineTimeSec_;
+    const uint32_t savedSmLoopCount = smTimelineLoopCount_;
+    const float savedSmHeading = smHeadingYawDeg_;
+    const StateMachineSlot savedSmCurrent = smCurrent_;
+    const StateMachineSlot savedSmOutgoing = smOutgoing_;
+    const bool savedSmHasOutgoing = smHasOutgoing_;
+    const bool savedSmBlendActive = smBlendActive_;
+    const float savedSmBlendElapsed = smBlendElapsedSec_;
+    const float savedSmBlendDur = smBlendDurationSec_;
+    const float3 savedRootPos = rootWorldPos_;
+    const float3 savedRootVel = rootWorldVel_;
+    const float savedRootYaw = rootWorldYawDeg_;
+    const float savedRootSpeed = rootSmoothedSpeedMps_;
+    const float savedRootDist = rootTotalDistanceMeters_;
+    const auto savedRunwayPhase = runwayPhase_;
+    const float savedRunwayElapsed = runwayPhaseElapsedSec_;
+    const uint32_t savedRunwayLaps = runwayLapCount_;
+    const std::string savedPathLabel = rootPathPhaseLabel_;
+
+    constexpr float kDt = 1.0f / 60.0f;
+
+    struct CaseSpec {
+        const char* label;
+        uint32_t frames;
+        CharacterRootMotionMode rootMode;
+        CharacterTerrainMode terrainMode;
+        CharacterAnimStateId startState;
+        float3 startPos;
+        float startYawDeg;
+        float runwayLenM;
+        bool handrailOn;
+        CharacterHandheldPropPreset propPreset;
+        bool worldReachOn;
+    };
+
+    const std::array<CaseSpec, 4> kCases = {{
+        {
+            "Handrail_RampAndStairs_AutoSwitch",
+            450u,
+            CharacterRootMotionMode::RunwayCatwalk,
+            CharacterTerrainMode::AutoScene,
+            CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, 0.65f),
+            0.0f,
+            3.8f,
+            true,
+            CharacterHandheldPropPreset::None,
+            false,
+        },
+        {
+            "Lantern_RightHand_Pendulum_RampStairs",
+            240u,
+            CharacterRootMotionMode::RunwayCatwalk,
+            CharacterTerrainMode::AutoScene,
+            CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, -0.30f),
+            0.0f,
+            4.2f,
+            false,
+            CharacterHandheldPropPreset::BrassLanternRight,
+            false,
+        },
+        {
+            "Staff_TwoHanded_SecondaryIK_Walk",
+            240u,
+            CharacterRootMotionMode::RunwayCatwalk,
+            CharacterTerrainMode::AutoScene,
+            CharacterAnimStateId::Walk,
+            float3(0.0f, 0.0f, -0.40f),
+            0.0f,
+            4.2f,
+            false,
+            CharacterHandheldPropPreset::CeremonialStaffTwoHand,
+            false,
+        },
+        {
+            "WorldReach_3DTarget_ArmIK_Clavicle",
+            180u,
+            CharacterRootMotionMode::InPlace,
+            CharacterTerrainMode::FlatFloor,
+            CharacterAnimStateId::Idle,
+            float3(0.0f, 0.0f, 0.0f),
+            0.0f,
+            4.0f,
+            false,
+            CharacterHandheldPropPreset::None,
+            true,
+        },
+    }};
+
+    results.reserve(kCases.size());
+    for (const auto& sp : kCases) {
+        controls_ = savedControls;
+        controls_.enabled = true;
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+        controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        controls_.clipPlaying = true;
+        controls_.clipLoop = true;
+        controls_.clipPlaybackSpeed = 1.0f;
+        controls_.clipFloorContactIk = true;
+        controls_.legIkEnabled = true;
+        controls_.animApplyTurnRootYaw = true;
+        controls_.ozzAnimationEnabled = true;
+        controls_.ozzTwoBoneIkEnabled = true;
+        controls_.ozzFootLockEnabled = true;
+        controls_.ozzFootAnkleAlignEnabled = true;
+        controls_.ozzFootLockWeight = 1.0f;
+        controls_.ozzFootAnkleAlignStrength = 0.88f;
+        controls_.rootMotionMode = sp.rootMode;
+        controls_.rootMotionSpeedScale = 1.0f;
+        controls_.rootMotionRunwayLengthM = sp.runwayLenM;
+        controls_.rootMotionTurnHoldSec = 0.45f;
+        controls_.terrainAdaptationEnabled = (sp.terrainMode != CharacterTerrainMode::FlatFloor);
+        controls_.terrainMode = sp.terrainMode;
+        controls_.terrainNormalAlignStrength = 0.92f;
+        controls_.terrainMaxSlopeDeg = 32.0f;
+        controls_.terrainMaxPelvisDropM = 0.16f;
+        controls_.handIkEnabled = true;
+        controls_.armIkSoften = 0.96f;
+        controls_.armClavicleLeadWeight = 0.35f;
+        controls_.forearmTwistDistribution = 1.0f;
+        controls_.handrailContactEnabled = sp.handrailOn;
+        controls_.handrailContactWeight = 1.0f;
+        controls_.handheldPropPreset = sp.propPreset;
+        controls_.propPendulumEnabled = true;
+        controls_.propPendulumAmplitude = 1.0f;
+        controls_.propTwoHandedIkEnabled = true;
+        controls_.worldReachEnabled = sp.worldReachOn;
+        controls_.worldReachRightHand = true;
+        controls_.worldReachWeight = 1.0f;
+        controls_.worldReachGazeGlance = sp.worldReachOn;
+        controls_.smpPhysicsEnabled = false;
+        controls_.softBodyEnabled = false;
+        controls_.fixedTimeSeconds = -1.0f;
+        controls_.fixedStepDeltaSeconds = kDt;
+
+        resetRootMotionPose();
+        armSmoothedWeight_ = {0.0f, 0.0f};
+        armTargetValid_ = {false, false};
+        handrailLockedSide_ = -1;
+        propPendulumInitialized_ = false;
+        propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+        propPendulumVelRad_ = float2(0.0f, 0.0f);
+        initDefaultStateMachineBindings();
+        (void)requestAnimState(sp.startState, 0.0f, true);
+        if (length(sp.startPos) > 1e-4f || std::abs(sp.startYawDeg) > 1e-4f) {
+            setRootWorldPose(sp.startPos, sp.startYawDeg, true);
+        }
+        smCurrent_.clipTimeSec = 0.0f;
+        smBlendActive_ = false;
+        smHasOutgoing_ = false;
+
+        HandInteractionAuditCaseMetrics m{};
+        m.label = sp.label;
+        m.frameCount = sp.frames;
+        m.durationSec = static_cast<float>(sp.frames) * kDt;
+        m.frames.resize(sp.frames);
+
+        double errSum = 0.0;
+        uint32_t errCnt = 0u;
+        uint32_t railActiveFrames = 0u;
+        bool sawRailLeft = false;
+        bool sawRailRight = false;
+        double evalUsSum = 0.0;
+        resetHistoryNextFrame_ = false;
+
+        for (uint32_t f = 0u; f < sp.frames; ++f) {
+            const float fTime = static_cast<float>(f) * kDt;
+            if (sp.worldReachOn) {
+                // Smooth figure-8 / elliptical 3D reach sweep comfortably inside Right shoulder envelope
+                const float ang = fTime * (2.0f * kPi / 3.0f);
+                controls_.worldReachTargetPos = float3(
+                    -0.28f + 0.11f * std::sin(ang),
+                    1.34f + 0.10f * std::cos(ang * 2.0f),
+                    0.34f + 0.07f * std::cos(ang));
+            }
+
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            auto& fs = m.frames[f];
+            fs.timeSec = fTime;
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.leftArmW = armSmoothedWeight_[0];
+            fs.rightArmW = armSmoothedWeight_[1];
+            fs.leftErrMm = (armSmoothedWeight_[0] > 0.95f) ? armLastErrMm_[0] : 0.0f;
+            fs.rightErrMm = (armSmoothedWeight_[1] > 0.95f) ? armLastErrMm_[1] : 0.0f;
+            fs.leftTwistDeg = armLastTwistDeg_[0];
+            fs.rightTwistDeg = armLastTwistDeg_[1];
+            fs.pendulumDeg = propLastPendulumSwingDeg_;
+            fs.secondaryErrMm = (armSmoothedWeight_[0] > 0.95f) ? propLastSecondaryErrMm_ : 0.0f;
+            fs.handrailSide = handrailLastActive_ ? handrailLastSide_ : -1;
+
+            if (armSmoothedWeight_[0] > 0.95f) {
+                m.maxLeftErrMm = std::max(m.maxLeftErrMm, armLastErrMm_[0]);
+                m.maxSecondaryGripErrMm = std::max(m.maxSecondaryGripErrMm, propLastSecondaryErrMm_);
+                errSum += armLastErrMm_[0];
+                ++errCnt;
+            }
+            if (armSmoothedWeight_[1] > 0.95f) {
+                m.maxRightErrMm = std::max(m.maxRightErrMm, armLastErrMm_[1]);
+                errSum += armLastErrMm_[1];
+                ++errCnt;
+            }
+            m.maxForearmTwistDeg = std::max({m.maxForearmTwistDeg, std::abs(armLastTwistDeg_[0]), std::abs(armLastTwistDeg_[1])});
+            m.maxPendulumSwingDeg = std::max(m.maxPendulumSwingDeg, propLastPendulumSwingDeg_);
+            if (handrailLastActive_) {
+                ++railActiveFrames;
+                if (handrailLastSide_ == 0) { sawRailLeft = true; }
+                if (handrailLastSide_ == 1) { sawRailRight = true; }
+            }
+        }
+
+        m.meanActiveErrMm = errCnt > 0u ? static_cast<float>(errSum / static_cast<double>(errCnt)) : 0.0f;
+        m.handrailActiveDutyPct = sp.frames > 0u
+            ? (100.0f * static_cast<float>(railActiveFrames) / static_cast<float>(sp.frames))
+            : 0.0f;
+        m.switchedHandrailSides = (sawRailLeft && sawRailRight);
+        m.meanEvalUs = sp.frames > 0u ? static_cast<float>(evalUsSum / static_cast<double>(sp.frames)) : 0.0f;
+        results.push_back(std::move(m));
+    }
+
+    // Restore full live state cleanly
+    controls_ = savedControls;
+    animTimeSeconds_ = savedAnimTime;
+    clipTimeSeconds_ = savedClipTime;
+    smTimelineTimeSec_ = savedSmTimelineTime;
+    smTimelineLoopCount_ = savedSmLoopCount;
+    smHeadingYawDeg_ = savedSmHeading;
+    smCurrent_ = savedSmCurrent;
+    smOutgoing_ = savedSmOutgoing;
+    smHasOutgoing_ = savedSmHasOutgoing;
+    smBlendActive_ = savedSmBlendActive;
+    smBlendElapsedSec_ = savedSmBlendElapsed;
+    smBlendDurationSec_ = savedSmBlendDur;
+    rootWorldPos_ = savedRootPos;
+    rootWorldVel_ = savedRootVel;
+    rootWorldYawDeg_ = savedRootYaw;
+    rootSmoothedSpeedMps_ = savedRootSpeed;
+    rootTotalDistanceMeters_ = savedRootDist;
+    runwayPhase_ = savedRunwayPhase;
+    runwayPhaseElapsedSec_ = savedRunwayElapsed;
+    runwayLapCount_ = savedRunwayLaps;
+    rootPathPhaseLabel_ = savedPathLabel;
+    armSmoothedWeight_ = {0.0f, 0.0f};
+    armTargetValid_ = {false, false};
+    handrailLockedSide_ = -1;
+    propPendulumInitialized_ = false;
+    propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+    propPendulumVelRad_ = float2(0.0f, 0.0f);
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    bool dummyChanged = false;
+    evaluatePose(0.0f, dummyChanged);
+    return results;
+}
+
 std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scene& scene)
 {
     auto tryDirStem = [](const std::filesystem::path& dir, const std::string& stem) -> std::filesystem::path {
@@ -4478,6 +4917,23 @@ bool CharacterRigSubsystem::loadRigManifest(
     bRUArm_   = findBone("NPC R UpperArm [RUar]");
     bRFArm_   = findBone("NPC R Forearm [RLar]");
     bRHand_   = findBone("NPC R Hand [RHnd]");
+    bLFTwist1_ = findBone("NPC L ForearmTwist1 [LLt1]");
+    bLFTwist2_ = findBone("NPC L ForearmTwist2 [LLt2]");
+    bRFTwist1_ = findBone("NPC R ForearmTwist1 [RLt1]");
+    bRFTwist2_ = findBone("NPC R ForearmTwist2 [RLt2]");
+    // M5.4C Exact 5x3 articulated hand finger bones per side (0=Thumb..4=Pinky, 0=MCP..2=DIP)
+    for (size_t s = 0u; s < 2u; ++s) {
+        const char sideChar = (s == 0u) ? 'L' : 'R';
+        for (size_t f = 0u; f < 5u; ++f) {
+            for (size_t p = 0u; p < 3u; ++p) {
+                char bn[48];
+                std::snprintf(bn, sizeof(bn), "NPC %c Finger%u%u [%cF%u%u]",
+                    sideChar, static_cast<unsigned>(f), static_cast<unsigned>(p),
+                    sideChar, static_cast<unsigned>(f), static_cast<unsigned>(p));
+                armFingerBones_[s][f][p] = findBone(bn);
+            }
+        }
+    }
     bLThigh_  = findBone("NPC L Thigh [LThg]");
     bLCalf_   = findBone("NPC L Calf [LClf]");
     bLFoot_   = findBone("NPC L Foot [Lft ]");
@@ -5067,6 +5523,80 @@ bool CharacterRigSubsystem::loadRigManifest(
                     ozzLegLowerLen_[s] = std::max(0.20f, length(pF - pC));
                 }
             }
+            // M5.4C Precompute exact rest arm lengths, elbow hinge axes, forearm twist axes & 15-bone palm/finger axes
+            const std::array<int32_t, 2> uArmIds   = {bLUArm_, bRUArm_};
+            const std::array<int32_t, 2> fArmIds   = {bLFArm_, bRFArm_};
+            const std::array<int32_t, 2> handIds   = {bLHand_, bRHand_};
+            const std::array<int32_t, 2> twist1Ids = {bLFTwist1_, bRFTwist1_};
+            const std::array<int32_t, 2> twist2Ids = {bLFTwist2_, bRFTwist2_};
+            for (size_t s = 0u; s < 2u; ++s) {
+                if (uArmIds[s] >= 0 && fArmIds[s] >= 0 && handIds[s] >= 0 &&
+                    static_cast<size_t>(uArmIds[s]) < bones_.size() &&
+                    static_cast<size_t>(fArmIds[s]) < bones_.size() &&
+                    static_cast<size_t>(handIds[s]) < bones_.size()) {
+                    const float3 pU = matrixTranslation(bones_[uArmIds[s]].restWorld);
+                    const float3 pF = matrixTranslation(bones_[fArmIds[s]].restWorld);
+                    const float3 pH = matrixTranslation(bones_[handIds[s]].restWorld);
+                    ozzArmUpperLen_[s] = std::max(0.18f, length(pF - pU));
+                    ozzArmLowerLen_[s] = std::max(0.14f, length(pH - pF));
+                    const float3 vU = normalize(pF - pU);
+                    const float3 vA = normalize(pH - pF);
+                    // In ozz::IKTwoBoneJob, +rot around mid_axis opens (straightens) the elbow hinge!
+                    const float3 elbowCross = cross(vA, vU);
+                    const float3 elbowAxisW = (length(elbowCross) > 1e-4f) ? normalize(elbowCross) : float3(1.0f, 0.0f, 0.0f);
+                    ozzElbowMidAxisLocal_[s] = worldAxisInRestLocal(fArmIds[s], elbowAxisW, float3(1.0f, 0.0f, 0.0f));
+                    ozzForearmAxisLocal_[s]  = worldAxisInRestLocal(fArmIds[s], vA, float3(0.0f, -1.0f, 0.0f));
+                    ozzFTwist1AxisLocal_[s]  = worldAxisInRestLocal(twist1Ids[s], vA, float3(0.0f, -1.0f, 0.0f));
+                    ozzFTwist2AxisLocal_[s]  = worldAxisInRestLocal(twist2Ids[s], vA, float3(0.0f, -1.0f, 0.0f));
+
+                    // Compute exact rest palm basis from Hand + Index MCP (10) + Middle MCP (20) + Pinky MCP (40)
+                    const int32_t bF10 = armFingerBones_[s][1][0];
+                    const int32_t bF20 = armFingerBones_[s][2][0];
+                    const int32_t bF40 = armFingerBones_[s][4][0];
+                    const float3 vFingerW = (bF20 >= 0 && static_cast<size_t>(bF20) < bones_.size())
+                        ? normalize(matrixTranslation(bones_[bF20].restWorld) - pH)
+                        : vA;
+                    const float3 vIndexW = (bF10 >= 0 && bF40 >= 0 &&
+                        static_cast<size_t>(bF10) < bones_.size() &&
+                        static_cast<size_t>(bF40) < bones_.size())
+                        ? normalize(matrixTranslation(bones_[bF10].restWorld) - matrixTranslation(bones_[bF40].restWorld))
+                        : float3(0.0f, 0.0f, 1.0f);
+                    // Palm normal points OUT OF PALM (inward toward torso: -X for Left, +X for Right in rest pose)
+                    const float3 palmCross = (s == 0u) ? cross(vFingerW, vIndexW) : cross(vIndexW, vFingerW);
+                    const float3 palmNormalW = (length(palmCross) > 1e-4f)
+                        ? normalize(palmCross)
+                        : float3(s == 0u ? -1.0f : 1.0f, 0.0f, 0.0f);
+                    ozzHandFingerDirLocal_[s]  = worldAxisInRestLocal(handIds[s], vFingerW, float3(0.0f, -1.0f, 0.0f));
+                    ozzHandIndexDirLocal_[s]   = worldAxisInRestLocal(handIds[s], vIndexW, float3(0.0f, 0.0f, 1.0f));
+                    ozzHandPalmNormalLocal_[s] = worldAxisInRestLocal(handIds[s], palmNormalW, float3(s == 0u ? -1.0f : 1.0f, 0.0f, 0.0f));
+
+                    float4x4 handRestInv = bones_[handIds[s]].restWorld;
+                    handRestInv.Invert();
+                    const float3 palmGripW = pH + vFingerW * 0.052f + palmNormalW * 0.020f;
+                    ozzHandPalmOffsetLocal_[s] = transformPoint3x4(handRestInv, palmGripW);
+
+                    // Precompute exact finger curl axes (rotating vFingerW -> palmNormalW) & thumb opposition axis
+                    const float3 curlAxisW = normalize(cross(vFingerW, palmNormalW));
+                    const int32_t bF00 = armFingerBones_[s][0][0];
+                    const int32_t bF02 = armFingerBones_[s][0][2];
+                    const float3 vThumbW = (bF00 >= 0 && bF02 >= 0 &&
+                        static_cast<size_t>(bF00) < bones_.size() &&
+                        static_cast<size_t>(bF02) < bones_.size())
+                        ? normalize(matrixTranslation(bones_[bF02].restWorld) - matrixTranslation(bones_[bF00].restWorld))
+                        : vFingerW;
+                    const float3 thumbOppW = (length(cross(vThumbW, palmNormalW)) > 1e-4f)
+                        ? normalize(cross(vThumbW, palmNormalW))
+                        : curlAxisW;
+                    ozzThumbOppAxisLocal_[s] = worldAxisInRestLocal(bF00, thumbOppW, float3(0.0f, 0.0f, 1.0f));
+                    for (size_t f = 0u; f < 5u; ++f) {
+                        const float3 fAxisW = (f == 0u) ? thumbOppW : curlAxisW;
+                        for (size_t p = 0u; p < 3u; ++p) {
+                            ozzFingerCurlAxisLocal_[s][f][p] = worldAxisInRestLocal(
+                                armFingerBones_[s][f][p], fAxisW, float3(0.0f, 0.0f, 1.0f));
+                        }
+                    }
+                }
+            }
             if (bHead_ >= 0 && static_cast<size_t>(bHead_) < bones_.size() &&
                 bEyeL_ >= 0 && static_cast<size_t>(bEyeL_) < bones_.size() &&
                 bEyeR_ >= 0 && static_cast<size_t>(bEyeR_) < bones_.size()) {
@@ -5150,6 +5680,8 @@ bool CharacterRigSubsystem::loadRigManifest(
     buildSoftBodyPhysicsSystem();
     // M5.4B Build lightweight static walkable scene mesh XZ uniform grid (AutoScene terrain sampling)
     buildWalkableTerrainGrid(scene);
+    // M5.4C Discover optional stage brass handrail & handheld rigid prop nodes
+    discoverInteractiveStageAndProps(scene);
     smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
 
     spdlog::info(
@@ -6762,6 +7294,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t rootCircleCw;
         uint8_t terrainActiveKey;
         uint8_t terrainModeKey;
+        uint8_t handIkEnabledKey;
+        uint8_t handrailContactKey;
+        uint8_t worldReachEnabledKey;
+        uint8_t worldReachRightKey;
+        uint8_t worldReachGazeKey;
+        uint8_t handheldPropKey;
+        uint8_t propPendulumKey;
+        uint8_t propTwoHandKey;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
@@ -6777,6 +7317,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float terrainNormalAlignKey;
         float terrainMaxSlopeKey;
         float terrainMaxPelvisDropKey;
+        float armIkSoftenKey;
+        float armClavicleLeadKey;
+        float forearmTwistDistKey;
+        float handrailWeightKey;
+        float worldReachWeightKey;
+        float worldReachXKey;
+        float worldReachYKey;
+        float worldReachZKey;
+        float propPendulumAmpKey;
         float ozzPartialWeightKey;
         float ozzPartialTimeKey;
         float ozzAdditiveWeightKey;
@@ -6888,6 +7437,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.rootMotionCircleClockwise ? 1 : 0),
         uint8_t(terrainActive ? 1 : 0),
         static_cast<uint8_t>(controls_.terrainMode),
+        uint8_t(controls_.handIkEnabled ? 1 : 0),
+        uint8_t(controls_.handrailContactEnabled ? 1 : 0),
+        uint8_t(controls_.worldReachEnabled ? 1 : 0),
+        uint8_t(controls_.worldReachRightHand ? 1 : 0),
+        uint8_t(controls_.worldReachGazeGlance ? 1 : 0),
+        static_cast<uint8_t>(controls_.handheldPropPreset),
+        uint8_t(controls_.propPendulumEnabled ? 1 : 0),
+        uint8_t(controls_.propTwoHandedIkEnabled ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
@@ -6903,6 +7460,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         terrainActive ? std::round(controls_.terrainNormalAlignStrength * 1000.0f) : 0.0f,
         terrainActive ? std::round(controls_.terrainMaxSlopeDeg * 100.0f) : 0.0f,
         terrainActive ? std::round(controls_.terrainMaxPelvisDropM * 10000.0f) : 0.0f,
+        controls_.handIkEnabled ? std::round(controls_.armIkSoften * 1000.0f) : 0.0f,
+        controls_.handIkEnabled ? std::round(controls_.armClavicleLeadWeight * 1000.0f) : 0.0f,
+        controls_.handIkEnabled ? std::round(controls_.forearmTwistDistribution * 1000.0f) : 0.0f,
+        controls_.handIkEnabled ? std::round(controls_.handrailContactWeight * 1000.0f) : 0.0f,
+        (controls_.handIkEnabled && controls_.worldReachEnabled) ? std::round(controls_.worldReachWeight * 1000.0f) : 0.0f,
+        (controls_.handIkEnabled && controls_.worldReachEnabled) ? std::round(controls_.worldReachTargetPos.x * 1000.0f) : 0.0f,
+        (controls_.handIkEnabled && controls_.worldReachEnabled) ? std::round(controls_.worldReachTargetPos.y * 1000.0f) : 0.0f,
+        (controls_.handIkEnabled && controls_.worldReachEnabled) ? std::round(controls_.worldReachTargetPos.z * 1000.0f) : 0.0f,
+        controls_.handIkEnabled ? std::round(controls_.propPendulumAmplitude * 1000.0f) : 0.0f,
         ozzPartialRequested ? std::round(controls_.ozzPartialWeight * 1000.0f) : 0.0f,
         ozzPartialRequested ? std::round(ozzPartialSampleTime * 10000.0f) : 0.0f,
         ozzAdditiveRequested ? std::round(controls_.ozzAdditiveWeight * 1000.0f) : 0.0f,
@@ -6947,9 +7513,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     if (ozzAdditiveRequested) {
         sig = fnv1aHashBytes(controls_.ozzAdditiveClipName.data(), controls_.ozzAdditiveClipName.size(), sig);
     }
+    const bool lanternPendulumActive = controls_.enabled && controls_.handIkEnabled &&
+        controls_.propPendulumEnabled &&
+        (controls_.handheldPropPreset == CharacterHandheldPropPreset::BrassLanternRight ||
+         controls_.handheldPropPreset == CharacterHandheldPropPreset::BrassLanternLeft);
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
         !clipPlayingActive && !smPlayingActive && !facialPerfPlayingActive &&
-        !crossFadeActive_ && !headGazeConverging_ && !rootMotionActive &&
+        !crossFadeActive_ && !headGazeConverging_ && !rootMotionActive && !lanternPendulumActive &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -6978,6 +7548,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     terrainLastSlopePitchDeg_ = {0.0f, 0.0f};
     terrainLastSlopeRollDeg_ = {0.0f, 0.0f};
     terrainLastMaxFootErrMm_ = 0.0f;
+    handIkLastActive_ = false;
+    handrailLastActive_ = false;
+    handrailLastSide_ = -1;
+    armLastReached_ = {true, true};
+    armLastErrMm_ = {0.0f, 0.0f};
+    armLastTwistDeg_ = {0.0f, 0.0f};
+    propLastAttachedActive_ = false;
+    propLastPendulumSwingDeg_ = 0.0f;
+    propLastSecondaryErrMm_ = 0.0f;
 
     // Evaluate M4.5C Parallel Procedural Facial Performance & Co-Articulated Speech Visemes once per frame
     CharacterFacialPerformanceSample perfSample{};
@@ -9216,8 +9795,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float targetHeadPitchDeg = 0.0f;
         float targetHeadRollDeg = 0.0f;
 
-        if (headGazeActive && static_cast<size_t>(bHead_) < n) {
-            const float3 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeCameraWorldPos_);
+        const bool worldReachGlance = controls_.enabled && controls_.handIkEnabled &&
+            controls_.worldReachEnabled && controls_.worldReachGazeGlance &&
+            controls_.worldReachWeight > 0.10f && bHead_ >= 0 && static_cast<size_t>(bHead_) < n;
+        if ((headGazeActive || worldReachGlance) && static_cast<size_t>(bHead_) < n) {
+            const float3 gazeTargetWorld = worldReachGlance ? controls_.worldReachTargetPos : gazeCameraWorldPos_;
+            const float3 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeTargetWorld);
             const float3 headOrigin = (hasEyeRig() && static_cast<size_t>(bEyeL_) < n && static_cast<size_t>(bEyeR_) < n)
                 ? ((matrixTranslation(currentWorldMats_[bEyeL_]) + matrixTranslation(currentWorldMats_[bEyeR_])) * 0.5f)
                 : matrixTranslation(currentWorldMats_[bHead_]);
@@ -9423,6 +10006,822 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     refreshCustomSuffixBones();
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 4.15: M5.4C Dual-Arm ozz::IKTwoBoneJob, Clavicle Lead, ForearmTwist1/2,
+    //             15-Bone Hand Grip, Stage Handrail Sliding Contact & Handheld Props
+    // Runs right after Stage 4.1 (Head/Spine2 Gaze) and before Stage 4.2/4.5
+    // (Soft-Body & SMP) so torso rotation never dislodges hand contacts and cloth
+    // colliders immediately inherit final post-IK arms.
+    // ------------------------------------------------------------------------
+    {
+        const bool armRigReady =
+            bLUArm_ >= 0 && bLFArm_ >= 0 && bLHand_ >= 0 &&
+            bRUArm_ >= 0 && bRFArm_ >= 0 && bRHand_ >= 0 &&
+            static_cast<size_t>(bLHand_) < n && static_cast<size_t>(bRHand_) < n;
+
+        const std::array<int32_t, 2> clavIds   = {bLClav_, bRClav_};
+        const std::array<int32_t, 2> uArmIds   = {bLUArm_, bRUArm_};
+        const std::array<int32_t, 2> fArmIds   = {bLFArm_, bRFArm_};
+        const std::array<int32_t, 2> handIds   = {bLHand_, bRHand_};
+        const std::array<int32_t, 2> twist1Ids = {bLFTwist1_, bRFTwist1_};
+        const std::array<int32_t, 2> twist2Ids = {bLFTwist2_, bRFTwist2_};
+
+        const bool useOzzArmIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
+
+        // Helper: exact right-handed hand world orientation from desired palm normal & finger direction (det = +1)
+        auto buildHandRotationFromPalmAndFinger = [&](size_t s, float3 desiredPalmN, float3 desiredFingerD) -> float4x4 {
+            float3 wP = (length(desiredPalmN) > 1e-5f) ? normalize(desiredPalmN) : float3(s == 0u ? -1.0f : 1.0f, 0.0f, 0.0f);
+            float3 wF = desiredFingerD - wP * dot(desiredFingerD, wP);
+            if (length(wF) < 1e-4f) {
+                const float3 ref = (std::abs(wP.y) < 0.9f) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f);
+                wF = normalize(cross(ref, wP));
+            } else {
+                wF = normalize(wF);
+            }
+            const float3 wB = normalize(cross(wP, wF));
+
+            float3 lP = normalize(ozzHandPalmNormalLocal_[s]);
+            float3 lF = ozzHandFingerDirLocal_[s] - lP * dot(ozzHandFingerDirLocal_[s], lP);
+            lF = (length(lF) > 1e-4f) ? normalize(lF) : float3(0.0f, -1.0f, 0.0f);
+            const float3 lB = normalize(cross(lP, lF));
+
+            const float4x4 W(
+                wP.x, wF.x, wB.x, 0.0f,
+                wP.y, wF.y, wB.y, 0.0f,
+                wP.z, wF.z, wB.z, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f);
+            const float4x4 Lt(
+                lP.x, lP.y, lP.z, 0.0f,
+                lF.x, lF.y, lF.z, 0.0f,
+                lB.x, lB.y, lB.z, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f);
+            return orthonormalize3x3(W * Lt);
+        };
+
+        // Helper: exact right-handed hand orientation from desired cylinder/shaft grip axis (= vIndex) & palm normal
+        auto buildHandRotationFromIndexAndPalm = [&](size_t s, float3 desiredIndexAxis, float3 desiredPalmN) -> float4x4 {
+            const float3 wI = (length(desiredIndexAxis) > 1e-5f) ? normalize(desiredIndexAxis) : float3(0.0f, 1.0f, 0.0f);
+            float3 wP = desiredPalmN - wI * dot(desiredPalmN, wI);
+            if (length(wP) < 1e-4f) {
+                const float3 ref = (std::abs(wI.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+                wP = normalize(cross(wI, ref));
+            } else {
+                wP = normalize(wP);
+            }
+            // Match exact rest-hand handedness: Left has pN = cross(vF, vI) => vF = cross(vI, pN); Right has pN = cross(vI, vF) => vF = cross(pN, vI)
+            const float3 wF = (s == 0u) ? normalize(cross(wI, wP)) : normalize(cross(wP, wI));
+            return buildHandRotationFromPalmAndFinger(s, wP, wF);
+        };
+
+        auto palmGripWorldOffsetInHandFrame = [&](size_t s, CharacterHandGripPose grip) -> float3 {
+            // Exact hollow center in WORLD meters along Hand's orthonormalized local axes
+            // (divided by live Hand bone scale when transformed via currentWorldMats_[hIdx], e.g. 0.8517 on Annie!)
+            const float3 lF = ozzHandFingerDirLocal_[s];
+            const float3 lP = ozzHandPalmNormalLocal_[s];
+            switch (grip) {
+            case CharacterHandGripPose::HandrailGlide:
+                return lF * 0.044f + lP * 0.015f;
+            case CharacterHandGripPose::CylinderGrip:
+                return lF * 0.050f + lP * 0.027f;
+            case CharacterHandGripPose::PointReach:
+                return lF * 0.048f + lP * 0.013f;
+            default:
+                return ozzHandPalmOffsetLocal_[s];
+            }
+        };
+
+        auto setBoneLocalRotFromRestDelta = [&](int32_t boneIdx, const float4x4& deltaFromRestLocal, float blendW) {
+            if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n || blendW <= 1e-4f) {
+                return;
+            }
+            const int32_t pIdx = bones_[boneIdx].parent;
+            const float4x4 rParent = (pIdx >= 0 && static_cast<size_t>(pIdx) < n)
+                ? orthonormalize3x3(currentWorldMats_[pIdx])
+                : float4x4::Identity();
+            const float4x4 rCurLocal = orthonormalize3x3(transpose3x3(rParent) * orthonormalize3x3(currentWorldMats_[boneIdx]));
+            const float4x4 rDesLocal = orthonormalize3x3(orthonormalize3x3(bones_[boneIdx].restLocal) * deltaFromRestLocal);
+            const AnimQuat qBlend = animQuatSlerp(animQuatFromMat3(rCurLocal), animQuatFromMat3(rDesLocal), std::clamp(blendW, 0.0f, 1.0f));
+            const float4x4 rBlend = animMat4FromTrs(float3(0.0f), qBlend, float3(1.0f));
+            const float4x4 dLocal = transpose3x3(rCurLocal) * rBlend;
+            if (ozzIkReady) {
+                ozzRuntime_.postMultiplyLocalRotMat3(boneIdx, dLocal);
+            } else {
+                localMats[boneIdx] = localMats[boneIdx] * dLocal;
+            }
+        };
+
+        auto applyHandGripPose = [&](size_t s, CharacterHandGripPose grip, float weight) {
+            const float w = std::clamp(weight, 0.0f, 1.0f);
+            if (w <= 1e-4f || grip == CharacterHandGripPose::OpenRelaxed) {
+                return;
+            }
+            // Per-finger [0=Thumb, 1=Index, 2=Middle, 3=Ring, 4=Pinky] x [MCP, PIP, DIP] curl angles in degrees
+            // Positive angle rotates around precomputed ozzFingerCurlAxisLocal_ -> curls INWARD toward palm!
+            std::array<std::array<float, 3>, 5> deg{};
+            if (grip == CharacterHandGripPose::HandrailGlide) {
+                deg[0] = {16.0f, 18.0f, 12.0f}; // Thumb gently follows inner rail contour
+                deg[1] = {24.0f, 28.0f, 18.0f}; // Index draped gracefully over brass top
+                deg[2] = {28.0f, 34.0f, 22.0f}; // Middle cups outer-top curve
+                deg[3] = {32.0f, 38.0f, 24.0f}; // Ring softly curled
+                deg[4] = {35.0f, 40.0f, 26.0f}; // Pinky naturally relaxed tuck
+            } else if (grip == CharacterHandGripPose::CylinderGrip) {
+                // Rest hand already has ~42 deg natural curve: +105..120 deg delta wraps snugly around r=11..15mm
+                // lantern bail & staff shaft with ZERO over-curl back-of-hand penetration!
+                deg[0] = {18.0f, 22.0f, 16.0f}; // Thumb opposes cleanly across top/front of handle
+                deg[1] = {34.0f, 44.0f, 26.0f}; // Index wraps snugly around bail / shaft
+                deg[2] = {36.0f, 46.0f, 28.0f}; // Middle firm grip
+                deg[3] = {38.0f, 48.0f, 30.0f}; // Ring firm grip
+                deg[4] = {40.0f, 48.0f, 30.0f}; // Pinky wraps cleanly without crossing palm
+            } else if (grip == CharacterHandGripPose::PointReach) {
+                deg[0] = {10.0f, 12.0f,  8.0f};
+                deg[1] = { 6.0f,  8.0f,  5.0f}; // Index extended gracefully toward target
+                deg[2] = {14.0f, 16.0f, 10.0f};
+                deg[3] = {20.0f, 22.0f, 14.0f};
+                deg[4] = {24.0f, 26.0f, 16.0f};
+            }
+            for (size_t f = 0u; f < 5u; ++f) {
+                for (size_t p = 0u; p < 3u; ++p) {
+                    const int32_t fb = armFingerBones_[s][f][p];
+                    if (fb < 0 || static_cast<size_t>(fb) >= n) { continue; }
+                    const float4x4 dRest = makeRotationAxisAngle(ozzFingerCurlAxisLocal_[s][f][p], deg[f][p] * kDegToRad);
+                    setBoneLocalRotFromRestDelta(fb, dRest, w);
+                }
+            }
+            if (ozzIkReady) {
+                ozzRuntime_.runLocalToModelSubtree(handIds[s], currentWorldMats_);
+            } else {
+                runFk();
+            }
+        };
+
+        auto refreshArmSubtree = [&](int32_t rootBone) {
+            if (ozzIkReady) {
+                ozzRuntime_.runLocalToModelSubtree(rootBone, currentWorldMats_);
+            } else {
+                runFk();
+            }
+        };
+
+        // Compute live torso frame (Spine2 or Root) for ergonomic offsets, collision guard & elbow poles
+        const int32_t torsoBone = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n)
+            ? bSpine2_
+            : ((bSpine1_ >= 0 && static_cast<size_t>(bSpine1_) < n) ? bSpine1_ : bRoot_);
+        const float4x4 rTorsoDelta = (torsoBone >= 0 && static_cast<size_t>(torsoBone) < n)
+            ? orthonormalize3x3(currentWorldMats_[torsoBone] * transpose3x3(orthonormalize3x3(bones_[torsoBone].restWorld)))
+            : makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), rootWorldYawDeg_ * kDegToRad);
+        const float3 torsoLeftRig = normalize(transformVector3x3(rTorsoDelta, float3(1.0f, 0.0f, 0.0f)));
+        const float3 torsoUpRig   = normalize(transformVector3x3(rTorsoDelta, float3(0.0f, 1.0f, 0.0f)));
+        const float3 torsoFwdRig  = normalize(transformVector3x3(rTorsoDelta, float3(0.0f, 0.0f, 1.0f)));
+        const float3 spine1PosRig = (bSpine1_ >= 0 && static_cast<size_t>(bSpine1_) < n)
+            ? matrixTranslation(currentWorldMats_[bSpine1_]) : float3(0.0f, 1.15f, 0.0f);
+        const float3 spine2PosRig = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n)
+            ? matrixTranslation(currentWorldMats_[bSpine2_]) : (spine1PosRig + float3(0.0f, 0.16f, 0.0f));
+
+        // Heading-level horizontal frame (stable for walking carry & handrail side detection)
+        const float yawRadLive = (rootMotionActive ? rootWorldYawDeg_ : smHeadingYawDeg_) * kDegToRad;
+        const float3 headingFwdRig(std::sin(yawRadLive), 0.0f, std::cos(yawRadLive));
+        const float3 headingLeftRig(std::cos(yawRadLive), 0.0f, -std::sin(yawRadLive));
+
+        auto solveArmAndHandIk = [&](
+            size_t s,
+            float3 targetPalmRig,
+            const float4x4& desiredHandRotRig,
+            CharacterHandGripPose gripPose,
+            float blendW,
+            float3 extraPoleBiasRig,
+            float3& outLivePalmRig,
+            float4x4& outLiveHandMatRig) -> bool
+        {
+            const float w = std::clamp(blendW, 0.0f, 1.0f);
+            if (!armRigReady || w <= 1e-4f) {
+                outLivePalmRig = matrixTranslation(currentWorldMats_[handIds[s]]);
+                outLiveHandMatRig = currentWorldMats_[handIds[s]];
+                return false;
+            }
+            const int32_t clavIdx = clavIds[s];
+            const int32_t uIdx    = uArmIds[s];
+            const int32_t fIdx    = fArmIds[s];
+            const int32_t hIdx    = handIds[s];
+            const int32_t tw1Idx  = twist1Ids[s];
+            const int32_t tw2Idx  = twist2Ids[s];
+            const float sideSign  = (s == 0u) ? 1.0f : -1.0f; // +1 Left (+X), -1 Right (-X)
+
+            // 1. Torso cylinder collision guard: prevent wrist/hand from clipping through ribcage
+            const float3 palmOffsetMetric = palmGripWorldOffsetInHandFrame(s, gripPose);
+            const float3 handCol0(currentWorldMats_[hIdx].a00, currentWorldMats_[hIdx].a10, currentWorldMats_[hIdx].a20);
+            const float handScale = std::clamp(length(handCol0), 0.5f, 1.5f);
+            const float3 palmOffsetLocalScaled = palmOffsetMetric * (1.0f / handScale);
+            float3 targetWristRig = targetPalmRig - transformVector3x3(desiredHandRotRig, palmOffsetMetric);
+            const float3 torsoClosest = closestPointOnSegment(targetWristRig, spine1PosRig - float3(0.0f, 0.14f, 0.0f), spine2PosRig + float3(0.0f, 0.12f, 0.0f));
+            const float3 fromTorso = targetWristRig - torsoClosest;
+            const float distTorso = length(fromTorso);
+            constexpr float kMinTorsoRadiusM = 0.165f;
+            if (distTorso < kMinTorsoRadiusM && distTorso > 1e-5f) {
+                const float3 pushDir = fromTorso * (1.0f / distTorso);
+                const float pushAmt = kMinTorsoRadiusM - distTorso;
+                targetWristRig += pushDir * pushAmt;
+                targetPalmRig  += pushDir * pushAmt;
+            }
+
+            // 2. Anatomical Clavicle Lead (subtle scapulohumeral rhythm when reaching forward/upward/far)
+            const float clavLeadW = std::clamp(controls_.armClavicleLeadWeight, 0.0f, 0.65f) * w;
+            if (clavLeadW > 1e-4f && clavIdx >= 0 && static_cast<size_t>(clavIdx) < n) {
+                const float3 pClav = matrixTranslation(currentWorldMats_[clavIdx]);
+                const float3 pShld = matrixTranslation(currentWorldMats_[uIdx]);
+                const float3 curDir = pShld - pClav;
+                const float3 toTgt  = targetWristRig - pClav;
+                const float curLen = length(curDir);
+                const float tgtLen = length(toTgt);
+                if (curLen > 0.02f && tgtLen > 0.05f) {
+                    const float reachRatio = length(targetWristRig - pShld) /
+                        std::max(ozzArmUpperLen_[s] + ozzArmLowerLen_[s], 0.25f);
+                    // Engage clavicle more as arm extends beyond 68% reach or reaches forward/upward
+                    const float reachBoost = std::lerp(0.32f, 1.0f, smoothstep01(0.62f, 1.05f, reachRatio));
+                    const float4x4 dFull = makeRotationFromTo(curDir, toTgt);
+                    const AnimQuat qFull = animQuatFromMat3(dFull);
+                    const float fullAng = 2.0f * std::acos(std::clamp(std::abs(qFull.w), 0.0f, 1.0f));
+                    const float maxClavRad = 18.0f * kDegToRad;
+                    const float scaledFrac = (fullAng > 1e-4f)
+                        ? std::min(clavLeadW * reachBoost, maxClavRad / fullAng)
+                        : 0.0f;
+                    if (scaledFrac > 1e-4f) {
+                        const AnimQuat qClavW = animQuatSlerp(animQuatIdentity(), qFull, scaledFrac);
+                        const float4x4 dRClavW = animMat4FromTrs(float3(0.0f), qClavW, float3(1.0f));
+                        const float4x4 rClavCur = orthonormalize3x3(currentWorldMats_[clavIdx]);
+                        const float4x4 dClavLocal = transpose3x3(rClavCur) * dRClavW * rClavCur;
+                        if (ozzIkReady) {
+                            ozzRuntime_.postMultiplyLocalRotMat3(clavIdx, dClavLocal);
+                        } else {
+                            localMats[clavIdx] = localMats[clavIdx] * dClavLocal;
+                        }
+                        refreshArmSubtree(clavIdx);
+                    }
+                }
+            }
+
+            // 3. Two-Bone Arm IK (ozz::animation::IKTwoBoneJob with soft-limit anti-pop!)
+            // Anatomical elbow pole points backward (-torsoFwd), outward (sideSign * torsoLeft), and downward (-torsoUp)
+            const float3 elbowPoleRaw =
+                torsoLeftRig * (0.58f * sideSign) -
+                torsoUpRig   * 0.42f -
+                torsoFwdRig  * 0.78f +
+                extraPoleBiasRig;
+            const float3 elbowPoleRig = (length(elbowPoleRaw) > 1e-4f) ? normalize(elbowPoleRaw) : float3(sideSign, -0.4f, -0.8f);
+            bool armReached = false;
+            const float armSoften = std::clamp(controls_.armIkSoften, 0.85f, 1.0f);
+            if (useOzzArmIk) {
+                (void)ozzRuntime_.solveTwoBoneIk(
+                    uIdx, fIdx, hIdx,
+                    targetWristRig,
+                    ozzElbowMidAxisLocal_[s],
+                    elbowPoleRig,
+                    armSoften,
+                    w,
+                    0.0f,
+                    currentWorldMats_,
+                    &armReached);
+            } else {
+                // Scalar fallback using exact same pole vector
+                const float3 A = matrixTranslation(currentWorldMats_[uIdx]);
+                const float3 B = matrixTranslation(currentWorldMats_[fIdx]);
+                const float3 C = matrixTranslation(currentWorldMats_[hIdx]);
+                const float L1 = length(B - A);
+                const float L2 = length(C - B);
+                const float3 toT = targetWristRig - A;
+                const float rawD = length(toT);
+                if (L1 > 0.05f && L2 > 0.05f && rawD > 1e-4f) {
+                    const float maxD = (L1 + L2) * armSoften;
+                    const float d = std::clamp(rawD, std::abs(L1 - L2) + 0.01f, maxD);
+                    armReached = (rawD <= maxD + 1e-3f);
+                    const float3 u = toT * (1.0f / rawD);
+                    const float cosA = std::clamp((L1 * L1 + d * d - L2 * L2) / (2.0f * L1 * d), -1.0f, 1.0f);
+                    const float sinA = std::sqrt(std::max(0.0f, 1.0f - cosA * cosA));
+                    float3 bn = cross(u, elbowPoleRig);
+                    if (length(bn) < 1e-4f) { bn = float3(1.0f, 0.0f, 0.0f); }
+                    bn = normalize(bn);
+                    float3 inP = normalize(cross(bn, u));
+                    if (dot(inP, elbowPoleRig) < 0.0f) { inP = -inP; }
+                    const float3 desElbow = A + u * (L1 * cosA) + inP * (L1 * sinA);
+                    const float3 desWrist = A + u * d;
+                    auto rotAlign = [&](int32_t bi, float3 fDir, float3 tDir) {
+                        const float4x4 dFull = makeRotationFromTo(fDir, tDir);
+                        const AnimQuat q = animQuatSlerp(animQuatIdentity(), animQuatFromMat3(dFull), w);
+                        const float4x4 dR = animMat4FromTrs(float3(0.0f), q, float3(1.0f));
+                        const float4x4 rCur = orthonormalize3x3(currentWorldMats_[bi]);
+                        localMats[bi] = localMats[bi] * (transpose3x3(rCur) * dR * rCur);
+                        refreshArmSubtree(bi);
+                    };
+                    rotAlign(uIdx, B - A, desElbow - A);
+                    rotAlign(fIdx, matrixTranslation(currentWorldMats_[hIdx]) - matrixTranslation(currentWorldMats_[fIdx]),
+                        desWrist - matrixTranslation(currentWorldMats_[fIdx]));
+                }
+            }
+
+            // 4. Wrist Orientation Alignment (smooth slerp from post-IK hand to desiredHandRotRig)
+            const float4x4 rHandPre = orthonormalize3x3(currentWorldMats_[hIdx]);
+            const AnimQuat qHandTarget = animQuatSlerp(animQuatFromMat3(rHandPre), animQuatFromMat3(desiredHandRotRig), w);
+            const float4x4 rHandTarget = animMat4FromTrs(float3(0.0f), qHandTarget, float3(1.0f));
+            const float4x4 dHandLocal = transpose3x3(rHandPre) * rHandTarget;
+            if (ozzIkReady) {
+                ozzRuntime_.postMultiplyLocalRotMat3(hIdx, dHandLocal);
+            } else {
+                localMats[hIdx] = localMats[hIdx] * dHandLocal;
+            }
+            refreshArmSubtree(hIdx);
+
+            // 5. Exact ForearmTwist1 (33%) & ForearmTwist2 (67%) Swing-Twist Distribution (Zero Candy-Wrapper!)
+            // In XPMSSE, ForearmTwist1, ForearmTwist2, and Hand are ALL siblings directly under CME Forearm!
+            const float4x4 rHandRestRelF = orthonormalize3x3(
+                transpose3x3(orthonormalize3x3(bones_[fIdx].restWorld)) * orthonormalize3x3(bones_[hIdx].restWorld));
+            const float4x4 rHandLiveRelF = orthonormalize3x3(
+                transpose3x3(orthonormalize3x3(currentWorldMats_[fIdx])) * orthonormalize3x3(currentWorldMats_[hIdx]));
+            const float4x4 rWristDeltaInF = orthonormalize3x3(rHandLiveRelF * transpose3x3(rHandRestRelF));
+            const AnimQuat qWristDelta = animQuatFromMat3(rWristDeltaInF);
+            const float3 fAxis = normalize(ozzForearmAxisLocal_[s]);
+            const float proj = qWristDelta.x * fAxis.x + qWristDelta.y * fAxis.y + qWristDelta.z * fAxis.z;
+            float twistRad = 2.0f * std::atan2(proj, qWristDelta.w);
+            while (twistRad > kPi) { twistRad -= 2.0f * kPi; }
+            while (twistRad < -kPi) { twistRad += 2.0f * kPi; }
+            twistRad = std::clamp(twistRad, -125.0f * kDegToRad, 125.0f * kDegToRad);
+            armLastTwistDeg_[s] = twistRad * kRadToDeg;
+
+            const float twistDist = std::clamp(controls_.forearmTwistDistribution, 0.0f, 1.0f);
+            if (twistDist > 1e-4f) {
+                if (tw1Idx >= 0 && static_cast<size_t>(tw1Idx) < n) {
+                    setBoneLocalRotFromRestDelta(tw1Idx,
+                        makeRotationAxisAngle(ozzFTwist1AxisLocal_[s], twistRad * 0.33f * twistDist), w);
+                }
+                if (tw2Idx >= 0 && static_cast<size_t>(tw2Idx) < n) {
+                    setBoneLocalRotFromRestDelta(tw2Idx,
+                        makeRotationAxisAngle(ozzFTwist2AxisLocal_[s], twistRad * 0.67f * twistDist), w);
+                }
+                refreshArmSubtree(fIdx);
+            }
+
+            // 6. 15-Bone Articulated Finger Grip Pose
+            applyHandGripPose(s, gripPose, w);
+
+            // 7. Record live post-IK palm hollow position & residual contact error (exact scale-compensated!)
+            outLiveHandMatRig = currentWorldMats_[hIdx];
+            outLivePalmRig = transformPoint3x4(outLiveHandMatRig, palmOffsetLocalScaled);
+            armLastReached_[s] = armReached;
+            armLastErrMm_[s] = length(outLivePalmRig - targetPalmRig) * 1000.0f;
+            return true;
+        };
+
+        // Track which arms are claimed this frame & target weights for smooth temporal blending
+        std::array<bool, 2> armClaimed{false, false};
+        std::array<float, 2> armTargetWeight{0.0f, 0.0f};
+        bool showLanternProp = false;
+        bool showStaffProp = false;
+        float4x4 lanternWorldMat = float4x4::Identity();
+        float4x4 staffWorldMat = float4x4::Identity();
+
+        const bool handIkMasterOn = controls_.enabled && controls_.handIkEnabled && armRigReady;
+        const bool snapArms = resetHistoryNextFrame_ || dtSeconds <= 1e-5f || controls_.fixedTimeSeconds >= 0.0f;
+        const float armAlphaIn  = snapArms ? 1.0f : (1.0f - std::exp(-dtSeconds / 0.11f));
+        const float armAlphaOut = snapArms ? 1.0f : (1.0f - std::exp(-dtSeconds / 0.14f));
+
+        auto updateArmWeight = [&](size_t s, float targetW) -> float {
+            const float a = (targetW >= armSmoothedWeight_[s]) ? armAlphaIn : armAlphaOut;
+            armSmoothedWeight_[s] += (targetW - armSmoothedWeight_[s]) * a;
+            if (std::abs(armSmoothedWeight_[s] - targetW) < 1e-3f) {
+                armSmoothedWeight_[s] = targetW;
+            }
+            return armSmoothedWeight_[s];
+        };
+
+        if (handIkMasterOn) {
+            // ----------------------------------------------------------------
+            // Priority 1: Handheld Interactive Props (Lantern w/ 2-DOF Pendulum OR Ceremonial Staff)
+            // ----------------------------------------------------------------
+            const auto propPreset = controls_.handheldPropPreset;
+            if (propPreset == CharacterHandheldPropPreset::BrassLanternRight ||
+                propPreset == CharacterHandheldPropPreset::BrassLanternLeft) {
+                const size_t s = (propPreset == CharacterHandheldPropPreset::BrassLanternLeft) ? 0u : 1u;
+                const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+                armClaimed[s] = true;
+                armTargetWeight[s] = 1.0f;
+                const float w = updateArmWeight(s, 1.0f);
+
+                // Ergonomic forward lantern carry position (held comfortably ahead & clear of stage handrail
+                // so warm amber lantern hangs clearly at thigh-to-waist height and casts Lumen GI onto face & ramp!)
+                const float3 shldRig = matrixTranslation(currentWorldMats_[uArmIds[s]]);
+                const float walkBob = std::sin(t * 4.4f) * (anyClipDrivenMode ? 0.010f : 0.004f);
+                const float3 lanternCarryRig =
+                    shldRig +
+                    headingLeftRig * (0.062f * sideSign) +
+                    headingFwdRig  * 0.295f +
+                    float3(0.0f, -0.250f + walkBob, 0.0f);
+
+                // Hand orientation for carrying horizontal bail bar:
+                // Palm faces downward-inward, fingers point forward-inward -> vIndex (grip cylinder axis) runs HORIZONTAL SIDEWAYS!
+                const float3 desPalmN = normalize(float3(0.0f, -0.90f, 0.0f) - headingLeftRig * (0.34f * sideSign) - headingFwdRig * 0.24f);
+                const float3 desFingerD = normalize(headingFwdRig * 0.92f - headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.25f, 0.0f));
+                const float4x4 desHandRot = buildHandRotationFromPalmAndFinger(s, desPalmN, desFingerD);
+
+                float3 livePalmRig(0.0f);
+                float4x4 liveHandMat = float4x4::Identity();
+                if (solveArmAndHandIk(s, lanternCarryRig, desHandRot, CharacterHandGripPose::CylinderGrip, w,
+                        headingLeftRig * (0.25f * sideSign) - float3(0.0f, 0.35f, 0.0f), livePalmRig, liveHandMat)) {
+                    handIkLastActive_ = true;
+                    propLastAttachedActive_ = true;
+                    showLanternProp = true;
+
+                    // 2-DOF damped gravity pendulum around exact bail origin (0,0,0) driven by world grip acceleration!
+                    const float3 gripWorldPos = transformPoint3x4(headNodeWorldMatrix_, livePalmRig);
+                    if (!propPendulumInitialized_ || dtSeconds <= 1e-5f) {
+                        propPrevGripWorldPos_ = gripWorldPos;
+                        propPrevGripWorldVel_ = float3(0.0f);
+                        propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+                        propPendulumVelRad_ = float2(0.0f, 0.0f);
+                        propPendulumInitialized_ = true;
+                    }
+                    if (controls_.propPendulumEnabled && dtSeconds > 1e-5f) {
+                        const float dtClamped = std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 20.0f);
+                        const float3 curVel = (gripWorldPos - propPrevGripWorldPos_) * (1.0f / dtClamped);
+                        float3 accel = (curVel - propPrevGripWorldVel_) * (1.0f / dtClamped);
+                        const float accelMag = length(accel);
+                        if (accelMag > 16.0f) {
+                            accel = accel * (16.0f / accelMag);
+                        }
+                        propPrevGripWorldPos_ = gripWorldPos;
+                        propPrevGripWorldVel_ = curVel;
+
+                        constexpr float kG = 9.81f;
+                        constexpr float kLeff = 0.22f;
+                        constexpr float kOmega0Sq = kG / kLeff; // ~44.6 rad^2/s^2
+                        const float omega0 = std::sqrt(kOmega0Sq);
+                        const float damp = 2.0f * 0.36f * omega0; // Graceful underdamped brass lantern sway
+                        const float amp = std::clamp(controls_.propPendulumAmplitude, 0.0f, 2.0f);
+                        // Gentle ambient breeze excitation when moving or standing with wind
+                        const float ambientSwayX = std::sin(t * 2.15f) * 0.45f * amp;
+                        const float ambientSwayZ = std::cos(t * 1.65f + 0.7f) * 0.35f * amp;
+
+                        // 4 substeps for rock-solid explicit symplectic stability at any framerate
+                        const float subDt = dtClamped * 0.25f;
+                        const float maxAng = 28.0f * kDegToRad;
+                        for (int sub = 0; sub < 4; ++sub) {
+                            // Pendulum hanging along -Y: +accel.z pushes bottom backward (-Z) -> +pitch around world X
+                            // +accel.x pushes bottom sideways (-X) -> -roll around world Z
+                            const float alphaPitch = -kOmega0Sq * std::sin(propPendulumAnglesRad_.x)
+                                - damp * propPendulumVelRad_.x + (accel.z * amp + ambientSwayZ) / kLeff;
+                            const float alphaRoll  = -kOmega0Sq * std::sin(propPendulumAnglesRad_.y)
+                                - damp * propPendulumVelRad_.y - (accel.x * amp + ambientSwayX) / kLeff;
+                            propPendulumVelRad_.x += alphaPitch * subDt;
+                            propPendulumVelRad_.y += alphaRoll * subDt;
+                            propPendulumAnglesRad_.x = std::clamp(propPendulumAnglesRad_.x + propPendulumVelRad_.x * subDt, -maxAng, maxAng);
+                            propPendulumAnglesRad_.y = std::clamp(propPendulumAnglesRad_.y + propPendulumVelRad_.y * subDt, -maxAng, maxAng);
+                        }
+                    } else if (!controls_.propPendulumEnabled) {
+                        propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+                        propPendulumVelRad_ = float2(0.0f, 0.0f);
+                    }
+
+                    // Align Lantern local +X with live hand grip axis (horizontal projection), local +Y with gravity pendulum up!
+                    const float4x4 rPend =
+                        makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), propPendulumAnglesRad_.x) *
+                        makeRotationAxisAngle(float3(0.0f, 0.0f, 1.0f), propPendulumAnglesRad_.y);
+                    const float3 lanternUpW = normalize(transformVector3x3(rPend, float3(0.0f, 1.0f, 0.0f)));
+                    const float3 liveIndexRig = transformVector3x3(orthonormalize3x3(liveHandMat), ozzHandIndexDirLocal_[s]);
+                    const float3 liveIndexW = transformVector3x3(orthonormalize3x3(headNodeWorldMatrix_), liveIndexRig);
+                    float3 lanternXW = liveIndexW - lanternUpW * dot(liveIndexW, lanternUpW);
+                    if (length(lanternXW) < 1e-4f) {
+                        lanternXW = float3(1.0f, 0.0f, 0.0f);
+                    } else {
+                        lanternXW = normalize(lanternXW);
+                    }
+                    const float3 lanternZW = normalize(cross(lanternXW, lanternUpW));
+                    lanternXW = normalize(cross(lanternUpW, lanternZW));
+                    lanternWorldMat = float4x4(
+                        lanternXW.x, lanternUpW.x, lanternZW.x, gripWorldPos.x,
+                        lanternXW.y, lanternUpW.y, lanternZW.y, gripWorldPos.y,
+                        lanternXW.z, lanternUpW.z, lanternZW.z, gripWorldPos.z,
+                        0.0f,        0.0f,         0.0f,        1.0f);
+                    propLastPendulumSwingDeg_ = std::hypot(propPendulumAnglesRad_.x, propPendulumAnglesRad_.y) * kRadToDeg;
+                }
+            } else if (propPreset == CharacterHandheldPropPreset::CeremonialStaffRight ||
+                       propPreset == CharacterHandheldPropPreset::CeremonialStaffTwoHand) {
+                const bool twoHanded = (propPreset == CharacterHandheldPropPreset::CeremonialStaffTwoHand) &&
+                    controls_.propTwoHandedIkEnabled;
+                armClaimed[1] = true;
+                armTargetWeight[1] = 1.0f;
+                const float wR = updateArmWeight(1u, 1.0f);
+
+                const float3 shldR = matrixTranslation(currentWorldMats_[bRUArm_]);
+                const float walkBob = std::sin(t * 4.4f) * (anyClipDrivenMode ? 0.008f : 0.003f);
+                float3 staffGripRig(0.0f);
+                float3 staffAxisUpRig(0.0f, 1.0f, 0.0f);
+                if (twoHanded) {
+                    // Graceful diagonal ceremonial hold across chest/waist so Right hand grips primary lower band (Y=0)
+                    // and Left hand reaches comfortably across to the upper gold collar (Y=+0.28 m)
+                    staffGripRig =
+                        spine1PosRig -
+                        headingLeftRig * 0.145f +
+                        headingFwdRig  * 0.255f +
+                        float3(0.0f, -0.055f + walkBob, 0.0f);
+                    staffAxisUpRig = normalize(
+                        float3(0.0f, 0.88f, 0.0f) +
+                        headingLeftRig * 0.44f +
+                        headingFwdRig  * 0.14f);
+                } else {
+                    // Upright single-hand ceremonial carry at Right side, slightly forward & tilted out
+                    staffGripRig =
+                        shldR -
+                        headingLeftRig * 0.115f +
+                        headingFwdRig  * 0.235f +
+                        float3(0.0f, -0.345f + walkBob, 0.0f);
+                    staffAxisUpRig = normalize(
+                        float3(0.0f, 0.96f, 0.0f) -
+                        headingLeftRig * 0.10f +
+                        headingFwdRig  * 0.24f);
+                }
+                const float3 desPalmNR = normalize(headingLeftRig * 0.86f - headingFwdRig * 0.45f);
+                const float4x4 desHandRotR = buildHandRotationFromIndexAndPalm(1u, staffAxisUpRig, desPalmNR);
+
+                float3 livePalmRRig(0.0f);
+                float4x4 liveHandMatR = float4x4::Identity();
+                if (solveArmAndHandIk(1u, staffGripRig, desHandRotR, CharacterHandGripPose::CylinderGrip, wR,
+                        -headingLeftRig * 0.25f - float3(0.0f, 0.25f, 0.0f), livePalmRRig, liveHandMatR)) {
+                    handIkLastActive_ = true;
+                    propLastAttachedActive_ = true;
+                    showStaffProp = true;
+
+                    // Lock Staff origin to live Right palm hollow and align Staff +Y with live Right vIndex axis
+                    const float3 liveStaffUpRig = normalize(
+                        transformVector3x3(orthonormalize3x3(liveHandMatR), ozzHandIndexDirLocal_[1]));
+                    float3 staffFwdRig = headingFwdRig - liveStaffUpRig * dot(headingFwdRig, liveStaffUpRig);
+                    staffFwdRig = (length(staffFwdRig) > 1e-4f) ? normalize(staffFwdRig) : float3(0.0f, 0.0f, 1.0f);
+                    const float3 staffRightRig = normalize(cross(liveStaffUpRig, staffFwdRig));
+                    staffFwdRig = normalize(cross(staffRightRig, liveStaffUpRig));
+                    const float4x4 staffRigMat(
+                        staffRightRig.x, liveStaffUpRig.x, staffFwdRig.x, livePalmRRig.x,
+                        staffRightRig.y, liveStaffUpRig.y, staffFwdRig.y, livePalmRRig.y,
+                        staffRightRig.z, liveStaffUpRig.z, staffFwdRig.z, livePalmRRig.z,
+                        0.0f,            0.0f,             0.0f,          1.0f);
+                    staffWorldMat = headNodeWorldMatrix_ * staffRigMat;
+
+                    // Secondary Left-Arm ozz::IKTwoBoneJob locking onto exact Staff gold collar at local Y = +0.28 m!
+                    if (twoHanded) {
+                        armClaimed[0] = true;
+                        armTargetWeight[0] = 1.0f;
+                        const float wL = updateArmWeight(0u, 1.0f);
+                        const float3 collarRig = transformPoint3x4(staffRigMat, float3(0.0f, 0.28f, 0.0f));
+                        const float3 desPalmNL = normalize(-headingLeftRig * 0.80f - headingFwdRig * 0.56f);
+                        const float4x4 desHandRotL = buildHandRotationFromIndexAndPalm(0u, liveStaffUpRig, desPalmNL);
+                        float3 livePalmLRig(0.0f);
+                        float4x4 liveHandMatL = float4x4::Identity();
+                        if (solveArmAndHandIk(0u, collarRig, desHandRotL, CharacterHandGripPose::CylinderGrip, wL,
+                                headingLeftRig * 0.25f - float3(0.0f, 0.30f, 0.0f), livePalmLRig, liveHandMatL)) {
+                            propLastSecondaryErrMm_ = length(livePalmLRig - collarRig) * 1000.0f;
+                        }
+                    }
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // Priority 2: Interactive 3D World-Space Reach Target
+            // ----------------------------------------------------------------
+            if (controls_.worldReachEnabled && controls_.worldReachWeight > 1e-3f) {
+                const size_t s = controls_.worldReachRightHand ? 1u : 0u;
+                if (!armClaimed[s]) {
+                    armClaimed[s] = true;
+                    const float targetW = std::clamp(controls_.worldReachWeight, 0.0f, 1.0f);
+                    armTargetWeight[s] = targetW;
+                    const float w = updateArmWeight(s, targetW);
+                    const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+
+                    const float3 reachTargetRig = transformPoint3x4(headNodeWorldMatrixInv_, controls_.worldReachTargetPos);
+                    const float3 shldRig = matrixTranslation(currentWorldMats_[uArmIds[s]]);
+                    const float3 reachDir = (length(reachTargetRig - shldRig) > 1e-4f)
+                        ? normalize(reachTargetRig - shldRig)
+                        : headingFwdRig;
+                    const float3 desPalmN = normalize(float3(0.0f, -0.78f, 0.0f) - headingLeftRig * (0.48f * sideSign));
+                    const float4x4 desHandRot = buildHandRotationFromPalmAndFinger(s, desPalmN, reachDir);
+
+                    float3 livePalmRig(0.0f);
+                    float4x4 liveHandMat = float4x4::Identity();
+                    if (solveArmAndHandIk(s, reachTargetRig, desHandRot, CharacterHandGripPose::PointReach, w,
+                            headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.45f, 0.0f), livePalmRig, liveHandMat)) {
+                        handIkLastActive_ = true;
+                    }
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // Priority 3: Automatic Stage Brass Handrail Sliding Contact IK
+            // Automatically picks Right Hand (outbound +Z ramp) or Left Hand (return -Z ramp & 5-step stairs),
+            // slides smoothly ahead along rail tangent, and coexists seamlessly with opposite-hand Lantern!
+            // ----------------------------------------------------------------
+            if (controls_.handrailContactEnabled && controls_.handrailContactWeight > 1e-3f &&
+                hasSceneHandrail_ && !handrailSegments_.empty()) {
+                // Check live handrail visibility in scene (respects Editor slot toggle!)
+                bool handrailVisible = true;
+                if (observedScene_ && !handrailRenderNodes_.empty()) {
+                    handrailVisible = false;
+                    for (uint32_t rni : handrailRenderNodes_) {
+                        if (rni < observedScene_->renderNodes().size() && observedScene_->renderNodes()[rni].visible) {
+                            handrailVisible = true;
+                            break;
+                        }
+                    }
+                }
+                if (handrailVisible) {
+                    const float3 spineWorld = transformPoint3x4(headNodeWorldMatrix_, spine2PosRig);
+                    // Project Spine2 onto handrail polyline to find closest rail point & tangent
+                    float bestDist2 = 1e9f;
+                    size_t bestSeg = 0u;
+                    float bestT = 0.0f;
+                    float3 bestPtW(0.0f);
+                    for (size_t si = 0u; si < handrailSegments_.size(); ++si) {
+                        const auto& seg = handrailSegments_[si];
+                        float st = 0.0f;
+                        const float3 cp = closestPointOnSegment(spineWorld, seg.p0, seg.p1, &st);
+                        const float d2 = dot(cp - spineWorld, cp - spineWorld);
+                        if (d2 < bestDist2) {
+                            bestDist2 = d2;
+                            bestSeg = si;
+                            bestT = st;
+                            bestPtW = cp;
+                        }
+                    }
+
+                    // Determine character side facing the rail (with hysteresis around turnaround!)
+                    const float3 bestPtRig = transformPoint3x4(headNodeWorldMatrixInv_, bestPtW);
+                    const float3 toRailHoriz = float3(bestPtRig.x - spine2PosRig.x, 0.0f, bestPtRig.z - spine2PosRig.z);
+                    const float latLeft = dot(toRailHoriz, headingLeftRig); // + = rail is on Left, - = rail is on Right
+                    int32_t chosenSide = -1;
+                    if (handrailLockedSide_ == 0 && latLeft > 0.05f) {
+                        chosenSide = 0;
+                    } else if (handrailLockedSide_ == 1 && latLeft < -0.05f) {
+                        chosenSide = 1;
+                    } else if (latLeft > 0.14f) {
+                        chosenSide = 0;
+                    } else if (latLeft < -0.14f) {
+                        chosenSide = 1;
+                    }
+
+                    if (chosenSide >= 0 && !armClaimed[static_cast<size_t>(chosenSide)]) {
+                        const size_t s = static_cast<size_t>(chosenSide);
+                        const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+
+                        // Advance target +0.11 m ahead along the rail in character's facing direction (natural gliding reach!)
+                        const float3 headingFwdW = normalize(transformVector3x3(orthonormalize3x3(headNodeWorldMatrix_), headingFwdRig));
+                        const float3 segDir = handrailSegments_[bestSeg].p1 - handrailSegments_[bestSeg].p0;
+                        const float segLen = std::max(length(segDir), 1e-4f);
+                        const float3 segTan = segDir * (1.0f / segLen);
+                        const float travelSign = (dot(segTan, headingFwdW) >= 0.0f) ? 1.0f : -1.0f;
+
+                        // Walk polyline forward by leadDist = 0.085 m (natural relaxed glide along ramp & stairs!)
+                        float remainLead = 0.085f;
+                        size_t curSeg = bestSeg;
+                        float curT = bestT;
+                        float3 leadPtW = bestPtW;
+                        float3 leadTanW = segTan * travelSign;
+                        float leadRadM = handrailSegments_[curSeg].radiusM;
+                        while (remainLead > 1e-4f) {
+                            const auto& cs = handrailSegments_[curSeg];
+                            const float csLen = std::max(length(cs.p1 - cs.p0), 1e-4f);
+                            const float3 csTan = (cs.p1 - cs.p0) * (1.0f / csLen);
+                            leadTanW = csTan * travelSign;
+                            leadRadM = cs.radiusM;
+                            if (travelSign > 0.0f) {
+                                const float avail = (1.0f - curT) * csLen;
+                                if (remainLead <= avail || curSeg + 1u >= handrailSegments_.size()) {
+                                    curT = std::clamp(curT + remainLead / csLen, 0.0f, 1.0f);
+                                    leadPtW = cs.p0 + (cs.p1 - cs.p0) * curT;
+                                    break;
+                                }
+                                remainLead -= avail;
+                                ++curSeg;
+                                curT = 0.0f;
+                            } else {
+                                const float avail = curT * csLen;
+                                if (remainLead <= avail || curSeg == 0u) {
+                                    curT = std::clamp(curT - remainLead / csLen, 0.0f, 1.0f);
+                                    leadPtW = cs.p0 + (cs.p1 - cs.p0) * curT;
+                                    break;
+                                }
+                                remainLead -= avail;
+                                --curSeg;
+                                curT = 1.0f;
+                            }
+                        }
+
+                        // Compute shoulder-to-rail reachability & proximity blend weight
+                        const float3 leadPtRig = transformPoint3x4(headNodeWorldMatrixInv_, leadPtW);
+                        const float3 leadTanRig = normalize(transformVector3x3(orthonormalize3x3(headNodeWorldMatrixInv_), leadTanW));
+                        const float3 railRightRig = normalize(cross(float3(0.0f, 1.0f, 0.0f), leadTanRig));
+                        const float3 railUpRig = normalize(cross(leadTanRig, railRightRig));
+                        // Contact point right on the top crest of the r=20 mm brass tube (clean palm contact, zero clip!)
+                        const float3 targetRailRig =
+                            leadPtRig +
+                            railUpRig * (leadRadM + 0.007f) -
+                            headingLeftRig * (sideSign * 0.003f);
+
+                        const float3 shldRig = matrixTranslation(currentWorldMats_[uArmIds[s]]);
+                        const float reachDist = length(targetRailRig - shldRig);
+                        const float armMaxReach = ozzArmUpperLen_[s] + ozzArmLowerLen_[s] + 0.055f; // Includes Clavicle lead reach
+                        const float horizDist = std::hypot(leadPtRig.x - spine2PosRig.x, leadPtRig.z - spine2PosRig.z);
+                        const float proxW =
+                            smoothstep01(0.14f, 0.24f, std::abs(latLeft)) *
+                            (1.0f - smoothstep01(armMaxReach * 0.98f, armMaxReach * 1.18f, reachDist)) *
+                            (1.0f - smoothstep01(0.56f, 0.72f, horizDist));
+
+                        if (proxW > 0.05f) {
+                            handrailLockedSide_ = chosenSide;
+                            armClaimed[s] = true;
+                            const float targetW = std::clamp(controls_.handrailContactWeight, 0.0f, 1.0f) * proxW;
+                            armTargetWeight[s] = targetW;
+                            const float w = updateArmWeight(s, targetW);
+
+                            // Smooth target position gently across ramp/stair bends without lag
+                            if (!armTargetValid_[s] || snapArms) {
+                                armSmoothedTargetRig_[s] = targetRailRig;
+                                armTargetValid_[s] = true;
+                            } else {
+                                const float posAlpha = 1.0f - std::exp(-dtSeconds / 0.045f);
+                                armSmoothedTargetRig_[s] += (targetRailRig - armSmoothedTargetRig_[s]) * posAlpha;
+                            }
+
+                            // Palm rests gently downward onto top of brass tube, fingers drape forward-outward along rail
+                            const float3 desPalmN = normalize(-railUpRig * 0.94f - headingLeftRig * (0.28f * sideSign));
+                            const float3 desFingerD = normalize(leadTanRig * 0.86f + headingLeftRig * (0.48f * sideSign));
+                            const float4x4 desHandRot = buildHandRotationFromPalmAndFinger(s, desPalmN, desFingerD);
+
+                            float3 livePalmRig(0.0f);
+                            float4x4 liveHandMat = float4x4::Identity();
+                            if (solveArmAndHandIk(s, armSmoothedTargetRig_[s], desHandRot, CharacterHandGripPose::HandrailGlide, w,
+                                    headingLeftRig * (0.35f * sideSign) - float3(0.0f, 0.45f, 0.0f), livePalmRig, liveHandMat)) {
+                                handIkLastActive_ = true;
+                                handrailLastActive_ = (w > 0.15f);
+                                handrailLastSide_ = chosenSide;
+                            }
+                        } else {
+                            handrailLockedSide_ = -1;
+                        }
+                    } else if (chosenSide < 0) {
+                        handrailLockedSide_ = -1;
+                    }
+                }
+            } else {
+                handrailLockedSide_ = -1;
+            }
+        } else {
+            handrailLockedSide_ = -1;
+        }
+
+        // Smoothly decay any unclaimed arm weights toward 0 so release is C1 continuous
+        for (size_t s = 0u; s < 2u; ++s) {
+            if (!armClaimed[s]) {
+                (void)updateArmWeight(s, 0.0f);
+                if (armSmoothedWeight_[s] <= 1e-3f) {
+                    armTargetValid_[s] = false;
+                }
+            }
+        }
+
+        if (!showLanternProp) {
+            propPendulumInitialized_ = false;
+            propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+            propPendulumVelRad_ = float2(0.0f, 0.0f);
+        }
+        // Propagate final post-IK upper-body poses to custom outfit SMP suffix bones
+        if (handIkLastActive_ && ozzIkReady) {
+            refreshCustomSuffixBones();
+        }
+
+        // Update dynamic rigid prop GPU transforms & visibility (exact previousWorldMatrix for DLSS MV!)
+        auto updatePropNodes = [&](std::vector<DynamicPropNodeRecord>& nodes, bool show, const float4x4& worldMat) {
+            for (auto& rec : nodes) {
+                const bool wasVis = rec.currVisible;
+                if (show) {
+                    if (!rec.hasPrev || !wasVis || resetHistoryNextFrame_) {
+                        rec.prevWorldMatrix = worldMat;
+                    } else {
+                        rec.prevWorldMatrix = rec.currWorldMatrix;
+                    }
+                    rec.currWorldMatrix = worldMat;
+                    rec.currVisible = true;
+                    rec.hasPrev = true;
+                } else {
+                    rec.currWorldMatrix = rec.authoredWorldMatrix;
+                    rec.prevWorldMatrix = rec.authoredWorldMatrix;
+                    rec.currVisible = false;
+                    rec.hasPrev = false;
+                }
+            }
+        };
+        if (!propLanternNodes_.empty()) {
+            updatePropNodes(propLanternNodes_, showLanternProp, lanternWorldMat);
+            propGpuOverridesActive_ = true;
+        }
+        if (!propStaffNodes_.empty()) {
+            updatePropNodes(propStaffNodes_, showStaffProp, staffWorldMat);
+            propGpuOverridesActive_ = true;
         }
     }
 
@@ -10031,6 +11430,8 @@ Result<> CharacterRigSubsystem::beginFrame(
 
     bool geomChanged = false;
     evaluatePose(dt, geomChanged);
+    // M5.4C Push zero-lag same-frame dynamic prop matrices into GPUScene before recordPreGraph uploads
+    syncDynamicPropsToGpuScene();
     if (geomChanged) {
         ++poseVersion_;
         geometryChangedThisFrame_ = true;
@@ -10746,6 +12147,26 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         if (!encRefit) { return makeError(encRefit.error()); }
         if (auto r = refitClustersKernel_.dispatch(commandBuffer, *encRefit, boundSkinnedClusterCount_, 1u, 1u); !r) {
             return r;
+        }
+    }
+
+    // M5.4C Sync same-frame dynamic rigid prop matrices & visibility into MeshletStreamRuntime (TLAS + raster + bounds)
+    if (!propLanternNodes_.empty() || !propStaffNodes_.empty()) {
+        std::vector<MeshletStreamRuntime::DynamicInstanceTransformOverride> propOverrides;
+        propOverrides.reserve(propLanternNodes_.size() + propStaffNodes_.size());
+        auto appendProps = [&](const std::vector<DynamicPropNodeRecord>& list) {
+            for (const auto& rec : list) {
+                propOverrides.push_back(MeshletStreamRuntime::DynamicInstanceTransformOverride{
+                    .renderNodeIndex = rec.renderNodeIndex,
+                    .worldMatrix = rec.currWorldMatrix,
+                    .visible = rec.currVisible,
+                });
+            }
+        };
+        appendProps(propLanternNodes_);
+        appendProps(propStaffNodes_);
+        if (auto rProp = streamRuntime.updateDynamicInstanceTransforms(propOverrides); !rProp) {
+            return rProp;
         }
     }
 
