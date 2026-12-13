@@ -6113,22 +6113,22 @@ public:
             if (!loadRenderGraphFromFile(root / "Pipelines/Samples/lumen_radiance_cache.metallic_graph.json", graph, log)) {
                 return RHITestResult::fail("Part A: failed to load lumen_radiance_cache graph: " + log);
             }
-            const auto rewriteCachePaths = [&](const char* nodeName, const char* propName) -> bool {
+            // The scene resolves its checked-in GI bakes relative to the document.
+            // The standalone graph's offline cache need not exist in a fresh checkout.
+            const auto& gi = cornell.realtimeGI();
+            if (!gi) { return RHITestResult::fail("Part A: CornellBox is missing realtime GI settings"); }
+            const auto bindBakes = [&](const char* nodeName, const char* propName, const auto& paths) {
                 const RenderGraphNode* node = graph.findNode(nodeName);
                 if (!node || !node->properties.contains(propName)) { return false; }
                 RenderGraphProperties props = node->properties;
-                auto paths = props[propName];
-                if (!paths.is_array() || paths.empty()) { return false; }
-                for (auto& item : paths) {
-                    const std::filesystem::path p(item.get<std::string>());
-                    item = (p.is_absolute() ? p : (root / p)).generic_string();
-                }
-                props[propName] = std::move(paths);
+                auto& entries = props[propName];
+                if (!entries.is_array() || paths.empty() || paths.size() != entries.size()) { return false; }
+                for (size_t i = 0; i < paths.size(); ++i) { entries[i] = paths[i].generic_string(); }
                 return graph.setNodeProperties(node->id, std::move(props));
             };
-            if (!rewriteCachePaths("GlobalDistanceFieldPages", "distanceFieldPaths") ||
-                !rewriteCachePaths("SurfaceCache", "meshCardPaths")) {
-                return RHITestResult::fail("Part A: failed to rewrite CornellBox distanceField/meshCard paths");
+            if (!bindBakes("GlobalDistanceFieldPages", "distanceFieldPaths", gi->distanceFieldPaths) ||
+                !bindBakes("SurfaceCache", "meshCardPaths", gi->meshCardPaths)) {
+                return RHITestResult::fail("Part A: CornellBox scene bakes do not match the Lumen graph");
             }
             graph.clearOutputs();
             graph.markOutput("RadianceCache.cacheRadiance");
@@ -6159,7 +6159,7 @@ public:
             exec.setExecutionCaptureEnabled(true);
             auto compiled = exec.compile(*device, graph, 64, 48, log);
             if (hasError(compiled, Error::Unsupported)) { return RHITestResult::skip("Part A: " + log); }
-            FRAME_REQUIRE(compiled);
+            if (!compiled) { return RHITestResult::fail("Part A: CornellBox graph compilation failed: " + log); }
 
             uint64_t savedVersionF0 = 0;
             uint64_t savedVersionF1 = 0;
