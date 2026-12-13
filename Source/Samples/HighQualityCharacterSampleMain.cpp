@@ -2458,7 +2458,7 @@ int runHkxShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -2769,7 +2769,7 @@ int runM42RigLogicShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -3155,7 +3155,7 @@ int runM43WrinkleShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -3497,7 +3497,7 @@ int runM44PhysioShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -3861,7 +3861,7 @@ int runM45APeriocularShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -4206,7 +4206,7 @@ int runM45BStateMachineShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -4569,7 +4569,7 @@ int runM45CFacialPerfShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -4974,7 +4974,7 @@ int runM51OzzBenchmarkAndRegressionCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -5402,7 +5402,7 @@ int runM52OzzLayersAndIkShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -6089,7 +6089,7 @@ int runM53FootLockAndGaitShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -6547,7 +6547,7 @@ int runM54RootMotionShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLightingControls,
     const std::string& outDirStr,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -7089,7 +7089,7 @@ int runM54BTerrainShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLightingControls,
     const std::string& outDirStr,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -7655,7 +7655,7 @@ int runM54CHandInteractionShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& studioLighting,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
