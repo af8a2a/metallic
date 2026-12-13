@@ -67,6 +67,8 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
     // remain valid until reset or an explicit root invalidation. While loading,
     // completion polling below can advance progress, so refresh once per frame.
     if (!sceneReadinessCache_->value.ready) { sceneReadinessCache_->valid = false; }
+    // Re-freezing can retain a different cut even within one graph generation.
+    if (frame.freezeRasterSnapshot && !rasterSnapshotFrozen_) { ++rasterFreezeEpoch_; }
     rasterSnapshotFrozen_ = frame.freezeRasterSnapshot;
     sourceResidencyFrozen_ = frame.freezeSourceResidency;
     if (frame.diagnosticBlasResetEpoch != 0u && frame.diagnosticBlasResetEpoch != diagnosticBlasResetEpoch_) {

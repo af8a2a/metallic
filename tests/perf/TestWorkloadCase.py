@@ -2,6 +2,8 @@
 import copy
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -66,6 +68,44 @@ class WorkloadTests(unittest.TestCase):
         self.assertFalse(aa["candidateAccepted"])
         with self.assertRaises(ValueError):
             w.compare_runs([result], self.case)
+
+    def test_offline_cli_keeps_validation_schema_and_aligned_totals(self):
+        # The software total is the median of per-frame sums. Odd and even
+        # windows exercise both median paths. The two phase medians can be zero.
+        for count in (8, 9):
+            self.case["sampleFrames"] = count
+            self.capture["cases"][0]["frames"] = count
+            self.capture["config"] = w.engine_config(self.case)
+            if len(self.frames) < count:
+                self.frames.append({**copy.deepcopy(self.frames[0]), "frame": count - 1})
+            for i, frame in enumerate(self.frames):
+                for scope, ms in zip(frame["scopes"], (4 + i / 8, .8 if i < 4 else 0., 1. if 4 <= i < 8 else 0.)):
+                    scope["gpuMs"] = ms
+            reference = self.analyze()
+            self.assertGreater(reference["timings"]["softwareTotalMs"]["median"], 0)
+            wire = copy.deepcopy(reference["timings"])
+            for metric in wire.values():
+                metric["samples"] = {"$type": "u64", "value": str(count)}
+
+            def call(args, **kwargs):
+                self.assertEqual(args[1:-1], ["--json", "perf", "analyze", "--spec"])
+                self.assertEqual(kwargs["timeout"], 10)
+                spec = w.load(args[-1])
+                self.assertEqual(set(spec), {"protocol", "sampleFrames", "rounds",
+                                             "graphGpuMs", "softwareEarlyMs", "softwareLateMs"})
+                self.assertEqual(spec["softwareEarlyMs"], [row["scopes"][1]["gpuMs"] for row in self.frames])
+                return subprocess.CompletedProcess(args, 0, json.dumps({"status": "ok", "result": wire}))
+
+            with patch.object(w.subprocess, "run", side_effect=call):
+                self.assertEqual(w.analyze_run(self.path, self.case, perf_ctl=Path(__file__)), reference)
+                wire["graphGpuMs"]["samples"]["value"] = "0"
+                with self.assertRaisesRegex(ValueError, "sample count"):
+                    w.analyze_run(self.path, self.case, perf_ctl=Path(__file__))
+            with patch.object(w.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "failed")):
+                with self.assertRaisesRegex(ValueError, "metallicctl perf analyze failed"):
+                    w.analyze_run(self.path, self.case, perf_ctl=Path(__file__))
+            if ctl := os.environ.get("METALLIC_TEST_PERF_CTL"):
+                self.assertEqual(w.analyze_run(self.path, self.case, perf_ctl=Path(ctl)), reference)
 
     def test_unknown_case_fields_and_invalid_variant(self):
         for patch in ({"variant": "guess"}, {"scope": "dispatch"}, {"width": True},
