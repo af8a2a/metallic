@@ -518,7 +518,14 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
             float3(0.0, 0.0, 1.0));
     }
     MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs();
-    material = evaluateMaterialValue(materialIndex, context.positionWS, context.geometryNormalWS, context.texCoord0, material, valueContext, surface);
+    float2 materialEvalUv = context.texCoord0;
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
+    if (!openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
+        materialEvalUv = Metallic.CharacterWrinkles::computeDynamicEyeRefractedUv(
+            materialIndex, context.texCoord0, valueContext.viewDirectionTS);
+    }
+#endif
+    material = evaluateMaterialValue(materialIndex, context.positionWS, context.geometryNormalWS, materialEvalUv, material, valueContext, surface);
     float3 coatNormalWS = frame.normal;
     if (surface.hasNormal && !openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
         !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures) &&
@@ -627,13 +634,17 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.realtimeSubsurfaceRadius = 0.0;
 
 #if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
-    // M4.3 Dynamic Facial Wrinkles driven by OpenRigLogic 6-channel AnimatedMaps:
-    // modulates HeadSkin micro-normal, clearcoat normal, Cavity AO, warm dermal trough tint, and roughness.
+    // M4.3/M4.5A Dynamic Facial Wrinkles, Periocular Tear-Line Meniscus, Cheek Blush & Corneal Eye Optics
     float wrinkleCoatRoughnessDelta = 0.0;
+    float periCoatWeightOverride = -1.0;
+    float periCoatRoughOverride = -1.0;
+    float periCoatWeightAdd = 0.0;
+    bool periHasCustomCoatNormal = false;
     if (!openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
         !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
+        // 1. HeadSkin: 6-channel dynamic wrinkles + lower-eyelid tear-line meniscus + dynamic emotional cheek blush
         let wrinkle = Metallic.CharacterWrinkles::evaluateDynamicFacialWrinkles(
-            materialIndex, context.texCoord0, sampler.lod0());
+            materialIndex, context.texCoord0, context.geometryNormalWS, sampler.lod0());
         if (wrinkle.active) {
             if (dot(wrinkle.normalDeltaTS, wrinkle.normalDeltaTS) > 1e-8) {
                 float3 wT = Metallic::safeNormalize(
@@ -662,7 +673,9 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
                 if (faceForwardNormal) {
                     coatNormalWS = faceForwardShadingNormal(coatNormalWS, context.geometryNormalWS, rayDirection);
                 }
+                periHasCustomCoatNormal = true;
             }
+            baseColor = saturate(baseColor * wrinkle.skinColorMul);
             if (wrinkle.cavity > 1e-4) {
                 result.occlusion *= (1.0 - saturate(wrinkle.cavity * 0.36));
                 // Subtle warm dermal hemoglobin shadow inside compressed skin folds (never cold grey)
@@ -673,8 +686,63 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
                 roughness = clamp(roughness + wrinkle.roughnessDelta, 0.04, 0.98);
                 wrinkleCoatRoughnessDelta = wrinkle.coatRoughDelta;
             }
+            if (wrinkle.cheekBlush > 1e-4) {
+                periCoatWeightAdd += 0.055 * wrinkle.cheekBlush;
+            }
+            if (wrinkle.tearLineWetness > 1e-4) {
+                float tw = saturate(wrinkle.tearLineWetness);
+                roughness = lerp(roughness, 0.14, tw * 0.75);
+                periCoatWeightOverride = lerp(saturate(surface.coatWeight + periCoatWeightAdd), 0.90, tw);
+                periCoatRoughOverride = lerp(clamp(surface.coatRoughness + wrinkleCoatRoughnessDelta, 0.02, 0.95), 0.028, tw);
+            }
             if (wrinkle.debugAlpha > 1e-4) {
                 baseColor = lerp(baseColor, saturate(wrinkle.debugTint), saturate(wrinkle.debugAlpha * 0.82));
+            }
+        }
+
+        // 2. Eyes: Corneal convex dome clearcoat, concave iris stroma normal, Limbus dark ring, Iris Caustics & dynamic lid shadow
+        let eyeOpt = Metallic.CharacterWrinkles::evaluateDynamicEyeOptics(
+            materialIndex, context.texCoord0, valueContext.viewDirectionTS, context.geometryNormalWS, baseColor, sampler.lod0());
+        if (eyeOpt.active) {
+            baseColor = saturate(baseColor * eyeOpt.baseColorMul + eyeOpt.irisCausticAdd);
+            float tSign = frame.tangent.w >= 0.0 ? 1.0 : -1.0;
+            if (dot(eyeOpt.irisStromaNormalDeltaTS, eyeOpt.irisStromaNormalDeltaTS) > 1e-8) {
+                float3 eT = Metallic::safeNormalize(
+                    frame.tangent.xyz - frame.normal * dot(frame.normal, frame.tangent.xyz),
+                    frame.tangent.xyz);
+                float3 eB = Metallic::safeNormalize(
+                    frame.bitangent - frame.normal * dot(frame.normal, frame.bitangent),
+                    cross(frame.normal, eT) * tSign);
+                frame.normal = Metallic::safeNormalize(
+                    frame.normal + eT * eyeOpt.irisStromaNormalDeltaTS.x + eB * eyeOpt.irisStromaNormalDeltaTS.y,
+                    frame.normal);
+                if (faceForwardNormal) {
+                    frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection);
+                }
+            }
+            if (dot(eyeOpt.corneaCoatNormalDeltaTS, eyeOpt.corneaCoatNormalDeltaTS) > 1e-8) {
+                float3 domeBaseN = Metallic::safeNormalize(authoredNormal, context.geometryNormalWS);
+                if (faceForwardNormal) {
+                    domeBaseN = faceForwardShadingNormal(domeBaseN, context.geometryNormalWS, rayDirection);
+                }
+                float3 cT = Metallic::safeNormalize(
+                    frame.tangent.xyz - domeBaseN * dot(domeBaseN, frame.tangent.xyz),
+                    frame.tangent.xyz);
+                float3 cB = Metallic::safeNormalize(
+                    frame.bitangent - domeBaseN * dot(domeBaseN, frame.bitangent),
+                    cross(domeBaseN, cT) * tSign);
+                coatNormalWS = Metallic::safeNormalize(
+                    domeBaseN + cT * eyeOpt.corneaCoatNormalDeltaTS.x + cB * eyeOpt.corneaCoatNormalDeltaTS.y,
+                    domeBaseN);
+                if (faceForwardNormal) {
+                    coatNormalWS = faceForwardShadingNormal(coatNormalWS, context.geometryNormalWS, rayDirection);
+                }
+                periHasCustomCoatNormal = true;
+            }
+            periCoatWeightOverride = eyeOpt.coatWeightTarget;
+            periCoatRoughOverride = eyeOpt.coatRoughnessTarget;
+            if (eyeOpt.debugAlpha > 1e-4) {
+                baseColor = lerp(baseColor, saturate(eyeOpt.debugTint), saturate(eyeOpt.debugAlpha * 0.80));
             }
         }
     }
@@ -725,17 +793,27 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
         Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
 #if METALLIC_CUSTOM_MATERIALS
-    result.inputs.geometry_coat_basis = surface.hasCoatNormal
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
+    const bool useCoatBasis = surface.hasCoatNormal || periHasCustomCoatNormal;
+#else
+    const bool useCoatBasis = surface.hasCoatNormal;
+#endif
+    result.inputs.geometry_coat_basis = useCoatBasis
         ? openPBRMakeBasis(
               Metallic::safeNormalize(coatNormalWS, context.geometryNormalWS),
               Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
               Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)))
         : result.inputs.geometry_basis;
     result.inputs.base_diffuse_roughness = surface.baseDiffuseRoughness;
-    result.inputs.coat_weight = surface.coatWeight;
 #if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
-    result.inputs.coat_roughness = clamp(surface.coatRoughness + wrinkleCoatRoughnessDelta, 0.02, 0.95);
+    result.inputs.coat_weight = (periCoatWeightOverride >= 0.0)
+        ? saturate(periCoatWeightOverride)
+        : saturate(surface.coatWeight + periCoatWeightAdd);
+    result.inputs.coat_roughness = (periCoatRoughOverride >= 0.0)
+        ? clamp(periCoatRoughOverride, 0.004, 0.95)
+        : clamp(surface.coatRoughness + wrinkleCoatRoughnessDelta, 0.02, 0.95);
 #else
+    result.inputs.coat_weight = surface.coatWeight;
     result.inputs.coat_roughness = surface.coatRoughness;
 #endif
     result.inputs.coat_ior = surface.coatIOR;

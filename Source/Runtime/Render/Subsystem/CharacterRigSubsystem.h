@@ -108,6 +108,9 @@ struct CharacterRigStatus {
     float liveEyeYawDeg = 0.0f;
     float liveEyePitchDeg = 0.0f;
     float liveBreathLipParting = 0.0f;
+    // M4.5A Live Periocular & Cheek Blush Telemetry
+    float liveEyeLidShadow = 0.0f;
+    float liveCheekBlush = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -188,6 +191,14 @@ struct CharacterRigRuntimeControls {
     float dynamicWrinkleCavityStrength = 1.0f;    // Crease valley Cavity AO & warm dermal shadow scale [0..2.5]
     float dynamicWrinkleRoughnessStrength = 1.0f; // Crease valley roughening & ridge specular tension scale [0..2.5]
     bool dynamicWrinkleDebugMask = false;         // Diagnostic UV wrinkle-zone heatmap overlay
+    // M4.5A Corneal Parallax Optics, Tear-Line Meniscus Wetness & Dynamic Emotional Cheek Blush
+    bool eyeOpticsEnabled = true;                 // Snell corneal parallax refraction, iris caustics, limbus & dynamic lid shadow
+    float eyeOpticsStrength = 1.0f;               // Corneal parallax & iris caustics intensity [0..2.0]
+    bool tearLineWetnessEnabled = true;           // Lower-eyelid waterline meniscus & inner caruncle wet clearcoat sheen
+    float tearLineWetnessStrength = 1.0f;         // Tear-line wet specular intensity [0..2.0]
+    bool cheekBlushEnabled = true;                // Dynamic emotional zygomatic cheek flush + warm radiance
+    float cheekBlushStrength = 1.0f;              // Cheek blush intensity scale [0..2.0]
+    float cheekBlushBase = 0.25f;                 // Resting healthy cheek warmth baseline [0..1.0]
     float fixedTimeSeconds = -1.0f;          // >= 0 overrides continuous clock (deterministic captures)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
@@ -516,6 +527,7 @@ private:
     int32_t mSquintL_ = -1, mSquintR_ = -1, mBrowUpL_ = -1, mBrowUpR_ = -1;
     int32_t mAah_ = -1, mBigAah_ = -1, mOh_ = -1;
     int32_t mMoodSurprise_ = -1, mMoodFear_ = -1, mMoodAnger_ = -1;
+    int32_t mMoodHappy_ = -1, mDialogueHappy_ = -1;
     int32_t bEyeL_ = -1, bEyeR_ = -1;
     float eyeRadiusL_ = 0.012f, eyeRadiusR_ = 0.012f;
     float3 gazeCameraWorldPos_ = float3(0.0f, 1.60f, 1.20f);
@@ -530,6 +542,9 @@ private:
     float lastEvalEyeYawDeg_ = 0.0f;
     float lastEvalEyePitchDeg_ = 0.0f;
     float lastEvalBreathLipParting_ = 0.0f;
+    float lastEvalBlinkW_ = 0.0f;
+    float lastEvalLookDownW_ = 0.0f;
+    float lastEvalEmotionBlush_ = 0.0f;
     std::vector<float4x4> currentWorldMats_;
     std::vector<float4x4> currentSkinMats_;
     std::vector<CharacterBoneSkinData> cpuBoneSkinData_;
@@ -559,12 +574,14 @@ private:
     int32_t dnaRawBrowUpL_ = -1, dnaRawBrowUpR_ = -1;
     int32_t dnaRawAah_ = -1, dnaRawBigAah_ = -1, dnaRawOh_ = -1;
     int32_t dnaRawMoodSurprise_ = -1, dnaRawMoodFear_ = -1, dnaRawMoodAnger_ = -1;
+    int32_t dnaRawMoodHappy_ = -1, dnaRawDialogueHappy_ = -1;
     int32_t dnaRawEyeLeftL_ = -1, dnaRawEyeRightL_ = -1, dnaRawEyeUpL_ = -1, dnaRawEyeDownL_ = -1;
     int32_t dnaRawEyeLeftR_ = -1, dnaRawEyeRightR_ = -1, dnaRawEyeUpR_ = -1, dnaRawEyeDownR_ = -1;
     int32_t dnaAnimMapForehead_ = -1, dnaAnimMapGlabella_ = -1;
     int32_t dnaAnimMapCrowsL_ = -1, dnaAnimMapCrowsR_ = -1;
     int32_t dnaAnimMapNasoL_ = -1, dnaAnimMapNasoR_ = -1;
     uint32_t headMaterialIndex_ = UINT32_MAX;
+    uint32_t eyeMaterialIndex_ = UINT32_MAX;
     float headUvCenterU_ = 0.4836f;
 
     // Cached key XPMSSE bone indices

@@ -1755,8 +1755,23 @@ void EditorApplication::drawCharacterRigPanel()
                 ctrlChanged |= ImGui::SliderFloat("Wrinkle Normal", &ctrl.dynamicWrinkleNormalStrength, 0.0f, 2.5f, "%.2fx");
                 ctrlChanged |= ImGui::SliderFloat("Wrinkle Cavity AO", &ctrl.dynamicWrinkleCavityStrength, 0.0f, 2.5f, "%.2fx");
                 ctrlChanged |= ImGui::SliderFloat("Wrinkle Roughness", &ctrl.dynamicWrinkleRoughnessStrength, 0.0f, 2.5f, "%.2fx");
-                ctrlChanged |= ImGui::Checkbox("Debug Wrinkle Zone Mask", &ctrl.dynamicWrinkleDebugMask);
+                ctrlChanged |= ImGui::Checkbox("Debug Wrinkle/Periocular Mask", &ctrl.dynamicWrinkleDebugMask);
             }
+            // M4.5A Corneal Snell Parallax Optics, Tear-Line Meniscus & Dynamic Cheek Blush
+            ctrlChanged |= ImGui::Checkbox("Corneal Optics (Snell Parallax / Caustics / Lid Shadow)", &ctrl.eyeOpticsEnabled);
+            if (ctrl.eyeOpticsEnabled) {
+                ctrlChanged |= ImGui::SliderFloat("Eye Optics Strength", &ctrl.eyeOpticsStrength, 0.0f, 2.0f, "%.2fx");
+            }
+            ctrlChanged |= ImGui::Checkbox("Tear-Line Meniscus Wetness", &ctrl.tearLineWetnessEnabled);
+            if (ctrl.tearLineWetnessEnabled) {
+                ctrlChanged |= ImGui::SliderFloat("Tear-Line Gloss", &ctrl.tearLineWetnessStrength, 0.0f, 2.0f, "%.2fx");
+            }
+            ctrlChanged |= ImGui::Checkbox("Dynamic Emotional Cheek Blush", &ctrl.cheekBlushEnabled);
+            if (ctrl.cheekBlushEnabled) {
+                ctrlChanged |= ImGui::SliderFloat("Cheek Blush Scale", &ctrl.cheekBlushStrength, 0.0f, 2.0f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Cheek Blush Baseline", &ctrl.cheekBlushBase, 0.0f, 1.0f, "%.2f");
+            }
+            ImGui::TextDisabled("Live Periocular: LidShadow %.2f | CheekBlush %.2f", st.liveEyeLidShadow, st.liveCheekBlush);
             if (ImGui::TreeNode("DNA GUI Controls")) {
                 bool guiChanged = false;
                 if (ImGui::Button("Reset DNA GUI (0)")) {

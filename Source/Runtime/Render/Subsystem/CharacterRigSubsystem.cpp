@@ -815,6 +815,7 @@ void CharacterRigSubsystem::clearRigData()
     mSquintL_ = mSquintR_ = mBrowUpL_ = mBrowUpR_ = -1;
     mAah_ = mBigAah_ = mOh_ = -1;
     mMoodSurprise_ = mMoodFear_ = mMoodAnger_ = -1;
+    mMoodHappy_ = mDialogueHappy_ = -1;
     bEyeL_ = bEyeR_ = -1;
     eyeRadiusL_ = eyeRadiusR_ = 0.012f;
     headGazeInitialized_ = false;
@@ -825,6 +826,12 @@ void CharacterRigSubsystem::clearRigData()
     lastEvalEyeYawDeg_ = 0.0f;
     lastEvalEyePitchDeg_ = 0.0f;
     lastEvalBreathLipParting_ = 0.0f;
+    lastEvalBlinkW_ = 0.0f;
+    lastEvalLookDownW_ = 0.0f;
+    lastEvalEmotionBlush_ = 0.0f;
+    lastEvalBlinkW_ = 0.0f;
+    lastEvalLookDownW_ = 0.0f;
+    lastEvalEmotionBlush_ = 0.0f;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -843,12 +850,14 @@ void CharacterRigSubsystem::clearRigData()
     dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
     dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
     dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
+    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
     dnaAnimMapCrowsL_ = dnaAnimMapCrowsR_ = -1;
     dnaAnimMapNasoL_ = dnaAnimMapNasoR_ = -1;
     headMaterialIndex_ = UINT32_MAX;
+    eyeMaterialIndex_ = UINT32_MAX;
     headUvCenterU_ = 0.4836f;
     bRoot_ = bCom_ = bPelvis_ = -1;
     bSpine_ = bSpine1_ = bSpine2_ = bNeck_ = bHead_ = -1;
@@ -1005,6 +1014,7 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
     dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
     dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
     dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
+    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -1069,6 +1079,8 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
     dnaRawMoodSurprise_ = rigLogicEvaluator_.findRawControlIndex("MoodSurprise");
     dnaRawMoodFear_    = rigLogicEvaluator_.findRawControlIndex("MoodFear");
     dnaRawMoodAnger_   = rigLogicEvaluator_.findRawControlIndex("MoodAnger");
+    dnaRawMoodHappy_   = rigLogicEvaluator_.findRawControlIndex("MoodHappy");
+    dnaRawDialogueHappy_ = rigLogicEvaluator_.findRawControlIndex("DialogueHappy");
     dnaRawEyeLeftL_  = rigLogicEvaluator_.findRawControlIndex("EyeLookLeftL");
     dnaRawEyeRightL_ = rigLogicEvaluator_.findRawControlIndex("EyeLookRightL");
     dnaRawEyeUpL_    = rigLogicEvaluator_.findRawControlIndex("EyeLookUpL");
@@ -1152,6 +1164,7 @@ void CharacterRigSubsystem::unloadRigLogicDna()
     dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
     dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
     dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
+    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -1343,46 +1356,87 @@ CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams
     p.enabled = 0u;
     p.targetMaterialIndex = headMaterialIndex_;
     p.flags = 0u;
-    p.reserved0 = 0u;
+    p.eyeMaterialIndex = eyeMaterialIndex_;
     p.params2[1] = headUvCenterU_;
 
-    const bool active = rigLoaded_ && controls_.enabled && controls_.facialAnimationEnabled &&
-        controls_.rigLogicEnabled && controls_.dynamicWrinklesEnabled &&
-        rigLogicEvaluator_.loaded() && headMaterialIndex_ != UINT32_MAX;
-    if (!active) {
+    if (!rigLoaded_ || !controls_.enabled) {
         return p;
     }
 
-    const auto& ams = rigLogicEvaluator_.animatedMaps();
-    auto readAm = [&](int32_t idx) -> float {
-        if (idx >= 0 && static_cast<size_t>(idx) < ams.size() && std::isfinite(ams[idx].value)) {
-            return std::clamp(ams[idx].value, 0.0f, 1.0f);
-        }
-        return 0.0f;
+    auto packUnorm2x16 = [](float a, float b) -> float {
+        const uint32_t lo = static_cast<uint32_t>(std::lround(std::clamp(a, 0.0f, 4.0f) * (65535.0f / 4.0f)));
+        const uint32_t hi = static_cast<uint32_t>(std::lround(std::clamp(b, 0.0f, 4.0f) * (65535.0f / 4.0f)));
+        const uint32_t packed = (lo & 0xffffu) | ((hi & 0xffffu) << 16u);
+        float out = 0.0f;
+        std::memcpy(&out, &packed, sizeof(out));
+        return out;
     };
 
-    const float wForehead = readAm(dnaAnimMapForehead_);
-    const float wGlabella = readAm(dnaAnimMapGlabella_);
-    const float wCrowsL   = readAm(dnaAnimMapCrowsL_);
-    const float wCrowsR   = readAm(dnaAnimMapCrowsR_);
-    const float wNasoL    = readAm(dnaAnimMapNasoL_);
-    const float wNasoR    = readAm(dnaAnimMapNasoR_);
+    // 1. M4.3 6-channel OpenRigLogic AnimatedMaps (dynamic facial creases on HeadSkin)
+    float wForehead = 0.0f, wGlabella = 0.0f;
+    float wCrowsL = 0.0f, wCrowsR = 0.0f;
+    float wNasoL = 0.0f, wNasoR = 0.0f;
+    const bool wrinklesActive = controls_.facialAnimationEnabled && controls_.rigLogicEnabled &&
+        controls_.dynamicWrinklesEnabled && rigLogicEvaluator_.loaded() && headMaterialIndex_ != UINT32_MAX;
+    if (wrinklesActive) {
+        const auto& ams = rigLogicEvaluator_.animatedMaps();
+        auto readAm = [&](int32_t idx) -> float {
+            if (idx >= 0 && static_cast<size_t>(idx) < ams.size() && std::isfinite(ams[idx].value)) {
+                return std::clamp(ams[idx].value, 0.0f, 1.0f);
+            }
+            return 0.0f;
+        };
+        wForehead = readAm(dnaAnimMapForehead_);
+        wGlabella = readAm(dnaAnimMapGlabella_);
+        wCrowsL   = readAm(dnaAnimMapCrowsL_);
+        wCrowsR   = readAm(dnaAnimMapCrowsR_);
+        wNasoL    = readAm(dnaAnimMapNasoL_);
+        wNasoR    = readAm(dnaAnimMapNasoR_);
+    }
 
     const float nStr = std::clamp(controls_.dynamicWrinkleNormalStrength, 0.0f, 2.5f);
     const float cStr = std::clamp(controls_.dynamicWrinkleCavityStrength, 0.0f, 2.5f);
     const float rStr = std::clamp(controls_.dynamicWrinkleRoughnessStrength, 0.0f, 2.5f);
     const float maxW = std::max({wForehead, wGlabella, wCrowsL, wCrowsR, wNasoL, wNasoR});
 
-    if (maxW <= 1e-4f && !controls_.dynamicWrinkleDebugMask) {
+    // 2. M4.5A Eye Corneal Optics, Dynamic Upper-Lid Shadow, Tear-Line Meniscus & Cheek Blush
+    const bool eyeOpticsOn = controls_.eyeOpticsEnabled &&
+        controls_.eyeOpticsStrength > 1e-4f && eyeMaterialIndex_ != UINT32_MAX;
+    const float eyeOpticsStr = eyeOpticsOn ? std::clamp(controls_.eyeOpticsStrength, 0.0f, 2.0f) : 0.0f;
+    const float eyeLidShadow = eyeOpticsOn
+        ? std::clamp(std::max(lastEvalBlinkW_, 0.85f * lastEvalLookDownW_), 0.0f, 1.5f)
+        : 0.0f;
+
+    const bool tearLineOn = controls_.tearLineWetnessEnabled &&
+        controls_.tearLineWetnessStrength > 1e-4f && headMaterialIndex_ != UINT32_MAX;
+    const float tearLineStr = tearLineOn ? std::clamp(controls_.tearLineWetnessStrength, 0.0f, 2.0f) : 0.0f;
+
+    const bool blushOn = controls_.cheekBlushEnabled &&
+        controls_.cheekBlushStrength > 1e-4f && headMaterialIndex_ != UINT32_MAX;
+    const float rawBlush = std::clamp(controls_.cheekBlushBase, 0.0f, 1.0f) + lastEvalEmotionBlush_;
+    const float cheekBlush = blushOn
+        ? std::clamp(rawBlush * std::clamp(controls_.cheekBlushStrength, 0.0f, 2.0f), 0.0f, 2.2f)
+        : 0.0f;
+
+    const bool debugOn = controls_.dynamicWrinkleDebugMask &&
+        (headMaterialIndex_ != UINT32_MAX || eyeMaterialIndex_ != UINT32_MAX);
+    const bool anyWrinkle = wrinklesActive && maxW > 1e-4f;
+    if (!anyWrinkle && !eyeOpticsOn && !tearLineOn && !(blushOn && cheekBlush > 1e-4f) && !debugOn) {
         return p;
     }
 
     p.enabled = 1u;
     p.flags = 0u;
-    if (nStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagNormal; }
-    if (rStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagRoughness; }
-    if (cStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagCavity; }
-    if (controls_.dynamicWrinkleDebugMask) { p.flags |= kCharacterWrinkleFlagDebugMask; }
+    if (anyWrinkle) {
+        if (nStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagNormal; }
+        if (rStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagRoughness; }
+        if (cStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagCavity; }
+    }
+    if (debugOn)      { p.flags |= kCharacterWrinkleFlagDebugMask; }
+    if (eyeOpticsOn)  { p.flags |= kCharacterWrinkleFlagEyeOptics; }
+    if (tearLineOn)   { p.flags |= kCharacterWrinkleFlagTearLine; }
+    if (blushOn && cheekBlush > 1e-4f) { p.flags |= kCharacterWrinkleFlagBlush; }
+
     p.weights0[0] = wForehead;
     p.weights0[1] = wGlabella;
     p.weights0[2] = wCrowsL;
@@ -1393,6 +1447,8 @@ CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams
     p.weights1[3] = cStr;
     p.params2[0] = rStr;
     p.params2[1] = headUvCenterU_;
+    p.params2[2] = packUnorm2x16(eyeOpticsStr, eyeLidShadow);
+    p.params2[3] = packUnorm2x16(tearLineStr, cheekBlush);
     return p;
 }
 
@@ -1836,6 +1892,11 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.liveEyeYawDeg = lastEvalEyeYawDeg_;
     st.liveEyePitchDeg = lastEvalEyePitchDeg_;
     st.liveBreathLipParting = lastEvalBreathLipParting_;
+    st.liveEyeLidShadow = std::clamp(std::max(lastEvalBlinkW_, 0.85f * lastEvalLookDownW_), 0.0f, 1.5f);
+    st.liveCheekBlush = controls_.cheekBlushEnabled
+        ? std::clamp((std::clamp(controls_.cheekBlushBase, 0.0f, 1.0f) + lastEvalEmotionBlush_) *
+            std::clamp(controls_.cheekBlushStrength, 0.0f, 2.0f), 0.0f, 2.2f)
+        : 0.0f;
     return st;
 }
 
@@ -2162,6 +2223,8 @@ bool CharacterRigSubsystem::loadRigManifest(
     mMoodSurprise_ = findSliderIdx("MoodSurprise");
     mMoodFear_     = findSliderIdx("MoodFear");
     mMoodAnger_    = findSliderIdx("MoodAnger");
+    mMoodHappy_    = findSliderIdx("MoodHappy");
+    mDialogueHappy_ = findSliderIdx("DialogueHappy");
 
     // Optional canonical .mcmorph.bin fallback for bare-character v1 manifests
     std::vector<uint8_t> mcMorphBytes;
@@ -2493,11 +2556,40 @@ bool CharacterRigSubsystem::loadRigManifest(
             }
         }
         headMaterialIndex_ = (matIdx >= 0) ? static_cast<uint32_t>(matIdx) : UINT32_MAX;
+
+        // M4.5A Resolve exact Eyes materialIndex for corneal Snell parallax, iris caustics & dynamic lid shadow
+        eyeMaterialIndex_ = UINT32_MAX;
+        for (const auto& ms : meshSkins_) {
+            std::string lowName = ms.meshName;
+            for (char& c : lowName) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+            if (lowName.find("eye") == std::string::npos ||
+                lowName.find("lash") != std::string::npos ||
+                lowName.find("brow") != std::string::npos) {
+                continue;
+            }
+            int32_t eMat = -1;
+            if (ms.renderPrimitiveIndex >= 0 &&
+                static_cast<size_t>(ms.renderPrimitiveIndex) < scene.renderPrimitives().size()) {
+                for (const auto& rn : scene.renderNodes()) {
+                    if (rn.renderPrimitiveIndex == ms.renderPrimitiveIndex && rn.materialIndex >= 0) {
+                        eMat = rn.materialIndex;
+                        break;
+                    }
+                }
+                if (eMat < 0) {
+                    eMat = scene.renderPrimitives()[ms.renderPrimitiveIndex].materialIndex;
+                }
+            }
+            if (eMat >= 0) {
+                eyeMaterialIndex_ = static_cast<uint32_t>(eMat);
+                break;
+            }
+        }
         spdlog::info(
-            "[CharacterRig] HeadSkin wrinkle target resolved: renderNode={} materialIndex={} uvCenterU={:.4f}",
-            headRenderNode,
+            "[CharacterRig] Periocular targets resolved: HeadSkin mat={} (uC={:.4f}) | Eyes mat={}",
             headMaterialIndex_,
-            headUvCenterU_);
+            headUvCenterU_,
+            eyeMaterialIndex_);
     }
 
     observedScene_ = &scene;
@@ -4828,6 +4920,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     lastEvalEyeYawDeg_ = 0.0f;
     lastEvalEyePitchDeg_ = 0.0f;
     lastEvalBreathLipParting_ = 0.0f;
+    lastEvalBlinkW_ = 0.0f;
+    lastEvalLookDownW_ = 0.0f;
+    lastEvalEmotionBlush_ = 0.0f;
     if (facialActive) {
         float yawL = 0.0f, pitchL = 0.0f;
         float yawR = 0.0f, pitchR = 0.0f;
@@ -5023,6 +5118,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             if (pitchR > 1e-4f)  { layerRawMax(dnaRawEyeUpR_,   std::clamp( pitchR / 11.0f, 0.0f, 1.0f)); }
             if (pitchR < -1e-4f) { layerRawMax(dnaRawEyeDownR_, std::clamp(-pitchR / 11.0f, 0.0f, 1.0f)); }
 
+            // Record M4.5A live Blink/LookDown upper-lid occlusion & emotional cheek blush signals
+            lastEvalBlinkW_ = std::max(readRaw(dnaRawBlinkL_), readRaw(dnaRawBlinkR_));
+            lastEvalLookDownW_ = readRaw(dnaRawLookDown_);
+            lastEvalEmotionBlush_ = std::clamp(
+                0.55f * readRaw(dnaRawMoodHappy_) +
+                0.30f * readRaw(dnaRawDialogueHappy_) +
+                0.35f * readRaw(dnaRawMoodSurprise_) +
+                0.25f * readRaw(dnaRawMoodFear_),
+                0.0f, 1.0f);
+
             // Execute OpenRigLogic SIMD evaluation (PSD + BPCM Joints + BlendShapes + AnimatedMaps)
             rigLogicEvaluator_.evaluate();
 
@@ -5127,6 +5232,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     lastEvalBreathLipParting_ = effLip;
                 }
             }
+            lastEvalBlinkW_ = maxEffBlink;
+            lastEvalLookDownW_ = readMorph(mLookDown_);
+            lastEvalEmotionBlush_ = std::clamp(
+                0.55f * readMorph(mMoodHappy_) +
+                0.30f * readMorph(mDialogueHappy_) +
+                0.35f * readMorph(mMoodSurprise_) +
+                0.25f * readMorph(mMoodFear_),
+                0.0f, 1.0f);
         }
     }
 

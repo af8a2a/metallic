@@ -149,6 +149,14 @@ struct CharacterLookDevRigState {
     float dynamicWrinkleNormalStrength = 1.0f;
     float dynamicWrinkleCavityStrength = 1.0f;
     float dynamicWrinkleRoughnessStrength = 1.0f;
+    // M4.5A Corneal Optics, Tear-Line Meniscus Wetness & Dynamic Cheek Blush
+    bool eyeOpticsEnabled = true;
+    float eyeOpticsStrength = 1.0f;
+    bool tearLineWetnessEnabled = true;
+    float tearLineWetnessStrength = 1.0f;
+    bool cheekBlushEnabled = true;
+    float cheekBlushStrength = 1.0f;
+    float cheekBlushBase = 0.25f;
 };
 
 struct CharacterLookDevPreset {
@@ -900,6 +908,13 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.dynamicWrinkleNormalStrength = controls.dynamicWrinkleNormalStrength;
     state.dynamicWrinkleCavityStrength = controls.dynamicWrinkleCavityStrength;
     state.dynamicWrinkleRoughnessStrength = controls.dynamicWrinkleRoughnessStrength;
+    state.eyeOpticsEnabled = controls.eyeOpticsEnabled;
+    state.eyeOpticsStrength = controls.eyeOpticsStrength;
+    state.tearLineWetnessEnabled = controls.tearLineWetnessEnabled;
+    state.tearLineWetnessStrength = controls.tearLineWetnessStrength;
+    state.cheekBlushEnabled = controls.cheekBlushEnabled;
+    state.cheekBlushStrength = controls.cheekBlushStrength;
+    state.cheekBlushBase = controls.cheekBlushBase;
     return state;
 }
 
@@ -978,6 +993,13 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.dynamicWrinkleNormalStrength = detail::finiteOrClamp(state.dynamicWrinkleNormalStrength, 1.0f, 0.0f, 2.5f);
     inOutControls.dynamicWrinkleCavityStrength = detail::finiteOrClamp(state.dynamicWrinkleCavityStrength, 1.0f, 0.0f, 2.5f);
     inOutControls.dynamicWrinkleRoughnessStrength = detail::finiteOrClamp(state.dynamicWrinkleRoughnessStrength, 1.0f, 0.0f, 2.5f);
+    inOutControls.eyeOpticsEnabled = state.eyeOpticsEnabled;
+    inOutControls.eyeOpticsStrength = detail::finiteOrClamp(state.eyeOpticsStrength, 1.0f, 0.0f, 2.0f);
+    inOutControls.tearLineWetnessEnabled = state.tearLineWetnessEnabled;
+    inOutControls.tearLineWetnessStrength = detail::finiteOrClamp(state.tearLineWetnessStrength, 1.0f, 0.0f, 2.0f);
+    inOutControls.cheekBlushEnabled = state.cheekBlushEnabled;
+    inOutControls.cheekBlushStrength = detail::finiteOrClamp(state.cheekBlushStrength, 1.0f, 0.0f, 2.0f);
+    inOutControls.cheekBlushBase = detail::finiteOrClamp(state.cheekBlushBase, 0.25f, 0.0f, 1.0f);
     inOutControls.initialMorphOverrides.clear();
     inOutControls.initialMorphOverrides.reserve(state.bodyMorphWeights.size() + state.facialMorphOverrides.size());
     for (const auto& [name, val] : state.bodyMorphWeights) {
@@ -1170,6 +1192,13 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"dynamicWrinkleNormalStrength", detail::finiteOrClamp(rig.dynamicWrinkleNormalStrength, 1.0f, 0.0f, 2.5f)},
             {"dynamicWrinkleCavityStrength", detail::finiteOrClamp(rig.dynamicWrinkleCavityStrength, 1.0f, 0.0f, 2.5f)},
             {"dynamicWrinkleRoughnessStrength", detail::finiteOrClamp(rig.dynamicWrinkleRoughnessStrength, 1.0f, 0.0f, 2.5f)},
+            {"eyeOpticsEnabled", rig.eyeOpticsEnabled},
+            {"eyeOpticsStrength", detail::finiteOrClamp(rig.eyeOpticsStrength, 1.0f, 0.0f, 2.0f)},
+            {"tearLineWetnessEnabled", rig.tearLineWetnessEnabled},
+            {"tearLineWetnessStrength", detail::finiteOrClamp(rig.tearLineWetnessStrength, 1.0f, 0.0f, 2.0f)},
+            {"cheekBlushEnabled", rig.cheekBlushEnabled},
+            {"cheekBlushStrength", detail::finiteOrClamp(rig.cheekBlushStrength, 1.0f, 0.0f, 2.0f)},
+            {"cheekBlushBase", detail::finiteOrClamp(rig.cheekBlushBase, 0.25f, 0.0f, 1.0f)},
         }},
         {"lighting", {
             {"preset", studioLightingPresetSlug(light.preset)},
@@ -1392,7 +1421,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "dynamicWrinklesEnabled", dst.dynamicWrinklesEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "dynamicWrinkleNormalStrength", 0.0f, 2.5f, dst.dynamicWrinkleNormalStrength, "rig", outError) ||
             !detail::readOptionalFloat(r, "dynamicWrinkleCavityStrength", 0.0f, 2.5f, dst.dynamicWrinkleCavityStrength, "rig", outError) ||
-            !detail::readOptionalFloat(r, "dynamicWrinkleRoughnessStrength", 0.0f, 2.5f, dst.dynamicWrinkleRoughnessStrength, "rig", outError)) {
+            !detail::readOptionalFloat(r, "dynamicWrinkleRoughnessStrength", 0.0f, 2.5f, dst.dynamicWrinkleRoughnessStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "eyeOpticsEnabled", dst.eyeOpticsEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "eyeOpticsStrength", 0.0f, 2.0f, dst.eyeOpticsStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "tearLineWetnessEnabled", dst.tearLineWetnessEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "tearLineWetnessStrength", 0.0f, 2.0f, dst.tearLineWetnessStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "cheekBlushEnabled", dst.cheekBlushEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "cheekBlushStrength", 0.0f, 2.0f, dst.cheekBlushStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "cheekBlushBase", 0.0f, 1.0f, dst.cheekBlushBase, "rig", outError)) {
             return makeError(Error::InvalidArgument);
         }
 
