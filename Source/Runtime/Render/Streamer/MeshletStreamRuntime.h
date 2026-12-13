@@ -1183,7 +1183,7 @@ private:
     uint32_t recentDemandGroupTests_ = UINT32_MAX;
     std::array<uint32_t, kMeshletStreamDemandStatsWords> recentDemandStats_{};
     uint64_t lodTransitionHistoryBytes_ = 0;
-    uint32_t recentPrefetchGpuRequests_ = 0, recentPrefetchGpuDropped_ = 0;
+    uint32_t recentPrefetchGpuLimit_ = 0, recentPrefetchGpuRequests_ = 0, recentPrefetchGpuDropped_ = 0;
     bool prefetchPages_ = false;
     bool predictivePrefetch_ = true;
     bool lodTransitionTelemetry_ = false;
