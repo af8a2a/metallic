@@ -2,6 +2,7 @@
 
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
+#include "Runtime/Render/Core/CharacterFacialPerformance.h"
 #include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -131,6 +132,16 @@ struct CharacterRigStatus {
     uint32_t animCachedClipCount = 0u;
     float lastMaxBoneStepDeg = 0.0f;
     float lastMinFootY = 0.0f;
+    // M4.5C Parallel Facial Performance & Co-Articulated Soft-Speech Viseme Telemetry
+    bool facialPerformanceActive = false;
+    CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
+    std::string facialPerformanceCueLabel;
+    std::string facialPerformanceActiveViseme;
+    uint32_t facialPerformanceCueIndex = 0u;
+    uint32_t facialPerformanceCueCount = 0u;
+    float facialPerformanceTimeSeconds = 0.0f;
+    float facialPerformanceDurationSeconds = 0.0f;
+    float facialPerformanceSpeechEnvelope = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -209,6 +220,16 @@ struct CharacterRigRuntimeControls {
     bool animApplyTurnRootYaw = true;        // Sweep root heading smoothly during Turn states
     bool animTimelineSyncExpressions = true; // Sync facial expression presets with timeline cues
     float animStateBlendScale = 1.0f;        // Multiplier for transition cross-fade durations [0.25..2.5]
+    // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
+    CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
+    bool facialPerformancePlaying = true;
+    bool facialPerformanceLoop = true;
+    bool facialPerformanceSyncBodyTimeline = true;  // Lock clock to M4.5B choreography timeline when both active
+    bool facialPerformanceSpeechEnabled = true;     // Enable 11-viseme co-articulated soft-speech articulation
+    bool facialPerformanceHeadGazeAccents = true;   // Enable subtle conversational head nod/tilt & gaze glance offsets
+    float facialPerformanceSpeed = 1.0f;            // Playback rate multiplier [0.25..2.0]
+    float facialPerformanceIntensity = 1.0f;        // Emotional expression intensity [0.0..1.5]
+    float facialPerformanceSpeechIntensity = 0.85f; // Soft-speech viseme amplitude [0.0..1.5]
     // M4.2 OpenRigLogic DNA Facial/Rig Evaluator
     bool rigLogicEnabled = true;             // Use OpenRigLogic DNA evaluator (PSD + Joint + AnimatedMap) when .dna loaded
     std::string rigLogicDnaPath;             // Optional explicit .dna path (empty = auto-discover sibling <CharName>.dna)
@@ -306,6 +327,12 @@ public:
     float animTimelineDurationSeconds() const { return smTimelineTotalSec_; }
     const std::vector<CharacterAnimTimelineSegment>& animTimelineSegments() const { return smTimelineSegments_; }
     void resetAnimStateMachineHeading();
+    // M4.5C Parallel Procedural Facial Performance & Viseme Timeline API
+    void setFacialPerformancePreset(CharacterFacialPerformancePreset preset, bool resetTime = true);
+    void setFacialPerformanceTimeSeconds(float timeSeconds);
+    float facialPerformanceTimeSeconds() const { return facialPerfTimeSec_; }
+    float facialPerformanceDurationSeconds() const { return facialPerfTotalSec_; }
+    const std::vector<CharacterFacialPerformanceCue>& facialPerformanceCues() const { return facialPerfCues_; }
     bool wantsContinuousAnimation(const scene::Scene* scene) const;
     void resetSmpSimulation();
     void setGazeCameraWorldPos(float3 worldPos);
@@ -546,6 +573,7 @@ private:
         bool loop,
         std::vector<float4x4>& outLocalMats) const;
     void rebuildTimelineIfNeeded();
+    void rebuildFacialPerformanceIfNeeded();
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
     Result<> ensureMorphWeightsUploaded(CommandBuffer& commandBuffer);
@@ -598,9 +626,11 @@ private:
     CharacterFacialExpressionPreset activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     int32_t mBlinkL_ = -1, mBlinkR_ = -1, mLookUp_ = -1, mLookDown_ = -1;
     int32_t mSquintL_ = -1, mSquintR_ = -1, mBrowUpL_ = -1, mBrowUpR_ = -1;
-    int32_t mAah_ = -1, mBigAah_ = -1, mOh_ = -1;
+    int32_t mBrowDownL_ = -1, mBrowDownR_ = -1, mBrowInL_ = -1, mBrowInR_ = -1;
+    int32_t mAah_ = -1, mBigAah_ = -1, mOh_ = -1, mEee_ = -1, mOohQ_ = -1;
+    int32_t mBMP_ = -1, mFV_ = -1, mEh_ = -1, mChJSh_ = -1, mTh_ = -1, mW_ = -1;
     int32_t mMoodSurprise_ = -1, mMoodFear_ = -1, mMoodAnger_ = -1;
-    int32_t mMoodHappy_ = -1, mDialogueHappy_ = -1;
+    int32_t mMoodHappy_ = -1, mDialogueHappy_ = -1, mMoodSad_ = -1, mMoodPuzzled_ = -1;
     int32_t bEyeL_ = -1, bEyeR_ = -1;
     float eyeRadiusL_ = 0.012f, eyeRadiusR_ = 0.012f;
     float3 gazeCameraWorldPos_ = float3(0.0f, 1.60f, 1.20f);
@@ -664,6 +694,18 @@ private:
     float lastMaxBoneStepDeg_ = 0.0f;
     float lastMinFootY_ = 0.0f;
 
+    // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline State
+    std::vector<CharacterFacialPerformanceCue> facialPerfCues_;
+    CharacterFacialPerformancePreset facialPerfBuiltPreset_ = CharacterFacialPerformancePreset::Off;
+    float facialPerfTimeSec_ = 0.0f;
+    float facialPerfTotalSec_ = 0.0f;
+    uint64_t facialPerfSerial_ = 0u;
+    bool facialPerfLastActive_ = false;
+    std::string facialPerfLastCueLabel_;
+    std::string facialPerfLastViseme_;
+    uint32_t facialPerfLastCueIdx_ = 0u;
+    float facialPerfLastSpeechEnv_ = 0.0f;
+
     // M4.2 OpenRigLogic DNA Evaluator State
     CharacterRigLogicEvaluator rigLogicEvaluator_;
     std::filesystem::path dnaSearchDir_;
@@ -674,9 +716,11 @@ private:
     int32_t dnaRawLookUp_ = -1, dnaRawLookDown_ = -1;
     int32_t dnaRawSquintL_ = -1, dnaRawSquintR_ = -1;
     int32_t dnaRawBrowUpL_ = -1, dnaRawBrowUpR_ = -1;
-    int32_t dnaRawAah_ = -1, dnaRawBigAah_ = -1, dnaRawOh_ = -1;
+    int32_t dnaRawBrowDownL_ = -1, dnaRawBrowDownR_ = -1;
+    int32_t dnaRawBrowInL_ = -1, dnaRawBrowInR_ = -1;
+    int32_t dnaRawAah_ = -1, dnaRawBigAah_ = -1, dnaRawOh_ = -1, dnaRawEee_ = -1, dnaRawOohQ_ = -1;
     int32_t dnaRawMoodSurprise_ = -1, dnaRawMoodFear_ = -1, dnaRawMoodAnger_ = -1;
-    int32_t dnaRawMoodHappy_ = -1, dnaRawDialogueHappy_ = -1;
+    int32_t dnaRawMoodHappy_ = -1, dnaRawDialogueHappy_ = -1, dnaRawMoodSad_ = -1, dnaRawMoodPuzzled_ = -1;
     int32_t dnaRawEyeLeftL_ = -1, dnaRawEyeRightL_ = -1, dnaRawEyeUpL_ = -1, dnaRawEyeDownL_ = -1;
     int32_t dnaRawEyeLeftR_ = -1, dnaRawEyeRightR_ = -1, dnaRawEyeUpR_ = -1, dnaRawEyeDownR_ = -1;
     int32_t dnaAnimMapForehead_ = -1, dnaAnimMapGlabella_ = -1;

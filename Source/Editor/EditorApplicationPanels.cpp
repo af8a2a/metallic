@@ -1432,6 +1432,16 @@ void EditorApplication::drawCharacterRigPanel()
                 st.animCachedClipCount);
         }
     }
+    if (st.facialPerformanceActive) {
+        ImGui::TextDisabled("Facial Perf (M4.5C): [%u/%u %s] Viseme=%s Speech=%.0f%% (%.2fs/%.2fs)",
+            st.facialPerformanceCueIndex + 1u,
+            std::max(1u, st.facialPerformanceCueCount),
+            st.facialPerformanceCueLabel.c_str(),
+            st.facialPerformanceActiveViseme.empty() ? "-" : st.facialPerformanceActiveViseme.c_str(),
+            st.facialPerformanceSpeechEnvelope * 100.0f,
+            st.facialPerformanceTimeSeconds,
+            st.facialPerformanceDurationSeconds);
+    }
     if (st.hasRigLogicDna) {
         ImGui::TextDisabled("OpenRigLogic DNA: %s (%s | GUI %u, Raw %u, PSD %u, Jnt %u, BS %u, Map %u | %.2f us)",
             st.rigLogicDnaName.c_str(),
@@ -1980,6 +1990,109 @@ void EditorApplication::drawCharacterRigPanel()
                 ctrlChanged |= ImGui::SliderFloat("Cheek Blush Baseline", &ctrl.cheekBlushBase, 0.0f, 1.0f, "%.2f");
             }
             ImGui::TextDisabled("Live Periocular: LidShadow %.2f | CheekBlush %.2f", st.liveEyeLidShadow, st.liveCheekBlush);
+            // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Viseme Timeline
+            ImGui::Separator();
+            ImGui::TextDisabled("Facial Performance & Soft-Speech Visemes (M4.5C):");
+            static constexpr const char* kFacialPerfLabels[] = {
+                "Off (Static Preset / Manual)",
+                "Runway Co-Performance (15.5s Synced)",
+                "Soft Greeting & Whisper (9.6s Portrait)",
+                "Emotional Acting Reel (12.0s Spectrum)",
+            };
+            int fpIdx = static_cast<int>(ctrl.facialPerformancePreset);
+            if (ImGui::Combo("Acting Timeline##M45C", &fpIdx, kFacialPerfLabels, static_cast<int>(std::size(kFacialPerfLabels)))) {
+                const auto newFp = static_cast<render::CharacterFacialPerformancePreset>(fpIdx);
+                rig->setFacialPerformancePreset(newFp, /*resetTime=*/true);
+                ctrl = rig->controls();
+                viewportPreviewNeedsRender_ = true;
+            }
+            if (ctrl.facialPerformancePreset != render::CharacterFacialPerformancePreset::Off) {
+                if (ctrl.facialPerformancePlaying) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.56f, 0.36f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.25f, 0.66f, 0.42f, 1.0f));
+                }
+                if (ImGui::Button(ctrl.facialPerformancePlaying ? "Pause##M45C" : "Play##M45C")) {
+                    ctrl.facialPerformancePlaying = !ctrl.facialPerformancePlaying;
+                    ctrlChanged = true;
+                }
+                if (ctrl.facialPerformancePlaying) {
+                    ImGui::PopStyleColor(2);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Restart##M45C")) {
+                    rig->setFacialPerformanceTimeSeconds(0.0f);
+                    viewportPreviewNeedsRender_ = true;
+                }
+                ImGui::SameLine();
+                ctrlChanged |= ImGui::Checkbox("Loop##M45C", &ctrl.facialPerformanceLoop);
+                ImGui::SameLine();
+                ctrlChanged |= ImGui::Checkbox("Sync Body Timeline##M45C", &ctrl.facialPerformanceSyncBodyTimeline);
+
+                float fpTime = rig->facialPerformanceTimeSeconds();
+                const float fpDur = std::max(rig->facialPerformanceDurationSeconds(), 0.1f);
+                char fpFmt[128];
+                std::snprintf(fpFmt, sizeof(fpFmt), "%.2fs / %.2fs [%s%s%s]",
+                    fpTime, fpDur,
+                    st.facialPerformanceCueLabel.c_str(),
+                    st.facialPerformanceActiveViseme.empty() ? "" : " | ",
+                    st.facialPerformanceActiveViseme.c_str());
+                if (ImGui::SliderFloat("Acting Scrub##M45C", &fpTime, 0.0f, fpDur, fpFmt)) {
+                    rig->setFacialPerformanceTimeSeconds(fpTime);
+                    if (ctrl.facialPerformanceSyncBodyTimeline &&
+                        ctrl.posePreset == render::CharacterPosePreset::AnimationStateMachine &&
+                        ctrl.animTimelinePreset != render::CharacterAnimTimelinePreset::Off) {
+                        rig->setAnimTimelineTimeSeconds(fpTime);
+                    }
+                    viewportPreviewNeedsRender_ = true;
+                }
+                // Clickable emotional beat cue chips
+                const auto& cues = rig->facialPerformanceCues();
+                const float fpAvail = ImGui::GetContentRegionAvail().x;
+                float cStart = 0.0f;
+                float cx = 0.0f;
+                for (size_t ci = 0u; ci < cues.size(); ++ci) {
+                    const float cw = ImGui::CalcTextSize(cues[ci].label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                    if (ci > 0u && cx + cw + ImGui::GetStyle().ItemSpacing.x <= fpAvail) {
+                        ImGui::SameLine();
+                    } else {
+                        cx = 0.0f;
+                    }
+                    const bool isCurCue = (ci == st.facialPerformanceCueIndex);
+                    if (isCurCue) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.28f, 0.50f, 1.0f));
+                    }
+                    ImGui::PushID(static_cast<int>(ci) + 4900);
+                    if (ImGui::SmallButton(cues[ci].label.c_str())) {
+                        const float jumpT = cStart + std::min(cues[ci].durationSec * 0.45f, 0.70f);
+                        rig->setFacialPerformanceTimeSeconds(jumpT);
+                        if (ctrl.facialPerformanceSyncBodyTimeline &&
+                            ctrl.posePreset == render::CharacterPosePreset::AnimationStateMachine &&
+                            ctrl.animTimelinePreset != render::CharacterAnimTimelinePreset::Off) {
+                            rig->setAnimTimelineTimeSeconds(jumpT);
+                        }
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    ImGui::PopID();
+                    if (isCurCue) {
+                        ImGui::PopStyleColor(1);
+                    }
+                    cx += cw + ImGui::GetStyle().ItemSpacing.x;
+                    cStart += std::max(cues[ci].durationSec, 0.05f);
+                }
+
+                char spBuf[64];
+                std::snprintf(spBuf, sizeof(spBuf), "Soft Speech Viseme: %s (%.0f%%)",
+                    st.facialPerformanceActiveViseme.empty() ? "quiet" : st.facialPerformanceActiveViseme.c_str(),
+                    st.facialPerformanceSpeechEnvelope * 100.0f);
+                ImGui::ProgressBar(st.facialPerformanceSpeechEnvelope, ImVec2(-1.0f, 0.0f), spBuf);
+
+                ctrlChanged |= ImGui::Checkbox("11-Viseme Soft Speech##M45C", &ctrl.facialPerformanceSpeechEnabled);
+                ImGui::SameLine();
+                ctrlChanged |= ImGui::Checkbox("Head/Gaze Accents##M45C", &ctrl.facialPerformanceHeadGazeAccents);
+                ctrlChanged |= ImGui::SliderFloat("Emotion Intensity##M45C", &ctrl.facialPerformanceIntensity, 0.0f, 1.50f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Speech Amplitude##M45C", &ctrl.facialPerformanceSpeechIntensity, 0.0f, 1.50f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Acting Speed##M45C", &ctrl.facialPerformanceSpeed, 0.25f, 2.00f, "%.2fx");
+            }
             if (ImGui::TreeNode("DNA GUI Controls")) {
                 bool guiChanged = false;
                 if (ImGui::Button("Reset DNA GUI (0)")) {

@@ -589,7 +589,7 @@ constexpr std::array<CuratedMorphEntryDef, 28> kDefaultCuratedMorphs{{
     {"Limbs", "WristSize"},      {"Limbs", "AnkleSize"},
 }};
 
-constexpr std::array<CuratedMorphEntryDef, 25> kCuratedFacialMorphs{{
+constexpr std::array<CuratedMorphEntryDef, 31> kCuratedFacialMorphs{{
     {"Face", "BlinkLeft"},       {"Face", "BlinkRight"},
     {"Face", "SquintLeft"},      {"Face", "SquintRight"},
     {"Face", "LookUp"},          {"Face", "LookDown"},
@@ -603,6 +603,10 @@ constexpr std::array<CuratedMorphEntryDef, 25> kCuratedFacialMorphs{{
     {"Face", "Aah"},             {"Face", "BigAah"},
     {"Face", "Oh"},              {"Face", "Eee"},
     {"Face", "OohQ"},
+    // M4.5C Extended co-articulated speech visemes (already baked in AnnieFullBody.mcmorph.bin Head + Mouth)
+    {"Face", "BMP"},             {"Face", "FV"},
+    {"Face", "Eh"},              {"Face", "ChJSh"},
+    {"Face", "Th"},              {"Face", "W"},
 }};
 
 void buildMeshMorphCsrWithNormalDeltas(
@@ -862,15 +866,22 @@ void CharacterRigSubsystem::clearRigData()
     smLastSegIdx_ = 0u;
     lastMaxBoneStepDeg_ = 0.0f;
     lastMinFootY_ = 0.0f;
+    facialPerfTimeSec_ = 0.0f;
+    facialPerfLastActive_ = false;
+    facialPerfLastCueLabel_.clear();
+    facialPerfLastViseme_.clear();
+    facialPerfLastCueIdx_ = 0u;
+    facialPerfLastSpeechEnv_ = 0.0f;
     rigLogicEvaluator_.unload();
     dnaSearchDir_.clear();
     rigLogicGuiValues_.clear();
     faceSliderToDnaRaw_.clear();
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
     dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
-    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
+    dnaRawBrowDownL_ = dnaRawBrowDownR_ = dnaRawBrowInL_ = dnaRawBrowInR_ = -1;
+    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = dnaRawEee_ = dnaRawOohQ_ = -1;
     dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
-    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = -1;
+    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = dnaRawMoodSad_ = dnaRawMoodPuzzled_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -978,6 +989,8 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
     if (controls_.facialAnimationEnabled &&
         ((controls_.autoBlinkEnabled && hasFacialMorphs()) ||
          (controls_.eyeMicroSaccadesEnabled && hasEyeRig()) ||
+         (controls_.facialPerformancePreset != CharacterFacialPerformancePreset::Off &&
+          controls_.facialPerformancePlaying && hasFacialMorphs()) ||
          headGazeConverging_)) {
         return true;
     }
@@ -1037,9 +1050,10 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
     faceSliderToDnaRaw_.clear();
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
     dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
-    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
+    dnaRawBrowDownL_ = dnaRawBrowDownR_ = dnaRawBrowInL_ = dnaRawBrowInR_ = -1;
+    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = dnaRawEee_ = dnaRawOohQ_ = -1;
     dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
-    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = -1;
+    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = dnaRawMoodSad_ = dnaRawMoodPuzzled_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -1098,14 +1112,22 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
     dnaRawSquintR_     = rigLogicEvaluator_.findRawControlIndex("SquintRight");
     dnaRawBrowUpL_     = rigLogicEvaluator_.findRawControlIndex("BrowUpLeft");
     dnaRawBrowUpR_     = rigLogicEvaluator_.findRawControlIndex("BrowUpRight");
+    dnaRawBrowDownL_   = rigLogicEvaluator_.findRawControlIndex("BrowDownLeft");
+    dnaRawBrowDownR_   = rigLogicEvaluator_.findRawControlIndex("BrowDownRight");
+    dnaRawBrowInL_     = rigLogicEvaluator_.findRawControlIndex("BrowInLeft");
+    dnaRawBrowInR_     = rigLogicEvaluator_.findRawControlIndex("BrowInRight");
     dnaRawAah_         = rigLogicEvaluator_.findRawControlIndex("Aah");
     dnaRawBigAah_      = rigLogicEvaluator_.findRawControlIndex("BigAah");
     dnaRawOh_          = rigLogicEvaluator_.findRawControlIndex("Oh");
+    dnaRawEee_         = rigLogicEvaluator_.findRawControlIndex("Eee");
+    dnaRawOohQ_        = rigLogicEvaluator_.findRawControlIndex("OohQ");
     dnaRawMoodSurprise_ = rigLogicEvaluator_.findRawControlIndex("MoodSurprise");
     dnaRawMoodFear_    = rigLogicEvaluator_.findRawControlIndex("MoodFear");
     dnaRawMoodAnger_   = rigLogicEvaluator_.findRawControlIndex("MoodAnger");
     dnaRawMoodHappy_   = rigLogicEvaluator_.findRawControlIndex("MoodHappy");
     dnaRawDialogueHappy_ = rigLogicEvaluator_.findRawControlIndex("DialogueHappy");
+    dnaRawMoodSad_     = rigLogicEvaluator_.findRawControlIndex("MoodSad");
+    dnaRawMoodPuzzled_ = rigLogicEvaluator_.findRawControlIndex("MoodPuzzled");
     dnaRawEyeLeftL_  = rigLogicEvaluator_.findRawControlIndex("EyeLookLeftL");
     dnaRawEyeRightL_ = rigLogicEvaluator_.findRawControlIndex("EyeLookRightL");
     dnaRawEyeUpL_    = rigLogicEvaluator_.findRawControlIndex("EyeLookUpL");
@@ -1187,9 +1209,10 @@ void CharacterRigSubsystem::unloadRigLogicDna()
     faceSliderToDnaRaw_.clear();
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
     dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
-    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
+    dnaRawBrowDownL_ = dnaRawBrowDownR_ = dnaRawBrowInL_ = dnaRawBrowInR_ = -1;
+    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = dnaRawEee_ = dnaRawOohQ_ = -1;
     dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
-    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = -1;
+    dnaRawMoodHappy_ = dnaRawDialogueHappy_ = dnaRawMoodSad_ = dnaRawMoodPuzzled_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -1742,6 +1765,56 @@ void CharacterRigSubsystem::resetAnimStateMachineHeading()
     smCurrent_.turnYawStartDeg = 0.0f;
     smCurrent_.turnYawDeltaDeg = 0.0f;
     ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::rebuildFacialPerformanceIfNeeded()
+{
+    if (facialPerfBuiltPreset_ == controls_.facialPerformancePreset &&
+        (controls_.facialPerformancePreset == CharacterFacialPerformancePreset::Off || !facialPerfCues_.empty())) {
+        return;
+    }
+    facialPerfBuiltPreset_ = controls_.facialPerformancePreset;
+    facialPerfCues_ = buildCharacterFacialPerformanceCues(controls_.facialPerformancePreset);
+    facialPerfTotalSec_ = 0.0f;
+    for (const auto& c : facialPerfCues_) {
+        facialPerfTotalSec_ += std::max(c.durationSec, 0.05f);
+    }
+}
+
+void CharacterRigSubsystem::setFacialPerformancePreset(CharacterFacialPerformancePreset preset, bool resetTime)
+{
+    const bool changed = (controls_.facialPerformancePreset != preset);
+    controls_.facialPerformancePreset = preset;
+    if (preset != CharacterFacialPerformancePreset::Off) {
+        controls_.facialAnimationEnabled = true;
+    }
+    rebuildFacialPerformanceIfNeeded();
+    if (resetTime || changed) {
+        facialPerfTimeSec_ = 0.0f;
+    }
+    ++facialPerfSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::setFacialPerformanceTimeSeconds(float timeSeconds)
+{
+    if (!std::isfinite(timeSeconds)) {
+        return;
+    }
+    rebuildFacialPerformanceIfNeeded();
+    if (facialPerfTotalSec_ > 1e-4f) {
+        if (controls_.facialPerformanceLoop) {
+            float w = std::fmod(timeSeconds, facialPerfTotalSec_);
+            if (w < 0.0f) { w += facialPerfTotalSec_; }
+            facialPerfTimeSec_ = w;
+        } else {
+            facialPerfTimeSec_ = std::clamp(timeSeconds, 0.0f, facialPerfTotalSec_);
+        }
+    } else {
+        facialPerfTimeSec_ = std::max(0.0f, timeSeconds);
+    }
+    ++facialPerfSerial_;
     poseDirty_ = true;
 }
 
@@ -2334,6 +2407,15 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.animCachedClipCount = static_cast<uint32_t>(clipBank_.size());
     st.lastMaxBoneStepDeg = lastMaxBoneStepDeg_;
     st.lastMinFootY = lastMinFootY_;
+    st.facialPerformanceActive = facialPerfLastActive_;
+    st.facialPerformancePreset = controls_.facialPerformancePreset;
+    st.facialPerformanceCueLabel = facialPerfLastCueLabel_;
+    st.facialPerformanceActiveViseme = facialPerfLastViseme_;
+    st.facialPerformanceCueIndex = facialPerfLastCueIdx_;
+    st.facialPerformanceCueCount = static_cast<uint32_t>(facialPerfCues_.size());
+    st.facialPerformanceTimeSeconds = facialPerfTimeSec_;
+    st.facialPerformanceDurationSeconds = facialPerfTotalSec_;
+    st.facialPerformanceSpeechEnvelope = facialPerfLastSpeechEnv_;
     return st;
 }
 
@@ -2654,14 +2736,28 @@ bool CharacterRigSubsystem::loadRigManifest(
     mSquintR_      = findSliderIdx("SquintRight");
     mBrowUpL_      = findSliderIdx("BrowUpLeft");
     mBrowUpR_      = findSliderIdx("BrowUpRight");
+    mBrowDownL_    = findSliderIdx("BrowDownLeft");
+    mBrowDownR_    = findSliderIdx("BrowDownRight");
+    mBrowInL_      = findSliderIdx("BrowInLeft");
+    mBrowInR_      = findSliderIdx("BrowInRight");
     mAah_          = findSliderIdx("Aah");
     mBigAah_       = findSliderIdx("BigAah");
     mOh_           = findSliderIdx("Oh");
+    mEee_          = findSliderIdx("Eee");
+    mOohQ_         = findSliderIdx("OohQ");
+    mBMP_          = findSliderIdx("BMP");
+    mFV_           = findSliderIdx("FV");
+    mEh_           = findSliderIdx("Eh");
+    mChJSh_        = findSliderIdx("ChJSh");
+    mTh_           = findSliderIdx("Th");
+    mW_            = findSliderIdx("W");
     mMoodSurprise_ = findSliderIdx("MoodSurprise");
     mMoodFear_     = findSliderIdx("MoodFear");
     mMoodAnger_    = findSliderIdx("MoodAnger");
     mMoodHappy_    = findSliderIdx("MoodHappy");
     mDialogueHappy_ = findSliderIdx("DialogueHappy");
+    mMoodSad_      = findSliderIdx("MoodSad");
+    mMoodPuzzled_  = findSliderIdx("MoodPuzzled");
 
     // Optional canonical .mcmorph.bin fallback for bare-character v1 manifests
     std::vector<uint8_t> mcMorphBytes;
@@ -4600,9 +4696,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         controls_.manualBlinkOverride < 1e-4f;
     const bool eyeSaccadeActive = facialActive && hasEyeRig() && controls_.eyeMicroSaccadesEnabled &&
         controls_.eyeSaccadeAmplitudeDeg > 1e-4f;
+    const bool facialPerfRequested = facialActive && hasFacialMorphs() &&
+        controls_.facialPerformancePreset != CharacterFacialPerformancePreset::Off;
+    if (facialPerfRequested) {
+        rebuildFacialPerformanceIfNeeded();
+    }
+    const bool facialPerfActive = facialPerfRequested && !facialPerfCues_.empty() && facialPerfTotalSec_ > 1e-4f;
+    const bool facialPerfPlayingActive = facialPerfActive && controls_.facialPerformancePlaying;
     const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive ||
-        clipPlayingActive || smPlayingActive || crossFadeActive_ || smpActive || softBodyActive ||
-        autoBlinkActive || eyeSaccadeActive;
+        clipPlayingActive || smPlayingActive || facialPerfPlayingActive || crossFadeActive_ ||
+        smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive;
 
     const float clipSpeed = std::clamp(controls_.clipPlaybackSpeed, 0.05f, 3.0f);
     if (stateMachineActive) {
@@ -4625,6 +4728,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             }
             return std::clamp(raw, 0.0f, smTimelineTotalSec_);
         }()
+        : 0.0f;
+    const float facialPerfSpeed = std::clamp(controls_.facialPerformanceSpeed, 0.25f, 2.0f);
+    const bool facialPerfSlavedToBody = facialPerfActive && controls_.facialPerformanceSyncBodyTimeline &&
+        stateMachineActive && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off &&
+        smTimelineTotalSec_ > 1e-4f;
+    const float facialPerfSampleTime = facialPerfActive
+        ? (facialPerfSlavedToBody
+            ? smTimelineSampleTime
+            : ((controls_.fixedTimeSeconds >= 0.0f) ? (controls_.fixedTimeSeconds * facialPerfSpeed) : facialPerfTimeSec_))
         : 0.0f;
     const float crossFadeAlpha = (crossFadeActive_ && crossFadeDurationSec_ > 1e-5f)
         ? animQuinticSmoothstep(crossFadeElapsedSec_ / crossFadeDurationSec_)
@@ -4666,8 +4778,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t smTimeline;
         uint8_t smApplyYaw;
         uint8_t smBlend;
+        uint8_t fpActive;
+        uint8_t fpPreset;
+        uint8_t fpSpeech;
+        uint8_t fpHeadGaze;
         uint64_t clipSerial;
         uint64_t smSerial;
+        uint64_t fpSerial;
         uint64_t rigLogicSerial;
         float procHeel;
         float breathPhase;
@@ -4676,6 +4793,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float clipTimeKey;
         float smTimeKey;
         float smBlendKey;
+        float fpTimeKey;
+        float fpIntensityKey;
+        float fpSpeechKey;
         float crossFadeKey;
         float blinkKey;
         float eyeYawKey;
@@ -4736,8 +4856,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         static_cast<uint8_t>(controls_.animTimelinePreset),
         uint8_t(controls_.animApplyTurnRootYaw ? 1 : 0),
         uint8_t(smBlendActive_ ? 1 : 0),
+        uint8_t(facialPerfActive ? 1 : 0),
+        static_cast<uint8_t>(controls_.facialPerformancePreset),
+        uint8_t(controls_.facialPerformanceSpeechEnabled ? 1 : 0),
+        uint8_t(controls_.facialPerformanceHeadGazeAccents ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
+        facialPerfActive ? facialPerfSerial_ : 0u,
         rigLogicActive ? rigLogicSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
@@ -4746,6 +4871,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         clipModeActive ? std::round(sampleClipTime * 10000.0f) : 0.0f,
         stateMachineActive ? std::round((controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off ? smTimelineSampleTime : smCurrent_.clipTimeSec) * 10000.0f) : 0.0f,
         (stateMachineActive && smBlendActive_) ? std::round(smBlendElapsedSec_ * 10000.0f) : 0.0f,
+        facialPerfActive ? std::round(facialPerfSampleTime * 10000.0f) : 0.0f,
+        facialPerfActive ? std::round(controls_.facialPerformanceIntensity * 1000.0f) : 0.0f,
+        facialPerfActive ? std::round(controls_.facialPerformanceSpeechIntensity * 1000.0f) : 0.0f,
         crossFadeActive_ ? std::round(crossFadeAlpha * 10000.0f) : 0.0f,
         std::round(proceduralBlinkFrac * controls_.blinkClosurePeak * 10000.0f),
         std::round((controls_.eyeManualYawDeg + saccYawDeg) * 1000.0f),
@@ -4768,7 +4896,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         sig = fnv1aHashBytes(rigLogicGuiValues_.data(), rigLogicGuiValues_.size() * sizeof(float), sig);
     }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
-        !clipPlayingActive && !smPlayingActive && !crossFadeActive_ && !headGazeConverging_ &&
+        !clipPlayingActive && !smPlayingActive && !facialPerfPlayingActive &&
+        !crossFadeActive_ && !headGazeConverging_ &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -4779,8 +4908,36 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     poseDirty_ = false;
     outGeometryChanged = true;
 
+    // Evaluate M4.5C Parallel Procedural Facial Performance & Co-Articulated Speech Visemes once per frame
+    CharacterFacialPerformanceSample perfSample{};
+    if (facialPerfActive) {
+        perfSample = evaluateCharacterFacialPerformance(
+            facialPerfCues_,
+            facialPerfSampleTime,
+            controls_.facialPerformanceLoop,
+            controls_.facialPerformanceIntensity,
+            controls_.facialPerformanceSpeechIntensity,
+            controls_.facialPerformanceSpeechEnabled,
+            controls_.facialPerformanceHeadGazeAccents);
+        facialPerfLastActive_ = perfSample.active;
+        facialPerfLastCueLabel_ = perfSample.cueLabel;
+        facialPerfLastViseme_ = perfSample.activeVisemeLabel;
+        facialPerfLastCueIdx_ = perfSample.cueIndex;
+        facialPerfLastSpeechEnv_ = perfSample.speechEnvelope;
+        if (facialPerfSlavedToBody) {
+            facialPerfTimeSec_ = std::fmod(facialPerfSampleTime, std::max(facialPerfTotalSec_, 1e-4f));
+        }
+    } else {
+        facialPerfLastActive_ = false;
+        facialPerfLastCueLabel_.clear();
+        facialPerfLastViseme_.clear();
+        facialPerfLastCueIdx_ = 0u;
+        facialPerfLastSpeechEnv_ = 0.0f;
+    }
+
     // Pre-sync optional facial expression preset when entering a new M4.5B choreography segment
-    if (stateMachineActive && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off &&
+    // (yields cleanly to M4.5C continuous performance timeline when M4.5C is active!)
+    if (!perfSample.active && stateMachineActive && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off &&
         !smTimelineSegments_.empty() && controls_.animTimelineSyncExpressions) {
         float accT = 0.0f;
         uint32_t curSeg = static_cast<uint32_t>(smTimelineSegments_.size() - 1u);
@@ -5488,6 +5645,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
         }
+        // M4.5C Layer subtle conversational head nod / curious attitude tilt cleanly onto RaceMenu head tracking
+        if (perfSample.active && controls_.facialPerformanceHeadGazeAccents) {
+            targetHeadYawDeg   = std::clamp(targetHeadYawDeg   + perfSample.headYawAccentDeg,   -48.0f, 48.0f);
+            targetHeadPitchDeg = std::clamp(targetHeadPitchDeg + perfSample.headPitchAccentDeg, -28.0f, 28.0f);
+            targetHeadRollDeg  = std::clamp(targetHeadRollDeg  + perfSample.headRollAccentDeg,  -10.0f, 10.0f);
+        }
 
         const bool snapHeadGaze = !headGazeInitialized_ || resetHistoryNextFrame_ ||
             controls_.fixedTimeSeconds >= 0.0f || controls_.headGazeSmoothingSec <= 1e-4f || dtSeconds <= 1e-5f;
@@ -5630,8 +5793,18 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         }
                     }
                 }
-                outYawDeg = std::clamp(yawDeg + saccYawDeg, -16.0f, 16.0f);
-                outPitchDeg = std::clamp(pitchDeg + saccPitchDeg, -11.0f, 11.0f);
+                const float perfGazeYaw = (perfSample.active && controls_.facialPerformanceHeadGazeAccents)
+                    ? perfSample.gazeYawOffsetDeg : 0.0f;
+                const float perfGazePitch = (perfSample.active && controls_.facialPerformanceHeadGazeAccents)
+                    ? perfSample.gazePitchOffsetDeg : 0.0f;
+                // When an acting cue intentionally looks shyly/pensively away or downward,
+                // smoothly release camera eye-lock instead of fighting it into an upward stare.
+                const float avertMag = std::hypot(perfGazeYaw, std::max(0.0f, -perfGazePitch));
+                const float gazeAversion = std::clamp(avertMag / 8.5f, 0.0f, 0.90f);
+                const float baseYaw = yawDeg * (1.0f - gazeAversion);
+                const float basePitch = pitchDeg * (1.0f - gazeAversion);
+                outYawDeg = std::clamp(baseYaw + saccYawDeg + perfGazeYaw, -16.0f, 16.0f);
+                outPitchDeg = std::clamp(basePitch + saccPitchDeg + perfGazePitch, -11.0f, 11.0f);
             };
             computeEyeAngles(bEyeL_, yawL, pitchL);
             computeEyeAngles(bEyeR_, yawR, pitchR);
@@ -5746,6 +5919,32 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
 
+            // M4.5C Layer continuous multi-segment facial performance emotions, brows, expressive blinks/winks & DNA visemes
+            if (perfSample.active) {
+                layerRawMax(dnaRawMoodHappy_,     perfSample.moodHappy);
+                layerRawMax(dnaRawDialogueHappy_, perfSample.dialogueHappy);
+                layerRawMax(dnaRawMoodSurprise_,  perfSample.moodSurprise);
+                layerRawMax(dnaRawMoodSad_,       perfSample.moodSad);
+                layerRawMax(dnaRawMoodPuzzled_,   perfSample.moodPuzzled);
+                layerRawMax(dnaRawMoodFear_,      perfSample.moodFear);
+                layerRawMax(dnaRawMoodAnger_,     perfSample.moodAnger);
+                layerRawMax(dnaRawSquintL_,       perfSample.squintL);
+                layerRawMax(dnaRawSquintR_,       perfSample.squintR);
+                layerRawMax(dnaRawBrowUpL_,       perfSample.browUpL);
+                layerRawMax(dnaRawBrowUpR_,       perfSample.browUpR);
+                layerRawMax(dnaRawBrowDownL_,     perfSample.browDownL);
+                layerRawMax(dnaRawBrowDownR_,     perfSample.browDownR);
+                layerRawMax(dnaRawBrowInL_,       perfSample.browInL);
+                layerRawMax(dnaRawBrowInR_,       perfSample.browInR);
+                layerRawMax(dnaRawBlinkL_,        perfSample.blinkL);
+                layerRawMax(dnaRawBlinkR_,        perfSample.blinkR);
+                layerRawMax(dnaRawAah_,           perfSample.vAah);
+                layerRawMax(dnaRawBigAah_,        perfSample.vBigAah);
+                layerRawMax(dnaRawOh_,            perfSample.vOh);
+                layerRawMax(dnaRawEee_,           perfSample.vEee);
+                layerRawMax(dnaRawOohQ_,          perfSample.vOohQ);
+            }
+
             // Layer M4.4 physiological eyelid, canthus squint, and upward brow-lift coupling
             // (applied before procedural blink max; OpenRigLogic PSD_Blink_LookDown/Up/Squint prevents over-closure!)
             layerRawAdd(dnaRawLookUp_,   coupleLookUp);
@@ -5774,7 +5973,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 const float exprGate =
                     (1.0f - smoothstep01(0.12f, 0.45f, alreadyOpen)) *
                     (1.0f - smoothstep01(0.25f, 0.75f, clenched));
-                const float effLip = breathLipEnv * exprGate;
+                const float speechGate = perfSample.active
+                    ? (1.0f - smoothstep01(0.05f, 0.28f, perfSample.speechEnvelope))
+                    : 1.0f;
+                const float effLip = breathLipEnv * exprGate * speechGate;
                 if (effLip > 1e-4f) {
                     layerRawAdd(dnaRawAah_, 0.16f * effLip);
                     layerRawAdd(dnaRawOh_,  0.065f * effLip);
@@ -5842,6 +6044,31 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     effectiveMorphWeights_[sIdx] = std::clamp(bsWeights[bi], 0.0f, 1.2f);
                 }
             }
+            // M4.5C Layer 6 extended speech visemes (BMP/FV/Eh/ChJSh/Th/W) + bilabial lip-closure suppression
+            if (perfSample.active && controls_.facialPerformanceSpeechEnabled) {
+                auto layerExtViseme = [&](int32_t sIdx, float val) {
+                    if (sIdx >= 0 && static_cast<size_t>(sIdx) < effectiveMorphWeights_.size() && val > 1e-5f) {
+                        effectiveMorphWeights_[sIdx] = std::clamp(std::max(effectiveMorphWeights_[sIdx], val), 0.0f, 1.15f);
+                    }
+                };
+                layerExtViseme(mBMP_,   perfSample.vBMP);
+                layerExtViseme(mFV_,    perfSample.vFV);
+                layerExtViseme(mEh_,    perfSample.vEh);
+                layerExtViseme(mChJSh_, perfSample.vChJSh);
+                layerExtViseme(mTh_,    perfSample.vTh);
+                layerExtViseme(mW_,     perfSample.vW);
+                if (perfSample.vBMP > 1e-4f) {
+                    const float sup = 1.0f - std::clamp(perfSample.vBMP * 0.85f, 0.0f, 0.85f);
+                    auto scaleOpen = [&](int32_t sIdx) {
+                        if (sIdx >= 0 && static_cast<size_t>(sIdx) < effectiveMorphWeights_.size()) {
+                            effectiveMorphWeights_[sIdx] *= sup;
+                        }
+                    };
+                    scaleOpen(mAah_);
+                    scaleOpen(mBigAah_);
+                    scaleOpen(mOh_);
+                }
+            }
         } else {
             // Legacy M3.1 direct linear facial path (preserved for A/B comparison and DNA-less rigs)
             auto applyEyeMatrix = [&](int32_t eyeIdx, float yawDeg, float pitchDeg) {
@@ -5864,6 +6091,41 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     effectiveMorphWeights_[idx] = std::clamp(effectiveMorphWeights_[idx] + delta, 0.0f, cap);
                 }
             };
+            auto maxMorph = [&](int32_t idx, float val, float cap = 1.2f) {
+                if (idx >= 0 && static_cast<size_t>(idx) < effectiveMorphWeights_.size() && val > 1e-6f) {
+                    effectiveMorphWeights_[idx] = std::clamp(std::max(effectiveMorphWeights_[idx], val), 0.0f, cap);
+                }
+            };
+            if (perfSample.active) {
+                maxMorph(mMoodHappy_,     perfSample.moodHappy);
+                maxMorph(mDialogueHappy_, perfSample.dialogueHappy);
+                maxMorph(mMoodSurprise_,  perfSample.moodSurprise);
+                maxMorph(mMoodSad_,       perfSample.moodSad);
+                maxMorph(mMoodPuzzled_,   perfSample.moodPuzzled);
+                maxMorph(mMoodFear_,      perfSample.moodFear);
+                maxMorph(mMoodAnger_,     perfSample.moodAnger);
+                maxMorph(mSquintL_,       perfSample.squintL);
+                maxMorph(mSquintR_,       perfSample.squintR);
+                maxMorph(mBrowUpL_,       perfSample.browUpL);
+                maxMorph(mBrowUpR_,       perfSample.browUpR);
+                maxMorph(mBrowDownL_,     perfSample.browDownL);
+                maxMorph(mBrowDownR_,     perfSample.browDownR);
+                maxMorph(mBrowInL_,       perfSample.browInL);
+                maxMorph(mBrowInR_,       perfSample.browInR);
+                maxMorph(mBlinkL_,        perfSample.blinkL);
+                maxMorph(mBlinkR_,        perfSample.blinkR);
+                maxMorph(mAah_,           perfSample.vAah);
+                maxMorph(mBigAah_,        perfSample.vBigAah);
+                maxMorph(mOh_,            perfSample.vOh);
+                maxMorph(mEee_,           perfSample.vEee);
+                maxMorph(mOohQ_,          perfSample.vOohQ);
+                maxMorph(mBMP_,           perfSample.vBMP);
+                maxMorph(mFV_,            perfSample.vFV);
+                maxMorph(mEh_,            perfSample.vEh);
+                maxMorph(mChJSh_,         perfSample.vChJSh);
+                maxMorph(mTh_,            perfSample.vTh);
+                maxMorph(mW_,             perfSample.vW);
+            }
 
             float maxEffBlink = 0.0f;
             if (mBlinkL_ >= 0 && static_cast<size_t>(mBlinkL_) < effectiveMorphWeights_.size()) {
@@ -5899,7 +6161,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 const float exprGate =
                     (1.0f - smoothstep01(0.12f, 0.45f, alreadyOpen)) *
                     (1.0f - smoothstep01(0.25f, 0.75f, clenched));
-                const float effLip = breathLipEnv * exprGate;
+                const float speechGate = perfSample.active
+                    ? (1.0f - smoothstep01(0.05f, 0.28f, perfSample.speechEnvelope))
+                    : 1.0f;
+                const float effLip = breathLipEnv * exprGate * speechGate;
                 if (effLip > 1e-4f) {
                     addMorph(mAah_, 0.16f * effLip);
                     addMorph(mOh_,  0.065f * effLip);
@@ -5981,6 +6246,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 if (dur > 0.1f && smCurrent_.clipTimeSec >= dur - lead) {
                     (void)requestAnimState(smReturnState_, -1.0f, true);
                 }
+            }
+        }
+    }
+    if (controls_.fixedTimeSeconds < 0.0f && facialPerfPlayingActive && !facialPerfSlavedToBody && facialPerfTotalSec_ > 1e-4f) {
+        facialPerfTimeSec_ += dtSeconds * facialPerfSpeed;
+        if (facialPerfTimeSec_ >= facialPerfTotalSec_) {
+            if (controls_.facialPerformanceLoop) {
+                facialPerfTimeSec_ = std::fmod(facialPerfTimeSec_, facialPerfTotalSec_);
+            } else {
+                facialPerfTimeSec_ = facialPerfTotalSec_;
             }
         }
     }

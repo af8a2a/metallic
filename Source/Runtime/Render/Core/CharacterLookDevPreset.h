@@ -164,6 +164,16 @@ struct CharacterLookDevRigState {
     bool animApplyTurnRootYaw = true;
     bool animTimelineSyncExpressions = true;
     float animStateBlendScale = 1.0f;
+    // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
+    CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
+    bool facialPerformancePlaying = true;
+    bool facialPerformanceLoop = true;
+    bool facialPerformanceSyncBodyTimeline = true;
+    bool facialPerformanceSpeechEnabled = true;
+    bool facialPerformanceHeadGazeAccents = true;
+    float facialPerformanceSpeed = 1.0f;
+    float facialPerformanceIntensity = 1.0f;
+    float facialPerformanceSpeechIntensity = 0.85f;
 };
 
 struct CharacterLookDevPreset {
@@ -933,6 +943,15 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.animApplyTurnRootYaw = controls.animApplyTurnRootYaw;
     state.animTimelineSyncExpressions = controls.animTimelineSyncExpressions;
     state.animStateBlendScale = controls.animStateBlendScale;
+    state.facialPerformancePreset = controls.facialPerformancePreset;
+    state.facialPerformancePlaying = controls.facialPerformancePlaying;
+    state.facialPerformanceLoop = controls.facialPerformanceLoop;
+    state.facialPerformanceSyncBodyTimeline = controls.facialPerformanceSyncBodyTimeline;
+    state.facialPerformanceSpeechEnabled = controls.facialPerformanceSpeechEnabled;
+    state.facialPerformanceHeadGazeAccents = controls.facialPerformanceHeadGazeAccents;
+    state.facialPerformanceSpeed = controls.facialPerformanceSpeed;
+    state.facialPerformanceIntensity = controls.facialPerformanceIntensity;
+    state.facialPerformanceSpeechIntensity = controls.facialPerformanceSpeechIntensity;
     return state;
 }
 
@@ -1024,6 +1043,15 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.animApplyTurnRootYaw = state.animApplyTurnRootYaw;
     inOutControls.animTimelineSyncExpressions = state.animTimelineSyncExpressions;
     inOutControls.animStateBlendScale = detail::finiteOrClamp(state.animStateBlendScale, 1.0f, 0.25f, 2.5f);
+    inOutControls.facialPerformancePreset = state.facialPerformancePreset;
+    inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
+    inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
+    inOutControls.facialPerformanceSyncBodyTimeline = state.facialPerformanceSyncBodyTimeline;
+    inOutControls.facialPerformanceSpeechEnabled = state.facialPerformanceSpeechEnabled;
+    inOutControls.facialPerformanceHeadGazeAccents = state.facialPerformanceHeadGazeAccents;
+    inOutControls.facialPerformanceSpeed = detail::finiteOrClamp(state.facialPerformanceSpeed, 1.0f, 0.25f, 2.0f);
+    inOutControls.facialPerformanceIntensity = detail::finiteOrClamp(state.facialPerformanceIntensity, 1.0f, 0.0f, 1.5f);
+    inOutControls.facialPerformanceSpeechIntensity = detail::finiteOrClamp(state.facialPerformanceSpeechIntensity, 0.85f, 0.0f, 1.5f);
     inOutControls.initialMorphOverrides.clear();
     inOutControls.initialMorphOverrides.reserve(state.bodyMorphWeights.size() + state.facialMorphOverrides.size());
     for (const auto& [name, val] : state.bodyMorphWeights) {
@@ -1064,6 +1092,9 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         } else {
             (void)rig.requestAnimState(state.animTargetState, /*blendDurationSec=*/0.0f, /*switchToStateMachine=*/true);
         }
+    }
+    if (state.facialPerformancePreset != CharacterFacialPerformancePreset::Off) {
+        rig.setFacialPerformancePreset(state.facialPerformancePreset, /*resetTime=*/true);
     }
     rig.applyMorphAndFacialState(
         state.facialExpressionPreset,
@@ -1236,6 +1267,15 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"animApplyTurnRootYaw", rig.animApplyTurnRootYaw},
             {"animTimelineSyncExpressions", rig.animTimelineSyncExpressions},
             {"animStateBlendScale", detail::finiteOrClamp(rig.animStateBlendScale, 1.0f, 0.25f, 2.5f)},
+            {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
+            {"facialPerformancePlaying", rig.facialPerformancePlaying},
+            {"facialPerformanceLoop", rig.facialPerformanceLoop},
+            {"facialPerformanceSyncBodyTimeline", rig.facialPerformanceSyncBodyTimeline},
+            {"facialPerformanceSpeechEnabled", rig.facialPerformanceSpeechEnabled},
+            {"facialPerformanceHeadGazeAccents", rig.facialPerformanceHeadGazeAccents},
+            {"facialPerformanceSpeed", detail::finiteOrClamp(rig.facialPerformanceSpeed, 1.0f, 0.25f, 2.0f)},
+            {"facialPerformanceIntensity", detail::finiteOrClamp(rig.facialPerformanceIntensity, 1.0f, 0.0f, 1.5f)},
+            {"facialPerformanceSpeechIntensity", detail::finiteOrClamp(rig.facialPerformanceSpeechIntensity, 0.85f, 0.0f, 1.5f)},
         }},
         {"lighting", {
             {"preset", studioLightingPresetSlug(light.preset)},
@@ -1469,13 +1509,23 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "animTimelineLoop", dst.animTimelineLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "animApplyTurnRootYaw", dst.animApplyTurnRootYaw, "rig", outError) ||
             !detail::readOptionalBool(r, "animTimelineSyncExpressions", dst.animTimelineSyncExpressions, "rig", outError) ||
-            !detail::readOptionalFloat(r, "animStateBlendScale", 0.25f, 2.5f, dst.animStateBlendScale, "rig", outError)) {
+            !detail::readOptionalFloat(r, "animStateBlendScale", 0.25f, 2.5f, dst.animStateBlendScale, "rig", outError) ||
+            !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
+            !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
+            !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
+            !detail::readOptionalBool(r, "facialPerformanceSpeechEnabled", dst.facialPerformanceSpeechEnabled, "rig", outError) ||
+            !detail::readOptionalBool(r, "facialPerformanceHeadGazeAccents", dst.facialPerformanceHeadGazeAccents, "rig", outError) ||
+            !detail::readOptionalFloat(r, "facialPerformanceSpeed", 0.25f, 2.0f, dst.facialPerformanceSpeed, "rig", outError) ||
+            !detail::readOptionalFloat(r, "facialPerformanceIntensity", 0.0f, 1.5f, dst.facialPerformanceIntensity, "rig", outError) ||
+            !detail::readOptionalFloat(r, "facialPerformanceSpeechIntensity", 0.0f, 1.5f, dst.facialPerformanceSpeechIntensity, "rig", outError)) {
             return makeError(Error::InvalidArgument);
         }
         std::string animStateToken;
         std::string animTimelineToken;
+        std::string facialPerfToken;
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
-            !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError)) {
+            !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
+            !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError)) {
             return makeError(Error::InvalidArgument);
         }
         if (!animStateToken.empty()) {
@@ -1493,6 +1543,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
                 return makeError(Error::InvalidArgument);
             }
             dst.animTimelinePreset = *parsedTl;
+        }
+        if (!facialPerfToken.empty()) {
+            const auto parsedFp = parseCharacterFacialPerformancePreset(facialPerfToken);
+            if (!parsedFp) {
+                outError = "Invalid rig.facialPerformancePreset value '" + facialPerfToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.facialPerformancePreset = *parsedFp;
         }
 
         if (!poseToken.empty() && !parseCharacterPosePreset(poseToken, dst.posePreset)) {
