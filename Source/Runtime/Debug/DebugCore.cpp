@@ -438,6 +438,51 @@ std::shared_ptr<const DebugCapture> DebugCore::completedCapture(std::string_view
     return found != jobs_.end() && found->second.state == "Ready" ? found->second.capture : nullptr;
 }
 
+DebugValue DebugCore::describeGraphLocked() const
+{
+    // Completion can be out of order. Never infer this frame's bindings from
+    // another graph, a previous compilation, or a failed recording.
+    const auto graphId = graph_.value("id", "");
+    const auto generation = graph_.value("generation", uint64_t{0});
+    const auto latest = std::find_if(snapshots_.rbegin(), snapshots_.rend(), [&](const auto& entry) {
+        const auto& snapshot = *entry.first;
+        const auto& stamp = snapshot.evidence;
+        return stamp.graph == graphId && stamp.generation == generation && stamp.provenance.value("completion", "") == "Ready" &&
+            stamp.provenance.value("executionComplete", false) && snapshot.values.contains("checkpointResources");
+    });
+    if (latest == snapshots_.rend()) { return graph_; }
+    const auto& snapshot = *latest->first;
+    const auto& observed = snapshot.values.at("checkpointResources");
+    auto graph = graph_;
+    graph["checkpointEvidence"] = {{"execution", snapshot.evidence.execution}, {"sample", snapshot.evidence.sample},
+        {"completion", snapshot.evidence.provenance.at("completion")}};
+    for (const char* group : {"passes", "subsystems"}) {
+        const auto nodes = graph.find(group);
+        if (nodes == graph.end()) { continue; }
+        for (auto& node : *nodes) {
+            const auto* declared = declaredCheckpoints(node);
+            if (!declared || !node.value("active", false)) { continue; }
+            const auto found = observed.find(node.at("name").get_ref<const std::string&>());
+            if (found == observed.end()) { continue; }
+            bool anyCapture = false, anyProbe = false, missing = false;
+            for (const auto& checkpoint : *declared) {
+                const auto& name = checkpoint.get_ref<const std::string&>();
+                const auto resources = found->find(name);
+                if (resources == found->end()) { missing = true; continue; }
+                node["checkpointResources"][name] = *resources;
+                for (const auto& binding : *resources) {
+                    anyCapture |= binding.at("capture").get<bool>();
+                    anyProbe |= binding.at("probe").get<bool>();
+                }
+            }
+            auto& availability = node.at("checkpointAvailability");
+            availability["capture"] = anyCapture ? "available" : missing ? "unknown" : "unsupported";
+            availability["probe"] = anyProbe ? "available" : missing ? "unknown" : "unsupported";
+        }
+    }
+    return graph;
+}
+
 DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
 {
     if (method == "perf.capabilities") {
@@ -456,7 +501,7 @@ DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
             {"limits", {{"snapshotCount", limits_.snapshotCount}, {"snapshotBytes", limits_.snapshotBytes}, {"capturePoolBytes", limits_.capturePoolBytes},
                 {"jobBytes", limits_.jobBytes}, {"frameBytes", limits_.frameBytes}, {"queueCount", limits_.queueCount},
                 {"commandsPerFrame", limits_.commandsPerFrame}, {"probeScanBytes", limits_.probeScanBytes},
-                {"messageBytes", 1048576}, {"cpuEvalOperations", 1000000}}}, {"graph", graph_}};
+                {"messageBytes", 1048576}, {"cpuEvalOperations", 1000000}}}, {"graph", describeGraphLocked()}};
     }
     if (method == "schema") {
         const auto name = params.value("name", "");
@@ -464,7 +509,7 @@ DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
         if (!schemas_.contains(name)) { reject("NotFound", "Unknown schema"); }
         return schemas_.at(name);
     }
-    if (method == "rg.describe") { return graph_; }
+    if (method == "rg.describe") { return describeGraphLocked(); }
     if (method == "rg.trace") {
         const auto resource = params.at("resource").get<std::string>();
         const bool backward = params.value("direction", "backward") == "backward";

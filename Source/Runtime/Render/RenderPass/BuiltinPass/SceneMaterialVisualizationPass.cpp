@@ -39,6 +39,7 @@ public:
     }
 
     bool supportsFrameOverlap() const override { return true; }
+    std::vector<std::string> debugCheckpoints() const override { return {"MaterialVisualization", "AfterPass"}; }
 
     ~SceneMaterialVisualizationPass() override = default;
 
@@ -262,6 +263,7 @@ public:
             .groupCountY = (context.height() + 7) / 8,
             .groupCountZ = 1,
         });
+        if (result && context.debugEnabled()) { context.debugTextureCheckpoint("MaterialVisualization", "color"); }
         return result;
     }
 

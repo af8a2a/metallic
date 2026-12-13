@@ -75,6 +75,14 @@ std::string textureLayout(Format format)
     }
 }
 
+bool canCaptureTexture(CommandBuffer& commands, Format format)
+{
+    const auto queues = static_cast<uint32_t>(commands.queueCapabilities());
+    const bool graphics = (queues & static_cast<uint32_t>(QueueAccessBits::Graphics)) != 0;
+    const bool compute = (queues & static_cast<uint32_t>(QueueAccessBits::Compute)) != 0;
+    return graphics || (compute && format != Format::D32Sfloat);
+}
+
 DebugValue resourceMetadata(const DebugResourceBinding& binding)
 {
     DebugValue value = binding.metadata;
@@ -282,12 +290,19 @@ void RenderDebugRuntime::boundary(CommandBuffer& commands, std::string_view chec
             snapshot.evidence.provenance["streaming"].push_back({{"generation", instance.at("generation")}, {"frame", instance.at("frame")}, {"requestSourceFrame", instance.at("requestSourceFrame")}});
         }
     }
-    if (auto* frame = metallic::render::RenderFrameContext::from(commands)) {
+    auto* frame = RenderFrameContext::from(commands);
+    if (frame) {
         current_->completion = frame->completion();
         snapshot.evidence.provenance["submissionFrame"] = frame->frameIndex();
         snapshot.evidence.frameSlot = frame->slotIndex();
     }
     for (auto it = values.begin(); it != values.end(); ++it) { snapshot.values[it.key()] = it.value(); }
+    // A batch consumes the first occurrence of a checkpoint. Keep that
+    // occurrence separate from the last-value resource index used by eval.
+    auto& observed = snapshot.values["checkpointResources"][std::string(pass)];
+    const std::string point(checkpoint);
+    const bool first = !observed.contains(point);
+    if (first) { observed[point] = DebugValue::array(); }
     for (const auto& binding : resources) {
         auto meta = resourceMetadata(binding);
         if (!binding.allocation) { meta["allocation"] = snapshot.evidence.generation; }
@@ -295,9 +310,38 @@ void RenderDebugRuntime::boundary(CommandBuffer& commands, std::string_view chec
         meta["pass"] = pass;
         meta["execution"] = snapshot.evidence.execution;
         meta["sample"] = snapshot.evidence.sample;
+        if (binding.texture && !canCaptureTexture(commands, binding.texture->desc().format)) {
+            meta["captureSupported"] = false;
+            meta["reason"] = "Queue does not support this texture readback";
+        }
         if (meta.contains("probeSupported")) {
             meta["probeSupported"] = meta.at("probeSupported").get<bool>() &&
                 (uint32_t(commands.queueCapabilities()) & uint32_t(QueueAccessBits::Compute)) != 0;
+        }
+        if (first) {
+            // These are binding capabilities, before request-specific type,
+            // row/ROI, allocation and budget checks.
+            const auto layout = meta.value("layout", "");
+            const bool explicitLayout = binding.buffer && layout == "raw";
+            const auto type = layouts_.find(layout);
+            const bool knownLayout = explicitLayout || type != layouts_.end();
+            const bool capture = frame && knownLayout && (binding.texture || binding.buffer) &&
+                meta.value("captureSupported", true);
+            const bool probe = frame && meta.value("probeSupported", false) &&
+                (explicitLayout || (knownLayout && hasDebugProbeField(type->second)));
+            DebugValue item{{"id", binding.id}, {"kind", meta.value("kind", "unknown")},
+                {"layout", layout}, {"state", meta.at("state")}, {"allocation", meta.at("allocation")},
+                {"capture", capture}, {"probe", probe}};
+            if (binding.texture) {
+                for (const char* key : {"width", "height", "depth", "format"}) { item[key] = meta.at(key); }
+            } else if (binding.buffer) {
+                for (const char* key : {"size", "offset", "structureStride"}) { item[key] = meta.at(key); }
+            }
+            if (explicitLayout) { item["requiresLayout"] = true; }
+            if (!frame) { item["reason"] = "Missing tracked RenderFrameContext"; }
+            else if (meta.contains("reason")) { item["reason"] = meta.at("reason"); }
+            else if (!knownLayout) { item["reason"] = "No registered resource layout"; }
+            observed.at(point).push_back(std::move(item));
         }
         snapshot.values["resources"][binding.id] = std::move(meta);
     }
@@ -375,10 +419,7 @@ void RenderDebugRuntime::capture(CommandBuffer& commands, const debug::DebugCapt
             metadata["layoutHash"] = layout.layoutHash();
             if (source.texture) {
                 const auto& desc = source.texture->desc();
-                const auto queues = static_cast<uint32_t>(commands.queueCapabilities());
-                const bool graphics = (queues & static_cast<uint32_t>(QueueAccessBits::Graphics)) != 0;
-                const bool compute = (queues & static_cast<uint32_t>(QueueAccessBits::Compute)) != 0;
-                if ((!graphics && !compute) || (desc.format == Format::D32Sfloat && !graphics)) {
+                if (!canCaptureTexture(commands, desc.format)) {
                     reject("Unsupported", "Texture ROI requires graphics/compute; depth capture requires a graphics-capable queue"); return;
                 }
                 if ((uint32_t(desc.usage) & uint32_t(TextureUsageBits::TransferSource)) == 0 ||

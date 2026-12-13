@@ -17,6 +17,7 @@ public:
     // Adaptation stays on graphics. The private history import lets the stage
     // planner order consecutive frames without a CPU readback or wait.
     bool supportsFrameOverlap() const override { return true; }
+    std::vector<std::string> debugCheckpoints() const override { return {"PostprocessParameters", "AfterPass"}; }
     bool supportsAsyncQueue() const override { return false; }
 
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
@@ -218,7 +219,7 @@ public:
         automatic_ = settings.enabled;
         lastTime_ = now;
         if (context.detailedDebugSnapshots()) {
-            context.debugCheckpoint("PostprocessParameters", {}, {
+            context.debugTextureCheckpoint("PostprocessParameters", "color", {
                 {"width", push.width}, {"height", push.height}, {"tileCount", push.tileCount},
                 {"resetHistory", push.resetHistory}, {"minEV100", push.minEV100}, {"maxEV100", push.maxEV100},
                 {"compensation", push.compensation}, {"manualEV100", push.manualEV100},
@@ -228,6 +229,8 @@ public:
                 {"transitionDistance", push.transitionDistance}, {"deltaSeconds", push.deltaSeconds},
                 {"automatic", push.automatic}, {"sourceExposure", push.sourceExposure},
                 {"artisticExposure", push.artisticExposure}, {"bypass", push.bypass}});
+        } else if (context.debugEnabled()) {
+            context.debugTextureCheckpoint("PostprocessParameters", "color");
         }
         return {};
     }

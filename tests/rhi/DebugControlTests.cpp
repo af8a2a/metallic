@@ -5,6 +5,15 @@
 #include "RHITest.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "SharedPreviewDevice.h"
+#include "Runtime/Environment/WorldEnvironment.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
+#include <filesystem>
+#include <fstream>
 
 #include <algorithm>
 #include <cstring>
@@ -166,7 +175,8 @@ private:
         DEBUG_REQUIRE(frame.begin(70));
         DEBUG_REQUIRE(executor.execute(*frame.commands));
         runtime.poll();
-        if (runtime.core().completedCapture(early) || runtime.core().latestSnapshot()) {
+        if (runtime.core().completedCapture(early) || runtime.core().latestSnapshot() ||
+            call(runtime, "rg.describe").at("result").contains("checkpointEvidence")) {
             return RHITestResult::fail("Inspector exposed unsubmitted GPU data");
         }
         if (call(runtime, "jobs.get", {{"job", early}})["result"]["state"] != "Recorded" ||
@@ -180,6 +190,14 @@ private:
         }
         const auto snapshot = runtime.core().latestSnapshot();
         const bool full = detail == RenderDebugDetail::Full;
+        const auto view = call(runtime, "rg.describe").at("result");
+        const auto& point = view.at("passes").at(0).at("checkpointResources");
+        if (view.at("checkpointEvidence").at("execution") != snapshot->evidence.execution ||
+            point.at("Early").at(0).at("id") != "Ids" || point.at("Early").at(0).at("capture") != true ||
+            point.at("Late").at(0).at("id") != "Ids" || point.at("Late").at(0).at("capture") != true ||
+            point.at("AfterPass").at(0).at("id") != "Probe.values") {
+            return RHITestResult::fail("Checkpoint discovery lost an earlier binding or its capture state");
+        }
         if (snapshot->values.contains("gpuScene") != full || snapshot->values.contains("tasks") != full ||
             snapshot->values.contains("validation") != full ||
             snapshot->values.at("debugControl").at("detail") != (full ? "full" : "resources") ||
@@ -436,6 +454,397 @@ public:
 };
 
 
+class DebugControlShadowRayTest final : public RHITest {
+public:
+    DebugControlShadowRayTest()
+    {
+        name = "DebugControl deferred shadow rays";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        RenderDebugRuntime runtime;
+        RenderGraphPreviewRenderer preview;
+        DEBUG_REQUIRE(initializeSharedPreview(preview, context.enableValidation, true, false));
+        if (!preview.device()->capabilities().clusterAccelerationStructure) {
+            return RHITestResult::skip("RayTracedShadowPass requires CLAS");
+        }
+        preview.setDebugObserver(&runtime);
+        preview.setEnvironment({.enabled = false});
+        environment::WorldEnvironment sky;
+        sky.sun.enabled = true;
+        sky.sun.direction = float3(0, -0.2f, -1);
+        sky.sun.illuminance = 3;
+        sky.sun.angularRadius = 0;
+        sky.moon.enabled = false;
+        if (!preview.setWorldEnvironment(sky)) { return RHITestResult::fail("Cannot set Sun for ray capture"); }
+        const RenderGraphProperties camera{{"eye", {0, 0.25, 3}}, {"center", {0, 0.15, 0}}};
+        RenderGraph graph;
+        graph.setViewProperties({{"camera", camera}, {"temporalJitter", false}});
+        if (!graph.addNode("VisibilityBufferPass", "Raster", {{"path", "Asset/meet_mat.glb"},
+                {"camera", camera}, {"enableClusterRtx", true}, {"enableClas", true}, {"maxResidentPages", 128}}) ||
+            !graph.addNode("RayTracedShadowPass", "Shadows", {{"rayTracedShadows", true}, {"shadowLightIndex", 0},
+                {"sigmaDenoise", false}, {"diagnosticCaptureRays", true}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {{"path", "Asset/meet_mat.glb"}, {"camera", camera}}) ||
+            !graph.addNode("FinalBlitPass", "Display", {{"toneCurve", "none"}}) ||
+            !graph.addEdge("Raster.depth", "Shadows.depth") || !graph.addEdge("Raster.rasterInfo", "Shadows.rasterInfo") ||
+            !graph.addEdge("Raster.accelerationStructure", "Shadows.accelerationStructure") ||
+            !graph.addEdge("Raster.depth", "Deferred.depth") || !graph.addEdge("Raster.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("Raster.visibility", "Deferred.visibility") || !graph.addEdge("Raster.domain", "Deferred.domain") ||
+            !graph.addEdge("Shadows.shadow", "Deferred.shadow") || !graph.addEdge("Shadows.parameters", "Deferred.shadowParameters") ||
+            !graph.addEdge("Deferred.color", "Display.source") || !graph.markOutput("Display.color")) {
+            return RHITestResult::fail("Could not construct deferred shadow graph");
+        }
+        const auto render = [&] {
+            const auto result = preview.render(graph, 64, 48);
+            runtime.poll();
+            return bool(result);
+        };
+        if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        const auto view = call(runtime, "rg.describe").at("result");
+        const auto& passes = view.at("passes");
+        const auto pass = std::find_if(passes.begin(), passes.end(), [](const auto& p) { return p.at("name") == "Shadows"; });
+        if (pass == passes.end() || !pass->contains("checkpointResources") ||
+            !pass->at("checkpointResources").contains("ShadowRayCapture")) {
+            return RHITestResult::fail("Missing conditional shadow ray checkpoint");
+        }
+        const auto& entries = pass->at("checkpointResources").at("ShadowRayCapture");
+        if (entries.size() != 2 || entries.at(0).at("id") != "shadowRays" || entries.at(1).at("id") != "shadowParameters" ||
+            entries.at(0).at("capture") != true || entries.at(1).at("capture") != false ||
+            entries.at(0).at("probe") != true || entries.at(1).at("probe") != true) {
+            return RHITestResult::fail("Incorrect ray/parameter binding capabilities: " + entries.dump());
+        }
+        const auto probe = call(runtime, "gpu.probe", {{"pass", "Shadows"}, {"checkpoint", "ShadowRayCapture"},
+            {"resources", {{{"id", "shadowRays"}, {"count", 64 * 48}}}},
+            {"probes", {{{"id", "shadowRays"}, {"name", "active"}, {"field", "active"}, {"count", 64 * 48},
+                    {"operation", "count"}, {"predicate", "eq"}, {"value", 1}},
+                {{"id", "shadowParameters"}, {"name", "enabled"}, {"field", "control"}, {"count", 1},
+                    {"operation", "count"}, {"predicate", "eq"}, {"value", 1}}}}});
+        const auto resolve = call(runtime, "capture.batch", {{"pass", "Deferred"}, {"checkpoint", "DeferredLighting"},
+            {"resources", {{{"id", "Deferred.color"}, {"roi", {{"x", 0}, {"y", 0}, {"width", 8}, {"height", 8}}}}}}});
+        if (probe.at("status") != "ok" || resolve.at("status") != "ok") {
+            return RHITestResult::fail(probe.dump() + resolve.dump());
+        }
+        if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        const auto rays = runtime.core().completedCapture(probe.at("result").at("job").get<std::string>());
+        const auto color = runtime.core().completedCapture(resolve.at("result").at("job").get<std::string>());
+        if (!rays || !color || rays->artifacts.size() != 3 || color->artifacts.size() != 1 ||
+            rays->snapshot.evidence.execution != color->snapshot.evidence.execution ||
+            rays->snapshot.evidence.sample >= color->snapshot.evidence.sample) {
+            return RHITestResult::fail("Missing paired shadow and deferred captures");
+        }
+        const auto& records = rays->artifacts.at(0);
+        const auto decoded = debug::decodeBuffer(records.bytes, records.layout);
+        if (!decoded || decoded->size() != 64 * 48) { return RHITestResult::fail("Invalid shadow ray layout"); }
+        const auto active = std::count_if(decoded->begin(), decoded->end(), [](const auto& ray) { return ray.at("active") == 1; });
+        const auto& results = rays->snapshot.values.at("probes");
+        if (!active || results.at("active").at("matchedCount") != active || results.at("enabled").at("matchedCount") != 1) {
+            return RHITestResult::fail("Shadow ray readback and GPU probes disagree");
+        }
+        preview.setDebugObserver(nullptr);
+        return RHITestResult::pass("Probed active shadow rays match the deferred frame");
+    }
+};
+
+class DebugControlStreamShadowTest final : public RHITest {
+public:
+    DebugControlStreamShadowTest()
+    {
+        name = "DebugControl stream shadow checkpoints";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        RenderDebugRuntime runtime;
+        RenderGraphPreviewRenderer preview;
+        DEBUG_REQUIRE(initializeSharedPreview(preview, context.enableValidation, true, false));
+        preview.setDebugObserver(&runtime);
+        preview.setEnvironment({.enabled = false});
+        environment::WorldEnvironment sky;
+        sky.sun.enabled = true;
+        sky.sun.direction = float3(1, -1, 0);
+        sky.sun.illuminance = 3;
+        sky.moon.enabled = false;
+        if (!preview.setWorldEnvironment(sky)) { return RHITestResult::fail("Cannot set Sun for shadow capture"); }
+
+        const RenderGraphProperties camera{{"eye", {0, 0.25, 3}}, {"center", {0, 0.15, 0}}};
+        RenderGraph graph;
+        graph.setViewProperties({{"camera", camera}, {"temporalJitter", false}});
+        if (!graph.addNode("VisibilityBufferPass", "GPUDriven", {{"path", "Asset/meet_mat.glb"},
+                {"camera", camera}, {"enableClusterRtx", false}, {"enableClas", false},
+                {"maxResidentPages", 128}, {"maxLockedFallbackPages", 128}, {"maxActiveGroups", 2048}}) ||
+            !graph.addNode("VirtualShadowMapPass", "Shadows", {{"pageSize", 32}, {"virtualPagesPerAxis", 4},
+                {"clipmapCount", 2}, {"physicalPageCount", 16}, {"shadowDebug", true}}) ||
+            !graph.addNode("FinalBlitPass", "FinalBlit") ||
+            !graph.addEdge("GPUDriven.depth", "Shadows.depth") ||
+            !graph.addEdge("GPUDriven.visibility", "Shadows.visibility") ||
+            !graph.addEdge("GPUDriven.rasterInfo", "Shadows.rasterInfo") ||
+            !graph.addEdge("Shadows.debug", "FinalBlit.source") || !graph.markOutput("FinalBlit.color")) {
+            return RHITestResult::fail("Could not construct streaming shadow graph");
+        }
+        const auto render = [&] {
+            const auto result = preview.render(graph, 96, 64);
+            runtime.poll();
+            return bool(result);
+        };
+        if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        const auto view = call(runtime, "rg.describe").at("result");
+        const auto& passes = view.at("passes");
+        const auto pass = std::find_if(passes.begin(), passes.end(), [](const auto& p) { return p.at("name") == "Shadows"; });
+        if (pass == passes.end() || !pass->contains("checkpointResources") ||
+            !pass->at("checkpointResources").contains("VirtualShadowMapPages")) {
+            return RHITestResult::fail("Missing VSM pages checkpoint");
+        }
+        const auto& resources = pass->at("checkpointResources").at("VirtualShadowMapPages");
+        for (const char* id : {"atlas", "pageTable", "projections"}) {
+            const auto binding = std::find_if(resources.begin(), resources.end(), [&](const auto& r) { return r.at("id") == id; });
+            const bool isBuffer = std::string_view(id) != "atlas";
+            if (binding == resources.end() || binding->at("capture") != true || binding->at("probe") != isBuffer ||
+                (!isBuffer && (binding->at("width") != 128 || binding->at("height") != 128 || binding->at("depth") != 1)) ||
+                binding->at("state") != uint32_t(ResourceState::ShaderRead) ||
+                binding->at("layout") != (isBuffer ? "u32" : "f32")) {
+                return RHITestResult::fail("Incorrect VSM binding capability: " + resources.dump());
+            }
+        }
+        const DebugValue spec{{"pass", "Shadows"}, {"checkpoint", "VirtualShadowMapPages"},
+            {"resources", {{{"id", "atlas"}, {"roi", {{"x", 0}, {"y", 0}, {"width", 128}, {"height", 128}}}},
+                {{"id", "pageTable"}, {"count", 16}}, {{"id", "projections"}, {"count", 28}}}}};
+        const auto group = call(runtime, "capture.batch", {{"batches", DebugValue::array({spec})}});
+        if (group.at("status") != "ok") { return RHITestResult::fail(group.dump()); }
+        if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        const auto job = group.at("result").at("jobs").at(0).at("job").get<std::string>();
+        const auto capture = runtime.core().completedCapture(job);
+        if (!capture || capture->artifacts.size() != 3 || capture->snapshot.evidence.checkpoint != "VirtualShadowMapPages") {
+            return RHITestResult::fail("Missing VSM capture: " + call(runtime, "jobs.get", {{"job", job}}).dump());
+        }
+        const auto& buffers = capture->artifacts;
+        if (buffers[0].bytes.size() != 128 * 128 * sizeof(float) || buffers[1].bytes.size() != 16 * sizeof(uint32_t) ||
+            buffers[2].bytes.size() != 28 * sizeof(uint32_t) ||
+            std::ranges::all_of(buffers[2].bytes, [](auto byte) { return byte == 0; })) {
+            return RHITestResult::fail("Unexpected VSM atlas, page table or projection data");
+        }
+        // Physical placement can vary. Inspect the whole small atlas instead
+        // of assuming that an arbitrary tile contains a rasterized caster.
+        bool written = false;
+        for (size_t offset = 0; offset < buffers[0].bytes.size(); offset += sizeof(float)) {
+            float depth;
+            std::memcpy(&depth, buffers[0].bytes.data() + offset, sizeof(depth));
+            if (!(depth >= 0 && depth <= 1)) { return RHITestResult::fail("Invalid VSM depth"); }
+            written |= depth > 0;
+        }
+        if (!written) { return RHITestResult::fail("VSM capture contains only clear depth"); }
+        // Only the explicit CLI fixture opens a transport. The normal suite
+        // performs the same readback with no IPC, file polling or delay.
+        const char* serve = std::getenv("METALLIC_TEST_DEBUG_CONTROL_E2E");
+        if (serve && std::string_view(serve) == "1") {
+            const auto started = runtime.start();
+            if (!started) { return RHITestResult::fail(started.error().message); }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+            for (;;) {
+                std::error_code ec;
+                if (std::filesystem::exists(context.outputDirectory / "DebugControl.finished", ec)) { break; }
+                if (ec) { return RHITestResult::fail(ec.message()); }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return RHITestResult::fail("Timed out waiting for DebugControl.finished");
+                }
+                if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            runtime.stop();
+        }
+        preview.setDebugObserver(nullptr);
+        return RHITestResult::pass("VSM depth ROI, page table and projection recorded at VirtualShadowMapPages");
+    }
+};
+
+class DebugControlPassOutputsTest final : public RHITest {
+public:
+    DebugControlPassOutputsTest()
+    {
+        name = "DebugControl built-in output checkpoints";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        for (const auto& source : {
+                 Source{"SceneMaterialVisualizationPass", "MaterialVisualization", RenderDebugDetail::Full},
+                 Source{"ScenePathTracePass", "PathTraceOutput", RenderDebugDetail::Resources},
+                 Source{"SceneRealtimeLightingPass", "RealtimeLighting", RenderDebugDetail::Full}}) {
+            auto result = runSource(context, source);
+            if (!result.passed) { return result; }
+        }
+        return RHITestResult::pass("Pass-owned color and LUT copies match AfterPass and the preview");
+    }
+
+private:
+    struct Source {
+        const char* type;
+        const char* checkpoint;
+        RenderDebugDetail detail;
+    };
+    struct Point {
+        std::string pass;
+        std::string name;
+        std::string resource;
+    };
+
+    RHITestResult runSource(RHITestContext& context, const Source& source)
+    {
+        RenderDebugRuntime runtime({}, source.detail);
+        RenderGraphPreviewRenderer preview;
+        DEBUG_REQUIRE(initializeSharedPreview(preview, context.enableValidation, true, false));
+        preview.setDebugObserver(&runtime);
+        preview.setEnvironment({.enabled = false});
+        RenderGraph graph;
+        RenderGraphProperties settings = {{"path", "Asset/meet_mat.glb"},
+            {"camera", {{"eye", {0, 0.25, 3}}, {"center", {0, 0.15, 0}}}}};
+        if (!graph.addNode(source.type, "Source", settings) || !graph.addNode("FinalBlitPass", "Display") ||
+            !graph.markOutput("Display.color")) {
+            return RHITestResult::fail("Could not build graph for " + std::string(source.type));
+        }
+        std::vector<Point> points{{"Source", source.checkpoint, "Source.color"}};
+        if (std::string_view(source.type) == "SceneMaterialVisualizationPass") {
+            if (!graph.addEdge("Source.color", "Display.source")) { return RHITestResult::fail("Missing diagnostic edge"); }
+        } else {
+            if (!graph.addNode("AutoExposurePass", "Exposure") || !graph.addNode("ColorGradingLUTPass", "Grade") ||
+                !graph.addEdge("Source.color", "Exposure.source") || !graph.addEdge("Exposure.color", "Display.source") ||
+                !graph.addEdge("Grade.lut", "Display.lut")) {
+                return RHITestResult::fail("Could not build HDR output chain");
+            }
+            points.push_back({"Exposure", "PostprocessParameters", "Exposure.color"});
+            points.push_back({"Grade", "PostprocessParameters", "Grade.lut"});
+        }
+        points.push_back({"Display", "PostprocessParameters", "Display.color"});
+        const auto render = [&] {
+            const auto status = preview.render(graph, 64, 48);
+            runtime.poll();
+            return bool(status);
+        };
+        if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        const auto description = call(runtime, "rg.describe");
+        if (description.at("status") != "ok" || !description.at("result").contains("checkpointEvidence") ||
+            description.at("result") != call(runtime, "hello").at("result").at("graph")) {
+            return RHITestResult::fail("Missing or inconsistent completed checkpoint evidence for " + std::string(source.type));
+        }
+        const auto& passes = description.at("result").at("passes");
+        DebugValue batches = DebugValue::array();
+        for (const auto& point : points) {
+            const auto pass = std::find_if(passes.begin(), passes.end(), [&](const auto& p) { return p.at("name") == point.pass; });
+            if (pass == passes.end() || !pass->contains("checkpointResources") ||
+                !pass->at("checkpointResources").contains(point.name)) {
+                return RHITestResult::fail("No observed output at " + point.pass + "/" + point.name);
+            }
+            const auto& bindings = pass->at("checkpointResources").at(point.name);
+            if (bindings.size() != 1 || bindings.at(0).at("id") != point.resource ||
+                bindings.at(0).at("capture") != true || bindings.at(0).at("probe") != false) {
+                return RHITestResult::fail("Incorrect texture capability for " + point.pass + ": " + bindings.dump());
+            }
+            for (const auto& checkpoint : {point.name, std::string("AfterPass")}) {
+                DebugValue spec = {{"id", point.resource}, {"roi", {{"x", 24}, {"y", 16}, {"width", 16}, {"height", 16}}}};
+                if (point.pass == "Grade") { spec["slice"] = 23; }
+                batches.push_back({{"pass", point.pass}, {"checkpoint", checkpoint}, {"resources", DebugValue::array({spec})}});
+            }
+        }
+        const auto group = call(runtime, "capture.batch", {{"batches", batches}});
+        if (group.at("status") != "ok") { return RHITestResult::fail(group.dump()); }
+        if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        const auto& jobs = group.at("result").at("jobs");
+        for (size_t i = 0; i < points.size(); ++i) {
+            const auto& point = points[i];
+            auto read = [&](size_t index) { return runtime.core().completedCapture(jobs.at(index).at("job").get<std::string>()); };
+            const auto capture = read(2 * i);
+            const auto after = read(2 * i + 1);
+            if (!capture || !after || capture->artifacts.size() != 1 || after->artifacts.size() != 1) {
+                return RHITestResult::fail("Missing pass output " + point.resource + ": " +
+                    call(runtime, "jobs.get", {{"job", jobs.at(2 * i).at("job")}}).dump());
+            }
+            const auto& artifact = capture->artifacts.front();
+            if (capture->snapshot.evidence.checkpoint != point.name || after->snapshot.evidence.checkpoint != "AfterPass" ||
+                capture->snapshot.evidence.execution != after->snapshot.evidence.execution ||
+                capture->snapshot.evidence.sample >= after->snapshot.evidence.sample ||
+                artifact.bytes.size() != 256 * artifact.layout.stride || artifact.bytes != after->artifacts.front().bytes) {
+                return RHITestResult::fail("Output changed before AfterPass at " + point.resource);
+            }
+            if (point.pass == "Display") {
+                if (artifact.layout.name != "RGBA8" || artifact.layout.stride != 4 || preview.pixels().size() != 64 * 48) {
+                    return RHITestResult::fail("Expected a 64x48 RGBA8 display");
+                }
+                for (uint32_t row = 0; row < 16; ++row) {
+                    if (std::memcmp(artifact.bytes.data() + row * 64,
+                            preview.pixels().data() + (row + 16) * 64 + 24, 64)) {
+                        return RHITestResult::fail("PostprocessParameters differs from the independent display readback");
+                    }
+                }
+            }
+        }
+        preview.setDebugObserver(nullptr);
+        return RHITestResult::pass();
+    }
+};
+
+// The fixture fits in one 256 KiB transport page per artifact. Export the
+// actual lossless manifest and bytes that metallicctl receives. Re-evaluate
+// each copy independently, after the late write has replaced the early data.
+RHITestResult checkCheckpointExport(RHITestContext& context, RenderDebugRuntime& runtime,
+    const std::string& job, const std::string& point, uint32_t word, uint32_t matched)
+{
+    const auto online = call(runtime, "eval", {{"job", job}, {"expression", "buffers.Ids[0]"}});
+    const auto liveProbe = call(runtime, "eval", {{"job", job}, {"expression", "probes.bounds.matchedCount"}});
+    if (online.at("status") != "ok" || online.at("result").at("value") != word ||
+        liveProbe.at("status") != "ok" || liveProbe.at("result").at("value") != matched) {
+        return RHITestResult::fail("Wrong live capture or probe at " + point);
+    }
+    const auto original = runtime.core().completedCapture(job);
+    if (!original || original->snapshot.evidence.checkpoint != point) {
+        return RHITestResult::fail("Wrong checkpoint stamp for " + point);
+    }
+    const auto directory = context.outputDirectory / ("DebugControl-" + point);
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) { return RHITestResult::fail(ec.message()); }
+    const auto write = [&](const std::filesystem::path& path, DebugValue query, size_t size) {
+        query["job"] = job;
+        const auto result = call(runtime, "artifact.read", std::move(query));
+        if (result.at("status") != "ok" || result.at("result").at("total") != size) { return false; }
+        const auto bytes = debug::hexDecode(result.at("result").at("hex").get<std::string>());
+        if (!bytes || bytes->size() != size) { return false; }
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes->data()), size);
+        out.close();
+        return bool(out);
+    };
+    debug::DebugCapture copy;
+    for (size_t i = 0; i < original->artifacts.size(); ++i) {
+        const auto& source = original->artifacts[i];
+        const auto path = directory / (std::to_string(i) + ".bin");
+        if (!write(path, {{"index", i}}, source.bytes.size())) { return RHITestResult::fail("Cannot export " + path.string()); }
+        auto& artifact = copy.artifacts.emplace_back();
+        artifact.metadata = source.metadata;
+        artifact.layout = source.layout;
+        artifact.bytes.resize(source.bytes.size());
+        std::ifstream input(path, std::ios::binary);
+        if (!input.read(reinterpret_cast<char*>(artifact.bytes.data()), artifact.bytes.size()) || artifact.bytes != source.bytes) {
+            return RHITestResult::fail("Checkpoint artifact mismatch in " + path.string());
+        }
+    }
+    const auto path = directory / "manifest.json";
+    const auto manifest = original->manifest();
+    if (!write(path, {{"manifest", true}}, debug::encodeLossless(manifest).dump().size())) {
+        return RHITestResult::fail("Cannot export " + path.string());
+    }
+    std::ifstream input(path, std::ios::binary);
+    const auto saved = DebugValue::parse(input, nullptr, false);
+    if (saved != debug::encodeLossless(manifest)) { return RHITestResult::fail("Checkpoint manifest mismatch at " + point); }
+    copy.snapshot.values = debug::decodeLossless(saved).at("values");
+    const auto decoded = copy.evaluationRoot();
+    if (!decoded || decoded->at("buffers").at("Ids").at(0) != word ||
+        decoded->at("probes").at("bounds").at("matchedCount") != matched) {
+        return RHITestResult::fail("Offline capture or probe mismatch at " + point);
+    }
+    return RHITestResult::pass();
+}
+
 class DebugControlGPUProbeTest final : public RHITest {
 public:
     DebugControlGPUProbeTest() { name = "DebugControl fixed GPU probes watch and binding restoration"; type = RHITestType::Command; }
@@ -488,9 +897,12 @@ public:
             {{"id", "Signed"}, {"name", "signed"}, {"operation", "outOfBounds"}, {"count", 4}, {"lower", -1}, {"upper", 1}},
             {{"id", "Records"}, {"name", "packed"}, {"operation", "count"}, {"field", "source"}, {"count", 2}, {"predicate", "eq"}, {"value", 1}}
         }}};
-        auto lateSpec = specs; lateSpec["checkpoint"] = "Late";
-        lateSpec["resources"] = {{{"id", "Sentinel"}, {"count", 1}}};
-        const auto response = call(runtime, "gpu.probe", {{"batches", {specs, lateSpec}}});
+        auto liveSpec = specs;
+        liveSpec["resources"] = {{{"id", "Ids"}, {"count", 4}}};
+        auto lateSpec = liveSpec;
+        lateSpec["checkpoint"] = "Late";
+        lateSpec["resources"].push_back({{"id", "Sentinel"}, {"count", 1}});
+        const auto response = call(runtime, "gpu.probe", {{"batches", {liveSpec, lateSpec}}});
         if (response["status"] != "ok") { return RHITestResult::fail(response.dump()); }
         const auto early = response["result"]["jobs"][0]["job"], late = response["result"]["jobs"][1]["job"];
         const auto watch = call(runtime, "watch.create", {{"probe", lateSpec}, {"everyExecutions", 2},
@@ -549,6 +961,14 @@ public:
         // No rebind: debug instrumentation must restore heap, pipeline and push data.
         if (auto commandResult = commands.dispatch(1); !commandResult) { return RHITestResult::fail(std::string("dispatch failed: ") + render::resultToString(commandResult)); }
         runtime.boundary(commands, "Late", 0, "Probe", bindings, DebugValue::object());
+        // An additional visit cannot replace the binding seen by the batch.
+        runtime.boundary(commands, "Early", 0, "Probe", {}, DebugValue::object());
+        const DebugResourceBinding other[] = {
+            {.id = "Wide", .buffer = signedValues.get(), .state = ResourceState::ShaderRead, .layout = "u64"},
+            {.id = "Raw", .buffer = signedValues.get(), .state = ResourceState::ShaderRead, .layout = "raw"},
+            {.id = "Unknown", .buffer = signedValues.get(), .state = ResourceState::ShaderRead, .layout = "Unregistered"},
+            {.id = "Uninitialized", .buffer = signedValues.get(), .state = ResourceState::Undefined}};
+        runtime.boundary(commands, "AfterPass", 0, "Probe", other, DebugValue::object());
         runtime.endExecution(true); runtime.poll();
         if (call(runtime, "jobs.get", {{"job", early}})["result"]["state"] != "Recorded") {
             return RHITestResult::fail("Probe not recorded or was published before submission: " + call(runtime, "jobs.get", {{"job", early}}).dump());
@@ -564,6 +984,28 @@ public:
             a["finite"]["min"] != -2.5 || a["finite"]["max"] != 5.0 || a["finite"]["firstIndex"] != 2 ||
             a["signed"]["matchedCount"] != 2 || a["signed"]["min"] != INT32_MIN || a["signed"]["max"] != INT32_MAX ||
             a["packed"]["matchedCount"] != 1) { return RHITestResult::fail("GPU reduction mismatch: " + first.dump() + second.dump()); }
+        const auto description = call(runtime, "rg.describe").at("result");
+        const auto& points = description.at("passes").at(0).at("checkpointResources");
+        for (const auto* point : {"Early", "Late"}) {
+            const auto& ids = points.at(point).at(0);
+            if (ids.at("id") != "Ids" || ids.at("layout") != "u32" ||
+                ids.at("size") != kCount * sizeof(uint32_t) || ids.at("offset") != 0 ||
+                ids.at("capture") != true || ids.at("probe") != true) {
+                return RHITestResult::fail("Submitted ID buffer was missing from checkpoint discovery");
+            }
+        }
+        const auto& diagnostic = points.at("AfterPass");
+        if (diagnostic.size() != 4 ||
+            diagnostic.at(0).at("capture") != true || diagnostic.at(0).at("probe") != false ||
+            diagnostic.at(1).at("requiresLayout") != true || diagnostic.at(1).at("probe") != true ||
+            diagnostic.at(2).at("capture") != false || diagnostic.at(2).at("probe") != false ||
+            diagnostic.at(3).at("capture") != false || diagnostic.at(3).at("probe") != false) {
+            return RHITestResult::fail("Unusable layout or state advertised as a supported binding: " + diagnostic.dump());
+        }
+        auto checked = checkCheckpointExport(context, runtime, early.get<std::string>(), "Early", 11, kCount - 200);
+        if (!checked.passed) { return checked; }
+        checked = checkCheckpointExport(context, runtime, late.get<std::string>(), "Late", 22, kCount - 201);
+        if (!checked.passed) { return checked; }
         const auto restored = call(runtime, "eval", {{"job", late}, {"expression", "buffers.Sentinel[0]"}});
         if (restored["result"]["value"] != 22) { return RHITestResult::fail("Probe disturbed original compute binding: " + restored.dump()); }
         const auto triggered = call(runtime, "watch.get", {{"watch", watch}});
@@ -659,6 +1101,9 @@ public:
     }
 };
 
+METALLIC_REGISTER_RHI_TEST(DebugControlShadowRayTest);
+METALLIC_REGISTER_RHI_TEST(DebugControlStreamShadowTest);
+METALLIC_REGISTER_RHI_TEST(DebugControlPassOutputsTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlGPUProbeTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlCaptureTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlObserverLifecycleTest);

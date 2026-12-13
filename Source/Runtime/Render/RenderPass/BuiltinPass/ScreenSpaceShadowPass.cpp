@@ -25,6 +25,7 @@ public:
     }
 
     bool supportsFrameOverlap() const override { return !METALLIC_HAS_NRD; }
+    std::vector<std::string> debugCheckpoints() const override { return {"ShadowRayCapture", "AfterPass"}; }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
