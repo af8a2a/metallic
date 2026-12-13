@@ -9,6 +9,16 @@
 
 namespace metallic::render {
 
+// Keep a demand batch per queued frame. The first page can exceed the
+// per-frame byte limit. Unbounded uploads keep the full pressure reserve.
+inline constexpr uint64_t meshletStreamPrefetchReserveBytes(uint64_t pressureBytes,
+    uint64_t uploadLimit, uint64_t largestAlignedPage, uint32_t queuedFrames)
+{
+    if (uploadLimit == 0) { return pressureBytes; }
+    const uint64_t batch = std::max(uploadLimit, largestAlignedPage);
+    return batch > pressureBytes / queuedFrames ? pressureBytes : batch * queuedFrames;
+}
+
 struct MeshletStreamPrefetchCamera {
     std::array<float, 3> eye{0, 0, 0};
     std::array<float, 3> center{0, 0, -1};

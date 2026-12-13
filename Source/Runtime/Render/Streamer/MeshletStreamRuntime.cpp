@@ -449,15 +449,16 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
     minPrefetchPageBytes_ = pageSizes.smallestRefinement;
     adaptivePageRetention_ = desc.adaptivePageRetention && coldPageRetentionFrames_ != 0;
     if (adaptivePageRetention_) {
-        // Eight upload batches provide bounded turnover space, instead of
-        // discarding 30% of a useful cache. Half remains reserved for demand;
-        // speculative pages may use only the surplus after that reserve.
+        // Keep the reclaim target and pressure trigger independent of
+        // the spare bytes required to admit speculative pages.
         const uint64_t uploadBudget = std::min(maxResidentBytes_,
             maxUploadBytesPerFrame_ != 0 ? maxUploadBytesPerFrame_ : 8ull * 1024ull * 1024ull);
         geometryReclaimReserveBytes_ = std::min(maxResidentBytes_ / 8u,
             std::max(uploadBudget * 8u, pageSizes.largest * 2u));
         geometryReclaimReserveBytes_ -= geometryReclaimReserveBytes_ % kMeshletStreamStorageAlignment;
-        geometryDemandReserveBytes_ = geometryReclaimReserveBytes_ / 2u;
+        geometryDemandReserveBytes_ = meshletStreamPrefetchReserveBytes(geometryReclaimReserveBytes_ / 2u,
+            maxUploadBytesPerFrame_, alignUp(pageSizes.largest, kMeshletStreamStorageAlignment),
+            std::max(desc.queuedFrameCount, 1u));
     }
     if (!residency_.initialize(
             MeshletStreamResidencyDesc{
