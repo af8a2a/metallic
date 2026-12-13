@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "materialRoot": "../../..",
+  "materials": [
+    "asset://Characters/Gemini/Groom/Silk.material",
+    "asset://Characters/Gemini/Groom/Shadow.material",
+    "asset://Characters/Gemini/Groom/Silver.material"
+  ],
+  "binaryData": "Fringe.mgrm"
+}

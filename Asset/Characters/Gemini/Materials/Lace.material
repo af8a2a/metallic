@@ -1,0 +1,22 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiLaceCutout.materialdef",
+  "features": {
+    "alphaMode": "mask",
+    "doubleSided": true
+  },
+  "parameters": {
+    "alphaCutoff": 0.44,
+    "occlusionStrength": 0.8,
+    "normalScale": 0.72
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/LaceCutout_Albedo.png",
+    "normalTexture": "asset://Characters/Gemini/Textures/LaceCutout_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/LaceCutout_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/LaceCutout_ORM.png"
+  },
+  "valueParameters": {}
+}

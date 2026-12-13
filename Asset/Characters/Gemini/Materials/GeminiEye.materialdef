@@ -1,0 +1,195 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "OpenPBR.Value",
+  "defaults": {
+    "featurePolicies": {
+      "metalness": "Auto",
+      "transmission": "Auto"
+    },
+    "features": {
+      "alphaMode": "opaque",
+      "doubleSided": false,
+      "unlit": false
+    },
+    "parameters": {
+      "alphaCutoff": 0.5,
+      "attenuationColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "attenuationDistance": 0.0,
+      "baseColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "diffuseTransmission": 0.0,
+      "diffuseTransmissionColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "displacementCenter": 0.5,
+      "displacementMagnitude": 0.0,
+      "emission": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "ior": 1.376,
+      "metalness": 0.0,
+      "normalScale": 0.65,
+      "occlusionStrength": 1.0,
+      "opacity": 1.0,
+      "roughness": 0.08,
+      "specularColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "specularWeight": 1.0,
+      "thickness": 0.0,
+      "transmission": 0.0
+    },
+    "resources": {
+      "baseColorTexture": null,
+      "metallicRoughnessTexture": null,
+      "normalTexture": null,
+      "occlusionTexture": null,
+      "emissiveTexture": null,
+      "specularTexture": null,
+      "specularColorTexture": null,
+      "transmissionTexture": null,
+      "thicknessTexture": null,
+      "diffuseTransmissionTexture": null,
+      "diffuseTransmissionColorTexture": null,
+      "displacementTexture": null,
+      "customTexture0": null,
+      "customTexture1": null,
+      "customTexture2": null,
+      "customTexture3": null,
+      "customTexture4": null,
+      "customTexture5": null,
+      "customTexture6": null,
+      "customTexture7": null
+    },
+    "valueParameters": {}
+  },
+  "surfaceProgram": {
+    "version": 2,
+    "nodes": {
+      "uv": {
+        "op": "uv"
+      },
+      "alb": {
+        "op": "textureSampleLinear",
+        "texture": "baseColor",
+        "footprint": "RayCone",
+        "args": [
+          {
+            "ref": "uv"
+          },
+          0.0
+        ]
+      },
+      "eyeN": {
+        "op": "normalMap",
+        "args": [
+          {
+            "op": "textureSampleLinear",
+            "texture": "normal",
+            "footprint": "RayCone",
+            "args": [
+              {
+                "ref": "uv"
+              },
+              0.0
+            ]
+          }
+        ]
+      },
+      "gn": {
+        "op": "geometryNormal"
+      },
+      "gnY": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [
+          {
+            "ref": "gn"
+          }
+        ]
+      },
+      "lidShadow": {
+        "op": "mix",
+        "args": [
+          [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          [
+            0.44,
+            0.39,
+            0.48,
+            1.0
+          ],
+          {
+            "op": "smoothstep",
+            "args": [
+              0.16,
+              0.56,
+              {
+                "ref": "gnY"
+              }
+            ]
+          }
+        ]
+      },
+      "finalAlb": {
+        "op": "mul",
+        "args": [
+          {
+            "ref": "alb"
+          },
+          {
+            "ref": "lidShadow"
+          }
+        ]
+      }
+    },
+    "outputs": {
+      "baseDiffuseRoughness": 0.14,
+      "coatIOR": 1.376,
+      "coatNormalTS": [
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "coatRoughness": 0.006,
+      "coatWeight": 1.0,
+      "normalTS": {
+        "ref": "eyeN"
+      },
+      "subsurfaceColor": [
+        0.95,
+        0.72,
+        0.78,
+        1.0
+      ],
+      "subsurfaceRadius": 0.25,
+      "subsurfaceWeight": 0.1,
+      "surfaceBaseColor": {
+        "ref": "finalAlb"
+      },
+      "surfaceEmission": 0.0,
+      "surfaceMetallic": 0.0,
+      "surfaceRoughness": 0.085
+    }
+  }
+}

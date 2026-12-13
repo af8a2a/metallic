@@ -1,0 +1,188 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "OpenPBR.Value",
+  "defaults": {
+    "featurePolicies": {
+      "metalness": "Auto",
+      "transmission": "Auto"
+    },
+    "features": {
+      "alphaMode": "opaque",
+      "doubleSided": true,
+      "unlit": false
+    },
+    "parameters": {
+      "alphaCutoff": 0.5,
+      "attenuationColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "attenuationDistance": 0.0,
+      "baseColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "diffuseTransmission": 0.0,
+      "diffuseTransmissionColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "displacementCenter": 0.5,
+      "displacementMagnitude": 0.0,
+      "emission": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "ior": 1.66,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "occlusionStrength": 1.0,
+      "opacity": 1.0,
+      "roughness": 1.0,
+      "specularColor": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "specularWeight": 1.0,
+      "thickness": 0.0,
+      "transmission": 0.0
+    },
+    "resources": {
+      "baseColorTexture": null,
+      "metallicRoughnessTexture": null,
+      "normalTexture": null,
+      "occlusionTexture": null,
+      "emissiveTexture": null,
+      "specularTexture": null,
+      "specularColorTexture": null,
+      "transmissionTexture": null,
+      "thicknessTexture": null,
+      "diffuseTransmissionTexture": null,
+      "diffuseTransmissionColorTexture": null,
+      "displacementTexture": null,
+      "customTexture0": null,
+      "customTexture1": null,
+      "customTexture2": null,
+      "customTexture3": null,
+      "customTexture4": null,
+      "customTexture5": null,
+      "customTexture6": null,
+      "customTexture7": null
+    },
+    "valueParameters": {
+      "0": [
+        0.28,
+        0.07,
+        0.92,
+        1.0
+      ],
+      "1": [
+        0.06,
+        0.015,
+        0.18,
+        1.0
+      ],
+      "2": [
+        0.08,
+        0.08,
+        0.08,
+        0.08
+      ],
+      "3": [
+        0.35,
+        0.35,
+        0.35,
+        0.35
+      ],
+      "4": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "5": [
+        0.02,
+        0.02,
+        0.02,
+        0.02
+      ],
+      "6": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "surfaceProgram": {
+    "version": 2,
+    "nodes": {
+      "pCol": {
+        "op": "parameter",
+        "index": 0
+      },
+      "pEmi": {
+        "op": "parameter",
+        "index": 1
+      },
+      "pRgh": {
+        "op": "parameter",
+        "index": 2
+      },
+      "pMet": {
+        "op": "parameter",
+        "index": 3
+      },
+      "pCW": {
+        "op": "parameter",
+        "index": 4
+      },
+      "pCR": {
+        "op": "parameter",
+        "index": 5
+      },
+      "pSSS": {
+        "op": "parameter",
+        "index": 6
+      }
+    },
+    "outputs": {
+      "coatIOR": 1.66,
+      "coatRoughness": {
+        "ref": "pCR"
+      },
+      "coatWeight": {
+        "ref": "pCW"
+      },
+      "subsurfaceColor": [
+        1.0,
+        0.92,
+        0.96,
+        1.0
+      ],
+      "subsurfaceRadius": 0.35,
+      "subsurfaceWeight": {
+        "ref": "pSSS"
+      },
+      "surfaceBaseColor": {
+        "ref": "pCol"
+      },
+      "surfaceEmission": {
+        "ref": "pEmi"
+      },
+      "surfaceMetallic": {
+        "ref": "pMet"
+      },
+      "surfaceRoughness": {
+        "ref": "pRgh"
+      }
+    }
+  }
+}

@@ -50,10 +50,16 @@
 
 ---
 
-### 3. Runtime Character Rigging, Live GPU Morphs & SMP Soft-Body Dynamics (Local Character Pipeline)
+### 3. Runtime Character Rigging, Live GPU Morphs & SMP Soft-Body Dynamics
+
+The **[Gemini walk sample](Asset/Characters/Gemini/README.md)** ships with a skinned character, 4-layer native 3D Groom strands (coreless hair, brows, lashes), 19 OpenPBR materials, and an in-place walk cycle. Binary character assets under `Asset/Characters/**` are stored via **Git LFS** (ensure `git-lfs` is installed and run `git lfs pull` after cloning). Build the optional `HighQualityCharacter` target and launch the preset from the repository root, or play [Gemini.glb](Asset/Characters/Gemini/Gemini.glb) in a standalone glTF viewer.
+
+```powershell
+HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiWalk.lookdev_preset.json
+```
 
 > [!NOTE]
-> Metallic ships the complete `CharacterRigSubsystem` runtime, fused GPU DQS + sparse morph compute kernels, the dockable **`Character Rig`** editor panel, and asset conversion tools under `Tools/`. The verification renders below were generated locally on RTX 5070 Ti using the flagship portrait pipeline (Lumen GI + SkinSSS + 3D Groom hair/brows/lashes + DLSS-DLAA) with external character/outfit assets. **Third-party character and outfit assets remain local via `.gitignore`, are not distributed in this repository, and are skipped automatically in CI.**
+> Metallic ships the `CharacterRigSubsystem` runtime, fused GPU DQS + sparse morph compute kernels, the dockable **`Character Rig`** editor panel, and asset conversion tools under `Tools/`. The renders below were generated locally on RTX 5070 Ti using the flagship portrait pipeline (Lumen GI + SkinSSS + 3D Groom hair/brows/lashes + DLSS-DLAA). **The external characters and outfits shown in these comparisons remain local. CI skips tests that depend on them.**
 
 | Live GPU Lock-Step Body & Outfit Morphs (M2.2) | Custom SMP Cloth Chains & 13-Capsule Anti-Penetration (M2.3) |
 | :---: | :---: |

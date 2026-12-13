@@ -1,0 +1,40 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiVelvet.materialdef",
+  "features": {
+    "doubleSided": false,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "occlusionStrength": 0.82,
+    "normalScale": 0.36
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/EarSilk_Albedo.jpg",
+    "normalTexture": "asset://Characters/Gemini/Textures/EarSilk_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/EarSilk_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/EarSilk_ORM.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.78,
+      0.78,
+      0.78,
+      0.78
+    ],
+    "1": [
+      0.88,
+      0.82,
+      0.98,
+      1.0
+    ],
+    "2": [
+      0.54,
+      0.54,
+      0.54,
+      0.54
+    ]
+  }
+}

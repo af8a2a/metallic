@@ -1,3 +1,11 @@
 # Preserve the exact exported bytes covered by native Nsight fixture provenance.
 /tests/perf/fixtures/NsightSourceReal.csv -text
 /tests/perf/fixtures/NsightSourceSelectedRange.csv -text
+
+# Track shipped character binary assets via Git LFS (scoped forward-only to avoid impacting legacy Asset/ files or parallel worktrees).
+Asset/Characters/**/*.glb filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/**/*.mgrm filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/**/*.mcskin.bin filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/**/*.png filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/**/*.jpg filter=lfs diff=lfs merge=lfs -text
+

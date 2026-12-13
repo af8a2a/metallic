@@ -1,0 +1,10 @@
+{
+  "name": "GeminiWalk",
+  "label": "Gemini / Walk",
+  "category": "Locomotion",
+  "durationSeconds": 1.1333333333333333,
+  "frameCount": 69,
+  "sampleRateHz": 60,
+  "loopHint": true,
+  "strideMeters": 1.065
+}

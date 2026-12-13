@@ -771,7 +771,7 @@ add_executable(MetallicGroomSample
 target_link_libraries(MetallicGroomSample PRIVATE MetallicEditor)
 configure_metallic_editor_sample(MetallicGroomSample)
 
-# Local-only reconstructed character LookDev/test entry; excluded from default and CI builds.
+# Optional character LookDev entry for the bundled Gemini sample and local assets.
 add_executable(HighQualityCharacter EXCLUDE_FROM_ALL
     Samples/HighQualityCharacterSampleMain.cpp
 )

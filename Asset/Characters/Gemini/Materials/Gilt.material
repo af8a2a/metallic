@@ -1,0 +1,19 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiMetal.materialdef",
+  "features": {
+    "doubleSided": true
+  },
+  "parameters": {
+    "normalScale": 0.28,
+    "occlusionStrength": 0.85
+  },
+  "resources": {
+    "normalTexture": "asset://Characters/Gemini/Textures/Gilt_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Gilt_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Gilt_ORM.png"
+  },
+  "valueParameters": {}
+}

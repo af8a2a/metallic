@@ -50,10 +50,16 @@
 
 ---
 
-### 3. 运行时角色驱动、GPU 实时身材滑块与 SMP 软体物理（本地角色管线）
+### 3. 运行时角色驱动、GPU 实时身材滑块与 SMP 软体物理
+
+**[Gemini 行走样例](Asset/Characters/Gemini/README.md)** 随库提供蒙皮角色、4 层原生 3D Groom（无管芯发丝与眉睫）、19 项 OpenPBR 材质和一段原地行走循环。该角色二进制资产托管在 **Git LFS**（`Asset/Characters/**`），克隆后请确认已安装 `git-lfs` 并执行 `git lfs pull`。单独构建 `HighQualityCharacter` 目标后，从仓库根目录启动预设即可播放，也可以直接在 glTF 查看器中打开 [Gemini.glb](Asset/Characters/Gemini/Gemini.glb)。
+
+```powershell
+HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiWalk.lookdev_preset.json
+```
 
 > [!NOTE]
-> 仓库内置完整的 `CharacterRigSubsystem` 运行时、GPU DQS + 单 Pass 稀疏形变内核、编辑器 **`Character Rig`** 控制面板以及 `Tools/` 下的角色/服装/毛发转换工具链。下列对比图基于本地外部角色与服装资产在 RTX 5070 Ti 旗舰管线（Lumen GI + SkinSSS + 3D Groom 发丝/眉睫 + DLSS-DLAA）上实时渲染验证，**第三方角色与服装资产遵循 `.gitignore` 策略保留在本地，不随仓库分发，CI 自动跳过**。
+> 仓库内置 `CharacterRigSubsystem` 运行时、GPU DQS + 单 Pass 稀疏形变内核、编辑器 **`Character Rig`** 控制面板以及 `Tools/` 下的角色/服装/毛发转换工具链。下列对比图使用本地外部角色与服装资产，在 RTX 5070 Ti 旗舰管线（Lumen GI + SkinSSS + 3D Groom 发丝/眉睫 + DLSS-DLAA）上实时渲染。**这些对比图中的角色与服装保留在本地，CI 自动跳过依赖它们的测试。**
 
 | GPU 实时身材 + 服装锁步滑块（M2.2） | 定制 SMP 服装链与 13 组形态耦合防穿透（M2.3） |
 | :---: | :---: |

@@ -1,0 +1,19 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiEye.materialdef",
+  "features": {
+    "doubleSided": false,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.6,
+    "ior": 1.376
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/GeminiEyes.png",
+    "normalTexture": "asset://Characters/Gemini/Textures/IrisRelief.png"
+  },
+  "valueParameters": {}
+}

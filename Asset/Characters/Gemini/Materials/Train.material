@@ -1,0 +1,51 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiSilk.materialdef",
+  "features": {
+    "doubleSided": true
+  },
+  "parameters": {
+    "occlusionStrength": 0.88,
+    "normalScale": 0.38
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/Train_Albedo.jpg",
+    "normalTexture": "asset://Characters/Gemini/Textures/Satin_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Train_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Train_ORM.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.55,
+      0.55,
+      0.55,
+      0.55
+    ],
+    "1": [
+      0.26,
+      0.26,
+      0.26,
+      0.26
+    ],
+    "2": [
+      0.22,
+      0.22,
+      0.22,
+      0.22
+    ],
+    "3": [
+      0.22,
+      0.22,
+      0.22,
+      0.22
+    ],
+    "4": [
+      0.92,
+      0.86,
+      1.0,
+      1.0
+    ]
+  }
+}

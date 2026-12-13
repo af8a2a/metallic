@@ -1,0 +1,51 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiSilk.materialdef",
+  "features": {
+    "doubleSided": true
+  },
+  "parameters": {
+    "occlusionStrength": 0.88,
+    "normalScale": 0.38
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/CorsetInset_Albedo.jpg",
+    "normalTexture": "asset://Characters/Gemini/Textures/Satin_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/CorsetInset_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/CorsetInset_ORM.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.4,
+      0.4,
+      0.4,
+      0.4
+    ],
+    "1": [
+      0.12,
+      0.12,
+      0.12,
+      0.12
+    ],
+    "2": [
+      0.22,
+      0.22,
+      0.22,
+      0.22
+    ],
+    "3": [
+      0.28,
+      0.28,
+      0.28,
+      0.28
+    ],
+    "4": [
+      0.98,
+      0.96,
+      1.0,
+      1.0
+    ]
+  }
+}

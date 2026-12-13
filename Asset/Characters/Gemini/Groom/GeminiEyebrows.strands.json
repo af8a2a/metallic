@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "materialRoot": "../../..",
+  "materials": [
+    "asset://Characters/Gemini/Groom/EyebrowCore.material",
+    "asset://Characters/Gemini/Groom/EyebrowSoft.material"
+  ],
+  "binaryData": "GeminiEyebrows.mgrm"
+}

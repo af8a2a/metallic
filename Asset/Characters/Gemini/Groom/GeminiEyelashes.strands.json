@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "materialRoot": "../../..",
+  "materials": [
+    "asset://Characters/Gemini/Groom/EyelashPrimary.material",
+    "asset://Characters/Gemini/Groom/EyelashFine.material"
+  ],
+  "binaryData": "GeminiEyelashes.mgrm"
+}

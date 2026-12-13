@@ -18,6 +18,8 @@ jobs:
           persist-credentials: false
           # CMake initializes only its required submodules, not optional/licensed assets.
           submodules: false
+          # Pull Git LFS character assets under Asset/Characters/** required by TestGeminiCharacter.py.
+          lfs: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

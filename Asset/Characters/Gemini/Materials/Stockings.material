@@ -1,0 +1,24 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiStockings.materialdef",
+  "features": {
+    "alphaMode": "blend",
+    "doubleSided": false
+  },
+  "parameters": {
+    "opacity": 0.34,
+    "thinFabricGrazing": 2.85,
+    "thinFabricDenier": 28.0,
+    "ior": 1.48,
+    "normalScale": 0.26,
+    "occlusionStrength": 0.65
+  },
+  "resources": {
+    "normalTexture": "asset://Characters/Gemini/Textures/Stockings_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Stockings_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Stockings_ORM.png"
+  },
+  "valueParameters": {}
+}

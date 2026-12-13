@@ -1,0 +1,66 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://LookDev/GroomShowcase/Candidates/ChestnutLob/Materials/BisquePortraitSkin.materialdef",
+  "features": {
+    "doubleSided": false,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "occlusionStrength": 0.56,
+    "normalScale": 0.26,
+    "ior": 1.38
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/BodySkin_Albedo.jpg",
+    "normalTexture": "asset://Characters/Gemini/Textures/BodySkin_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/BodySkin_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/BodySkin_ORM.png",
+    "customTexture0": "asset://Characters/Gemini/Textures/Pores.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.52,
+      0.52,
+      0.52,
+      0.52
+    ],
+    "1": [
+      0.44,
+      0.44,
+      0.44,
+      0.44
+    ],
+    "2": [
+      0.96,
+      0.64,
+      0.59,
+      1.0
+    ],
+    "3": [
+      0.055,
+      0.055,
+      0.055,
+      0.055
+    ],
+    "4": [
+      0.06,
+      0.06,
+      0.06,
+      0.06
+    ],
+    "5": [
+      0.028,
+      0.028,
+      0.028,
+      0.028
+    ],
+    "6": [
+      1.08,
+      1.08,
+      1.08,
+      1.08
+    ]
+  }
+}

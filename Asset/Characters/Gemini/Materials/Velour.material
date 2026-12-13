@@ -1,0 +1,39 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiVelvet.materialdef",
+  "features": {
+    "doubleSided": true
+  },
+  "parameters": {
+    "occlusionStrength": 0.92,
+    "normalScale": 0.58
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/Velour_Albedo.jpg",
+    "normalTexture": "asset://Characters/Gemini/Textures/Velour_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Velour_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Velour_ORM.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.74,
+      0.74,
+      0.74,
+      0.74
+    ],
+    "1": [
+      0.58,
+      0.36,
+      0.9,
+      1.0
+    ],
+    "2": [
+      0.42,
+      0.42,
+      0.42,
+      0.42
+    ]
+  }
+}

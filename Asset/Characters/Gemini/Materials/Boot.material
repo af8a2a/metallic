@@ -1,0 +1,21 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Materials/GeminiLeather.materialdef",
+  "features": {
+    "doubleSided": false,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "occlusionStrength": 0.92,
+    "normalScale": 0.52
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/Boot_Albedo.jpg",
+    "normalTexture": "asset://Characters/Gemini/Textures/Boot_Normal.png",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Boot_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Boot_ORM.png"
+  },
+  "valueParameters": {}
+}
