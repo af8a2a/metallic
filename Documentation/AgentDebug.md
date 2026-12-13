@@ -75,13 +75,13 @@ python $agent stats .cache/orbit --frame 2 --resource Deferred.color
 python $agent export .cache/orbit --frame 2 --resource Deferred.motionVectors --view motion --output .cache/flow.png
 python $agent export .cache/orbit --frame 2 --resource Deferred.color --output .cache/lighting.exr
 
-python $agent plan .cache/orbit --frame 1 --resources VBuffer.depth,VBuffer.visibility,Deferred.color --roi 144,64,48,48 |
+python $agent plan .cache/orbit --frame 1 --at VBuffer/AfterPass --resources VBuffer.depth,VBuffer.visibility --roi 144,64,48,48 |
     Set-Content -Encoding utf8 .cache/inspect.json
 python $agent replay .cache/orbit --executable $exe --until-frame 1 --inspect-plan '@.cache/inspect.json' --output .cache/roi
 python $agent pixel .cache/roi --frame 1 --x 164 --y 89
 ```
 
-- `graph` 给出已声明的依赖。`resources` 给出实际经过的边界、纹理尺寸、缓冲区布局、可采集性及限制。一个资源出现在多个位置时用 `--at Pass/Checkpoint` 选择。详情见[检查点发现](DebugCheckpointDiscovery.md)。
+- `graph` 给出已声明的依赖。`resources` 给出实际经过的边界、纹理尺寸、缓冲区布局、可采集性及限制。资源出现在多个位置时，`plan` 会列出可选的检查点。用 `--at Pass/Checkpoint` 选择一个位置，例如 `--at Deferred/DeferredLighting --resources Deferred.color`。要组合不同位置的区域，可合并多次规划得到的 `captures` 数组。详情见[检查点发现](DebugCheckpointDiscovery.md)。
 - `captures` 中每项指定 `frame` 为整数或 `"all"`、`pass`、可选 `checkpoint` 和 `resources` 或 `probes`。默认检查点是 `AfterPass`。纹理使用左上角为原点的 mip 0 `roi`，省略时采左上角一个像素，体纹理另指定 `slice` 和 `sliceCount`。缓冲区按元素给 `offset` 和 `count`。原生默认单帧最多 8 个任务，单任务与单帧回读各限 16 MiB。缩小 ROI 可以减少回读开销。
 - `--inspect-plan` 可替换采集清单、保存帧、触发器、路径跟踪、校验和预算。镜头、设置和事件沿用原用例。重新选择探针时请同步更新依赖它的触发器。超过截断帧的触发器可能没有有效采样。
 - `pixel` 按检查点给出各层数值和原始存储位。在同一执行、同一检查点、同一采样能取得可见性、可见簇、活跃组、实例与几何记录时，可继续追到实例、材质和 LOD。缺少覆盖时会报告缺失信息。这里提供检查点采样，无法列出每次光栅写入。示例的缓冲区范围针对指定样例，换场景后先查实际布局和容量。

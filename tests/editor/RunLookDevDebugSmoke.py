@@ -92,10 +92,12 @@ def smoke(exe, root, validation):
     result = Runner.run(exe, root / "replay", replay=changed.path, until_frame=4)
     check(result["status"] == "passed" and result["frames"] == 5, result)
     check(result["reproduction"]["artifacts"]["compared"] == 1, "No GPU readback comparison")
-    plan = Queries.plan(baseline, 0, ["FinalBlit.color"], [12, 12, 24, 32])
+    # The same texture is available at PostprocessParameters and AfterPass.
+    at = "FinalBlit/PostprocessParameters"
+    plan = Queries.plan(baseline, 0, ["FinalBlit.color"], [12, 12, 24, 32], at=at)
     Runner.run(exe, root / "inspection", replay=baseline.path, until_frame=0, inspect_plan=plan)
     inspected = Bundle(root / "inspection")
-    check(inspected.saved == {0} and inspected.artifact(0, "FinalBlit.color").metadata["roi"]["width"] == 24,
+    check(inspected.saved == {0} and inspected.artifact(0, "FinalBlit.color", at).metadata["roi"]["width"] == 24,
           "First-frame inspection ROI failed")
     check(inspected.frame(0)["losslessSha256"] == baseline.frame(0)["losslessSha256"], "Inspection changed pixels")
     window = Runner.run_spec(exe, {**case, "saveFrames": "none", "validation": validation}, root / "window")

@@ -92,7 +92,10 @@ def plan(bundle, frame, resources, roi=None, at=None):
             if desc.get("kind") == "texture" and desc["captureSupported"]:
                 candidates.append((point, desc))
         available(candidates, f"No readable texture {name} on frame {frame}")
-        require(len(candidates) == 1, "Multiple boundaries observed. Select --at PASS/CHECKPOINT")
+        if len(candidates) > 1:
+            choices = list(dict.fromkeys(p["pass"] + "/" + p["checkpoint"] for p, _ in candidates))
+            require(len(choices) > 1, f"Repeated checkpoint {choices[0]} for {name} cannot be selected uniquely")
+            raise Problem("InvalidArgument", f"Multiple checkpoints for {name}. Choose --at from " + ", ".join(choices[:8]))
         point, desc = candidates[0]
         w, h = desc["width"], desc["height"]
         region = rect(roi) if roi is not None else (0, 0, w, h)

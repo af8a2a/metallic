@@ -155,6 +155,18 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(Problem):
             Runner.run("unused", self.root / "B", replay=self.a.path, inspect_plan={"seed": 7})
 
+    def test_plan_requires_explicit_checkpoint_for_shared_texture(self):
+        point = self.a.checkpoints(2)[0]
+        run = SimpleNamespace(checkpoints=lambda frame: [{**point, "checkpoint": "PostprocessParameters"}, point])
+        with self.assertRaisesRegex(Problem, "Final/PostprocessParameters, Final/AfterPass"):
+            Queries.plan(run, 2, ["Final.color"])
+        for checkpoint in ("AfterPass", "PostprocessParameters"):
+            plan = Queries.plan(run, 2, ["Final.color"], at="Final/" + checkpoint)
+            self.assertEqual(plan["captures"][0]["checkpoint"], checkpoint)
+        repeated = SimpleNamespace(checkpoints=lambda frame: [point, point])
+        with self.assertRaisesRegex(Problem, "Repeated checkpoint Final/AfterPass"):
+            Queries.plan(repeated, 2, ["Final.color"], at="Final/AfterPass")
+
     def test_case_schema_and_examples(self):
         result = execute("case-schema", {})
         schema = result["schema"]
