@@ -145,6 +145,10 @@ void printUsage()
         "  --wrinkle-strength <val>     Scale M4.3 dynamic skin wrinkle normal/cavity/roughness strength [0.0..2.5]\n"
         "  --wrinkle-debug              Overlay M4.3 color-coded 6-zone UV wrinkle mask on HeadSkin\n"
         "  --capture-m43-showcase <dir> Capture 9-shot M4.3 dynamic skin wrinkle A/B macro comparison suite to <dir>\n"
+        "  --head-gaze / --no-head-gaze Enable/disable M4.4 RaceMenu coordinated Spine2+Neck+Head+Eye camera tracking\n"
+        "  --head-gaze-weight <val>     Set M4.4 head/neck gaze follow weight [0.0..1.2]\n"
+        "  --breath-lip / --no-breath-lip Toggle M4.4 micro-breathing lip parting synced to breathing phase\n"
+        "  --capture-m44-showcase <dir> Capture 11-shot M4.4 eyelid coupling, breath lip parting & RaceMenu gaze suite to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -3435,6 +3439,370 @@ int runM43WrinkleShowcaseCapture(
     return 0;
 }
 
+int runM44PhysioShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M44Showcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[M44Showcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M44Showcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    for (const auto& src : document.sources()) {
+        const std::string lowId = toLowerAscii(src.id);
+        if (lowId.find("blindfold") != std::string::npos ||
+            lowId.find("mask") != std::string::npos ||
+            lowId.find("hat") != std::string::npos) {
+            (void)document.Scene::setSourceEnabled(src.id, false);
+        }
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::RelaxedStudio;
+    initRig.breathingEnabled = false;
+    initRig.idleMicroMotionEnabled = false;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.dynamicWrinklesEnabled = true;
+    initRig.autoBlinkEnabled = false;
+    initRig.eyeMicroSaccadesEnabled = false;
+    initRig.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M44Showcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M44Showcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M44Showcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 22.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Bootstrap 1 frame so CharacterRigSubsystem initializes & auto-loads AnnieFullBody.dna
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FaceCloseup;
+        bootCamCtrl.focalLengthMm = 105.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M44Showcase] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig() || !rig->hasRigLogicDna()) {
+        spdlog::error("[M44Showcase] CharacterRigSubsystem or OpenRigLogic DNA unavailable.");
+        return 1;
+    }
+
+    struct M44Shot {
+        const char* name;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+        CharacterEyeGazeMode gazeMode;
+        bool headGazeEnabled;
+        float headGazeWeight;
+        float manualYawDeg;
+        float manualPitchDeg;
+        float eyelidPitchFollow;
+        float eyelidYawCouple;
+        float gazeBrowLift;
+        bool breathingEnabled;
+        bool breathLipEnabled;
+        float breathLipAmp;
+        float fixedTimeSec;
+    };
+
+    const std::vector<M44Shot> shots = {
+        // 1-2: Downward Gaze Eyelid Coupling A/B (upper lid drapes down smoothly, no exposed upper sclera)
+        {
+            "01_LookDown_Coupling_OFF",
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.0f, 0.0f, 0.80f, 0.015f,
+            CharacterEyeGazeMode::Manual, false, 0.0f, 0.0f, -10.5f, 0.0f, 0.0f, 0.0f,
+            false, false, 0.0f, 0.0f,
+        },
+        {
+            "02_LookDown_Coupling_ON",
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.0f, 0.0f, 0.80f, 0.015f,
+            CharacterEyeGazeMode::Manual, false, 0.0f, 0.0f, -10.5f, 1.0f, 0.65f, 0.55f,
+            false, false, 0.0f, 0.0f,
+        },
+        // 3-4: Upward Gaze Eyelid + Brow Lift + Subtle Forehead Crease A/B
+        {
+            "03_LookUp_Coupling_OFF",
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.0f, 0.0f, 0.80f, 0.015f,
+            CharacterEyeGazeMode::Manual, false, 0.0f, 0.0f, +10.5f, 0.0f, 0.0f, 0.0f,
+            false, false, 0.0f, 0.0f,
+        },
+        {
+            "04_LookUp_Coupling_ON",
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.0f, 0.0f, 0.80f, 0.015f,
+            CharacterEyeGazeMode::Manual, false, 0.0f, 0.0f, +10.5f, 1.0f, 0.65f, 0.85f,
+            false, false, 0.0f, 0.0f,
+        },
+        // 5: Asymmetric Horizontal Saccade Lid/Canthus Coupling (abducting left outer corner)
+        {
+            "05_SideGlance_AsymLid_ON",
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.0f, 0.0f, 0.80f, 0.015f,
+            CharacterEyeGazeMode::Manual, false, 0.0f, +14.5f, 0.0f, 0.85f, 1.10f, 0.55f,
+            false, false, 0.0f, 0.0f,
+        },
+        // 6-7: Micro-Breath Lip Parting A/B (Quiet End-Exhale t=3.0s vs Peak Inhale-Flow t=1.20s @ 0.25Hz)
+        {
+            "06_BreathLip_QuietExhale",
+            CharacterCameraPreset::FaceCloseup, 115.0f, 6.0f, -2.0f, 0.72f, -0.028f,
+            CharacterEyeGazeMode::Forward, false, 0.0f, 0.0f, 0.0f, 0.85f, 0.65f, 0.55f,
+            true, true, 1.15f, 3.00f,
+        },
+        {
+            "07_BreathLip_PeakInhale",
+            CharacterCameraPreset::FaceCloseup, 115.0f, 6.0f, -2.0f, 0.72f, -0.028f,
+            CharacterEyeGazeMode::Forward, false, 0.0f, 0.0f, 0.0f, 0.85f, 0.65f, 0.55f,
+            true, true, 1.15f, 1.20f,
+        },
+        // 8-9: RaceMenu Coordinated Spine2+Neck+Head+Eye Camera Tracking A/B at +48 deg orbit
+        {
+            "08_RaceMenuGaze_Left48_EyesOnly",
+            CharacterCameraPreset::UpperBodyBust, 85.0f, 48.0f, 2.0f, 0.90f, 0.04f,
+            CharacterEyeGazeMode::LookAtCamera, false, 0.0f, 0.0f, 0.0f, 0.85f, 0.65f, 0.55f,
+            false, false, 0.0f, 0.0f,
+        },
+        {
+            "09_RaceMenuGaze_Left48_HeadNeckEye",
+            CharacterCameraPreset::UpperBodyBust, 85.0f, 48.0f, 2.0f, 0.90f, 0.04f,
+            CharacterEyeGazeMode::LookAtCamera, true, 0.78f, 0.0f, 0.0f, 0.85f, 0.65f, 0.55f,
+            false, false, 0.0f, 0.0f,
+        },
+        // 10: High Oblique Right -48 deg / +22 deg elevation (3D coordinated Spine2+Neck+Head+Eye+Lid+Brow!)
+        {
+            "10_RaceMenuGaze_Right48High_Full",
+            CharacterCameraPreset::UpperBodyBust, 85.0f, -48.0f, 22.0f, 0.90f, 0.04f,
+            CharacterEyeGazeMode::LookAtCamera, true, 0.78f, 0.0f, 0.0f, 0.90f, 0.75f, 0.70f,
+            true, true, 1.0f, 1.20f,
+        },
+        // 11: Behind-Character Release Verification (+135 deg orbit -> natural forward neck, zero over-twist)
+        {
+            "11_RaceMenuGaze_Behind135_Release",
+            CharacterCameraPreset::UpperBodyBust, 85.0f, 135.0f, 4.0f, 0.95f, 0.03f,
+            CharacterEyeGazeMode::LookAtCamera, true, 0.78f, 0.0f, 0.0f, 0.85f, 0.65f, 0.55f,
+            false, false, 0.0f, 0.0f,
+        },
+    };
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+    nlohmann::json report = nlohmann::json::array();
+
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+
+        CharacterRigRuntimeControls rc = rig->controls();
+        rc.enabled = true;
+        rc.rigLogicEnabled = true;
+        rc.dynamicWrinklesEnabled = true;
+        rc.dynamicWrinkleDebugMask = false;
+        rc.posePreset = CharacterPosePreset::RelaxedStudio;
+        rc.breathingEnabled = shot.breathingEnabled;
+        rc.breathingRateHz = 0.25f;
+        rc.breathingAmplitude = 1.0f;
+        rc.breathLipPartingEnabled = shot.breathLipEnabled;
+        rc.breathLipPartingAmplitude = shot.breathLipAmp;
+        rc.idleMicroMotionEnabled = false;
+        rc.facialAnimationEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.manualBlinkOverride = 0.0f;
+        rc.eyeGazeMode = shot.gazeMode;
+        rc.headGazeFollowEnabled = shot.headGazeEnabled;
+        rc.headGazeFollowWeight = shot.headGazeWeight;
+        rc.headGazeMaxYawDeg = 36.0f;
+        rc.headGazeMaxPitchDeg = 20.0f;
+        rc.headGazeSmoothingSec = 0.0f; // Deterministic steady-state snap
+        rc.eyeManualYawDeg = shot.manualYawDeg;
+        rc.eyeManualPitchDeg = shot.manualPitchDeg;
+        rc.eyelidGazeFollowStrength = shot.eyelidPitchFollow;
+        rc.eyelidYawCouplingStrength = shot.eyelidYawCouple;
+        rc.gazeBrowLiftStrength = shot.gazeBrowLift;
+        rc.fixedTimeSeconds = shot.fixedTimeSec;
+        rc.smpWindStrength = 0.12f;
+        rc.smpPrewarmFrames = 6u;
+        rig->setControls(rc);
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, true);
+        if (cam.contains("eye") && cam["eye"].is_array() && cam["eye"].size() == 3u) {
+            rig->setGazeCameraWorldPos(float3(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>()));
+        }
+
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M44Showcase] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = int(idx + 1u); }
+        if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1u); }
+        if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1u); }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        constexpr uint32_t kFrames = 16u;
+        double totalMs = 0.0;
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            const bool readback = (f == kFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M44Showcase] {} frame {} failed: {}", shot.name, f, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        const CharacterDynamicWrinkleParams wp = rig->currentDynamicWrinkleParams();
+        report.push_back({
+            {"shot", shot.name},
+            {"headYawDeg", st.liveHeadGazeYawDeg},
+            {"headPitchDeg", st.liveHeadGazePitchDeg},
+            {"headRollDeg", st.liveHeadGazeRollDeg},
+            {"eyeYawDeg", st.liveEyeYawDeg},
+            {"eyePitchDeg", st.liveEyePitchDeg},
+            {"breathLipParting", st.liveBreathLipParting},
+            {"wrinkleForehead", wp.weights0[0]},
+            {"wrinkleCrowsL", wp.weights0[2]},
+            {"wrinkleCrowsR", wp.weights0[3]},
+            {"gpuMs", totalMs},
+        });
+        spdlog::info(
+            "[M44Showcase] Saved {} | Head(Y={:+.1f},P={:+.1f},R={:+.1f}) Eye(Y={:+.1f},P={:+.1f}) LipBreath={:.2f} ForeheadW={:.2f} | GPU={:.2f}ms",
+            ppmPath.filename().string(),
+            st.liveHeadGazeYawDeg,
+            st.liveHeadGazePitchDeg,
+            st.liveHeadGazeRollDeg,
+            st.liveEyeYawDeg,
+            st.liveEyePitchDeg,
+            st.liveBreathLipParting,
+            wp.weights0[0],
+            totalMs);
+    }
+
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << report.dump(2) << "\n";
+    spdlog::info("[M44Showcase] Completed {} shots -> {}", shots.size(), outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -3465,6 +3833,7 @@ int main(int argc, char** argv)
     std::string captureHkxShowcaseOutDir;
     std::string captureM42ShowcaseOutDir;
     std::string captureM43ShowcaseOutDir;
+    std::string captureM44ShowcaseOutDir;
     std::string lookDevPresetPath;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
@@ -3629,6 +3998,27 @@ int main(int argc, char** argv)
             explicitRigCliOverride = true;
             continue;
         }
+        if (argument == "--head-gaze") {
+            rigControls.headGazeFollowEnabled = true;
+            rigControls.eyeGazeMode = metallic::render::CharacterEyeGazeMode::LookAtCamera;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-head-gaze") {
+            rigControls.headGazeFollowEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--breath-lip") {
+            rigControls.breathLipPartingEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-breath-lip") {
+            rigControls.breathLipPartingEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -3639,6 +4029,7 @@ int main(int argc, char** argv)
             argument == "--capture-hkx-showcase" || argument == "--anim-clip" ||
             argument == "--capture-m42-showcase" || argument == "--dna" ||
             argument == "--capture-m43-showcase" || argument == "--wrinkle-strength" ||
+            argument == "--capture-m44-showcase" || argument == "--head-gaze-weight" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -3812,6 +4203,17 @@ int main(int argc, char** argv)
                 captureM42ShowcaseOutDir = value;
             } else if (argument == "--capture-m43-showcase") {
                 captureM43ShowcaseOutDir = value;
+            } else if (argument == "--capture-m44-showcase") {
+                captureM44ShowcaseOutDir = value;
+            } else if (argument == "--head-gaze-weight") {
+                try {
+                    rigControls.headGazeFollowEnabled = true;
+                    rigControls.headGazeFollowWeight = std::clamp(std::stof(value), 0.0f, 1.2f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --head-gaze-weight value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--wrinkle-strength") {
                 try {
                     const float s = std::clamp(std::stof(value), 0.0f, 2.5f);
@@ -4052,6 +4454,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureM44ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M4.4 eyelid coupling, breath lip parting & RaceMenu gaze showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM44ShowcaseOutDir);
+        return runM44PhysioShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM44ShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureM43ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M4.3 dynamic skin wrinkle A/B showcase: sample='{}' out='{}'",
             selectedSampleId, captureM43ShowcaseOutDir);

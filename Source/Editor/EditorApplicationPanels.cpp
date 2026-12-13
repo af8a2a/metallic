@@ -1684,6 +1684,20 @@ void EditorApplication::drawCharacterRigPanel()
                 ctrl.eyeGazeMode = static_cast<render::CharacterEyeGazeMode>(gazeIdx);
                 ctrlChanged = true;
             }
+            if (ctrl.eyeGazeMode == render::CharacterEyeGazeMode::LookAtCamera) {
+                ctrlChanged |= ImGui::Checkbox("RaceMenu Head+Neck Gaze Follow", &ctrl.headGazeFollowEnabled);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "Coordinated Spine2 + Neck + Head + Dual-Eye camera tracking with smooth deadzone,\n"
+                        "editorial head roll, exponential damping, and graceful behind-character release.");
+                }
+                if (ctrl.headGazeFollowEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Head Gaze Weight", &ctrl.headGazeFollowWeight, 0.0f, 1.2f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Head Max Yaw", &ctrl.headGazeMaxYawDeg, 0.0f, 55.0f, "%.0f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Head Max Pitch", &ctrl.headGazeMaxPitchDeg, 0.0f, 35.0f, "%.0f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Head Smooth Tau", &ctrl.headGazeSmoothingSec, 0.0f, 0.60f, "%.2f s");
+                }
+            }
             if (ctrl.eyeGazeMode == render::CharacterEyeGazeMode::Manual) {
                 ctrlChanged |= ImGui::SliderFloat("Eye Yaw", &ctrl.eyeManualYawDeg, -16.0f, 16.0f, "%+.1f deg");
                 ctrlChanged |= ImGui::SliderFloat("Eye Pitch", &ctrl.eyeManualPitchDeg, -11.0f, 11.0f, "%+.1f deg");
@@ -1693,8 +1707,24 @@ void EditorApplication::drawCharacterRigPanel()
             ctrlChanged |= ImGui::SliderFloat("Saccade Amplitude", &ctrl.eyeSaccadeAmplitudeDeg, 0.0f, 5.0f, "%.1f deg");
             ImGui::EndDisabled();
             if (rig->hasFacialMorphs()) {
-                ctrlChanged |= ImGui::SliderFloat("Eyelid Gaze-Follow", &ctrl.eyelidGazeFollowStrength, 0.0f, 1.2f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Eyelid Pitch Follow", &ctrl.eyelidGazeFollowStrength, 0.0f, 1.5f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Eyelid Yaw Coupling", &ctrl.eyelidYawCouplingStrength, 0.0f, 1.5f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Up-Gaze Brow Lift", &ctrl.gazeBrowLiftStrength, 0.0f, 1.5f, "%.2fx");
+                ctrlChanged |= ImGui::Checkbox("Micro-Breath Lip Parting", &ctrl.breathLipPartingEnabled);
+                if (ctrl.breathLipPartingEnabled) {
+                    ImGui::BeginDisabled(!ctrl.breathingEnabled);
+                    ctrlChanged |= ImGui::SliderFloat("Breath Lip Amplitude", &ctrl.breathLipPartingAmplitude, 0.0f, 2.0f, "%.2fx");
+                    ImGui::EndDisabled();
+                }
             }
+            ImGui::TextDisabled(
+                "Live Gaze: Head Y%+.1f P%+.1f R%+.1f | Eye Y%+.1f P%+.1f | LipBreath %.2f",
+                st.liveHeadGazeYawDeg,
+                st.liveHeadGazePitchDeg,
+                st.liveHeadGazeRollDeg,
+                st.liveEyeYawDeg,
+                st.liveEyePitchDeg,
+                st.liveBreathLipParting);
         }
 
         // M4.2 OpenRigLogic DNA Evaluator (GUI -> Raw -> PSD Correctives -> Joints / BlendShapes / Wrinkle Maps)

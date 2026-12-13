@@ -812,8 +812,19 @@ void CharacterRigSubsystem::clearRigData()
     facialSliderCount_ = 0u;
     activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     mBlinkL_ = mBlinkR_ = mLookUp_ = mLookDown_ = -1;
+    mSquintL_ = mSquintR_ = mBrowUpL_ = mBrowUpR_ = -1;
+    mAah_ = mBigAah_ = mOh_ = -1;
+    mMoodSurprise_ = mMoodFear_ = mMoodAnger_ = -1;
     bEyeL_ = bEyeR_ = -1;
     eyeRadiusL_ = eyeRadiusR_ = 0.012f;
+    headGazeInitialized_ = false;
+    headGazeConverging_ = false;
+    smoothedHeadGazeYawDeg_ = 0.0f;
+    smoothedHeadGazePitchDeg_ = 0.0f;
+    smoothedHeadGazeRollDeg_ = 0.0f;
+    lastEvalEyeYawDeg_ = 0.0f;
+    lastEvalEyePitchDeg_ = 0.0f;
+    lastEvalBreathLipParting_ = 0.0f;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -829,6 +840,9 @@ void CharacterRigSubsystem::clearRigData()
     rigLogicGuiValues_.clear();
     faceSliderToDnaRaw_.clear();
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
+    dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
+    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
+    dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -929,7 +943,8 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
     }
     if (controls_.facialAnimationEnabled &&
         ((controls_.autoBlinkEnabled && hasFacialMorphs()) ||
-         (controls_.eyeMicroSaccadesEnabled && hasEyeRig()))) {
+         (controls_.eyeMicroSaccadesEnabled && hasEyeRig()) ||
+         headGazeConverging_)) {
         return true;
     }
     return false;
@@ -987,6 +1002,9 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
 {
     faceSliderToDnaRaw_.clear();
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
+    dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
+    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
+    dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -1037,10 +1055,20 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
         }
     }
 
-    dnaRawBlinkL_    = rigLogicEvaluator_.findRawControlIndex("BlinkLeft");
-    dnaRawBlinkR_    = rigLogicEvaluator_.findRawControlIndex("BlinkRight");
-    dnaRawLookUp_    = rigLogicEvaluator_.findRawControlIndex("LookUp");
-    dnaRawLookDown_  = rigLogicEvaluator_.findRawControlIndex("LookDown");
+    dnaRawBlinkL_      = rigLogicEvaluator_.findRawControlIndex("BlinkLeft");
+    dnaRawBlinkR_      = rigLogicEvaluator_.findRawControlIndex("BlinkRight");
+    dnaRawLookUp_      = rigLogicEvaluator_.findRawControlIndex("LookUp");
+    dnaRawLookDown_    = rigLogicEvaluator_.findRawControlIndex("LookDown");
+    dnaRawSquintL_     = rigLogicEvaluator_.findRawControlIndex("SquintLeft");
+    dnaRawSquintR_     = rigLogicEvaluator_.findRawControlIndex("SquintRight");
+    dnaRawBrowUpL_     = rigLogicEvaluator_.findRawControlIndex("BrowUpLeft");
+    dnaRawBrowUpR_     = rigLogicEvaluator_.findRawControlIndex("BrowUpRight");
+    dnaRawAah_         = rigLogicEvaluator_.findRawControlIndex("Aah");
+    dnaRawBigAah_      = rigLogicEvaluator_.findRawControlIndex("BigAah");
+    dnaRawOh_          = rigLogicEvaluator_.findRawControlIndex("Oh");
+    dnaRawMoodSurprise_ = rigLogicEvaluator_.findRawControlIndex("MoodSurprise");
+    dnaRawMoodFear_    = rigLogicEvaluator_.findRawControlIndex("MoodFear");
+    dnaRawMoodAnger_   = rigLogicEvaluator_.findRawControlIndex("MoodAnger");
     dnaRawEyeLeftL_  = rigLogicEvaluator_.findRawControlIndex("EyeLookLeftL");
     dnaRawEyeRightL_ = rigLogicEvaluator_.findRawControlIndex("EyeLookRightL");
     dnaRawEyeUpL_    = rigLogicEvaluator_.findRawControlIndex("EyeLookUpL");
@@ -1121,6 +1149,9 @@ void CharacterRigSubsystem::unloadRigLogicDna()
     rigLogicGuiValues_.clear();
     faceSliderToDnaRaw_.clear();
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
+    dnaRawSquintL_ = dnaRawSquintR_ = dnaRawBrowUpL_ = dnaRawBrowUpR_ = -1;
+    dnaRawAah_ = dnaRawBigAah_ = dnaRawOh_ = -1;
+    dnaRawMoodSurprise_ = dnaRawMoodFear_ = dnaRawMoodAnger_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
@@ -1799,6 +1830,12 @@ CharacterRigStatus CharacterRigSubsystem::status() const
         st.rigLogicPsdCorrectiveRuleCount = rlSum.psdCorrectiveRuleCount;
         st.rigLogicEvalMicroseconds = rlSum.lastEvalMicroseconds;
     }
+    st.liveHeadGazeYawDeg = smoothedHeadGazeYawDeg_;
+    st.liveHeadGazePitchDeg = smoothedHeadGazePitchDeg_;
+    st.liveHeadGazeRollDeg = smoothedHeadGazeRollDeg_;
+    st.liveEyeYawDeg = lastEvalEyeYawDeg_;
+    st.liveEyePitchDeg = lastEvalEyePitchDeg_;
+    st.liveBreathLipParting = lastEvalBreathLipParting_;
     return st;
 }
 
@@ -2111,10 +2148,20 @@ bool CharacterRigSubsystem::loadRigManifest(
         auto it = sliderNameToIdx.find(std::string(nm));
         return (it != sliderNameToIdx.end()) ? static_cast<int32_t>(it->second) : -1;
     };
-    mBlinkL_   = findSliderIdx("BlinkLeft");
-    mBlinkR_   = findSliderIdx("BlinkRight");
-    mLookUp_   = findSliderIdx("LookUp");
-    mLookDown_ = findSliderIdx("LookDown");
+    mBlinkL_       = findSliderIdx("BlinkLeft");
+    mBlinkR_       = findSliderIdx("BlinkRight");
+    mLookUp_       = findSliderIdx("LookUp");
+    mLookDown_     = findSliderIdx("LookDown");
+    mSquintL_      = findSliderIdx("SquintLeft");
+    mSquintR_      = findSliderIdx("SquintRight");
+    mBrowUpL_      = findSliderIdx("BrowUpLeft");
+    mBrowUpR_      = findSliderIdx("BrowUpRight");
+    mAah_          = findSliderIdx("Aah");
+    mBigAah_       = findSliderIdx("BigAah");
+    mOh_           = findSliderIdx("Oh");
+    mMoodSurprise_ = findSliderIdx("MoodSurprise");
+    mMoodFear_     = findSliderIdx("MoodFear");
+    mMoodAnger_    = findSliderIdx("MoodAnger");
 
     // Optional canonical .mcmorph.bin fallback for bare-character v1 manifests
     std::vector<uint8_t> mcMorphBytes;
@@ -4046,10 +4093,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t clipLoop;
         uint8_t crossFade;
         uint8_t rigLogicActive;
+        uint8_t headGazeEnabled;
+        uint8_t breathLipEnabled;
         uint64_t clipSerial;
         uint64_t rigLogicSerial;
         float procHeel;
         float breathPhase;
+        float breathLipKey;
         float timeKey;
         float clipTimeKey;
         float crossFadeKey;
@@ -4057,18 +4107,36 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float eyeYawKey;
         float eyePitchKey;
         float gazeFollowKey;
+        float eyelidYawCoupleKey;
+        float gazeBrowLiftKey;
+        float headGazeWeightKey;
+        float headGazeMaxYawKey;
+        float headGazeMaxPitchKey;
         float gazeCamX;
         float gazeCamY;
         float gazeCamZ;
     };
     const bool breathingApplied = controls_.breathingEnabled &&
         (!clipModeActive || controls_.clipAdditiveBreathing);
+    const float breathTheta = 2.0f * kPi * controls_.breathingRateHz * t;
     const float breathPhase = breathingApplied
-        ? std::sin(2.0f * kPi * controls_.breathingRateHz * t) * controls_.breathingAmplitude *
+        ? std::sin(breathTheta) * controls_.breathingAmplitude *
           (clipModeActive ? 0.45f : 1.0f)
+        : 0.0f;
+    // Respiratory airway-flow phase lags chest rise slightly (~0.32 rad), staying softly closed on quiet end-exhale
+    // and gently parting lips on peak inhale -> early exhale.
+    const bool breathLipApplied = facialActive && breathingApplied &&
+        controls_.breathLipPartingEnabled && controls_.breathLipPartingAmplitude > 1e-4f && hasFacialMorphs();
+    const float breathLipEnv = breathLipApplied
+        ? std::pow(smoothstep01(-0.10f, 0.92f, std::sin(breathTheta - 0.32f)), 1.35f) *
+          std::clamp(controls_.breathingAmplitude, 0.0f, 2.0f) *
+          std::clamp(controls_.breathLipPartingAmplitude, 0.0f, 2.0f) *
+          (clipModeActive ? 0.55f : 1.0f)
         : 0.0f;
     const bool trackCamera = facialActive && hasEyeRig() &&
         controls_.eyeGazeMode == CharacterEyeGazeMode::LookAtCamera && hasGazeCameraWorldPos_;
+    const bool headGazeActive = trackCamera && controls_.headGazeFollowEnabled &&
+        controls_.headGazeFollowWeight > 1e-4f && bHead_ >= 0;
     const bool rigLogicActive = facialActive && controls_.rigLogicEnabled && rigLogicEvaluator_.loaded();
     const PoseParamsKey key{
         uint8_t(controls_.enabled ? 1 : 0),
@@ -4088,10 +4156,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.clipLoop ? 1 : 0),
         uint8_t(crossFadeActive_ ? 1 : 0),
         uint8_t(rigLogicActive ? 1 : 0),
+        uint8_t(headGazeActive ? 1 : 0),
+        uint8_t(breathLipApplied ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         rigLogicActive ? rigLogicSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
+        std::round(breathLipEnv * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
         clipModeActive ? std::round(sampleClipTime * 10000.0f) : 0.0f,
         crossFadeActive_ ? std::round(crossFadeAlpha * 10000.0f) : 0.0f,
@@ -4099,6 +4170,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         std::round((controls_.eyeManualYawDeg + saccYawDeg) * 1000.0f),
         std::round((controls_.eyeManualPitchDeg + saccPitchDeg) * 1000.0f),
         std::round(controls_.eyelidGazeFollowStrength * 1000.0f),
+        std::round(controls_.eyelidYawCouplingStrength * 1000.0f),
+        std::round(controls_.gazeBrowLiftStrength * 1000.0f),
+        headGazeActive ? std::round(controls_.headGazeFollowWeight * 1000.0f) : 0.0f,
+        headGazeActive ? std::round(controls_.headGazeMaxYawDeg * 100.0f) : 0.0f,
+        headGazeActive ? std::round(controls_.headGazeMaxPitchDeg * 100.0f) : 0.0f,
         trackCamera ? std::round(gazeCameraWorldPos_.x * 1000.0f) : 0.0f,
         trackCamera ? std::round(gazeCameraWorldPos_.y * 1000.0f) : 0.0f,
         trackCamera ? std::round(gazeCameraWorldPos_.z * 1000.0f) : 0.0f,
@@ -4111,7 +4187,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         sig = fnv1aHashBytes(rigLogicGuiValues_.data(), rigLogicGuiValues_.size() * sizeof(float), sig);
     }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
-        !clipPlayingActive && !crossFadeActive_ &&
+        !clipPlayingActive && !crossFadeActive_ && !headGazeConverging_ &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -4590,6 +4666,144 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
+    // Stage 4.1: M4.4 RaceMenu-Style Coordinated Spine2 + Neck + Head Gaze Tracking
+    // Runs after Leg IK (final body height) and before Soft-Body/SMP/Eye Look-At so
+    // hair, groom, soft-body, and both eyeballs seamlessly inherit the turned head,
+    // letting Stage 4.8 compute exact residual binocular vergence without double-rotation.
+    // ------------------------------------------------------------------------
+    {
+        float targetHeadYawDeg = 0.0f;
+        float targetHeadPitchDeg = 0.0f;
+        float targetHeadRollDeg = 0.0f;
+
+        if (headGazeActive && static_cast<size_t>(bHead_) < n) {
+            const float3 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeCameraWorldPos_);
+            const float3 headOrigin = (hasEyeRig() && static_cast<size_t>(bEyeL_) < n && static_cast<size_t>(bEyeR_) < n)
+                ? ((matrixTranslation(currentWorldMats_[bEyeL_]) + matrixTranslation(currentWorldMats_[bEyeR_])) * 0.5f)
+                : matrixTranslation(currentWorldMats_[bHead_]);
+
+            // Measure camera direction in current live upper-torso frame (stable, oscillation-free even during .hkx clips)
+            const int32_t refBone = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n)
+                ? bSpine2_
+                : ((bSpine1_ >= 0 && static_cast<size_t>(bSpine1_) < n) ? bSpine1_ : bHead_);
+            const float4x4 RrefWorld = orthonormalize3x3(
+                currentWorldMats_[refBone] * transpose3x3(orthonormalize3x3(bones_[refBone].restWorld)));
+            const float3 toTarget = targetChar - headOrigin;
+            const float dist = length(toTarget);
+            if (dist > 0.08f) {
+                const float4 d4 = transpose3x3(RrefWorld) * float4(toTarget.x, toTarget.y, toTarget.z, 0.0f);
+                const float3 d(d4.x, d4.y, d4.z);
+                const float cosA = std::clamp(d.z / dist, -1.0f, 1.0f);
+                const float totalAngleDeg = std::acos(cosA) * kRadToDeg;
+                // Smooth RaceMenu behind-character release so head never hyper-twists when orbiting behind her back
+                const float behindRelease = 1.0f - smoothstep01(80.0f, 128.0f, totalAngleDeg);
+                if (behindRelease > 1e-4f) {
+                    const float rawYawDeg = std::atan2(d.x, std::max(d.z, 1e-4f)) * kRadToDeg;
+                    const float rawPitchDeg = std::atan2(d.y, std::max(std::hypot(d.x, d.z), 1e-4f)) * kRadToDeg;
+
+                    // Soft C1 central deadzone: tiny <= 3 deg camera moves are absorbed naturally by the eyes alone
+                    auto applySoftDeadzone = [](float deg, float dz) -> float {
+                        const float a = std::abs(deg);
+                        if (a <= dz) { return 0.0f; }
+                        const float excess = a - dz;
+                        const float ramp = excess / (excess + dz * 0.5f);
+                        return (deg >= 0.0f ? 1.0f : -1.0f) * excess * ramp;
+                    };
+                    const float effWeight = std::clamp(controls_.headGazeFollowWeight, 0.0f, 1.2f) * behindRelease;
+                    const float maxYaw = std::clamp(controls_.headGazeMaxYawDeg, 0.0f, 55.0f);
+                    const float maxPitch = std::clamp(controls_.headGazeMaxPitchDeg, 0.0f, 35.0f);
+
+                    const float dzYaw = applySoftDeadzone(rawYawDeg, 3.0f) * effWeight;
+                    const float dzPitch = applySoftDeadzone(rawPitchDeg, 2.2f) * effWeight;
+                    targetHeadYawDeg = (maxYaw > 1e-3f) ? (maxYaw * std::tanh(dzYaw / maxYaw)) : 0.0f;
+                    targetHeadPitchDeg = (maxPitch > 1e-3f) ? (maxPitch * std::tanh(dzPitch / maxPitch)) : 0.0f;
+                    // Subtle RaceMenu editorial contrapposto head roll when glancing sideways
+                    targetHeadRollDeg = std::clamp(-0.11f * targetHeadYawDeg, -5.0f, 5.0f);
+                }
+            }
+        }
+
+        const bool snapHeadGaze = !headGazeInitialized_ || resetHistoryNextFrame_ ||
+            controls_.fixedTimeSeconds >= 0.0f || controls_.headGazeSmoothingSec <= 1e-4f || dtSeconds <= 1e-5f;
+        if (snapHeadGaze) {
+            smoothedHeadGazeYawDeg_ = targetHeadYawDeg;
+            smoothedHeadGazePitchDeg_ = targetHeadPitchDeg;
+            smoothedHeadGazeRollDeg_ = targetHeadRollDeg;
+            headGazeInitialized_ = true;
+            headGazeConverging_ = false;
+        } else {
+            const float tau = std::clamp(controls_.headGazeSmoothingSec, 0.02f, 0.80f);
+            const float alpha = 1.0f - std::exp(-dtSeconds / tau);
+            smoothedHeadGazeYawDeg_   += (targetHeadYawDeg   - smoothedHeadGazeYawDeg_)   * alpha;
+            smoothedHeadGazePitchDeg_ += (targetHeadPitchDeg - smoothedHeadGazePitchDeg_) * alpha;
+            smoothedHeadGazeRollDeg_  += (targetHeadRollDeg  - smoothedHeadGazeRollDeg_)  * alpha;
+            const float err =
+                std::abs(targetHeadYawDeg - smoothedHeadGazeYawDeg_) +
+                std::abs(targetHeadPitchDeg - smoothedHeadGazePitchDeg_) +
+                std::abs(targetHeadRollDeg - smoothedHeadGazeRollDeg_);
+            headGazeConverging_ = (err > 0.03f);
+            if (!headGazeConverging_) {
+                smoothedHeadGazeYawDeg_ = targetHeadYawDeg;
+                smoothedHeadGazePitchDeg_ = targetHeadPitchDeg;
+                smoothedHeadGazeRollDeg_ = targetHeadRollDeg;
+            }
+        }
+
+        const float totalMag = std::abs(smoothedHeadGazeYawDeg_) + std::abs(smoothedHeadGazePitchDeg_) + std::abs(smoothedHeadGazeRollDeg_);
+        if (totalMag > 1e-3f) {
+            // Apply exact live-world-space delta rotations sequentially down Spine2 -> Neck -> Head
+            // (preserving exact rest scale & functioning seamlessly on top of any pose or .hkx animation clip).
+            const int32_t torsoRef = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n)
+                ? bSpine2_
+                : ((bSpine1_ >= 0 && static_cast<size_t>(bSpine1_) < n) ? bSpine1_ : bHead_);
+            const float4x4 Rtorso = orthonormalize3x3(
+                currentWorldMats_[torsoRef] * transpose3x3(orthonormalize3x3(bones_[torsoRef].restWorld)));
+            const float3 yawAxisW(0.0f, 1.0f, 0.0f);
+            const float3 pitchAxisW = transformVector3x3(Rtorso, float3(1.0f, 0.0f, 0.0f));
+            const float3 rollAxisW  = transformVector3x3(Rtorso, float3(0.0f, 0.0f, 1.0f));
+
+            auto applyLiveWorldDelta = [&](int32_t boneIdx, float yawDeg, float pitchDeg, float rollDeg) {
+                if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) { return; }
+                if (std::abs(yawDeg) < 1e-4f && std::abs(pitchDeg) < 1e-4f && std::abs(rollDeg) < 1e-4f) { return; }
+                float4x4 RdeltaW = float4x4::Identity();
+                if (std::abs(yawDeg) > 1e-4f) {
+                    RdeltaW = RdeltaW * makeRotationAxisAngle(yawAxisW, yawDeg * kDegToRad);
+                }
+                if (std::abs(pitchDeg) > 1e-4f) {
+                    // Right-hand rule around character +X (left): -pitchDeg tilts chin UP toward +Y
+                    RdeltaW = RdeltaW * makeRotationAxisAngle(pitchAxisW, -pitchDeg * kDegToRad);
+                }
+                if (std::abs(rollDeg) > 1e-4f) {
+                    RdeltaW = RdeltaW * makeRotationAxisAngle(rollAxisW, rollDeg * kDegToRad);
+                }
+                const float4x4 Rcurr = orthonormalize3x3(currentWorldMats_[boneIdx]);
+                const float4x4 RdeltaLocal = transpose3x3(Rcurr) * RdeltaW * Rcurr;
+                localMats[boneIdx] = localMats[boneIdx] * RdeltaLocal;
+            };
+
+            const bool hasNeck = (bNeck_ >= 0 && static_cast<size_t>(bNeck_) < n);
+            const bool hasSpine2 = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n);
+            // Anatomical recruitment split: upper chest participates subtly (~12%), neck ~36%, head ~52%
+            const float wSpine = hasSpine2 ? 0.12f : 0.0f;
+            const float wNeck  = hasNeck ? 0.36f : 0.0f;
+            const float wHead  = 1.0f - wSpine - wNeck;
+
+            if (hasSpine2) {
+                applyLiveWorldDelta(bSpine2_, smoothedHeadGazeYawDeg_ * wSpine, smoothedHeadGazePitchDeg_ * (wSpine * 0.75f), 0.0f);
+                runFk();
+            }
+            if (hasNeck) {
+                applyLiveWorldDelta(bNeck_, smoothedHeadGazeYawDeg_ * wNeck, smoothedHeadGazePitchDeg_ * wNeck, 0.0f);
+                runFk();
+            }
+            if (bHead_ >= 0 && static_cast<size_t>(bHead_) < n) {
+                applyLiveWorldDelta(bHead_, smoothedHeadGazeYawDeg_ * wHead, smoothedHeadGazePitchDeg_ * (1.0f - wSpine * 0.75f - wNeck), smoothedHeadGazeRollDeg_);
+                runFk();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Stage 4.2: M2.4 CBBE 3BA Controlled Damped Soft-Body Inertial Springs
     // ------------------------------------------------------------------------
     if (softBodyActive) {
@@ -4609,8 +4823,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
-    // Stage 4.8: M3.1/M4.2 Facial Vitality & OpenRigLogic DNA Evaluator
+    // Stage 4.8: M3.1/M4.2/M4.4 Facial Vitality, Eye-Lid Coupling, Micro-Breath Lip Parting & OpenRigLogic
     // ------------------------------------------------------------------------
+    lastEvalEyeYawDeg_ = 0.0f;
+    lastEvalEyePitchDeg_ = 0.0f;
+    lastEvalBreathLipParting_ = 0.0f;
     if (facialActive) {
         float yawL = 0.0f, pitchL = 0.0f;
         float yawR = 0.0f, pitchR = 0.0f;
@@ -4639,8 +4856,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                             const float cosA = std::clamp(d.z / dist, -1.0f, 1.0f);
                             const float totalDeg = std::acos(cosA) * kRadToDeg;
                             const float behindFade = 1.0f - smoothstep01(55.0f, 95.0f, totalDeg);
-                            yawDeg = std::clamp(rawYaw * behindFade, -14.0f, 14.0f);
-                            pitchDeg = std::clamp(rawPitch * behindFade, -10.0f, 10.5f);
+                            yawDeg = std::clamp(rawYaw * behindFade, -15.0f, 15.0f);
+                            pitchDeg = std::clamp(rawPitch * behindFade, -11.0f, 11.0f);
                         }
                     }
                 }
@@ -4650,13 +4867,71 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             computeEyeAngles(bEyeL_, yawL, pitchL);
             computeEyeAngles(bEyeR_, yawR, pitchR);
         }
+        const float avgEyeYawDeg = 0.5f * (yawL + yawR);
         const float avgEyePitchDeg = 0.5f * (pitchL + pitchR);
+        lastEvalEyeYawDeg_ = avgEyeYawDeg;
+        lastEvalEyePitchDeg_ = avgEyePitchDeg;
+
         const float blinkW = std::clamp(proceduralBlinkFrac * controls_.blinkClosurePeak, 0.0f, 1.15f);
-        const float gazeFollow = std::clamp(controls_.eyelidGazeFollowStrength, 0.0f, 1.2f);
+        const float gazeFollow = std::clamp(controls_.eyelidGazeFollowStrength, 0.0f, 1.5f);
+        const float yawCouple = std::clamp(controls_.eyelidYawCouplingStrength, 0.0f, 1.5f);
+        const float browLift = std::clamp(controls_.gazeBrowLiftStrength, 0.0f, 1.5f);
+
+        // Compute M4.4 physiological eyelid & brow coupling deltas from per-eye gaze angles:
+        //  - Looking down: LookDown + per-eye upper-lid drape (prevents exposed upper sclera strip)
+        //  - Looking up:   LookUp + synergistic frontalis brow lift assist (also awakens subtle M4.3 forehead creases!)
+        //  - Side glances: asymmetric outer-canthus (abducting eye) lower-lid squint + gentle upper-lid contour
+        float coupleLookUp = 0.0f;
+        float coupleLookDown = 0.0f;
+        float coupleBlinkL = 0.0f;
+        float coupleBlinkR = 0.0f;
+        float coupleSquintL = 0.0f;
+        float coupleSquintR = 0.0f;
+        float coupleBrowUpL = 0.0f;
+        float coupleBrowUpR = 0.0f;
+
+        if (gazeFollow > 1e-4f) {
+            if (avgEyePitchDeg > 0.20f) {
+                const float upNorm = std::clamp(avgEyePitchDeg / 11.0f, 0.0f, 1.0f);
+                coupleLookUp = 0.85f * upNorm * gazeFollow;
+                if (browLift > 1e-4f) {
+                    const float lift = 0.30f * std::pow(upNorm, 1.25f) * browLift;
+                    coupleBrowUpL += lift;
+                    coupleBrowUpR += lift;
+                }
+            } else if (avgEyePitchDeg < -0.20f) {
+                const float downNorm = std::clamp(-avgEyePitchDeg / 11.0f, 0.0f, 1.0f);
+                const float downL = std::clamp(-pitchL / 11.0f, 0.0f, 1.0f);
+                const float downR = std::clamp(-pitchR / 11.0f, 0.0f, 1.0f);
+                coupleLookDown = 0.92f * downNorm * gazeFollow;
+                coupleBlinkL += 0.24f * std::pow(downL, 1.15f) * gazeFollow;
+                coupleBlinkR += 0.24f * std::pow(downR, 1.15f) * gazeFollow;
+            }
+        }
+        if (yawCouple > 1e-4f) {
+            // Left eye (+yawL = abducting outer left canthus, -yawL = adducting inner medial canthus)
+            if (yawL > 1.5f) {
+                const float abdL = std::clamp((yawL - 1.5f) / 14.5f, 0.0f, 1.0f);
+                coupleSquintL += 0.16f * abdL * yawCouple;
+                coupleBlinkL  += 0.06f * abdL * yawCouple;
+            } else if (yawL < -1.5f) {
+                const float addL = std::clamp((-yawL - 1.5f) / 14.5f, 0.0f, 1.0f);
+                coupleSquintL += 0.06f * addL * yawCouple;
+            }
+            // Right eye (-yawR = abducting outer right canthus, +yawR = adducting inner medial canthus)
+            if (yawR < -1.5f) {
+                const float abdR = std::clamp((-yawR - 1.5f) / 14.5f, 0.0f, 1.0f);
+                coupleSquintR += 0.16f * abdR * yawCouple;
+                coupleBlinkR  += 0.06f * abdR * yawCouple;
+            } else if (yawR > 1.5f) {
+                const float addR = std::clamp((yawR - 1.5f) / 14.5f, 0.0f, 1.0f);
+                coupleSquintR += 0.06f * addR * yawCouple;
+            }
+        }
 
         if (rigLogicActive) {
             // Unified OpenRigLogic DNA path:
-            //   GUI -> Raw ConditionalTable + Face Morph Sliders + Blink + Gaze
+            //   GUI -> Raw ConditionalTable + Face Morph Sliders + Blink + Gaze + M4.4 Coupling + Micro-Breath Lip
             //   -> PSDNet (anti-clipping/antagonism) -> BPCM Joint Matrix + BlendShapes + AnimatedMaps
             bool hasGuiInput = false;
             for (float gv : rigLogicGuiValues_) {
@@ -4677,6 +4952,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 rigLogicEvaluator_.resetRawControls();
             }
 
+            auto readRaw = [&](int32_t rawIdx) -> float {
+                return (rawIdx >= 0) ? rigLogicEvaluator_.getRawControl(static_cast<uint16_t>(rawIdx)) : 0.0f;
+            };
             auto layerRawMax = [&](int32_t rawIdx, float val) {
                 if (rawIdx >= 0 && val > 1e-6f) {
                     const uint16_t ri = static_cast<uint16_t>(rawIdx);
@@ -4684,11 +4962,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     rigLogicEvaluator_.setRawControl(ri, std::clamp(std::max(prev, val), 0.0f, 1.2f));
                 }
             };
-            auto layerRawAdd = [&](int32_t rawIdx, float addVal) {
+            auto layerRawAdd = [&](int32_t rawIdx, float addVal, float maxCap = 1.2f) {
                 if (rawIdx >= 0 && addVal > 1e-6f) {
                     const uint16_t ri = static_cast<uint16_t>(rawIdx);
                     const float prev = rigLogicEvaluator_.getRawControl(ri);
-                    rigLogicEvaluator_.setRawControl(ri, std::clamp(prev + addVal, 0.0f, 1.2f));
+                    rigLogicEvaluator_.setRawControl(ri, std::clamp(prev + addVal, 0.0f, maxCap));
                 }
             };
 
@@ -4699,9 +4977,41 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
 
+            // Layer M4.4 physiological eyelid, canthus squint, and upward brow-lift coupling
+            // (applied before procedural blink max; OpenRigLogic PSD_Blink_LookDown/Up/Squint prevents over-closure!)
+            layerRawAdd(dnaRawLookUp_,   coupleLookUp);
+            layerRawAdd(dnaRawLookDown_, coupleLookDown);
+            layerRawAdd(dnaRawBlinkL_,   coupleBlinkL, 0.92f);
+            layerRawAdd(dnaRawBlinkR_,   coupleBlinkR, 0.92f);
+            layerRawAdd(dnaRawSquintL_,  coupleSquintL);
+            layerRawAdd(dnaRawSquintR_,  coupleSquintR);
+            layerRawAdd(dnaRawBrowUpL_,  coupleBrowUpL);
+            layerRawAdd(dnaRawBrowUpR_,  coupleBrowUpR);
+
             // Layer procedural/override blink
             layerRawMax(dnaRawBlinkL_, blinkW);
             layerRawMax(dnaRawBlinkR_, blinkW);
+
+            // Layer M4.4 micro-breathing lip parting (expression-aware gated, PSD-harmonized with MoodHappy)
+            if (breathLipApplied && breathLipEnv > 1e-4f) {
+                const float alreadyOpen = std::max({
+                    readRaw(dnaRawAah_),
+                    readRaw(dnaRawBigAah_),
+                    readRaw(dnaRawOh_),
+                    0.50f * readRaw(dnaRawMoodSurprise_),
+                    0.50f * readRaw(dnaRawMoodFear_),
+                });
+                const float clenched = readRaw(dnaRawMoodAnger_);
+                const float exprGate =
+                    (1.0f - smoothstep01(0.12f, 0.45f, alreadyOpen)) *
+                    (1.0f - smoothstep01(0.25f, 0.75f, clenched));
+                const float effLip = breathLipEnv * exprGate;
+                if (effLip > 1e-4f) {
+                    layerRawAdd(dnaRawAah_, 0.16f * effLip);
+                    layerRawAdd(dnaRawOh_,  0.065f * effLip);
+                    lastEvalBreathLipParting_ = effLip;
+                }
+            }
 
             // Feed per-eye gaze into DNA Raw gaze controls (driven through BPCM Joint Matrix + blink PSD)
             if (yawL > 1e-4f)  { layerRawMax(dnaRawEyeLeftL_,  std::clamp( yawL / 16.0f, 0.0f, 1.0f)); }
@@ -4712,17 +5022,6 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             if (yawR < -1e-4f) { layerRawMax(dnaRawEyeRightR_, std::clamp(-yawR / 16.0f, 0.0f, 1.0f)); }
             if (pitchR > 1e-4f)  { layerRawMax(dnaRawEyeUpR_,   std::clamp( pitchR / 11.0f, 0.0f, 1.0f)); }
             if (pitchR < -1e-4f) { layerRawMax(dnaRawEyeDownR_, std::clamp(-pitchR / 11.0f, 0.0f, 1.0f)); }
-
-            // Feed raw eyelid gaze-follow (anti-overclosure attenuation is computed by DNA PSD_Blink_LookUp/Down!)
-            if (gazeFollow > 1e-4f) {
-                if (avgEyePitchDeg > 0.25f) {
-                    const float addUp = std::clamp(avgEyePitchDeg / 16.0f, 0.0f, 0.70f) * gazeFollow;
-                    layerRawAdd(dnaRawLookUp_, addUp);
-                } else if (avgEyePitchDeg < -0.25f) {
-                    const float addDown = std::clamp(-avgEyePitchDeg / 15.0f, 0.0f, 0.85f) * gazeFollow;
-                    layerRawAdd(dnaRawLookDown_, addDown);
-                }
-            }
 
             // Execute OpenRigLogic SIMD evaluation (PSD + BPCM Joints + BlendShapes + AnimatedMaps)
             rigLogicEvaluator_.evaluate();
@@ -4778,6 +5077,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             applyEyeMatrix(bEyeL_, yawL, pitchL);
             applyEyeMatrix(bEyeR_, yawR, pitchR);
 
+            auto readMorph = [&](int32_t idx) -> float {
+                return (idx >= 0 && static_cast<size_t>(idx) < effectiveMorphWeights_.size()) ? effectiveMorphWeights_[idx] : 0.0f;
+            };
+            auto addMorph = [&](int32_t idx, float delta, float cap = 1.2f) {
+                if (idx >= 0 && static_cast<size_t>(idx) < effectiveMorphWeights_.size() && delta > 1e-6f) {
+                    effectiveMorphWeights_[idx] = std::clamp(effectiveMorphWeights_[idx] + delta, 0.0f, cap);
+                }
+            };
+
             float maxEffBlink = 0.0f;
             if (mBlinkL_ >= 0 && static_cast<size_t>(mBlinkL_) < effectiveMorphWeights_.size()) {
                 effectiveMorphWeights_[mBlinkL_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkL_], blinkW), 0.0f, 1.2f);
@@ -4789,13 +5097,34 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             }
 
             const float openFactor = std::clamp(1.0f - maxEffBlink / std::max(controls_.blinkClosurePeak, 0.5f), 0.0f, 1.0f);
-            if (gazeFollow > 1e-4f && openFactor > 1e-4f) {
-                if (avgEyePitchDeg > 0.25f && mLookUp_ >= 0 && static_cast<size_t>(mLookUp_) < effectiveMorphWeights_.size()) {
-                    const float addUp = std::clamp(avgEyePitchDeg / 16.0f, 0.0f, 0.70f) * gazeFollow * openFactor;
-                    effectiveMorphWeights_[mLookUp_] = std::clamp(effectiveMorphWeights_[mLookUp_] + addUp, 0.0f, 1.2f);
-                } else if (avgEyePitchDeg < -0.25f && mLookDown_ >= 0 && static_cast<size_t>(mLookDown_) < effectiveMorphWeights_.size()) {
-                    const float addDown = std::clamp(-avgEyePitchDeg / 15.0f, 0.0f, 0.85f) * gazeFollow * openFactor;
-                    effectiveMorphWeights_[mLookDown_] = std::clamp(effectiveMorphWeights_[mLookDown_] + addDown, 0.0f, 1.2f);
+            if (openFactor > 1e-4f) {
+                addMorph(mLookUp_,   coupleLookUp * openFactor);
+                addMorph(mLookDown_, coupleLookDown * openFactor);
+                addMorph(mBlinkL_,   coupleBlinkL * openFactor, 0.92f);
+                addMorph(mBlinkR_,   coupleBlinkR * openFactor, 0.92f);
+                addMorph(mSquintL_,  coupleSquintL * openFactor);
+                addMorph(mSquintR_,  coupleSquintR * openFactor);
+                addMorph(mBrowUpL_,  coupleBrowUpL * openFactor);
+                addMorph(mBrowUpR_,  coupleBrowUpR * openFactor);
+            }
+
+            if (breathLipApplied && breathLipEnv > 1e-4f) {
+                const float alreadyOpen = std::max({
+                    readMorph(mAah_),
+                    readMorph(mBigAah_),
+                    readMorph(mOh_),
+                    0.50f * readMorph(mMoodSurprise_),
+                    0.50f * readMorph(mMoodFear_),
+                });
+                const float clenched = readMorph(mMoodAnger_);
+                const float exprGate =
+                    (1.0f - smoothstep01(0.12f, 0.45f, alreadyOpen)) *
+                    (1.0f - smoothstep01(0.25f, 0.75f, clenched));
+                const float effLip = breathLipEnv * exprGate;
+                if (effLip > 1e-4f) {
+                    addMorph(mAah_, 0.16f * effLip);
+                    addMorph(mOh_,  0.065f * effLip);
+                    lastEvalBreathLipParting_ = effLip;
                 }
             }
         }

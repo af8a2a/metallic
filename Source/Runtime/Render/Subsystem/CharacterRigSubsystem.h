@@ -101,6 +101,13 @@ struct CharacterRigStatus {
     uint16_t rigLogicAnimatedMapCount = 0u;
     uint32_t rigLogicPsdCorrectiveRuleCount = 0u;
     float rigLogicEvalMicroseconds = 0.0f;
+    // M4.4 Live RaceMenu Head+Neck+Eye Gaze & Micro-Breath Lip Telemetry
+    float liveHeadGazeYawDeg = 0.0f;
+    float liveHeadGazePitchDeg = 0.0f;
+    float liveHeadGazeRollDeg = 0.0f;
+    float liveEyeYawDeg = 0.0f;
+    float liveEyePitchDeg = 0.0f;
+    float liveBreathLipParting = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -152,7 +159,17 @@ struct CharacterRigRuntimeControls {
     float eyeSaccadeAmplitudeDeg = 2.0f;  // Natural fixation micro-saccade excursion [0..6.0]
     float eyeManualYawDeg = 0.0f;         // + = character left / viewer right [-24..24]
     float eyeManualPitchDeg = 0.0f;       // + = look up [-15..15]
-    float eyelidGazeFollowStrength = 0.75f; // Coupled LookUp / LookDown eyelid tracking [0..1.2]
+    float eyelidGazeFollowStrength = 0.85f; // Coupled LookUp / LookDown + upper-lid drape tracking [0..1.5]
+    // M4.4 RaceMenu Head+Neck+Eye Gaze Tracking, Asymmetric Lid Coupling & Micro-Breath Lip Parting
+    bool headGazeFollowEnabled = true;          // Coordinated Spine2 + Neck + Head + Eye camera tracking
+    float headGazeFollowWeight = 0.72f;         // Head/neck participation ratio [0..1.2]
+    float headGazeMaxYawDeg = 36.0f;            // Max combined neck+head yaw [0..55]
+    float headGazeMaxPitchDeg = 20.0f;          // Max combined neck+head pitch [0..35]
+    float headGazeSmoothingSec = 0.22f;         // Exponential head/neck smoothing tau in seconds [0..0.8]
+    float eyelidYawCouplingStrength = 0.65f;    // Asymmetric horizontal saccade lid/canthus coupling [0..1.5]
+    float gazeBrowLiftStrength = 0.55f;         // Upward gaze frontalis brow lift assist [0..1.5]
+    bool breathLipPartingEnabled = true;        // Subtle inhale/exhale micro lip parting synced to breathing phase
+    float breathLipPartingAmplitude = 1.0f;     // Micro-breath lip parting amplitude [0..2.0]
     CharacterFacialExpressionPreset initialFacialPreset = CharacterFacialExpressionPreset::Neutral;
     // M4.1 Skyrim SE .hkx (.mcanim.bin) Skeletal Animation Playback & Cross-Fade
     std::string animationClipPath;           // Optional clip path or name loaded on rig init
@@ -496,11 +513,23 @@ private:
     uint32_t facialSliderCount_ = 0u;
     CharacterFacialExpressionPreset activeFacialPreset_ = CharacterFacialExpressionPreset::Neutral;
     int32_t mBlinkL_ = -1, mBlinkR_ = -1, mLookUp_ = -1, mLookDown_ = -1;
+    int32_t mSquintL_ = -1, mSquintR_ = -1, mBrowUpL_ = -1, mBrowUpR_ = -1;
+    int32_t mAah_ = -1, mBigAah_ = -1, mOh_ = -1;
+    int32_t mMoodSurprise_ = -1, mMoodFear_ = -1, mMoodAnger_ = -1;
     int32_t bEyeL_ = -1, bEyeR_ = -1;
     float eyeRadiusL_ = 0.012f, eyeRadiusR_ = 0.012f;
     float3 gazeCameraWorldPos_ = float3(0.0f, 1.60f, 1.20f);
     bool hasGazeCameraWorldPos_ = false;
     float manualBlinkTriggerStart_ = -100.0f;
+    // M4.4 Smoothed RaceMenu Head+Neck Gaze & Live Physiological Telemetry
+    bool headGazeInitialized_ = false;
+    bool headGazeConverging_ = false;
+    float smoothedHeadGazeYawDeg_ = 0.0f;
+    float smoothedHeadGazePitchDeg_ = 0.0f;
+    float smoothedHeadGazeRollDeg_ = 0.0f;
+    float lastEvalEyeYawDeg_ = 0.0f;
+    float lastEvalEyePitchDeg_ = 0.0f;
+    float lastEvalBreathLipParting_ = 0.0f;
     std::vector<float4x4> currentWorldMats_;
     std::vector<float4x4> currentSkinMats_;
     std::vector<CharacterBoneSkinData> cpuBoneSkinData_;
@@ -526,6 +555,10 @@ private:
     std::vector<std::pair<uint32_t, uint16_t>> faceSliderToDnaRaw_;
     int32_t dnaRawBlinkL_ = -1, dnaRawBlinkR_ = -1;
     int32_t dnaRawLookUp_ = -1, dnaRawLookDown_ = -1;
+    int32_t dnaRawSquintL_ = -1, dnaRawSquintR_ = -1;
+    int32_t dnaRawBrowUpL_ = -1, dnaRawBrowUpR_ = -1;
+    int32_t dnaRawAah_ = -1, dnaRawBigAah_ = -1, dnaRawOh_ = -1;
+    int32_t dnaRawMoodSurprise_ = -1, dnaRawMoodFear_ = -1, dnaRawMoodAnger_ = -1;
     int32_t dnaRawEyeLeftL_ = -1, dnaRawEyeRightL_ = -1, dnaRawEyeUpL_ = -1, dnaRawEyeDownL_ = -1;
     int32_t dnaRawEyeLeftR_ = -1, dnaRawEyeRightR_ = -1, dnaRawEyeUpR_ = -1, dnaRawEyeDownR_ = -1;
     int32_t dnaAnimMapForehead_ = -1, dnaAnimMapGlabella_ = -1;

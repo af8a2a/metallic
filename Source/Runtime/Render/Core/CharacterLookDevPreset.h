@@ -125,7 +125,17 @@ struct CharacterLookDevRigState {
     float eyeSaccadeAmplitudeDeg = 2.0f;
     float eyeManualYawDeg = 0.0f;
     float eyeManualPitchDeg = 0.0f;
-    float eyelidGazeFollowStrength = 0.75f;
+    float eyelidGazeFollowStrength = 0.85f;
+    // M4.4 Physiological Eye-Lid Coupling, Micro-Breath Lip Parting & RaceMenu Head+Neck+Eye Gaze
+    bool headGazeFollowEnabled = true;
+    float headGazeFollowWeight = 0.72f;
+    float headGazeMaxYawDeg = 36.0f;
+    float headGazeMaxPitchDeg = 20.0f;
+    float headGazeSmoothingSec = 0.22f;
+    float eyelidYawCouplingStrength = 0.65f;
+    float gazeBrowLiftStrength = 0.55f;
+    bool breathLipPartingEnabled = true;
+    float breathLipPartingAmplitude = 1.0f;
 
     CharacterFacialExpressionPreset facialExpressionPreset = CharacterFacialExpressionPreset::Neutral;
     std::map<std::string, float> facialMorphOverrides; // Delta/custom Face slider overrides vs facialExpressionPreset
@@ -872,6 +882,15 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.eyeManualYawDeg = controls.eyeManualYawDeg;
     state.eyeManualPitchDeg = controls.eyeManualPitchDeg;
     state.eyelidGazeFollowStrength = controls.eyelidGazeFollowStrength;
+    state.headGazeFollowEnabled = controls.headGazeFollowEnabled;
+    state.headGazeFollowWeight = controls.headGazeFollowWeight;
+    state.headGazeMaxYawDeg = controls.headGazeMaxYawDeg;
+    state.headGazeMaxPitchDeg = controls.headGazeMaxPitchDeg;
+    state.headGazeSmoothingSec = controls.headGazeSmoothingSec;
+    state.eyelidYawCouplingStrength = controls.eyelidYawCouplingStrength;
+    state.gazeBrowLiftStrength = controls.gazeBrowLiftStrength;
+    state.breathLipPartingEnabled = controls.breathLipPartingEnabled;
+    state.breathLipPartingAmplitude = controls.breathLipPartingAmplitude;
     state.facialExpressionPreset = controls.initialFacialPreset;
     state.rigLogicEnabled = controls.rigLogicEnabled;
     state.rigLogicDnaPath = controls.rigLogicDnaPath.empty()
@@ -942,7 +961,16 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.eyeSaccadeAmplitudeDeg = detail::finiteOrClamp(state.eyeSaccadeAmplitudeDeg, 2.0f, 0.0f, 6.0f);
     inOutControls.eyeManualYawDeg = detail::finiteOrClamp(state.eyeManualYawDeg, 0.0f, -24.0f, 24.0f);
     inOutControls.eyeManualPitchDeg = detail::finiteOrClamp(state.eyeManualPitchDeg, 0.0f, -15.0f, 15.0f);
-    inOutControls.eyelidGazeFollowStrength = detail::finiteOrClamp(state.eyelidGazeFollowStrength, 0.75f, 0.0f, 1.2f);
+    inOutControls.eyelidGazeFollowStrength = detail::finiteOrClamp(state.eyelidGazeFollowStrength, 0.85f, 0.0f, 1.5f);
+    inOutControls.headGazeFollowEnabled = state.headGazeFollowEnabled;
+    inOutControls.headGazeFollowWeight = detail::finiteOrClamp(state.headGazeFollowWeight, 0.72f, 0.0f, 1.2f);
+    inOutControls.headGazeMaxYawDeg = detail::finiteOrClamp(state.headGazeMaxYawDeg, 36.0f, 0.0f, 55.0f);
+    inOutControls.headGazeMaxPitchDeg = detail::finiteOrClamp(state.headGazeMaxPitchDeg, 20.0f, 0.0f, 35.0f);
+    inOutControls.headGazeSmoothingSec = detail::finiteOrClamp(state.headGazeSmoothingSec, 0.22f, 0.0f, 0.8f);
+    inOutControls.eyelidYawCouplingStrength = detail::finiteOrClamp(state.eyelidYawCouplingStrength, 0.65f, 0.0f, 1.5f);
+    inOutControls.gazeBrowLiftStrength = detail::finiteOrClamp(state.gazeBrowLiftStrength, 0.55f, 0.0f, 1.5f);
+    inOutControls.breathLipPartingEnabled = state.breathLipPartingEnabled;
+    inOutControls.breathLipPartingAmplitude = detail::finiteOrClamp(state.breathLipPartingAmplitude, 1.0f, 0.0f, 2.0f);
     inOutControls.initialFacialPreset = state.facialExpressionPreset;
     inOutControls.rigLogicEnabled = state.rigLogicEnabled;
     inOutControls.rigLogicDnaPath = state.rigLogicDnaPath;
@@ -1122,7 +1150,16 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"eyeSaccadeAmplitudeDeg", detail::finiteOrClamp(rig.eyeSaccadeAmplitudeDeg, 2.0f, 0.0f, 6.0f)},
             {"eyeManualYawDeg", detail::finiteOrClamp(rig.eyeManualYawDeg, 0.0f, -24.0f, 24.0f)},
             {"eyeManualPitchDeg", detail::finiteOrClamp(rig.eyeManualPitchDeg, 0.0f, -15.0f, 15.0f)},
-            {"eyelidGazeFollowStrength", detail::finiteOrClamp(rig.eyelidGazeFollowStrength, 0.75f, 0.0f, 1.2f)},
+            {"eyelidGazeFollowStrength", detail::finiteOrClamp(rig.eyelidGazeFollowStrength, 0.85f, 0.0f, 1.5f)},
+            {"headGazeFollowEnabled", rig.headGazeFollowEnabled},
+            {"headGazeFollowWeight", detail::finiteOrClamp(rig.headGazeFollowWeight, 0.72f, 0.0f, 1.2f)},
+            {"headGazeMaxYawDeg", detail::finiteOrClamp(rig.headGazeMaxYawDeg, 36.0f, 0.0f, 55.0f)},
+            {"headGazeMaxPitchDeg", detail::finiteOrClamp(rig.headGazeMaxPitchDeg, 20.0f, 0.0f, 35.0f)},
+            {"headGazeSmoothingSec", detail::finiteOrClamp(rig.headGazeSmoothingSec, 0.22f, 0.0f, 0.8f)},
+            {"eyelidYawCouplingStrength", detail::finiteOrClamp(rig.eyelidYawCouplingStrength, 0.65f, 0.0f, 1.5f)},
+            {"gazeBrowLiftStrength", detail::finiteOrClamp(rig.gazeBrowLiftStrength, 0.55f, 0.0f, 1.5f)},
+            {"breathLipPartingEnabled", rig.breathLipPartingEnabled},
+            {"breathLipPartingAmplitude", detail::finiteOrClamp(rig.breathLipPartingAmplitude, 1.0f, 0.0f, 2.0f)},
             {"facialExpressionPreset", characterFacialExpressionPresetName(rig.facialExpressionPreset)},
             {"facialMorphOverrides", std::move(facialOverrides)},
             {"bodyMorphWeights", std::move(bodyMorphs)},
@@ -1336,7 +1373,16 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "eyeSaccadeAmplitudeDeg", 0.0f, 6.0f, dst.eyeSaccadeAmplitudeDeg, "rig", outError) ||
             !detail::readOptionalFloat(r, "eyeManualYawDeg", -24.0f, 24.0f, dst.eyeManualYawDeg, "rig", outError) ||
             !detail::readOptionalFloat(r, "eyeManualPitchDeg", -15.0f, 15.0f, dst.eyeManualPitchDeg, "rig", outError) ||
-            !detail::readOptionalFloat(r, "eyelidGazeFollowStrength", 0.0f, 1.2f, dst.eyelidGazeFollowStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "eyelidGazeFollowStrength", 0.0f, 1.5f, dst.eyelidGazeFollowStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "headGazeFollowEnabled", dst.headGazeFollowEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "headGazeFollowWeight", 0.0f, 1.2f, dst.headGazeFollowWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "headGazeMaxYawDeg", 0.0f, 55.0f, dst.headGazeMaxYawDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "headGazeMaxPitchDeg", 0.0f, 35.0f, dst.headGazeMaxPitchDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "headGazeSmoothingSec", 0.0f, 0.8f, dst.headGazeSmoothingSec, "rig", outError) ||
+            !detail::readOptionalFloat(r, "eyelidYawCouplingStrength", 0.0f, 1.5f, dst.eyelidYawCouplingStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "gazeBrowLiftStrength", 0.0f, 1.5f, dst.gazeBrowLiftStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "breathLipPartingEnabled", dst.breathLipPartingEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "breathLipPartingAmplitude", 0.0f, 2.0f, dst.breathLipPartingAmplitude, "rig", outError) ||
             !detail::readOptionalString(r, "facialExpressionPreset", exprToken, "rig", outError) ||
             !detail::readOptionalFloatMap(r, "facialMorphOverrides", -2.0f, 3.0f, dst.facialMorphOverrides, "rig", outError) ||
             !detail::readOptionalFloatMap(r, "bodyMorphWeights", -2.0f, 3.0f, dst.bodyMorphWeights, "rig", outError) ||
