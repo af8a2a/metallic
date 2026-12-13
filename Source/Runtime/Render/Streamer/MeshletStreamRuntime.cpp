@@ -443,9 +443,10 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
     pageBufferState_ = ResourceState::Undefined;
 
     phase.next("streamInit.residency");
-    for (const auto& page : asset_.pages()) {
-        maxDevicePageBytes_ = std::max(maxDevicePageBytes_, uint64_t(scene::meshletStreamDevicePayloadSize(page)));
-    }
+    const auto pageSizes = meshletStreamDevicePageSizes(asset_);
+    // Discovery only needs room for a possible refinement. Admission checks
+    // each actual payload after demand, with the same reserve and allocator.
+    minPrefetchPageBytes_ = pageSizes.smallestRefinement;
     adaptivePageRetention_ = desc.adaptivePageRetention && coldPageRetentionFrames_ != 0;
     if (adaptivePageRetention_) {
         // Eight upload batches provide bounded turnover space, instead of
@@ -454,7 +455,7 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         const uint64_t uploadBudget = std::min(maxResidentBytes_,
             maxUploadBytesPerFrame_ != 0 ? maxUploadBytesPerFrame_ : 8ull * 1024ull * 1024ull);
         geometryReclaimReserveBytes_ = std::min(maxResidentBytes_ / 8u,
-            std::max(uploadBudget * 8u, maxDevicePageBytes_ * 2u));
+            std::max(uploadBudget * 8u, pageSizes.largest * 2u));
         geometryReclaimReserveBytes_ -= geometryReclaimReserveBytes_ % kMeshletStreamStorageAlignment;
         geometryDemandReserveBytes_ = geometryReclaimReserveBytes_ / 2u;
     }
@@ -475,7 +476,7 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                 .prefetchReserveBytes = geometryDemandReserveBytes_,
                 .maxPageEvictionsPerFrame = adaptivePageRetention_ ? 1024u : 256u,
                 .maxEvictionBytesPerFrame = adaptivePageRetention_
-                    ? std::max(geometryReclaimReserveBytes_, alignUp(maxDevicePageBytes_, kMeshletStreamStorageAlignment)) : 0u,
+                    ? std::max(geometryReclaimReserveBytes_, alignUp(pageSizes.largest, kMeshletStreamStorageAlignment)) : 0u,
             },
             reason)) {
         log = "MeshletStreamRuntime residency initialization failed: " + reason;

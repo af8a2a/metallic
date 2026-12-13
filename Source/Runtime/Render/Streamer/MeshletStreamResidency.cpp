@@ -43,6 +43,21 @@ bool streamableEvictionState(MeshletStreamPageResidencyState state)
 
 } // namespace
 
+MeshletStreamDevicePageSizes meshletStreamDevicePageSizes(const scene::MeshletStreamAsset& asset)
+{
+    MeshletStreamDevicePageSizes sizes;
+    const auto groups = asset.groups();
+    for (const auto& page : asset.pages()) {
+        const uint64_t bytes = scene::meshletStreamDevicePayloadSize(page);
+        sizes.largest = std::max(sizes.largest, bytes);
+        if ((groups[page.lodGroupIndex].flags & scene::kMeshletStreamGroupTerminal) == 0 &&
+            (!sizes.smallestRefinement || bytes < sizes.smallestRefinement)) {
+            sizes.smallestRefinement = bytes;
+        }
+    }
+    return sizes;
+}
+
 bool MeshletStreamStorage::initialize(
     uint64_t capacityBytes,
     uint64_t alignmentBytes,

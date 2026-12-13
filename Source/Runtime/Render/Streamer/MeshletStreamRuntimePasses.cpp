@@ -924,7 +924,7 @@ void MeshletStreamRuntime::reset()
     adaptivePageRetention_ = false;
     geometryReclaimReserveBytes_ = 0;
     geometryDemandReserveBytes_ = 0;
-    maxDevicePageBytes_ = 0;
+    minPrefetchPageBytes_ = 0;
     clusterRtxEnabled_ = false;
     pageHandle_ = {};
     activeGroupHandle_ = {};

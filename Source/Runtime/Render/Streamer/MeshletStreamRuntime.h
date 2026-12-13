@@ -1060,7 +1060,7 @@ private:
     bool adaptivePageRetention_ = false;
     uint64_t geometryReclaimReserveBytes_ = 0;
     uint64_t geometryDemandReserveBytes_ = 0;
-    uint64_t maxDevicePageBytes_ = 0;
+    uint64_t minPrefetchPageBytes_ = 0;
     bool clusterRtxEnabled_ = false;
     MeshletStreamGPUBLASHeader recentBlasHeader_;
     std::array<uint32_t, kBLASAllocatorStateWords> recentBlasAllocatorState_{};
