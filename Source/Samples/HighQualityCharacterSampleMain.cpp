@@ -153,6 +153,12 @@ void printUsage()
         "  --tear-line / --no-tear-line Toggle M4.5A lower-eyelid tear-line meniscus & inner caruncle wetness\n"
         "  --cheek-blush <val>          Set M4.5A dynamic cheek blush intensity scale [0.0..2.0]\n"
         "  --capture-m45a-showcase <dir> Capture 9-shot M4.5A macro corneal optics, tear-line & cheek blush A/B suite to <dir>\n"
+        "  --anim-state <state>         Enter M4.5B HKX state machine (idle|walk|run|turn-left|turn-right|turn-180|wave|pose)\n"
+        "  --anim-timeline <preset>     Run M4.5B choreographed HKX timeline (off|runway|locomotion|poses)\n"
+        "  --anim-blend-scale <val>     Scale M4.5B C2 quintic transition blend durations [0.25..2.5]\n"
+        "  --anim-no-root-yaw           Disable M4.5B root heading yaw sweep during Turn states\n"
+        "  --anim-no-sync-expressions   Disable M4.5B automatic facial expression sync across timeline cues\n"
+        "  --capture-m45b-showcase <dir> Capture 12-shot M4.5B multi-HKX state machine & choreography transition suite to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -4152,6 +4158,369 @@ int runM45APeriocularShowcaseCapture(
     return 0;
 }
 
+int runM45BStateMachineShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M45BShowcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M45BShowcase] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M45BShowcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initRig.animTimelinePreset = CharacterAnimTimelinePreset::RunwayShowcase;
+    initRig.animTimelineLoop = true;
+    initRig.animApplyTurnRootYaw = true;
+    initRig.animTimelineSyncExpressions = true;
+    initRig.animStateBlendScale = 1.0f;
+    initRig.clipPlaying = true;
+    initRig.clipPlaybackSpeed = 1.0f;
+    initRig.clipFloorContactIk = true;
+    initRig.clipAdditiveBreathing = true;
+    initRig.legIkEnabled = true;
+    initRig.useDualQuaternionSkinning = true;
+    initRig.smpPhysicsEnabled = true;
+    initRig.smpBodyCollisionEnabled = true;
+    initRig.smpWindStrength = 0.45f;
+    initRig.softBodyEnabled = true;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.dynamicWrinklesEnabled = true;
+    initRig.eyeOpticsEnabled = true;
+    initRig.tearLineWetnessEnabled = true;
+    initRig.cheekBlushEnabled = true;
+    initRig.autoBlinkEnabled = false;
+    initRig.eyeMicroSaccadesEnabled = false;
+    initRig.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+    initRig.headGazeFollowEnabled = true;
+    initRig.headGazeFollowWeight = 0.72f;
+    initRig.headGazeSmoothingSec = 0.14f;
+    initRig.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M45BShowcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M45BShowcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M45BShowcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 18.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    CharacterCameraControls camCtrl{};
+    camCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+    camCtrl.focalLengthMm = 50.0f;
+    camCtrl.orbitAzimuthOffsetDeg = 8.0f;
+    camCtrl.orbitElevationOffsetDeg = 2.0f;
+    camCtrl.distanceScale = 1.02f;
+    camCtrl.targetHeightOffsetM = 0.02f;
+    const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, true);
+
+    RenderView view;
+    if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+        spdlog::error("[M45BShowcase] Failed to configure RenderView.");
+        return 1;
+    }
+    view.setAdaptiveResolution(false);
+    preview.bindRenderView(&view);
+
+    RenderGraph g = sample.graph;
+    if (auto* vb = g.findNode("VBuffer")) {
+        vb->properties["camera"] = cam;
+        vb->properties["temporalJitter"] = true;
+    }
+    if (auto* st = g.findNode("Strands")) {
+        st->properties["camera"] = cam;
+        st->properties["rasterMode"] = "meshShader";
+        st->properties["temporalJitter"] = true;
+    }
+    if (auto* as = g.findNode("SceneAS")) {
+        as->properties["camera"] = cam;
+    }
+    applyDlssSrOverrides(g, dlssOverrides);
+    g.markDirty();
+
+    // Bootstrap 1 frame to load rig, clip bank & DNA
+    if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", false)) {
+        spdlog::error("[M45BShowcase] Bootstrap frame failed: {}", preview.lastLog());
+        return 1;
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig()) {
+        spdlog::error("[M45BShowcase] CharacterRigSubsystem unavailable.");
+        return 1;
+    }
+    if (cam.contains("eye") && cam["eye"].is_array() && cam["eye"].size() == 3u) {
+        rig->setGazeCameraWorldPos(float3(
+            cam["eye"][0].get<float>(),
+            cam["eye"][1].get<float>(),
+            cam["eye"][2].get<float>()));
+    }
+
+    struct M45BShot {
+        const char* name;
+        const char* desc;
+        float targetTimeSec;
+        bool expectBlend;
+    };
+
+    // RunwayShowcase (15.50s):
+    //   [0.00..2.20] Idle       | [2.20..5.20] Walk (blend 0.36s -> mid 2.38s)
+    //   [5.20..6.90] TurnLeft   (blend 0.30s -> mid 5.35s, yaw +65 deg)
+    //   [6.90..9.10] HipPose    (blend 0.42s -> mid 7.11s, yaw +65 deg)
+    //   [9.10..11.00] TurnRight (blend 0.32s -> mid 9.26s, yaw -65 deg -> 0)
+    //   [11.00..13.80] Wave     (blend 0.34s -> mid 11.17s, WarmSmile)
+    //   [13.80..15.50] IdleEnd  (blend 0.40s -> mid 14.00s, loop closure)
+    const std::vector<M45BShot> shots = {
+        {"01_Idle_Runway",          "Steady Runway_Idle (SoftSmile)",               1.10f, false},
+        {"02_Blend_IdleToWalk",     "Mid-Blend Idle -> Walk (C2 Quintic)",          2.38f, true},
+        {"03_Walk_CatwalkStride",   "Steady Runway_Walk Mid-Stride",                3.60f, false},
+        {"04_Blend_WalkToTurnL",    "Mid-Blend Walk -> TurnLeft (C2 Quintic)",      5.35f, true},
+        {"05_TurnLeft_Pivot34",     "Turn_Left90 3/4 Pivot + Live M4.4 Gaze",       6.10f, false},
+        {"06_Blend_TurnLToPose",    "Mid-Blend TurnLeft -> HipPose (C2 Quintic)",   7.11f, true},
+        {"07_Pose_HandsOnHip_34",   "Poised 3/4 SVFI_BothHandsHip + Eye Contact",   8.15f, false},
+        {"08_TurnRight_Return",     "Turn_Right90 Sweeping Back to Front",         10.10f, false},
+        {"09_Blend_TurnRToWave",    "Mid-Blend TurnRight -> Wave (C2 Quintic)",    11.17f, true},
+        {"10_Wave_GreetingPeak",    "Peak Ashe_Wave Greeting + WarmSmile Blush",   12.45f, false},
+        {"11_Blend_WaveToIdle",     "Mid-Blend Wave -> Idle (C2 Quintic)",         14.00f, true},
+        {"12_Idle_LoopClosed",      "Loop Closed Runway_Idle (Heading 0.0 deg)",   14.95f, false},
+    };
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+    nlohmann::json shotRecords = nlohmann::json::array();
+
+    constexpr uint32_t kStepFrames = 22u; // 22 consecutive 60Hz frames (~0.367s) sweeping straight across each boundary!
+    constexpr float kDt = 1.0f / 60.0f;
+    float globalMaxBoneStepDeg = 0.0f;
+    float blendWindowMaxBoneStepDeg = 0.0f;
+    float globalMinFootY = 9.0f;
+
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        const float startT = std::max(0.0f, shot.targetTimeSec - static_cast<float>(kStepFrames - 1u) * kDt);
+        double totalMs = 0.0;
+        float windowMaxStepDeg = 0.0f;
+        float windowMinFootY = 9.0f;
+
+        for (uint32_t f = 0u; f < kStepFrames; ++f) {
+            const float curT = (f + 1u == kStepFrames)
+                ? shot.targetTimeSec
+                : (startT + static_cast<float>(f) * kDt);
+            CharacterRigRuntimeControls rc = rig->controls();
+            rc.fixedTimeSeconds = curT;
+            rig->setControls(rc);
+            if (f == 0u) {
+                rig->resetAnimationHistory();
+                if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = int(idx + 1u); }
+                if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1u); }
+                if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1u); }
+                g.markDirty();
+            }
+            const bool readback = (f == kStepFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M45BShowcase] {} frame {} failed: {}", shot.name, f, preview.lastLog());
+                return 1;
+            }
+            const CharacterRigStatus st = rig->status();
+            if (f >= 2u) { // Skip frame 0-1 reset jump; measure true 60Hz consecutive-frame continuity
+                windowMaxStepDeg = std::max(windowMaxStepDeg, st.lastMaxBoneStepDeg);
+                globalMaxBoneStepDeg = std::max(globalMaxBoneStepDeg, st.lastMaxBoneStepDeg);
+                if (st.animTransitionBlending) {
+                    blendWindowMaxBoneStepDeg = std::max(blendWindowMaxBoneStepDeg, st.lastMaxBoneStepDeg);
+                }
+            }
+            if (st.lastMinFootY > 0.0f) {
+                windowMinFootY = std::min(windowMinFootY, st.lastMinFootY);
+                globalMinFootY = std::min(globalMinFootY, st.lastMinFootY);
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        shotRecords.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"timeSec", shot.targetTimeSec},
+            {"segment", st.animTimelineSegmentLabel},
+            {"segmentIndex", st.animTimelineSegmentIndex},
+            {"state", characterAnimStateDisplayName(st.animCurrentState)},
+            {"clip", st.animCurrentClipLabel},
+            {"blending", st.animTransitionBlending},
+            {"outgoingClip", st.animOutgoingClipLabel},
+            {"blendAlpha", st.animTransitionAlpha},
+            {"headingYawDeg", st.animHeadingYawDeg},
+            {"headGazeYawDeg", st.liveHeadGazeYawDeg},
+            {"cheekBlush", st.liveCheekBlush},
+            {"windowMaxBoneStepDeg", windowMaxStepDeg},
+            {"windowMinFootY", windowMinFootY},
+            {"cachedClips", st.animCachedClipCount},
+            {"gpuMs", totalMs},
+        });
+        spdlog::info(
+            "[M45BShowcase] Saved {} | t={:.2f}s [{}] {} (blend={} a={:.2f} from '{}') | Yaw={:+.1f}deg GazeYaw={:+.1f}deg | maxStep={:.2f}deg minFootY={:.4f}m | GPU={:.2f}ms",
+            ppmPath.filename().string(),
+            shot.targetTimeSec,
+            st.animTimelineSegmentLabel,
+            st.animCurrentClipLabel,
+            st.animTransitionBlending ? "ON" : "OFF",
+            st.animTransitionAlpha,
+            st.animOutgoingClipLabel,
+            st.animHeadingYawDeg,
+            st.liveHeadGazeYawDeg,
+            windowMaxStepDeg,
+            windowMinFootY,
+            totalMs);
+    }
+
+    // Part B: Verify interactive manual State Machine live transitions (Idle -> Walk -> Run [phase-matched] -> TurnLeft -> Wave -> ResetHeading)
+    nlohmann::json manualChecks = nlohmann::json::array();
+    {
+        CharacterRigRuntimeControls rc = rig->controls();
+        rc.fixedTimeSeconds = -1.0f;
+        rc.clipPlaying = true;
+        rc.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        rig->setControls(rc);
+        rig->resetAnimStateMachineHeading();
+
+        const std::array<CharacterAnimStateId, 5> seq = {
+            CharacterAnimStateId::Idle,
+            CharacterAnimStateId::Walk,
+            CharacterAnimStateId::Run,
+            CharacterAnimStateId::TurnLeft,
+            CharacterAnimStateId::Wave,
+        };
+        for (size_t si = 0u; si < seq.size(); ++si) {
+            std::string err;
+            auto req = rig->requestAnimState(seq[si], 0.25f, true, &err);
+            float maxStep = 0.0f;
+            bool sawBlend = false;
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                (void)preview.render(g, kWidth, kHeight, "FinalBlit.color", false);
+                const auto st = rig->status();
+                if (f >= 1u) {
+                    maxStep = std::max(maxStep, st.lastMaxBoneStepDeg);
+                }
+                if (st.animTransitionBlending) {
+                    sawBlend = true;
+                }
+            }
+            const auto st = rig->status();
+            manualChecks.push_back({
+                {"requestedState", characterAnimStateDisplayName(seq[si])},
+                {"ok", static_cast<bool>(req)},
+                {"clip", st.animCurrentClipLabel},
+                {"sawBlend", sawBlend},
+                {"headingYawDeg", st.animHeadingYawDeg},
+                {"maxBoneStepDeg", maxStep},
+            });
+            spdlog::info(
+                "[M45BShowcase][ManualSM] -> {} ok={} clip='{}' sawBlend={} yaw={:+.1f}deg maxStep={:.2f}deg",
+                characterAnimStateDisplayName(seq[si]),
+                static_cast<bool>(req),
+                st.animCurrentClipLabel,
+                sawBlend,
+                st.animHeadingYawDeg,
+                maxStep);
+        }
+    }
+
+    nlohmann::json fullReport = {
+        {"timeline", "RunwayShowcase"},
+        {"durationSec", rig->animTimelineDurationSeconds()},
+        {"cachedClipCount", rig->status().animCachedClipCount},
+        {"globalMaxBoneStepDeg", globalMaxBoneStepDeg},
+        {"blendWindowMaxBoneStepDeg", blendWindowMaxBoneStepDeg},
+        {"globalMinFootY", globalMinFootY},
+        {"shots", std::move(shotRecords)},
+        {"manualStateMachineChecks", std::move(manualChecks)},
+    };
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info(
+        "[M45BShowcase] Completed {} timeline shots + 5 manual state transitions -> {} (globalMaxStep={:.2f}deg, blendMaxStep={:.2f}deg, minFootY={:.4f}m)",
+        shots.size(),
+        outDir.string(),
+        globalMaxBoneStepDeg,
+        blendWindowMaxBoneStepDeg,
+        globalMinFootY);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -4184,6 +4553,7 @@ int main(int argc, char** argv)
     std::string captureM43ShowcaseOutDir;
     std::string captureM44ShowcaseOutDir;
     std::string captureM45AShowcaseOutDir;
+    std::string captureM45BShowcaseOutDir;
     std::string lookDevPresetPath;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
@@ -4389,6 +4759,16 @@ int main(int argc, char** argv)
             explicitRigCliOverride = true;
             continue;
         }
+        if (argument == "--anim-no-root-yaw") {
+            rigControls.animApplyTurnRootYaw = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--anim-no-sync-expressions") {
+            rigControls.animTimelineSyncExpressions = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -4401,6 +4781,8 @@ int main(int argc, char** argv)
             argument == "--capture-m43-showcase" || argument == "--wrinkle-strength" ||
             argument == "--capture-m44-showcase" || argument == "--head-gaze-weight" ||
             argument == "--capture-m45a-showcase" || argument == "--cheek-blush" ||
+            argument == "--capture-m45b-showcase" || argument == "--anim-state" ||
+            argument == "--anim-timeline" || argument == "--anim-blend-scale" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -4443,8 +4825,10 @@ int main(int argc, char** argv)
                     rigControls.posePreset = metallic::render::CharacterPosePreset::CatwalkWalk;
                 } else if (pLow == "clip" || pLow == "anim" || pLow == "hkx") {
                     rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationClip;
+                } else if (pLow == "state_machine" || pLow == "statemachine" || pLow == "sm" || pLow == "timeline") {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationStateMachine;
                 } else {
-                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway|walk|clip", value);
+                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway|walk|clip|state_machine", value);
                     return 1;
                 }
                 explicitRigCliOverride = true;
@@ -4617,6 +5001,37 @@ int main(int argc, char** argv)
                 rigControls.animationClipPath = value;
                 rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationClip;
                 explicitRigCliOverride = true;
+            } else if (argument == "--anim-state") {
+                const auto parsedState = metallic::render::parseCharacterAnimStateId(value);
+                if (!parsedState) {
+                    spdlog::error("Unknown --anim-state '{}'; expected idle|walk|run|turn-left|turn-right|turn-180|wave|pose", value);
+                    return 1;
+                }
+                rigControls.animTargetState = *parsedState;
+                rigControls.animTimelinePreset = metallic::render::CharacterAnimTimelinePreset::Off;
+                rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationStateMachine;
+                explicitRigCliOverride = true;
+            } else if (argument == "--anim-timeline") {
+                const auto parsedTl = metallic::render::parseCharacterAnimTimelinePreset(value);
+                if (!parsedTl) {
+                    spdlog::error("Unknown --anim-timeline '{}'; expected off|runway|locomotion|poses", value);
+                    return 1;
+                }
+                rigControls.animTimelinePreset = *parsedTl;
+                if (*parsedTl != metallic::render::CharacterAnimTimelinePreset::Off) {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationStateMachine;
+                }
+                explicitRigCliOverride = true;
+            } else if (argument == "--anim-blend-scale") {
+                try {
+                    rigControls.animStateBlendScale = std::clamp(std::stof(value), 0.25f, 2.50f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --anim-blend-scale value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--capture-m45b-showcase") {
+                captureM45BShowcaseOutDir = value;
             } else if (argument == "--anim-speed") {
                 try {
                     rigControls.clipPlaybackSpeed = std::clamp(std::stof(value), 0.10f, 2.50f);
@@ -4837,6 +5252,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureM45BShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M4.5B multi-HKX state machine & choreography transition showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM45BShowcaseOutDir);
+        return runM45BStateMachineShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM45BShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureM45AShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M4.5A macro corneal optics, tear-line & cheek blush showcase: sample='{}' out='{}'",
             selectedSampleId, captureM45AShowcaseOutDir);

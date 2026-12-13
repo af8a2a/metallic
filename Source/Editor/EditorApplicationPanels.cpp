@@ -1416,6 +1416,22 @@ void EditorApplication::drawCharacterRigPanel()
             st.loadedClipMatchedTrackCount,
             st.crossFadeActive ? " | Blending" : "");
     }
+    if (st.animStateMachineActive) {
+        if (st.animTransitionBlending) {
+            ImGui::TextDisabled("Anim SM: %s -> %s (%.0f%%) | Heading %+.1f deg | %u cached",
+                st.animOutgoingClipLabel.c_str(),
+                st.animCurrentClipLabel.c_str(),
+                st.animTransitionAlpha * 100.0f,
+                st.animHeadingYawDeg,
+                st.animCachedClipCount);
+        } else {
+            ImGui::TextDisabled("Anim SM: [%s] %s | Heading %+.1f deg | %u cached",
+                st.animTimelineSegmentLabel.empty() ? render::characterAnimStateDisplayName(st.animCurrentState) : st.animTimelineSegmentLabel.c_str(),
+                st.animCurrentClipLabel.c_str(),
+                st.animHeadingYawDeg,
+                st.animCachedClipCount);
+        }
+    }
     if (st.hasRigLogicDna) {
         ImGui::TextDisabled("OpenRigLogic DNA: %s (%s | GUI %u, Raw %u, PSD %u, Jnt %u, BS %u, Map %u | %.2f us)",
             st.rigLogicDnaName.c_str(),
@@ -1443,6 +1459,7 @@ void EditorApplication::drawCharacterRigPanel()
             "Runway",
             "Catwalk Walk (Loop)",
             "Skyrim HKX Clip",
+            "HKX State Machine (M4.5B)",
         };
         int poseIdx = static_cast<int>(ctrl.posePreset);
         ImGui::BeginDisabled(!ctrl.enabled);
@@ -1467,10 +1484,201 @@ void EditorApplication::drawCharacterRigPanel()
     }
 
     // =========================================================================
+    // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
+    // =========================================================================
+    ImGui::BeginDisabled(!ctrl.enabled);
+    if (ImGui::CollapsingHeader("Animation State Machine & Timeline (M4.5B)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ensureDiscoveredAnimationClips();
+
+        static constexpr const char* kTimelineLabels[] = {
+            "Manual States",
+            "Runway Showcase (Idle-Walk-Turn-Pose-Wave)",
+            "Locomotion Cycle (Idle-Walk-Run-Turn)",
+            "Editorial Poses (SVFI + Wave)",
+        };
+        int tlIdx = static_cast<int>(ctrl.animTimelinePreset);
+        if (ImGui::Combo("Choreography##AnimSM", &tlIdx, kTimelineLabels, static_cast<int>(std::size(kTimelineLabels)))) {
+            const auto newPreset = static_cast<render::CharacterAnimTimelinePreset>(tlIdx);
+            rig->setAnimTimelinePreset(newPreset, /*switchToStateMachine=*/true, /*resetTime=*/true);
+            ctrl = rig->controls();
+            if (newPreset == render::CharacterAnimTimelinePreset::Off) {
+                (void)rig->requestAnimState(ctrl.animTargetState, -1.0f, true);
+                ctrl = rig->controls();
+            }
+            animationClipStatus_ = std::string("Timeline: ") + render::characterAnimTimelineDisplayName(newPreset);
+            viewportPreviewNeedsRender_ = true;
+        }
+
+        // Interactive live state trigger buttons (4x2 layout)
+        ImGui::TextDisabled("Live State Triggers (C2 Quintic Dual-Clip Blend):");
+        const float smAvail = ImGui::GetContentRegionAvail().x;
+        const float smBtnW = std::max(64.0f, (smAvail - ImGui::GetStyle().ItemSpacing.x * 3.0f) * 0.25f);
+        for (size_t si = 0u; si < render::kCharacterAnimStateCount; ++si) {
+            const auto sId = static_cast<render::CharacterAnimStateId>(si);
+            if (si % 4u != 0u) {
+                ImGui::SameLine();
+            }
+            const bool isActiveState = (ctrl.posePreset == render::CharacterPosePreset::AnimationStateMachine) &&
+                (st.animCurrentState == sId);
+            const bool isBlendingOut = (ctrl.posePreset == render::CharacterPosePreset::AnimationStateMachine) &&
+                st.animTransitionBlending && (st.animOutgoingState == sId);
+            if (isActiveState) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.42f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.68f, 0.50f, 1.0f));
+            } else if (isBlendingOut) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.54f, 0.42f, 0.16f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.52f, 0.22f, 1.0f));
+            }
+            ImGui::PushID(static_cast<int>(si) + 4500);
+            if (ImGui::Button(render::characterAnimStateDisplayName(sId), ImVec2(smBtnW, 0.0f))) {
+                std::string smErr;
+                auto res = rig->requestAnimState(sId, -1.0f, /*switchToStateMachine=*/true, &smErr);
+                if (res) {
+                    ctrl = rig->controls();
+                    animationClipStatus_ = std::string("State -> ") + render::characterAnimStateDisplayName(sId);
+                    viewportPreviewNeedsRender_ = true;
+                } else {
+                    animationClipStatus_ = "State switch failed: " + smErr;
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                const std::string boundName = rig->animStateClipBinding(sId);
+                ImGui::SetTooltip("Bound clip: %s\nClick for smooth C2 quintic dual-clip transition",
+                    boundName.empty() ? "(auto)" : boundName.c_str());
+            }
+            ImGui::PopID();
+            if (isActiveState || isBlendingOut) {
+                ImGui::PopStyleColor(2);
+            }
+        }
+
+        // Live blend telemetry bar & transport controls
+        if (ctrl.posePreset == render::CharacterPosePreset::AnimationStateMachine) {
+            if (st.animTransitionBlending) {
+                char blendBuf[128];
+                std::snprintf(blendBuf, sizeof(blendBuf), "Blending: %s -> %s (%.0f%%)",
+                    st.animOutgoingClipLabel.c_str(), st.animCurrentClipLabel.c_str(), st.animTransitionAlpha * 100.0f);
+                ImGui::ProgressBar(st.animTransitionAlpha, ImVec2(-1.0f, 0.0f), blendBuf);
+            }
+
+            if (ctrl.clipPlaying) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.56f, 0.36f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.25f, 0.66f, 0.42f, 1.0f));
+            }
+            if (ImGui::Button(ctrl.clipPlaying ? "Pause##AnimSM" : "Play##AnimSM")) {
+                ctrl.clipPlaying = !ctrl.clipPlaying;
+                ctrlChanged = true;
+            }
+            if (ctrl.clipPlaying) {
+                ImGui::PopStyleColor(2);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Restart##AnimSM")) {
+                if (ctrl.animTimelinePreset != render::CharacterAnimTimelinePreset::Off) {
+                    rig->setAnimTimelinePreset(ctrl.animTimelinePreset, true, true);
+                    ctrl = rig->controls();
+                } else {
+                    (void)rig->requestAnimState(ctrl.animTargetState, 0.0f, true);
+                    ctrl = rig->controls();
+                }
+                viewportPreviewNeedsRender_ = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Heading##AnimSM")) {
+                rig->resetAnimStateMachineHeading();
+                viewportPreviewNeedsRender_ = true;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("Yaw: %+.1f deg", st.animHeadingYawDeg);
+
+            if (ctrl.animTimelinePreset != render::CharacterAnimTimelinePreset::Off) {
+                float tlTime = rig->animTimelineTimeSeconds();
+                const float tlDur = std::max(rig->animTimelineDurationSeconds(), 0.1f);
+                char tlFmt[96];
+                std::snprintf(tlFmt, sizeof(tlFmt), "%.2fs / %.2fs [%u/%u %s]",
+                    tlTime, tlDur, st.animTimelineSegmentIndex + 1u, std::max(1u, st.animTimelineSegmentCount),
+                    st.animTimelineSegmentLabel.c_str());
+                if (ImGui::SliderFloat("Timeline##AnimSM", &tlTime, 0.0f, tlDur, tlFmt)) {
+                    rig->setAnimTimelineTimeSeconds(tlTime);
+                    viewportPreviewNeedsRender_ = true;
+                }
+                // Clickable cue jump chips
+                const auto& segs = rig->animTimelineSegments();
+                float cueStart = 0.0f;
+                float chipX = 0.0f;
+                for (size_t ci = 0u; ci < segs.size(); ++ci) {
+                    const float chipW = ImGui::CalcTextSize(segs[ci].label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                    if (ci > 0u && chipX + chipW + ImGui::GetStyle().ItemSpacing.x <= smAvail) {
+                        ImGui::SameLine();
+                    } else {
+                        chipX = 0.0f;
+                    }
+                    const bool curSeg = (ci == st.animTimelineSegmentIndex);
+                    if (curSeg) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.50f, 0.78f, 1.0f));
+                    }
+                    ImGui::PushID(static_cast<int>(ci) + 4600);
+                    if (ImGui::SmallButton(segs[ci].label.c_str())) {
+                        rig->setAnimTimelineTimeSeconds(cueStart + std::min(segs[ci].blendInSec * 0.5f, 0.15f));
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    ImGui::PopID();
+                    if (curSeg) {
+                        ImGui::PopStyleColor(1);
+                    }
+                    chipX += chipW + ImGui::GetStyle().ItemSpacing.x;
+                    cueStart += std::max(segs[ci].durationSec, 0.05f);
+                }
+                ctrlChanged |= ImGui::Checkbox("Loop Timeline##AnimSM", &ctrl.animTimelineLoop);
+                ImGui::SameLine();
+                ctrlChanged |= ImGui::Checkbox("Sync Facial Expressions##AnimSM", &ctrl.animTimelineSyncExpressions);
+            }
+        }
+
+        ctrlChanged |= ImGui::SliderFloat("Transition Blend Scale##AnimSM", &ctrl.animStateBlendScale, 0.25f, 2.50f, "%.2fx");
+        ctrlChanged |= ImGui::Checkbox("Turn Root Heading Yaw##AnimSM", &ctrl.animApplyTurnRootYaw);
+        ImGui::SameLine();
+        ctrlChanged |= ImGui::Checkbox("Floor Contact IK##AnimSM", &ctrl.clipFloorContactIk);
+        ctrlChanged |= ImGui::SliderFloat("Playback Speed##AnimSM", &ctrl.clipPlaybackSpeed, 0.10f, 2.50f, "%.2fx");
+
+        if (!discoveredAnimationClips_.empty() && ImGui::TreeNode("State Clip Bindings##AnimSM")) {
+            for (size_t si = 0u; si < render::kCharacterAnimStateCount; ++si) {
+                const auto sId = static_cast<render::CharacterAnimStateId>(si);
+                const std::string curBind = rig->animStateClipBinding(sId);
+                std::string previewLabel = curBind.empty() ? std::string("(auto)") : curBind;
+                for (const auto& dc : discoveredAnimationClips_) {
+                    if (dc.name == curBind) {
+                        previewLabel = dc.label;
+                        break;
+                    }
+                }
+                ImGui::PushID(static_cast<int>(si) + 4700);
+                if (ImGui::BeginCombo(render::characterAnimStateDisplayName(sId), previewLabel.c_str())) {
+                    for (const auto& dc : discoveredAnimationClips_) {
+                        const bool selected = (dc.name == curBind);
+                        if (ImGui::Selectable(dc.label.c_str(), selected)) {
+                            std::string bindErr;
+                            (void)rig->setAnimStateClipBinding(sId, dc.name, &bindErr);
+                            viewportPreviewNeedsRender_ = true;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+    }
+    ImGui::EndDisabled();
+
+    // =========================================================================
     // M4.1 Skyrim SE 64-bit .hkx (.mcanim.bin) Animation Library & Playback
     // =========================================================================
     ImGui::BeginDisabled(!ctrl.enabled);
-    if (ImGui::CollapsingHeader("Skyrim HKX Animations (M4.1)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Skyrim HKX Animations (M4.1)")) {
         ensureDiscoveredAnimationClips();
         ImGui::TextDisabled("Local OAR Clips (%zu):", discoveredAnimationClips_.size());
         ImGui::SameLine();

@@ -90,28 +90,22 @@ DEFAULT_OUT_DIR = (
     / "Animations"
 )
 
-# Curated local MO2 OAR female clips covering idle, hip poses, walk, run, spellcasting & A-pose
+# Curated local MO2 OAR female clips covering Idle, Walk/Run, Turn (L/R 90/180), Pose/Wave & Magic
 CURATED_OAR_CLIPS: list[dict[str, Any]] = [
+    # ---- Idle ----
+    {
+        "name": "Runway_Idle",
+        "label": "Female Runway Idle",
+        "category": "Idle",
+        "loop": True,
+        "rel_hkx": r"[动作 移动] - 女性无甲非战斗走路动作 - CATA Addon - Female Runway Animations\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor\female\mt_idle.hkx",
+    },
     {
         "name": "Goetia_MageIdle",
         "label": "Goetia Mage Idle",
         "category": "Idle",
         "loop": True,
         "rel_hkx": r"[动作 移动] - 布甲女性走跑 - CATA Addon - Goetia female idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor Mage\female\mt_idle.hkx",
-    },
-    {
-        "name": "Goetia_MageWalk",
-        "label": "Goetia Mage Walk",
-        "category": "Locomotion",
-        "loop": True,
-        "rel_hkx": r"[动作 移动] - 布甲女性走跑 - CATA Addon - Goetia female idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor Mage\female\mt_walkforward.hkx",
-    },
-    {
-        "name": "Goetia_MageRun",
-        "label": "Goetia Mage Run",
-        "category": "Locomotion",
-        "loop": True,
-        "rel_hkx": r"[动作 移动] - 布甲女性走跑 - CATA Addon - Goetia female idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor Mage\female\mt_runforward.hkx",
     },
     {
         "name": "Vanargand_Idle",
@@ -121,6 +115,42 @@ CURATED_OAR_CLIPS: list[dict[str, Any]] = [
         "rel_hkx": r"[动作 移动] - 轻甲女性走跑 - CATA Addon - Vanargand II Female Idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\Light Armor\female\mt_idle.hkx",
     },
     {
+        "name": "SVFI_BaseIdle",
+        "label": "SVFI Feminine Base Idle",
+        "category": "Idle",
+        "loop": True,
+        "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 1 Base Idle\female\mt_idle.hkx",
+    },
+    {
+        "name": "SQ_Idle",
+        "label": "SQ Graceful Clasped Idle",
+        "category": "Idle",
+        "loop": True,
+        "rel_hkx": r"[动作] - SQ女性动作集（玩家专用） - SQ Female Movement Animation OAR Player Only v3\meshes\actors\character\animations\OpenAnimationReplacer\SQ Female movement animation OAR\Move\female\mt_idle.hkx",
+    },
+    # ---- Walk / Locomotion ----
+    {
+        "name": "Runway_Walk",
+        "label": "Female Runway Walk",
+        "category": "Locomotion",
+        "loop": True,
+        "rel_hkx": r"[动作 移动] - 女性无甲非战斗走路动作 - CATA Addon - Female Runway Animations\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor\female\mt_walkforward.hkx",
+    },
+    {
+        "name": "SQ_Walk",
+        "label": "SQ Feminine Walk",
+        "category": "Locomotion",
+        "loop": True,
+        "rel_hkx": r"[动作] - SQ女性动作集（玩家专用） - SQ Female Movement Animation OAR Player Only v3\meshes\actors\character\animations\OpenAnimationReplacer\SQ Female movement animation OAR\Move\female\mt_walkforward.hkx",
+    },
+    {
+        "name": "Goetia_MageWalk",
+        "label": "Goetia Mage Walk",
+        "category": "Locomotion",
+        "loop": True,
+        "rel_hkx": r"[动作 移动] - 布甲女性走跑 - CATA Addon - Goetia female idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor Mage\female\mt_walkforward.hkx",
+    },
+    {
         "name": "Vanargand_Walk",
         "label": "Vanargand II Walk",
         "category": "Locomotion",
@@ -128,11 +158,52 @@ CURATED_OAR_CLIPS: list[dict[str, Any]] = [
         "rel_hkx": r"[动作 移动] - 轻甲女性走跑 - CATA Addon - Vanargand II Female Idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\Light Armor\female\mt_walkforward.hkx",
     },
     {
-        "name": "SVFI_BaseIdle",
-        "label": "SVFI Feminine Base Idle",
-        "category": "Idle",
+        "name": "Goetia_MageRun",
+        "label": "Goetia Mage Run",
+        "category": "Locomotion",
         "loop": True,
-        "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 1 Base Idle\female\mt_idle.hkx",
+        "rel_hkx": r"[动作 移动] - 布甲女性走跑 - CATA Addon - Goetia female idle Walk Run\meshes\actors\character\animations\OpenAnimationReplacer\CATA\No armor Mage\female\mt_runforward.hkx",
+    },
+    # ---- Turn (Unarmed Feminine Pivot Steps) ----
+    {
+        "name": "Turn_Left90",
+        "label": "Turn Left 90 deg",
+        "category": "Turn",
+        "loop": False,
+        "turn_yaw_deg": 90.0,
+        "rel_hkx": r"[随从] - 暗影不再 - There Is No Umbra - Chapter III\meshes\actors\character\animations\DynamicAnimationReplacer\_CustomConditions\2130083630\female\npc_turnleft90.hkx",
+    },
+    {
+        "name": "Turn_Right90",
+        "label": "Turn Right 90 deg",
+        "category": "Turn",
+        "loop": False,
+        "turn_yaw_deg": -90.0,
+        "rel_hkx": r"[随从] - 暗影不再 - There Is No Umbra - Chapter III\meshes\actors\character\animations\DynamicAnimationReplacer\_CustomConditions\2130083630\female\npc_turnright90.hkx",
+    },
+    {
+        "name": "Turn_Left180",
+        "label": "Turn Left 180 deg",
+        "category": "Turn",
+        "loop": False,
+        "turn_yaw_deg": 180.0,
+        "rel_hkx": r"[随从] - 暗影不再 - There Is No Umbra - Chapter III\meshes\actors\character\animations\DynamicAnimationReplacer\_CustomConditions\2130083630\female\npc_turnleft180.hkx",
+    },
+    {
+        "name": "Turn_Right180",
+        "label": "Turn Right 180 deg",
+        "category": "Turn",
+        "loop": False,
+        "turn_yaw_deg": -180.0,
+        "rel_hkx": r"[随从] - 暗影不再 - There Is No Umbra - Chapter III\meshes\actors\character\animations\DynamicAnimationReplacer\_CustomConditions\2130083630\female\npc_turnright180.hkx",
+    },
+    # ---- Pose / Gesture ----
+    {
+        "name": "Ashe_Wave",
+        "label": "Friendly Wave Greeting",
+        "category": "Pose",
+        "loop": False,
+        "rel_hkx": r"[随从] - Ashe - Crystal Heart\meshes\actors\character\animations\AsheFireandBlood\MM_Ashe_Wave.hkx",
     },
     {
         "name": "SVFI_BothHandsHip",
@@ -148,6 +219,35 @@ CURATED_OAR_CLIPS: list[dict[str, Any]] = [
         "loop": True,
         "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 3 Right Hand Hip\female\mt_idle.hkx",
     },
+    {
+        "name": "SVFI_LeftHandHip",
+        "label": "SVFI Left Hand on Hip",
+        "category": "Pose",
+        "loop": True,
+        "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 4 Left Hand Hip\female\mt_idle.hkx",
+    },
+    {
+        "name": "SVFI_RightHandBehind",
+        "label": "SVFI Right Hand Behind",
+        "category": "Pose",
+        "loop": True,
+        "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 5 Right Hand Behind\female\mt_idle.hkx",
+    },
+    {
+        "name": "SVFI_LeftHandBehind",
+        "label": "SVFI Left Hand Behind",
+        "category": "Pose",
+        "loop": True,
+        "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 6 Left Hand Behind\female\mt_idle.hkx",
+    },
+    {
+        "name": "SVFI_RightKick",
+        "label": "SVFI Playful Foot Kick",
+        "category": "Pose",
+        "loop": True,
+        "rel_hkx": r"[动作 闲置] - Seamless女性闲置动作 - Seamless Varied Feminine Idles\meshes\actors\character\animations\OpenAnimationReplacer\SDB SVFI\SVFI 7 Right Kick\female\mt_idle.hkx",
+    },
+    # ---- Magic / Reference ----
     {
         "name": "SpellIdle_Arcane",
         "label": "Arcane Dual-Spell Idle",
@@ -249,6 +349,7 @@ def convert_hkx_to_mcanim(
     display_label: str = "",
     category: str = "OAR",
     loop_hint: bool = True,
+    turn_yaw_deg: float = 0.0,
     skyrim_to_meters: float = DEFAULT_SKYRIM_TO_METERS,
     allowed_bone_names: set[str] | None = None,
     strip_root_horizontal_drift: bool = True,
@@ -502,6 +603,7 @@ def convert_hkx_to_mcanim(
         "dynamicRotTracks": dynamic_rot_tracks,
         "staticRotTracks": static_rot_tracks,
         "loop": bool(loop_hint),
+        "turnYawDeg": round(float(turn_yaw_deg), 2),
         "additive": bool(clip.blend_hint == 1),
         "restRelative": True,
         "ankleYRestMeters": round(float(ankle_y_rest), 5),
@@ -535,7 +637,10 @@ def main() -> int:
     parser.add_argument("--mcchar", type=Path, default=DEFAULT_MCCHAR_JSON, help="Optional .mcchar.json to prune non-rig tracks.")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for .mcanim.bin/.json.")
     parser.add_argument("--mods-root", type=Path, default=Path(r"E:\Crimson Sin\MO2\mods"), help="MO2 mods root for --batch-curated.")
-    parser.add_argument("--batch-curated", action="store_true", help="Convert all curated local MO2 OAR female clips.")
+    parser.add_argument("--batch-curated", action="store_true", help="Convert all curated local MO2 OAR female clips (Idle/Walk/Turn/Pose/Magic).")
+    parser.add_argument("--batch-dir", type=Path, help="Recursively batch-convert all .hkx files inside a directory.")
+    parser.add_argument("--batch-prefix", type=str, default="", help="Optional name prefix for --batch-dir outputs.")
+    parser.add_argument("--turn-yaw-deg", type=float, default=0.0, help="Optional root heading yaw sweep hint (deg) for single-clip Turn conversions.")
     parser.add_argument("--no-prune", action="store_true", help="Keep all skeleton bones instead of pruning to .mcchar.json.")
     parser.add_argument("--include-scale", action="store_true", help="Export animated bone scale multipliers (off by default for Skyrim humanoid rigs).")
     args = parser.parse_args()
@@ -565,6 +670,51 @@ def main() -> int:
                     "label": entry["label"],
                     "category": entry["category"],
                     "loop": entry["loop"],
+                    "turn_yaw_deg": float(entry.get("turn_yaw_deg", 0.0)),
+                }
+            )
+    elif args.batch_dir is not None:
+        if not args.batch_dir.is_dir():
+            print(f"ERROR: Batch directory not found: {args.batch_dir}", file=sys.stderr)
+            return 1
+        seen_names: set[str] = set()
+        for p in sorted(args.batch_dir.rglob("*.hkx")):
+            stem = p.stem
+            low = stem.lower()
+            inferred_cat = args.category if args.category != "OAR" else (
+                "Turn" if "turn" in low else
+                ("Locomotion" if ("walk" in low or "run" in low or "sprint" in low) else
+                 ("Idle" if "idle" in low else "Pose"))
+            )
+            inferred_loop = (not args.no_loop) and (inferred_cat != "Turn")
+            inferred_yaw = 0.0
+            if "turnleft180" in low:
+                inferred_yaw = 180.0
+            elif "turnright180" in low:
+                inferred_yaw = -180.0
+            elif "turnleft90" in low:
+                inferred_yaw = 90.0
+            elif "turnright90" in low:
+                inferred_yaw = -90.0
+            elif "turnleft60" in low:
+                inferred_yaw = 60.0
+            elif "turnright60" in low:
+                inferred_yaw = -60.0
+            base_name = f"{args.batch_prefix}{stem}" if args.batch_prefix else stem
+            out_name = base_name
+            suffix = 2
+            while out_name.lower() in seen_names:
+                out_name = f"{base_name}_{suffix}"
+                suffix += 1
+            seen_names.add(out_name.lower())
+            jobs.append(
+                {
+                    "hkx": p,
+                    "name": out_name,
+                    "label": out_name.replace("_", " "),
+                    "category": inferred_cat,
+                    "loop": inferred_loop,
+                    "turn_yaw_deg": inferred_yaw,
                 }
             )
     elif args.hkx is not None:
@@ -578,6 +728,7 @@ def main() -> int:
                 "label": args.label,
                 "category": args.category,
                 "loop": not args.no_loop,
+                "turn_yaw_deg": float(args.turn_yaw_deg),
             }
         )
     else:
@@ -594,16 +745,40 @@ def main() -> int:
             display_label=job["label"],
             category=job["category"],
             loop_hint=job["loop"],
+            turn_yaw_deg=job["turn_yaw_deg"],
             allowed_bone_names=allowed_bones,
             include_scale_tracks=args.include_scale,
         )
         manifest.append(meta)
         print(
-            f"  [OK] {meta['name']:20s} | {meta['durationSeconds']:5.2f}s @ {meta['sampleRateHz']:4.1f}Hz "
+            f"  [OK] {meta['name']:22s} | {meta['category']:10s} | {meta['durationSeconds']:5.2f}s @ {meta['sampleRateHz']:4.1f}Hz "
             f"({meta['frameCount']:4d}f) | {meta['trackCount']:2d} trk ({meta['dynamicRotTracks']:2d} dyn) | "
             f"COM_dY=[{meta['comDeltaYRangeMeters'][0]:+.3f},{meta['comDeltaYRangeMeters'][1]:+.3f}]m | "
             f"maxStep={meta['maxFrameStepDeg']:5.2f}deg | {meta['binarySizeBytes']/1024.0:6.1f} KB"
         )
+
+    if len(manifest) > 1:
+        manifest_path = args.out_dir / "AnimationsManifest.json"
+        manifest_doc = {
+            "schema": "Metallic.CharacterAnimationLibrary",
+            "version": MCAN_VERSION,
+            "clipCount": len(manifest),
+            "clips": [
+                {
+                    "name": m["name"],
+                    "label": m["label"],
+                    "category": m["category"],
+                    "binaryFile": m["binaryFile"],
+                    "durationSeconds": m["durationSeconds"],
+                    "frameCount": m["frameCount"],
+                    "loop": m["loop"],
+                    "turnYawDeg": m.get("turnYawDeg", 0.0),
+                }
+                for m in manifest
+            ],
+        }
+        manifest_path.write_text(json.dumps(manifest_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"[HKX] Wrote library manifest -> {manifest_path}")
 
     print(f"[HKX] Converted {len(manifest)} animation clip(s) -> {args.out_dir}")
     return 0

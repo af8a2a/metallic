@@ -228,6 +228,7 @@ struct DiscoveredCharacterAnimationClip {
     float sampleRateHz = 30.0f;
     uint32_t frameCount = 0u;
     bool loopHint = true;
+    float turnYawDeg = 0.0f;
     std::filesystem::path filePath;
 };
 
@@ -241,6 +242,7 @@ struct CharacterAnimationClip {
     float durationSeconds = 0.0f;
     float sampleRateHz = 30.0f;
     float ankleYRestMeters = 0.0785f;
+    float turnYawDeg = 0.0f;
     std::vector<CharacterAnimationTrack> tracks;
     std::vector<AnimQuat> rotSamples;
     std::vector<float3> posSamples;
@@ -471,6 +473,12 @@ struct CharacterAnimationClip {
                             if (mj.contains("category") && mj["category"].is_string()) {
                                 clip.category = mj["category"].get<std::string>();
                             }
+                            if (mj.contains("turnYawDeg") && mj["turnYawDeg"].is_number()) {
+                                const float ty = mj["turnYawDeg"].get<float>();
+                                if (std::isfinite(ty)) {
+                                    clip.turnYawDeg = ty;
+                                }
+                            }
                         }
                     } catch (...) {
                         // Optional metadata sidecar is advisory; binary clip remains valid.
@@ -658,6 +666,12 @@ inline std::vector<DiscoveredCharacterAnimationClip> discoverCharacterAnimationC
                             if (mj.contains("category") && mj["category"].is_string()) {
                                 item.category = mj["category"].get<std::string>();
                             }
+                            if (mj.contains("turnYawDeg") && mj["turnYawDeg"].is_number()) {
+                                const float ty = mj["turnYawDeg"].get<float>();
+                                if (std::isfinite(ty)) {
+                                    item.turnYawDeg = ty;
+                                }
+                            }
                         }
                     } catch (...) {
                     }
@@ -669,11 +683,12 @@ inline std::vector<DiscoveredCharacterAnimationClip> discoverCharacterAnimationC
 
     auto catRank = [](std::string_view cat) -> int {
         if (cat == "Idle") { return 0; }
-        if (cat == "Pose") { return 1; }
-        if (cat == "Locomotion") { return 2; }
-        if (cat == "Magic") { return 3; }
-        if (cat == "Reference") { return 4; }
-        return 5;
+        if (cat == "Locomotion") { return 1; }
+        if (cat == "Turn") { return 2; }
+        if (cat == "Pose") { return 3; }
+        if (cat == "Magic") { return 4; }
+        if (cat == "Reference") { return 5; }
+        return 6;
     };
     std::sort(out.begin(), out.end(), [&](const auto& a, const auto& b) {
         const int ra = catRank(a.category);

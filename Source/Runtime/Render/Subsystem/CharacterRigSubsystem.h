@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
+#include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
 #include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -26,6 +27,7 @@ enum class CharacterPosePreset : uint8_t {
     Runway = 2,
     CatwalkWalk = 3,
     AnimationClip = 4,
+    AnimationStateMachine = 5,
 };
 
 enum class HighHeelPostureMode : uint8_t {
@@ -111,6 +113,24 @@ struct CharacterRigStatus {
     // M4.5A Live Periocular & Cheek Blush Telemetry
     float liveEyeLidShadow = 0.0f;
     float liveCheekBlush = 0.0f;
+    // M4.5B Multi-HKX Animation State Machine & Timeline Choreography Telemetry
+    bool animStateMachineActive = false;
+    CharacterAnimStateId animCurrentState = CharacterAnimStateId::Idle;
+    CharacterAnimStateId animOutgoingState = CharacterAnimStateId::Idle;
+    std::string animCurrentClipLabel;
+    std::string animOutgoingClipLabel;
+    bool animTransitionBlending = false;
+    float animTransitionAlpha = 1.0f;
+    float animHeadingYawDeg = 0.0f;
+    CharacterAnimTimelinePreset animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    std::string animTimelineSegmentLabel;
+    uint32_t animTimelineSegmentIndex = 0u;
+    uint32_t animTimelineSegmentCount = 0u;
+    float animTimelineTimeSeconds = 0.0f;
+    float animTimelineDurationSeconds = 0.0f;
+    uint32_t animCachedClipCount = 0u;
+    float lastMaxBoneStepDeg = 0.0f;
+    float lastMinFootY = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -182,6 +202,13 @@ struct CharacterRigRuntimeControls {
     float clipCrossFadeDurationSec = 0.28f;  // Smooth TRS blend window on pose/clip switches [0..1.5]
     bool clipAdditiveBreathing = true;       // Subtle additive breathing on top of .hkx clips
     bool clipFloorContactIk = true;          // Prevent animated feet from penetrating floor plane
+    // M4.5B Multi-HKX Animation State Machine & Timeline Choreography
+    CharacterAnimStateId animTargetState = CharacterAnimStateId::Idle;
+    CharacterAnimTimelinePreset animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    bool animTimelineLoop = true;
+    bool animApplyTurnRootYaw = true;        // Sweep root heading smoothly during Turn states
+    bool animTimelineSyncExpressions = true; // Sync facial expression presets with timeline cues
+    float animStateBlendScale = 1.0f;        // Multiplier for transition cross-fade durations [0.25..2.5]
     // M4.2 OpenRigLogic DNA Facial/Rig Evaluator
     bool rigLogicEnabled = true;             // Use OpenRigLogic DNA evaluator (PSD + Joint + AnimatedMap) when .dna loaded
     std::string rigLogicDnaPath;             // Optional explicit .dna path (empty = auto-discover sibling <CharName>.dna)
@@ -259,6 +286,26 @@ public:
     void setClipTimeSeconds(float timeSeconds);
     float clipTimeSeconds() const { return clipTimeSeconds_; }
     float clipDurationSeconds() const { return activeClip_ ? activeClip_->durationSeconds : 0.0f; }
+    // M4.5B Multi-HKX Animation State Machine & Choreography Timeline API
+    Result<> requestAnimState(
+        CharacterAnimStateId state,
+        float blendDurationSec = -1.0f,
+        bool switchToStateMachine = true,
+        std::string* outError = nullptr);
+    Result<> setAnimStateClipBinding(
+        CharacterAnimStateId state,
+        std::string_view clipNameOrPath,
+        std::string* outError = nullptr);
+    std::string animStateClipBinding(CharacterAnimStateId state) const;
+    void setAnimTimelinePreset(
+        CharacterAnimTimelinePreset preset,
+        bool switchToStateMachine = true,
+        bool resetTime = true);
+    void setAnimTimelineTimeSeconds(float timeSeconds);
+    float animTimelineTimeSeconds() const { return smTimelineTimeSec_; }
+    float animTimelineDurationSeconds() const { return smTimelineTotalSec_; }
+    const std::vector<CharacterAnimTimelineSegment>& animTimelineSegments() const { return smTimelineSegments_; }
+    void resetAnimStateMachineHeading();
     bool wantsContinuousAnimation(const scene::Scene* scene) const;
     void resetSmpSimulation();
     void setGazeCameraWorldPos(float3 worldPos);
@@ -473,6 +520,32 @@ private:
     void resetSmpStatesToCurrentPose();
     void rebindActiveClipToSkeleton();
     void rebindRigLogicToCharacter();
+    // M4.5B State Machine helpers
+    struct BoundAnimClip {
+        std::shared_ptr<CharacterAnimationClip> clip;
+        std::vector<int32_t> trackToBone;
+        uint32_t matchedTrackCount = 0u;
+    };
+    struct StateMachineSlot {
+        CharacterAnimStateId state = CharacterAnimStateId::Idle;
+        std::string clipKey;
+        const BoundAnimClip* bound = nullptr;
+        float clipTimeSec = 0.0f;
+        float playbackSpeed = 1.0f;
+        bool loop = true;
+        float turnYawStartDeg = 0.0f;
+        float turnYawDeltaDeg = 0.0f;
+    };
+    void initDefaultStateMachineBindings();
+    void rebindClipBankToSkeleton();
+    const BoundAnimClip* resolveAndLoadBoundClip(std::string_view clipNameOrPath, std::string* outError = nullptr);
+    const BoundAnimClip* resolveBoundClipForState(CharacterAnimStateId state, std::string_view clipOverride = {});
+    void sampleBoundClipToLocalMats(
+        const BoundAnimClip& bound,
+        float clipTimeSeconds,
+        bool loop,
+        std::vector<float4x4>& outLocalMats) const;
+    void rebuildTimelineIfNeeded();
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
     Result<> ensureMorphWeightsUploaded(CommandBuffer& commandBuffer);
@@ -561,6 +634,35 @@ private:
     float crossFadeElapsedSec_ = 0.0f;
     float crossFadeDurationSec_ = 0.0f;
     bool crossFadeActive_ = false;
+
+    // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
+    std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;
+    std::array<std::string, kCharacterAnimStateCount> smStateClipNames_{};
+    StateMachineSlot smCurrent_{};
+    StateMachineSlot smOutgoing_{};
+    bool smHasOutgoing_ = false;
+    std::vector<AnimDecomposedTrs> smBlendFromSnapshot_;
+    bool smBlendFromSnapshotActive_ = false;
+    bool smBlendActive_ = false;
+    float smBlendElapsedSec_ = 0.0f;
+    float smBlendDurationSec_ = 0.35f;
+    float smHeadingYawDeg_ = 0.0f;
+    CharacterAnimStateId smReturnState_ = CharacterAnimStateId::Idle;
+    std::vector<CharacterAnimTimelineSegment> smTimelineSegments_;
+    CharacterAnimTimelinePreset smBuiltTimelinePreset_ = CharacterAnimTimelinePreset::Off;
+    float smTimelineTimeSec_ = 0.0f;
+    float smTimelineTotalSec_ = 0.0f;
+    uint32_t smTimelineLoopCount_ = 0u;
+    int32_t smLastTimelineSegIdx_ = -1;
+    uint64_t smStateSerial_ = 0u;
+    std::string smLastClipLabel_;
+    std::string smLastOutgoingLabel_;
+    bool smLastBlendActive_ = false;
+    float smLastBlendAlpha_ = 1.0f;
+    std::string smLastSegLabel_;
+    uint32_t smLastSegIdx_ = 0u;
+    float lastMaxBoneStepDeg_ = 0.0f;
+    float lastMinFootY_ = 0.0f;
 
     // M4.2 OpenRigLogic DNA Evaluator State
     CharacterRigLogicEvaluator rigLogicEvaluator_;

@@ -842,6 +842,26 @@ void CharacterRigSubsystem::clearRigData()
     crossFadeElapsedSec_ = 0.0f;
     crossFadeDurationSec_ = 0.0f;
     crossFadeActive_ = false;
+    clipBank_.clear();
+    smCurrent_ = {};
+    smOutgoing_ = {};
+    smHasOutgoing_ = false;
+    smBlendFromSnapshot_.clear();
+    smBlendFromSnapshotActive_ = false;
+    smBlendActive_ = false;
+    smBlendElapsedSec_ = 0.0f;
+    smHeadingYawDeg_ = 0.0f;
+    smTimelineTimeSec_ = 0.0f;
+    smTimelineLoopCount_ = 0u;
+    smLastTimelineSegIdx_ = -1;
+    smLastClipLabel_.clear();
+    smLastOutgoingLabel_.clear();
+    smLastBlendActive_ = false;
+    smLastBlendAlpha_ = 1.0f;
+    smLastSegLabel_.clear();
+    smLastSegIdx_ = 0u;
+    lastMaxBoneStepDeg_ = 0.0f;
+    lastMinFootY_ = 0.0f;
     rigLogicEvaluator_.unload();
     dnaSearchDir_.clear();
     rigLogicGuiValues_.clear();
@@ -936,12 +956,17 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
         activeClip_ && activeClip_->valid() && controls_.clipPlaying) {
         return true;
     }
+    if (controls_.posePreset == CharacterPosePreset::AnimationStateMachine &&
+        (controls_.clipPlaying || smBlendActive_)) {
+        return true;
+    }
     if (crossFadeActive_) {
         return true;
     }
     if (controls_.idleMicroMotionEnabled && controls_.idleMicroMotionScale > 1e-4f &&
         controls_.posePreset != CharacterPosePreset::BindAPose &&
-        controls_.posePreset != CharacterPosePreset::AnimationClip) {
+        controls_.posePreset != CharacterPosePreset::AnimationClip &&
+        controls_.posePreset != CharacterPosePreset::AnimationStateMachine) {
         return true;
     }
     if (controls_.smpPhysicsEnabled && hasSmpPhysicsBodies()) {
@@ -1322,6 +1347,401 @@ void CharacterRigSubsystem::setClipTimeSeconds(float timeSeconds)
     } else {
         clipTimeSeconds_ = std::max(0.0f, timeSeconds);
     }
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::initDefaultStateMachineBindings()
+{
+    for (size_t i = 0u; i < kCharacterAnimStateCount; ++i) {
+        if (!smStateClipNames_[i].empty()) {
+            continue;
+        }
+        const auto state = static_cast<CharacterAnimStateId>(i);
+        const auto cands = characterAnimStateDefaultClipCandidates(state);
+        for (const std::string_view cand : cands) {
+            const auto resolved = resolveCharacterAnimationClipPath(cand, animationsSearchDir_);
+            if (!resolved.empty()) {
+                smStateClipNames_[i] = std::string(cand);
+                break;
+            }
+        }
+        if (smStateClipNames_[i].empty() && !cands.empty()) {
+            smStateClipNames_[i] = std::string(cands.front());
+        }
+    }
+}
+
+void CharacterRigSubsystem::rebindClipBankToSkeleton()
+{
+    if (bones_.empty() || clipBank_.empty()) {
+        return;
+    }
+    std::unordered_map<std::string_view, int32_t> boneLookup;
+    boneLookup.reserve(bones_.size() * 2u);
+    for (const auto& b : bones_) {
+        boneLookup.emplace(b.name, static_cast<int32_t>(b.index));
+    }
+    for (auto& [key, entry] : clipBank_) {
+        if (!entry || !entry->clip || !entry->clip->valid()) {
+            continue;
+        }
+        entry->trackToBone.assign(entry->clip->tracks.size(), -1);
+        entry->matchedTrackCount = 0u;
+        for (size_t i = 0u; i < entry->clip->tracks.size(); ++i) {
+            const auto it = boneLookup.find(entry->clip->tracks[i].boneName);
+            if (it != boneLookup.end()) {
+                entry->trackToBone[i] = it->second;
+                ++entry->matchedTrackCount;
+            }
+        }
+    }
+}
+
+const CharacterRigSubsystem::BoundAnimClip* CharacterRigSubsystem::resolveAndLoadBoundClip(
+    std::string_view clipNameOrPath,
+    std::string* outError)
+{
+    if (clipNameOrPath.empty()) {
+        if (outError != nullptr) { *outError = "Empty clip name or path."; }
+        return nullptr;
+    }
+    std::string key(clipNameOrPath);
+    if (const auto it = clipBank_.find(key); it != clipBank_.end() && it->second && it->second->clip && it->second->clip->valid()) {
+        return it->second.get();
+    }
+
+    std::filesystem::path resolved(clipNameOrPath);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(resolved, ec)) {
+        resolved = resolveCharacterAnimationClipPath(clipNameOrPath, animationsSearchDir_);
+    }
+    if (resolved.empty() || !std::filesystem::is_regular_file(resolved, ec)) {
+        if (outError != nullptr) {
+            *outError = "Animation clip not found: " + key;
+        }
+        return nullptr;
+    }
+
+    const std::string canonicalKey = resolved.generic_string();
+    if (const auto it = clipBank_.find(canonicalKey); it != clipBank_.end() && it->second && it->second->clip && it->second->clip->valid()) {
+        return it->second.get();
+    }
+
+    std::string loadErr;
+    auto loaded = CharacterAnimationClip::loadFromFile(resolved, &loadErr);
+    if (!loaded) {
+        if (outError != nullptr) {
+            *outError = loadErr.empty() ? std::string(errorToString(loaded.error())) : loadErr;
+        }
+        return nullptr;
+    }
+
+    auto bound = std::make_unique<BoundAnimClip>();
+    bound->clip = std::make_shared<CharacterAnimationClip>(std::move(*loaded));
+    if (!bones_.empty()) {
+        std::unordered_map<std::string_view, int32_t> boneLookup;
+        boneLookup.reserve(bones_.size() * 2u);
+        for (const auto& b : bones_) {
+            boneLookup.emplace(b.name, static_cast<int32_t>(b.index));
+        }
+        bound->trackToBone.assign(bound->clip->tracks.size(), -1);
+        for (size_t i = 0u; i < bound->clip->tracks.size(); ++i) {
+            const auto it = boneLookup.find(bound->clip->tracks[i].boneName);
+            if (it != boneLookup.end()) {
+                bound->trackToBone[i] = it->second;
+                ++bound->matchedTrackCount;
+            }
+        }
+    }
+
+    spdlog::info(
+        "[CharacterRig][AnimSM] Cached clip '{}' ({:.2f}s @ {:.1f}Hz, {}/{} tracks, turnYaw={:+.0f}deg)",
+        bound->clip->label,
+        bound->clip->durationSeconds,
+        bound->clip->sampleRateHz,
+        bound->matchedTrackCount,
+        bound->clip->tracks.size(),
+        bound->clip->turnYawDeg);
+
+    const BoundAnimClip* ptr = bound.get();
+    clipBank_.emplace(key, std::move(bound));
+    return ptr;
+}
+
+const CharacterRigSubsystem::BoundAnimClip* CharacterRigSubsystem::resolveBoundClipForState(
+    CharacterAnimStateId state,
+    std::string_view clipOverride)
+{
+    if (!clipOverride.empty()) {
+        if (const auto* b = resolveAndLoadBoundClip(clipOverride)) {
+            return b;
+        }
+    }
+    const size_t idx = static_cast<size_t>(state);
+    if (idx < kCharacterAnimStateCount && !smStateClipNames_[idx].empty()) {
+        if (const auto* b = resolveAndLoadBoundClip(smStateClipNames_[idx])) {
+            return b;
+        }
+    }
+    for (const std::string_view cand : characterAnimStateDefaultClipCandidates(state)) {
+        if (const auto* b = resolveAndLoadBoundClip(cand)) {
+            if (idx < kCharacterAnimStateCount) {
+                smStateClipNames_[idx] = std::string(cand);
+            }
+            return b;
+        }
+    }
+    return nullptr;
+}
+
+void CharacterRigSubsystem::sampleBoundClipToLocalMats(
+    const BoundAnimClip& bound,
+    float clipTimeSeconds,
+    bool loop,
+    std::vector<float4x4>& outLocalMats) const
+{
+    const size_t n = bones_.size();
+    outLocalMats.resize(n);
+    for (size_t i = 0u; i < n; ++i) {
+        outLocalMats[i] = bones_[i].restLocal;
+    }
+    if (!bound.clip || !bound.clip->valid()) {
+        return;
+    }
+    uint32_t f0 = 0u, f1 = 0u;
+    float frameAlpha = 0.0f;
+    const float wrappedT = bound.clip->wrapOrClampTime(clipTimeSeconds, loop);
+    bound.clip->resolveFrameBracket(wrappedT, loop, f0, f1, frameAlpha);
+    const size_t trackCount = std::min(bound.clip->tracks.size(), bound.trackToBone.size());
+    for (size_t ti = 0u; ti < trackCount; ++ti) {
+        const int32_t boneIdx = bound.trackToBone[ti];
+        if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) {
+            continue;
+        }
+        const auto sample = bound.clip->sampleTrack(static_cast<uint32_t>(ti), f0, f1, frameAlpha);
+        const AnimDecomposedTrs& rest = bones_[boneIdx].restTrs;
+        const float3 pos = sample.hasPos ? (rest.pos + sample.posDelta) : rest.pos;
+        const AnimQuat rot = sample.hasRot
+            ? (sample.rotRestRelative ? animQuatNormalize(animQuatMul(rest.rot, sample.rot)) : sample.rot)
+            : rest.rot;
+        const float3 scl = sample.hasScale
+            ? float3(rest.scale.x * sample.scaleMult.x, rest.scale.y * sample.scaleMult.y, rest.scale.z * sample.scaleMult.z)
+            : rest.scale;
+        outLocalMats[boneIdx] = animMat4FromTrs(pos, rot, scl);
+    }
+}
+
+void CharacterRigSubsystem::rebuildTimelineIfNeeded()
+{
+    if (smBuiltTimelinePreset_ == controls_.animTimelinePreset &&
+        (controls_.animTimelinePreset == CharacterAnimTimelinePreset::Off || !smTimelineSegments_.empty())) {
+        return;
+    }
+    smBuiltTimelinePreset_ = controls_.animTimelinePreset;
+    smTimelineSegments_ = buildCharacterAnimTimeline(controls_.animTimelinePreset);
+    smTimelineTotalSec_ = 0.0f;
+    for (const auto& seg : smTimelineSegments_) {
+        smTimelineTotalSec_ += std::max(seg.durationSec, 0.05f);
+    }
+    smLastTimelineSegIdx_ = -1;
+}
+
+Result<> CharacterRigSubsystem::requestAnimState(
+    CharacterAnimStateId state,
+    float blendDurationSec,
+    bool switchToStateMachine,
+    std::string* outError)
+{
+    if (static_cast<size_t>(state) >= kCharacterAnimStateCount) {
+        if (outError != nullptr) { *outError = "Invalid animation state ID."; }
+        return makeError(Error::InvalidArgument);
+    }
+
+    initDefaultStateMachineBindings();
+    const BoundAnimClip* nextBound = resolveBoundClipForState(state);
+    if (nextBound == nullptr || !nextBound->clip || !nextBound->clip->valid()) {
+        const std::string msg = std::string("CharacterRigSubsystem: no clip available for state '") +
+            characterAnimStateDisplayName(state) + "'";
+        lastLog_ = msg;
+        if (outError != nullptr) { *outError = msg; }
+        return makeError(Error::InvalidArgument);
+    }
+
+    const bool wasInStateMachine = (controls_.posePreset == CharacterPosePreset::AnimationStateMachine);
+    const bool wasInTimeline = wasInStateMachine && (controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off);
+    const CharacterAnimStateId prevState = smCurrent_.state;
+    const float blendScale = std::clamp(controls_.animStateBlendScale, 0.25f, 2.5f);
+    const float resolvedBlend = (blendDurationSec >= 0.0f)
+        ? std::clamp(blendDurationSec, 0.0f, 1.5f)
+        : std::clamp(characterAnimDefaultBlendSec(prevState, state) * blendScale, 0.05f, 1.5f);
+
+    // Phase-match normalized stride cycle on cyclic locomotion transitions (Walk <-> Run)
+    float startClipTime = 0.0f;
+    if (wasInStateMachine && !wasInTimeline && smCurrent_.bound != nullptr &&
+        smCurrent_.bound->clip->durationSeconds > 1e-4f &&
+        characterAnimStateIsCyclicLocomotion(prevState) &&
+        characterAnimStateIsCyclicLocomotion(state)) {
+        const float phase = std::fmod(smCurrent_.clipTimeSec / smCurrent_.bound->clip->durationSeconds, 1.0f);
+        startClipTime = (phase < 0.0f ? phase + 1.0f : phase) * nextBound->clip->durationSeconds;
+    }
+
+    // Set up seamless C2 quintic live dual-clip blend OR inertial-safe snapshot blend on interruption
+    if (resolvedBlend > 1e-4f && poseEvaluated_ && lastEvaluatedLocalMats_.size() == bones_.size() && !bones_.empty()) {
+        const bool canLiveDualBlend = wasInStateMachine && !wasInTimeline &&
+            !smBlendActive_ && smCurrent_.bound != nullptr && smCurrent_.bound->clip;
+        if (canLiveDualBlend) {
+            smOutgoing_ = smCurrent_;
+            smHasOutgoing_ = true;
+            smBlendFromSnapshotActive_ = false;
+            smBlendFromSnapshot_.clear();
+        } else {
+            smBlendFromSnapshot_.resize(bones_.size());
+            for (size_t i = 0u; i < bones_.size(); ++i) {
+                smBlendFromSnapshot_[i] = animDecomposeMat4(lastEvaluatedLocalMats_[i]);
+            }
+            smBlendFromSnapshotActive_ = true;
+            smHasOutgoing_ = false;
+        }
+        smBlendElapsedSec_ = 0.0f;
+        smBlendDurationSec_ = resolvedBlend;
+        smBlendActive_ = true;
+    } else {
+        smBlendActive_ = false;
+        smHasOutgoing_ = false;
+        smBlendFromSnapshotActive_ = false;
+    }
+
+    const bool oneShot = characterAnimStateIsOneShot(state);
+    if (!oneShot) {
+        smReturnState_ = state;
+    } else if (!characterAnimStateIsOneShot(prevState)) {
+        smReturnState_ = prevState;
+    } else {
+        smReturnState_ = CharacterAnimStateId::Idle;
+    }
+
+    float yawDelta = nextBound->clip->turnYawDeg;
+    if (std::abs(yawDelta) < 1e-3f) {
+        yawDelta = characterAnimStateDefaultYawDeltaDeg(state);
+    }
+
+    smCurrent_.state = state;
+    smCurrent_.clipKey = nextBound->clip->name;
+    smCurrent_.bound = nextBound;
+    smCurrent_.clipTimeSec = startClipTime;
+    smCurrent_.playbackSpeed = 1.0f;
+    smCurrent_.loop = !oneShot && nextBound->clip->loopHint();
+    smCurrent_.turnYawStartDeg = smHeadingYawDeg_;
+    smCurrent_.turnYawDeltaDeg = yawDelta;
+
+    controls_.animTargetState = state;
+    controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    if (switchToStateMachine) {
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+    }
+    ++smStateSerial_;
+    poseDirty_ = true;
+
+    spdlog::info(
+        "[CharacterRig][AnimSM] State '{}' -> '{}' (clip='{}', blend={:.2f}s, liveDual={}, yawDelta={:+.0f}deg)",
+        characterAnimStateDisplayName(prevState),
+        characterAnimStateDisplayName(state),
+        nextBound->clip->label,
+        resolvedBlend,
+        smHasOutgoing_ ? "true" : "snapshot",
+        yawDelta);
+    return {};
+}
+
+Result<> CharacterRigSubsystem::setAnimStateClipBinding(
+    CharacterAnimStateId state,
+    std::string_view clipNameOrPath,
+    std::string* outError)
+{
+    const size_t idx = static_cast<size_t>(state);
+    if (idx >= kCharacterAnimStateCount) {
+        if (outError != nullptr) { *outError = "Invalid animation state ID."; }
+        return makeError(Error::InvalidArgument);
+    }
+    const BoundAnimClip* bound = resolveAndLoadBoundClip(clipNameOrPath, outError);
+    if (bound == nullptr) {
+        return makeError(Error::InvalidArgument);
+    }
+    smStateClipNames_[idx] = bound->clip->name;
+    if (controls_.posePreset == CharacterPosePreset::AnimationStateMachine &&
+        controls_.animTimelinePreset == CharacterAnimTimelinePreset::Off &&
+        smCurrent_.state == state) {
+        return requestAnimState(state, -1.0f, true, outError);
+    }
+    poseDirty_ = true;
+    return {};
+}
+
+std::string CharacterRigSubsystem::animStateClipBinding(CharacterAnimStateId state) const
+{
+    const size_t idx = static_cast<size_t>(state);
+    return (idx < kCharacterAnimStateCount) ? smStateClipNames_[idx] : std::string{};
+}
+
+void CharacterRigSubsystem::setAnimTimelinePreset(
+    CharacterAnimTimelinePreset preset,
+    bool switchToStateMachine,
+    bool resetTime)
+{
+    const bool changed = (controls_.animTimelinePreset != preset);
+    controls_.animTimelinePreset = preset;
+    if (switchToStateMachine) {
+        if (controls_.posePreset != CharacterPosePreset::AnimationStateMachine && poseEvaluated_) {
+            triggerPoseCrossFade();
+        }
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+    }
+    rebuildTimelineIfNeeded();
+    if (resetTime || changed) {
+        smTimelineTimeSec_ = 0.0f;
+        smTimelineLoopCount_ = 0u;
+        smLastTimelineSegIdx_ = -1;
+        if (preset != CharacterAnimTimelinePreset::Off) {
+            smHeadingYawDeg_ = 0.0f;
+            smBlendActive_ = false;
+            smHasOutgoing_ = false;
+            smBlendFromSnapshotActive_ = false;
+        }
+    }
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::setAnimTimelineTimeSeconds(float timeSeconds)
+{
+    if (!std::isfinite(timeSeconds)) {
+        return;
+    }
+    rebuildTimelineIfNeeded();
+    if (smTimelineTotalSec_ > 1e-4f) {
+        if (controls_.animTimelineLoop) {
+            float wrapped = std::fmod(timeSeconds, smTimelineTotalSec_);
+            if (wrapped < 0.0f) { wrapped += smTimelineTotalSec_; }
+            smTimelineTimeSec_ = wrapped;
+        } else {
+            smTimelineTimeSec_ = std::clamp(timeSeconds, 0.0f, smTimelineTotalSec_);
+        }
+    } else {
+        smTimelineTimeSec_ = std::max(0.0f, timeSeconds);
+    }
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::resetAnimStateMachineHeading()
+{
+    if (poseEvaluated_ && lastEvaluatedLocalMats_.size() == bones_.size()) {
+        triggerPoseCrossFade(0.32f);
+    }
+    smHeadingYawDeg_ = 0.0f;
+    smCurrent_.turnYawStartDeg = 0.0f;
+    smCurrent_.turnYawDeltaDeg = 0.0f;
+    ++smStateSerial_;
     poseDirty_ = true;
 }
 
@@ -1897,6 +2317,23 @@ CharacterRigStatus CharacterRigSubsystem::status() const
         ? std::clamp((std::clamp(controls_.cheekBlushBase, 0.0f, 1.0f) + lastEvalEmotionBlush_) *
             std::clamp(controls_.cheekBlushStrength, 0.0f, 2.0f), 0.0f, 2.2f)
         : 0.0f;
+    st.animStateMachineActive = (controls_.posePreset == CharacterPosePreset::AnimationStateMachine);
+    st.animCurrentState = smCurrent_.state;
+    st.animOutgoingState = smOutgoing_.state;
+    st.animCurrentClipLabel = smLastClipLabel_;
+    st.animOutgoingClipLabel = smLastOutgoingLabel_;
+    st.animTransitionBlending = smLastBlendActive_;
+    st.animTransitionAlpha = smLastBlendAlpha_;
+    st.animHeadingYawDeg = smHeadingYawDeg_;
+    st.animTimelinePreset = controls_.animTimelinePreset;
+    st.animTimelineSegmentLabel = smLastSegLabel_;
+    st.animTimelineSegmentIndex = smLastSegIdx_;
+    st.animTimelineSegmentCount = static_cast<uint32_t>(smTimelineSegments_.size());
+    st.animTimelineTimeSeconds = smTimelineTimeSec_;
+    st.animTimelineDurationSeconds = smTimelineTotalSec_;
+    st.animCachedClipCount = static_cast<uint32_t>(clipBank_.size());
+    st.lastMaxBoneStepDeg = lastMaxBoneStepDeg_;
+    st.lastMinFootY = lastMinFootY_;
     return st;
 }
 
@@ -2613,6 +3050,18 @@ bool CharacterRigSubsystem::loadRigManifest(
 
     // M4.1 Locate animation clip search folder & bind/load active .mcanim.bin clip
     animationsSearchDir_ = mcDir / "Animations";
+    // M4.5B Initialize default state-to-clip bindings & timeline if requested
+    initDefaultStateMachineBindings();
+    rebindClipBankToSkeleton();
+    if (controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off) {
+        rebuildTimelineIfNeeded();
+    } else if (controls_.posePreset == CharacterPosePreset::AnimationStateMachine) {
+        std::string smErr;
+        auto smRes = requestAnimState(controls_.animTargetState, 0.0f, true, &smErr);
+        if (!smRes) {
+            spdlog::warn("[CharacterRig][AnimSM] Initial state bind skipped: {}", smErr);
+        }
+    }
     // M4.2 Auto-discover or load OpenRigLogic .dna rig asset
     dnaSearchDir_ = mcDir;
     if (CharacterRigLogicEvaluator::isSupported()) {
@@ -2817,8 +3266,13 @@ void CharacterRigSubsystem::solveTwoBoneLegIk(
     const float cosAlpha = std::clamp((L1 * L1 + d * d - L2 * L2) / (2.0f * L1 * d), -1.0f, 1.0f);
     const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
 
-    // Pole vector points forward (+Z) with slight lateral bias so knees track naturally over toes
+    // Pole vector points forward (+Z) in the live root facing frame so knees track naturally over toes at ANY turn heading
     float3 poleDir(poleForwardBias, 0.0f, 1.0f);
+    if (bRoot_ >= 0 && static_cast<size_t>(bRoot_) < worldMats.size() && static_cast<size_t>(bRoot_) < bones_.size()) {
+        const float4x4 rRootDelta = orthonormalize3x3(worldMats[bRoot_]) *
+            transpose3x3(orthonormalize3x3(bones_[bRoot_].restWorld));
+        poleDir = transformVector3x3(rRootDelta, poleDir);
+    }
     float3 bendNormal = cross(u, poleDir);
     if (dot(bendNormal, bendNormal) < 1e-8f) {
         bendNormal = float3(1.0f, 0.0f, 0.0f);
@@ -4129,7 +4583,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     const bool clipModeActive = controls_.enabled &&
         controls_.posePreset == CharacterPosePreset::AnimationClip &&
         activeClip_ && activeClip_->valid();
+    const bool stateMachineActive = controls_.enabled &&
+        controls_.posePreset == CharacterPosePreset::AnimationStateMachine;
+    const bool anyClipDrivenMode = clipModeActive || stateMachineActive;
     const bool clipPlayingActive = clipModeActive && controls_.clipPlaying;
+    const bool smPlayingActive = stateMachineActive && (controls_.clipPlaying || smBlendActive_);
     const bool walkActive = controls_.enabled && controls_.posePreset == CharacterPosePreset::CatwalkWalk;
     const bool idleMicroActive = controls_.enabled && controls_.idleMicroMotionEnabled &&
         controls_.idleMicroMotionScale > 1e-4f &&
@@ -4143,16 +4601,33 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     const bool eyeSaccadeActive = facialActive && hasEyeRig() && controls_.eyeMicroSaccadesEnabled &&
         controls_.eyeSaccadeAmplitudeDeg > 1e-4f;
     const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive ||
-        clipPlayingActive || crossFadeActive_ || smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive;
+        clipPlayingActive || smPlayingActive || crossFadeActive_ || smpActive || softBodyActive ||
+        autoBlinkActive || eyeSaccadeActive;
 
     const float clipSpeed = std::clamp(controls_.clipPlaybackSpeed, 0.05f, 3.0f);
+    if (stateMachineActive) {
+        initDefaultStateMachineBindings();
+        rebuildTimelineIfNeeded();
+    }
     const float sampleClipTime = clipModeActive
         ? activeClip_->wrapOrClampTime(
             (controls_.fixedTimeSeconds >= 0.0f) ? (controls_.fixedTimeSeconds * clipSpeed) : clipTimeSeconds_,
             controls_.clipLoop)
         : 0.0f;
+    const float smTimelineSampleTime = (stateMachineActive && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off &&
+        smTimelineTotalSec_ > 1e-4f)
+        ? [&]() -> float {
+            const float raw = (controls_.fixedTimeSeconds >= 0.0f) ? (controls_.fixedTimeSeconds * clipSpeed) : smTimelineTimeSec_;
+            if (controls_.animTimelineLoop) {
+                float w = std::fmod(raw, smTimelineTotalSec_);
+                if (w < 0.0f) { w += smTimelineTotalSec_; }
+                return w;
+            }
+            return std::clamp(raw, 0.0f, smTimelineTotalSec_);
+        }()
+        : 0.0f;
     const float crossFadeAlpha = (crossFadeActive_ && crossFadeDurationSec_ > 1e-5f)
-        ? smoothstep01(0.0f, crossFadeDurationSec_, crossFadeElapsedSec_)
+        ? animQuinticSmoothstep(crossFadeElapsedSec_ / crossFadeDurationSec_)
         : 1.0f;
 
     const float proceduralBlinkFrac = facialActive && hasFacialMorphs()
@@ -4187,13 +4662,20 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t rigLogicActive;
         uint8_t headGazeEnabled;
         uint8_t breathLipEnabled;
+        uint8_t smActive;
+        uint8_t smTimeline;
+        uint8_t smApplyYaw;
+        uint8_t smBlend;
         uint64_t clipSerial;
+        uint64_t smSerial;
         uint64_t rigLogicSerial;
         float procHeel;
         float breathPhase;
         float breathLipKey;
         float timeKey;
         float clipTimeKey;
+        float smTimeKey;
+        float smBlendKey;
         float crossFadeKey;
         float blinkKey;
         float eyeYawKey;
@@ -4209,11 +4691,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float gazeCamZ;
     };
     const bool breathingApplied = controls_.breathingEnabled &&
-        (!clipModeActive || controls_.clipAdditiveBreathing);
+        (!anyClipDrivenMode || controls_.clipAdditiveBreathing);
     const float breathTheta = 2.0f * kPi * controls_.breathingRateHz * t;
     const float breathPhase = breathingApplied
         ? std::sin(breathTheta) * controls_.breathingAmplitude *
-          (clipModeActive ? 0.45f : 1.0f)
+          (anyClipDrivenMode ? 0.45f : 1.0f)
         : 0.0f;
     // Respiratory airway-flow phase lags chest rise slightly (~0.32 rad), staying softly closed on quiet end-exhale
     // and gently parting lips on peak inhale -> early exhale.
@@ -4223,7 +4705,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         ? std::pow(smoothstep01(-0.10f, 0.92f, std::sin(breathTheta - 0.32f)), 1.35f) *
           std::clamp(controls_.breathingAmplitude, 0.0f, 2.0f) *
           std::clamp(controls_.breathLipPartingAmplitude, 0.0f, 2.0f) *
-          (clipModeActive ? 0.55f : 1.0f)
+          (anyClipDrivenMode ? 0.55f : 1.0f)
         : 0.0f;
     const bool trackCamera = facialActive && hasEyeRig() &&
         controls_.eyeGazeMode == CharacterEyeGazeMode::LookAtCamera && hasGazeCameraWorldPos_;
@@ -4250,13 +4732,20 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(rigLogicActive ? 1 : 0),
         uint8_t(headGazeActive ? 1 : 0),
         uint8_t(breathLipApplied ? 1 : 0),
+        uint8_t(stateMachineActive ? 1 : 0),
+        static_cast<uint8_t>(controls_.animTimelinePreset),
+        uint8_t(controls_.animApplyTurnRootYaw ? 1 : 0),
+        uint8_t(smBlendActive_ ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
+        stateMachineActive ? smStateSerial_ : 0u,
         rigLogicActive ? rigLogicSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
         std::round(breathLipEnv * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
         clipModeActive ? std::round(sampleClipTime * 10000.0f) : 0.0f,
+        stateMachineActive ? std::round((controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off ? smTimelineSampleTime : smCurrent_.clipTimeSec) * 10000.0f) : 0.0f,
+        (stateMachineActive && smBlendActive_) ? std::round(smBlendElapsedSec_ * 10000.0f) : 0.0f,
         crossFadeActive_ ? std::round(crossFadeAlpha * 10000.0f) : 0.0f,
         std::round(proceduralBlinkFrac * controls_.blinkClosurePeak * 10000.0f),
         std::round((controls_.eyeManualYawDeg + saccYawDeg) * 1000.0f),
@@ -4279,7 +4768,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         sig = fnv1aHashBytes(rigLogicGuiValues_.data(), rigLogicGuiValues_.size() * sizeof(float), sig);
     }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
-        !clipPlayingActive && !crossFadeActive_ && !headGazeConverging_ &&
+        !clipPlayingActive && !smPlayingActive && !crossFadeActive_ && !headGazeConverging_ &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -4289,6 +4778,28 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     poseSignatureHash_ = sig;
     poseDirty_ = false;
     outGeometryChanged = true;
+
+    // Pre-sync optional facial expression preset when entering a new M4.5B choreography segment
+    if (stateMachineActive && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off &&
+        !smTimelineSegments_.empty() && controls_.animTimelineSyncExpressions) {
+        float accT = 0.0f;
+        uint32_t curSeg = static_cast<uint32_t>(smTimelineSegments_.size() - 1u);
+        for (size_t i = 0u; i < smTimelineSegments_.size(); ++i) {
+            const float segDur = std::max(smTimelineSegments_[i].durationSec, 0.05f);
+            if (smTimelineSampleTime < accT + segDur || i + 1u == smTimelineSegments_.size()) {
+                curSeg = static_cast<uint32_t>(i);
+                break;
+            }
+            accT += segDur;
+        }
+        if (static_cast<int32_t>(curSeg) != smLastTimelineSegIdx_) {
+            const auto& seg = smTimelineSegments_[curSeg];
+            if (seg.syncExpression && seg.facialPresetIndex <= static_cast<uint8_t>(CharacterFacialExpressionPreset::EyesClosed)) {
+                applyFacialExpressionPreset(static_cast<CharacterFacialExpressionPreset>(seg.facialPresetIndex));
+            }
+            smLastTimelineSegIdx_ = static_cast<int32_t>(curSeg);
+        }
+    }
 
     const size_t n = bones_.size();
     effectiveMorphWeights_ = morphWeights_;
@@ -4578,6 +5089,134 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
     }
 
+    // M4.5B Multi-HKX Skeletal Animation State Machine & Choreography Timeline Evaluation
+    float smAppliedRootYawDeg = 0.0f;
+    bool smSnapshotBlendPending = false;
+    float smSnapshotBlendAlpha = 1.0f;
+    if (stateMachineActive) {
+        auto blendTrsMats = [&](const std::vector<float4x4>& fromMats, std::vector<float4x4>& inOutToMats, float alpha) {
+            if (fromMats.size() != n || inOutToMats.size() != n || alpha >= 0.9999f) {
+                return;
+            }
+            const float a = std::clamp(alpha, 0.0f, 1.0f);
+            for (size_t i = 0u; i < n; ++i) {
+                const AnimDecomposedTrs fromTrs = animDecomposeMat4(fromMats[i]);
+                const AnimDecomposedTrs toTrs = animDecomposeMat4(inOutToMats[i]);
+                const float3 pos = fromTrs.pos * (1.0f - a) + toTrs.pos * a;
+                const AnimQuat rot = animQuatSlerp(fromTrs.rot, toTrs.rot, a);
+                const float3 scl = fromTrs.scale * (1.0f - a) + toTrs.scale * a;
+                inOutToMats[i] = animMat4FromTrs(pos, rot, scl);
+            }
+        };
+
+        smLastBlendActive_ = false;
+        smLastBlendAlpha_ = 1.0f;
+        smLastOutgoingLabel_.clear();
+
+        if (controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off && !smTimelineSegments_.empty()) {
+            // Deterministic timeline evaluation: supports both continuous 60Hz playback AND exact time scrubbing
+            float accT = 0.0f;
+            float baseYawDeg = 0.0f;
+            uint32_t segIdx = static_cast<uint32_t>(smTimelineSegments_.size() - 1u);
+            float localT = 0.0f;
+            for (size_t i = 0u; i < smTimelineSegments_.size(); ++i) {
+                const float segDur = std::max(smTimelineSegments_[i].durationSec, 0.05f);
+                if (smTimelineSampleTime < accT + segDur || i + 1u == smTimelineSegments_.size()) {
+                    segIdx = static_cast<uint32_t>(i);
+                    localT = std::clamp(smTimelineSampleTime - accT, 0.0f, segDur);
+                    break;
+                }
+                accT += segDur;
+                baseYawDeg += smTimelineSegments_[i].turnYawDeltaDeg;
+            }
+
+            const auto& seg = smTimelineSegments_[segIdx];
+            const float segDur = std::max(seg.durationSec, 0.05f);
+            const float segFrac = std::clamp(localT / segDur, 0.0f, 1.0f);
+            const float yawSweep = animQuinticSmoothstep((segFrac - 0.10f) / 0.80f);
+            smHeadingYawDeg_ = controls_.animApplyTurnRootYaw ? (baseYawDeg + seg.turnYawDeltaDeg * yawSweep) : 0.0f;
+            smAppliedRootYawDeg = smHeadingYawDeg_;
+
+            const BoundAnimClip* inBound = resolveBoundClipForState(seg.state, seg.clipOverride);
+            if (inBound != nullptr) {
+                sampleBoundClipToLocalMats(*inBound, localT * seg.playbackSpeed, seg.loopClip, localMats);
+                smCurrent_.state = seg.state;
+                smCurrent_.bound = inBound;
+                smCurrent_.clipKey = inBound->clip->name;
+                smLastClipLabel_ = inBound->clip->label;
+            }
+            smLastSegLabel_ = seg.label;
+            smLastSegIdx_ = segIdx;
+
+            const float blendScale = std::clamp(controls_.animStateBlendScale, 0.25f, 2.5f);
+            const float blendDur = std::min(seg.blendInSec * blendScale, segDur * 0.48f);
+            const bool canBlendPrev = (segIdx > 0u) ||
+                (controls_.animTimelineLoop && (smTimelineLoopCount_ > 0u ||
+                    (controls_.fixedTimeSeconds >= smTimelineTotalSec_ && smTimelineTotalSec_ > 1e-4f)));
+            if (canBlendPrev && blendDur > 1e-4f && localT < blendDur) {
+                const uint32_t prevIdx = (segIdx == 0u)
+                    ? static_cast<uint32_t>(smTimelineSegments_.size() - 1u)
+                    : (segIdx - 1u);
+                const auto& prevSeg = smTimelineSegments_[prevIdx];
+                const BoundAnimClip* outBound = resolveBoundClipForState(prevSeg.state, prevSeg.clipOverride);
+                if (outBound != nullptr) {
+                    // Live dual-clip advance: outgoing clip continues moving smoothly past prevSeg.durationSec by +localT
+                    std::vector<float4x4> outgoingMats;
+                    const float outTime = (std::max(prevSeg.durationSec, 0.05f) + localT) * prevSeg.playbackSpeed;
+                    sampleBoundClipToLocalMats(*outBound, outTime, prevSeg.loopClip, outgoingMats);
+                    const float alpha = animQuinticSmoothstep(localT / blendDur);
+                    blendTrsMats(outgoingMats, localMats, alpha);
+                    smOutgoing_.state = prevSeg.state;
+                    smLastOutgoingLabel_ = outBound->clip->label;
+                    smLastBlendActive_ = true;
+                    smLastBlendAlpha_ = alpha;
+                }
+            }
+        } else {
+            // Manual Interactive Multi-State Machine
+            if (smCurrent_.bound == nullptr) {
+                (void)requestAnimState(controls_.animTargetState, 0.0f, true);
+            }
+            if (smCurrent_.bound != nullptr && smCurrent_.bound->clip) {
+                const float inTime = (controls_.fixedTimeSeconds >= 0.0f)
+                    ? (controls_.fixedTimeSeconds * clipSpeed * smCurrent_.playbackSpeed)
+                    : smCurrent_.clipTimeSec;
+                sampleBoundClipToLocalMats(*smCurrent_.bound, inTime, smCurrent_.loop, localMats);
+                smLastClipLabel_ = smCurrent_.bound->clip->label;
+                smLastSegLabel_ = characterAnimStateDisplayName(smCurrent_.state);
+                smLastSegIdx_ = static_cast<uint32_t>(smCurrent_.state);
+
+                if (controls_.animApplyTurnRootYaw && std::abs(smCurrent_.turnYawDeltaDeg) > 1e-3f &&
+                    smCurrent_.bound->clip->durationSeconds > 1e-3f) {
+                    const float u = std::clamp(inTime / smCurrent_.bound->clip->durationSeconds, 0.0f, 1.0f);
+                    smHeadingYawDeg_ = smCurrent_.turnYawStartDeg +
+                        smCurrent_.turnYawDeltaDeg * animQuinticSmoothstep((u - 0.10f) / 0.80f);
+                } else if (!controls_.animApplyTurnRootYaw) {
+                    smHeadingYawDeg_ = 0.0f;
+                }
+                smAppliedRootYawDeg = smHeadingYawDeg_;
+
+                if (smBlendActive_ && smBlendDurationSec_ > 1e-5f) {
+                    const float alpha = animQuinticSmoothstep(smBlendElapsedSec_ / smBlendDurationSec_);
+                    smLastBlendActive_ = true;
+                    smLastBlendAlpha_ = alpha;
+                    if (smBlendFromSnapshotActive_ && smBlendFromSnapshot_.size() == n) {
+                        // Snapshot already contains previous root heading yaw -> apply new heading first, then blend
+                        smSnapshotBlendPending = true;
+                        smSnapshotBlendAlpha = alpha;
+                        smLastOutgoingLabel_ = smOutgoing_.bound && smOutgoing_.bound->clip
+                            ? smOutgoing_.bound->clip->label : std::string("Previous Pose");
+                    } else if (smHasOutgoing_ && smOutgoing_.bound != nullptr && smOutgoing_.bound->clip) {
+                        std::vector<float4x4> outgoingMats;
+                        sampleBoundClipToLocalMats(*smOutgoing_.bound, smOutgoing_.clipTimeSec, smOutgoing_.loop, outgoingMats);
+                        blendTrsMats(outgoingMats, localMats, alpha);
+                        smLastOutgoingLabel_ = smOutgoing_.bound->clip->label;
+                    }
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Stage 2.5: M2.4 Natural Idle Micro-Motions (Weight-Shift Sway & Gaze Drift)
     // ------------------------------------------------------------------------
@@ -4633,8 +5272,25 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         localMats[bCom_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
     }
 
+    // M4.5B Apply smooth Turn root heading yaw around world +Y onto NPC Root [Root]
+    if (stateMachineActive && bRoot_ >= 0 && std::abs(smAppliedRootYawDeg) > 1e-4f) {
+        applyWorldDeltaRotation(localMats, bRoot_, float3(0.0f, 1.0f, 0.0f), smAppliedRootYawDeg * kDegToRad);
+    }
+
+    // M4.5B Inertial-safe snapshot blend (used when entering State Machine from procedural pose or mid-blend interrupt)
+    if (smSnapshotBlendPending && smBlendFromSnapshot_.size() == n && smSnapshotBlendAlpha < 0.9999f) {
+        for (size_t i = 0u; i < n; ++i) {
+            const AnimDecomposedTrs targetTrs = animDecomposeMat4(localMats[i]);
+            const AnimDecomposedTrs& fromTrs = smBlendFromSnapshot_[i];
+            const float3 blendedPos = fromTrs.pos * (1.0f - smSnapshotBlendAlpha) + targetTrs.pos * smSnapshotBlendAlpha;
+            const AnimQuat blendedRot = animQuatSlerp(fromTrs.rot, targetTrs.rot, smSnapshotBlendAlpha);
+            const float3 blendedScl = fromTrs.scale * (1.0f - smSnapshotBlendAlpha) + targetTrs.scale * smSnapshotBlendAlpha;
+            localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
+        }
+    }
+
     // ------------------------------------------------------------------------
-    // Stage 3.5: M4.1 Smooth TRS Cross-Fade Blending (Pose <-> Clip / Clip <-> Clip)
+    // Stage 3.5: M4.1 Smooth TRS Cross-Fade Blending (Pose <-> Clip / Pose <-> StateMachine)
     // ------------------------------------------------------------------------
     if (crossFadeActive_ && crossFadeFromTrs_.size() == n && crossFadeAlpha < 0.9999f) {
         for (size_t i = 0u; i < n; ++i) {
@@ -4645,6 +5301,24 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float3 blendedScl = fromTrs.scale * (1.0f - crossFadeAlpha) + targetTrs.scale * crossFadeAlpha;
             localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
         }
+    }
+
+    // Measure live frame-to-frame XPMSSE bone angular continuity (deg) for transition verification telemetry
+    if (poseEvaluated_ && !resetHistoryNextFrame_ && lastEvaluatedLocalMats_.size() == n) {
+        float maxStepDeg = 0.0f;
+        const size_t checkBones = std::min<size_t>(n, xpmsseBoneCount_ > 0u ? xpmsseBoneCount_ : n);
+        for (size_t i = 0u; i < checkBones; ++i) {
+            const AnimQuat qPrev = animQuatFromMat3(lastEvaluatedLocalMats_[i]);
+            const AnimQuat qCurr = animQuatFromMat3(localMats[i]);
+            const float d = std::min(1.0f, std::abs(qPrev.x * qCurr.x + qPrev.y * qCurr.y + qPrev.z * qCurr.z + qPrev.w * qCurr.w));
+            const float angDeg = 2.0f * std::acos(d) * kRadToDeg;
+            if (angDeg > maxStepDeg) {
+                maxStepDeg = angDeg;
+            }
+        }
+        lastMaxBoneStepDeg_ = maxStepDeg;
+    } else {
+        lastMaxBoneStepDeg_ = 0.0f;
     }
     lastEvaluatedLocalMats_ = localMats;
 
@@ -4671,7 +5345,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     // ------------------------------------------------------------------------
     // Stage 4: 2-Bone Analytical Leg IK + Ground Pinning + Foot Leveling
     // ------------------------------------------------------------------------
-    if (clipModeActive) {
+    if (anyClipDrivenMode) {
         // Clip-aware high-heel plantarflexion & non-destructive floor penetration protection:
         // preserves lifted swing foot arcs during locomotion while preventing stance soles
         // from clipping below Y = 0 (or below proceduralLift when procedural high-heel is active).
@@ -5243,6 +5917,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
     }
 
+    // Record minimum foot height for ground-contact continuity verification
+    if (bLFoot_ >= 0 && bRFoot_ >= 0 &&
+        static_cast<size_t>(bLFoot_) < n && static_cast<size_t>(bRFoot_) < n) {
+        lastMinFootY_ = std::min(
+            matrixTranslation(currentWorldMats_[bLFoot_]).y,
+            matrixTranslation(currentWorldMats_[bRFoot_]).y);
+    }
+
     // ------------------------------------------------------------------------
     // Stage 5: Compute Skinning Palette W_curr * IBM + Pack Dual Quaternions
     // ------------------------------------------------------------------------
@@ -5257,6 +5939,50 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
     if (controls_.fixedTimeSeconds < 0.0f && clipPlayingActive) {
         clipTimeSeconds_ = activeClip_->wrapOrClampTime(clipTimeSeconds_ + dtSeconds * clipSpeed, controls_.clipLoop);
+    }
+    if (controls_.fixedTimeSeconds < 0.0f && stateMachineActive) {
+        if (controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off && smTimelineTotalSec_ > 1e-4f) {
+            if (controls_.clipPlaying) {
+                smTimelineTimeSec_ += dtSeconds * clipSpeed;
+                if (smTimelineTimeSec_ >= smTimelineTotalSec_) {
+                    if (controls_.animTimelineLoop) {
+                        smTimelineTimeSec_ = std::fmod(smTimelineTimeSec_, smTimelineTotalSec_);
+                        ++smTimelineLoopCount_;
+                    } else {
+                        smTimelineTimeSec_ = smTimelineTotalSec_;
+                    }
+                }
+            }
+        } else {
+            if (controls_.clipPlaying && smCurrent_.bound != nullptr && smCurrent_.bound->clip) {
+                smCurrent_.clipTimeSec = smCurrent_.bound->clip->wrapOrClampTime(
+                    smCurrent_.clipTimeSec + dtSeconds * clipSpeed * smCurrent_.playbackSpeed,
+                    smCurrent_.loop);
+            }
+            if (smBlendActive_) {
+                if (smHasOutgoing_ && smOutgoing_.bound != nullptr && smOutgoing_.bound->clip) {
+                    smOutgoing_.clipTimeSec = smOutgoing_.bound->clip->wrapOrClampTime(
+                        smOutgoing_.clipTimeSec + dtSeconds * clipSpeed * smOutgoing_.playbackSpeed,
+                        smOutgoing_.loop);
+                }
+                smBlendElapsedSec_ += dtSeconds;
+                if (smBlendElapsedSec_ >= smBlendDurationSec_) {
+                    smBlendActive_ = false;
+                    smHasOutgoing_ = false;
+                    smBlendFromSnapshotActive_ = false;
+                    smBlendFromSnapshot_.clear();
+                }
+            }
+            // Auto-return one-shot Turn/Wave states smoothly before final-frame hold
+            if (controls_.clipPlaying && !smCurrent_.loop && !smBlendActive_ &&
+                smCurrent_.bound != nullptr && smCurrent_.bound->clip) {
+                const float dur = smCurrent_.bound->clip->durationSeconds;
+                const float lead = std::min(0.24f * std::clamp(controls_.animStateBlendScale, 0.25f, 2.5f), dur * 0.25f);
+                if (dur > 0.1f && smCurrent_.clipTimeSec >= dur - lead) {
+                    (void)requestAnimState(smReturnState_, -1.0f, true);
+                }
+            }
+        }
     }
     if (crossFadeActive_) {
         crossFadeElapsedSec_ += dtSeconds;

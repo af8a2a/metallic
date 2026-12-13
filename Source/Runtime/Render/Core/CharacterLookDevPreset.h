@@ -157,6 +157,13 @@ struct CharacterLookDevRigState {
     bool cheekBlushEnabled = true;
     float cheekBlushStrength = 1.0f;
     float cheekBlushBase = 0.25f;
+    // M4.5B Multi-HKX Animation State Machine & Timeline Choreography
+    CharacterAnimStateId animTargetState = CharacterAnimStateId::Idle;
+    CharacterAnimTimelinePreset animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    bool animTimelineLoop = true;
+    bool animApplyTurnRootYaw = true;
+    bool animTimelineSyncExpressions = true;
+    float animStateBlendScale = 1.0f;
 };
 
 struct CharacterLookDevPreset {
@@ -413,11 +420,12 @@ inline std::string stripPresetExtension(std::string filename)
 inline const char* characterPosePresetName(CharacterPosePreset preset)
 {
     switch (preset) {
-    case CharacterPosePreset::BindAPose:     return "bind";
-    case CharacterPosePreset::RelaxedStudio: return "relaxed";
-    case CharacterPosePreset::Runway:        return "runway";
-    case CharacterPosePreset::CatwalkWalk:   return "walk";
-    case CharacterPosePreset::AnimationClip: return "clip";
+    case CharacterPosePreset::BindAPose:             return "bind";
+    case CharacterPosePreset::RelaxedStudio:         return "relaxed";
+    case CharacterPosePreset::Runway:                return "runway";
+    case CharacterPosePreset::CatwalkWalk:           return "walk";
+    case CharacterPosePreset::AnimationClip:         return "clip";
+    case CharacterPosePreset::AnimationStateMachine: return "state_machine";
     }
     return "relaxed";
 }
@@ -443,6 +451,10 @@ inline bool parseCharacterPosePreset(std::string_view text, CharacterPosePreset&
     }
     if (key == "clip" || key == "anim" || key == "animation" || key == "animationclip" || key == "hkx") {
         outPreset = CharacterPosePreset::AnimationClip;
+        return true;
+    }
+    if (key == "statemachine" || key == "animationstatemachine" || key == "sm" || key == "timeline" || key == "choreography") {
+        outPreset = CharacterPosePreset::AnimationStateMachine;
         return true;
     }
     return false;
@@ -915,6 +927,12 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.cheekBlushEnabled = controls.cheekBlushEnabled;
     state.cheekBlushStrength = controls.cheekBlushStrength;
     state.cheekBlushBase = controls.cheekBlushBase;
+    state.animTargetState = controls.animTargetState;
+    state.animTimelinePreset = controls.animTimelinePreset;
+    state.animTimelineLoop = controls.animTimelineLoop;
+    state.animApplyTurnRootYaw = controls.animApplyTurnRootYaw;
+    state.animTimelineSyncExpressions = controls.animTimelineSyncExpressions;
+    state.animStateBlendScale = controls.animStateBlendScale;
     return state;
 }
 
@@ -1000,6 +1018,12 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.cheekBlushEnabled = state.cheekBlushEnabled;
     inOutControls.cheekBlushStrength = detail::finiteOrClamp(state.cheekBlushStrength, 1.0f, 0.0f, 2.0f);
     inOutControls.cheekBlushBase = detail::finiteOrClamp(state.cheekBlushBase, 0.25f, 0.0f, 1.0f);
+    inOutControls.animTargetState = state.animTargetState;
+    inOutControls.animTimelinePreset = state.animTimelinePreset;
+    inOutControls.animTimelineLoop = state.animTimelineLoop;
+    inOutControls.animApplyTurnRootYaw = state.animApplyTurnRootYaw;
+    inOutControls.animTimelineSyncExpressions = state.animTimelineSyncExpressions;
+    inOutControls.animStateBlendScale = detail::finiteOrClamp(state.animStateBlendScale, 1.0f, 0.25f, 2.5f);
     inOutControls.initialMorphOverrides.clear();
     inOutControls.initialMorphOverrides.reserve(state.bodyMorphWeights.size() + state.facialMorphOverrides.size());
     for (const auto& [name, val] : state.bodyMorphWeights) {
@@ -1033,6 +1057,13 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         updated.clipAdditiveBreathing = state.clipAdditiveBreathing;
         updated.clipFloorContactIk = state.clipFloorContactIk;
         rig.setControls(updated);
+    }
+    if (state.posePreset == CharacterPosePreset::AnimationStateMachine) {
+        if (state.animTimelinePreset != CharacterAnimTimelinePreset::Off) {
+            rig.setAnimTimelinePreset(state.animTimelinePreset, /*switchToStateMachine=*/true, /*resetTime=*/true);
+        } else {
+            (void)rig.requestAnimState(state.animTargetState, /*blendDurationSec=*/0.0f, /*switchToStateMachine=*/true);
+        }
     }
     rig.applyMorphAndFacialState(
         state.facialExpressionPreset,
@@ -1199,6 +1230,12 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"cheekBlushEnabled", rig.cheekBlushEnabled},
             {"cheekBlushStrength", detail::finiteOrClamp(rig.cheekBlushStrength, 1.0f, 0.0f, 2.0f)},
             {"cheekBlushBase", detail::finiteOrClamp(rig.cheekBlushBase, 0.25f, 0.0f, 1.0f)},
+            {"animTargetState", characterAnimStateName(rig.animTargetState)},
+            {"animTimelinePreset", characterAnimTimelineName(rig.animTimelinePreset)},
+            {"animTimelineLoop", rig.animTimelineLoop},
+            {"animApplyTurnRootYaw", rig.animApplyTurnRootYaw},
+            {"animTimelineSyncExpressions", rig.animTimelineSyncExpressions},
+            {"animStateBlendScale", detail::finiteOrClamp(rig.animStateBlendScale, 1.0f, 0.25f, 2.5f)},
         }},
         {"lighting", {
             {"preset", studioLightingPresetSlug(light.preset)},
@@ -1428,8 +1465,34 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "tearLineWetnessStrength", 0.0f, 2.0f, dst.tearLineWetnessStrength, "rig", outError) ||
             !detail::readOptionalBool(r, "cheekBlushEnabled", dst.cheekBlushEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "cheekBlushStrength", 0.0f, 2.0f, dst.cheekBlushStrength, "rig", outError) ||
-            !detail::readOptionalFloat(r, "cheekBlushBase", 0.0f, 1.0f, dst.cheekBlushBase, "rig", outError)) {
+            !detail::readOptionalFloat(r, "cheekBlushBase", 0.0f, 1.0f, dst.cheekBlushBase, "rig", outError) ||
+            !detail::readOptionalBool(r, "animTimelineLoop", dst.animTimelineLoop, "rig", outError) ||
+            !detail::readOptionalBool(r, "animApplyTurnRootYaw", dst.animApplyTurnRootYaw, "rig", outError) ||
+            !detail::readOptionalBool(r, "animTimelineSyncExpressions", dst.animTimelineSyncExpressions, "rig", outError) ||
+            !detail::readOptionalFloat(r, "animStateBlendScale", 0.25f, 2.5f, dst.animStateBlendScale, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        std::string animStateToken;
+        std::string animTimelineToken;
+        if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
+            !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError)) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (!animStateToken.empty()) {
+            const auto parsedState = parseCharacterAnimStateId(animStateToken);
+            if (!parsedState) {
+                outError = "Invalid rig.animTargetState value '" + animStateToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.animTargetState = *parsedState;
+        }
+        if (!animTimelineToken.empty()) {
+            const auto parsedTl = parseCharacterAnimTimelinePreset(animTimelineToken);
+            if (!parsedTl) {
+                outError = "Invalid rig.animTimelinePreset value '" + animTimelineToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.animTimelinePreset = *parsedTl;
         }
 
         if (!poseToken.empty() && !parseCharacterPosePreset(poseToken, dst.posePreset)) {
