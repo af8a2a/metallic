@@ -2385,7 +2385,31 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
                 selectedHairstyleName_.clear();
             }
         }
+        if (initialCharacterRigControls_.has_value()) {
+            std::string rigActLog;
+            (void)subsystemHost_.activate(render::CharacterRigSubsystem::kSubsystemId, rigActLog);
+            if (auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {
+                rig->setControls(*initialCharacterRigControls_);
+                if (!initialCharacterRigControls_->animationClipPath.empty()) {
+                    const bool wantClip = initialCharacterRigControls_->posePreset == render::CharacterPosePreset::AnimationClip;
+                    std::string clipErr;
+                    auto clipRes = rig->loadAnimationClip(
+                        initialCharacterRigControls_->animationClipPath,
+                        wantClip,
+                        /*crossFade=*/false,
+                        &clipErr);
+                    if (!clipRes) {
+                        animationClipStatus_ = "Clip load failed: " + (clipErr.empty() ? std::string(render::errorToString(clipRes.error())) : clipErr);
+                        spdlog::warn("[CharacterAnim] {}", animationClipStatus_);
+                    } else if (const auto* activeClip = rig->activeAnimationClip()) {
+                        animationClipStatus_ = "Loaded '" + activeClip->label + "'";
+                    }
+                }
+                initialCharacterRigControls_.reset();
+            }
+        }
     }
+    animationClipsDiscovered_ = false;
     if (hairstylesDiscovered_ && discoveredHairstylesMetric_ != loadedIsMetric) {
         hairstylesDiscovered_ = false;
     }
@@ -2997,6 +3021,19 @@ void EditorApplication::ensureDiscoveredLookDevPresets()
     }
     discoveredLookDevPresets_ = render::discoverCharacterLookDevPresets(render::defaultLookDevPresetDirectory());
     lookDevPresetsDiscovered_ = true;
+}
+
+void EditorApplication::ensureDiscoveredAnimationClips()
+{
+    if (animationClipsDiscovered_) {
+        return;
+    }
+    std::filesystem::path primaryDir;
+    if (const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {
+        primaryDir = rig->animationsSearchDirectory();
+    }
+    discoveredAnimationClips_ = render::discoverCharacterAnimationClips(primaryDir);
+    animationClipsDiscovered_ = true;
 }
 
 render::CharacterLookDevPreset EditorApplication::captureCurrentLookDevPreset(

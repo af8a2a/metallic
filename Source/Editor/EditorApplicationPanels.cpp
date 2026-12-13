@@ -1408,9 +1408,18 @@ void EditorApplication::drawCharacterRigPanel()
             st.facialSliderCount,
             st.hasEyeRig ? "Active (L+R Sphere)" : "None");
     }
+    if (st.hasLoadedClip) {
+        ImGui::TextDisabled("HKX Clip: %s (%.2fs / %.2fs | %u bones%s)",
+            st.loadedClipLabel.c_str(),
+            st.loadedClipTimeSeconds,
+            st.loadedClipDurationSeconds,
+            st.loadedClipMatchedTrackCount,
+            st.crossFadeActive ? " | Blending" : "");
+    }
 
     render::CharacterRigRuntimeControls ctrl = rig->controls();
     bool ctrlChanged = false;
+    bool triggerCrossFade = false;
 
     ImGui::Separator();
     if (ImGui::CollapsingHeader("Rig & Pose", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1421,12 +1430,17 @@ void EditorApplication::drawCharacterRigPanel()
             "Relaxed Studio",
             "Runway",
             "Catwalk Walk (Loop)",
+            "Skyrim HKX Clip",
         };
         int poseIdx = static_cast<int>(ctrl.posePreset);
         ImGui::BeginDisabled(!ctrl.enabled);
         if (ImGui::Combo("Pose Preset", &poseIdx, kPoseLabels, static_cast<int>(std::size(kPoseLabels)))) {
-            ctrl.posePreset = static_cast<render::CharacterPosePreset>(poseIdx);
-            ctrlChanged = true;
+            const auto newPreset = static_cast<render::CharacterPosePreset>(poseIdx);
+            if (newPreset != ctrl.posePreset) {
+                triggerCrossFade = true;
+                ctrl.posePreset = newPreset;
+                ctrlChanged = true;
+            }
         }
         if (ctrl.posePreset == render::CharacterPosePreset::CatwalkWalk) {
             ctrlChanged |= ImGui::SliderFloat("Walk Cadence", &ctrl.walkCadenceHz, 0.35f, 1.40f, "%.2f Hz");
@@ -1439,6 +1453,121 @@ void EditorApplication::drawCharacterRigPanel()
         ctrlChanged |= ImGui::Checkbox("Analytical 2-Bone Leg IK", &ctrl.legIkEnabled);
         ImGui::EndDisabled();
     }
+
+    // =========================================================================
+    // M4.1 Skyrim SE 64-bit .hkx (.mcanim.bin) Animation Library & Playback
+    // =========================================================================
+    ImGui::BeginDisabled(!ctrl.enabled);
+    if (ImGui::CollapsingHeader("Skyrim HKX Animations (M4.1)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ensureDiscoveredAnimationClips();
+        ImGui::TextDisabled("Local OAR Clips (%zu):", discoveredAnimationClips_.size());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Refresh##HkxClips")) {
+            animationClipsDiscovered_ = false;
+            ensureDiscoveredAnimationClips();
+        }
+        if (st.hasLoadedClip) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Return to Studio Pose##HkxClips")) {
+                triggerCrossFade = true;
+                ctrl.posePreset = render::CharacterPosePreset::RelaxedStudio;
+                ctrlChanged = true;
+            }
+        }
+
+        if (discoveredAnimationClips_.empty()) {
+            ImGui::TextWrapped("No .mcanim.bin clips found. Run: python Tools/ConvertSkyrimHkxAnimation.py --batch-curated");
+        } else {
+            const float availX = ImGui::GetContentRegionAvail().x;
+            float lineX = 0.0f;
+            for (size_t i = 0u; i < discoveredAnimationClips_.size(); ++i) {
+                const auto& clip = discoveredAnimationClips_[i];
+                const bool active = (ctrl.posePreset == render::CharacterPosePreset::AnimationClip) &&
+                    st.hasLoadedClip && (st.loadedClipName == clip.name);
+                const float btnW = ImGui::CalcTextSize(clip.label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                if (i > 0u && lineX + btnW + ImGui::GetStyle().ItemSpacing.x <= availX) {
+                    ImGui::SameLine();
+                } else {
+                    lineX = 0.0f;
+                }
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.52f, 0.78f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.62f, 0.90f, 1.0f));
+                }
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Button(clip.label.c_str())) {
+                    std::string clipErr;
+                    auto loadRes = rig->loadAnimationClip(clip.filePath, /*switchToClipMode=*/true, /*crossFade=*/true, &clipErr);
+                    if (loadRes) {
+                        ctrl = rig->controls();
+                        animationClipStatus_ = "Playing '" + clip.label + "'";
+                        viewportPreviewNeedsRender_ = true;
+                    } else {
+                        animationClipStatus_ = "Load failed: " + (clipErr.empty() ? std::string(render::errorToString(loadRes.error())) : clipErr);
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("[%s] %.2fs @ %.1fHz (%u frames)\n%s",
+                        clip.category.c_str(),
+                        clip.durationSeconds,
+                        clip.sampleRateHz,
+                        clip.frameCount,
+                        clip.filePath.filename().string().c_str());
+                }
+                ImGui::PopID();
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+                lineX += btnW + ImGui::GetStyle().ItemSpacing.x;
+            }
+        }
+
+        if (st.hasLoadedClip) {
+            ImGui::Separator();
+            if (ctrl.clipPlaying) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.56f, 0.36f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.25f, 0.66f, 0.42f, 1.0f));
+            }
+            if (ImGui::Button(ctrl.clipPlaying ? "Pause##HkxClip" : "Play##HkxClip")) {
+                ctrl.clipPlaying = !ctrl.clipPlaying;
+                if (ctrl.clipPlaying && ctrl.posePreset != render::CharacterPosePreset::AnimationClip) {
+                    triggerCrossFade = true;
+                    ctrl.posePreset = render::CharacterPosePreset::AnimationClip;
+                }
+                ctrlChanged = true;
+            }
+            if (ctrl.clipPlaying) {
+                ImGui::PopStyleColor(2);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Restart##HkxClip")) {
+                rig->setClipTimeSeconds(0.0f);
+                viewportPreviewNeedsRender_ = true;
+            }
+            ImGui::SameLine();
+            ctrlChanged |= ImGui::Checkbox("Loop##HkxClip", &ctrl.clipLoop);
+
+            float scrubTime = rig->clipTimeSeconds();
+            const float clipDur = std::max(rig->clipDurationSeconds(), 1e-4f);
+            if (ImGui::SliderFloat("Timeline##HkxClip", &scrubTime, 0.0f, clipDur, "%.2f s")) {
+                rig->setClipTimeSeconds(scrubTime);
+                if (ctrl.posePreset != render::CharacterPosePreset::AnimationClip) {
+                    ctrl.posePreset = render::CharacterPosePreset::AnimationClip;
+                    ctrlChanged = true;
+                }
+                viewportPreviewNeedsRender_ = true;
+            }
+            ctrlChanged |= ImGui::SliderFloat("Playback Speed##HkxClip", &ctrl.clipPlaybackSpeed, 0.10f, 2.50f, "%.2fx");
+            ctrlChanged |= ImGui::SliderFloat("Cross-Fade##HkxClip", &ctrl.clipCrossFadeDurationSec, 0.0f, 1.20f, "%.2f s");
+            ctrlChanged |= ImGui::Checkbox("Floor Contact Leg IK##HkxClip", &ctrl.clipFloorContactIk);
+            ImGui::SameLine();
+            ctrlChanged |= ImGui::Checkbox("Additive Breathing##HkxClip", &ctrl.clipAdditiveBreathing);
+        }
+        if (!animationClipStatus_.empty()) {
+            ImGui::TextDisabled("%s", animationClipStatus_.c_str());
+        }
+    }
+    ImGui::EndDisabled();
 
     ImGui::BeginDisabled(!ctrl.enabled);
     if (ImGui::CollapsingHeader("High-Heel Posture", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1706,6 +1835,9 @@ void EditorApplication::drawCharacterRigPanel()
 
     if (ctrlChanged || (ctrl.enabled && rig->wantsContinuousAnimation(&scene_))) {
         if (ctrlChanged) {
+            if (triggerCrossFade) {
+                rig->triggerPoseCrossFade();
+            }
             rig->setControls(ctrl);
         }
         viewportPreviewNeedsRender_ = true;

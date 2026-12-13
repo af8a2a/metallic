@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/GroomSimulationParameters.h"
@@ -23,6 +24,7 @@ enum class CharacterPosePreset : uint8_t {
     RelaxedStudio = 1,
     Runway = 2,
     CatwalkWalk = 3,
+    AnimationClip = 4,
 };
 
 enum class HighHeelPostureMode : uint8_t {
@@ -78,6 +80,14 @@ struct CharacterRigStatus {
     HighHeelPostureMode manifestHighHeelMode = HighHeelPostureMode::Flat;
     float manifestHighHeelLiftMeters = 0.0f;
     float effectiveProceduralLiftMeters = 0.0f;
+    // M4.1 Skyrim SE .hkx -> .mcanim.bin Playback Status
+    bool hasLoadedClip = false;
+    std::string loadedClipName;
+    std::string loadedClipLabel;
+    float loadedClipDurationSeconds = 0.0f;
+    float loadedClipTimeSeconds = 0.0f;
+    uint32_t loadedClipMatchedTrackCount = 0u;
+    bool crossFadeActive = false;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -131,7 +141,15 @@ struct CharacterRigRuntimeControls {
     float eyeManualPitchDeg = 0.0f;       // + = look up [-15..15]
     float eyelidGazeFollowStrength = 0.75f; // Coupled LookUp / LookDown eyelid tracking [0..1.2]
     CharacterFacialExpressionPreset initialFacialPreset = CharacterFacialExpressionPreset::Neutral;
-    float fixedTimeSeconds = -1.0f;   // >= 0 overrides continuous clock (deterministic captures)
+    // M4.1 Skyrim SE .hkx (.mcanim.bin) Skeletal Animation Playback & Cross-Fade
+    std::string animationClipPath;           // Optional clip path or name loaded on rig init
+    bool clipPlaying = true;
+    bool clipLoop = true;
+    float clipPlaybackSpeed = 1.0f;          // Playback rate multiplier [0.1..2.5]
+    float clipCrossFadeDurationSec = 0.28f;  // Smooth TRS blend window on pose/clip switches [0..1.5]
+    bool clipAdditiveBreathing = true;       // Subtle additive breathing on top of .hkx clips
+    bool clipFloorContactIk = true;          // Prevent animated feet from penetrating floor plane
+    float fixedTimeSeconds = -1.0f;          // >= 0 overrides continuous clock (deterministic captures)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
 
@@ -166,6 +184,19 @@ public:
     bool hasSoftBodyBones() const { return !softBodyNodes_.empty(); }
     bool hasFacialMorphs() const { return facialSliderCount_ > 0u; }
     bool hasEyeRig() const { return bEyeL_ >= 0 && bEyeR_ >= 0; }
+    bool hasLoadedAnimationClip() const { return activeClip_ && activeClip_->valid(); }
+    const CharacterAnimationClip* activeAnimationClip() const { return activeClip_.get(); }
+    const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
+    Result<> loadAnimationClip(
+        const std::filesystem::path& clipPath,
+        bool switchToClipMode = true,
+        bool crossFade = true,
+        std::string* outError = nullptr);
+    void unloadAnimationClip();
+    void triggerPoseCrossFade(float durationSeconds = -1.0f);
+    void setClipTimeSeconds(float timeSeconds);
+    float clipTimeSeconds() const { return clipTimeSeconds_; }
+    float clipDurationSeconds() const { return activeClip_ ? activeClip_->durationSeconds : 0.0f; }
     bool wantsContinuousAnimation(const scene::Scene* scene) const;
     void resetSmpSimulation();
     void setGazeCameraWorldPos(float3 worldPos);
@@ -241,6 +272,7 @@ private:
         float4x4 restLocal = float4x4::Identity();
         float4x4 restWorld = float4x4::Identity();
         float4x4 invBind = float4x4::Identity();
+        AnimDecomposedTrs restTrs{};
     };
 
     struct RigMeshSkin {
@@ -374,6 +406,7 @@ private:
     void stepSoftBodyPhysics(float dtSeconds, float breathPhase);
     void stepSmpPhysics(float dtSeconds, float simTimeSeconds);
     void resetSmpStatesToCurrentPose();
+    void rebindActiveClipToSkeleton();
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
     Result<> ensureMorphWeightsUploaded(CommandBuffer& commandBuffer);
@@ -432,6 +465,19 @@ private:
     std::vector<float4x4> currentWorldMats_;
     std::vector<float4x4> currentSkinMats_;
     std::vector<CharacterBoneSkinData> cpuBoneSkinData_;
+    std::vector<float4x4> lastEvaluatedLocalMats_;
+
+    // M4.1 Active Skyrim SE .hkx (.mcanim.bin) Clip & Smooth TRS Cross-Fade State
+    std::filesystem::path animationsSearchDir_;
+    std::shared_ptr<CharacterAnimationClip> activeClip_;
+    std::vector<int32_t> activeClipTrackToBone_;
+    uint32_t activeClipMatchedTrackCount_ = 0u;
+    uint64_t activeClipSerial_ = 0u;
+    float clipTimeSeconds_ = 0.0f;
+    std::vector<AnimDecomposedTrs> crossFadeFromTrs_;
+    float crossFadeElapsedSec_ = 0.0f;
+    float crossFadeDurationSec_ = 0.0f;
+    bool crossFadeActive_ = false;
 
     // Cached key XPMSSE bone indices
     int32_t bRoot_ = -1, bCom_ = -1, bPelvis_ = -1;

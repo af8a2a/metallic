@@ -133,6 +133,11 @@ void printUsage()
         "  --dof-fstop <val>            Enable M3.5 Cinematic DoF at f-stop [1.0..22.0] (e.g. 1.4, 1.8, 2.8)\n"
         "  --dof-focus <m>              Enable M3.5 Cinematic DoF with manual focus distance in meters [0.05..50.0]\n"
         "  --capture-m35-showcase <dir> Capture M3.5 Cinematic DoF sweep, focus-pull & LookDev JSON round-trip to <dir>\n"
+        "  --anim-clip <name|path>      Load M4.1 Skyrim SE .hkx (.mcanim.bin) clip (e.g. Goetia_MageWalk, SpellIdle_Arcane)\n"
+        "  --anim-speed <val>           Set M4.1 HKX clip playback speed multiplier [0.1..2.5]\n"
+        "  --anim-time <sec>            Freeze M4.1 HKX clip at deterministic timestamp in seconds\n"
+        "  --no-clip-floor-ik           Disable M4.1 clip floor-penetration Leg IK protection\n"
+        "  --capture-hkx-showcase <dir> Capture 10-shot M4.1 Skyrim SE OAR HKX playback, walk stride & cross-fade suite to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -2384,6 +2389,317 @@ int runM35ShowcaseCapture(
     return roundTripPassed ? 0 : 1;
 }
 
+int runHkxShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[HkxShowcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[HkxShowcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[HkxShowcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::BindAPose;
+    initRig.breathingEnabled = false;
+    initRig.idleMicroMotionEnabled = false;
+    initRig.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[HkxShowcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[HkxShowcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[HkxShowcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    struct HkxShot {
+        const char* name;
+        const char* clipName;
+        float clipTimeSec;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        CharacterFacialExpressionPreset expression;
+        bool liveCrossFadeFromPrev;
+        uint32_t dynamicStepsBeforeCapture;
+    };
+
+    const std::vector<HkxShot> shots = {
+        {"01_RaceMenu_APose_Ref",      "RaceMenu_APose",    0.00f, CharacterCameraPreset::FullBodyFront, 50.0f,   0.0f, CharacterFacialExpressionPreset::Neutral,   false,  0u},
+        {"02_Goetia_MageIdle_Front",   "Goetia_MageIdle",   2.20f, CharacterCameraPreset::FullBodyFront, 50.0f,   0.0f, CharacterFacialExpressionPreset::SoftSmile, false, 18u},
+        {"03_SVFI_BothHandsHip_Front", "SVFI_BothHandsHip", 3.50f, CharacterCameraPreset::FullBodyFront, 50.0f,   0.0f, CharacterFacialExpressionPreset::WarmSmile, false, 18u},
+        {"04_SVFI_RightHandHip_3Q",    "SVFI_RightHandHip", 2.00f, CharacterCameraPreset::FullBodyFront, 50.0f,  28.0f, CharacterFacialExpressionPreset::SoftSmile, false, 18u},
+        {"05_SpellIdle_Arcane_Bust",   "SpellIdle_Arcane",  4.00f, CharacterCameraPreset::UpperBodyBust, 85.0f,  10.0f, CharacterFacialExpressionPreset::Fierce,    false, 18u},
+        {"06_Goetia_Walk_Phase0",      "Goetia_MageWalk",   0.00f, CharacterCameraPreset::FullBodyFront, 50.0f,  34.0f, CharacterFacialExpressionPreset::SoftSmile, false, 18u},
+        {"07_Goetia_Walk_Phase25",     "Goetia_MageWalk",   0.28f, CharacterCameraPreset::FullBodyFront, 50.0f,  34.0f, CharacterFacialExpressionPreset::SoftSmile, false, 12u},
+        {"08_Goetia_Walk_Phase50",     "Goetia_MageWalk",   0.57f, CharacterCameraPreset::FullBodyFront, 50.0f,  34.0f, CharacterFacialExpressionPreset::SoftSmile, false, 12u},
+        {"09_Vanargand_Walk_3Q",       "Vanargand_Walk",    0.45f, CharacterCameraPreset::FullBodyFront, 50.0f, -32.0f, CharacterFacialExpressionPreset::SoftSmile, false, 18u},
+        {"10_CrossFade_MidTransition", "SVFI_BothHandsHip", 3.50f, CharacterCameraPreset::UpperBodyBust, 85.0f,  12.0f, CharacterFacialExpressionPreset::WarmSmile, true,  10u},
+    };
+
+    std::filesystem::create_directories(outDir);
+    nlohmann::json report = nlohmann::json::array();
+
+    // Render 1 bootstrap frame to activate CharacterRigSubsystem & bind skeleton
+    {
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        camCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, /*isMetricFullBody=*/true);
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; }
+        if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; }
+        if (auto* as = g.findNode("SceneAS")) { as->properties["camera"] = cam; }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+        if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[HkxShowcase] Bootstrap render failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (rig == nullptr || !rig->hasActiveRig()) {
+        spdlog::error("[HkxShowcase] CharacterRigSubsystem not active for scene '{}'", resolvedScene.string());
+        return 1;
+    }
+
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        const std::filesystem::path clipPath = resolveCharacterAnimationClipPath(
+            shot.clipName, rig->animationsSearchDirectory());
+        if (clipPath.empty()) {
+            spdlog::error("[HkxShowcase] Could not resolve animation clip '{}'", shot.clipName);
+            return 1;
+        }
+
+        if (shot.liveCrossFadeFromPrev) {
+            const auto fromClip = resolveCharacterAnimationClipPath("SpellIdle_Arcane", rig->animationsSearchDirectory());
+            if (!fromClip.empty()) {
+                std::string clipErr;
+                auto r0 = rig->loadAnimationClip(fromClip, true, false, &clipErr);
+                if (!r0) {
+                    spdlog::error("[HkxShowcase] Cross-fade source clip failed: {}", clipErr.empty() ? errorToString(r0.error()) : clipErr);
+                    return 1;
+                }
+                auto c0 = rig->controls();
+                c0.fixedTimeSeconds = 4.0f;
+                c0.clipPlaying = false;
+                rig->setControls(c0);
+                CharacterCameraControls seedCamCtrl{};
+                seedCamCtrl.activePreset = shot.camPreset;
+                seedCamCtrl.focalLengthMm = shot.focalMm;
+                seedCamCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+                const nlohmann::json seedCam = evaluateCharacterCameraPreset(seedCamCtrl, liftY, true);
+                RenderView seedView;
+                (void)seedView.setCameraProperties(seedCam);
+                (void)seedView.setRenderResolution(kWidth, kHeight);
+                seedView.setAdaptiveResolution(false);
+                preview.bindRenderView(&seedView);
+                RenderGraph seedG = sample.graph;
+                if (auto* vb = seedG.findNode("VBuffer")) { vb->properties["camera"] = seedCam; }
+                if (auto* st = seedG.findNode("Strands")) { st->properties["camera"] = seedCam; }
+                if (auto* as = seedG.findNode("SceneAS")) { as->properties["camera"] = seedCam; }
+                seedG.markDirty();
+                (void)preview.render(seedG, kWidth, kHeight, "FinalBlit.color", false);
+            }
+            std::string clipErr;
+            auto r1 = rig->loadAnimationClip(clipPath, true, /*crossFade=*/false, &clipErr);
+            if (!r1) {
+                spdlog::error("[HkxShowcase] Cross-fade target clip failed: {}", clipErr.empty() ? errorToString(r1.error()) : clipErr);
+                return 1;
+            }
+            rig->triggerPoseCrossFade(0.32f);
+            auto c1 = rig->controls();
+            c1.fixedTimeSeconds = -1.0f;
+            c1.clipPlaying = false;
+            c1.breathingEnabled = false;
+            rig->setControls(c1);
+            rig->setClipTimeSeconds(shot.clipTimeSec);
+        } else {
+            std::string clipErr;
+            auto loadRes = rig->loadAnimationClip(clipPath, true, /*crossFade=*/false, &clipErr);
+            if (!loadRes) {
+                spdlog::error("[HkxShowcase] Failed to load '{}': {}", clipPath.string(), clipErr.empty() ? errorToString(loadRes.error()) : clipErr);
+                return 1;
+            }
+            auto ctrl = rig->controls();
+            ctrl.enabled = true;
+            ctrl.posePreset = CharacterPosePreset::AnimationClip;
+            ctrl.clipFloorContactIk = baseRigControls.clipFloorContactIk;
+            ctrl.clipAdditiveBreathing = false;
+            ctrl.breathingEnabled = false;
+            ctrl.idleMicroMotionEnabled = false;
+            ctrl.smpPhysicsEnabled = baseRigControls.smpPhysicsEnabled;
+            ctrl.softBodyEnabled = baseRigControls.softBodyEnabled;
+            ctrl.smpWindStrength = 0.85f;
+            ctrl.smpPrewarmFrames = (shot.dynamicStepsBeforeCapture > 0u) ? 24u : 0u;
+            ctrl.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+            ctrl.autoBlinkEnabled = false;
+            ctrl.eyeMicroSaccadesEnabled = false;
+            ctrl.fixedTimeSeconds = shot.clipTimeSec;
+            ctrl.clipPlaying = false;
+            rig->setControls(ctrl);
+            rig->resetSmpSimulation();
+        }
+        rig->applyFacialExpressionPreset(shot.expression);
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, /*isMetricFullBody=*/true);
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[HkxShowcase] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) {
+            sim->properties["resetSerial"] = int(idx + 1u);
+        }
+        if (auto* res = g.findNode("Resolve")) {
+            res->properties["resetSerial"] = int(idx + 1u);
+        }
+        if (auto* fc = g.findNode("FringeComposite")) {
+            fc->properties["resetSerial"] = int(idx + 1u);
+        }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        const uint32_t frames = shot.liveCrossFadeFromPrev
+            ? std::max(shot.dynamicStepsBeforeCapture, 8u)
+            : std::max(shot.dynamicStepsBeforeCapture, 16u);
+        double totalMs = 0.0;
+        for (uint32_t f = 0u; f < frames; ++f) {
+            const bool readback = (f == frames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[HkxShowcase] {} frame {} failed: {}", shot.name, f, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        spdlog::info(
+            "[HkxShowcase] Saved {} | clip='{}' t={:.2f}s bound={} crossFade={} | GPU={:.2f} ms",
+            ppmPath.filename().string(),
+            st.loadedClipLabel,
+            shot.clipTimeSec,
+            st.loadedClipMatchedTrackCount,
+            st.crossFadeActive,
+            totalMs);
+        report.push_back({
+            {"shot", shot.name},
+            {"clip", st.loadedClipName},
+            {"label", st.loadedClipLabel},
+            {"clipTimeSec", shot.clipTimeSec},
+            {"boundTracks", st.loadedClipMatchedTrackCount},
+            {"crossFadeActive", st.crossFadeActive},
+            {"gpuMs", totalMs},
+        });
+    }
+
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << report.dump(2) << "\n";
+    spdlog::info("[HkxShowcase] Completed {} shots -> {}", shots.size(), outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2411,7 +2727,9 @@ int main(int argc, char** argv)
     std::string captureHairShowcaseOutDir;
     std::string captureCameraShowcaseOutDir;
     std::string captureM35ShowcaseOutDir;
+    std::string captureHkxShowcaseOutDir;
     std::string lookDevPresetPath;
+    bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
     std::string hairstyleOverride;
     std::optional<metallic::render::GroomHairDyePreset> hairColorOverride;
@@ -2524,6 +2842,12 @@ int main(int argc, char** argv)
         }
         if (argument == "--no-leg-ik") {
             rigControls.legIkEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-clip-floor-ik") {
+            rigControls.clipFloorContactIk = false;
+            explicitRigCliOverride = true;
             continue;
         }
         if (argument == "--no-smp-physics") {
@@ -2549,6 +2873,8 @@ int main(int argc, char** argv)
             argument == "--capture-hair-showcase" || argument == "--hairstyle" || argument == "--hair-color" ||
             argument == "--capture-camera-showcase" || argument == "--camera-preset" || argument == "--focal-mm" ||
             argument == "--capture-m35-showcase" || argument == "--lookdev-preset" ||
+            argument == "--capture-hkx-showcase" || argument == "--anim-clip" ||
+            argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
             argument == "--studio-lighting" || argument == "--studio-azimuth" ||
@@ -2588,10 +2914,13 @@ int main(int argc, char** argv)
                     rigControls.posePreset = metallic::render::CharacterPosePreset::Runway;
                 } else if (pLow == "walk" || pLow == "catwalk" || pLow == "catwalkwalk") {
                     rigControls.posePreset = metallic::render::CharacterPosePreset::CatwalkWalk;
+                } else if (pLow == "clip" || pLow == "anim" || pLow == "hkx") {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationClip;
                 } else {
-                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway|walk", value);
+                    spdlog::error("Unknown --pose '{}'; expected bind|relaxed|runway|walk|clip", value);
                     return 1;
                 }
+                explicitRigCliOverride = true;
             } else if (argument == "--procedural-heel") {
                 try {
                     const float cm = std::stof(value);
@@ -2712,6 +3041,29 @@ int main(int argc, char** argv)
                 captureCameraShowcaseOutDir = value;
             } else if (argument == "--capture-m35-showcase") {
                 captureM35ShowcaseOutDir = value;
+            } else if (argument == "--capture-hkx-showcase") {
+                captureHkxShowcaseOutDir = value;
+            } else if (argument == "--anim-clip") {
+                rigControls.animationClipPath = value;
+                rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationClip;
+                explicitRigCliOverride = true;
+            } else if (argument == "--anim-speed") {
+                try {
+                    rigControls.clipPlaybackSpeed = std::clamp(std::stof(value), 0.10f, 2.50f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --anim-speed value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--anim-time") {
+                try {
+                    rigControls.fixedTimeSeconds = std::max(0.0f, std::stof(value));
+                    rigControls.clipPlaying = false;
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --anim-time value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--lookdev-preset") {
                 lookDevPresetPath = value;
             } else if (argument == "--dof-fstop") {
@@ -2915,6 +3267,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureHkxShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M4.1 Skyrim SE .hkx animation showcase: sample='{}' out='{}'",
+            selectedSampleId, captureHkxShowcaseOutDir);
+        return runHkxShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureHkxShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureM35ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M3.5 Cinematic DoF & LookDev JSON Preset showcase: sample='{}' out='{}'",
             selectedSampleId, captureM35ShowcaseOutDir);
@@ -3126,6 +3490,9 @@ int main(int argc, char** argv)
                 dofCtrl.focusDistanceM = *dofFocusOverride;
             }
             app.setInitialCharacterDoFControls(dofCtrl);
+        }
+        if (explicitRigCliOverride) {
+            app.setInitialCharacterRigControls(rigControls);
         }
     }
     if (!snapshotSmokePath.empty()) {

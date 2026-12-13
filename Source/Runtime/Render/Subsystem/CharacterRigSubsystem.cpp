@@ -812,6 +812,13 @@ void CharacterRigSubsystem::clearRigData()
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
+    lastEvaluatedLocalMats_.clear();
+    activeClipTrackToBone_.clear();
+    activeClipMatchedTrackCount_ = 0u;
+    crossFadeFromTrs_.clear();
+    crossFadeElapsedSec_ = 0.0f;
+    crossFadeDurationSec_ = 0.0f;
+    crossFadeActive_ = false;
     bRoot_ = bCom_ = bPelvis_ = -1;
     bSpine_ = bSpine1_ = bSpine2_ = bNeck_ = bHead_ = -1;
     bLClav_ = bLUArm_ = bLFArm_ = bLHand_ = -1;
@@ -858,6 +865,8 @@ void CharacterRigSubsystem::clearRigData()
 void CharacterRigSubsystem::shutdown()
 {
     clearRigData();
+    activeClip_.reset();
+    animationsSearchDir_.clear();
     skinStreamKernel_.clear();
     refitClustersKernel_.clear();
     publishScalpKernel_.clear();
@@ -883,8 +892,16 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
     if (controls_.posePreset == CharacterPosePreset::CatwalkWalk) {
         return true;
     }
+    if (controls_.posePreset == CharacterPosePreset::AnimationClip &&
+        activeClip_ && activeClip_->valid() && controls_.clipPlaying) {
+        return true;
+    }
+    if (crossFadeActive_) {
+        return true;
+    }
     if (controls_.idleMicroMotionEnabled && controls_.idleMicroMotionScale > 1e-4f &&
-        controls_.posePreset != CharacterPosePreset::BindAPose) {
+        controls_.posePreset != CharacterPosePreset::BindAPose &&
+        controls_.posePreset != CharacterPosePreset::AnimationClip) {
         return true;
     }
     if (controls_.smpPhysicsEnabled && hasSmpPhysicsBodies()) {
@@ -924,6 +941,128 @@ void CharacterRigSubsystem::triggerBlinkNow()
 {
     const float t = (controls_.fixedTimeSeconds >= 0.0f) ? controls_.fixedTimeSeconds : animTimeSeconds_;
     manualBlinkTriggerStart_ = t;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::rebindActiveClipToSkeleton()
+{
+    activeClipTrackToBone_.clear();
+    activeClipMatchedTrackCount_ = 0u;
+    if (!activeClip_ || !activeClip_->valid() || bones_.empty()) {
+        return;
+    }
+    std::unordered_map<std::string_view, int32_t> boneLookup;
+    boneLookup.reserve(bones_.size() * 2u);
+    for (const auto& b : bones_) {
+        boneLookup.emplace(b.name, static_cast<int32_t>(b.index));
+    }
+    activeClipTrackToBone_.assign(activeClip_->tracks.size(), -1);
+    for (size_t i = 0u; i < activeClip_->tracks.size(); ++i) {
+        const auto it = boneLookup.find(activeClip_->tracks[i].boneName);
+        if (it != boneLookup.end()) {
+            activeClipTrackToBone_[i] = it->second;
+            ++activeClipMatchedTrackCount_;
+        }
+    }
+}
+
+void CharacterRigSubsystem::triggerPoseCrossFade(float durationSeconds)
+{
+    const float dur = (durationSeconds >= 0.0f)
+        ? durationSeconds
+        : std::clamp(controls_.clipCrossFadeDurationSec, 0.0f, 1.5f);
+    if (dur <= 1e-4f || !rigLoaded_ || lastEvaluatedLocalMats_.size() != bones_.size() || bones_.empty()) {
+        crossFadeActive_ = false;
+        crossFadeFromTrs_.clear();
+        return;
+    }
+    crossFadeFromTrs_.resize(bones_.size());
+    for (size_t i = 0u; i < bones_.size(); ++i) {
+        crossFadeFromTrs_[i] = animDecomposeMat4(lastEvaluatedLocalMats_[i]);
+    }
+    crossFadeElapsedSec_ = 0.0f;
+    crossFadeDurationSec_ = dur;
+    crossFadeActive_ = true;
+    poseDirty_ = true;
+}
+
+Result<> CharacterRigSubsystem::loadAnimationClip(
+    const std::filesystem::path& clipPath,
+    bool switchToClipMode,
+    bool crossFade,
+    std::string* outError)
+{
+    std::filesystem::path resolved = clipPath;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(resolved, ec)) {
+        resolved = resolveCharacterAnimationClipPath(clipPath.string(), animationsSearchDir_);
+    }
+    if (resolved.empty() || !std::filesystem::is_regular_file(resolved, ec)) {
+        const std::string msg = "CharacterRigSubsystem: animation clip not found: " + clipPath.string();
+        lastLog_ = msg;
+        if (outError != nullptr) { *outError = msg; }
+        return makeError(Error::InvalidArgument);
+    }
+
+    std::string loadErr;
+    auto loaded = CharacterAnimationClip::loadFromFile(resolved, &loadErr);
+    if (!loaded) {
+        lastLog_ = loadErr.empty() ? errorToString(loaded.error()) : loadErr;
+        if (outError != nullptr) { *outError = lastLog_; }
+        return makeError(loaded.error());
+    }
+
+    if (crossFade && poseEvaluated_) {
+        triggerPoseCrossFade();
+    }
+
+    activeClip_ = std::make_shared<CharacterAnimationClip>(std::move(*loaded));
+    ++activeClipSerial_;
+    clipTimeSeconds_ = 0.0f;
+    controls_.animationClipPath = resolved.generic_string();
+    controls_.clipLoop = activeClip_->loopHint();
+    if (switchToClipMode) {
+        controls_.posePreset = CharacterPosePreset::AnimationClip;
+    }
+    rebindActiveClipToSkeleton();
+    poseDirty_ = true;
+
+    spdlog::info(
+        "[CharacterRig] Loaded HKX clip '{}' ({:.2f}s @ {:.1f}Hz, {} frames, {}/{} tracks bound)",
+        activeClip_->label,
+        activeClip_->durationSeconds,
+        activeClip_->sampleRateHz,
+        activeClip_->frameCount,
+        activeClipMatchedTrackCount_,
+        activeClip_->tracks.size());
+    return {};
+}
+
+void CharacterRigSubsystem::unloadAnimationClip()
+{
+    if (controls_.posePreset == CharacterPosePreset::AnimationClip) {
+        triggerPoseCrossFade();
+        controls_.posePreset = CharacterPosePreset::RelaxedStudio;
+    }
+    activeClip_.reset();
+    activeClipTrackToBone_.clear();
+    activeClipMatchedTrackCount_ = 0u;
+    ++activeClipSerial_;
+    clipTimeSeconds_ = 0.0f;
+    controls_.animationClipPath.clear();
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::setClipTimeSeconds(float timeSeconds)
+{
+    if (!std::isfinite(timeSeconds)) {
+        return;
+    }
+    if (activeClip_ && activeClip_->valid()) {
+        clipTimeSeconds_ = activeClip_->wrapOrClampTime(timeSeconds, controls_.clipLoop);
+    } else {
+        clipTimeSeconds_ = std::max(0.0f, timeSeconds);
+    }
     poseDirty_ = true;
 }
 
@@ -1355,6 +1494,15 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.manifestHighHeelMode = manifestHighHeelMode_;
     st.manifestHighHeelLiftMeters = manifestHighHeelLiftMeters_;
     st.effectiveProceduralLiftMeters = lastProceduralLiftMeters_;
+    if (activeClip_ && activeClip_->valid()) {
+        st.hasLoadedClip = true;
+        st.loadedClipName = activeClip_->name;
+        st.loadedClipLabel = activeClip_->label;
+        st.loadedClipDurationSeconds = activeClip_->durationSeconds;
+        st.loadedClipTimeSeconds = clipTimeSeconds_;
+        st.loadedClipMatchedTrackCount = activeClipMatchedTrackCount_;
+    }
+    st.crossFadeActive = crossFadeActive_;
     return st;
 }
 
@@ -1492,6 +1640,7 @@ bool CharacterRigSubsystem::loadRigManifest(
         if (!readRowMajorJsonMatrix(jb.at("restLocalMatrix"), bd.restLocal)) {
             bd.restLocal = float4x4::Identity();
         }
+        bd.restTrs = animDecomposeMat4(bd.restLocal);
         const auto* ibmPtr = reinterpret_cast<const float*>(baseSkinBytes.data() + ibmOffset) + size_t(idx) * 16u;
         bd.invBind = fromRowMajor16(ibmPtr);
     }
@@ -1509,6 +1658,7 @@ bool CharacterRigSubsystem::loadRigManifest(
             if (!readRowMajorJsonMatrix(cb.at("restLocalMatrix"), bd.restLocal)) {
                 bd.restLocal = float4x4::Identity();
             }
+            bd.restTrs = animDecomposeMat4(bd.restLocal);
             if (!readRowMajorJsonMatrix(cb.at("invBindMatrix"), bd.invBind)) {
                 bd.invBind = float4x4::Identity();
             }
@@ -1905,6 +2055,7 @@ bool CharacterRigSubsystem::loadRigManifest(
                     eb.category = "VirtualEye";
                     eb.restWorld = setMatrixTranslation(float4x4::Identity(), center);
                     eb.restLocal = headRestInv * eb.restWorld;
+                    eb.restTrs = animDecomposeMat4(eb.restLocal);
                     eb.invBind = setMatrixTranslation(float4x4::Identity(), -center);
                     bones_.push_back(std::move(eb));
                     return static_cast<int32_t>(bones_.size() - 1u);
@@ -1981,6 +2132,31 @@ bool CharacterRigSubsystem::loadRigManifest(
     currentWorldMats_.assign(bones_.size(), float4x4::Identity());
     currentSkinMats_.assign(bones_.size(), float4x4::Identity());
     cpuBoneSkinData_.assign(bones_.size(), packBoneSkinData(float4x4::Identity()));
+    lastEvaluatedLocalMats_.assign(bones_.size(), float4x4::Identity());
+    for (size_t i = 0u; i < bones_.size(); ++i) {
+        lastEvaluatedLocalMats_[i] = bones_[i].restLocal;
+    }
+
+    // M4.1 Locate animation clip search folder & bind/load active .mcanim.bin clip
+    animationsSearchDir_ = mcDir / "Animations";
+    if (!controls_.animationClipPath.empty()) {
+        const bool alreadySame = activeClip_ && activeClip_->valid() &&
+            (activeClip_->filePath.generic_string() == controls_.animationClipPath ||
+             activeClip_->name == controls_.animationClipPath);
+        if (alreadySame) {
+            rebindActiveClipToSkeleton();
+        } else {
+            const bool wantClipMode = (controls_.posePreset == CharacterPosePreset::AnimationClip);
+            std::string clipErr;
+            auto clipRes = loadAnimationClip(controls_.animationClipPath, wantClipMode, false, &clipErr);
+            if (!clipRes) {
+                spdlog::warn("[CharacterRig] Initial animation clip load skipped: {}",
+                    clipErr.empty() ? errorToString(clipRes.error()) : clipErr);
+            }
+        }
+    } else if (activeClip_ && activeClip_->valid()) {
+        rebindActiveClipToSkeleton();
+    }
 
     // M2.3 Build automatic SMP cloth chains, vine/accessory leaf springs, and morph-coupled body colliders
     buildSmpPhysicsSystem(scene);
@@ -3445,6 +3621,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
     const bool smpActive = controls_.enabled && controls_.smpPhysicsEnabled && hasSmpPhysicsBodies();
     const bool softBodyActive = controls_.enabled && controls_.softBodyEnabled && hasSoftBodyBones();
+    const bool clipModeActive = controls_.enabled &&
+        controls_.posePreset == CharacterPosePreset::AnimationClip &&
+        activeClip_ && activeClip_->valid();
+    const bool clipPlayingActive = clipModeActive && controls_.clipPlaying;
     const bool walkActive = controls_.enabled && controls_.posePreset == CharacterPosePreset::CatwalkWalk;
     const bool idleMicroActive = controls_.enabled && controls_.idleMicroMotionEnabled &&
         controls_.idleMicroMotionScale > 1e-4f &&
@@ -3458,7 +3638,17 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     const bool eyeSaccadeActive = facialActive && hasEyeRig() && controls_.eyeMicroSaccadesEnabled &&
         controls_.eyeSaccadeAmplitudeDeg > 1e-4f;
     const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive ||
-        smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive;
+        clipPlayingActive || crossFadeActive_ || smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive;
+
+    const float clipSpeed = std::clamp(controls_.clipPlaybackSpeed, 0.05f, 3.0f);
+    const float sampleClipTime = clipModeActive
+        ? activeClip_->wrapOrClampTime(
+            (controls_.fixedTimeSeconds >= 0.0f) ? (controls_.fixedTimeSeconds * clipSpeed) : clipTimeSeconds_,
+            controls_.clipLoop)
+        : 0.0f;
+    const float crossFadeAlpha = (crossFadeActive_ && crossFadeDurationSec_ > 1e-5f)
+        ? smoothstep01(0.0f, crossFadeDurationSec_, crossFadeElapsedSec_)
+        : 1.0f;
 
     const float proceduralBlinkFrac = facialActive && hasFacialMorphs()
         ? ((controls_.manualBlinkOverride > 1e-4f)
@@ -3485,9 +3675,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t facialEnabled;
         uint8_t eyeGazeMode;
         uint8_t hasGazeCam;
+        uint8_t clipFloorIk;
+        uint8_t clipBreath;
+        uint8_t clipLoop;
+        uint8_t crossFade;
+        uint64_t clipSerial;
         float procHeel;
         float breathPhase;
         float timeKey;
+        float clipTimeKey;
+        float crossFadeKey;
         float blinkKey;
         float eyeYawKey;
         float eyePitchKey;
@@ -3496,8 +3693,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float gazeCamY;
         float gazeCamZ;
     };
-    const float breathPhase = controls_.breathingEnabled
-        ? std::sin(2.0f * kPi * controls_.breathingRateHz * t) * controls_.breathingAmplitude
+    const bool breathingApplied = controls_.breathingEnabled &&
+        (!clipModeActive || controls_.clipAdditiveBreathing);
+    const float breathPhase = breathingApplied
+        ? std::sin(2.0f * kPi * controls_.breathingRateHz * t) * controls_.breathingAmplitude *
+          (clipModeActive ? 0.45f : 1.0f)
         : 0.0f;
     const bool trackCamera = facialActive && hasEyeRig() &&
         controls_.eyeGazeMode == CharacterEyeGazeMode::LookAtCamera && hasGazeCameraWorldPos_;
@@ -3507,16 +3707,23 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         static_cast<uint8_t>(hhMode),
         uint8_t(controls_.legIkEnabled ? 1 : 0),
         uint8_t(controls_.useDualQuaternionSkinning ? 1 : 0),
-        uint8_t(controls_.breathingEnabled ? 1 : 0),
+        uint8_t(breathingApplied ? 1 : 0),
         uint8_t(smpActive ? 1 : 0),
         uint8_t(softBodyActive ? 1 : 0),
         uint8_t(idleMicroActive ? 1 : 0),
         uint8_t(facialActive ? 1 : 0),
         static_cast<uint8_t>(controls_.eyeGazeMode),
         uint8_t(trackCamera ? 1 : 0),
+        uint8_t(controls_.clipFloorContactIk ? 1 : 0),
+        uint8_t(controls_.clipAdditiveBreathing ? 1 : 0),
+        uint8_t(controls_.clipLoop ? 1 : 0),
+        uint8_t(crossFadeActive_ ? 1 : 0),
+        clipModeActive ? activeClipSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
+        clipModeActive ? std::round(sampleClipTime * 10000.0f) : 0.0f,
+        crossFadeActive_ ? std::round(crossFadeAlpha * 10000.0f) : 0.0f,
         std::round(proceduralBlinkFrac * controls_.blinkClosurePeak * 10000.0f),
         std::round((controls_.eyeManualYawDeg + saccYawDeg) * 1000.0f),
         std::round((controls_.eyeManualPitchDeg + saccPitchDeg) * 1000.0f),
@@ -3530,6 +3737,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         sig = fnv1aHashBytes(morphWeights_.data(), morphWeights_.size() * sizeof(float), sig);
     }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
+        !clipPlayingActive && !crossFadeActive_ &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -3804,6 +4012,28 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         for (int32_t fb : rightFingerBones_) {
             applyWorldDeltaRotation(localMats, fb, float3(0.0f, 0.0f, 1.0f),  8.0f * kDegToRad);
         }
+    } else if (clipModeActive) {
+        // M4.1 Skyrim SE 64-bit .hkx (.mcanim.bin) Keyframe Sampling with Rest-Pose Delta Retargeting
+        uint32_t f0 = 0u, f1 = 0u;
+        float frameAlpha = 0.0f;
+        activeClip_->resolveFrameBracket(sampleClipTime, controls_.clipLoop, f0, f1, frameAlpha);
+        const size_t trackCount = std::min(activeClip_->tracks.size(), activeClipTrackToBone_.size());
+        for (size_t ti = 0u; ti < trackCount; ++ti) {
+            const int32_t boneIdx = activeClipTrackToBone_[ti];
+            if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) {
+                continue;
+            }
+            const auto sample = activeClip_->sampleTrack(static_cast<uint32_t>(ti), f0, f1, frameAlpha);
+            const AnimDecomposedTrs& rest = bones_[boneIdx].restTrs;
+            const float3 pos = sample.hasPos ? (rest.pos + sample.posDelta) : rest.pos;
+            const AnimQuat rot = sample.hasRot
+                ? (sample.rotRestRelative ? animQuatNormalize(animQuatMul(rest.rot, sample.rot)) : sample.rot)
+                : rest.rot;
+            const float3 scl = sample.hasScale
+                ? float3(rest.scale.x * sample.scaleMult.x, rest.scale.y * sample.scaleMult.y, rest.scale.z * sample.scaleMult.z)
+                : rest.scale;
+            localMats[boneIdx] = animMat4FromTrs(pos, rot, scl);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3841,9 +4071,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
-    // Stage 3: Subtle Live Thoracic Breathing Layer (even in BindAPose if enabled)
+    // Stage 3: Subtle Live Thoracic Breathing Layer (even in BindAPose / Clip mode if enabled)
     // ------------------------------------------------------------------------
-    if (controls_.breathingEnabled && std::abs(breathPhase) > 1e-6f) {
+    if (breathingApplied && std::abs(breathPhase) > 1e-6f) {
         const float bp = breathPhase;
         applyWorldDeltaRotation(localMats, bSpine1_, float3(1.0f, 0.0f, 0.0f), -0.9f * bp * kDegToRad);
         applyWorldDeltaRotation(localMats, bSpine2_, float3(1.0f, 0.0f, 0.0f), -1.3f * bp * kDegToRad);
@@ -3860,6 +4090,21 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         const float4 dLocal = RparentT * float4(comShift.x, comShift.y, comShift.z, 0.0f);
         localMats[bCom_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
     }
+
+    // ------------------------------------------------------------------------
+    // Stage 3.5: M4.1 Smooth TRS Cross-Fade Blending (Pose <-> Clip / Clip <-> Clip)
+    // ------------------------------------------------------------------------
+    if (crossFadeActive_ && crossFadeFromTrs_.size() == n && crossFadeAlpha < 0.9999f) {
+        for (size_t i = 0u; i < n; ++i) {
+            const AnimDecomposedTrs targetTrs = animDecomposeMat4(localMats[i]);
+            const AnimDecomposedTrs& fromTrs = crossFadeFromTrs_[i];
+            const float3 blendedPos = fromTrs.pos * (1.0f - crossFadeAlpha) + targetTrs.pos * crossFadeAlpha;
+            const AnimQuat blendedRot = animQuatSlerp(fromTrs.rot, targetTrs.rot, crossFadeAlpha);
+            const float3 blendedScl = fromTrs.scale * (1.0f - crossFadeAlpha) + targetTrs.scale * crossFadeAlpha;
+            localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
+        }
+    }
+    lastEvaluatedLocalMats_ = localMats;
 
     // Forward Kinematics pass 1
     auto runFk = [&]() {
@@ -3884,53 +4129,90 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     // ------------------------------------------------------------------------
     // Stage 4: 2-Bone Analytical Leg IK + Ground Pinning + Foot Leveling
     // ------------------------------------------------------------------------
-    const bool applyLegIk = controls_.legIkEnabled &&
-        (controls_.posePreset != CharacterPosePreset::BindAPose || proceduralLift > 1e-4f);
-
-    if (applyLegIk && bLThigh_ >= 0 && bLCalf_ >= 0 && bLFoot_ >= 0 &&
-        bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0) {
-        const float3 restLFoot = matrixTranslation(bones_[bLFoot_].restWorld);
-        const float3 restRFoot = matrixTranslation(bones_[bRFoot_].restWorld);
-
-        const float3 targetLFoot(
-            restLFoot.x + leftFootLatOffset,
-            restLFoot.y + proceduralLift + leftFootLiftOffset,
-            restLFoot.z + leftFootFwdOffset);
-        const float3 targetRFoot(
-            restRFoot.x + rightFootLatOffset,
-            restRFoot.y + proceduralLift + rightFootLiftOffset,
-            restRFoot.z + rightFootFwdOffset);
-
-        solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, targetLFoot, +0.10f);
-        solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, targetRFoot, -0.10f);
-
-        // Keep both feet flat on floor (+ procedural plantarflexion + walk heel/toe pitch + turnout yaw)
-        auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg) {
-            if (footIdx < 0) { return; }
-            const float totalAnklePitch = anklePlantarRad + extraPitchDeg * kDegToRad;
-            const float4x4 RdesiredFoot =
-                makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawDeg * kDegToRad) *
-                makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), totalAnklePitch) *
-                orthonormalize3x3(bones_[footIdx].restWorld);
-            const float4x4 Rcur = orthonormalize3x3(currentWorldMats_[footIdx]);
-            const float4x4 dLocal = transpose3x3(Rcur) * RdesiredFoot;
-            localMats[footIdx] = localMats[footIdx] * dLocal;
-            const float totalToeRad = -anklePlantarRad * 0.85f + extraToeDeg * kDegToRad;
-            if (toeIdx >= 0 && std::abs(totalToeRad) > 1e-5f) {
-                applyWorldDeltaRotation(localMats, toeIdx, float3(1.0f, 0.0f, 0.0f), totalToeRad);
+    if (clipModeActive) {
+        // Clip-aware high-heel plantarflexion & non-destructive floor penetration protection:
+        // preserves lifted swing foot arcs during locomotion while preventing stance soles
+        // from clipping below Y = 0 (or below proceduralLift when procedural high-heel is active).
+        bool clipLegAdjusted = false;
+        if (controls_.legIkEnabled && controls_.clipFloorContactIk &&
+            bLThigh_ >= 0 && bLCalf_ >= 0 && bLFoot_ >= 0 &&
+            bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0) {
+            const float restLFootY = matrixTranslation(bones_[bLFoot_].restWorld).y;
+            const float restRFootY = matrixTranslation(bones_[bRFoot_].restWorld).y;
+            const float floorLFootY = restLFootY + proceduralLift;
+            const float floorRFootY = restRFootY + proceduralLift;
+            const float3 curLFoot = matrixTranslation(currentWorldMats_[bLFoot_]);
+            const float3 curRFoot = matrixTranslation(currentWorldMats_[bRFoot_]);
+            if (curLFoot.y < floorLFootY - 0.001f) {
+                const float3 clampedL(curLFoot.x, floorLFootY, curLFoot.z);
+                solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f);
+                clipLegAdjusted = true;
             }
-        };
-        levelFoot(bLFoot_, bLToe_, leftFootYawDeg, leftFootPitchDeg, leftToePitchDeg);
-        levelFoot(bRFoot_, bRToe_, rightFootYawDeg, rightFootPitchDeg, rightToePitchDeg);
+            if (curRFoot.y < floorRFootY - 0.001f) {
+                const float3 clampedR(curRFoot.x, floorRFootY, curRFoot.z);
+                solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f);
+                clipLegAdjusted = true;
+            }
+        }
+        if (anklePlantarRad > 1e-5f) {
+            applyWorldDeltaRotation(localMats, bLFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
+            applyWorldDeltaRotation(localMats, bRFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
+            applyWorldDeltaRotation(localMats, bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            applyWorldDeltaRotation(localMats, bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            clipLegAdjusted = true;
+        }
+        if (clipLegAdjusted) {
+            runFk();
+        }
+    } else {
+        const bool applyLegIk = controls_.legIkEnabled &&
+            (controls_.posePreset != CharacterPosePreset::BindAPose || proceduralLift > 1e-4f);
 
-        runFk();
-    } else if (anklePlantarRad > 1e-5f) {
-        // Pure ankle high-heel without Leg IK (e.g., BindAPose + --procedural-heel)
-        applyWorldDeltaRotation(localMats, bLFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
-        applyWorldDeltaRotation(localMats, bRFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
-        applyWorldDeltaRotation(localMats, bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
-        applyWorldDeltaRotation(localMats, bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
-        runFk();
+        if (applyLegIk && bLThigh_ >= 0 && bLCalf_ >= 0 && bLFoot_ >= 0 &&
+            bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0) {
+            const float3 restLFoot = matrixTranslation(bones_[bLFoot_].restWorld);
+            const float3 restRFoot = matrixTranslation(bones_[bRFoot_].restWorld);
+
+            const float3 targetLFoot(
+                restLFoot.x + leftFootLatOffset,
+                restLFoot.y + proceduralLift + leftFootLiftOffset,
+                restLFoot.z + leftFootFwdOffset);
+            const float3 targetRFoot(
+                restRFoot.x + rightFootLatOffset,
+                restRFoot.y + proceduralLift + rightFootLiftOffset,
+                restRFoot.z + rightFootFwdOffset);
+
+            solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, targetLFoot, +0.10f);
+            solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, targetRFoot, -0.10f);
+
+            // Keep both feet flat on floor (+ procedural plantarflexion + walk heel/toe pitch + turnout yaw)
+            auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg) {
+                if (footIdx < 0) { return; }
+                const float totalAnklePitch = anklePlantarRad + extraPitchDeg * kDegToRad;
+                const float4x4 RdesiredFoot =
+                    makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawDeg * kDegToRad) *
+                    makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), totalAnklePitch) *
+                    orthonormalize3x3(bones_[footIdx].restWorld);
+                const float4x4 Rcur = orthonormalize3x3(currentWorldMats_[footIdx]);
+                const float4x4 dLocal = transpose3x3(Rcur) * RdesiredFoot;
+                localMats[footIdx] = localMats[footIdx] * dLocal;
+                const float totalToeRad = -anklePlantarRad * 0.85f + extraToeDeg * kDegToRad;
+                if (toeIdx >= 0 && std::abs(totalToeRad) > 1e-5f) {
+                    applyWorldDeltaRotation(localMats, toeIdx, float3(1.0f, 0.0f, 0.0f), totalToeRad);
+                }
+            };
+            levelFoot(bLFoot_, bLToe_, leftFootYawDeg, leftFootPitchDeg, leftToePitchDeg);
+            levelFoot(bRFoot_, bRToe_, rightFootYawDeg, rightFootPitchDeg, rightToePitchDeg);
+
+            runFk();
+        } else if (anklePlantarRad > 1e-5f) {
+            // Pure ankle high-heel without Leg IK (e.g., BindAPose + --procedural-heel)
+            applyWorldDeltaRotation(localMats, bLFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
+            applyWorldDeltaRotation(localMats, bRFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
+            applyWorldDeltaRotation(localMats, bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            applyWorldDeltaRotation(localMats, bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            runFk();
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -4043,6 +4325,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
     if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
         animTimeSeconds_ += dtSeconds;
+    }
+    if (controls_.fixedTimeSeconds < 0.0f && clipPlayingActive) {
+        clipTimeSeconds_ = activeClip_->wrapOrClampTime(clipTimeSeconds_ + dtSeconds * clipSpeed, controls_.clipLoop);
+    }
+    if (crossFadeActive_) {
+        crossFadeElapsedSec_ += dtSeconds;
+        if (crossFadeElapsedSec_ >= crossFadeDurationSec_) {
+            crossFadeActive_ = false;
+            crossFadeFromTrs_.clear();
+        }
     }
 }
 

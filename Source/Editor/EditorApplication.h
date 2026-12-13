@@ -91,6 +91,10 @@ public:
     {
         initialLookDevPreset_ = std::move(preset);
     }
+    void setInitialCharacterRigControls(const render::CharacterRigRuntimeControls& controls)
+    {
+        initialCharacterRigControls_ = controls;
+    }
     void setSmokeCleanSnapshotPath(std::filesystem::path path)
     {
         smokeCleanSnapshotPath_ = std::move(path);
@@ -325,6 +329,7 @@ private:
     void switchCharacterOutfitScene(const std::filesystem::path& scenePath);
     void ensureDiscoveredHairstyles();
     bool switchCharacterHairstyle(const std::filesystem::path& assetPath, const std::string& displayName);
+    void ensureDiscoveredAnimationClips();
     void applyCharacterCameraControls(bool cameraCut);
     void tickCharacterTurntable();
     bool isCurrentSceneMetricFullBody() const;
@@ -665,6 +670,11 @@ private:
     std::string lookDevPresetStatus_;
     std::optional<render::CharacterLookDevPreset> pendingLookDevPreset_;
     std::optional<render::CharacterLookDevPreset> initialLookDevPreset_;
+    // M4.1 Skyrim SE .hkx (.mcanim.bin) Animation Clip Library & Initial Controls
+    std::vector<render::DiscoveredCharacterAnimationClip> discoveredAnimationClips_;
+    bool animationClipsDiscovered_ = false;
+    std::string animationClipStatus_;
+    std::optional<render::CharacterRigRuntimeControls> initialCharacterRigControls_;
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };

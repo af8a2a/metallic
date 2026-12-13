@@ -78,6 +78,13 @@ struct CharacterLookDevGroomState {
 struct CharacterLookDevRigState {
     bool enabled = true;
     CharacterPosePreset posePreset = CharacterPosePreset::RelaxedStudio;
+    std::string animationClipPath; // Relative to repo root with '/' separators when possible
+    bool clipPlaying = true;
+    bool clipLoop = true;
+    float clipPlaybackSpeed = 1.0f;
+    float clipCrossFadeDurationSec = 0.28f;
+    bool clipAdditiveBreathing = true;
+    bool clipFloorContactIk = true;
     bool useDualQuaternionSkinning = true;
     bool legIkEnabled = true;
     float walkCadenceHz = 0.78f;
@@ -383,6 +390,7 @@ inline const char* characterPosePresetName(CharacterPosePreset preset)
     case CharacterPosePreset::RelaxedStudio: return "relaxed";
     case CharacterPosePreset::Runway:        return "runway";
     case CharacterPosePreset::CatwalkWalk:   return "walk";
+    case CharacterPosePreset::AnimationClip: return "clip";
     }
     return "relaxed";
 }
@@ -404,6 +412,10 @@ inline bool parseCharacterPosePreset(std::string_view text, CharacterPosePreset&
     }
     if (key == "walk" || key == "catwalk" || key == "catwalkwalk") {
         outPreset = CharacterPosePreset::CatwalkWalk;
+        return true;
+    }
+    if (key == "clip" || key == "anim" || key == "animation" || key == "animationclip" || key == "hkx") {
+        outPreset = CharacterPosePreset::AnimationClip;
         return true;
     }
     return false;
@@ -808,6 +820,15 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     CharacterLookDevRigState state{};
     state.enabled = controls.enabled;
     state.posePreset = controls.posePreset;
+    state.animationClipPath = controls.animationClipPath.empty()
+        ? std::string{}
+        : normalizeLookDevAssetPathForPreset(std::filesystem::path(controls.animationClipPath));
+    state.clipPlaying = controls.clipPlaying;
+    state.clipLoop = controls.clipLoop;
+    state.clipPlaybackSpeed = controls.clipPlaybackSpeed;
+    state.clipCrossFadeDurationSec = controls.clipCrossFadeDurationSec;
+    state.clipAdditiveBreathing = controls.clipAdditiveBreathing;
+    state.clipFloorContactIk = controls.clipFloorContactIk;
     state.useDualQuaternionSkinning = controls.useDualQuaternionSkinning;
     state.legIkEnabled = controls.legIkEnabled;
     state.walkCadenceHz = controls.walkCadenceHz;
@@ -863,6 +884,13 @@ inline void applyCharacterRigPresetToControls(
 {
     inOutControls.enabled = state.enabled;
     inOutControls.posePreset = state.posePreset;
+    inOutControls.animationClipPath = state.animationClipPath;
+    inOutControls.clipPlaying = state.clipPlaying;
+    inOutControls.clipLoop = state.clipLoop;
+    inOutControls.clipPlaybackSpeed = detail::finiteOrClamp(state.clipPlaybackSpeed, 1.0f, 0.05f, 3.0f);
+    inOutControls.clipCrossFadeDurationSec = detail::finiteOrClamp(state.clipCrossFadeDurationSec, 0.28f, 0.0f, 1.5f);
+    inOutControls.clipAdditiveBreathing = state.clipAdditiveBreathing;
+    inOutControls.clipFloorContactIk = state.clipFloorContactIk;
     inOutControls.useDualQuaternionSkinning = state.useDualQuaternionSkinning;
     inOutControls.legIkEnabled = state.legIkEnabled;
     inOutControls.walkCadenceHz = detail::finiteOrClamp(state.walkCadenceHz, 0.78f, 0.35f, 1.40f);
@@ -917,6 +945,21 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
     CharacterRigRuntimeControls ctrl = rig.controls();
     applyCharacterRigPresetToControls(state, ctrl);
     rig.setControls(ctrl);
+    if (!state.animationClipPath.empty()) {
+        const std::filesystem::path clipPath = resolveLookDevPresetAssetPath(state.animationClipPath);
+        (void)rig.loadAnimationClip(
+            clipPath,
+            state.posePreset == CharacterPosePreset::AnimationClip,
+            /*crossFade=*/false);
+        CharacterRigRuntimeControls updated = rig.controls();
+        updated.clipPlaying = state.clipPlaying;
+        updated.clipLoop = state.clipLoop;
+        updated.clipPlaybackSpeed = detail::finiteOrClamp(state.clipPlaybackSpeed, 1.0f, 0.05f, 3.0f);
+        updated.clipCrossFadeDurationSec = detail::finiteOrClamp(state.clipCrossFadeDurationSec, 0.28f, 0.0f, 1.5f);
+        updated.clipAdditiveBreathing = state.clipAdditiveBreathing;
+        updated.clipFloorContactIk = state.clipFloorContactIk;
+        rig.setControls(updated);
+    }
     rig.applyMorphAndFacialState(
         state.facialExpressionPreset,
         state.facialMorphOverrides,
@@ -995,6 +1038,13 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         {"rig", {
             {"enabled", rig.enabled},
             {"posePreset", characterPosePresetName(rig.posePreset)},
+            {"animationClipPath", rig.animationClipPath},
+            {"clipPlaying", rig.clipPlaying},
+            {"clipLoop", rig.clipLoop},
+            {"clipPlaybackSpeed", detail::finiteOrClamp(rig.clipPlaybackSpeed, 1.0f, 0.05f, 3.0f)},
+            {"clipCrossFadeDurationSec", detail::finiteOrClamp(rig.clipCrossFadeDurationSec, 0.28f, 0.0f, 1.5f)},
+            {"clipAdditiveBreathing", rig.clipAdditiveBreathing},
+            {"clipFloorContactIk", rig.clipFloorContactIk},
             {"useDualQuaternionSkinning", rig.useDualQuaternionSkinning},
             {"legIkEnabled", rig.legIkEnabled},
             {"walkCadenceHz", detail::finiteOrClamp(rig.walkCadenceHz, 0.78f, 0.35f, 1.40f)},
@@ -1195,6 +1245,13 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string exprToken;
         if (!detail::readOptionalBool(r, "enabled", dst.enabled, "rig", outError) ||
             !detail::readOptionalString(r, "posePreset", poseToken, "rig", outError) ||
+            !detail::readOptionalString(r, "animationClipPath", dst.animationClipPath, "rig", outError) ||
+            !detail::readOptionalBool(r, "clipPlaying", dst.clipPlaying, "rig", outError) ||
+            !detail::readOptionalBool(r, "clipLoop", dst.clipLoop, "rig", outError) ||
+            !detail::readOptionalFloat(r, "clipPlaybackSpeed", 0.05f, 3.0f, dst.clipPlaybackSpeed, "rig", outError) ||
+            !detail::readOptionalFloat(r, "clipCrossFadeDurationSec", 0.0f, 1.5f, dst.clipCrossFadeDurationSec, "rig", outError) ||
+            !detail::readOptionalBool(r, "clipAdditiveBreathing", dst.clipAdditiveBreathing, "rig", outError) ||
+            !detail::readOptionalBool(r, "clipFloorContactIk", dst.clipFloorContactIk, "rig", outError) ||
             !detail::readOptionalBool(r, "useDualQuaternionSkinning", dst.useDualQuaternionSkinning, "rig", outError) ||
             !detail::readOptionalBool(r, "legIkEnabled", dst.legIkEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "walkCadenceHz", 0.35f, 1.40f, dst.walkCadenceHz, "rig", outError) ||
