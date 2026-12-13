@@ -141,6 +141,10 @@ void printUsage()
         "  --riglogic / --no-riglogic   Enable/disable M4.2 OpenRigLogic DNA evaluator (PSD + Joint + AnimatedMap)\n"
         "  --dna <path>                 Load explicit OpenRigLogic .dna file (default: auto-discover <Char>.dna)\n"
         "  --capture-m42-showcase <dir> Capture 8-shot M4.2 OpenRigLogic A/B PSD anti-clipping, Joint gaze & HKX suite to <dir>\n"
+        "  --wrinkles / --no-wrinkles   Enable/disable M4.3 OpenRigLogic dynamic skin wrinkle micro-normal/roughness/cavity shading\n"
+        "  --wrinkle-strength <val>     Scale M4.3 dynamic skin wrinkle normal/cavity/roughness strength [0.0..2.5]\n"
+        "  --wrinkle-debug              Overlay M4.3 color-coded 6-zone UV wrinkle mask on HeadSkin\n"
+        "  --capture-m43-showcase <dir> Capture 9-shot M4.3 dynamic skin wrinkle A/B macro comparison suite to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -3089,6 +3093,348 @@ int runM42RigLogicShowcaseCapture(
     return 0;
 }
 
+int runM43WrinkleShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M43Showcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[M43Showcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M43Showcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    for (const auto& src : document.sources()) {
+        const std::string lowId = toLowerAscii(src.id);
+        if (lowId.find("blindfold") != std::string::npos ||
+            lowId.find("mask") != std::string::npos ||
+            lowId.find("hat") != std::string::npos) {
+            (void)document.Scene::setSourceEnabled(src.id, false);
+        }
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::RelaxedStudio;
+    initRig.breathingEnabled = false;
+    initRig.idleMicroMotionEnabled = false;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.autoBlinkEnabled = false;
+    initRig.eyeMicroSaccadesEnabled = false;
+    initRig.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M43Showcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M43Showcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M43Showcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    // Use clean portrait raking studio lighting (DualRimWarmCool offset +28 deg) so skin tones stay
+    // natural while wrinkle micro-normals, Cavity AO, and specular crease ridges read clearly.
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 28.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Keep default KoralinaWolfCut hairstyle; for unobstructed forehead/glabella/debug A/B inspection
+    // hide scalp hair while keeping 3D eyebrows & eyelashes 100% scalp-deformed on Annie's rigged face.
+    auto setScalpHairVisible = [&](bool visible) {
+        for (const auto& inst : document.groomInstances()) {
+            if (classifyCharacterGroomLayer(inst) == CharacterGroomLayerRole::Scalp) {
+                (void)document.Scene::setGroomInstanceVisible(inst.id, visible);
+            }
+        }
+    };
+
+    // Bootstrap 1 frame so CharacterRigSubsystem initializes & auto-loads AnnieFullBody.dna
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FaceCloseup;
+        bootCamCtrl.focalLengthMm = 105.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M43Showcase] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig() || !rig->hasRigLogicDna()) {
+        spdlog::error("[M43Showcase] CharacterRigSubsystem or OpenRigLogic DNA unavailable.");
+        return 1;
+    }
+
+    struct M43Shot {
+        const char* name;
+        bool wrinklesEnabled;
+        bool debugMask;
+        bool showScalpHair;
+        float strength;
+        std::vector<std::pair<std::string, float>> guiOverrides;
+        std::vector<std::pair<std::string, float>> morphOverrides;
+        float orbitAzimuthDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+    };
+
+    const std::vector<M43Shot> shots = {
+        {
+            "01_Fierce_Wrinkles_OFF",
+            false, false, false, 1.0f,
+            {{"CTRL_fierce", 1.0f}}, {},
+            8.0f, 0.85f, 0.015f,
+        },
+        {
+            "02_Fierce_Wrinkles_ON",
+            true, false, false, 1.0f,
+            {{"CTRL_fierce", 1.0f}}, {},
+            8.0f, 0.85f, 0.015f,
+        },
+        {
+            "03_WarmSmile_Wrinkles_OFF",
+            false, false, true, 1.0f,
+            {{"CTRL_warmSmile", 1.0f}}, {},
+            14.0f, 0.86f, -0.005f,
+        },
+        {
+            "04_WarmSmile_Wrinkles_ON",
+            true, false, true, 1.0f,
+            {{"CTRL_warmSmile", 1.0f}}, {},
+            14.0f, 0.86f, -0.005f,
+        },
+        {
+            "05_Surprised_Wrinkles_OFF",
+            false, false, false, 1.0f,
+            {{"CTRL_surprised", 1.0f}}, {},
+            -10.0f, 0.88f, 0.020f,
+        },
+        {
+            "06_Surprised_Wrinkles_ON",
+            true, false, false, 1.0f,
+            {{"CTRL_surprised", 1.0f}}, {},
+            -10.0f, 0.88f, 0.020f,
+        },
+        {
+            "07_PlayfulWink_Asym_Wrinkles_ON",
+            true, false, true, 1.0f,
+            {{"CTRL_playfulWink", 1.0f}}, {{"SquintRight", 0.72f}},
+            -14.0f, 0.88f, 0.0f,
+        },
+        {
+            "08_AllZones_DebugMask",
+            true, true, false, 1.0f,
+            {{"CTRL_surprised", 0.85f}, {"CTRL_fierce", 0.85f}, {"CTRL_warmSmile", 0.90f}}, {},
+            0.0f, 0.92f, 0.010f,
+        },
+        {
+            "09_Fierce_Beauty_WithHair_3Quarter",
+            true, false, true, 1.0f,
+            {{"CTRL_fierce", 0.95f}}, {},
+            -20.0f, 0.96f, 0.005f,
+        },
+    };
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+    nlohmann::json report = nlohmann::json::array();
+
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        setScalpHairVisible(shot.showScalpHair);
+
+        CharacterRigRuntimeControls rc = rig->controls();
+        rc.enabled = true;
+        rc.rigLogicEnabled = true;
+        rc.posePreset = CharacterPosePreset::RelaxedStudio;
+        rc.breathingEnabled = false;
+        rc.idleMicroMotionEnabled = false;
+        rc.facialAnimationEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.manualBlinkOverride = 0.0f;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.dynamicWrinklesEnabled = shot.wrinklesEnabled;
+        rc.dynamicWrinkleNormalStrength = shot.strength;
+        rc.dynamicWrinkleCavityStrength = shot.strength;
+        rc.dynamicWrinkleRoughnessStrength = shot.strength;
+        rc.dynamicWrinkleDebugMask = shot.debugMask;
+        rc.fixedTimeSeconds = 0.0f;
+        rc.smpWindStrength = 0.15f;
+        rc.smpPrewarmFrames = 6u;
+        rig->setControls(rc);
+
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        for (const auto& [gName, gVal] : shot.guiOverrides) {
+            (void)rig->setRigLogicGuiControlByName(gName, gVal);
+        }
+        for (const auto& [mName, mVal] : shot.morphOverrides) {
+            (void)rig->setMorphWeightByName(mName, mVal);
+        }
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = CharacterCameraPreset::FaceCloseup;
+        camCtrl.focalLengthMm = 105.0f;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, true);
+        if (cam.contains("eye") && cam["eye"].is_array() && cam["eye"].size() == 3u) {
+            rig->setGazeCameraWorldPos(float3(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>()));
+        }
+
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M43Showcase] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = int(idx + 1u); }
+        if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1u); }
+        if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1u); }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        constexpr uint32_t kFrames = 16u;
+        double totalMs = 0.0;
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            const bool readback = (f == kFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M43Showcase] {} frame {} failed: {}", shot.name, f, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        const CharacterDynamicWrinkleParams wp = rig->currentDynamicWrinkleParams();
+        report.push_back({
+            {"shot", shot.name},
+            {"wrinklesEnabled", shot.wrinklesEnabled},
+            {"gpuActive", wp.enabled != 0u},
+            {"headMaterialIndex", wp.targetMaterialIndex},
+            {"uvCenterU", wp.params2[1]},
+            {"forehead", wp.weights0[0]},
+            {"glabella", wp.weights0[1]},
+            {"crowsfeetL", wp.weights0[2]},
+            {"crowsfeetR", wp.weights0[3]},
+            {"nasolabialL", wp.weights1[0]},
+            {"nasolabialR", wp.weights1[1]},
+            {"gpuMs", totalMs},
+        });
+        spdlog::info(
+            "[M43Showcase] Saved {} | W={} (mat={} uC={:.4f}) | fh={:.2f} gl={:.2f} cfL={:.2f} cfR={:.2f} nlL={:.2f} nlR={:.2f} | GPU={:.2f}ms",
+            ppmPath.filename().string(),
+            wp.enabled ? "ON" : "OFF",
+            wp.targetMaterialIndex,
+            wp.params2[1],
+            wp.weights0[0], wp.weights0[1],
+            wp.weights0[2], wp.weights0[3],
+            wp.weights1[0], wp.weights1[1],
+            totalMs);
+    }
+
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << report.dump(2) << "\n";
+    spdlog::info("[M43Showcase] Completed {} shots -> {}", shots.size(), outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -3118,6 +3464,7 @@ int main(int argc, char** argv)
     std::string captureM35ShowcaseOutDir;
     std::string captureHkxShowcaseOutDir;
     std::string captureM42ShowcaseOutDir;
+    std::string captureM43ShowcaseOutDir;
     std::string lookDevPresetPath;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
@@ -3266,6 +3613,22 @@ int main(int argc, char** argv)
             explicitRigCliOverride = true;
             continue;
         }
+        if (argument == "--wrinkles") {
+            rigControls.dynamicWrinklesEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-wrinkles") {
+            rigControls.dynamicWrinklesEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--wrinkle-debug") {
+            rigControls.dynamicWrinklesEnabled = true;
+            rigControls.dynamicWrinkleDebugMask = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -3275,6 +3638,7 @@ int main(int argc, char** argv)
             argument == "--capture-m35-showcase" || argument == "--lookdev-preset" ||
             argument == "--capture-hkx-showcase" || argument == "--anim-clip" ||
             argument == "--capture-m42-showcase" || argument == "--dna" ||
+            argument == "--capture-m43-showcase" || argument == "--wrinkle-strength" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -3446,6 +3810,20 @@ int main(int argc, char** argv)
                 captureHkxShowcaseOutDir = value;
             } else if (argument == "--capture-m42-showcase") {
                 captureM42ShowcaseOutDir = value;
+            } else if (argument == "--capture-m43-showcase") {
+                captureM43ShowcaseOutDir = value;
+            } else if (argument == "--wrinkle-strength") {
+                try {
+                    const float s = std::clamp(std::stof(value), 0.0f, 2.5f);
+                    rigControls.dynamicWrinklesEnabled = true;
+                    rigControls.dynamicWrinkleNormalStrength = s;
+                    rigControls.dynamicWrinkleCavityStrength = s;
+                    rigControls.dynamicWrinkleRoughnessStrength = s;
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --wrinkle-strength value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--dna") {
                 rigControls.rigLogicDnaPath = value;
                 rigControls.rigLogicEnabled = true;
@@ -3674,6 +4052,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureM43ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M4.3 dynamic skin wrinkle A/B showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM43ShowcaseOutDir);
+        return runM43WrinkleShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM43ShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureM42ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M4.2 OpenRigLogic DNA A/B PSD, Joint gaze & HKX suite: sample='{}' out='{}'",
             selectedSampleId, captureM42ShowcaseOutDir);

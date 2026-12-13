@@ -156,7 +156,28 @@ struct CharacterPublishScalpParams
     CHAR_SKIN_FLOAT4(headWorldRow2);
 };
 
+// M4.3 Dynamic Facial Wrinkle Shading Uniforms (64B, bound via SceneRealtimeResourceParameters::characterWrinkles)
+// Driven live by OpenRigLogic 6-channel AnimatedMaps into OpenPBR / VisibilityBufferDeferred HeadSkin shading.
 #ifdef __cplusplus
+struct alignas(16) CharacterDynamicWrinkleParams
+#else
+struct CharacterDynamicWrinkleParams
+#endif
+{
+    CharSkinUInt enabled;             // 1 when dynamic wrinkle modulation is active, 0 otherwise
+    CharSkinUInt targetMaterialIndex; // Exact scene sourceMaterialIndex for HeadSkin (0xffffffffu = none)
+    CharSkinUInt flags;               // bit0: micro-normal, bit1: roughness, bit2: cavity AO, bit3: debug mask
+    CharSkinUInt reserved0;
+    CHAR_SKIN_FLOAT4(weights0);       // x: forehead, y: glabella, z: crowsfeetL, w: crowsfeetR
+    CHAR_SKIN_FLOAT4(weights1);       // x: nasolabialL, y: nasolabialR, z: normalStrength, w: cavityStrength
+    CHAR_SKIN_FLOAT4(params2);        // x: roughnessStrength, y: uvCenterU (e.g. 0.4836), z: reserved, w: reserved
+};
+
+#ifdef __cplusplus
+inline constexpr uint32_t kCharacterWrinkleFlagNormal    = 1u << 0u;
+inline constexpr uint32_t kCharacterWrinkleFlagRoughness = 1u << 1u;
+inline constexpr uint32_t kCharacterWrinkleFlagCavity    = 1u << 2u;
+inline constexpr uint32_t kCharacterWrinkleFlagDebugMask = 1u << 3u;
 inline constexpr uint64_t kCharacterSkinStreamABI = 0x43484152534b4932ull;   // "CHARSKI2"
 inline constexpr uint64_t kCharacterRefitClustersABI = 0x4348415252454654ull; // "CHARREFT"
 inline constexpr uint64_t kCharacterPublishScalpABI = 0x4348415253434c32ull;  // "CHARSCL2"
@@ -168,6 +189,7 @@ static_assert(sizeof(CharacterSkinnedScalpVertex) == 64);
 static_assert(sizeof(CharacterSkinStreamParams) == 128);
 static_assert(sizeof(CharacterRefitClustersParams) == 64);
 static_assert(sizeof(CharacterPublishScalpParams) == 144 && offsetof(CharacterPublishScalpParams, headWorldRow0) == 96);
+static_assert(sizeof(CharacterDynamicWrinkleParams) == 64);
 #endif
 
 #undef CHAR_SKIN_FLOAT4

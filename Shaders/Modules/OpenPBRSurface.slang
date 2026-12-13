@@ -26,6 +26,7 @@ import Lighting;
 import WorkingColor;
 #if METALLIC_REALTIME_DEFERRED
 import ProjectedDecals;
+import CharacterDynamicWrinkles;
 #endif
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
@@ -625,6 +626,60 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.realtimeSubsurfaceColor = float3(1.0);
     result.realtimeSubsurfaceRadius = 0.0;
 
+#if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+    // M4.3 Dynamic Facial Wrinkles driven by OpenRigLogic 6-channel AnimatedMaps:
+    // modulates HeadSkin micro-normal, clearcoat normal, Cavity AO, warm dermal trough tint, and roughness.
+    float wrinkleCoatRoughnessDelta = 0.0;
+    if (!openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
+        !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
+        let wrinkle = Metallic.CharacterWrinkles::evaluateDynamicFacialWrinkles(
+            materialIndex, context.texCoord0, sampler.lod0());
+        if (wrinkle.active) {
+            if (dot(wrinkle.normalDeltaTS, wrinkle.normalDeltaTS) > 1e-8) {
+                float3 wT = Metallic::safeNormalize(
+                    frame.tangent.xyz - frame.normal * dot(frame.normal, frame.tangent.xyz),
+                    frame.tangent.xyz);
+                float tSign = frame.tangent.w >= 0.0 ? 1.0 : -1.0;
+                float3 wB = Metallic::safeNormalize(
+                    frame.bitangent - frame.normal * dot(frame.normal, frame.bitangent),
+                    cross(frame.normal, wT) * tSign);
+                frame.normal = Metallic::safeNormalize(
+                    frame.normal + wT * wrinkle.normalDeltaTS.x + wB * wrinkle.normalDeltaTS.y,
+                    frame.normal);
+                if (faceForwardNormal) {
+                    frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection);
+                }
+                // Also perturb skin oil/sebum clearcoat normal so specular sheen breaks realistically across creases
+                float3 cT = Metallic::safeNormalize(
+                    frame.tangent.xyz - coatNormalWS * dot(coatNormalWS, frame.tangent.xyz),
+                    wT);
+                float3 cB = Metallic::safeNormalize(
+                    frame.bitangent - coatNormalWS * dot(coatNormalWS, frame.bitangent),
+                    cross(coatNormalWS, cT) * tSign);
+                coatNormalWS = Metallic::safeNormalize(
+                    coatNormalWS + cT * (wrinkle.normalDeltaTS.x * 0.85) + cB * (wrinkle.normalDeltaTS.y * 0.85),
+                    coatNormalWS);
+                if (faceForwardNormal) {
+                    coatNormalWS = faceForwardShadingNormal(coatNormalWS, context.geometryNormalWS, rayDirection);
+                }
+            }
+            if (wrinkle.cavity > 1e-4) {
+                result.occlusion *= (1.0 - saturate(wrinkle.cavity * 0.36));
+                // Subtle warm dermal hemoglobin shadow inside compressed skin folds (never cold grey)
+                float3 warmFoldTint = lerp(float3(1.0), float3(0.95, 0.81, 0.74), saturate(wrinkle.cavity * 0.52));
+                baseColor *= warmFoldTint;
+            }
+            if (abs(wrinkle.roughnessDelta) > 1e-4 || abs(wrinkle.coatRoughDelta) > 1e-4) {
+                roughness = clamp(roughness + wrinkle.roughnessDelta, 0.04, 0.98);
+                wrinkleCoatRoughnessDelta = wrinkle.coatRoughDelta;
+            }
+            if (wrinkle.debugAlpha > 1e-4) {
+                baseColor = lerp(baseColor, saturate(wrinkle.debugTint), saturate(wrinkle.debugAlpha * 0.82));
+            }
+        }
+    }
+#endif
+
     result.inputs.base_weight = 1.0;
     result.inputs.base_color = baseColor;
     // glTF specifies a Lambertian diffuse lobe, independently of GGX roughness.
@@ -678,7 +733,11 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         : result.inputs.geometry_basis;
     result.inputs.base_diffuse_roughness = surface.baseDiffuseRoughness;
     result.inputs.coat_weight = surface.coatWeight;
+#if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+    result.inputs.coat_roughness = clamp(surface.coatRoughness + wrinkleCoatRoughnessDelta, 0.02, 0.95);
+#else
     result.inputs.coat_roughness = surface.coatRoughness;
+#endif
     result.inputs.coat_ior = surface.coatIOR;
     result.inputs.fuzz_weight = surface.fuzzWeight;
     result.inputs.fuzz_color = surface.fuzzColor;

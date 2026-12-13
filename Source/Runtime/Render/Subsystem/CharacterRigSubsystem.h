@@ -165,6 +165,12 @@ struct CharacterRigRuntimeControls {
     // M4.2 OpenRigLogic DNA Facial/Rig Evaluator
     bool rigLogicEnabled = true;             // Use OpenRigLogic DNA evaluator (PSD + Joint + AnimatedMap) when .dna loaded
     std::string rigLogicDnaPath;             // Optional explicit .dna path (empty = auto-discover sibling <CharName>.dna)
+    // M4.3 Dynamic Facial Wrinkle Shading (OpenRigLogic 6-ch AnimatedMaps -> OpenPBR Skin Micro-Normal / Roughness / Cavity AO)
+    bool dynamicWrinklesEnabled = true;
+    float dynamicWrinkleNormalStrength = 1.0f;    // Crease micro-normal perturbation scale [0..2.5]
+    float dynamicWrinkleCavityStrength = 1.0f;    // Crease valley Cavity AO & warm dermal shadow scale [0..2.5]
+    float dynamicWrinkleRoughnessStrength = 1.0f; // Crease valley roughening & ridge specular tension scale [0..2.5]
+    bool dynamicWrinkleDebugMask = false;         // Diagnostic UV wrinkle-zone heatmap overlay
     float fixedTimeSeconds = -1.0f;          // >= 0 overrides continuous clock (deterministic captures)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
@@ -242,6 +248,9 @@ public:
     // Optional per-vertex previous-frame local positions for VisibilityBufferDeferred motion vectors.
     Buffer* prevStreamPositionsBuffer(const scene::Scene* scene) const;
     Buffer* prevStreamPageTableBuffer(const scene::Scene* scene) const;
+    // M4.3 Dynamic facial wrinkle uniform buffer (CharacterDynamicWrinkleParams) for VisibilityBufferDeferred skin shading.
+    Buffer* dynamicWrinklesBuffer(const scene::Scene* scene) const;
+    CharacterDynamicWrinkleParams currentDynamicWrinkleParams() const;
 
     // Zero-readback GPU-skinned Head scalp (curr + prev world positions) for GroomDeformScalpPass.
     Buffer* groomScalpCurrPrevBuffer(const scene::Scene* scene, uint32_t& outVertexCount) const;
@@ -439,6 +448,7 @@ private:
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
     Result<> ensureMorphWeightsUploaded(CommandBuffer& commandBuffer);
+    Result<> ensureDynamicWrinklesUploaded(CommandBuffer& commandBuffer);
     Result<> ensureScalpBridgeBuilt(CommandBuffer& commandBuffer, const scene::Scene& scene);
     void evaluatePose(float dtSeconds, bool& outGeometryChanged);
 
@@ -518,6 +528,11 @@ private:
     int32_t dnaRawLookUp_ = -1, dnaRawLookDown_ = -1;
     int32_t dnaRawEyeLeftL_ = -1, dnaRawEyeRightL_ = -1, dnaRawEyeUpL_ = -1, dnaRawEyeDownL_ = -1;
     int32_t dnaRawEyeLeftR_ = -1, dnaRawEyeRightR_ = -1, dnaRawEyeUpR_ = -1, dnaRawEyeDownR_ = -1;
+    int32_t dnaAnimMapForehead_ = -1, dnaAnimMapGlabella_ = -1;
+    int32_t dnaAnimMapCrowsL_ = -1, dnaAnimMapCrowsR_ = -1;
+    int32_t dnaAnimMapNasoL_ = -1, dnaAnimMapNasoR_ = -1;
+    uint32_t headMaterialIndex_ = UINT32_MAX;
+    float headUvCenterU_ = 0.4836f;
 
     // Cached key XPMSSE bone indices
     int32_t bRoot_ = -1, bCom_ = -1, bPelvis_ = -1;
@@ -578,10 +593,12 @@ private:
     bool prevFrameMoved_ = false;
     bool bonePaletteUploadedThisFrame_ = false;
     bool morphWeightsUploadedThisFrame_ = false;
+    bool dynamicWrinklesUploadedThisFrame_ = false;
     bool scalpResetPending_ = true;
     uint64_t lastFrameIndex_ = UINT64_MAX;
     std::shared_ptr<Buffer> boneDataUploadRing_[3];
     std::shared_ptr<Buffer> morphWeightsUploadRing_[3];
+    std::shared_ptr<Buffer> dynamicWrinklesUploadRing_[3];
     uint32_t boneRingCursor_ = 0;
     std::shared_ptr<Buffer> skinnedVerticesBuffer_;
     std::shared_ptr<Buffer> skinnedClustersBuffer_;

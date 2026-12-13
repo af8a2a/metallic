@@ -871,6 +871,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                     bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamPrevPageTable), .buffer = prevPageTbl});
                 }
             }
+            if (Buffer* wrinkleBuf = rigSub->dynamicWrinklesBuffer(lightScene); wrinkleBuf != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, characterWrinkles), .buffer = wrinkleBuf});
+            }
         }
         if (materialBinningEnabled(context.properties())) {
             CPUProfileScope binningProfile(profiler, "Record material binning");

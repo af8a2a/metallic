@@ -523,6 +523,7 @@ public:
         p.guideState = writer.bufferSpan<GroomSimGuideState>(persistentState_.get());
         auto inScalpVerts = context.inputBuffer("scalpVertices");
         if (inScalpVerts.valid() && snap.hasScalpDeformData() &&
+            snap.guideScalpBindingsBuffer != nullptr &&
             inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * sizeof(float[4])) {
             if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
             if (auto r = commands.retainResource(snap.scalpIndicesBuffer); !r) { return r; }
@@ -729,15 +730,19 @@ public:
         }
 
         auto inScalpVerts = context.inputBuffer("scalpVertices");
+        const bool hasSim = snap.hasSimulationData();
         const bool useScalpDeform = inScalpVerts.valid() && snap.hasScalpDeformData() &&
             inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * 2ull * sizeof(float[4]);
+        const bool useGuideScalpDeform = useScalpDeform && hasSim && snap.guideScalpBindingsBuffer != nullptr;
         if (useScalpDeform) {
-            if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
+            if (useGuideScalpDeform) {
+                if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
+            }
+            if (auto r = commands.retainResource(snap.segmentBindingsBuffer); !r) { return r; }
             if (auto r = commands.retainResource(snap.strandScalpBindingsBuffer); !r) { return r; }
             if (auto r = commands.retainResource(snap.scalpIndicesBuffer); !r) { return r; }
         }
 
-        const bool hasSim = snap.hasSimulationData();
         if (hasSim) {
             if (!guideDispBuffer_ || guideDispCapacity_ < snap.guidePointCount) {
                 const uint32_t newCap = std::max(snap.guidePointCount, 4096u);
@@ -765,7 +770,7 @@ public:
             gp.guideCurves = prepWriter.bufferSpan<GroomSimGuideCurve>(snap.guideCurvesBuffer.get());
             gp.guideRestPoints = prepWriter.bufferSpan<GroomSimGuidePoint>(snap.guideRestPointsBuffer.get());
             gp.guideState = prepWriter.bufferSpan<GroomSimGuideState>(inGuideState.buffer());
-            if (useScalpDeform) {
+            if (useGuideScalpDeform) {
                 gp.guideScalpBindings = prepWriter.bufferSpan<GroomSimScalpBinding>(snap.guideScalpBindingsBuffer.get());
                 gp.scalpIndices = prepWriter.bufferSpan<uint32_t>(snap.scalpIndicesBuffer.get());
                 gp.scalpVertices = prepWriter.bufferSpan<float[4]>(inScalpVerts.buffer());
@@ -794,6 +799,8 @@ public:
         if (hasSim) {
             p.guideCurves = writer.bufferSpan<GroomSimGuideCurve>(snap.guideCurvesBuffer.get());
             p.guideDisp = writer.bufferSpan<GroomSimGuideDisp>(guideDispBuffer_.get());
+            p.segmentBindings = writer.bufferSpan<GroomSimSegmentBinding>(snap.segmentBindingsBuffer.get());
+        } else if (useScalpDeform) {
             p.segmentBindings = writer.bufferSpan<GroomSimSegmentBinding>(snap.segmentBindingsBuffer.get());
         }
         if (useScalpDeform) {

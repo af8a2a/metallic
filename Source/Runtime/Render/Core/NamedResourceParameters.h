@@ -349,11 +349,7 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_BUFFER oitNodes;
     DR_PUBLIC DR_STORAGE(2D<float4>) oitTransparentLayer;
     DR_PUBLIC DR_STORAGE(2D<float>) oitTransparentDepth;
-#ifdef __cplusplus
-    uint32_t reservedRealtime0 = 0;
-#else
-    public uint reservedRealtime0;
-#endif
+    DR_PUBLIC DR_BUFFER characterWrinkles;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -384,6 +380,7 @@ static_assert(offsetof(SceneRealtimeResourceParameters, oitHead) == 524);
 static_assert(offsetof(SceneRealtimeResourceParameters, oitNodes) == 528);
 static_assert(offsetof(SceneRealtimeResourceParameters, oitTransparentLayer) == 532);
 static_assert(offsetof(SceneRealtimeResourceParameters, oitTransparentDepth) == 536);
+static_assert(offsetof(SceneRealtimeResourceParameters, characterWrinkles) == 540);
 static_assert(sizeof(SceneRealtimeResourceParameters) == 544);
 #else
 public static const uint kSceneRectLightsOffset = 416;
@@ -408,6 +405,7 @@ public static const uint kSceneOitHeadOffset = 524;
 public static const uint kSceneOitNodesOffset = 528;
 public static const uint kSceneOitTransparentLayerOffset = 532;
 public static const uint kSceneOitTransparentDepthOffset = 536;
+public static const uint kSceneCharacterWrinklesOffset = 540;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

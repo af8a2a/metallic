@@ -760,6 +760,9 @@ void CharacterRigSubsystem::clearRigData()
         for (auto& b : morphWeightsUploadRing_) {
             if (b) { host_->retire(b); b.reset(); }
         }
+        for (auto& b : dynamicWrinklesUploadRing_) {
+            if (b) { host_->retire(b); b.reset(); }
+        }
         if (skinnedVerticesBuffer_) { host_->retire(skinnedVerticesBuffer_); skinnedVerticesBuffer_.reset(); }
         if (skinnedClustersBuffer_) { host_->retire(skinnedClustersBuffer_); skinnedClustersBuffer_.reset(); }
         if (morphEntriesBuffer_) { host_->retire(morphEntriesBuffer_); morphEntriesBuffer_.reset(); }
@@ -771,6 +774,7 @@ void CharacterRigSubsystem::clearRigData()
     } else {
         for (auto& b : boneDataUploadRing_) { b.reset(); }
         for (auto& b : morphWeightsUploadRing_) { b.reset(); }
+        for (auto& b : dynamicWrinklesUploadRing_) { b.reset(); }
         skinnedVerticesBuffer_.reset();
         skinnedClustersBuffer_.reset();
         morphEntriesBuffer_.reset();
@@ -792,6 +796,7 @@ void CharacterRigSubsystem::clearRigData()
     prevFrameMoved_ = false;
     bonePaletteUploadedThisFrame_ = false;
     morphWeightsUploadedThisFrame_ = false;
+    dynamicWrinklesUploadedThisFrame_ = false;
     scalpResetPending_ = true;
     animTimeSeconds_ = 0.0f;
     manualBlinkTriggerStart_ = -100.0f;
@@ -826,6 +831,11 @@ void CharacterRigSubsystem::clearRigData()
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
+    dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
+    dnaAnimMapCrowsL_ = dnaAnimMapCrowsR_ = -1;
+    dnaAnimMapNasoL_ = dnaAnimMapNasoR_ = -1;
+    headMaterialIndex_ = UINT32_MAX;
+    headUvCenterU_ = 0.4836f;
     bRoot_ = bCom_ = bPelvis_ = -1;
     bSpine_ = bSpine1_ = bSpine2_ = bNeck_ = bHead_ = -1;
     bLClav_ = bLUArm_ = bLFArm_ = bLHand_ = -1;
@@ -979,6 +989,9 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
+    dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
+    dnaAnimMapCrowsL_ = dnaAnimMapCrowsR_ = -1;
+    dnaAnimMapNasoL_ = dnaAnimMapNasoR_ = -1;
 
     if (!rigLogicEvaluator_.loaded()) {
         rigLogicGuiValues_.clear();
@@ -1036,6 +1049,17 @@ void CharacterRigSubsystem::rebindRigLogicToCharacter()
     dnaRawEyeRightR_ = rigLogicEvaluator_.findRawControlIndex("EyeLookRightR");
     dnaRawEyeUpR_    = rigLogicEvaluator_.findRawControlIndex("EyeLookUpR");
     dnaRawEyeDownR_  = rigLogicEvaluator_.findRawControlIndex("EyeLookDownR");
+
+    const auto& ams = rigLogicEvaluator_.animatedMaps();
+    for (size_t ai = 0u; ai < ams.size(); ++ai) {
+        const std::string& nm = ams[ai].name;
+        if (nm == "wrinkle_forehead")          { dnaAnimMapForehead_ = static_cast<int32_t>(ai); }
+        else if (nm == "wrinkle_glabella")     { dnaAnimMapGlabella_ = static_cast<int32_t>(ai); }
+        else if (nm == "wrinkle_crowsfeet_L")  { dnaAnimMapCrowsL_   = static_cast<int32_t>(ai); }
+        else if (nm == "wrinkle_crowsfeet_R")  { dnaAnimMapCrowsR_   = static_cast<int32_t>(ai); }
+        else if (nm == "wrinkle_nasolabial_L") { dnaAnimMapNasoL_    = static_cast<int32_t>(ai); }
+        else if (nm == "wrinkle_nasolabial_R") { dnaAnimMapNasoR_    = static_cast<int32_t>(ai); }
+    }
 
     const size_t guiCount = rigLogicEvaluator_.summary().guiControlCount;
     if (rigLogicGuiValues_.size() != guiCount) {
@@ -1099,6 +1123,9 @@ void CharacterRigSubsystem::unloadRigLogicDna()
     dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
     dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
     dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
+    dnaAnimMapForehead_ = dnaAnimMapGlabella_ = -1;
+    dnaAnimMapCrowsL_ = dnaAnimMapCrowsR_ = -1;
+    dnaAnimMapNasoL_ = dnaAnimMapNasoR_ = -1;
     ++rigLogicSerial_;
     controls_.rigLogicDnaPath.clear();
     poseDirty_ = true;
@@ -1269,6 +1296,73 @@ Buffer* CharacterRigSubsystem::prevStreamPositionsBuffer(const scene::Scene* sce
 Buffer* CharacterRigSubsystem::prevStreamPageTableBuffer(const scene::Scene* scene) const
 {
     return hasActiveRigForScene(scene) ? prevStreamPageTableBuffer_.get() : nullptr;
+}
+
+Buffer* CharacterRigSubsystem::dynamicWrinklesBuffer(const scene::Scene* scene) const
+{
+    if (!hasActiveRigForScene(scene)) {
+        return nullptr;
+    }
+    return dynamicWrinklesUploadRing_[boneRingCursor_].get();
+}
+
+CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams() const
+{
+    CharacterDynamicWrinkleParams p{};
+    p.enabled = 0u;
+    p.targetMaterialIndex = headMaterialIndex_;
+    p.flags = 0u;
+    p.reserved0 = 0u;
+    p.params2[1] = headUvCenterU_;
+
+    const bool active = rigLoaded_ && controls_.enabled && controls_.facialAnimationEnabled &&
+        controls_.rigLogicEnabled && controls_.dynamicWrinklesEnabled &&
+        rigLogicEvaluator_.loaded() && headMaterialIndex_ != UINT32_MAX;
+    if (!active) {
+        return p;
+    }
+
+    const auto& ams = rigLogicEvaluator_.animatedMaps();
+    auto readAm = [&](int32_t idx) -> float {
+        if (idx >= 0 && static_cast<size_t>(idx) < ams.size() && std::isfinite(ams[idx].value)) {
+            return std::clamp(ams[idx].value, 0.0f, 1.0f);
+        }
+        return 0.0f;
+    };
+
+    const float wForehead = readAm(dnaAnimMapForehead_);
+    const float wGlabella = readAm(dnaAnimMapGlabella_);
+    const float wCrowsL   = readAm(dnaAnimMapCrowsL_);
+    const float wCrowsR   = readAm(dnaAnimMapCrowsR_);
+    const float wNasoL    = readAm(dnaAnimMapNasoL_);
+    const float wNasoR    = readAm(dnaAnimMapNasoR_);
+
+    const float nStr = std::clamp(controls_.dynamicWrinkleNormalStrength, 0.0f, 2.5f);
+    const float cStr = std::clamp(controls_.dynamicWrinkleCavityStrength, 0.0f, 2.5f);
+    const float rStr = std::clamp(controls_.dynamicWrinkleRoughnessStrength, 0.0f, 2.5f);
+    const float maxW = std::max({wForehead, wGlabella, wCrowsL, wCrowsR, wNasoL, wNasoR});
+
+    if (maxW <= 1e-4f && !controls_.dynamicWrinkleDebugMask) {
+        return p;
+    }
+
+    p.enabled = 1u;
+    p.flags = 0u;
+    if (nStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagNormal; }
+    if (rStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagRoughness; }
+    if (cStr > 1e-4f) { p.flags |= kCharacterWrinkleFlagCavity; }
+    if (controls_.dynamicWrinkleDebugMask) { p.flags |= kCharacterWrinkleFlagDebugMask; }
+    p.weights0[0] = wForehead;
+    p.weights0[1] = wGlabella;
+    p.weights0[2] = wCrowsL;
+    p.weights0[3] = wCrowsR;
+    p.weights1[0] = wNasoL;
+    p.weights1[1] = wNasoR;
+    p.weights1[2] = nStr;
+    p.weights1[3] = cStr;
+    p.params2[0] = rStr;
+    p.params2[1] = headUvCenterU_;
+    return p;
 }
 
 Buffer* CharacterRigSubsystem::groomScalpCurrPrevBuffer(const scene::Scene* scene, uint32_t& outVertexCount) const
@@ -2318,6 +2412,45 @@ bool CharacterRigSubsystem::loadRigManifest(
         headNodeWorldMatrix_ = headRn.worldMatrix;
         headNodeWorldMatrixInv_ = headNodeWorldMatrix_;
         headNodeWorldMatrixInv_.Invert();
+
+        // M4.3 Resolve exact HeadSkin materialIndex and frontal UV symmetry centerline (uCenter)
+        int32_t matIdx = headRn.materialIndex;
+        if (headRn.renderPrimitiveIndex >= 0 &&
+            static_cast<size_t>(headRn.renderPrimitiveIndex) < scene.renderPrimitives().size()) {
+            const auto& headPrim = scene.renderPrimitives()[headRn.renderPrimitiveIndex];
+            if (matIdx < 0) {
+                matIdx = headPrim.materialIndex;
+            }
+            if (headPrim.positions.size() == headPrim.texcoords0.size() && !headPrim.positions.empty()) {
+                float minZ = 1e9f, maxZ = -1e9f;
+                for (const float3& pos : headPrim.positions) {
+                    minZ = std::min(minZ, pos.z);
+                    maxZ = std::max(maxZ, pos.z);
+                }
+                const float frontZ = minZ + 0.65f * (maxZ - minZ);
+                double sumU = 0.0;
+                uint32_t cntU = 0u;
+                for (size_t vi = 0u; vi < headPrim.positions.size(); ++vi) {
+                    const float3& pos = headPrim.positions[vi];
+                    if (pos.z > frontZ && std::abs(pos.x) < 0.004f) {
+                        const float u = headPrim.texcoords0[vi].x;
+                        if (std::isfinite(u) && u > 0.25f && u < 0.75f) {
+                            sumU += static_cast<double>(u);
+                            ++cntU;
+                        }
+                    }
+                }
+                if (cntU >= 4u) {
+                    headUvCenterU_ = static_cast<float>(sumU / static_cast<double>(cntU));
+                }
+            }
+        }
+        headMaterialIndex_ = (matIdx >= 0) ? static_cast<uint32_t>(matIdx) : UINT32_MAX;
+        spdlog::info(
+            "[CharacterRig] HeadSkin wrinkle target resolved: renderNode={} materialIndex={} uvCenterU={:.4f}",
+            headRenderNode,
+            headMaterialIndex_,
+            headUvCenterU_);
     }
 
     observedScene_ = &scene;
@@ -4754,6 +4887,7 @@ Result<> CharacterRigSubsystem::beginFrame(
     }
     bonePaletteUploadedThisFrame_ = false;
     morphWeightsUploadedThisFrame_ = false;
+    dynamicWrinklesUploadedThisFrame_ = false;
     return {};
 }
 
@@ -4786,6 +4920,7 @@ Result<> CharacterRigSubsystem::ensureBonePaletteUploaded(CommandBuffer& command
         commandBuffer.hostWriteBarrier();
         bonePaletteUploadedThisFrame_ = true;
         morphWeightsUploadedThisFrame_ = false;
+        dynamicWrinklesUploadedThisFrame_ = false;
     }
     return commandBuffer.retainResource(boneDataUploadRing_[boneRingCursor_]);
 }
@@ -4824,6 +4959,37 @@ Result<> CharacterRigSubsystem::ensureMorphWeightsUploaded(CommandBuffer& comman
         morphWeightsUploadedThisFrame_ = true;
     }
     return commandBuffer.retainResource(morphWeightsUploadRing_[boneRingCursor_]);
+}
+
+Result<> CharacterRigSubsystem::ensureDynamicWrinklesUploaded(CommandBuffer& commandBuffer)
+{
+    if (!device_) {
+        return {};
+    }
+    for (auto& slot : dynamicWrinklesUploadRing_) {
+        if (!slot || slot->desc().size < sizeof(CharacterDynamicWrinkleParams)) {
+            auto wRes = device_->createBuffer(BufferDesc{
+                .size = sizeof(CharacterDynamicWrinkleParams),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostUpload,
+            });
+            if (!wRes || !*wRes) {
+                return makeError(wRes ? Error::Failure : wRes.error());
+            }
+            if (slot && host_) { host_->retire(slot); }
+            slot = std::shared_ptr<Buffer>(std::move(*wRes));
+        }
+    }
+    if (!dynamicWrinklesUploadedThisFrame_) {
+        const CharacterDynamicWrinkleParams params = currentDynamicWrinkleParams();
+        std::shared_ptr<Buffer> wrinkleBuf = dynamicWrinklesUploadRing_[boneRingCursor_];
+        if (!uploadHostBuffer(wrinkleBuf.get(), &params, sizeof(params))) {
+            return makeError(Error::Failure);
+        }
+        commandBuffer.hostWriteBarrier();
+        dynamicWrinklesUploadedThisFrame_ = true;
+    }
+    return commandBuffer.retainResource(dynamicWrinklesUploadRing_[boneRingCursor_]);
 }
 
 Result<> CharacterRigSubsystem::ensureScalpBridgeBuilt(CommandBuffer& commandBuffer, const scene::Scene& scene)
@@ -4933,6 +5099,7 @@ Result<> CharacterRigSubsystem::recordPreGraph(const RenderSubsystemFrameContext
     if (auto r = ensureKernelsCompiled(log); !r) { return r; }
     if (auto r = ensureBonePaletteUploaded(cmd); !r) { return r; }
     if (auto r = ensureMorphWeightsUploaded(cmd); !r) { return r; }
+    if (auto r = ensureDynamicWrinklesUploaded(cmd); !r) { return r; }
     if (auto r = ensureScalpBridgeBuilt(cmd, *scene); !r) { return r; }
 
     const bool needScalp = (scalpVertexCount_ > 0u && scalpRestSkinBuffer_ && scalpMorphEntriesBuffer_ && scalpCurrPrevBuffer_) &&

@@ -1719,6 +1719,14 @@ void EditorApplication::drawCharacterRigPanel()
                 rlSum.lastEvalMicroseconds);
 
             ImGui::BeginDisabled(!ctrl.rigLogicEnabled);
+            // M4.3 Dynamic Skin Wrinkles driven by OpenRigLogic 6-channel AnimatedMaps
+            ctrlChanged |= ImGui::Checkbox("Dynamic Skin Wrinkles (Normal / Roughness / Cavity)", &ctrl.dynamicWrinklesEnabled);
+            if (ctrl.dynamicWrinklesEnabled) {
+                ctrlChanged |= ImGui::SliderFloat("Wrinkle Normal", &ctrl.dynamicWrinkleNormalStrength, 0.0f, 2.5f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Wrinkle Cavity AO", &ctrl.dynamicWrinkleCavityStrength, 0.0f, 2.5f, "%.2fx");
+                ctrlChanged |= ImGui::SliderFloat("Wrinkle Roughness", &ctrl.dynamicWrinkleRoughnessStrength, 0.0f, 2.5f, "%.2fx");
+                ctrlChanged |= ImGui::Checkbox("Debug Wrinkle Zone Mask", &ctrl.dynamicWrinkleDebugMask);
+            }
             if (ImGui::TreeNode("DNA GUI Controls")) {
                 bool guiChanged = false;
                 if (ImGui::Button("Reset DNA GUI (0)")) {

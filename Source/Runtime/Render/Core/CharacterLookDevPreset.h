@@ -134,6 +134,11 @@ struct CharacterLookDevRigState {
     bool rigLogicEnabled = true;
     std::string rigLogicDnaPath;
     std::map<std::string, float> rigLogicGuiControls;  // Non-zero DNA GUI control values
+    // M4.3 Dynamic Facial Wrinkle Shading
+    bool dynamicWrinklesEnabled = true;
+    float dynamicWrinkleNormalStrength = 1.0f;
+    float dynamicWrinkleCavityStrength = 1.0f;
+    float dynamicWrinkleRoughnessStrength = 1.0f;
 };
 
 struct CharacterLookDevPreset {
@@ -872,6 +877,10 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.rigLogicDnaPath = controls.rigLogicDnaPath.empty()
         ? std::string{}
         : normalizeLookDevAssetPathForPreset(std::filesystem::path(controls.rigLogicDnaPath));
+    state.dynamicWrinklesEnabled = controls.dynamicWrinklesEnabled;
+    state.dynamicWrinkleNormalStrength = controls.dynamicWrinkleNormalStrength;
+    state.dynamicWrinkleCavityStrength = controls.dynamicWrinkleCavityStrength;
+    state.dynamicWrinkleRoughnessStrength = controls.dynamicWrinkleRoughnessStrength;
     return state;
 }
 
@@ -937,6 +946,10 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.initialFacialPreset = state.facialExpressionPreset;
     inOutControls.rigLogicEnabled = state.rigLogicEnabled;
     inOutControls.rigLogicDnaPath = state.rigLogicDnaPath;
+    inOutControls.dynamicWrinklesEnabled = state.dynamicWrinklesEnabled;
+    inOutControls.dynamicWrinkleNormalStrength = detail::finiteOrClamp(state.dynamicWrinkleNormalStrength, 1.0f, 0.0f, 2.5f);
+    inOutControls.dynamicWrinkleCavityStrength = detail::finiteOrClamp(state.dynamicWrinkleCavityStrength, 1.0f, 0.0f, 2.5f);
+    inOutControls.dynamicWrinkleRoughnessStrength = detail::finiteOrClamp(state.dynamicWrinkleRoughnessStrength, 1.0f, 0.0f, 2.5f);
     inOutControls.initialMorphOverrides.clear();
     inOutControls.initialMorphOverrides.reserve(state.bodyMorphWeights.size() + state.facialMorphOverrides.size());
     for (const auto& [name, val] : state.bodyMorphWeights) {
@@ -1116,6 +1129,10 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"rigLogicEnabled", rig.rigLogicEnabled},
             {"rigLogicDnaPath", rig.rigLogicDnaPath},
             {"rigLogicGuiControls", std::move(rigLogicGuis)},
+            {"dynamicWrinklesEnabled", rig.dynamicWrinklesEnabled},
+            {"dynamicWrinkleNormalStrength", detail::finiteOrClamp(rig.dynamicWrinkleNormalStrength, 1.0f, 0.0f, 2.5f)},
+            {"dynamicWrinkleCavityStrength", detail::finiteOrClamp(rig.dynamicWrinkleCavityStrength, 1.0f, 0.0f, 2.5f)},
+            {"dynamicWrinkleRoughnessStrength", detail::finiteOrClamp(rig.dynamicWrinkleRoughnessStrength, 1.0f, 0.0f, 2.5f)},
         }},
         {"lighting", {
             {"preset", studioLightingPresetSlug(light.preset)},
@@ -1325,7 +1342,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloatMap(r, "bodyMorphWeights", -2.0f, 3.0f, dst.bodyMorphWeights, "rig", outError) ||
             !detail::readOptionalBool(r, "rigLogicEnabled", dst.rigLogicEnabled, "rig", outError) ||
             !detail::readOptionalString(r, "rigLogicDnaPath", dst.rigLogicDnaPath, "rig", outError) ||
-            !detail::readOptionalFloatMap(r, "rigLogicGuiControls", -1.0f, 1.0f, dst.rigLogicGuiControls, "rig", outError)) {
+            !detail::readOptionalFloatMap(r, "rigLogicGuiControls", -1.0f, 1.0f, dst.rigLogicGuiControls, "rig", outError) ||
+            !detail::readOptionalBool(r, "dynamicWrinklesEnabled", dst.dynamicWrinklesEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "dynamicWrinkleNormalStrength", 0.0f, 2.5f, dst.dynamicWrinkleNormalStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "dynamicWrinkleCavityStrength", 0.0f, 2.5f, dst.dynamicWrinkleCavityStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "dynamicWrinkleRoughnessStrength", 0.0f, 2.5f, dst.dynamicWrinkleRoughnessStrength, "rig", outError)) {
             return makeError(Error::InvalidArgument);
         }
 

@@ -109,11 +109,11 @@ struct GroomSnapshot {
 
     bool hasScalpDeformData() const
     {
-        return hasSimulationData() &&
+        return valid() &&
+            segmentBindingsBuffer != nullptr &&
             strandScalpBindingCount > 0u &&
             scalpVertexCount > 0u &&
             scalpIndexCount >= 3u &&
-            guideScalpBindingsBuffer != nullptr &&
             strandScalpBindingsBuffer != nullptr &&
             scalpRestVerticesBuffer != nullptr &&
             scalpIndicesBuffer != nullptr;

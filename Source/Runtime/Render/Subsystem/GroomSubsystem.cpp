@@ -1214,41 +1214,8 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
     if (anyInstanceHasGuides && !guideCurves.empty() && !guideRestPoints.empty()) {
         pendingGuideCurves_ = std::move(guideCurves);
         pendingGuideRestPoints_ = std::move(guideRestPoints);
-        pendingSegmentBindings_ = std::move(segmentBindings);
         snapshot_.guideCount = uint32_t(pendingGuideCurves_.size());
         snapshot_.guidePointCount = uint32_t(pendingGuideRestPoints_.size());
-        if (!scalpRestVertices.empty() && !scalpIndices.empty() &&
-            !strandScalpBindings.empty() && guideScalpBindings.size() == pendingGuideCurves_.size()) {
-            pendingGuideScalpBindings_ = std::move(guideScalpBindings);
-            pendingStrandScalpBindings_ = std::move(strandScalpBindings);
-            pendingScalpRestVertices_ = std::move(scalpRestVertices);
-            pendingScalpIndices_ = std::move(scalpIndices);
-            snapshot_.strandScalpBindingCount = uint32_t(pendingStrandScalpBindings_.size());
-            snapshot_.scalpVertexCount = uint32_t(pendingScalpRestVertices_.size());
-            snapshot_.scalpIndexCount = uint32_t(pendingScalpIndices_.size());
-            if (primaryScalpVertCount > 0u &&
-                size_t(primaryScalpVertOffset) + size_t(primaryScalpVertCount) <= pendingScalpRestVertices_.size()) {
-                snapshot_.autoColliderCount = fitAnatomicalHeadColliders(
-                    pendingScalpRestVertices_.data() + primaryScalpVertOffset,
-                    primaryScalpVertCount,
-                    snapshot_.autoColliders);
-            }
-            else {
-                snapshot_.autoColliders.fill({});
-                snapshot_.autoColliderCount = 0;
-            }
-        }
-        else {
-            pendingGuideScalpBindings_.clear();
-            pendingStrandScalpBindings_.clear();
-            pendingScalpRestVertices_.clear();
-            pendingScalpIndices_.clear();
-            snapshot_.strandScalpBindingCount = 0;
-            snapshot_.scalpVertexCount = 0;
-            snapshot_.scalpIndexCount = 0;
-            snapshot_.autoColliders.fill({});
-            snapshot_.autoColliderCount = 0;
-        }
         if (guideTopologyHash != lastGuideTopologyHash_) {
             lastGuideTopologyHash_ = guideTopologyHash;
             ++snapshot_.guideTopologyRevision;
@@ -1257,20 +1224,56 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
     else {
         pendingGuideCurves_.clear();
         pendingGuideRestPoints_.clear();
-        pendingSegmentBindings_.clear();
-        pendingGuideScalpBindings_.clear();
-        pendingStrandScalpBindings_.clear();
-        pendingScalpRestVertices_.clear();
-        pendingScalpIndices_.clear();
         snapshot_.guideCount = 0;
         snapshot_.guidePointCount = 0;
-        snapshot_.strandScalpBindingCount = 0;
-        snapshot_.scalpVertexCount = 0;
-        snapshot_.scalpIndexCount = 0;
         if (lastGuideTopologyHash_ != 0) {
             lastGuideTopologyHash_ = 0;
             ++snapshot_.guideTopologyRevision;
         }
+    }
+
+    const bool guidesMatchScalp = (snapshot_.guideCount == 0u) ||
+        (guideScalpBindings.size() == pendingGuideCurves_.size());
+    if (!scalpRestVertices.empty() && !scalpIndices.empty() &&
+        !strandScalpBindings.empty() && guidesMatchScalp) {
+        pendingGuideScalpBindings_ = (snapshot_.guideCount > 0u)
+            ? std::move(guideScalpBindings)
+            : std::vector<GroomSimScalpBinding>{};
+        pendingStrandScalpBindings_ = std::move(strandScalpBindings);
+        pendingScalpRestVertices_ = std::move(scalpRestVertices);
+        pendingScalpIndices_ = std::move(scalpIndices);
+        snapshot_.strandScalpBindingCount = uint32_t(pendingStrandScalpBindings_.size());
+        snapshot_.scalpVertexCount = uint32_t(pendingScalpRestVertices_.size());
+        snapshot_.scalpIndexCount = uint32_t(pendingScalpIndices_.size());
+        if (primaryScalpVertCount > 0u &&
+            size_t(primaryScalpVertOffset) + size_t(primaryScalpVertCount) <= pendingScalpRestVertices_.size()) {
+            snapshot_.autoColliderCount = fitAnatomicalHeadColliders(
+                pendingScalpRestVertices_.data() + primaryScalpVertOffset,
+                primaryScalpVertCount,
+                snapshot_.autoColliders);
+        }
+        else {
+            snapshot_.autoColliders.fill({});
+            snapshot_.autoColliderCount = 0;
+        }
+    }
+    else {
+        pendingGuideScalpBindings_.clear();
+        pendingStrandScalpBindings_.clear();
+        pendingScalpRestVertices_.clear();
+        pendingScalpIndices_.clear();
+        snapshot_.strandScalpBindingCount = 0;
+        snapshot_.scalpVertexCount = 0;
+        snapshot_.scalpIndexCount = 0;
+        snapshot_.autoColliders.fill({});
+        snapshot_.autoColliderCount = 0;
+    }
+
+    if ((snapshot_.guideCount > 0u || snapshot_.strandScalpBindingCount > 0u) && !segmentBindings.empty()) {
+        pendingSegmentBindings_ = std::move(segmentBindings);
+    }
+    else {
+        pendingSegmentBindings_.clear();
     }
     pendingGeometryUpload_ = true;
 
@@ -1685,6 +1688,24 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
                 snapshot_.guideRestPointsBuffer = std::shared_ptr<Buffer>(std::move(*bufResult));
                 snapshot_.guidePointCapacity = newCap;
             }
+            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.guideCurvesBuffer.get(), 0u,
+                                            pendingGuideCurves_.data(),
+                                            pendingGuideCurves_.size() * sizeof(GroomSimGuideCurve), wroteTransfer);
+                !r) {
+                log = "GroomSubsystem failed to upload guideCurvesBuffer";
+                lastLog_ = log;
+                return r;
+            }
+            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.guideRestPointsBuffer.get(), 0u,
+                                            pendingGuideRestPoints_.data(),
+                                            pendingGuideRestPoints_.size() * sizeof(GroomSimGuidePoint), wroteTransfer);
+                !r) {
+                log = "GroomSubsystem failed to upload guideRestPointsBuffer";
+                lastLog_ = log;
+                return r;
+            }
+        }
+        if (!pendingSegmentBindings_.empty()) {
             if (!snapshot_.segmentBindingsBuffer ||
                 snapshot_.segmentBindingsBuffer->desc().size <
                     uint64_t(snapshot_.segmentCapacity) * sizeof(GroomSimSegmentBinding)) {
@@ -1703,22 +1724,6 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
                 }
                 snapshot_.segmentBindingsBuffer = std::shared_ptr<Buffer>(std::move(*bufResult));
             }
-            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.guideCurvesBuffer.get(), 0u,
-                                            pendingGuideCurves_.data(),
-                                            pendingGuideCurves_.size() * sizeof(GroomSimGuideCurve), wroteTransfer);
-                !r) {
-                log = "GroomSubsystem failed to upload guideCurvesBuffer";
-                lastLog_ = log;
-                return r;
-            }
-            if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.guideRestPointsBuffer.get(), 0u,
-                                            pendingGuideRestPoints_.data(),
-                                            pendingGuideRestPoints_.size() * sizeof(GroomSimGuidePoint), wroteTransfer);
-                !r) {
-                log = "GroomSubsystem failed to upload guideRestPointsBuffer";
-                lastLog_ = log;
-                return r;
-            }
             if (auto r = stageAndCopyBuffer(*device_, commands, snapshot_.segmentBindingsBuffer.get(), 0u,
                                             pendingSegmentBindings_.data(),
                                             pendingSegmentBindings_.size() * sizeof(GroomSimSegmentBinding),
@@ -1728,49 +1733,51 @@ Result<> GroomSubsystem::recordPreGraph(const RenderSubsystemFrameContext& conte
                 lastLog_ = log;
                 return r;
             }
-            if (!pendingGuideScalpBindings_.empty() && !pendingStrandScalpBindings_.empty() &&
-                !pendingScalpRestVertices_.empty() && !pendingScalpIndices_.empty()) {
-                auto ensureAndUpload = [&](std::shared_ptr<Buffer>& buf, const void* data, size_t bytes, const char* label) -> Result<> {
-                    if (!buf || buf->desc().size < bytes) {
-                        auto created = device_->createBuffer(BufferDesc{
-                            .size = std::max<size_t>(bytes, 256u),
-                            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
-                            .memoryLocation = MemoryLocation::Device,
-                        });
-                        if (!created || !*created) {
-                            log = std::string("GroomSubsystem failed to allocate Device ") + label;
-                            lastLog_ = log;
-                            return makeError(created ? Error::Failure : created.error());
-                        }
-                        if (buf) {
-                            context.host.retire(buf);
-                        }
-                        buf = std::shared_ptr<Buffer>(std::move(*created));
-                    }
-                    if (auto r = stageAndCopyBuffer(*device_, commands, buf.get(), 0u, data, bytes, wroteTransfer); !r) {
-                        log = std::string("GroomSubsystem failed to upload ") + label;
+        }
+        if (!pendingStrandScalpBindings_.empty() &&
+            !pendingScalpRestVertices_.empty() && !pendingScalpIndices_.empty()) {
+            auto ensureAndUpload = [&](std::shared_ptr<Buffer>& buf, const void* data, size_t bytes, const char* label) -> Result<> {
+                if (!buf || buf->desc().size < bytes) {
+                    auto created = device_->createBuffer(BufferDesc{
+                        .size = std::max<size_t>(bytes, 256u),
+                        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                        .memoryLocation = MemoryLocation::Device,
+                    });
+                    if (!created || !*created) {
+                        log = std::string("GroomSubsystem failed to allocate Device ") + label;
                         lastLog_ = log;
-                        return r;
+                        return makeError(created ? Error::Failure : created.error());
                     }
-                    return {};
-                };
+                    if (buf) {
+                        context.host.retire(buf);
+                    }
+                    buf = std::shared_ptr<Buffer>(std::move(*created));
+                }
+                if (auto r = stageAndCopyBuffer(*device_, commands, buf.get(), 0u, data, bytes, wroteTransfer); !r) {
+                    log = std::string("GroomSubsystem failed to upload ") + label;
+                    lastLog_ = log;
+                    return r;
+                }
+                return {};
+            };
+            if (!pendingGuideScalpBindings_.empty()) {
                 if (auto r = ensureAndUpload(snapshot_.guideScalpBindingsBuffer, pendingGuideScalpBindings_.data(),
                                              pendingGuideScalpBindings_.size() * sizeof(GroomSimScalpBinding),
                                              "guideScalpBindingsBuffer");
                     !r) { return r; }
-                if (auto r = ensureAndUpload(snapshot_.strandScalpBindingsBuffer, pendingStrandScalpBindings_.data(),
-                                             pendingStrandScalpBindings_.size() * sizeof(GroomSimScalpBinding),
-                                             "strandScalpBindingsBuffer");
-                    !r) { return r; }
-                if (auto r = ensureAndUpload(snapshot_.scalpRestVerticesBuffer, pendingScalpRestVertices_.data(),
-                                             pendingScalpRestVertices_.size() * sizeof(std::array<float, 4>),
-                                             "scalpRestVerticesBuffer");
-                    !r) { return r; }
-                if (auto r = ensureAndUpload(snapshot_.scalpIndicesBuffer, pendingScalpIndices_.data(),
-                                             pendingScalpIndices_.size() * sizeof(uint32_t),
-                                             "scalpIndicesBuffer");
-                    !r) { return r; }
             }
+            if (auto r = ensureAndUpload(snapshot_.strandScalpBindingsBuffer, pendingStrandScalpBindings_.data(),
+                                         pendingStrandScalpBindings_.size() * sizeof(GroomSimScalpBinding),
+                                         "strandScalpBindingsBuffer");
+                !r) { return r; }
+            if (auto r = ensureAndUpload(snapshot_.scalpRestVerticesBuffer, pendingScalpRestVertices_.data(),
+                                         pendingScalpRestVertices_.size() * sizeof(std::array<float, 4>),
+                                         "scalpRestVerticesBuffer");
+                !r) { return r; }
+            if (auto r = ensureAndUpload(snapshot_.scalpIndicesBuffer, pendingScalpIndices_.data(),
+                                         pendingScalpIndices_.size() * sizeof(uint32_t),
+                                         "scalpIndicesBuffer");
+                !r) { return r; }
         }
         ++snapshot_.geometryUploadCount;
         pendingHot_.clear();
