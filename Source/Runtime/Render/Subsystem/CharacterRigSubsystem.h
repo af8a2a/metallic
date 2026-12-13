@@ -157,6 +157,19 @@ struct CharacterRigStatus {
     float lastAnimEvalMicroseconds = 0.0f;
     float lastOzzEvalMicroseconds = 0.0f;
     float lastLegacyEvalMicroseconds = 0.0f;
+    // M5.2 ozz Partial-Body Masks, Additive Layers & Industrial IK Telemetry
+    uint32_t ozzAdditiveClipCount = 0u;
+    bool ozzPartialLayerActive = false;
+    CharacterOzzPartialMask ozzPartialMask = CharacterOzzPartialMask::Off;
+    std::string ozzPartialClipLabel;
+    uint32_t ozzPartialMaskedJointCount = 0u;
+    bool ozzAdditiveLayerActive = false;
+    std::string ozzAdditiveClipLabel;
+    bool ozzTwoBoneIkActive = false;
+    bool ozzLeftLegIkReached = true;
+    bool ozzRightLegIkReached = true;
+    bool ozzAimIkActive = false;
+    bool ozzAimIkReached = true;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -237,6 +250,20 @@ struct CharacterRigRuntimeControls {
     float animStateBlendScale = 1.0f;        // Multiplier for transition cross-fade durations [0.25..2.5]
     // M5.1 ozz-animation SIMD Sampling, Blending & Local-to-Model Backend
     bool ozzAnimationEnabled = true;         // Use ozz-animation SIMD backend when available (toggle for A/B validation)
+    // M5.2 ozz Partial-Body Masked Overlay, Additive Layer & Industrial IK (IKTwoBoneJob + IKAimJob)
+    CharacterOzzPartialMask ozzPartialMask = CharacterOzzPartialMask::Off; // UpperBody / RightArmWave / LeftArmOnly
+    std::string ozzPartialClipName = "Ashe_Wave"; // Clip layered onto masked upper-body / arm joints
+    float ozzPartialWeight = 1.0f;           // Partial overlay blend weight [0..1]
+    float ozzPartialPlaybackSpeed = 1.0f;    // Overlay clip playback speed [0.25..2.5]
+    bool ozzPartialLoop = true;              // Loop overlay clip continuously over locomotion
+    bool ozzAdditiveLayerEnabled = false;    // Enable true delta AdditiveAnimationBuilder layer in BlendingJob::additive_layers
+    std::string ozzAdditiveClipName = "Goetia_MageIdle"; // Clip baked into delta additive .additive.ozz
+    float ozzAdditiveWeight = 0.60f;         // Additive layer intensity [0..1]
+    CharacterOzzPartialMask ozzAdditiveMask = CharacterOzzPartialMask::UpperBody; // Per-joint mask for additive layer (Off=Full)
+    float ozzAdditivePlaybackSpeed = 1.0f;   // Additive layer playback speed [0.25..2.5]
+    bool ozzTwoBoneIkEnabled = true;         // Upgrade Stage 4 Leg IK to ozz::animation::IKTwoBoneJob with knee softening
+    float ozzLegIkSoften = 0.97f;            // IKTwoBoneJob soften ratio [0.85..1.0] (prevents straight-knee snap/pop)
+    bool ozzAimIkEnabled = true;             // Upgrade Stage 4.1 Spine2->Neck->Head gaze to child-to-parent ozz::animation::IKAimJob
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -588,6 +615,7 @@ private:
         std::vector<int32_t> trackToBone;
         uint32_t matchedTrackCount = 0u;
         uint32_t ozzClipId = UINT32_MAX;
+        mutable uint32_t ozzAdditiveClipId = UINT32_MAX;
     };
     struct StateMachineSlot {
         CharacterAnimStateId state = CharacterAnimStateId::Idle;
@@ -703,13 +731,33 @@ private:
     float crossFadeDurationSec_ = 0.0f;
     bool crossFadeActive_ = false;
 
-    // M5.1 ozz-animation SIMD Runtime & Auto-Cached Clip Engine
+    // M5.1 / M5.2 ozz-animation SIMD Runtime, Layered Blending & IK State
     CharacterOzzRuntime ozzRuntime_;
     std::vector<CharacterOzzBoneDesc> ozzBaseBones_;
     bool lastEvalUsedOzz_ = false;
     float lastAnimEvalUs_ = 0.0f;
     float lastOzzEvalUs_ = 0.0f;
     float lastLegacyEvalUs_ = 0.0f;
+    // M5.2 Cached joint-space IK axes (computed from exact restWorld on rig load)
+    float3 ozzLeftKneeMidAxisLocal_{-1.0f, 0.0f, 0.0f};
+    float3 ozzRightKneeMidAxisLocal_{-1.0f, 0.0f, 0.0f};
+    float3 ozzHeadForwardLocal_{0.0f, 0.0f, 1.0f};
+    float3 ozzHeadUpLocal_{0.0f, 1.0f, 0.0f};
+    float3 ozzNeckUpLocal_{0.0f, 1.0f, 0.0f};
+    float3 ozzSpine2UpLocal_{0.0f, 1.0f, 0.0f};
+    float3 ozzHeadEyeOffsetLocal_{0.0f, 0.04f, 0.08f};
+    // M5.2 Live partial/additive layer clocks & IK telemetry
+    float ozzPartialTimeSec_ = 0.0f;
+    float ozzAdditiveTimeSec_ = 0.0f;
+    bool ozzLastPartialActive_ = false;
+    std::string ozzLastPartialClipLabel_;
+    bool ozzLastAdditiveActive_ = false;
+    std::string ozzLastAdditiveClipLabel_;
+    bool ozzLastTwoBoneIkActive_ = false;
+    bool ozzLastLeftLegReached_ = true;
+    bool ozzLastRightLegReached_ = true;
+    bool ozzLastAimIkActive_ = false;
+    bool ozzLastAimReached_ = true;
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;

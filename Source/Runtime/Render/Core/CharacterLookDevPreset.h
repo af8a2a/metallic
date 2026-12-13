@@ -164,8 +164,21 @@ struct CharacterLookDevRigState {
     bool animApplyTurnRootYaw = true;
     bool animTimelineSyncExpressions = true;
     float animStateBlendScale = 1.0f;
-    // M5.1 ozz-animation SIMD Backend
+    // M5.1 / M5.2 ozz-animation SIMD Backend, Layered Blending & IK
     bool ozzAnimationEnabled = true;
+    CharacterOzzPartialMask ozzPartialMask = CharacterOzzPartialMask::Off;
+    std::string ozzPartialClipName = "Ashe_Wave";
+    float ozzPartialWeight = 1.0f;
+    float ozzPartialPlaybackSpeed = 1.0f;
+    bool ozzPartialLoop = true;
+    bool ozzAdditiveLayerEnabled = false;
+    std::string ozzAdditiveClipName = "Goetia_MageIdle";
+    float ozzAdditiveWeight = 0.65f;
+    CharacterOzzPartialMask ozzAdditiveMask = CharacterOzzPartialMask::UpperBody;
+    float ozzAdditivePlaybackSpeed = 1.0f;
+    bool ozzTwoBoneIkEnabled = true;
+    float ozzLegIkSoften = 0.97f;
+    bool ozzAimIkEnabled = true;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -946,6 +959,19 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.animTimelineSyncExpressions = controls.animTimelineSyncExpressions;
     state.animStateBlendScale = controls.animStateBlendScale;
     state.ozzAnimationEnabled = controls.ozzAnimationEnabled;
+    state.ozzPartialMask = controls.ozzPartialMask;
+    state.ozzPartialClipName = controls.ozzPartialClipName;
+    state.ozzPartialWeight = controls.ozzPartialWeight;
+    state.ozzPartialPlaybackSpeed = controls.ozzPartialPlaybackSpeed;
+    state.ozzPartialLoop = controls.ozzPartialLoop;
+    state.ozzAdditiveLayerEnabled = controls.ozzAdditiveLayerEnabled;
+    state.ozzAdditiveClipName = controls.ozzAdditiveClipName;
+    state.ozzAdditiveWeight = controls.ozzAdditiveWeight;
+    state.ozzAdditiveMask = controls.ozzAdditiveMask;
+    state.ozzAdditivePlaybackSpeed = controls.ozzAdditivePlaybackSpeed;
+    state.ozzTwoBoneIkEnabled = controls.ozzTwoBoneIkEnabled;
+    state.ozzLegIkSoften = controls.ozzLegIkSoften;
+    state.ozzAimIkEnabled = controls.ozzAimIkEnabled;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1047,6 +1073,19 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.animTimelineSyncExpressions = state.animTimelineSyncExpressions;
     inOutControls.animStateBlendScale = detail::finiteOrClamp(state.animStateBlendScale, 1.0f, 0.25f, 2.5f);
     inOutControls.ozzAnimationEnabled = state.ozzAnimationEnabled;
+    inOutControls.ozzPartialMask = state.ozzPartialMask;
+    inOutControls.ozzPartialClipName = state.ozzPartialClipName;
+    inOutControls.ozzPartialWeight = detail::finiteOrClamp(state.ozzPartialWeight, 1.0f, 0.0f, 1.0f);
+    inOutControls.ozzPartialPlaybackSpeed = detail::finiteOrClamp(state.ozzPartialPlaybackSpeed, 1.0f, 0.25f, 2.5f);
+    inOutControls.ozzPartialLoop = state.ozzPartialLoop;
+    inOutControls.ozzAdditiveLayerEnabled = state.ozzAdditiveLayerEnabled;
+    inOutControls.ozzAdditiveClipName = state.ozzAdditiveClipName;
+    inOutControls.ozzAdditiveWeight = detail::finiteOrClamp(state.ozzAdditiveWeight, 0.65f, 0.0f, 1.0f);
+    inOutControls.ozzAdditiveMask = state.ozzAdditiveMask;
+    inOutControls.ozzAdditivePlaybackSpeed = detail::finiteOrClamp(state.ozzAdditivePlaybackSpeed, 1.0f, 0.25f, 2.5f);
+    inOutControls.ozzTwoBoneIkEnabled = state.ozzTwoBoneIkEnabled;
+    inOutControls.ozzLegIkSoften = detail::finiteOrClamp(state.ozzLegIkSoften, 0.97f, 0.85f, 1.0f);
+    inOutControls.ozzAimIkEnabled = state.ozzAimIkEnabled;
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1272,6 +1311,19 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"animTimelineSyncExpressions", rig.animTimelineSyncExpressions},
             {"animStateBlendScale", detail::finiteOrClamp(rig.animStateBlendScale, 1.0f, 0.25f, 2.5f)},
             {"ozzAnimationEnabled", rig.ozzAnimationEnabled},
+            {"ozzPartialMask", characterOzzPartialMaskName(rig.ozzPartialMask)},
+            {"ozzPartialClipName", rig.ozzPartialClipName},
+            {"ozzPartialWeight", detail::finiteOrClamp(rig.ozzPartialWeight, 1.0f, 0.0f, 1.0f)},
+            {"ozzPartialPlaybackSpeed", detail::finiteOrClamp(rig.ozzPartialPlaybackSpeed, 1.0f, 0.25f, 2.5f)},
+            {"ozzPartialLoop", rig.ozzPartialLoop},
+            {"ozzAdditiveLayerEnabled", rig.ozzAdditiveLayerEnabled},
+            {"ozzAdditiveClipName", rig.ozzAdditiveClipName},
+            {"ozzAdditiveWeight", detail::finiteOrClamp(rig.ozzAdditiveWeight, 0.65f, 0.0f, 1.0f)},
+            {"ozzAdditiveMask", characterOzzPartialMaskName(rig.ozzAdditiveMask)},
+            {"ozzAdditivePlaybackSpeed", detail::finiteOrClamp(rig.ozzAdditivePlaybackSpeed, 1.0f, 0.25f, 2.5f)},
+            {"ozzTwoBoneIkEnabled", rig.ozzTwoBoneIkEnabled},
+            {"ozzLegIkSoften", detail::finiteOrClamp(rig.ozzLegIkSoften, 0.97f, 0.85f, 1.0f)},
+            {"ozzAimIkEnabled", rig.ozzAimIkEnabled},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1516,6 +1568,17 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "animTimelineSyncExpressions", dst.animTimelineSyncExpressions, "rig", outError) ||
             !detail::readOptionalFloat(r, "animStateBlendScale", 0.25f, 2.5f, dst.animStateBlendScale, "rig", outError) ||
             !detail::readOptionalBool(r, "ozzAnimationEnabled", dst.ozzAnimationEnabled, "rig", outError) ||
+            !detail::readOptionalString(r, "ozzPartialClipName", dst.ozzPartialClipName, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzPartialWeight", 0.0f, 1.0f, dst.ozzPartialWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzPartialPlaybackSpeed", 0.25f, 2.5f, dst.ozzPartialPlaybackSpeed, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzPartialLoop", dst.ozzPartialLoop, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzAdditiveLayerEnabled", dst.ozzAdditiveLayerEnabled, "rig", outError) ||
+            !detail::readOptionalString(r, "ozzAdditiveClipName", dst.ozzAdditiveClipName, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzAdditiveWeight", 0.0f, 1.0f, dst.ozzAdditiveWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzAdditivePlaybackSpeed", 0.25f, 2.5f, dst.ozzAdditivePlaybackSpeed, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzTwoBoneIkEnabled", dst.ozzTwoBoneIkEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzLegIkSoften", 0.85f, 1.0f, dst.ozzLegIkSoften, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzAimIkEnabled", dst.ozzAimIkEnabled, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -1529,10 +1592,30 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string animStateToken;
         std::string animTimelineToken;
         std::string facialPerfToken;
+        std::string ozzPartialMaskToken;
+        std::string ozzAdditiveMaskToken;
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
             !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
-            !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError)) {
+            !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError) ||
+            !detail::readOptionalString(r, "ozzPartialMask", ozzPartialMaskToken, "rig", outError) ||
+            !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        if (!ozzPartialMaskToken.empty()) {
+            const auto parsedMask = parseCharacterOzzPartialMask(ozzPartialMaskToken);
+            if (!parsedMask) {
+                outError = "Invalid rig.ozzPartialMask value '" + ozzPartialMaskToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.ozzPartialMask = *parsedMask;
+        }
+        if (!ozzAdditiveMaskToken.empty()) {
+            const auto parsedAddMask = parseCharacterOzzPartialMask(ozzAdditiveMaskToken);
+            if (!parsedAddMask) {
+                outError = "Invalid rig.ozzAdditiveMask value '" + ozzAdditiveMaskToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.ozzAdditiveMask = *parsedAddMask;
         }
         if (!animStateToken.empty()) {
             const auto parsedState = parseCharacterAnimStateId(animStateToken);

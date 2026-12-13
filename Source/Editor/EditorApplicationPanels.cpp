@@ -1447,15 +1447,28 @@ void EditorApplication::drawCharacterRigPanel()
             ? (100.0 * static_cast<double>(st.ozzTotalCompressedBytes) / static_cast<double>(st.ozzTotalSourceBytes))
             : 0.0;
         ImGui::TextDisabled(
-            "ozz-animation (M5.1): %s (%u jnts / %u SoA | %u clips, %.1f KiB [%.0f%%] | %.1f us%s)",
+            "ozz-animation (M5.1/M5.2): %s (%u jnts / %u SoA | %u clips [%u add], %.1f KiB [%.0f%%] | %.1f us%s)",
             st.ozzActive ? "SIMD Active" : "Legacy Scalar",
             st.ozzJointCount,
             st.ozzSoaJointCount,
             st.ozzCachedClipCount,
+            st.ozzAdditiveClipCount,
             static_cast<double>(st.ozzTotalCompressedBytes) / 1024.0,
             compPct,
             st.lastAnimEvalMicroseconds,
             (st.lastOzzEvalMicroseconds > 0.0f && st.lastLegacyEvalMicroseconds > 0.0f) ? " A/B" : "");
+        if (st.ozzPartialLayerActive || st.ozzAdditiveLayerActive || st.ozzTwoBoneIkActive || st.ozzAimIkActive) {
+            ImGui::TextDisabled(
+                "  M5.2 Live: Partial=%s (%u j) | Add=%s | IK2B=%s (L:%s R:%s) | IKAim=%s (%s)",
+                st.ozzPartialLayerActive ? render::characterOzzPartialMaskName(st.ozzPartialMask) : "off",
+                st.ozzPartialLayerActive ? st.ozzPartialMaskedJointCount : 0u,
+                st.ozzAdditiveLayerActive ? st.ozzAdditiveClipLabel.c_str() : "off",
+                st.ozzTwoBoneIkActive ? "on" : "off",
+                st.ozzLeftLegIkReached ? "ok" : "-",
+                st.ozzRightLegIkReached ? "ok" : "-",
+                st.ozzAimIkActive ? "on" : "off",
+                st.ozzAimIkReached ? "lock" : "-");
+        }
     }
     if (st.hasRigLogicDna) {
         ImGui::TextDisabled("OpenRigLogic DNA: %s (%s | GUI %u, Raw %u, PSD %u, Jnt %u, BS %u, Map %u | %.2f us)",
@@ -1675,6 +1688,102 @@ void EditorApplication::drawCharacterRigPanel()
                 ImGui::SameLine();
                 ImGui::TextDisabled("ozz %.1fus / legacy %.1fus",
                     st.lastOzzEvalMicroseconds, st.lastLegacyEvalMicroseconds);
+            }
+
+            if (ctrl.ozzAnimationEnabled &&
+                ImGui::TreeNodeEx("ozz Layered Blending & IK (M5.2)##AnimSM", ImGuiTreeNodeFlags_DefaultOpen)) {
+                static constexpr const char* kMaskLabels[] = {
+                    "Off (Full Body Base)",
+                    "Upper Body (Torso + Both Arms + Head)",
+                    "Upper Body (Keep Gaze)",
+                    "Right Arm Wave (Keep Left Arm Swing)",
+                    "Left Arm Gesture (Keep Right Arm Swing)",
+                };
+                // 1. Partial-Body Overlay Layer (BlendingJob::Layer::joint_weights)
+                int pMaskIdx = static_cast<int>(ctrl.ozzPartialMask);
+                if (ImGui::Combo("Partial Mask##OzzM52", &pMaskIdx, kMaskLabels, static_cast<int>(std::size(kMaskLabels)))) {
+                    ctrl.ozzPartialMask = static_cast<render::CharacterOzzPartialMask>(pMaskIdx);
+                    ctrlChanged = true;
+                }
+                if (ctrl.ozzPartialMask != render::CharacterOzzPartialMask::Off) {
+                    std::string pPreview = ctrl.ozzPartialClipName.empty() ? std::string("(none)") : ctrl.ozzPartialClipName;
+                    for (const auto& dc : discoveredAnimationClips_) {
+                        if (dc.name == ctrl.ozzPartialClipName) {
+                            pPreview = dc.label;
+                            break;
+                        }
+                    }
+                    if (ImGui::BeginCombo("Overlay Clip##OzzM52", pPreview.c_str())) {
+                        for (const auto& dc : discoveredAnimationClips_) {
+                            const bool sel = (dc.name == ctrl.ozzPartialClipName);
+                            if (ImGui::Selectable(dc.label.c_str(), sel)) {
+                                ctrl.ozzPartialClipName = dc.name;
+                                ctrlChanged = true;
+                            }
+                            if (sel) { ImGui::SetItemDefaultFocus(); }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ctrlChanged |= ImGui::SliderFloat("Overlay Weight##OzzM52", &ctrl.ozzPartialWeight, 0.0f, 1.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Overlay Speed##OzzM52", &ctrl.ozzPartialPlaybackSpeed, 0.25f, 2.50f, "%.2fx");
+                    ctrlChanged |= ImGui::Checkbox("Loop Overlay##OzzM52", &ctrl.ozzPartialLoop);
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Masked: %u joints", st.ozzPartialMaskedJointCount);
+                }
+
+                // 2. True Additive Clip Layer (AdditiveAnimationBuilder + BlendingJob::additive_layers)
+                ImGui::Separator();
+                ctrlChanged |= ImGui::Checkbox("Additive Delta Layer##OzzM52", &ctrl.ozzAdditiveLayerEnabled);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Auto-bakes sibling .additive.ozz via ozz::AdditiveAnimationBuilder and blends via BlendingJob::additive_layers.");
+                }
+                if (ctrl.ozzAdditiveLayerEnabled) {
+                    std::string aPreview = ctrl.ozzAdditiveClipName.empty() ? std::string("(none)") : ctrl.ozzAdditiveClipName;
+                    for (const auto& dc : discoveredAnimationClips_) {
+                        if (dc.name == ctrl.ozzAdditiveClipName) {
+                            aPreview = dc.label;
+                            break;
+                        }
+                    }
+                    if (ImGui::BeginCombo("Additive Clip##OzzM52", aPreview.c_str())) {
+                        for (const auto& dc : discoveredAnimationClips_) {
+                            const bool sel = (dc.name == ctrl.ozzAdditiveClipName);
+                            if (ImGui::Selectable(dc.label.c_str(), sel)) {
+                                ctrl.ozzAdditiveClipName = dc.name;
+                                ctrlChanged = true;
+                            }
+                            if (sel) { ImGui::SetItemDefaultFocus(); }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    int aMaskIdx = static_cast<int>(ctrl.ozzAdditiveMask);
+                    if (ImGui::Combo("Additive Mask##OzzM52", &aMaskIdx, kMaskLabels, static_cast<int>(std::size(kMaskLabels)))) {
+                        ctrl.ozzAdditiveMask = static_cast<render::CharacterOzzPartialMask>(aMaskIdx);
+                        ctrlChanged = true;
+                    }
+                    ctrlChanged |= ImGui::SliderFloat("Additive Weight##OzzM52", &ctrl.ozzAdditiveWeight, 0.0f, 1.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Additive Speed##OzzM52", &ctrl.ozzAdditivePlaybackSpeed, 0.25f, 2.50f, "%.2fx");
+                }
+
+                // 3. Industrial ozz IK Jobs (IKTwoBoneJob Soften + IKAimJob Multi-Joint Chain)
+                ImGui::Separator();
+                ctrlChanged |= ImGui::Checkbox("ozz::IKTwoBoneJob (Knee Anti-Pop)##OzzM52", &ctrl.ozzTwoBoneIkEnabled);
+                if (ctrl.ozzTwoBoneIkEnabled) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(st.ozzTwoBoneIkActive ? "[L:%s R:%s]" : "[Standby]",
+                        st.ozzLeftLegIkReached ? "OK" : "Soft",
+                        st.ozzRightLegIkReached ? "OK" : "Soft");
+                    ctrlChanged |= ImGui::SliderFloat("Knee Soften##OzzM52", &ctrl.ozzLegIkSoften, 0.85f, 1.00f, "%.3f");
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("1.0 = hard lock; 0.96-0.98 = smooth knee deceleration near full extension to eliminate pop.");
+                    }
+                }
+                ctrlChanged |= ImGui::Checkbox("ozz::IKAimJob (Head->Neck->Spine2)##OzzM52", &ctrl.ozzAimIkEnabled);
+                if (ctrl.ozzAimIkEnabled) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(st.ozzAimIkActive ? (st.ozzAimIkReached ? "[Locked]" : "[Clamped]") : "[Standby]");
+                }
+                ImGui::TreePop();
             }
         }
         ctrlChanged |= ImGui::SliderFloat("Playback Speed##AnimSM", &ctrl.clipPlaybackSpeed, 0.10f, 2.50f, "%.2fx");

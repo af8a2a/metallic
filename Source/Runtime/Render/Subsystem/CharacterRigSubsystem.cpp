@@ -840,6 +840,17 @@ void CharacterRigSubsystem::clearRigData()
     lastAnimEvalUs_ = 0.0f;
     lastOzzEvalUs_ = 0.0f;
     lastLegacyEvalUs_ = 0.0f;
+    ozzPartialTimeSec_ = 0.0f;
+    ozzAdditiveTimeSec_ = 0.0f;
+    ozzLastPartialActive_ = false;
+    ozzLastPartialClipLabel_.clear();
+    ozzLastAdditiveActive_ = false;
+    ozzLastAdditiveClipLabel_.clear();
+    ozzLastTwoBoneIkActive_ = false;
+    ozzLastLeftLegReached_ = true;
+    ozzLastRightLegReached_ = true;
+    ozzLastAimIkActive_ = false;
+    ozzLastAimReached_ = true;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -968,7 +979,7 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
         return true;
     }
     if (controls_.posePreset == CharacterPosePreset::AnimationClip &&
-        activeClip_ && activeClip_->valid() && controls_.clipPlaying) {
+        activeClip_ && (activeClip_->valid() || activeClipOzzId_ != UINT32_MAX) && controls_.clipPlaying) {
         return true;
     }
     if (controls_.posePreset == CharacterPosePreset::AnimationStateMachine &&
@@ -1501,6 +1512,7 @@ void CharacterRigSubsystem::rebindClipBankToSkeleton()
             continue;
         }
         entry->ozzClipId = UINT32_MAX;
+        entry->ozzAdditiveClipId = UINT32_MAX;
         const bool isNativeOzz = !entry->clip->filePath.empty() &&
             entry->clip->filePath.filename().string().ends_with(kCharacterOzzAnimExtension);
         if (isNativeOzz) {
@@ -2596,6 +2608,18 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.lastAnimEvalMicroseconds = lastAnimEvalUs_;
     st.lastOzzEvalMicroseconds = lastOzzEvalUs_;
     st.lastLegacyEvalMicroseconds = lastLegacyEvalUs_;
+    st.ozzAdditiveClipCount = ozzSt.additiveClipCount;
+    st.ozzPartialLayerActive = ozzLastPartialActive_;
+    st.ozzPartialMask = controls_.ozzPartialMask;
+    st.ozzPartialClipLabel = ozzLastPartialClipLabel_;
+    st.ozzPartialMaskedJointCount = ozzRuntime_.maskedJointCount(controls_.ozzPartialMask);
+    st.ozzAdditiveLayerActive = ozzLastAdditiveActive_;
+    st.ozzAdditiveClipLabel = ozzLastAdditiveClipLabel_;
+    st.ozzTwoBoneIkActive = ozzLastTwoBoneIkActive_;
+    st.ozzLeftLegIkReached = ozzLastLeftLegReached_;
+    st.ozzRightLegIkReached = ozzLastRightLegReached_;
+    st.ozzAimIkActive = ozzLastAimIkActive_;
+    st.ozzAimIkReached = ozzLastAimReached_;
     return st;
 }
 
@@ -2623,6 +2647,10 @@ std::vector<CharacterRigSubsystem::OzzBenchmarkCase> CharacterRigSubsystem::runO
     controls_.smpPhysicsEnabled = false;
     controls_.softBodyEnabled = false;
     controls_.facialAnimationEnabled = false;
+    controls_.ozzPartialMask = CharacterOzzPartialMask::Off;
+    controls_.ozzAdditiveLayerEnabled = false;
+    controls_.ozzTwoBoneIkEnabled = false;
+    controls_.ozzAimIkEnabled = false;
     rebuildTimelineIfNeeded();
 
     struct CaseSpec {
@@ -3473,6 +3501,36 @@ bool CharacterRigSubsystem::loadRigManifest(
         if (!ozzSkelRes) {
             spdlog::warn("[CharacterOzz] Skeleton init skipped (legacy scalar active): {}",
                 ozzErr.empty() ? errorToString(ozzSkelRes.error()) : ozzErr);
+        } else {
+            // M5.2 Configure hierarchical partial-body weight masks & exact rest-pose IK local axes
+            ozzRuntime_.configureStandardBodyMasks(
+                bSpine1_, bSpine2_, bNeck_, bHead_, bLClav_, bLUArm_, bRClav_, bRUArm_);
+            auto worldAxisInRestLocal = [&](int32_t boneIdx, float3 axisW, float3 fallback) -> float3 {
+                if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= bones_.size()) {
+                    return fallback;
+                }
+                const float4x4 rT = transpose3x3(orthonormalize3x3(bones_[static_cast<size_t>(boneIdx)].restWorld));
+                const float3 v = transformVector3x3(rT, axisW);
+                const float len = length(v);
+                return (len > 1e-5f) ? (v * (1.0f / len)) : fallback;
+            };
+            // In RH metric space (+X left, +Y up, +Z forward), +rot around -X opens the knee (straightens calf forward)
+            ozzLeftKneeMidAxisLocal_  = worldAxisInRestLocal(bLCalf_, float3(-1.0f, 0.0f, 0.0f), float3(-1.0f, 0.0f, 0.0f));
+            ozzRightKneeMidAxisLocal_ = worldAxisInRestLocal(bRCalf_, float3(-1.0f, 0.0f, 0.0f), float3(-1.0f, 0.0f, 0.0f));
+            ozzHeadForwardLocal_      = worldAxisInRestLocal(bHead_,  float3( 0.0f, 0.0f, 1.0f), float3( 0.0f, 0.0f, 1.0f));
+            ozzHeadUpLocal_           = worldAxisInRestLocal(bHead_,  float3( 0.0f, 1.0f, 0.0f), float3( 0.0f, 1.0f, 0.0f));
+            ozzNeckUpLocal_           = worldAxisInRestLocal(bNeck_,  float3( 0.0f, 1.0f, 0.0f), float3( 0.0f, 1.0f, 0.0f));
+            ozzSpine2UpLocal_         = worldAxisInRestLocal(bSpine2_, float3(0.0f, 1.0f, 0.0f), float3( 0.0f, 1.0f, 0.0f));
+            if (bHead_ >= 0 && static_cast<size_t>(bHead_) < bones_.size() &&
+                bEyeL_ >= 0 && static_cast<size_t>(bEyeL_) < bones_.size() &&
+                bEyeR_ >= 0 && static_cast<size_t>(bEyeR_) < bones_.size()) {
+                const float3 eyeMidW = (matrixTranslation(bones_[bEyeL_].restWorld) + matrixTranslation(bones_[bEyeR_].restWorld)) * 0.5f;
+                float4x4 headRestInv = bones_[bHead_].restWorld;
+                headRestInv.Invert();
+                ozzHeadEyeOffsetLocal_ = transformPoint3x4(headRestInv, eyeMidW);
+            } else {
+                ozzHeadEyeOffsetLocal_ = float3(0.0f, 0.04f, 0.08f);
+            }
         }
     }
 
@@ -5126,11 +5184,21 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t fpSpeech;
         uint8_t fpHeadGaze;
         uint8_t ozzActive;
+        uint8_t ozzPartialMask;
+        uint8_t ozzAdditiveEnabled;
+        uint8_t ozzAdditiveMask;
+        uint8_t ozzTwoBoneIk;
+        uint8_t ozzAimIk;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
         uint64_t rigLogicSerial;
         float procHeel;
+        float ozzPartialWeightKey;
+        float ozzPartialTimeKey;
+        float ozzAdditiveWeightKey;
+        float ozzAdditiveTimeKey;
+        float ozzLegSoftenKey;
         float breathPhase;
         float breathLipKey;
         float timeKey;
@@ -5177,6 +5245,22 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         controls_.headGazeFollowWeight > 1e-4f && bHead_ >= 0;
     const bool rigLogicActive = facialActive && controls_.rigLogicEnabled && rigLogicEvaluator_.loaded();
     const bool ozzWanted = controls_.ozzAnimationEnabled && ozzRuntime_.isReady();
+    const bool ozzPartialRequested = ozzWanted && anyClipDrivenMode &&
+        controls_.ozzPartialMask != CharacterOzzPartialMask::Off &&
+        controls_.ozzPartialWeight > 1e-4f && !controls_.ozzPartialClipName.empty();
+    const bool ozzAdditiveRequested = ozzWanted && anyClipDrivenMode &&
+        controls_.ozzAdditiveLayerEnabled &&
+        controls_.ozzAdditiveWeight > 1e-4f && !controls_.ozzAdditiveClipName.empty();
+    const float ozzPartialSampleTime = ozzPartialRequested
+        ? ((controls_.fixedTimeSeconds >= 0.0f)
+            ? (controls_.fixedTimeSeconds * std::clamp(controls_.ozzPartialPlaybackSpeed, 0.25f, 2.5f))
+            : ozzPartialTimeSec_)
+        : 0.0f;
+    const float ozzAdditiveSampleTime = ozzAdditiveRequested
+        ? ((controls_.fixedTimeSeconds >= 0.0f)
+            ? (controls_.fixedTimeSeconds * std::clamp(controls_.ozzAdditivePlaybackSpeed, 0.25f, 2.5f))
+            : ozzAdditiveTimeSec_)
+        : 0.0f;
     const PoseParamsKey key{
         uint8_t(controls_.enabled ? 1 : 0),
         static_cast<uint8_t>(controls_.posePreset),
@@ -5206,11 +5290,21 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.facialPerformanceSpeechEnabled ? 1 : 0),
         uint8_t(controls_.facialPerformanceHeadGazeAccents ? 1 : 0),
         uint8_t(ozzWanted ? 1 : 0),
+        static_cast<uint8_t>(controls_.ozzPartialMask),
+        uint8_t(ozzAdditiveRequested ? 1 : 0),
+        static_cast<uint8_t>(controls_.ozzAdditiveMask),
+        uint8_t(controls_.ozzTwoBoneIkEnabled ? 1 : 0),
+        uint8_t(controls_.ozzAimIkEnabled ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
         rigLogicActive ? rigLogicSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
+        ozzPartialRequested ? std::round(controls_.ozzPartialWeight * 1000.0f) : 0.0f,
+        ozzPartialRequested ? std::round(ozzPartialSampleTime * 10000.0f) : 0.0f,
+        ozzAdditiveRequested ? std::round(controls_.ozzAdditiveWeight * 1000.0f) : 0.0f,
+        ozzAdditiveRequested ? std::round(ozzAdditiveSampleTime * 10000.0f) : 0.0f,
+        std::round(controls_.ozzLegIkSoften * 1000.0f),
         std::round(breathPhase * 10000.0f),
         std::round(breathLipEnv * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
@@ -5241,6 +5335,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     if (rigLogicActive && !rigLogicGuiValues_.empty()) {
         sig = fnv1aHashBytes(rigLogicGuiValues_.data(), rigLogicGuiValues_.size() * sizeof(float), sig);
     }
+    if (ozzPartialRequested) {
+        sig = fnv1aHashBytes(controls_.ozzPartialClipName.data(), controls_.ozzPartialClipName.size(), sig);
+    }
+    if (ozzAdditiveRequested) {
+        sig = fnv1aHashBytes(controls_.ozzAdditiveClipName.data(), controls_.ozzAdditiveClipName.size(), sig);
+    }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
         !clipPlayingActive && !smPlayingActive && !facialPerfPlayingActive &&
         !crossFadeActive_ && !headGazeConverging_ &&
@@ -5253,6 +5353,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     poseSignatureHash_ = sig;
     poseDirty_ = false;
     outGeometryChanged = true;
+
+    ozzLastPartialActive_ = false;
+    ozzLastPartialClipLabel_.clear();
+    ozzLastAdditiveActive_ = false;
+    ozzLastAdditiveClipLabel_.clear();
+    ozzLastTwoBoneIkActive_ = false;
+    ozzLastLeftLegReached_ = false;
+    ozzLastRightLegReached_ = false;
+    ozzLastAimIkActive_ = false;
+    ozzLastAimReached_ = false;
 
     // Evaluate M4.5C Parallel Procedural Facial Performance & Co-Articulated Speech Visemes once per frame
     CharacterFacialPerformanceSample perfSample{};
@@ -5321,6 +5431,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
     const auto animEvalT0 = std::chrono::steady_clock::now();
     bool ozzPathUsed = false;
+    bool ozzBreathAppliedInBlendingJob = false;
     std::vector<float4x4> localMats;
     auto ensureLocalMatsInitialized = [&]() {
         if (localMats.size() == n) {
@@ -5334,6 +5445,105 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     if (!ozzWanted || !anyClipDrivenMode) {
         ensureLocalMatsInitialized();
     }
+
+    // M5.2 Unified ozz-animation single-pass SIMD multi-layer evaluator:
+    // Base (1 or 2 clips) + optional Partial-Body Mask Layer + optional Additive Clip + Procedural Breathing Additive.
+    auto evaluateOzzBaseAndLayers = [&](
+        uint32_t baseInClipId, float baseInTimeSec, bool baseInLoop,
+        uint32_t baseOutClipId, float baseOutTimeSec, bool baseOutLoop, float baseBlendAlpha) -> bool
+    {
+        if (!ozzWanted || baseInClipId == UINT32_MAX) {
+            return false;
+        }
+        CharacterOzzLayeredEvalRequest req{};
+        req.baseInClipId = baseInClipId;
+        req.baseInTimeSec = baseInTimeSec;
+        req.baseInLoop = baseInLoop;
+        req.baseOutClipId = baseOutClipId;
+        req.baseOutTimeSec = baseOutTimeSec;
+        req.baseOutLoop = baseOutLoop;
+        req.baseBlendAlpha = baseBlendAlpha;
+
+        std::string resolvedPartialLabel;
+        if (ozzPartialRequested) {
+            if (const BoundAnimClip* pBound = resolveAndLoadBoundClip(controls_.ozzPartialClipName);
+                pBound != nullptr && pBound->ozzClipId != UINT32_MAX) {
+                req.partialClipId = pBound->ozzClipId;
+                req.partialTimeSec = ozzPartialSampleTime;
+                req.partialLoop = controls_.ozzPartialLoop;
+                req.partialMask = controls_.ozzPartialMask;
+                req.partialWeight = std::clamp(controls_.ozzPartialWeight, 0.0f, 1.0f);
+                resolvedPartialLabel = pBound->clip ? pBound->clip->label : controls_.ozzPartialClipName;
+            }
+        }
+
+        std::string resolvedAdditiveLabel;
+        if (ozzAdditiveRequested) {
+            if (const BoundAnimClip* aBound = resolveAndLoadBoundClip(controls_.ozzAdditiveClipName);
+                aBound != nullptr && aBound->clip && aBound->clip->valid()) {
+                if (aBound->ozzAdditiveClipId == UINT32_MAX && !ozzBaseBones_.empty()) {
+                    std::string addErr;
+                    auto addRes = ozzRuntime_.ensureAdditiveClipFromMcAnim(*aBound->clip, ozzBaseBones_, &addErr);
+                    if (addRes) {
+                        aBound->ozzAdditiveClipId = *addRes;
+                    } else {
+                        spdlog::warn("[CharacterOzz] Additive delta bake failed for '{}': {}",
+                            aBound->clip->name, addErr);
+                    }
+                }
+                if (aBound->ozzAdditiveClipId != UINT32_MAX) {
+                    req.additiveClipId = aBound->ozzAdditiveClipId;
+                    req.additiveTimeSec = ozzAdditiveSampleTime;
+                    req.additiveLoop = true;
+                    req.additiveWeight = std::clamp(controls_.ozzAdditiveWeight, 0.0f, 1.0f);
+                    req.additiveMask = controls_.ozzAdditiveMask;
+                    resolvedAdditiveLabel = aBound->clip->label;
+                }
+            }
+        }
+
+        const bool hasDualBase = (baseOutClipId != UINT32_MAX && baseBlendAlpha > 0.0001f && baseBlendAlpha < 0.9999f);
+        const bool hasPartialLayer = (req.partialClipId != UINT32_MAX && req.partialWeight > 1e-4f &&
+            req.partialMask != CharacterOzzPartialMask::Off);
+        const bool hasAdditiveClipLayer = (req.additiveClipId != UINT32_MAX && req.additiveWeight > 1e-4f);
+
+        // When BlendingJob runs (dual blend, partial layer, or additive clip), fold thoracic breathing directly
+        // into BlendingJob::additive_layers in the same 4-wide SIMD pass!
+        if (breathingApplied && std::abs(breathPhase) > 1e-6f &&
+            (hasDualBase || hasPartialLayer || hasAdditiveClipLayer)) {
+            ozzRuntime_.resetProceduralAdditive();
+            auto addBreathBone = [&](int32_t boneIdx, float3 axisWorld, float angleRad) {
+                if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n || std::abs(angleRad) < 1e-7f) {
+                    return;
+                }
+                const float4x4 Rrest = orthonormalize3x3(bones_[boneIdx].restWorld);
+                const float4x4 dLocal = transpose3x3(Rrest) * makeRotationAxisAngle(axisWorld, angleRad) * Rrest;
+                ozzRuntime_.setProceduralAdditiveRotMat3(boneIdx, dLocal);
+            };
+            const float bp = breathPhase;
+            addBreathBone(bSpine1_, float3(1.0f, 0.0f, 0.0f), -0.9f * bp * kDegToRad);
+            addBreathBone(bSpine2_, float3(1.0f, 0.0f, 0.0f), -1.3f * bp * kDegToRad);
+            addBreathBone(bLClav_,  float3(0.0f, 0.0f, 1.0f),  0.8f * bp * kDegToRad);
+            addBreathBone(bRClav_,  float3(0.0f, 0.0f, 1.0f), -0.8f * bp * kDegToRad);
+            addBreathBone(bHead_,   float3(1.0f, 0.0f, 0.0f),  1.2f * bp * kDegToRad);
+            req.includeProceduralAdditive = true;
+            req.proceduralAdditiveWeight = 1.0f;
+        }
+
+        if (!ozzRuntime_.evaluateLayeredPose(req)) {
+            return false;
+        }
+        ozzBreathAppliedInBlendingJob = req.includeProceduralAdditive;
+        ozzLastPartialActive_ = hasPartialLayer;
+        if (hasPartialLayer) {
+            ozzLastPartialClipLabel_ = std::move(resolvedPartialLabel);
+        }
+        ozzLastAdditiveActive_ = hasAdditiveClipLayer;
+        if (hasAdditiveClipLayer) {
+            ozzLastAdditiveClipLabel_ = std::move(resolvedAdditiveLabel);
+        }
+        return true;
+    };
 
     // ------------------------------------------------------------------------
     // Stage 1: Procedural Ankle High-Heel Driver (only in ProceduralAnklePose)
@@ -5581,8 +5791,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
     } else if (clipModeActive) {
         if (ozzWanted && activeClipOzzId_ != UINT32_MAX &&
-            ozzRuntime_.sampleSingle(activeClipOzzId_, sampleClipTime, controls_.clipLoop)) {
-            // M5.1 ozz-animation 4-wide SIMD SamplingJob
+            evaluateOzzBaseAndLayers(activeClipOzzId_, sampleClipTime, controls_.clipLoop, UINT32_MAX, 0.0f, true, 1.0f)) {
+            // M5.1/M5.2 ozz-animation 4-wide SIMD SamplingJob + Layered BlendingJob
             ozzPathUsed = true;
         } else if (activeClip_ && activeClip_->valid()) {
             ensureLocalMatsInitialized();
@@ -5696,19 +5906,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
             if (ozzWanted && inBound != nullptr && inBound->ozzClipId != UINT32_MAX &&
                 (outBound == nullptr || outBound->ozzClipId != UINT32_MAX)) {
-                // M5.1 ozz-animation SIMD SamplingJob + BlendingJob (zero mat4 <-> TRS decomposition!)
+                // M5.1/M5.2 ozz-animation SIMD SamplingJob + Multi-Layer BlendingJob (zero mat4 <-> TRS decomposition!)
                 if (outBound != nullptr) {
-                    ozzPathUsed = ozzRuntime_.sampleAndBlendTwo(
-                        outBound->ozzClipId, outTime, outLoop,
+                    ozzPathUsed = evaluateOzzBaseAndLayers(
                         inBound->ozzClipId, localT * seg.playbackSpeed, seg.loopClip,
-                        blendAlpha);
+                        outBound->ozzClipId, outTime, outLoop, blendAlpha);
                     smOutgoing_.state = outState;
                     smLastOutgoingLabel_ = outBound->clip->label;
                     smLastBlendActive_ = true;
                     smLastBlendAlpha_ = blendAlpha;
                 } else {
-                    ozzPathUsed = ozzRuntime_.sampleSingle(
-                        inBound->ozzClipId, localT * seg.playbackSpeed, seg.loopClip);
+                    ozzPathUsed = evaluateOzzBaseAndLayers(
+                        inBound->ozzClipId, localT * seg.playbackSpeed, seg.loopClip,
+                        UINT32_MAX, 0.0f, true, 1.0f);
                 }
             }
             if (!ozzPathUsed) {
@@ -5764,14 +5974,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 if (ozzWanted && smCurrent_.bound->ozzClipId != UINT32_MAX &&
                     (!useDualBlend || smOutgoing_.bound->ozzClipId != UINT32_MAX)) {
                     if (useDualBlend) {
-                        ozzPathUsed = ozzRuntime_.sampleAndBlendTwo(
-                            smOutgoing_.bound->ozzClipId, smOutgoing_.clipTimeSec, smOutgoing_.loop,
+                        ozzPathUsed = evaluateOzzBaseAndLayers(
                             smCurrent_.bound->ozzClipId, inTime, smCurrent_.loop,
+                            smOutgoing_.bound->ozzClipId, smOutgoing_.clipTimeSec, smOutgoing_.loop,
                             alpha);
                         smLastOutgoingLabel_ = smOutgoing_.bound->clip->label;
                     } else {
-                        ozzPathUsed = ozzRuntime_.sampleSingle(
-                            smCurrent_.bound->ozzClipId, inTime, smCurrent_.loop);
+                        ozzPathUsed = evaluateOzzBaseAndLayers(
+                            smCurrent_.bound->ozzClipId, inTime, smCurrent_.loop,
+                            UINT32_MAX, 0.0f, true, 1.0f);
                         if (useSnapBlend) {
                             smSnapshotBlendPending = true;
                             smSnapshotBlendAlpha = alpha;
@@ -5850,8 +6061,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
     // ------------------------------------------------------------------------
     // Stage 3: Subtle Live Thoracic Breathing Layer (even in BindAPose / Clip mode if enabled)
+    // (Skipped when already folded into ozz BlendingJob::additive_layers above!)
     // ------------------------------------------------------------------------
-    if (breathingApplied && std::abs(breathPhase) > 1e-6f) {
+    if (breathingApplied && std::abs(breathPhase) > 1e-6f && !ozzBreathAppliedInBlendingJob) {
         const float bp = breathPhase;
         applyBoneWorldDelta(bSpine1_, float3(1.0f, 0.0f, 0.0f), -0.9f * bp * kDegToRad);
         applyBoneWorldDelta(bSpine2_, float3(1.0f, 0.0f, 0.0f), -1.3f * bp * kDegToRad);
@@ -5993,8 +6205,35 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
-    // Stage 4: 2-Bone Analytical Leg IK + Ground Pinning + Foot Leveling
+    // Stage 4: M5.2 Industrial ozz::IKTwoBoneJob (Soften Anti-Pop) / Analytical Leg IK + Foot Leveling
     // ------------------------------------------------------------------------
+    bool ozzIkReady = ozzPathUsed;
+    auto ensureOzzIkReady = [&]() -> bool {
+        if (ozzIkReady) {
+            return true;
+        }
+        if (!ozzWanted || !ozzRuntime_.isReady()) {
+            return false;
+        }
+        ensureLocalMatsInitialized();
+        ozzRuntime_.loadWorkingFromLocalMats(localMats);
+        ozzRuntime_.runLocalToModel(currentWorldMats_);
+        refreshCustomSuffixBones();
+        ozzIkReady = true;
+        return true;
+    };
+    auto computeLegPoleDir = [&](float lateralBias) -> float3 {
+        float3 poleDir(lateralBias, 0.0f, 1.0f);
+        if (bRoot_ >= 0 && static_cast<size_t>(bRoot_) < currentWorldMats_.size() &&
+            static_cast<size_t>(bRoot_) < bones_.size()) {
+            const float4x4 rRootDelta = orthonormalize3x3(currentWorldMats_[bRoot_]) *
+                transpose3x3(orthonormalize3x3(bones_[bRoot_].restWorld));
+            poleDir = transformVector3x3(rRootDelta, poleDir);
+        }
+        const float pLen = length(poleDir);
+        return (pLen > 1e-5f) ? (poleDir * (1.0f / pLen)) : float3(0.0f, 0.0f, 1.0f);
+    };
+
     if (anyClipDrivenMode) {
         // Clip-aware high-heel plantarflexion & non-destructive floor penetration protection:
         // preserves lifted swing foot arcs during locomotion while preventing stance soles
@@ -6009,17 +6248,42 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float floorRFootY = restRFootY + proceduralLift;
             const float3 curLFoot = matrixTranslation(currentWorldMats_[bLFoot_]);
             const float3 curRFoot = matrixTranslation(currentWorldMats_[bRFoot_]);
+            const bool useOzzLegIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
             if (curLFoot.y < floorLFootY - 0.001f) {
                 const float3 clampedL(curLFoot.x, floorLFootY, curLFoot.z);
-                solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f,
-                    ozzPathUsed ? &ozzRuntime_ : nullptr);
-                clipLegAdjusted = true;
+                if (useOzzLegIk) {
+                    bool reachedL = false;
+                    if (ozzRuntime_.solveTwoBoneIk(
+                            bLThigh_, bLCalf_, bLFoot_, clampedL,
+                            ozzLeftKneeMidAxisLocal_, computeLegPoleDir(+0.10f),
+                            controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedL)) {
+                        ozzLastTwoBoneIkActive_ = true;
+                        ozzLastLeftLegReached_ = reachedL;
+                        clipLegAdjusted = true;
+                    }
+                } else {
+                    solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f,
+                        ozzIkReady ? &ozzRuntime_ : nullptr);
+                    clipLegAdjusted = true;
+                }
             }
             if (curRFoot.y < floorRFootY - 0.001f) {
                 const float3 clampedR(curRFoot.x, floorRFootY, curRFoot.z);
-                solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f,
-                    ozzPathUsed ? &ozzRuntime_ : nullptr);
-                clipLegAdjusted = true;
+                if (useOzzLegIk) {
+                    bool reachedR = false;
+                    if (ozzRuntime_.solveTwoBoneIk(
+                            bRThigh_, bRCalf_, bRFoot_, clampedR,
+                            ozzRightKneeMidAxisLocal_, computeLegPoleDir(-0.10f),
+                            controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedR)) {
+                        ozzLastTwoBoneIkActive_ = true;
+                        ozzLastRightLegReached_ = reachedR;
+                        clipLegAdjusted = true;
+                    }
+                } else {
+                    solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f,
+                        ozzIkReady ? &ozzRuntime_ : nullptr);
+                    clipLegAdjusted = true;
+                }
             }
         }
         if (anklePlantarRad > 1e-5f) {
@@ -6027,14 +6291,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             applyBoneWorldDelta(bRFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
             applyBoneWorldDelta(bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
             applyBoneWorldDelta(bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
-            if (ozzPathUsed) {
+            if (ozzIkReady) {
                 ozzRuntime_.runLocalToModelSubtree(bLFoot_, currentWorldMats_);
                 ozzRuntime_.runLocalToModelSubtree(bRFoot_, currentWorldMats_);
             }
             clipLegAdjusted = true;
         }
         if (clipLegAdjusted) {
-            if (ozzPathUsed) {
+            if (ozzIkReady) {
                 refreshCustomSuffixBones();
             } else {
                 runFk();
@@ -6058,8 +6322,25 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 restRFoot.y + proceduralLift + rightFootLiftOffset,
                 restRFoot.z + rightFootFwdOffset);
 
-            solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, targetLFoot, +0.10f);
-            solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, targetRFoot, -0.10f);
+            const bool useOzzLegIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
+            if (useOzzLegIk) {
+                bool reachedL = false;
+                bool reachedR = false;
+                const bool okL = ozzRuntime_.solveTwoBoneIk(
+                    bLThigh_, bLCalf_, bLFoot_, targetLFoot,
+                    ozzLeftKneeMidAxisLocal_, computeLegPoleDir(+0.10f),
+                    controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedL);
+                const bool okR = ozzRuntime_.solveTwoBoneIk(
+                    bRThigh_, bRCalf_, bRFoot_, targetRFoot,
+                    ozzRightKneeMidAxisLocal_, computeLegPoleDir(-0.10f),
+                    controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedR);
+                ozzLastTwoBoneIkActive_ = (okL || okR);
+                ozzLastLeftLegReached_ = reachedL;
+                ozzLastRightLegReached_ = reachedR;
+            } else {
+                solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, targetLFoot, +0.10f);
+                solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, targetRFoot, -0.10f);
+            }
 
             // Keep both feet flat on floor (+ procedural plantarflexion + walk heel/toe pitch + turnout yaw)
             auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg) {
@@ -6071,16 +6352,31 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     orthonormalize3x3(bones_[footIdx].restWorld);
                 const float4x4 Rcur = orthonormalize3x3(currentWorldMats_[footIdx]);
                 const float4x4 dLocal = transpose3x3(Rcur) * RdesiredFoot;
-                localMats[footIdx] = localMats[footIdx] * dLocal;
                 const float totalToeRad = -anklePlantarRad * 0.85f + extraToeDeg * kDegToRad;
-                if (toeIdx >= 0 && std::abs(totalToeRad) > 1e-5f) {
-                    applyWorldDeltaRotation(localMats, toeIdx, float3(1.0f, 0.0f, 0.0f), totalToeRad);
+                if (ozzIkReady) {
+                    ozzRuntime_.postMultiplyLocalRotMat3(footIdx, dLocal);
+                    if (toeIdx >= 0 && std::abs(totalToeRad) > 1e-5f) {
+                        const float4x4 RrestToe = orthonormalize3x3(bones_[toeIdx].restWorld);
+                        const float4x4 dToe = transpose3x3(RrestToe) *
+                            makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), totalToeRad) * RrestToe;
+                        ozzRuntime_.postMultiplyLocalRotMat3(toeIdx, dToe);
+                    }
+                    ozzRuntime_.runLocalToModelSubtree(footIdx, currentWorldMats_);
+                } else {
+                    localMats[footIdx] = localMats[footIdx] * dLocal;
+                    if (toeIdx >= 0 && std::abs(totalToeRad) > 1e-5f) {
+                        applyWorldDeltaRotation(localMats, toeIdx, float3(1.0f, 0.0f, 0.0f), totalToeRad);
+                    }
                 }
             };
             levelFoot(bLFoot_, bLToe_, leftFootYawDeg, leftFootPitchDeg, leftToePitchDeg);
             levelFoot(bRFoot_, bRToe_, rightFootYawDeg, rightFootPitchDeg, rightToePitchDeg);
 
-            runFk();
+            if (ozzIkReady) {
+                refreshCustomSuffixBones();
+            } else {
+                runFk();
+            }
         } else if (anklePlantarRad > 1e-5f) {
             // Pure ankle high-heel without Leg IK (e.g., BindAPose + --procedural-heel)
             applyWorldDeltaRotation(localMats, bLFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
@@ -6183,8 +6479,6 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
         const float totalMag = std::abs(smoothedHeadGazeYawDeg_) + std::abs(smoothedHeadGazePitchDeg_) + std::abs(smoothedHeadGazeRollDeg_);
         if (totalMag > 1e-3f) {
-            // Apply exact live-world-space delta rotations sequentially down Spine2 -> Neck -> Head
-            // (preserving exact rest scale & functioning seamlessly on top of any pose or .hkx animation clip).
             const int32_t torsoRef = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n)
                 ? bSpine2_
                 : ((bSpine1_ >= 0 && static_cast<size_t>(bSpine1_) < n) ? bSpine1_ : bHead_);
@@ -6194,51 +6488,122 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float3 pitchAxisW = transformVector3x3(Rtorso, float3(1.0f, 0.0f, 0.0f));
             const float3 rollAxisW  = transformVector3x3(Rtorso, float3(0.0f, 0.0f, 1.0f));
 
-            auto applyLiveWorldDelta = [&](int32_t boneIdx, float yawDeg, float pitchDeg, float rollDeg) {
-                if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) { return; }
-                if (std::abs(yawDeg) < 1e-4f && std::abs(pitchDeg) < 1e-4f && std::abs(rollDeg) < 1e-4f) { return; }
-                float4x4 RdeltaW = float4x4::Identity();
-                if (std::abs(yawDeg) > 1e-4f) {
-                    RdeltaW = RdeltaW * makeRotationAxisAngle(yawAxisW, yawDeg * kDegToRad);
-                }
-                if (std::abs(pitchDeg) > 1e-4f) {
-                    // Right-hand rule around character +X (left): -pitchDeg tilts chin UP toward +Y
-                    RdeltaW = RdeltaW * makeRotationAxisAngle(pitchAxisW, -pitchDeg * kDegToRad);
-                }
-                if (std::abs(rollDeg) > 1e-4f) {
-                    RdeltaW = RdeltaW * makeRotationAxisAngle(rollAxisW, rollDeg * kDegToRad);
-                }
-                const float4x4 Rcurr = orthonormalize3x3(currentWorldMats_[boneIdx]);
-                const float4x4 RdeltaLocal = transpose3x3(Rcurr) * RdeltaW * Rcurr;
-                if (ozzPathUsed) {
-                    ozzRuntime_.postMultiplyLocalRotMat3(boneIdx, RdeltaLocal);
-                } else {
-                    localMats[boneIdx] = localMats[boneIdx] * RdeltaLocal;
-                }
-            };
-
             const bool hasNeck = (bNeck_ >= 0 && static_cast<size_t>(bNeck_) < n);
             const bool hasSpine2 = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n);
-            // Anatomical recruitment split: upper chest participates subtly (~12%), neck ~36%, head ~52%
-            const float wSpine = hasSpine2 ? 0.12f : 0.0f;
-            const float wNeck  = hasNeck ? 0.36f : 0.0f;
-            const float wHead  = 1.0f - wSpine - wNeck;
+            bool solvedByOzzAim = false;
 
-            if (hasSpine2) {
-                applyLiveWorldDelta(bSpine2_, smoothedHeadGazeYawDeg_ * wSpine, smoothedHeadGazePitchDeg_ * (wSpine * 0.75f), 0.0f);
-                if (ozzPathUsed) { ozzRuntime_.runLocalToModelSubtree(bSpine2_, currentWorldMats_); } else { runFk(); }
+            // M5.2 Child-to-parent ozz::IKAimJob chain (Head -> Neck -> Spine2) with ONE LocalToModelJob pass:
+            // Preserves 100% of RaceMenu anatomical limits, deadzone, behind-release, smoothing & M4.5C accents,
+            // while keeping Neck/Spine2 natural contrapposto tilt intact via per-joint pole vectors.
+            if (controls_.ozzAimIkEnabled && bHead_ >= 0 && static_cast<size_t>(bHead_) < n && ensureOzzIkReady()) {
+                const float4x4 RdeltaW =
+                    makeRotationAxisAngle(yawAxisW, smoothedHeadGazeYawDeg_ * kDegToRad) *
+                    makeRotationAxisAngle(pitchAxisW, -smoothedHeadGazePitchDeg_ * kDegToRad);
+                const float3 curHeadFwdMs = normalize(transformVector3x3(
+                    orthonormalize3x3(currentWorldMats_[bHead_]), ozzHeadForwardLocal_));
+                const float3 eyeOriginMs = transformPoint3x4(currentWorldMats_[bHead_], ozzHeadEyeOffsetLocal_);
+                const float3 desiredAimDirMs = normalize(transformVector3x3(RdeltaW, curHeadFwdMs));
+                const float3 virtualAimTargetMs = eyeOriginMs + desiredAimDirMs * 2.5f;
+
+                auto jointCurUpMs = [&](int32_t boneIdx, const float3& localUp) -> float3 {
+                    const float3 u = transformVector3x3(orthonormalize3x3(currentWorldMats_[boneIdx]), localUp);
+                    const float l = length(u);
+                    return (l > 1e-5f) ? (u * (1.0f / l)) : float3(0.0f, 1.0f, 0.0f);
+                };
+
+                const float wHeadStep = (hasNeck || hasSpine2) ? 0.52f : 1.0f;
+                const float wNeckStep = hasSpine2 ? 0.75f : 1.0f; // 0.75 * (1 - 0.52) = 36%, Spine2 takes final 12%
+                const float3 headUpPole = normalize(
+                    jointCurUpMs(bHead_, ozzHeadUpLocal_) * 0.45f + float3(0.0f, 1.0f, 0.0f) * 0.55f);
+
+                std::array<CharacterOzzAimJointSpec, 3> chain{};
+                size_t chainCount = 0u;
+                chain[chainCount++] = CharacterOzzAimJointSpec{
+                    .rigBoneIdx = bHead_,
+                    .weight = wHeadStep,
+                    .localUp = ozzHeadUpLocal_,
+                    .poleVectorModel = headUpPole,
+                    .twistAngleRad = (smoothedHeadGazeRollDeg_ * kDegToRad) / std::max(wHeadStep, 0.25f),
+                };
+                if (hasNeck) {
+                    chain[chainCount++] = CharacterOzzAimJointSpec{
+                        .rigBoneIdx = bNeck_,
+                        .weight = wNeckStep,
+                        .localUp = ozzNeckUpLocal_,
+                        .poleVectorModel = jointCurUpMs(bNeck_, ozzNeckUpLocal_),
+                        .twistAngleRad = 0.0f,
+                    };
+                }
+                if (hasSpine2) {
+                    chain[chainCount++] = CharacterOzzAimJointSpec{
+                        .rigBoneIdx = bSpine2_,
+                        .weight = 1.0f,
+                        .localUp = ozzSpine2UpLocal_,
+                        .poleVectorModel = jointCurUpMs(bSpine2_, ozzSpine2UpLocal_),
+                        .twistAngleRad = 0.0f,
+                    };
+                }
+
+                bool aimReached = false;
+                if (ozzRuntime_.solveAimIkChain(
+                        std::span<const CharacterOzzAimJointSpec>(chain.data(), chainCount),
+                        ozzHeadForwardLocal_,
+                        ozzHeadEyeOffsetLocal_,
+                        virtualAimTargetMs,
+                        currentWorldMats_,
+                        &aimReached)) {
+                    refreshCustomSuffixBones();
+                    ozzLastAimIkActive_ = true;
+                    ozzLastAimReached_ = aimReached;
+                    solvedByOzzAim = true;
+                }
             }
-            if (hasNeck) {
-                applyLiveWorldDelta(bNeck_, smoothedHeadGazeYawDeg_ * wNeck, smoothedHeadGazePitchDeg_ * wNeck, 0.0f);
-                if (ozzPathUsed) { ozzRuntime_.runLocalToModelSubtree(bNeck_, currentWorldMats_); } else { runFk(); }
-            }
-            if (bHead_ >= 0 && static_cast<size_t>(bHead_) < n) {
-                applyLiveWorldDelta(bHead_, smoothedHeadGazeYawDeg_ * wHead, smoothedHeadGazePitchDeg_ * (1.0f - wSpine * 0.75f - wNeck), smoothedHeadGazeRollDeg_);
-                if (ozzPathUsed) { ozzRuntime_.runLocalToModelSubtree(bHead_, currentWorldMats_); } else { runFk(); }
-            }
-            if (ozzPathUsed) {
-                // Propagate turned Spine2/Head into VirtualEye eyeballs & upper-body SMP cloth bones
-                refreshCustomSuffixBones();
+
+            if (!solvedByOzzAim) {
+                auto applyLiveWorldDelta = [&](int32_t boneIdx, float yawDeg, float pitchDeg, float rollDeg) {
+                    if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) { return; }
+                    if (std::abs(yawDeg) < 1e-4f && std::abs(pitchDeg) < 1e-4f && std::abs(rollDeg) < 1e-4f) { return; }
+                    float4x4 RdeltaW = float4x4::Identity();
+                    if (std::abs(yawDeg) > 1e-4f) {
+                        RdeltaW = RdeltaW * makeRotationAxisAngle(yawAxisW, yawDeg * kDegToRad);
+                    }
+                    if (std::abs(pitchDeg) > 1e-4f) {
+                        // Right-hand rule around character +X (left): -pitchDeg tilts chin UP toward +Y
+                        RdeltaW = RdeltaW * makeRotationAxisAngle(pitchAxisW, -pitchDeg * kDegToRad);
+                    }
+                    if (std::abs(rollDeg) > 1e-4f) {
+                        RdeltaW = RdeltaW * makeRotationAxisAngle(rollAxisW, rollDeg * kDegToRad);
+                    }
+                    const float4x4 Rcurr = orthonormalize3x3(currentWorldMats_[boneIdx]);
+                    const float4x4 RdeltaLocal = transpose3x3(Rcurr) * RdeltaW * Rcurr;
+                    if (ozzIkReady) {
+                        ozzRuntime_.postMultiplyLocalRotMat3(boneIdx, RdeltaLocal);
+                    } else {
+                        localMats[boneIdx] = localMats[boneIdx] * RdeltaLocal;
+                    }
+                };
+
+                // Anatomical recruitment split: upper chest participates subtly (~12%), neck ~36%, head ~52%
+                const float wSpine = hasSpine2 ? 0.12f : 0.0f;
+                const float wNeck  = hasNeck ? 0.36f : 0.0f;
+                const float wHead  = 1.0f - wSpine - wNeck;
+
+                if (hasSpine2) {
+                    applyLiveWorldDelta(bSpine2_, smoothedHeadGazeYawDeg_ * wSpine, smoothedHeadGazePitchDeg_ * (wSpine * 0.75f), 0.0f);
+                    if (ozzIkReady) { ozzRuntime_.runLocalToModelSubtree(bSpine2_, currentWorldMats_); } else { runFk(); }
+                }
+                if (hasNeck) {
+                    applyLiveWorldDelta(bNeck_, smoothedHeadGazeYawDeg_ * wNeck, smoothedHeadGazePitchDeg_ * wNeck, 0.0f);
+                    if (ozzIkReady) { ozzRuntime_.runLocalToModelSubtree(bNeck_, currentWorldMats_); } else { runFk(); }
+                }
+                if (bHead_ >= 0 && static_cast<size_t>(bHead_) < n) {
+                    applyLiveWorldDelta(bHead_, smoothedHeadGazeYawDeg_ * wHead, smoothedHeadGazePitchDeg_ * (1.0f - wSpine * 0.75f - wNeck), smoothedHeadGazeRollDeg_);
+                    if (ozzIkReady) { ozzRuntime_.runLocalToModelSubtree(bHead_, currentWorldMats_); } else { runFk(); }
+                }
+                if (ozzIkReady) {
+                    // Propagate turned Spine2/Head into VirtualEye eyeballs & upper-body SMP cloth bones
+                    refreshCustomSuffixBones();
+                }
             }
         }
     }
@@ -6769,6 +7134,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 facialPerfTimeSec_ = facialPerfTotalSec_;
             }
         }
+    }
+    if (controls_.fixedTimeSeconds < 0.0f && ozzPartialRequested && controls_.clipPlaying) {
+        ozzPartialTimeSec_ += dtSeconds * std::clamp(controls_.ozzPartialPlaybackSpeed, 0.25f, 2.5f);
+    }
+    if (controls_.fixedTimeSeconds < 0.0f && ozzAdditiveRequested && controls_.clipPlaying) {
+        ozzAdditiveTimeSec_ += dtSeconds * std::clamp(controls_.ozzAdditivePlaybackSpeed, 0.25f, 2.5f);
     }
     if (crossFadeActive_) {
         crossFadeElapsedSec_ += dtSeconds;

@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+#include "ozz/animation/offline/additive_animation_builder.h"
 #include "ozz/animation/offline/animation_builder.h"
 #include "ozz/animation/offline/animation_optimizer.h"
 #include "ozz/animation/offline/raw_animation.h"
@@ -18,14 +19,18 @@
 #include "ozz/animation/offline/skeleton_builder.h"
 #include "ozz/animation/runtime/animation.h"
 #include "ozz/animation/runtime/blending_job.h"
+#include "ozz/animation/runtime/ik_aim_job.h"
+#include "ozz/animation/runtime/ik_two_bone_job.h"
 #include "ozz/animation/runtime/local_to_model_job.h"
 #include "ozz/animation/runtime/sampling_job.h"
 #include "ozz/animation/runtime/skeleton.h"
+#include "ozz/animation/runtime/skeleton_utils.h"
 #include "ozz/base/containers/vector.h"
 #include "ozz/base/io/archive.h"
 #include "ozz/base/io/stream.h"
 #include "ozz/base/maths/quaternion.h"
 #include "ozz/base/maths/simd_math.h"
+#include "ozz/base/maths/simd_quaternion.h"
 #include "ozz/base/maths/soa_transform.h"
 #include "ozz/base/maths/transform.h"
 #include "ozz/base/maths/vec_float.h"
@@ -53,16 +58,16 @@ std::string normalizePathKey(const std::filesystem::path& p)
     return toLowerAscii((ec ? p : canon).generic_string());
 }
 
-std::filesystem::path deriveSiblingOzzPath(const std::filesystem::path& mcanimPath)
+std::filesystem::path deriveSiblingOzzPath(const std::filesystem::path& mcanimPath, std::string_view suffix = ".ozz")
 {
     std::string fn = mcanimPath.filename().string();
     if (fn.size() > kCharacterAnimBinExtension.size() &&
         fn.ends_with(kCharacterAnimBinExtension)) {
-        fn.replace(fn.size() - kCharacterAnimBinExtension.size(), kCharacterAnimBinExtension.size(), ".ozz");
+        fn.replace(fn.size() - kCharacterAnimBinExtension.size(), kCharacterAnimBinExtension.size(), suffix);
         return mcanimPath.parent_path() / fn;
     }
     std::filesystem::path out = mcanimPath;
-    out.replace_extension(".ozz");
+    out.replace_extension(suffix);
     return out;
 }
 
@@ -242,6 +247,139 @@ inline float computeClipRatio(float timeSec, float duration, bool loop)
     return std::clamp(timeSec / duration, 0.0f, 1.0f);
 }
 
+// Fast 4-wide SSE2 SoA quaternion right-multiplication: q_local = q_local * corr (matches ozz IK jobs)
+inline void multiplySoaTransformQuaternion(
+    int ozzIdx,
+    const ozz::math::SimdQuaternion& corr,
+    ozz::span<ozz::math::SoaTransform> transforms)
+{
+    ozz::math::SoaTransform& soa = transforms[static_cast<size_t>(ozzIdx / 4)];
+    ozz::math::SimdQuaternion aos[4];
+    ozz::math::Transpose4x4(&soa.rotation.x, &aos->xyzw);
+    aos[ozzIdx & 3] = aos[ozzIdx & 3] * corr;
+    ozz::math::Transpose4x4(&aos->xyzw, &soa.rotation.x);
+}
+
+inline void buildRawAnimationFromMcAnim(
+    const CharacterAnimationClip& clip,
+    const std::vector<CharacterOzzBoneDesc>& baseBones,
+    const std::vector<int32_t>& ozzToRigJoint,
+    ozz::animation::offline::RawAnimation& rawAnim)
+{
+    const int numJoints = static_cast<int>(ozzToRigJoint.size());
+    const float expectedDuration = std::max(clip.durationSeconds, 1e-3f);
+
+    std::unordered_map<std::string, uint32_t> trackLookup;
+    trackLookup.reserve(clip.tracks.size());
+    for (uint32_t ti = 0u; ti < clip.tracks.size(); ++ti) {
+        trackLookup[toLowerAscii(clip.tracks[ti].boneName)] = ti;
+    }
+
+    rawAnim.name = clip.name.c_str();
+    rawAnim.duration = expectedDuration;
+    rawAnim.tracks.clear();
+    rawAnim.tracks.resize(static_cast<size_t>(numJoints));
+
+    const uint32_t frameCount = std::max(clip.frameCount, 1u);
+    const float invMaxFrame = (frameCount > 1u) ? (1.0f / static_cast<float>(frameCount - 1u)) : 0.0f;
+
+    auto frameTimeSec = [&](uint32_t f, float prevTime) -> float {
+        float t = (frameCount > 1u)
+            ? ((f + 1u == frameCount) ? expectedDuration : (expectedDuration * static_cast<float>(f) * invMaxFrame))
+            : 0.0f;
+        if (prevTime >= 0.0f && t <= prevTime) {
+            t = std::min(expectedDuration, prevTime + 1e-6f);
+        }
+        return std::clamp(t, 0.0f, expectedDuration);
+    };
+
+    for (int oj = 0; oj < numJoints; ++oj) {
+        const int32_t rigIdx = ozzToRigJoint[static_cast<size_t>(oj)];
+        const AnimDecomposedTrs& rest = baseBones[static_cast<size_t>(rigIdx)].restTrs;
+        const AnimQuat restRot = animQuatNormalize(rest.rot);
+
+        auto& dst = rawAnim.tracks[static_cast<size_t>(oj)];
+        const auto trIt = trackLookup.find(toLowerAscii(baseBones[static_cast<size_t>(rigIdx)].name));
+
+        if (trIt == trackLookup.end()) {
+            dst.translations.push_back({0.0f, ozz::math::Float3(rest.pos.x, rest.pos.y, rest.pos.z)});
+            dst.rotations.push_back({0.0f, ozz::math::Quaternion(restRot.x, restRot.y, restRot.z, restRot.w)});
+            dst.scales.push_back({0.0f, ozz::math::Float3(rest.scale.x, rest.scale.y, rest.scale.z)});
+            continue;
+        }
+
+        const auto& tr = clip.tracks[trIt->second];
+        const bool hasPos = (tr.flags & kCharacterAnimTrackHasPos) != 0u;
+        const bool posDyn = (tr.flags & kCharacterAnimTrackPosDynamic) != 0u;
+        const bool hasRot = (tr.flags & kCharacterAnimTrackHasRot) != 0u;
+        const bool rotDyn = (tr.flags & kCharacterAnimTrackRotDynamic) != 0u;
+        const bool rotRestRel = (tr.flags & kCharacterAnimTrackRotRestRelative) != 0u;
+        const bool hasScale = (tr.flags & kCharacterAnimTrackHasScale) != 0u;
+        const bool scaleDyn = (tr.flags & kCharacterAnimTrackScaleDynamic) != 0u;
+
+        if (!hasPos) {
+            dst.translations.push_back({0.0f, ozz::math::Float3(rest.pos.x, rest.pos.y, rest.pos.z)});
+        } else if (!posDyn || frameCount <= 1u) {
+            const float3 p = rest.pos + clip.posSamples[tr.posStartIndex];
+            dst.translations.push_back({0.0f, ozz::math::Float3(p.x, p.y, p.z)});
+        } else {
+            dst.translations.reserve(frameCount);
+            float prevT = -1.0f;
+            for (uint32_t f = 0u; f < frameCount; ++f) {
+                const float kt = frameTimeSec(f, prevT);
+                const float3 p = rest.pos + clip.posSamples[tr.posStartIndex + f];
+                dst.translations.push_back({kt, ozz::math::Float3(p.x, p.y, p.z)});
+                prevT = kt;
+            }
+        }
+
+        if (!hasRot) {
+            dst.rotations.push_back({0.0f, ozz::math::Quaternion(restRot.x, restRot.y, restRot.z, restRot.w)});
+        } else if (!rotDyn || frameCount <= 1u) {
+            const AnimQuat qSample = clip.rotSamples[tr.rotStartIndex];
+            const AnimQuat qAbs = rotRestRel ? animQuatNormalize(animQuatMul(restRot, qSample)) : animQuatNormalize(qSample);
+            dst.rotations.push_back({0.0f, ozz::math::Quaternion(qAbs.x, qAbs.y, qAbs.z, qAbs.w)});
+        } else {
+            dst.rotations.reserve(frameCount);
+            float prevT = -1.0f;
+            AnimQuat prevQ{};
+            for (uint32_t f = 0u; f < frameCount; ++f) {
+                const float kt = frameTimeSec(f, prevT);
+                const AnimQuat qSample = clip.rotSamples[tr.rotStartIndex + f];
+                AnimQuat qAbs = rotRestRel ? animQuatNormalize(animQuatMul(restRot, qSample)) : animQuatNormalize(qSample);
+                if (f > 0u) {
+                    const float d = prevQ.x * qAbs.x + prevQ.y * qAbs.y + prevQ.z * qAbs.z + prevQ.w * qAbs.w;
+                    if (d < 0.0f) {
+                        qAbs.x = -qAbs.x;
+                        qAbs.y = -qAbs.y;
+                        qAbs.z = -qAbs.z;
+                        qAbs.w = -qAbs.w;
+                    }
+                }
+                dst.rotations.push_back({kt, ozz::math::Quaternion(qAbs.x, qAbs.y, qAbs.z, qAbs.w)});
+                prevQ = qAbs;
+                prevT = kt;
+            }
+        }
+
+        if (!hasScale) {
+            dst.scales.push_back({0.0f, ozz::math::Float3(rest.scale.x, rest.scale.y, rest.scale.z)});
+        } else if (!scaleDyn || frameCount <= 1u) {
+            const float3 m = clip.scaleSamples[tr.scaleStartIndex];
+            dst.scales.push_back({0.0f, ozz::math::Float3(rest.scale.x * m.x, rest.scale.y * m.y, rest.scale.z * m.z)});
+        } else {
+            dst.scales.reserve(frameCount);
+            float prevT = -1.0f;
+            for (uint32_t f = 0u; f < frameCount; ++f) {
+                const float kt = frameTimeSec(f, prevT);
+                const float3 m = clip.scaleSamples[tr.scaleStartIndex + f];
+                dst.scales.push_back({kt, ozz::math::Float3(rest.scale.x * m.x, rest.scale.y * m.y, rest.scale.z * m.z)});
+                prevT = kt;
+            }
+        }
+    }
+}
+
 #endif // METALLIC_HAS_OZZ_ANIMATION
 
 } // namespace
@@ -265,12 +403,22 @@ struct CharacterOzzRuntime::Impl {
     // Pre-allocated zero-heap-alloc runtime buffers
     ozz::animation::SamplingJob::Context contextA;
     ozz::animation::SamplingJob::Context contextB;
+    ozz::animation::SamplingJob::Context contextPartial;
+    ozz::animation::SamplingJob::Context contextAdditive;
     ozz::vector<ozz::math::SoaTransform> sampleBufA;
     ozz::vector<ozz::math::SoaTransform> sampleBufB;
+    ozz::vector<ozz::math::SoaTransform> sampleBufPartial;
+    ozz::vector<ozz::math::SoaTransform> sampleBufAdditive;
+    ozz::vector<ozz::math::SoaTransform> proceduralAdditiveBuf;
     ozz::vector<ozz::math::SoaTransform> workingLocal;
     ozz::vector<ozz::math::SoaTransform> prevWorkingLocal;
     ozz::vector<ozz::math::SoaTransform> snapshotLocal;
     ozz::vector<ozz::math::Float4x4> modelMats;
+    // M5.2 Precomputed hierarchical SoA per-joint weight masks (BlendingJob::Layer::joint_weights)
+    static constexpr size_t kMaskCount = static_cast<size_t>(CharacterOzzPartialMask::Count);
+    std::array<ozz::vector<ozz::math::SimdFloat4>, kMaskCount> partialMasks;
+    std::array<uint32_t, kMaskCount> partialMaskJointCounts{};
+    ozz::vector<ozz::math::SimdFloat4> baseComplementMask;
     bool hasSnapshot = false;
     bool hasPrevWorking = false;
 
@@ -286,12 +434,22 @@ struct CharacterOzzRuntime::Impl {
         const int numSoa = skeleton->num_soa_joints();
         contextA.Resize(numJoints);
         contextB.Resize(numJoints);
+        contextPartial.Resize(numJoints);
+        contextAdditive.Resize(numJoints);
         sampleBufA.resize(static_cast<size_t>(numSoa));
         sampleBufB.resize(static_cast<size_t>(numSoa));
+        sampleBufPartial.resize(static_cast<size_t>(numSoa));
+        sampleBufAdditive.resize(static_cast<size_t>(numSoa));
+        proceduralAdditiveBuf.assign(static_cast<size_t>(numSoa), ozz::math::SoaTransform::identity());
         workingLocal.resize(static_cast<size_t>(numSoa));
         prevWorkingLocal.resize(static_cast<size_t>(numSoa));
         snapshotLocal.resize(static_cast<size_t>(numSoa));
         modelMats.resize(static_cast<size_t>(numJoints), ozz::math::Float4x4::identity());
+        baseComplementMask.assign(static_cast<size_t>(numSoa), ozz::math::simd_float4::one());
+        for (size_t m = 0u; m < kMaskCount; ++m) {
+            partialMasks[m].assign(static_cast<size_t>(numSoa), ozz::math::simd_float4::zero());
+            partialMaskJointCounts[m] = 0u;
+        }
         hasSnapshot = false;
         hasPrevWorking = false;
 
@@ -416,10 +574,18 @@ void CharacterOzzRuntime::clear()
     impl_->ozzSubtreeEnd.clear();
     impl_->sampleBufA.clear();
     impl_->sampleBufB.clear();
+    impl_->sampleBufPartial.clear();
+    impl_->sampleBufAdditive.clear();
+    impl_->proceduralAdditiveBuf.clear();
     impl_->workingLocal.clear();
     impl_->prevWorkingLocal.clear();
     impl_->snapshotLocal.clear();
     impl_->modelMats.clear();
+    impl_->baseComplementMask.clear();
+    for (size_t m = 0u; m < Impl::kMaskCount; ++m) {
+        impl_->partialMasks[m].clear();
+        impl_->partialMaskJointCounts[m] = 0u;
+    }
     impl_->hasSnapshot = false;
     impl_->hasPrevWorking = false;
     impl_->clips.clear();
@@ -468,6 +634,9 @@ CharacterOzzStatus CharacterOzzRuntime::status() const
         for (const auto& c : impl_->clips) {
             s.totalSourceBytes += c.stats.sourceBytes;
             s.totalOzzBytes += c.stats.ozzBytes;
+            if (c.stats.isAdditive) {
+                ++s.additiveClipCount;
+            }
             if (c.stats.nativeOzzFile) {
                 ++s.nativeOzzClipCount;
             } else if (c.stats.loadedFromDiskCache) {
@@ -957,6 +1126,513 @@ Result<uint32_t> CharacterOzzRuntime::ensureClipFromMcAnim(
 #endif
 }
 
+Result<uint32_t> CharacterOzzRuntime::ensureAdditiveClipFromMcAnim(
+    const CharacterAnimationClip& clip,
+    const std::vector<CharacterOzzBoneDesc>& baseBones,
+    std::string* outError)
+{
+    auto fail = [&](Error err, std::string msg) -> Result<uint32_t> {
+        if (outError != nullptr) {
+            *outError = std::move(msg);
+        }
+        return makeError(err);
+    };
+
+#if !defined(METALLIC_HAS_OZZ_ANIMATION) || !METALLIC_HAS_OZZ_ANIMATION
+    (void)clip;
+    (void)baseBones;
+    return fail(Error::Unsupported, "ozz-animation not enabled");
+#else
+    if (!isReady()) {
+        return fail(Error::InvalidArgument, "CharacterOzzRuntime: skeleton not initialized");
+    }
+    const std::string key = std::string("add::") +
+        normalizePathKey(clip.filePath.empty() ? std::filesystem::path(clip.name) : clip.filePath);
+    if (const auto it = impl_->clipKeyToId.find(key); it != impl_->clipKeyToId.end()) {
+        return it->second;
+    }
+
+    std::error_code ec;
+    const uint64_t srcBytes = (!clip.filePath.empty() && std::filesystem::is_regular_file(clip.filePath, ec))
+        ? std::filesystem::file_size(clip.filePath, ec)
+        : 0u;
+    const std::filesystem::path siblingAddOzz = !clip.filePath.empty()
+        ? deriveSiblingOzzPath(clip.filePath, ".additive.ozz")
+        : std::filesystem::path{};
+
+    const int numJoints = impl_->skeleton->num_joints();
+    const float expectedDuration = std::max(clip.durationSeconds, 1e-3f);
+
+    // 1. Check sibling .additive.ozz cache
+    if (!siblingAddOzz.empty() && std::filesystem::is_regular_file(siblingAddOzz, ec)) {
+        bool fresh = true;
+        if (std::filesystem::is_regular_file(clip.filePath, ec)) {
+            const auto srcTime = std::filesystem::last_write_time(clip.filePath, ec);
+            const auto ozzTime = std::filesystem::last_write_time(siblingAddOzz, ec);
+            if (!ec && ozzTime < srcTime) {
+                fresh = false;
+            }
+        }
+        if (fresh) {
+            OzzStdFileStream inStream(siblingAddOzz, false);
+            if (inStream.opened() && inStream.Size() >= 16u) {
+                ozz::io::IArchive archive(&inStream);
+                if (archive.TestTag<ozz::animation::Animation>()) {
+                    auto anim = ozz::make_unique<ozz::animation::Animation>();
+                    archive >> *anim;
+                    if (anim->num_tracks() == numJoints &&
+                        std::abs(anim->duration() - expectedDuration) < 0.05f) {
+                        Impl::CachedClip entry{};
+                        entry.stats.name = clip.name + " [add]";
+                        entry.stats.sourcePath = clip.filePath;
+                        entry.stats.ozzPath = siblingAddOzz;
+                        entry.stats.sourceBytes = srcBytes;
+                        entry.stats.ozzBytes = inStream.Size();
+                        entry.stats.trackCount = static_cast<uint32_t>(anim->num_tracks());
+                        entry.stats.durationSeconds = anim->duration();
+                        entry.stats.loadedFromDiskCache = true;
+                        entry.stats.nativeOzzFile = false;
+                        entry.stats.isAdditive = true;
+                        entry.animation = std::move(anim);
+
+                        const uint32_t clipId = static_cast<uint32_t>(impl_->clips.size());
+                        impl_->clips.push_back(std::move(entry));
+                        impl_->clipKeyToId[key] = clipId;
+                        return clipId;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Build RawAnimation -> AdditiveAnimationBuilder (delta vs skeleton rest pose) -> AnimationOptimizer -> AnimationBuilder
+    ozz::animation::offline::RawAnimation rawAnim;
+    buildRawAnimationFromMcAnim(clip, baseBones, impl_->ozzToRigJoint, rawAnim);
+    if (!rawAnim.Validate()) {
+        return fail(Error::InvalidArgument, "CharacterOzzRuntime: RawAnimation invalid for additive bake: " + clip.name);
+    }
+
+    // Extract reference pose from frame 0 (default AdditiveAnimationBuilder behavior preserves smooth loop delta)
+    ozz::animation::offline::AdditiveAnimationBuilder additiveBuilder;
+    ozz::animation::offline::RawAnimation additiveRaw;
+    if (!additiveBuilder(rawAnim, &additiveRaw)) {
+        return fail(Error::Failure, "CharacterOzzRuntime: AdditiveAnimationBuilder failed for " + clip.name);
+    }
+
+    ozz::animation::offline::AnimationOptimizer optimizer;
+    optimizer.setting.tolerance = 2e-4f;
+    optimizer.setting.distance = 0.15f;
+    ozz::animation::offline::RawAnimation optimizedAdd;
+    const ozz::animation::offline::RawAnimation* buildInput = &additiveRaw;
+    if (optimizer(additiveRaw, *impl_->skeleton, &optimizedAdd)) {
+        buildInput = &optimizedAdd;
+    }
+
+    ozz::animation::offline::AnimationBuilder builder;
+    auto runtimeAnim = builder(*buildInput);
+    if (!runtimeAnim) {
+        return fail(Error::Failure, "CharacterOzzRuntime: AnimationBuilder failed for additive clip " + clip.name);
+    }
+
+    uint64_t ozzArchiveBytes = static_cast<uint64_t>(runtimeAnim->size());
+    if (!siblingAddOzz.empty()) {
+        std::filesystem::path tmpPath = siblingAddOzz;
+        tmpPath += ".tmp";
+        {
+            OzzStdFileStream outStream(tmpPath, true);
+            if (outStream.opened()) {
+                ozz::io::OArchive archive(&outStream);
+                archive << *runtimeAnim;
+                ozzArchiveBytes = outStream.Size();
+            }
+        }
+        std::filesystem::rename(tmpPath, siblingAddOzz, ec);
+        if (ec) {
+            std::filesystem::remove(tmpPath, ec);
+        }
+    }
+
+    Impl::CachedClip entry{};
+    entry.stats.name = clip.name + " [add]";
+    entry.stats.sourcePath = clip.filePath;
+    entry.stats.ozzPath = siblingAddOzz;
+    entry.stats.sourceBytes = srcBytes;
+    entry.stats.ozzBytes = ozzArchiveBytes;
+    entry.stats.trackCount = static_cast<uint32_t>(runtimeAnim->num_tracks());
+    entry.stats.durationSeconds = runtimeAnim->duration();
+    entry.stats.loadedFromDiskCache = false;
+    entry.stats.nativeOzzFile = false;
+    entry.stats.isAdditive = true;
+    entry.animation = std::move(runtimeAnim);
+
+    const uint32_t clipId = static_cast<uint32_t>(impl_->clips.size());
+    impl_->clips.push_back(std::move(entry));
+    impl_->clipKeyToId[key] = clipId;
+
+    spdlog::info(
+        "[CharacterOzz] Baked additive delta '{}' -> '{}' ({:.1f} KiB, {:.2f}s)",
+        clip.name,
+        siblingAddOzz.filename().string(),
+        static_cast<double>(ozzArchiveBytes) / 1024.0,
+        impl_->clips[clipId].stats.durationSeconds);
+    return clipId;
+#endif
+}
+
+void CharacterOzzRuntime::configureStandardBodyMasks(
+    int32_t bSpine1,
+    int32_t bSpine2,
+    int32_t bNeck,
+    int32_t bHead,
+    int32_t bLClav,
+    int32_t bLUArm,
+    int32_t bRClav,
+    int32_t bRUArm)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady()) {
+        return;
+    }
+    const int numJoints = impl_->skeleton->num_joints();
+    const int numSoa = impl_->skeleton->num_soa_joints();
+
+    auto toOzz = [&](int32_t rigIdx) -> int {
+        if (rigIdx < 0 || static_cast<size_t>(rigIdx) >= impl_->rigToOzzJoint.size()) {
+            return -1;
+        }
+        return impl_->rigToOzzJoint[static_cast<size_t>(rigIdx)];
+    };
+
+    auto setWeight = [&](ozz::vector<ozz::math::SimdFloat4>& mask, int ozzIdx, float w) {
+        if (ozzIdx < 0 || ozzIdx >= numJoints) {
+            return;
+        }
+        mask[static_cast<size_t>(ozzIdx / 4)] =
+            setSimdLane(mask[static_cast<size_t>(ozzIdx / 4)], ozzIdx & 3, std::clamp(w, 0.0f, 1.0f));
+    };
+
+    auto paintSubtree = [&](ozz::vector<ozz::math::SimdFloat4>& mask, int ozzRoot, float w) {
+        if (ozzRoot < 0 || ozzRoot >= numJoints) {
+            return;
+        }
+        ozz::animation::IterateJointsDF(
+            *impl_->skeleton,
+            [&](int current, int) { setWeight(mask, current, w); },
+            ozzRoot);
+    };
+
+    auto finalizeMaskCount = [&](CharacterOzzPartialMask m) {
+        const size_t mi = static_cast<size_t>(m);
+        uint32_t cnt = 0u;
+        for (int oj = 0; oj < numJoints; ++oj) {
+            if (getSimdLane(impl_->partialMasks[mi][static_cast<size_t>(oj / 4)], oj & 3) > 1e-4f) {
+                ++cnt;
+            }
+        }
+        impl_->partialMaskJointCounts[mi] = cnt;
+    };
+
+    for (size_t m = 0u; m < Impl::kMaskCount; ++m) {
+        impl_->partialMasks[m].assign(static_cast<size_t>(numSoa), ozz::math::simd_float4::zero());
+        impl_->partialMaskJointCounts[m] = 0u;
+    }
+
+    const int oSpine1 = toOzz(bSpine1);
+    const int oSpine2 = toOzz(bSpine2);
+    const int oNeck   = toOzz(bNeck);
+    const int oHead   = toOzz(bHead);
+    const int oLClav  = toOzz(bLClav);
+    const int oLUArm  = toOzz(bLUArm);
+    const int oRClav  = toOzz(bRClav);
+    const int oRUArm  = toOzz(bRUArm);
+
+    // 1. UpperBody: feathered waist transition (Spine1 0.45 -> Spine2 0.85 -> Neck/Head 0.90 -> Both Arms 1.0)
+    {
+        auto& mask = impl_->partialMasks[static_cast<size_t>(CharacterOzzPartialMask::UpperBody)];
+        paintSubtree(mask, oSpine1 >= 0 ? oSpine1 : oSpine2, 0.88f);
+        if (oSpine1 >= 0) { setWeight(mask, oSpine1, 0.45f); }
+        if (oSpine2 >= 0) { setWeight(mask, oSpine2, 0.85f); }
+        if (oNeck >= 0)   { paintSubtree(mask, oNeck, 0.90f); }
+        if (oHead >= 0)   { paintSubtree(mask, oHead, 0.90f); }
+        if (oLClav >= 0)  { paintSubtree(mask, oLClav, 1.0f); }
+        if (oRClav >= 0)  { paintSubtree(mask, oRClav, 1.0f); }
+        finalizeMaskCount(CharacterOzzPartialMask::UpperBody);
+    }
+
+    // 2. UpperBodyNoHead: feathered waist + both arms 1.0, Neck & Head kept at 0.0 (preserves base/RaceMenu gaze)
+    {
+        auto& mask = impl_->partialMasks[static_cast<size_t>(CharacterOzzPartialMask::UpperBodyNoHead)];
+        mask = impl_->partialMasks[static_cast<size_t>(CharacterOzzPartialMask::UpperBody)];
+        if (oNeck >= 0) { paintSubtree(mask, oNeck, 0.0f); }
+        if (oHead >= 0) { paintSubtree(mask, oHead, 0.0f); }
+        finalizeMaskCount(CharacterOzzPartialMask::UpperBodyNoHead);
+    }
+
+    // 3. RightArmWave: subtle upper-chest follow-through (0.28) + R Clavicle (0.82) + full R Arm/Hand/Fingers (1.0)
+    {
+        auto& mask = impl_->partialMasks[static_cast<size_t>(CharacterOzzPartialMask::RightArmWave)];
+        if (oSpine2 >= 0) { setWeight(mask, oSpine2, 0.28f); }
+        if (oRClav >= 0)  { paintSubtree(mask, oRClav, 0.82f); }
+        if (oRUArm >= 0)  { paintSubtree(mask, oRUArm, 1.0f); }
+        finalizeMaskCount(CharacterOzzPartialMask::RightArmWave);
+    }
+
+    // 4. LeftArmOnly: mirror of RightArmWave for left-hand gestures/props
+    {
+        auto& mask = impl_->partialMasks[static_cast<size_t>(CharacterOzzPartialMask::LeftArmOnly)];
+        if (oSpine2 >= 0) { setWeight(mask, oSpine2, 0.28f); }
+        if (oLClav >= 0)  { paintSubtree(mask, oLClav, 0.82f); }
+        if (oLUArm >= 0)  { paintSubtree(mask, oLUArm, 1.0f); }
+        finalizeMaskCount(CharacterOzzPartialMask::LeftArmOnly);
+    }
+
+    spdlog::info(
+        "[CharacterOzz] Configured M5.2 partial masks (UpperBody={}, UpperNoHead={}, RightArm={}, LeftArm={} joints)",
+        impl_->partialMaskJointCounts[static_cast<size_t>(CharacterOzzPartialMask::UpperBody)],
+        impl_->partialMaskJointCounts[static_cast<size_t>(CharacterOzzPartialMask::UpperBodyNoHead)],
+        impl_->partialMaskJointCounts[static_cast<size_t>(CharacterOzzPartialMask::RightArmWave)],
+        impl_->partialMaskJointCounts[static_cast<size_t>(CharacterOzzPartialMask::LeftArmOnly)]);
+#else
+    (void)bSpine1; (void)bSpine2; (void)bNeck; (void)bHead;
+    (void)bLClav; (void)bLUArm; (void)bRClav; (void)bRUArm;
+#endif
+}
+
+uint32_t CharacterOzzRuntime::maskedJointCount(CharacterOzzPartialMask mask) const
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    const size_t mi = static_cast<size_t>(mask);
+    if (!impl_ || mi >= Impl::kMaskCount) {
+        return 0u;
+    }
+    return impl_->partialMaskJointCounts[mi];
+#else
+    (void)mask;
+    return 0u;
+#endif
+}
+
+void CharacterOzzRuntime::resetProceduralAdditive()
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady()) {
+        return;
+    }
+    std::fill(impl_->proceduralAdditiveBuf.begin(), impl_->proceduralAdditiveBuf.end(), ozz::math::SoaTransform::identity());
+#endif
+}
+
+void CharacterOzzRuntime::setProceduralAdditiveRotMat3(int32_t rigBoneIdx, const float4x4& deltaLocalMat)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady() || rigBoneIdx < 0 || static_cast<size_t>(rigBoneIdx) >= impl_->rigToOzzJoint.size()) {
+        return;
+    }
+    const int32_t oj = impl_->rigToOzzJoint[static_cast<size_t>(rigBoneIdx)];
+    if (oj < 0) {
+        return;
+    }
+    const AnimQuat dq = animQuatNormalize(animQuatFromMat3(deltaLocalMat));
+    auto& soa = impl_->proceduralAdditiveBuf[static_cast<size_t>(oj / 4)];
+    const int lane = oj & 3;
+    const AnimQuat cur{
+        getSimdLane(soa.rotation.x, lane),
+        getSimdLane(soa.rotation.y, lane),
+        getSimdLane(soa.rotation.z, lane),
+        getSimdLane(soa.rotation.w, lane)};
+    const AnimQuat next = animQuatNormalize(animQuatMul(cur, dq));
+    soa.rotation.x = setSimdLane(soa.rotation.x, lane, next.x);
+    soa.rotation.y = setSimdLane(soa.rotation.y, lane, next.y);
+    soa.rotation.z = setSimdLane(soa.rotation.z, lane, next.z);
+    soa.rotation.w = setSimdLane(soa.rotation.w, lane, next.w);
+#else
+    (void)rigBoneIdx;
+    (void)deltaLocalMat;
+#endif
+}
+
+void CharacterOzzRuntime::setProceduralAdditiveTranslation(int32_t rigBoneIdx, const float3& deltaLocalPos)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady() || rigBoneIdx < 0 || static_cast<size_t>(rigBoneIdx) >= impl_->rigToOzzJoint.size()) {
+        return;
+    }
+    const int32_t oj = impl_->rigToOzzJoint[static_cast<size_t>(rigBoneIdx)];
+    if (oj < 0) {
+        return;
+    }
+    auto& soa = impl_->proceduralAdditiveBuf[static_cast<size_t>(oj / 4)];
+    const int lane = oj & 3;
+    soa.translation.x = setSimdLane(soa.translation.x, lane, getSimdLane(soa.translation.x, lane) + deltaLocalPos.x);
+    soa.translation.y = setSimdLane(soa.translation.y, lane, getSimdLane(soa.translation.y, lane) + deltaLocalPos.y);
+    soa.translation.z = setSimdLane(soa.translation.z, lane, getSimdLane(soa.translation.z, lane) + deltaLocalPos.z);
+#else
+    (void)rigBoneIdx;
+    (void)deltaLocalPos;
+#endif
+}
+
+bool CharacterOzzRuntime::evaluateLayeredPose(const CharacterOzzLayeredEvalRequest& req)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady() || req.baseInClipId >= impl_->clips.size() || !impl_->clips[req.baseInClipId].animation) {
+        return false;
+    }
+
+    const float baseAlpha = std::clamp(req.baseBlendAlpha, 0.0f, 1.0f);
+    const bool hasDualBase = (req.baseOutClipId < impl_->clips.size() &&
+        impl_->clips[req.baseOutClipId].animation != nullptr &&
+        baseAlpha > 0.0001f && baseAlpha < 0.9999f);
+    const bool useOutOnly = (req.baseOutClipId < impl_->clips.size() &&
+        impl_->clips[req.baseOutClipId].animation != nullptr &&
+        baseAlpha <= 0.0001f);
+
+    const size_t pMaskIdx = static_cast<size_t>(req.partialMask);
+    const float partialW = std::clamp(req.partialWeight, 0.0f, 1.0f);
+    const bool hasPartial = (req.partialMask != CharacterOzzPartialMask::Off &&
+        pMaskIdx < Impl::kMaskCount &&
+        impl_->partialMaskJointCounts[pMaskIdx] > 0u &&
+        partialW > 1e-4f &&
+        req.partialClipId < impl_->clips.size() &&
+        impl_->clips[req.partialClipId].animation != nullptr);
+
+    const float addClipW = std::clamp(req.additiveWeight, 0.0f, 1.0f);
+    const bool hasAdditiveClip = (addClipW > 1e-4f &&
+        req.additiveClipId < impl_->clips.size() &&
+        impl_->clips[req.additiveClipId].animation != nullptr);
+
+    const float procAddW = std::clamp(req.proceduralAdditiveWeight, 0.0f, 1.0f);
+    const bool hasProcAdditive = (req.includeProceduralAdditive && procAddW > 1e-4f);
+
+    // Fast path: single base clip with no partial or additive layers
+    if (!hasDualBase && !hasPartial && !hasAdditiveClip && !hasProcAdditive) {
+        if (useOutOnly) {
+            return sampleSingle(req.baseOutClipId, req.baseOutTimeSec, req.baseOutLoop);
+        }
+        return sampleSingle(req.baseInClipId, req.baseInTimeSec, req.baseInLoop);
+    }
+
+    // 1. Sample active base clip(s)
+    const auto* animIn = impl_->clips[useOutOnly ? req.baseOutClipId : req.baseInClipId].animation.get();
+    {
+        ozz::animation::SamplingJob jobIn;
+        jobIn.animation = animIn;
+        jobIn.context = &impl_->contextA;
+        jobIn.ratio = computeClipRatio(
+            useOutOnly ? req.baseOutTimeSec : req.baseInTimeSec,
+            animIn->duration(),
+            useOutOnly ? req.baseOutLoop : req.baseInLoop);
+        jobIn.output = ozz::make_span(impl_->sampleBufA);
+        if (!jobIn.Run()) {
+            return false;
+        }
+    }
+    if (hasDualBase) {
+        const auto* animOut = impl_->clips[req.baseOutClipId].animation.get();
+        ozz::animation::SamplingJob jobOut;
+        jobOut.animation = animOut;
+        jobOut.context = &impl_->contextB;
+        jobOut.ratio = computeClipRatio(req.baseOutTimeSec, animOut->duration(), req.baseOutLoop);
+        jobOut.output = ozz::make_span(impl_->sampleBufB);
+        if (!jobOut.Run()) {
+            return false;
+        }
+    }
+
+    // 2. Sample optional partial upper-body / right-arm overlay & build complementary base mask in SSE2
+    ozz::span<const ozz::math::SimdFloat4> baseJointWeights;
+    if (hasPartial) {
+        const auto* animPartial = impl_->clips[req.partialClipId].animation.get();
+        ozz::animation::SamplingJob jobP;
+        jobP.animation = animPartial;
+        jobP.context = &impl_->contextPartial;
+        jobP.ratio = computeClipRatio(req.partialTimeSec, animPartial->duration(), req.partialLoop);
+        jobP.output = ozz::make_span(impl_->sampleBufPartial);
+        if (!jobP.Run()) {
+            return false;
+        }
+
+        const auto& pMask = impl_->partialMasks[pMaskIdx];
+        const ozz::math::SimdFloat4 one = ozz::math::simd_float4::one();
+        const ozz::math::SimdFloat4 wVec = ozz::math::simd_float4::Load1(partialW);
+        const size_t numSoa = impl_->baseComplementMask.size();
+        for (size_t s = 0u; s < numSoa; ++s) {
+            impl_->baseComplementMask[s] = ozz::math::Max0(one - wVec * pMask[s]);
+        }
+        baseJointWeights = ozz::make_span(impl_->baseComplementMask);
+    }
+
+    // 3. Assemble normal layers (Base 1 or 2 + Partial Overlay)
+    ozz::animation::BlendingJob::Layer normalLayers[3];
+    size_t normalCount = 0u;
+    if (hasDualBase) {
+        normalLayers[normalCount].transform = ozz::make_span(impl_->sampleBufB);
+        normalLayers[normalCount].weight = 1.0f - baseAlpha;
+        normalLayers[normalCount].joint_weights = baseJointWeights;
+        ++normalCount;
+
+        normalLayers[normalCount].transform = ozz::make_span(impl_->sampleBufA);
+        normalLayers[normalCount].weight = baseAlpha;
+        normalLayers[normalCount].joint_weights = baseJointWeights;
+        ++normalCount;
+    } else {
+        normalLayers[normalCount].transform = ozz::make_span(impl_->sampleBufA);
+        normalLayers[normalCount].weight = 1.0f;
+        normalLayers[normalCount].joint_weights = baseJointWeights;
+        ++normalCount;
+    }
+    if (hasPartial) {
+        normalLayers[normalCount].transform = ozz::make_span(impl_->sampleBufPartial);
+        normalLayers[normalCount].weight = partialW;
+        normalLayers[normalCount].joint_weights = ozz::make_span(impl_->partialMasks[pMaskIdx]);
+        ++normalCount;
+    }
+
+    // 4. Assemble additive layers (Clip Additive + Procedural Thoracic Breathing Additive)
+    ozz::animation::BlendingJob::Layer addLayers[2];
+    size_t addCount = 0u;
+    if (hasAdditiveClip) {
+        const auto* animAdd = impl_->clips[req.additiveClipId].animation.get();
+        ozz::animation::SamplingJob jobAdd;
+        jobAdd.animation = animAdd;
+        jobAdd.context = &impl_->contextAdditive;
+        jobAdd.ratio = computeClipRatio(req.additiveTimeSec, animAdd->duration(), req.additiveLoop);
+        jobAdd.output = ozz::make_span(impl_->sampleBufAdditive);
+        if (!jobAdd.Run()) {
+            return false;
+        }
+        addLayers[addCount].transform = ozz::make_span(impl_->sampleBufAdditive);
+        addLayers[addCount].weight = addClipW;
+        const size_t aMaskIdx = static_cast<size_t>(req.additiveMask);
+        if (req.additiveMask != CharacterOzzPartialMask::Off &&
+            aMaskIdx < Impl::kMaskCount &&
+            impl_->partialMaskJointCounts[aMaskIdx] > 0u) {
+            addLayers[addCount].joint_weights = ozz::make_span(impl_->partialMasks[aMaskIdx]);
+        }
+        ++addCount;
+    }
+    if (hasProcAdditive) {
+        addLayers[addCount].transform = ozz::make_span(impl_->proceduralAdditiveBuf);
+        addLayers[addCount].weight = procAddW;
+        ++addCount;
+    }
+
+    // 5. Execute single-pass 4-wide SIMD BlendingJob
+    ozz::animation::BlendingJob blendJob;
+    blendJob.threshold = 0.01f;
+    blendJob.layers = ozz::span<const ozz::animation::BlendingJob::Layer>(normalLayers, normalCount);
+    if (addCount > 0u) {
+        blendJob.additive_layers = ozz::span<const ozz::animation::BlendingJob::Layer>(addLayers, addCount);
+    }
+    blendJob.rest_pose = impl_->skeleton->joint_rest_poses();
+    blendJob.output = ozz::make_span(impl_->workingLocal);
+    return blendJob.Run();
+#else
+    (void)req;
+    return false;
+#endif
+}
+
 const CharacterOzzClipStats* CharacterOzzRuntime::clipStats(uint32_t clipId) const
 {
 #if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
@@ -1339,6 +2015,182 @@ bool CharacterOzzRuntime::runLocalToModelSubtree(int32_t rootRigBoneIdx, std::ve
 #else
     (void)rootRigBoneIdx;
     (void)inOutWorldMats;
+    return false;
+#endif
+}
+
+bool CharacterOzzRuntime::solveTwoBoneIk(
+    int32_t startRigBoneIdx,
+    int32_t midRigBoneIdx,
+    int32_t endRigBoneIdx,
+    const float3& targetModelPos,
+    const float3& midAxisLocal,
+    const float3& poleVectorModel,
+    float soften,
+    float weight,
+    float twistAngleRad,
+    std::vector<float4x4>& inOutWorldMats,
+    bool* outReached)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady()) {
+        return false;
+    }
+    auto toOzz = [&](int32_t rigIdx) -> int32_t {
+        if (rigIdx < 0 || static_cast<size_t>(rigIdx) >= impl_->rigToOzzJoint.size()) {
+            return -1;
+        }
+        return impl_->rigToOzzJoint[static_cast<size_t>(rigIdx)];
+    };
+    const int32_t oStart = toOzz(startRigBoneIdx);
+    const int32_t oMid = toOzz(midRigBoneIdx);
+    const int32_t oEnd = toOzz(endRigBoneIdx);
+    if (oStart < 0 || oMid < 0 || oEnd < 0) {
+        return false;
+    }
+
+    const float axisLen = length(midAxisLocal);
+    if (axisLen < 1e-5f) {
+        return false;
+    }
+    const float3 midAxisN = midAxisLocal * (1.0f / axisLen);
+
+    const float poleLen = length(poleVectorModel);
+    const float3 poleN = (poleLen > 1e-5f) ? (poleVectorModel * (1.0f / poleLen)) : float3(0.0f, 0.0f, 1.0f);
+
+    ozz::animation::IKTwoBoneJob ikJob;
+    ikJob.target = ozz::math::simd_float4::Load(targetModelPos.x, targetModelPos.y, targetModelPos.z, 0.0f);
+    ikJob.mid_axis = ozz::math::simd_float4::Load(midAxisN.x, midAxisN.y, midAxisN.z, 0.0f);
+    ikJob.pole_vector = ozz::math::simd_float4::Load(poleN.x, poleN.y, poleN.z, 0.0f);
+    ikJob.twist_angle = twistAngleRad;
+    ikJob.soften = std::clamp(soften, 0.50f, 1.0f);
+    ikJob.weight = std::clamp(weight, 0.0f, 1.0f);
+    ikJob.start_joint = &impl_->modelMats[static_cast<size_t>(oStart)];
+    ikJob.mid_joint = &impl_->modelMats[static_cast<size_t>(oMid)];
+    ikJob.end_joint = &impl_->modelMats[static_cast<size_t>(oEnd)];
+
+    ozz::math::SimdQuaternion startCorr;
+    ozz::math::SimdQuaternion midCorr;
+    bool reached = false;
+    ikJob.start_joint_correction = &startCorr;
+    ikJob.mid_joint_correction = &midCorr;
+    ikJob.reached = &reached;
+
+    if (!ikJob.Run()) {
+        return false;
+    }
+    if (outReached != nullptr) {
+        *outReached = reached;
+    }
+
+    auto workingSpan = ozz::make_span(impl_->workingLocal);
+    multiplySoaTransformQuaternion(oStart, startCorr, workingSpan);
+    multiplySoaTransformQuaternion(oMid, midCorr, workingSpan);
+    return runLocalToModelSubtree(startRigBoneIdx, inOutWorldMats);
+#else
+    (void)startRigBoneIdx; (void)midRigBoneIdx; (void)endRigBoneIdx;
+    (void)targetModelPos; (void)midAxisLocal; (void)poleVectorModel;
+    (void)soften; (void)weight; (void)twistAngleRad;
+    (void)inOutWorldMats; (void)outReached;
+    return false;
+#endif
+}
+
+bool CharacterOzzRuntime::solveAimIkChain(
+    std::span<const CharacterOzzAimJointSpec> childToParentChain,
+    const float3& headForwardLocal,
+    const float3& headEyeOffsetLocal,
+    const float3& targetModelPos,
+    std::vector<float4x4>& inOutWorldMats,
+    bool* outReached)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady() || childToParentChain.empty()) {
+        return false;
+    }
+    const float fwdLen = length(headForwardLocal);
+    if (fwdLen < 1e-5f) {
+        return false;
+    }
+    const float3 fwdN = headForwardLocal * (1.0f / fwdLen);
+
+    ozz::animation::IKAimJob ikJob;
+    ikJob.target = ozz::math::simd_float4::Load(targetModelPos.x, targetModelPos.y, targetModelPos.z, 0.0f);
+
+    ozz::math::SimdQuaternion correction = ozz::math::SimdQuaternion::identity();
+    ikJob.joint_correction = &correction;
+    bool allReached = true;
+
+    int32_t prevOzzJoint = -1;
+    int32_t rootMostRigBone = -1;
+    int32_t rootMostOzzJoint = std::numeric_limits<int32_t>::max();
+    auto workingSpan = ozz::make_span(impl_->workingLocal);
+
+    for (size_t i = 0u; i < childToParentChain.size(); ++i) {
+        const auto& spec = childToParentChain[i];
+        if (spec.rigBoneIdx < 0 || static_cast<size_t>(spec.rigBoneIdx) >= impl_->rigToOzzJoint.size()) {
+            continue;
+        }
+        const int32_t ozzJ = impl_->rigToOzzJoint[static_cast<size_t>(spec.rigBoneIdx)];
+        if (ozzJ < 0) {
+            continue;
+        }
+        const float w = std::clamp(spec.weight, 0.0f, 1.0f);
+        if (w <= 1e-5f) {
+            continue;
+        }
+
+        const float upLen = length(spec.localUp);
+        const float3 upN = (upLen > 1e-5f) ? (spec.localUp * (1.0f / upLen)) : float3(0.0f, 1.0f, 0.0f);
+        const float poleLen = length(spec.poleVectorModel);
+        const float3 poleN = (poleLen > 1e-5f) ? (spec.poleVectorModel * (1.0f / poleLen)) : float3(0.0f, 1.0f, 0.0f);
+        ikJob.joint = &impl_->modelMats[static_cast<size_t>(ozzJ)];
+        ikJob.up = ozz::math::simd_float4::Load(upN.x, upN.y, upN.z, 0.0f);
+        ikJob.pole_vector = ozz::math::simd_float4::Load(poleN.x, poleN.y, poleN.z, 0.0f);
+        ikJob.twist_angle = spec.twistAngleRad;
+        ikJob.weight = w;
+
+        if (prevOzzJoint < 0) {
+            ikJob.forward = ozz::math::simd_float4::Load(fwdN.x, fwdN.y, fwdN.z, 0.0f);
+            ikJob.offset = ozz::math::simd_float4::Load(headEyeOffsetLocal.x, headEyeOffsetLocal.y, headEyeOffsetLocal.z, 0.0f);
+        } else {
+            // Back-project child's already-corrected aim ray & eye offset into parent joint's local space
+            const ozz::math::SimdFloat4 corrFwdMs = ozz::math::TransformVector(
+                impl_->modelMats[static_cast<size_t>(prevOzzJoint)],
+                ozz::math::TransformVector(correction, ikJob.forward));
+            const ozz::math::SimdFloat4 corrOffMs = ozz::math::TransformPoint(
+                impl_->modelMats[static_cast<size_t>(prevOzzJoint)],
+                ozz::math::TransformVector(correction, ikJob.offset));
+
+            const ozz::math::Float4x4 invJoint = ozz::math::Invert(impl_->modelMats[static_cast<size_t>(ozzJ)]);
+            ikJob.forward = ozz::math::NormalizeSafe3(ozz::math::TransformVector(invJoint, corrFwdMs), ikJob.forward);
+            ikJob.offset = ozz::math::TransformPoint(invJoint, corrOffMs);
+        }
+
+        bool stepReached = false;
+        ikJob.reached = &stepReached;
+        if (!ikJob.Run()) {
+            return false;
+        }
+        allReached &= stepReached;
+        multiplySoaTransformQuaternion(ozzJ, correction, workingSpan);
+        prevOzzJoint = ozzJ;
+        if (ozzJ < rootMostOzzJoint) {
+            rootMostOzzJoint = ozzJ;
+            rootMostRigBone = spec.rigBoneIdx;
+        }
+    }
+
+    if (outReached != nullptr) {
+        *outReached = allReached;
+    }
+    if (rootMostRigBone >= 0) {
+        return runLocalToModelSubtree(rootMostRigBone, inOutWorldMats);
+    }
+    return false;
+#else
+    (void)childToParentChain; (void)headForwardLocal; (void)headEyeOffsetLocal;
+    (void)targetModelPos; (void)inOutWorldMats; (void)outReached;
     return false;
 #endif
 }
