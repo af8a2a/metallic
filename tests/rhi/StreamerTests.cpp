@@ -3699,7 +3699,8 @@ public:
         // tail, leaving exactly the large page's aligned size free in aggregate.
         MeshletStreamResidencyManager fragmented;
         const uint64_t largeBytes = pageStorageBytes(asset, large);
-        if (!fragmented.initialize({.asset = &asset, .maxResidentBytes = largeBytes + pageStorageBytes(asset, roots)}, reason)) {
+        if (!fragmented.initialize({.asset = &asset, .maxResidentBytes = largeBytes + pageStorageBytes(asset, roots),
+                .prefetchReserveBytes = kMeshletStreamStorageAlignment}, reason)) {
             return RHITestResult::fail(reason);
         }
         fragmented.beginFrame();
@@ -3708,6 +3709,10 @@ public:
             return RHITestResult::fail("Cannot establish split free ranges " + reason);
         }
         fragmented.beginFrame();
+        const auto sizes = meshletStreamDevicePageSizes(asset);
+        if (!fragmented.canPrefetchPage(sizes.smallestRefinement) || fragmented.canPrefetchPage(sizes.largest)) {
+            return RHITestResult::fail("A split range should permit discovery without admitting the largest payload");
+        }
         (void)fragmented.requestPage(large);
         const auto split = fragmented.stats();
         if (split.freeResidentBytes != largeBytes || split.largestFreeBlockBytes >= largeBytes ||
@@ -4172,7 +4177,10 @@ public:
         scene::MeshletStreamAsset asset;
         const auto built = buildBunnyStreamAssetForTest(context.outputDirectory / "prefetch_byte_reserve.meshstream.bin", asset);
         if (!built.passed) { return built; }
-        const auto roots = fallbackPagesFor(asset);
+        // Like the GPU traversal, exclude branches that terminated at a finer
+        // level as well as the coarsest fallback range.
+        std::vector<uint32_t> roots;
+        for (uint32_t group : asset.terminalGroups()) { roots.push_back(asset.groups()[group].pageIndex); }
         auto pages = nonFallbackPagesFor(asset, roots);
         if (pages.size() < 9) { return RHITestResult::skip("Requires nine streamable pages"); }
         std::sort(pages.begin(), pages.end(), [&](uint32_t a, uint32_t b) {
@@ -4201,6 +4209,11 @@ public:
         for (uint32_t id : pages) {
             (void)residency.requestPage(id);
             if (!residency.pageAllocated(id)) { return RHITestResult::fail("Cannot allocate the occupied reserve fixture"); }
+        }
+        const auto sizes = meshletStreamDevicePageSizes(asset);
+        if (residency.storage().allocationSize(sizes.smallestRefinement) != speculativeBytes ||
+            !residency.canPrefetchPage(sizes.smallestRefinement) || residency.canPrefetchPage(sizes.largest)) {
+            return RHITestResult::fail("Discovery must remain possible when only the smallest refinement fits above the reserve");
         }
         if (residency.storage().usedBytes() <= residency.maxResidentBytes() * 3 / 4 ||
             !residency.canPrefetchPage(scene::meshletStreamDevicePayloadSize(asset.pages()[speculative]))) {

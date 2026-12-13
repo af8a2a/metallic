@@ -123,3 +123,40 @@ CPU counters cover 360 observations per mode. The GPU rows use one feedback samp
 The geometry allocator reported enough bytes in aggregate but no suitable contiguous range for every deferred allocation. Neither the page count nor the byte limit caused a deferral. Storage, eviction scheduling and address range failures were all zero. Geometry stayed resident and uploads continued under pressure. The longest intervals without uploads were 15 and 14 frames respectively. CLAS rejections are accounted for separately.
 
 At least one CPU prefetch gate was closed at every pose. In both runs, all 25 source frames with GPU quota had the memory watermark gate closed and the queue gate open. The route therefore provides no evidence of a predictive prefetch benefit. The remaining work in [issue 22](https://github.com/af8a2a/metallic/issues/22) includes finding a usable prefetch window under demand pressure. The measurements above leave the production budget and admission policy unchanged.
+
+## Follow-up on predictive prefetch
+
+The fixed-route table above predates the change in [issue 22](https://github.com/af8a2a/metallic/issues/22). That run used a 32 MiB reserve for both reclaim pressure and speculative admission. It also required space for the **largest** device payload before dispatching any lookahead work. Full has many smaller nonterminal pages. A split free range can therefore support useful work even when it cannot hold the largest page.
+
+The runtime now computes the smallest nonterminal payload alongside the largest device payload. Discovery tests the former. The allocator still checks each candidate at its actual aligned size after admitting demand. Scheduled frees remain unavailable. A prefetch can neither force an eviction nor bypass the upload queue limit.
+
+With adaptive retention, the reclaim target stays at 64 MiB and pressure starts at 32 MiB on Full. Speculation reserves one upload batch per queued frame, capped at the original pressure threshold. The batch accounts for an oversized first page. An unbounded upload limit keeps the original threshold. Three queued frames with 8 MiB per frame reserve 24 MiB on this sample. The geometry pool remains 3.5 GiB.
+
+### Reproduce the two workloads
+
+Use the RHI environment from the first-frame instructions above. These runs load Full directly. Set `$out` to a new evidence directory. The default 120 post-ready frames and the debug captures run in both workloads. The second workload then holds the starting camera for another 180 unmeasured frames before following the same 360 poses.
+
+```powershell
+$env:METALLIC_ZORAH_FULL_SKIP_MINI = '1'
+$env:METALLIC_ZORAH_FULL_CYCLES = '1'
+foreach ($warmup in 0,180) {
+    $env:METALLIC_ZORAH_FULL_ROUTE_WARMUP_FRAMES = "$warmup"
+    foreach ($mode in 'static','predictive') {
+        $env:METALLIC_ZORAH_FULL_ROUTE = $mode
+        & $tests --rhi-validation --rhi-bindless --output-dir "$out/$warmup-$mode" '--gtest_filter=*.zorah_full_first_frame'
+        if ($LASTEXITCODE) { throw "Full route failed for $warmup $mode" }
+    }
+    python -B Tools/CompareZorahFullPrefetch.py "$out/$warmup-static/ZorahFullFirstFrame.json" "$out/$warmup-predictive/ZorahFullFirstFrame.json"
+    if ($LASTEXITCODE) { throw "Full comparison failed for $warmup" }
+}
+```
+
+The comparator matches GPU feedback by generation and source frame within each run, then intersects poses across runs. It uses the **source** pose's forecast flag and memory gate. Attempts minus drops gives requests actually issued. CPU admissions and uses are changes in cumulative counts after pose 0. A use can include a queued page promoted to demand. Compare modes with the same warmup and inspect the runtime logs for device allocation denials before drawing conclusions.
+
+### A confirmed motion interval
+
+On the RTX 5070 Ti with Vulkan validation and mapped descriptors, a direct Full run with the extra 180 frames issued 2,713 requests under an active forecast on source poses **105–122**. At the beginning of motion the cumulative admission and use counters were both zero. By pose 123, 195 speculative pages had been admitted. By pose 140, 111 had been used or promoted. No more pages were admitted speculatively until the camera had stopped. The most free geometry space at any moving pose with an open upload queue was 27.11 MiB. The old 32 MiB admission floor would have excluded every such observation.
+
+Across the 359 returned source poses, 29,279 slots were available from the queue, 20,526 were blocked by memory and 8,753 requests were issued. The last number includes 6,040 requests after motion. There were 7,803 CPU memory deferrals and 61 CPU queue deferrals. These are separate stages and do not form a partition of GPU requests. Page load failures and request overflows were zero. All 124 geometry allocation deferrals were due to fragmentation.
+
+The workload had 1,112,661 own-page blocked group-frames and 842,844 catch-up clusters. Wall time p95 and p99 were 178.802 and 194.472 ms. Tracked local memory peaked at 9,772,508,448 bytes and heap usage at 10,274,963,456 bytes. This one run demonstrates activation. A comparison against the earlier table would mix different initial residency, scene switching and background GPU activity. When the upload queue stays full throughout motion, prediction still yields to demand.

@@ -443,20 +443,22 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
     pageBufferState_ = ResourceState::Undefined;
 
     phase.next("streamInit.residency");
-    for (const auto& page : asset_.pages()) {
-        maxDevicePageBytes_ = std::max(maxDevicePageBytes_, uint64_t(scene::meshletStreamDevicePayloadSize(page)));
-    }
+    const auto pageSizes = meshletStreamDevicePageSizes(asset_);
+    // Discovery only needs room for a possible refinement. Admission checks
+    // each actual payload after demand, with the same reserve and allocator.
+    minPrefetchPageBytes_ = pageSizes.smallestRefinement;
     adaptivePageRetention_ = desc.adaptivePageRetention && coldPageRetentionFrames_ != 0;
     if (adaptivePageRetention_) {
-        // Eight upload batches provide bounded turnover space, instead of
-        // discarding 30% of a useful cache. Half remains reserved for demand;
-        // speculative pages may use only the surplus after that reserve.
+        // Keep the reclaim target and pressure trigger independent of
+        // the spare bytes required to admit speculative pages.
         const uint64_t uploadBudget = std::min(maxResidentBytes_,
             maxUploadBytesPerFrame_ != 0 ? maxUploadBytesPerFrame_ : 8ull * 1024ull * 1024ull);
         geometryReclaimReserveBytes_ = std::min(maxResidentBytes_ / 8u,
-            std::max(uploadBudget * 8u, maxDevicePageBytes_ * 2u));
+            std::max(uploadBudget * 8u, pageSizes.largest * 2u));
         geometryReclaimReserveBytes_ -= geometryReclaimReserveBytes_ % kMeshletStreamStorageAlignment;
-        geometryDemandReserveBytes_ = geometryReclaimReserveBytes_ / 2u;
+        geometryDemandReserveBytes_ = meshletStreamPrefetchReserveBytes(geometryReclaimReserveBytes_ / 2u,
+            maxUploadBytesPerFrame_, alignUp(pageSizes.largest, kMeshletStreamStorageAlignment),
+            std::max(desc.queuedFrameCount, 1u));
     }
     if (!residency_.initialize(
             MeshletStreamResidencyDesc{
@@ -475,7 +477,7 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
                 .prefetchReserveBytes = geometryDemandReserveBytes_,
                 .maxPageEvictionsPerFrame = adaptivePageRetention_ ? 1024u : 256u,
                 .maxEvictionBytesPerFrame = adaptivePageRetention_
-                    ? std::max(geometryReclaimReserveBytes_, alignUp(maxDevicePageBytes_, kMeshletStreamStorageAlignment)) : 0u,
+                    ? std::max(geometryReclaimReserveBytes_, alignUp(pageSizes.largest, kMeshletStreamStorageAlignment)) : 0u,
             },
             reason)) {
         log = "MeshletStreamRuntime residency initialization failed: " + reason;

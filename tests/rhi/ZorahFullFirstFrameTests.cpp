@@ -10,6 +10,7 @@
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -70,6 +71,7 @@ Json fullRouteSample(const SceneStreamingProfile& stream, const DeviceMemoryBudg
     return {{"frame", stream.frameIndex}, {"feedbackFrame", stream.feedbackFrame},
         {"generation", stream.generation}, {"loadFailures", stream.loadFailures},
         {"geometryBytes", stream.geometryUsedBytes}, {"geometryCapacity", stream.geometryBudgetBytes},
+        {"uploadQueued", stream.uploadQueued}, {"ioQueued", stream.ioQueued}, {"ioActive", stream.ioActive},
         {"residentPages", stream.residentPages}, {"clasBytes", stream.clasUsedBytes},
         {"clasAllocatedBytes", stream.clasAllocatedBytes}, {"clasRejectedPages", stream.clasRejectedPages},
         {"uploads", stream.uploads}, {"evictions", stream.evictions},
@@ -92,6 +94,9 @@ Json fullRouteSample(const SceneStreamingProfile& stream, const DeviceMemoryBudg
             {"gpuLimit", stream.prefetchGpuLimit}, {"memoryDeferrals", stream.prefetchMemoryDeferrals},
             {"queueDeferrals", stream.prefetchQueueDeferrals},
             {"horizonMilliseconds", stream.prefetchHorizonMilliseconds},
+            {"demandReserveBytes", stream.geometryDemandReserveBytes},
+            {"demandLatencyP95Milliseconds", stream.prefetchDemandLatencyP95Milliseconds},
+            {"latencySamples", stream.prefetchLatencySamples},
             {"totalDeferred", stream.totalPrefetchDeferred},
             {"totalAdmitted", stream.totalPrefetchAdmitted}, {"totalUsed", stream.totalPrefetchUsed}}},
         {"lodTransitions", {{"enabled", stream.lodTransitionTelemetryEnabled},
@@ -149,14 +154,22 @@ public:
             }
             const char* route = std::getenv("METALLIC_ZORAH_FULL_ROUTE");
             const bool predictive = route && std::string_view(route) == "predictive";
+            uint32_t routeWarmup = 0;
             if (route) {
+                if (const char* value = std::getenv("METALLIC_ZORAH_FULL_ROUTE_WARMUP_FRAMES")) {
+                    const std::string_view text(value);
+                    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), routeWarmup);
+                    requireFull(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size(),
+                        "METALLIC_ZORAH_FULL_ROUTE_WARMUP_FRAMES must be an unsigned frame count");
+                }
                 requireFull(predictive || std::string_view(route) == "static",
                     "METALLIC_ZORAH_FULL_ROUTE must be static or predictive");
                 const auto node = graph.findNode("VBuffer")->id;
                 requireFull(graph.setNodeRuntimeProperty(node, "predictivePrefetch", predictive) &&
                     graph.setNodeRuntimeProperty(node, "enableLodTransitionTelemetry", true),
                     "Cannot configure Full route diagnostics");
-                report["route"] = {{"poses", kFullRouteFrames}, {"prefetch", route}, {"performanceComparable", false}};
+                report["route"] = {{"poses", kFullRouteFrames}, {"warmupFrames", routeWarmup},
+                    {"prefetch", route}, {"performanceComparable", false}};
             }
             const auto effectiveProperties = [&](const char* name) {
                 const auto* node = graph.findNode(name);
@@ -428,7 +441,8 @@ public:
                     const auto generation = preview.executionStats().graphGeneration;
                     requireFull(preview.executionStats().streaming.size() == 1, "Missing Full route stream");
                     const auto streamGeneration = preview.executionStats().streaming.front().generation;
-                    for (uint32_t frame = 0; frame < kFullRouteFrames; ++frame) {
+                    // Keep the measured path identical when testing a settled starting view.
+                    const auto drawRoutePose = [&](uint32_t frame) {
                         const auto camera = fullRouteCamera(view.at("camera"), frame);
                         requireFull(routeView.setCameraProperties(camera), "Invalid Full route pose");
                         const double begin = elapsed();
@@ -442,7 +456,7 @@ public:
                         row["pose"] = frame;
                         row["camera"] = camera;
                         row["wallMilliseconds"] = milliseconds;
-                        run["route"].push_back(std::move(row));
+                        requireFull(stream.prefetchEnabled, "Full route requires page prefetch");
                         requireFull(streamer->sceneReadiness().ready && stream.loadFailures == 0 &&
                             stream.geometryUsedBytes <= stream.geometryBudgetBytes && stream.clasUsedBytes <= stream.clasCapacityBytes,
                             "Full route lost readiness, failed page IO or exceeded its budget");
@@ -458,6 +472,13 @@ public:
                             "Full route issued more prefetch requests than the feedback quota");
                         requireFull(stream.lodTransitionTelemetryEnabled && stream.predictivePrefetchEnabled == predictive,
                             "Full route did not apply the requested prefetch or telemetry configuration");
+                        return row;
+                    };
+                    for (uint32_t i = 0; i < routeWarmup; ++i) {
+                        run["routeWarmupLast"] = drawRoutePose(0);
+                    }
+                    for (uint32_t frame = 0; frame < kFullRouteFrames; ++frame) {
+                        run["route"].push_back(drawRoutePose(frame));
                         if ((frame + 1) % 60 == 0) { report["currentRun"] = run; save(); }
                     }
                     preview.bindRenderView(nullptr);

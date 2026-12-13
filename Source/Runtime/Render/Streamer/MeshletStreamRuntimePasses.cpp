@@ -924,7 +924,7 @@ void MeshletStreamRuntime::reset()
     adaptivePageRetention_ = false;
     geometryReclaimReserveBytes_ = 0;
     geometryDemandReserveBytes_ = 0;
-    maxDevicePageBytes_ = 0;
+    minPrefetchPageBytes_ = 0;
     clusterRtxEnabled_ = false;
     pageHandle_ = {};
     activeGroupHandle_ = {};
@@ -1463,7 +1463,7 @@ void MeshletStreamRuntime::prepareMaintenance(CPUProfileRecorder* profiler, bool
             .clasRetiringBytes = clas.retiringStorageBytes, .retentionFrames = coldPageRetentionFrames_,
             .maxPages = adaptivePageRetention_ ? 1024u : 256u,
             .geometryReserveBytes = geometryReclaimReserveBytes_,
-            .geometryPressureReserveBytes = geometryDemandReserveBytes_,
+            .geometryPressureReserveBytes = geometryReclaimReserveBytes_ / 2u,
             .retainDemandCache = adaptivePageRetention_,
             .clasPageBytes = [this](uint32_t page) { return clasPool_ ? clasPool_->pageStorageBytes(page) : 0; }}, profiler);
     }

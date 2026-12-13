@@ -198,6 +198,13 @@ private:
     mutable uint64_t largestAllocatableBytes_ = 0;
 };
 
+struct MeshletStreamDevicePageSizes {
+    uint64_t largest = 0;
+    uint64_t smallestRefinement = 0; // Zero if every page belongs to the terminal cut.
+};
+
+MeshletStreamDevicePageSizes meshletStreamDevicePageSizes(const scene::MeshletStreamAsset& asset);
+
 struct MeshletStreamResidencyDesc {
     const scene::MeshletStreamAsset* asset = nullptr;
     uint64_t maxResidentBytes = 0;

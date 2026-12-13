@@ -1301,7 +1301,7 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
         residency_.recentDemandLatency(now), !frame.enableGpuLodSelection, forecastConfig);
     currentFramePrefetch_ = prefetchPages_ && frame.enableGpuLodSelection && residency_.availablePrefetchRequests() != 0 &&
         (moved || recentGpuRequestCount_ != 0) &&
-        residency_.canPrefetchPage(maxDevicePageBytes_);
+        residency_.canPrefetchPage(minPrefetchPageBytes_);
     params.prefetchParams[0] = 1.0625f;
     params.prefetchParams[1] = .95f;
     params.prefetchParams[2] = currentFramePrefetch_ ? 1.f : 0.f;

@@ -478,7 +478,7 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.lodUnclassifiedSelectedClusters = recentDemandStats_[28];
     result.predictivePrefetchEnabled = predictivePrefetch_;
     result.prefetchEnabled = prefetchPages_;
-    result.prefetchMemoryWatermarkBlocked = !residency_.canPrefetchPage(maxDevicePageBytes_);
+    result.prefetchMemoryWatermarkBlocked = !residency_.canPrefetchPage(minPrefetchPageBytes_);
     result.prefetchQueueBlocked = residency_.availablePrefetchRequests() == 0;
     result.prefetchForecastActive = currentFramePrefetch_ && predictivePrefetch_ && prefetchForecast_.active;
     result.prefetchMeasuredLatency = prefetchForecast_.measuredLatency;
@@ -765,7 +765,7 @@ nlohmann::json MeshletStreamRuntime::debugSnapshot(bool includePages) const
             {"coldResidentBytes", stats.frameColdResidentBytes}, {"pendingFreeBytes", stats.framePendingFreeBytes},
             {"evictedGeometryBytes", stats.frameEvictedGeometryBytes}, {"evictedPrefetchPages", stats.frameEvictedPrefetchPages},
             {"pressureEvictions", stats.cpuWork.coldPressureScheduled}, {"retentionEvictions", stats.cpuWork.coldRetentionScheduled}}},
-        {"prefetchMemoryWatermarkBlocked", !residency_.canPrefetchPage(maxDevicePageBytes_)},
+        {"prefetchMemoryWatermarkBlocked", !residency_.canPrefetchPage(minPrefetchPageBytes_)},
         {"prefetchQueueBlocked", residency_.availablePrefetchRequests() == 0},
         {"predictivePrefetch", predictivePrefetch_},
         {"prefetchForecast", {{"active", currentFramePrefetch_ && predictivePrefetch_ && prefetchForecast_.active},
