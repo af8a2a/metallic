@@ -200,20 +200,6 @@ Result<> RenderGraphExecutor::Impl::resolveGpuTimings()
             for (size_t i = 0; i < node.sections.size(); ++i) {
                 resolve(slot.sectionTimers[n][i], node.sections[i].gpuMilliseconds, node.sections[i].gpuTimingAvailable);
             }
-            if (node.name == "Shadows") {
-                TimerRef first{}, last{};
-                bool found = false;
-                for (size_t i = 0; i < node.sections.size(); ++i) {
-                    if (node.sections[i].name != "VSM mark" || !node.sections[i].gpuTimingAvailable) { continue; }
-                    last = slot.sectionTimers[n][i];
-                    if (!found) { first = last; found = true; }
-                }
-                if (found && first.queue == last.queue) {
-                    const auto& q = values[first.queue];
-                    const auto ms = slot.queryPools[first.queue]->durationMilliseconds(q[first.begin].value, q[last.begin + 1].value);
-                    node.sections.push_back({.name = "VSM inclusive mark window", .gpuMilliseconds = ms, .gpuTimingAvailable = true});
-                }
-            }
         }
         // Preserve the existing Tracy graphics envelope; never mix queue clocks
         // or misrepresent concurrent compute intervals as serialized graphics zones.

@@ -101,6 +101,25 @@ class MarkTilesTests(unittest.TestCase):
         self.assertEqual(result["sameLightExtraFaces"], n * 5)
         self.assertEqual(result["netGroups"], (n - 1) * 9 - n)
 
+    def test_multi_light_model_counts_admitted_lights_instead_of_point_faces(self):
+        depth = np.zeros((8, 16), dtype=np.float32)
+        depth[0, 0] = 1
+        point = tiles.count_tiles(depth, 1, 6)
+        self.assertEqual(point["netGroups"], 4)
+        self.assertEqual((point["multiLightNetGroups"], point["multiLightNetPercent"]), (0, 0))
+        pair = tiles.count_tiles(depth, 2, 7)
+        self.assertEqual(pair["multiLightNetGroups"], 5)
+        self.assertEqual(pair["multiLightNetPercent"], pair["netPercent"])
+        self.assertEqual(tiles.count_tiles(np.ones_like(depth), 2, 2)["multiLightNetPercent"], -50)
+
+    def test_baseline_rejects_list_even_with_all_dispatches_present(self):
+        row = mixed_frame()
+        sections = row["nodes"][0]["sections"]
+        first = next(i for i, s in enumerate(sections) if s["name"] == "VSM mark")
+        sections.append(dict(name="VSM list generation", parent=first, gpuMs=0.1, cpuOnly=False))
+        with self.assertRaisesRegex(ValueError, "tile list generation"):
+            tiles.mark_frame(row, 9)
+
     def test_check_each_directional_even_when_total_matches(self):
         row = mixed_frame()
         faces = row["shadow"]["gpuWork"]["faces"]

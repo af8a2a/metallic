@@ -118,7 +118,6 @@ struct SharedShadowPoolFrame
     std::shared_ptr<Buffer> batchJobs, batchArguments;
     std::shared_ptr<Buffer> publicationFaces;
     std::shared_ptr<Buffer> markGrid;
-    std::shared_ptr<Buffer> markList;
     std::vector<std::shared_ptr<void>> pipelineOwners;
     std::vector<ResourceLease> leases;
     std::shared_ptr<SubmissionTransaction> submission;
@@ -307,9 +306,6 @@ struct VirtualShadowMaps::Programs
     bool localSMRTStateReuse = false;
     uint32_t markCacheLevels = 12;
     int markPageShift = -1;
-    bool markList = false;
-    std::unique_ptr<ShaderModule> listModule;
-    std::unique_ptr<ComputePipeline> listPipeline;
     bool compactBuild = false;
     bool pageWindowRaster = false;
     bool clusterPageRaster = false;

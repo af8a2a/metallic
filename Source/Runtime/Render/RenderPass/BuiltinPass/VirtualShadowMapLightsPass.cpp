@@ -537,8 +537,6 @@ public:
             remaining -= item.entry.faceCount;
             admittedFaces += item.entry.faceCount;
         }
-        // A single point light still uses the original per-face grid for all six faces.
-        settings.benchmarkMarkList = header.admittedCount > 1 && boolProperty(&properties, "benchmarkMarkList", false);
         if (sceneIdentity_ != info.sceneIdentity) {
             caches_.clear();
             histories_.clear();
@@ -1236,18 +1234,6 @@ public:
             (void)context.streamer()->cancelCopyBatch(*batch);
             (void)context.streamer()->cancelCopyBatch(*memoryBatch);
             return result;
-        }
-        if (context.debugEnabled() && context.properties().value("benchmarkPageSets", false)) {
-            for (const auto& group : projections) {
-                for (uint32_t i = 0; i < group.faceCount; ++i) {
-                    const auto& face = group.results[i];
-                    const auto count = uint64_t(face.clipmapCount) * settings.virtualPagesPerAxis * settings.virtualPagesPerAxis;
-                    const DebugResourceBinding pages{
-                        .id = context.passName() + ".markPages_" + std::to_string(group.lightIndex) + "_" + std::to_string(i),
-                        .buffer = face.pageTable, .state = ResourceState::ShaderRead, .size = count * 16u};
-                    context.debugCheckpoint("AfterPass", {&pages, 1});
-                }
-            }
         }
         if (context.debugEnabled() && context.properties().value("benchmarkDepthAtlas", false) && !projections.empty()) {
             // Admitted faces sample the same physical pool. The projection result

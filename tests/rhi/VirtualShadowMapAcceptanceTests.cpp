@@ -175,7 +175,7 @@ public:
                  binding.id == "streaming.VBuffer.unloadRequests" || binding.id == "streaming.VBuffer.pageTable" ||
                  (captureImages && (binding.id == "streaming.VBuffer.activeHeader" || binding.id == "streaming.VBuffer.activeGroups" ||
                     binding.id == "streaming.VBuffer.visibleClusters")));
-            if (!stats && !image && !coverage && !streaming && !(captureImages && binding.id.starts_with("Shadows.markPages_"))) { continue; }
+            if (!stats && !image && !coverage && !streaming) { continue; }
             try {
                 copy(commands, binding, image, cloudImage ? cloudOutput->format : Format::Unknown);
             } catch (const std::exception& exception) { error = exception.what(); return; }
@@ -386,14 +386,6 @@ public:
             requireAcceptance(bytes.size() == sizeof(words), "Unexpected VSM resolution diagnostic layout");
             std::memcpy(words.data(), bytes.data(), sizeof(words));
             result["resolutionDiagnostics"] = words;
-        }
-        for (const auto& [name, size] : captured) {
-            if (!name.starts_with("Shadows.markPages_")) { continue; }
-            auto pages = read(name);
-            std::vector<std::byte> requests(size / 16);
-            for (size_t i = 0; i < requests.size(); ++i) { requests[i] = pages[16 * i + 4] & std::byte{1}; }
-            result["markPageSets"][name] = {{"sha256", hashBytes(requests)},
-                {"count", std::count(requests.begin(), requests.end(), std::byte{1})}};
         }
         return result;
     }

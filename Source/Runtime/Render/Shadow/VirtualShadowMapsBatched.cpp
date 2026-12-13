@@ -262,13 +262,6 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
             !layered && settings.cacheEnabled && !settings.forceRedraw;
     }
     settings.physicalPageCount = capacity;
-    if (settings.benchmarkMarkList) {
-        const auto tiles = ((uint64_t(view.current.viewport[1]) + 7) / 8) * ((uint64_t(view.current.viewport[2]) + 7) / 8);
-        if (tiles > 65535 || settings.unifiedMark || settings.distantLightSinglePage) { return makeError(Error::InvalidArgument); }
-        if (auto r = acquire(recording->markList, (3 + tiles) * 4, 4, MemoryLocation::Device, BufferUsageBits::Indirect); !r) {
-            return std::unexpected(r.error());
-        }
-    }
     const uint32_t metadataQuads = vsmSharedPoolTotalMetadataQuads(uint32_t(faces.size()), capacity) +
         (settings.skipCleanDirectBuild ? 2u : 0u);
     if (auto r = acquire(recording->metadata, uint64_t(metadataQuads) * 16u,

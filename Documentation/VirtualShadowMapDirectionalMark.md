@@ -1,13 +1,15 @@
 # VSM Mark tile preparation
 
-**Retain the per-face grid.** In the [A/B](#mixed-ab-result) for
-[issue 20](https://github.com/af8a2a/metallic/issues/20), a shared tile list
-cut the inclusive Mark window by 7.64% on Mixed but regressed Shadows by
-7.74–10.18% on all single-light controls.
+**Retain the per-face grid.** The [multi-light-only A/B](#multi-light-only-ab)
+for [issue 20](https://github.com/af8a2a/metallic/issues/20) eliminated
+list generation on all single-light controls. Mixed saved 8.06% in the
+inclusive Mark window and 4.29% in Shadows. With two directional lights
+at the original Sponza pose, the list increased Mark time by 25.54% and
+Shadows time by 3.17%. Light count alone cannot predict a win.
 The [Sponza reference](#establishing-a-repeatable-sponza-reference)
 now separates initial streaming from shadow warmup.
 This resolves the [open measurement question](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalMark.md#L92-L94).
-No list, shader variant, counter or runtime default changed.
+Production shaders, counters and runtime defaults are unchanged.
 
 ## Original measurements
 
@@ -179,10 +181,80 @@ normal, material sidedness or one canonical point face.
   exclude regressions above 2% in Shadows or RenderGraph on every view.
   Otherwise retain A.
 
+## Multi-light-only A/B
+
+The [benchmark revision](https://github.com/af8a2a/metallic/commit/59601b6cd2ecb9fd748c92ede64afe3854dd7d3f)
+checks `admittedCount > 1` after filtering disabled and over-budget lights.
+A always launches the original grid. B requests `benchmarkMarkList`.
+With one admitted light, B skips scratch allocation, list compilation and
+generation, and uses the same direct dispatch and Mark SPIR-V as A.
+With multiple lights, one producer builds the list before the first Mark
+dispatch. Every face reads that list. The test uses per-face Mark with
+`unifiedMark` and `distantLightSinglePage` off and at most 65,535 tiles.
+
+### Correctness and coverage
+
+We repeated the [protocol](#mixed-ab-protocol) with the same streaming
+warmup and thresholds. All 27 A/A/B diagnostic processes passed Vulkan
+synchronization validation with zero messages. Across 99 captured frame
+triples, depth, visibility, shadow and HDR matched byte for byte. All 480
+per-face page request sets matched. Each post-warmup frame agreed on the
+three Mark counters per face, public statistics, budget and resolution
+feedback. Repeated publications varied even between A runs. For example,
+Mixed median `markPageRequests` was 17,577 / 17,575.5 / 17,575.5.
+
+- Sponza and Mixed reproduced both 32-frame references from `7d65cb52`.
+  Sponza, Dense and SkyExterior all skipped the list. The Motion check
+  again covered 542 empty-to-occupied transitions at 767×511.
+- Point admitted one light from four slots. All six faces kept direct
+  dispatches. The 2,048-page run had up to 377 post-warmup fine-page
+  overflows in each arm. A separate 4,096-page A/A/B check had zero
+  overflow and peak demand of 2,898. Both Point checks were untimed.
+- LocalPair used the same point and spot as Mixed, with both celestial
+  lights disabled. Its seven faces shared one list. SunMoon used two
+  directional lights at the Sponza pose and shared one list across
+  two faces. Mixed shared one across nine faces.
+
+### Cost with the admission check
+
+These are fresh measurements on Windows x64 Debug, RTX 5070 Ti, in the
+serialized Vulkan preview. Each view used three ABBA blocks. The 60
+processes contributed 3,840 frames after warmup. Validation and workload
+counters were off. The list column is part of B's inclusive window. A dash
+means no producer and no list scratch. Active views use 24,588 bytes per
+view in flight. Positive paired savings mean faster. Brackets show 95%
+Student intervals from the three block log ratios.
+
+| View | A → B window (µs) | B list (µs) | Window savings | Shadows savings | RenderGraph savings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed | 897.91 → 825.77 | 10.84 | +8.06% [+7.69, +8.43] | +4.29% [+4.05, +4.54] | +0.28% [−9.59, +9.26] |
+| SunMoon | 71.61 → 89.98 | 12.46 | −25.54% [−27.56, −23.56] | −3.17% [−5.11, −1.26] | +19.07% [−194.59, +77.77] |
+| Sponza | 26.37 → 26.18 | — | +0.26% [−1.21, +1.71] | −0.01% [−0.95, +0.91] | −9.61% [−31.36, +8.53] |
+| Dense | 27.06 → 27.26 | — | −0.36% [−2.10, +1.36] | −0.33% [−0.73, +0.07] | −1.00% [−6.24, +3.99] |
+| SkyExterior | 17.76 → 17.74 | — | +0.15% [−0.68, +0.97] | −0.42% [−1.76, +0.91] | −2.11% [−28.12, +18.61] |
+
+The group model predicts 40,026 fewer groups in Mixed. SunMoon had
+only 20 empty tiles out of 6,144. Skipping 40 empty face groups cost
+6,144 producer groups, an increase of 6,104 groups before synchronization
+and list traffic. The 95% interval for SunMoon Shadows includes regressions
+above 2%. The shared GPU also left the Mixed RenderGraph interval too wide
+to establish an end-to-end gain. We retained A under the original rule.
+
+To rerun the primary eight diagnostic views and five timed views, build
+`MetallicRHITests` at the benchmark revision above. Use a fresh directory
+and run from that revision's root. Omit `--exe` to verify existing packages.
+The additional pressure check repeated Point diagnostics with
+`physicalPageBudget=4096` and is separate from this schedule.
+
+```powershell
+python -B Tools/Perf/VirtualShadowMapMarkList.py $output --exe $exe
+```
+
 ## Mixed A/B result
 
-**Keep the per-face grid.** A shared list reduced the inclusive GPU
-interval on Mixed. All three single-light controls regressed in Shadows.
+The first experiment built a list even for a single light. It reduced the
+inclusive GPU interval on Mixed. All three single-light controls regressed
+in Shadows.
 The Mixed RenderGraph interval was too wide to exclude a 2% regression.
 
 ### Establishing a matched workload
@@ -272,7 +344,13 @@ python -B Tools/Perf/VirtualShadowMapMarkTiles.py $output
 The first command now repeats both views before timing. Use an executable
 that supports `shadowStartFrame` for new captures.
 `MarkTiles.json` contains per-frame counts, the decision and separate process
-times. The original experiment used renderer `0339dd0f`, Windows x64 Debug,
+times. The original `netGroups` and `netPercent` still drive the Y threshold.
+`multiLightNetGroups` and `multiLightNetPercent` model the second experiment.
+They report zero for a single light, including a six-face point light.
+The baseline reader rejects a list generation scope even if all dispatches
+are present.
+
+The original experiment used renderer `0339dd0f`, Windows x64 Debug,
 RTX 5070 Ti driver 621.01, core-only bindless preview and fixed cameras
 without jitter. Both diagnostic processes passed Vulkan synchronization
 validation with zero messages. The GPU was shared. Timings describe this

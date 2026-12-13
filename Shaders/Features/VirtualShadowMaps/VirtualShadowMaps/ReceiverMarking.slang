@@ -626,47 +626,11 @@ void vsmPublishMarkJob(uint lane, ShadowPush push, uint3 counts, uint receiverDi
     }
 }
 
-#if VSM_BUILD_MARK_LIST
-groupshared uint gVsmHasMarkReceiver;
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void vsmBuildMarkListMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush push)
-{
-    RWStructuredBuffer<uint> tiles = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.workBase));
-    if (push.rasterCoarse != 0u) {
-        if (lane < 3u) { tiles[lane] = uint(lane != 0u); }
-        return;
-    }
-    ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
-    bool valid = false;
-    if (all(id.xy < uint2(view.current.viewport.yz))) {
-        Texture2D<float> depth = resolveUniform(ResourceHandle<Texture2D<float>>(push.depth));
-        valid = depth.Load(int3(id.xy, 0)) != (view.current.clipOrtho.w > 0.5 ? 0.0 : 1.0);
-    }
-    if (lane == 0u) { gVsmHasMarkReceiver = 0u; }
-    GroupMemoryBarrierWithGroupSync();
-    if (WaveActiveAnyTrue(valid) && WaveIsFirstLane()) { InterlockedOr(gVsmHasMarkReceiver, 1u); }
-    GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u && gVsmHasMarkReceiver != 0u) {
-        uint slot;
-        InterlockedAdd(tiles[0], 1u, slot);
-        tiles[3u + slot] = group.x | (group.y << 16u);
-    }
-}
-#endif
-
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void vsmMarkMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform ShadowPush push)
 {
     if (push.enabled == 0u) { return; }
-#if VSM_MARK_LIST
-    RWStructuredBuffer<uint> tiles = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.workBase));
-    uint coord = tiles[group.x + 3u];
-    group = uint3(coord & 65535u, coord >> 16u, 0);
-    id = uint3(group.xy * 8u + (id.xy & 7u), 0);
-#endif
     vsmClearMarkCacheEntries(lane);
     vsmStageDepthTile(group.xy, lane, push.view, push.depth);
     GroupMemoryBarrierWithGroupSync();

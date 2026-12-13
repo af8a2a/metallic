@@ -68,10 +68,13 @@ def count_tiles(depth, lights, faces):
     groups = tiles * faces
     # A single shared list still needs a producer dispatch covering the whole view.
     net = empty * faces - tiles
+    # Keep the original Y estimate comparable. A six-face point light alone never builds the gated list.
+    multi_light_net = net if lights > 1 else 0
     return dict(receivers=int(np.count_nonzero(valid)), tiles=tiles, empty=empty, emptyPercent=100 * empty / tiles,
                 lights=lights, faces=faces, groups=groups, emptyGroups=empty * faces,
                 crossLightRepeats=tiles * (lights - 1), sameLightExtraFaces=tiles * (faces - lights),
-                repeatedPercent=100 * (groups - tiles) / groups, netGroups=net, netPercent=100 * net / groups)
+                repeatedPercent=100 * (groups - tiles) / groups, netGroups=net, netPercent=100 * net / groups,
+                multiLightNetGroups=multi_light_net, multiLightNetPercent=100 * multi_light_net / groups)
 
 
 def mark_frame(frame, faces):
@@ -80,6 +83,8 @@ def mark_frame(frame, faces):
     spans = profile.profile_frame(frame)
     shadows, = [node for node in frame["nodes"] if node["name"] == "Shadows"]
     sections = shadows["sections"]
+    if any(s["name"] == "VSM list generation" for s in sections):
+        raise ValueError("Unexpected tile list generation in the per-face grid baseline")
     dispatches = [s["parent"] for s in sections if s["name"] == "VSM mark dispatch" and not s["cpuOnly"]]
     parents = [i for i, s in enumerate(sections) if s["name"] == "VSM mark"]
     if spans["faceCount"] != faces or dispatches != parents or spans["markMs"] <= 0:
