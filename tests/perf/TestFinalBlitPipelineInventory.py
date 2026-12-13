@@ -33,23 +33,36 @@ def parse_expected_sources(text):
         r'\s*\{"([^"\\]+\.metallic_graph\.json)",\s*'
         r'(?:"([^"\\]*)"|\{\s*"([^"\\]*)",\s*(true|false)'
         r'(?:,\s*(true|false)(?:,\s*(true|false)(?:,\s*(true|false)(?:,\s*(true|false))?)?)?)?\s*\})\s*\},')
+    focused = re.compile(
+        r'\s*\{"([^"\\]+\.metallic_graph\.json)",\s*\{\s*"([^"\\]*)",\s*'
+        r'FocusDepth::(Surface|Strands|StrandsAndTransparency)'
+        r'(?:,\s*(true|false)(?:,\s*(true|false))?)?\s*\}\s*\},')
     expected = {}
     position = 0
     while block[position:].strip():
-        match = entry.match(block, position)
-        require(match is not None, "Unparsed expectedSources initializer entry")
-        (filename, source, braced_source, fixed_display, solar_flare,
-         fixed_exposure, allow_auxiliary_outputs, post_display_nr) = match.groups()
+        match = focused.match(block, position)
+        if match:
+            filename, source, focus_depth, allow_auxiliary_outputs, post_display_nr = match.groups()
+            fixed_display = solar_flare = fixed_exposure = None
+        else:
+            match = entry.match(block, position)
+            require(match is not None, "Unparsed expectedSources initializer entry")
+            (filename, source, braced_source, fixed_display, solar_flare,
+             fixed_exposure, allow_auxiliary_outputs, post_display_nr) = match.groups()
+            if source is None:
+                source = braced_source
+            focus_depth = None
         require(filename not in expected, f"Duplicate expectedSources key: {filename}")
         require(Path(filename).name == filename and "/" not in filename and "\\" not in filename,
                 f"Expected a pipeline basename: {filename}")
         expected[filename] = (
-            source if source is not None else braced_source,
+            source,
             fixed_display == "true",
             solar_flare == "true",
             fixed_exposure == "true",
             allow_auxiliary_outputs == "true",
             post_display_nr == "true",
+            focus_depth,
         )
         position = match.end()
     require(expected, "Empty expectedSources initializer")
@@ -68,7 +81,8 @@ def validate_inventory(expected, paths):
 
 
 def validate_presentation(graph, expected_source, fixed_display=False, solar_flare=False,
-                          fixed_exposure=False, allow_auxiliary_outputs=False, post_display_nr=False):
+                          fixed_exposure=False, allow_auxiliary_outputs=False, post_display_nr=False,
+                          focus_depth=None):
     """Mirror the static part of FinalBlitPipelinesTest::hasFinalOutput exactly."""
     nodes = {}
     node_ids = set()
@@ -116,6 +130,18 @@ def validate_presentation(graph, expected_source, fixed_display=False, solar_fla
         require(incoming("DLSSNR.inputColor") == [expected_source],
                 "DLSSNR.inputColor must have exactly the expected source")
         expected_source = "DLSSNR.color"
+    focus = nodes.get("DepthOfField")
+    require((focus_depth is not None) == (focus is not None), "DepthOfField presence mismatch")
+    if focus is not None:
+        require(focus["type"] == "DepthOfFieldPass", "DepthOfField has wrong pass type")
+        inputs = {
+            "source": [expected_source], "depth": ["VBuffer.depth"], "rasterInfo": ["VBuffer.rasterInfo"],
+            "strandDepth": [] if focus_depth == "Surface" else ["Strands.strandDepth"],
+            "transparentDepth": ["Deferred.transparentDepth"] if focus_depth == "StrandsAndTransparency" else [],
+        }
+        for field, upstream in inputs.items():
+            require(incoming(f"DepthOfField.{field}") == upstream, f"DepthOfField.{field} mismatch")
+        expected_source = "DepthOfField.color"
     final = nodes.get("FinalBlit")
     require(final is not None and final["type"] == "FinalBlitPass", "Missing FinalBlitPass terminal")
     outputs = graph.get("outputs", [])
@@ -211,17 +237,19 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
             '{"f.metallic_graph.json", {"Trace.color", true, false}},\n'
             '{"g.metallic_graph.json", {"Deferred.color", false, false, true}},\n'
             '{"h.metallic_graph.json", {"Resolve.color", false, false, false, true}},\n'
-            '{"i.metallic_graph.json", {"Fringe.color", false, false, false, true, true}},')
+            '{"i.metallic_graph.json", {"Fringe.color", false, false, false, true, true}},\n'
+            '{"j.metallic_graph.json", {"Fringe.color", FocusDepth::StrandsAndTransparency, true, true}},')
         self.assertEqual(parse_expected_sources(text), {
-            "a.metallic_graph.json": ("Source.color", False, False, False, False, False),
-            "b.metallic_graph.json": ("", False, False, False, False, False),
-            "c.metallic_graph.json": ("Trace.color", True, False, False, False, False),
-            "d.metallic_graph.json": ("Source.color", False, False, False, False, False),
-            "e.metallic_graph.json": ("Source.color", False, True, False, False, False),
-            "f.metallic_graph.json": ("Trace.color", True, False, False, False, False),
-            "g.metallic_graph.json": ("Deferred.color", False, False, True, False, False),
-            "h.metallic_graph.json": ("Resolve.color", False, False, False, True, False),
-            "i.metallic_graph.json": ("Fringe.color", False, False, False, True, True),
+            "a.metallic_graph.json": ("Source.color", False, False, False, False, False, None),
+            "b.metallic_graph.json": ("", False, False, False, False, False, None),
+            "c.metallic_graph.json": ("Trace.color", True, False, False, False, False, None),
+            "d.metallic_graph.json": ("Source.color", False, False, False, False, False, None),
+            "e.metallic_graph.json": ("Source.color", False, True, False, False, False, None),
+            "f.metallic_graph.json": ("Trace.color", True, False, False, False, False, None),
+            "g.metallic_graph.json": ("Deferred.color", False, False, True, False, False, None),
+            "h.metallic_graph.json": ("Resolve.color", False, False, False, True, False, None),
+            "i.metallic_graph.json": ("Fringe.color", False, False, False, True, True, None),
+            "j.metallic_graph.json": ("Fringe.color", False, False, False, True, True, "StrandsAndTransparency"),
         })
 
     def test_initializer_rejects_duplicate_key(self):
@@ -294,6 +322,41 @@ class FinalBlitPipelineInventoryTests(unittest.TestCase):
                 edge["src"] = "AutoExposure.color"
                 with self.assertRaisesRegex(ValueError, re.escape(destination)):
                     validate_presentation(graph, "Source.color", solar_flare=True)
+
+    def test_focus_inputs_and_output_are_exact(self):
+        graph = self.fixture(physical=True)
+        with self.assertRaisesRegex(ValueError, "DepthOfField presence"):
+            validate_presentation(graph, "Source.color", focus_depth="Surface")
+        graph["nodes"].append({"id": 9, "name": "DepthOfField", "type": "DepthOfFieldPass"})
+        next(e for e in graph["edges"] if e["dst"] == "FinalBlit.source")["src"] = "DepthOfField.color"
+        for field, src in (("source", "AutoExposure.color"), ("depth", "VBuffer.depth"),
+                           ("rasterInfo", "VBuffer.rasterInfo"), ("strandDepth", "Strands.strandDepth"),
+                           ("transparentDepth", "Deferred.transparentDepth")):
+            graph["edges"].append({"id": 20 + len(graph["edges"]), "src": src, "dst": f"DepthOfField.{field}"})
+
+        def check(candidate):
+            validate_presentation(candidate, "Source.color", focus_depth="StrandsAndTransparency")
+
+        check(graph)
+        for field in ("source", "depth", "rasterInfo", "strandDepth", "transparentDepth"):
+            for mutation in ("missing", "duplicate", "wrong"):
+                candidate = copy.deepcopy(graph)
+                edge = next(e for e in candidate["edges"] if e["dst"] == f"DepthOfField.{field}")
+                if mutation == "missing":
+                    candidate["edges"].remove(edge)
+                elif mutation == "duplicate":
+                    candidate["edges"].append({**edge, "id": 99})
+                else:
+                    edge["src"] = "Wrong.color"
+                with self.subTest(field=field, mutation=mutation), self.assertRaisesRegex(ValueError, "DepthOfField"):
+                    check(candidate)
+        with self.assertRaisesRegex(ValueError, "strandDepth"):
+            validate_presentation(graph, "Source.color", focus_depth="Surface")
+        with self.assertRaisesRegex(ValueError, "transparentDepth"):
+            validate_presentation(graph, "Source.color", focus_depth="Strands")
+        next(e for e in graph["edges"] if e["dst"] == "FinalBlit.source")["src"] = "AutoExposure.color"
+        with self.assertRaisesRegex(ValueError, "FinalBlit.source"):
+            check(graph)
 
     def test_wrong_expected_source_fails(self):
         for physical in (False, True):

@@ -482,12 +482,18 @@ private:
 };
 
 class FinalBlitPipelinesTest : public RHITest {
+    enum class FocusDepth { None, Surface, Strands, StrandsAndTransparency };
     struct ExpectedPresentation {
         ExpectedPresentation(const char* source, bool fixedDisplay = false, bool solarFlare = false,
             bool fixedExposure = false, bool allowAuxiliaryOutputs = false, bool postDisplayNR = false)
             : source(source), fixedDisplay(fixedDisplay), solarFlare(solarFlare),
               fixedExposure(fixedExposure), allowAuxiliaryOutputs(allowAuxiliaryOutputs),
               postDisplayNR(postDisplayNR) {}
+        ExpectedPresentation(const char* source, FocusDepth depth, bool allowAuxiliaryOutputs = false, bool postDisplayNR = false)
+            : ExpectedPresentation(source, false, false, false, allowAuxiliaryOutputs, postDisplayNR)
+        {
+            focusDepth = depth;
+        }
 
         std::string_view source;
         bool fixedDisplay;
@@ -495,6 +501,7 @@ class FinalBlitPipelinesTest : public RHITest {
         bool fixedExposure;
         bool allowAuxiliaryOutputs;
         bool postDisplayNR;
+        FocusDepth focusDepth = FocusDepth::None;
     };
 
 public:
@@ -532,15 +539,15 @@ public:
             {"lookdev_abeautiful_game.metallic_graph.json", "Slider.color"},
             {"material_visualization_abeautiful_game.metallic_graph.json", "MaterialViz.color"},
             {"native_strands.metallic_graph.json", "Fiber.color"},
-            {"character_metric_lumen_dlss.metallic_graph.json", {"FringeComposite.color", false, false, false, true}},
+            {"character_metric_lumen_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true}},
             {"groom_hair_library.metallic_graph.json", "Fiber.color"},
             {"groom_pathtracing_lss.metallic_graph.json", "PathTrace.color"},
             {"groom_pathtracing_lss_dlss_rr.metallic_graph.json", "DLSSRR.color"},
-            {"groom_realtime_strands.metallic_graph.json", "Resolve.color"},
-            {"groom_realtime_strands_dlss.metallic_graph.json", "FringeComposite.color"},
-            {"groom_realtime_strands_lumen.metallic_graph.json", {"Resolve.color", false, false, false, true}},
-            {"groom_realtime_strands_lumen_dlss.metallic_graph.json", {"FringeComposite.color", false, false, false, true}},
-            {"groom_realtime_strands_lumen_dlss_nr.metallic_graph.json", {"FringeComposite.color", false, false, false, true, true}},
+            {"groom_realtime_strands.metallic_graph.json", {"Resolve.color", FocusDepth::Surface}},
+            {"groom_realtime_strands_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency}},
+            {"groom_realtime_strands_lumen.metallic_graph.json", {"Resolve.color", FocusDepth::Strands, true}},
+            {"groom_realtime_strands_lumen_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true}},
+            {"groom_realtime_strands_lumen_dlss_nr.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true, true}},
             {"shell_fur_blend_lookdev.metallic_graph.json", "FurBlend.color"},
             {"shell_fur_compare_lookdev.metallic_graph.json", "Slider.color"},
             {"shell_fur_deferred_lookdev.metallic_graph.json", "DLSSSR.color"},
@@ -696,6 +703,26 @@ private:
             }
             if (colorConnections != 1) { return false; }
             sourceOutput = "DLSSNR.color";
+        }
+        const auto* focus = graph.findNode("DepthOfField");
+        if ((expected.focusDepth != FocusDepth::None) != (focus != nullptr)) { return false; }
+        if (focus) {
+            if (focus->type != "DepthOfFieldPass") { return false; }
+            const auto inputMatches = [&](std::string_view field, std::string_view upstream) {
+                size_t count = 0;
+                for (const auto& edge : graph.edges()) {
+                    if (edge.dstPass != focus->name || edge.dstField != field) { continue; }
+                    if (render::makeRenderGraphFieldName(edge.srcPass, edge.srcField) != upstream) { return false; }
+                    ++count;
+                }
+                return count == (upstream.empty() ? 0u : 1u);
+            };
+            if (!inputMatches("source", sourceOutput) || !inputMatches("depth", "VBuffer.depth") ||
+                !inputMatches("rasterInfo", "VBuffer.rasterInfo") ||
+                !inputMatches("strandDepth", expected.focusDepth == FocusDepth::Surface ? "" : "Strands.strandDepth") ||
+                !inputMatches("transparentDepth", expected.focusDepth == FocusDepth::StrandsAndTransparency
+                    ? "Deferred.transparentDepth" : "")) { return false; }
+            sourceOutput = "DepthOfField.color";
         }
         const render::RenderGraphNode* final = graph.findNode("FinalBlit");
         const std::string_view expectedPrimaryOutput = expected.postDisplayNR ? "DLSSNR.color" : "FinalBlit.color";
