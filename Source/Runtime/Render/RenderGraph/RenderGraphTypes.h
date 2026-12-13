@@ -634,6 +634,9 @@ public:
     bool detailedDebugSnapshots() const;
     void debugCheckpoint(std::string_view name, std::span<const DebugResourceBinding> resources = {},
         const RenderGraphProperties& values = RenderGraphProperties::object());
+    // Publish an already written graph texture at a pass-owned dispatch boundary.
+    void debugTextureCheckpoint(std::string_view name, std::string_view fieldName,
+        const RenderGraphProperties& values = RenderGraphProperties::object());
 
 private:
     std::shared_ptr<PreparedSceneResources> preparedScene_;

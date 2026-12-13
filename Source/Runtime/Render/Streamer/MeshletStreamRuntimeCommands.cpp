@@ -67,6 +67,8 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
     // remain valid until reset or an explicit root invalidation. While loading,
     // completion polling below can advance progress, so refresh once per frame.
     if (!sceneReadinessCache_->value.ready) { sceneReadinessCache_->valid = false; }
+    // Re-freezing can retain a different cut even within one graph generation.
+    if (frame.freezeRasterSnapshot && !rasterSnapshotFrozen_) { ++rasterFreezeEpoch_; }
     rasterSnapshotFrozen_ = frame.freezeRasterSnapshot;
     sourceResidencyFrozen_ = frame.freezeSourceResidency;
     if (frame.diagnosticBlasResetEpoch != 0u && frame.diagnosticBlasResetEpoch != diagnosticBlasResetEpoch_) {
@@ -1304,7 +1306,7 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
         residency_.recentDemandLatency(now), !frame.enableGpuLodSelection, forecastConfig);
     currentFramePrefetch_ = prefetchPages_ && frame.enableGpuLodSelection && residency_.availablePrefetchRequests() != 0 &&
         (moved || recentGpuRequestCount_ != 0) &&
-        residency_.canPrefetchPage(maxDevicePageBytes_);
+        residency_.canPrefetchPage(minPrefetchPageBytes_);
     params.prefetchParams[0] = 1.0625f;
     params.prefetchParams[1] = .95f;
     params.prefetchParams[2] = currentFramePrefetch_ ? 1.f : 0.f;

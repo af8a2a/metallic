@@ -231,6 +231,14 @@ public:
             "AfterStreamLateCandidates", "AfterStreamLateClusterCull", "AfterStreamLateClassify", "AfterStreamLateBins", "AfterStreamLateRaster", "AfterStreamLateResolve"}); }
         if (streamEnabled_) { points.insert(points.begin(), {"BeforeStreamUpdates", "AfterStreamUpdates",
             "AfterStreamPriorityClear", "AfterStreamStateClear", "AfterStreamDemand", "AfterStreamFrontier", "AfterStreamMask", "AfterStreamPrefix", "AfterStreamEmit", "AfterStreamPrefetch", "AfterTraversal"}); }
+        if (streamEnabled_ && clusterPrebinEnabled()) {
+            if (boolProperty(&properties(), "softwareRasterWorkload", false)) {
+                points.insert(points.end(), {"StreamEarlyWorkload", "StreamLateWorkload"});
+            }
+            if (hybridRasterEnabled()) {
+                points.insert(points.end(), {"BeforeStreamEarlySoftware", "BeforeStreamLateSoftware"});
+            }
+        }
         return points;
     }
 
@@ -1218,9 +1226,15 @@ private:
                         {"validity", "Normal: lists at 16 + bin * capacity. Stream overflow: HW scans group masks at 16; no live bin lists."}}},
             {.id = prefix + "arguments", .buffer = &hybridRasterizer_->clusterArguments(),
                 .state = ResourceState::IndirectArgument, .size = hybridRasterizer_->clusterArguments().desc().size}};
+        RenderGraphProperties values = RenderGraphProperties::object();
+        if (state == ResourceState::ShaderRead && !tessellationEnabled()) {
+            auto identity = softwareRasterIdentity();
+            identity["freezeEpoch"] = streamRuntime_->frozenRasterEpoch();
+            values[prefix + std::string(checkpoint)] = std::move(identity);
+        }
         // Before binning, the draw arguments are not ready for indirect use.
         context.debugCheckpoint(checkpoint, std::span<const DebugResourceBinding>(
-            resources, state == ResourceState::General ? 1u : 2u));
+            resources, state == ResourceState::General ? 1u : 2u), values);
     }
 
 

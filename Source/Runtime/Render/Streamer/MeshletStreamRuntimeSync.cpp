@@ -360,6 +360,7 @@ void MeshletStreamRuntime::consumeGpuRequestReadback(CPUProfileRecorder* profile
         // would clear PT/SHaRC a second time after the same-frame GPU invalidation.
     }
     recentGpuRequestCount_ = header->loadCounter;
+    recentPrefetchGpuLimit_ = header->prefetchRequestLimit;
     recentPrefetchGpuRequests_ = header->prefetchRequestCounter;
     recentPrefetchGpuDropped_ = header->prefetchDroppedCounter;
     const uint32_t loadCapacity = std::min(header->maxLoadRequests, maxGpuPageRequests_);
@@ -555,7 +556,7 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.lodUnclassifiedSelectedClusters = recentDemandStats_[28];
     result.predictivePrefetchEnabled = predictivePrefetch_;
     result.prefetchEnabled = prefetchPages_;
-    result.prefetchMemoryWatermarkBlocked = !residency_.canPrefetchPage(maxDevicePageBytes_);
+    result.prefetchMemoryWatermarkBlocked = !residency_.canPrefetchPage(minPrefetchPageBytes_);
     result.prefetchQueueBlocked = residency_.availablePrefetchRequests() == 0;
     result.prefetchForecastActive = currentFramePrefetch_ && predictivePrefetch_ && prefetchForecast_.active;
     result.prefetchMeasuredLatency = prefetchForecast_.measuredLatency;
@@ -568,6 +569,7 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.totalPrefetchAdmitted = stats.totalPrefetchAdmitted;
     result.totalPrefetchUsed = stats.totalPrefetchUsed;
     result.totalPrefetchDeferred = stats.totalPrefetchDeferred;
+    result.prefetchGpuLimit = recentPrefetchGpuLimit_;
     result.prefetchGpuRequests = recentPrefetchGpuRequests_;
     result.prefetchGpuDropped = recentPrefetchGpuDropped_;
     result.adaptivePageRetentionEnabled = adaptivePageRetention_;
@@ -686,6 +688,12 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     result.requestOverflows = stats.frameGpuRequestOverflowCount;
     result.allocationFailures = stats.frameAllocationFailureCount;
     result.allocationBudgetDeferrals = stats.frameAllocationBudgetDeferralCount;
+    result.allocationPageLimit = stats.frameAllocationPageLimitCount;
+    result.allocationByteLimit = stats.frameAllocationByteLimitCount;
+    result.allocationFragmentation = stats.frameAllocationFragmentationCount;
+    result.prefetchMemoryDeferrals = stats.framePrefetchMemoryDeferrals;
+    result.prefetchQueueDeferrals = stats.framePrefetchQueueDeferrals;
+    result.demandQueueDeferrals = stats.frameAdmissionDeferredCount;
     result.allocationEvictionSchedulingFailures = stats.frameAllocationEvictionSchedulingFailureCount;
     result.allocationStorageFailures = stats.frameAllocationStorageFailureCount;
     result.allocationAddressRangeOverflows = stats.frameAllocationAddressRangeOverflowCount;
@@ -835,7 +843,7 @@ nlohmann::json MeshletStreamRuntime::debugSnapshot(bool includePages) const
             {"coldResidentBytes", stats.frameColdResidentBytes}, {"pendingFreeBytes", stats.framePendingFreeBytes},
             {"evictedGeometryBytes", stats.frameEvictedGeometryBytes}, {"evictedPrefetchPages", stats.frameEvictedPrefetchPages},
             {"pressureEvictions", stats.cpuWork.coldPressureScheduled}, {"retentionEvictions", stats.cpuWork.coldRetentionScheduled}}},
-        {"prefetchMemoryWatermarkBlocked", !residency_.canPrefetchPage(maxDevicePageBytes_)},
+        {"prefetchMemoryWatermarkBlocked", !residency_.canPrefetchPage(minPrefetchPageBytes_)},
         {"prefetchQueueBlocked", residency_.availablePrefetchRequests() == 0},
         {"predictivePrefetch", predictivePrefetch_},
         {"prefetchForecast", {{"active", currentFramePrefetch_ && predictivePrefetch_ && prefetchForecast_.active},
@@ -843,6 +851,7 @@ nlohmann::json MeshletStreamRuntime::debugSnapshot(bool includePages) const
             {"translationDistance", prefetchForecast_.translationDistance}, {"rotationDegrees", prefetchForecast_.rotationDegrees},
             {"measuredLatency", prefetchForecast_.measuredLatency},
             {"latencySamples", recentDemandLatency.count}, {"demandLatencyP95Milliseconds", recentDemandLatency.p95},
+            {"gpuLimit", recentPrefetchGpuLimit_},
             {"gpuRequests", recentPrefetchGpuRequests_}, {"gpuDropped", recentPrefetchGpuDropped_}}},
         {"lodTransitions", {{"enabled", lodTransitionTelemetry_}, {"historyBytes", lodTransitionHistoryBytes_},
             {"feedbackFrame", debugRequestSourceKnown_ ? DebugValue(debugRequestSourceFrame_) : DebugValue(nullptr)},
@@ -902,6 +911,11 @@ nlohmann::json MeshletStreamRuntime::debugSnapshot(bool includePages) const
             {"frameGpuRequestOverflowCount", stats.frameGpuRequestOverflowCount}, {"frameGpuInvalidRequestCount", stats.frameGpuInvalidRequestCount},
             {"frameEvictedPageCount", stats.frameEvictedPageCount}, {"frameAllocationFailureCount", stats.frameAllocationFailureCount},
             {"frameAllocationBudgetDeferralCount", stats.frameAllocationBudgetDeferralCount},
+            {"frameAllocationPageLimitCount", stats.frameAllocationPageLimitCount},
+            {"frameAllocationByteLimitCount", stats.frameAllocationByteLimitCount},
+            {"frameAllocationFragmentationCount", stats.frameAllocationFragmentationCount},
+            {"framePrefetchMemoryDeferrals", stats.framePrefetchMemoryDeferrals},
+            {"framePrefetchQueueDeferrals", stats.framePrefetchQueueDeferrals},
             {"frameAllocationEvictionSchedulingFailureCount", stats.frameAllocationEvictionSchedulingFailureCount},
             {"frameAllocationStorageFailureCount", stats.frameAllocationStorageFailureCount},
             {"frameAllocationAddressRangeOverflowCount", stats.frameAllocationAddressRangeOverflowCount},

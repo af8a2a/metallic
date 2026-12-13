@@ -19,6 +19,7 @@ struct PreparedDebugProbe {
     debug::DebugValue metadata;
 };
 
+bool hasDebugProbeField(const debug::DebugTypeDesc& layout);
 debug::DebugResult<std::vector<PreparedDebugProbe>> prepareDebugProbes(
     const debug::DebugValue& specification, std::span<const DebugResourceBinding> resources,
     const std::unordered_map<std::string, debug::DebugTypeDesc>& layouts,

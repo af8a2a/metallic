@@ -198,6 +198,13 @@ private:
     mutable uint64_t largestAllocatableBytes_ = 0;
 };
 
+struct MeshletStreamDevicePageSizes {
+    uint64_t largest = 0;
+    uint64_t smallestRefinement = 0; // Zero if every page belongs to the terminal cut.
+};
+
+MeshletStreamDevicePageSizes meshletStreamDevicePageSizes(const scene::MeshletStreamAsset& asset);
+
 struct MeshletStreamResidencyDesc {
     const scene::MeshletStreamAsset* asset = nullptr;
     uint64_t maxResidentBytes = 0;
@@ -290,6 +297,12 @@ struct MeshletStreamResidencyStats {
     uint32_t frameAllocationEvictionSchedulingFailureCount = 0;
     uint32_t frameAllocationStorageFailureCount = 0;
     uint32_t frameAllocationAddressRangeOverflowCount = 0;
+    // Partition the no-candidate bucket by the blocking resource, page cap first.
+    uint32_t frameAllocationPageLimitCount = 0;
+    uint32_t frameAllocationByteLimitCount = 0;
+    uint32_t frameAllocationFragmentationCount = 0;
+    uint32_t framePrefetchMemoryDeferrals = 0;
+    uint32_t framePrefetchQueueDeferrals = 0;
     uint32_t frameEvictionScanCount = 0;
     uint32_t frameEvictionCandidateTests = 0;
     uint32_t frameAllocationDeferredCount = 0;

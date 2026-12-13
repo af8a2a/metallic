@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Metallic LookDev case v1",
+  "description": "Zero-based output frames exclude warmup. The engine validates runtime settings, frames, budgets and actual GPU resource coverage.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "sample"],
+  "properties": {
+    "version": {"const": 1},
+    "sample": {"$ref": "#/$defs/name"},
+    "scene": {"$ref": "#/$defs/name"},
+    "hdri": {"$ref": "#/$defs/name"},
+    "renderPath": {"enum": ["deferred", "pathtrace", "comparison"]},
+    "resolution": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "prefixItems": [{"type": "integer", "minimum": 64, "maximum": 7680},
+                      {"type": "integer", "minimum": 64, "maximum": 4320}]
+    },
+    "mode": {"enum": ["diagnostic", "benchmark"], "default": "diagnostic"},
+    "clock": {"enum": ["fixed", "realtime"], "default": "fixed"},
+    "frames": {"type": "integer", "minimum": 1, "maximum": 1000000},
+    "warmup": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 32},
+    "fps": {"type": "integer", "minimum": 1, "maximum": 240},
+    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "budgetMiB": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 512},
+    "validation": {"type": "boolean", "default": false},
+    "camera": {"$ref": "#/$defs/camera"},
+    "orbitDegrees": {"type": "number", "default": 0},
+    "cameraKeys": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["frame", "camera"],
+        "properties": {
+          "frame": {"$ref": "#/$defs/frame"}, "camera": {"$ref": "#/$defs/camera"}, "cut": {"type": "boolean"}
+        }
+      }
+    },
+    "settings": {"type": "object", "description": "Typed overrides keyed by pass.property or lighting.property. Discover with settings."},
+    "events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+    "saveFrames": {
+      "default": "none",
+      "oneOf": [{"enum": ["none", "all"]}, {"type": "array", "items": {"$ref": "#/$defs/frame"}}]
+    },
+    "captures": {"type": "array", "items": {"$ref": "#/$defs/capture"}},
+    "trigger": {
+      "type": "object", "additionalProperties": false, "required": ["metric", "op", "value"],
+      "properties": {
+        "metric": {"type": "string", "pattern": "^(meanLuma|lumaDelta|gpuMs|validationErrors|probe\\..+)$"},
+        "op": {"enum": ["gt", "ge", "lt", "le"]},
+        "value": {"type": "number"},
+        "before": {"type": "integer", "minimum": 0, "maximum": 1024},
+        "after": {"type": "integer", "minimum": 0, "maximum": 1024}
+      }
+    },
+    "pathTrace": {
+      "type": "object", "additionalProperties": false, "required": ["frame", "pass", "pixels"],
+      "properties": {
+        "frame": {"$ref": "#/$defs/selection"},
+        "pass": {"$ref": "#/$defs/name"},
+        "pixels": {
+          "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
+          "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/offset"}}
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"required": ["cameraKeys"]},
+      "then": {"properties": {"orbitDegrees": {"const": 0}}}
+    },
+    {
+      "if": {"required": ["mode"], "properties": {"mode": {"const": "benchmark"}}},
+      "then": {"properties": {"captures": false, "pathTrace": false, "trigger": false, "validation": {"const": false},
+                              "saveFrames": {"enum": ["none", []]}}}
+    }
+  ],
+  "$defs": {
+    "name": {"type": "string", "minLength": 1},
+    "frame": {"type": "integer", "minimum": 0, "maximum": 999999},
+    "selection": {"oneOf": [{"const": "all"}, {"$ref": "#/$defs/frame"}]},
+    "offset": {"type": "integer", "minimum": 0},
+    "count": {"type": "integer", "minimum": 1},
+    "xyz": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "camera": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "eye": {"$ref": "#/$defs/xyz"}, "center": {"$ref": "#/$defs/xyz"}, "up": {"$ref": "#/$defs/xyz"},
+        "projection": {"enum": ["perspective", "orthographic"]}, "fovDegrees": {"type": "number"},
+        "orthoHeight": {"type": "number"}, "znear": {"type": "number"}, "zfar": {"type": "number"}
+      }
+    },
+    "event": {
+      "type": "object", "required": ["frame", "op"],
+      "properties": {"frame": {"$ref": "#/$defs/frame"}},
+      "oneOf": [
+        {"properties": {"op": {"const": "settings.set"}, "key": {"$ref": "#/$defs/name"}, "value": true},
+         "required": ["key", "value"]},
+        {"properties": {"op": {"const": "camera.set"}, "camera": {"$ref": "#/$defs/camera"}, "cut": {"type": "boolean"}},
+         "required": ["camera"]},
+        {"properties": {"op": {"enum": ["history.reset", "transaction.begin", "transaction.commit", "transaction.rollback"]}}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "capture": {
+      "type": "object", "additionalProperties": false, "required": ["frame", "pass"],
+      "anyOf": [{"required": ["resources"]}, {"required": ["probes"]}],
+      "properties": {
+        "frame": {"$ref": "#/$defs/selection"}, "pass": {"$ref": "#/$defs/name"},
+        "checkpoint": {"$ref": "#/$defs/name", "default": "AfterPass"},
+        "resources": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/resource"}},
+        "probes": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/probe"}}
+      }
+    },
+    "resource": {
+      "type": "object", "additionalProperties": false, "required": ["id"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"}, "allocation": {"$ref": "#/$defs/offset"},
+        "layout": {"$ref": "#/$defs/name"}, "layoutHash": {"type": "string"},
+        "slice": {"$ref": "#/$defs/offset"}, "sliceCount": {"$ref": "#/$defs/count"},
+        "offset": {"$ref": "#/$defs/offset"}, "count": {"$ref": "#/$defs/count"},
+        "roi": {
+          "type": "object", "additionalProperties": false, "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": {"$ref": "#/$defs/offset"}, "y": {"$ref": "#/$defs/offset"},
+            "width": {"$ref": "#/$defs/count"}, "height": {"$ref": "#/$defs/count"}
+          }
+        }
+      },
+      "if": {"anyOf": [{"required": ["offset"]}, {"required": ["count"]}]},
+      "then": {"properties": {"roi": false, "slice": false, "sliceCount": false}}
+    },
+    "probe": {
+      "type": "object", "additionalProperties": false, "required": ["id", "operation", "count"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"}, "name": {"$ref": "#/$defs/name"},
+        "allocation": {"$ref": "#/$defs/offset"}, "layout": {"$ref": "#/$defs/name"}, "layoutHash": {"type": "string"},
+        "operation": {"enum": ["count", "outOfBounds", "minMax", "nonFinite"]},
+        "field": {"$ref": "#/$defs/name"}, "component": {"type": "integer", "minimum": 0, "maximum": 127},
+        "offset": {"$ref": "#/$defs/offset"}, "count": {"$ref": "#/$defs/count"},
+        "predicate": {"enum": ["all", "eq", "ne", "lt", "le", "gt", "ge"]},
+        "value": {"type": "number"}, "lower": {"type": "number"}, "upper": {"type": "number"}
+      },
+      "if": {"properties": {"operation": {"const": "outOfBounds"}}},
+      "then": {"required": ["upper"]}
+    }
+  }
+}

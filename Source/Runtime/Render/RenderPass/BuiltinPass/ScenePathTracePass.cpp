@@ -9,10 +9,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
 {
     if (pathDiagnosticsEnabled()) {
         const auto& pixels = properties().at("diagnosticPixels");
-        if (!diagnosticUsesVisibilityStream() || !useOpenPBRBsdf(properties()) || rayPipelineEnabled(properties()) ||
-            properties().value("maxDepth", 3u) > 3u || !pixels.is_array() || pixels.empty() || pixels.size() > 8u ||
+        if (visibilityDeferred_ || realtime_ || !useOpenPBRBsdf(properties()) || rayPipelineEnabled(properties()) ||
+            cacheModeFromProperties(properties()) != kScenePathTraceCacheModeOff ||
+            boolProperty(properties(), "accumulate", true) || exportDenoiserGuides(properties()) ||
+            debugViewFromProperties(properties()) != kScenePathTraceDebugViewFinal ||
+            uintProperty(properties(), "maxDepth", kDefaultPathTraceMaxDepth, 1, kMaxPathTraceMaxDepth) > 3u ||
+            !pixels.is_array() || pixels.empty() || pixels.size() > 8u ||
             context.width < 104u || context.height < 16u * pixels.size()) {
-            log = "Path diagnostics require visibility-stream OpenPBR ray-query, <=3 vertices and 1..8 pixels";
+            log = "Path diagnostics require standalone OpenPBR ray-query, final view, cache/accumulation/guides off, <=3 vertices and 1..8 pixels";
             return makeError(Error::InvalidArgument);
         }
         for (const auto& pixel : pixels) {
@@ -191,6 +195,11 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     }
     const scene::Scene* compileScene =
         context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+    if (pathDiagnosticsEnabled() && !diagnosticUsesVisibilityStream() &&
+        GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u) {
+        log = "Standalone path diagnostics do not include groom ray tracing";
+        return makeError(Error::InvalidArgument);
+    }
     const bool groomRayTracing = !visibilityDeferred_ && !realtime_ && !rayPipeline &&
         !pathDiagnosticsEnabled() && !splitPrimaryGuides &&
         GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u;

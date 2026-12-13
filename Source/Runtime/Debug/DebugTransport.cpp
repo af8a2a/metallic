@@ -1,4 +1,5 @@
 #include "Runtime/Debug/DebugTransport.h"
+#include "Runtime/Debug/DebugFrameControl.h"
 
 #include <array>
 #include <future>
@@ -133,6 +134,11 @@ void DebugServer::stop()
 
 DebugResult<void> DebugServer::start()
 {
+    return start(nullptr);
+}
+
+DebugResult<void> DebugServer::start(std::shared_ptr<DebugFrameControl> control)
+{
     if (thread_.joinable()) { return std::unexpected(DebugError{"InvalidState", "Server already started"}); }
 #ifdef _WIN32
     auto sid = logonSid();
@@ -144,7 +150,7 @@ DebugResult<void> DebugServer::start()
     core_.setProcess(GetCurrentProcessId(), std::to_string((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime));
     std::promise<DebugResult<void>> initialized;
     auto ready = initialized.get_future();
-    thread_ = std::jthread([this, name, dacl, promise = std::move(initialized)](std::stop_token stop) mutable {
+    thread_ = std::jthread([this, name, dacl, control = std::move(control), promise = std::move(initialized)](std::stop_token stop) mutable {
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
             promise.set_value(std::unexpected(windowsError("Create DACL"))); return;
@@ -172,8 +178,9 @@ DebugResult<void> DebugServer::start()
             }
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             const auto request = receive(pipe.value, stop, deadline);
-            const bool sent = request ? send(pipe.value, core_.dispatch(*request), stop, deadline)
-                : send(pipe.value, debugErrorResponse(nullptr, request.error().code, request.error().message), stop, deadline);
+            const auto response = !request ? debugErrorResponse(nullptr, request.error().code, request.error().message) :
+                control ? control->dispatch(core_, *request, stop, deadline) : core_.dispatch(*request);
+            const bool sent = send(pipe.value, response, stop, deadline);
             uint8_t acknowledgement = 0;
             if (sent) { transfer(pipe.value, &acknowledgement, 1, false, stop, deadline); }
             DisconnectNamedPipe(pipe.value);

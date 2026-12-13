@@ -12,6 +12,7 @@ namespace {
 class ColorGradingLUTPass final : public ComputePass {
 public:
     bool supportsFrameOverlap() const override { return true; }
+    std::vector<std::string> debugCheckpoints() const override { return {"PostprocessParameters", "AfterPass"}; }
     bool supportsAsyncQueue() const override { return true; }
     bool supportsPipelinedSubmission() const override { return true; }
     bool supportsCrossFrameResourceScheduling() const override { return true; }
@@ -99,12 +100,14 @@ public:
         auto result = program_.dispatch(commands, *encoded,
             (size.width + 3) / 4, (size.height + 3) / 4, (size.depth + 3) / 4);
         if (result && context.detailedDebugSnapshots()) {
-            context.debugCheckpoint("PostprocessParameters", {}, {
+            context.debugTextureCheckpoint("PostprocessParameters", "lut", {
                 {"transform", push.transform}, {"hdr", push.hdr}, {"peak", push.peak}, {"paperWhite", push.paperWhite},
                 {"saturation", push.grade.saturation}, {"contrast", push.grade.contrast},
                 {"gamma", push.grade.gamma}, {"gain", push.grade.gain}, {"offset", push.grade.offset},
                 {"film", push.grade.film}, {"filmExtra", push.grade.filmExtra}, {"lutWeights", push.grade.lutWeights},
                 {"outputExtent", {size.width, size.height, size.depth}}});
+        } else if (result && context.debugEnabled()) {
+            context.debugTextureCheckpoint("PostprocessParameters", "lut");
         }
         return result;
     }

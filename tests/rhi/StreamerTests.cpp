@@ -2961,7 +2961,8 @@ public:
             pages[1] | kStreamPrefetchPageTag, pages[2] | kStreamPrefetchPageTag};
         (void)queued.consumeGpuRequests({.loadPageIds = queuedForecasts, .taggedPrefetchRequests = true});
         if (queued.queuedUploadCount() != 1 || queued.availablePrefetchRequests() != 0 ||
-            queued.stats().totalPrefetchDeferred != 2) {
+            queued.stats().totalPrefetchDeferred != 2 || queued.stats().framePrefetchQueueDeferrals != 2 ||
+            queued.stats().framePrefetchMemoryDeferrals != 0) {
             return RHITestResult::fail("Unissued speculative I/O occupied the demand queue reserve");
         }
         (void)queued.consumeGpuRequests({.loadPageIds = std::span(pages).first(3)});
@@ -3471,7 +3472,8 @@ public:
         stats = residency.stats();
         if (stats.frameEvictionScanCount != 1 || stats.frameEvictionCandidateTests != stats.residentPageCount ||
             stats.frameAllocationDeferredCount != 10001 || stats.frameAllocationFailureCount != 1 ||
-            stats.frameAllocationBudgetDeferralCount != 1 ||
+            stats.frameAllocationBudgetDeferralCount != 1 || stats.frameAllocationPageLimitCount != 1 ||
+            stats.frameAllocationByteLimitCount != 0 || stats.frameAllocationFragmentationCount != 0 ||
             stats.cpuWork.allocationAttempts != 1 || stats.cpuWork.budgetRetrySuppressed != 10000 ||
             stats.trackedPageCount != fallbackPages.size() + 1 || residency.pageAllocated(requestedPage)) {
             return RHITestResult::fail("budget pressure repeated an eviction scan or lost age protection");
@@ -3663,7 +3665,9 @@ public:
             return RHITestResult::fail("Budget gate blocked a smaller fit or repeated impossible allocations");
         }
         if (attributedFailures(stats) != stats.frameAllocationFailureCount ||
-            stats.frameAllocationBudgetDeferralCount != 1 || stats.totalAllocationFailureCount != 1) {
+            stats.frameAllocationBudgetDeferralCount != 1 || stats.totalAllocationFailureCount != 1 ||
+            stats.frameAllocationByteLimitCount != 1 || stats.frameAllocationPageLimitCount != 0 ||
+            stats.frameAllocationFragmentationCount != 0) {
             return RHITestResult::fail("No-candidate allocation failure was not attributed exactly once");
         }
         for (uint32_t root : roots) {
@@ -3674,6 +3678,8 @@ public:
         residency.beginFrame();
         const auto nextFrame = residency.stats();
         if (nextFrame.frameAllocationFailureCount != 0 || attributedFailures(nextFrame) != 0 ||
+            nextFrame.frameAllocationByteLimitCount != 0 || nextFrame.frameAllocationPageLimitCount != 0 ||
+            nextFrame.frameAllocationFragmentationCount != 0 ||
             nextFrame.totalAllocationFailureCount != stats.totalAllocationFailureCount) {
             return RHITestResult::fail("Frame rollover did not clear the allocation failure breakdown while preserving the lifetime total");
         }
@@ -3689,7 +3695,33 @@ public:
         if (!residency.pageAllocated(large) || residency.stats().cpuWork.budgetRetrySuppressed != 0) {
             return RHITestResult::fail("Reinitialization retained stale budget pressure");
         }
-        return RHITestResult::pass("Bounded retries, smaller fit, priority order, locked roots and reset");
+        // Free a small head block. A pinned middle block separates it from the
+        // tail, leaving exactly the large page's aligned size free in aggregate.
+        MeshletStreamResidencyManager fragmented;
+        const uint64_t largeBytes = pageStorageBytes(asset, large);
+        if (!fragmented.initialize({.asset = &asset, .maxResidentBytes = largeBytes + pageStorageBytes(asset, roots),
+                .prefetchReserveBytes = kMeshletStreamStorageAlignment}, reason)) {
+            return RHITestResult::fail(reason);
+        }
+        fragmented.beginFrame();
+        (void)fragmented.requestPage(small);
+        if (!fragmented.lockFallbackPages(roots, reason) || !fragmented.unloadPage(small)) {
+            return RHITestResult::fail("Cannot establish split free ranges " + reason);
+        }
+        fragmented.beginFrame();
+        const auto sizes = meshletStreamDevicePageSizes(asset);
+        if (!fragmented.canPrefetchPage(sizes.smallestRefinement) || fragmented.canPrefetchPage(sizes.largest)) {
+            return RHITestResult::fail("A split range should permit discovery without admitting the largest payload");
+        }
+        (void)fragmented.requestPage(large);
+        const auto split = fragmented.stats();
+        if (split.freeResidentBytes != largeBytes || split.largestFreeBlockBytes >= largeBytes ||
+            split.frameAllocationFailureCount != 1 || split.frameAllocationBudgetDeferralCount != 1 ||
+            split.frameAllocationFragmentationCount != 1 || split.frameAllocationPageLimitCount != 0 ||
+            split.frameAllocationByteLimitCount != 0) {
+            return RHITestResult::fail("Split free ranges were not attributed to fragmentation");
+        }
+        return RHITestResult::pass("Bounded retries, smaller fit, priority order, locked roots, fragmentation and reset");
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamerMeshletBudgetAdmissionTest);
@@ -4145,7 +4177,10 @@ public:
         scene::MeshletStreamAsset asset;
         const auto built = buildBunnyStreamAssetForTest(context.outputDirectory / "prefetch_byte_reserve.meshstream.bin", asset);
         if (!built.passed) { return built; }
-        const auto roots = fallbackPagesFor(asset);
+        // Like the GPU traversal, exclude branches that terminated at a finer
+        // level as well as the coarsest fallback range.
+        std::vector<uint32_t> roots;
+        for (uint32_t group : asset.terminalGroups()) { roots.push_back(asset.groups()[group].pageIndex); }
         auto pages = nonFallbackPagesFor(asset, roots);
         if (pages.size() < 9) { return RHITestResult::skip("Requires nine streamable pages"); }
         std::sort(pages.begin(), pages.end(), [&](uint32_t a, uint32_t b) {
@@ -4175,6 +4210,11 @@ public:
             (void)residency.requestPage(id);
             if (!residency.pageAllocated(id)) { return RHITestResult::fail("Cannot allocate the occupied reserve fixture"); }
         }
+        const auto sizes = meshletStreamDevicePageSizes(asset);
+        if (residency.storage().allocationSize(sizes.smallestRefinement) != speculativeBytes ||
+            !residency.canPrefetchPage(sizes.smallestRefinement) || residency.canPrefetchPage(sizes.largest)) {
+            return RHITestResult::fail("Discovery must remain possible when only the smallest refinement fits above the reserve");
+        }
         if (residency.storage().usedBytes() <= residency.maxResidentBytes() * 3 / 4 ||
             !residency.canPrefetchPage(scene::meshletStreamDevicePayloadSize(asset.pages()[speculative]))) {
             return RHITestResult::fail("Byte reserve still applies the legacy 75 percent watermark");
@@ -4188,6 +4228,7 @@ public:
         const uint32_t blockedForecast[] = {demanded | kStreamPrefetchPageTag};
         (void)residency.consumeGpuRequests({.loadPageIds = blockedForecast, .taggedPrefetchRequests = true});
         if (residency.pageAllocated(demanded) || residency.stats().totalPrefetchDeferred != 1 ||
+            residency.stats().framePrefetchMemoryDeferrals != 1 || residency.stats().framePrefetchQueueDeferrals != 0 ||
             residency.stats().totalEvictedPageCount != 0) {
             return RHITestResult::fail("Speculative admission consumed the demand reserve or evicted geometry");
         }

@@ -23,6 +23,18 @@ MeshletStreamPrefetchCamera yawed(float degrees)
     return camera;
 }
 
+TEST(MeshletStreamPrefetch, DemandReserveCoversQueuedBatchesUpToReclaimPressure)
+{
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr uint64_t pressure = 32 * mib;
+    EXPECT_EQ(meshletStreamPrefetchReserveBytes(pressure, 8 * mib, mib, 3), 24 * mib);
+    EXPECT_EQ(meshletStreamPrefetchReserveBytes(pressure, 8 * mib, mib, 4), pressure);
+    EXPECT_EQ(meshletStreamPrefetchReserveBytes(pressure, 8 * mib, mib, 5), pressure);
+    EXPECT_EQ(meshletStreamPrefetchReserveBytes(pressure, 0, mib, 3), pressure);
+    EXPECT_EQ(meshletStreamPrefetchReserveBytes(pressure, 1, mib, 3), 3 * mib);
+    EXPECT_EQ(meshletStreamPrefetchReserveBytes(pressure, UINT64_MAX, mib, 3), pressure);
+}
+
 TEST(MeshletStreamPrefetch, TranslationUsesMeasuredDemandLatencyInMilliseconds)
 {
     MeshletStreamPrefetchPredictor predictor;

@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "sample": "cornell-box-path-tracing",
+  "resolution": [192, 144],
+  "fps": 15,
+  "frames": 7,
+  "warmup": 2,
+  "saveFrames": "all",
+  "captures": [
+    {
+      "frame": 2,
+      "pass": "PathTrace",
+      "resources": [
+        {
+          "id": "PathTrace.color",
+          "roi": {
+            "x": 0,
+            "y": 0,
+            "width": 192,
+            "height": 144
+          }
+        }
+      ]
+    },
+    {
+      "frame": 2,
+      "pass": "FinalBlit",
+      "resources": [
+        {
+          "id": "FinalBlit.color",
+          "roi": {
+            "x": 0,
+            "y": 0,
+            "width": 192,
+            "height": 144
+          }
+        }
+      ]
+    }
+  ],
+  "seed": 17,
+  "settings": {
+    "PathTrace.maxDepth": 3,
+    "PathTrace.accumulate": false,
+    "PathTrace.samples": 4
+  },
+  "pathTrace": {
+    "pass": "PathTrace",
+    "pixels": [
+      [148, 50],
+      [68, 70],
+      [93, 26],
+      [96, 72]
+    ],
+    "frame": 2
+  }
+}

@@ -55,6 +55,7 @@ public:
     ~RenderDebugRuntime();
     debug::DebugCore& core() { return core_; }
     debug::DebugResult<void> start();
+    debug::DebugResult<void> start(std::shared_ptr<debug::DebugFrameControl> control);
     void stop();
     ValidationSink validationSink();
     // Owner-thread polling. GPU memory is not mapped before completion.
@@ -68,6 +69,7 @@ public:
         uint32_t passId, std::string_view pass, std::span<const DebugResourceBinding> resources,
         const debug::DebugValue& values) override;
     void endExecution(bool success) override;
+    debug::DebugValue describeResource(CommandBuffer& commands, const DebugResourceBinding& binding) const;
     const std::unordered_map<std::string, debug::DebugTypeDesc>& layouts() const { return layouts_; }
 
 private:

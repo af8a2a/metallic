@@ -574,7 +574,7 @@ def execute(args):
     return final
 
 
-def verify(directory):
+def verify(directory, *, perf_ctl=None):
     manifest = w.load(directory / "Manifest.json")
     policies = {PROTOCOL: LEGACY_POLICY, V2_PROTOCOL: V2_POLICY, V3_PROTOCOL: V3_POLICY, CURRENT_PROTOCOL: POLICY}
     w.require(manifest["protocol"] in policies and manifest["status"] == "complete",
@@ -622,7 +622,7 @@ def verify(directory):
         w.require(entry["directory"] not in seen, "Duplicate process evidence")
         seen.add(entry["directory"])
         run = w.file_in(directory, entry["directory"] + "/Capture.json").parent
-        row = {**entry, "result": w.analyze_run(run, case), "process": w.load(run / "Process.json")}
+        row = {**entry, "result": w.analyze_run(run, case, perf_ctl=perf_ctl), "process": w.load(run / "Process.json")}
         process = row['process']
         for measured in w.load(run / 'Capture.json')['cases']:
             start, end = measured['measurementBeginUnixMs'], measured['measurementEndUnixMs']
@@ -679,11 +679,18 @@ def main():
     for name in ("case", "candidate", "assets", "exe", "build-dir", "output"):
         run.add_argument("--"+name, type=Path, required=True)
     run.add_argument("--timeout", type=int, default=300)
-    for name in ("verify", "recover"):
-        commands.add_parser(name).add_argument("directory", type=Path)
+    check = commands.add_parser("verify")
+    check.add_argument("directory", type=Path)
+    check.add_argument("--perf-ctl", type=Path, help="Use metallicctl perf analyze for the per-frame timing reduction")
+    commands.add_parser("recover").add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
-        result = execute(args) if args.command == "run" else (verify if args.command == "verify" else recover)(args.directory.resolve())
+        if args.command == "run":
+            result = execute(args)
+        elif args.command == "verify":
+            result = verify(args.directory.resolve(), perf_ctl=args.perf_ctl)
+        else:
+            result = recover(args.directory.resolve())
         print(__import__('json').dumps(result, indent=2))
         return 2 if result.get("decision") == "inconclusive" else 0
     except (ValueError, OSError, KeyError, TypeError) as error:

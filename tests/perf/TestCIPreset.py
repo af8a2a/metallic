@@ -17,7 +17,7 @@ REQUIRED_CHECKS = ("MetallicShaderModuleOwnershipAudit", "MetallicShaderModuleOw
                    "MetallicSceneStreamingBoundaryAudit", "MetallicWorkingColorAudit",
                    "MetallicShaderRegistryUsageAudit", "MetallicComputeKernelUsageAudit",
                    "MetallicShaderPipelineBenchTests", "MetallicCPUWorkflowTests",
-                   "MetallicEditorSkipMatrixTests")
+                   "MetallicEditorSkipMatrixTests", "MetallicAgentDebugTests")
 BUILD_DIR = None
 
 
@@ -79,7 +79,7 @@ def missing_executable_targets(document, test_model):
             if not (index == 0 or cmake_executable or executable_argument):
                 continue
             path = Path(value if cmake_executable else argument)
-            if (path.stem.casefold().startswith("metallic")
+            if ((path.stem.casefold().startswith("metallic") or path.stem.casefold() == "lookdev")
                     and path.stem.casefold() not in targets):
                 missing.append(f"{test['name']}: {path.stem}")
     return missing
@@ -136,6 +136,14 @@ class CIPresetTests(unittest.TestCase):
         del ci_preset(self.valid, "testPresets")["filter"]["exclude"]
         self.assertTrue(selected_test(self.valid, test))
         self.assertIn("mixed CPU/GPU page bundle must stay outside the CPU lane", policy_errors(self.valid))
+
+    def test_lookdev_requires_the_editor_build(self):
+        labels = ["editor", "lookdev", "gpu"]
+        model = {"tests": [{"name": "smoke", "command": ["python", "smoke.py", "--executable", "/build/LookDev.exe"],
+                            "properties": [{"name": "LABELS", "value": labels}]}]}
+        self.assertEqual(missing_executable_targets(self.valid, model), [])
+        labels.append("debug")
+        self.assertEqual(missing_executable_targets(self.valid, model), ["smoke: LookDev"])
 
     def test_generated_command_detection(self):
         model = {"tests": [

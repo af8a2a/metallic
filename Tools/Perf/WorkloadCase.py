@@ -17,6 +17,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -156,7 +157,37 @@ def snapshot_identity(directory, snapshot, case):
     return identity
 
 
-def analyze_run(directory, case):
+def cli_timings(ctl, case, series):
+    """Pass only validated numeric samples to the offline CLI. Keep the v1 result shape."""
+    spec = {"protocol": "metallic-workload-timings-v1", "sampleFrames": case["sampleFrames"],
+            "rounds": case["rounds"], **series}
+    executable = Path(ctl).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="metallic-timings-") as directory:
+        path = Path(directory) / "Timings.json"
+        save(path, spec)
+        try:
+            run = subprocess.run([str(executable), "--json", "perf", "analyze", "--spec", str(path)],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=10,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.SubprocessError as error:
+            raise ValueError(f"metallicctl perf analyze failed: {error}") from error
+    require(run.returncode == 0, f"metallicctl perf analyze failed: {run.stdout[:512]}")
+    response = json.loads(run.stdout, parse_constant=_reject_json_constant)
+    require(isinstance(response, dict) and response.get("status") == "ok", "CLI timing analysis unavailable")
+    result = response.get("result")
+    require(isinstance(result, dict) and set(result) == {*series, "softwareTotalMs"}, "Wrong CLI timing metrics")
+    expected = case["sampleFrames"] * case["rounds"]
+    for name, value in result.items():
+        require(isinstance(value, dict) and set(value) == {"median", "samples"} and
+                value["samples"] == {"$type": "u64", "value": str(expected)}, "Wrong CLI timing sample count")
+        median = value["median"]
+        require(type(median) in (int, float) and math.isfinite(median) and median >= 0 and
+                (name not in {"graphGpuMs", "softwareTotalMs"} or median > 0), "Invalid CLI median")
+        value["samples"] = expected
+    return result
+
+
+def analyze_run(directory, case, *, perf_ctl=None):
     directory = Path(directory).resolve()
     validate_case(case)
     capture = load(directory / "Capture.json")
@@ -210,10 +241,13 @@ def analyze_run(directory, case):
                 timings[metric].append(values[0])
             require(not any("diagnostic" in s["path"].lower() for s in frame["scopes"]), "Diagnostic work in timing frames")
     require(all(v > 0 for v in timings["graphGpuMs"]), "Zero GPU timing")
-    timing_summary = {k: {"median": statistics.median(v), "samples": len(v)} for k, v in timings.items()}
-    timing_summary["softwareTotalMs"] = {"median": statistics.median([a+b for a, b in zip(timings["softwareEarlyMs"], timings["softwareLateMs"])]),
-                                        "samples": len(timings["graphGpuMs"])}
-    require(timing_summary["softwareTotalMs"]["median"] > 0, "Zero software GPU timing")
+    if perf_ctl is not None:
+        timing_summary = cli_timings(perf_ctl, case, timings)
+    else:
+        timing_summary = {k: {"median": statistics.median(v), "samples": len(v)} for k, v in timings.items()}
+        timing_summary["softwareTotalMs"] = {"median": statistics.median([a+b for a, b in zip(timings["softwareEarlyMs"], timings["softwareLateMs"])]),
+                                            "samples": len(timings["graphGpuMs"])}
+        require(timing_summary["softwareTotalMs"]["median"] > 0, "Zero software GPU timing")
     return {"protocol": "metallic-workload-validation-v1", "valid": True, "normalTiming": normal,
             "identity": {"case": case, "snapshot": reference, "camera": capture["camera"],
                          "renderExtent": capture["renderExtent"], "residency": {k: v for k, v in residency.items() if k not in ("textureUpgrades", "textureDowngrades")},
@@ -413,7 +447,7 @@ def execute(case, executable, output, runs, timeout, assets_path=None):
     return aa
 
 
-def verify(directory):
+def verify(directory, *, perf_ctl=None):
     manifest = load(directory / "Manifest.json")
     require(manifest["protocol"] == "metallic-workload-evidence-v1", "Unknown evidence manifest")
     require(manifest["status"] in ("stable", "inconclusive") and "error" not in manifest, "Evidence run did not finish validation")
@@ -424,7 +458,8 @@ def verify(directory):
     require(len(manifest["runs"]) >= 3 and len({r["directory"] for r in manifest["runs"]}) == len(manifest["runs"]), "Missing/duplicate runs")
     for row in manifest["runs"]:
         require(row["exitCode"] == 0 or row.get("teardownReclaimed") is True, "Failed process in evidence")
-    results = [analyze_run(file_in(directory, r["directory"] + "/Capture.json").parent, case) for r in manifest["runs"]]
+    results = [analyze_run(file_in(directory, r["directory"] + "/Capture.json").parent, case, perf_ctl=perf_ctl)
+               for r in manifest["runs"]]
     result = compare_runs(results, case)
     require(result["status"] == manifest["status"], "Manifest verdict differs from recomputed A/A")
     return result
@@ -444,12 +479,13 @@ def main():
     config.add_argument("case", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("directory", type=Path)
+    check.add_argument("--perf-ctl", type=Path, help="Use metallicctl perf analyze for the per-frame timing reduction")
     args = parser.parse_args()
     try:
         if args.command == "config":
             result = engine_config(load(args.case))
         elif args.command == "verify":
-            result = verify(args.directory.resolve())
+            result = verify(args.directory.resolve(), perf_ctl=args.perf_ctl)
         else:
             result = execute(load(args.case), args.exe.resolve(), args.output.resolve(), args.runs, args.timeout, args.assets)
         print(json.dumps(result, indent=2, allow_nan=False))

@@ -7,11 +7,17 @@
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Debug/RenderDebug.h"
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <thread>
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace metallic::tests {
 namespace {
@@ -496,6 +502,122 @@ public:
 METALLIC_REGISTER_RHI_TEST(HybridClusterBinTest);
 #undef HYBRID_REQUIRE
 
+class HybridRasterPerfCaseTest final : public RHITest {
+public:
+    HybridRasterPerfCaseTest() { type = RHITestType::Rendering; name = "hybrid_raster_perf_case"; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using debug::DebugValue;
+        render::RenderDebugRuntime runtime;
+        render::RenderGraphPreviewRenderer preview;
+        const auto init = initializeSharedPreview(preview, context.enableValidation, false);
+        if (render::hasError(init, render::Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
+        if (!init) { return RHITestResult::fail(preview.lastLog()); }
+        preview.setDebugObserver(&runtime);
+        render::RenderGraph graph;
+        if (!graph.addNode("VisibilityBufferPass", "VB", {{"path", "Asset/StandfordBunny/scene.gltf"},
+                {"visualization", "triangle"}, {"hybridRaster", true}, {"clusterPrebin", true},
+                {"softwareRasterMaxPixels", 32.f}, {"camera", {{"eye", {-.0168404f, .110154f, .22f}},
+                    {"center", {-.0168404f, .110154f, -.00153695f}}, {"znear", .001f}, {"zfar", 10.f}}}}) ||
+            !graph.markOutput("VB.visibility")) {
+            return RHITestResult::fail("Could not construct frozen raster fixture");
+        }
+        const auto render = [&] {
+            const auto result = preview.render(graph, 193, 157, "VB.visibility");
+            runtime.poll();
+            return bool(result);
+        };
+        const auto call = [&](const char* method, const DebugValue& params) {
+            return runtime.core().dispatch({{"method", method}, {"params", params}});
+        };
+        const auto create = [&](const std::string& phase) {
+            return call("perf.case.create", {{"workload", "GPUDriven.Raster." + phase + ".Software"}, {"state", "frozen"}});
+        };
+        for (int i = 0; i < 8; ++i) {
+            if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+        }
+        if (create("Early")["error"]["code"] != "Unsupported") {
+            return RHITestResult::fail("An unfrozen workload must be rejected");
+        }
+        const auto node = graph.findNode("VB")->id;
+        if (!graph.setNodeRuntimeProperty(node, "benchmarkFreezeStreaming", true) || !render() || !render()) {
+            return RHITestResult::fail("Could not freeze the raster cut " + preview.lastLog());
+        }
+        for (const char* phase : {"Early", "Late"}) {
+            const auto registered = create(phase);
+            if (registered.at("status") != "ok") { return RHITestResult::fail(registered.dump()); }
+            const auto& manifest = registered.at("result");
+            const auto& id = manifest.at("id");
+            const auto queued = call("perf.collect", {{"case", id}});
+            if (queued.at("status") != "ok") { return RHITestResult::fail(queued.dump()); }
+            if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+            const auto job = queued.at("result").at("job").get<std::string>();
+            const auto response = call("perf.analyze", {{"job", job}, {"case", id}});
+            if (response.at("status") != "ok") { return RHITestResult::fail(response.dump()); }
+            const auto& summary = response.at("result");
+            const auto capture = runtime.core().completedCapture(job);
+            if (!capture || capture->artifacts.size() != 2 || capture->artifacts[0].bytes.size() != 64 ||
+                capture->artifacts[1].bytes.size() != 12 || capture->snapshot.values.at("perfCase") != manifest ||
+                capture->snapshot.evidence.checkpoint != manifest.at("checkpoint").get<std::string>()) {
+                return RHITestResult::fail("Wrong frozen workload readback");
+            }
+            std::array<uint32_t, 16> header;
+            std::array<uint32_t, 3> dispatch;
+            std::memcpy(header.data(), capture->artifacts[0].bytes.data(), sizeof(header));
+            std::memcpy(dispatch.data(), capture->artifacts[1].bytes.data(), sizeof(dispatch));
+            if (header[6] != 193 || header[7] != 157 || summary.at("softwareBinCount") != header[4] ||
+                summary.at("capacity") != header[5] || summary.at("candidates") != header[12] ||
+                summary.at("softwareDispatch") != DebugValue(dispatch) || summary.at("normalTiming") != false ||
+                (std::string_view(phase) == "Early" && (!header[4] || !dispatch[0]))) {
+                return RHITestResult::fail("Wrong frozen workload analysis " + summary.dump());
+            }
+        }
+        // Queue against the last complete frozen frame. An intervening thaw
+        // must fail the job before any bytes can be attributed to its case.
+        const auto frozen = create("Early").at("result");
+        const auto queued = call("perf.collect", {{"case", frozen.at("id")}});
+        if (queued.at("status") != "ok") { return RHITestResult::fail(queued.dump()); }
+        const auto job = queued.at("result").at("job").get<std::string>();
+        if (!graph.setNodeRuntimeProperty(node, "benchmarkFreezeStreaming", false) || !render()) {
+            return RHITestResult::fail("Could not thaw the raster cut " + preview.lastLog());
+        }
+        const auto stale = call("perf.analyze", {{"case", frozen.at("id")}, {"job", job}});
+        if (stale.at("status") != "error" || stale.at("error").at("code") != "StaleHandle" ||
+            runtime.core().completedCapture(job)) {
+            return RHITestResult::fail("Collected a changed raster cut " + stale.dump());
+        }
+        if (!graph.setNodeRuntimeProperty(node, "benchmarkFreezeStreaming", true) || !render() || !render()) {
+            return RHITestResult::fail("Could not re-freeze the raster cut " + preview.lastLog());
+        }
+        const auto next = create("Early").at("result");
+        const auto old = call("perf.collect", {{"case", frozen.at("id")}});
+        if (next.at("id") == frozen.at("id") || next.at("generation") != frozen.at("generation") ||
+            next.at("shader").at("freezeEpoch") <= frozen.at("shader").at("freezeEpoch") ||
+            old.at("status") != "error" || old.at("error").at("code") != "StaleHandle") {
+            return RHITestResult::fail("Reused a previous freeze epoch " + old.dump());
+        }
+        // A separate opt-in CLI run can connect to this exact frozen workload.
+        const char* serve = std::getenv("METALLIC_TEST_DEBUG_CONTROL_E2E");
+        if (serve && std::string_view(serve) == "1") {
+            const auto started = runtime.start();
+            if (!started) { return RHITestResult::fail(started.error().message); }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+            for (;;) {
+                std::error_code ec;
+                if (std::filesystem::exists(context.outputDirectory / "DebugControl.finished", ec)) { break; }
+                if (ec) { return RHITestResult::fail(ec.message()); }
+                if (std::chrono::steady_clock::now() >= deadline) { return RHITestResult::fail("CLI timed out"); }
+                if (!render()) { return RHITestResult::fail(preview.lastLog()); }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            runtime.stop();
+        }
+        preview.setDebugObserver(nullptr);
+        return RHITestResult::pass("Frozen early and late software bins match the two GPU readbacks");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(HybridRasterPerfCaseTest);
+
 class HybridRasterSceneTest final : public RHITest {
 public:
     HybridRasterSceneTest() { type = RHITestType::Rendering; name = "hybrid_raster_scene_equivalence"; }
@@ -514,34 +636,64 @@ public:
         graph.markOutput("VBuffer.color");
         const auto node = graph.findNode("VBuffer")->id;
         size_t cases = 0, roundingTies = 0;
+        const auto settledGeometry = [&]() -> std::optional<uint32_t> {
+            const auto& streams = preview.executionStats().streaming;
+            const auto stream = std::ranges::find(streams, "VBuffer", &render::SceneStreamingProfile::passName);
+            if (stream == streams.end() || stream->feedbackFrame == UINT64_MAX || stream->gpuLoadRequests ||
+                stream->pendingPages || stream->geometryPendingTasks || stream->geometryPendingPatches) {
+                return std::nullopt;
+            }
+            return stream->geometryPublicationRevision;
+        };
         for (bool orthographic : {false, true}) {
             for (bool legacyReversedZ : {false, true}) {
                 graph.setNodeRuntimeProperty(node, "camera.projection", orthographic ? "orthographic" : "perspective");
                 graph.setNodeRuntimeProperty(node, "camera.reversedZ", legacyReversedZ);
                 graph.setNodeRuntimeProperty(node, "hybridRaster", false);
-                if (!preview.render(graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
-                const auto reference = preview.pixels();
+                // The first hardware draw contains only resident roots. Require
+                // two identical hardware frames at the same settled revision.
+                std::optional<uint32_t> revision;
+                std::vector<uint32_t> reference;
+                constexpr uint32_t maxWarmupFrames = 32;
+                for (uint32_t frame = 0; frame < maxWarmupFrames; ++frame) {
+                    if (!preview.render(graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
+                    const auto current = settledGeometry();
+                    if (current && current == revision && preview.pixels() == reference) { break; }
+                    if (frame + 1 == maxWarmupFrames) {
+                        return RHITestResult::fail("Bunny hardware visibility did not settle within 32 frames");
+                    }
+                    revision = current;
+                    if (current) { reference = preview.pixels(); }
+                }
                 if (std::count_if(reference.begin(), reference.end(), [](uint32_t id) { return id != 0; }) < 1000) {
                     return RHITestResult::fail("Bunny reference did not produce meaningful visibility coverage");
                 }
                 if (!preview.render(graph, 193, 157, "VBuffer.depth")) { return RHITestResult::fail(preview.lastLog()); }
+                if (settledGeometry() != revision) { return RHITestResult::fail("Geometry changed during hardware depth capture"); }
                 const auto referenceDepth = preview.pixels();
-                for (uint32_t configuration = 0; configuration < 9; ++configuration) {
+                // Test the triangle queue, synchronous bins, early async and
+                // early + late async at each software raster threshold.
+                for (uint32_t configuration = 0; configuration < 12; ++configuration) {
                     const float threshold = std::array{1.f, 8.f, 32.f}[configuration % 3];
                     graph.setNodeRuntimeProperty(node, "clusterPrebin", configuration >= 3);
                     graph.setNodeRuntimeProperty(node, "asyncSoftwareRaster", configuration >= 6);
+                    graph.setNodeRuntimeProperty(node, "asyncLateRaster", configuration >= 9);
                     graph.setNodeRuntimeProperty(node, "hybridRaster", true);
                     graph.setNodeRuntimeProperty(node, "softwareRasterMaxPixels", threshold);
                     for (uint32_t frame = 0; frame < 3; ++frame) {
                         if (!preview.render(graph, 193, 157)) { return RHITestResult::fail(preview.lastLog()); }
+                        if (settledGeometry() != revision) { return RHITestResult::fail("Geometry changed during hybrid visibility capture"); }
                         const bool independent = preview.subsystemHost()->device()->capabilities().independentComputeQueue;
                         const uint32_t branches = preview.executionStats().asyncComputeBranches;
-                        if ((configuration >= 6 && independent) ? branches < 2u : branches != 0u) {
-                            return RHITestResult::fail("Async setting did not select the expected hardware/software queue topology");
+                        const uint32_t expected = independent && configuration >= 6 ? (configuration >= 9 ? 2u : 1u) : 0u;
+                        if (branches != expected) {
+                            return RHITestResult::fail("Expected " + std::to_string(expected) + " async raster branches, got " +
+                                std::to_string(branches) + " in configuration " + std::to_string(configuration));
                         }
                         const auto actual = preview.pixels();
                         if (actual != reference) {
                             if (!preview.render(graph, 193, 157, "VBuffer.depth")) { return RHITestResult::fail(preview.lastLog()); }
+                            if (settledGeometry() != revision) { return RHITestResult::fail("Geometry changed during hybrid depth capture"); }
                             for (size_t pixel = 0; pixel < reference.size(); ++pixel) {
                                 if (reference[pixel] == actual[pixel]) { continue; }
                                 const uint32_t depth = preview.pixels()[pixel];

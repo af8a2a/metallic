@@ -25,6 +25,7 @@ public:
     }
 
     bool supportsFrameOverlap() const override { return !METALLIC_HAS_NRD; }
+    std::vector<std::string> debugCheckpoints() const override { return {"ShadowRayCapture", "AfterPass"}; }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
@@ -132,6 +133,12 @@ public:
         view.frame[0] = static_cast<uint32_t>(info.frameIndex);
         if (context.properties().contains("diagnosticSampleFrame")) {
             view.frame[0] = context.properties().at("diagnosticSampleFrame").get<uint32_t>();
+        }
+        view.frame[0] += context.properties().value("diagnosticSampleOffset", 0u);
+        if (context.detailedDebugSnapshots()) {
+            context.debugCheckpoint("ShadowSampling", {}, {
+                {"sampleFrame", view.frame[0]}, {"previousValid", previousValid},
+                {"jitter", {view.jitter[0], view.jitter[1]}}, {"previousJitter", {view.jitter[2], view.jitter[3]}}});
         }
         view.frame[1] = previousValid ? 1u : 0u;
         view.frame[2] = sharedView != nullptr ? sharedView->frame[2] : info.temporalJitter;

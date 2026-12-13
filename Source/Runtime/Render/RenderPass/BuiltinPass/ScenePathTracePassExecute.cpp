@@ -442,6 +442,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     if (context.properties().contains("diagnosticSampleFrame")) {
         push.sampleFrame = uintProperty(context.properties(), "diagnosticSampleFrame", 0u, 0u, UINT32_MAX);
     }
+    push.sampleFrame += uintProperty(context.properties(), "diagnosticSampleOffset", 0u, 0u, UINT32_MAX);
     viewConstants.frame[2] = exportGuides ? 1u : 0u;
     if (exportGuides) {
         const std::array<float, 2> jitter = dlssTemporalJitter(context.frameIndex());
@@ -498,6 +499,13 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         historyPreviousView);
     if (!result) {
         return result;
+    }
+    if (context.detailedDebugSnapshots()) {
+        context.debugCheckpoint("PathSampling", {}, {
+            {"sampleFrame", push.sampleFrame}, {"samples", push.samples}, {"maxDepth", push.maxDepth},
+            {"hasHistory", push.hasHistory}, {"accumulationFrame", push.accumulationFrame},
+            {"accumulationEnabled", push.enableAccumulation}, {"previousCameraValid", viewConstants.frame[1]},
+            {"jitter", {viewConstants.jitter[0], viewConstants.jitter[1]}}, {"debugView", push.debugView}});
     }
     if (historyCurrentView == nullptr || historyPreviousView == nullptr) {
         return makeError(Error::InvalidArgument);
@@ -1479,6 +1487,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
     }
 
+    if (context.debugEnabled()) { context.debugTextureCheckpoint(colorCheckpoint(), "color"); }
     previousCamera_ = currentCamera;
     previousCameraWidth_ = context.width();
     previousCameraHeight_ = context.height();

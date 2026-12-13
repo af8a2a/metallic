@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "sample": "lookdev-substance-library",
+  "renderPath": "deferred",
+  "camera": {
+    "eye": [-4, 4.3, 14.2],
+    "center": [0, 3.4, 0],
+    "fovDegrees": 35
+  },
+  "resolution": [320, 180],
+  "frames": 5,
+  "fps": 12,
+  "warmup": 32,
+  "saveFrames": "all",
+  "orbitDegrees": 12,
+  "settings": {
+    "Deferred.exportUpscalerGuides": true
+  },
+  "captures": [
+    {
+      "frame": 2,
+      "pass": "VBuffer",
+      "resources": [
+        {
+          "id": "VBuffer.visibility",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        },
+        {
+          "id": "VBuffer.depth",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        },
+        {
+          "id": "streaming.VBuffer.visibleClusters",
+          "count": 26496
+        },
+        {
+          "id": "streaming.VBuffer.activeHeader",
+          "count": 1
+        },
+        {
+          "id": "streaming.VBuffer.activeGroups",
+          "count": 828
+        },
+        {
+          "id": "gpuScene.VBuffer.instances",
+          "count": 24
+        }
+      ]
+    },
+    {
+      "frame": 2,
+      "pass": "VBuffer",
+      "probes": [
+        {
+          "id": "streaming.VBuffer.activeHeader",
+          "name": "groups",
+          "operation": "count",
+          "field": "activeGroupCount",
+          "count": 1,
+          "predicate": "gt",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "frame": "all",
+      "pass": "Deferred",
+      "resources": [
+        {
+          "id": "Deferred.motionVectors",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        },
+        {
+          "id": "Deferred.color",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        },
+        {
+          "id": "Deferred.deviceDepth",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        }
+      ]
+    },
+    {
+      "frame": 2,
+      "pass": "AutoExposure",
+      "resources": [
+        {
+          "id": "AutoExposure.color",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        }
+      ]
+    },
+    {
+      "frame": 2,
+      "pass": "FinalBlit",
+      "resources": [
+        {
+          "id": "FinalBlit.color",
+          "roi": {"x": 0, "y": 0, "width": 320, "height": 180}
+        }
+      ]
+    }
+  ],
+  "trigger": {
+    "metric": "probe.groups",
+    "value": 1,
+    "op": "ge",
+    "before": 2,
+    "after": 1
+  }
+}

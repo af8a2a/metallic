@@ -43,6 +43,21 @@ bool streamableEvictionState(MeshletStreamPageResidencyState state)
 
 } // namespace
 
+MeshletStreamDevicePageSizes meshletStreamDevicePageSizes(const scene::MeshletStreamAsset& asset)
+{
+    MeshletStreamDevicePageSizes sizes;
+    const auto groups = asset.groups();
+    for (const auto& page : asset.pages()) {
+        const uint64_t bytes = scene::meshletStreamDevicePayloadSize(page);
+        sizes.largest = std::max(sizes.largest, bytes);
+        if ((groups[page.lodGroupIndex].flags & scene::kMeshletStreamGroupTerminal) == 0 &&
+            (!sizes.smallestRefinement || bytes < sizes.smallestRefinement)) {
+            sizes.smallestRefinement = bytes;
+        }
+    }
+    return sizes;
+}
+
 bool MeshletStreamStorage::initialize(
     uint64_t capacityBytes,
     uint64_t alignmentBytes,
@@ -698,13 +713,12 @@ void MeshletStreamResidencyManager::consumeReadyRequestTasks(CPUProfileRecorder*
                 return a.schedulingPriority != b.schedulingPriority
                     ? a.schedulingPriority < b.schedulingPriority : a.pageIndex > b.pageIndex;
             };
-            enum class DeferredReason { None, Prefetch, IO, Budget };
+            enum class DeferredReason { None, PrefetchMemory, PrefetchQueue, IO, Budget };
             const auto deferredReason = [&](const PageRequest& request) {
                 if (!request.needsAllocation) { return DeferredReason::None; }
-                if (request.prefetch &&
-                    (!canPrefetchPage(request.payloadBytes) ||
-                        (pageLoader_.ready() && queuedUploadCount() >= std::max(maxPageLoadsInFlight_ / 4u, 1u)))) {
-                    return DeferredReason::Prefetch;
+                if (request.prefetch) {
+                    if (!canPrefetchPage(request.payloadBytes)) { return DeferredReason::PrefetchMemory; }
+                    if (pageLoader_.ready() && availablePrefetchRequests() == 0) { return DeferredReason::PrefetchQueue; }
                 }
                 if (pageLoader_.ready() && queuedUploadCount() >= uint64_t(maxPageLoadsInFlight_) * 2u) {
                     return DeferredReason::IO;
@@ -719,8 +733,11 @@ void MeshletStreamResidencyManager::consumeReadyRequestTasks(CPUProfileRecorder*
                     const auto reason = deferredReason(request);
                     if (reason == DeferredReason::None) { return false; }
                     ++stats_.cpuWork.admissionBypassed;
-                    if (reason == DeferredReason::Prefetch) { ++stats_.totalPrefetchDeferred; }
-                    else {
+                    if (reason == DeferredReason::PrefetchMemory || reason == DeferredReason::PrefetchQueue) {
+                        ++stats_.totalPrefetchDeferred;
+                        if (reason == DeferredReason::PrefetchMemory) { ++stats_.framePrefetchMemoryDeferrals; }
+                        else { ++stats_.framePrefetchQueueDeferrals; }
+                    } else {
                         ++consumed;
                         if (reason == DeferredReason::IO) { ++stats_.frameAdmissionDeferredCount; }
                         else {
@@ -1961,6 +1978,14 @@ bool MeshletStreamResidencyManager::allocatePageStorage(uint32_t pageIndex)
             budgetAdmissionExhausted_ = true;
             ++stats_.frameAllocationDeferredCount;
             ++stats_.frameAllocationBudgetDeferralCount;
+            if (pageBudgetReached) {
+                ++stats_.frameAllocationPageLimitCount;
+            } else if (storage_.allocationSize(scene::meshletStreamDevicePayloadSize(assetPage)) > storage_.freeBytes()) {
+                ++stats_.frameAllocationByteLimitCount;
+            } else {
+                // canAllocate failed despite sufficient aggregate free bytes.
+                ++stats_.frameAllocationFragmentationCount;
+            }
             if (evictionAgeRejected_) {
                 ++stats_.frameEvictionAgeRejectedCount;
                 ++stats_.totalEvictionAgeRejectedCount;
@@ -2360,6 +2385,11 @@ void MeshletStreamResidencyManager::resetFrameStats()
     stats_.frameEvictedPrefetchPages = 0;
     stats_.frameAllocationFailureCount = 0;
     stats_.frameAllocationBudgetDeferralCount = 0;
+    stats_.frameAllocationPageLimitCount = 0;
+    stats_.frameAllocationByteLimitCount = 0;
+    stats_.frameAllocationFragmentationCount = 0;
+    stats_.framePrefetchMemoryDeferrals = 0;
+    stats_.framePrefetchQueueDeferrals = 0;
     stats_.frameAllocationEvictionSchedulingFailureCount = 0;
     stats_.frameAllocationStorageFailureCount = 0;
     stats_.frameAllocationAddressRangeOverflowCount = 0;
