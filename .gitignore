@@ -106,3 +106,7 @@ Captures/NsightGraphics/
 Captures/*.tracy
 Captures/*.png
 *.bin
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
