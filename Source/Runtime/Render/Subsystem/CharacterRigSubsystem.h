@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
+#include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/GroomSimulationParameters.h"
@@ -88,6 +89,18 @@ struct CharacterRigStatus {
     float loadedClipTimeSeconds = 0.0f;
     uint32_t loadedClipMatchedTrackCount = 0u;
     bool crossFadeActive = false;
+    // M4.2 OpenRigLogic DNA Evaluator Status
+    bool hasRigLogicDna = false;
+    bool rigLogicActive = false;
+    std::string rigLogicDnaName;
+    uint16_t rigLogicGuiControlCount = 0u;
+    uint16_t rigLogicRawControlCount = 0u;
+    uint16_t rigLogicPsdCount = 0u;
+    uint16_t rigLogicJointCount = 0u;
+    uint16_t rigLogicBlendShapeCount = 0u;
+    uint16_t rigLogicAnimatedMapCount = 0u;
+    uint32_t rigLogicPsdCorrectiveRuleCount = 0u;
+    float rigLogicEvalMicroseconds = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -149,6 +162,9 @@ struct CharacterRigRuntimeControls {
     float clipCrossFadeDurationSec = 0.28f;  // Smooth TRS blend window on pose/clip switches [0..1.5]
     bool clipAdditiveBreathing = true;       // Subtle additive breathing on top of .hkx clips
     bool clipFloorContactIk = true;          // Prevent animated feet from penetrating floor plane
+    // M4.2 OpenRigLogic DNA Facial/Rig Evaluator
+    bool rigLogicEnabled = true;             // Use OpenRigLogic DNA evaluator (PSD + Joint + AnimatedMap) when .dna loaded
+    std::string rigLogicDnaPath;             // Optional explicit .dna path (empty = auto-discover sibling <CharName>.dna)
     float fixedTimeSeconds = -1.0f;          // >= 0 overrides continuous clock (deterministic captures)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
@@ -184,6 +200,18 @@ public:
     bool hasSoftBodyBones() const { return !softBodyNodes_.empty(); }
     bool hasFacialMorphs() const { return facialSliderCount_ > 0u; }
     bool hasEyeRig() const { return bEyeL_ >= 0 && bEyeR_ >= 0; }
+    bool hasRigLogicDna() const { return rigLogicEvaluator_.loaded(); }
+    bool isRigLogicActive() const {
+        return rigLogicEvaluator_.loaded() && controls_.rigLogicEnabled && controls_.facialAnimationEnabled;
+    }
+    const CharacterRigLogicEvaluator& rigLogicEvaluator() const { return rigLogicEvaluator_; }
+    Result<> loadRigLogicDna(const std::filesystem::path& dnaPath, std::string* outError = nullptr);
+    void unloadRigLogicDna();
+    std::span<const float> rigLogicGuiControlValues() const { return rigLogicGuiValues_; }
+    bool setRigLogicGuiControl(uint16_t guiIndex, float value);
+    bool setRigLogicGuiControlByName(std::string_view name, float value);
+    void resetRigLogicGuiControls();
+    std::map<std::string, float> exportActiveRigLogicGuiControls(float epsilon = 1e-4f) const;
     bool hasLoadedAnimationClip() const { return activeClip_ && activeClip_->valid(); }
     const CharacterAnimationClip* activeAnimationClip() const { return activeClip_.get(); }
     const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
@@ -407,6 +435,7 @@ private:
     void stepSmpPhysics(float dtSeconds, float simTimeSeconds);
     void resetSmpStatesToCurrentPose();
     void rebindActiveClipToSkeleton();
+    void rebindRigLogicToCharacter();
     Result<> ensureKernelsCompiled(std::string& log);
     Result<> ensureBonePaletteUploaded(CommandBuffer& commandBuffer);
     Result<> ensureMorphWeightsUploaded(CommandBuffer& commandBuffer);
@@ -478,6 +507,17 @@ private:
     float crossFadeElapsedSec_ = 0.0f;
     float crossFadeDurationSec_ = 0.0f;
     bool crossFadeActive_ = false;
+
+    // M4.2 OpenRigLogic DNA Evaluator State
+    CharacterRigLogicEvaluator rigLogicEvaluator_;
+    std::filesystem::path dnaSearchDir_;
+    std::vector<float> rigLogicGuiValues_;
+    uint64_t rigLogicSerial_ = 0u;
+    std::vector<std::pair<uint32_t, uint16_t>> faceSliderToDnaRaw_;
+    int32_t dnaRawBlinkL_ = -1, dnaRawBlinkR_ = -1;
+    int32_t dnaRawLookUp_ = -1, dnaRawLookDown_ = -1;
+    int32_t dnaRawEyeLeftL_ = -1, dnaRawEyeRightL_ = -1, dnaRawEyeUpL_ = -1, dnaRawEyeDownL_ = -1;
+    int32_t dnaRawEyeLeftR_ = -1, dnaRawEyeRightR_ = -1, dnaRawEyeUpR_ = -1, dnaRawEyeDownR_ = -1;
 
     // Cached key XPMSSE bone indices
     int32_t bRoot_ = -1, bCom_ = -1, bPelvis_ = -1;

@@ -51,6 +51,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Debug/RenderDebugProviders.cpp
     Runtime/Render/DistanceField/MeshDistanceFieldGPU.cpp
     Runtime/Render/Debug/GPUDebugProbe.cpp
+    Runtime/Render/Core/CharacterRigLogicEvaluator.cpp
     Runtime/Render/Core/ComputeResourceEncoder.cpp
     Runtime/Render/Core/ColorGrading.cpp
     Runtime/Render/Core/ACESTables.cpp
@@ -278,6 +279,13 @@ if(METALLIC_ENABLE_TRACY AND TRACY_ENABLE)
     target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_TRACY=1)
 else()
     target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_TRACY=0)
+endif()
+
+if(TARGET RigLogic::riglogic4)
+    target_link_libraries(MetallicRuntimeRender PRIVATE RigLogic::riglogic4)
+    target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_OPENRIGLOGIC=1)
+else()
+    target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_OPENRIGLOGIC=0)
 endif()
 
 # Reserved NTC resource preparation is opt-in and has no ordinary renderer callers.
@@ -766,6 +774,19 @@ if(WIN32)
 endif()
 set_target_properties(HighQualityCharacter PROPERTIES
     VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+if(TARGET RigLogic::riglogic4)
+    add_executable(RigDnaBuilder EXCLUDE_FROM_ALL
+        Tools/RigDnaBuilder.cpp
+    )
+    target_link_libraries(RigDnaBuilder PRIVATE RigLogic::riglogic4 nlohmann_json)
+    if(WIN32)
+        target_compile_definitions(RigDnaBuilder PRIVATE NOMINMAX)
+        target_compile_options(RigDnaBuilder PRIVATE /EHsc /utf-8)
+    endif()
+    set_target_properties(RigDnaBuilder PROPERTIES
+        VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
 
 # Manual diagnostics only; never a dependency of editor/sample/default builds.
 add_executable(MetallicShaderPrintfProbe EXCLUDE_FROM_ALL Tools/ShaderPrintfProbe.cpp)

@@ -819,6 +819,13 @@ void CharacterRigSubsystem::clearRigData()
     crossFadeElapsedSec_ = 0.0f;
     crossFadeDurationSec_ = 0.0f;
     crossFadeActive_ = false;
+    rigLogicEvaluator_.unload();
+    dnaSearchDir_.clear();
+    rigLogicGuiValues_.clear();
+    faceSliderToDnaRaw_.clear();
+    dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
+    dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
+    dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
     bRoot_ = bCom_ = bPelvis_ = -1;
     bSpine_ = bSpine1_ = bSpine2_ = bNeck_ = bHead_ = -1;
     bLClav_ = bLUArm_ = bLFArm_ = bLHand_ = -1;
@@ -964,6 +971,187 @@ void CharacterRigSubsystem::rebindActiveClipToSkeleton()
             ++activeClipMatchedTrackCount_;
         }
     }
+}
+
+void CharacterRigSubsystem::rebindRigLogicToCharacter()
+{
+    faceSliderToDnaRaw_.clear();
+    dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
+    dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
+    dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
+
+    if (!rigLogicEvaluator_.loaded()) {
+        rigLogicGuiValues_.clear();
+        return;
+    }
+
+    // Bind DNA joints -> CharacterRig bones by exact name
+    const auto& dnaJoints = rigLogicEvaluator_.jointOutputs();
+    uint32_t boundJoints = 0u;
+    for (uint16_t j = 0u; j < dnaJoints.size(); ++j) {
+        const int32_t bIdx = findBone(dnaJoints[j].name);
+        rigLogicEvaluator_.bindJointIndex(j, bIdx);
+        if (bIdx >= 0) {
+            ++boundJoints;
+        }
+    }
+
+    // Bind DNA blendshape channels -> CharacterRig morph sliders by exact name
+    std::unordered_map<std::string_view, uint32_t> sliderLookup;
+    sliderLookup.reserve(morphSliders_.size() * 2u);
+    for (const auto& s : morphSliders_) {
+        sliderLookup.emplace(s.name, s.index);
+    }
+    const auto& dnaBs = rigLogicEvaluator_.blendShapeBindings();
+    uint32_t boundBlendShapes = 0u;
+    for (uint16_t i = 0u; i < dnaBs.size(); ++i) {
+        const auto it = sliderLookup.find(dnaBs[i].name);
+        const int32_t sIdx = (it != sliderLookup.end()) ? static_cast<int32_t>(it->second) : -1;
+        rigLogicEvaluator_.bindBlendShapeSlider(i, sIdx);
+        if (sIdx >= 0) {
+            ++boundBlendShapes;
+        }
+    }
+
+    // Map "Face" morph sliders -> DNA Raw Control indices for zero-lookup per-frame feeding
+    for (const auto& s : morphSliders_) {
+        if (s.group != "Face") {
+            continue;
+        }
+        const int32_t rawIdx = rigLogicEvaluator_.findRawControlIndex(s.name);
+        if (rawIdx >= 0) {
+            faceSliderToDnaRaw_.emplace_back(s.index, static_cast<uint16_t>(rawIdx));
+        }
+    }
+
+    dnaRawBlinkL_    = rigLogicEvaluator_.findRawControlIndex("BlinkLeft");
+    dnaRawBlinkR_    = rigLogicEvaluator_.findRawControlIndex("BlinkRight");
+    dnaRawLookUp_    = rigLogicEvaluator_.findRawControlIndex("LookUp");
+    dnaRawLookDown_  = rigLogicEvaluator_.findRawControlIndex("LookDown");
+    dnaRawEyeLeftL_  = rigLogicEvaluator_.findRawControlIndex("EyeLookLeftL");
+    dnaRawEyeRightL_ = rigLogicEvaluator_.findRawControlIndex("EyeLookRightL");
+    dnaRawEyeUpL_    = rigLogicEvaluator_.findRawControlIndex("EyeLookUpL");
+    dnaRawEyeDownL_  = rigLogicEvaluator_.findRawControlIndex("EyeLookDownL");
+    dnaRawEyeLeftR_  = rigLogicEvaluator_.findRawControlIndex("EyeLookLeftR");
+    dnaRawEyeRightR_ = rigLogicEvaluator_.findRawControlIndex("EyeLookRightR");
+    dnaRawEyeUpR_    = rigLogicEvaluator_.findRawControlIndex("EyeLookUpR");
+    dnaRawEyeDownR_  = rigLogicEvaluator_.findRawControlIndex("EyeLookDownR");
+
+    const size_t guiCount = rigLogicEvaluator_.summary().guiControlCount;
+    if (rigLogicGuiValues_.size() != guiCount) {
+        rigLogicGuiValues_.assign(guiCount, 0.0f);
+    }
+
+    spdlog::info(
+        "[CharacterRig] Bound OpenRigLogic DNA '{}' -> {}/{} joints, {}/{} blendshapes, {} face raw sliders",
+        rigLogicEvaluator_.summary().dnaName,
+        boundJoints,
+        dnaJoints.size(),
+        boundBlendShapes,
+        dnaBs.size(),
+        faceSliderToDnaRaw_.size());
+}
+
+Result<> CharacterRigSubsystem::loadRigLogicDna(
+    const std::filesystem::path& dnaPath,
+    std::string* outError)
+{
+    std::filesystem::path resolved = dnaPath;
+    std::error_code ec;
+    if (!resolved.empty() && !std::filesystem::is_regular_file(resolved, ec)) {
+        if (!dnaSearchDir_.empty()) {
+            const auto candidate = dnaSearchDir_ / resolved;
+            if (std::filesystem::is_regular_file(candidate, ec)) {
+                resolved = candidate;
+            }
+        }
+        if (!std::filesystem::is_regular_file(resolved, ec)) {
+            const auto repoCandidate = std::filesystem::path(PROJECT_SOURCE_DIR) / resolved;
+            if (std::filesystem::is_regular_file(repoCandidate, ec)) {
+                resolved = repoCandidate;
+            }
+        }
+    }
+
+    std::string loadErr;
+    auto res = rigLogicEvaluator_.loadFromFile(resolved, &loadErr);
+    if (!res) {
+        lastLog_ = loadErr.empty() ? errorToString(res.error()) : loadErr;
+        if (outError != nullptr) {
+            *outError = lastLog_;
+        }
+        return res;
+    }
+
+    ++rigLogicSerial_;
+    controls_.rigLogicDnaPath = resolved.lexically_normal().generic_string();
+    rigLogicGuiValues_.assign(rigLogicEvaluator_.summary().guiControlCount, 0.0f);
+    rebindRigLogicToCharacter();
+    poseDirty_ = true;
+    return {};
+}
+
+void CharacterRigSubsystem::unloadRigLogicDna()
+{
+    rigLogicEvaluator_.unload();
+    rigLogicGuiValues_.clear();
+    faceSliderToDnaRaw_.clear();
+    dnaRawBlinkL_ = dnaRawBlinkR_ = dnaRawLookUp_ = dnaRawLookDown_ = -1;
+    dnaRawEyeLeftL_ = dnaRawEyeRightL_ = dnaRawEyeUpL_ = dnaRawEyeDownL_ = -1;
+    dnaRawEyeLeftR_ = dnaRawEyeRightR_ = dnaRawEyeUpR_ = dnaRawEyeDownR_ = -1;
+    ++rigLogicSerial_;
+    controls_.rigLogicDnaPath.clear();
+    poseDirty_ = true;
+}
+
+bool CharacterRigSubsystem::setRigLogicGuiControl(uint16_t guiIndex, float value)
+{
+    if (guiIndex >= rigLogicGuiValues_.size() || !std::isfinite(value)) {
+        return false;
+    }
+    const float clamped = std::clamp(value, -1.0f, 1.0f);
+    if (std::abs(rigLogicGuiValues_[guiIndex] - clamped) <= 1e-6f) {
+        return false;
+    }
+    rigLogicGuiValues_[guiIndex] = clamped;
+    poseDirty_ = true;
+    return true;
+}
+
+bool CharacterRigSubsystem::setRigLogicGuiControlByName(std::string_view name, float value)
+{
+    const int32_t idx = rigLogicEvaluator_.findGuiControlIndex(name);
+    if (idx < 0) {
+        return false;
+    }
+    return setRigLogicGuiControl(static_cast<uint16_t>(idx), value);
+}
+
+void CharacterRigSubsystem::resetRigLogicGuiControls()
+{
+    bool changed = false;
+    for (float& v : rigLogicGuiValues_) {
+        if (std::abs(v) > 1e-6f) {
+            v = 0.0f;
+            changed = true;
+        }
+    }
+    if (changed) {
+        poseDirty_ = true;
+    }
+}
+
+std::map<std::string, float> CharacterRigSubsystem::exportActiveRigLogicGuiControls(float epsilon) const
+{
+    std::map<std::string, float> out;
+    const auto& names = rigLogicEvaluator_.guiControlNames();
+    const size_t n = std::min(names.size(), rigLogicGuiValues_.size());
+    for (size_t i = 0u; i < n; ++i) {
+        if (std::abs(rigLogicGuiValues_[i]) > epsilon) {
+            out.emplace(names[i], rigLogicGuiValues_[i]);
+        }
+    }
+    return out;
 }
 
 void CharacterRigSubsystem::triggerPoseCrossFade(float durationSeconds)
@@ -1503,6 +1691,20 @@ CharacterRigStatus CharacterRigSubsystem::status() const
         st.loadedClipMatchedTrackCount = activeClipMatchedTrackCount_;
     }
     st.crossFadeActive = crossFadeActive_;
+    if (rigLogicEvaluator_.loaded()) {
+        const auto& rlSum = rigLogicEvaluator_.summary();
+        st.hasRigLogicDna = true;
+        st.rigLogicActive = controls_.rigLogicEnabled && controls_.facialAnimationEnabled;
+        st.rigLogicDnaName = rlSum.dnaName;
+        st.rigLogicGuiControlCount = rlSum.guiControlCount;
+        st.rigLogicRawControlCount = rlSum.rawControlCount;
+        st.rigLogicPsdCount = rlSum.psdCount;
+        st.rigLogicJointCount = rlSum.jointCount;
+        st.rigLogicBlendShapeCount = rlSum.blendShapeChannelCount;
+        st.rigLogicAnimatedMapCount = rlSum.animatedMapCount;
+        st.rigLogicPsdCorrectiveRuleCount = rlSum.psdCorrectiveRuleCount;
+        st.rigLogicEvalMicroseconds = rlSum.lastEvalMicroseconds;
+    }
     return st;
 }
 
@@ -2139,6 +2341,37 @@ bool CharacterRigSubsystem::loadRigManifest(
 
     // M4.1 Locate animation clip search folder & bind/load active .mcanim.bin clip
     animationsSearchDir_ = mcDir / "Animations";
+    // M4.2 Auto-discover or load OpenRigLogic .dna rig asset
+    dnaSearchDir_ = mcDir;
+    if (CharacterRigLogicEvaluator::isSupported()) {
+        std::filesystem::path dnaCandidate;
+        std::error_code dnaEc;
+        if (!controls_.rigLogicDnaPath.empty()) {
+            dnaCandidate = std::filesystem::path(controls_.rigLogicDnaPath);
+        } else {
+            const std::string charName = mcJson.value("name", std::string{});
+            const std::array<std::filesystem::path, 3> candidates = {
+                charName.empty() ? std::filesystem::path{} : (mcDir / (charName + ".dna")),
+                mcDir / (rigPath.stem().string() + ".dna"),
+                rigDir / (rigPath.stem().string() + ".dna"),
+            };
+            for (const auto& c : candidates) {
+                if (!c.empty() && std::filesystem::is_regular_file(c, dnaEc)) {
+                    dnaCandidate = c;
+                    break;
+                }
+            }
+        }
+        if (!dnaCandidate.empty()) {
+            std::string dnaErr;
+            auto dnaRes = loadRigLogicDna(dnaCandidate, &dnaErr);
+            if (!dnaRes) {
+                spdlog::warn("[CharacterRig] OpenRigLogic DNA load skipped ({}): {}",
+                    dnaCandidate.string(),
+                    dnaErr.empty() ? errorToString(dnaRes.error()) : dnaErr);
+            }
+        }
+    }
     if (!controls_.animationClipPath.empty()) {
         const bool alreadySame = activeClip_ && activeClip_->valid() &&
             (activeClip_->filePath.generic_string() == controls_.animationClipPath ||
@@ -3679,7 +3912,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t clipBreath;
         uint8_t clipLoop;
         uint8_t crossFade;
+        uint8_t rigLogicActive;
         uint64_t clipSerial;
+        uint64_t rigLogicSerial;
         float procHeel;
         float breathPhase;
         float timeKey;
@@ -3701,6 +3936,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         : 0.0f;
     const bool trackCamera = facialActive && hasEyeRig() &&
         controls_.eyeGazeMode == CharacterEyeGazeMode::LookAtCamera && hasGazeCameraWorldPos_;
+    const bool rigLogicActive = facialActive && controls_.rigLogicEnabled && rigLogicEvaluator_.loaded();
     const PoseParamsKey key{
         uint8_t(controls_.enabled ? 1 : 0),
         static_cast<uint8_t>(controls_.posePreset),
@@ -3718,7 +3954,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.clipAdditiveBreathing ? 1 : 0),
         uint8_t(controls_.clipLoop ? 1 : 0),
         uint8_t(crossFadeActive_ ? 1 : 0),
+        uint8_t(rigLogicActive ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
+        rigLogicActive ? rigLogicSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
         std::round(breathPhase * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
@@ -3735,6 +3973,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     uint64_t sig = fnv1aHashBytes(&key, sizeof(key));
     if (!morphWeights_.empty()) {
         sig = fnv1aHashBytes(morphWeights_.data(), morphWeights_.size() * sizeof(float), sig);
+    }
+    if (rigLogicActive && !rigLogicGuiValues_.empty()) {
+        sig = fnv1aHashBytes(rigLogicGuiValues_.data(), rigLogicGuiValues_.size() * sizeof(float), sig);
     }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
         !clipPlayingActive && !crossFadeActive_ &&
@@ -4235,16 +4476,17 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
-    // Stage 4.8: M3.1 Facial Vitality — Eye Look-At / Micro-Saccades, Blink & Eyelid Gaze-Follow
+    // Stage 4.8: M3.1/M4.2 Facial Vitality & OpenRigLogic DNA Evaluator
     // ------------------------------------------------------------------------
     if (facialActive) {
-        float avgEyePitchDeg = 0.0f;
+        float yawL = 0.0f, pitchL = 0.0f;
+        float yawR = 0.0f, pitchR = 0.0f;
         if (hasEyeRig() && static_cast<size_t>(bEyeL_) < n && static_cast<size_t>(bEyeR_) < n) {
             float3 targetChar(0.0f, 1.60f, 1.20f);
             if (trackCamera) {
                 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeCameraWorldPos_);
             }
-            auto applyEyeRotation = [&](int32_t eyeIdx, float& outPitchDeg) {
+            auto computeEyeAngles = [&](int32_t eyeIdx, float& outYawDeg, float& outPitchDeg) {
                 float yawDeg = 0.0f;
                 float pitchDeg = 0.0f;
                 if (controls_.eyeGazeMode == CharacterEyeGazeMode::Manual) {
@@ -4269,47 +4511,159 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         }
                     }
                 }
-                yawDeg = std::clamp(yawDeg + saccYawDeg, -16.0f, 16.0f);
-                pitchDeg = std::clamp(pitchDeg + saccPitchDeg, -11.0f, 11.0f);
-                outPitchDeg = pitchDeg;
+                outYawDeg = std::clamp(yawDeg + saccYawDeg, -16.0f, 16.0f);
+                outPitchDeg = std::clamp(pitchDeg + saccPitchDeg, -11.0f, 11.0f);
+            };
+            computeEyeAngles(bEyeL_, yawL, pitchL);
+            computeEyeAngles(bEyeR_, yawR, pitchR);
+        }
+        const float avgEyePitchDeg = 0.5f * (pitchL + pitchR);
+        const float blinkW = std::clamp(proceduralBlinkFrac * controls_.blinkClosurePeak, 0.0f, 1.15f);
+        const float gazeFollow = std::clamp(controls_.eyelidGazeFollowStrength, 0.0f, 1.2f);
 
-                // Rotate around exact eyeball sphere center in head-aligned eye space:
-                // +Y yaw turns cornea (+Z) toward character left (+X); -X pitch tilts cornea (+Z) upward (+Y).
-                if (std::abs(yawDeg) > 1e-4f || std::abs(pitchDeg) > 1e-4f) {
+        if (rigLogicActive) {
+            // Unified OpenRigLogic DNA path:
+            //   GUI -> Raw ConditionalTable + Face Morph Sliders + Blink + Gaze
+            //   -> PSDNet (anti-clipping/antagonism) -> BPCM Joint Matrix + BlendShapes + AnimatedMaps
+            bool hasGuiInput = false;
+            for (float gv : rigLogicGuiValues_) {
+                if (std::abs(gv) > 1e-6f) {
+                    hasGuiInput = true;
+                    break;
+                }
+            }
+            if (hasGuiInput) {
+                rigLogicEvaluator_.resetGuiControls();
+                for (uint16_t gi = 0u; gi < rigLogicGuiValues_.size(); ++gi) {
+                    if (std::abs(rigLogicGuiValues_[gi]) > 1e-6f) {
+                        rigLogicEvaluator_.setGuiControl(gi, rigLogicGuiValues_[gi]);
+                    }
+                }
+                rigLogicEvaluator_.mapGuiToRaw();
+            } else {
+                rigLogicEvaluator_.resetRawControls();
+            }
+
+            auto layerRawMax = [&](int32_t rawIdx, float val) {
+                if (rawIdx >= 0 && val > 1e-6f) {
+                    const uint16_t ri = static_cast<uint16_t>(rawIdx);
+                    const float prev = rigLogicEvaluator_.getRawControl(ri);
+                    rigLogicEvaluator_.setRawControl(ri, std::clamp(std::max(prev, val), 0.0f, 1.2f));
+                }
+            };
+            auto layerRawAdd = [&](int32_t rawIdx, float addVal) {
+                if (rawIdx >= 0 && addVal > 1e-6f) {
+                    const uint16_t ri = static_cast<uint16_t>(rawIdx);
+                    const float prev = rigLogicEvaluator_.getRawControl(ri);
+                    rigLogicEvaluator_.setRawControl(ri, std::clamp(prev + addVal, 0.0f, 1.2f));
+                }
+            };
+
+            // Layer curated Face morph sliders / expression presets onto DNA Raw controls
+            for (const auto& [sliderIdx, rawIdx] : faceSliderToDnaRaw_) {
+                if (sliderIdx < morphWeights_.size() && morphWeights_[sliderIdx] > 1e-6f) {
+                    layerRawMax(static_cast<int32_t>(rawIdx), morphWeights_[sliderIdx]);
+                }
+            }
+
+            // Layer procedural/override blink
+            layerRawMax(dnaRawBlinkL_, blinkW);
+            layerRawMax(dnaRawBlinkR_, blinkW);
+
+            // Feed per-eye gaze into DNA Raw gaze controls (driven through BPCM Joint Matrix + blink PSD)
+            if (yawL > 1e-4f)  { layerRawMax(dnaRawEyeLeftL_,  std::clamp( yawL / 16.0f, 0.0f, 1.0f)); }
+            if (yawL < -1e-4f) { layerRawMax(dnaRawEyeRightL_, std::clamp(-yawL / 16.0f, 0.0f, 1.0f)); }
+            if (pitchL > 1e-4f)  { layerRawMax(dnaRawEyeUpL_,   std::clamp( pitchL / 11.0f, 0.0f, 1.0f)); }
+            if (pitchL < -1e-4f) { layerRawMax(dnaRawEyeDownL_, std::clamp(-pitchL / 11.0f, 0.0f, 1.0f)); }
+            if (yawR > 1e-4f)  { layerRawMax(dnaRawEyeLeftR_,  std::clamp( yawR / 16.0f, 0.0f, 1.0f)); }
+            if (yawR < -1e-4f) { layerRawMax(dnaRawEyeRightR_, std::clamp(-yawR / 16.0f, 0.0f, 1.0f)); }
+            if (pitchR > 1e-4f)  { layerRawMax(dnaRawEyeUpR_,   std::clamp( pitchR / 11.0f, 0.0f, 1.0f)); }
+            if (pitchR < -1e-4f) { layerRawMax(dnaRawEyeDownR_, std::clamp(-pitchR / 11.0f, 0.0f, 1.0f)); }
+
+            // Feed raw eyelid gaze-follow (anti-overclosure attenuation is computed by DNA PSD_Blink_LookUp/Down!)
+            if (gazeFollow > 1e-4f) {
+                if (avgEyePitchDeg > 0.25f) {
+                    const float addUp = std::clamp(avgEyePitchDeg / 16.0f, 0.0f, 0.70f) * gazeFollow;
+                    layerRawAdd(dnaRawLookUp_, addUp);
+                } else if (avgEyePitchDeg < -0.25f) {
+                    const float addDown = std::clamp(-avgEyePitchDeg / 15.0f, 0.0f, 0.85f) * gazeFollow;
+                    layerRawAdd(dnaRawLookDown_, addDown);
+                }
+            }
+
+            // Execute OpenRigLogic SIMD evaluation (PSD + BPCM Joints + BlendShapes + AnimatedMaps)
+            rigLogicEvaluator_.evaluate();
+
+            // Apply evaluated Joint deltas (e.g. __Metallic_EyeL/R rotations + any MetaHuman facial bones)
+            for (const auto& jOut : rigLogicEvaluator_.jointOutputs()) {
+                if (jOut.boundBoneIndex < 0 || static_cast<size_t>(jOut.boundBoneIndex) >= n) {
+                    continue;
+                }
+                const float mag =
+                    std::abs(jOut.tx) + std::abs(jOut.ty) + std::abs(jOut.tz) +
+                    std::abs(jOut.rxDeg) + std::abs(jOut.ryDeg) + std::abs(jOut.rzDeg);
+                if (mag <= 1e-4f) {
+                    continue;
+                }
+                float4x4 deltaM = float4x4::Identity();
+                if (std::abs(jOut.rzDeg) > 1e-4f) {
+                    deltaM = deltaM * makeRotationAxisAngle(float3(0.0f, 0.0f, 1.0f), jOut.rzDeg * kDegToRad);
+                }
+                if (std::abs(jOut.ryDeg) > 1e-4f) {
+                    deltaM = deltaM * makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), jOut.ryDeg * kDegToRad);
+                }
+                if (std::abs(jOut.rxDeg) > 1e-4f) {
+                    deltaM = deltaM * makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), jOut.rxDeg * kDegToRad);
+                }
+                if (std::abs(jOut.tx) > 1e-6f || std::abs(jOut.ty) > 1e-6f || std::abs(jOut.tz) > 1e-6f) {
+                    deltaM = setMatrixTranslation(deltaM, float3(jOut.tx, jOut.ty, jOut.tz));
+                }
+                currentWorldMats_[jOut.boundBoneIndex] = currentWorldMats_[jOut.boundBoneIndex] * deltaM;
+            }
+
+            // Write evaluated & PSD-corrected BlendShape weights into effectiveMorphWeights_
+            const auto& bsBindings = rigLogicEvaluator_.blendShapeBindings();
+            const auto bsWeights = rigLogicEvaluator_.evaluatedBlendShapeWeights();
+            const size_t bsCount = std::min(bsBindings.size(), bsWeights.size());
+            for (size_t bi = 0u; bi < bsCount; ++bi) {
+                const int32_t sIdx = bsBindings[bi].boundMorphSliderIndex;
+                if (sIdx >= 0 && static_cast<size_t>(sIdx) < effectiveMorphWeights_.size()) {
+                    effectiveMorphWeights_[sIdx] = std::clamp(bsWeights[bi], 0.0f, 1.2f);
+                }
+            }
+        } else {
+            // Legacy M3.1 direct linear facial path (preserved for A/B comparison and DNA-less rigs)
+            auto applyEyeMatrix = [&](int32_t eyeIdx, float yawDeg, float pitchDeg) {
+                if (eyeIdx >= 0 && static_cast<size_t>(eyeIdx) < n &&
+                    (std::abs(yawDeg) > 1e-4f || std::abs(pitchDeg) > 1e-4f)) {
                     const float4x4 Rgaze =
                         makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawDeg * kDegToRad) *
                         makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), -pitchDeg * kDegToRad);
                     currentWorldMats_[eyeIdx] = currentWorldMats_[eyeIdx] * Rgaze;
                 }
             };
-            float pitchL = 0.0f, pitchR = 0.0f;
-            applyEyeRotation(bEyeL_, pitchL);
-            applyEyeRotation(bEyeR_, pitchR);
-            avgEyePitchDeg = 0.5f * (pitchL + pitchR);
-        }
+            applyEyeMatrix(bEyeL_, yawL, pitchL);
+            applyEyeMatrix(bEyeR_, yawR, pitchR);
 
-        // Layer procedural/override blink onto effectiveMorphWeights_ (preserving manual Blink/Wink sliders!)
-        const float blinkW = std::clamp(proceduralBlinkFrac * controls_.blinkClosurePeak, 0.0f, 1.15f);
-        float maxEffBlink = 0.0f;
-        if (mBlinkL_ >= 0 && static_cast<size_t>(mBlinkL_) < effectiveMorphWeights_.size()) {
-            effectiveMorphWeights_[mBlinkL_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkL_], blinkW), 0.0f, 1.2f);
-            maxEffBlink = std::max(maxEffBlink, effectiveMorphWeights_[mBlinkL_]);
-        }
-        if (mBlinkR_ >= 0 && static_cast<size_t>(mBlinkR_) < effectiveMorphWeights_.size()) {
-            effectiveMorphWeights_[mBlinkR_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkR_], blinkW), 0.0f, 1.2f);
-            maxEffBlink = std::max(maxEffBlink, effectiveMorphWeights_[mBlinkR_]);
-        }
+            float maxEffBlink = 0.0f;
+            if (mBlinkL_ >= 0 && static_cast<size_t>(mBlinkL_) < effectiveMorphWeights_.size()) {
+                effectiveMorphWeights_[mBlinkL_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkL_], blinkW), 0.0f, 1.2f);
+                maxEffBlink = std::max(maxEffBlink, effectiveMorphWeights_[mBlinkL_]);
+            }
+            if (mBlinkR_ >= 0 && static_cast<size_t>(mBlinkR_) < effectiveMorphWeights_.size()) {
+                effectiveMorphWeights_[mBlinkR_] = std::clamp(std::max(effectiveMorphWeights_[mBlinkR_], blinkW), 0.0f, 1.2f);
+                maxEffBlink = std::max(maxEffBlink, effectiveMorphWeights_[mBlinkR_]);
+            }
 
-        // Eyelid-Gaze Pitch Coupling (attenuated during blink so upper lid never over-closes)
-        const float gazeFollow = std::clamp(controls_.eyelidGazeFollowStrength, 0.0f, 1.2f);
-        const float openFactor = std::clamp(1.0f - maxEffBlink / std::max(controls_.blinkClosurePeak, 0.5f), 0.0f, 1.0f);
-        if (gazeFollow > 1e-4f && openFactor > 1e-4f) {
-            if (avgEyePitchDeg > 0.25f && mLookUp_ >= 0 && static_cast<size_t>(mLookUp_) < effectiveMorphWeights_.size()) {
-                const float addUp = std::clamp(avgEyePitchDeg / 16.0f, 0.0f, 0.70f) * gazeFollow * openFactor;
-                effectiveMorphWeights_[mLookUp_] = std::clamp(effectiveMorphWeights_[mLookUp_] + addUp, 0.0f, 1.2f);
-            } else if (avgEyePitchDeg < -0.25f && mLookDown_ >= 0 && static_cast<size_t>(mLookDown_) < effectiveMorphWeights_.size()) {
-                const float addDown = std::clamp(-avgEyePitchDeg / 15.0f, 0.0f, 0.85f) * gazeFollow * openFactor;
-                effectiveMorphWeights_[mLookDown_] = std::clamp(effectiveMorphWeights_[mLookDown_] + addDown, 0.0f, 1.2f);
+            const float openFactor = std::clamp(1.0f - maxEffBlink / std::max(controls_.blinkClosurePeak, 0.5f), 0.0f, 1.0f);
+            if (gazeFollow > 1e-4f && openFactor > 1e-4f) {
+                if (avgEyePitchDeg > 0.25f && mLookUp_ >= 0 && static_cast<size_t>(mLookUp_) < effectiveMorphWeights_.size()) {
+                    const float addUp = std::clamp(avgEyePitchDeg / 16.0f, 0.0f, 0.70f) * gazeFollow * openFactor;
+                    effectiveMorphWeights_[mLookUp_] = std::clamp(effectiveMorphWeights_[mLookUp_] + addUp, 0.0f, 1.2f);
+                } else if (avgEyePitchDeg < -0.25f && mLookDown_ >= 0 && static_cast<size_t>(mLookDown_) < effectiveMorphWeights_.size()) {
+                    const float addDown = std::clamp(-avgEyePitchDeg / 15.0f, 0.0f, 0.85f) * gazeFollow * openFactor;
+                    effectiveMorphWeights_[mLookDown_] = std::clamp(effectiveMorphWeights_[mLookDown_] + addDown, 0.0f, 1.2f);
+                }
             }
         }
     }

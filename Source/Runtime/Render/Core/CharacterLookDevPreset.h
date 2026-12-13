@@ -130,6 +130,10 @@ struct CharacterLookDevRigState {
     CharacterFacialExpressionPreset facialExpressionPreset = CharacterFacialExpressionPreset::Neutral;
     std::map<std::string, float> facialMorphOverrides; // Delta/custom Face slider overrides vs facialExpressionPreset
     std::map<std::string, float> bodyMorphWeights;     // Non-zero body/outfit morph weights
+    // M4.2 OpenRigLogic DNA Evaluator
+    bool rigLogicEnabled = true;
+    std::string rigLogicDnaPath;
+    std::map<std::string, float> rigLogicGuiControls;  // Non-zero DNA GUI control values
 };
 
 struct CharacterLookDevPreset {
@@ -864,6 +868,10 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.eyeManualPitchDeg = controls.eyeManualPitchDeg;
     state.eyelidGazeFollowStrength = controls.eyelidGazeFollowStrength;
     state.facialExpressionPreset = controls.initialFacialPreset;
+    state.rigLogicEnabled = controls.rigLogicEnabled;
+    state.rigLogicDnaPath = controls.rigLogicDnaPath.empty()
+        ? std::string{}
+        : normalizeLookDevAssetPathForPreset(std::filesystem::path(controls.rigLogicDnaPath));
     return state;
 }
 
@@ -873,6 +881,7 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.facialExpressionPreset = rig.activeFacialExpressionPreset();
     state.facialMorphOverrides = rig.exportFacialMorphOverrides();
     state.bodyMorphWeights = rig.exportActiveBodyMorphWeights();
+    state.rigLogicGuiControls = rig.exportActiveRigLogicGuiControls();
     return state;
 }
 
@@ -926,6 +935,8 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.eyeManualPitchDeg = detail::finiteOrClamp(state.eyeManualPitchDeg, 0.0f, -15.0f, 15.0f);
     inOutControls.eyelidGazeFollowStrength = detail::finiteOrClamp(state.eyelidGazeFollowStrength, 0.75f, 0.0f, 1.2f);
     inOutControls.initialFacialPreset = state.facialExpressionPreset;
+    inOutControls.rigLogicEnabled = state.rigLogicEnabled;
+    inOutControls.rigLogicDnaPath = state.rigLogicDnaPath;
     inOutControls.initialMorphOverrides.clear();
     inOutControls.initialMorphOverrides.reserve(state.bodyMorphWeights.size() + state.facialMorphOverrides.size());
     for (const auto& [name, val] : state.bodyMorphWeights) {
@@ -964,6 +975,19 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         state.facialExpressionPreset,
         state.facialMorphOverrides,
         state.bodyMorphWeights);
+    if (!state.rigLogicDnaPath.empty()) {
+        const std::filesystem::path dnaPath = resolveLookDevPresetAssetPath(state.rigLogicDnaPath);
+        if (!rig.hasRigLogicDna() ||
+            std::filesystem::path(rig.rigLogicEvaluator().summary().dnaPath).lexically_normal() != dnaPath.lexically_normal()) {
+            (void)rig.loadRigLogicDna(dnaPath);
+        }
+    }
+    rig.resetRigLogicGuiControls();
+    for (const auto& [gName, gVal] : state.rigLogicGuiControls) {
+        if (std::isfinite(gVal)) {
+            (void)rig.setRigLogicGuiControlByName(gName, gVal);
+        }
+    }
 }
 
 // ============================================================================
@@ -989,6 +1013,13 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
     for (const auto& [sliderName, weight] : preset.rig.bodyMorphWeights) {
         if (!sliderName.empty() && std::isfinite(weight)) {
             bodyMorphs[sliderName] = std::clamp(weight, -2.0f, 3.0f);
+        }
+    }
+
+    nlohmann::json rigLogicGuis = nlohmann::json::object();
+    for (const auto& [guiName, val] : preset.rig.rigLogicGuiControls) {
+        if (!guiName.empty() && std::isfinite(val)) {
+            rigLogicGuis[guiName] = std::clamp(val, -1.0f, 1.0f);
         }
     }
 
@@ -1082,6 +1113,9 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"facialExpressionPreset", characterFacialExpressionPresetName(rig.facialExpressionPreset)},
             {"facialMorphOverrides", std::move(facialOverrides)},
             {"bodyMorphWeights", std::move(bodyMorphs)},
+            {"rigLogicEnabled", rig.rigLogicEnabled},
+            {"rigLogicDnaPath", rig.rigLogicDnaPath},
+            {"rigLogicGuiControls", std::move(rigLogicGuis)},
         }},
         {"lighting", {
             {"preset", studioLightingPresetSlug(light.preset)},
@@ -1288,7 +1322,10 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "eyelidGazeFollowStrength", 0.0f, 1.2f, dst.eyelidGazeFollowStrength, "rig", outError) ||
             !detail::readOptionalString(r, "facialExpressionPreset", exprToken, "rig", outError) ||
             !detail::readOptionalFloatMap(r, "facialMorphOverrides", -2.0f, 3.0f, dst.facialMorphOverrides, "rig", outError) ||
-            !detail::readOptionalFloatMap(r, "bodyMorphWeights", -2.0f, 3.0f, dst.bodyMorphWeights, "rig", outError)) {
+            !detail::readOptionalFloatMap(r, "bodyMorphWeights", -2.0f, 3.0f, dst.bodyMorphWeights, "rig", outError) ||
+            !detail::readOptionalBool(r, "rigLogicEnabled", dst.rigLogicEnabled, "rig", outError) ||
+            !detail::readOptionalString(r, "rigLogicDnaPath", dst.rigLogicDnaPath, "rig", outError) ||
+            !detail::readOptionalFloatMap(r, "rigLogicGuiControls", -1.0f, 1.0f, dst.rigLogicGuiControls, "rig", outError)) {
             return makeError(Error::InvalidArgument);
         }
 

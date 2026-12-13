@@ -21,6 +21,7 @@ endif()
 include(cmake/CompilerLauncher.cmake)
 
 option(METALLIC_ENABLE_OPENUSD "Enable USD scene import" ON)
+option(METALLIC_ENABLE_OPENRIGLOGIC "Enable OpenRigLogic DNA facial and rig evaluation" ON)
 option(METALLIC_ENABLE_NRD "Enable NVIDIA NRD denoising" ON)
 option(METALLIC_ENABLE_NVIDIA_SDKS "Enable optional NVIDIA SDK integrations" ON)
 option(METALLIC_ENABLE_RTXCR "Enable locally available RTXCR material, geometry and reference assets" ON)
@@ -140,6 +141,14 @@ ensure_git_submodule(
     "${CMAKE_SOURCE_DIR}/External/microprofile/stb/stb_sprintf.h"
     "microprofile"
 )
+
+if(METALLIC_ENABLE_OPENRIGLOGIC)
+    ensure_git_submodule(
+        "External/OpenRigLogic"
+        "${CMAKE_SOURCE_DIR}/External/OpenRigLogic/CMakeLists.txt"
+        "OpenRigLogic"
+    )
+endif()
 
 if(METALLIC_ENABLE_TRACY)
     ensure_git_submodule(

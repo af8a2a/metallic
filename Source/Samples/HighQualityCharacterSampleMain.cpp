@@ -138,6 +138,9 @@ void printUsage()
         "  --anim-time <sec>            Freeze M4.1 HKX clip at deterministic timestamp in seconds\n"
         "  --no-clip-floor-ik           Disable M4.1 clip floor-penetration Leg IK protection\n"
         "  --capture-hkx-showcase <dir> Capture 10-shot M4.1 Skyrim SE OAR HKX playback, walk stride & cross-fade suite to <dir>\n"
+        "  --riglogic / --no-riglogic   Enable/disable M4.2 OpenRigLogic DNA evaluator (PSD + Joint + AnimatedMap)\n"
+        "  --dna <path>                 Load explicit OpenRigLogic .dna file (default: auto-discover <Char>.dna)\n"
+        "  --capture-m42-showcase <dir> Capture 8-shot M4.2 OpenRigLogic A/B PSD anti-clipping, Joint gaze & HKX suite to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -2700,6 +2703,392 @@ int runHkxShowcaseCapture(
     return 0;
 }
 
+int runM42RigLogicShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& scenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M42Showcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!scenePath.empty() && !setRenderSampleScenePath(sample, scenePath, log)) {
+        spdlog::error("[M42Showcase] Failed to override scene '{}': {}", scenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M42Showcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    // Keep face, eyes, lashes, eyelids, and brows 100% unobstructed for A/B facial close-ups
+    for (const auto& src : document.sources()) {
+        const std::string lowId = toLowerAscii(src.id);
+        if (lowId.find("blindfold") != std::string::npos ||
+            lowId.find("mask") != std::string::npos ||
+            lowId.find("hat") != std::string::npos) {
+            (void)document.Scene::setSourceEnabled(src.id, false);
+        }
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::RelaxedStudio;
+    initRig.breathingEnabled = false;
+    initRig.idleMicroMotionEnabled = false;
+    initRig.facialAnimationEnabled = true;
+    initRig.autoBlinkEnabled = false;
+    initRig.eyeMicroSaccadesEnabled = false;
+    initRig.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M42Showcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M42Showcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M42Showcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::SoftboxBeauty;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Bootstrap 1 frame so CharacterRigSubsystem initializes & auto-loads AnnieFullBody.dna
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FaceCloseup;
+        bootCamCtrl.focalLengthMm = 105.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M42Showcase] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig()) {
+        spdlog::error("[M42Showcase] Active CharacterRigSubsystem unavailable.");
+        return 1;
+    }
+    if (!rig->hasRigLogicDna()) {
+        spdlog::error("[M42Showcase] OpenRigLogic .dna asset was not loaded (expected AnnieFullBody.dna beside mcchar.json).");
+        return 1;
+    }
+
+    struct M42Shot {
+        const char* name;
+        bool useRigLogic;
+        CharacterPosePreset pose;
+        const char* clipName; // nullptr if not AnimationClip
+        float clipTimeSec;
+        CharacterFacialExpressionPreset exprPreset;
+        float manualBlink;
+        CharacterEyeGazeMode gazeMode;
+        float eyeYawDeg;
+        float eyePitchDeg;
+        std::vector<std::pair<std::string, float>> morphOverrides;
+        std::vector<std::pair<std::string, float>> guiOverrides;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float distanceScale;
+        float orbitAzimuthDeg;
+    };
+
+    const std::vector<M42Shot> shots = {
+        {
+            "01_WarmSmile_Blink_LinearRaw",
+            false, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::WarmSmile, 1.0f,
+            CharacterEyeGazeMode::Forward, 0.0f, 0.0f,
+            {}, {},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.88f, 8.0f,
+        },
+        {
+            "02_WarmSmile_Blink_RigLogicPSD",
+            true, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::WarmSmile, 1.0f,
+            CharacterEyeGazeMode::Forward, 0.0f, 0.0f,
+            {}, {},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.88f, 8.0f,
+        },
+        {
+            "03_LookDown_Blink_LinearRaw",
+            false, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::Neutral, 1.0f,
+            CharacterEyeGazeMode::Manual, 0.0f, -10.0f,
+            {{"LookDown", 0.85f}}, {},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.88f, -8.0f,
+        },
+        {
+            "04_LookDown_Blink_RigLogicPSD",
+            true, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::Neutral, 1.0f,
+            CharacterEyeGazeMode::Manual, 0.0f, -10.0f,
+            {{"LookDown", 0.85f}}, {},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.88f, -8.0f,
+        },
+        {
+            "05_Happy_JawOpen_LinearRaw",
+            false, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::Neutral, 0.0f,
+            CharacterEyeGazeMode::LookAtCamera, 0.0f, 0.0f,
+            {{"MoodHappy", 0.85f}, {"BigAah", 0.90f}}, {},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.92f, 0.0f,
+        },
+        {
+            "06_Happy_JawOpen_RigLogicPSD",
+            true, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::Neutral, 0.0f,
+            CharacterEyeGazeMode::LookAtCamera, 0.0f, 0.0f,
+            {{"MoodHappy", 0.85f}, {"BigAah", 0.90f}}, {},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.92f, 0.0f,
+        },
+        {
+            "07_RigLogic_GazeSurprised_JointBS",
+            true, CharacterPosePreset::RelaxedStudio, nullptr, 0.0f,
+            CharacterFacialExpressionPreset::Neutral, 0.0f,
+            CharacterEyeGazeMode::Forward, 0.0f, 0.0f,
+            {},
+            {{"CTRL_surprised", 0.85f}, {"CTRL_eyeGazeYaw", 0.85f}, {"CTRL_eyeGazePitch", 0.65f}},
+            CharacterCameraPreset::FaceCloseup, 105.0f, 0.92f, -10.0f,
+        },
+        {
+            "08_RigLogic_HKX_GoetiaIdle_Bust",
+            true, CharacterPosePreset::AnimationClip, "Goetia_MageIdle", 1.80f,
+            CharacterFacialExpressionPreset::Neutral, 0.0f,
+            CharacterEyeGazeMode::LookAtCamera, 0.0f, 0.0f,
+            {},
+            {{"CTRL_warmSmile", 0.90f}},
+            CharacterCameraPreset::UpperBodyBust, 85.0f, 1.0f, 12.0f,
+        },
+    };
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+    nlohmann::json report = nlohmann::json::array();
+
+    auto sliderValByName = [&](std::string_view name) -> float {
+        const auto& sliders = rig->morphSliders();
+        const auto eff = rig->effectiveMorphWeights();
+        for (const auto& s : sliders) {
+            if (s.name == name && s.index < eff.size()) {
+                return eff[s.index];
+            }
+        }
+        return 0.0f;
+    };
+
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+
+        if (shot.clipName != nullptr) {
+            const auto clipPath = resolveCharacterAnimationClipPath(shot.clipName, rig->animationsSearchDirectory());
+            if (!clipPath.empty()) {
+                std::string clipErr;
+                auto clipRes = rig->loadAnimationClip(clipPath, true, /*crossFade=*/false, &clipErr);
+                if (!clipRes) {
+                    spdlog::warn("[M42Showcase] Clip '{}' load skipped: {}", shot.clipName, clipErr);
+                }
+            }
+        }
+
+        CharacterRigRuntimeControls rc = rig->controls();
+        rc.enabled = true;
+        rc.rigLogicEnabled = shot.useRigLogic;
+        rc.posePreset = shot.pose;
+        rc.breathingEnabled = false;
+        rc.idleMicroMotionEnabled = false;
+        rc.facialAnimationEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.manualBlinkOverride = shot.manualBlink;
+        rc.eyeGazeMode = shot.gazeMode;
+        rc.eyeManualYawDeg = shot.eyeYawDeg;
+        rc.eyeManualPitchDeg = shot.eyePitchDeg;
+        rc.clipPlaying = false;
+        rc.fixedTimeSeconds = (shot.clipName != nullptr) ? shot.clipTimeSec : 0.0f;
+        rc.smpPhysicsEnabled = baseRigControls.smpPhysicsEnabled;
+        rc.softBodyEnabled = baseRigControls.softBodyEnabled;
+        rc.smpWindStrength = (shot.clipName != nullptr) ? 0.65f : 0.15f;
+        rc.smpPrewarmFrames = (shot.clipName != nullptr) ? 20u : 8u;
+        rig->setControls(rc);
+
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        if (shot.exprPreset != CharacterFacialExpressionPreset::Neutral) {
+            rig->applyFacialExpressionPreset(shot.exprPreset);
+        }
+        for (const auto& [mName, mVal] : shot.morphOverrides) {
+            (void)rig->setMorphWeightByName(mName, mVal);
+        }
+        for (const auto& [gName, gVal] : shot.guiOverrides) {
+            (void)rig->setRigLogicGuiControlByName(gName, gVal);
+        }
+        rig->resetSmpSimulation();
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, true);
+        if (cam.contains("eye") && cam["eye"].is_array() && cam["eye"].size() == 3u) {
+            rig->setGazeCameraWorldPos(float3(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>()));
+        }
+
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M42Showcase] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) {
+            vb->properties["camera"] = cam;
+            vb->properties["temporalJitter"] = true;
+        }
+        if (auto* st = g.findNode("Strands")) {
+            st->properties["camera"] = cam;
+            st->properties["rasterMode"] = "meshShader";
+            st->properties["temporalJitter"] = true;
+        }
+        if (auto* as = g.findNode("SceneAS")) {
+            as->properties["camera"] = cam;
+        }
+        if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = int(idx + 1u); }
+        if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = int(idx + 1u); }
+        if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = int(idx + 1u); }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        constexpr uint32_t kFrames = 16u;
+        double totalMs = 0.0;
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            const bool readback = (f == kFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M42Showcase] {} frame {} failed: {}", shot.name, f, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                totalMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        const auto ppmPath = outDir / (std::string(shot.name) + ".ppm");
+        writeRgba8Ppm(ppmPath, preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+
+        nlohmann::json animMapsJson = nlohmann::json::object();
+        for (const auto& am : rig->rigLogicEvaluator().animatedMaps()) {
+            animMapsJson[am.name] = am.value;
+        }
+        nlohmann::json entry = {
+            {"shot", shot.name},
+            {"rigLogicEnabled", shot.useRigLogic},
+            {"rigLogicEvalUs", st.rigLogicEvalMicroseconds},
+            {"gpuMs", totalMs},
+            {"effectiveMorphs", {
+                {"BlinkLeft", sliderValByName("BlinkLeft")},
+                {"BlinkRight", sliderValByName("BlinkRight")},
+                {"SquintLeft", sliderValByName("SquintLeft")},
+                {"SquintRight", sliderValByName("SquintRight")},
+                {"LookUp", sliderValByName("LookUp")},
+                {"LookDown", sliderValByName("LookDown")},
+                {"MoodHappy", sliderValByName("MoodHappy")},
+                {"BigAah", sliderValByName("BigAah")},
+                {"MoodSurprise", sliderValByName("MoodSurprise")},
+            }},
+            {"animatedMaps", animMapsJson},
+        };
+        report.push_back(entry);
+        spdlog::info(
+            "[M42Showcase] Saved {} | RL={} ({:.2f}us) | BlinkL={:.3f} SquintL={:.3f} LookDown={:.3f} Happy={:.3f} BigAah={:.3f} | GPU={:.2f}ms",
+            ppmPath.filename().string(),
+            shot.useRigLogic ? "ON" : "OFF",
+            st.rigLogicEvalMicroseconds,
+            sliderValByName("BlinkLeft"),
+            sliderValByName("SquintLeft"),
+            sliderValByName("LookDown"),
+            sliderValByName("MoodHappy"),
+            sliderValByName("BigAah"),
+            totalMs);
+    }
+
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << report.dump(2) << "\n";
+    spdlog::info("[M42Showcase] Completed {} shots -> {}", shots.size(), outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2728,6 +3117,7 @@ int main(int argc, char** argv)
     std::string captureCameraShowcaseOutDir;
     std::string captureM35ShowcaseOutDir;
     std::string captureHkxShowcaseOutDir;
+    std::string captureM42ShowcaseOutDir;
     std::string lookDevPresetPath;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
@@ -2866,6 +3256,16 @@ int main(int argc, char** argv)
             rigControls.autoBlinkEnabled = false;
             continue;
         }
+        if (argument == "--riglogic") {
+            rigControls.rigLogicEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-riglogic") {
+            rigControls.rigLogicEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -2874,6 +3274,7 @@ int main(int argc, char** argv)
             argument == "--capture-camera-showcase" || argument == "--camera-preset" || argument == "--focal-mm" ||
             argument == "--capture-m35-showcase" || argument == "--lookdev-preset" ||
             argument == "--capture-hkx-showcase" || argument == "--anim-clip" ||
+            argument == "--capture-m42-showcase" || argument == "--dna" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -3043,6 +3444,12 @@ int main(int argc, char** argv)
                 captureM35ShowcaseOutDir = value;
             } else if (argument == "--capture-hkx-showcase") {
                 captureHkxShowcaseOutDir = value;
+            } else if (argument == "--capture-m42-showcase") {
+                captureM42ShowcaseOutDir = value;
+            } else if (argument == "--dna") {
+                rigControls.rigLogicDnaPath = value;
+                rigControls.rigLogicEnabled = true;
+                explicitRigCliOverride = true;
             } else if (argument == "--anim-clip") {
                 rigControls.animationClipPath = value;
                 rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationClip;
@@ -3267,6 +3674,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureM42ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M4.2 OpenRigLogic DNA A/B PSD, Joint gaze & HKX suite: sample='{}' out='{}'",
+            selectedSampleId, captureM42ShowcaseOutDir);
+        return runM42RigLogicShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM42ShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureHkxShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M4.1 Skyrim SE .hkx animation showcase: sample='{}' out='{}'",
             selectedSampleId, captureHkxShowcaseOutDir);

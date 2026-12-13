@@ -1416,6 +1416,18 @@ void EditorApplication::drawCharacterRigPanel()
             st.loadedClipMatchedTrackCount,
             st.crossFadeActive ? " | Blending" : "");
     }
+    if (st.hasRigLogicDna) {
+        ImGui::TextDisabled("OpenRigLogic DNA: %s (%s | GUI %u, Raw %u, PSD %u, Jnt %u, BS %u, Map %u | %.2f us)",
+            st.rigLogicDnaName.c_str(),
+            st.rigLogicActive ? "Active" : "Bypassed",
+            st.rigLogicGuiControlCount,
+            st.rigLogicRawControlCount,
+            st.rigLogicPsdCount,
+            st.rigLogicJointCount,
+            st.rigLogicBlendShapeCount,
+            st.rigLogicAnimatedMapCount,
+            st.rigLogicEvalMicroseconds);
+    }
 
     render::CharacterRigRuntimeControls ctrl = rig->controls();
     bool ctrlChanged = false;
@@ -1683,6 +1695,99 @@ void EditorApplication::drawCharacterRigPanel()
             if (rig->hasFacialMorphs()) {
                 ctrlChanged |= ImGui::SliderFloat("Eyelid Gaze-Follow", &ctrl.eyelidGazeFollowStrength, 0.0f, 1.2f, "%.2fx");
             }
+        }
+
+        // M4.2 OpenRigLogic DNA Evaluator (GUI -> Raw -> PSD Correctives -> Joints / BlendShapes / Wrinkle Maps)
+        if (rig->hasRigLogicDna()) {
+            ImGui::Separator();
+            ctrlChanged |= ImGui::Checkbox("OpenRigLogic DNA Evaluator (PSD + Joint)", &ctrl.rigLogicEnabled);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Toggle A/B between OpenRigLogic .dna evaluation (anti-clipping PSDs, BPCM eye joints, wrinkle maps)\n"
+                    "and legacy direct linear morph blending.");
+            }
+            const auto& rlEval = rig->rigLogicEvaluator();
+            const auto& rlSum = rlEval.summary();
+            ImGui::TextDisabled("DNA '%s': %u GUI | %u Raw | %u PSD (%u corr) | %u Jnt | %u BS | %.2f us",
+                rlSum.dnaName.c_str(),
+                rlSum.guiControlCount,
+                rlSum.rawControlCount,
+                rlSum.psdCount,
+                rlSum.psdCorrectiveRuleCount,
+                rlSum.jointCount,
+                rlSum.blendShapeChannelCount,
+                rlSum.lastEvalMicroseconds);
+
+            ImGui::BeginDisabled(!ctrl.rigLogicEnabled);
+            if (ImGui::TreeNode("DNA GUI Controls")) {
+                bool guiChanged = false;
+                if (ImGui::Button("Reset DNA GUI (0)")) {
+                    rig->resetRigLogicGuiControls();
+                    guiChanged = true;
+                }
+                const auto& guiNames = rlEval.guiControlNames();
+                const auto guiVals = rig->rigLogicGuiControlValues();
+                const size_t guiCount = std::min(guiNames.size(), guiVals.size());
+                for (size_t gi = 0u; gi < guiCount; ++gi) {
+                    const std::string& gName = guiNames[gi];
+                    const bool bidirectional =
+                        (gName == "CTRL_eyeGazeYaw" || gName == "CTRL_eyeGazePitch");
+                    float val = guiVals[gi];
+                    ImGui::PushID(static_cast<int>(gi));
+                    if (ImGui::SliderFloat(gName.c_str(), &val, bidirectional ? -1.0f : 0.0f, 1.0f, "%.2f")) {
+                        if (rig->setRigLogicGuiControl(static_cast<uint16_t>(gi), val)) {
+                            guiChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                        if (rig->setRigLogicGuiControl(static_cast<uint16_t>(gi), 0.0f)) {
+                            guiChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Right-click to reset '%s' to 0.00", gName.c_str());
+                    }
+                    ImGui::PopID();
+                }
+                if (guiChanged) {
+                    viewportPreviewNeedsRender_ = true;
+                }
+                ImGui::TreePop();
+            }
+
+            const auto& animMaps = rlEval.animatedMaps();
+            if (!animMaps.empty() && ImGui::TreeNode("DNA AnimatedMaps & Active PSDs")) {
+                ImGui::TextDisabled("Dynamic Wrinkle Map Weights:");
+                for (const auto& am : animMaps) {
+                    char overlay[32];
+                    std::snprintf(overlay, sizeof(overlay), "%.2f", am.value);
+                    ImGui::ProgressBar(std::clamp(am.value, 0.0f, 1.0f), ImVec2(140.0f, 0.0f), overlay);
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(am.name.c_str());
+                }
+                const auto psdVals = rlEval.evaluatedPsdValues();
+                uint32_t activePsdShown = 0u;
+                const auto& bsBindings = rlEval.blendShapeBindings();
+                for (size_t i = 0u; i < bsBindings.size(); ++i) {
+                    if (!bsBindings[i].name.starts_with("PSD_")) {
+                        continue;
+                    }
+                    const auto bsWeights = rlEval.evaluatedBlendShapeWeights();
+                    if (i < bsWeights.size() && bsWeights[i] > 0.005f) {
+                        if (activePsdShown == 0u) {
+                            ImGui::Separator();
+                            ImGui::TextDisabled("Active Anti-Clipping PSDs:");
+                        }
+                        ImGui::TextDisabled("  %s = %.3f", bsBindings[i].name.c_str(), bsWeights[i]);
+                        ++activePsdShown;
+                    }
+                }
+                if (activePsdShown == 0u && !psdVals.empty()) {
+                    ImGui::TextDisabled("Active PSDs: none (neutral/non-conflicting pose)");
+                }
+                ImGui::TreePop();
+            }
+            ImGui::EndDisabled();
         }
 
         // Direct Face Morph Sliders (subset of morphSliders_ with group == "Face")

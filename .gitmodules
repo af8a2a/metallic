@@ -59,3 +59,6 @@
 [submodule "External/openpbr-bsdf"]
 	path = External/openpbr-bsdf
 	url = https://github.com/adobe/openpbr-bsdf.git
+[submodule "External/OpenRigLogic"]
+	path = External/OpenRigLogic
+	url = https://github.com/EpicGames/OpenRigLogic.git
